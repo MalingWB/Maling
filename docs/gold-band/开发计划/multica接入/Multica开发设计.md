@@ -991,6 +991,8 @@ start_multica_runtime()
 | **M4** ✅ | 执行/恢复 | ① bridge.rs（subscribe_named + 会话事件转译为基础状态） ② register_lifecycle_subscribers 加一行 ③ start/cancel_multica_remote_task 命令 ④ ACP session_id 采集（worker-ref.json）+ pin_task_session + multica_task_conversations 索引 ⑤ complete/fail 重试幂等 ⑥ rerun_multica_task 命令 ⑦ 断点续跑（prior_session_id + strict_continue 降级）+ 本地会话作废逻辑（4.4） | **✅ M4-a/b/c/d 全过** —— M4-a client 终态层（`complete_task`/`fail_task` `with_terminal_retry` + `pin_task_session` + `rerun_issue`[X-Workspace-ID] + wire 契约，5 单测）；M4-b `bridge.rs` 订阅器（`create_multica_subscriber` 注册 `desktop.multica`）：`NodeCompleted`→读 worker-ref 采 session→`pin_task_session`+落 `task_conversations`（session 变更才写）、`RunCompleted`→4 分支（Success→complete / Failure→fail+记 pending_issues / Killed→不上报 / Paused/Intervention→不上报）→`spawn` 异步 HTTP；归属靠 `active_runs` 反查 (local_task_id,local_run_id)（RunCompleted 无 repo_root）；M4-c **库层 preset 上提 + start/cancel 命令**：`gold_band::dsl::presets::direct_workflow`（单 raw-agent Worker→`$end`，会话 VM `build_direct_workflow` 改为委托，**仅上提 direct**——`auto_workflow` 核心是 VM 特有 `AiDynamicAgentStrategy` 翻译、无第二消费方，上提只是搬迁不构成复用，保留 VM）；`binding_for_multica(RuntimeConfig, StateConfig, ws_id)→(workspace_path, provider)` 复用 `workspace_entry_for_project`；`start_multica_remote_task`：claim→`binding_for_multica`→**`state.app().with_repo_root(workspace_path, config)`**（共享 `DesktopState.lifecycle_bus`，`desktop.multica` 订阅器据此收 NodeCompleted/RunCompleted——**关键**：`App::with_config` 自带空 bus，必须经 `state.app()` 注入共享 bus）→`create_task_from_requirement`(requirement 作首轮 prompt)+`run_start_background`→登记 `active_runs`(真实 run.id，先于事件归属)+落 `task_conversations`(session_id=None 待 bridge 回填)→`start_task(false)`；库层 sync App 调用经 `spawn_blocking`，本地启动失败 best-effort `fail_task` 免 server 干等；`auth_token` 本期不注入（agent 用绑定 provider，multica 回传全走 daemon PAT）；`cancel_multica_task`：反查 `active_run(remote)`→`run_pause(ProcessInterrupted)`+杀 ACP→清 `active_runs`+`task_conversations`（cancelled 不续跑）；**42 multica 测全过**（M4-c 新增 4：state `active_run` 反查 + `binding_for_multica` 命中/未绑定/本地缺失 3）+ preset 2 单测 + 会话 VM 委托回归 1。**✅ M4-d 完成（断点续跑 + rerun + 远程 fail 本地作废）**——① **断点续跑**：**未另立 `resume_multica_task` 命令**，`start_multica_remote_task` 内 `classify_resume(Option<&MulticaTaskConversation>)` 自动分支（命中先前未终态 local run→`Resume` 走 `run_continue_background_with_config_overrides(local_task_id, local_run_id, None,None,[],None,None)`[内部 worker-ref continue_ref→session/load]，否则 `Fresh`）；**strict_continue 失败（session 死，acp/client.rs:2132-2141）或任何 resume Err → fresh fallback**（`start_fresh` 新建 task+run，`start_task(force_fresh_session=true)`）；放弃原方案 `multica.session-resume-failed` 字符串匹配（错误码变体保留在 error.rs 码表但本路径不 emit——「任何 resume 失败=不可续」更稳，无需 fragile 串匹配）。② **`rerun_multica_task(issue_id, workspace_id)`**：`client.rerun_issue`(M4-a `post_json_with_workspace`) + 清 `pending_issues[issue]`(`retain`)。③ **Killed 分支**：`TerminalAction::NoReport`→`Fail{reason:"timeout"}`（删 NoReport/PendingUpdate::None 死分支）；cancel 路径皆经 `run_pause→Paused` 从不产生 Killed，故 Killed 必为 agent 真死，**unconditional fail(timeout)**（无需 cancel-detection 上下文消歧，避免补丁式修复）。④ **远程 fail 本地作废**：抽 `bridge::teardown_active_run(workspace_app, shared, home_app, remote, local_tid, local_rid)`（run_pause+杀 ACP+清 active_runs+清 task_conversations[remote]）供 cancel 命令 / C2 / C3 三处共用；**C2 启动 reconcile**(`reconcile_startup_orphans`，recover-orphans 后)：task_conversations 条目 remote cancelled/404→作废，**不在 failed 作废**（保 retryable 断点续跑，terminal-failed 本地 Paused run 由 strict_continue fallback 兜底）；**C3 周期 cancel-detection**(`detect_cancelled_active_runs`，心跳同 tick)：active_run remote failed/cancelled/404→作废（无 resume 冲突）；`invalidate_remote_task` active_run→binding_for_multica 优先，回退 task_conversations[remote].work_dir（崩溃 orphan）。**47 multica 单测全过**（M4-d 新增 5：classify_resume 3 + is_active/is_orphan_terminal 2） |
 | **M5** ✅ | 前端 | ① API 四层 + types ② 设置页 multica 区块 ③ ConversationSidebar 远程任务列表切换 ④ 事件监听 ⑤ i18n 双语 | **✅ M5-a/b/c/d/e/f 全过** —— M5-a API 四层（client.ts/desktop.ts/browser.ts/api.ts）新增 13 + 1 个 multica 方法（subscribeMulticaTaskUpdates 为 M5-b 事件监听新增）含 `startMulticaRemoteTask` workspace_id 参数修复（原签名缺失该参数）；types.ts 新增 6 个 VM 类型（`MulticaSettingsVm`/`MulticaServerWorkspaceVm`/`MulticaWorkspaceRefVm`/`RemoteTaskVm`/`RemoteConversationSidebarVm`/`MulticaSettingsVm`）。M5-b 后端事件 `gold-band://multica-task-updated`（unit payload）经 bridge.rs 终端态 + loop_.rs 作废路径 emit。M5-c workspace CRUD 5 命令（`list_server_multica_workspaces`/`add_multica_workspace`/`rebind_multica_workspace`/`remove_multica_workspace`/`set_active_multica_workspace`），复用 `project_id_for_workspace`+`project_ids_match` 去重，slug=id 兜底。M5-d i18n 双语 6 组 key（`settings.multica.*` zh-CN/en 各 22 key + `conversation.sidebar.multica.*` 各 8 key + `errors.multica.*` 各 12 key，覆盖全部错误码 + workspace-already-bound/workspace-not-found）。M5-e `MulticaSettingsBlock` 自管理组件（barrel API 直连，provider 常量选项 claude-acp/codex-acp，连接/保存/workspace CRUD 全 inline，enable toggle 复用 ui/switch），SettingsPage 以 `<SettingsSection><MulticaSettingsBlock /></SettingsSection>` 嵌入 advanced tab。M5-f `MulticaRemoteTaskList` 自管理组件（getMulticaTasks + subscribeMulticaTaskUpdates 事件 → refetch，claim+start→navigate，cancel/rerun→barrel API，not connected 空态卡片），ConversationSidebar 新增 本地/远程 segmented toggle（button cva compose）→ 按 remoteView 条件渲染 ScrollArea；**49 multica 后端单测全过**，tsc 零 multica 新增错误。**M5-g/h/i（后续完善）**：M5-g 登录落点改 302→multica web 根（`callback_redirect_response` 纯函数，不渲染登录结果页）；M5-h 添加工作空间弹窗（远程工作空间 + provider 下拉 + `pickLocalDirectory` 共享原语 + 添加）+ 设置页破坏式移除「添加工作空间」行（仅留已绑定管理）；**M5-i 断开连接**：`disconnect_multica`（sync，对称 `connect_multica`）——纯函数 `clear_multica_session` 清 PAT（`connected` 判定依据）保留 daemon_id/workspaces，`MulticaRuntimeState::clear_runtime_ids` 清 register 缓存（active_runs 保留），connect/disconnect 均 emit `multica-task-updated` 让会话侧栏 re-fetch 同步；设置页 multica 区块【断开连接】按钮（仅已连接态，连接按钮文案切「重新连接」）。**52 multica 后端单测全过**（+clear_multica_session/clear_runtime_ids 各 1），tsc 零错误，816/817 前端用例过（1 既有 scrollbar CSS 失败与 multica 无关）。**M5-j 添加工作空间弹窗布局修复**：`MulticaAddWorkspaceDialog` 原用 shadcn `DialogContent` 默认 `grid` 无高度上限，长路径/多字段下 footer（【添加】）被固定居中布局顶出视口、路径文本横向溢出。改为 `flex flex-col max-h-[85vh] overflow-hidden`（twMerge 干净覆盖 `grid`）+ header/footer `shrink-0` + 中段 `min-h-0 flex-1 overflow-y-auto`，路径行按钮 `shrink-0` 配 `min-w-0 flex-1 truncate` span——footer 始终可见、路径省略号截断。同时补空状态自诊断：数据链路已验证正确（`GET /api/workspaces` 裸数组 `[{id,name,...}]` 与 `WorkspaceInfo{id,name}` 字段匹配，反序列化不报错；空列表即 server 返 `[]`），下拉为空时按 `serverWorkspaces.length===0`（去 multica Web 创建）vs `available.length===0`（全部已绑定）两态提示，不再静默空列表（i18n `noServerWorkspaces`/`allWorkspacesBound` 双语）。**M5-k 绑定后任务列表/设置页不显示 + 即时可用**（三缺陷同修）：① **渲染 bug**——`MulticaRemoteTaskList` 原 `hasAnyTasks` 总开关 + 组内 `if(!tasks.length)return null` 把「已绑定但当前无任务/未 register」的 workspace 整组隐藏，回退到「暂无会话」；改为始终按 `vm.workspaces` 成组展示，空组内显组内空状态提示（i18n `noTasksInWorkspace`，M5-ab 起居中带垂直留白），仅「无任何绑定」才 `noWorkspacesBound`。② **设置页不刷新（非数据 bug）**——`get_multica_settings` 与 `get_multica_tasks` 读同一份 RuntimeConfig，下拉能过滤已绑定 workspace 即证数据已落；设置页「显示空」纯因只 mount 时 fetch 一次、不订阅事件。新增 `gold-band://multica-settings-updated` 事件（语义=连接/workspace 配置变更，区别于任务生命周期的 `multica-task-updated`），connect/disconnect/save/add/rebind/remove/set_active 统一 emit（connect/disconnect 从 task-updated 迁移至此），任务列表（订阅 task+settings 两事件）+ 设置页（订阅 settings）任一处改动两端同步 re-fetch。③ **register-on-add**——register 原仅启动全量跑一次，`add_multica_workspace` 只落配置不 register → 绑定后须重启才有 runtime_id、任务拉不到/不能 claim；改为 `add_multica_workspace` 改 async，绑定后即时 `register_workspace_best_effort`（复刻 loop 单 workspace 注册，取回 runtime_id 缓存 SharedMulticaState，失败非致命启动 loop 兜底）实现「绑定即可用」。workspace CRUD 命令签名加 `app_handle: AppHandle`（+ add 加 `shared`）供 emit/register。验证：cargo check 过 + 52 multica 单测全过，tsc 零错误，新增 `multica-remote-task-list.test.tsx` 3 用例（空任务显 workspace 组 / 未连接显连接入口 / 订阅 task+settings 两事件）+ 既有 dialog 2 用例全过（共 5）。**M5-l 登录账号可见性 + 切换账号逃生口**（浏览器 cookie 账号歧义，码灵侧 Layer 1）：码灵认证委托给浏览器、cookie 不受控，若浏览器已登账号 B 而用户想登 A，webank 见 cookie 即签 B 的 JWT，码灵静默连错；原 `connect_multica` 更丢弃 `UserInfo{email}` 且无账号字段，连错也看不出。根因（Layer 2，webank `/login` 带 cli_callback 时显式 OAuth consent 屏）属独立 multica-webank 仓库本轮不动；码灵侧做 Layer 1：① 新增 `MulticaAccountRef{name,email}`（与 PAT 同生命周期单结构体），`connect_multica` 捕获 UserInfo 落盘 `desktop_multica_account`、`MulticaSettingsVm` 暴露 `connectedAccount`（仅展示非凭证）、`clear_multica_session` 对称清；设置页连接时显「已连接账号：{email}」。②【切换账号】按钮复用 `openExternalUrl(appUrl)` 打开 multica Web（浏览器登出/换号后回此重连，诚实标注码灵无法强制登出）。验证：cargo check + lib config 35 测（含 account roundtrip）+ desktop multica 52 测（含 clear 清 account）全过，tsc 零错误，新增 `multica-settings-block.test.tsx` 3 用例（连接显账号+切换按钮 / 未连接不显 / 点切换按钮 openExternalUrl(appUrl)），i18n 双语补 `connectedAccount`/`switchAccountHint`|
 
+| **M5-db** 🚧 待实现 | 看板 issue 化 | ① 停写 issue 状态（删 done PUT、in_progress 写入、取消命令） ② 新 `get_remote_issue_board` + `board.rs` 纯函数 ③ 前端看板改为 6 列 issue 卡 ④ 单测 + 两类文档同步 | 设计文档 §9；**依赖 Multica 服务端先上线**（聚合/回退/交付过滤/batch 字段），详见 §12.99 |
+
 > 每个里程碑完成后按 CLAUDE.md「实现并验证无误后必须进行单元测试，从接口层面固化验收」补单测。
 
 > **（Req D 演示反馈调整，已完成并验证）** 同事演示完整流程后提两点调整，均已落地：
@@ -3283,6 +3285,204 @@ resolved_via="parent" session_present=false run_status=Some(Paused) continuable=
 - 真实浏览器（Chrome + `web:dev`，临时浏览器桩播种 1 个工作空间 + 12 个远端 SKILL，验后已 revert）：名称/描述搜索命中与无命中态正确；过滤后全选令全局计数 9/12 → 10/12、确认按钮为「同步（覆盖 1）」；清空查询保留跨搜索勾选；480px 窄窗口与深色主题下搜索框、全选行、列表布局与对比度正常。
 
 **文件**：`web/src/components/RemoteSkillSyncDialog.tsx`、`web/src/locales/{en,zh-CN,zh-TW,es,ja-JP,ko-KR,pt-BR}.json`、`web/tests/remote-skill-sync-dialog.test.tsx`、`web/tests/remote-skill-sync-i18n.test.ts`；文档 `接入方案.md` M5-da、本条。
+
+---
+
+### 12.99 改动九十七：issue 状态一一对应——码灵看板 issue 化（M5-db，2026-11-27，待实现）
+
+**上游依据**：`docs/gold-band/产品设计文档/multica接入/issue状态一一对应-码灵侧设计.md`（设计定稿）；决策与联调过程见 `.claude/design/multica_issue_refactor/2026-11-27-issue状态一一对应-全过程归档.md`。
+
+#### 背景
+
+现看板以 task 为锚（4 列 queued/running/completed/failed），issue 状态由码灵自己写：开工写 `in_progress`、`/complete` 后盲写 `done`。task 对 issue 多对一（dev/test 拆分、rerun、评论跟进任务），导致两类漂移：
+
+- 多任务 issue 被提前置 `done`；
+- 非交付任务（comment / quick_create / chat / autopilot）start 后 `in_progress`、complete 不置 done，issue 永久停在 `in_progress`。
+
+本次把锚点换成 issue：**一张卡 = 一个 issue，列 = issue category，task 降为执行徽标；码灵对 issue 状态彻底只读，状态由 Multica 服务端唯一维护。**
+
+#### 边界
+
+- 拉取范围不变：仍只拉分配给码灵智能体的任务。
+- 不提供任何人工改状态入口（无右键、无拖卡、无状态菜单）；看板只能由「执行待办任务 / 重试任务 / 拉取 Multica 状态」更新。
+- 不新增 issue 列表接口、不新增 daemon cancel 端点、不复用/保留取消入口、不做 `canceled/cancelled` 双拼写兼容、不为旧数据结构加兼容层。
+- 删除的接口与命令不保留隐藏入口或灰度分支（开发阶段破坏式更新）。
+
+#### 前置依赖（Multica 服务端，必须先上线）
+
+| 能力 | 码灵侧影响 |
+|---|---|
+| `StartTask` 成功后按交付判定（`direct`）写 `in_progress` | 码灵删除 `mark_issue_in_progress` |
+| `CompleteTask` 提交后独立事务聚合 `done`（活跃集合只含非终态交付任务；共享 `HasActiveTaskForIssue` 仅补终态黑名单） | 码灵删除 done PUT |
+| `/fail`、用户取消即时回退（守卫：issue 为 `in_progress` 且无其他非终态交付任务） | 码灵无需自己回退 |
+| rerun 受理 `done → todo` | 码灵只消费结果 |
+| `batch-status` 追加 `issue_key / issue_title / issue_updated_at`；非 issue 任务整条缺席；缺失 task id 整条省略 | 码灵据此构建 issue 卡与「省略即过滤」 |
+
+#### 数据结构
+
+```rust
+// src-tauri/src/multica/vm.rs
+pub struct RemoteIssueBoardVm {
+    pub source: String,
+    pub workspaces: Vec<WorkspaceRefVm>,
+    pub last_active_workspace_id: Option<String>,
+    pub connected: bool,
+    pub boards_by_workspace: BTreeMap<String, RemoteWorkspaceBoardVm>,
+}
+
+pub struct RemoteWorkspaceBoardVm {
+    pub sync_complete: bool,            // 本轮 pending + batch 是否全部成功
+    pub issues: Vec<RemoteIssueVm>,     // updated_at 倒序
+    pub direct_tasks: Vec<RemoteTaskVm>,// 无 issue_ref 的任务
+}
+
+pub struct RemoteIssueVm {
+    pub issue_id: String,
+    pub issue_key: Option<String>,
+    pub title: String,
+    pub status_category: Option<String>, // 6 类闭集之一
+    pub status_name: Option<String>,
+    pub updated_at: Option<String>,
+    pub kind: Option<String>,
+    pub tasks: Vec<RemoteTaskVm>,        // running → queued → 终态(completed_at 倒序)
+    pub dpms_link_pending: bool,
+}
+```
+
+- `RemoteTaskVm`：删除 `issue_status_category / issue_status_name`；status 仍为 `queued | running | completed | failed`（本地不记录 `cancelled`）。
+- `RemoteCompletedTask`（`src/config/mod.rs`）：删除 issue 状态字段；status 仍为 `completed | failed`。
+- 不新增持久字段、不缓存 issue 状态；issue 每次看板读取都从 `batch-status` 取，避免本地成为第二事实源。
+
+#### 接口与命令
+
+| 接口 | 处置 |
+|---|---|
+| `get_remote_tasks` + `RemoteConversationSidebarVm` | 替换为 `get_remote_issue_board` + `RemoteIssueBoardVm`（唯一消费方是远程任务管理页） |
+| `reconcile_remote_task_statuses` | 删除（batch 状态并入选板读取） |
+| `cancel_remote_task` | 删除（命令、IPC 注册、前端 API、按钮、文案、测试） |
+| `client.update_issue_status` + `MULTICA_ISSUE_DONE_STATUS` / `MULTICA_ISSUE_IN_PROGRESS_STATUS` | 删除 |
+| `rerun_remote_task` / `remove_remote_completed_task` / `get_remote_task_requirement` / `start_remote_conversation_run` / prepare-lease | 保留，语义不变 |
+| `TaskIssueStatus` | 追加 `issue_key / issue_title / issue_updated_at`（`#[serde(default)]`） |
+
+`get_remote_issue_board` 内部流程：
+
+1. 读本地 state 一次（`RemoteCompletedTask` 终态历史按 workspace 分组）。
+2. 一次加锁取 `active_runs` 与 runtime id。
+3. 逐 workspace 拉 pending；单 workspace 失败只把该 workspace `sync_complete=false`，不阻断其他。
+4. 汇总所有 issue-bound task id，按 `BATCH_STATUS_MAX_IDS`（≤500）分块调 `batch-status`。
+5. 纯函数 `board::build_issue_board(tasks_by_workspace, status_rows, sync_complete)` 生成 `boards_by_workspace`。
+
+#### 后端实现步骤
+
+1. **`src-tauri/src/multica/client.rs`**
+   - `TaskIssueStatus` 追加 3 字段并更新注释（6 类、双 L）。
+   - 删除 `update_issue_status` 与两个状态常量及其单测。
+   - `complete_task` / `fail_task` / `rerun` / `batch_task_statuses` 不动（completion_output 400 降级重发链路不变）。
+2. **`src-tauri/src/multica/vm.rs`**
+   - 新增 `RemoteIssueBoardVm / RemoteWorkspaceBoardVm / RemoteIssueVm`，删除 `RemoteConversationSidebarVm`。
+   - `RemoteTaskVm` 删除 issue 状态字段；`from_pending / from_detail / from_completed / from_active_run` 同步调整。
+3. **`src-tauri/src/multica/board.rs`（新增）**
+   - task 行合并：running > pending > terminal；按 `remote_task_id` 去重；终态行走 `filter_rerun_retired_terminal` 血缘过滤。
+   - issue 聚合：同一 `(workspace_id, issue_id)` 一张卡；title 回退 `issue_title → 卡内最新 task title → issue_key → issue_id`；kind 取 active/queued task；tasks 顺序固定；`dpms_link_pending = 卡内任一`；卡片按 `issue_updated_at` 倒序（缺失回退 `last_activity_at`）。
+   - batch 合并：仅 issue-bound task id；`sync_complete=true` 时缺席 id 过滤；`sync_complete=false` 时保持上一轮（命令层不构建新板）。
+   - 闭集外 / 缺失 category：该卡不进入 `issues`，后端 `warn!` 记 issue id / task id / 原始值（视为接口未对齐的缺陷，不做 UI 出口）。
+4. **`src-tauri/src/multica/bridge.rs`**
+   - 删除 `complete_with_issue_done` 内 done PUT，函数改名 `complete_remote_task`，同步 3 个调用点。
+   - 删除 `apply_reconciled_issue_status` 及其测试。
+   - `finalize_terminal` 不变（本地正常完成/失败仍写终态历史、仍走 DPMS 终态兜底）。
+5. **`src-tauri/src/multica/commands.rs`**
+   - 删除 `mark_issue_in_progress` 及 4 个调用点与 import。
+   - 删除 `cancel_remote_task` 整段与 `reconcile_remote_task_statuses`。
+   - 新增 `get_remote_issue_board`（流程见上）。
+   - 删除断言旧常量的测试。
+6. **`src-tauri/src/multica/loop_.rs`**
+   - `detect_cancelled_active_runs`：`failed/cancelled/404` → 只调 `invalidate_remote_task` → `teardown_active_run`，emit 刷新。
+   - **不写本地终态历史、不做 DPMS 回写**：任务已终结或删除，事后补写无意义；卡片随任务消失，本地会话保留。
+   - `reconcile_startup_orphans` 保持仅 cancelled/404 作废。
+7. **`src/config/mod.rs`**：`RemoteCompletedTask` 删除 issue 状态字段。
+8. **`src-tauri/src/main.rs`**：命令注册删 `cancel_remote_task` / `reconcile_remote_task_statuses`，加 `get_remote_issue_board`。
+
+#### 前端实现步骤
+
+1. **`web/src/api/*` + `web/src/types.ts`**
+   - 删除 `cancelRemoteTask`、`reconcileRemoteTaskStatuses`（api.ts / client.ts / desktop.ts / browser.ts 桩）。
+   - `getRemoteTasks` → `getRemoteIssueBoard`；browser 桩返回空 board（`connected: false`）。
+   - 新增 `RemoteIssueBoardVm / RemoteWorkspaceBoardVm / RemoteIssueVm` 类型。
+2. **`web/src/components/conversation/RemoteTaskBoard.tsx`（重写为纯展示）**
+   - 列 = `backlog / todo / in_progress / blocked / done / cancelled`，每列 tone + i18n。
+   - 卡片 = issue：key + 标题（截断 + 溢出 tooltip）、kind、主 task 状态徽标、DPMS、就绪、rerun 血缘、任务数 `+N`、更新时间。
+   - 操作：执行（卡内 queued task）/ 重新执行 / 移出列表 / 卡片主体点击回看最近本地 run；**不提供任何改 issue 状态的入口**。
+   - rerun 门控：无 queued/running task 且 category ∈ `{backlog, todo, done, blocked, cancelled}`；`in_progress` 不给入口。
+   - 移出：卡内全终态 → 删除该 issue 下全部本地终态历史；含 active task → 仅当前视图隐藏。
+   - 同步失败 → 顶部一行「状态同步暂不可用」，板面保留上一轮；闭集外卡不渲染、不提示、不计数。
+   - 直接任务区：6 列下方独立分区，仅非空时展示，沿用执行 / 移出 / 回看。
+   - 纯函数并单测：`bucketIssuesByCategory`、`pickPrimaryTask`、`canRerunIssueCard`、`pickLatestTerminalTask`、`canRemoveIssueCard`。
+3. **`web/src/pages/RemoteTaskManagementPage.tsx`**
+   - 数据流：`getRemoteIssueBoard()` 单次取数；30s tick、手动刷新、`remote-tasks-updated` 事件走同一 single-flight 刷新（1 in-flight + 1 pending，generation 拒绝迟到响应）。
+   - 成功快照整表替换；`sync_complete=false` 按 workspace 保留上一轮快照并提示；冷启动失败显示连接 / 服务端版本错误 + 重试。
+   - 删除 `handleCancel`、cancel 按钮、`reconcileRemoteTaskStatuses` 调用。
+   - 过滤：kind 按 `card.kind`；搜索匹配 issue title/key + 卡内 task title；工作空间切换只做投影、不再额外请求。
+4. **`web/src/locales/{zh-CN,zh-TW,en,ja-JP,ko-KR,pt-BR,es}.json`**
+   - 新增 6 列文案（含 `blocked` / `cancelled` 双 L）、「直接任务」「状态同步暂不可用」。
+   - 删除 `cancelTask` 及取消相关 tooltip；`issueStatus` 旧 2 项改为 6 列文案真源。
+
+#### 生命周期与竞态（实现必须遵守）
+
+1. **远程取消/失败/删除**：检测到 `failed/cancelled/404` → teardown 本地 ACP → emit 刷新；不写历史、不碰 DPMS。顺序不可颠倒：先作废 run 会导致后续步骤找不到本地 run。
+2. **本地停止但进程存活**：远端 running 永久保持（`FailStaleTasks` 不杀在线且心跳新鲜的 running），issue 停留 `in_progress` 并阻塞后续 done 聚合。产品已接受、不提示；终结方式是「在 Multica 取消任务」或「继续会话完成」。
+3. **关进程/关机**：心跳停止 → sweeper 判失败 → 服务端回退 `blocked`；本地终态历史正常写入，卡片保留。
+4. **rerun**：仍按 task id 调 server；202 后删除源终态行并刷新；服务端负责 `done → todo` 与 `StartTask → in_progress`。
+5. **单飞刷新**：读命令最多 1 in-flight + 1 pending；页面用 generation 拒绝迟到响应，旧快照不得覆盖新快照。
+
+#### 测试计划
+
+**Rust（接口层）**
+
+- `board.rs`：同 issue 多 task 聚合成一卡；task 顺序 running→queued→终态倒序；无 issue_ref → `direct_tasks`；`sync_complete=true` 缺席过滤、全部缺席卡片消失；`sync_complete=false` 不构建新板；title/key/updated_at 缺失回退；跨 workspace 同 issue_id 不串卡；updated_at 倒序缺失回退 `last_activity_at`；闭集外 category 不进入 `issues`。
+- `TaskIssueStatus` 解析新增 3 字段（缺字段不阻断）。
+- 远程取消/删除检测只做 teardown：不写终态历史、不触发 DPMS 回写。
+- 既有回归：completion_output 400 降级重发、迟到补写、rerun 血缘过滤、terminal cap、DPMS 快照解析保持通过。
+
+**前端**
+
+- 快照策略：成功整表替换并淘汰缺席；失败按 workspace 保留上一轮（不降级/不淘汰/不跳列）；冷启动失败不出半成品。
+- 分桶 6 类；闭集外不渲染且无提示出口；空输入。
+- rerun 门控真值表（blocked / cancelled / in_progress / 有 active task）。
+- 移出：全终态 → 删历史；含 active → 仅视图。
+- 页面：取消入口不存在、30s 刷新单飞、搜索/类型过滤作用于卡片。
+- i18n parity（7 语言键齐平）。
+
+**集成/手工**
+
+- 交付任务 start→`in_progress`、complete→`done` 由服务端完成（抓包确认码灵无 issue 写入）。
+- comment 任务完成不置 done、不造成永久 `in_progress`。
+- 多任务 issue：A 完成后仍有 B → 不置 done；B 完成 → done。
+- 远程取消 running 任务 → 本地 teardown、卡片随任务消失、无终态历史 / 无 DPMS 更新、会话保留。
+- 远程删除 issue/task → 卡片消失、会话保留。
+- 关闭进程 → sweeper → `blocked`；重开卡片仍在。
+- 旧服务端：保留上一轮快照并提示同步暂不可用；冷启动显示连接/版本错误。
+
+#### 上线顺序与风险
+
+1. Multica 服务端先上线（聚合、回退、终态黑名单、交付过滤、batch 字段）。
+2. 码灵新版随后发（停写、去取消入口、看板 issue 化）。
+3. 过渡窗口：老码灵仍对任何 issue 绑定任务盲写 done，多任务场景聚合会被破坏——已接受，靠灰度快速缩短。
+4. 回滚：旧版码灵会恢复写 done 与取消入口，与服务端聚合冲突；灰度窗口内不与旧版混跑。
+5. 旧服务端联调：`sync_complete=false`，看板保留上一轮并提示；不白屏、不丢任务。
+
+#### 方案自评审
+
+- **过度设计**：issue 卡是读侧投影，不新增 aggregate / 持久字段 / 跨层 identity；不新增接口，净减少 2 条命令（对账、取消）；不缓存 issue 状态；不为「未知状态」建第 7 列 / 分区 / 计数——闭集外即缺陷，卡不展示。
+- **性能**：数据规模（pending 小 + active 小 + 终态历史每 workspace 有界 + issue 聚合 ≤ task 数）；每次刷新 1 次 pending/workspace + 1 次 batch（≤500/批）；30s + 事件 + 手动，单飞合并、页面不可见不刷新；分桶 O(n log n)，无全量扫描、N+1、详情预取。相比现状少一次 IPC 往返（fetch + reconcile 合并）。
+- **历史功能**：completion_output 提取/400 降级/迟到补写、DPMS、rerun、终态历史、附件、续跑字段均不改实现，按 §9 回归。
+
+#### 文件清单
+
+- 后端：`src-tauri/src/multica/{client,vm,board,bridge,commands,loop_}.rs`、`src/config/mod.rs`、`src-tauri/src/main.rs`。
+- 前端：`web/src/api.ts`、`web/src/api/{client,desktop,browser}.ts`、`web/src/types.ts`、`web/src/components/conversation/RemoteTaskBoard.tsx`、`web/src/pages/RemoteTaskManagementPage.tsx`、`web/src/locales/*.json`、`web/tests/*`。
+- 文档：`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（看板锚点、状态归属、取消入口移除、batch 字段与省略语义、同步失败保留快照、闭集外按缺陷处理）、`docs/gold-band/产品设计文档/multica接入/issue状态一一对应-码灵侧设计.md`（实现完成后回填验证结论）、本条。
+
+**状态**：待实现。实现完成并验证后，在本条追加「验证结果」（cargo test 统计、web vitest 统计、tsc、浏览器实测），并同步 `接入方案.md` 对应章节。
 
 ---
 

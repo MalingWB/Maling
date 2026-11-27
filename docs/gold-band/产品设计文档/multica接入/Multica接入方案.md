@@ -9,6 +9,13 @@
 > 3. **接入需要改造和实现的部分** —— server 端唯一改动（selective claim 接口）+ 码灵客户端实现清单。
 > 4. **接口文档** —— 全部相关接口（含新增接口规格）+ 完整时序图 + 关键源码位置。
 
+> **增量更新（2026-11-27）**：远程任务看板与 issue 状态归属已改为「issue 状态一一对应」模型，以 [issue状态一一对应-码灵侧设计.md](issue状态一一对应-码灵侧设计.md) 为准。本方案下列内容与之一致时以新设计为准：
+> - 看板锚点：task 4 列 → **一张卡 = 一个 issue，6 列 issue category**；task 降为执行徽标，无 issue 任务进「直接任务」区。
+> - issue 状态写入：码灵开工写 `in_progress`、完成写 `done` → **码灵对 issue 状态零写入**；聚合、回退、取消均由 Multica 服务端维护。
+> - 取消入口：码灵看板取消 running 任务 → **删除取消入口与命令**；远程取消检测只作废本地 run，不写终态历史、不做 DPMS 回补。
+> - 状态枚举：5 类单 L `canceled` → **6 类双 L**（`backlog / todo / in_progress / blocked / done / cancelled`）。
+> - 看板读取：`get_remote_tasks` + `reconcile_remote_task_statuses` → **`get_remote_issue_board` 单次读取**。
+
 ---
 
 ## 1. Multica 基本原理（针对本次接入）
