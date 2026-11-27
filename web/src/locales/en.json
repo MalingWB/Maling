@@ -3118,7 +3118,6 @@
         "emptyDescription": "Connect to view and claim {{source}} requirements.",
         "connectButton": "Connect {{source}}",
         "connectionSettings": "Connection address settings",
-        "cancelTask": "Cancel task",
         "executeTask": "Run",
         "removeTask": "Remove from list",
         "removeTaskHint": "Removed on this side only; refresh restores it",
@@ -3375,12 +3374,18 @@
         "hint": "This task must create a DPMS story and report its link; the badge clears once reported"
       },
       "issueStatus": {
+        "backlog": "Backlog",
         "todo": "To do",
-        "backlog": "Backlog"
+        "in_progress": "In progress",
+        "blocked": "Blocked",
+        "done": "Done",
+        "cancelled": "Cancelled"
       },
       "column": {
-        "empty": "No tasks"
+        "empty": "No issues"
       },
+      "directTasks": "Direct tasks",
+      "syncUnavailable": "Status sync is temporarily unavailable",
       "account": {
         "connected": "Connected"
       },

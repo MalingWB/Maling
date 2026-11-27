@@ -3114,7 +3114,6 @@
       "remoteTaskManagement": "요구사항",
       "remoteTasks": {
         "addWorkspace": "워크스페이스 추가",
-        "cancelTask": "작업 취소",
         "connectionSettings": "연결 주소 설정",
         "dialog": {
           "add": "추가",
@@ -3364,7 +3363,7 @@
       },
       "openPlatform": "{{source}} 플랫폼 열기",
       "column": {
-        "empty": "작업 없음"
+        "empty": "요청 없음"
       },
       "source": {
         "label": "작업 소스",
@@ -3397,9 +3396,15 @@
         "hint": "이 작업은 DPMS 요구사항 생성 후 연결을 보고해야 합니다. 보고가 완료되면 이 레이블은 자동으로 사라집니다"
       },
       "issueStatus": {
+        "backlog": "백로그",
         "todo": "할 일",
-        "backlog": "백로그"
-      }
+        "in_progress": "진행 중",
+        "blocked": "차단됨",
+        "done": "완료",
+        "cancelled": "취소됨"
+      },
+      "directTasks": "직접 작업",
+      "syncUnavailable": "상태 동기를 일시적으로 사용할 수 없음"
     },
     "upstreamPull": {
       "title": "업스트림 산출물 설명 미수신",

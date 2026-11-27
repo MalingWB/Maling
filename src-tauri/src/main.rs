@@ -114,11 +114,11 @@ use gold_band::observability::{init_tracing, touch_log_file_best_effort};
 use gold_band::storage::sqlite::init_search_index;
 use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
-    add_multica_workspace, cancel_remote_task, decide_upstream_pull, get_remote_task_requirement,
-    get_remote_tasks, list_remote_skills, list_server_multica_workspaces,
-    list_upstream_pull_pendings, pull_remote_skills, reconcile_remote_task_statuses,
-    recover_remote_work_dir_sessions, remove_multica_workspace, remove_remote_completed_task,
-    rerun_remote_task, set_active_multica_workspace, start_remote_conversation_run,
+    add_multica_workspace, decide_upstream_pull, get_remote_issue_board,
+    get_remote_task_requirement, list_remote_skills, list_server_multica_workspaces,
+    list_upstream_pull_pendings, pull_remote_skills, recover_remote_work_dir_sessions,
+    remove_multica_workspace, remove_remote_completed_task, rerun_remote_task,
+    set_active_multica_workspace, start_remote_conversation_run,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
 use image_actions::{copy_image_to_clipboard, save_image_as};
@@ -681,14 +681,12 @@ fn run() -> anyhow::Result<()> {
             disconnect_multica,
             cancel_multica_connect,
             save_multica_connection_address,
-            get_remote_tasks,
+            get_remote_issue_board,
             get_remote_task_requirement,
             start_remote_conversation_run,
-            cancel_remote_task,
             decide_upstream_pull,
             list_upstream_pull_pendings,
             remove_remote_completed_task,
-            reconcile_remote_task_statuses,
             rerun_remote_task,
             list_server_multica_workspaces,
             list_remote_skills,

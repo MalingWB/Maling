@@ -41,7 +41,7 @@ use gold_band::runtime::WorkerRefState;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tracing::{debug, info, warn};
 
-use crate::multica::client::{MULTICA_ISSUE_DONE_STATUS, MulticaClient, ReportDpmsStoryRequest};
+use crate::multica::client::{MulticaClient, ReportDpmsStoryRequest};
 use crate::multica::config::{get_pat, multica_base_url, multica_settings};
 use crate::multica::handoff;
 use crate::multica::state::{
@@ -52,13 +52,13 @@ use crate::remote::{REMOTE_SOURCE_SETTINGS_UPDATED_EVENT, REMOTE_TASKS_UPDATED_E
 use crate::state::{DesktopContext, DesktopState};
 
 /// 通知前端远程任务状态已变更（事件常量定义在通用层 `remote` 模块，前端 sidebar 监听 →
-/// re-fetch `get_remote_tasks` 刷新，开发设计 M5-b）。
+/// re-fetch `get_remote_issue_board` 刷新，开发设计 M5-b）。
 ///
 /// 语义 = **任务生命周期**（claim/start/complete/fail/cancel、取消检测作废）。由 bridge 终态上报与
 /// loop 取消检测 emit。连接态/工作空间绑定变更走 [`emit_remote_source_settings_updated`]。
 ///
 /// 载荷为空——前端按「全量 re-fetch sidebar」处理（照搬 `emit_agent_registry_updated` 的 unit 载荷模式，
-/// 避免在后端组装易腐化的部分 VM；前端单一数据源 `get_remote_tasks`）。
+/// 避免在后端组装易腐化的部分 VM；前端单一数据源 `get_remote_issue_board`）。
 pub(crate) fn emit_remote_tasks_updated<R: Runtime>(app_handle: &AppHandle<R>) {
     let _ = app_handle.emit(REMOTE_TASKS_UPDATED_EVENT, ());
 }
@@ -86,10 +86,11 @@ enum TerminalAction {
     Fail { error: String, reason: String },
 }
 
-/// 作废 remote task 对应的本地 run（取消检测 / 手动取消 / 启动 reconcile 共用，开发设计 4.4）。
+/// 作废 remote task 对应的本地 run（取消检测 / 启动 reconcile 共用，开发设计 4.4）。
 ///
 /// `run_pause(ProcessInterrupted)` + 杀 ACP + 清 `active_runs` + 清 `task_conversations[remote]`。
-/// 纯本地收尾，**不上报 multica 终态**（调用场景下 remote 已 terminal，或用户已主导取消）。
+/// 纯本地收尾，**不上报 multica 终态、不写终态历史、不做 DPMS 回写**（调用场景下 remote 已
+/// terminal——事后补写没有意义；本地会话保留可从会话列表直达）。
 /// 取 `workspace_app`（run_pause/杀 ACP）与 `home_app`（task_conversations 落 home-repo StateConfig）
 /// 两个不同 App 实例——索引与执行分属不同 repo root（开发设计 2.5）。
 ///
@@ -574,10 +575,9 @@ async fn execute_complete_run(
             if !begin_completion_for_run(app, remote_task_id, &run) {
                 return;
             }
-            complete_with_issue_done(
+            complete_remote_task(
                 &client,
                 remote_task_id,
-                &run,
                 &block,
                 Some(block.as_str()),
                 session_id.as_deref(),
@@ -615,10 +615,9 @@ async fn execute_complete_run(
                     "multica completion-output: terminal block from undesignated node stripped (issue value preserved)"
                 );
             }
-            complete_with_issue_done(
+            complete_remote_task(
                 &client,
                 remote_task_id,
-                &run,
                 &output,
                 completion_output.as_deref(),
                 session_id.as_deref(),
@@ -672,23 +671,20 @@ async fn handle_run_failed(
     emit_remote_tasks_updated(&app);
 }
 
-/// `complete_task` 送达 + 关联 issue 流转 done 的公共完成路径（M5-bp 起三处共用：run 收尾门控
-/// 命中 / run 收尾 fail-open / turn 收尾门控命中——同一完成语义不得有多份实现）。
+/// `complete_task` 送达的公共完成路径（M5-bp 起三处共用：run 收尾门控命中 / run 收尾 fail-open /
+/// turn 收尾门控命中——同一完成语义不得有多份实现）。
 ///
 /// `completion_output` 随 `/complete` 同事务上送（multica C6 改造：完成与写输出单请求、后写胜；
 /// 超长 400 由 client 内「立即降级去字段重发」兜底，任务必须完成）。None = 无可附交付说明
-/// （键缺席，不动 issue 现值，fail-open：issue 照常 done）。`complete_task` 失败仅 warn 且
-/// **不流转 issue**（server 未收到 complete，issue 不得变 done）；issue done 失败仅 warn——
-/// 任务终态已上报，issue 状态推进不阻断完成（issue 保持原状，server 扫描器/用户兜底）；
-/// issue 关联缺失（issue_id 为空，如非 issue 来源任务）则跳过流转。
+/// （键缺席，不动 issue 现值）。`complete_task` 失败仅 warn（server 未收到 complete，调用方
+/// 的 finalize 语义不变）。
 ///
-/// M5-cl 曾在此内联 DPMS 回写（issue done 之后顺带）；M5-cm 起回写提前到产出边界（节点成功/
-/// turn 边界）并由各终态路径在 finalize 前兜底调用 [`report_dpms_story_if_changed`]——故事链接
-/// 事实独立于任务终态上报，不再挂在 complete 之后。
-async fn complete_with_issue_done(
+/// **码灵对 issue 状态零写入**（看板 issue 化）：issue 的 done 聚合与回退由 Multica 服务端在
+/// complete 事务提交后独立完成（`HasActiveDeliveryTaskForIssue` 判定），码灵不再发
+/// `PUT /api/issues/{id}` 盲写 done——多任务 issue 被过早置 done 的根源即此盲写。
+async fn complete_remote_task(
     client: &MulticaClient,
     remote_task_id: &str,
-    run: &ActiveRemoteRun,
     output: &str,
     completion_output: Option<&str>,
     session_id: Option<&str>,
@@ -705,19 +701,6 @@ async fn complete_with_issue_done(
         .await
     {
         warn!(task = %remote_task_id, %e, "multica complete_task failed");
-        return;
-    }
-    if let Some(issue) = run.issue_id.as_deref().filter(|s| !s.trim().is_empty())
-        && let Err(e) = client
-            .update_issue_status(&run.workspace_id, issue, MULTICA_ISSUE_DONE_STATUS)
-            .await
-    {
-        warn!(
-            task = %remote_task_id,
-            issue = %issue,
-            %e,
-            "multica update_issue_status(done) failed (task already completed; ignored)"
-        );
     }
 }
 
@@ -965,10 +948,9 @@ async fn handle_turn_completion_gate(
         return;
     }
     let (session_id, work_dir) = current_session(context.app(), &remote_task_id);
-    complete_with_issue_done(
+    complete_remote_task(
         &client,
         &remote_task_id,
-        &run,
         &block,
         Some(block.as_str()),
         session_id.as_deref(),
@@ -1383,10 +1365,6 @@ fn completed_task_from_run(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| remote_task_id.to_string()),
         completed_at,
-        // finalize 时不知 server 侧 issue 状态 → 留空，由 `reconcile_remote_task_statuses`
-        // 周期对账首填/更新（apply_reconciled_issue_status）。
-        issue_status_category: None,
-        issue_status_name: None,
         // DPMS 回传快照：要求标记（claim 定版）+ 本 run 已回传的 story id（成功 / 409 已链接
         // 都算已回传——两种情况关联都已在服务端成立）→ 终态行「待回传 DPMS」徽标不丢。
         dpms_required: run.dpms_required,
@@ -1411,7 +1389,7 @@ fn record_completed_task(state: &mut StateConfig, entry: RemoteCompletedTask) {
 
 /// 从「最近完成」历史删除指定 remote_task_id 的条目（`record_completed_task` 的逆操作）。
 ///
-/// 终态行的唯一数据源是本地历史（`get_remote_tasks` 三源合并，服务端不回传终态），故终态行的
+/// 终态行的唯一数据源是本地历史（`get_remote_issue_board` 三源合并，服务端不回传终态），故终态行的
 /// 「移出列表」必须是真删除而非视图过滤——否则任何一次刷新都会把行「复活」。返回是否删到
 /// （false = 本就不在历史，幂等 no-op，调用方据此不落盘）。
 pub(crate) fn remove_completed_task_entry(state: &mut StateConfig, remote_task_id: &str) -> bool {
@@ -1424,7 +1402,7 @@ pub(crate) fn remove_completed_task_entry(state: &mut StateConfig, remote_task_i
 
 /// #4 rerun 血缘退场排空（纯状态函数，可单测）：观察到的源任务 id ∩ 本地终态历史 → 真删除。
 ///
-/// 观察集来自读命令（[`crate::multica::commands::get_remote_tasks`]）在 pending 行看到的
+/// 观察集来自读命令（[`crate::multica::commands::get_remote_issue_board`]）在 pending 行看到的
 /// `rerun_of_task_id`（server 事实：该任务链已重新排队）。命中本地历史的源行已过时——复用
 /// [`remove_completed_task_entry`] 逐个删除；本地没有的 id no-op（终态历史只增于本机完成路径，
 /// 现在没有 ⇒ 之后也不会有）。返回删除条数（0 = 无变化，调用方不落盘不广播）。
@@ -1485,38 +1463,6 @@ pub(crate) fn drain_observed_rerun_retirements<R: tauri::Runtime>(app: &tauri::A
             warn!(%error, "multica rerun retire drain failed (will retry next tick)");
         }
     }
-}
-
-/// 把 `batch-status` 对账行应用进「最近完成」历史的 issue 状态字段（纯状态函数，可单测）。
-///
-/// 对账语义（multica 状态对账口径）：本地终态行记录的 issue 状态可能已过期（用户在 multica
-/// 侧流转/回退 issue），server 返回的 `issue_status_category`/`issue_status_name` 是权威值——
-/// 逐条按 `task_id` 匹配本地历史，值有变才覆写并计数。返回变更条数（0 = 无变化，调用方据此
-/// 不落盘不广播）。server 不认识的 task_id（不存在/非本 token 工作空间/非 issue 任务）不在
-/// 响应行里 → 本地条目保持原值（不误清——对账只写 server 明确回执的值）；
-/// 响应里本地没有的 task_id（他端执行的任务）跳过——不凭对账行凭空造终态历史。
-pub(crate) fn apply_reconciled_issue_status(
-    state: &mut StateConfig,
-    rows: &[crate::multica::client::TaskIssueStatus],
-) -> usize {
-    let mut changed = 0;
-    for row in rows {
-        let Some(entry) = state
-            .remote_completed_tasks
-            .iter_mut()
-            .find(|c| c.remote_task_id == row.task_id)
-        else {
-            continue;
-        };
-        if entry.issue_status_category != row.issue_status_category
-            || entry.issue_status_name != row.issue_status_name
-        {
-            entry.issue_status_category = row.issue_status_category.clone();
-            entry.issue_status_name = row.issue_status_name.clone();
-            changed += 1;
-        }
-    }
-    changed
 }
 
 /// 终态对「最近完成」历史快照 status 的处置（success→completed / failure→failed）。
@@ -1733,8 +1679,6 @@ mod tests {
             status: "completed".into(),
             title: format!("title-{remote}"),
             completed_at: completed_at.into(),
-            issue_status_category: None,
-            issue_status_name: None,
             dpms_required: false,
             dpms_story_id: None,
         }
@@ -1764,108 +1708,6 @@ mod tests {
         assert_eq!(
             state.remote_completed_tasks[0].completed_at,
             "2026-08-06T03:00:00Z"
-        );
-    }
-
-    // ---- 状态对账改造：batch-status 行应用进终态历史（纯状态函数固化）----
-
-    use crate::multica::client::TaskIssueStatus;
-
-    fn status_row(task_id: &str, category: Option<&str>, name: Option<&str>) -> TaskIssueStatus {
-        TaskIssueStatus {
-            task_id: task_id.into(),
-            task_status: "completed".into(),
-            issue_id: Some("iss-1".into()),
-            issue_status: None,
-            issue_status_category: category.map(str::to_string),
-            issue_status_name: name.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn apply_reconciled_issue_status_fills_updates_and_counts_changes_only() {
-        let mut state = StateConfig::default();
-        record_completed_task(&mut state, completed("rt-1", "2026-08-06T01:00:00Z"));
-        record_completed_task(&mut state, completed("rt-2", "2026-08-06T02:00:00Z"));
-
-        // 首次对账：首填 rt-1（done）、rt-2（todo + 自定义状态名）→ 2 条变更。
-        let changed = apply_reconciled_issue_status(
-            &mut state,
-            &[
-                status_row("rt-1", Some("done"), None),
-                status_row("rt-2", Some("todo"), Some("待产品评审")),
-            ],
-        );
-        assert_eq!(changed, 2);
-        assert_eq!(
-            state.remote_completed_tasks[1]
-                .issue_status_category
-                .as_deref(),
-            Some("done")
-        );
-        assert!(state.remote_completed_tasks[1].issue_status_name.is_none());
-        assert_eq!(
-            state.remote_completed_tasks[0]
-                .issue_status_category
-                .as_deref(),
-            Some("todo")
-        );
-        assert_eq!(
-            state.remote_completed_tasks[0].issue_status_name.as_deref(),
-            Some("待产品评审")
-        );
-
-        // 值不变的重复对账 → 0 变更（调用方据此不落盘不广播）；仅 rt-1 变为 in_progress → 1。
-        assert_eq!(
-            apply_reconciled_issue_status(
-                &mut state,
-                &[
-                    status_row("rt-1", Some("done"), None),
-                    status_row("rt-2", Some("todo"), Some("待产品评审")),
-                ]
-            ),
-            0
-        );
-        assert_eq!(
-            apply_reconciled_issue_status(
-                &mut state,
-                &[status_row("rt-1", Some("in_progress"), None)]
-            ),
-            1
-        );
-        assert_eq!(
-            state.remote_completed_tasks[1]
-                .issue_status_category
-                .as_deref(),
-            Some("in_progress")
-        );
-    }
-
-    #[test]
-    fn apply_reconciled_issue_status_skips_unknown_and_keeps_absent() {
-        let mut state = StateConfig::default();
-        record_completed_task(&mut state, completed("rt-1", "2026-08-06T01:00:00Z"));
-        // 先对账得到值。
-        apply_reconciled_issue_status(&mut state, &[status_row("rt-1", Some("done"), None)]);
-
-        // server 不认识的 id（他端任务）跳过——不凭对账行凭空造终态历史；
-        // 已有值的条目不在本轮响应行里（issue 被删等）→ 保持原值不误清。
-        let changed = apply_reconciled_issue_status(
-            &mut state,
-            &[status_row("rt-unknown", Some("todo"), None)],
-        );
-        assert_eq!(changed, 0);
-        assert_eq!(
-            state.remote_completed_tasks[0]
-                .issue_status_category
-                .as_deref(),
-            Some("done"),
-            "不在响应行的条目保持原值"
-        );
-        assert_eq!(
-            state.remote_completed_tasks.len(),
-            1,
-            "未知 id 不新增历史条目"
         );
     }
 
@@ -2031,7 +1873,7 @@ mod tests {
 
     #[test]
     fn remove_completed_task_entry_deletes_by_remote_id_and_is_noop_when_absent() {
-        // 终态行的唯一数据源是本地 remote_completed_tasks 历史（get_remote_tasks 三源合并，
+        // 终态行的唯一数据源是本地 remote_completed_tasks 历史（get_remote_issue_board 三源合并，
         // 服务端不回传终态）——「移出列表」若只做视图过滤，任何一次刷新都会把行「复活」。
         // 此处锁住真删除语义：按 remote_task_id 删条目；不存在时 no-op（幂等，不标脏）。
         let mut state = StateConfig::default();
@@ -2259,8 +2101,6 @@ mod tests {
             status: status.into(),
             title: format!("title-{local_task_id}"),
             completed_at: "2026-09-20T00:00:00Z".into(),
-            issue_status_category: None,
-            issue_status_name: None,
             dpms_required: false,
             dpms_story_id: None,
         }

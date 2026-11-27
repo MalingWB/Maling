@@ -3114,7 +3114,6 @@
       "remoteTaskManagement": "Requisitos",
       "remoteTasks": {
         "addWorkspace": "Agregar espacio de trabajo",
-        "cancelTask": "Cancelar tarea",
         "connectionSettings": "Configuración de la dirección de conexión",
         "dialog": {
           "add": "Agregar",
@@ -3364,7 +3363,7 @@
       },
       "openPlatform": "Abrir la plataforma de {{source}}",
       "column": {
-        "empty": "Sin tareas"
+        "empty": "Sin demandas"
       },
       "source": {
         "label": "Origen de la tarea",
@@ -3397,9 +3396,15 @@
         "hint": "Esta tarea debe crear una demanda en DPMS y reportar el vínculo; la etiqueta desaparece al completar el reporte"
       },
       "issueStatus": {
+        "backlog": "Backlog",
         "todo": "Pendiente",
-        "backlog": "Backlog"
-      }
+        "in_progress": "En curso",
+        "blocked": "Bloqueado",
+        "done": "Hecho",
+        "cancelled": "Cancelado"
+      },
+      "directTasks": "Tareas directas",
+      "syncUnavailable": "Sincronización de estado no disponible"
     },
     "upstreamPull": {
       "title": "Entrega del upstream aún no obtenida",

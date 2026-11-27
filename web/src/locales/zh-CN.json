@@ -3113,7 +3113,6 @@
         "emptyDescription": "连接后可在此查看并领取{{source}}需求。",
         "connectButton": "连接{{source}}",
         "connectionSettings": "连接地址设置",
-        "cancelTask": "取消任务",
         "executeTask": "执行",
         "removeTask": "移出列表",
         "removeTaskHint": "仅从码灵侧列表移除，刷新后恢复",
@@ -3370,12 +3369,18 @@
         "hint": "该任务需创建 DPMS 系统需求并回传关联，回传完成后此标签自动消失"
       },
       "issueStatus": {
+        "backlog": "待办池",
         "todo": "待办",
-        "backlog": "待办池"
+        "in_progress": "进行中",
+        "blocked": "受阻",
+        "done": "已完成",
+        "cancelled": "已取消"
       },
       "column": {
-        "empty": "暂无任务"
+        "empty": "暂无需求"
       },
+      "directTasks": "直接任务",
+      "syncUnavailable": "状态同步暂不可用",
       "account": {
         "connected": "已连接"
       },

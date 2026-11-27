@@ -52,7 +52,7 @@ vi.mock('@/components/PageScaffold', () => ({
   ),
 }));
 
-// Select 桩成原生 <select>：onChange → onValueChange，便于 jsdom 触发来源切换。
+// Select 桩成原生 <select>：onChange → onValueChange，便于 jsdom 触发来源/过滤切换。
 vi.mock('@/components/ui/select', () => ({
   Select: ({ value, onValueChange, children }: { value?: string; onValueChange?: (v: string) => void; children?: ReactNode }) => (
     <select value={value} onChange={(e) => onValueChange?.(e.target.value)}>{children}</select>
@@ -61,16 +61,6 @@ vi.mock('@/components/ui/select', () => ({
   SelectContent: ({ children }: { children?: ReactNode }) => <>{children}</>,
   SelectItem: ({ value, children }: { value: string; children?: ReactNode }) => <option value={value}>{children}</option>,
   SelectValue: () => null,
-}));
-
-vi.mock('@/components/ui/dropdown-menu', () => ({
-  DropdownMenu: ({ children }: { children?: ReactNode }) => <>{children}</>,
-  DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
-  DropdownMenuContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  DropdownMenuItem: (props: Record<string, unknown> & { children?: ReactNode }) => (
-    <button {...(props as object)}>{props.children}</button>
-  ),
-  DropdownMenuSeparator: () => <hr />,
 }));
 
 // Popover 桩：始终渲染 trigger + content 内联，使测试可直接交互 workspace picker 行。
@@ -112,36 +102,44 @@ vi.mock('@/components/ui/tooltip', () => ({
   TooltipContent: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
 }));
 
-// Board 桩：渲染收到的任务标题 + prepare/cancel/rerun/remove/open 触发按钮，把容器逻辑与看板内部解耦。
-// （rerun 入口的 issue 状态门控在看板组件单测固化；桩里终态行恒暴露入口以验证容器接线。）
+// Board 桩：渲染收到的 issue 卡/直接任务 + prepare/rerun/remove/open 触发按钮 + 降级提示，
+// 把容器逻辑与看板内部解耦（分桶/门控在看板组件单测固化；桩里按原始数据恒暴露入口）。
 vi.mock('@/components/conversation/RemoteTaskBoard', () => ({
-  RemoteTaskBoard: ({ tasks, onPrepare, onCancel, onRerun, onRemove, onSelectRun }: {
-    tasks: { id: string; title: string; status: string; projectId?: string | null; localTaskId?: string | null; runId?: string | null }[];
+  RemoteTaskBoard: ({ issues, directTasks, busyKey, syncDegraded, onPrepare, onRerun, onRemoveCard, onRemoveDirectTask, onSelectRun }: {
+    issues: { issueId: string; title: string; tasks: { id: string; status: string; projectId?: string | null; localTaskId?: string | null; runId?: string | null }[] }[];
+    directTasks: { id: string; title: string; status: string; projectId?: string | null; localTaskId?: string | null; runId?: string | null }[];
+    busyKey: string | null;
+    syncDegraded: boolean;
     onPrepare: (t: unknown) => void;
-    onCancel: (t: unknown) => void;
-    onRerun: (t: unknown) => void;
-    onRemove: (t: unknown) => void;
+    onRerun: (card: unknown, t: unknown) => void;
+    onRemoveCard: (card: unknown) => void;
+    onRemoveDirectTask: (t: unknown) => void;
     onSelectRun: (p: string, t: string, r: string) => void;
   }) => (
     <div data-testid="board">
-      {tasks.map((task) => (
-        <div key={task.id} data-testid={`task-${task.id}`}>
-          <span>{task.title}</span>
-          {task.status === 'queued' && (
-            <button aria-label="conversation.sidebar.remoteTasks.executeTask" onClick={() => onPrepare(task)} />
-          )}
-          {task.status === 'running' && (
-            <button aria-label="conversation.sidebar.remoteTasks.cancelTask" onClick={() => onCancel(task)} />
-          )}
-          {(task.status === 'completed' || task.status === 'failed') && (
-            <button aria-label="conversation.sidebar.remoteTasks.rerunTask" onClick={() => onRerun(task)} />
-          )}
-          <button aria-label="conversation.sidebar.remoteTasks.removeTask" onClick={() => onRemove(task)} />
-          {task.projectId && task.localTaskId && task.runId && (
-            <button data-testid={`open-${task.id}`} onClick={() => onSelectRun(task.projectId!, task.localTaskId!, task.runId!)} />
-          )}
+      {syncDegraded && <div data-testid="remote-board-sync-degraded" />}
+      {issues.map((card) => (
+        <div key={card.issueId} data-testid={`issue-${card.issueId}`}>
+          <span>{card.title}</span>
+          {card.tasks.filter((t) => t.status === 'queued').map((t) => (
+            <button key={`p-${t.id}`} aria-label="conversation.sidebar.remoteTasks.executeTask" onClick={() => onPrepare(t)} />
+          ))}
+          {card.tasks.filter((t) => t.status === 'completed' || t.status === 'failed').map((t) => (
+            <button key={`r-${t.id}`} aria-label="conversation.sidebar.remoteTasks.rerunTask" onClick={() => onRerun(card, t)} />
+          ))}
+          <button aria-label="conversation.sidebar.remoteTasks.removeTask" onClick={() => onRemoveCard(card)} />
         </div>
       ))}
+      {directTasks.map((t) => (
+        <div key={t.id} data-testid={`task-${t.id}`}>
+          <span>{t.title}</span>
+          {t.status === 'queued' && (
+            <button aria-label="conversation.sidebar.remoteTasks.executeTask" onClick={() => onPrepare(t)} />
+          )}
+          <button aria-label="conversation.sidebar.remoteTasks.removeTask" onClick={() => onRemoveDirectTask(t)} />
+        </div>
+      ))}
+      <span data-hidden-busy-key={busyKey ?? ''} />
     </div>
   ),
 }));
@@ -162,12 +160,9 @@ vi.mock('@/components/conversation/MulticaConnectionSettingsDialog', () => ({
 }));
 
 const mocks = vi.hoisted(() => ({
-  getRemoteTasks: vi.fn(),
+  getRemoteIssueBoard: vi.fn(),
   getMulticaSettings: vi.fn(),
-  disconnectMultica: vi.fn(),
   getRemoteTaskRequirement: vi.fn(),
-  cancelRemoteTask: vi.fn(),
-  reconcileRemoteTaskStatuses: vi.fn(),
   removeRemoteCompletedTask: vi.fn(),
   removeMulticaWorkspace: vi.fn(),
   rerunRemoteTask: vi.fn(),
@@ -178,12 +173,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/api', () => ({
-  getRemoteTasks: mocks.getRemoteTasks,
+  getRemoteIssueBoard: mocks.getRemoteIssueBoard,
   getMulticaSettings: mocks.getMulticaSettings,
-  disconnectMultica: mocks.disconnectMultica,
   getRemoteTaskRequirement: mocks.getRemoteTaskRequirement,
-  cancelRemoteTask: mocks.cancelRemoteTask,
-  reconcileRemoteTaskStatuses: mocks.reconcileRemoteTaskStatuses,
   removeRemoteCompletedTask: mocks.removeRemoteCompletedTask,
   removeMulticaWorkspace: mocks.removeMulticaWorkspace,
   rerunRemoteTask: mocks.rerunRemoteTask,
@@ -193,28 +185,71 @@ vi.mock('@/api', () => ({
   subscribeRemoteSourceSettingsUpdates: mocks.subscribeRemoteSourceSettingsUpdates,
 }));
 
-import { RemoteTaskManagementPage, filterTasksByIssueKind, filterTasksByTitle } from '@/pages/RemoteTaskManagementPage';
-import type { RemoteConversationSidebarVm, RemoteTaskVm } from '@/types';
+import {
+  RemoteTaskManagementPage,
+  mergeBoardSnapshot,
+  filterCardsByIssueKind,
+  filterCardsBySearch,
+} from '@/pages/RemoteTaskManagementPage';
+import type { RemoteIssueBoardVm, RemoteIssueVm, RemoteTaskVm, RemoteWorkspaceBoardVm } from '@/types';
 
 const noopUnlisten = () => {};
 const {
-  getRemoteTasks,
+  getRemoteIssueBoard,
   getMulticaSettings,
   getRemoteTaskRequirement,
-  cancelRemoteTask,
-  reconcileRemoteTaskStatuses,
   rerunRemoteTask,
   setActiveMulticaWorkspace,
   subscribeRemoteTaskUpdates,
   subscribeRemoteSourceSettingsUpdates,
 } = mocks;
 
-function baseVm(overrides: Partial<RemoteConversationSidebarVm> = {}): RemoteConversationSidebarVm {
+function task(overrides: Partial<RemoteTaskVm> = {}): RemoteTaskVm {
+  return {
+    id: 'rt-1',
+    issueRef: null,
+    status: 'queued',
+    workspaceId: 'ws-004',
+    title: 'Task',
+    requirement: null,
+    lastActivityAt: null,
+    localTaskId: null,
+    runId: null,
+    projectId: null,
+    kind: null,
+    readiness: null,
+    attachments: [],
+    rerunOfTaskId: null,
+    dpmsLinkPending: false,
+    ...overrides,
+  };
+}
+
+function issueCard(overrides: Partial<RemoteIssueVm> = {}): RemoteIssueVm {
+  return {
+    issueId: 'issue-1',
+    issueKey: 'GB-1',
+    title: 'Issue',
+    statusCategory: 'todo',
+    statusName: null,
+    updatedAt: null,
+    kind: null,
+    tasks: [],
+    dpmsLinkPending: false,
+    ...overrides,
+  };
+}
+
+function boardOf(issues: RemoteIssueVm[], directTasks: RemoteTaskVm[] = []): RemoteWorkspaceBoardVm {
+  return { syncComplete: true, issues, directTasks };
+}
+
+function baseVm(overrides: Partial<RemoteIssueBoardVm> = {}): RemoteIssueBoardVm {
   return {
     source: 'multica',
     connected: true,
     workspaces: [],
-    tasksByWorkspace: {},
+    boardsByWorkspace: {},
     lastActiveWorkspaceId: null,
     ...overrides,
   };
@@ -245,8 +280,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   getMulticaSettings.mockResolvedValue(baseSettings());
   setActiveMulticaWorkspace.mockResolvedValue(baseSettings());
-  // 终态对账（multica 状态对账改造）：默认静默成功（0 行变更）；具体行为在专属用例断言。
-  reconcileRemoteTaskStatuses.mockResolvedValue(0);
   subscribeRemoteTaskUpdates.mockResolvedValue(noopUnlisten);
   subscribeRemoteSourceSettingsUpdates.mockResolvedValue(noopUnlisten);
 });
@@ -254,6 +287,13 @@ beforeEach(() => {
 afterEach(() => {
   document.body.innerHTML = '';
 });
+
+async function flushAsync() {
+  // single-flight 刷新链（fetch + finally + pending 重跑）需要多个 microtask tick。
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
 
 async function renderPage(
   onSelectRun = vi.fn(),
@@ -270,24 +310,24 @@ async function renderPage(
       />,
     );
   });
-  // flush mount fetch（tasks + settings）+ 订阅 promise。
-  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  // flush mount fetch（board + settings）+ 订阅 promise。
+  await act(async () => { await flushAsync(); });
   return { container, onSelectRun, onPrepareRemoteTask };
 }
 
 describe('RemoteTaskManagementPage (container)', () => {
-  it('fetches tasks + settings on mount and subscribes to both update channels', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm());
+  it('fetches board + settings on mount and subscribes to both update channels', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm());
     await renderPage();
 
-    expect(getRemoteTasks).toHaveBeenCalledTimes(1);
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
     expect(getMulticaSettings).toHaveBeenCalledTimes(1);
     expect(subscribeRemoteTaskUpdates).toHaveBeenCalledTimes(1);
     expect(subscribeRemoteSourceSettingsUpdates).toHaveBeenCalledTimes(1);
   });
 
   it('shows the connect prompt when not connected', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({ connected: false }));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ connected: false }));
     const { container } = await renderPage();
 
     expect(container.textContent).toContain('conversation.sidebar.remoteTasks.emptyTitle');
@@ -297,7 +337,7 @@ describe('RemoteTaskManagementPage (container)', () => {
   });
 
   it('opens the connect confirm dialog from the connect button (M5-ay: 先弹窗确认地址)', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({ connected: false }));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ connected: false }));
     const { container } = await renderPage();
 
     const connectBtn = Array.from(container.querySelectorAll('button')).find(
@@ -312,7 +352,7 @@ describe('RemoteTaskManagementPage (container)', () => {
   });
 
   it('opens the address settings dialog from the settings icon', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({ connected: false }));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ connected: false }));
     const { container } = await renderPage();
 
     const gearBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.connectionSettings"]') as HTMLButtonElement;
@@ -324,36 +364,105 @@ describe('RemoteTaskManagementPage (container)', () => {
   });
 
   it('shows the no-workspaces empty state when connected but no workspaces are bound', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({ workspaces: [] }));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [] }));
     const { container } = await renderPage();
 
     expect(container.textContent).toContain('conversation.sidebar.remoteTasks.noWorkspacesBound');
     expect(container.textContent).toContain('conversation.sidebar.remoteTasks.addWorkspace');
   });
 
-  it('renders only the effective workspace\'s tasks (default = lastActiveWorkspaceId)', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  // 冷启动即失败（设计 §3.5-4）：不出半成品看板，显示错误 + 重试入口；重试成功后出板。
+  it('shows the cold-start error with a retry entry when the first board fetch fails, and recovers on retry', async () => {
+    getRemoteIssueBoard.mockRejectedValueOnce(new Error('boom'));
+    const { container } = await renderPage();
+
+    expect(container.querySelector('[data-testid="board"]')).toBeNull();
+    expect(container.textContent).toContain('remote.taskManagement.syncUnavailable');
+    expect(container.textContent).toContain('mock-error');
+    // 重试按钮（common.retry）出现在错误面板。
+    const retryBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'common.retry',
+    ) as HTMLButtonElement;
+    expect(retryBtn).toBeTruthy();
+
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: { 'ws-004': boardOf([issueCard({ issueId: 'i-1', title: 'Recovered' })]) },
+    }));
+    await act(async () => { retryBtn.click(); });
+    await act(async () => { await flushAsync(); });
+
+    expect(container.querySelector('[data-testid="board"]')).toBeTruthy();
+    expect(container.textContent).toContain('Recovered');
+  });
+
+  // 同步失败保留语义（设计 §3.5-4）：已有成功快照 + 本轮拉取失败 → 保留板面 + 降级提示（不弹错误）。
+  it('keeps the previous board with a degraded notice when a later fetch fails', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: { 'ws-004': boardOf([issueCard({ issueId: 'i-1', title: 'Snapshot' })]) },
+    }));
+    const { container } = await renderPage();
+    expect(container.textContent).toContain('Snapshot');
+    expect(container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeNull();
+
+    getRemoteIssueBoard.mockRejectedValueOnce(new Error('flaky'));
+    const refreshBtn = container.querySelector('button[aria-label="common.refresh"]') as HTMLButtonElement;
+    await act(async () => { refreshBtn.click(); });
+    await act(async () => { await flushAsync(); });
+
+    // 上一轮成功快照保留 + 降级提示出现；不进入冷启动错误分支。
+    expect(container.textContent).toContain('Snapshot');
+    expect(container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeTruthy();
+  });
+
+  // 选定空间本轮同步失败且无上一轮快照（冷启动部分失败）→ 降级面板 + 重试，不出空 6 列。
+  it('shows the sync-unavailable panel with retry when the selected workspace never synced', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004, ws005],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-a', workspaceId: 'ws-004', title: 'Task A', status: 'queued' } as RemoteTaskVm],
-        'ws-005': [{ id: 'rt-b', workspaceId: 'ws-005', title: 'Task B', status: 'queued' } as RemoteTaskVm],
+      boardsByWorkspace: { 'ws-004': boardOf([issueCard({ title: 'Only004' })]) },
+    }));
+    const { container } = await renderPage();
+
+    // 切到从未成功同步的 ws-005 → 降级面板（非空看板、非错误）。
+    const pickBtn = container.querySelector('[data-testid="ws-pick-ws-005"]') as HTMLButtonElement;
+    await act(async () => { pickBtn.click(); });
+    await act(async () => { await flushAsync(); });
+
+    expect(container.querySelector('[data-testid="board"]')).toBeNull();
+    expect(container.textContent).toContain('remote.taskManagement.syncUnavailable');
+    const retryBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'common.retry',
+    ) as HTMLButtonElement;
+    expect(retryBtn).toBeTruthy();
+  });
+
+  it('renders only the effective workspace\'s board (default = lastActiveWorkspaceId)', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004, ws005],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({ issueId: 'i-a', title: 'Card A' })]),
+        'ws-005': boardOf([issueCard({ issueId: 'i-b', title: 'Card B' })]),
       },
     }));
     const { container } = await renderPage();
 
-    expect(container.textContent).toContain('Task A');
-    // 默认 lastActive = ws-004 → ws-005 的任务不展示。
-    expect(container.textContent).not.toContain('Task B');
+    expect(container.textContent).toContain('Card A');
+    // 默认 lastActive = ws-004 → ws-005 的卡不展示。
+    expect(container.textContent).not.toContain('Card B');
   });
 
-  it('switches the filtered workspace via the popover picker (and persists active)', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  it('switches the projected workspace via the popover picker (persists active, no extra fetch)', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004, ws005],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-a', workspaceId: 'ws-004', title: 'Task A', status: 'queued' } as RemoteTaskVm],
-        'ws-005': [{ id: 'rt-b', workspaceId: 'ws-005', title: 'Task B', status: 'queued' } as RemoteTaskVm],
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({ issueId: 'i-a', title: 'Card A' })]),
+        'ws-005': boardOf([issueCard({ issueId: 'i-b', title: 'Card B' })]),
       },
     }));
     const { container } = await renderPage();
@@ -363,18 +472,20 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(pickBtn).toBeTruthy();
 
     await act(async () => { pickBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
     expect(setActiveMulticaWorkspace).toHaveBeenCalledWith('ws-005');
-    expect(container.textContent).toContain('Task B');
-    expect(container.textContent).not.toContain('Task A');
+    expect(container.textContent).toContain('Card B');
+    expect(container.textContent).not.toContain('Card A');
+    // 工作空间切换只做投影：board 已含全部 workspace，不产生额外请求（设计 §7.3）。
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
   });
 
   it('removes a workspace via the picker row trash + AlertDialog confirm', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004, ws005],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {},
+      boardsByWorkspace: { 'ws-004': boardOf([]), 'ws-005': boardOf([]) },
     }));
     mocks.removeMulticaWorkspace.mockResolvedValue(baseSettings());
     const { container } = await renderPage();
@@ -390,25 +501,24 @@ describe('RemoteTaskManagementPage (container)', () => {
     ) as HTMLButtonElement;
     expect(confirmBtn).toBeTruthy();
     await act(async () => { confirmBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
     expect(mocks.removeMulticaWorkspace).toHaveBeenCalledWith('ws-005');
   });
 
   it('renders the bottom toolbar only when connected (source lives in header, footer is gated)', async () => {
     // 来源下拉已上移页头（常驻）；底部工具条（刷新/账号等）受 source + 连接态门控。
-    // 未连接 → 无刷新按钮（footer 不渲染）。
-    getRemoteTasks.mockResolvedValue(baseVm({ connected: false }));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ connected: false }));
     const { container: disconnectedContainer } = await renderPage();
     // 页头来源标签常驻（即便未连接）。
     expect(disconnectedContainer.textContent).toContain('remote.taskManagement.source.label');
     expect(disconnectedContainer.querySelector('button[aria-label="common.refresh"]')).toBeNull();
 
     // 已连接 → footer 渲染，刷新按钮出现。
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {},
+      boardsByWorkspace: { 'ws-004': boardOf([]) },
     }));
     const { container: connectedContainer } = await renderPage();
     expect(connectedContainer.querySelector('button[aria-label="common.refresh"]')).not.toBeNull();
@@ -417,10 +527,10 @@ describe('RemoteTaskManagementPage (container)', () => {
   // 快捷跳转 multica 平台：footer（source==='multica' 门控）右侧组的 ExternalLink 按钮，
   // 点击用 settings VM 的 multicaAppUrl（平台 Web 前端地址）调 openExternalUrl。
   it('opens the multica platform (app_url) from the toolbar button when connected', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {},
+      boardsByWorkspace: { 'ws-004': boardOf([]) },
     }));
     const { container } = await renderPage();
 
@@ -433,10 +543,10 @@ describe('RemoteTaskManagementPage (container)', () => {
 
   it('hides the platform button when app_url is not configured', async () => {
     getMulticaSettings.mockResolvedValue(baseSettings({ multicaAppUrl: null }));
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {},
+      boardsByWorkspace: { 'ws-004': boardOf([]) },
     }));
     const { container } = await renderPage();
 
@@ -446,11 +556,11 @@ describe('RemoteTaskManagementPage (container)', () => {
   it('prepares a queued task (read-only) — fetches requirement, prefills composer draft, then navigates to conversation-home', async () => {
     const onSelectRun = vi.fn();
     const onPrepareRemoteTask = vi.fn();
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-1', workspaceId: 'ws-004', title: 'Some task', status: 'queued' } as RemoteTaskVm],
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({ issueId: 'i-1', tasks: [task({ id: 'rt-1', title: 'Some task', status: 'queued' })] })]),
       },
     }));
     // 任务详情回填需求正文（pending 列表只有 thread_name，正文仅任务详情里有）+ 附件元数据（输入框可见性）。
@@ -464,7 +574,7 @@ describe('RemoteTaskManagementPage (container)', () => {
     const claimBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]') as HTMLButtonElement;
     expect(claimBtn).toBeTruthy();
     await act(async () => { claimBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
     // claim-at-send：点击只读取（任务仍 queued），预填正文 + 远程绑定（含附件元数据），落 conversation-home；发送时才 claim+start。
     expect(getRemoteTaskRequirement).toHaveBeenCalledWith('rt-1', 'ws-004');
@@ -480,11 +590,11 @@ describe('RemoteTaskManagementPage (container)', () => {
   });
 
   it('falls back to the task title when the requirement response has no body', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-1', workspaceId: 'ws-004', title: 'Issue title', status: 'queued' } as RemoteTaskVm],
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({ issueId: 'i-1', tasks: [task({ id: 'rt-1', title: 'Issue title', status: 'queued' })] })]),
       },
     }));
     getRemoteTaskRequirement.mockResolvedValue({
@@ -496,59 +606,40 @@ describe('RemoteTaskManagementPage (container)', () => {
 
     const claimBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]') as HTMLButtonElement;
     await act(async () => { claimBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
     expect(draftMocks.prefill).toHaveBeenCalledWith('Issue title', expect.objectContaining({ remoteTaskId: 'rt-1' }));
   });
 
-  it('cancels a running task via cancelRemoteTask', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  // 重新执行（issue 卡维度）：202 后直接重取看板（server pending 单一事实源，不做本地注入）。
+  it('reruns the card\'s latest terminal task and re-fetches the board after 202', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-run', workspaceId: 'ws-004', title: 'In flight', status: 'running' } as RemoteTaskVm],
-      },
-    }));
-    cancelRemoteTask.mockResolvedValue(undefined);
-    const { container } = await renderPage();
-
-    const cancelBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.cancelTask"]') as HTMLButtonElement;
-    expect(cancelBtn).toBeTruthy();
-    await act(async () => { cancelBtn.click(); });
-    await act(async () => { await Promise.resolve(); });
-
-    expect(cancelRemoteTask).toHaveBeenCalledWith('rt-run');
-  });
-
-  // 重新执行（multica 任务重试改造）：202 后直接重取列表（server pending 单一事实源，不做本地注入）。
-  it('reruns a terminal task and re-fetches the list after 202', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
-      workspaces: [ws004],
-      lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-done', workspaceId: 'ws-004', title: 'Done', status: 'completed' } as RemoteTaskVm],
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({ issueId: 'i-done', tasks: [task({ id: 'rt-done', title: 'Done', status: 'completed' })] })]),
       },
     }));
     rerunRemoteTask.mockResolvedValue('rt-new');
     const { container } = await renderPage();
-    expect(getRemoteTasks).toHaveBeenCalledTimes(1);
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
 
     const rerunBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]') as HTMLButtonElement;
     expect(rerunBtn).toBeTruthy();
     await act(async () => { rerunBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
     expect(rerunRemoteTask).toHaveBeenCalledWith('rt-done');
-    // 202 后重取列表：新任务经服务端 pending 自然进板（按 id 去重由合并逻辑保证）。
-    expect(getRemoteTasks).toHaveBeenCalledTimes(2);
+    // 202 后重取看板：新任务经服务端 pending 自然进板（按 id 去重由合并逻辑保证）。
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
   });
 
-  it('shows the passthrough error (可重试) and keeps the list when rerun fails', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  it('shows the passthrough error (可重试) and keeps the board when rerun fails', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-done', workspaceId: 'ws-004', title: 'Done', status: 'completed' } as RemoteTaskVm],
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({ issueId: 'i-done', tasks: [task({ id: 'rt-done', title: 'Done', status: 'completed' })] })]),
       },
     }));
     rerunRemoteTask.mockRejectedValue({ code: 'remote.network-failed', params: { message: 'HTTP 400: issue 已有 pending 任务' } });
@@ -556,86 +647,69 @@ describe('RemoteTaskManagementPage (container)', () => {
 
     const rerunBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]') as HTMLButtonElement;
     await act(async () => { rerunBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
-    // 非 202 错误按错误码原样回显（displayAppError 桩 → mock-error），不重取列表。
+    // 非 202 错误按错误码原样回显（displayAppError 桩 → mock-error），不重取看板。
     expect(container.textContent).toContain('mock-error');
-    expect(getRemoteTasks).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('[data-testid="task-rt-done"]')).toBeTruthy();
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="issue-i-done"]')).toBeTruthy();
   });
 
-  it('manual refresh re-fetches the task list without remounting', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  it('manual refresh re-fetches the board without remounting', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {},
+      boardsByWorkspace: { 'ws-004': boardOf([]) },
     }));
     const { container } = await renderPage();
 
     // 挂载拉取一次。
-    expect(getRemoteTasks).toHaveBeenCalledTimes(1);
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
 
     // 刷新按钮按 aria-label 定位（RotateCw 图标桩成 null，按钮在底部工具条）。
     const refreshBtn = container.querySelector('button[aria-label="common.refresh"]') as HTMLButtonElement;
     expect(refreshBtn).toBeTruthy();
     await act(async () => { refreshBtn.click(); });
-    await act(async () => { await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
     // 刷新触发再次拉取（count → 2），无需重进页面。
-    expect(getRemoteTasks).toHaveBeenCalledTimes(2);
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
   });
 
-  // 终态对账（multica 状态对账改造）：页面驱动——multica + 已连接 + 有工作空间时 mount 即一轮。
-  it('reconciles terminal task statuses once on mount when multica is connected with workspaces', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  // 30s 周期刷新（取代独立对账轮询）：与手动/事件刷新共用 single-flight；document 可见时触发。
+  it('refreshes the board on the 30s interval tick when connected with workspaces', async () => {
+    vi.useFakeTimers();
+    try {
+      getRemoteIssueBoard.mockResolvedValue(baseVm({
+        workspaces: [ws004],
+        lastActiveWorkspaceId: 'ws-004',
+        boardsByWorkspace: { 'ws-004': boardOf([]) },
+      }));
+      const { container } = await renderPage();
+      expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
+
+      // 再过一个周期 → 第 3 次（持续轮询，非一次性）。
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(getRemoteIssueBoard).toHaveBeenCalledTimes(3);
+      void container;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('filters the board by card issue kind and restores the full list on "all"', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {},
-    }));
-    await renderPage();
-
-    expect(reconcileRemoteTaskStatuses).toHaveBeenCalledTimes(1);
-  });
-
-  it('skips reconciliation when disconnected or no workspaces are bound', async () => {
-    // 未连接：对账无从发起。
-    getRemoteTasks.mockResolvedValue(baseVm({ connected: false }));
-    await renderPage();
-    expect(reconcileRemoteTaskStatuses).not.toHaveBeenCalled();
-
-    // 已连接但未绑定工作空间：无终态历史可对账（本地历史按工作空间归属）。
-    getRemoteTasks.mockResolvedValue(baseVm({ workspaces: [] }));
-    await renderPage();
-    expect(reconcileRemoteTaskStatuses).not.toHaveBeenCalled();
-  });
-
-  it('fires an extra reconciliation round on manual refresh', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
-      workspaces: [ws004],
-      lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {},
-    }));
-    const { container } = await renderPage();
-    expect(reconcileRemoteTaskStatuses).toHaveBeenCalledTimes(1);
-
-    const refreshBtn = container.querySelector('button[aria-label="common.refresh"]') as HTMLButtonElement;
-    await act(async () => { refreshBtn.click(); });
-    await act(async () => { await Promise.resolve(); });
-
-    // mount 一轮 + 手动刷新附带一轮（静默，失败不打扰）。
-    expect(reconcileRemoteTaskStatuses).toHaveBeenCalledTimes(2);
-  });
-
-  it('filters the board by issue kind and restores the full list on "all"', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
-      workspaces: [ws004],
-      lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [
-          { id: 'rt-dev', workspaceId: 'ws-004', title: 'DevTask', status: 'queued', kind: 'dev' },
-          { id: 'rt-test', workspaceId: 'ws-004', title: 'TestTask', status: 'queued', kind: 'test', readiness: false },
-          { id: 'rt-general', workspaceId: 'ws-004', title: 'GeneralTask', status: 'queued', kind: 'general' },
-        ] as RemoteTaskVm[],
+      boardsByWorkspace: {
+        'ws-004': boardOf([
+          issueCard({ issueId: 'i-dev', kind: 'dev', tasks: [task({ id: 'rt-dev', status: 'queued' })] }),
+          issueCard({ issueId: 'i-test', kind: 'test', tasks: [task({ id: 'rt-test', status: 'queued' })] }),
+          issueCard({ issueId: 'i-general', kind: 'general', tasks: [task({ id: 'rt-general', status: 'queued' })] }),
+        ]),
       },
     }));
     const { container } = await renderPage();
@@ -646,45 +720,45 @@ describe('RemoteTaskManagementPage (container)', () => {
     ) as HTMLSelectElement;
     expect(filterSelect).toBeTruthy();
 
-    // 默认 all：三类任务都在。
-    expect(container.querySelector('[data-testid="task-rt-dev"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-test"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-general"]')).toBeTruthy();
+    // 默认 all：三类卡都在。
+    expect(container.querySelector('[data-testid="issue-i-dev"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-test"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-general"]')).toBeTruthy();
 
     // 切到 dev：只剩 dev（test/general 被过滤掉）。
     await act(async () => {
       filterSelect.value = 'dev';
       filterSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    expect(container.querySelector('[data-testid="task-rt-dev"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-test"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-rt-general"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-dev"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-test"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-general"]')).toBeNull();
 
     // 切到 test：只剩 test。
     await act(async () => {
       filterSelect.value = 'test';
       filterSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    expect(container.querySelector('[data-testid="task-rt-dev"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-rt-test"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-dev"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-test"]')).toBeTruthy();
 
     // 切回 all：完整列表恢复（过滤不改动数据源，仅影响投影）。
     await act(async () => {
       filterSelect.value = 'all';
       filterSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    expect(container.querySelector('[data-testid="task-rt-dev"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-test"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-general"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-dev"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-test"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-general"]')).toBeTruthy();
     // 过滤纯客户端：不产生额外拉取。
-    expect(getRemoteTasks).toHaveBeenCalledTimes(1);
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
   });
 
   it('hides the issue-kind filter when no workspace is connected', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [],
       lastActiveWorkspaceId: null,
-      tasksByWorkspace: {},
+      boardsByWorkspace: {},
     }));
     const { container } = await renderPage();
 
@@ -694,17 +768,17 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(filterSelect).toBeUndefined();
   });
 
-  // 任务名搜索（列表检索增强）：纯客户端过滤 + 与类型筛选可组合；清空恢复全量。
-  it('filters the board by task title search (case-insensitive), composes with the kind filter and restores on clear', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  // 卡片检索：匹配 issue 标题 / issue key / 卡内 task 标题；与类型筛选可组合；清空恢复。
+  it('filters cards by search (issue title / issue key / task title), composes with the kind filter and restores on clear', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [
-          { id: 'rt-1', workspaceId: 'ws-004', title: '支付模块重构', status: 'queued', kind: 'dev' },
-          { id: 'rt-2', workspaceId: 'ws-004', title: 'PAYMENT regression test', status: 'queued', kind: 'test', readiness: false },
-          { id: 'rt-3', workspaceId: 'ws-004', title: '登录页修复', status: 'queued', kind: 'bug' },
-        ] as RemoteTaskVm[],
+      boardsByWorkspace: {
+        'ws-004': boardOf([
+          issueCard({ issueId: 'i-1', issueKey: 'PAY-101', title: '支付模块重构', kind: 'dev', tasks: [task({ id: 'rt-1', status: 'queued' })] }),
+          issueCard({ issueId: 'i-2', issueKey: 'GB-202', title: 'Regression suite', kind: 'test', tasks: [task({ id: 'rt-2', status: 'queued', title: 'PAYMENT regression test' })] }),
+          issueCard({ issueId: 'i-3', issueKey: 'GB-203', title: '登录页修复', kind: 'bug', tasks: [task({ id: 'rt-3', status: 'queued' })] }),
+        ]),
       },
     }));
     const { container } = await renderPage();
@@ -721,18 +795,23 @@ describe('RemoteTaskManagementPage (container)', () => {
       });
     };
 
-    // 大小写不敏感子串（拉丁）：'payment' 命中 'PAYMENT regression test'（rt-2）。
+    // 大小写不敏感子串（拉丁）：'payment' 命中卡内 task 标题（i-2）。
     await type('payment');
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-rt-2"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-3"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-1"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-2"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-3"]')).toBeNull();
 
-    // 中文子串：'支付' 只命中 rt-1。
+    // 中文子串命中 issue 标题：'支付' 只命中 i-1。
     await type('支付');
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-2"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-1"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-2"]')).toBeNull();
 
-    // 与类型筛选组合（类型 ∩ 标题）：搜索 'payment' + 类型 dev → 空板（rt-2 是 test）。
+    // issue key 检索：'GB-203' 命中 i-3。
+    await type('gb-203');
+    expect(container.querySelector('[data-testid="issue-i-3"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-1"]')).toBeNull();
+
+    // 与类型筛选组合（类型 ∩ 检索）：搜索 'payment' + 类型 dev → 空板（i-2 是 test）。
     const filterSelect = Array.from(container.querySelectorAll('select')).find(
       (s) => Array.from(s.options).map((o) => o.value).join(',') === 'all,dev,test',
     ) as HTMLSelectElement;
@@ -741,144 +820,223 @@ describe('RemoteTaskManagementPage (container)', () => {
       filterSelect.value = 'dev';
       filterSelect.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-rt-2"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-1"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-2"]')).toBeNull();
 
-    // 清空搜索：恢复类型筛选下的全量 dev 列表（搜索不清类型筛选，两者独立）。
+    // 清空搜索：恢复类型筛选下的全量 dev 卡（搜索不清类型筛选，两者独立）。
     await type('');
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-2"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-rt-3"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-1"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-2"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-3"]')).toBeNull();
 
     // 纯客户端过滤：全程不产生额外拉取。
-    expect(getRemoteTasks).toHaveBeenCalledTimes(1);
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
   });
 
-  // 移出列表（终态行真删除本地历史；pending/running 行纯视图过滤——按行数据源分派）。
-  it('removes a terminal row by deleting the local completed-history entry (real delete, not view filter)', async () => {
+  // 移出 issue 卡（全终态）：删除该 issue 下全部本地终态历史（真删除），卡片消失。
+  it('removes an all-terminal card by deleting every terminal task\'s local history', async () => {
     mocks.removeRemoteCompletedTask.mockResolvedValue(undefined);
-    getRemoteTasks.mockResolvedValue(baseVm({
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [
-          { id: 'rt-1', workspaceId: 'ws-004', title: 'Todo', status: 'queued' } as RemoteTaskVm,
-          { id: 'rt-done', workspaceId: 'ws-004', title: 'Done', status: 'completed' } as RemoteTaskVm,
-        ],
+      boardsByWorkspace: {
+        'ws-004': boardOf([
+          issueCard({
+            issueId: 'i-done', statusCategory: 'done',
+            tasks: [
+              task({ id: 'rt-done-1', status: 'completed' }),
+              task({ id: 'rt-done-2', status: 'failed' }),
+            ],
+          }),
+          issueCard({ issueId: 'i-live', statusCategory: 'todo', tasks: [task({ id: 'rt-q', status: 'queued' })] }),
+        ]),
       },
     }));
     const { container } = await renderPage();
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeTruthy();
-    expect(container.querySelector('[data-testid="task-rt-done"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-done"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="issue-i-live"]')).toBeTruthy();
 
-    // 移出已完成任务：调 removeRemoteCompletedTask 真删本地条目，卡片消失，其余任务保留。
     await act(async () => {
-      (container.querySelector('[data-testid="task-rt-done"] button[aria-label="conversation.sidebar.remoteTasks.removeTask"]') as HTMLButtonElement).click();
+      (container.querySelector('[data-testid="issue-i-done"] button[aria-label="conversation.sidebar.remoteTasks.removeTask"]') as HTMLButtonElement).click();
     });
-    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledWith('rt-done');
-    expect(container.querySelector('[data-testid="task-rt-done"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeTruthy();
+    await act(async () => { await flushAsync(); });
 
-    // 终态行的唯一数据源是本地历史：刷新后服务端/本地历史都不再回传该行 → 不复活。
-    getRemoteTasks.mockResolvedValue(baseVm({
-      workspaces: [ws004],
-      lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-1', workspaceId: 'ws-004', title: 'Todo', status: 'queued' } as RemoteTaskVm],
-      },
-    }));
-    const refreshBtn = container.querySelector('button[aria-label="common.refresh"]') as HTMLButtonElement;
-    await act(async () => { refreshBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-
-    expect(getRemoteTasks).toHaveBeenCalledTimes(2);
-    expect(container.querySelector('[data-testid="task-rt-done"]')).toBeNull();
-    expect(cancelRemoteTask).not.toHaveBeenCalled();
+    // 该 issue 下全部终态行逐条真删（幂等），其余卡保留。
+    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledTimes(2);
+    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledWith('rt-done-1');
+    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledWith('rt-done-2');
+    expect(container.querySelector('[data-testid="issue-i-done"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-i-live"]')).toBeTruthy();
   });
 
-  it('removes a pending row as pure view filtering (no history delete, no server call)', async () => {
-    getRemoteTasks.mockResolvedValue(baseVm({
+  // 移出 issue 卡（含 active task）：纯视图过滤——不删本地历史、不调删除 API；刷新恢复。
+  it('removes an active card as pure view filtering and restores it after a successful refresh', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
-      tasksByWorkspace: {
-        'ws-004': [{ id: 'rt-1', workspaceId: 'ws-004', title: 'Todo', status: 'queued' } as RemoteTaskVm],
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({ issueId: 'i-q', statusCategory: 'todo', tasks: [task({ id: 'rt-q', status: 'queued' })] })]),
       },
     }));
     const { container } = await renderPage();
 
     await act(async () => {
-      (container.querySelector('[data-testid="task-rt-1"] button[aria-label="conversation.sidebar.remoteTasks.removeTask"]') as HTMLButtonElement).click();
+      (container.querySelector('[data-testid="issue-i-q"] button[aria-label="conversation.sidebar.remoteTasks.removeTask"]') as HTMLButtonElement).click();
     });
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeNull();
-    // pending 行每次从服务端重建：不删本地历史、不调任何删除 API。
+    await act(async () => { await flushAsync(); });
+    expect(container.querySelector('[data-testid="issue-i-q"]')).toBeNull();
+    // active 行每次从服务端/内存重建：不删本地历史、不调任何删除 API。
     expect(mocks.removeRemoteCompletedTask).not.toHaveBeenCalled();
-    expect(cancelRemoteTask).not.toHaveBeenCalled();
-    expect(getRemoteTasks).toHaveBeenCalledTimes(1);
 
-    // 手动刷新 → 重新拉取成功 → 移出集合清空，pending 行随服务端数据回到看板（服务端真源）。
+    // 手动刷新 → 重新拉取成功 → 移出集合清空，卡随服务端数据回到看板（服务端真源）。
     const refreshBtn = container.querySelector('button[aria-label="common.refresh"]') as HTMLButtonElement;
     await act(async () => { refreshBtn.click(); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await flushAsync(); });
 
-    expect(getRemoteTasks).toHaveBeenCalledTimes(2);
-    expect(container.querySelector('[data-testid="task-rt-1"]')).toBeTruthy();
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-testid="issue-i-q"]')).toBeTruthy();
+  });
+
+  // 移出直接任务（原语义）：终态行真删本地历史；无 rerun 入口。
+  it('removes a terminal direct task by deleting its local history entry', async () => {
+    mocks.removeRemoteCompletedTask.mockResolvedValue(undefined);
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: {
+        'ws-004': boardOf(
+          [],
+          [
+            task({ id: 'rt-d-q', status: 'queued', title: 'DirectQueued' }),
+            task({ id: 'rt-d-done', status: 'completed', title: 'DirectDone' }),
+          ],
+        ),
+      },
+    }));
+    const { container } = await renderPage();
+
+    await act(async () => {
+      (container.querySelector('[data-testid="task-rt-d-done"] button[aria-label="conversation.sidebar.remoteTasks.removeTask"]') as HTMLButtonElement).click();
+    });
+    await act(async () => { await flushAsync(); });
+
+    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledWith('rt-d-done');
+    expect(container.querySelector('[data-testid="task-rt-d-done"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-rt-d-q"]')).toBeTruthy();
+  });
+});
+
+// 快照合并纯函数（设计 §3.5-4 同步失败保留语义）：接口层不变量。
+describe('mergeBoardSnapshot', () => {
+  const boardA = boardOf([issueCard({ issueId: 'i-a' })]);
+  const boardB = boardOf([issueCard({ issueId: 'i-b' })]);
+
+  it('returns the next board unchanged when every previous workspace is still present (no degradation)', () => {
+    const previous = baseVm({ boardsByWorkspace: { 'ws-1': boardA } });
+    const next = baseVm({ boardsByWorkspace: { 'ws-1': boardB } });
+    const merged = mergeBoardSnapshot(previous, next);
+    expect(merged.degraded).toBe(false);
+    expect(merged.board.boardsByWorkspace['ws-1']).toBe(boardB);
+    expect(Object.keys(merged.board.boardsByWorkspace)).toEqual(['ws-1']);
+  });
+
+  it('retains the previous snapshot for workspaces absent from the next board and flags degradation', () => {
+    const boardC = boardOf([issueCard({ issueId: 'i-c' })]);
+    const previous = baseVm({ boardsByWorkspace: { 'ws-1': boardA, 'ws-2': boardC } });
+    const next = baseVm({ boardsByWorkspace: { 'ws-1': boardB } });
+    const merged = mergeBoardSnapshot(previous, next);
+    expect(merged.degraded).toBe(true);
+    // 出席空间整表替换（新数据），缺席空间保留上一轮成功快照（不降级、不淘汰）。
+    expect(merged.board.boardsByWorkspace['ws-1']).toBe(boardB);
+    expect(merged.board.boardsByWorkspace['ws-2']).toBe(boardC);
+  });
+
+  it('replaces wholesale (no retention, no degradation) when the next board is disconnected', () => {
+    const previous = baseVm({ boardsByWorkspace: { 'ws-1': boardA } });
+    const next = baseVm({ connected: false, boardsByWorkspace: {} });
+    const merged = mergeBoardSnapshot(previous, next);
+    expect(merged.degraded).toBe(false);
+    expect(merged.board).toBe(next);
+  });
+
+  it('handles a null previous board (cold start) without degradation', () => {
+    const next = baseVm({ boardsByWorkspace: { 'ws-1': boardA } });
+    const merged = mergeBoardSnapshot(null, next);
+    expect(merged.degraded).toBe(false);
+    expect(merged.board.boardsByWorkspace['ws-1']).toBe(boardA);
+  });
+
+  it('does not let a previous extra workspace leak into an unrelated next board', () => {
+    // next 已含 ws-2：previous 的 ws-2 不覆盖 next 的新数据。
+    const previous = baseVm({ boardsByWorkspace: { 'ws-2': boardA } });
+    const next = baseVm({ boardsByWorkspace: { 'ws-2': boardB } });
+    const merged = mergeBoardSnapshot(previous, next);
+    expect(merged.degraded).toBe(false);
+    expect(merged.board.boardsByWorkspace['ws-2']).toBe(boardB);
   });
 });
 
 // 类型过滤纯函数：接口层不变量（all 恒等 + dev/test 精确匹配 + 缺失/未知类型只归 all）。
-describe('filterTasksByIssueKind', () => {
-  const dev = { id: 'd', kind: 'dev' } as RemoteTaskVm;
-  const test = { id: 't', kind: 'test' } as RemoteTaskVm;
-  const bug = { id: 'b', kind: 'bug' } as RemoteTaskVm;
-  const general = { id: 'g', kind: 'general' } as RemoteTaskVm;
-  const missing = { id: 'm', kind: null } as RemoteTaskVm;
+describe('filterCardsByIssueKind', () => {
+  const dev = issueCard({ issueId: 'd', kind: 'dev' });
+  const test = issueCard({ issueId: 't', kind: 'test' });
+  const bug = issueCard({ issueId: 'b', kind: 'bug' });
+  const general = issueCard({ issueId: 'g', kind: 'general' });
+  const missing = issueCard({ issueId: 'm', kind: null });
   const all = [dev, test, bug, general, missing];
 
   it('returns the same list for "all"', () => {
-    expect(filterTasksByIssueKind(all, 'all')).toBe(all);
+    expect(filterCardsByIssueKind(all, 'all')).toBe(all);
   });
 
   it('keeps only the matching kind for dev/test', () => {
-    expect(filterTasksByIssueKind(all, 'dev')).toEqual([dev]);
-    expect(filterTasksByIssueKind(all, 'test')).toEqual([test]);
+    expect(filterCardsByIssueKind(all, 'dev')).toEqual([dev]);
+    expect(filterCardsByIssueKind(all, 'test')).toEqual([test]);
   });
 
   it('treats bug/general/missing as non-dev and non-test', () => {
-    expect(filterTasksByIssueKind([bug, general, missing], 'dev')).toEqual([]);
-    expect(filterTasksByIssueKind([bug, general, missing], 'test')).toEqual([]);
+    expect(filterCardsByIssueKind([bug, general, missing], 'dev')).toEqual([]);
+    expect(filterCardsByIssueKind([bug, general, missing], 'test')).toEqual([]);
   });
 
   it('handles the empty list', () => {
-    expect(filterTasksByIssueKind([], 'dev')).toEqual([]);
+    expect(filterCardsByIssueKind([], 'dev')).toEqual([]);
   });
 });
 
-// 任务名搜索纯函数：接口层不变量（空/空白查询恒等 + 大小写不敏感子串 + 组合语义由容器测试覆盖）。
-describe('filterTasksByTitle', () => {
-  const tasks = [
-    { id: '1', title: '支付模块重构' },
-    { id: '2', title: 'PAYMENT regression test' },
-    { id: '3', title: '登录页修复' },
-  ] as RemoteTaskVm[];
+// 卡片检索纯函数：接口层不变量（空/空白查询恒等 + 大小写不敏感子串 + issue 标题/key/task 标题三路匹配）。
+describe('filterCardsBySearch', () => {
+  const cards = [
+    issueCard({ issueId: '1', issueKey: 'PAY-101', title: '支付模块重构', tasks: [task({ id: 't1', title: 'impl' })] }),
+    issueCard({ issueId: '2', issueKey: 'GB-202', title: '登录页修复', tasks: [task({ id: 't2', title: 'PAYMENT regression test' })] }),
+    issueCard({ issueId: '3', issueKey: 'GB-203', title: 'Profile page', tasks: [task({ id: 't3', title: 'n/a' })] }),
+  ];
 
   it('returns the same list reference for an empty or whitespace-only query', () => {
-    expect(filterTasksByTitle(tasks, '')).toBe(tasks);
-    expect(filterTasksByTitle(tasks, '   ')).toBe(tasks);
+    expect(filterCardsBySearch(cards, '')).toBe(cards);
+    expect(filterCardsBySearch(cards, '   ')).toBe(cards);
   });
 
-  it('matches case-insensitively as a substring across CJK and Latin titles', () => {
-    expect(filterTasksByTitle(tasks, 'payment')).toEqual([tasks[1]]);
-    expect(filterTasksByTitle(tasks, 'PAYMENT')).toEqual([tasks[1]]);
-    expect(filterTasksByTitle(tasks, '支付')).toEqual([tasks[0]]);
-    expect(filterTasksByTitle(tasks, 'regression')).toEqual([tasks[1]]);
+  it('matches case-insensitively across issue title, issue key and task titles', () => {
+    expect(filterCardsBySearch(cards, '支付')).toEqual([cards[0]]);
+    expect(filterCardsBySearch(cards, 'payment')).toEqual([cards[1]]);
+    expect(filterCardsBySearch(cards, 'pay-101')).toEqual([cards[0]]);
+    expect(filterCardsBySearch(cards, '登录')).toEqual([cards[1]]);
+    expect(filterCardsBySearch(cards, 'profile')).toEqual([cards[2]]);
   });
 
-  it('trims the query before matching', () => {
-    expect(filterTasksByTitle(tasks, '  登录  ')).toEqual([tasks[2]]);
+  it('matches a card via any task title inside it', () => {
+    expect(filterCardsBySearch(cards, 'regression')).toEqual([cards[1]]);
+  });
+
+  it('handles a card with a null issue key', () => {
+    const nullKey = [issueCard({ issueId: 'nk', issueKey: null, title: 'NoKey' })];
+    expect(filterCardsBySearch(nullKey, 'nokey')).toEqual(nullKey);
+    expect(filterCardsBySearch(nullKey, 'GB-')).toEqual([]);
   });
 
   it('returns an empty list when nothing matches', () => {
-    expect(filterTasksByTitle(tasks, '不存在的任务')).toEqual([]);
-    expect(filterTasksByTitle([], 'x')).toEqual([]);
+    expect(filterCardsBySearch(cards, '不存在的卡片')).toEqual([]);
+    expect(filterCardsBySearch([], 'x')).toEqual([]);
   });
 });

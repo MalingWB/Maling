@@ -181,7 +181,7 @@ export interface RemoteTaskVm {
   workspaceId: string;
   title: string;
   /// claim 响应里解析出的需求正文（quick-create/chat/comment/autopilot/handoff 来源优先级取首个非空，无则 null）。
-  /// 仅 claim 后回填；pending 列表（get_remote_tasks）该字段恒为 null——预填 composer 必须先 claim。
+  /// 仅 claim 后回填；pending 列表（看板读取）该字段恒为 null——预填 composer 必须先 claim。
   requirement: string | null;
   lastActivityAt: string | null;
   /// 终态行（completed/failed）才回填：本地 run 链接，供整行点击 onSelectRun(projectId, taskId, runId) 直达会话。
@@ -199,13 +199,6 @@ export interface RemoteTaskVm {
   /// 阶段渲染附件 chips；文件本体在发送时由后端 stage_issue_attachments 下载。空数组 = 无附件
   /// 或旧 server 未下发，前端不渲染。
   attachments: RemoteTaskAttachmentVm[];
-  /// 终态行关联 issue 的状态分类（todo|backlog|in_progress|done|canceled；对账 batch-status 回填，
-  /// 仅 completed/failed 行有值）。∈ {todo,backlog,done} 时渲染「重新执行」入口（in_progress =
-  /// 他端在执行，multica 按 issue+agent 串行）；∈ {todo,backlog} 时渲染 issue 状态标记
-  /// （任务终了但 issue 仍未开工）。null = 未对账 / 旧历史条目 / 非终态行，不渲染。
-  issueStatusCategory: string | null;
-  /// 自定义 issue 状态名（对账回填，仅终态行）：issue 状态标记展示优先于分类文案（更精确）。
-  issueStatusName: string | null;
   /// rerun 血缘：本任务是 rerun 产生的新任务时指回源任务 id（wire attribution.rerun_of_task_id）。
   /// 看板 queued 卡片渲染「重新执行」徽标（multica「归组到源任务行」的看板投影）。null = 普通任务。
   rerunOfTaskId: string | null;
@@ -222,14 +215,43 @@ export interface RemoteTaskAttachmentVm {
   contentType: string | null;
 }
 
-export interface RemoteConversationSidebarVm {
+/// 远程任务看板（issue 锚）：一张卡 = 一个 Multica issue，列 = 6 类 issue category。
+/// 码灵对 issue 状态零写入——看板只由执行、重试、拉取三条路径更新。
+export interface RemoteIssueBoardVm {
   /// 当前任务来源指针取值（`desktop_remote_task_source`，如 "multica"）——来源选择器的选中值。
   source: string;
   workspaces: MulticaWorkspaceRefVm[];
-  /// 该工作空间的全部远程任务（active queued/running + 终态 completed/failed）；终态行带 localTaskId/runId/projectId 可直达会话。
-  tasksByWorkspace: Record<string, RemoteTaskVm[]>;
+  /// 按 workspace 的看板投影；某 workspace 本轮同步失败时**缺席**（前端沿用上一轮成功快照）。
+  boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm>;
   lastActiveWorkspaceId: string | null;
   connected: boolean;
+}
+
+/// 单 workspace 看板：issue 卡 + 直接任务（无 issue_ref）两个分区。
+export interface RemoteWorkspaceBoardVm {
+  /// 本轮 pending + batch-status 是否全部成功（后端只在成功时建板；false 仅为兼容旧数据保留）。
+  syncComplete: boolean;
+  /// issue 卡，按 issue 聚合、updated_at 倒序（后端 `build_issue_board` 保证）。
+  issues: RemoteIssueVm[];
+  /// 无 issue 关联的任务（原 4 列行为）：执行 / 移出 / 回看，无 rerun。
+  directTasks: RemoteTaskVm[];
+}
+
+/// issue 卡（读侧投影）：状态字段每次读取时从 Multica batch-status 现取，本地不缓存。
+export interface RemoteIssueVm {
+  issueId: string;
+  issueKey: string | null;
+  /// issue_title 优先 → 卡内最新 task title → issue_key → issue_id（后端回退链）。
+  title: string;
+  /// 6 类闭集之一（backlog/todo/in_progress/blocked/done/cancelled）；闭集外卡后端已丢弃。
+  statusCategory: string | null;
+  /// Multica 自定义状态名（展示参考）。
+  statusName: string | null;
+  updatedAt: string | null;
+  kind: string | null;
+  /// 卡内任务顺序固定：running → queued → 终态（completed_at 倒序）；前端据此取「主 task」。
+  tasks: RemoteTaskVm[];
+  dpmsLinkPending: boolean;
 }
 
 /// 上游拉取决策事件载荷（M5-ch 决策点）：pending 与 settled 同形，pending 的 outcome 为 null。

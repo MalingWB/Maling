@@ -7,7 +7,7 @@
 //! 后续分期（P2 SkillSource / P3 TaskSource）的接口与能力名片也落在此模块；
 //! P1a 先收拢事件常量（详细设计 §5.1）。
 
-/// 远程任务列表变更事件。前端监听后 re-fetch `get_remote_tasks`。
+/// 远程任务列表变更事件。前端监听后 re-fetch `get_remote_issue_board`。
 pub const REMOTE_TASKS_UPDATED_EVENT: &str = "gold-band://remote-tasks-updated";
 
 /// 远程来源连接/设置变更事件（连接、断开、地址覆盖、workspace 增删）。

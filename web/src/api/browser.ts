@@ -3279,11 +3279,11 @@ export const browserApi: RuntimeApi = {
     // 浏览器态无连接流程，取消为幂等 no-op（与 desktop cancel_multica_connect 语义对齐）。
     return Promise.resolve();
   },
-  getRemoteTasks() {
+  getRemoteIssueBoard() {
     return Promise.resolve({
       source: 'multica',
       workspaces: [],
-      tasksByWorkspace: {},
+      boardsByWorkspace: {},
       lastActiveWorkspaceId: null,
       connected: false,
     });
@@ -3303,8 +3303,6 @@ export const browserApi: RuntimeApi = {
       kind: null,
       readiness: null,
       attachments: [],
-      issueStatusCategory: null,
-      issueStatusName: null,
       rerunOfTaskId: null,
       dpmsLinkPending: false,
     });
@@ -3313,15 +3311,8 @@ export const browserApi: RuntimeApi = {
     // 浏览器桩：复用本地 createConversationRun 桩返回同样的会话 VM（多机端仅桌面端真实执行）。
     return this.createConversationRun(input);
   },
-  cancelRemoteTask(_taskId: string) {
-    return Promise.resolve();
-  },
   removeRemoteCompletedTask(_remoteTaskId: string) {
     return Promise.resolve();
-  },
-  reconcileRemoteTaskStatuses() {
-    // 浏览器桩：无对账数据源，静默 0（与后端「无终态历史/失败降级」同返回形态）。
-    return Promise.resolve(0);
   },
   rerunRemoteTask(_taskId: string) {
     // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。

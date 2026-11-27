@@ -2,7 +2,7 @@
 
 - 日期：2026-11-27
 - 范围：Gold Band（码灵）远程任务看板与 Multica issue 状态的一一对应改造
-- 状态：设计定稿，待实现
+- 状态：已实现（M5-db，2026-11-28；验证结论见开发设计 §12.99「验证结果」）
 - 参考：
   - 决策与联调全过程归档：`.claude/design/multica_issue_refactor/2026-11-27-issue状态一一对应-全过程归档.md`
   - 现有接入方案：`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`

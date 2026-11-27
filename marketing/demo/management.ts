@@ -33,7 +33,26 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     return ['queued', 'running', 'completed', 'failed'].map((status, index) => ({ id: `demo-requirement-${index}`, issueRef: `GB-${101 + index}`, status,
       workspaceId: workspace.id, title: titles[index], requirement: null, lastActivityAt: timestamp,
       localTaskId: index > 1 ? 'demo-review' : null, runId: index > 1 ? index === 2 ? DEMO_RUN_ID : 'run-051' : null, projectId: index > 1 ? DEMO_PROJECT_ID : null,
-      kind: null, readiness: null, attachments: [], issueStatusCategory: null, issueStatusName: null, rerunOfTaskId: null, dpmsLinkPending: false }));
+      kind: null, readiness: null, attachments: [], rerunOfTaskId: null, dpmsLinkPending: false }));
+  }
+  // 演示看板（issue 锚）：每条需求一格 issue 卡，task 状态映射到对应列（queued→待办、
+  // running→进行中、completed→已完成、failed→受阻）——展示层与真实 board 投影同构。
+  function issueBoard() {
+    const categories = { queued: 'todo', running: 'in_progress', completed: 'done', failed: 'blocked' } as const;
+    return {
+      source: 'multica', connected: true, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id,
+      boardsByWorkspace: {
+        [workspace.id]: {
+          syncComplete: true,
+          directTasks: [],
+          issues: requirements().map((task) => ({
+            issueId: `demo-issue-${task.id}`, issueKey: task.issueRef, title: task.title,
+            statusCategory: categories[task.status as keyof typeof categories], statusName: null,
+            updatedAt: task.lastActivityAt, kind: null, tasks: [task], dpmsLinkPending: false,
+          })),
+        },
+      },
+    };
   }
   return {
     async listScheduledTasks(projectId) { return tasks().filter((item) => !projectId || item.projectId === projectId); },
@@ -94,7 +113,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         workspaces: [{ ...workspace }], activeWorkspaceId: workspace.id, defaultProvider: 'multica', connected: true,
         connectedAccount: { name: 'Demo', email: 'demo@example.com' }, addressOverrideSet: false };
     },
-    async getRemoteTasks() { return { source: 'multica', connected: true, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id, tasksByWorkspace: { [workspace.id]: requirements() } }; },
+    async getRemoteIssueBoard() { return issueBoard(); },
     async getRemoteTaskRequirement(id, workspaceId) {
       const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId) ?? missing();
       return { ...item, requirement: item.title };

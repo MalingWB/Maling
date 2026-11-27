@@ -24,9 +24,11 @@ describe('demo management read contracts', () => {
   });
   it('exposes four requirement states and reads only the selected requirement', async () => {
     const api = createDemoApi();
-    const board = await api.getRemoteTasks();
-    const tasks = board.tasksByWorkspace[board.workspaces[0].id];
-    expect(tasks.map((item) => item.status)).toEqual(['queued', 'running', 'completed', 'failed']);
+    const board = await api.getRemoteIssueBoard();
+    const cards = board.boardsByWorkspace[board.workspaces[0].id].issues;
+    // 一卡一 issue：卡内单 task，四条状态覆盖 queued/running/completed/failed。
+    expect(cards.map((card) => card.tasks[0].status)).toEqual(['queued', 'running', 'completed', 'failed']);
+    const tasks = cards.map((card) => card.tasks[0]);
     expect(tasks.every((item) => item.requirement === null)).toBe(true);
     expect((await api.getRemoteTaskRequirement(tasks[0].id, tasks[0].workspaceId)).requirement).toBe(tasks[0].title);
     await expect(api.getRemoteTaskRequirement(tasks[0].id, 'other')).rejects.toMatchObject({ code: 'demo.resource-not-found' });
@@ -41,7 +43,7 @@ describe('demo management read contracts', () => {
     expect(await api.readConversationDirectoryFile({ ...locator, relativePath: files[0].relativePath })).toMatchObject({ kind: 'text', editable: false });
     await expect(api.readConversationDirectoryFile({ ...locator, relativePath: '../../secret' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
     await expect(api.listConversationDirectory({ ...locator, runId: 'other' })).rejects.toMatchObject({ code: 'demo.resource-not-found' });
-    for (const method of ['createScheduledTask', 'updateScheduledTask', 'deleteScheduledTask', 'setScheduledTaskEnabled', 'runScheduledTaskNow', 'cancelRemoteTask', 'disconnectMultica', 'setActiveMulticaWorkspace', 'executeGitMutation', 'startGitOperation', 'openConversationDirectoryPathInFileManager'] as const) {
+    for (const method of ['createScheduledTask', 'updateScheduledTask', 'deleteScheduledTask', 'setScheduledTaskEnabled', 'runScheduledTaskNow', 'disconnectMultica', 'setActiveMulticaWorkspace', 'executeGitMutation', 'startGitOperation', 'openConversationDirectoryPathInFileManager'] as const) {
       await expect(Reflect.apply(api[method], api, [])).rejects.toMatchObject({ code: 'demo.operation-unavailable' });
     }
   });

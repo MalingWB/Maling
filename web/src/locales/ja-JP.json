@@ -3114,7 +3114,6 @@
       "remoteTaskManagement": "要件",
       "remoteTasks": {
         "addWorkspace": "ワークスペースの追加",
-        "cancelTask": "タスクをキャンセルする",
         "connectionSettings": "接続アドレスの設定",
         "dialog": {
           "add": "追加",
@@ -3364,7 +3363,7 @@
       },
       "openPlatform": "{{source}} プラットフォームを開く",
       "column": {
-        "empty": "タスクがありません"
+        "empty": "需求はありません"
       },
       "source": {
         "label": "タスクソース",
@@ -3397,9 +3396,15 @@
         "hint": "このタスクは DPMS 要求の作成と関連付けの報告が必要です。報告が完了するとこのラベルは自動的に消えます"
       },
       "issueStatus": {
+        "backlog": "バックログ",
         "todo": "未着手",
-        "backlog": "バックログ"
-      }
+        "in_progress": "進行中",
+        "blocked": "ブロック中",
+        "done": "完了",
+        "cancelled": "取り消し"
+      },
+      "directTasks": "直接タスク",
+      "syncUnavailable": "状態の同期は現在利用できません"
     },
     "upstreamPull": {
       "title": "上流の成果物説明を未取得",

@@ -357,8 +357,6 @@ mod tests {
                 status: "completed".into(),
                 title: "T1".into(),
                 completed_at: "2026-08-11T00:00:00".into(),
-                issue_status_category: None,
-                issue_status_name: None,
                 dpms_required: false,
                 dpms_story_id: None,
             }],
@@ -400,9 +398,6 @@ mod tests {
             status: "completed".into(),
             title: "T1".into(),
             completed_at: "2026-09-10T00:00:00Z".into(),
-            // 状态对账改造：issue 状态字段可缺省（对账首填前 None），roundtrip 不丢。
-            issue_status_category: Some("done".into()),
-            issue_status_name: None,
             // DPMS 回传快照（M5-cn 后引入）：roundtrip 不丢，旧条目缺键缺省。
             dpms_required: true,
             dpms_story_id: Some(889001),
@@ -415,16 +410,13 @@ mod tests {
         let back: RemoteCompletedTask = serde_json::from_str(&json).unwrap();
         assert_eq!(back, task);
 
-        // 旧条目（本次改造前落盘的 JSON，无 kind 键）→ 缺省 None，徽标不渲染；
-        // 无迁移、无兼容层（开发阶段破坏式更新规约）。
+        // 旧条目（看板 issue 化前落盘的 JSON）携带已删除的 issue 状态键 → serde 默认忽略未知
+        // 字段，照常解析（issue 状态不再本地持久化——看板读取时从 Multica 取，防第二事实源）。
         let legacy: RemoteCompletedTask = serde_json::from_str(
-            r#"{"remoteTaskId":"rt-0","localTaskId":"task-0","localRunId":"run-0","workspaceId":"ws-1","localProjectId":"proj-1","issueRef":null,"status":"completed","title":"T0","completedAt":"2026-08-01T00:00:00Z"}"#,
+            r#"{"remoteTaskId":"rt-0","localTaskId":"task-0","localRunId":"run-0","workspaceId":"ws-1","localProjectId":"proj-1","issueRef":null,"status":"completed","title":"T0","completedAt":"2026-08-01T00:00:00Z","issueStatusCategory":"done","issueStatusName":null}"#,
         )
         .unwrap();
         assert!(legacy.kind.is_none());
-        // 旧条目同样缺 issue 状态键 → 缺省 None（未对账，前端不渲染 issue 状态/重新执行入口）。
-        assert!(legacy.issue_status_category.is_none());
-        assert!(legacy.issue_status_name.is_none());
         // 旧条目缺 DPMS 快照键 → 缺省 false/None（不渲染「待回传 DPMS」徽标）。
         assert!(!legacy.dpms_required);
         assert!(legacy.dpms_story_id.is_none());
