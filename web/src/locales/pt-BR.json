@@ -3363,7 +3363,8 @@
       },
       "openPlatform": "Abrir a plataforma {{source}}",
       "column": {
-        "empty": "Nenhuma demanda"
+        "empty": "Nenhuma demanda",
+        "loadMore": "Carregar mais ({{count}} restantes)"
       },
       "source": {
         "label": "Origem da tarefa",

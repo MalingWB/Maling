@@ -3363,7 +3363,8 @@
       },
       "openPlatform": "{{source}} プラットフォームを開く",
       "column": {
-        "empty": "需求はありません"
+        "empty": "需求はありません",
+        "loadMore": "さらに読み込む（残り {{count}}）"
       },
       "source": {
         "label": "タスクソース",

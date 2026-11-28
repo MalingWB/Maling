@@ -6,7 +6,11 @@ import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // `t` 跨渲染稳定；返回 key 本身便于断言（列头/徽章/aria-label 都走 i18n key）。
-const stableMocks = vi.hoisted(() => ({ t: (key: string) => key }));
+// 带 opts（如 loadMore 的 { count }）时返回 `key|count`，供插值断言。
+const stableMocks = vi.hoisted(() => ({
+  t: (key: string, opts?: { count?: number }) =>
+    opts?.count !== undefined ? `${key}|${opts.count}` : key,
+}));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: stableMocks.t }),
   initReactI18next: { type: '3rdParty', init: () => {} },
@@ -56,7 +60,7 @@ vi.mock('@/components/ui/tooltip', () => ({
   TooltipContent: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
 }));
 
-import { formatLocalDateTime } from '@/lib/datetime';
+import { formatLocalDateTime, splitDateTimeParts } from '@/lib/datetime';
 import {
   RemoteTaskBoard,
   bucketIssuesByCategory,
@@ -71,6 +75,8 @@ import {
   RERUN_ELIGIBLE_ISSUE_CATEGORIES,
   ISSUE_CATEGORY_TONE,
   BOARD_COLUMNS,
+  VISIBLE_BOARD_COLUMNS,
+  COLUMN_PAGE_SIZE,
   REMOTE_STATUS_TONE,
   REMOTE_ISSUE_KIND_TONE,
 } from '@/components/conversation/RemoteTaskBoard';
@@ -303,42 +309,52 @@ async function renderBoard(props: {
   const onRemoveCard = props.onRemoveCard ?? vi.fn();
   const onRemoveDirectTask = props.onRemoveDirectTask ?? vi.fn();
   const onSelectRun = props.onSelectRun ?? vi.fn();
+  const elementOf = (next: typeof props) => (
+    <RemoteTaskBoard
+      issues={next.issues ?? []}
+      directTasks={next.directTasks ?? []}
+      busyKey={next.busyKey ?? null}
+      syncDegraded={next.syncDegraded ?? false}
+      onPrepare={onPrepare}
+      onRerun={onRerun}
+      onRemoveCard={onRemoveCard}
+      onRemoveDirectTask={onRemoveDirectTask}
+      onSelectRun={onSelectRun}
+    />
+  );
   await act(async () => {
-    root.render(
-      <RemoteTaskBoard
-        issues={props.issues ?? []}
-        directTasks={props.directTasks ?? []}
-        busyKey={props.busyKey ?? null}
-        syncDegraded={props.syncDegraded ?? false}
-        onPrepare={onPrepare}
-        onRerun={onRerun}
-        onRemoveCard={onRemoveCard}
-        onRemoveDirectTask={onRemoveDirectTask}
-        onSelectRun={onSelectRun}
-      />,
-    );
+    root.render(elementOf(props));
   });
-  return { container, onPrepare, onRerun, onRemoveCard, onRemoveDirectTask, onSelectRun };
+  // 同一 root 的重渲染（模拟 30s 刷新重绘），供展开状态持久性回归使用。
+  const rerender = async (next: typeof props) => {
+    await act(async () => {
+      root.render(elementOf(next));
+    });
+  };
+  return { container, rerender, onPrepare, onRerun, onRemoveCard, onRemoveDirectTask, onSelectRun };
 }
 
 describe('RemoteTaskBoard render', () => {
-  it('renders the 6 issue-category column headers and a card in each column', async () => {
+  it('renders the 5 visible column headers and hides the backlog column entirely (内网初测定版)', async () => {
+    // 数据闭集仍 6 类（BOARD_COLUMNS 断言见 bucketIssuesByCategory 套件）；呈现层 5 列。
     const { container } = await renderBoard({
       issues: BOARD_COLUMNS.map((category) =>
         issueCard({ issueId: `i-${category}`, statusCategory: category, title: `Card-${category}` })),
     });
-    // 6 列头（category 标签走 i18n key，mock t 返回 key）。
-    for (const category of BOARD_COLUMNS) {
+    expect(VISIBLE_BOARD_COLUMNS).toEqual(['todo', 'in_progress', 'blocked', 'done', 'cancelled']);
+    for (const category of VISIBLE_BOARD_COLUMNS) {
       expect(container.textContent).toContain(`remote.taskManagement.issueStatus.${category}`);
     }
-    expect(container.textContent).toContain('Card-backlog');
+    // backlog 列不渲染：列头与 backlog 卡都不出场（issue 进入 todo 起可见）。
+    expect(container.textContent).not.toContain('remote.taskManagement.issueStatus.backlog');
+    expect(container.textContent).not.toContain('Card-backlog');
     expect(container.textContent).toContain('Card-cancelled');
   });
 
-  it('shows the empty hint for every column when there are no cards', async () => {
+  it('shows the empty hint for every visible column when there are no cards', async () => {
     const { container } = await renderBoard({ issues: [] });
-    // 6 列各一个空提示。
-    expect(container.textContent?.match(/remote\.taskManagement\.column\.empty/g)?.length).toBe(6);
+    // 5 列各一个空提示。
+    expect(container.textContent?.match(/remote\.taskManagement\.column\.empty/g)?.length).toBe(5);
   });
 
   it('renders the sync-degraded notice only when syncDegraded is set', async () => {
@@ -500,6 +516,81 @@ describe('RemoteTaskBoard render', () => {
     });
     expect(container.textContent).toContain(formatLocalDateTime(ts));
     expect(container.textContent).not.toContain('2026-08-06T02:30:00Z');
+  });
+
+  // 两段式时间（内网初测反馈）：日期段恒显；时钟段默认 hidden、靠容器查询类在宽卡恢复——
+  // 类名字面量必须存在（Tailwind 扫描），空格放时钟段内部保证两段显示时不粘连。
+  it('renders card time as date + clock segments with a container-query clock', async () => {
+    const ts = '2026-08-06T02:30:00Z';
+    const { container } = await renderBoard({
+      issues: [issueCard({ issueId: 'i-ts', statusCategory: 'todo', updatedAt: ts, tasks: [task({ status: 'queued' })] })],
+    });
+    const time = container.querySelector('[data-testid="issue-card-time"]') as HTMLElement | null;
+    const clock = container.querySelector('[data-testid="issue-card-time-clock"]') as HTMLElement | null;
+    expect(time).toBeTruthy();
+    expect(clock).toBeTruthy();
+    const parts = splitDateTimeParts(ts);
+    expect(time?.textContent).toContain(parts.date);
+    expect(clock?.textContent).toContain(parts.clock ?? '');
+    expect(clock?.className).toContain('@[264px]:inline');
+    expect(clock?.className).toContain('hidden');
+    // 两段拼接（textContent）与完整本地时间一致：空格在时钟段内部，不靠 DOM 折叠。
+    expect(`${time?.textContent ?? ''}`).toContain(formatLocalDateTime(ts));
+  });
+
+  // 列内分批呈现（内网初测反馈）：首屏每列 COLUMN_PAGE_SIZE 张，列底「加载更多」放一批；
+  // 列头计数是总量。纯渲染窗口——不引入后端分页。
+  describe('column chunked reveal (load more)', () => {
+    function manyCards(count: number): RemoteIssueVm[] {
+      return Array.from({ length: count }, (_, i) =>
+        issueCard({ issueId: `i-${i}`, issueKey: `GB-${i + 1}`, statusCategory: 'todo', title: `Card-${String(i).padStart(2, '0')}` }));
+    }
+    const cardCount = (container: HTMLElement) =>
+      container.querySelectorAll('[data-remote-issue-title="true"]').length;
+
+    it(`renders only the first ${COLUMN_PAGE_SIZE} cards with a load-more button carrying the remaining count`, async () => {
+      const { container } = await renderBoard({ issues: manyCards(23) });
+      expect(COLUMN_PAGE_SIZE).toBe(10);
+      expect(cardCount(container)).toBe(10);
+      const loadMore = container.querySelector('[data-testid="column-load-more-todo"]') as HTMLButtonElement;
+      expect(loadMore).toBeTruthy();
+      // mock t 带 opts → `key|count`：剩余 13 张体现在按钮文案。
+      expect(loadMore.textContent).toContain('remote.taskManagement.column.loadMore|13');
+    });
+
+    it('reveals the next batch per click and drops the button once all cards are visible', async () => {
+      const { container } = await renderBoard({ issues: manyCards(23) });
+      const first = container.querySelector('[data-testid="column-load-more-todo"]') as HTMLButtonElement;
+      await act(async () => { first.click(); });
+      expect(cardCount(container)).toBe(20);
+      const second = container.querySelector('[data-testid="column-load-more-todo"]') as HTMLButtonElement;
+      expect(second.textContent).toContain('remote.taskManagement.column.loadMore|3');
+      await act(async () => { second.click(); });
+      expect(cardCount(container)).toBe(23);
+      expect(container.querySelector('[data-testid="column-load-more-todo"]')).toBeNull();
+      // 全部展开后末张可见。
+      expect(container.textContent).toContain('Card-22');
+    });
+
+    it('does not paginate columns within one page (其他列不受影响)', async () => {
+      const { container } = await renderBoard({
+        issues: [...manyCards(12), issueCard({ issueId: 'i-d1', statusCategory: 'done', title: 'Done-1' })],
+      });
+      expect(container.querySelector('[data-testid="column-load-more-done"]')).toBeNull();
+      expect(container.textContent).toContain('Done-1');
+      expect(container.querySelector('[data-testid="column-load-more-todo"]')).toBeTruthy();
+    });
+
+    it('keeps revealed batches across a refresh rerender with the same data (30s 刷新不折叠)', async () => {
+      const issues = manyCards(23);
+      const { container, rerender } = await renderBoard({ issues });
+      const loadMore = container.querySelector('[data-testid="column-load-more-todo"]') as HTMLButtonElement;
+      await act(async () => { loadMore.click(); });
+      expect(cardCount(container)).toBe(20);
+      await rerender({ issues }); // 同数据重渲染（模拟后台刷新）
+      expect(cardCount(container)).toBe(20);
+      expect((container.querySelector('[data-testid="column-load-more-todo"]') as HTMLButtonElement).textContent).toContain('|3');
+    });
   });
 
   it('renders a remove button per card and forwards onRemoveCard', async () => {

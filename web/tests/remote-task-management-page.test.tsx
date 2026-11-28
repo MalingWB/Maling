@@ -508,25 +508,31 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(mocks.removeMulticaWorkspace).toHaveBeenCalledWith('ws-005');
   });
 
-  it('renders the bottom toolbar only when connected (source lives in header, footer is gated)', async () => {
-    // 来源下拉已上移页头（常驻）；底部工具条（刷新/账号等）受 source + 连接态门控。
+  it('renders the top toolbar only when connected (source lives in header, toolbar is gated)', async () => {
+    // 来源下拉已上移页头（常驻）；顶部工具条（工作空间/过滤/搜索/刷新/账号）受 source + 连接态门控。
     getRemoteIssueBoard.mockResolvedValue(baseVm({ connected: false }));
     const { container: disconnectedContainer } = await renderPage();
     // 页头来源标签常驻（即便未连接）。
     expect(disconnectedContainer.textContent).toContain('remote.taskManagement.source.label');
+    expect(disconnectedContainer.querySelector('[data-testid="remote-board-toolbar"]')).toBeNull();
     expect(disconnectedContainer.querySelector('button[aria-label="common.refresh"]')).toBeNull();
 
-    // 已连接 → footer 渲染，刷新按钮出现。
+    // 已连接 → 顶部工具条渲染：含检索/过滤，刷新按钮出现；旧底部 footer 不再存在。
     getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
       boardsByWorkspace: { 'ws-004': boardOf([]) },
     }));
     const { container: connectedContainer } = await renderPage();
+    const toolbar = connectedContainer.querySelector('[data-testid="remote-board-toolbar"]');
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.querySelector('[data-testid="task-search-input"]')).not.toBeNull();
+    expect(toolbar?.querySelector('select')).not.toBeNull(); // 类型过滤（Select 桩为原生 select）
+    expect(connectedContainer.querySelector('footer')).toBeNull(); // 底部工具条已移除
     expect(connectedContainer.querySelector('button[aria-label="common.refresh"]')).not.toBeNull();
   });
 
-  // 快捷跳转 multica 平台：footer（source==='multica' 门控）右侧组的 ExternalLink 按钮，
+  // 快捷跳转 multica 平台：顶部工具条（source==='multica' 门控）右侧组的 ExternalLink 按钮，
   // 点击用 settings VM 的 multicaAppUrl（平台 Web 前端地址）调 openExternalUrl。
   it('opens the multica platform (app_url) from the toolbar button when connected', async () => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({

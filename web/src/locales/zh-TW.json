@@ -3363,7 +3363,8 @@
       },
       "openPlatform": "開啟 {{source}} 平台",
       "column": {
-        "empty": "暫無需求"
+        "empty": "暫無需求",
+        "loadMore": "載入更多（剩 {{count}}）"
       },
       "source": {
         "label": "任務來源",

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { Loader2, Play, RotateCcw, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -7,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useOverflowTooltip } from '@/hooks/useOverflowTooltip';
 import { cn } from '@/lib/utils';
-import { formatLocalDateTime } from '@/lib/datetime';
+import { formatLocalDateTime, splitDateTimeParts } from '@/lib/datetime';
 import type { RemoteIssueVm, RemoteTaskVm } from '../../types';
 
 /**
@@ -38,6 +39,49 @@ import type { RemoteIssueVm, RemoteTaskVm } from '../../types';
 /// 一一对应。列必须严格等于这 6 类——闭集外/缺失的卡后端已丢弃（接口缺陷，不出第 7 列）。
 export const BOARD_COLUMNS = ['backlog', 'todo', 'in_progress', 'blocked', 'done', 'cancelled'] as const;
 export type BoardColumnCategory = (typeof BOARD_COLUMNS)[number];
+
+/// 渲染列 = 6 类闭集去掉 `backlog`（内网初测定版）：对码灵而言 backlog（未排期）没有执行
+/// 决策意义——该列不渲染，backlog 卡不展示（issue 进入 todo 起可见）。闭集本身仍是数据
+/// 契约：`bucketIssuesByCategory` 照旧 6 桶，服务端 category 语义不变。
+/// 导出供单测固化「渲染 5 列 + backlog 不出场」这一呈现层验收。
+export const VISIBLE_BOARD_COLUMNS: readonly BoardColumnCategory[] = BOARD_COLUMNS.filter(
+  (category) => category !== 'backlog',
+);
+
+/// 列内分批呈现（内网初测反馈）：每列首屏渲染张数，列底「加载更多」再放一批。纯渲染窗口
+/// ——数据仍一次全量返回（每 workspace 卡数有界，见开发设计 §3），不引入后端分页。
+export const COLUMN_PAGE_SIZE = 10;
+
+/// 卡内时间两段式显隐（内网初测反馈）：日期段恒显；时钟段挂在卡片内容容器上做 CSS 容器
+/// 查询——容器 ≥264px 显示完整时间，更窄只显示日期（无 JS 测量、无重渲染）。类名字符串
+/// 必须以字面量出现在源码里供 Tailwind 扫描，故收拢为模块常量。
+const CARD_TIME_CLOCK_VISIBLE_CLASS = '@[264px]:inline';
+
+/// 两段式时间的公共渲染（issue 卡 `updatedAt` / 直接任务卡 `lastActivityAt` 共用）：
+/// 悬停 Tooltip 给完整本地时间（截断/降级内容的全文提示，ui-interaction §9）。
+function CardTimeText({ value, testId }: { value: string; testId: string }) {
+  const parts = splitDateTimeParts(value);
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          data-testid={testId}
+          className="ml-auto shrink-0 whitespace-nowrap text-[10px] tabular-nums text-muted-foreground"
+        >
+          <span>{parts.date}</span>
+          {parts.clock && (
+            /* 空格放在时钟段内部：时钟隐藏（display:none）时随段一起消失，显示时与日期段
+               以空格相连（textContent 与视觉都与 formatLocalDateTime 的完整输出一致）。 */
+            <span data-testid={`${testId}-clock`} className={cn('hidden', CARD_TIME_CLOCK_VISIBLE_CLASS)}>
+              {` ${parts.clock}`}
+            </span>
+          )}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="text-xs">{formatLocalDateTime(value)}</TooltipContent>
+    </Tooltip>
+  );
+}
 
 /// issue category → 列头计数色调（看板词汇：待办池=灰、待办=蓝、进行中=黄、受阻=红、
 /// 已完成=绿、已取消=灰）。结构化管理（杜绝硬编码）：每个 category 一个色调类，经 Badge
@@ -198,6 +242,10 @@ export function RemoteTaskBoard({
 }: RemoteTaskBoardProps) {
   const { t } = useTranslation();
   const buckets = bucketIssuesByCategory(issues);
+  // 列内已展开的追加批数（分批呈现）：展开量只由用户「加载更多」点击推进；30s 刷新重渲染
+  // 不折叠已展开的列（data-loading §6：后台刷新不打断用户展开状态）；切换 workspace 由容器
+  // `key` 重挂本组件自然重置。
+  const [revealExtra, setRevealExtra] = useState<Partial<Record<BoardColumnCategory, number>>>({});
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -211,9 +259,12 @@ export function RemoteTaskBoard({
           {t('remote.taskManagement.syncUnavailable')}
         </p>
       )}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
-        {BOARD_COLUMNS.map((category) => {
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-5">
+        {VISIBLE_BOARD_COLUMNS.map((category) => {
           const colCards = buckets[category];
+          const visibleCount = COLUMN_PAGE_SIZE + (revealExtra[category] ?? 0);
+          const visibleCards = colCards.slice(0, visibleCount);
+          const remaining = colCards.length - visibleCards.length;
           return (
             <section key={category} className="flex min-h-0 min-w-0 flex-col gap-2">
               <header className="flex items-center justify-between gap-2 px-1">
@@ -229,18 +280,37 @@ export function RemoteTaskBoard({
               </header>
               <div className="space-y-2">
                 {colCards.length > 0 ? (
-                  colCards.map((card) => (
-                    <RemoteIssueCard
-                      key={card.issueId}
-                      card={card}
-                      busy={busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
-                      onPrepare={onPrepare}
-                      onRerun={onRerun}
-                      onRemove={onRemoveCard}
-                      onSelectRun={onSelectRun}
-                      t={t}
-                    />
-                  ))
+                  <>
+                    {visibleCards.map((card) => (
+                      <RemoteIssueCard
+                        key={card.issueId}
+                        card={card}
+                        busy={busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
+                        onPrepare={onPrepare}
+                        onRerun={onRerun}
+                        onRemove={onRemoveCard}
+                        onSelectRun={onSelectRun}
+                        t={t}
+                      />
+                    ))}
+                    {remaining > 0 && (
+                      /* 加载更多（分批呈现）：列底追加一批；列头计数是总量，不受展开量影响。 */
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 w-full justify-center px-2 text-[11px] text-muted-foreground"
+                        data-testid={`column-load-more-${category}`}
+                        onClick={() =>
+                          setRevealExtra((prev) => ({
+                            ...prev,
+                            [category]: (prev[category] ?? 0) + COLUMN_PAGE_SIZE,
+                          }))
+                        }
+                      >
+                        {t('remote.taskManagement.column.loadMore', { count: remaining })}
+                      </Button>
+                    )}
+                  </>
                 ) : (
                   <p className="rounded-md border border-dashed border-border/60 px-3 py-6 text-center text-[11px] text-muted-foreground">
                     {t('remote.taskManagement.column.empty')}
@@ -338,7 +408,7 @@ function RemoteIssueCard({
     <div className="space-y-1.5">
       <div className="flex min-w-0 items-baseline gap-1.5">
         {card.issueKey && (
-          <span className="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground">
+          <span className="max-w-[45%] shrink-0 truncate text-[11px] font-medium tabular-nums text-muted-foreground">
             {card.issueKey}
           </span>
         )}
@@ -350,7 +420,9 @@ function RemoteIssueCard({
           {card.title}
         </div>
       </div>
-      <div className="flex items-center gap-1.5">
+      {/* 徽标行允许换行：徽标集合无上界（类型/状态/+N/DPMS/已就绪/重跑），窄列下折行
+          而不是溢出卡片边界（内网初测反馈的显示问题根因之一）。 */}
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {issueKind && (
           <Badge
             variant="outline"
@@ -420,18 +492,14 @@ function RemoteIssueCard({
             {t('conversation.sidebar.remoteTasks.rerunBadge')}
           </Badge>
         )}
-        {card.updatedAt && (
-          <span className="ml-auto shrink-0 truncate text-[10px] tabular-nums text-muted-foreground">
-            {formatLocalDateTime(card.updatedAt)}
-          </span>
-        )}
+        {card.updatedAt && <CardTimeText value={card.updatedAt} testId="issue-card-time" />}
       </div>
     </div>
   );
 
   return (
     <Card className={cn('gap-2 py-2.5 shadow-none', busy && 'pointer-events-none opacity-60')}>
-      <CardContent className="px-3">
+      <CardContent className="@container px-3">
         <div className="flex items-center gap-1.5">
           <div className="min-w-0 flex-1">
             <Tooltip open={titleTooltip.tooltipOpen} onOpenChange={titleTooltip.handleTooltipOpenChange}>
@@ -570,7 +638,7 @@ function DirectTaskCard({
       >
         {task.title}
       </div>
-      <div className="flex items-center gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {issueKind && (
           <Badge
             variant="outline"
@@ -614,18 +682,14 @@ function DirectTaskCard({
             <TooltipContent side="top" className="text-xs">{readyHint}</TooltipContent>
           </Tooltip>
         )}
-        {task.lastActivityAt && (
-          <span className="ml-auto shrink-0 truncate text-[10px] tabular-nums text-muted-foreground">
-            {formatLocalDateTime(task.lastActivityAt)}
-          </span>
-        )}
+        {task.lastActivityAt && <CardTimeText value={task.lastActivityAt} testId="direct-task-time" />}
       </div>
     </div>
   );
 
   return (
     <Card className={cn('gap-2 py-2.5 shadow-none', busy && 'pointer-events-none opacity-60')}>
-      <CardContent className="px-3">
+      <CardContent className="@container px-3">
         <div className="flex items-center gap-1.5">
           <div className="min-w-0 flex-1">
             <Tooltip open={titleTooltip.tooltipOpen} onOpenChange={titleTooltip.handleTooltipOpenChange}>

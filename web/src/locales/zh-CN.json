@@ -3377,7 +3377,8 @@
         "cancelled": "已取消"
       },
       "column": {
-        "empty": "暂无需求"
+        "empty": "暂无需求",
+        "loadMore": "加载更多（剩 {{count}}）"
       },
       "directTasks": "直接任务",
       "syncUnavailable": "状态同步暂不可用",

@@ -3506,6 +3506,33 @@ pub struct RemoteIssueVm {
 - Rust：`timestamp_comparison_normalizes_server_and_local_formats` 先红（`title-t-server` ≠ `title-t-local`——字符串序把晚 0.5s 的本地行判旧）→ 解析归一后 `multica::board` **10/10**、全量 `multica::` **269 通过 / 0 失败**。
 - Clippy 勘误：上文「multica 零告警」系验收时 grep 反斜杠转义失效的**误报**。如实清点：multica 现存 20 条告警中仅 board.rs `unnecessary_sort_by` 1 条为 M5-db 引入（本次已改 `sort_by_key(Reverse(...))` 修复）；其余 19 条经父提交 fb68c4eef 逐条对照确认为分支更早存量（client.rs 一批为文档已声明的 v1 协议占位字段、`should_report_dpms_story` 等为测试专用消费），不属本次改动，留待单独决策清理。
 
+### 12.100 改动九十八：需求管理看板内网初测整改（M5-dc，2026-11-28）
+
+**背景**：0.22.99 临时包内网初测提出 4 项 UI 反馈，用户逐项定版后实施（呈现层调整，产品数据契约不变）。
+
+**用户定版决策与实现**：
+
+1. **待办池列不渲染**：`backlog`（未排期）对码灵没有执行决策意义——直接不显示该列（否决「空列一律隐藏、有卡自动出现」方案）；backlog 卡不展示，issue 进入 `todo` 起可见。数据闭集仍 6 类：`bucketIssuesByCategory` 照旧 6 桶、服务端 category 语义不变；新增 `VISIBLE_BOARD_COLUMNS`（5 列）承载呈现层验收，rerun 门控集合保持与数据闭集一致（含 backlog）。
+2. **卡内时间顶界降级**：日期段恒显；时钟段挂在卡片内容容器（Tailwind v4 `@container`）做 CSS 容器查询——容器 ≥264px 显示完整时间，更窄只显示日期（无 JS 测量、无重渲染；分隔空格放时钟段内部，隐藏时随段消失）；悬停 Tooltip 给完整本地时间。顺带修复同根因的卡内溢出：徽标行 `flex-wrap` 折行、issue key `max-w-[45%] truncate`。
+3. **列内分批呈现（加载更多）**：每列首屏 10 张（`COLUMN_PAGE_SIZE`），列底「加载更多（剩 N）」再放一批；列头计数始终是总量。纯渲染窗口——数据仍一次全量返回（每 workspace 卡数有界），不引入后端分页/虚拟化；30s 刷新重渲染不折叠已展开的列（`revealExtra` 组件态），切换 workspace 由容器 `<RemoteTaskBoard key={workspace}>` 重挂重置。
+4. **工具条上移**：原底部 footer（工作空间 picker / kind 过滤 / 搜索 / 账号 / 平台跳转 / 刷新）整块上移为板面上方工具条（`data-testid="remote-board-toolbar"`，`border-b` 分隔），门控不变（`source === 'multica' && connected`）；底部 footer 删除。
+
+**文案**：新增 `remote.taskManagement.column.loadMore`（「加载更多（剩 {{count}}）」），7 语言对齐。
+
+**测试（接口层固化）**：remote-task-board——渲染 5 列 + backlog 列头/卡不出场、空提示 5 处、分批呈现（首屏 10 + 剩余数按钮、点击放批、放尽按钮消失、他列不受影响、同数据重渲染不折叠）、两段式时间（date/clock 段、clock 带 `@[264px]:inline` 容器查询类、拼接与 `formatLocalDateTime` 一致）；datetime——`splitDateTimeParts` 拆分/回拼与不可解析回退；remote-task-management-page——顶部工具条门控/含检索与过滤/footer 不再存在。
+
+**验证结果（2026-11-28）**：
+
+- 单测/类型：remote-task-board + remote-task-management-page **86/86 绿**、datetime 23/23、`tsc -p web/tsconfig.build.json` 零错误；全量 `web:test` 回归在本机未获得可信结论（见环境备注），以目标套件 + 类型检查 + 浏览器实证作为本次提交依据。
+- 浏览器实证（demo dev server 深链 `#/remote-tasks`，CDP 驱动 + 深浅双主题截图，验后已停服务/关浏览器并清理进程）：
+  - **5 列渲染**（待办/进行中/受阻/已完成/已取消），待办池列与列头均不出场；
+  - **顶部工具条**在场（来源选择器 / 工作空间 picker / 类型过滤 / 搜索框 / 账号 / 刷新），底部 footer 元素不存在；
+  - **卡内时间**：demo 画布卡宽 161px → 只显示 `2026-09-09`（时钟段 `display:none`），注入加宽列到卡宽 398px（≥264）→ 时钟段恢复 `inline`，可见文本 `2026-09-09 09:00:00`（日期/时钟空格分隔正确）；时间 span 距卡片边界 spill 为负（不再顶出边界）；
+  - **列内加载更多**：demo 每列仅 1 卡无法出按钮，该交互由上述单测固化（首屏 10 + 剩余数、点击放批、放尽按钮消失、他列不受影响、同数据重渲染不折叠）。
+- 环境备注：验证中发现昨天遗留的 1450 端口 dev server（陈旧 HMR 模块图曾致 demo 页 `useConversationComposerDraft` 上下文双实例崩溃，与本次改动无关），已清理；本次验证走干净 server。全量 `web:test` 两次尝试均不可信：首次与 Chrome + 双 dev server 并发，import 阶段 4093s 内存抖动，201 失败/11 errors 属环境污染；空载复跑被系统低内存压力中途终止，部分日志中本次触碰的三个测试文件无失败（唯一可见失败为无关的 ui-tooltip 超时），不在无用户指示下自行重跑。
+
+**文件清单**：`web/src/lib/datetime.ts`（`splitDateTimeParts`）、`web/src/components/conversation/RemoteTaskBoard.tsx`、`web/src/pages/RemoteTaskManagementPage.tsx`、`web/src/locales/*.json`（7 语言）、`web/tests/{remote-task-board,remote-task-management-page,datetime}.test.*`、`docs/gold-band/产品设计文档/multica接入/issue状态一一对应-码灵侧设计.md`（§7.2/§7.3/§7.4 呈现规则）、本条。
+
 ---
 
 ## 附录 A：CLAUDE.md 合规自检

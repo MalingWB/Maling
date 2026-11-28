@@ -3382,7 +3382,8 @@
         "cancelled": "Cancelled"
       },
       "column": {
-        "empty": "No issues"
+        "empty": "No issues",
+        "loadMore": "Load more ({{count}} left)"
       },
       "directTasks": "Direct tasks",
       "syncUnavailable": "Status sync is temporarily unavailable",

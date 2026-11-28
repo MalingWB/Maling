@@ -198,15 +198,18 @@ RemoteIssueVm {
 
 ### 7.2 `RemoteTaskBoard`（重写为纯展示组件）
 
-- 列 = 6 类 issue category，每列 tone + i18n 文案。
+- 列 = 6 类 issue category，每列 tone + i18n 文案；**呈现层渲染 5 列（内网初测定版）**：`backlog`（待办池 = 未排期）对码灵没有执行决策意义，该列不渲染、backlog 卡不展示（issue 进入 `todo` 起可见）。数据闭集仍为 6 类（`bucketIssuesByCategory` 6 桶，服务端 category 语义不变）。
 - 卡片 = issue：key + 标题（截断 + 溢出 tooltip）、kind、主 task 状态徽标、DPMS、就绪、rerun 血缘、任务数 `+N`、更新时间。
+- 卡内布局防溢出：徽标行 `flex-wrap`（徽标集合无上界，窄列折行而非溢出）、issue key `max-w-[45%] truncate`；时间两段式（见下）。
+- 卡内时间两段式（内网初测反馈）：日期段恒显；时钟段挂在卡片内容容器（`@container`）做 CSS 容器查询——容器 ≥264px 显示完整时间，更窄只显示日期（无 JS 测量、无重渲染）；悬停 Tooltip 给完整本地时间。
+- 列内分批呈现（内网初测反馈）：每列首屏 10 张（`COLUMN_PAGE_SIZE`），列底「加载更多（剩 N）」再放一批；列头计数始终是总量。纯渲染窗口——数据仍一次全量返回（每 workspace 卡数有界），不引入后端分页；30s 刷新重渲染不折叠已展开的列，切换 workspace 由容器 `key` 重挂重置。
 - 操作：执行（卡内 queued task）/ 重新执行（无 active 且最新终态）/ 移出列表 / 卡片主体点击回看最近本地 run。
 - **不提供任何改 issue 状态的入口**（无右键、无拖卡、无状态菜单）。
 - 同步失败 → 顶部一行「状态同步暂不可用」，板面保留上一轮；闭集外卡不渲染，不出提示、不计数。
-- 直接任务区：6 列下方独立分区，仅非空时展示，沿用 task 卡片动作（执行 / 移出 / 回看；无 issue 时无 rerun）。
+- 直接任务区：5 列下方独立分区，仅非空时展示，沿用 task 卡片动作（执行 / 移出 / 回看；无 issue 时无 rerun）。
 - 纯函数并单测：`bucketIssuesByCategory`、`pickPrimaryTask`、`canRerunIssueCard`、`pickLatestTerminalTask`、`canRemoveIssueCard`。
 
-**rerun 门控**：无 queued/running task 且 category ∈ `{backlog, todo, done, blocked, cancelled}` 才给入口；`in_progress` 不给（他端执行，或本地已停但远端仍 running）。
+**rerun 门控**：无 queued/running task 且 category ∈ `{backlog, todo, done, blocked, cancelled}` 才给入口（backlog 卡不渲染但门控集合含 backlog，保持与数据闭集一致）；`in_progress` 不给（他端执行，或本地已停但远端仍 running）。
 
 **移出语义**：卡内全终态 → 删除该 issue 下全部本地终态历史；含 active task → 仅当前视图隐藏（刷新恢复）。direct task 沿用原语义。
 
@@ -215,14 +218,16 @@ RemoteIssueVm {
 - 数据流：`getRemoteIssueBoard()` 单次取数；30s tick、手动刷新、`remote-tasks-updated` 事件都走同一 single-flight 刷新（in-flight + pending 合并，generation 拒绝迟到响应）。
 - 成功快照整表替换；`sync_complete=false` 按 workspace 保留上一轮成功快照并提示；冷启动失败显示错误 + 重试。
 - 删除 `handleCancel`、cancel 按钮、`reconcileRemoteTaskStatuses` 调用。
+- **顶部工具条（内网初测定版，原底部 footer 上移）**：板面上方一行，受 `source === 'multica' && connected` 门控——左侧工作空间 Popover picker（内嵌添加/移除）+ kind 过滤 + 搜索，右侧账号标识 + 平台跳转（`multicaAppUrl` 未配置不渲染）+ 手动刷新。底部不再有 footer。
 - 过滤：kind 过滤按 `card.kind`；搜索匹配 issue title/key + 卡内 task title。
-- 工作空间切换不再额外请求（board 已含全部 workspace，选定空间只做投影）。
+- 工作空间切换不再额外请求（board 已含全部 workspace，选定空间只做投影）；`<RemoteTaskBoard key={workspace}>` 重挂以重置列内分批呈现状态。
 
 ### 7.4 文案（7 种语言）
 
 - 新增 6 个 issue category 列文案（含 `blocked` / `cancelled` 双 L）、「直接任务」「状态同步暂不可用」。
 - 删除 `cancelTask` 及取消相关 tooltip。
 - `issueStatus` 旧 2 项改为 6 列文案真源，避免与列头分叉。
+- 新增 `remote.taskManagement.column.loadMore`（「加载更多（剩 {{count}}）」，7 语言对齐）。
 
 ---
 

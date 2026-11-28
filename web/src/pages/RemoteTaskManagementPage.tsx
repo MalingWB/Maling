@@ -507,6 +507,164 @@ export function RemoteTaskManagementPage({
         }
       />
 
+      {/*
+        顶部工具栏（内网初测上移）：工作空间管理（Popover picker，内嵌添加/移除）+ 类型过滤 +
+        搜索在左，账号 / 平台跳转 / 刷新在右——筛选控件一眼可见。固定在滚动区外，不随板面滚走。
+        来源（根选择器）在页头 actions；此处仅 multica 专属控件，受 source + 连接态门控。
+      */}
+      {source === 'multica' && connected && (
+        <div
+          data-testid="remote-board-toolbar"
+          className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border/60 bg-background/60 px-5 py-2.5 backdrop-blur xl:px-6"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 工作空间 Popover picker：board 已含全部 workspace，切换只做投影（无额外请求）；内嵌添加/移除工作空间 */}
+            {hasWorkspaces && (
+              <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" size="sm" className="max-w-[220px] gap-1.5">
+                    <Folders className="size-3.5 shrink-0" />
+                    <span className="truncate">{activeWorkspaceName}</span>
+                    <ChevronDown className="size-3 shrink-0 opacity-50" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="w-[260px] p-0">
+                  <div className="p-1">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full justify-start gap-1.5"
+                      disabled={readOnly}
+                      onClick={() => {
+                        setWorkspacePickerOpen(false);
+                        setAddWorkspaceOpen(true);
+                      }}
+                    >
+                      <Plus className="size-3.5" />
+                      {t('conversation.sidebar.remoteTasks.addWorkspace')}
+                    </Button>
+                  </div>
+                  <Separator />
+                  <div className="max-h-64 overflow-auto p-1">
+                    {workspaces.map((w) => (
+                      <div
+                        key={w.id}
+                        className={cn(
+                          'flex items-center gap-1 rounded-sm p-1',
+                          w.id === effectiveWorkspaceId && 'bg-accent text-accent-foreground',
+                        )}
+                      >
+                        <button
+                          type="button"
+                          data-testid={`ws-pick-${w.id}`}
+                          className="flex min-w-0 flex-1 items-center px-1 py-0.5 text-left text-sm"
+                          onClick={() => {
+                            void handleWorkspaceChange(w.id);
+                            setWorkspacePickerOpen(false);
+                          }}
+                        >
+                          <span className="truncate">{w.name}</span>
+                        </button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-6 shrink-0 hover:text-destructive"
+                          disabled={readOnly}
+                          data-testid={`ws-remove-${w.id}`}
+                          aria-label={t('remote.taskManagement.workspace.remove')}
+                          onClick={() => handleRemoveWorkspaceRequest(w.id)}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </PopoverContent>
+              </Popover>
+            )}
+
+            {/* 类型过滤（story dev/test 拆分）：纯客户端过滤已加载卡列表，瞬时状态不持久化。 */}
+            {hasWorkspaces && (
+              <Select value={issueKindFilter} onValueChange={(v) => setIssueKindFilter(v as IssueKindFilter)}>
+                <SelectTrigger size="sm" className="w-[120px]" aria-label={t('remote.taskManagement.issueKindFilter.label')}>
+                  <ListFilter className="size-3.5 shrink-0 text-muted-foreground" />
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  {ISSUE_KIND_FILTERS.map((value) => (
+                    <SelectItem key={value} value={value}>
+                      {t(`remote.taskManagement.issueKindFilter.${value}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            {/* 卡片/任务检索：纯客户端大小写不敏感子串过滤（issue 标题/key + 卡内 task 标题），瞬时状态不持久化。 */}
+            {hasWorkspaces && (
+              <div className="relative w-[180px]">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="h-8 pl-8"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder={t('remote.taskManagement.searchPlaceholder')}
+                  aria-label={t('remote.taskManagement.searchPlaceholder')}
+                  data-testid="task-search-input"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="ml-auto flex items-center gap-2">
+            {/* 账号标识（纯展示）：连接身份信息。不设切换账号/断开连接入口——用户只在首次连接，
+                后续无切换/断开场景（换账号/换地址走连接与地址设置弹窗即可覆盖）。 */}
+            <span className="flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground">
+              <User className="size-3.5 shrink-0" />
+              <span className="truncate">{accountLabel}</span>
+            </span>
+
+            {/* 快捷跳转 multica 平台（app_url = 平台 Web 前端地址，settings VM 已加载）：
+                工具栏已受 source === 'multica' 门控；地址未配置（null）时不渲染。 */}
+            {settingsVm?.multicaAppUrl && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-7"
+                    aria-label={t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+                    onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
+                  >
+                    <ExternalLink className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top" className="text-xs">
+                  {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+                </TooltipContent>
+              </Tooltip>
+            )}
+
+            {/* 手动刷新 */}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  disabled={refreshing}
+                  onClick={handleManualRefresh}
+                  aria-label={t('common.refresh')}
+                >
+                  <RotateCw className={cn('size-3.5', refreshing && 'animate-spin')} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="text-xs">{t('common.refresh')}</TooltipContent>
+            </Tooltip>
+          </div>
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 overflow-y-auto p-5 xl:p-6">
         {source !== 'multica' ? null : loading && !vm ? (
           <div className="flex items-center justify-center py-8">
@@ -569,7 +727,9 @@ export function RemoteTaskManagementPage({
             </Button>
           </div>
         ) : (
+          // key：切换工作空间时重挂载，重置列内「加载更多」的分批呈现状态。
           <RemoteTaskBoard
+            key={effectiveWorkspaceId}
             issues={selectedIssues}
             directTasks={selectedDirectTasks}
             busyKey={busyKey}
@@ -584,162 +744,6 @@ export function RemoteTaskManagementPage({
 
         {error && vm !== null && <p className="px-1 pt-2 text-xs text-destructive">{error}</p>}
       </div>
-
-      {/*
-        底部工具条：工作空间管理（Popover picker，内嵌添加/移除）+ 账号 + 刷新。
-        来源（根选择器）已上移到页头 actions；此处仅 multica 专属控件，受 source + 连接态门控。
-      */}
-      {source === 'multica' && connected && (
-        <footer className="shrink-0 border-t border-border/60 bg-background/60 px-5 py-3 backdrop-blur xl:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              {/* 工作空间 Popover picker：board 已含全部 workspace，切换只做投影（无额外请求）；内嵌添加/移除工作空间 */}
-              {hasWorkspaces && (
-                <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
-                  <PopoverTrigger asChild>
-                    <Button variant="outline" size="sm" className="max-w-[220px] gap-1.5">
-                      <Folders className="size-3.5 shrink-0" />
-                      <span className="truncate">{activeWorkspaceName}</span>
-                      <ChevronDown className="size-3 shrink-0 opacity-50" />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" className="w-[260px] p-0">
-                    <div className="p-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="w-full justify-start gap-1.5"
-                        disabled={readOnly}
-                        onClick={() => {
-                          setWorkspacePickerOpen(false);
-                          setAddWorkspaceOpen(true);
-                        }}
-                      >
-                        <Plus className="size-3.5" />
-                        {t('conversation.sidebar.remoteTasks.addWorkspace')}
-                      </Button>
-                    </div>
-                    <Separator />
-                    <div className="max-h-64 overflow-auto p-1">
-                      {workspaces.map((w) => (
-                        <div
-                          key={w.id}
-                          className={cn(
-                            'flex items-center gap-1 rounded-sm p-1',
-                            w.id === effectiveWorkspaceId && 'bg-accent text-accent-foreground',
-                          )}
-                        >
-                          <button
-                            type="button"
-                            data-testid={`ws-pick-${w.id}`}
-                            className="flex min-w-0 flex-1 items-center px-1 py-0.5 text-left text-sm"
-                            onClick={() => {
-                              void handleWorkspaceChange(w.id);
-                              setWorkspacePickerOpen(false);
-                            }}
-                          >
-                            <span className="truncate">{w.name}</span>
-                          </button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="size-6 shrink-0 hover:text-destructive"
-                            disabled={readOnly}
-                            data-testid={`ws-remove-${w.id}`}
-                            aria-label={t('remote.taskManagement.workspace.remove')}
-                            onClick={() => handleRemoveWorkspaceRequest(w.id)}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  </PopoverContent>
-                </Popover>
-              )}
-
-              {/* 类型过滤（story dev/test 拆分）：纯客户端过滤已加载卡列表，瞬时状态不持久化。 */}
-              {hasWorkspaces && (
-                <Select value={issueKindFilter} onValueChange={(v) => setIssueKindFilter(v as IssueKindFilter)}>
-                  <SelectTrigger size="sm" className="w-[120px]" aria-label={t('remote.taskManagement.issueKindFilter.label')}>
-                    <ListFilter className="size-3.5 shrink-0 text-muted-foreground" />
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align="start">
-                    {ISSUE_KIND_FILTERS.map((value) => (
-                      <SelectItem key={value} value={value}>
-                        {t(`remote.taskManagement.issueKindFilter.${value}`)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-
-              {/* 卡片/任务检索：纯客户端大小写不敏感子串过滤（issue 标题/key + 卡内 task 标题），瞬时状态不持久化。 */}
-              {hasWorkspaces && (
-                <div className="relative w-[180px]">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    className="h-8 pl-8"
-                    value={searchQuery}
-                    onChange={(event) => setSearchQuery(event.target.value)}
-                    placeholder={t('remote.taskManagement.searchPlaceholder')}
-                    aria-label={t('remote.taskManagement.searchPlaceholder')}
-                    data-testid="task-search-input"
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {/* 账号标识（纯展示）：连接身份信息。不设切换账号/断开连接入口——用户只在首次连接，
-                  后续无切换/断开场景（换账号/换地址走连接与地址设置弹窗即可覆盖）。 */}
-              <span className="flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground">
-                <User className="size-3.5 shrink-0" />
-                <span className="truncate">{accountLabel}</span>
-              </span>
-
-              {/* 快捷跳转 multica 平台（app_url = 平台 Web 前端地址，settings VM 已加载）：
-                  footer 已受 source === 'multica' 门控；地址未配置（null）时不渲染。 */}
-              {settingsVm?.multicaAppUrl && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-7"
-                      aria-label={t('remote.taskManagement.openPlatform', { source: sourceLabel })}
-                      onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
-                    >
-                      <ExternalLink className="size-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" className="text-xs">
-                    {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
-                  </TooltipContent>
-                </Tooltip>
-              )}
-
-              {/* 手动刷新 */}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="size-7"
-                    disabled={refreshing}
-                    onClick={handleManualRefresh}
-                    aria-label={t('common.refresh')}
-                  >
-                    <RotateCw className={cn('size-3.5', refreshing && 'animate-spin')} />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="top" className="text-xs">{t('common.refresh')}</TooltipContent>
-              </Tooltip>
-            </div>
-          </div>
-        </footer>
-      )}
 
       <MulticaAddWorkspaceDialog
         open={addWorkspaceOpen}
