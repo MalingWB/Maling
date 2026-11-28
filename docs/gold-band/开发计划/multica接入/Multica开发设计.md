@@ -3535,6 +3535,26 @@ pub struct RemoteIssueVm {
 
 ---
 
+### 12.101 改动九十九：需求管理看板内网二测整改（M5-dd，2026-11-29）
+
+**背景**：0.22.99 内测包第二轮反馈 3 项：① 下滑时列头（标题 + 数量行）随板面滚走；② 待办 issue 在 multica 上改为进行中/已完成/已取消后码灵卡仍显示可点的执行按钮；③ 码灵启动的任务进入进行中后点卡片不跳会话、终态才可跳。根因归类：①③「好设计实现不完善」（工具条已在滚动区外而列头留在滚动区内；点击目标只认终态行而 running 行本就带本地链接）；②「设计缺口」——执行入口只看卡内 task 状态、未对齐 issue category 生命周期，而码灵执行会把 issue 写回 `in_progress`（服务端 start 流转），会覆盖 multica 端手工/他端流转。
+
+**决策与实现**：
+
+1. **列头吸顶**：列头 `<header>` 与直接任务区标题 `sticky top-0 z-10 bg-background`（纯 CSS 合成器路径，无 JS 滚动监听/测量）；吸附范围 = 所在 `section`（grid 行拉伸 = 最高列高），滚过看板后列头随板面离场、直接任务区标题同款吸顶接棒（grid 区结束后才轮到该区，不与列头同屏碰撞）。
+2. **执行门控**：导出闭集常量 `EXECUTABLE_ISSUE_CATEGORIES = ['todo']` + 纯函数 `pickExecutableTask`（issue category 非 todo，或卡内已有 running task → 不给执行入口）。与 rerun 门控闭集模式对称，真值表单测固化。
+3. **跳转目标**：纯函数 `pickLocalRunTarget`——优先卡内带本地链接（projectId + localTaskId + runId 齐全）的 running run（进行中看现场），否则最新带本地链接的终态 run（回看）；远端执行（无本地链接）不提供跳转。卡片主体有目标时渲染为 `<button>`（无目标退回非可点容器），rerun 仍走 `pickLatestTerminalTask` 不受影响。
+
+**测试（先红后绿）**：5 个新用例先行失败（既有 42 用例全过确认无环境噪音）→ 实现后 remote-task-board **47/47**、remote-task-management-page 44/44、`tsc -p web/tsconfig.build.json` 零错误。用例覆盖：执行闭集真值表（in_progress/done/cancelled/blocked/backlog/null → 无执行）、pickLocalRunTarget 优先级（running 带链接 > 终态带链接；running 无链接回退终态；queued 带链接 → null）、非 todo 卡渲染零执行按钮、进行中卡点击跳 running run / 远端执行卡点击跳终态 run、列头 + 直连区标题 sticky 类契约（6 个 header × sticky/top-0/z-10/bg-background）。
+
+**验证结果（2026-11-29，浏览器实证）**：demo dev server 深链 `#remote-tasks` + CDP 驱动；demo 每列仅 1 卡、页面自然不滚动，以注入 `minHeight` 撑高一列模拟真实多卡列（grid 行拉伸所有列，几何等价真实数据）。数字证据：scrollTop 0/300/700 下 5 列头 topDelta 恒 24（= 滚动区 `p-6` 内容顶边，与固定工具条同一视觉带），卡片 71→-229→-629 从列头下方滚过，header 背景与页面背景同值。像素证据：scrollTop=700 裁剪放大截图显示 5 列头成行固定、卡片上缘从其下方穿过、无穿透。主题：深色实证；浅色由类契约保证（`bg-background` 语义 token，列头与页面同 token 联动，无硬编码色值）。验后已停 dev server、关 Chrome 并清理临时脚本与截图。
+
+**文件清单**：`web/src/components/conversation/RemoteTaskBoard.tsx`、`web/tests/remote-task-board.test.tsx`、`.claude/design/multica_issue_refactor/需求管理看板内测验收清单.md`（发现记录状态 + 第一轮修复验收节）、`docs/gold-band/产品设计文档/multica接入/issue状态一一对应-码灵侧设计.md`（§7.2 列头吸顶/执行门控/跳转目标）、本条。
+
+**方案自评审**：过度设计——3 项均为呈现层与纯函数门控：吸附用纯 CSS（无 JS 监听/测量），闭集常量复用 rerun 门控同模式，未新增状态、aggregate、依赖或缓存，现有机制足以表达。性能——sticky 走合成器路径不占主线程；两个 pick 函数每卡 O(tasks)（有界）纯查找；无新增请求、缓存、监听或渲染范围变化。
+
+---
+
 ## 附录 A：CLAUDE.md 合规自检
 
 - ✅ 先定数据（2.2）→ 再定接口（2.8/第 7 章）→ 再补实现（2.3–2.7/第 4 章）

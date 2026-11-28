@@ -69,9 +69,11 @@ import {
   pickPrimaryTask,
   pickExecutableTask,
   pickLatestTerminalTask,
+  pickLocalRunTarget,
   canRerunIssueCard,
   canRemoveIssueCard,
   hasActiveTask,
+  EXECUTABLE_ISSUE_CATEGORIES,
   RERUN_ELIGIBLE_ISSUE_CATEGORIES,
   ISSUE_CATEGORY_TONE,
   BOARD_COLUMNS,
@@ -221,18 +223,18 @@ describe('card task pickers', () => {
     expect(pickPrimaryTask({ tasks: [first, second] })).toBe(first);
   });
 
-  it('pickExecutableTask returns the first queued task and gates on running siblings', () => {
-    expect(pickExecutableTask({ tasks: [] })).toBeNull();
+  it('pickExecutableTask returns the first queued task on a todo card and gates on running siblings', () => {
+    expect(pickExecutableTask({ statusCategory: 'todo', tasks: [] })).toBeNull();
     const running = task({ id: 'r', status: 'running' });
     const queued = task({ id: 'q', status: 'queued' });
     const queued2 = task({ id: 'q2', status: 'queued' });
     const done = task({ id: 'd', status: 'completed' });
-    expect(pickExecutableTask({ tasks: [queued, queued2] })).toBe(queued);
-    expect(pickExecutableTask({ tasks: [done, queued2] })).toBe(queued2);
+    expect(pickExecutableTask({ statusCategory: 'todo', tasks: [queued, queued2] })).toBe(queued);
+    expect(pickExecutableTask({ statusCategory: 'todo', tasks: [done, queued2] })).toBe(queued2);
     // 含 running 的卡不出执行入口：multica 按 issue+agent 串行派发，第二任务发送时只会
     // 撞服务端串行守卫——入口层直接不给（与注释契约一致）。
-    expect(pickExecutableTask({ tasks: [running, queued] })).toBeNull();
-    expect(pickExecutableTask({ tasks: [running] })).toBeNull();
+    expect(pickExecutableTask({ statusCategory: 'todo', tasks: [running, queued] })).toBeNull();
+    expect(pickExecutableTask({ statusCategory: 'todo', tasks: [running] })).toBeNull();
   });
 
   it('pickLatestTerminalTask returns the first terminal task with a full local run link', () => {
@@ -245,6 +247,33 @@ describe('card task pickers', () => {
     // active 行不参与（即便带链接）。
     const queued = task({ id: 'q', status: 'queued', projectId: 'p', localTaskId: 't', runId: 'r' });
     expect(pickLatestTerminalTask({ tasks: [queued] })).toBeNull();
+  });
+
+  // 执行门控闭集（内网初测反馈）：queued task 只在 issue 仍处 todo 时给执行入口——服务端
+  // 生命周期 start→in_progress / complete→done / rerun→done 回 todo，非 todo 卡上执行会把
+  // issue 写回 in_progress、覆盖 multica 上的手工流转。
+  it('pickExecutableTask gates on the issue category closed set (非待办卡不出执行入口)', () => {
+    expect(EXECUTABLE_ISSUE_CATEGORIES).toEqual(['todo']);
+    const queued = task({ id: 'q', status: 'queued' });
+    expect(pickExecutableTask({ statusCategory: 'todo', tasks: [queued] })).toBe(queued);
+    for (const category of ['in_progress', 'done', 'cancelled', 'blocked', 'backlog']) {
+      expect(pickExecutableTask({ statusCategory: category, tasks: [queued] })).toBeNull();
+    }
+    // category 缺失（理论不出场——后端闭集外已丢卡）不猜状态，不出入口。
+    expect(pickExecutableTask({ statusCategory: null, tasks: [queued] })).toBeNull();
+  });
+
+  // 卡片主体跳转目标（内网初测反馈：进行中也要能跳会话）：running 带链接行（看现场）优先，
+  // 否则最新带链接终态行（回看）；queued 恒无链接；他端 running（无链接）不构成目标。
+  it('pickLocalRunTarget prefers a linked running row and falls back to the latest linked terminal row', () => {
+    expect(pickLocalRunTarget({ tasks: [] })).toBeNull();
+    const runningLinked = task({ id: 'rl', status: 'running', projectId: 'p1', localTaskId: 't1', runId: 'r1' });
+    const runningRemote = task({ id: 'rr', status: 'running' });
+    const terminalLinked = task({ id: 'tl', status: 'completed', projectId: 'p2', localTaskId: 't2', runId: 'r2' });
+    const queuedLinked = task({ id: 'ql', status: 'queued', projectId: 'p3', localTaskId: 't3', runId: 'r3' });
+    expect(pickLocalRunTarget({ tasks: [runningLinked, terminalLinked] })).toBe(runningLinked);
+    expect(pickLocalRunTarget({ tasks: [runningRemote, terminalLinked] })).toBe(terminalLinked);
+    expect(pickLocalRunTarget({ tasks: [queuedLinked] })).toBeNull();
   });
 });
 
@@ -357,6 +386,24 @@ describe('RemoteTaskBoard render', () => {
     expect(container.textContent?.match(/remote\.taskManagement\.column\.empty/g)?.length).toBe(5);
   });
 
+  // 列头吸顶（内网初测反馈）：标题 + 数量行 sticky 在滚动区顶部，卡片从其下方滚过时被
+  // 主题背景遮罩（真实滚动行为由浏览器实证；jsdom 固化类契约）。
+  it('sticks every column header and the direct-zone header to the scroll top', async () => {
+    const { container } = await renderBoard({
+      issues: [issueCard({ statusCategory: 'todo', tasks: [task({ status: 'queued' })] })],
+      directTasks: [task({ id: 'd', status: 'queued' })],
+    });
+    const headers = Array.from(container.querySelectorAll('section > header'));
+    // 5 个可见列 + 直接任务区，全部吸顶。
+    expect(headers.length).toBe(VISIBLE_BOARD_COLUMNS.length + 1);
+    for (const header of headers) {
+      expect(header.className).toContain('sticky');
+      expect(header.className).toContain('top-0');
+      expect(header.className).toContain('z-10');
+      expect(header.className).toContain('bg-background');
+    }
+  });
+
   it('renders the sync-degraded notice only when syncDegraded is set', async () => {
     const degraded = await renderBoard({ issues: [], syncDegraded: true });
     expect(degraded.container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeTruthy();
@@ -392,6 +439,55 @@ describe('RemoteTaskBoard render', () => {
     await act(async () => { (prepareButtons[0] as HTMLButtonElement).click(); });
     expect(onPrepare).toHaveBeenCalledTimes(1);
     expect((onPrepare.mock.calls[0] as [RemoteTaskVm])[0].id).toBe('q');
+  });
+
+  // 执行门控（内网初测反馈）：multica 上把 issue 挪离 todo 后，残留的 queued task 不再给
+  // 执行入口——本地执行会把 issue 写回 in_progress，覆盖远端手工流转。
+  it('hides the prepare button when a queued task sits on a non-todo card', async () => {
+    const { container } = await renderBoard({
+      issues: [
+        issueCard({ issueId: 'i-ip', statusCategory: 'in_progress', tasks: [task({ id: 'q1', status: 'queued' })] }),
+        issueCard({ issueId: 'i-done', statusCategory: 'done', tasks: [task({ id: 'q2', status: 'queued' })] }),
+        issueCard({ issueId: 'i-can', statusCategory: 'cancelled', tasks: [task({ id: 'q3', status: 'queued' })] }),
+      ],
+    });
+    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
+  });
+
+  // 跳转会话（内网初测反馈）：进行中的本地 run 可点击直达（看现场）；他端 running（无本地
+  // 链接）不构成目标，落回最新带链接终态行（回看）。
+  it('jumps from an in-progress card to its running local run, and from a remote-run card to the terminal run', async () => {
+    const onSelectRun = vi.fn();
+    const { container } = await renderBoard({
+      onSelectRun,
+      issues: [
+        issueCard({
+          issueId: 'i-run', statusCategory: 'in_progress', title: 'RunningCard',
+          tasks: [task({ id: 'run', status: 'running', projectId: 'p1', localTaskId: 't1', runId: 'r1' })],
+        }),
+        issueCard({
+          issueId: 'i-remote', statusCategory: 'in_progress', title: 'RemoteCard',
+          tasks: [
+            task({ id: 'rr', status: 'running' }),
+            task({ id: 'old', status: 'completed', projectId: 'p2', localTaskId: 't2', runId: 'r2' }),
+          ],
+        }),
+      ],
+    });
+    const runningBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => (b.textContent ?? '').includes('RunningCard'),
+    ) as HTMLButtonElement;
+    expect(runningBtn).toBeTruthy();
+    await act(async () => { runningBtn.click(); });
+    expect(onSelectRun).toHaveBeenCalledWith('p1', 't1', 'r1');
+
+    const remoteBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => (b.textContent ?? '').includes('RemoteCard'),
+    ) as HTMLButtonElement;
+    expect(remoteBtn).toBeTruthy();
+    onSelectRun.mockClear();
+    await act(async () => { remoteBtn.click(); });
+    expect(onSelectRun).toHaveBeenCalledWith('p2', 't2', 'r2');
   });
 
   it('makes a card with a local run link clickable → onSelectRun', async () => {

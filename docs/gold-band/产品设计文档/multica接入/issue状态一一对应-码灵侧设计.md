@@ -203,13 +203,18 @@ RemoteIssueVm {
 - 卡内布局防溢出：徽标行 `flex-wrap`（徽标集合无上界，窄列折行而非溢出）、issue key `max-w-[45%] truncate`；时间两段式（见下）。
 - 卡内时间两段式（内网初测反馈）：日期段恒显；时钟段挂在卡片内容容器（`@container`）做 CSS 容器查询——容器 ≥264px 显示完整时间，更窄只显示日期（无 JS 测量、无重渲染）；悬停 Tooltip 给完整本地时间。
 - 列内分批呈现（内网初测反馈）：每列首屏 10 张（`COLUMN_PAGE_SIZE`），列底「加载更多（剩 N）」再放一批；列头计数始终是总量。纯渲染窗口——数据仍一次全量返回（每 workspace 卡数有界），不引入后端分页；30s 刷新重渲染不折叠已展开的列，切换 workspace 由容器 `key` 重挂重置。
-- 操作：执行（卡内 queued task）/ 重新执行（无 active 且最新终态）/ 移出列表 / 卡片主体点击回看最近本地 run。
+- 列头吸顶（内网二测反馈）：列头「标题 + 数量」行 `sticky top-0`，随页面滚动固定在滚动区顶部、主题背景遮罩滚过的卡片；滚过看板后列头随板面离场，直接任务区标题同款吸顶接棒。纯 CSS 合成器路径，无 JS 滚动监听。
+- 操作：执行（卡内 queued task，且 issue category = todo）/ 重新执行（无 active 且最新终态）/ 移出列表 / 卡片主体点击跳转会话（目标选择见下）。
 - **不提供任何改 issue 状态的入口**（无右键、无拖卡、无状态菜单）。
 - 同步失败 → 顶部一行「状态同步暂不可用」，板面保留上一轮；闭集外卡不渲染，不出提示、不计数。
 - 直接任务区：5 列下方独立分区，仅非空时展示，沿用 task 卡片动作（执行 / 移出 / 回看；无 issue 时无 rerun）。
-- 纯函数并单测：`bucketIssuesByCategory`、`pickPrimaryTask`、`canRerunIssueCard`、`pickLatestTerminalTask`、`canRemoveIssueCard`。
+- 纯函数并单测：`bucketIssuesByCategory`、`pickPrimaryTask`、`canRerunIssueCard`、`pickLatestTerminalTask`、`canRemoveIssueCard`、`pickExecutableTask`、`pickLocalRunTarget`。
 
 **rerun 门控**：无 queued/running task 且 category ∈ `{backlog, todo, done, blocked, cancelled}` 才给入口（backlog 卡不渲染但门控集合含 backlog，保持与数据闭集一致）；`in_progress` 不给（他端执行，或本地已停但远端仍 running）。
+
+**执行门控（内网二测定版）**：`EXECUTABLE_ISSUE_CATEGORIES = {todo}`——执行按钮额外要求 issue category = todo。码灵执行会把 issue 写回 `in_progress`（服务端在 start 时流转），若 issue 已被 multica 手工/他端挪离 todo，本地执行会覆盖远端流转，因此该卡不给执行入口；卡内存在 running task 时同样不给（防重复执行）。与 rerun 门控对称：闭集常量导出 + 纯函数 `pickExecutableTask` 真值表单测固化。
+
+**跳转目标（内网二测定版）**：卡片主体点击的会话跳转目标由 `pickLocalRunTarget` 决定——优先卡内带本地链接（project/local task/run 三元组齐全）的 running run（进行中看现场），否则最新带本地链接的终态 run（回看）。修复了码灵启动的任务进入进行中后点击无跳转、终态才可跳的缺口；远端执行（无本地链接）的卡不提供跳转。
 
 **移出语义**：卡内全终态 → 删除该 issue 下全部本地终态历史；含 active task → 仅当前视图隐藏（刷新恢复）。direct task 沿用原语义。
 

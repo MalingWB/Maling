@@ -23,13 +23,15 @@ import type { RemoteIssueVm, RemoteTaskVm } from '../../types';
  * 菜单）——看板只由执行、重试、拉取三条路径更新（设计 §2.1）。
  *
  * 卡片动作：
- * - 执行(prepare)：卡内首个 queued task——只读取需求正文 + 绑定 composer，任务仍 queued，
- *   发送时才 claim+start；含 running task 的卡不出执行入口
+ * - 执行(prepare)：卡内首个 queued task 且 issue category = todo——只读取需求正文 + 绑定
+ *   composer，任务仍 queued，发送时才 claim+start；含 running task 的卡不出执行入口；issue
+ *   被 multica 手工/他端挪离 todo 后同样不出（本地执行会把 issue 写回 in_progress，覆盖远端流转）
  * - 重新执行(rerun)：卡内无 queued/running 且 category ∈ 非 in_progress 闭集时，取卡内
  *   最新终态 task 重试（canRerunIssueCard 判定）
  * - 移出列表(remove)：全终态卡删除该 issue 下全部本地终态历史；含 active task 卡仅视图
  *   隐藏（刷新恢复）——容器按 canRemoveIssueCard 派发
- * - 回看：卡片主体点击 → 直达卡内最新带本地链接的终态 run（pickLatestTerminalTask）
+ * - 跳转会话：卡片主体点击 → 优先卡内带本地链接的 running run（看现场），否则最新带本地
+ *   链接的终态 run（回看）（pickLocalRunTarget）
  *
  * 卡片主体（key + 标题 + 徽标区）悬停显示被截断的全名：仅真实溢出时弹出（ui-interaction §9），
  * 操作按钮在命中区之外。
@@ -139,10 +141,21 @@ export function pickPrimaryTask(card: Pick<RemoteIssueVm, 'tasks'>): RemoteTaskV
   return card.tasks[0] ?? null;
 }
 
-/// 纯函数：卡内首个 queued task（执行入口目标）。含 running 的卡不出执行入口——
-/// 同一 issue 的执行串行（multica 按 issue+agent 串行派发，claim 端有 NOT EXISTS 守卫，
-/// 第二任务发送时只会被拒）。导出供单测固化。
-export function pickExecutableTask(card: Pick<RemoteIssueVm, 'tasks'>): RemoteTaskVm | null {
+/// 可「执行」的 issue category 闭集（内网初测反馈）：queued task 只在 issue 仍处 `todo`
+/// 时提供执行入口。服务端生命周期（抓包确认）：task start → issue 置 in_progress、
+/// complete → 置 done、rerun 受理 → done 回 todo——非 todo 卡上残留的 queued task 意味着
+/// issue 已被 multica 手工/他端挪离待办，本地执行会把 issue 写回 in_progress、覆盖远端
+/// 流转，故不出入口。backlog 不列入：该列不渲染（VISIBLE_BOARD_COLUMNS），无 UI 出口。
+/// 导出供单测固化「执行门控闭集」（与 RERUN_ELIGIBLE_ISSUE_CATEGORIES 对称的结构化管理）。
+export const EXECUTABLE_ISSUE_CATEGORIES = ['todo'] as const;
+
+/// 纯函数：卡内首个 queued task（执行入口目标）。门控：issue category ∈
+/// [`EXECUTABLE_ISSUE_CATEGORIES`]（非待办卡不出执行入口）；含 running 的卡不出——同一
+/// issue 的执行串行（multica 按 issue+agent 串行派发，claim 端有 NOT EXISTS 守卫，第二
+/// 任务发送时只会被拒）。导出供单测固化。
+export function pickExecutableTask(card: Pick<RemoteIssueVm, 'tasks' | 'statusCategory'>): RemoteTaskVm | null {
+  const category = card.statusCategory;
+  if (!category || !(EXECUTABLE_ISSUE_CATEGORIES as readonly string[]).includes(category)) return null;
   if (card.tasks.some((task) => task.status === 'running')) return null;
   return card.tasks.find((task) => task.status === 'queued') ?? null;
 }
@@ -157,6 +170,19 @@ export function pickLatestTerminalTask(card: Pick<RemoteIssueVm, 'tasks'>): Remo
         (task.status === 'completed' || task.status === 'failed')
         && task.projectId && task.localTaskId && task.runId,
     ) ?? null
+  );
+}
+
+/// 纯函数：卡片主体点击的跳转目标（内网初测反馈：进行中也要能跳会话）。优先级：卡内带
+/// 本地链接的 running run（本地启动的执行中任务——看现场；running 行在 board VM 构造时即
+/// 携带链接，见 vm.rs `from_active_run`；同 issue 执行串行故至多一行 running）＞ 最新带本地
+/// 链接的终态 run（回看，pickLatestTerminalTask）。queued 行恒无链接；他端执行的 running 行
+/// （无本地链接）不构成目标，落回终态回看。导出供单测固化优先级规则。
+export function pickLocalRunTarget(card: Pick<RemoteIssueVm, 'tasks'>): RemoteTaskVm | null {
+  return (
+    card.tasks.find(
+      (task) => task.status === 'running' && task.projectId && task.localTaskId && task.runId,
+    ) ?? pickLatestTerminalTask(card)
   );
 }
 
@@ -267,7 +293,9 @@ export function RemoteTaskBoard({
           const remaining = colCards.length - visibleCards.length;
           return (
             <section key={category} className="flex min-h-0 min-w-0 flex-col gap-2">
-              <header className="flex items-center justify-between gap-2 px-1">
+              {/* 列头吸顶（内网初测反馈）：标题 + 数量行与工具条同为固定元素——sticky 在页面
+                  滚动区顶部，主题背景遮罩滚过的卡片；纯 CSS（合成器路径），无 JS 滚动监听。 */}
+              <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 py-1">
                 <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
                   {t(`remote.taskManagement.issueStatus.${category}`)}
                 </h2>
@@ -325,7 +353,8 @@ export function RemoteTaskBoard({
         /* 直接任务区（设计 §7.2）：6 列下方独立分区，仅非空时展示——沿用 task 卡片动作
            （执行 / 移出 / 回看），无 issue 关联故无 rerun。 */
         <section className="flex shrink-0 flex-col gap-2">
-          <header className="flex items-center justify-between gap-2 px-1">
+          {/* 与列头同款吸顶：滚到直接任务区时接棒固定（grid 区结束后才轮到本区，不与列头同屏碰撞）。 */}
+          <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 py-1">
             <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
               {t('remote.taskManagement.directTasks')}
             </h2>
@@ -389,6 +418,8 @@ function RemoteIssueCard({
   const primary = pickPrimaryTask(card);
   const executable = pickExecutableTask(card);
   const latestTerminal = pickLatestTerminalTask(card);
+  // 点击跳转目标（内网初测反馈）：优先 running 带链接（看现场），否则最新终态带链接（回看）。
+  const localRunTarget = pickLocalRunTarget(card);
   const canRerun = canRerunIssueCard(card) && latestTerminal !== null;
   const issueKind = visibleIssueKind(card.kind);
   const ready = executable !== null && isTaskReady(executable);
@@ -398,8 +429,9 @@ function RemoteIssueCard({
   const dpmsHint = t('remote.taskManagement.dpms.hint');
   const extraCount = Math.max(card.tasks.length - 1, 0);
 
-  // 卡片主体点击 → 回看卡内最新带本地链接的终态 run；无本地链接（纯 active / 他端完成）不绑点击。
-  const clickable = !!latestTerminal && !!latestTerminal.projectId && !!latestTerminal.localTaskId && !!latestTerminal.runId;
+  // 卡片主体点击 → 跳转本地 run：优先 running（看现场），否则最新终态（回看）；无本地链接
+  // （纯 queued / 他端执行且无终态链接）不绑点击。
+  const clickable = localRunTarget !== null;
 
   const titleTooltip = useTitleOverflowTooltip();
   const triggerEvents = titleTooltipTriggerEvents(titleTooltip);
@@ -504,12 +536,12 @@ function RemoteIssueCard({
           <div className="min-w-0 flex-1">
             <Tooltip open={titleTooltip.tooltipOpen} onOpenChange={titleTooltip.handleTooltipOpenChange}>
               <TooltipTrigger asChild>
-                {clickable && latestTerminal ? (
+                {clickable && localRunTarget ? (
                   <button
                     type="button"
                     className="block w-full cursor-pointer text-left"
                     onClick={() =>
-                      onSelectRun(latestTerminal.projectId!, latestTerminal.localTaskId!, latestTerminal.runId!)
+                      onSelectRun(localRunTarget.projectId!, localRunTarget.localTaskId!, localRunTarget.runId!)
                     }
                     {...triggerEvents}
                   >
@@ -532,7 +564,8 @@ function RemoteIssueCard({
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
             {executable && (
-              /* 执行入口：卡内首个 queued task（含未就绪 test——仅提醒不阻断，§12.42）。 */
+              /* 执行入口：卡内首个 queued task 且 issue 仍处 todo（含未就绪 test——仅提醒不
+                 阻断，§12.42；非待办卡不出入口，见 EXECUTABLE_ISSUE_CATEGORIES）。 */
               <Button
                 size="icon"
                 variant="ghost"
