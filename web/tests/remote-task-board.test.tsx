@@ -215,12 +215,17 @@ describe('card task pickers', () => {
     expect(pickPrimaryTask({ tasks: [first, second] })).toBe(first);
   });
 
-  it('pickExecutableTask returns the first queued task only', () => {
+  it('pickExecutableTask returns the first queued task and gates on running siblings', () => {
     expect(pickExecutableTask({ tasks: [] })).toBeNull();
     const running = task({ id: 'r', status: 'running' });
     const queued = task({ id: 'q', status: 'queued' });
     const queued2 = task({ id: 'q2', status: 'queued' });
-    expect(pickExecutableTask({ tasks: [running, queued, queued2] })).toBe(queued);
+    const done = task({ id: 'd', status: 'completed' });
+    expect(pickExecutableTask({ tasks: [queued, queued2] })).toBe(queued);
+    expect(pickExecutableTask({ tasks: [done, queued2] })).toBe(queued2);
+    // 含 running 的卡不出执行入口：multica 按 issue+agent 串行派发，第二任务发送时只会
+    // 撞服务端串行守卫——入口层直接不给（与注释契约一致）。
+    expect(pickExecutableTask({ tasks: [running, queued] })).toBeNull();
     expect(pickExecutableTask({ tasks: [running] })).toBeNull();
   });
 
@@ -352,13 +357,18 @@ describe('RemoteTaskBoard render', () => {
     expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.cancelTask"]')).toBeNull();
   });
 
-  it('renders a prepare button only for cards with a queued task and forwards onPrepare', async () => {
+  it('renders a prepare button only for queued cards without a running sibling and forwards onPrepare', async () => {
     const onPrepare = vi.fn();
     const { container } = await renderBoard({
       onPrepare,
       issues: [
         issueCard({ issueId: 'i-q', statusCategory: 'todo', tasks: [task({ id: 'q', status: 'queued' })] }),
         issueCard({ issueId: 'i-r', statusCategory: 'in_progress', tasks: [task({ id: 'r', status: 'running' })] }),
+        // running + queued 混合卡：同 issue 执行串行（multica 按 issue+agent 派发），不出执行入口。
+        issueCard({
+          issueId: 'i-mix', statusCategory: 'in_progress',
+          tasks: [task({ id: 'mr', status: 'running' }), task({ id: 'mq', status: 'queued' })],
+        }),
       ],
     });
     const prepareButtons = container.querySelectorAll('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]');

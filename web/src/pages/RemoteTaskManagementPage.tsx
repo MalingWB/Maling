@@ -25,7 +25,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Page, PageHeader } from '@/components/PageScaffold';
-import { RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
+import { RemoteTaskBoard, hasActiveTask } from '@/components/conversation/RemoteTaskBoard';
 import { MulticaAddWorkspaceDialog } from '@/components/conversation/MulticaAddWorkspaceDialog';
 import { MulticaConnectDialog } from '@/components/conversation/MulticaConnectDialog';
 import { MulticaConnectionSettingsDialog } from '@/components/conversation/MulticaConnectionSettingsDialog';
@@ -72,6 +72,9 @@ type IssueKindFilter = (typeof ISSUE_KIND_FILTERS)[number];
 /// 取衡（数据规模有界：pending 小 + active 小 + 终态历史 50/workspace + 1 次 batch）。
 const REMOTE_TASK_REFRESH_INTERVAL_MS = 30_000;
 
+/// 空间无移出记录时的稳定空集引用（memo deps 不因每次渲染的新 Set 失稳）。
+const EMPTY_REMOVED_IDS: ReadonlySet<string> = new Set();
+
 /// 纯函数：按类型过滤 issue 卡（接口层可单测）。`all` 原样返回；dev/test 仅保留
 /// `card.kind` 匹配的卡。未知/缺失 kind 只在「全部」出现——旧 server 不发类型字段时
 /// 所有卡都是 `null`，此时选开发/测试会把卡**全部过滤掉**（6 列皆空）。这是版本解耦下的
@@ -97,25 +100,28 @@ export function filterCardsBySearch(cards: RemoteIssueVm[], query: string): Remo
 }
 
 /// 纯函数：快照合并（设计 §3.5-4 同步失败保留语义）：新板到达时，本轮缺席（同步失败）
-/// 的 workspace 沿用上一轮成功快照——不降级、不淘汰、不跳列；返回 degraded = 是否发生
-/// 保留（前端据此显示「状态同步暂不可用」）。断开连接（connected=false）时整表替换
-/// （回连接入口，不保留旧板）。导出供单测固化合并不变量。
+/// 且**仍绑定**（`next.workspaces`，绑定集每轮从配置现读、恒新鲜）的 workspace 沿用上一轮
+/// 成功快照——不降级、不淘汰、不跳列；返回 retainedWorkspaceIds = 发生保留的空间 id 列表
+/// （提示「状态同步暂不可用」按选定空间消费，不做成全局标志）。已解绑/换址空间的旧板整表
+/// 退场：不复活、不标记保留——否则降级提示永远关不掉。断开连接（connected=false）时整表
+/// 替换（回连接入口，不保留旧板）。导出供单测固化合并不变量。
 export function mergeBoardSnapshot(
   previous: RemoteIssueBoardVm | null,
   next: RemoteIssueBoardVm,
-): { board: RemoteIssueBoardVm; degraded: boolean } {
+): { board: RemoteIssueBoardVm; retainedWorkspaceIds: string[] } {
   if (!next.connected) {
-    return { board: next, degraded: false };
+    return { board: next, retainedWorkspaceIds: [] };
   }
   const boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm> = { ...next.boardsByWorkspace };
-  let degraded = false;
+  const boundIds = new Set(next.workspaces.map((workspace) => workspace.id));
+  const retainedWorkspaceIds: string[] = [];
   for (const [workspaceId, prevBoard] of Object.entries(previous?.boardsByWorkspace ?? {})) {
-    if (!boardsByWorkspace[workspaceId]) {
+    if (boundIds.has(workspaceId) && !boardsByWorkspace[workspaceId]) {
       boardsByWorkspace[workspaceId] = prevBoard;
-      degraded = true;
+      retainedWorkspaceIds.push(workspaceId);
     }
   }
-  return { board: { ...next, boardsByWorkspace }, degraded };
+  return { board: { ...next, boardsByWorkspace }, retainedWorkspaceIds };
 }
 
 interface RemoteTaskManagementPageProps {
@@ -151,8 +157,10 @@ export function RemoteTaskManagementPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  // 本轮是否发生「同步失败保留快照」（设计 §3.5-4）：board 组件顶部渲染轻量提示。
-  const [syncDegraded, setSyncDegraded] = useState(false);
+  // 本轮发生「同步失败保留快照」的空间 id 集合（设计 §3.5-4）：提示按选定空间派生
+  // （`syncDegraded`，见 effectiveWorkspaceId 之后），不做全局标志——他空间保留快照不该
+  // 把当前新鲜视图误标为「暂不可用」。整轮 fetch 失败时所有已知空间都算保留。
+  const [retainedWorkspaceIds, setRetainedWorkspaceIds] = useState<ReadonlySet<string>>(new Set());
   // 连接弹窗（M5-ay）：null=关闭；'connect'=连接按钮入口（纯确认后连接）；'settings'=设置
   // icon 入口（地址设置，只保存不连接）。两弹窗互斥单飞行（同一时刻至多一个连接流程）。
   const [connectionDialog, setConnectionDialog] = useState<'connect' | 'settings' | null>(null);
@@ -166,11 +174,12 @@ export function RemoteTaskManagementPage({
   const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
   const [pendingRemoveWorkspace, setPendingRemoveWorkspace] = useState<MulticaWorkspaceRefVm | null>(null);
-  // 「移出列表」的视图隐藏层（issue id / direct task id）：全终态卡移出时已真删除本地历史
-  // （见 handleRemoveCard）——此集合只为删除到下一次 fetch 之间提供即时移除；含 active 卡
-  // 与 pending/running 行每次从服务端/内存重建，视图过滤即全部语义。任何一次成功 re-fetch
-  // 都清空此集合。瞬时 UI 状态，不持久化（ui-interaction §7）。
-  const [removedIds, setRemovedIds] = useState<ReadonlySet<string>>(new Set());
+  // 「移出列表」的视图隐藏层，按 workspace 分桶（issue id / direct task id）：全终态卡移出时
+  // 已真删除本地历史（见 handleRemoveCard）——此集合只为删除到下一次 fetch 之间提供即时移除；
+  // 含 active 卡与 pending/running 行每次从服务端/内存重建，视图过滤即全部语义。「刷新即恢复」
+  // 按空间生效：仅本轮出新鲜板的空间清空其隐藏集——保留旧快照的空间数据未更新，被移出的卡
+  // 不从旧快照复活（否则读作「移出不生效」）。瞬时 UI 状态，不持久化（ui-interaction §7）。
+  const [removedByWorkspace, setRemovedByWorkspace] = useState<Record<string, ReadonlySet<string>>>({});
   const mountRef = useRef(true);
   // single-flight 刷新（设计 §7.3）：in-flight + pending 合并 + generation 拒绝迟到响应。
   const refreshGenerationRef = useRef(0);
@@ -193,15 +202,26 @@ export function RemoteTaskManagementPage({
         if (!mountRef.current || generation !== refreshGenerationRef.current) return;
         const merged = mergeBoardSnapshot(vmRef.current, next);
         setVm(merged.board);
-        setSyncDegraded(merged.degraded);
-        // 新数据到达 = 一次「刷新」：视图级移出全部恢复（刷新即恢复语义）。
-        setRemovedIds(new Set());
+        setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
+        // 本轮出新鲜板的空间：视图级移出恢复（「刷新即恢复」按空间生效；保留快照的空间
+        // 数据未更新，隐藏集保留，被移出的卡不从旧快照复活）。
+        setRemovedByWorkspace((prev) => {
+          let changed = false;
+          const nextMap = { ...prev };
+          for (const workspaceId of Object.keys(next.boardsByWorkspace)) {
+            if (nextMap[workspaceId]) {
+              delete nextMap[workspaceId];
+              changed = true;
+            }
+          }
+          return changed ? nextMap : prev;
+        });
       })
       .catch((err) => {
         if (!mountRef.current || generation !== refreshGenerationRef.current) return;
         if (vmRef.current) {
-          // 已有成功快照：保留快照 + 降级提示（不弹错误、不清板）。
-          setSyncDegraded(true);
+          // 已有成功快照：全部已知空间沿用快照（按保留语义提示，不弹错误、不清板）。
+          setRetainedWorkspaceIds(new Set(Object.keys(vmRef.current.boardsByWorkspace)));
         } else {
           // 冷启动即失败：不出半成品看板，显示错误 + 重试入口。
           setError(displayAppError(t, err));
@@ -295,6 +315,10 @@ export function RemoteTaskManagementPage({
   const workspaceBoard = vm?.boardsByWorkspace[effectiveWorkspaceId] ?? null;
   // 选定空间从未成功同步（本轮缺席且无上一轮快照）→ 同步降级态（提示 + 重试）。
   const boardMissing = connected && hasWorkspaces && vm !== null && !workspaceBoard;
+  // 「状态同步暂不可用」跟随选定空间（设计 §7.3「板面保留上一轮」）：本轮保留快照的正是
+  // 用户看着的板才提示；他空间保留不污染当前新鲜视图。切换空间即时重算（派生态）。
+  const syncDegraded = retainedWorkspaceIds.has(effectiveWorkspaceId);
+  const removedIds = removedByWorkspace[effectiveWorkspaceId] ?? EMPTY_REMOVED_IDS;
   // 投影 = 类型过滤 ∩ 检索过滤 ∩ 未移出：三级都是纯客户端过滤，不触碰数据源。
   const selectedIssues = useMemo(() => {
     const cards = workspaceBoard?.issues ?? [];
@@ -364,28 +388,26 @@ export function RemoteTaskManagementPage({
   // issue 卡「移出列表」，按卡内构成分派（设计 §7.2 移出语义）：
   // - 全终态卡：删除该 issue 下全部本地终态历史（真删除，刷新不复活）——逐条调
   //   removeRemoteCompletedTask（幂等：他端完成的终态行本地无历史时不报错）。
-  // - 含 active task 卡：每次 re-fetch 从服务端/内存重建——纯视图过滤即全部语义。
+  // - 含 active task 卡（含 active+终态混合卡）：仅当前视图隐藏（刷新恢复）——本地终态
+  //   历史保留（回看/徽标不丢），卡随 active 行每次从服务端/内存重建，视图过滤即全部语义。
   async function handleRemoveCard(card: RemoteIssueVm) {
     if (readOnly) return;
-    const terminalTasks = card.tasks.filter(
-      (task) => task.status === 'completed' || task.status === 'failed',
-    );
-    if (terminalTasks.length > 0) {
-      setBusyKey(card.issueId);
-      setError(null);
-      try {
-        for (const task of terminalTasks) {
-          await removeRemoteCompletedTask(task.id);
-        }
-        markRemovedFromView(card.issueId);
-      } catch (err) {
-        setError(displayAppError(t, err));
-      } finally {
-        setBusyKey(null);
-      }
+    if (hasActiveTask(card)) {
+      markRemovedFromView(effectiveWorkspaceId, card.issueId);
       return;
     }
-    markRemovedFromView(card.issueId);
+    setBusyKey(card.issueId);
+    setError(null);
+    try {
+      for (const task of card.tasks) {
+        await removeRemoteCompletedTask(task.id);
+      }
+      markRemovedFromView(effectiveWorkspaceId, card.issueId);
+    } catch (err) {
+      setError(displayAppError(t, err));
+    } finally {
+      setBusyKey(null);
+    }
   }
 
   // 直接任务移出（原语义）：终态行真删除本地历史；active 行纯视图过滤。
@@ -397,7 +419,7 @@ export function RemoteTaskManagementPage({
       setError(null);
       try {
         await removeRemoteCompletedTask(task.id);
-        markRemovedFromView(task.id);
+        markRemovedFromView(effectiveWorkspaceId, task.id);
       } catch (err) {
         setError(displayAppError(t, err));
       } finally {
@@ -405,15 +427,17 @@ export function RemoteTaskManagementPage({
       }
       return;
     }
-    markRemovedFromView(task.id);
+    markRemovedFromView(effectiveWorkspaceId, task.id);
   }
 
-  function markRemovedFromView(id: string) {
-    setRemovedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
+  function markRemovedFromView(workspaceId: string, id: string) {
+    if (!workspaceId) return;
+    setRemovedByWorkspace((prev) => {
+      const current = prev[workspaceId];
+      if (current?.has(id)) return prev;
+      const nextSet = new Set(current ?? []);
+      nextSet.add(id);
+      return { ...prev, [workspaceId]: nextSet };
     });
   }
 

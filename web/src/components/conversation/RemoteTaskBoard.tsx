@@ -96,8 +96,10 @@ export function pickPrimaryTask(card: Pick<RemoteIssueVm, 'tasks'>): RemoteTaskV
 }
 
 /// 纯函数：卡内首个 queued task（执行入口目标）。含 running 的卡不出执行入口——
-/// 同一 issue 的执行串行（multica 按 issue+agent 串行派发）。导出供单测固化。
+/// 同一 issue 的执行串行（multica 按 issue+agent 串行派发，claim 端有 NOT EXISTS 守卫，
+/// 第二任务发送时只会被拒）。导出供单测固化。
 export function pickExecutableTask(card: Pick<RemoteIssueVm, 'tasks'>): RemoteTaskVm | null {
+  if (card.tasks.some((task) => task.status === 'running')) return null;
   return card.tasks.find((task) => task.status === 'queued') ?? null;
 }
 

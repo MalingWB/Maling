@@ -104,7 +104,9 @@ vi.mock('@/components/ui/tooltip', () => ({
 
 // Board 桩：渲染收到的 issue 卡/直接任务 + prepare/rerun/remove/open 触发按钮 + 降级提示，
 // 把容器逻辑与看板内部解耦（分桶/门控在看板组件单测固化；桩里按原始数据恒暴露入口）。
-vi.mock('@/components/conversation/RemoteTaskBoard', () => ({
+// 纯函数（hasActiveTask 等）用原模块实现——容器分支判定消费的是真实契约。
+vi.mock('@/components/conversation/RemoteTaskBoard', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/conversation/RemoteTaskBoard')>()),
   RemoteTaskBoard: ({ issues, directTasks, busyKey, syncDegraded, onPrepare, onRerun, onRemoveCard, onRemoveDirectTask, onSelectRun }: {
     issues: { issueId: string; title: string; tasks: { id: string; status: string; projectId?: string | null; localTaskId?: string | null; runId?: string | null }[] }[];
     directTasks: { id: string; title: string; status: string; projectId?: string | null; localTaskId?: string | null; runId?: string | null }[];
@@ -897,6 +899,81 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(container.querySelector('[data-testid="issue-i-q"]')).toBeTruthy();
   });
 
+  // 移出混合卡（active + 终态，设计 §7.2「含 active task → 仅当前视图隐藏」）：不删任何
+  // 本地终态历史（终态行的回看/徽标保留），卡片纯视图过滤消失。
+  it('removes a mixed card (active + terminal) as pure view filtering without deleting history', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: {
+        'ws-004': boardOf([issueCard({
+          issueId: 'i-mix',
+          statusCategory: 'in_progress',
+          tasks: [task({ id: 'rt-run', status: 'running' }), task({ id: 'rt-done', status: 'completed' })],
+        })]),
+      },
+    }));
+    const { container } = await renderPage();
+
+    await act(async () => {
+      (container.querySelector('[data-testid="issue-i-mix"] button[aria-label="conversation.sidebar.remoteTasks.removeTask"]') as HTMLButtonElement).click();
+    });
+    await act(async () => { await flushAsync(); });
+
+    expect(mocks.removeRemoteCompletedTask).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="issue-i-mix"]')).toBeNull();
+  });
+
+  // 降级轮的移出集合按工作空间生效：选定空间本轮保留旧快照（无新鲜数据）时，被移出的卡
+  // 不从旧快照复活；下一轮新鲜数据到达才恢复。降级提示跟随选定空间（保留即提示）。
+  it('keeps view-removed cards hidden while the selected workspace retains a stale snapshot', async () => {
+    const freshBoard = boardOf([issueCard({ issueId: 'i-q', statusCategory: 'todo', tasks: [task({ id: 'rt-q', status: 'queued' })] })]);
+    const fresh = baseVm({
+      workspaces: [ws004, ws005],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: { 'ws-004': freshBoard, 'ws-005': boardOf([issueCard({ issueId: 'i-5' })]) },
+    });
+    // ws-004 本轮同步失败（板缺席、仍绑定）；ws-005 新鲜——fetch 整体成功。
+    const ws004Retained = baseVm({
+      workspaces: [ws004, ws005],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: { 'ws-005': boardOf([issueCard({ issueId: 'i-5' })]) },
+    });
+    getRemoteIssueBoard.mockResolvedValueOnce(fresh).mockResolvedValueOnce(ws004Retained);
+    const { container } = await renderPage();
+
+    const removeCard = async () => {
+      await act(async () => {
+        (container.querySelector('[data-testid="issue-i-q"] button[aria-label="conversation.sidebar.remoteTasks.removeTask"]') as HTMLButtonElement).click();
+      });
+      await act(async () => { await flushAsync(); });
+    };
+    await removeCard();
+    expect(container.querySelector('[data-testid="issue-i-q"]')).toBeNull();
+
+    // 刷新 → ws-004 保留旧快照（无新鲜数据）：卡保持隐藏，且当前视图提示「状态同步暂不可用」。
+    const refreshBtn = container.querySelector('button[aria-label="common.refresh"]') as HTMLButtonElement;
+    await act(async () => { refreshBtn.click(); });
+    await act(async () => { await flushAsync(); });
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-testid="issue-i-q"]')).toBeNull();
+    expect(container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeTruthy();
+  });
+
+  // 降级提示跟随选定工作空间（设计 §7.3「板面保留上一轮」）：他空间保留快照不出现在
+  // 当前新鲜视图的板面上——全局降级会把健康板误标为暂不可用。
+  it('scopes the sync-degraded notice to the selected workspace', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004, ws005],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: { 'ws-004': boardOf([issueCard({ issueId: 'i-4' })]) },
+    }));
+    const { container } = await renderPage();
+
+    expect(container.querySelector('[data-testid="issue-i-4"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeNull();
+  });
+
   // 移出直接任务（原语义）：终态行真删本地历史；无 rerun 入口。
   it('removes a terminal direct task by deleting its local history entry', async () => {
     mocks.removeRemoteCompletedTask.mockResolvedValue(undefined);
@@ -930,48 +1007,60 @@ describe('RemoteTaskManagementPage (container)', () => {
 describe('mergeBoardSnapshot', () => {
   const boardA = boardOf([issueCard({ issueId: 'i-a' })]);
   const boardB = boardOf([issueCard({ issueId: 'i-b' })]);
+  const ws1 = { id: 'ws-1', name: '1', slug: 'ws-1', provider: 'claude-acp' };
+  const ws2 = { id: 'ws-2', name: '2', slug: 'ws-2', provider: 'claude-acp' };
 
-  it('returns the next board unchanged when every previous workspace is still present (no degradation)', () => {
-    const previous = baseVm({ boardsByWorkspace: { 'ws-1': boardA } });
-    const next = baseVm({ boardsByWorkspace: { 'ws-1': boardB } });
+  it('returns the next board unchanged when every previous workspace is still present (no retention)', () => {
+    const previous = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardA } });
+    const next = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardB } });
     const merged = mergeBoardSnapshot(previous, next);
-    expect(merged.degraded).toBe(false);
+    expect(merged.retainedWorkspaceIds).toEqual([]);
     expect(merged.board.boardsByWorkspace['ws-1']).toBe(boardB);
     expect(Object.keys(merged.board.boardsByWorkspace)).toEqual(['ws-1']);
   });
 
-  it('retains the previous snapshot for workspaces absent from the next board and flags degradation', () => {
+  it('retains the previous snapshot for still-bound workspaces absent from the next board', () => {
     const boardC = boardOf([issueCard({ issueId: 'i-c' })]);
-    const previous = baseVm({ boardsByWorkspace: { 'ws-1': boardA, 'ws-2': boardC } });
-    const next = baseVm({ boardsByWorkspace: { 'ws-1': boardB } });
+    const previous = baseVm({ workspaces: [ws1, ws2], boardsByWorkspace: { 'ws-1': boardA, 'ws-2': boardC } });
+    const next = baseVm({ workspaces: [ws1, ws2], boardsByWorkspace: { 'ws-1': boardB } });
     const merged = mergeBoardSnapshot(previous, next);
-    expect(merged.degraded).toBe(true);
+    expect(merged.retainedWorkspaceIds).toEqual(['ws-2']);
     // 出席空间整表替换（新数据），缺席空间保留上一轮成功快照（不降级、不淘汰）。
     expect(merged.board.boardsByWorkspace['ws-1']).toBe(boardB);
     expect(merged.board.boardsByWorkspace['ws-2']).toBe(boardC);
   });
 
-  it('replaces wholesale (no retention, no degradation) when the next board is disconnected', () => {
-    const previous = baseVm({ boardsByWorkspace: { 'ws-1': boardA } });
-    const next = baseVm({ connected: false, boardsByWorkspace: {} });
+  it('drops (not retains) boards of workspaces unbound since the previous round', () => {
+    // 解绑/换址后的旧板整表退场：不复活、不标记保留——否则降级提示永远关不掉。
+    const previous = baseVm({ workspaces: [ws1, ws2], boardsByWorkspace: { 'ws-1': boardA, 'ws-2': boardB } });
+    const next = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardA } });
     const merged = mergeBoardSnapshot(previous, next);
-    expect(merged.degraded).toBe(false);
+    expect(merged.retainedWorkspaceIds).toEqual([]);
+    expect(merged.board.boardsByWorkspace['ws-2']).toBeUndefined();
+    expect(Object.keys(merged.board.boardsByWorkspace)).toEqual(['ws-1']);
+  });
+
+  it('replaces wholesale (no retention) when the next board is disconnected', () => {
+    const previous = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardA } });
+    const next = baseVm({ connected: false, workspaces: [ws1], boardsByWorkspace: {} });
+    const merged = mergeBoardSnapshot(previous, next);
+    expect(merged.retainedWorkspaceIds).toEqual([]);
     expect(merged.board).toBe(next);
   });
 
-  it('handles a null previous board (cold start) without degradation', () => {
-    const next = baseVm({ boardsByWorkspace: { 'ws-1': boardA } });
+  it('handles a null previous board (cold start) without retention', () => {
+    const next = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardA } });
     const merged = mergeBoardSnapshot(null, next);
-    expect(merged.degraded).toBe(false);
+    expect(merged.retainedWorkspaceIds).toEqual([]);
     expect(merged.board.boardsByWorkspace['ws-1']).toBe(boardA);
   });
 
   it('does not let a previous extra workspace leak into an unrelated next board', () => {
     // next 已含 ws-2：previous 的 ws-2 不覆盖 next 的新数据。
-    const previous = baseVm({ boardsByWorkspace: { 'ws-2': boardA } });
-    const next = baseVm({ boardsByWorkspace: { 'ws-2': boardB } });
+    const previous = baseVm({ workspaces: [ws2], boardsByWorkspace: { 'ws-2': boardA } });
+    const next = baseVm({ workspaces: [ws2], boardsByWorkspace: { 'ws-2': boardB } });
     const merged = mergeBoardSnapshot(previous, next);
-    expect(merged.degraded).toBe(false);
+    expect(merged.retainedWorkspaceIds).toEqual([]);
     expect(merged.board.boardsByWorkspace['ws-2']).toBe(boardB);
   });
 });

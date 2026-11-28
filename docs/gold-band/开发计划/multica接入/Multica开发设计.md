@@ -3491,6 +3491,21 @@ pub struct RemoteIssueVm {
 - Web vitest：M5-db 四套件 **87/87**（remote-task-board 37、remote-task-management-page、remote-task-board-title-tooltip、demo-management 合计 50）；全量 `web:test` 3667 通过 / 4 失败——4 个失败（conversation-composer-autosize / theme-preference-api / native-title-tooltip-contract / gold-themed-scrollbar）经 stash 对照确认**在未含本次改动的 HEAD 上同样失败**（分支既有）；acp-session-reentry 与 chat-container-scroll-input 仅在全量并发时偶发、隔离运行通过。
 - 浏览器实测（demo 构建深链 `#/remote-tasks`，验后已清理进程）：6 列渲染正确（待办池/待办/进行中/受阻/已完成/已取消）；demo 四卡按 queued→待办、running→进行中、failed→受阻、completed→已完成落列；queued 卡有【执行】、终态卡主体可点（回看 run）且带【重新执行】/【移出列表】（demo 只读体验禁用属预期）；**无任何取消入口**；标题搜索过滤、类型过滤（未分类卡被滤空）、手动刷新均正常；深色主题无冗余面板。内网真机联调（服务端聚合/回退/batch 字段）待 Multica 服务端上线后按 §9.3 验收。
 
+**评审整改（2026-11-28）**：独立代码评审 6 项发现，全部确认、按「先红后绿」修复（产品契约不变，均为实现向设计对齐）：
+
+1. 【重要】`mergeBoardSnapshot` 保留旧板未校验绑定集——已解绑工作空间的旧板被逐轮合并回来，「同步暂不可用」横幅常驻关不掉。修复：保留条件 = 上一轮有板 ∧ 仍在 `next.workspaces`（绑定集每轮现读），并返回 `retainedWorkspaceIds` 供提示派生。
+2. 【重要】混合卡（active + 终态）「移出」误走删除分支——终态本地历史被永久删除，违背设计 §7.2「含 active 仅视图隐藏、新数据到达恢复」。修复：分派条件从「有终态行」改为 `hasActiveTask(card)`。
+3. `pickExecutableTask` 补 running 门：卡内有 running 时不为 queued 任务出【执行】入口（multica claim 按 (issue, agent) NOT EXISTS 串行派发，重复入口必撞串行护栏）。
+4. 「同步暂不可用」提示按选定工作空间派生，不再因另一空间失败而误标健康板面。
+5. 视图移出集合按工作空间分桶；降级轮（选定空间沿用旧快照）不清该空间的移出集合——刚移出的卡不从旧快照复活。
+6. `board.rs` 时间戳裸字符串比较：server 行 Go RFC3339（`Z` 后缀）与本地终态行 chrono `to_rfc3339()`（`+00:00` 小数秒）同秒混源时字典序排错（卡片排序 + 标题回退）。修复：`parse_timestamp` 归一为 `DateTime<Utc>` 再比较，不可解析值不参与「最新」判定。
+
+整改验证（先红后绿）：
+
+- Web：10 个新失败测试先行确认红（混合卡移出不删历史、解绑空间板被丢弃而非保留、降级提示按选定空间、降级轮移出集合保留、running 门、`pickExecutableTask` 契约）→ 修复后 remote-task-board + remote-task-management-page **81/81 绿**，`tsc -p web/tsconfig.build.json` 零错误。
+- Rust：`timestamp_comparison_normalizes_server_and_local_formats` 先红（`title-t-server` ≠ `title-t-local`——字符串序把晚 0.5s 的本地行判旧）→ 解析归一后 `multica::board` **10/10**、全量 `multica::` **269 通过 / 0 失败**。
+- Clippy 勘误：上文「multica 零告警」系验收时 grep 反斜杠转义失效的**误报**。如实清点：multica 现存 20 条告警中仅 board.rs `unnecessary_sort_by` 1 条为 M5-db 引入（本次已改 `sort_by_key(Reverse(...))` 修复）；其余 19 条经父提交 fb68c4eef 逐条对照确认为分支更早存量（client.rs 一批为文档已声明的 v1 协议占位字段、`should_report_dpms_story` 等为测试专用消费），不属本次改动，留待单独决策清理。
+
 ---
 
 ## 附录 A：CLAUDE.md 合规自检

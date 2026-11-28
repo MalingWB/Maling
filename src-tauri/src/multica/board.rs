@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use tracing::warn;
 
 use crate::multica::client::TaskIssueStatus;
@@ -42,16 +43,25 @@ fn task_order_rank(status: &str) -> u8 {
     }
 }
 
+/// 时间戳统一解析成 `DateTime<Utc>` 再比较：server 行是 Go RFC3339（`Z` 后缀），本地终态行
+/// 是 chrono `to_rfc3339()`（`+00:00` 带小数秒），裸字符串字典序在同秒混源时会排错。
+fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
 /// 卡片排序键：`issue_updated_at` 优先，缺失回退卡内最新 task 活动时间（设计 §3.4）。
-fn card_sort_key(issue: &RemoteIssueVm) -> Option<String> {
+fn card_sort_key(issue: &RemoteIssueVm) -> Option<DateTime<Utc>> {
     issue
         .updated_at
-        .clone()
+        .as_deref()
+        .and_then(parse_timestamp)
         .or_else(|| {
             issue
                 .tasks
                 .iter()
-                .filter_map(|t| t.last_activity_at.clone())
+                .filter_map(|t| t.last_activity_at.as_deref().and_then(parse_timestamp))
                 .max()
         })
 }
@@ -152,9 +162,13 @@ pub(crate) fn build_issue_board(
             .map(str::to_string);
 
         // 标题回退链（设计 §3.4）：issue_title → 卡内最新 task title → issue_key → issue_id。
+        // 最新 task 按 `parse_timestamp` 归一比较；无法解析的时间戳不参与「最新」判定。
         let latest_task_title = ordered
             .iter()
-            .filter_map(|t| Some((t.last_activity_at.as_deref()?, t.title.as_str())))
+            .filter_map(|t| {
+                let at = parse_timestamp(t.last_activity_at.as_deref()?)?;
+                Some((at, t.title.as_str()))
+            })
             .max_by_key(|(at, _)| *at)
             .map(|(_, title)| title);
         let title = issue_title
@@ -185,7 +199,7 @@ pub(crate) fn build_issue_board(
     }
 
     // 卡片排序：updated_at 倒序（缺失回退 task 活动时间，仍缺失排末尾）。
-    issues.sort_by(|a, b| card_sort_key(b).cmp(&card_sort_key(a)));
+    issues.sort_by_key(|issue| std::cmp::Reverse(card_sort_key(issue)));
 
     Some(RemoteWorkspaceBoardVm {
         sync_complete: true,
@@ -346,6 +360,40 @@ mod tests {
         let board = build_issue_board(&tasks_a, &rows_a, true).unwrap();
         assert_eq!(board.issues.len(), 1);
         assert_eq!(board.issues[0].tasks[0].id, "t-a");
+    }
+
+    #[test]
+    fn timestamp_comparison_normalizes_server_and_local_formats() {
+        // 同秒混源：server 行是 Go RFC3339（`Z` 后缀），本地终态行是 chrono to_rfc3339()
+        // （`+00:00` + 小数秒）——字符串序里 `.`/`+` < `Z`，会把更晚的本地行排「更早」。
+        // 比较前必须解析为时刻：0.5s 后的本地行才是「最新」。
+        let mut t_server = task("t-server", Some("iss-1"), "completed");
+        t_server.last_activity_at = Some("2026-11-20T12:00:00Z".into());
+        let mut t_local = task("t-local", Some("iss-1"), "completed");
+        t_local.last_activity_at = Some("2026-11-20T12:00:00.500+00:00".into());
+        let rows = vec![row("t-server", "iss-1", "todo"), row("t-local", "iss-1", "todo")];
+        let board = build_issue_board(&[t_server.clone(), t_local.clone()], &rows, true).unwrap();
+        // 标题回退取「最新活动」的 task：本地行晚 0.5s → title-t-local。
+        assert_eq!(board.issues[0].title, "title-t-local");
+
+        // 卡片排序同理（issue_updated_at 缺失回退 task 活动时间）：晚 0.5s 的卡排前。
+        let mut a = task("t-a", Some("iss-a"), "queued");
+        a.last_activity_at = Some("2026-11-20T12:00:00Z".into());
+        let mut b = task("t-b", Some("iss-b"), "queued");
+        b.last_activity_at = Some("2026-11-20T12:00:00.500+00:00".into());
+        let rows2 = vec![row("t-a", "iss-a", "todo"), row("t-b", "iss-b", "todo")];
+        let board2 = build_issue_board(&[a, b], &rows2, true).unwrap();
+        let ids: Vec<&str> = board2.issues.iter().map(|c| c.issue_id.as_str()).collect();
+        assert_eq!(ids, vec!["iss-b", "iss-a"]);
+
+        // 脏数据（不可解析）不参与时刻比较：回退链继续用可解析的行。
+        let mut t_dirty = task("t-dirty", Some("iss-2"), "completed");
+        t_dirty.last_activity_at = Some("not-a-timestamp".into());
+        let mut t_ok = task("t-ok", Some("iss-2"), "completed");
+        t_ok.last_activity_at = Some("2026-11-20T12:00:00Z".into());
+        let rows3 = vec![row("t-dirty", "iss-2", "todo"), row("t-ok", "iss-2", "todo")];
+        let board3 = build_issue_board(&[t_dirty, t_ok], &rows3, true).unwrap();
+        assert_eq!(board3.issues[0].title, "title-t-ok");
     }
 
     #[test]
