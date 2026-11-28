@@ -87,7 +87,15 @@ describe('desktop entry routing', () => {
     expect(pathFromRoute('task-orchestration', taskListPage, pageWithUuid)).toBe(withUuid);
   });
 
-  it('keeps the project-level run mode route free of a run context', () => {
+  it.each(['auto', 'workflow'] as const)('opens the requested %s library tab with no project', (initialTab) => {
+    const path = `/chat/run-modes/${initialTab}`;
+    const page = { kind: 'run-mode-management', initialTab } as const;
+    expect(routeFromPath(path).conversationPage).toEqual(page);
+    expect(pathFromRoute('task-orchestration', taskListPage, page)).toBe(path);
+    expect(routeFromPath(`/chat/run-modes/templates/${initialTab}`).conversationPage).toEqual({ kind: 'run-mode-management', templateId: initialTab });
+  });
+
+  it('keeps the shared library route free of a run context', () => {
     expect(routeFromPath('/chat/run-modes').conversationPage).toEqual({ kind: 'run-mode-management' });
     expect(pathFromRoute('task-orchestration', taskListPage, { kind: 'run-mode-management' })).toBe('/chat/run-modes');
   });

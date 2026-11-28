@@ -3443,7 +3443,7 @@ function formatSchema(schema: unknown) {
   }
 }
 
-function normalizeWorkflowSchemas(workflow: WorkflowDsl): WorkflowDsl {
+export function normalizeWorkflowSchemas(workflow: WorkflowDsl): WorkflowDsl {
   const rawControl = workflow.control as WorkflowControlDsl & Record<string, unknown>;
   const control: WorkflowControlDsl = {};
   if (rawControl?.max_attempts != null) control.max_attempts = normalizeControlLimit(rawControl.max_attempts);

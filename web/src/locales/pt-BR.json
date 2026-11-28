@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "Descartar alterações",
     "taskOrchestration": "Tarefas",
     "agentManagement": "Agents",
     "knowledgeBase": "Base de conhecimento",
@@ -3364,6 +3365,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "Definir como padrão para novas conversas de um projeto…",
+    "applyTargetTitle": "Definir o padrão para novas conversas",
+    "applyTargetDescription": "Novas conversas no projeto selecionado usarão “{{mode}}” por padrão.",
+    "applyTargetDialogApply": "Definir como padrão",
+    "applyProjectDefaultSuccess": "Modo padrão do projeto atualizado",
+    "forgeTargetTitle": "Projeto da modificação conversacional",
+    "forgeTargetDescription": "Escolha o projeto onde “{{name}}” será modificado conversando.",
+    "forgeTargetDialogStart": "Iniciar modificação",
+    "discardDraftTitle": "Descartar alterações não salvas?",
+    "discardDraftDescription": "Ao mudar de seleção, você perderá as alterações não salvas.",
     "title": "Gerenciamento de modo de execução",
     "project": "Projeto",
     "autoSection": "Modo AUTO",

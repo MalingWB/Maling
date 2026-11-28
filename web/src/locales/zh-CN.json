@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "放弃修改",
     "taskOrchestration": "任务编排",
     "agentManagement": "Agent 管理",
     "knowledgeBase": "知识库",
@@ -3364,6 +3365,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "设为项目的新会话默认值…",
+    "applyTargetTitle": "设置新会话默认值",
+    "applyTargetDescription": "所选项目的新会话将默认使用「{{mode}}」。",
+    "applyTargetDialogApply": "设为默认值",
+    "applyProjectDefaultSuccess": "已更新此项目的默认模式",
+    "forgeTargetTitle": "发起对话式修改的项目",
+    "forgeTargetDescription": "选择在哪个项目中发起「{{name}}」的对话式修改。",
+    "forgeTargetDialogStart": "开始修改",
+    "discardDraftTitle": "放弃未保存的修改？",
+    "discardDraftDescription": "切换后，未保存的修改将丢失。",
     "title": "运行模式管理",
     "project": "项目",
     "autoSection": "AUTO模式",

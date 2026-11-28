@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "Descartar cambios",
     "taskOrchestration": "Tareas",
     "agentManagement": "Gestión de Agent",
     "knowledgeBase": "Base de conocimiento",
@@ -3364,6 +3365,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "Usar por defecto en los nuevos chats de un proyecto…",
+    "applyTargetTitle": "Configurar los nuevos chats",
+    "applyTargetDescription": "Los nuevos chats del proyecto seleccionado usarán «{{mode}}» por defecto.",
+    "applyTargetDialogApply": "Establecer por defecto",
+    "applyProjectDefaultSuccess": "Se actualizó el modo predeterminado del proyecto",
+    "forgeTargetTitle": "Proyecto de la modificación conversacional",
+    "forgeTargetDescription": "Elige el proyecto donde “{{name}}” se modificará conversando.",
+    "forgeTargetDialogStart": "Iniciar modificación",
+    "discardDraftTitle": "¿Descartar los cambios sin guardar?",
+    "discardDraftDescription": "Si cambias de selección, perderás los cambios sin guardar.",
     "title": "Gestión del modo de ejecución",
     "project": "Proyecto",
     "autoSection": "Modo AUTO",

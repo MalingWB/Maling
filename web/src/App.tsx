@@ -161,6 +161,7 @@ import {
   prioritizeConversationSidebarWorkspace,
   type ConversationSidebarWorkspaceRevealRequest,
 } from './components/conversation/ConversationSidebar';
+import { ProjectRunModeManagement } from './pages/ProjectRunModeManagement';
 import { RunModeManagementPage } from './pages/RunModeManagementPage';
 import { RemoteTaskManagementPage } from './pages/RemoteTaskManagementPage';
 import { ScheduledTaskManagementPage } from './pages/ScheduledTaskManagementPage';
@@ -1084,11 +1085,6 @@ export function App() {
     ? presentedConversationPage.projectId
     : effectiveWorkspaceId;
   const defaultProjectId = draftWorkspace?.projectId ?? 'default';
-  // 铸造入口解析挂靠项目时读取的“当前值”，与 composer 在首页使用的项目一致。事件回调的
-  // 闭包只捕获它创建那一帧的 render 变量——应用刚启动、侧边栏还没加载时 defaultProjectId
-  // 还是占位 'default'——所以回调里经 ref 取调用时的值。
-  const forgeAnchorProjectIdRef = useRef(defaultProjectId);
-  forgeAnchorProjectIdRef.current = draftConversationWorkspaceId ?? effectiveWorkspaceId;
   const workbenchProjectId = conversationSidebar.workspaces.find(
     (workspace) => workspace.workspacePath === bootstrap?.repoRoot,
   )?.projectId ?? defaultProjectId;
@@ -1154,25 +1150,22 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   }
   /// 对话式修改(方案 §5.9):既有模板反投影 → 预填修改引导,发送时后端以
   /// 反投影 Spec 作为会话初始存档基线(带既有角色身份,重编译不重复)。
-  const handleForgeTemplate = useCallback(async (templateId: string, templateName: string, saveAsCopy: boolean) => {
-    try {
-      const spec = await forgeFromWorkflow(templateId);
-      const stageCount = (spec.workflows ?? []).reduce((sum, wf) => sum + (wf.stages?.length ?? 0), 0);
-      // 挂靠项目在调用时解析（见 forgeAnchorProjectIdRef），与 composer 当前项目一致。
-      const anchorProjectId = activeWorkspaceIdRef.current ?? forgeAnchorProjectIdRef.current;
-      selectDraftConversationWorkspace(anchorProjectId);
-      composerDraftRef.current?.prefillForge(
-        t(saveAsCopy ? 'forge.modifyPrefill.builtinIntro' : 'forge.modifyPrefill.intro', { name: templateName, count: stageCount }),
-        {
-          sourceTemplateId: templateId,
-          sourceProjectId: anchorProjectId,
-          title: templateName,
-        },
-      );
-      onSelectConversation({ kind: 'conversation-home' });
-    } catch (err) {
-      setError(displayAppError(t, err));
-    }
+  const handleForgeTemplate = useCallback(async (templateId: string, templateName: string, saveAsCopy: boolean, anchorProjectId: string, isCurrent: () => boolean) => {
+    const spec = await forgeFromWorkflow(templateId);
+    const stageCount = (spec.workflows ?? []).reduce((sum, wf) => sum + (wf.stages?.length ?? 0), 0);
+    if (!isCurrent()) return;
+    const draft = composerDraftRef.current;
+    if (!draft || draft.occupied) throw new Error(t('acp.promptQueue.editDraftOccupied'));
+    selectDraftConversationWorkspace(anchorProjectId);
+    draft.prefillForge(
+      t(saveAsCopy ? 'forge.modifyPrefill.builtinIntro' : 'forge.modifyPrefill.intro', { name: templateName, count: stageCount }),
+      {
+        sourceTemplateId: templateId,
+        sourceProjectId: anchorProjectId,
+        title: templateName,
+      },
+    );
+    onSelectConversation({ kind: 'conversation-home' });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectDraftConversationWorkspace]);
   const [error, setError] = useState<string | null>(null);
@@ -1241,16 +1234,11 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return conversationRunModePersistence.waitFor(projectId)
       .then(() => getConversationRunMode(projectId))
       .then((mode) => {
+        if (requestId !== conversationRunModeRequestRef.current.get(projectId)) return undefined;
         const nextMode = conversationRunModeOrDefault(mode);
-        if (requestId === conversationRunModeRequestRef.current.get(projectId)) {
-          const nextModes = setConversationRunModeForWorkspace(
-            conversationRunModesRef.current,
-            projectId,
-            nextMode,
-          );
-          conversationRunModesRef.current = nextModes;
-          setConversationRunModesByWorkspace(nextModes);
-        }
+        const nextModes = setConversationRunModeForWorkspace(conversationRunModesRef.current, projectId, nextMode);
+        conversationRunModesRef.current = nextModes;
+        setConversationRunModesByWorkspace(nextModes);
         return nextMode;
       })
       .catch(() => undefined);
@@ -1684,9 +1672,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   }, [loadProfiles]);
 
   useEffect(() => {
-    if (!conversationShellReady || !defaultProjectId) return;
+    if (!conversationShellReady || !draftWorkspace?.projectId || conversationPage.kind === 'run-mode-management') return;
     void loadConversationRunMode(defaultProjectId);
-  }, [conversationShellReady, defaultProjectId, loadConversationRunMode]);
+  }, [conversationShellReady, draftWorkspace?.projectId, defaultProjectId, conversationPage.kind === 'run-mode-management', loadConversationRunMode]);
 
   // Load conversation run when navigating to a run page
   useEffect(() => {
@@ -2274,19 +2262,22 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     }
   };
 
-  const updateConversationRunMode = (mode: ConversationRunModeVm, projectId = defaultProjectId) => {
+  const updateConversationRunMode = (mode: ConversationRunModeVm, projectId = defaultProjectId, confirmSave = false) => {
     const requestVersion = (conversationRunModeRequestRef.current.get(projectId) ?? 0) + 1;
     conversationRunModeRequestRef.current.set(projectId, requestVersion);
     const currentMode = conversationRunModeForWorkspace(conversationRunModesRef.current, projectId);
     const nextMode = mergeConversationRunMode(currentMode, mode);
-    const nextModes = setConversationRunModeForWorkspace(
-      conversationRunModesRef.current,
-      projectId,
-      nextMode,
-    );
-    conversationRunModesRef.current = nextModes;
-    setConversationRunModesByWorkspace(nextModes);
-    return conversationRunModePersistence.enqueue(projectId, nextMode).catch(() => {});
+    const publishMode = () => {
+      if (conversationRunModeRequestRef.current.get(projectId) !== requestVersion) return;
+      const nextModes = setConversationRunModeForWorkspace(conversationRunModesRef.current, projectId, nextMode);
+      conversationRunModesRef.current = nextModes;
+      setConversationRunModesByWorkspace(nextModes);
+    };
+    const write = conversationRunModePersistence.enqueue(projectId, nextMode);
+    // Explicit management writes are only reflected after persistence succeeds.
+    if (confirmSave) return write.then(publishMode);
+    publishMode();
+    return write.catch(() => {});
   };
 
   const onStopRun = (taskId: string, runId: string) => {
@@ -3316,7 +3307,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
             scheduledTaskCreatedNotice.dismiss();
             onSelectConversation({ kind: 'scheduled-tasks' });
           }}
-          onOpenRunModeSettings={() => setConversationPage({ kind: 'run-mode-management' })}
+          onOpenRunModeSettings={(initialTab) => setConversationPage({ kind: 'run-mode-management', initialTab })}
           onWorkflowRepairTargetChange={setWorkflowRepairTarget}
           onScheduledModeExit={conversationPage.kind === 'scheduled-task-create'
             ? () => onSelectConversation({ kind: 'conversation-home' })
@@ -3370,33 +3361,17 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       return <ScheduledTaskDetailPage projectId={conversationPage.projectId} scheduledTaskId={conversationPage.scheduledTaskId} taskId={conversationPage.taskId} runId={conversationPage.runId} occurrenceId={conversationPage.occurrenceId} onBack={() => onSelectConversation({ kind: 'scheduled-tasks' })} onOpenOccurrence={onSelectConversation} />;
     }
     if (conversationPage.kind === 'run-mode-management') {
-      return (
-        <RunModeManagementPage
-          projectId={defaultProjectId}
-          workspaceName={defaultWorkspaceName}
-          workspaces={conversationSidebar.workspaces}
-          runMode={conversationRunMode}
-          agentRegistry={agentRegistry}
-          workflowTemplates={conversationWorkflowTemplates}
-          repairTarget={workflowRepairTarget}
-          openTemplateId={conversationPage.templateId}
-          onProjectChange={(projectId) => {
-            selectDraftConversationWorkspace(projectId);
-            void loadConversationRunMode(projectId);
-          }}
-          onSave={(mode) => updateConversationRunMode(mode, defaultProjectId)}
+      if (conversationPage.projectId && conversationPage.taskId && conversationPage.runId) return (
+        <RunModeManagementPage initialTab="auto" agentRegistry={agentRegistry} workflowTemplates={conversationWorkflowTemplates}
           onWorkflowTemplatesChange={setConversationWorkflowTemplates}
-          runContext={conversationPage.projectId && conversationPage.taskId && conversationPage.runId ? {
-            projectId: conversationPage.projectId,
-            taskId: conversationPage.taskId,
-            taskUuid: conversationPage.taskUuid || conversationPage.taskId,
-            runId: conversationPage.runId,
-          } : null}
-          onExecutionPlanSaved={() => {
-            if (conversationPage.projectId) void loadConversationRunMode(conversationPage.projectId);
-          }}
-          onForgeTemplate={handleForgeTemplate}
-        />
+          runContext={{ projectId: conversationPage.projectId, taskId: conversationPage.taskId, taskUuid: conversationPage.taskUuid || conversationPage.taskId, runId: conversationPage.runId }} />
+      );
+      return (
+        <ProjectRunModeManagement homeProjectId={defaultProjectId} workspaces={conversationSidebar.workspaces}
+          initialTab={conversationPage.initialTab} load={loadConversationRunMode}
+          save={(patch, id) => updateConversationRunMode(patch, id, true)} agentRegistry={agentRegistry}
+          workflowTemplates={conversationWorkflowTemplates} repairTarget={workflowRepairTarget} openTemplateId={conversationPage.templateId}
+          onWorkflowTemplatesChange={setConversationWorkflowTemplates} forge={handleForgeTemplate} />
       );
     }
     if (conversationPage.kind === 'remote-tasks') {
@@ -3605,7 +3580,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           scheduledTaskCreatedNotice.dismiss();
           onSelectConversation({ kind: 'scheduled-tasks' });
         }}
-        onOpenRunModeSettings={() => setConversationPage({ kind: 'run-mode-management' })}
+        onOpenRunModeSettings={(initialTab) => setConversationPage({ kind: 'run-mode-management', initialTab })}
         onWorkspaceChange={(projectId) => {
           selectDraftConversationWorkspace(projectId);
           void loadConversationRunMode(projectId);

@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "Discard changes",
     "taskOrchestration": "Task orchestration",
     "agentManagement": "Agents",
     "knowledgeBase": "Knowledge Base",
@@ -3364,6 +3365,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "Set as a project’s default for new chats…",
+    "applyTargetTitle": "Set the default for new chats",
+    "applyTargetDescription": "New chats in the selected project will use “{{mode}}” by default.",
+    "applyTargetDialogApply": "Set as default",
+    "applyProjectDefaultSuccess": "Project default updated",
+    "forgeTargetTitle": "Project for the conversational modification",
+    "forgeTargetDescription": "Choose the project where “{{name}}” is modified conversationally.",
+    "forgeTargetDialogStart": "Start modification",
+    "discardDraftTitle": "Discard unsaved changes?",
+    "discardDraftDescription": "Switching will discard your unsaved changes.",
     "title": "Run Mode Management",
     "project": "Project",
     "autoSection": "AUTO Mode",

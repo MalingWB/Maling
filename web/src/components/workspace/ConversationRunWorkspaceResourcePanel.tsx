@@ -274,8 +274,6 @@ export function confirmCloseConversationRunWorkspaceResource(
   return true;
 }
 
-const EMBEDDED_AUTO_RUN_MODE = { mode: 'auto' as const };
-
 function AutoConfigWorkspacePanel({
   resource,
   agentRegistry,
@@ -321,14 +319,9 @@ function AutoConfigWorkspacePanel({
   return (
     <RunModeManagementPage
       embedded
-      projectId={locator.projectId}
-      workspaceName=""
-      workspaces={[]}
-      runMode={EMBEDDED_AUTO_RUN_MODE}
+      initialTab="auto"
       agentRegistry={registry}
       workflowTemplates={templates}
-      onProjectChange={() => undefined}
-      onSave={() => undefined}
       onWorkflowTemplatesChange={(store) => {
         setTemplates(store);
         onTemplatesChangeRef.current?.(store);

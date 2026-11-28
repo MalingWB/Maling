@@ -38,7 +38,8 @@ it('edits a fork in the public template page, rejects invalid visible JSON, save
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', {configurable:true,get:() => 1200});
   const host = document.createElement('div'); document.body.append(host);
   const root = createRoot(host);
-  const open = async (templates: WorkflowTemplateStore, id: string) => act(async () => root.render(<TooltipProvider><RunModeManagementPage key={id} projectId="project" workspaceName="Fixture" workspaces={[]} runMode={{mode:'workflow',workflowTemplateId:id}} agentRegistry={null} workflowTemplates={templates} onProjectChange={() => {}} onSave={() => {}} /></TooltipProvider>));
+  const apply = vi.fn();
+  const open = async (templates: WorkflowTemplateStore, id: string) => act(async () => root.render(<TooltipProvider><RunModeManagementPage key={id} initialTab="workflow" openTemplateId={id} agentRegistry={null} workflowTemplates={templates} onRequestProjectDefault={apply} /></TooltipProvider>));
   const button = (text: string) => Array.from(host.querySelectorAll('button')).find(b => b.textContent === text)!;
   const click = (el: HTMLElement) => act(async () => el.click());
   const tab = (label: string) => act(async () => button(label).dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',bubbles:true})));
@@ -49,6 +50,17 @@ it('edits a fork in the public template page, rejects invalid visible JSON, save
   const json = () => host.querySelector('textarea')!;
   try {
     await open(store, 'fixture');
+    await tab('JSON');
+    const original = json().value;
+    const applyButton = host.querySelector<HTMLButtonElement>('[data-apply-project-default]')!;
+    await text(json(), '{'); // The invalid raw text has not published a definition to the page.
+    await click(applyButton);
+    expect(apply).not.toHaveBeenCalled();
+    expect(json().value).toBe('{');
+    await text(json(), original);
+    await click(applyButton);
+    expect(apply).toHaveBeenCalledWith({ mode: 'workflow', workflowTemplateId: template.id }, template.name);
+    await tab('workflowEditor.canvas');
     await click(button('workflowEditor.nodeLabels.start'));
     await click(button('workflowEditor.parallel.insert'));
     await click(button('workflowEditor.parallel.addStep'));

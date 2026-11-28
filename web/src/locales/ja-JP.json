@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "変更を破棄",
     "taskOrchestration": "タスク",
     "agentManagement": "Agent 管理",
     "knowledgeBase": "ナレッジベース",
@@ -3364,6 +3365,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "プロジェクトの新規チャットの既定に設定…",
+    "applyTargetTitle": "新規チャットの既定を設定",
+    "applyTargetDescription": "選択したプロジェクトの新規チャットでは、既定で「{{mode}}」を使用します。",
+    "applyTargetDialogApply": "既定に設定",
+    "applyProjectDefaultSuccess": "プロジェクトの既定モードを更新しました",
+    "forgeTargetTitle": "対話で修正するプロジェクト",
+    "forgeTargetDescription": "「{{name}}」を対話で修正するプロジェクトを選択してください。",
+    "forgeTargetDialogStart": "修正を開始",
+    "discardDraftTitle": "未保存の変更を破棄しますか？",
+    "discardDraftDescription": "切り替えると、未保存の変更が失われます。",
     "title": "実行モード管理",
     "project": "プロジェクト",
     "autoSection": "AUTO モード",

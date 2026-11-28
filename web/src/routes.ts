@@ -23,7 +23,13 @@ export function routeFromPath(pathname: string): AppRoute {
     if (segments[1] === 'agents') return { uiMode: 'conversation', module: 'agent-management', taskPage: taskListPage, conversationPage: { kind: 'agents' } };
     if (segments[1] === 'contexts') return { uiMode: 'conversation', module: 'knowledge-base', taskPage: taskListPage, conversationPage: { kind: 'contexts' } };
     if (segments[1] === 'forge-history') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'forge-history' } };
-    if (segments[1] === 'run-modes') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'run-mode-management', ...(segments[2] === 'templates' && segments[3] ? { templateId: segments[3] } : {}) } };
+    if (segments[1] === 'run-modes') {
+      const tab = segments[2];
+      const conversationPage: ConversationPage = { kind: 'run-mode-management' };
+      if (tab === 'templates' && segments[3]) conversationPage.templateId = segments[3];
+      else if (tab === 'auto' || tab === 'workflow') conversationPage.initialTab = tab;
+      return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage };
+    }
     if (segments[1] === 'remote-tasks') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'remote-tasks' } };
     if (segments[1] === 'scheduled-tasks') {
       if (segments[2] === 'new') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'scheduled-task-create' } };
@@ -101,7 +107,8 @@ export function pathFromRoute(module: PrimaryModule, taskPage: TaskPage, convers
         const base = `/chat/projects/${encodeURIComponent(conversationPage.projectId)}/tasks/${encodeURIComponent(conversationPage.taskId)}/runs/${encodeURIComponent(conversationPage.runId)}/mode`;
         return conversationPage.taskUuid ? `${base}/${encodeURIComponent(conversationPage.taskUuid)}` : base;
       }
-      return conversationPage.templateId ? `/chat/run-modes/templates/${encodeURIComponent(conversationPage.templateId)}` : '/chat/run-modes';
+      if (conversationPage.templateId) return `/chat/run-modes/templates/${encodeURIComponent(conversationPage.templateId)}`;
+      return conversationPage.initialTab ? `/chat/run-modes/${conversationPage.initialTab}` : '/chat/run-modes';
     }
     if (conversationPage.kind === 'remote-tasks') return '/chat/remote-tasks';
     if (conversationPage.kind === 'scheduled-tasks') return '/chat/scheduled-tasks';

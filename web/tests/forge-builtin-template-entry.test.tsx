@@ -19,9 +19,9 @@ it('starts a copy of a built-in workflow from the picker without enabling deleti
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   try {
-    await act(async () => root.render(<TooltipProvider><RunModeManagementPage projectId="workspace" workspaceName="Workspace" workspaces={[]}
-      runMode={{ mode: 'workflow', workflowTemplateId: source.id }} agentRegistry={null} workflowTemplates={store}
-      onProjectChange={() => {}} onSave={() => {}} onForgeTemplate={modify} /></TooltipProvider>));
+    await act(async () => root.render(<TooltipProvider><RunModeManagementPage initialTab="workflow" openTemplateId={source.id}
+      agentRegistry={null} workflowTemplates={store}
+      onForgeTemplate={modify} /></TooltipProvider>));
     const button = (label: string) => [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === label);
     await act(async () => button(i18n.t('taskList.create.workflowTemplate'))!.click());
     expect(button(i18n.t('taskList.create.defaultWorkflowReadonly'))?.disabled).toBe(true);

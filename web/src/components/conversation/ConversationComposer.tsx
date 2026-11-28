@@ -4,7 +4,7 @@ import { displayAppError } from '@/i18n';
 import { useComposerResize } from '@/hooks/use-composer-resize';
 import { ComposerResizeHandle } from '@/components/conversation/ComposerResizeHandle';
 import { Send, Paperclip, Workflow, Route, Bot, Folders, Plus, ChevronDown, Settings2, AlarmClock, X, Laptop, GitFork, Check, Loader2 } from 'lucide-react';
-import type { AgentRegistryVm, ConversationAutoConfigVm, ConversationCreateInput, ConversationDirectConfigVm, ConversationRunModeVm, ConversationWorkLocation, ConversationWorkspaceVm, ProfileVm, WorkflowRepairTarget, WorkflowTemplateStore } from '../../types';
+import type { AgentRegistryVm, ConversationAutoConfigVm, ConversationCreateInput, ConversationDirectConfigVm, ConversationRunModeVm, ConversationWorkLocation, ConversationWorkspaceVm, ProfileVm, RunModeManagementTab, WorkflowRepairTarget, WorkflowTemplateStore } from '../../types';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -88,7 +88,7 @@ interface ConversationComposerProps {
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
   onOpenScheduledTasks: () => void;
-  onOpenRunModeSettings: () => void;
+  onOpenRunModeSettings: (tab: RunModeManagementTab) => void;
   onWorkflowRepairTargetChange?: (target: WorkflowRepairTarget | null) => void;
   onWorkspaceChange: (projectId: string) => void;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;
@@ -570,6 +570,7 @@ export function ConversationComposer({
   const isAuto = runMode.mode === 'auto';
   const isDirect = runMode.mode === 'direct';
   const showRunModeManagement = canOpenRunModeManagement(runMode.mode);
+  const openRunModeSettings = () => onOpenRunModeSettings(isAuto ? 'auto' : 'workflow');
   const autoStrategy = runMode.autoConfig?.agentStrategy ?? 'fixed';
   const isDynamicAuto = autoStrategy === 'dynamic';
   // After a remote task is prefilled via "click to run", the draft carries a remote binding.
@@ -1450,7 +1451,7 @@ export function ConversationComposer({
           </Tabs>
 
           {showRunModeManagement ? (
-            <Button variant="ghost" size="sm" className="ml-auto h-7 gap-1 text-xs" onClick={onOpenRunModeSettings}>
+            <Button variant="ghost" size="sm" className="ml-auto h-7 gap-1 text-xs" onClick={openRunModeSettings}>
               <Workflow className="size-3" />
               {t('conversation.home.configureNow')}
             </Button>
@@ -1570,7 +1571,7 @@ export function ConversationComposer({
                     }}
                   />
                 ) : null}
-                <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={onOpenRunModeSettings}>
+                <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={openRunModeSettings}>
                   <Workflow className="size-3" />
                   {t('conversation.home.configureAuto')}
                 </Button>
@@ -1612,7 +1613,7 @@ export function ConversationComposer({
                 />
               </label>
             ) : null}
-            <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={onOpenRunModeSettings}>
+            <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={openRunModeSettings}>
               <Workflow className="size-3" />
               {t('conversation.home.configureWorkflow')}
             </Button>
@@ -1622,7 +1623,7 @@ export function ConversationComposer({
           <div className="flex items-start gap-3 whitespace-pre-wrap rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">
             <span className="min-w-0 flex-1">{runModeError}</span>
             {showRunModeManagement ? (
-              <Button variant="outline" size="sm" className="h-7 shrink-0 border-destructive/30 bg-background/40 px-2 text-xs text-destructive hover:text-destructive" onClick={onOpenRunModeSettings}>
+              <Button variant="outline" size="sm" className="h-7 shrink-0 border-destructive/30 bg-background/40 px-2 text-xs text-destructive hover:text-destructive" onClick={openRunModeSettings}>
                 <Workflow className="mr-1 size-3" />
                 {t('conversation.runtime.repairAction')}
               </Button>

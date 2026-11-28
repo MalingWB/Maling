@@ -4,7 +4,7 @@ import { CONVERSATION_HOME_COMPOSER_LAYOUT } from '@/lib/conversation-composer-l
 import type { ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
 import { cn } from '@/lib/utils';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
-import type { AgentRegistryVm, ConversationCreateInput, ConversationRunModeVm, ConversationWorkLocation, ConversationWorkspaceVm, ProfileVm, WorkflowRepairTarget, WorkflowTemplateStore, ScheduledScheduleInput } from '../types';
+import type { AgentRegistryVm, ConversationCreateInput, ConversationRunModeVm, ConversationWorkLocation, ConversationWorkspaceVm, ProfileVm, RunModeManagementTab, WorkflowRepairTarget, WorkflowTemplateStore, ScheduledScheduleInput } from '../types';
 
 interface ConversationHomePageProps {
   projectId: string;
@@ -26,7 +26,7 @@ interface ConversationHomePageProps {
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
   onOpenScheduledTasks: () => void;
-  onOpenRunModeSettings: () => void;
+  onOpenRunModeSettings: (tab: RunModeManagementTab) => void;
   onWorkflowRepairTargetChange?: (target: WorkflowRepairTarget | null) => void;
   onWorkspaceChange: (projectId: string) => void;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;

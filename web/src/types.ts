@@ -2621,6 +2621,8 @@ export type RoundSelection = RoundSelectionContext & (
 
 export type DesktopUiMode = 'conversation' | 'workbench';
 
+export type RunModeManagementTab = 'auto' | 'workflow';
+
 export type ConversationPage =
   | { kind: 'conversation-home' }
   | { kind: 'personal-analytics' }
@@ -2638,7 +2640,7 @@ export type ConversationPage =
       outerAttemptId?: string;
     }
   | { kind: 'forge-history' }
-  | { kind: 'run-mode-management'; templateId?: string; projectId?: string; taskId?: string; taskUuid?: string; runId?: string }
+  | { kind: 'run-mode-management'; initialTab?: RunModeManagementTab; templateId?: string; projectId?: string; taskId?: string; taskUuid?: string; runId?: string }
   | { kind: 'remote-tasks' }
   | { kind: 'agents' }
   | { kind: 'contexts' }

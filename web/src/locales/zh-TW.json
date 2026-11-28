@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "放棄變更",
     "taskOrchestration": "任務編排",
     "agentManagement": "Agent 管理",
     "knowledgeBase": "知識庫",
@@ -3364,6 +3365,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "設為專案的新對話預設值…",
+    "applyTargetTitle": "設定新對話預設值",
+    "applyTargetDescription": "所選專案的新對話將預設使用「{{mode}}」。",
+    "applyTargetDialogApply": "設為預設值",
+    "applyProjectDefaultSuccess": "已更新此專案的預設模式",
+    "forgeTargetTitle": "發起對話式修改的專案",
+    "forgeTargetDescription": "選擇要在哪個專案中發起「{{name}}」的對話式修改。",
+    "forgeTargetDialogStart": "開始修改",
+    "discardDraftTitle": "放棄未儲存的變更？",
+    "discardDraftDescription": "切換後，尚未儲存的變更將會遺失。",
     "title": "執行模式管理",
     "project": "專案",
     "autoSection": "AUTO模式",
