@@ -61,6 +61,8 @@ export function forgeErrorText(t: TFunction, error: ForgeErrorVm, spec: ForgeSpe
   switch (error.code) {
     case 'forge/invalid-task-locator':
     case 'forge/not-generation-task': return t('errors.conversation.task-not-found');
+    case 'forge/title-sync-pending': return t('forge.preview.titleSyncPending');
+    case 'forge/baseline-too-large': return t('forge.preview.baselineTooLarge');
     case 'forge/target-unavailable': return t('errors.forge.target-unavailable');
     case 'forge/source-session-unavailable': return t('errors.forge.source-session-unavailable');
     case 'forge/stale-message': return t('errors.forge.stale-message');

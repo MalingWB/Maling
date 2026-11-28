@@ -434,6 +434,47 @@ describe('ForgePreviewPanel', () => {
     expect(started).toHaveBeenCalledExactlyOnceWith(resource.projectId, 'trial-b');
   });
 
+  it('collects a sample requirement when the archived intent is blank before starting a trial', async () => {
+    // 真机评审回归：编辑既有模板进入生成会话后，反投影草稿的 intent 为空。试运行
+    // 按钮必须先向用户收集样例需求，空样例不发起任何任务创建。
+    const blankIntent = { ...converged, intent: '' };
+    forgeGetSpecMock.mockResolvedValue(blankIntent);
+    forgeCompileMock.mockResolvedValue(savedCreated);
+    forgeStartTrialMock.mockResolvedValue({ projectId: 'project-a', taskId: 'task-trial' });
+    const onTrialStarted = vi.fn();
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onTrialSessionStarted={onTrialStarted} />));
+    await until(() => button(host, '保存为工作流')?.disabled === false);
+    await act(async () => button(host, '保存为工作流')?.click());
+    await until(() => !!host.querySelector('[data-forge-saved]'));
+
+    await act(async () => button(host, '试运行第一步')?.click());
+    expect(forgeStartTrialMock).not.toHaveBeenCalled();
+    expect(onTrialStarted).not.toHaveBeenCalled();
+
+    const form = host.querySelector<HTMLFormElement>('[data-forge-trial-sample]');
+    expect(form).not.toBeNull();
+    expect([...host.querySelectorAll('button')].filter(b => b.textContent === '试运行第一步')).toHaveLength(1);
+    const input = form!.querySelector('input')!;
+    // 空白样例仍不发起：提交按钮禁用。
+    const submit = form!.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(submit.disabled).toBe(true);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '   ');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(submit.disabled).toBe(true);
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '合成交付样例');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => submit.click());
+    expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, '合成交付样例');
+    expect(onTrialStarted).toHaveBeenCalledWith('project-a', 'task-trial');
+    // 成功启动后表单收起，不再重复收集。
+    expect(host.querySelector('[data-forge-trial-sample]')).toBeNull();
+  });
+
   it('sends only the chosen recommendation and waits for the archived answer', async () => {
     const question = { question: '测试失败后去哪里？', recommendation: '回到开发' };
     forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, openQuestions: [question] });
@@ -736,6 +777,47 @@ describe('ForgePreviewPanel', () => {
       expect(submit).toHaveBeenCalledTimes(1);
       // 用户可以重新发起。
       await until(() => button(host, '保存为工作流')?.disabled === false);
+    });
+
+    it.each([['cancelled', '这一轮已取消'], ['failed', '这一轮生成失败']] as const)('explains a %s first turn without a repair or retry side effect', async (outcome, message) => {
+      forgeGetSpecMock.mockResolvedValue(null);
+      const submit = vi.fn();
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
+      await until(() => !!settledListener);
+      await act(async () => settledListener?.(settled(outcome, false)));
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain(message);
+      expect(submit).not.toHaveBeenCalled();
+      expect(forgeCompileMock).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes a rejected first delta from waiting and keeps the last blueprint on later failures', async () => {
+      forgeGetSpecMock.mockResolvedValue(null);
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+      await until(() => host.textContent?.includes('对话开始梳理流程') ?? false);
+      const failed = { ...settled('completed', false), error: { code: 'forge/invalid-spec', detail: 'invalid JSON' } };
+      await act(async () => settledListener?.(failed));
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('增量格式有误');
+      expect(host.textContent).not.toContain('对话开始梳理流程');
+      forgeGetSpecMock.mockResolvedValue(converged);
+      await act(async () => settledListener?.(settled('completed', true)));
+      const graph = host.querySelector('[data-forge-spec-graph]');
+      expect(graph).not.toBeNull();
+      expect(host.querySelector('[data-forge-delta-notice]')).toBeNull();
+      await act(async () => settledListener?.(failed));
+      expect(host.querySelector('[data-forge-spec-graph]')).toBe(graph);
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('增量格式有误');
+    });
+
+    it('keeps a committed blueprint visible when only the conversation title is stale', async () => {
+      forgeGetSpecMock.mockResolvedValue(converged);
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+      await until(() => !!settledListener);
+      await act(async () => settledListener?.({ ...settled('completed', true), error: { code: 'forge/title-sync-pending', detail: '' } }));
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('草稿已保存');
+      expect(host.querySelector('[data-forge-spec-graph]')).not.toBeNull();
+      expect(forgeCompileMock).not.toHaveBeenCalled();
+      await act(async () => settledListener?.(settled('completed', true)));
+      expect(host.querySelector('[data-forge-delta-notice]')).toBeNull();
     });
 
     it('surfaces an unapplied delta from an ordinary conversation turn', async () => {

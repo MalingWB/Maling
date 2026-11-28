@@ -66,6 +66,7 @@ fn runtime_prompt_context(
     attempt_id: &str,
 ) -> PromptRuntimeContext {
     PromptRuntimeContext {
+        project_root: app.paths.project_root().to_owned(),
         project_id: app.paths.project_id.clone(),
         task_id: task_id.to_string(),
         run_id: run_id.to_string(),
@@ -675,7 +676,7 @@ pub(crate) fn build_worker_invocation(
     let mut extra_hidden_sections = first_prompt_hidden_sections(app, task_id, session_mode);
     // Forge 铸造会话（RawAgent worker 节点）：当前基线 Spec 随**每条**消息注入。角色是会话内
     // 不变的 system prompt，只承载协议规则；逐轮变化的基线属 user prompt 区，不内联进角色。
-    extra_hidden_sections.extend(super::forge_service::forge_baseline_section(app, task_id));
+    extra_hidden_sections.extend(super::forge_service::forge_baseline_section(app, task_id)?);
     // M5-cg 产出侧门禁：completion-output 块的产出资格在装配时按节点身份判定（sink > 标记
     // 声明 > 禁止），判定数据 = 模型所见的同一份 goal / 角色正文 + 手头的工作流结构，零反查
     // （喂给模型的正文含标记 ⇔ 判定为 Staged）。经桌面壳解析器渲染按节点协议变体注入，仅
@@ -2481,8 +2482,11 @@ mod tests {
 
     #[test]
     fn forge_sessions_carry_the_baseline_spec_on_every_turn() {
-        use crate::app::forge_service::{FORGE_BASELINE_SECTION_TITLE, CreateForgeTaskInput};
-        use crate::forge::spec::{ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind, StageRole};
+        use crate::app::forge_service::{CreateForgeTaskInput, FORGE_BASELINE_SECTION_TITLE};
+        use crate::forge::spec::{
+            ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind,
+            StageRole,
+        };
 
         let temp = tempfile::tempdir().expect("tempdir");
         let repo_root =
@@ -2503,7 +2507,8 @@ mod tests {
                     role: StageRole::Dev,
                     role_definition: None,
                     profile_id: None,
-                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过 schema".into(),
+                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过 schema"
+                        .into(),
                     artifact: Some("result".to_string()),
                     output_kind: StageOutputKind::Json,
                     schema_hint: None,
@@ -2532,11 +2537,8 @@ mod tests {
         let mut ordinary_state = app.task_show(&with_baseline).expect("forge task state");
         ordinary_state.id = "task-ordinary".to_string();
         ordinary_state.origin = None;
-        crate::storage::write_json(
-            &app.paths.task_file(&ordinary_state.id),
-            &ordinary_state,
-        )
-        .unwrap();
+        crate::storage::write_json(&app.paths.task_file(&ordinary_state.id), &ordinary_state)
+            .unwrap();
         let ordinary = ordinary_state.id;
         for task_id in [&with_baseline, &without_baseline, &ordinary] {
             let run = run_state_for(task_id);
@@ -2581,7 +2583,7 @@ mod tests {
             assert_eq!(sections.len(), 1, "baseline missing on {mode:?}");
             let content = &sections[0].content;
             assert!(content.contains("当前基线 Spec"), "{content}");
-            assert!(content.contains("\"id\": \"s1\""), "{content}");
+            assert!(content.contains("\"id\":\"s1\""), "{content}");
             assert!(content.contains("<边界>不做部署"), "{content}");
         }
         // 尚无存档、非 Forge 任务：不注入。
@@ -2603,17 +2605,24 @@ mod tests {
     fn seed_started_attempt(app: &App, task_id: &str) {
         let workflow = attachment_test_workflow();
         std::fs::create_dir_all(app.paths.task_dir(task_id).as_std_path()).unwrap();
-        crate::storage::write_json(&app.paths.run_file(task_id, "run-001"), &run_state_for(task_id))
-            .unwrap();
-        crate::storage::write_json(&app.paths.workflow_snapshot_file(task_id, "run-001"), &workflow.raw)
-            .unwrap();
+        crate::storage::write_json(
+            &app.paths.run_file(task_id, "run-001"),
+            &run_state_for(task_id),
+        )
+        .unwrap();
+        crate::storage::write_json(
+            &app.paths.workflow_snapshot_file(task_id, "run-001"),
+            &workflow.raw,
+        )
+        .unwrap();
         crate::storage::write_json(
             &app.paths.round_file(task_id, "run-001", "round-001"),
             &attachment_test_round(),
         )
         .unwrap();
         crate::storage::write_json(
-            &app.paths.node_file(task_id, "run-001", "round-001", "dev", "attempt-001"),
+            &app.paths
+                .node_file(task_id, "run-001", "round-001", "dev", "attempt-001"),
             &NodeState {
                 version: VERSION.to_string(),
                 acp_storage_schema_version: crate::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION,
@@ -2668,7 +2677,8 @@ mod tests {
                     role: StageRole::Dev,
                     role_definition: None,
                     profile_id: None,
-                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过 schema".into(),
+                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过 schema"
+                        .into(),
                     artifact: Some("result".to_string()),
                     output_kind: StageOutputKind::Json,
                     schema_hint: None,
@@ -2722,10 +2732,41 @@ mod tests {
         assert!(prompt.contains("把第一阶段的边界改一下"));
         // 基线在追问里以隐藏区段送达：引导语 + 当前存档（含 stage id 与目标）。
         assert!(prompt.contains("当前基线 Spec"), "{prompt}");
-        assert!(prompt.contains("\"id\": \"s1\""), "{prompt}");
+        assert!(prompt.contains("\"id\":\"s1\""), "{prompt}");
         assert!(prompt.contains("<边界>不做部署"), "{prompt}");
         // 尚无存档的铸造会话、普通会话：不注入。
         assert!(!follow_up(&without_baseline).contains("当前基线 Spec"));
+        assert!(!follow_up(&ordinary_state.id).contains("当前基线 Spec"));
+
+        // A legacy oversized draft is still readable, but no follow-up may reach the
+        // model with a missing or truncated baseline. An ordinary task never uses it.
+        let archive = crate::forge::archive::spec_archive_path(&app.paths.task_dir(&with_baseline));
+        let mut large: serde_json::Value = crate::storage::read_json(&archive).unwrap();
+        large["intent"] = "x".repeat(128 * 1024).into();
+        crate::storage::write_json(&archive, &large).unwrap();
+        assert!(app.forge_spec(&with_baseline).unwrap().is_some());
+        let result = app.prepare_acp_prompt_for_attempt(
+            &with_baseline,
+            "run-001",
+            "round-001",
+            "dev",
+            "attempt-001",
+            "go".into(),
+            None,
+            None,
+        );
+        assert_eq!(
+            result
+                .err()
+                .unwrap()
+                .downcast_ref::<crate::forge::ForgeError>()
+                .unwrap()
+                .code(),
+            "forge/baseline-too-large"
+        );
+        let unrelated =
+            crate::forge::archive::spec_archive_path(&app.paths.task_dir(&ordinary_state.id));
+        crate::storage::write_json(&unrelated, &large).unwrap();
         assert!(!follow_up(&ordinary_state.id).contains("当前基线 Spec"));
     }
 

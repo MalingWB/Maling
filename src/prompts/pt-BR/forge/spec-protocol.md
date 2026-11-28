@@ -34,6 +34,8 @@ Regras de saída:
 }
 ```
 
+Para retirar partes de uma divisão do rascunho, use `{"removedWorkflowIds":["ID de workflow existente"]}` sem nome, workflow de destino ou alterações de etapas; intent e openQuestions também podem ser atualizados. Mantenha pelo menos um workflow. Os modelos da biblioteca não são excluídos. Para um único workflow, name e a combinação workflowId + workflowName definem o mesmo nome.
+
 4. Cada estágio em `stages` é o **estado novo completo** do estágio (não um patch de campos): ele se alinha por `id` a um estágio existente da "Linha de base atual do Spec" e o substitui por inteiro; estágio sem `id`, ou com `id` ausente da linha de base, é sempre novo e anexado — para modificar um estágio existente você deve levar o `id` dele; os estágios nunca se alinham por posição; Se a meta do editor não mudar, preserve `goal.original` literalmente. Para criar ou alterar uma meta, use as quatro chaves fixas do exemplo, com valores não vazios no idioma do usuário. Ao manter um estágio do editor sem papel, preserve `role: "unassigned"`; não use esse valor em novos estágios.
 5. **`onFailure`** (para onde o estágio vai quando falha) assume um destes valores:
    - `"retry"`: repetir o mesmo estágio (executá-lo de novo);

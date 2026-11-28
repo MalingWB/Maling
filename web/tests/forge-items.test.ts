@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import i18n from 'i18next';
-import { forgeItemKey, forgeItemsPrefillMarkdown, pluginForgeAssets, pluginForgeItems } from '@/lib/forge-items';
-import type { InstalledPluginVm, ForgeSourceItemVm, ForgeSourceSummaryVm } from '@/types';
+import { forgeItemKey, forgeItemsPrefillMarkdown, pluginForgeAssets, pluginForgeItems, pruneForgeSelection, profileForgeEntry, skillForgeEntry, pluginForgeEntry, type ForgeSelectionEntry } from '@/lib/forge-items';
+import type { InstalledPluginVm, ForgeSourceItemVm, ForgeSourceSummaryVm, ProfileVm, SkillMetaVm } from '@/types';
 
 const t = i18n.t.bind(i18n);
 
@@ -42,6 +42,58 @@ describe('forgeItemKey', () => {
     expect(forgeItemKey(skill)).not.toBe(forgeItemKey({ ...skill, assetId: 'fixture-other' }));
     expect(forgeItemKey(skill)).not.toBe(forgeItemKey({ ...skill, source: 'global' }));
     expect(forgeItemKey(skill)).not.toBe(forgeItemKey({ ...skill, catalog: 'plugin' }));
+  });
+});
+
+describe('pruneForgeSelection', () => {
+  const role = { id: 'role-1', scope: 'user' as const, name: 'Reviewer' } as const;
+  const profile: ProfileVm = { id: 'role-1', name: 'Reviewer', scope: 'user', isBuiltIn: false,
+    summary: '', content: '', dynamicTemplate: false, createdAt: '', updatedAt: '', path: '' };
+  const skill = (name: string): SkillMetaVm => ({ assetId: 'skill-a', name, source: 'global', description: '',
+    directoryPath: '/fixture', agentSource: '.maling', syncedAgentTypes: [], loadWarnings: [] });
+  const plugin = { pluginId: 'tools', providerId: 'workbuddy', source: 'global' as const, name: 'Tools', displayName: 'Tools' };
+  const pluginAsset = { assetId: 'command-a', name: 'Publish', kind: 'command' as const, importable: false };
+
+  it('refreshes display fields only inside the refreshed scope and keeps every other scope untouched', () => {
+    // 三类已选：role(改名前) + skill(将改名) + plugin(将失踪)。
+    const selected = new Map<string, ForgeSelectionEntry>([
+      ['profile:global:role-1', profileForgeEntry({ ...profile, name: 'Old Name' })],
+      ['skill:global:skill-a', skillForgeEntry(skill('Verify'), '.maling')],
+      ['plugin:global:command-a', pluginForgeEntry(plugin, pluginAsset)],
+    ]);
+    const roleEntry = selected.get('profile:global:role-1')!;
+    const skillEntry = selected.get('skill:global:skill-a')!;
+
+    // 只刷新 skill 域：改名后的列表。
+    const next = pruneForgeSelection(selected, item => item.catalog === 'skill', [skillForgeEntry(skill('Renamed'), '.maling')]);
+
+    // role 在刷新域外：原样保留且 identity 不变。
+    expect(next.get('profile:global:role-1')).toBe(roleEntry);
+    // skill 在域内且仍在清单：展示字段更新为新名。
+    expect(next.get('skill:global:skill-a')).toMatchObject({ name: 'Renamed' });
+    expect(next.get('skill:global:skill-a')).not.toBe(skillEntry);
+    // plugin 不属于 skill 域：即使本次清单没有它也原样保留。
+    expect(next.get('plugin:global:command-a')).toBeDefined();
+    expect([...next.keys()]).toEqual([...selected.keys()]);
+  });
+
+  it('removes an in-scope entry only when it disappears from that scope’s successful read', () => {
+    const selected = new Map<string, ForgeSelectionEntry>([
+      ['profile:global:role-1', profileForgeEntry(profile)],
+      ['skill:global:skill-a', skillForgeEntry(skill('Verify'))],
+    ]);
+    // 只刷新 role 域且清单为空：role 被移除，skill 原样保留。
+    const next = pruneForgeSelection(selected, item => item.catalog === 'profile', []);
+    expect([...next.keys()]).toEqual(['skill:global:skill-a']);
+    expect(next.get('skill:global:skill-a')).toBe(selected.get('skill:global:skill-a'));
+  });
+
+  it('keeps the same map identity when nothing changed', () => {
+    const selected = new Map<string, ForgeSelectionEntry>([
+      ['profile:global:role-1', profileForgeEntry(profile)],
+    ]);
+    const next = pruneForgeSelection(selected, item => item.catalog === 'profile', [profileForgeEntry(profile)]);
+    expect(next).toBe(selected);
   });
 });
 

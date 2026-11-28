@@ -176,7 +176,8 @@ pub async fn forge_save_spec(
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
         let (app, _project_id) = project_scoped_app(&context, &project_id)?;
-        app.save_forge_spec_for_instance(&task_id, &task_uuid, &spec).map_err(command_error)
+        app.save_forge_spec_for_instance(&task_id, &task_uuid, &spec)
+            .map_err(command_error)
     })
     .await
 }

@@ -12,7 +12,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
-import { forgeItemKey, pluginForgeItems } from '@/lib/forge-items';
+import { forgeItemKey, pluginForgeEntry, type ForgeSelectionEntry } from '@/lib/forge-items';
 import { RefreshSingleFlight } from '@/lib/refresh-single-flight';
 import type { AgentCatalogEntryVm, InstalledPluginVm, ForgeSourceItemVm, PluginImportBlockerVm } from '../types';
 
@@ -23,8 +23,8 @@ interface PluginForgeAssetsProps {
   catalog?: AgentCatalogEntryVm[];
   refreshToken: number;
   isItemSelected: (item: ForgeSourceItemVm) => boolean;
-  onToggleItem: (item: ForgeSourceItemVm) => void;
-  onItemsListed: (items: ForgeSourceItemVm[]) => void;
+  onToggleItem: (entry: ForgeSelectionEntry) => void;
+  onItemsListed: (entries: ForgeSelectionEntry[]) => void;
   onLoadingChange: (loading: boolean) => void;
   onImported: (result: ImportSelection) => void;
   canGenerate: boolean;
@@ -64,8 +64,9 @@ function ScopedInventory(props: PluginForgeAssetsProps) {
       .then((next) => {
         if (!active) return;
         setPlugins(next); setError('');
-        const items = next.flatMap(pluginForgeItems);
-        callbacks.current.onItemsListed(items);
+        // 清单条目带插件宿主展示名（同名素材跨插件可辨识），只来自已扫描的元数据。
+        const entries = next.flatMap(plugin => plugin.assets.map(asset => pluginForgeEntry(plugin, asset)));
+        callbacks.current.onItemsListed(entries);
         setSelection(old => {
           if (!old) return null;
           if (old.kind === 'forget') return next.some(p => p.pluginId === old.pluginId) ? old : null;
@@ -201,9 +202,9 @@ function PluginCard({ plugin, projectName, host, canGenerate, canImport, disable
     <CardContent className="border-t border-border/30 px-4 py-3">
       <p className="text-xs text-muted-foreground">{plugin.unavailable ? t('plugin.unavailable') : plugin.assets.length ? t('plugin.assetCount', { count: plugin.assets.length }) : t('contextManagement.skills.plugins.noAssets')}</p>
       <ul id={listId} className="divide-y divide-border/30">{(expanded ? plugin.assets : plugin.assets.slice(0, PREVIEW_ROWS)).map(({assetId, name, kind, description, importable, importBlocker}) => {
-        const item: ForgeSourceItemVm = { catalog: 'plugin', source: plugin.source, assetId };
-        return <li key={forgeItemKey(item)} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-2">
-          {canGenerate && <Checkbox disabled={disabled} checked={isSelected(item)} onCheckedChange={() => toggle(item)} aria-label={t('contextManagement.skills.forgeSelect', { name })} />}
+        const entry: ForgeSelectionEntry = pluginForgeEntry(plugin, { assetId, name, kind });
+        return <li key={forgeItemKey(entry.item)} className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-2">
+          {canGenerate && <Checkbox disabled={disabled} checked={isSelected(entry.item)} onCheckedChange={() => toggle(entry)} aria-label={t('contextManagement.skills.forgeSelect', { name })} />}
           <div className="min-w-[min(100%,6rem)] flex-1"><span className="break-all text-xs font-medium">{name}</span>
             <span className="ml-1.5 text-ui-micro text-muted-foreground">{t(`forge.itemsPrefill.kind.${kind}`)}</span>
             {description && <p className="line-clamp-2 break-words text-xs text-muted-foreground">{description}</p>}

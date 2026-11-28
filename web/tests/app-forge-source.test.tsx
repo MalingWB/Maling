@@ -80,7 +80,7 @@ it.each(['draft', 'direct', 'unavailable'] as const)('hands off mixed Role/Skill
   await select('Verify');
   await tab('Plugin');
   await select('Report');
-  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === i18n.t('contextManagement.skills.forgeAction',{ count:3 }))!.click());
+  await act(async () => [...host.querySelectorAll('header button')].find(b => b.textContent === i18n.t('forge.entry.action'))!.click());
   expect(digest).toHaveBeenCalledExactlyOnceWith('default', materialLocators);
   if (branch === 'unavailable') {
     expect(location.pathname).toBe('/chat/contexts');

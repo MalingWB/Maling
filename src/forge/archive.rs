@@ -7,7 +7,7 @@
 use crate::forge::spec::{ForgeError, ForgeSpec};
 use crate::forge::{FORGE_DIR_NAME, SPEC_ARCHIVE_FILE};
 use camino::Utf8Path;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(
@@ -96,6 +96,14 @@ pub(crate) struct ForgeDraft {
     #[serde(flatten)]
     pub spec: ForgeSpec,
     pub targets: BTreeMap<String, TemplateBinding>,
+    /// Locators of turns whose delta was successfully applied (see
+    /// [`crate::app::forge_service`]). A redelivered terminal hits this set and
+    /// replays the recorded outcome instead of merging the same delta twice.
+    /// Only applied turns are recorded; no-fence and failed turns change no
+    /// state and store nothing. One fixed-size locator key per turn, scoped to
+    /// this task's archive; never reply bodies or callbacks.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub settled_turns: BTreeSet<String>,
 }
 
 pub fn spec_archive_path(task_dir: &Utf8Path) -> camino::Utf8PathBuf {
@@ -111,8 +119,14 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                 #[serde(flatten)]
                 spec: ForgeSpec,
                 targets: Option<BTreeMap<String, TemplateBinding>>,
+                #[serde(default)]
+                settled_turns: BTreeSet<String>,
             }
-            let StoredDraft { mut spec, targets } = serde_json::from_slice(&data)?;
+            let StoredDraft {
+                mut spec,
+                targets,
+                settled_turns,
+            } = serde_json::from_slice(&data)?;
             let targets = match targets {
                 Some(targets) => targets,
                 None => {
@@ -137,7 +151,11 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
                     targets
                 }
             };
-            Ok(Some(ForgeDraft { spec, targets }))
+            Ok(Some(ForgeDraft {
+                spec,
+                targets,
+                settled_turns,
+            }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ForgeError::InvalidSpec {
@@ -147,6 +165,14 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
 }
 
 pub(crate) fn checkpoint(task_dir: &Utf8Path, draft: &mut ForgeDraft) -> Result<(), ForgeError> {
+    checkpoint_checked(task_dir, draft, |_| Ok(()))
+}
+
+pub(crate) fn checkpoint_checked(
+    task_dir: &Utf8Path,
+    draft: &mut ForgeDraft,
+    validate: impl FnOnce(&ForgeSpec) -> Result<(), ForgeError>,
+) -> Result<(), ForgeError> {
     for workflow in &draft.spec.workflows {
         workflow.validate_groups()?;
     }
@@ -158,6 +184,7 @@ pub(crate) fn checkpoint(task_dir: &Utf8Path, draft: &mut ForgeDraft) -> Result<
             .ok_or_else(|| ForgeError::InvalidSpec {
                 detail: "draft revision exhausted".into(),
             })?;
+    validate(&draft.spec)?;
     crate::storage::write_json(&spec_archive_path(task_dir), draft).map_err(|e| {
         ForgeError::InvalidSpec {
             detail: e.to_string(),
@@ -176,6 +203,7 @@ fn save_spec_archive(task_dir: &Utf8Path, spec: &ForgeSpec) -> Result<(), ForgeE
         &mut ForgeDraft {
             spec: spec.clone(),
             targets: Default::default(),
+            settled_turns: Default::default(),
         },
     )
 }

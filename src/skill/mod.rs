@@ -46,6 +46,38 @@ pub struct SkillContent {
     pub body: String,
 }
 
+/// Only the fields consumed by Forge; not an editable Skill document.
+pub(crate) struct ListedSkillMaterial {
+    pub name: String,
+    pub description: String,
+    pub agent_source: String,
+    pub body: String,
+}
+
+impl ListedSkillMaterial {
+    fn read(
+        path: &Utf8Path,
+        default_name: &str,
+        agent_source: &str,
+        body_char_limit: usize,
+    ) -> Result<Self> {
+        let mut reader = std::io::BufReader::with_capacity(1024, fs::File::open(path)?);
+        let mut fields = crate::frontmatter::read_material_header(&mut reader)?.unwrap_or_default();
+        Ok(Self {
+            name: fields
+                .remove("name")
+                .map_or_else(|| default_name.to_owned(), |name| name.trim().to_owned()),
+            description: fields
+                .remove("description")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            agent_source: agent_source.to_owned(),
+            body: crate::frontmatter::read_material_body(reader, body_char_limit)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SkillWriteResult {
     pub directory_path: Utf8PathBuf,
@@ -251,7 +283,8 @@ impl SkillManager {
         &self,
         source: SkillSource,
         ids: &BTreeSet<&str>,
-    ) -> BTreeMap<String, SkillContent> {
+        body_char_limit: usize,
+    ) -> BTreeMap<String, ListedSkillMaterial> {
         let mut found = BTreeMap::new();
         if ids.is_empty() {
             return found;
@@ -304,9 +337,12 @@ impl SkillManager {
                 let Some(file) = listed_skill_document(&root, path) else {
                     continue;
                 };
-                if let Ok(content) =
-                    self.read_at_path(&file, entry.file_name(), source, &dir.dir_name)
-                {
+                if let Ok(content) = ListedSkillMaterial::read(
+                    &file,
+                    entry.file_name(),
+                    &dir.dir_name,
+                    body_char_limit,
+                ) {
                     found.insert(id, content);
                 }
             }
@@ -1111,11 +1147,21 @@ pub(crate) fn scan_skills_dir(
     let mut skills = Vec::new();
     let code_mode = source == SkillSource::Project && agent_source == ".codebuddy";
     let verified_root = if code_mode {
-        let Some(project) = dir.parent().and_then(Utf8Path::parent).and_then(|p| p.canonicalize_utf8().ok()) else {return skills;};
+        let Some(project) = dir
+            .parent()
+            .and_then(Utf8Path::parent)
+            .and_then(|p| p.canonicalize_utf8().ok())
+        else {
+            return skills;
+        };
         let expected = project.join(".codebuddy").join(SKILLS_DIR_NAME);
-        if !dir.canonicalize_utf8().is_ok_and(|root| root == expected) {return skills;}
+        if !dir.canonicalize_utf8().is_ok_and(|root| root == expected) {
+            return skills;
+        }
         Some(expected)
-    } else {None};
+    } else {
+        None
+    };
     let Ok(entries) = fs::read_dir(dir.as_std_path()) else {
         return skills;
     };
@@ -1132,11 +1178,24 @@ pub(crate) fn scan_skills_dir(
             continue;
         }
         let raw = if let Some(root) = &verified_root {
-            let Some(file) = Utf8Path::from_path(&path).and_then(|p| listed_skill_document(root, p)) else { continue; };
-            if !file.metadata().is_ok_and(|m| m.len() <= SKILL_BUNDLE_MAX_FILE_BYTES) {continue;}
+            let Some(file) =
+                Utf8Path::from_path(&path).and_then(|p| listed_skill_document(root, p))
+            else {
+                continue;
+            };
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.len() <= SKILL_BUNDLE_MAX_FILE_BYTES)
+            {
+                continue;
+            }
             fs::read_to_string(file)
-        } else {fs::read_to_string(&skill_md)};
-        let Ok(raw) = raw else {continue;};
+        } else {
+            fs::read_to_string(&skill_md)
+        };
+        let Ok(raw) = raw else {
+            continue;
+        };
         let name = path
             .file_name()
             .and_then(|item| item.to_str())
@@ -1146,7 +1205,7 @@ pub(crate) fn scan_skills_dir(
             Ok((mut meta, _)) => {
                 meta.work_buddy_code_mode_readable = code_mode;
                 skills.push(meta);
-            },
+            }
             Err(_) => continue,
         }
     }
@@ -1610,10 +1669,20 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
         tmp_skill_dir(temp.path().join(".codebuddy/skills").as_path(), "probe");
         tmp_skill_dir(temp.path().join(".gold-band/skills").as_path(), "probe");
-        let agents = BTreeMap::from([(agent_id("codebuddy-code"),catalog_agent_default_config("codebuddy-code").unwrap())]);
-        let rows = SkillManager::new(GoldBandPaths::new(root.clone()),agents).list_by_workspace(root.as_str()).unwrap();
+        let agents = BTreeMap::from([(
+            agent_id("codebuddy-code"),
+            catalog_agent_default_config("codebuddy-code").unwrap(),
+        )]);
+        let rows = SkillManager::new(GoldBandPaths::new(root.clone()), agents)
+            .list_by_workspace(root.as_str())
+            .unwrap();
         assert_eq!(rows.len(), 2);
-        for row in rows {assert_eq!(row.work_buddy_code_mode_readable, row.agent_source == ".codebuddy");}
+        for row in rows {
+            assert_eq!(
+                row.work_buddy_code_mode_readable,
+                row.agent_source == ".codebuddy"
+            );
+        }
     }
 
     #[test]

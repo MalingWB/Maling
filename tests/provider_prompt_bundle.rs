@@ -11,6 +11,7 @@ use gold_band::provider::{
 
 fn runtime_context() -> PromptRuntimeContext {
     PromptRuntimeContext {
+        project_root: Utf8PathBuf::from("/repo"),
         project_id: "D--Projects-code-ai-Gold-Band".to_string(),
         task_id: "task-001".to_string(),
         run_id: "run-001".to_string(),

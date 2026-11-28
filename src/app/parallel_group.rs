@@ -244,12 +244,7 @@ pub(super) fn owned_workspace(
         );
     }
     let mut project = app.clone_for_background();
-    project.paths.repo_root = project
-        .paths
-        .repo_gold_band_root
-        .parent()
-        .context("missing project workspace root")?
-        .to_owned();
+    project.paths.repo_root = project.paths.project_root().to_owned();
     let ctx = DynamicExecutionContext {
         app: &project,
         task_id: task,

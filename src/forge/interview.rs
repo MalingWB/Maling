@@ -23,6 +23,9 @@ pub fn is_converged(spec: &ForgeSpec) -> bool {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SpecDelta {
+    /// Withdraw split members from this draft only; never delete saved templates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_workflow_ids: Vec<String>,
     /// 本轮要删除的 stage id 列表。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed_stage_ids: Vec<String>,
@@ -131,50 +134,120 @@ pub fn merge_delta(base: &ForgeSpec, delta: &SpecDelta) -> Result<ForgeSpec, For
             workflow: merged.name.clone().unwrap_or_default(),
         });
     }
-    if let Some(name) = delta.name.clone().filter(|value| !value.trim().is_empty()) {
-        merged.name = Some(name);
-    }
-    if let Some(intent) = delta.intent.clone().filter(|value| !value.trim().is_empty()) {
+    if let Some(intent) = delta
+        .intent
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+    {
         merged.intent = intent;
-    }
-    // 单工作流的 Spec：顶层 name 就是这条工作流的名字。首轮骨架是一条占位的工作流，
-    // 模型通常只给顶层 name，工作流名要跟着改——否则存档、基线与编译报错里都留着占位名。
-    if merged.workflows.len() == 1 && delta.workflow_name.is_none() {
-        if let Some(name) = merged.name.clone().filter(|value| !value.trim().is_empty()) {
-            merged.workflows[0].name = name;
-        }
     }
     if let Some(open_questions) = &delta.open_questions {
         merged.open_questions = open_questions.clone();
     }
-
-    if delta.workflow_id.is_none() && delta.workflow_name.is_none() && delta.stages.is_empty() && delta.removed_stage_ids.is_empty() && delta.parallel_groups.is_none() {
+    let invalid = |detail: &str| ForgeError::InvalidSpec {
+        detail: detail.into(),
+    };
+    if !delta.removed_workflow_ids.is_empty() {
+        let ids: std::collections::BTreeSet<_> = delta
+            .removed_workflow_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if delta.workflow_id.is_some()
+            || delta.workflow_name.is_some()
+            || delta.name.is_some()
+            || !delta.stages.is_empty()
+            || !delta.removed_stage_ids.is_empty()
+            || delta.parallel_groups.is_some()
+        {
+            return Err(invalid(
+                "remove split workflows separately from naming and stage edits",
+            ));
+        }
+        let previous_len = merged.workflows.len();
+        merged.workflows.retain(|w| !ids.contains(w.id.as_str()));
+        if ids.contains("")
+            || ids.len() != delta.removed_workflow_ids.len()
+            || previous_len - merged.workflows.len() != ids.len()
+            || merged.workflows.is_empty()
+        {
+            return Err(invalid(
+                "removal requires distinct existing workflow ids and at least one survivor",
+            ));
+        }
+        if merged.workflows.len() == 1 {
+            merged.name = Some(merged.workflows[0].name.clone());
+        }
         return Ok(merged);
     }
-    let name = delta.workflow_name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let title = delta
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let name = delta
+        .workflow_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let splitting = name.is_some() && delta.workflow_id.is_none();
+    if merged.workflows.len() == 1 && !splitting {
+        if matches!((title, name), (Some(a), Some(b)) if a != b) {
+            return Err(invalid("conflicting names for one workflow"));
+        }
+        if let Some(single) = title.or(name) {
+            merged.workflows[0].name = single.to_owned();
+            merged.name = Some(single.to_owned());
+        }
+    } else if let Some(title) = title {
+        merged.name = Some(title.to_owned());
+    }
+
+    if delta.workflow_id.is_none()
+        && delta.workflow_name.is_none()
+        && delta.stages.is_empty()
+        && delta.removed_stage_ids.is_empty()
+        && delta.parallel_groups.is_none()
+    {
+        return Ok(merged);
+    }
     let workflow = if let Some(id) = &delta.workflow_id {
-        let target = merged.workflows.iter_mut().find(|w| w.id == *id).ok_or_else(|| ForgeError::InvalidSpec { detail: "unknown workflow id".into() })?;
-        if let Some(name) = name { target.name = name.into(); }
+        let target = merged
+            .workflows
+            .iter_mut()
+            .find(|w| w.id == *id)
+            .ok_or_else(|| ForgeError::InvalidSpec {
+                detail: "unknown workflow id".into(),
+            })?;
+        if let Some(name) = name {
+            target.name = name.into();
+        }
         target
     } else if let Some(name) = name {
-        if merged.workflows.iter().any(|w| w.name == name) { return Err(ForgeError::DuplicateWorkflowName { name: name.into() }); }
-        merged.workflows.push(ForgeWorkflow { id: String::new(), name: name.into(), stages: vec![], parallel_groups: vec![] });
+        if merged.workflows.iter().any(|w| w.name == name) {
+            return Err(ForgeError::DuplicateWorkflowName { name: name.into() });
+        }
+        merged.workflows.push(ForgeWorkflow {
+            id: String::new(),
+            name: name.into(),
+            stages: vec![],
+            parallel_groups: vec![],
+        });
         merged.workflows.last_mut().unwrap()
     } else if merged.workflows.len() == 1 {
         &mut merged.workflows[0]
     } else {
-        return Err(ForgeError::InvalidSpec { detail: "workflow id required for a multi-workflow draft".into() });
+        return Err(ForgeError::InvalidSpec {
+            detail: "workflow id required for a multi-workflow draft".into(),
+        });
     };
 
     let baseline = workflow.clone();
 
     // 删除标记。
     if !delta.removed_stage_ids.is_empty() {
-        let removed: std::collections::BTreeSet<&str> = delta
-            .removed_stage_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let removed: std::collections::BTreeSet<&str> =
+            delta.removed_stage_ids.iter().map(String::as_str).collect();
         workflow.stages.retain(|stage| {
             stage
                 .id
@@ -186,13 +259,20 @@ pub fn merge_delta(base: &ForgeSpec, delta: &SpecDelta) -> Result<ForgeSpec, For
 
     // 增量 stage 合并：id 对齐 → 覆盖；其余（含省略 id）→ 新 stage 追加。
     for stage in &delta.stages {
-        if let Some(existing) = stage.id.as_deref().and_then(|id| workflow.stages.iter_mut().find(|s| s.id.as_deref() == Some(id))) {
+        if let Some(existing) = stage.id.as_deref().and_then(|id| {
+            workflow
+                .stages
+                .iter_mut()
+                .find(|s| s.id.as_deref() == Some(id))
+        }) {
             *existing = stage.clone();
         } else {
             workflow.stages.push(stage.clone());
         }
     }
-    if let Some(groups) = &delta.parallel_groups { workflow.parallel_groups.clone_from(groups); }
+    if let Some(groups) = &delta.parallel_groups {
+        workflow.parallel_groups.clone_from(groups);
+    }
     workflow.validate_groups()?;
     reconcile_workflow_authority(Some(&baseline), workflow)?;
     Ok(merged)
@@ -201,36 +281,66 @@ pub fn merge_delta(base: &ForgeSpec, delta: &SpecDelta) -> Result<ForgeSpec, For
 /// Reconcile an untrusted authoring document against this workflow's own system baseline.
 /// A name selects an existing persona *within this workflow*; it never selects a library entry.
 /// Only a whole-group rename retains a binding under a previously unknown name.
-pub fn reconcile_workflow_authority(baseline: Option<&ForgeWorkflow>, revised: &mut ForgeWorkflow) -> Result<(), ForgeError> {
+pub fn reconcile_workflow_authority(
+    baseline: Option<&ForgeWorkflow>,
+    revised: &mut ForgeWorkflow,
+) -> Result<(), ForgeError> {
     use std::collections::BTreeMap;
     let old = baseline.map_or(&[][..], |workflow| workflow.stages.as_slice());
-    let by_id: BTreeMap<_, _> = old.iter().filter_map(|s| Some((s.id.as_deref()?, s))).collect();
-    let by_name: BTreeMap<_, _> = old.iter().filter(|s| s.profile_id.is_some())
-        .filter_map(|s| Some((s.custom_role_name()?, s))).collect();
+    let by_id: BTreeMap<_, _> = old
+        .iter()
+        .filter_map(|s| Some((s.id.as_deref()?, s)))
+        .collect();
+    let by_name: BTreeMap<_, _> = old
+        .iter()
+        .filter(|s| s.profile_id.is_some())
+        .filter_map(|s| Some((s.custom_role_name()?, s)))
+        .collect();
     // For each authorized persona, record whether *all remaining* stages select the same
     // destination. This distinguishes a group rename from a split in one linear traversal.
     let mut destinations = BTreeMap::new();
     for next in &revised.stages {
-        if let Some(id) = next.id.as_deref().and_then(|id| by_id.get(id)).and_then(|s| s.profile_id.as_deref()) {
+        if let Some(id) = next
+            .id
+            .as_deref()
+            .and_then(|id| by_id.get(id))
+            .and_then(|s| s.profile_id.as_deref())
+        {
             let name = next.custom_role_name();
             let destination = destinations.entry(id).or_insert(name);
-            if *destination != name { *destination = None; }
+            if *destination != name {
+                *destination = None;
+            }
         }
     }
     let mut assignments = Vec::with_capacity(revised.stages.len());
     for stage in &revised.stages {
         let previous = stage.id.as_deref().and_then(|id| by_id.get(id).copied());
-        if stage.role == StageRole::Unassigned && previous.is_none_or(|s| s.role != StageRole::Unassigned) {
-            return Err(ForgeError::InvalidSpec { detail: "unassigned role must come from the original editor stage".into() });
+        if stage.role == StageRole::Unassigned
+            && previous.is_none_or(|s| s.role != StageRole::Unassigned)
+        {
+            return Err(ForgeError::InvalidSpec {
+                detail: "unassigned role must come from the original editor stage".into(),
+            });
         }
         if matches!(stage.goal, crate::forge::spec::ForgeGoal::Projected { .. })
-            && previous.is_none_or(|s| s.goal != stage.goal) {
-            return Err(ForgeError::InvalidSpec { detail: "projected goal does not match the baseline".into() });
+            && previous.is_none_or(|s| s.goal != stage.goal)
+        {
+            return Err(ForgeError::InvalidSpec {
+                detail: "projected goal does not match the baseline".into(),
+            });
         }
         let name = stage.custom_role_name();
         let named = name.and_then(|name| by_name.get(name).copied());
-        let whole_group = previous.filter(|s| name.is_some() && s.profile_id.as_deref()
-            .and_then(|id| destinations.get(id)).copied().flatten() == name);
+        let whole_group = previous.filter(|s| {
+            name.is_some()
+                && s.profile_id
+                    .as_deref()
+                    .and_then(|id| destinations.get(id))
+                    .copied()
+                    .flatten()
+                    == name
+        });
         let authorized = named.or(whole_group);
         let binding = authorized.and_then(|s| s.profile_id.clone());
         // Joining another persona adopts its charter, not the previous stage's charter.
@@ -239,10 +349,15 @@ pub fn reconcile_workflow_authority(baseline: Option<&ForgeWorkflow>, revised: &
         } else if named.is_some() && previous.and_then(|s| s.custom_role_name()) != name {
             named.and_then(|s| s.role_definition.clone())
         } else {
-            stage.role_definition.clone().filter(|text| !text.trim().is_empty()).or_else(|| authorized.and_then(|s| s.role_definition.clone()))
+            stage
+                .role_definition
+                .clone()
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| authorized.and_then(|s| s.role_definition.clone()))
         };
         if let Some(reference) = authorized.filter(|s| s.role_definition.is_none())
-            && (reference.custom_role_name() != name || definition.is_some()) {
+            && (reference.custom_role_name() != name || definition.is_some())
+        {
             return Err(ForgeError::ReadonlyRole {
                 stage: stage.id.clone().unwrap_or_default(),
                 role: reference.custom_role_name().unwrap_or_default().to_owned(),
@@ -266,9 +381,16 @@ pub fn reconcile_workflow_authority(baseline: Option<&ForgeWorkflow>, revised: &
 pub fn assign_stage_ids(spec: &mut ForgeSpec) -> bool {
     // An earlier anonymous stage must not take a later worker's explicit ID (and thereby
     // silently take its slot, role or branch membership), or collide with a structural node.
-    let reserved: std::collections::BTreeSet<String> = spec.workflows.iter().flat_map(|w|
-        w.stages.iter().filter_map(|s| s.id.clone()).chain(w.parallel_groups.iter().map(|g| g.id.clone()))
-    ).collect();
+    let reserved: std::collections::BTreeSet<String> = spec
+        .workflows
+        .iter()
+        .flat_map(|w| {
+            w.stages
+                .iter()
+                .filter_map(|s| s.id.clone())
+                .chain(w.parallel_groups.iter().map(|g| g.id.clone()))
+        })
+        .collect();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut changed = false;
     for workflow in &mut spec.workflows {
@@ -317,7 +439,7 @@ fn system_stage_id_prefix(role: &StageRole) -> &'static str {
 mod tests {
     use super::*;
     use crate::forge::spec::{
-        ForgeQuestion, ForgeStage, OnFailure, StageOutputKind, StageRole, SPEC_VERSION,
+        ForgeQuestion, ForgeStage, OnFailure, SPEC_VERSION, StageOutputKind, StageRole,
     };
 
     fn base_goal() -> String {
@@ -365,15 +487,33 @@ mod tests {
     #[test]
     fn group_only_delta_and_id_assignment_preserve_branch_ownership() {
         let mut base = base_spec();
-        base.workflows[0].stages = vec![stage_with(None, &base_goal()), stage_with(Some("dev-1"), &base_goal()), stage_with(Some("ui"), &base_goal())];
+        base.workflows[0].stages = vec![
+            stage_with(None, &base_goal()),
+            stage_with(Some("dev-1"), &base_goal()),
+            stage_with(Some("ui"), &base_goal()),
+        ];
         let delta = SpecDelta::parse(r#"{"parallelGroups":[{"id":"dev-2","branches":[{"id":"one","stages":["dev-1"]},{"id":"two","stages":["ui"]}],"maxParallel":1,"onFailure":"end"}]}"#).unwrap();
         let mut grouped = merge_delta(&base, &delta).unwrap();
         assign_stage_ids(&mut grouped);
         assert_eq!(grouped.workflows[0].stages[1].id.as_deref(), Some("dev-1"));
         assert_eq!(grouped.workflows[0].stages[0].id.as_deref(), Some("dev-3"));
-        let unchanged = merge_delta(&grouped, &SpecDelta { stages: vec![stage_with(Some("ui"), &base_goal())], ..Default::default() }).unwrap();
-        assert_eq!(unchanged.workflows[0].parallel_groups[0].branches[0].stages, ["dev-1"]);
-        let cleared = merge_delta(&unchanged, &SpecDelta::parse(r#"{"parallelGroups":[]}"#).unwrap()).unwrap();
+        let unchanged = merge_delta(
+            &grouped,
+            &SpecDelta {
+                stages: vec![stage_with(Some("ui"), &base_goal())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unchanged.workflows[0].parallel_groups[0].branches[0].stages,
+            ["dev-1"]
+        );
+        let cleared = merge_delta(
+            &unchanged,
+            &SpecDelta::parse(r#"{"parallelGroups":[]}"#).unwrap(),
+        )
+        .unwrap();
         assert!(cleared.workflows[0].parallel_groups.is_empty());
         assert!(base.workflows[0].parallel_groups.is_empty());
     }
@@ -383,23 +523,49 @@ mod tests {
         let base = base_spec();
         let group = serde_json::json!({"id":"gate","maxParallel":3,"branches":[{"id":"left","stages":["s1"]},{"id":"right","stages":["s2"]}],"onFailure":"end"});
         for (path, value) in [
-            ("/maxParallel", serde_json::json!(0)), ("/maxParallel", serde_json::json!(6)),
-            ("/branches", serde_json::json!([{ "id":"left", "stages":["s1"] }])),
-            ("/branches/1/stages", serde_json::json!([])), ("/branches/1/stages", serde_json::json!(["s1"])),
-            ("/branches/1/stages", serde_json::json!(["missing"])), ("/branches/1/id", serde_json::json!("left")),
-            ("/id", serde_json::json!("s2")), ("/onFailure", serde_json::json!({"goto":"s1"})),
+            ("/maxParallel", serde_json::json!(0)),
+            ("/maxParallel", serde_json::json!(6)),
+            (
+                "/branches",
+                serde_json::json!([{ "id":"left", "stages":["s1"] }]),
+            ),
+            ("/branches/1/stages", serde_json::json!([])),
+            ("/branches/1/stages", serde_json::json!(["s1"])),
+            ("/branches/1/stages", serde_json::json!(["missing"])),
+            ("/branches/1/id", serde_json::json!("left")),
+            ("/id", serde_json::json!("s2")),
+            ("/onFailure", serde_json::json!({"goto":"s1"})),
             ("/onFailure", serde_json::json!("manual-check")),
         ] {
-            let mut bad = group.clone(); *bad.pointer_mut(path).unwrap() = value;
-            let delta = SpecDelta::parse(&serde_json::json!({"parallelGroups":[bad]}).to_string()).unwrap();
+            let mut bad = group.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            let delta =
+                SpecDelta::parse(&serde_json::json!({"parallelGroups":[bad]}).to_string()).unwrap();
             assert!(merge_delta(&base, &delta).is_err(), "{path}");
         }
-        let delta = SpecDelta::parse(&serde_json::json!({"parallelGroups":[group]}).to_string()).unwrap();
+        let delta =
+            SpecDelta::parse(&serde_json::json!({"parallelGroups":[group]}).to_string()).unwrap();
         let valid = merge_delta(&base, &delta).unwrap();
-        for policy in [OnFailure::Jump { stage: "s2".into(), continue_session: false }, OnFailure::ManualCheck, OnFailure::NewRound] {
+        for policy in [
+            OnFailure::Jump {
+                stage: "s2".into(),
+                continue_session: false,
+            },
+            OnFailure::ManualCheck,
+            OnFailure::NewRound,
+        ] {
             let mut s1 = valid.workflows[0].stages[0].clone();
             s1.on_failure = policy;
-            assert!(merge_delta(&valid, &SpecDelta { stages: vec![s1], ..Default::default() }).is_err());
+            assert!(
+                merge_delta(
+                    &valid,
+                    &SpecDelta {
+                        stages: vec![s1],
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
         }
         assert!(base.workflows[0].parallel_groups.is_empty());
     }
@@ -462,11 +628,16 @@ mod tests {
     fn an_editor_goal_can_only_be_carried_by_its_original_stage() {
         use crate::forge::spec::ForgeGoal;
         let mut base = base_spec();
-        let imported = ForgeGoal::Projected { original: Some("  Arbitrary prose; no headings.  ".into()) };
+        let imported = ForgeGoal::Projected {
+            original: Some("  Arbitrary prose; no headings.  ".into()),
+        };
         base.workflows[0].stages[0].goal = imported.clone();
         let mut original = base.workflows[0].stages[0].clone();
         original.on_failure = OnFailure::End;
-        let change = |stage| SpecDelta { stages: vec![stage], ..Default::default() };
+        let change = |stage| SpecDelta {
+            stages: vec![stage],
+            ..Default::default()
+        };
         let merged = merge_delta(&base, &change(original.clone())).unwrap();
         assert_eq!(merged.workflows[0].stages[0].goal, imported);
         original.id = Some("other".into());
@@ -476,14 +647,24 @@ mod tests {
     #[test]
     fn model_delta_cannot_assign_system_role_bindings() {
         let mut base = base_spec();
-        base.workflows[0].stages = vec![custom_stage_with("known", "reviewer", Some("fixture-baseline"))];
+        base.workflows[0].stages = vec![custom_stage_with(
+            "known",
+            "reviewer",
+            Some("fixture-baseline"),
+        )];
         let delta = SpecDelta {
-            stages: vec![custom_stage_with("known", "reviewer", Some("fixture-untrusted")),
-                         custom_stage_with("new", "tester", Some("fixture-untrusted"))],
+            stages: vec![
+                custom_stage_with("known", "reviewer", Some("fixture-untrusted")),
+                custom_stage_with("new", "tester", Some("fixture-untrusted")),
+            ],
             ..Default::default()
         };
         let merged = merge_delta(&base, &delta).unwrap();
-        let bindings: Vec<_> = merged.workflows[0].stages.iter().map(|stage| stage.profile_id.as_deref()).collect();
+        let bindings: Vec<_> = merged.workflows[0]
+            .stages
+            .iter()
+            .map(|stage| stage.profile_id.as_deref())
+            .collect();
         assert_eq!(bindings, [Some("fixture-baseline"), None]);
     }
 
@@ -511,7 +692,10 @@ mod tests {
             .iter()
             .map(|stage| stage.profile_id.clone())
             .collect();
-        assert_eq!(ids, [Some("pf-audit".to_string()), Some("pf-audit".to_string())]);
+        assert_eq!(
+            ids,
+            [Some("pf-audit".to_string()), Some("pf-audit".to_string())]
+        );
     }
 
     #[test]
@@ -589,7 +773,12 @@ mod tests {
             with_role(None, StageRole::Dev),
             // 不可作节点 id 的视为缺失。
             with_role(Some("阶段/一"), StageRole::Dev),
-            with_role(None, StageRole::Custom { profile_name: "审计员".to_string() }),
+            with_role(
+                None,
+                StageRole::Custom {
+                    profile_name: "审计员".to_string(),
+                },
+            ),
             with_role(None, StageRole::Test),
             with_role(None, StageRole::Test),
             // 显式身份优先于前方待分配阶段，不能被匿名阶段占用。
@@ -599,7 +788,8 @@ mod tests {
 
         assert!(assign_stage_ids(&mut spec));
 
-        let ids: Vec<&str> = spec.workflows[0].stages
+        let ids: Vec<&str> = spec.workflows[0]
+            .stages
             .iter()
             .filter_map(|stage| stage.id.as_deref())
             .collect();
@@ -608,7 +798,13 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "s1", "dev-1", "dev-2", "custom-1", "test-1", "test-3", "test-2",
+                "s1",
+                "dev-1",
+                "dev-2",
+                "custom-1",
+                "test-1",
+                "test-3",
+                "test-2",
                 "release-review",
             ]
         );
@@ -623,7 +819,10 @@ mod tests {
             id: String::new(),
             parallel_groups: vec![],
             name: "流程乙".to_string(),
-            stages: vec![stage_with(None, &base_goal()), stage_with(None, &base_goal())],
+            stages: vec![
+                stage_with(None, &base_goal()),
+                stage_with(None, &base_goal()),
+            ],
         });
 
         assign_stage_ids(&mut spec);
@@ -665,16 +864,49 @@ mod tests {
         assert_eq!(merged.name.as_deref(), Some("发布前检查与审计"));
         assert_eq!(merged.workflows[0].name, "发布前检查与审计");
         // 只带 workflowName 的增量不改名；顶层 name 之后变化时单工作流名跟随。
-        let renamed = merge_delta(&merged, &SpecDelta { name: Some("发布闸门".to_string()), ..Default::default() }).unwrap();
+        let renamed = merge_delta(
+            &merged,
+            &SpecDelta {
+                name: Some("发布闸门".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(renamed.workflows[0].name, "发布闸门");
-        let explicit = SpecDelta { workflow_id: Some(renamed.workflows[0].id.clone()), workflow_name: Some("发布闸门".to_string()), ..Default::default() };
-        assert_eq!(merge_delta(&renamed, &explicit).unwrap().workflows[0].name, "发布闸门");
+        let explicit = SpecDelta {
+            workflow_id: Some(renamed.workflows[0].id.clone()),
+            workflow_name: Some("发布闸门".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_delta(&renamed, &explicit).unwrap().workflows[0].name,
+            "发布闸门"
+        );
         // 多工作流时各工作流保留自己的名字。
         let mut split_base = renamed.clone();
         split_base.workflows[0].name = "流程甲".to_string();
-        split_base.workflows.push(ForgeWorkflow { id: "b".into(), name: "流程乙".to_string(), stages: vec![], parallel_groups: vec![] });
-        let split = merge_delta(&split_base, &SpecDelta { name: Some("总览".to_string()), ..Default::default() }).unwrap();
-        assert_eq!(split.workflows.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["流程甲", "流程乙"]);
+        split_base.workflows.push(ForgeWorkflow {
+            id: "b".into(),
+            name: "流程乙".to_string(),
+            stages: vec![],
+            parallel_groups: vec![],
+        });
+        let split = merge_delta(
+            &split_base,
+            &SpecDelta {
+                name: Some("总览".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            split
+                .workflows
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>(),
+            ["流程甲", "流程乙"]
+        );
     }
 
     #[test]

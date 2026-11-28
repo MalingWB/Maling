@@ -521,13 +521,7 @@ const DEFAULT_PROFILE_SEEDS: &[DefaultProfileSeed] = &[
         required_capability: None,
         id: "pf-builtin-workflow-forge",
         name: LocalizedProfileText::all(
-            "生成",
-            "產生",
-            "Generate",
-            "生成",
-            "생성",
-            "Gerar",
-            "Generar",
+            "生成", "產生", "Generate", "生成", "생성", "Gerar", "Generar",
         ),
         summary: LocalizedProfileText::all(
             "工作流生成角色：把会话记录或 skill 组合变成带产物契约的工作流草稿，先给完整草稿，再按反馈修订。",
@@ -605,11 +599,18 @@ pub(crate) fn create_profile(paths: &GoldBandPaths, input: ProfileInput) -> Resu
 
 /// 工作流铸造落库的角色：与手工创建同一条写入链路，只在 frontmatter 里多一个
 /// forged: true 标记，供工作流回收时识别。
-pub(crate) fn create_forged_profile(paths: &GoldBandPaths, input: ProfileInput) -> Result<ProfileEntry> {
+pub(crate) fn create_forged_profile(
+    paths: &GoldBandPaths,
+    input: ProfileInput,
+) -> Result<ProfileEntry> {
     create_profile_entry(paths, input, true)
 }
 
-fn create_profile_entry(paths: &GoldBandPaths, input: ProfileInput, forged: bool) -> Result<ProfileEntry> {
+fn create_profile_entry(
+    paths: &GoldBandPaths,
+    input: ProfileInput,
+    forged: bool,
+) -> Result<ProfileEntry> {
     ensure_profile_input(&input)?;
     let now = local_timestamp();
     let mut entry = ProfileEntry {
@@ -1190,7 +1191,6 @@ pub(super) struct ProfileMaterial {
 }
 
 const MATERIAL_PROFILE_DIRECTORY_CAP: usize = 1_024;
-const MATERIAL_PROFILE_HEADER_BYTES: usize = 16 * 1_024;
 
 pub(super) fn read_profile_materials(
     paths: &GoldBandPaths,
@@ -1270,7 +1270,7 @@ pub(super) fn read_profile_materials(
         }
         // Keep the same open handle through the optional body read. Never reopen by name.
         let mut reader = BufReader::with_capacity(1_024, file);
-        let Some(mut fields) = material_profile_header(&mut reader) else {
+        let Ok(Some(mut fields)) = crate::frontmatter::read_material_header(&mut reader) else {
             continue;
         };
         let Some(id) = fields.remove("id") else {
@@ -1286,59 +1286,11 @@ pub(super) fn read_profile_materials(
             ProfileMaterial {
                 name: stored_profile_name(&fields),
                 summary: fields.remove("summary").unwrap_or_default().trim().into(),
-                body: material_profile_body(reader, body_char_limit)?,
+                body: crate::frontmatter::read_material_body(reader, body_char_limit)?,
             },
         );
     }
     Ok(found)
-}
-
-fn material_profile_header(reader: &mut impl std::io::BufRead) -> Option<BTreeMap<String, String>> {
-    use std::io::{BufRead, Read};
-    // Bound the *reader* before looking for a newline; read_line alone accepts unbounded lines.
-    let mut limited = reader.take(MATERIAL_PROFILE_HEADER_BYTES as u64 + 1);
-    let mut header = Vec::new();
-    loop {
-        let start = header.len();
-        if limited.read_until(b'\n', &mut header).ok()? == 0
-            || header.len() > MATERIAL_PROFILE_HEADER_BYTES
-        {
-            return None;
-        }
-        let line = std::str::from_utf8(&header[start..])
-            .ok()?
-            .trim_end_matches(['\n', '\r']);
-        if start == 0 {
-            if line.strip_prefix('\u{feff}').unwrap_or(line) != "---" {
-                return None;
-            }
-        } else if line == "---" {
-            break;
-        }
-    }
-    Some(
-        parse_frontmatter_document(std::str::from_utf8(&header).ok()?)
-            .ok()?
-            .fields,
-    )
-}
-
-fn material_profile_body(reader: impl std::io::Read, char_limit: usize) -> Result<String> {
-    use std::io::Read;
-    if char_limit == 0 {
-        return Ok(String::new());
-    }
-    let byte_limit = char_limit * 4;
-    let mut bytes = Vec::new();
-    reader.take(byte_limit as u64).read_to_end(&mut bytes)?;
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        Err(e) if bytes.len() == byte_limit && e.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..e.valid_up_to()])?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    Ok(text.chars().take(char_limit).collect())
 }
 
 fn built_in_profiles(language: DesktopLanguage) -> Vec<ProfileEntry> {
@@ -1450,7 +1402,11 @@ fn read_profile_dir(paths: &GoldBandPaths, scope: ProfileScope) -> Result<Vec<Pr
 }
 
 fn stored_profile_name(fields: &BTreeMap<String, String>) -> String {
-    fields.get("name").map(|name| name.trim()).unwrap_or("未命名角色").to_owned()
+    fields
+        .get("name")
+        .map(|name| name.trim())
+        .unwrap_or("未命名角色")
+        .to_owned()
 }
 
 fn parse_profile_file(path: &Utf8Path) -> Result<ParsedProfile> {

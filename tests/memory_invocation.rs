@@ -37,6 +37,7 @@ fn invocation_with_memory(
         .unwrap();
 
     let mut req = test_worker_invocation(root.join("attempt"));
+    req.runtime_context.project_root = root.clone();
     req.adapter_workspace_dir = root;
     req.runtime_context.project_id = paths.project_id.clone();
     req.mcp_servers = vec![serde_json::json!({
@@ -81,6 +82,29 @@ fn bind_invocation_mcp_reports_whether_enabled_memory_was_bound() {
     req.mcp_servers.clear();
     assert!(!gold_band::memory::bind_invocation_mcp(&mut req).unwrap());
     assert!(req.mcp_servers.is_empty());
+}
+
+#[test]
+fn worktree_worker_binds_memory_to_the_owning_project_not_its_execution_directory() {
+    let (_temp, owner, mut req) = invocation_with_memory("worktree-private-value");
+    let worktree = owner.repo_root.join("branch-worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    req.adapter_workspace_dir = worktree.clone();
+    prepare_prompt_bundle(&mut req).expect("a worktree worker must retain its owner's memory");
+    assert_memory_mcp_bound(&req, &owner.project_id);
+    let binding: serde_json::Value =
+        serde_json::from_str(req.mcp_servers[0]["args"][1].as_str().unwrap()).unwrap();
+    assert_eq!(binding["repo_root"], owner.repo_root.as_str());
+    assert_eq!(binding["data_root"], owner.user_gold_band_root.as_str());
+    assert_eq!(req.adapter_workspace_dir, worktree);
+
+    req.runtime_context.project_id = gold_band::storage::GoldBandPaths::new(worktree).project_id;
+    assert!(
+        prepare_prompt_bundle(&mut req)
+            .unwrap_err()
+            .to_string()
+            .contains("memory.locator")
+    );
 }
 
 #[test]
@@ -193,6 +217,7 @@ fn corrupt_memory_does_not_block_runtime_prompt_preparation() {
 
 fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
     let runtime_context = PromptRuntimeContext {
+        project_root: Utf8PathBuf::from("/repo"),
         project_id: "project-001".to_string(),
         task_id: "task-001".to_string(),
         run_id: "run-001".to_string(),

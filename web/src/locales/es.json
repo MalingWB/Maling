@@ -1555,7 +1555,10 @@
       "forgeLimit": "Selecciona hasta {{count}} materiales.",
       "forgeModeUnavailable": "No se pudo leer la configuración de ejecución del proyecto. Inténtalo de nuevo.",
       "forgeProjectUnavailable": "No hay ningún proyecto disponible. Añade o vuelve a abrir un proyecto e inténtalo de nuevo.",
-      "forgeAction": "Generar workflow desde los elementos seleccionados ({{count}})",
+      "forgeSelectionChanged": "Los materiales seleccionados cambiaron durante la generación. Este clic no se aplicó. Revisa la selección y vuelve a generar.",
+      "forgeSummaryCount": "{{count}} seleccionados",
+      "forgeSummaryTitle": "Materiales seleccionados ({{count}})",
+      "forgeRemoveItem": "Quitar {{name}}",
       "forgeSelect": "Seleccionar {{name}}",
       "forgeAnchorTitle": "Elige el proyecto ancla",
       "forgeAnchorInfo": "La sesión de generación y su prueba se anclan al proyecto elegido; las plantillas generadas quedan disponibles para todos los proyectos.",
@@ -2541,6 +2544,8 @@
     "manualCheckSubmitFailed": "Error al enviar el check manual",
     "continueWorkflow": "Continuar flujo de trabajo",
     "continueWorkflowHint": "Continuar ejecutando el flujo de trabajo",
+    "runtimeResumeBusyStarting": "Iniciando, espera un momento",
+    "runtimeResumeBusyPromptActive": "Esta conversación aún se está procesando. Podrás continuar cuando termine.",
     "continueAndSend": "Continuar y enviar",
     "continueAndSendHint": "Enviar el mensaje y continuar el flujo de trabajo",
     "continueWorkflowStarting": "Continuando",
@@ -2874,6 +2879,7 @@
         "permission": "Solicitudes de permiso",
         "elicitation": "Preguntas de seguimiento",
         "manualCheck": "Comprobaciones manuales",
+        "workflowResume": "Solicitud para continuar el flujo",
         "runSuccess": "Run exitoso",
         "runFailure": "Run fallido",
         "acpTurnFinished": "Turno ACP finalizado"
@@ -2916,7 +2922,10 @@
         "IM_STALE_GENERATION": "El estado de la conexión cambió. Reintente desde el estado más reciente.",
         "IM_RUNTIME_UNAVAILABLE": "El runtime de IM no está listo.",
         "IM_CHANNEL_CLEANUP_PENDING": "La configuración fue eliminada. La limpieza local se reintentará en segundo plano.",
-        "IM_OPERATION_FAILED": "La operación falló. Vuelva a intentarlo."
+        "IM_OPERATION_FAILED": "La operación falló. Vuelva a intentarlo.",
+        "IM_ACTION_BUSY": "Temporalmente ocupado. Inténtalo de nuevo en unos instantes.",
+        "IM_ACTION_STATE_CHANGED": "El estado del flujo de trabajo ha cambiado. Esta acción ya no es válida. Inténtalo de nuevo desde la tarjeta más reciente.",
+        "IM_ACTION_RETRYABLE_FAILURE": "La acción no se ha enviado. Inténtalo de nuevo en unos instantes."
       }
     },
     "avatar": {
@@ -3665,6 +3674,11 @@
       "compiledMixed": "{{created}} plantillas de workflow creadas y {{updated}} actualizadas",
       "loadFailed": "No se pudo cargar el borrador de generación",
       "stageOrdinal": "Etapa {{index}}",
+      "titleSyncPending": "Borrador guardado. El título de la conversación aún no se ha sincronizado.",
+      "baselineTooLarge": "El borrador es demasiado grande. No se aplicó este cambio. Usa menos flujos de trabajo o pasos más breves.",
+      "deltaUnconfirmed": "No se pudo confirmar la respuesta completa. El borrador no cambió. Vuelve a intentarlo en la conversación.",
+      "turnFailed": "Falló la generación en este turno. El borrador no cambió. Vuelve a intentarlo en la conversación.",
+      "turnCancelled": "Se canceló este turno. El borrador no cambió. Puedes continuar en la conversación.",
       "deltaInvalid": "El incremento del Spec de la última respuesta tiene un formato no válido y no se aplicó. Pide al agente que lo genere de nuevo.",
       "untitled": "Workflow sin nombre",
       "adoptRecommendation": "Usar recomendación",
@@ -3690,7 +3704,9 @@
       "restartTargetLabel": "Iniciar ronda en",
       "failureTargetPlaceholder": "Seleccionar etapa",
       "continueSessionLabel": "Continuar sesión anterior",
-      "conversationActiveHint": "Edita cuando termine la respuesta."
+      "conversationActiveHint": "Edita cuando termine la respuesta.",
+      "trialSampleLabel": "Requisito de muestra de prueba",
+      "trialSamplePlaceholder": "Introduce el requisito de muestra de esta ejecución"
     },
     "modifyPrefill": {
       "intro": "Workflow «{{name}}» cargado ({{count}} etapas). Describe los cambios y envía para iniciar el ajuste guiado:",

@@ -15,6 +15,66 @@ pub struct FrontmatterUpdate<'a> {
     pub source: Option<&'a str>,
 }
 
+/// Read only the YAML header of selected material; a plain Markdown file keeps its body.
+/// The reader remains on the same file handle for an optional bounded content read.
+pub(crate) fn read_material_header<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+) -> Result<Option<BTreeMap<String, String>>> {
+    use std::io::{BufRead, Read};
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    let prefix = reader.fill_buf()?;
+    let bom = prefix.starts_with(b"\xef\xbb\xbf");
+    if bom {
+        reader.consume(3);
+    }
+    let start = reader.fill_buf()?;
+    if !(start.starts_with(b"---\n") || start.starts_with(b"---\r\n")) {
+        return Ok(None);
+    }
+    let mut limited = (&mut *reader).take(MAX_HEADER_BYTES as u64 + 1);
+    let mut header = Vec::new();
+    loop {
+        let start = header.len();
+        if limited.read_until(b'\n', &mut header)? == 0 {
+            // An unterminated optional header is plain Markdown, not empty material.
+            reader.seek(std::io::SeekFrom::Start(if bom { 3 } else { 0 }))?;
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            header.len() <= MAX_HEADER_BYTES,
+            "material header exceeds byte budget"
+        );
+        if start != 0 && matches!(&header[start..], b"---" | b"---\n" | b"---\r\n") {
+            return Ok(Some(
+                parse_frontmatter_document(std::str::from_utf8(&header)?)?.fields,
+            ));
+        }
+    }
+}
+
+pub(crate) fn read_material_body(reader: impl std::io::Read, char_limit: usize) -> Result<String> {
+    use std::io::Read;
+    if char_limit == 0 {
+        return Ok(String::new());
+    }
+    let byte_limit = char_limit * 4;
+    let mut bytes = Vec::new();
+    reader.take(byte_limit as u64).read_to_end(&mut bytes)?;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            let prefix = std::str::from_utf8(&bytes[..e.valid_up_to()])?;
+            // Read-ahead can include bytes beyond the requested Unicode scalar prefix.
+            // Invalid bytes *inside* that prefix still invalidate the material.
+            if prefix.chars().take(char_limit).count() < char_limit {
+                return Err(e.into());
+            }
+            prefix
+        }
+    };
+    Ok(text.chars().take(char_limit).collect())
+}
+
 pub fn parse_frontmatter_document(content: &str) -> Result<FrontmatterDocument> {
     let content = strip_utf8_bom(content);
     let Some(parts) = split_frontmatter(content) else {
@@ -358,6 +418,25 @@ fn detect_line_ending(content: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn material_summary_io_depends_on_header_not_body_size() {
+        use std::io::{BufReader, Cursor};
+        let header = b"---\nname: selected\n---\n";
+        for size in [1024, 4 * 1024 * 1024] {
+            let mut bytes = header.to_vec();
+            bytes.resize(bytes.len() + size, 0xff);
+            let mut reader = BufReader::with_capacity(1024, Cursor::new(bytes));
+            let fields = read_material_header(&mut reader).unwrap().unwrap();
+            assert_eq!(fields["name"], "selected");
+            assert_eq!(read_material_body(&mut reader, 0).unwrap(), "");
+            assert_eq!(
+                reader.get_ref().position(),
+                1024,
+                "only buffered header I/O"
+            );
+        }
+    }
 
     #[test]
     fn parses_folded_block_scalar() {

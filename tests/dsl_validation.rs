@@ -77,7 +77,10 @@ fn static_parallel_group_rejects_case_aliases_only_within_the_same_child() {
         "edges":[{"from":"g","on":"success","to":"$end"}]
     });
     let ambiguous: WorkflowDsl = serde_json::from_value(definition.clone()).unwrap();
-    assert!(validate_workflow(ambiguous).is_err(), "same-child stage directories alias");
+    assert!(
+        validate_workflow(ambiguous).is_err(),
+        "same-child stage directories alias"
+    );
     definition["nodes"][0]["branches"][0]["stages"] = json!(["Test", "Review"]);
     definition["nodes"][0]["branches"][1]["stages"] = json!(["test"]);
     validate_workflow(serde_json::from_value(definition).unwrap())

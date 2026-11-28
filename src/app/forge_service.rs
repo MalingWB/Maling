@@ -66,14 +66,25 @@ impl App {
     /// Compare and swap the complete draft. Only the archive authorizes existing bindings.
     pub fn save_forge_spec(&self, task_id: &str, spec: &ForgeSpec) -> Result<ForgeSpec> {
         let (_, task) = self.checked_task_locator(task_id)?;
-        let uuid = task.uuid.as_deref().ok_or(ForgeTaskAccessError::InvalidLocator)?;
+        let uuid = task
+            .uuid
+            .as_deref()
+            .ok_or(ForgeTaskAccessError::InvalidLocator)?;
         self.save_forge_spec_for_instance(task_id, uuid, spec)
     }
 
-    pub fn save_forge_spec_for_instance(&self, task_id: &str, expected_uuid: &str, spec: &ForgeSpec) -> Result<ForgeSpec> {
+    pub fn save_forge_spec_for_instance(
+        &self,
+        task_id: &str,
+        expected_uuid: &str,
+        spec: &ForgeSpec,
+    ) -> Result<ForgeSpec> {
         let _lock = self.forge_write_lock(task_id)?;
         let (dir, task) = self.checked_forge_task(task_id)?;
-        anyhow::ensure!(!expected_uuid.is_empty() && task.uuid.as_deref() == Some(expected_uuid), ForgeTaskAccessError::InvalidLocator);
+        anyhow::ensure!(
+            !expected_uuid.is_empty() && task.uuid.as_deref() == Some(expected_uuid),
+            ForgeTaskAccessError::InvalidLocator
+        );
         let mut draft = prepare_full_draft(spec, load_draft(&dir)?)?;
         self.checkpoint_forge_draft(&dir, &mut draft)?;
         Ok(draft.spec)
@@ -82,7 +93,24 @@ impl App {
     /// Called under the same authoring lock as rename/delete. Project only the
     /// name supplied by the saved draft; lists and search never read its body.
     fn checkpoint_forge_draft(&self, dir: &camino::Utf8Path, draft: &mut ForgeDraft) -> Result<()> {
-        checkpoint(dir, draft)?;
+        crate::forge::archive::checkpoint_checked(dir, draft, |spec| {
+            forge_baseline_payload(spec).map(drop)
+        })?;
+        self.project_committed_forge_title(dir, &draft.spec)
+    }
+
+    fn project_committed_forge_title(
+        &self,
+        dir: &camino::Utf8Path,
+        spec: &ForgeSpec,
+    ) -> Result<()> {
+        self.sync_forge_title(dir, spec).map_err(|error| {
+            tracing::warn!(%error, %dir, "committed Forge draft title not synchronized");
+            ForgeError::TitleSyncPending.into()
+        })
+    }
+
+    fn sync_forge_title(&self, dir: &camino::Utf8Path, spec: &ForgeSpec) -> Result<()> {
         let task_path = dir.join("task.json");
         let mut task: crate::runtime::TaskState = crate::storage::read_json(&task_path)?;
         use crate::runtime::ForgeNaming;
@@ -99,7 +127,7 @@ impl App {
                 ForgeNaming::from_legacy_title(task.title.clone(), automatic)
             }
         };
-        let title = naming.effective_title(task.title.as_deref(), draft.spec.name.as_deref());
+        let title = naming.effective_title(task.title.as_deref(), spec.name.as_deref());
         if task.title != title || task.forge_naming.is_none() {
             task.title = title;
             task.forge_naming = Some(naming);
@@ -126,7 +154,12 @@ impl App {
     /// 数据级截断实现：只保留 entry 节点、success 边直连 `$end`，模板
     /// 本体不动——首节点产物/契约照常验证，跑完即终止。`control` 同步
     /// 覆写 `max_rounds=1`。样例需求 = 锚定轮确认的 intent。
-    pub fn forge_trial(&self, template_id: &str, revision: &str, intent: &str) -> Result<TaskSummary> {
+    pub fn forge_trial(
+        &self,
+        template_id: &str,
+        revision: &str,
+        intent: &str,
+    ) -> Result<TaskSummary> {
         if intent.trim().is_empty() {
             bail!("forge trial intent cannot be empty");
         }
@@ -142,7 +175,9 @@ impl App {
         }
         self.create_task_from_requirement_with_bindings(
             CreateTaskInput {
-                title: Some(format!("试运行：{}", template.name)),
+                // 标题 = 模板名本身：来源由 origin=ForgeTrial 标记，试运行字样由前端
+                // 徽标按界面语言展示，后端不拼接对客文案。
+                title: Some(template.name.clone()),
                 description: None,
                 requirement_file_name: None,
                 requirement_content: intent.to_string(),
@@ -193,7 +228,14 @@ impl App {
         let _lock = self.forge_write_lock(task_id)?;
         check_forge_revision(0, load_draft(&dir)?.as_ref())?;
         let targets = [(spec.workflows[0].id.clone(), source)].into();
-        self.checkpoint_forge_draft(&dir, &mut ForgeDraft { spec, targets })
+        self.checkpoint_forge_draft(
+            &dir,
+            &mut ForgeDraft {
+                spec,
+                targets,
+                settled_turns: Default::default(),
+            },
+        )
     }
 
     pub fn forge_compile(
@@ -281,6 +323,7 @@ impl App {
                 },
             }
         };
+        forge_baseline_payload(&draft.spec)?;
         let mut to_compile = draft.spec.clone();
         if let Some((id, _)) = copy {
             to_compile.workflows.retain(|w| w.id == id);
@@ -313,7 +356,12 @@ impl App {
             return self.forge_repair_outcome(&errors, repair_attempt);
         }
         let mut saved = ForgeCompileSaved::default();
-        for ((w, mut compiled), target_id) in to_compile.workflows.iter().zip(compiled_list).zip(target_ids) {
+        for ((w, mut compiled), target_id) in to_compile
+            .workflows
+            .iter()
+            .zip(compiled_list)
+            .zip(target_ids)
+        {
             // No lock during parsing, DSL compilation, or model execution. Each local template
             // commit has its own checkpoint: subsequent members must pass the task CAS again.
             let _lock = task_id.map(|id| self.forge_write_lock(id)).transpose()?;
@@ -331,7 +379,11 @@ impl App {
                             &self.paths.workflow_templates_file(),
                             &store.storage_revision,
                         )?;
-                        let source = match self.resolve_forge_binding(&store, draft.targets.get(&w.id), &w.id) {
+                        let source = match self.resolve_forge_binding(
+                            &store,
+                            draft.targets.get(&w.id),
+                            &w.id,
+                        ) {
                             // Recovery can use the archived draft, never the settings of a
                             // changed or replaced source. Ordinary updates still fail closed.
                             Err(ForgeError::TargetUnavailable { .. }) if copy.is_some() => None,
@@ -391,7 +443,10 @@ impl App {
                                 .find(|t| t.id == template_id)
                                 .expect("just saved");
                             draft.targets.insert(w.id.clone(), template.into());
-                            self.checkpoint_forge_draft(dir, &mut draft)?;
+                            // Authoring size was checked before publishing. Never reject the
+                            // binding receipt of an already committed template on that basis.
+                            checkpoint(dir, &mut draft)?;
+                            self.project_committed_forge_title(dir, &draft.spec)?;
                         }
                         Ok((store, dropped, template_id))
                     },
@@ -401,7 +456,11 @@ impl App {
             self.recycle_forged_profiles(dropped)?;
             if saved.trial.is_none() {
                 // Derive disclosure from the commit result, never a later library read.
-                let template = store.templates.iter().find(|t| t.id == template_id).expect("just saved");
+                let template = store
+                    .templates
+                    .iter()
+                    .find(|t| t.id == template_id)
+                    .expect("just saved");
                 saved.trial = Some(self.prepare_forge_trial(template)?.0);
             }
             saved.template_ids.push(template_id);
@@ -422,7 +481,11 @@ impl App {
     ) -> Result<Vec<ForgeError>> {
         let language = self.config.desktop_language;
         let mut errors = Vec::new();
-        enum Binding { Editable, ReadOnly(String), Missing }
+        enum Binding {
+            Editable,
+            ReadOnly(String),
+            Missing,
+        }
         let mut bindings = std::collections::BTreeMap::new();
         let mut proposed_names = std::collections::BTreeSet::new();
         for (index, workflow) in spec.workflows.iter().enumerate() {
@@ -433,8 +496,7 @@ impl App {
             };
             let target_id = target_ids[index].as_deref();
             let taken = store.templates.iter().any(|template| {
-                template.name.trim() == name.trim()
-                    && Some(template.id.as_str()) != target_id
+                template.name.trim() == name.trim() && Some(template.id.as_str()) != target_id
             });
             if taken || !proposed_names.insert(name.trim()) {
                 errors.push(ForgeError::DuplicateWorkflowName {
@@ -442,23 +504,43 @@ impl App {
                 });
             }
             for (position, stage) in workflow.stages.iter().enumerate() {
-                let (Some(profile_id), Some(persona)) = (stage.profile_id.as_deref(), stage.custom_role_name())
+                let (Some(profile_id), Some(persona)) =
+                    (stage.profile_id.as_deref(), stage.custom_role_name())
                 else {
                     continue;
                 };
                 if !bindings.contains_key(profile_id) {
-                    let binding = match crate::app::profiles::find_profile_by_id(&self.paths, profile_id, language)? {
+                    let binding = match crate::app::profiles::find_profile_by_id(
+                        &self.paths,
+                        profile_id,
+                        language,
+                    )? {
                         None => Binding::Missing,
-                        Some(entry) if entry.is_built_in || !entry.forged => Binding::ReadOnly(entry.name),
+                        Some(entry) if entry.is_built_in || !entry.forged => {
+                            Binding::ReadOnly(entry.name)
+                        }
                         Some(_) => Binding::Editable,
                     };
                     bindings.insert(profile_id.to_string(), binding);
                 }
-                let stage_id = || stage.id.clone().unwrap_or_else(|| format!("#{}", position + 1));
+                let stage_id = || {
+                    stage
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| format!("#{}", position + 1))
+                };
                 match &bindings[profile_id] {
-                    Binding::Missing => errors.push(ForgeError::UnavailableRole { stage: stage_id(), role: persona.into() }),
-                    Binding::ReadOnly(name) if name.trim() != persona || stage.role_definition.is_some() => {
-                        errors.push(ForgeError::ReadonlyRole { stage: stage_id(), role: name.clone() });
+                    Binding::Missing => errors.push(ForgeError::UnavailableRole {
+                        stage: stage_id(),
+                        role: persona.into(),
+                    }),
+                    Binding::ReadOnly(name)
+                        if name.trim() != persona || stage.role_definition.is_some() =>
+                    {
+                        errors.push(ForgeError::ReadonlyRole {
+                            stage: stage_id(),
+                            role: name.clone(),
+                        });
                     }
                     _ => {}
                 }
@@ -469,12 +551,19 @@ impl App {
 
     /// Explicit copy: recreate only this authorized draft's generated personas. A role with
     /// no archived charter is an external reference and can never be claimed by name.
-    pub(crate) fn forge_detach_copy_roles(&self, workflow: &mut crate::forge::ForgeWorkflow) -> Result<()> {
+    pub(crate) fn forge_detach_copy_roles(
+        &self,
+        workflow: &mut crate::forge::ForgeWorkflow,
+    ) -> Result<()> {
         for stage in &mut workflow.stages {
             // The save-as caller reads this charter from the durable archive, not its request.
             // Bound stages without an editable charter are library references: keep the ID;
             // if it has disappeared, ordinary resolution reports unavailable (never recreate it).
-            if stage.role_definition.as_deref().is_some_and(|text| !text.trim().is_empty()) {
+            if stage
+                .role_definition
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+            {
                 stage.profile_id = None;
             }
         }
@@ -494,11 +583,9 @@ impl App {
         let language = self.config.desktop_language;
         let mut deleted = Vec::new();
         for profile_id in candidates {
-            let Ok(Some(entry)) = crate::app::profiles::find_profile_by_id(
-                &self.paths,
-                &profile_id,
-                language,
-            ) else {
+            let Ok(Some(entry)) =
+                crate::app::profiles::find_profile_by_id(&self.paths, &profile_id, language)
+            else {
                 continue;
             };
             if entry.is_built_in || !entry.forged {
@@ -530,15 +617,18 @@ impl App {
             .collect())
     }
 
-    pub fn checked_task_locator(&self, task_id: &str) -> Result<(camino::Utf8PathBuf, crate::runtime::TaskState)> {
-        let locator = camino::Utf8Path::new(task_id);
-        if locator.file_name() != Some(task_id) || task_id.contains(['/', '\\', ':']) {
-            bail!(ForgeTaskAccessError::InvalidLocator);
-        }
+    pub fn checked_task_locator(
+        &self,
+        task_id: &str,
+    ) -> Result<(camino::Utf8PathBuf, crate::runtime::TaskState)> {
+        validate_task_id_component(task_id)?;
         let tasks = self.paths.tasks_dir().canonicalize_utf8()?;
         let task_dir = self.paths.task_dir(task_id);
         let canonical = task_dir.canonicalize_utf8()?;
-        if tasks != self.paths.runtime_root.canonicalize_utf8()?.join("tasks") || canonical != tasks.join(task_id) || canonical.join("task.json").canonicalize_utf8()? != canonical.join("task.json") {
+        if tasks != self.paths.runtime_root.canonicalize_utf8()?.join("tasks")
+            || canonical != tasks.join(task_id)
+            || canonical.join("task.json").canonicalize_utf8()? != canonical.join("task.json")
+        {
             bail!(ForgeTaskAccessError::InvalidLocator);
         }
         let task = self.task_show(task_id)?;
@@ -552,7 +642,10 @@ impl App {
         Ok(self.checked_forge_task(task_id)?.0)
     }
 
-    fn checked_forge_task(&self, task_id: &str) -> Result<(camino::Utf8PathBuf, crate::runtime::TaskState)> {
+    fn checked_forge_task(
+        &self,
+        task_id: &str,
+    ) -> Result<(camino::Utf8PathBuf, crate::runtime::TaskState)> {
         let (task_dir, task) = self.checked_task_locator(task_id)?;
         if task.origin != Some(TaskOrigin::Forge) {
             bail!(ForgeTaskAccessError::NotGenerationTask);
@@ -561,7 +654,9 @@ impl App {
         let dir = canonical.join(crate::forge::FORGE_DIR_NAME);
         for path in [&dir, &crate::forge::archive::spec_archive_path(&canonical)] {
             match std::fs::symlink_metadata(path) {
-                Ok(_) if path.canonicalize_utf8()? != *path => bail!(ForgeTaskAccessError::InvalidLocator),
+                Ok(_) if path.canonicalize_utf8()? != *path => {
+                    bail!(ForgeTaskAccessError::InvalidLocator)
+                }
                 Ok(_) => (),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
                 Err(err) => return Err(err.into()),
@@ -621,14 +716,22 @@ impl App {
 
     /// 渲染修正提示词（模板在 `src/prompts/{lang}/forge/spec-repair.md`）：
     /// 首行是给用户看的进行态提示，其后是隐藏区段内的全部结构化校验错误。
-    fn forge_repair_outcome(&self, errors: &[ForgeError], repair_attempt: u32) -> Result<ForgeCompileOutcome> {
+    fn forge_repair_outcome(
+        &self,
+        errors: &[ForgeError],
+        repair_attempt: u32,
+    ) -> Result<ForgeCompileOutcome> {
         Ok(ForgeCompileOutcome::Repairable {
             errors: errors.iter().map(ForgeErrorVm::from).collect(),
             repair_prompt: self.render_forge_repair_prompt(errors, repair_attempt)?,
         })
     }
 
-    fn render_forge_repair_prompt(&self, errors: &[ForgeError], repair_attempt: u32) -> Result<String> {
+    fn render_forge_repair_prompt(
+        &self,
+        errors: &[ForgeError],
+        repair_attempt: u32,
+    ) -> Result<String> {
         let errors = errors
             .iter()
             .map(|error| format!("- {}: {}", error.code(), error))
@@ -665,18 +768,34 @@ impl App {
         }
         if outcome != super::AcpTurnOutcome::Completed {
             // A cancelled/failed reply may already contain a valid-looking but partial fence.
-            return Ok(Some(ForgeTurnSettlement { spec_updated: false, error: None }));
+            return Ok(Some(ForgeTurnSettlement {
+                spec_updated: false,
+                error: None,
+            }));
         }
-        let settlement = match self.forge_extract_turn_delta(task_id, run_id, round_id, node_id, attempt_id, prompt_id) {
-            Ok(Some(_)) => ForgeTurnSettlement { spec_updated: true, error: None },
-            Ok(None) => ForgeTurnSettlement { spec_updated: false, error: None },
+        let settlement = match self
+            .forge_extract_turn_delta(task_id, run_id, round_id, node_id, attempt_id, prompt_id)
+        {
+            Ok(Some(_)) => ForgeTurnSettlement {
+                spec_updated: true,
+                error: None,
+            },
+            Ok(None) => ForgeTurnSettlement {
+                spec_updated: false,
+                error: None,
+            },
             Err(error) => {
                 // 多半是模型输出的增量 JSON 不合法（ForgeError）；其它失败（读写等）也带明细。
                 let error = error
                     .downcast_ref::<ForgeError>()
                     .cloned()
-                    .unwrap_or_else(|| ForgeError::InvalidSpec { detail: error.to_string() });
-                ForgeTurnSettlement { spec_updated: false, error: Some(error) }
+                    .unwrap_or_else(|| ForgeError::InvalidSpec {
+                        detail: error.to_string(),
+                    });
+                ForgeTurnSettlement {
+                    spec_updated: matches!(error, ForgeError::TitleSyncPending),
+                    error: Some(error),
+                }
             }
         };
         Ok(Some(settlement))
@@ -706,11 +825,40 @@ impl App {
             .paths
             .attempt_dir(task_id, run_id, round_id, node_id, attempt_id);
         let timeline_path = attempt_dir.join("acp.timeline.jsonl");
-        let prompt_id = prompt_id.filter(|id| !id.is_empty()).ok_or(ForgeError::TurnUnconfirmed)?;
+        let prompt_id = prompt_id
+            .filter(|id| !id.is_empty())
+            .ok_or(ForgeError::TurnUnconfirmed)?;
         let dir = self.forge_task_dir(task_id)?;
         // Serialize the bounded read and merge so a delayed older callback cannot write
         // after a newer turn has been applied to this draft.
         let _lock = self.forge_write_lock(task_id)?;
+        // Durable idempotency: applying a delta is a persistent side effect keyed
+        // by the full turn locator. A redelivered terminal (retry, replay after
+        // reopening the session) hits the receipt recorded in the same checkpoint
+        // as the merged spec and replays the applied outcome instead of merging
+        // the same delta a second time. Only applied turns are recorded; no-fence
+        // and failed turns change no state and are not. The receipt is checked
+        // before reading the timeline: the reply for a settled prompt may no
+        // longer be retrievable (a newer prompt owns the same attempt's timeline,
+        // or the log rotated) and that must not turn a replay into unconfirmed.
+        let turn_key = settled_turn_key(
+            &self.paths.project_id,
+            task_id,
+            run_id,
+            round_id,
+            node_id,
+            attempt_id,
+            prompt_id,
+        );
+        let mut draft = load_draft(&dir)?.unwrap_or_else(|| ForgeDraft {
+            spec: initial_forge_spec_baseline(),
+            targets: Default::default(),
+            settled_turns: Default::default(),
+        });
+        if draft.settled_turns.contains(&turn_key) {
+            self.project_committed_forge_title(&dir, &draft.spec)?;
+            return Ok(Some(draft.spec));
+        }
         let assistant_text = crate::acp::timeline::finished_prompt_reply(&timeline_path, prompt_id)
             .map_err(|_| ForgeError::TurnUnconfirmed)?
             .ok_or(ForgeError::TurnUnconfirmed)?;
@@ -719,14 +867,17 @@ impl App {
         };
         let delta = crate::forge::interview::SpecDelta::parse(&delta_json)
             .map_err(|error| anyhow::anyhow!("{}", error.to_string()))?;
-        let mut draft = load_draft(&dir)?.unwrap_or_else(|| ForgeDraft {
-            spec: initial_forge_spec_baseline(), targets: Default::default(),
-        });
         draft.spec = crate::forge::interview::merge_delta(&draft.spec, &delta)?;
+        for id in &delta.removed_workflow_ids {
+            draft.targets.remove(id);
+        }
         for workflow in &mut draft.spec.workflows {
-            if workflow.id.is_empty() { workflow.id = crate::app::ids::next_workflow_id(); }
+            if workflow.id.is_empty() {
+                workflow.id = crate::app::ids::next_workflow_id();
+            }
         }
         crate::forge::interview::assign_stage_ids(&mut draft.spec);
+        draft.settled_turns.insert(turn_key);
         self.checkpoint_forge_draft(&dir, &mut draft)?;
         Ok(Some(draft.spec))
     }
@@ -745,7 +896,8 @@ impl App {
     ) -> Result<ForgeSpec> {
         let task_dir = self.forge_task_dir(task_id)?;
         let _lock = self.forge_write_lock(task_id)?;
-        let mut draft = load_draft(&task_dir)?.with_context(|| format!("no forge draft for `{task_id}`"))?;
+        let mut draft =
+            load_draft(&task_dir)?.with_context(|| format!("no forge draft for `{task_id}`"))?;
         let base = &draft.spec;
         let workflow = base
             .workflows
@@ -779,7 +931,10 @@ impl App {
             .iter()
             .find(|workflow| workflow.id == workflow_id)
             .expect("merged workflow exists");
-        if let Some(error) = crate::forge::spec::failure_target_errors(workflow).into_iter().next() {
+        if let Some(error) = crate::forge::spec::failure_target_errors(workflow)
+            .into_iter()
+            .next()
+        {
             return Err(error)?;
         }
         draft.spec = merged;
@@ -872,6 +1027,11 @@ impl App {
         let manager =
             crate::skill::SkillManager::new(self.paths.clone(), self.config.agents.clone());
         let mut ordered: Vec<Option<ForgeSourceContent>> = (0..items.len()).map(|_| None).collect();
+        let body_limit = if with_body {
+            HIDDEN_TOTAL_CHAR_CAP + 1
+        } else {
+            0
+        };
         for scope in [Project, Global, BuiltIn] {
             let mut resolved = BTreeMap::new();
             let ids = |catalog| {
@@ -887,11 +1047,6 @@ impl App {
                     Global => ProfileScope::User,
                     BuiltIn => ProfileScope::BuiltIn,
                     Project => unreachable!("project profile rejected above"),
-                };
-                let body_limit = if with_body {
-                    HIDDEN_TOTAL_CHAR_CAP + 1
-                } else {
-                    0
                 };
                 for (id, role) in read_profile_materials(
                     &self.paths,
@@ -916,10 +1071,12 @@ impl App {
                     );
                 }
             }
-            for (id, skill) in
-                manager.read_listed_forge_skills(scope, &ids(ForgeMaterialCatalog::Skill))
-            {
-                let origin = Some(skill.meta.agent_source);
+            for (id, skill) in manager.read_listed_forge_skills(
+                scope,
+                &ids(ForgeMaterialCatalog::Skill),
+                body_limit,
+            ) {
+                let origin = Some(skill.agent_source);
                 resolved.insert(
                     (ForgeMaterialCatalog::Skill, id),
                     ForgeSourceContent {
@@ -927,9 +1084,9 @@ impl App {
                         origin,
                         source: scope,
                         kind: ForgeSourceKind::Skill,
-                        name: skill.meta.name,
-                        description: skill.meta.description,
-                        body: if with_body { skill.body } else { String::new() },
+                        name: skill.name,
+                        description: skill.description,
+                        body: skill.body,
                     },
                 );
             }
@@ -1022,21 +1179,39 @@ impl App {
     fn prepare_forge_trial(
         &self,
         template: &crate::app::WorkflowTemplate,
-    ) -> Result<(ForgeTrialInfo, crate::dsl::WorkflowDsl, WorkflowModelBindings)> {
+    ) -> Result<(
+        ForgeTrialInfo,
+        crate::dsl::WorkflowDsl,
+        WorkflowModelBindings,
+    )> {
         let mut workflow = truncate_to_first_node(template.workflow.clone());
         workflow.control.max_rounds = Some(1);
-        let bindings = with_default_agent_bindings(&workflow, template.model_bindings.clone(), &self.config.agents);
+        let bindings = with_default_agent_bindings(
+            &workflow,
+            template.model_bindings.clone(),
+            &self.config.agents,
+        );
         // definitionRevision deliberately ignores slot assignment. Include the exact saved DSL
         // and effective bindings (including their existing revisions and any fallback agent).
-        let content = serde_json::to_vec(&(&self.paths.project_id, &template.id, &template.workflow, &bindings))?;
+        let content = serde_json::to_vec(&(
+            &self.paths.project_id,
+            &template.id,
+            &template.workflow,
+            &bindings,
+        ))?;
         let group = workflow.nodes.iter().find_map(|node| match node {
-            crate::dsl::NodeDsl::ParallelGroup(g) if g.id == workflow.entry => Some(ForgeTrialGroup {
-                branches: g.branches.len(), cap: g.branches.len().min(g.max_parallel as usize),
-            }),
+            crate::dsl::NodeDsl::ParallelGroup(g) if g.id == workflow.entry => {
+                Some(ForgeTrialGroup {
+                    branches: g.branches.len(),
+                    cap: g.branches.len().min(g.max_parallel as usize),
+                })
+            }
             _ => None,
         });
         let info = ForgeTrialInfo {
-            template_id: template.id.clone(), revision: blake3::hash(&content).to_hex().to_string(), group,
+            template_id: template.id.clone(),
+            revision: blake3::hash(&content).to_hex().to_string(),
+            group,
         };
         Ok((info, workflow, bindings))
     }
@@ -1051,9 +1226,39 @@ fn check_forge_revision(expected: u64, base: Option<&ForgeDraft>) -> Result<()> 
     Ok(())
 }
 
+/// Stable, scoped receipt key for one settled turn: the complete turn locator
+/// (run/round/node/attempt + prompt id) hashed together with the workspace and
+/// task that own the archive. Fixed size, no reply body; a same-name attempt in
+/// another round is a different key, and the hash never survives its archive.
+fn settled_turn_key(
+    project_id: &str,
+    task_id: &str,
+    run_id: &str,
+    round_id: &str,
+    node_id: &str,
+    attempt_id: &str,
+    prompt_id: &str,
+) -> String {
+    blake3::hash(
+        format!(
+            "{project_id}\n{task_id}\n{run_id}\n{round_id}\n{node_id}\n{attempt_id}\n{prompt_id}"
+        )
+        .as_bytes(),
+    )
+    .to_hex()
+    .to_string()
+}
+
 fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Result<ForgeDraft> {
     check_forge_revision(submitted.revision, baseline.as_ref())?;
     let mut spec = submitted.clone();
+    // In a full single-workflow document the top-level name is the compiler's
+    // authoritative title. Persist its projection too, just as a rename delta does.
+    if let [single] = spec.workflows.as_mut_slice()
+        && let Some(name) = spec.name.as_ref().filter(|name| !name.trim().is_empty())
+    {
+        single.name.clone_from(name);
+    }
     let mut seen = std::collections::BTreeSet::new();
     // Losing an existing binding and introducing an anonymous replacement in one full
     // submission is not a rename or a copy command; never silently reset its authority.
@@ -1090,35 +1295,100 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
         crate::forge::interview::reconcile_workflow_authority(previous, w)?;
     }
     crate::forge::interview::assign_stage_ids(&mut spec);
-    let mut targets = baseline.map(|b| b.targets).unwrap_or_default();
+    let mut targets = baseline
+        .as_ref()
+        .map(|b| b.targets.clone())
+        .unwrap_or_default();
     targets.retain(|id, _| seen.contains(id));
-    Ok(ForgeDraft { spec, targets })
+    // Full saves are authoring rewrites of the spec body; which turns have been
+    // applied is an independent durable fact recorded in the same checkpoint.
+    let settled_turns = baseline.map(|b| b.settled_turns).unwrap_or_default();
+    Ok(ForgeDraft {
+        spec,
+        targets,
+        settled_turns,
+    })
 }
 
 /// 基线 Spec 区段的标题（首条 prompt 上显示为独立的隐藏区段标题；与「源会话材料」
 /// 「素材」等运行上下文区段标题同一约定）。
 pub(crate) const FORGE_BASELINE_SECTION_TITLE: &str = "当前基线 Spec";
 
-/// Forge 铸造会话每条消息随运行上下文注入的基线 Spec 区段（方案 §3.1：Spec 是
-/// 对话的唯一事实源）。角色（system prompt）在会话内不变，只承载协议规则；每轮
-/// 都在变的基线由这里注入——模型据此按 stage id 对齐增量、原样携带 profileId，
-/// 修改存量工作流的会话首轮即拿到反投影基线。非 Forge 任务、尚无存档或读取失败
-/// 时返回 `None`（fail-open：不阻断对话，模型按“基线为空”起步）。
+/// Bound the complete authoring input, never truncate JSON or omit stable identities.
+const FORGE_BASELINE_BYTE_BUDGET: usize = 96 * 1024;
+
+fn forge_baseline_payload(spec: &ForgeSpec) -> Result<String, ForgeError> {
+    struct Payload {
+        bytes: usize,
+        data: Vec<u8>,
+    }
+    impl std::io::Write for Payload {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes = self.bytes.saturating_add(buf.len());
+            if self.bytes <= FORGE_BASELINE_BYTE_BUDGET {
+                self.data.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut payload = Payload {
+        bytes: 0,
+        data: Vec::new(),
+    };
+    serde_json::to_writer(&mut payload, spec)?;
+    if payload.bytes > FORGE_BASELINE_BYTE_BUDGET {
+        return Err(ForgeError::BaselineTooLarge {
+            bytes: payload.bytes,
+            budget: FORGE_BASELINE_BYTE_BUDGET,
+            workflows: spec.workflows.len(),
+        });
+    }
+    Ok(String::from_utf8(payload.data).expect("serde_json emits valid UTF-8"))
+}
+
 pub(crate) fn forge_baseline_section(
     app: &App,
     task_id: &str,
-) -> Option<crate::provider::PromptHiddenSection> {
-    let spec = app.forge_spec(task_id).ok().flatten()?;
-    let spec_json = serde_json::to_string_pretty(&spec).ok()?;
+) -> Result<Option<crate::provider::PromptHiddenSection>> {
+    validate_task_id_component(task_id)?;
+    // Most tasks have no draft. A missing file is only a negative hint: existence
+    // never grants access. Validate the owner and canonical paths before reading.
+    let archive = crate::forge::archive::spec_archive_path(&app.paths.task_dir(task_id));
+    if !archive.try_exists()? {
+        return Ok(None);
+    }
+    let spec = match app.forge_spec(task_id) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => return Ok(None),
+        Err(err)
+            if matches!(
+                err.downcast_ref::<ForgeTaskAccessError>(),
+                Some(ForgeTaskAccessError::NotGenerationTask)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
     let content = crate::prompts::render(
         crate::prompts::FORGE_SPEC_BASELINE.resolve(app.config.desktop_language),
-        serde_json::json!({ "spec_json": spec_json }),
-    )
-    .ok()?;
-    Some(crate::provider::PromptHiddenSection {
+        serde_json::json!({ "spec_json": forge_baseline_payload(&spec)? }),
+    )?;
+    Ok(Some(crate::provider::PromptHiddenSection {
         title: FORGE_BASELINE_SECTION_TITLE.to_string(),
         content,
-    })
+    }))
+}
+
+fn validate_task_id_component(task_id: &str) -> Result<()> {
+    let locator = camino::Utf8Path::new(task_id);
+    if locator.file_name() != Some(task_id) || task_id.contains(['/', '\\', ':']) {
+        bail!(ForgeTaskAccessError::InvalidLocator);
+    }
+    Ok(())
 }
 
 /// 提取文本中最后一个 ```json 围栏的内容(首行 ```json 起,围栏闭合止)。
@@ -1143,8 +1413,7 @@ fn extract_last_fenced_json(text: &str) -> Option<String> {
     if in_fence {
         return None;
     }
-    fenced
-        .filter(|buffer| !buffer.trim().is_empty())
+    fenced.filter(|buffer| !buffer.trim().is_empty())
 }
 
 /// 增量合并的初始基线：单空工作流承载第一轮增量(merge 要求 workflows
@@ -1360,7 +1629,6 @@ pub struct ForgeCompileSaved {
     pub updated_count: usize,
 }
 
-
 /// 内置 workflow-forge profile id（`DEFAULT_PROFILE_SEEDS`）。
 pub const WORKFLOW_FORGE_PROFILE_ID: &str = "pf-builtin-workflow-forge";
 /// 隐藏注入预算（G5：单条用户消息字符上限）。
@@ -1408,7 +1676,10 @@ fn forge_conversation_workflow(agent_type: &str) -> crate::dsl::WorkflowDsl {
 fn with_default_agent_bindings(
     workflow: &crate::dsl::WorkflowDsl,
     mut bindings: WorkflowModelBindings,
-    agents: &std::collections::BTreeMap<crate::config::ManagedAgentId, crate::config::ManagedAgentConfig>,
+    agents: &std::collections::BTreeMap<
+        crate::config::ManagedAgentId,
+        crate::config::ManagedAgentConfig,
+    >,
 ) -> WorkflowModelBindings {
     let Some(default_agent) = agents.keys().next().map(|id| id.as_str().to_string()) else {
         return bindings;
@@ -1430,15 +1701,17 @@ fn with_default_agent_bindings(
             .iter()
             .any(|binding| binding.execution_slot_id == slot);
         if !occupied {
-            bindings.bindings.push(crate::workflow_model_binding::WorkerModelBinding {
-                execution_slot_id: slot.to_string(),
-                agent_id: default_agent.clone(),
-                model_id: None,
-                permission_mode_id: None,
-                auto_accept: false,
-                config_options: Default::default(),
-                model_bound_overrides: Default::default(),
-            });
+            bindings
+                .bindings
+                .push(crate::workflow_model_binding::WorkerModelBinding {
+                    execution_slot_id: slot.to_string(),
+                    agent_id: default_agent.clone(),
+                    model_id: None,
+                    permission_mode_id: None,
+                    auto_accept: false,
+                    config_options: Default::default(),
+                    model_bound_overrides: Default::default(),
+                });
         }
     }
     bindings
@@ -1472,45 +1745,88 @@ fn backfill_pending_profiles(
     let workflow_name = compiled.name.trim().to_owned();
     let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
     for role in compiled.pending_profiles.clone() {
-        groups.entry(role.name.trim().to_owned()).or_default().push(role);
+        groups
+            .entry(role.name.trim().to_owned())
+            .or_default()
+            .push(role);
     }
     // Resolve every bound role for this member under the same commit lock, before the first
     // profile write. No additional library read: the write pass consumes these results.
     let mut resolved = std::collections::BTreeMap::new();
     for (persona, stages) in &groups {
-        if persona.is_empty() { bail!("custom role profile name cannot be empty"); }
+        if persona.is_empty() {
+            bail!("custom role profile name cannot be empty");
+        }
         if let Some(role) = stages.iter().find(|s| s.profile_id.is_some()) {
             let id = role.profile_id.as_deref().expect("bound role");
-            let entry = crate::app::profiles::find_profile_by_id(paths, id, language)?
-                .ok_or_else(|| ForgeError::UnavailableRole { stage: role.node_id.clone(), role: persona.clone() })?;
-            if (entry.is_built_in || !entry.forged) && (entry.name.trim() != persona || role.role_definition.is_some()) {
-                return Err(ForgeError::ReadonlyRole { stage: role.node_id.clone(), role: entry.name }.into());
+            let entry = crate::app::profiles::find_profile_by_id(paths, id, language)?.ok_or_else(
+                || ForgeError::UnavailableRole {
+                    stage: role.node_id.clone(),
+                    role: persona.clone(),
+                },
+            )?;
+            if (entry.is_built_in || !entry.forged)
+                && (entry.name.trim() != persona || role.role_definition.is_some())
+            {
+                return Err(ForgeError::ReadonlyRole {
+                    stage: role.node_id.clone(),
+                    role: entry.name,
+                }
+                .into());
             }
             resolved.insert(persona.clone(), entry);
         }
     }
     let mut forged_ids = Vec::new();
     for (persona, stages) in groups {
-        let definition = stages.iter().find_map(|s| s.role_definition.clone())
+        let definition = stages
+            .iter()
+            .find_map(|s| s.role_definition.clone())
             .unwrap_or_else(|| stages[0].definition.clone());
-        let summary: String = definition.lines().find(|s| !s.trim().is_empty()).unwrap_or(intent)
-            .trim().chars().take(80).collect();
-        let input = |name| crate::app::profiles::ProfileInput { name, summary, content: definition, dynamic_template: false };
+        let summary: String = definition
+            .lines()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or(intent)
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        let input = |name| crate::app::profiles::ProfileInput {
+            name,
+            summary,
+            content: definition,
+            dynamic_template: false,
+        };
         let entry = if let Some(existing) = resolved.remove(&persona) {
             if existing.is_built_in || !existing.forged {
                 existing // A template reference grants use, not permission to edit a library role.
             } else {
-                let name = if is_forged_role_name(&existing.name, &workflow_name, former_workflow_name) {
-                    forge_role_name(&workflow_name, &persona)
-                } else { existing.name };
+                let name =
+                    if is_forged_role_name(&existing.name, &workflow_name, former_workflow_name) {
+                        forge_role_name(&workflow_name, &persona)
+                    } else {
+                        existing.name
+                    };
                 crate::app::profiles::update_profile(paths, &existing.id, input(name))?
             }
         } else {
-            crate::app::profiles::create_forged_profile(paths, input(forge_role_name(&workflow_name, &persona)))?
+            crate::app::profiles::create_forged_profile(
+                paths,
+                input(forge_role_name(&workflow_name, &persona)),
+            )?
         };
         for stage in stages {
-            point_node_to_profile(compiled, &stage.node_id, &format!("{}-profile", stage.node_id), &entry.id);
-            forged_ids.push((stage.stage_index, entry.id.clone(), entry.forged.then(|| entry.content.clone())));
+            point_node_to_profile(
+                compiled,
+                &stage.node_id,
+                &format!("{}-profile", stage.node_id),
+                &entry.id,
+            );
+            forged_ids.push((
+                stage.stage_index,
+                entry.id.clone(),
+                entry.forged.then(|| entry.content.clone()),
+            ));
         }
     }
     Ok(forged_ids)
@@ -1541,15 +1857,28 @@ fn point_node_to_profile(
 /// 产物契约执行与验证，完成后无后继节点即停——等价于“真实运行的
 /// 第一环”验证语义（方案 §9.4）。
 fn truncate_to_first_node(mut workflow: crate::dsl::WorkflowDsl) -> crate::dsl::WorkflowDsl {
-    use crate::dsl::{EdgeDsl, EdgeOutcome, END_NODE};
+    use crate::dsl::{END_NODE, EdgeDsl, EdgeOutcome};
     let entry = workflow.entry.clone();
-    let members: std::collections::HashSet<String> = workflow.nodes.iter().find_map(|node| match node {
-        crate::dsl::NodeDsl::ParallelGroup(group) if group.id == entry => Some(group.branches.iter()
-            .flat_map(|branch| branch.stages.iter().cloned()).collect()),
-        _ => None,
-    }).unwrap_or_default();
-    workflow.nodes.retain(|node| node.id() == entry || members.contains(node.id()));
-    workflow.edges.retain(|edge| members.contains(&edge.from) && members.contains(&edge.to));
+    let members: std::collections::HashSet<String> = workflow
+        .nodes
+        .iter()
+        .find_map(|node| match node {
+            crate::dsl::NodeDsl::ParallelGroup(group) if group.id == entry => Some(
+                group
+                    .branches
+                    .iter()
+                    .flat_map(|branch| branch.stages.iter().cloned())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    workflow
+        .nodes
+        .retain(|node| node.id() == entry || members.contains(node.id()));
+    workflow
+        .edges
+        .retain(|edge| members.contains(&edge.from) && members.contains(&edge.to));
     workflow.edges.push(EdgeDsl {
         from: entry,
         to: END_NODE.to_string(),
@@ -1560,13 +1889,12 @@ fn truncate_to_first_node(mut workflow: crate::dsl::WorkflowDsl) -> crate::dsl::
     workflow
 }
 
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::app::tests::{env_guard, test_app};
     use crate::forge::spec::{
-        ForgeStage, ForgeWorkflow, StageOutputKind, StageRole, OnFailure, SPEC_VERSION,
+        ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind, StageRole,
     };
     use camino::Utf8PathBuf;
     use tempfile::tempdir;
@@ -1601,7 +1929,8 @@ pub(crate) mod tests {
                     role_definition: None,
 
                     profile_id: None,
-                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过schema".into(),
+                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过schema"
+                        .into(),
                     artifact: Some("result".to_string()),
                     output_kind: StageOutputKind::Json,
                     schema_hint: Some(serde_json::json!({ "ok": "boolean" })),
@@ -1638,11 +1967,17 @@ pub(crate) mod tests {
         let revised = app.save_forge_spec(task_id, &revised).unwrap();
         assert_eq!(app.forge_spec(task_id).unwrap().unwrap().intent, "新意图");
         // 对话里给工作流改名后，会话列表里的标题跟着变。
-        assert_eq!(app.task_show(task_id).unwrap().title.as_deref(), Some("样本流程"));
+        assert_eq!(
+            app.task_show(task_id).unwrap().title.as_deref(),
+            Some("样本流程")
+        );
         let mut renamed = revised;
         renamed.name = Some("发布闸门".to_string());
         app.save_forge_spec(task_id, &renamed).unwrap();
-        assert_eq!(app.task_show(task_id).unwrap().title.as_deref(), Some("发布闸门"));
+        assert_eq!(
+            app.task_show(task_id).unwrap().title.as_deref(),
+            Some("发布闸门")
+        );
     }
 
     #[test]
@@ -1650,10 +1985,17 @@ pub(crate) mod tests {
         let (app, _temp, _guard) = forge_test_app();
         // 还没有草稿：没有标题来源。
         let task_id = forge_task(&app);
-        assert_eq!(app.task_show(&task_id).unwrap().title.as_deref(), Some("铸造会话"));
+        assert_eq!(
+            app.task_show(&task_id).unwrap().title.as_deref(),
+            Some("铸造会话")
+        );
         // 首轮骨架只有占位的工作流，顶层还没有名字。
-        app.save_forge_spec(&task_id, &initial_forge_spec_baseline()).unwrap();
-        assert_eq!(app.task_show(&task_id).unwrap().title.as_deref(), Some("铸造会话"));
+        app.save_forge_spec(&task_id, &initial_forge_spec_baseline())
+            .unwrap();
+        assert_eq!(
+            app.task_show(&task_id).unwrap().title.as_deref(),
+            Some("铸造会话")
+        );
         // 普通任务即使带着 Spec 存档也不走这条标题。
         let ordinary = app
             .create_task_from_requirement(CreateTaskInput {
@@ -1666,10 +2008,19 @@ pub(crate) mod tests {
                 origin: None,
             })
             .unwrap();
-        assert!(app.save_forge_spec(&ordinary.task.id, &sample_spec()).is_err());
+        assert!(
+            app.save_forge_spec(&ordinary.task.id, &sample_spec())
+                .is_err()
+        );
         assert!(app.forge_spec(&ordinary.task.id).is_err());
-        assert!(!crate::forge::archive::spec_archive_path(&app.paths.task_dir(&ordinary.task.id)).exists());
-        assert_eq!(app.task_show(&ordinary.task.id).unwrap().title.as_deref(), Some("普通任务"));
+        assert!(
+            !crate::forge::archive::spec_archive_path(&app.paths.task_dir(&ordinary.task.id))
+                .exists()
+        );
+        assert_eq!(
+            app.task_show(&ordinary.task.id).unwrap().title.as_deref(),
+            Some("普通任务")
+        );
     }
 
     #[test]
@@ -1744,7 +2095,9 @@ pub(crate) mod tests {
         let (app, _temp, _guard) = forge_test_app();
         let task_id = forge_task(&app);
         let mut spec = sample_spec();
-        spec.workflows[0].stages.push(custom_stage("audit", "发布审计员", None));
+        spec.workflows[0]
+            .stages
+            .push(custom_stage("audit", "发布审计员", None));
 
         // 角色库是用户级的：每次铸造都会新建一个角色，用「工作流名 · 角色名」区分归属，
         // 避免多个工作流各自铸造的角色同名混淆。
@@ -1754,7 +2107,10 @@ pub(crate) mod tests {
 
         // 同一会话重新编译：按 profileId 原地更新，名字不叠加前缀。
         let archived = app.forge_spec(&task_id).unwrap().unwrap();
-        assert_eq!(persona_of(&archived, "audit"), ("发布审计员".to_string(), Some(profile_id.clone())));
+        assert_eq!(
+            persona_of(&archived, "audit"),
+            ("发布审计员".to_string(), Some(profile_id.clone()))
+        );
         expect_saved(app.forge_compile(&archived, Some(&task_id), 1));
         assert_eq!(profile_name_of(&app, &profile_id), "样本流程 · 发布审计员");
         assert_eq!(user_profile_count(&app), 1);
@@ -1777,7 +2133,10 @@ pub(crate) mod tests {
         // 新开会话修改这个模板：反投影还原出角色名（去掉前缀）与 profileId，
         // 之后的重新编译据此继续原位更新、不叠加前缀。
         let projected = app.forge_from_workflow(&saved.template_ids[0]).unwrap();
-        assert_eq!(persona_of(&projected, "audit"), ("发布复核员".to_string(), Some(profile_id.clone())));
+        assert_eq!(
+            persona_of(&projected, "audit"),
+            ("发布复核员".to_string(), Some(profile_id.clone()))
+        );
         let modify_task = forge_task(&app);
         let projected = seed_source(&app, &modify_task, &saved.template_ids[0]);
         let recompiled = expect_saved(app.forge_compile(&projected, Some(&modify_task), 1));
@@ -1789,10 +2148,15 @@ pub(crate) mod tests {
     #[test]
     fn projected_roleless_editor_worker_saves_without_minting_a_persona() {
         let (app, _temp, _guard) = forge_test_app();
-        let mut workflow = crate::forge::compiler::compile(&sample_spec()).unwrap().remove(0).workflow;
-        let crate::dsl::NodeDsl::Worker(worker) = &mut workflow.nodes[0] else { panic!("worker") };
+        let mut workflow = crate::forge::compiler::compile(&sample_spec())
+            .unwrap()
+            .remove(0)
+            .workflow;
+        let crate::dsl::NodeDsl::Worker(worker) = &mut workflow.nodes[0] else {
+            panic!("worker")
+        };
         worker.prompt_envelope = crate::dsl::PromptEnvelopeMode::RawAgent;
-    worker.profile = None;
+        worker.profile = None;
         let prose = "  Editor goal without role or structured headings.  ";
         worker.goal = Some(prose.into());
         let template = save_template(&app, "Roleless worker", workflow);
@@ -1821,19 +2185,33 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let mut workflow = crate::forge::compiler::compile(&sample_spec()).unwrap().remove(0).workflow;
-        let crate::dsl::NodeDsl::Worker(worker) = &mut workflow.nodes[0] else { panic!("worker") };
+        let mut workflow = crate::forge::compiler::compile(&sample_spec())
+            .unwrap()
+            .remove(0)
+            .workflow;
+        let crate::dsl::NodeDsl::Worker(worker) = &mut workflow.nodes[0] else {
+            panic!("worker")
+        };
         worker.profile = Some(hand_made.id.clone());
         let id = save_template(&app, "Library reference", workflow);
         let task = forge_task(&app);
         let spec = seed_source(&app, &task, &id);
         expect_saved(app.forge_compile(&spec, Some(&task), 1));
         let mut revised = app.forge_spec(&task).unwrap().unwrap();
-        assert_eq!(revised.workflows[0].stages[0].profile_id.as_deref(), Some(hand_made.id.as_str()));
+        assert_eq!(
+            revised.workflows[0].stages[0].profile_id.as_deref(),
+            Some(hand_made.id.as_str())
+        );
         assert_eq!(revised.workflows[0].stages[0].role_definition, None);
         revised.workflows[0].stages[0].role_definition = Some("new charter".into());
-        assert_eq!(repairable_codes(app.forge_compile(&revised, Some(&task), 1)), ["forge/readonly-role"]);
-        assert_eq!(app.profile_show(&hand_made.id).unwrap().content, hand_made.content);
+        assert_eq!(
+            repairable_codes(app.forge_compile(&revised, Some(&task), 1)),
+            ["forge/readonly-role"]
+        );
+        assert_eq!(
+            app.profile_show(&hand_made.id).unwrap().content,
+            hand_made.content
+        );
         assert_eq!(user_profile_count(&app), 1);
     }
 
@@ -1843,13 +2221,17 @@ pub(crate) mod tests {
         let store = app.workflow_templates().unwrap();
         let template = &store.templates[0];
         let summary = app
-            .forge_trial(&template.id, &app.prepare_forge_trial(template).unwrap().0.revision, "试运行样例需求")
+            .forge_trial(
+                &template.id,
+                &app.prepare_forge_trial(template).unwrap().0.revision,
+                "试运行样例需求",
+            )
             .unwrap();
         assert_eq!(summary.task.origin, Some(TaskOrigin::ForgeTrial));
-        let authoring: crate::workflow_model_binding::TaskAuthoringWorkflow = crate::storage::read_json(
-            &app.paths.workflow_file(&summary.task.id),
-        )
-        .unwrap();
+        // 任务标题不带后端拼接的前缀：来源由 origin 标记，对客表述交给前端本地化。
+        assert_eq!(summary.task.title.as_deref(), Some(template.name.as_str()));
+        let authoring: crate::workflow_model_binding::TaskAuthoringWorkflow =
+            crate::storage::read_json(&app.paths.workflow_file(&summary.task.id)).unwrap();
         // 试运行 control 降级为 max_rounds=1。
         assert_eq!(authoring.workflow.control.max_rounds, Some(1));
         // 首节点即停:仅保留 entry 节点,success 边直连 $end。
@@ -1864,15 +2246,24 @@ pub(crate) mod tests {
             .iter()
             .find(|t| t.id == template.id)
             .unwrap();
-        assert_eq!(template_after.workflow.nodes.len(), template.workflow.nodes.len());
+        assert_eq!(
+            template_after.workflow.nodes.len(),
+            template.workflow.nodes.len()
+        );
     }
 
     #[test]
     fn forge_trial_rejects_unknown_template_and_empty_intent() {
         let (app, _temp, _guard) = forge_test_app();
-        assert!(app.forge_trial("no-such-template", "unreviewed", "x").is_err());
+        assert!(
+            app.forge_trial("no-such-template", "unreviewed", "x")
+                .is_err()
+        );
         let store = app.workflow_templates().unwrap();
-        assert!(app.forge_trial(&store.templates[0].id, "review", "  ").is_err());
+        assert!(
+            app.forge_trial(&store.templates[0].id, "review", "  ")
+                .is_err()
+        );
     }
 
     #[test]
@@ -1890,14 +2281,26 @@ pub(crate) mod tests {
         let task_id = summary.task.id.clone();
 
         // 写入伪造 attempt 时间线:用户 prompt + 助手增量(含围栏 JSON 增量)。
-        let attempt_dir = app
-            .paths
-            .attempt_dir(&task_id, "run-1", "round-1", "node-1", "attempt-1");
+        let attempt_dir =
+            app.paths
+                .attempt_dir(&task_id, "run-1", "round-1", "node-1", "attempt-1");
         std::fs::create_dir_all(attempt_dir.as_std_path()).unwrap();
         let events = vec![
-            acp_ui_event(1, "userTextDelta", Some("继续"), Some(serde_json::json!({ "source": "goldBandPrompt", "promptId": "forge-prompt" }))),
+            acp_ui_event(
+                1,
+                "userTextDelta",
+                Some("继续"),
+                Some(serde_json::json!({ "source": "goldBandPrompt", "promptId": "forge-prompt" })),
+            ),
             acp_ui_event(2, "textDelta", Some("本轮结论:\n```json\n"), None),
-            acp_ui_event(3, "textDelta", Some("{\"intent\":\"实现登录\",\"stages\":[{\"role\":\"dev\",\"goal\":\"<输入>需求\\n<产出>代码\\n<边界>不做部署\\n<验收>测试通过\",\"outputKind\":\"none\",\"onFailure\":\"retry\",\"manualCheck\":false}]}"), None),
+            acp_ui_event(
+                3,
+                "textDelta",
+                Some(
+                    "{\"intent\":\"实现登录\",\"stages\":[{\"role\":\"dev\",\"goal\":\"<输入>需求\\n<产出>代码\\n<边界>不做部署\\n<验收>测试通过\",\"outputKind\":\"none\",\"onFailure\":\"retry\",\"manualCheck\":false}]}",
+                ),
+                None,
+            ),
             acp_ui_event(4, "textDelta", Some("\n```\n以上是增量。"), None),
         ];
         let mut jsonl = String::new();
@@ -1911,7 +2314,14 @@ pub(crate) mod tests {
         std::fs::write(attempt_dir.join("acp.timeline.jsonl").as_std_path(), jsonl).unwrap();
 
         let merged = app
-            .forge_extract_turn_delta(&task_id, "run-1", "round-1", "node-1", "attempt-1", Some("forge-prompt"))
+            .forge_extract_turn_delta(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-1",
+                Some("forge-prompt"),
+            )
             .unwrap()
             .expect("delta merged");
         assert_eq!(merged.intent, "实现登录");
@@ -1937,9 +2347,9 @@ pub(crate) mod tests {
                 origin: None,
             })
             .unwrap();
-        let attempt_dir = app
-            .paths
-            .attempt_dir(&normal.task.id, "run-1", "round-1", "node-1", "attempt-1");
+        let attempt_dir =
+            app.paths
+                .attempt_dir(&normal.task.id, "run-1", "round-1", "node-1", "attempt-1");
         std::fs::create_dir_all(attempt_dir.as_std_path()).unwrap();
         std::fs::write(
             attempt_dir.join("acp.timeline.jsonl").as_std_path(),
@@ -1953,9 +2363,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(
-            app.forge_extract_turn_delta(&normal.task.id, "run-1", "round-1", "node-1", "attempt-1", Some("forge-prompt"))
-                .unwrap()
-                .is_none()
+            app.forge_extract_turn_delta(
+                &normal.task.id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-1",
+                Some("forge-prompt")
+            )
+            .unwrap()
+            .is_none()
         );
 
         // Forge 会话的普通轮(无围栏):零副作用。
@@ -1968,9 +2385,9 @@ pub(crate) mod tests {
                 initial_spec: None,
             })
             .unwrap();
-        let attempt_dir = app
-            .paths
-            .attempt_dir(&forge.task.id, "run-1", "round-1", "node-1", "attempt-1");
+        let attempt_dir =
+            app.paths
+                .attempt_dir(&forge.task.id, "run-1", "round-1", "node-1", "attempt-1");
         std::fs::create_dir_all(attempt_dir.as_std_path()).unwrap();
         std::fs::write(
             attempt_dir.join("acp.timeline.jsonl").as_std_path(),
@@ -1993,9 +2410,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(
-            app.forge_extract_turn_delta(&forge.task.id, "run-1", "round-1", "node-1", "attempt-1", Some("forge-prompt"))
-                .unwrap()
-                .is_none()
+            app.forge_extract_turn_delta(
+                &forge.task.id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-1",
+                Some("forge-prompt")
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(app.forge_spec(&forge.task.id).unwrap().is_none());
     }
@@ -2006,11 +2430,15 @@ pub(crate) mod tests {
         // 内置模板节点带 slot 但绑定可能为空;试运行必须能启动(§3.2 默认绑定)。
         let store = app.workflow_templates().unwrap();
         let template = &store.templates[0];
-        let summary = app.forge_trial(&template.id, &app.prepare_forge_trial(template).unwrap().0.revision, "试运行").unwrap();
-        let authoring: crate::workflow_model_binding::TaskAuthoringWorkflow = crate::storage::read_json(
-            &app.paths.workflow_file(&summary.task.id),
-        )
-        .unwrap();
+        let summary = app
+            .forge_trial(
+                &template.id,
+                &app.prepare_forge_trial(template).unwrap().0.revision,
+                "试运行",
+            )
+            .unwrap();
+        let authoring: crate::workflow_model_binding::TaskAuthoringWorkflow =
+            crate::storage::read_json(&app.paths.workflow_file(&summary.task.id)).unwrap();
         let slots: Vec<String> = authoring
             .workflow
             .nodes
@@ -2068,7 +2496,10 @@ pub(crate) mod tests {
     fn expect_saved(outcome: Result<ForgeCompileOutcome>) -> ForgeCompileSaved {
         match outcome.unwrap() {
             ForgeCompileOutcome::Saved(saved) => saved,
-            ForgeCompileOutcome::Repairable { errors, repair_prompt } => {
+            ForgeCompileOutcome::Repairable {
+                errors,
+                repair_prompt,
+            } => {
                 panic!("expected saved outcome, got repairable: {errors:?} / {repair_prompt}")
             }
         }
@@ -2140,9 +2571,15 @@ pub(crate) mod tests {
 
         assert_eq!((second.created_count, second.updated_count), (0, 1));
         assert_eq!(second.template_ids, first.template_ids);
-        assert_eq!(app.forge_template_targets(task_id).unwrap(), first.template_ids);
+        assert_eq!(
+            app.forge_template_targets(task_id).unwrap(),
+            first.template_ids
+        );
         assert_eq!(forged_count(&app), 1);
-        assert_eq!(first_worker_goal(&app, &first.template_ids[0]), REVISED_GOAL);
+        assert_eq!(
+            first_worker_goal(&app, &first.template_ids[0]),
+            REVISED_GOAL
+        );
     }
 
     #[test]
@@ -2163,11 +2600,25 @@ pub(crate) mod tests {
         else {
             panic!("expected saved outcome");
         };
-        app.delete_workflow_template(&first.template_ids[0]).unwrap();
+        app.delete_workflow_template(&first.template_ids[0])
+            .unwrap();
 
         let archived = app.forge_spec(task_id).unwrap().unwrap();
-        assert_eq!(app.forge_compile(&archived, Some(task_id), 1).unwrap_err().downcast_ref::<ForgeError>().unwrap().code(), "forge/target-unavailable");
-        let second = expect_saved(app.forge_compile_as_copy(&archived, task_id, &archived.workflows[0].id, "Recovered", 1));
+        assert_eq!(
+            app.forge_compile(&archived, Some(task_id), 1)
+                .unwrap_err()
+                .downcast_ref::<ForgeError>()
+                .unwrap()
+                .code(),
+            "forge/target-unavailable"
+        );
+        let second = expect_saved(app.forge_compile_as_copy(
+            &archived,
+            task_id,
+            &archived.workflows[0].id,
+            "Recovered",
+            1,
+        ));
         assert_ne!(first.template_ids, second.template_ids);
         assert_eq!(forged_count(&app), 1);
         assert_eq!(
@@ -2176,7 +2627,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             first_worker_goal(&app, &second.template_ids[0]),
-            sample_spec().workflows[0].stages[0].goal.worker_text().unwrap()
+            sample_spec().workflows[0].stages[0]
+                .goal
+                .worker_text()
+                .unwrap()
         );
     }
 
@@ -2224,10 +2678,7 @@ pub(crate) mod tests {
 
         // 模拟用户在工作流编辑器里的配置：首节点改绑模型、调大轮数上限。
         let before = template_of(&app, &template_id);
-        let first_slot = worker_of(&before, 0)
-            .execution_slot_id
-            .clone()
-            .unwrap();
+        let first_slot = worker_of(&before, 0).execution_slot_id.clone().unwrap();
         let mut workflow = before.workflow.clone();
         workflow.control.max_rounds = Some(7);
         let mut bindings = before.model_bindings.clone();
@@ -2268,11 +2719,13 @@ pub(crate) mod tests {
         assert_eq!(added.id, "review");
         let added_slot = added.execution_slot_id.clone().unwrap();
         assert_ne!(added_slot, first_slot);
-        assert!(after
-            .model_bindings
-            .bindings
-            .iter()
-            .any(|binding| binding.execution_slot_id == added_slot));
+        assert!(
+            after
+                .model_bindings
+                .bindings
+                .iter()
+                .any(|binding| binding.execution_slot_id == added_slot)
+        );
     }
 
     #[test]
@@ -2313,16 +2766,30 @@ pub(crate) mod tests {
 
         let archived = app.forge_spec(&task_id).unwrap().unwrap();
         let id = &archived.workflows[0].id;
-        assert_eq!(app.forge_compile(&archived, Some(&task_id), 1).unwrap_err().downcast_ref::<ForgeError>().unwrap().code(), "forge/target-unavailable");
-        assert_eq!(repairable_codes(app.forge_compile_as_copy(&archived, &task_id, id, &before.name, 1)), ["forge/duplicate-workflow-name"]);
-        let second = expect_saved(app.forge_compile_as_copy(&archived, &task_id, id, "Recovered", 1));
+        assert_eq!(
+            app.forge_compile(&archived, Some(&task_id), 1)
+                .unwrap_err()
+                .downcast_ref::<ForgeError>()
+                .unwrap()
+                .code(),
+            "forge/target-unavailable"
+        );
+        assert_eq!(
+            repairable_codes(app.forge_compile_as_copy(&archived, &task_id, id, &before.name, 1)),
+            ["forge/duplicate-workflow-name"]
+        );
+        let second =
+            expect_saved(app.forge_compile_as_copy(&archived, &task_id, id, "Recovered", 1));
 
         assert_eq!((second.created_count, second.updated_count), (1, 0));
         assert_eq!(forged_count(&app), 2);
         // 手工改动原样留在旧模板里；新模板是 Spec 表达的线性链。
         assert_eq!(template_of(&app, &template_id).workflow.nodes.len(), 2);
         assert_eq!(
-            template_of(&app, &second.template_ids[0]).workflow.nodes.len(),
+            template_of(&app, &second.template_ids[0])
+                .workflow
+                .nodes
+                .len(),
             1
         );
         // 对应关系推进到新模板：之后的编译继续原位更新它。
@@ -2416,9 +2883,9 @@ pub(crate) mod tests {
 
     /// 把一轮对话写进独立的 attempt 时间线：用户 prompt + 助手回复（含围栏增量）。
     fn write_forge_turn(app: &App, task_id: &str, attempt: &str, reply: &str) {
-        let attempt_dir =
-            app.paths
-                .attempt_dir(task_id, "run-1", "round-1", "node-1", attempt);
+        let attempt_dir = app
+            .paths
+            .attempt_dir(task_id, "run-1", "round-1", "node-1", attempt);
         std::fs::create_dir_all(attempt_dir.as_std_path()).unwrap();
         let events = vec![
             acp_ui_event(
@@ -2464,7 +2931,14 @@ pub(crate) mod tests {
                 \n```",
         );
         let first = app
-            .forge_extract_turn_delta(&task_id, "run-1", "round-1", "node-1", "attempt-1", Some("forge-prompt"))
+            .forge_extract_turn_delta(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-1",
+                Some("forge-prompt"),
+            )
             .unwrap()
             .expect("first delta merged");
         assert_eq!(stage_ids(&first), ["plan-1", "dev-1"]);
@@ -2477,11 +2951,21 @@ pub(crate) mod tests {
             "```json\n{\"stages\":[{\"role\":\"test\",\"goal\":\"<输入>代码\\n<产出>测试报告\\n<边界>不改代码\\n<验收>用例全过\",\"outputKind\":\"none\",\"onFailure\":\"retry\",\"manualCheck\":false}]}\n```",
         );
         let second = app
-            .forge_extract_turn_delta(&task_id, "run-1", "round-1", "node-1", "attempt-2", Some("forge-prompt"))
+            .forge_extract_turn_delta(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-2",
+                Some("forge-prompt"),
+            )
             .unwrap()
             .expect("second delta merged");
         assert_eq!(stage_ids(&second), ["plan-1", "dev-1", "test-1"]);
-        assert_eq!(second.workflows[0].stages[0].goal, first.workflows[0].stages[0].goal);
+        assert_eq!(
+            second.workflows[0].stages[0].goal,
+            first.workflows[0].stages[0].goal
+        );
 
         // 第三轮带上基线里的 id：命中的 stage 整体覆盖，其余不动。
         write_forge_turn(
@@ -2491,12 +2975,28 @@ pub(crate) mod tests {
             "```json\n{\"stages\":[{\"id\":\"dev-1\",\"role\":\"dev\",\"goal\":\"<输入>计划\\n<产出>代码与说明\\n<边界>不做部署\\n<验收>测试通过\",\"outputKind\":\"none\",\"onFailure\":\"manual-check\",\"manualCheck\":true}]}\n```",
         );
         let third = app
-            .forge_extract_turn_delta(&task_id, "run-1", "round-1", "node-1", "attempt-3", Some("forge-prompt"))
+            .forge_extract_turn_delta(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-3",
+                Some("forge-prompt"),
+            )
             .unwrap()
             .expect("third delta merged");
         assert_eq!(stage_ids(&third), ["plan-1", "dev-1", "test-1"]);
-        assert!(third.workflows[0].stages[1].goal.worker_text().unwrap().contains("代码与说明"));
-        assert_eq!(third.workflows[0].stages[0].goal, first.workflows[0].stages[0].goal);
+        assert!(
+            third.workflows[0].stages[1]
+                .goal
+                .worker_text()
+                .unwrap()
+                .contains("代码与说明")
+        );
+        assert_eq!(
+            third.workflows[0].stages[0].goal,
+            first.workflows[0].stages[0].goal
+        );
         assert_eq!(
             stage_ids(&app.forge_spec(&task_id).unwrap().unwrap()),
             ["plan-1", "dev-1", "test-1"]
@@ -2508,15 +3008,26 @@ pub(crate) mod tests {
         let (app, _temp, _guard) = forge_test_app();
         let task_id = forge_task(&app);
         let settle = |attempt: &str| {
-            app.forge_settle_turn(&task_id, "run-1", "round-1", "node-1", attempt, Some("forge-prompt"), crate::app::AcpTurnOutcome::Completed)
-                .unwrap()
+            app.forge_settle_turn(
+                &task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                attempt,
+                Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
+            )
+            .unwrap()
         };
 
         // 普通对话轮（回复里没有增量）：是铸造会话，但存档没有变化。
         write_forge_turn(&app, &task_id, "attempt-1", "好的，我们先确认第一个阶段。");
         assert_eq!(
             settle("attempt-1"),
-            Some(ForgeTurnSettlement { spec_updated: false, error: None })
+            Some(ForgeTurnSettlement {
+                spec_updated: false,
+                error: None
+            })
         );
         assert!(app.forge_spec(&task_id).unwrap().is_none());
 
@@ -2530,9 +3041,17 @@ pub(crate) mod tests {
         );
         assert_eq!(
             settle("attempt-2"),
-            Some(ForgeTurnSettlement { spec_updated: true, error: None })
+            Some(ForgeTurnSettlement {
+                spec_updated: true,
+                error: None
+            })
         );
-        assert_eq!(app.forge_spec(&task_id).unwrap().unwrap().workflows[0].stages.len(), 1);
+        assert_eq!(
+            app.forge_spec(&task_id).unwrap().unwrap().workflows[0]
+                .stages
+                .len(),
+            1
+        );
 
         // 真机回归：模型的围栏正常闭合，JSON 却漏了最外层的 `}`——补全后照常应用。
         write_forge_turn(
@@ -2543,21 +3062,42 @@ pub(crate) mod tests {
         );
         assert_eq!(
             settle("attempt-3"),
-            Some(ForgeTurnSettlement { spec_updated: true, error: None })
+            Some(ForgeTurnSettlement {
+                spec_updated: true,
+                error: None
+            })
         );
-        assert_eq!(app.forge_spec(&task_id).unwrap().unwrap().intent, "实现登录");
+        assert_eq!(
+            app.forge_spec(&task_id).unwrap().unwrap().intent,
+            "实现登录"
+        );
         // 这个增量里的 stage 没带 id：按协议是新 stage，追加在既有 stage 之后。
-        assert_eq!(app.forge_spec(&task_id).unwrap().unwrap().workflows[0].stages.len(), 2);
+        assert_eq!(
+            app.forge_spec(&task_id).unwrap().unwrap().workflows[0]
+                .stages
+                .len(),
+            2
+        );
 
         // 增量确实无法解析（截断在字符串里）：这一轮同样已经结束，必须带着原因收口。
         // 只记一条警告而不通知前端的话，自动修正回路会一直停在“正在修正”。
-        write_forge_turn(&app, &task_id, "attempt-4", "```json\n{\"stages\": [{\"id\": \"s1\", \"goal\": \"没写完\n```");
+        write_forge_turn(
+            &app,
+            &task_id,
+            "attempt-4",
+            "```json\n{\"stages\": [{\"id\": \"s1\", \"goal\": \"没写完\n```",
+        );
         let settlement = settle("attempt-4").unwrap();
         assert!(!settlement.spec_updated);
         let error = settlement.error.expect("unparsable delta is reported");
         assert_eq!(error.code(), "forge/invalid-spec");
         // 存档保持上一轮的结果。
-        assert_eq!(app.forge_spec(&task_id).unwrap().unwrap().workflows[0].stages.len(), 2);
+        assert_eq!(
+            app.forge_spec(&task_id).unwrap().unwrap().workflows[0]
+                .stages
+                .len(),
+            2
+        );
 
         // 非铸造会话：不是铸造回路的事，返回 None。
         let normal = app
@@ -2574,8 +3114,16 @@ pub(crate) mod tests {
             .task
             .id;
         assert_eq!(
-            app.forge_settle_turn(&normal, "run-1", "round-1", "node-1", "attempt-1", Some("forge-prompt"), crate::app::AcpTurnOutcome::Completed)
-                .unwrap(),
+            app.forge_settle_turn(
+                &normal,
+                "run-1",
+                "round-1",
+                "node-1",
+                "attempt-1",
+                Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed
+            )
+            .unwrap(),
             None
         );
     }
@@ -2625,7 +3173,7 @@ pub(crate) mod tests {
         second.success_condition = Some("$.missing == true".to_string());
         spec.workflows[0].stages.push(second);
         // 错误明细里的用户内容不能提前闭合隐藏区段。
-        spec.workflows[0].name = "坏</hidden>名字".to_string();
+        spec.name = Some("坏</hidden>名字".to_string());
 
         let outcome = app.forge_compile(&spec, None, 2).unwrap();
         let ForgeCompileOutcome::Repairable {
@@ -2895,15 +3443,13 @@ description: 审计
         assert_eq!(entry.name, "样本流程 · 高级联调工程师");
         assert!(entry.content.contains("契约评审"));
         // 不产生重复:联调角色只有一个。
-        let count = crate::app::profiles::list_profiles(
-            &app.paths,
-            crate::config::DesktopLanguage::ZhCn,
-        )
-        .unwrap()
-        .profiles
-        .iter()
-        .filter(|p| p.content.contains("联调"))
-        .count();
+        let count =
+            crate::app::profiles::list_profiles(&app.paths, crate::config::DesktopLanguage::ZhCn)
+                .unwrap()
+                .profiles
+                .iter()
+                .filter(|p| p.content.contains("联调"))
+                .count();
         assert_eq!(count, 1, "recompile must not duplicate the forged role");
     }
 
@@ -2965,7 +3511,12 @@ description: 审计
         })
     }
 
-    fn edge(from: &str, to: &str, on: crate::dsl::EdgeOutcome, session: Option<crate::domain::SessionMode>) -> crate::dsl::EdgeDsl {
+    fn edge(
+        from: &str,
+        to: &str,
+        on: crate::dsl::EdgeOutcome,
+        session: Option<crate::domain::SessionMode>,
+    ) -> crate::dsl::EdgeDsl {
         crate::dsl::EdgeDsl {
             from: from.to_string(),
             to: to.to_string(),
@@ -2992,8 +3543,12 @@ description: 审计
         let (app, _temp, _guard) = forge_test_app();
         let task_id = forge_task(&app);
         let mut spec = sample_spec();
-        spec.workflows[0].stages.push(custom_stage("audit-1", "审计员", None));
-        spec.workflows[0].stages.push(custom_stage("audit-2", "审计员", None));
+        spec.workflows[0]
+            .stages
+            .push(custom_stage("audit-1", "审计员", None));
+        spec.workflows[0]
+            .stages
+            .push(custom_stage("audit-2", "审计员", None));
         let saved = expect_saved(app.forge_compile(&spec, Some(&task_id), 1));
 
         // 同名 stage 只建一个角色：两个节点引用同一个 profile，存档里回填同一个 id。
@@ -3002,12 +3557,20 @@ description: 审计
         let role_id = refs[1].clone().expect("custom-1 references a profile");
         assert_eq!(refs[2].as_deref(), Some(role_id.as_str()));
         let archived = app.forge_spec(&task_id).unwrap().unwrap();
-        assert_eq!(persona_of(&archived, "audit-1").1.as_deref(), Some(role_id.as_str()));
-        assert_eq!(persona_of(&archived, "audit-2").1.as_deref(), Some(role_id.as_str()));
+        assert_eq!(
+            persona_of(&archived, "audit-1").1.as_deref(),
+            Some(role_id.as_str())
+        );
+        assert_eq!(
+            persona_of(&archived, "audit-2").1.as_deref(),
+            Some(role_id.as_str())
+        );
 
         // 之后再加一个同名角色的 stage：归入同一个角色，不另建。
         let mut grown = archived;
-        grown.workflows[0].stages.push(custom_stage("audit-3", "审计员", None));
+        grown.workflows[0]
+            .stages
+            .push(custom_stage("audit-3", "审计员", None));
         expect_saved(app.forge_compile(&grown, Some(&task_id), 1));
         assert_eq!(user_profile_count(&app), 1);
         let refs = profile_ids_of(&app, &saved.template_ids[0]);
@@ -3029,8 +3592,14 @@ description: 审计
         let (mut app, _temp, _guard) = forge_test_app();
         for lang in [ZhCn, ZhTw, En, JaJp, KoKr, PtBr, Es] {
             app.config.desktop_language = lang;
-            let example = crate::prompts::FORGE_SPEC_PROTOCOL.resolve(lang)
-                .split("```json").nth(1).unwrap().split("```").next().unwrap();
+            let example = crate::prompts::FORGE_SPEC_PROTOCOL
+                .resolve(lang)
+                .split("```json")
+                .nth(1)
+                .unwrap()
+                .split("```")
+                .next()
+                .unwrap();
             let example: serde_json::Value = serde_json::from_str(example.trim()).unwrap();
             let goal = example["stages"][0]["goal"].clone();
             let mut spec = sample_spec();
@@ -3040,10 +3609,16 @@ description: 审计
             let task = forge_task(&app);
             let saved = expect_saved(app.forge_compile(&spec, Some(&task), 1));
             let archived = app.forge_spec(&task).unwrap().unwrap();
-            assert_eq!(serde_json::to_value(&archived.workflows[0].stages[0].goal).unwrap(), goal);
+            assert_eq!(
+                serde_json::to_value(&archived.workflows[0].stages[0].goal).unwrap(),
+                goal
+            );
             let worker = first_worker_goal(&app, &saved.template_ids[0]);
             for key in ["input", "output", "boundary", "acceptance"] {
-                assert!(worker.contains(goal[key].as_str().unwrap()), "{lang:?}: {key}");
+                assert!(
+                    worker.contains(goal[key].as_str().unwrap()),
+                    "{lang:?}: {key}"
+                );
             }
         }
     }
@@ -3053,7 +3628,10 @@ description: 审计
         let (app, _temp, _guard) = forge_test_app();
         let task = forge_task(&app);
         let mut spec = sample_spec();
-        spec.workflows[0].stages.extend([custom_stage("first", "Analyst", None), custom_stage("second", "Reviewer", None)]);
+        spec.workflows[0].stages.extend([
+            custom_stage("first", "Analyst", None),
+            custom_stage("second", "Reviewer", None),
+        ]);
         spec.workflows[0].stages[2].role_definition = Some("Review the report".into());
         let saved = expect_saved(app.forge_compile(&spec, Some(&task), 1));
         let template = &saved.template_ids[0];
@@ -3066,13 +3644,19 @@ description: 审计
         let mut stage = baseline.workflows[0].stages[1].clone();
         stage.role = baseline.workflows[0].stages[2].role.clone();
         stage.profile_id = None;
-        let delta = crate::forge::interview::SpecDelta { stages: vec![stage], ..Default::default() };
+        let delta = crate::forge::interview::SpecDelta {
+            stages: vec![stage],
+            ..Default::default()
+        };
         let revised = crate::forge::interview::merge_delta(&baseline, &delta).unwrap();
         expect_saved(app.forge_compile(&revised, Some(&task), 1));
         let ids = profile_ids_of(&app, template);
         assert_eq!(ids[1], initial[2]);
         assert_eq!(ids[2], initial[2]);
-        assert_eq!(app.profile_show(ids[1].as_ref().unwrap()).unwrap().content, "Review the report");
+        assert_eq!(
+            app.profile_show(ids[1].as_ref().unwrap()).unwrap().content,
+            "Review the report"
+        );
     }
 
     #[test]
@@ -3080,12 +3664,19 @@ description: 审计
         let (app, temp, _guard) = forge_test_app();
         let task = forge_task(&app);
         let mut spec = sample_spec();
-        spec.workflows[0].stages.extend([custom_stage("a", "Alpha", None), custom_stage("b", "Beta", None)]);
+        spec.workflows[0].stages.extend([
+            custom_stage("a", "Alpha", None),
+            custom_stage("b", "Beta", None),
+        ]);
         let saved = expect_saved(app.forge_compile(&spec, Some(&task), 1));
         let template = &saved.template_ids[0];
         let mut edit = app.forge_spec(&task).unwrap().unwrap();
-        let alpha = app.profile_show(edit.workflows[0].stages[1].profile_id.as_ref().unwrap()).unwrap();
-        let beta = app.profile_show(edit.workflows[0].stages[2].profile_id.as_ref().unwrap()).unwrap();
+        let alpha = app
+            .profile_show(edit.workflows[0].stages[1].profile_id.as_ref().unwrap())
+            .unwrap();
+        let beta = app
+            .profile_show(edit.workflows[0].stages[2].profile_id.as_ref().unwrap())
+            .unwrap();
         // Simulate a missing, previously authorized role only within this disposable store.
         let fixture = std::fs::canonicalize(temp.path()).unwrap();
         let path = std::fs::canonicalize(&beta.path).unwrap();
@@ -3095,8 +3686,14 @@ description: 审计
         edit.workflows[0].stages[1].role_definition = Some("Changed charter".into());
         let outcome = app.forge_compile(&edit, Some(&task), 1);
         assert_eq!(app.profile_show(&alpha.id).unwrap().content, alpha.content);
-        assert_eq!(serde_json::to_value(template_of(&app, template)).unwrap(), before);
-        assert_eq!(app.forge_spec(&task).unwrap().unwrap().revision, edit.revision);
+        assert_eq!(
+            serde_json::to_value(template_of(&app, template)).unwrap(),
+            before
+        );
+        assert_eq!(
+            app.forge_spec(&task).unwrap().unwrap().revision,
+            edit.revision
+        );
         assert_eq!(repairable_codes(outcome), ["forge/unavailable-role"]);
     }
 
@@ -3105,18 +3702,30 @@ description: 审计
         let (app, _temp, _guard) = forge_test_app();
         let task = forge_task(&app);
         let mut spec = sample_spec();
-        spec.workflows[0].stages.push(custom_stage("audit", "Auditor", None));
+        spec.workflows[0]
+            .stages
+            .push(custom_stage("audit", "Auditor", None));
         let first = expect_saved(app.forge_compile(&spec, Some(&task), 1));
         let archived = app.forge_spec(&task).unwrap().unwrap();
         let previous = archived.workflows[0].stages[1].profile_id.clone().unwrap();
         let charter = app.profile_show(&previous).unwrap().content;
-        app.delete_workflow_template(&first.template_ids[0]).unwrap();
+        app.delete_workflow_template(&first.template_ids[0])
+            .unwrap();
         assert!(app.profile_show(&previous).is_err());
-        let copy = expect_saved(app.forge_compile_as_copy(&archived, &task, &archived.workflows[0].id, "Recovered", 1));
+        let copy = expect_saved(app.forge_compile_as_copy(
+            &archived,
+            &task,
+            &archived.workflows[0].id,
+            "Recovered",
+            1,
+        ));
         let rebuilt = custom_profile_id(&app, &copy.template_ids[0], "audit");
         assert_ne!(rebuilt, previous);
         assert_eq!(app.profile_show(&rebuilt).unwrap().content, charter);
-        assert_eq!(app.forge_spec(&task).unwrap().unwrap().workflows[0].stages[1].profile_id, Some(rebuilt));
+        assert_eq!(
+            app.forge_spec(&task).unwrap().unwrap().workflows[0].stages[1].profile_id,
+            Some(rebuilt)
+        );
     }
 
     #[test]
@@ -3124,7 +3733,9 @@ description: 审计
         let (app, _temp, _guard) = forge_test_app();
         let task_id = forge_task(&app);
         let mut spec = sample_spec();
-        spec.workflows[0].stages.push(custom_stage("audit", "审计员", None));
+        spec.workflows[0]
+            .stages
+            .push(custom_stage("audit", "审计员", None));
         let saved = expect_saved(app.forge_compile(&spec, Some(&task_id), 1));
         let role_id = profile_ids_of(&app, &saved.template_ids[0])[1]
             .clone()
@@ -3134,8 +3745,7 @@ description: 审计
 
         // 阶段在对话里被删掉：模板不再引用这个角色，角色随之回收。
         let mut trimmed = app.forge_spec(&task_id).unwrap().unwrap();
-        trimmed
-            .workflows[0]
+        trimmed.workflows[0]
             .stages
             .retain(|stage| stage.id.as_deref() != Some("audit"));
         expect_saved(app.forge_compile(&trimmed, Some(&task_id), 1));
@@ -3153,8 +3763,13 @@ description: 审计
             },
         )
         .unwrap();
-        let mut workflow = crate::forge::compiler::compile(&sample_spec()).unwrap().remove(0).workflow;
-        let crate::dsl::NodeDsl::Worker(worker) = &mut workflow.nodes[0] else { panic!("worker") };
+        let mut workflow = crate::forge::compiler::compile(&sample_spec())
+            .unwrap()
+            .remove(0)
+            .workflow;
+        let crate::dsl::NodeDsl::Worker(worker) = &mut workflow.nodes[0] else {
+            panic!("worker")
+        };
         worker.profile = Some(hand_made.id.clone());
         let library_template = save_template(&app, "库引用", workflow);
         app.delete_workflow_template(&library_template).unwrap();
@@ -3162,11 +3777,17 @@ description: 审计
         assert_eq!(user_profile_count(&app), 1);
 
         let mut spec = app.forge_spec(&task_id).unwrap().unwrap();
-        spec.workflows[0].stages.push(custom_stage("audit", "发布审计员", None));
+        spec.workflows[0]
+            .stages
+            .push(custom_stage("audit", "发布审计员", None));
         let saved = expect_saved(app.forge_compile(&spec, Some(&task_id), 1));
         let template_id = saved.template_ids[0].clone();
         let role_id = profile_ids_of(&app, &template_id)[1].clone().unwrap();
-        let copy_id = save_template(&app, "引用同一角色的副本", template_of(&app, &template_id).workflow);
+        let copy_id = save_template(
+            &app,
+            "引用同一角色的副本",
+            template_of(&app, &template_id).workflow,
+        );
         app.delete_workflow_template(&template_id).unwrap();
         assert!(app.profile_show(&role_id).is_ok());
         app.delete_workflow_template(&copy_id).unwrap();
@@ -3177,22 +3798,41 @@ description: 审计
     fn deleting_generated_template_keeps_roles_used_by_another_workspace() {
         let (app, temp, _guard) = forge_test_app();
         let mut spec = sample_spec();
-        spec.workflows[0].stages.push(custom_stage("audit", "审计员", None));
+        spec.workflows[0]
+            .stages
+            .push(custom_stage("audit", "审计员", None));
         let saved = expect_saved(app.forge_compile(&spec, None, 1));
         let template = template_of(&app, &saved.template_ids[0]);
         let role_id = profile_ids_of(&app, &template.id)[1].clone().unwrap();
         let other_root = Utf8PathBuf::from_path_buf(temp.path().join("other-workspace")).unwrap();
         std::fs::create_dir_all(&other_root).unwrap();
-        let other = App::with_config_and_path_config(other_root, app.config.clone(), app.paths.storage_path_config());
+        let other = App::with_config_and_path_config(
+            other_root,
+            app.config.clone(),
+            app.paths.storage_path_config(),
+        );
         assert_eq!(app.paths.projects_dir(), other.paths.projects_dir());
         assert_ne!(app.paths.tasks_dir(), other.paths.tasks_dir());
-        other.create_task_from_requirement_with_bindings(CreateTaskInput {
-            title: None, description: None, requirement_file_name: None,
-            requirement_content: "复用模板".into(), workflow: template.workflow.clone(),
-            workflow_template_id: Some(template.id.clone()), origin: None,
-        }, template.workflow, template.model_bindings).unwrap();
+        other
+            .create_task_from_requirement_with_bindings(
+                CreateTaskInput {
+                    title: None,
+                    description: None,
+                    requirement_file_name: None,
+                    requirement_content: "复用模板".into(),
+                    workflow: template.workflow.clone(),
+                    workflow_template_id: Some(template.id.clone()),
+                    origin: None,
+                },
+                template.workflow,
+                template.model_bindings,
+            )
+            .unwrap();
         app.delete_workflow_template(&template.id).unwrap();
-        assert!(other.profile_show(&role_id).is_ok(), "cross-workspace task lost its role");
+        assert!(
+            other.profile_show(&role_id).is_ok(),
+            "cross-workspace task lost its role"
+        );
     }
 
     #[test]
@@ -3200,7 +3840,10 @@ description: 审计
         let (app, _temp, _guard) = forge_test_app();
         let mut spec = sample_spec();
         spec.workflows.push(spec.workflows[0].clone());
-        assert_eq!(repairable_codes(app.forge_compile(&spec, None, 1)), ["forge/duplicate-workflow-name"]);
+        assert_eq!(
+            repairable_codes(app.forge_compile(&spec, None, 1)),
+            ["forge/duplicate-workflow-name"]
+        );
         assert_eq!(forged_count(&app), 0);
     }
 
@@ -3216,11 +3859,26 @@ description: 审计
         let error = app
             .save_workflow_template("样本流程".to_string(), workflow.clone())
             .unwrap_err();
-        assert!(error.to_string().contains("workflow-template.duplicate-name"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("workflow-template.duplicate-name"),
+            "{error:#}"
+        );
         let error = app
-            .update_workflow_template_with_name(&template_id, Some(&builtin_name), workflow, Default::default())
+            .update_workflow_template_with_name(
+                &template_id,
+                Some(&builtin_name),
+                workflow,
+                Default::default(),
+            )
             .unwrap_err();
-        assert!(error.to_string().contains("workflow-template.duplicate-name"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("workflow-template.duplicate-name"),
+            "{error:#}"
+        );
         assert_eq!(
             repairable_codes(app.forge_compile(&sample_spec(), None, 1)),
             ["forge/duplicate-workflow-name"]
@@ -3250,9 +3908,24 @@ description: 审计
                 stage_with_role("test", "pf-builtin-test"),
             ],
             edges: vec![
-                edge("dev", "test", crate::dsl::EdgeOutcome::Success, Some(crate::domain::SessionMode::Continue)),
-                edge("test", crate::dsl::END_NODE, crate::dsl::EdgeOutcome::Success, None),
-                edge("test", "dev", crate::dsl::EdgeOutcome::Failure, Some(crate::domain::SessionMode::Continue)),
+                edge(
+                    "dev",
+                    "test",
+                    crate::dsl::EdgeOutcome::Success,
+                    Some(crate::domain::SessionMode::Continue),
+                ),
+                edge(
+                    "test",
+                    crate::dsl::END_NODE,
+                    crate::dsl::EdgeOutcome::Success,
+                    None,
+                ),
+                edge(
+                    "test",
+                    "dev",
+                    crate::dsl::EdgeOutcome::Failure,
+                    Some(crate::domain::SessionMode::Continue),
+                ),
             ],
         };
         let template_id = save_template(&app, "修复回路", workflow.clone());
@@ -3349,23 +4022,24 @@ description: 审计
             .iter()
             .filter(|edge| edge.on == crate::dsl::EdgeOutcome::Failure)
             .collect();
-        assert_eq!(restart.len(), 2, "s1 restarts the round and s2 keeps its retry loop");
+        assert_eq!(
+            restart.len(),
+            2,
+            "s1 restarts the round and s2 keeps its retry loop"
+        );
         let restart = restart
             .iter()
             .find(|edge| edge.from == "s1")
             .expect("s1 failure edge");
         assert_eq!(
-            (
-                restart.to.as_str(),
-                restart.new_round_entry.as_deref()
-            ),
+            (restart.to.as_str(), restart.new_round_entry.as_deref()),
             (crate::dsl::NEW_ROUND_NODE, Some("s2"))
         );
     }
 
     #[test]
     fn editing_a_template_with_a_terminal_success_cycle_preserves_the_original() {
-        use crate::dsl::{EdgeDsl, EdgeOutcome, END_NODE};
+        use crate::dsl::{END_NODE, EdgeDsl, EdgeOutcome};
         let (app, _temp, _guard) = forge_test_app();
         let mut spec = sample_spec();
         let mut second = spec.workflows[0].stages[0].clone();
@@ -3376,13 +4050,25 @@ description: 审计
         let mut graph = template_of(&app, id).workflow;
         let last = graph.nodes.last().unwrap().id().to_string();
         graph.edges.retain(|edge| edge.from != last);
-        for (on, to) in [(EdgeOutcome::Success, graph.entry.clone()), (EdgeOutcome::Failure, END_NODE.to_string())] {
-            graph.edges.push(EdgeDsl { from: last.clone(), on, to, session: None, new_round_entry: None });
+        for (on, to) in [
+            (EdgeOutcome::Success, graph.entry.clone()),
+            (EdgeOutcome::Failure, END_NODE.to_string()),
+        ] {
+            graph.edges.push(EdgeDsl {
+                from: last.clone(),
+                on,
+                to,
+                session: None,
+                new_round_entry: None,
+            });
         }
         app.update_workflow_template(id, graph).unwrap();
         let before = serde_json::to_value(template_of(&app, id).workflow).unwrap();
         assert!(app.forge_from_workflow(id).is_err());
-        assert_eq!(serde_json::to_value(template_of(&app, id).workflow).unwrap(), before);
+        assert_eq!(
+            serde_json::to_value(template_of(&app, id).workflow).unwrap(),
+            before
+        );
     }
 
     #[test]
@@ -3390,9 +4076,10 @@ description: 审计
         let (app, _temp, _guard) = forge_test_app();
         let task_id = forge_task(&app);
         app.save_forge_spec(&task_id, &sample_spec()).unwrap();
-        assert!(app
-            .forge_update_stage_failure(&task_id, "missing", OnFailure::End)
-            .is_err());
+        assert!(
+            app.forge_update_stage_failure(&task_id, "missing", OnFailure::End)
+                .is_err()
+        );
 
         let ordinary = app
             .create_task_from_requirement(CreateTaskInput {
@@ -3405,12 +4092,19 @@ description: 审计
                 origin: None,
             })
             .unwrap();
-        assert!(app.save_forge_spec(&ordinary.task.id, &sample_spec()).is_err());
+        assert!(
+            app.save_forge_spec(&ordinary.task.id, &sample_spec())
+                .is_err()
+        );
         assert!(app.forge_spec(&ordinary.task.id).is_err());
-        assert!(!crate::forge::archive::spec_archive_path(&app.paths.task_dir(&ordinary.task.id)).exists());
-        assert!(app
-            .forge_update_stage_failure(&ordinary.task.id, "s1", OnFailure::End)
-            .is_err());
+        assert!(
+            !crate::forge::archive::spec_archive_path(&app.paths.task_dir(&ordinary.task.id))
+                .exists()
+        );
+        assert!(
+            app.forge_update_stage_failure(&ordinary.task.id, "s1", OnFailure::End)
+                .is_err()
+        );
     }
 
     #[test]
@@ -3421,23 +4115,43 @@ description: 审计
         let mut spec = seed_source(&app, &task_id, &source.id);
         spec.name = Some("团队回归流程".into());
         spec.workflows[0].name = "团队回归流程".into();
-        for stage in &mut spec.workflows[0].stages { stage.goal = REVISED_GOAL.into(); }
+        for stage in &mut spec.workflows[0].stages {
+            stage.goal = REVISED_GOAL.into();
+        }
         let saved = expect_saved(app.forge_compile(&spec, Some(&task_id), 1));
         let copy = template_of(&app, &saved.template_ids[0]);
         assert_ne!(copy.id, source.id);
-        assert_eq!(copy.workflow.control.max_attempts, source.workflow.control.max_attempts);
-        assert_eq!(copy.workflow.control.max_rounds, source.workflow.control.max_rounds);
+        assert_eq!(
+            copy.workflow.control.max_attempts,
+            source.workflow.control.max_attempts
+        );
+        assert_eq!(
+            copy.workflow.control.max_rounds,
+            source.workflow.control.max_rounds
+        );
         assert_eq!(edge_shape(&copy.workflow), edge_shape(&source.workflow));
         for binding in &source.model_bindings.bindings {
             assert!(copy.model_bindings.bindings.contains(binding));
         }
         for node in &source.workflow.nodes {
-            let crate::dsl::NodeDsl::Worker(old) = node else { unreachable!() };
-            let retained = copy.workflow.nodes.iter().find(|n| n.id() == old.id).unwrap();
-            let crate::dsl::NodeDsl::Worker(retained) = retained else { unreachable!() };
+            let crate::dsl::NodeDsl::Worker(old) = node else {
+                unreachable!()
+            };
+            let retained = copy
+                .workflow
+                .nodes
+                .iter()
+                .find(|n| n.id() == old.id)
+                .unwrap();
+            let crate::dsl::NodeDsl::Worker(retained) = retained else {
+                unreachable!()
+            };
             assert_eq!(retained.execution_slot_id, old.execution_slot_id);
         }
-        assert_eq!(spec_json(&template_of(&app, &source.id).workflow), spec_json(&source.workflow));
+        assert_eq!(
+            spec_json(&template_of(&app, &source.id).workflow),
+            spec_json(&source.workflow)
+        );
         let latest = app.forge_spec(&task_id).unwrap().unwrap();
         let saved_again = expect_saved(app.forge_compile(&latest, Some(&task_id), 1));
         assert_eq!(saved_again.template_ids, [copy.id]);
@@ -3484,7 +4198,10 @@ description: 审计
             Some("pf-builtin-cleanup")
         );
         assert_eq!(user_profile_count(&app), before);
-        assert_eq!(app.profile_show("pf-builtin-cleanup").unwrap().name, cleanup.name);
+        assert_eq!(
+            app.profile_show("pf-builtin-cleanup").unwrap().name,
+            cleanup.name
+        );
 
         // 在草稿里给内置角色改名：报只读，交回修正。
         let mut renamed = app.forge_spec(&task_id).unwrap().unwrap();

@@ -8,7 +8,6 @@ import {
   checkUpdateManual,
   startUpdateInstall,
   chooseWorkspace,
-  continueRun,
   createConversationRun,
   createScheduledTask,
   createTask,
@@ -3649,7 +3648,6 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           })}
           onRefresh={() => void refresh('manual')}
           onStartRun={(taskId) => runAction(() => startRun(undefined, taskId))}
-          onContinueRun={(taskId, runId) => void runAction(() => continueRun(undefined, taskId, runId))}
           onStopRun={onStopRun}
           onSaveWorkflow={onSaveTaskWorkflow}
           onOpenProfileManagement={openProfileManagement}

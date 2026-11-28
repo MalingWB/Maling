@@ -1,6 +1,6 @@
-mod support;
 #[path = "support/forge_delivery_case.rs"]
 mod forge_delivery_case;
+mod support;
 
 use camino::Utf8PathBuf;
 use gold_band::app::forge_service::ForgeCompileOutcome;
@@ -10,7 +10,6 @@ use gold_band::dsl::{NodeDsl, WorkflowDsl};
 use gold_band::forge::{
     ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind, StageRole,
 };
-use gold_band::workflow_model_binding::{WorkerModelBinding, migrate_authoring_workflow};
 use gold_band::provider::{
     DoctorResult, OutputArtifactPayload, ProviderAdapter, ProviderCapabilities, ProviderInfo,
     ProviderResultPayload, ProviderRunResult, ProviderRunStatus, RuntimeControlIntent, SessionRef,
@@ -18,6 +17,7 @@ use gold_band::provider::{
 };
 use gold_band::runtime::{NodeState, RoundState, RunState, WorkerRefState};
 use gold_band::workflow_model_binding::TaskAuthoringWorkflow;
+use gold_band::workflow_model_binding::{WorkerModelBinding, migrate_authoring_workflow};
 use std::sync::{Arc, Barrier, Mutex};
 use tempfile::tempdir;
 
@@ -991,7 +991,10 @@ enum ProbeLoad {
 }
 impl ProbeLoad {
     fn switches_checkout(self) -> bool {
-        matches!(self, Self::SwitchBranch | Self::AttachDetached | Self::DetachBranch)
+        matches!(
+            self,
+            Self::SwitchBranch | Self::AttachDetached | Self::DetachBranch
+        )
     }
 
     fn recovery(self) -> bool {
@@ -1011,6 +1014,7 @@ struct BranchProbe {
     )>,
     fail_node: Option<&'static str>,
     conflict: bool,
+    memory_owner: Option<Utf8PathBuf>,
 }
 impl ProviderAdapter for BranchProbe {
     fn describe_provider(&self) -> ProviderInfo {
@@ -1025,7 +1029,26 @@ impl ProviderAdapter for BranchProbe {
     fn build_continue_command(&self, _: &SessionRef) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
-    fn run_worker(&self, req: WorkerInvocation) -> anyhow::Result<ProviderRunResult> {
+    fn run_worker(&self, mut req: WorkerInvocation) -> anyhow::Result<ProviderRunResult> {
+        if let Some(owner) = &self.memory_owner {
+            gold_band::provider::prepare_prompt_bundle(&mut req)?;
+            let server = req
+                .mcp_servers
+                .iter()
+                .find(|s| s["name"] == gold_band::memory::mcp::SERVER_NAME)
+                .ok_or_else(|| anyhow::anyhow!("missing memory server"))?;
+            let binding: serde_json::Value = serde_json::from_str(
+                server["args"][1]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing memory session binding"))?,
+            )?;
+            assert_eq!(binding["repo_root"], owner.as_str());
+            assert_eq!(binding["project_id"], req.runtime_context.project_id);
+            assert_eq!(binding["task_id"], req.runtime_context.task_id);
+            if req.runtime_context.node_id.starts_with("step-") {
+                assert_ne!(&req.adapter_workspace_dir, owner);
+            }
+        }
         let id = req.runtime_context.node_id;
         let (lock, cv) = self.state.as_ref();
         let mut state = lock.lock().unwrap();
@@ -1045,8 +1068,11 @@ impl ProviderAdapter for BranchProbe {
         if id.starts_with("step-") {
             self.starts.lock().unwrap().push(std::time::Instant::now());
             match self.load {
-                ProbeLoad::Verify | ProbeLoad::DirtySource | ProbeLoad::SwitchBranch
-                | ProbeLoad::AttachDetached | ProbeLoad::DetachBranch
+                ProbeLoad::Verify
+                | ProbeLoad::DirtySource
+                | ProbeLoad::SwitchBranch
+                | ProbeLoad::AttachDetached
+                | ProbeLoad::DetachBranch
                 | ProbeLoad::StopAtAdmission
                 | ProbeLoad::StopOneAfterPartial
                 | ProbeLoad::StopAfterJoin => {}
@@ -1083,12 +1109,24 @@ impl ProviderAdapter for BranchProbe {
 }
 
 fn fixture_git(repo: &camino::Utf8Path, args: &[&str]) -> String {
-    let result = gold_band::git::GitCommandRunner::default().run(repo, args).unwrap();
+    let result = gold_band::git::GitCommandRunner::default()
+        .run(repo, args)
+        .unwrap();
     assert!(result.success, "{args:?}: {}", result.stderr);
     result.stdout
 }
 
 fn static_group_fixture(fail_first: bool, conflict: bool, budget: usize, load: ProbeLoad) -> u128 {
+    run_group_fixture(fail_first, conflict, budget, load, false)
+}
+
+fn run_group_fixture(
+    fail_first: bool,
+    conflict: bool,
+    budget: usize,
+    load: ProbeLoad,
+    with_memory: bool,
+) -> u128 {
     let tmp = tempdir().unwrap();
     let repo = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
     let runner = gold_band::git::GitCommandRunner::default();
@@ -1109,19 +1147,40 @@ fn static_group_fixture(fail_first: bool, conflict: bool, budget: usize, load: P
         assert!(r.success, "{}", r.stderr);
     }
     let provider = BranchProbe {
+        memory_owner: with_memory.then(|| repo.clone()),
         fail_node: fail_first.then_some("step-0"),
         conflict,
         load,
         ..Default::default()
     };
     let app = app_with_provider(repo.clone(), Box::new(provider.clone()));
+    if with_memory {
+        app.paths.provision_project_manifest().unwrap();
+        gold_band::storage::write_json(
+            &app.paths.user_settings_file(),
+            &gold_band::config::SettingsConfig {
+                context_servers: Some(vec![gold_band::memory::mcp::managed_server_config(
+                    "gold-band.exe".into(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
     // Without GOLD_BAND_HOME the test storage layer deliberately nests an
     // isolated test home under this temporary repo. Exclude only that home,
     // not untracked source files and not the user's global Git configuration.
     if let Ok(relative) = app.paths.user_gold_band_root.strip_prefix(&repo) {
-        gold_band::git::GitRepositoryService::default().ensure_local_exclude(&repo,&format!("/{}/",relative.as_str().replace('\\', "/"))).unwrap();
+        gold_band::git::GitRepositoryService::default()
+            .ensure_local_exclude(
+                &repo,
+                &format!("/{}/", relative.as_str().replace('\\', "/")),
+            )
+            .unwrap();
     }
-    if matches!(load, ProbeLoad::DirtySource) {std::fs::write(repo.join("uncommitted-user-file.txt"),"untouched").unwrap();}
+    if matches!(load, ProbeLoad::DirtySource) {
+        std::fs::write(repo.join("uncommitted-user-file.txt"), "untouched").unwrap();
+    }
     let task = "task-static";
     write_dev_only_workflow(&app, task);
     let profile = app
@@ -1227,22 +1286,53 @@ fn static_group_fixture(fail_first: bool, conflict: bool, budget: usize, load: P
     let mut execution = app.run_start(task, None);
     if load.switches_checkout() {
         let actual = fixture_git(&repo, &["branch", "--show-current"]);
-        assert_eq!(actual, if matches!(load, ProbeLoad::DetachBranch) { "" } else { "other" });
+        assert_eq!(
+            actual,
+            if matches!(load, ProbeLoad::DetachBranch) {
+                ""
+            } else {
+                "other"
+            }
+        );
         let head = fixture_git(&repo, &["rev-parse", "HEAD"]);
         let source = fixture_git(&repo, &["rev-parse", "source"]);
         let other = fixture_git(&repo, &["rev-parse", "other"]);
-        let report = provider.state.0.lock().unwrap().2.iter().any(|(id, _)| id == "report");
-        assert!(head == fork && source == fork && other == fork && !report,
-            "advanced the wrong checkout: before source=other={fork}; after HEAD={head}, source={source}, other={other}, report={report}");
+        let report = provider
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .2
+            .iter()
+            .any(|(id, _)| id == "report");
+        assert!(
+            head == fork && source == fork && other == fork && !report,
+            "advanced the wrong checkout: before source=other={fork}; after HEAD={head}, source={source}, other={other}, report={report}"
+        );
         assert!(!repo.join("step-0.txt").exists());
-        assert_eq!(app.run_status(task, "run-001").unwrap().status, RunStatus::Paused, "{execution:?}");
-        assert!(std::fs::read_to_string(app.paths.run_events_file(task, "run-001")).unwrap().contains("parallel.target-changed"));
-        assert_eq!(provider.state.0.lock().unwrap().2.len(), width, "successor must not run on refusal");
-        fixture_git(&repo, if matches!(load, ProbeLoad::AttachDetached) {
-            &["switch", "--detach"]
-        } else {
-            &["switch", "source"]
-        });
+        assert_eq!(
+            app.run_status(task, "run-001").unwrap().status,
+            RunStatus::Paused,
+            "{execution:?}"
+        );
+        assert!(
+            std::fs::read_to_string(app.paths.run_events_file(task, "run-001"))
+                .unwrap()
+                .contains("parallel.target-changed")
+        );
+        assert_eq!(
+            provider.state.0.lock().unwrap().2.len(),
+            width,
+            "successor must not run on refusal"
+        );
+        fixture_git(
+            &repo,
+            if matches!(load, ProbeLoad::AttachDetached) {
+                &["switch", "--detach"]
+            } else {
+                &["switch", "source"]
+            },
+        );
         let recovered = app_with_provider(repo.clone(), Box::new(provider.clone()));
         execution = recovered.run_continue(task, "run-001", None, None);
         assert_eq!(fixture_git(&repo, &["rev-parse", "other"]), fork);
@@ -1251,11 +1341,18 @@ fn static_group_fixture(fail_first: bool, conflict: bool, budget: usize, load: P
             assert!(fixture_git(&repo, &["branch", "--show-current"]).is_empty());
         }
     }
-    if matches!(load,ProbeLoad::DirtySource) {
-        assert_eq!(execution.unwrap().status,RunStatus::Paused);
+    if matches!(load, ProbeLoad::DirtySource) {
+        assert_eq!(execution.unwrap().status, RunStatus::Paused);
         assert!(provider.state.0.lock().unwrap().2.is_empty());
-        assert!(std::fs::read_to_string(app.paths.run_events_file(task,"run-001")).unwrap().contains("parallel.source-dirty"));
-        assert_eq!(std::fs::read_to_string(repo.join("uncommitted-user-file.txt")).unwrap(),"untouched");
+        assert!(
+            std::fs::read_to_string(app.paths.run_events_file(task, "run-001"))
+                .unwrap()
+                .contains("parallel.source-dirty")
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("uncommitted-user-file.txt")).unwrap(),
+            "untouched"
+        );
         return 0;
     }
     if load.recovery() {
@@ -1400,7 +1497,9 @@ fn static_parallel_group_refuses_detachment_of_branch_target_then_resumes() {
 }
 
 #[test]
-fn static_parallel_group_requires_clean_source_without_touching_local_edits() { static_group_fixture(false,false,1,ProbeLoad::DirtySource); }
+fn static_parallel_group_requires_clean_source_without_touching_local_edits() {
+    static_group_fixture(false, false, 1, ProbeLoad::DirtySource);
+}
 #[test]
 fn static_parallel_group_recovers_after_admission_before_child_launch() {
     static_group_fixture(false, false, 1, ProbeLoad::StopAtAdmission);
@@ -1416,7 +1515,7 @@ fn static_parallel_group_recovers_delivered_join_before_successor_claim() {
 
 #[test]
 fn static_parallel_group_runs_six_isolated_workers_and_reports_once() {
-    static_group_fixture(false, false, 2, ProbeLoad::Verify);
+    run_group_fixture(false, false, 2, ProbeLoad::Verify, true);
 }
 #[test]
 fn static_parallel_group_drains_siblings_after_branch_retry_exhaustion() {
@@ -2974,7 +3073,10 @@ fn dev_then_test_spec(on_failure: OnFailure) -> ForgeSpec {
 fn start_run_from_forge_spec(app: &App, spec: &ForgeSpec) -> (RunState, u32) {
     let saved = match app.forge_compile(spec, None, 1).unwrap() {
         ForgeCompileOutcome::Saved(saved) => saved,
-        ForgeCompileOutcome::Repairable { errors, repair_prompt } => {
+        ForgeCompileOutcome::Repairable {
+            errors,
+            repair_prompt,
+        } => {
             panic!("expected saved outcome, got repairable: {errors:?} / {repair_prompt}")
         }
     };
@@ -3040,9 +3142,7 @@ fn start_run_from_forge_spec(app: &App, spec: &ForgeSpec) -> (RunState, u32) {
     (app.run_start(&task.task.id, None).unwrap(), max_attempts)
 }
 
-fn invocations_of(
-    provider: &FlakyStageProvider,
-) -> Vec<(String, String, SessionMode)> {
+fn invocations_of(provider: &FlakyStageProvider) -> Vec<(String, String, SessionMode)> {
     provider
         .invocations
         .lock()
@@ -3068,7 +3168,8 @@ fn forge_retry_stage_reruns_in_a_fresh_session_until_it_passes() {
     };
     let app = app_with_provider(repo_root.clone(), Box::new(provider.clone()));
 
-    let (run, _max_attempts) = start_run_from_forge_spec(&app, &dev_then_test_spec(OnFailure::Retry));
+    let (run, _max_attempts) =
+        start_run_from_forge_spec(&app, &dev_then_test_spec(OnFailure::Retry));
 
     assert_eq!(run.status, RunStatus::Completed);
     assert_eq!(run.outcome, Some(RunOutcome::Success));
@@ -3077,10 +3178,26 @@ fn forge_retry_stage_reruns_in_a_fresh_session_until_it_passes() {
     assert_eq!(
         invocations_of(&provider),
         [
-            ("dev".to_string(), "attempt-001".to_string(), SessionMode::New),
-            ("test".to_string(), "attempt-001".to_string(), SessionMode::New),
-            ("test".to_string(), "attempt-002".to_string(), SessionMode::New),
-            ("test".to_string(), "attempt-003".to_string(), SessionMode::New),
+            (
+                "dev".to_string(),
+                "attempt-001".to_string(),
+                SessionMode::New
+            ),
+            (
+                "test".to_string(),
+                "attempt-001".to_string(),
+                SessionMode::New
+            ),
+            (
+                "test".to_string(),
+                "attempt-002".to_string(),
+                SessionMode::New
+            ),
+            (
+                "test".to_string(),
+                "attempt-003".to_string(),
+                SessionMode::New
+            ),
         ]
     );
 }
@@ -3095,18 +3212,25 @@ fn forge_retry_stage_fails_the_run_once_the_retry_budget_is_spent() {
     };
     let app = app_with_provider(repo_root.clone(), Box::new(provider.clone()));
 
-    let (run, max_attempts) = start_run_from_forge_spec(&app, &dev_then_test_spec(OnFailure::Retry));
+    let (run, max_attempts) =
+        start_run_from_forge_spec(&app, &dev_then_test_spec(OnFailure::Retry));
 
     // 重试用尽即运行失败：首次执行之外最多再重试 max_attempts 次。
     assert_eq!(run.status, RunStatus::Completed);
     assert_eq!(run.outcome, Some(RunOutcome::Failure));
     let invocations = invocations_of(&provider);
     assert_eq!(
-        invocations.iter().filter(|(node, _, _)| node == "test").count(),
+        invocations
+            .iter()
+            .filter(|(node, _, _)| node == "test")
+            .count(),
         1 + max_attempts as usize
     );
     assert_eq!(
-        invocations.iter().filter(|(node, _, _)| node == "dev").count(),
+        invocations
+            .iter()
+            .filter(|(node, _, _)| node == "dev")
+            .count(),
         1
     );
 }

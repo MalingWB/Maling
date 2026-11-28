@@ -12,10 +12,10 @@ use tempfile::TempDir;
 
 #[path = "support/forge_review_material.rs"]
 mod material;
-#[path = "support/forge_source_exchange.rs"]
-mod source_exchange;
 #[path = "support/forge_review_roles.rs"]
 mod roles;
+#[path = "support/forge_source_exchange.rs"]
+mod source_exchange;
 #[path = "support/forge_review_topology.rs"]
 mod topology;
 
@@ -109,6 +109,130 @@ fn write_forge_turn(app: &App, id: &str, attempt: &str, reply: &str) {
             + "\n",
     )
     .unwrap();
+}
+
+fn apply_fixture_delta(app: &App, task_id: &str, attempt: &str, delta: serde_json::Value) -> bool {
+    write_forge_turn(app, task_id, attempt, &format!("```json\n{delta}\n```"));
+    app.forge_settle_turn(
+        task_id,
+        "run-1",
+        "round-1",
+        "node-1",
+        attempt,
+        Some("forge-prompt"),
+        gold_band::app::AcpTurnOutcome::Completed,
+    )
+    .unwrap()
+    .unwrap()
+    .spec_updated
+}
+
+#[test]
+fn draft_single_rename_survives_followup_compile_and_reopen() {
+    let (app, _temp) = fixture();
+    let task_id = task(&app);
+    let original = expect_saved(app.forge_compile(&spec(), Some(&task_id), 1));
+    let id = &original.spec.as_ref().unwrap().workflows[0].id;
+    assert!(apply_fixture_delta(
+        &app,
+        &task_id,
+        "a1",
+        json!({"workflowId":id,"workflowName":"Revised"})
+    ));
+    assert!(apply_fixture_delta(
+        &app,
+        &task_id,
+        "a2",
+        json!({"openQuestions":[]})
+    ));
+    let draft = app.forge_spec(&task_id).unwrap().unwrap();
+    assert_eq!(draft.workflows[0].name, "Revised");
+    assert_eq!(draft.name.as_deref(), Some("Revised"));
+    let saved = expect_saved(app.forge_compile(&draft, Some(&task_id), 1));
+    assert_eq!(saved.template_ids, original.template_ids);
+    assert_eq!(template_of(&app, &saved.template_ids[0]).name, "Revised");
+    assert_eq!(
+        app.forge_spec(&task_id).unwrap().unwrap().workflows[0].name,
+        "Revised"
+    );
+}
+
+#[test]
+fn draft_full_save_projects_the_authoritative_single_title_into_the_workflow() {
+    let (app, _temp) = fixture();
+    let task_id = task(&app);
+    let mut submitted = spec();
+    submitted.name = Some("New title".into());
+    app.save_forge_spec(&task_id, &submitted).unwrap();
+    let reopened = app.forge_spec(&task_id).unwrap().unwrap();
+    assert_eq!(reopened.workflows[0].name, "New title");
+}
+
+#[test]
+fn draft_remove_split_is_atomic_and_keeps_published_templates() {
+    let (app, _temp) = fixture();
+    let task_id = task(&app);
+    let mut multi = spec();
+    let mut second = multi.workflows[0].clone();
+    second.name = "Second".into();
+    second.stages[0].id = Some("s2".into());
+    multi.name = Some("Overview".into());
+    multi.workflows.push(second);
+    let original = expect_saved(app.forge_compile(&multi, Some(&task_id), 1));
+    let draft = app.forge_spec(&task_id).unwrap().unwrap();
+    let a = &draft.workflows[0].id;
+    let b = &draft.workflows[1].id;
+    assert!(apply_fixture_delta(
+        &app,
+        &task_id,
+        "a0",
+        json!({"workflowId":b,"workflowName":"Keep this"})
+    ));
+    let before = app.forge_spec(&task_id).unwrap().unwrap();
+    assert_eq!(before.name.as_deref(), Some("Overview"));
+    assert_eq!(before.workflows[0].name, "First");
+    for (i, bad) in [
+        json!({"removedWorkflowIds":[a,"missing"]}),
+        json!({"removedWorkflowIds":[a,a]}),
+        json!({"removedWorkflowIds":[a,b]}),
+        json!({"removedWorkflowIds":[a],"workflowId":a,"workflowName":"Oops"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!apply_fixture_delta(
+            &app,
+            &task_id,
+            &format!("bad{i}"),
+            bad
+        ));
+        assert_eq!(
+            json!(app.forge_spec(&task_id).unwrap().unwrap()),
+            json!(before)
+        );
+    }
+    assert!(apply_fixture_delta(
+        &app,
+        &task_id,
+        "a1",
+        json!({"removedWorkflowIds":[a]})
+    ));
+    let remaining = app.forge_spec(&task_id).unwrap().unwrap();
+    assert_eq!(remaining.workflows.len(), 1);
+    assert_eq!(remaining.name.as_deref(), Some("Keep this"));
+    let archive: serde_json::Value = gold_band::storage::read_json(
+        &gold_band::forge::archive::spec_archive_path(&app.paths.task_dir(&task_id)),
+    )
+    .unwrap();
+    assert!(archive["targets"].get(a).is_none());
+    assert!(archive["targets"].get(b).is_some());
+    let saved = expect_saved(app.forge_compile(&remaining, Some(&task_id), 1));
+    assert_eq!(saved.template_ids, original.template_ids[1..]);
+    assert_eq!(template_of(&app, &original.template_ids[0]).name, "First");
+    assert_eq!(
+        template_of(&app, &original.template_ids[1]).name,
+        "Keep this"
+    );
 }
 
 #[test]
@@ -270,8 +394,16 @@ fn concurrent_cards_and_turn_merge_latest_and_stale_full_writes_cannot_commit() 
                 .unwrap()
         });
         barrier.wait();
-        app.forge_settle_turn(&task, "run-1", "round-1", "node-1", "attempt-1", Some("forge-prompt"), gold_band::app::AcpTurnOutcome::Completed)
-            .unwrap();
+        app.forge_settle_turn(
+            &task,
+            "run-1",
+            "round-1",
+            "node-1",
+            "attempt-1",
+            Some("forge-prompt"),
+            gold_band::app::AcpTurnOutcome::Completed,
+        )
+        .unwrap();
         assert_ne!(one.join().unwrap().revision, two.join().unwrap().revision);
     });
     let current = app.forge_spec(&task).unwrap().unwrap();
@@ -538,8 +670,10 @@ fn stale_bound_forge_cannot_overwrite_a_worker_added_in_the_template_editor() {
     assert_ne!(copy.template_ids[0], id);
     let copied = template_of(&app, &copy.template_ids[0]);
     assert_eq!(copied.workflow.nodes.len(), 1);
-    assert_eq!(copied.model_bindings.bindings[0].model_id, None,
-        "a stale template cannot supply runtime settings for an archive-only recovery");
+    assert_eq!(
+        copied.model_bindings.bindings[0].model_id, None,
+        "a stale template cannot supply runtime settings for an archive-only recovery"
+    );
     assert!(
         copied.workflow.nodes[0]
             .goal()

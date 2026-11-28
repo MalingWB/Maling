@@ -2329,18 +2329,46 @@ fn round_graph_vm(
     control_failure: Option<&ControlFailureVm>,
     workflow_mode: bool,
 ) -> Result<GraphVm> {
-    let workflow = app.current_run_workflow(task_id, &run.id).or_else(|_| app.task_workflow(task_id)).ok();
-    let labels = workflow.iter().flat_map(|w| w.nodes.iter()).map(|n| (n.id().to_string(), node_label(n))).collect();
-    let observed = observed_round_graph_vm(app, task_id, run, round, nodes, &labels, control_failure, workflow_mode)?;
-    if let Some(workflow) = workflow.filter(|w| w.nodes.iter().any(|n| matches!(n, NodeDsl::ParallelGroup(_)))) {
-        return Ok(parallel_graph::round_projection(app, task_id, run, round, &workflow, observed));
+    let workflow = app
+        .current_run_workflow(task_id, &run.id)
+        .or_else(|_| app.task_workflow(task_id))
+        .ok();
+    let labels = workflow
+        .iter()
+        .flat_map(|w| w.nodes.iter())
+        .map(|n| (n.id().to_string(), node_label(n)))
+        .collect();
+    let observed = observed_round_graph_vm(
+        app,
+        task_id,
+        run,
+        round,
+        nodes,
+        &labels,
+        control_failure,
+        workflow_mode,
+    )?;
+    if let Some(workflow) = workflow.filter(|w| {
+        w.nodes
+            .iter()
+            .any(|n| matches!(n, NodeDsl::ParallelGroup(_)))
+    }) {
+        return Ok(parallel_graph::round_projection(
+            app, task_id, run, round, &workflow, observed,
+        ));
     }
     Ok(observed)
 }
 
 fn observed_round_graph_vm(
-    app: &App, task_id: &str, run: &RunState, round: &RoundState, nodes: &[NodeState],
-    node_labels: &HashMap<String, String>, control_failure: Option<&ControlFailureVm>, workflow_mode: bool,
+    app: &App,
+    task_id: &str,
+    run: &RunState,
+    round: &RoundState,
+    nodes: &[NodeState],
+    node_labels: &HashMap<String, String>,
+    control_failure: Option<&ControlFailureVm>,
+    workflow_mode: bool,
 ) -> Result<GraphVm> {
     let sealed_source_allows_new_handoff = sealed_source_allows_new_handoff(app, task_id, run);
     if !round.trace.is_empty() {
@@ -8299,7 +8327,9 @@ pub fn skill_content_vm(content: &gold_band::skill::SkillContent) -> SkillConten
 
 pub fn skill_meta_vm(meta: &gold_band::config::SkillMeta) -> SkillMetaVm {
     SkillMetaVm {
-        asset_id: gold_band::skill::forge_skill_asset_id(camino::Utf8Path::new(&meta.directory_path)),
+        asset_id: gold_band::skill::forge_skill_asset_id(camino::Utf8Path::new(
+            &meta.directory_path,
+        )),
         name: meta.name.clone(),
         description: meta.description.clone(),
         source: skill_source_str(meta.source),

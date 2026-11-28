@@ -2264,8 +2264,13 @@ pub(crate) fn visible_exchange_window(
     with_jsonl_file_lock(path, || {
         let Some(index) = bounded_exchange_index_unlocked(path)? else {
             return Ok(if after.is_none() {
-                VisibleExchange::Window { events: Vec::new(), truncated: true }
-            } else { VisibleExchange::Unavailable });
+                VisibleExchange::Window {
+                    events: Vec::new(),
+                    truncated: true,
+                }
+            } else {
+                VisibleExchange::Unavailable
+            });
         };
         let after_position = if let Some((id, seq)) = after {
             let Some(loc) = index.item_locators.get(id).filter(|loc| {

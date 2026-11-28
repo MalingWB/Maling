@@ -472,6 +472,8 @@ pub struct ScheduledTaskContextInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptRuntimeContext {
+    /// Runtime-owned project location, independent of the adapter working directory.
+    pub project_root: Utf8PathBuf,
     pub project_id: String,
     pub task_id: String,
     pub run_id: String,
@@ -726,9 +728,9 @@ pub enum ProviderRunStatus {
 }
 
 #[derive(Debug)]
-struct ProviderTerminalOutcome {
-    status: ProviderRunStatus,
-    runtime_error: Option<RuntimeErrorInfo>,
+pub(crate) struct ProviderTerminalOutcome {
+    pub(crate) status: ProviderRunStatus,
+    pub(crate) runtime_error: Option<RuntimeErrorInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2173,7 +2175,13 @@ impl ProviderAdapter for AcpProvider {
     }
 }
 
-fn classify_acp_prompt_run(run: &client::AcpPromptRun) -> ProviderTerminalOutcome {
+pub(crate) fn classify_acp_prompt_run(run: &client::AcpPromptRun) -> ProviderTerminalOutcome {
+    if run.turn_outcome == crate::app::AcpTurnOutcome::Cancelled {
+        return ProviderTerminalOutcome {
+            status: ProviderRunStatus::Interrupted,
+            runtime_error: None,
+        };
+    }
     if let Some(failure) = &run.terminal_failure {
         let raw = Some(serde_json::json!({
             "adapterId": run.adapter_id,
@@ -3510,6 +3518,7 @@ mod tests {
 
     fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
         let runtime_context = PromptRuntimeContext {
+            project_root: Utf8PathBuf::from("/repo"),
             project_id: "project-001".to_string(),
             task_id: "task-001".to_string(),
             run_id: "run-001".to_string(),
@@ -4825,6 +4834,7 @@ mod tests {
             session_id: "session-1".to_string(),
             adapter_id: "codex-acp".to_string(),
             adapter_display_name: "Codex".to_string(),
+            turn_outcome: crate::app::AcpTurnOutcome::Failed,
             stop_reason: stop_reason.map(str::to_string),
             terminal_failure,
             output: client::AcpPromptOutput::default(),
@@ -5582,6 +5592,13 @@ mod tests {
     }
 
     #[test]
+    fn refusal_without_terminal_error_remains_a_business_failure() {
+        let outcome = classify_acp_prompt_run(&acp_prompt_run(Some("refusal"), None));
+        assert_eq!(outcome.status, ProviderRunStatus::Failure);
+        assert!(outcome.runtime_error.is_none());
+    }
+
+    #[test]
     fn unknown_or_missing_stop_reason_is_protocol_failure() {
         for stop_reason in [Some("future_reason"), None] {
             let outcome = classify_acp_prompt_run(&acp_prompt_run(stop_reason, None));
@@ -5633,6 +5650,7 @@ mod tests {
     #[test]
     fn render_prompt_bundle_does_not_add_builtin_output_contracts() {
         let runtime_context = PromptRuntimeContext {
+            project_root: Utf8PathBuf::from("/repo"),
             project_id: "project-001".to_string(),
             task_id: "task-001".to_string(),
             run_id: "run-001".to_string(),

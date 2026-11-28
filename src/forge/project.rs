@@ -16,13 +16,12 @@
 //! 上下文错误，由上层引导用户先在编辑器中处理，不做静默丢弃。
 
 use crate::dsl::{
-    EdgeOutcome, JsonConditionDsl, NodeDsl, WorkflowDsl, END_NODE, ENTRY_NODE,
-    NEW_ROUND_NODE,
+    END_NODE, ENTRY_NODE, EdgeOutcome, JsonConditionDsl, NEW_ROUND_NODE, NodeDsl, WorkflowDsl,
 };
 use crate::forge::compiler::CompiledWorkflow;
 use crate::forge::spec::{
-    ForgeError, ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, StageOutputKind, StageRole,
-    SPEC_VERSION,
+    ForgeError, ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind,
+    StageRole,
 };
 
 /// 铸造角色显示名的分隔符：显示名是「工作流名 · 角色名」。
@@ -68,7 +67,9 @@ fn role_from_profile(profile: Option<&str>) -> StageRole {
         Some("pf-builtin-review") => StageRole::Review,
         Some("pf-builtin-plan") => StageRole::Plan,
         Some("pf-builtin-accept") => StageRole::Accept,
-        Some(id) => StageRole::Custom { profile_name: id.to_owned() },
+        Some(id) => StageRole::Custom {
+            profile_name: id.to_owned(),
+        },
         None => StageRole::Unassigned,
     }
 }
@@ -77,9 +78,11 @@ fn role_from_profile(profile: Option<&str>) -> StageRole {
 fn condition_text(condition: &JsonConditionDsl) -> Option<String> {
     match condition {
         JsonConditionDsl::Expression { expression } => Some(expression.clone()),
-        JsonConditionDsl::PathEquals { path, equals } => {
-            Some(format!("{} == {}", path, serde_json::to_string(equals).ok()?))
-        }
+        JsonConditionDsl::PathEquals { path, equals } => Some(format!(
+            "{} == {}",
+            path,
+            serde_json::to_string(equals).ok()?
+        )),
     }
     .filter(|text| !text.trim().is_empty())
 }
@@ -116,7 +119,11 @@ fn on_failure_for(workflow: &WorkflowDsl, node_id: &str, manual_check: bool) -> 
             continue_session,
         };
     }
-    if manual_check { OnFailure::ManualCheck } else { OnFailure::End }
+    if manual_check {
+        OnFailure::ManualCheck
+    } else {
+        OnFailure::End
+    }
 }
 
 /// 从 DSL 还原一个 stage（best effort：goal 缺失时给出最小占位文本，
@@ -162,13 +169,11 @@ fn stage_from_worker(
     // profile 解析失败时保留节点引用文本作为名称,不阻塞反投影。
     let (role, profile_id, role_definition) = match role_from_profile(worker.profile.as_deref()) {
         StageRole::Custom { .. } => {
-            let resolved = worker
-                .profile
-                .as_deref()
-                .and_then(|profile_id| {
-                    crate::app::profiles::find_profile_by_id(paths, profile_id, language).ok()
+            let resolved = worker.profile.as_deref().and_then(|profile_id| {
+                crate::app::profiles::find_profile_by_id(paths, profile_id, language)
+                    .ok()
                     .flatten()
-                });
+            });
             match resolved {
                 // 五类之外的内置角色是只读引用：带上 profileId 与显示名，但不把内置正文
                 // 当作可编辑的 roleDefinition 带进草稿（改了也不会生效）。
@@ -207,7 +212,9 @@ fn stage_from_worker(
     Ok(ForgeStage {
         id: Some(node_id.to_string()),
         role,
-        goal: crate::forge::spec::ForgeGoal::Projected { original: worker.goal.clone() },
+        goal: crate::forge::spec::ForgeGoal::Projected {
+            original: worker.goal.clone(),
+        },
         role_definition,
         profile_id,
         artifact,
@@ -226,29 +233,54 @@ pub(crate) fn ordered_worker_ids(workflow: &WorkflowDsl) -> Result<Vec<String>, 
     let invalid = || ForgeError::InvalidSpec {
         detail: format!("workflow `{}` cannot round-trip through Forge", workflow.id),
     };
-    let worker_count = workflow.nodes.iter().filter(|n| matches!(n, NodeDsl::Worker(_))).count();
+    let worker_count = workflow
+        .nodes
+        .iter()
+        .filter(|n| matches!(n, NodeDsl::Worker(_)))
+        .count();
     if worker_count > crate::forge::MAX_STAGES_PER_WORKFLOW {
-        return Err(ForgeError::TooManyStages { workflow: workflow.id.clone(), count: worker_count, limit: crate::forge::MAX_STAGES_PER_WORKFLOW });
+        return Err(ForgeError::TooManyStages {
+            workflow: workflow.id.clone(),
+            count: worker_count,
+            limit: crate::forge::MAX_STAGES_PER_WORKFLOW,
+        });
     }
-    if workflow.nodes.iter().any(|n| matches!(n, NodeDsl::AiDynamic(_)) || !crate::forge::spec::stage_id_is_valid(n.id()))
-        || workflow.edges.iter().any(|e| e.new_round_entry.is_some() && e.to != NEW_ROUND_NODE) {
+    if workflow.nodes.iter().any(|n| {
+        matches!(n, NodeDsl::AiDynamic(_)) || !crate::forge::spec::stage_id_is_valid(n.id())
+    }) || workflow
+        .edges
+        .iter()
+        .any(|e| e.new_round_entry.is_some() && e.to != NEW_ROUND_NODE)
+    {
         return Err(invalid());
     }
     // This also rejects duplicate IDs/outcomes and unsafe member edges before ordering.
-    crate::dsl::validate_authoring_workflow(workflow.clone()).map_err(|e| ForgeError::InvalidSpec { detail: e.to_string() })?;
+    crate::dsl::validate_authoring_workflow(workflow.clone()).map_err(|e| {
+        ForgeError::InvalidSpec {
+            detail: e.to_string(),
+        }
+    })?;
     let by_id: HashMap<_, _> = workflow.nodes.iter().map(|n| (n.id(), n)).collect();
-    let successors: HashMap<_, _> = workflow.edges.iter().filter(|e| e.on == EdgeOutcome::Success)
-        .map(|e| (e.from.as_str(), e.to.as_str())).collect();
+    let successors: HashMap<_, _> = workflow
+        .edges
+        .iter()
+        .filter(|e| e.on == EdgeOutcome::Success)
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
     let mut visited = HashSet::new();
     let mut stages = Vec::with_capacity(worker_count);
     let mut current = workflow.entry.as_str();
     while current != END_NODE {
-        if !visited.insert(current) { return Err(invalid()); }
+        if !visited.insert(current) {
+            return Err(invalid());
+        }
         match by_id.get(current).copied() {
             Some(NodeDsl::Worker(_)) => stages.push(current.to_owned()),
             Some(NodeDsl::ParallelGroup(group)) => {
                 for member in group.branches.iter().flat_map(|b| &b.stages) {
-                    if !visited.insert(member.as_str()) { return Err(invalid()); }
+                    if !visited.insert(member.as_str()) {
+                        return Err(invalid());
+                    }
                     stages.push(member.clone());
                 }
             }
@@ -256,7 +288,9 @@ pub(crate) fn ordered_worker_ids(workflow: &WorkflowDsl) -> Result<Vec<String>, 
         }
         current = successors.get(current).copied().unwrap_or(END_NODE);
     }
-    if visited.len() != by_id.len() { return Err(invalid()); }
+    if visited.len() != by_id.len() {
+        return Err(invalid());
+    }
     Ok(stages)
 }
 
@@ -285,13 +319,19 @@ pub fn from_dsl(
         source_skills: vec![],
         workflows: vec![ForgeWorkflow {
             id: String::new(),
-            parallel_groups: workflow.nodes.iter().filter_map(|n| match n {
-                NodeDsl::ParallelGroup(g) => Some(crate::forge::spec::ForgeParallelGroup {
-                    id: g.id.clone(), branches: g.branches.clone(), max_parallel: g.max_parallel,
-                    on_failure: on_failure_for(workflow, &g.id, false),
-                }),
-                _ => None,
-            }).collect(),
+            parallel_groups: workflow
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    NodeDsl::ParallelGroup(g) => Some(crate::forge::spec::ForgeParallelGroup {
+                        id: g.id.clone(),
+                        branches: g.branches.clone(),
+                        max_parallel: g.max_parallel,
+                        on_failure: on_failure_for(workflow, &g.id, false),
+                    }),
+                    _ => None,
+                })
+                .collect(),
             name: name.to_string(),
             stages,
         }],
@@ -306,7 +346,10 @@ pub fn from_dsl(
 /// 与节点级运行配置保留原值；未命中即新增节点，取编译器产物（slot 走上层默认
 /// 绑定）；原链上未命中的节点随 stage 删除。节点顺序、边与 entry 以重编译结果
 /// 为准（链路结构由 Spec 表达）；`control` 等模板级可调项保留原值。
-pub fn write_back(base: &WorkflowDsl, revised: &CompiledWorkflow) -> Result<WorkflowDsl, ForgeError> {
+pub fn write_back(
+    base: &WorkflowDsl,
+    revised: &CompiledWorkflow,
+) -> Result<WorkflowDsl, ForgeError> {
     ordered_worker_ids(base)?;
     let mut workflow = base.clone();
     workflow.nodes = revised
@@ -333,15 +376,22 @@ pub fn write_back(base: &WorkflowDsl, revised: &CompiledWorkflow) -> Result<Work
                 goal: compiled.goal.clone(),
                 output: compiled.output.clone(),
                 success_condition: if compiled.success_condition.as_ref().and_then(condition_text)
-                    == existing.success_condition.as_ref().and_then(condition_text) {
+                    == existing.success_condition.as_ref().and_then(condition_text)
+                {
                     existing.success_condition.clone()
-                } else { compiled.success_condition.clone() },
+                } else {
+                    compiled.success_condition.clone()
+                },
                 permission_mode: existing.permission_mode.clone(),
                 auto_accept: existing.auto_accept,
                 config_options: existing.config_options.clone(),
-                manual_check: if existing.manual_check.unwrap_or(false) == compiled.manual_check.unwrap_or(false) {
+                manual_check: if existing.manual_check.unwrap_or(false)
+                    == compiled.manual_check.unwrap_or(false)
+                {
                     existing.manual_check
-                } else { compiled.manual_check },
+                } else {
+                    compiled.manual_check
+                },
                 prompt_envelope: existing.prompt_envelope,
             })
         })
@@ -358,18 +408,24 @@ pub fn write_back(base: &WorkflowDsl, revised: &CompiledWorkflow) -> Result<Work
             // Spec 不区分它们：原节点本来没有失败边时保留这种写法，不让一次只改了别处的
             // 对话式修改凭空多出一条边。
             let kept_node = base.nodes.iter().any(|node| node.id() == edge.from);
-            let had_failure_edge = base
-                .edges
-                .iter()
-                .any(|base_edge| base_edge.from == edge.from && base_edge.on == EdgeOutcome::Failure);
-            !(kept_node && !had_failure_edge && edge.on == EdgeOutcome::Failure && edge.to == END_NODE)
+            let had_failure_edge = base.edges.iter().any(|base_edge| {
+                base_edge.from == edge.from && base_edge.on == EdgeOutcome::Failure
+            });
+            !(kept_node
+                && !had_failure_edge
+                && edge.on == EdgeOutcome::Failure
+                && edge.to == END_NODE)
         })
         .map(|mut edge| {
-            if let Some(original) = base.edges.iter().find(|base_edge|
-                base_edge.from == edge.from && base_edge.to == edge.to && base_edge.on == edge.on) {
+            if let Some(original) = base.edges.iter().find(|base_edge| {
+                base_edge.from == edge.from && base_edge.to == edge.to && base_edge.on == edge.on
+            }) {
                 // Success policy is not authored here. Explicit 'new' on an unchanged
                 // failure edge is the same policy as the compiler's implicit default.
-                if edge.on == EdgeOutcome::Success || (edge.session.is_none() && original.session == Some(crate::domain::SessionMode::New)) {
+                if edge.on == EdgeOutcome::Success
+                    || (edge.session.is_none()
+                        && original.session == Some(crate::domain::SessionMode::New))
+                {
                     edge.session = original.session;
                 }
             }
@@ -378,13 +434,26 @@ pub fn write_back(base: &WorkflowDsl, revised: &CompiledWorkflow) -> Result<Work
         .collect();
     // No outgoing success edge also terminates an outer chain. Keep the original
     // spelling when the revised graph already has another explicit $end (DSL requires one).
-    if workflow.edges.iter().filter(|e| e.to == END_NODE).take(2).count() == 2 {
+    if workflow
+        .edges
+        .iter()
+        .filter(|e| e.to == END_NODE)
+        .take(2)
+        .count()
+        == 2
+    {
         workflow.edges.retain(|e| {
-            let implicit_end = e.on == EdgeOutcome::Success && e.to == END_NODE
+            let implicit_end = e.on == EdgeOutcome::Success
+                && e.to == END_NODE
                 && base.nodes.iter().any(|n| n.id() == e.from)
-                && !base.edges.iter().any(|old| old.from == e.from && old.on == EdgeOutcome::Success)
-                && !base.nodes.iter().any(|n| matches!(n, NodeDsl::ParallelGroup(g)
-                    if g.branches.iter().any(|b| b.stages.contains(&e.from))));
+                && !base
+                    .edges
+                    .iter()
+                    .any(|old| old.from == e.from && old.on == EdgeOutcome::Success)
+                && !base.nodes.iter().any(|n| {
+                    matches!(n, NodeDsl::ParallelGroup(g)
+                    if g.branches.iter().any(|b| b.stages.contains(&e.from)))
+                });
             !implicit_end
         });
     }
@@ -396,8 +465,8 @@ pub fn write_back(base: &WorkflowDsl, revised: &CompiledWorkflow) -> Result<Work
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::dsl::EdgeDsl;
     use super::*;
+    use crate::dsl::EdgeDsl;
     use crate::forge::compiler::compile;
     use crate::forge::spec::MAX_STAGES_PER_WORKFLOW;
 
@@ -467,7 +536,14 @@ pub(crate) mod tests {
     #[test]
     fn round_trip_preserves_participating_fields() {
         let compiled = compiled_linear();
-        let spec = from_dsl(&test_paths(), crate::config::DesktopLanguage::ZhCn, &compiled.workflow, "开发测试流程", "意图").unwrap();
+        let spec = from_dsl(
+            &test_paths(),
+            crate::config::DesktopLanguage::ZhCn,
+            &compiled.workflow,
+            "开发测试流程",
+            "意图",
+        )
+        .unwrap();
         // 反投影 Spec 可再次编译（openQuestions 为空、字段齐全）。
         let recompiled = compile(&spec).unwrap().remove(0);
         // 参与循环的字段等值：goal、profile、output 契约、manual_check。
@@ -497,7 +573,14 @@ pub(crate) mod tests {
     #[test]
     fn round_trip_failure_strategy_survives() {
         let compiled = compiled_linear();
-        let spec = from_dsl(&test_paths(), crate::config::DesktopLanguage::ZhCn, &compiled.workflow, "开发测试流程", "意图").unwrap();
+        let spec = from_dsl(
+            &test_paths(),
+            crate::config::DesktopLanguage::ZhCn,
+            &compiled.workflow,
+            "开发测试流程",
+            "意图",
+        )
+        .unwrap();
         assert_eq!(spec.workflows[0].stages[1].on_failure, OnFailure::NewRound);
         let recompiled = compile(&spec).unwrap().remove(0);
         let new_round_edges: Vec<_> = recompiled
@@ -544,7 +627,10 @@ pub(crate) mod tests {
                 id: String::new(),
                 parallel_groups: vec![],
                 name: "改名后的流程".to_string(),
-                stages: vec![stage_with("plan", StageRole::Plan), stage_with(&kept_id, StageRole::Dev)],
+                stages: vec![
+                    stage_with("plan", StageRole::Plan),
+                    stage_with(&kept_id, StageRole::Dev),
+                ],
             }],
             open_questions: vec![],
         })
@@ -562,11 +648,18 @@ pub(crate) mod tests {
             .iter()
             .find(|edge| edge.on == EdgeOutcome::Success)
             .expect("success edge");
-        assert_eq!((success.from.as_str(), success.to.as_str()), ("plan", kept_id.as_str()));
+        assert_eq!(
+            (success.from.as_str(), success.to.as_str()),
+            ("plan", kept_id.as_str())
+        );
         // 命中的节点保留 slot；新节点没有 slot（由保存链路分配并补默认绑定）。
-        let NodeDsl::Worker(new_node) = &written.nodes[0] else { panic!("worker") };
+        let NodeDsl::Worker(new_node) = &written.nodes[0] else {
+            panic!("worker")
+        };
         assert!(new_node.execution_slot_id.is_none());
-        let NodeDsl::Worker(kept_node) = &written.nodes[1] else { panic!("worker") };
+        let NodeDsl::Worker(kept_node) = &written.nodes[1] else {
+            panic!("worker")
+        };
         assert_eq!(kept_node.execution_slot_id.as_deref(), Some("slot-1"));
         // 模板级可调项保留。
         assert_eq!(written.control.max_rounds, Some(9));
@@ -575,20 +668,42 @@ pub(crate) mod tests {
 
     #[test]
     fn forged_role_names_round_trip_without_stacking_the_prefix() {
-        assert_eq!(forge_role_name("发布闸门", "发布复核员"), "发布闸门 · 发布复核员");
-        assert_eq!(forge_role_persona("发布闸门 · 发布复核员", "发布闸门"), Some("发布复核员"));
+        assert_eq!(
+            forge_role_name("发布闸门", "发布复核员"),
+            "发布闸门 · 发布复核员"
+        );
+        assert_eq!(
+            forge_role_persona("发布闸门 · 发布复核员", "发布闸门"),
+            Some("发布复核员")
+        );
         // 模型照着显示名回写了角色名：不再叠一层。
         assert_eq!(
             forge_role_name("发布闸门", "发布闸门 · 发布复核员"),
             "发布闸门 · 发布复核员"
         );
         // 改名前的名字也算本工作流铸造的角色；别的工作流的不算。
-        assert!(is_forged_role_name("样本流程 · 发布复核员", "发布闸门", Some("样本流程")));
-        assert!(!is_forged_role_name("样本流程 · 发布复核员", "发布闸门", None));
+        assert!(is_forged_role_name(
+            "样本流程 · 发布复核员",
+            "发布闸门",
+            Some("样本流程")
+        ));
+        assert!(!is_forged_role_name(
+            "样本流程 · 发布复核员",
+            "发布闸门",
+            None
+        ));
         // 用户自己建的角色原样保留：没有前缀的，以及名字里恰好带分隔符的。
         for hand_made in ["严格审查员", "Review · strict", "发布闸门"] {
-            assert_eq!(forge_role_persona(hand_made, "发布闸门"), None, "{hand_made}");
-            assert!(!is_forged_role_name(hand_made, "发布闸门", Some("样本流程")));
+            assert_eq!(
+                forge_role_persona(hand_made, "发布闸门"),
+                None,
+                "{hand_made}"
+            );
+            assert!(!is_forged_role_name(
+                hand_made,
+                "发布闸门",
+                Some("样本流程")
+            ));
         }
     }
 
@@ -600,7 +715,9 @@ pub(crate) mod tests {
         if let NodeDsl::Worker(worker) = &mut base.nodes[0] {
             worker.execution_slot_id = Some("slot-kept".to_string());
             worker.permission_mode = Some("plan".to_string());
-            worker.config_options.insert("key".to_string(), "value".to_string());
+            worker
+                .config_options
+                .insert("key".to_string(), "value".to_string());
         }
         // 模拟对话修改：goal 变化后重编译。
         let mut revised = compiled.workflow.clone();
@@ -614,12 +731,16 @@ pub(crate) mod tests {
                 workflow: revised,
                 pending_profiles: vec![],
             },
-        ).unwrap();
+        )
+        .unwrap();
         let NodeDsl::Worker(worker) = &written.nodes[0] else {
             panic!("expected worker");
         };
         // 参与循环的字段被覆盖为新值。
-        assert_eq!(worker.goal.as_deref(), Some("<输入>x\n<产出>y\n<边界>z\n<验收>w"));
+        assert_eq!(
+            worker.goal.as_deref(),
+            Some("<输入>x\n<产出>y\n<边界>z\n<验收>w")
+        );
         // 不参与循环的字段保留原值。
         assert_eq!(worker.execution_slot_id.as_deref(), Some("slot-kept"));
         assert_eq!(worker.permission_mode.as_deref(), Some("plan"));
@@ -632,22 +753,31 @@ pub(crate) mod tests {
     #[test]
     fn ai_dynamic_workflow_rejected() {
         let mut workflow = compiled_linear().workflow;
-        workflow.nodes.push(NodeDsl::AiDynamic(crate::dsl::AiDynamicNode {
-            id: "dynamic-1".to_string(),
-            agent_strategy: crate::dsl::AiDynamicAgentStrategy::Fixed {
-                provider: "claude".to_string(),
-                model: None,
-                permission_mode: None,
-                auto_accept: false,
-            },
-            config_options: Default::default(),
-            model_bound_overrides: Default::default(),
-            allowed_profiles: vec![],
-            global_goal: None,
-            control: Default::default(),
-            allowed_workflows: vec![],
-        }));
-        let error = from_dsl(&test_paths(), crate::config::DesktopLanguage::ZhCn, &workflow, "n", "i").unwrap_err();
+        workflow
+            .nodes
+            .push(NodeDsl::AiDynamic(crate::dsl::AiDynamicNode {
+                id: "dynamic-1".to_string(),
+                agent_strategy: crate::dsl::AiDynamicAgentStrategy::Fixed {
+                    provider: "claude".to_string(),
+                    model: None,
+                    permission_mode: None,
+                    auto_accept: false,
+                },
+                config_options: Default::default(),
+                model_bound_overrides: Default::default(),
+                allowed_profiles: vec![],
+                global_goal: None,
+                control: Default::default(),
+                allowed_workflows: vec![],
+            }));
+        let error = from_dsl(
+            &test_paths(),
+            crate::config::DesktopLanguage::ZhCn,
+            &workflow,
+            "n",
+            "i",
+        )
+        .unwrap_err();
         assert_eq!(error.code(), "forge/invalid-spec");
     }
 
@@ -669,7 +799,13 @@ pub(crate) mod tests {
         })
     }
 
-    fn plain_edge(from: &str, to: &str, on: EdgeOutcome, session: Option<crate::domain::SessionMode>, new_round_entry: Option<&str>) -> EdgeDsl {
+    fn plain_edge(
+        from: &str,
+        to: &str,
+        on: EdgeOutcome,
+        session: Option<crate::domain::SessionMode>,
+        new_round_entry: Option<&str>,
+    ) -> EdgeDsl {
         EdgeDsl {
             from: from.to_string(),
             to: to.to_string(),
@@ -689,7 +825,9 @@ pub(crate) mod tests {
                     edge.from.clone(),
                     edge.to.clone(),
                     format!("{:?}", edge.on),
-                    edge.session.map(|session| format!("{session:?}")).unwrap_or_default(),
+                    edge.session
+                        .map(|session| format!("{session:?}"))
+                        .unwrap_or_default(),
                     edge.new_round_entry.clone().unwrap_or_default(),
                 ]
             })
@@ -707,20 +845,53 @@ pub(crate) mod tests {
             id: "repair-loop".to_string(),
             entry: "dev".to_string(),
             control: Default::default(),
-            nodes: vec![plain_worker("dev"), plain_worker("test"), plain_worker("accept")],
+            nodes: vec![
+                plain_worker("dev"),
+                plain_worker("test"),
+                plain_worker("accept"),
+            ],
             edges: vec![
                 // 成功边上的 session 策略不由 Spec 表达，回写时必须保留。
-                plain_edge("dev", "test", EdgeOutcome::Success, Some(crate::domain::SessionMode::Continue), None),
+                plain_edge(
+                    "dev",
+                    "test",
+                    EdgeOutcome::Success,
+                    Some(crate::domain::SessionMode::Continue),
+                    None,
+                ),
                 plain_edge("test", "accept", EdgeOutcome::Success, None, None),
-                plain_edge("test", "dev", EdgeOutcome::Failure, Some(crate::domain::SessionMode::Continue), None),
+                plain_edge(
+                    "test",
+                    "dev",
+                    EdgeOutcome::Failure,
+                    Some(crate::domain::SessionMode::Continue),
+                    None,
+                ),
                 plain_edge("accept", END_NODE, EdgeOutcome::Success, None, None),
-                plain_edge("accept", NEW_ROUND_NODE, EdgeOutcome::Failure, None, Some("test")),
+                plain_edge(
+                    "accept",
+                    NEW_ROUND_NODE,
+                    EdgeOutcome::Failure,
+                    None,
+                    Some("test"),
+                ),
             ],
         };
 
-        let spec = from_dsl(&test_paths(), crate::config::DesktopLanguage::ZhCn, &base, "修复回路", "意图").unwrap();
+        let spec = from_dsl(
+            &test_paths(),
+            crate::config::DesktopLanguage::ZhCn,
+            &base,
+            "修复回路",
+            "意图",
+        )
+        .unwrap();
 
-        let strategies: Vec<&OnFailure> = spec.workflows[0].stages.iter().map(|stage| &stage.on_failure).collect();
+        let strategies: Vec<&OnFailure> = spec.workflows[0]
+            .stages
+            .iter()
+            .map(|stage| &stage.on_failure)
+            .collect();
         // 没有 failure 边 = 失败即结束。
         assert_eq!(strategies[0], &OnFailure::End);
         assert_eq!(
@@ -747,24 +918,56 @@ pub(crate) mod tests {
             entry: "dev".to_string(),
             control: Default::default(),
             nodes: vec![plain_worker("dev")],
-            edges: vec![plain_edge("dev", END_NODE, EdgeOutcome::Success, None, None)],
+            edges: vec![plain_edge(
+                "dev",
+                END_NODE,
+                EdgeOutcome::Success,
+                None,
+                None,
+            )],
         };
-        let spec = from_dsl(&test_paths(), crate::config::DesktopLanguage::ZhCn, &base, "线性", "意图").unwrap();
+        let spec = from_dsl(
+            &test_paths(),
+            crate::config::DesktopLanguage::ZhCn,
+            &base,
+            "线性",
+            "意图",
+        )
+        .unwrap();
         assert_eq!(spec.workflows[0].stages[0].on_failure, OnFailure::End);
 
         // 自环失败边即重试；沿用会话的自环是跳回自己。
         let mut retrying = base.clone();
-        retrying.edges.push(plain_edge("dev", "dev", EdgeOutcome::Failure, None, None));
-        let spec = from_dsl(&test_paths(), crate::config::DesktopLanguage::ZhCn, &retrying, "线性", "意图").unwrap();
+        retrying
+            .edges
+            .push(plain_edge("dev", "dev", EdgeOutcome::Failure, None, None));
+        let spec = from_dsl(
+            &test_paths(),
+            crate::config::DesktopLanguage::ZhCn,
+            &retrying,
+            "线性",
+            "意图",
+        )
+        .unwrap();
         assert_eq!(spec.workflows[0].stages[0].on_failure, OnFailure::Retry);
         let revised = compile(&spec).unwrap().remove(0);
-        assert_eq!(edge_shape(&write_back(&retrying, &revised).unwrap()), edge_shape(&retrying));
+        assert_eq!(
+            edge_shape(&write_back(&retrying, &revised).unwrap()),
+            edge_shape(&retrying)
+        );
     }
 
     #[test]
     fn max_stage_limit_enforced_in_round_trip() {
         // 编译产物节点数与 Spec stages 一致，上限在 Spec 校验层兜底。
-        let mut spec = from_dsl(&test_paths(), crate::config::DesktopLanguage::ZhCn, &compiled_linear().workflow, "n", "i").unwrap();
+        let mut spec = from_dsl(
+            &test_paths(),
+            crate::config::DesktopLanguage::ZhCn,
+            &compiled_linear().workflow,
+            "n",
+            "i",
+        )
+        .unwrap();
         spec.workflows[0].stages = (0..MAX_STAGES_PER_WORKFLOW + 1)
             .map(|_| ForgeStage {
                 id: None,

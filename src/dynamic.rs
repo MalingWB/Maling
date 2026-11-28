@@ -1404,7 +1404,10 @@ pub fn validate_workspace_state(state: &WorkspaceState) -> Result<()> {
                 "main workspace must be user-owned"
             );
             ensure!(
-                state.branch.as_deref().is_none_or(crate::git::GitCheckoutHead::is_ref_identity),
+                state
+                    .branch
+                    .as_deref()
+                    .is_none_or(crate::git::GitCheckoutHead::is_ref_identity),
                 "main workspace integration target must be a fully qualified Git ref or detached HEAD"
             );
             ensure!(

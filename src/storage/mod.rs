@@ -124,6 +124,14 @@ pub enum ProjectManifestProvision {
 }
 
 impl GoldBandPaths {
+    /// Owner of the project-scoped storage. A child worker can execute in a
+    /// different Git worktree without moving this project or its tasks.
+    pub fn project_root(&self) -> &Utf8Path {
+        self.repo_gold_band_root
+            .parent()
+            .expect("project config directory has an owning root")
+    }
+
     pub fn storage_path_config(&self) -> StoragePathConfig {
         self.path_config
     }

@@ -1555,7 +1555,10 @@
       "forgeLimit": "最多可選擇 {{count}} 項素材。",
       "forgeModeUnavailable": "無法讀取專案的執行設定，請再試一次。",
       "forgeProjectUnavailable": "沒有可用的專案。請先新增或重新開啟專案，再試一次。",
-      "forgeAction": "從所選素材生成工作流（{{count}}）",
+      "forgeSelectionChanged": "所選素材在生成等待期間發生了變化，本次點擊未生效。請重新確認後再次生成。",
+      "forgeSummaryCount": "已選 {{count}} 項",
+      "forgeSummaryTitle": "已選素材（{{count}}）",
+      "forgeRemoveItem": "移除 {{name}}",
       "forgeSelect": "選擇 {{name}}",
       "forgeAnchorTitle": "選擇掛靠專案",
       "forgeAnchorInfo": "產生會話與試執行將掛靠所選專案；生成的工作流範本全專案通用。",
@@ -2541,6 +2544,8 @@
     "manualCheckSubmitFailed": "人工 check 提交失敗",
     "continueWorkflow": "繼續工作流",
     "continueWorkflowHint": "繼續執行工作流",
+    "runtimeResumeBusyStarting": "正在啟動，請稍候",
+    "runtimeResumeBusyPromptActive": "目前對話仍在處理，結束後即可繼續",
     "continueAndSend": "繼續並傳送",
     "continueAndSendHint": "傳送訊息並繼續工作流",
     "continueWorkflowStarting": "正在繼續",
@@ -2874,6 +2879,7 @@
         "permission": "權限請求",
         "elicitation": "追問",
         "manualCheck": "人工檢查",
+        "workflowResume": "工作流繼續請求",
         "runSuccess": "Run 成功",
         "runFailure": "Run 失敗",
         "acpTurnFinished": "ACP 回合結束"
@@ -2916,7 +2922,10 @@
         "IM_STALE_GENERATION": "連線狀態已更新，請根據最新狀態重試。",
         "IM_RUNTIME_UNAVAILABLE": "IM 執行時尚未就緒。",
         "IM_CHANNEL_CLEANUP_PENDING": "設定已刪除，本機清理將在背景自動重試。",
-        "IM_OPERATION_FAILED": "操作失敗，請重試。"
+        "IM_OPERATION_FAILED": "操作失敗，請重試。",
+        "IM_ACTION_BUSY": "目前暫時忙碌，請稍後重試。",
+        "IM_ACTION_STATE_CHANGED": "工作流狀態已變更，此操作已失效，請使用最新卡片重試。",
+        "IM_ACTION_RETRYABLE_FAILURE": "操作未提交，請稍後重試。"
       }
     },
     "avatar": {
@@ -3665,6 +3674,11 @@
       "compiledMixed": "已建立 {{created}} 個、更新 {{updated}} 個工作流範本",
       "loadFailed": "產生草稿讀取失敗",
       "stageOrdinal": "第 {{index}} 個階段",
+      "titleSyncPending": "草稿已儲存，對話標題尚未同步。",
+      "baselineTooLarge": "草稿過大，未套用這次修改。請減少工作流程數量或縮短步驟內容。",
+      "deltaUnconfirmed": "無法確認這一輪的完整回覆，草稿未更新。請在對話中重試。",
+      "turnFailed": "這一輪生成失敗，草稿未更新。請在對話中重試。",
+      "turnCancelled": "這一輪已取消，草稿未更新。可在對話中繼續。",
       "deltaInvalid": "上一輪回覆裡的 Spec 增量格式有誤，沒有應用。可以讓它重新輸出。",
       "untitled": "未命名工作流",
       "adoptRecommendation": "採用建議",
@@ -3690,7 +3704,9 @@
       "restartTargetLabel": "新一輪起點",
       "failureTargetPlaceholder": "選擇階段",
       "continueSessionLabel": "沿用上次對話",
-      "conversationActiveHint": "本輪回覆結束後可修改。"
+      "conversationActiveHint": "本輪回覆結束後可修改。",
+      "trialSampleLabel": "試執行樣例需求",
+      "trialSamplePlaceholder": "輸入本次執行要核對的樣例需求"
     },
     "modifyPrefill": {
       "intro": "已載入工作流「{{name}}」（{{count}} 個階段）。請描述要做的修改，傳送後進入引導式調整：",

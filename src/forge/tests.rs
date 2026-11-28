@@ -1,12 +1,10 @@
 //! forge 模块集成测试：编译器表驱动用例 + 产物强制过 DSL 校验（§9.1）。
 
-use crate::dsl::{
-    EdgeOutcome, NodeDsl, END_NODE, ENTRY_NODE, NEW_ROUND_NODE,
-};
+use crate::dsl::{END_NODE, ENTRY_NODE, EdgeOutcome, NEW_ROUND_NODE, NodeDsl};
 use crate::forge::compiler::{compile, precheck};
 use crate::forge::spec::{
-    ForgeQuestion, ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, StageOutputKind, StageRole,
-    MAX_STAGES_PER_WORKFLOW, SPEC_VERSION,
+    ForgeQuestion, ForgeSpec, ForgeStage, ForgeWorkflow, MAX_STAGES_PER_WORKFLOW, OnFailure,
+    SPEC_VERSION, StageOutputKind, StageRole,
 };
 
 fn base_goal() -> String {
@@ -75,7 +73,9 @@ fn compiles_three_stage_linear_workflow() {
     assert_eq!(dsl.control.max_attempts, Some(3));
     assert_eq!(dsl.control.max_rounds, Some(2));
     // 作者态 provider/model 为空（走模型绑定解耦）
-    assert!(matches!(&dsl.nodes[0], NodeDsl::Worker(w) if w.provider.is_none() && w.model.is_none()));
+    assert!(
+        matches!(&dsl.nodes[0], NodeDsl::Worker(w) if w.provider.is_none() && w.model.is_none())
+    );
 }
 
 #[test]
@@ -83,7 +83,11 @@ fn every_output_passes_authoring_validation() {
     // 全用例产物统一断言过 ValidatedWorkflow（authoring 模式）
     let specs = vec![
         spec_with_stages(vec![stage(StageRole::Dev)]),
-        spec_with_stages((0..MAX_STAGES_PER_WORKFLOW).map(|_| stage(StageRole::Test)).collect()),
+        spec_with_stages(
+            (0..MAX_STAGES_PER_WORKFLOW)
+                .map(|_| stage(StageRole::Test))
+                .collect(),
+        ),
     ];
     for spec in specs {
         for result in compile(&spec).unwrap() {
@@ -96,17 +100,28 @@ fn every_output_passes_authoring_validation() {
 fn on_failure_new_round_edge() {
     let spec = spec_with_stages(vec![stage(StageRole::Test)]);
     let dsl = &compile(&spec).unwrap()[0].workflow;
-    let failure_edges: Vec<_> = dsl.edges.iter().filter(|e| e.on == EdgeOutcome::Failure).collect();
+    let failure_edges: Vec<_> = dsl
+        .edges
+        .iter()
+        .filter(|e| e.on == EdgeOutcome::Failure)
+        .collect();
     // Retry 是自环失败边：运行时只对“失败边跳到真实节点”的跳转计次与重试，
     // 没有失败边等价于失败即结束（不会重试）。
     assert_eq!(failure_edges.len(), 1);
-    assert_eq!((failure_edges[0].from.as_str(), failure_edges[0].to.as_str()), ("stage-1", "stage-1"));
+    assert_eq!(
+        (failure_edges[0].from.as_str(), failure_edges[0].to.as_str()),
+        ("stage-1", "stage-1")
+    );
     assert!(failure_edges[0].session.is_none());
 
     let mut s = stage(StageRole::Test);
     s.on_failure = OnFailure::NewRound;
     let dsl = &compile(&spec_with_stages(vec![s])).unwrap()[0].workflow;
-    let failure: Vec<_> = dsl.edges.iter().filter(|e| e.on == EdgeOutcome::Failure).collect();
+    let failure: Vec<_> = dsl
+        .edges
+        .iter()
+        .filter(|e| e.on == EdgeOutcome::Failure)
+        .collect();
     assert_eq!(failure.len(), 1);
     assert_eq!(failure[0].to, NEW_ROUND_NODE);
     assert_eq!(failure[0].new_round_entry.as_deref(), Some(ENTRY_NODE));
@@ -127,8 +142,12 @@ fn on_failure_jump_and_restart_edges() {
     let mut accept = stage(StageRole::Accept);
     accept.id = Some("accept".to_string());
     accept.on_failure = OnFailure::NewRoundFrom("test".to_string());
-    let dsl = &compile(&spec_with_stages(vec![dev.clone(), test.clone(), accept.clone()]))
-        .unwrap()[0]
+    let dsl = &compile(&spec_with_stages(vec![
+        dev.clone(),
+        test.clone(),
+        accept.clone(),
+    ]))
+    .unwrap()[0]
         .workflow;
 
     let edge = |from: &str, on: EdgeOutcome| {
@@ -277,7 +296,8 @@ fn node_ids_follow_stage_ids() {
     // 没有 id / id 不可作节点 id 时按位置生成，产物仍合法。
     let mut unnamed = stage(StageRole::Dev);
     unnamed.id = Some("阶段/一".to_string());
-    let dsl = &compile(&spec_with_stages(vec![unnamed, stage(StageRole::Test)])).unwrap()[0].workflow;
+    let dsl =
+        &compile(&spec_with_stages(vec![unnamed, stage(StageRole::Test)])).unwrap()[0].workflow;
     assert_eq!(dsl.nodes[0].id(), "stage-1");
     assert_eq!(dsl.nodes[1].id(), "stage-2");
     let success = dsl
@@ -285,7 +305,10 @@ fn node_ids_follow_stage_ids() {
         .iter()
         .find(|edge| edge.on == EdgeOutcome::Success)
         .expect("success edge");
-    assert_eq!((success.from.as_str(), success.to.as_str()), ("stage-1", "stage-2"));
+    assert_eq!(
+        (success.from.as_str(), success.to.as_str()),
+        ("stage-1", "stage-2")
+    );
 }
 
 #[test]
@@ -305,7 +328,11 @@ fn compile_reporting_all_lists_every_problem() {
         codes,
         ["forge/missing-goal-element", "forge/compile-failed"]
     );
-    assert!(errors[1].to_string().contains("not declared in output schema"));
+    assert!(
+        errors[1]
+            .to_string()
+            .contains("not declared in output schema")
+    );
     // compile 仍只回报首个错误。
     assert_eq!(
         compile(&spec_with_stages(vec![stage(StageRole::Dev), {
@@ -385,14 +412,18 @@ fn natural_prefix_goal_elements_pass_validation() {
         manual_check: false,
     }]);
     let result = crate::forge::compiler::compile(&spec);
-    assert!(result.is_ok(), "natural-prefix goal must compile: {:?}", result.err().map(|e| e.to_string()));
+    assert!(
+        result.is_ok(),
+        "natural-prefix goal must compile: {:?}",
+        result.err().map(|e| e.to_string())
+    );
 }
 
 #[test]
 fn projection_uses_display_name_for_custom_role() {
     // 真机回归(2026-11-20):反投影的 role.custom.profileName 必须是 profile
     // 显示名而非 id——模型会照抄基线,混用会把 id 写进角色名。
-    use crate::dsl::{EdgeDsl, EdgeOutcome, NodeDsl, WorkerNode, WorkflowDsl, END_NODE};
+    use crate::dsl::{END_NODE, EdgeDsl, EdgeOutcome, NodeDsl, WorkerNode, WorkflowDsl};
     let paths = crate::forge::project::tests::test_paths();
     let input = crate::app::profiles::ProfileInput {
         name: "代码审查员".to_string(),
@@ -445,5 +476,8 @@ fn projection_uses_display_name_for_custom_role() {
         }
     );
     assert_eq!(stage.profile_id.as_deref(), Some(entry.id.as_str()));
-    assert_eq!(stage.role_definition, None, "a library reference is not an editable role charter");
+    assert_eq!(
+        stage.role_definition, None,
+        "a library reference is not an editable role charter"
+    );
 }

@@ -932,11 +932,13 @@ pub(crate) fn is_portable_component(id: &str) -> bool {
 // character into multiple characters (e.g. `ß` is not the path `SS`). Keep the
 // worker ID itself unchanged; only use this key inside one child run's namespace.
 fn portable_component_case_key(id: &str) -> String {
-    id.chars().map(|c| {
-        let mut upper = c.to_uppercase();
-        let first = upper.next().unwrap_or(c);
-        if upper.next().is_none() { first } else { c }
-    }).collect()
+    id.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            let first = upper.next().unwrap_or(c);
+            if upper.next().is_none() { first } else { c }
+        })
+        .collect()
 }
 
 fn validate_parallel_groups(

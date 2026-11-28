@@ -34,6 +34,8 @@ pub fn stage_id_is_valid(candidate: &str) -> bool {
 pub enum ForgeError {
     #[error("forge/turn-unconfirmed")]
     TurnUnconfirmed,
+    #[error("forge/title-sync-pending")]
+    TitleSyncPending,
     #[error("forge/revision-conflict")]
     RevisionConflict { expected: u64, actual: u64 },
     #[error("forge/target-unavailable")]
@@ -43,7 +45,11 @@ pub enum ForgeError {
     InvalidSpec { detail: String },
     /// 单条工作流 stages 超过上限。
     #[error("too many stages: {count} > {limit}")]
-    TooManyStages { workflow: String, count: usize, limit: usize },
+    TooManyStages {
+        workflow: String,
+        count: usize,
+        limit: usize,
+    },
     /// Spec 顶层 name 缺失或为空。
     #[error("missing forge spec name")]
     MissingName,
@@ -79,6 +85,17 @@ pub enum ForgeError {
     /// 工作流名已被另一个工作流模板占用（工作流名唯一）。
     #[error("workflow name `{name}` is already used by another workflow template")]
     DuplicateWorkflowName { name: String },
+    /// 基线 Spec 超出注入预算：拒绝对话注入或草稿提交，不截断、不丢字段。
+    /// 上下文给出实际字节数、预算与工作流条数，供前端拼装可执行恢复动作
+    ///（撤回拆分成员 / 缩小草稿）。读档与导出不受影响。
+    #[error(
+        "baseline spec is {bytes} bytes, over the {budget} byte budget ({workflows} workflows)"
+    )]
+    BaselineTooLarge {
+        bytes: usize,
+        budget: usize,
+        workflows: usize,
+    },
 }
 
 impl ForgeError {
@@ -86,6 +103,7 @@ impl ForgeError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::TurnUnconfirmed => "forge/turn-unconfirmed",
+            Self::TitleSyncPending => "forge/title-sync-pending",
             Self::RevisionConflict { .. } => "forge/revision-conflict",
             Self::TargetUnavailable { .. } => "forge/target-unavailable",
             Self::InvalidSpec { .. } => "forge/invalid-spec",
@@ -102,6 +120,7 @@ impl ForgeError {
             Self::ReadonlyRole { .. } => "forge/readonly-role",
             Self::UnavailableRole { .. } => "forge/unavailable-role",
             Self::DuplicateWorkflowName { .. } => "forge/duplicate-workflow-name",
+            Self::BaselineTooLarge { .. } => "forge/baseline-too-large",
         }
     }
 }
@@ -309,7 +328,9 @@ pub enum StageRole {
     Plan,
     Accept,
     #[serde(rename_all = "camelCase")]
-    Custom { profile_name: String },
+    Custom {
+        profile_name: String,
+    },
 }
 
 /// 产物种类。`OutputKind::Json` 为 DSL 唯一受支持的 output 契约，
@@ -326,10 +347,14 @@ pub enum StageOutputKind {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalFields {
-    #[serde(default)] pub input: String,
-    #[serde(default)] pub output: String,
-    #[serde(default)] pub boundary: String,
-    #[serde(default)] pub acceptance: String,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub boundary: String,
+    #[serde(default)]
+    pub acceptance: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,24 +362,34 @@ pub struct GoalFields {
 pub enum ForgeGoal {
     Fields(GoalFields),
     /// Non-authored editor text, including absence. Only its original stage may carry it.
-    Projected { #[serde(deserialize_with = "Deserialize::deserialize")] original: Option<String> },
+    Projected {
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        original: Option<String>,
+    },
     /// Earlier tagged draft goals remain executable without rewriting their worker text.
     Tagged(String),
 }
 
 impl From<String> for ForgeGoal {
-    fn from(value: String) -> Self { Self::Tagged(value) }
+    fn from(value: String) -> Self {
+        Self::Tagged(value)
+    }
 }
 impl From<&str> for ForgeGoal {
-    fn from(value: &str) -> Self { Self::Tagged(value.into()) }
+    fn from(value: &str) -> Self {
+        Self::Tagged(value.into())
+    }
 }
 impl ForgeGoal {
     pub fn worker_text(&self) -> Option<String> {
         match self {
-            Self::Fields(f) => Some(format!("input: {}
+            Self::Fields(f) => Some(format!(
+                "input: {}
 output: {}
 boundary: {}
-acceptance: {}", f.input, f.output, f.boundary, f.acceptance)),
+acceptance: {}",
+                f.input, f.output, f.boundary, f.acceptance
+            )),
             Self::Projected { original } => original.clone(),
             Self::Tagged(text) => Some(text.clone()),
         }
@@ -362,8 +397,11 @@ acceptance: {}", f.input, f.output, f.boundary, f.acceptance)),
     fn missing_elements(&self) -> Vec<GoalElement> {
         match self {
             Self::Projected { .. } => Vec::new(),
-            Self::Fields(f) => GoalElement::ALL.into_iter().zip([&f.input, &f.output, &f.boundary, &f.acceptance])
-                .filter_map(|(key, value)| value.trim().is_empty().then_some(key)).collect(),
+            Self::Fields(f) => GoalElement::ALL
+                .into_iter()
+                .zip([&f.input, &f.output, &f.boundary, &f.acceptance])
+                .filter_map(|(key, value)| value.trim().is_empty().then_some(key))
+                .collect(),
             Self::Tagged(text) => missing_goal_elements(text),
         }
     }
@@ -454,58 +492,99 @@ impl ForgeWorkflow {
     /// Validate only structural invariants, also usable on an unfinished interview draft.
     pub(crate) fn validate_groups(&self) -> Result<(), ForgeError> {
         use std::collections::{HashMap, HashSet};
-        if self.parallel_groups.is_empty() { return Ok(()); }
-        let invalid = |detail: &str| ForgeError::InvalidSpec { detail: detail.into() };
+        if self.parallel_groups.is_empty() {
+            return Ok(());
+        }
+        let invalid = |detail: &str| ForgeError::InvalidSpec {
+            detail: detail.into(),
+        };
         if self.stages.len() > MAX_STAGES_PER_WORKFLOW {
-            return Err(ForgeError::TooManyStages { workflow: self.name.clone(), count: self.stages.len(), limit: MAX_STAGES_PER_WORKFLOW });
+            return Err(ForgeError::TooManyStages {
+                workflow: self.name.clone(),
+                count: self.stages.len(),
+                limit: MAX_STAGES_PER_WORKFLOW,
+            });
         }
         let mut stages = HashSet::new();
         for id in self.stages.iter().filter_map(|s| s.id.as_deref()) {
-            if !stages.insert(id) { return Err(invalid("parallel topology cannot reference ambiguous stage ids")); }
+            if !stages.insert(id) {
+                return Err(invalid(
+                    "parallel topology cannot reference ambiguous stage ids",
+                ));
+            }
         }
         let mut groups = HashSet::new();
         let mut members = HashMap::new();
         for group in &self.parallel_groups {
-            if !stage_id_is_valid(&group.id) || stages.contains(group.id.as_str()) || !groups.insert(group.id.as_str()) {
+            if !stage_id_is_valid(&group.id)
+                || stages.contains(group.id.as_str())
+                || !groups.insert(group.id.as_str())
+            {
                 return Err(invalid("invalid or duplicate parallel group id"));
             }
             if !(1..=crate::dsl::MAX_STATIC_PARALLEL).contains(&group.max_parallel)
-                || !(2..=MAX_STAGES_PER_WORKFLOW).contains(&group.branches.len()) {
+                || !(2..=MAX_STAGES_PER_WORKFLOW).contains(&group.branches.len())
+            {
                 return Err(invalid("parallel group size or concurrency outside bounds"));
             }
             let mut branch_ids = HashSet::new();
             for branch in &group.branches {
-                if branch.id.trim().is_empty() || !branch_ids.insert(&branch.id) || branch.stages.is_empty() {
-                    return Err(invalid("parallel group requires distinct nonempty branches"));
+                if branch.id.trim().is_empty()
+                    || !branch_ids.insert(&branch.id)
+                    || branch.stages.is_empty()
+                {
+                    return Err(invalid(
+                        "parallel group requires distinct nonempty branches",
+                    ));
                 }
                 for (index, id) in branch.stages.iter().enumerate() {
-                    if !stage_id_is_valid(id) || !stages.contains(id.as_str())
-                        || members.insert(id.as_str(), (&group.id, &branch.id, index)).is_some() {
-                        return Err(invalid("parallel stage must identify one worker with one owner"));
+                    if !stage_id_is_valid(id)
+                        || !stages.contains(id.as_str())
+                        || members
+                            .insert(id.as_str(), (&group.id, &branch.id, index))
+                            .is_some()
+                    {
+                        return Err(invalid(
+                            "parallel stage must identify one worker with one owner",
+                        ));
                     }
                 }
             }
         }
-        let outer = |id: &str| groups.contains(id) || (stages.contains(id) && !members.contains_key(id));
+        let outer =
+            |id: &str| groups.contains(id) || (stages.contains(id) && !members.contains_key(id));
         for group in &self.parallel_groups {
             let valid = match &group.on_failure {
                 OnFailure::ManualCheck => false,
-                OnFailure::Jump { stage, continue_session } => outer(stage) && !continue_session,
+                OnFailure::Jump {
+                    stage,
+                    continue_session,
+                } => outer(stage) && !continue_session,
                 OnFailure::NewRoundFrom(stage) => outer(stage),
                 _ => true,
             };
-            if !valid { return Err(invalid("invalid outer parallel group failure route")); }
+            if !valid {
+                return Err(invalid("invalid outer parallel group failure route"));
+            }
         }
         for stage in &self.stages {
-            if let Some((group, branch, index)) = stage.id.as_deref().and_then(|id| members.get(id)) {
+            if let Some((group, branch, index)) = stage.id.as_deref().and_then(|id| members.get(id))
+            {
                 let local = match &stage.on_failure {
                     OnFailure::Retry | OnFailure::End => true,
-                    OnFailure::Jump {stage: target, ..} => members.get(target.as_str()).is_some_and(|(g,b,i)| g == group && b == branch && i <= index),
+                    OnFailure::Jump { stage: target, .. } => members
+                        .get(target.as_str())
+                        .is_some_and(|(g, b, i)| g == group && b == branch && i <= index),
                     _ => false,
                 };
-                if stage.manual_check || !local { return Err(invalid("branch worker only supports local bounded retry or end")); }
+                if stage.manual_check || !local {
+                    return Err(invalid(
+                        "branch worker only supports local bounded retry or end",
+                    ));
+                }
             } else if stage.failure_target().is_some_and(|id| !outer(id))
-                || matches!(&stage.on_failure, OnFailure::Jump {stage, continue_session: true} if groups.contains(stage.as_str())) {
+                || matches!(&stage.on_failure, OnFailure::Jump {stage, continue_session: true} if groups.contains(stage.as_str()))
+            {
                 return Err(invalid("invalid outer worker failure route"));
             }
         }
@@ -551,8 +630,13 @@ fn missing_goal_elements(goal: &str) -> Vec<GoalElement> {
 fn goal_has_element(goal: &str, element: GoalElement) -> bool {
     // Earlier English protocol examples used explicit field labels. These are structure,
     // not a request to infer elements from prose or translate values.
-    if goal.lines().any(|line| line.trim_start().split_once(':').is_some_and(|(key, value)|
-        key.eq_ignore_ascii_case(element.as_str()) && !value.trim().is_empty())) {
+    if goal.lines().any(|line| {
+        line.trim_start()
+            .split_once(':')
+            .is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case(element.as_str()) && !value.trim().is_empty()
+            })
+    }) {
         return true;
     }
     if goal.contains(goal_element_marker(&element)) {
@@ -606,7 +690,8 @@ pub(crate) fn failure_target_errors(workflow: &ForgeWorkflow) -> Vec<ForgeError>
             let known = workflow
                 .stages
                 .iter()
-                .any(|other| other.id.as_deref() == Some(target)) || workflow.parallel_groups.iter().any(|g| g.id == target);
+                .any(|other| other.id.as_deref() == Some(target))
+                || workflow.parallel_groups.iter().any(|g| g.id == target);
             (!known).then(|| ForgeError::UnknownFailureTarget {
                 stage: stage_label(stage, index),
                 target: target.to_string(),
@@ -675,10 +760,13 @@ fn role_identity_errors(workflow: &ForgeWorkflow) -> Vec<ForgeError> {
                 role: role.to_string(),
                 stages: stages.clone(),
             });
-            let definition = group.definition_conflict.then(|| ForgeError::RoleDefinitionConflict {
-                role: role.to_string(),
-                stages,
-            });
+            let definition =
+                group
+                    .definition_conflict
+                    .then(|| ForgeError::RoleDefinitionConflict {
+                        role: role.to_string(),
+                        stages,
+                    });
             id.into_iter().chain(definition)
         })
         .collect()
@@ -695,10 +783,7 @@ impl ForgeSpec {
     /// 全量校验：必收敛字段、stages 上限、四要素、openQuestions 清空。
     /// 遇到第一个问题即返回。
     pub fn validate(&self) -> Result<(), ForgeError> {
-        self.validate_all()
-            .into_iter()
-            .next()
-            .map_or(Ok(()), Err)
+        self.validate_all().into_iter().next().map_or(Ok(()), Err)
     }
 
     /// 全量校验并收集**全部**问题：修正轮按错误清单一次性修复，3 轮预算
@@ -778,23 +863,31 @@ fn is_blank(value: Option<&str>) -> bool {
 /// 由 `tests.rs` 断言关键字段与 serde 序列化形状一致。
 pub fn spec_json_schema() -> serde_json::Value {
     let group_schema = serde_json::json!({ "type": "array", "maxItems": MAX_STAGES_PER_WORKFLOW / 2,
-                            "items": { "type": "object", "additionalProperties": false,
-                                "required": ["id", "branches", "maxParallel", "onFailure"],
-                                "properties": {
-                                    "id": { "type": "string", "minLength": 1, "maxLength": MAX_STAGE_ID_LEN },
-                                    "maxParallel": { "type": "integer", "minimum": 1, "maximum": crate::dsl::MAX_STATIC_PARALLEL },
-                                    "branches": { "type": "array", "minItems": 2, "maxItems": MAX_STAGES_PER_WORKFLOW,
-                                        "items": { "type": "object", "additionalProperties": false, "required": ["id", "stages"], "properties": {
-                                            "id": { "type": "string", "minLength": 1 },
-                                            "stages": { "type": "array", "minItems": 1, "maxItems": MAX_STAGES_PER_WORKFLOW, "uniqueItems": true, "items": { "type": "string" } }
-                                        } }
-                                    },
-                                    "onFailure": { "$ref": "#/$defs/stage/properties/onFailure" }
-                                }
-                            }
-                        });
+        "items": { "type": "object", "additionalProperties": false,
+            "required": ["id", "branches", "maxParallel", "onFailure"],
+            "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": MAX_STAGE_ID_LEN },
+                "maxParallel": { "type": "integer", "minimum": 1, "maximum": crate::dsl::MAX_STATIC_PARALLEL },
+                "branches": { "type": "array", "minItems": 2, "maxItems": MAX_STAGES_PER_WORKFLOW,
+                    "items": { "type": "object", "additionalProperties": false, "required": ["id", "stages"], "properties": {
+                        "id": { "type": "string", "minLength": 1 },
+                        "stages": { "type": "array", "minItems": 1, "maxItems": MAX_STAGES_PER_WORKFLOW, "uniqueItems": true, "items": { "type": "string" } }
+                    } }
+                },
+                "onFailure": { "$ref": "#/$defs/stage/properties/onFailure" }
+            }
+        }
+    });
     let keys = GoalElement::ALL.map(|e| e.as_str());
-    let fields = keys.iter().map(|k| (k.to_string(), serde_json::json!({ "type": "string", "minLength": 1 }))).collect::<serde_json::Map<_,_>>();
+    let fields = keys
+        .iter()
+        .map(|k| {
+            (
+                k.to_string(),
+                serde_json::json!({ "type": "string", "minLength": 1 }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
     let goal_schema = serde_json::json!({ "oneOf": [
         { "type": "object", "additionalProperties": false, "required": keys, "properties": fields },
         { "type": "object", "additionalProperties": false, "readOnly": true, "required": ["original"],
@@ -994,7 +1087,11 @@ mod spec_tests {
         let error = spec.validate().unwrap_err();
         assert!(matches!(
             error,
-            ForgeError::TooManyStages { count: 11, limit: 10, .. }
+            ForgeError::TooManyStages {
+                count: 11,
+                limit: 10,
+                ..
+            }
         ));
         assert_eq!(error.code(), "forge/too-many-stages");
     }
@@ -1038,7 +1135,9 @@ mod spec_tests {
             "input": "要求", "output": "報告", "acceptance": "条件を満たす", "boundary": " "
         });
         let err = ForgeSpec::parse_and_validate(&spec.to_string()).unwrap_err();
-        assert!(matches!(err, ForgeError::MissingGoalElement { element, .. } if element == "boundary"));
+        assert!(
+            matches!(err, ForgeError::MissingGoalElement { element, .. } if element == "boundary")
+        );
         spec["workflows"][0]["stages"][0]["goal"]["boundary"] = "デプロイしない".into();
         assert!(ForgeSpec::parse_and_validate(&spec.to_string()).is_ok());
         assert!(serde_json::from_value::<ForgeGoal>(serde_json::json!({"other": true})).is_err());
@@ -1090,10 +1189,7 @@ mod spec_tests {
         // 两个 stage 各缺一个要素，且第二个缺成功条件：一次全部报出。
         let mut first = stage(StageRole::Dev, "<输入>a\n<产出>b\n<验收>c".to_string());
         first.id = Some("s1".to_string());
-        let mut second = stage(
-            StageRole::Test,
-            "<输入>a\n<边界>b\n<验收>c".to_string(),
-        );
+        let mut second = stage(StageRole::Test, "<输入>a\n<边界>b\n<验收>c".to_string());
         second.id = Some("s2".to_string());
         second.success_condition = None;
         let mut spec = spec_with(vec![workflow_with(vec![first, second])]);
@@ -1105,10 +1201,7 @@ mod spec_tests {
             .iter()
             .map(|error| {
                 let serialized = serde_json::to_value(error).unwrap();
-                (
-                    error.code().to_string(),
-                    serialized["context"].to_string(),
-                )
+                (error.code().to_string(), serialized["context"].to_string())
             })
             .collect();
         assert_eq!(codes_contexts.len(), 4, "{codes_contexts:#?}");
@@ -1117,7 +1210,10 @@ mod spec_tests {
         assert_eq!(codes_contexts[2].0, "forge/missing-success-condition");
         assert_eq!(codes_contexts[3].0, "forge/unresolved-questions");
         // validate 仍是首个问题的快捷方式。
-        assert_eq!(spec.validate().unwrap_err().code(), "forge/missing-goal-element");
+        assert_eq!(
+            spec.validate().unwrap_err().code(),
+            "forge/missing-goal-element"
+        );
         assert!(valid_spec().validate_all().is_empty());
     }
 
@@ -1125,7 +1221,17 @@ mod spec_tests {
     fn stage_ids_must_be_usable_as_node_ids() {
         assert!(stage_id_is_valid("s1"));
         assert!(stage_id_is_valid("review-step_2"));
-        for invalid in ["", "  ", "阶段一", "a/b", "a\\b", "..", "$end", "a b", "a.b"] {
+        for invalid in [
+            "",
+            "  ",
+            "阶段一",
+            "a/b",
+            "a\\b",
+            "..",
+            "$end",
+            "a b",
+            "a.b",
+        ] {
             assert!(!stage_id_is_valid(invalid), "{invalid:?} must be invalid");
         }
         let long = "a".repeat(MAX_STAGE_ID_LEN + 1);
@@ -1167,20 +1273,31 @@ mod spec_tests {
         assert_eq!(stages_schema["maxItems"], MAX_STAGES_PER_WORKFLOW);
         let required = schema["required"].as_array().unwrap();
         assert!(required.iter().any(|v| v == "intent"));
-        assert!(serde_json::to_string(&OnFailure::ManualCheck)
-            .unwrap()
-            .contains("manual-check"));
-        assert!(serde_json::to_string(&StageOutputKind::Json)
-            .unwrap()
-            .contains("json"));
+        assert!(
+            serde_json::to_string(&OnFailure::ManualCheck)
+                .unwrap()
+                .contains("manual-check")
+        );
+        assert!(
+            serde_json::to_string(&StageOutputKind::Json)
+                .unwrap()
+                .contains("json")
+        );
         let role_enum = &schema["$defs"]["stage"]["properties"]["role"]["oneOf"][0]["enum"];
-        assert!(role_enum
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("dev")));
+        assert!(
+            role_enum
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("dev"))
+        );
     }
 
-    fn custom(id: &str, name: &str, profile_id: Option<&str>, definition: Option<&str>) -> ForgeStage {
+    fn custom(
+        id: &str,
+        name: &str,
+        profile_id: Option<&str>,
+        definition: Option<&str>,
+    ) -> ForgeStage {
         let mut s = stage(
             StageRole::Custom {
                 profile_name: name.to_string(),

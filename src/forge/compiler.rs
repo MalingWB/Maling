@@ -11,8 +11,8 @@
 //!   不通过即 `forge/compile-failed`（含错误明细，供 spec-repair 反喂）。
 
 use crate::dsl::{
-    EdgeDsl, EdgeOutcome, JsonConditionDsl, NodeDsl, OutputContractDsl, OutputKind, WorkerNode,
-    WorkflowControl, WorkflowDsl, END_NODE, ENTRY_NODE, NEW_ROUND_NODE,
+    END_NODE, ENTRY_NODE, EdgeDsl, EdgeOutcome, JsonConditionDsl, NEW_ROUND_NODE, NodeDsl,
+    OutputContractDsl, OutputKind, WorkerNode, WorkflowControl, WorkflowDsl,
 };
 
 use crate::forge::spec::{
@@ -97,10 +97,20 @@ fn node_id_for(workflow: &ForgeWorkflow, index: usize, stage: &ForgeStage) -> St
 
 /// 按位置生成节点 id：工作流名 slug 化 + 序号。
 fn generated_node_id_for(workflow: &ForgeWorkflow, index: usize) -> String {
-    let slug = workflow.name.trim().to_ascii_lowercase().chars().map(|c| {
-        if c.is_ascii_alphanumeric() { c } else { '-' }
-    }).collect::<String>().trim_matches('-').to_string();
-    let base = if slug.is_empty() { "stage".to_string() } else { slug };
+    let slug = workflow
+        .name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let base = if slug.is_empty() {
+        "stage".to_string()
+    } else {
+        slug
+    };
     format!("{base}-{}", index + 1)
 }
 
@@ -116,9 +126,15 @@ fn compile_one(workflow: &ForgeWorkflow) -> Result<CompiledWorkflow, ForgeError>
     let mut edges = Vec::new();
     let mut pending_profiles = Vec::new();
     workflow.validate_groups()?;
-    let owners: std::collections::HashMap<_, _> = workflow.parallel_groups.iter().flat_map(|g|
-        g.branches.iter().flat_map(move |b| b.stages.iter().map(move |id| (id.as_str(), g)))
-    ).collect();
+    let owners: std::collections::HashMap<_, _> = workflow
+        .parallel_groups
+        .iter()
+        .flat_map(|g| {
+            g.branches
+                .iter()
+                .flat_map(move |b| b.stages.iter().map(move |id| (id.as_str(), g)))
+        })
+        .collect();
     let mut emitted = std::collections::HashSet::new();
     let mut outer = Vec::new();
 
@@ -129,7 +145,9 @@ fn compile_one(workflow: &ForgeWorkflow) -> Result<CompiledWorkflow, ForgeError>
             if emitted.insert(group.id.as_str()) {
                 outer.push(group.id.clone());
                 nodes.push(NodeDsl::ParallelGroup(crate::dsl::ParallelGroupNode {
-                    id: group.id.clone(), branches: group.branches.clone(), max_parallel: group.max_parallel,
+                    id: group.id.clone(),
+                    branches: group.branches.clone(),
+                    max_parallel: group.max_parallel,
                 }));
                 edges.extend(failure_edge(&group.id, &group.on_failure));
             }
@@ -182,15 +200,24 @@ fn compile_one(workflow: &ForgeWorkflow) -> Result<CompiledWorkflow, ForgeError>
     }
     for (index, from) in outer.iter().enumerate() {
         edges.push(EdgeDsl {
-            from: from.clone(), to: outer.get(index + 1).map(String::as_str).unwrap_or(END_NODE).into(),
-            on: EdgeOutcome::Success, session: None, new_round_entry: None,
+            from: from.clone(),
+            to: outer
+                .get(index + 1)
+                .map(String::as_str)
+                .unwrap_or(END_NODE)
+                .into(),
+            on: EdgeOutcome::Success,
+            session: None,
+            new_round_entry: None,
         });
     }
 
     let dsl = WorkflowDsl {
         version: "0.1".to_string(),
         id,
-        entry: outer.first().cloned()
+        entry: outer
+            .first()
+            .cloned()
             .ok_or_else(|| ForgeError::EmptyStages {
                 workflow: workflow.name.clone(),
             })?,
@@ -213,9 +240,22 @@ fn failure_edge(from: &str, policy: &OnFailure) -> Option<EdgeDsl> {
         OnFailure::End => (END_NODE, None, None),
         OnFailure::NewRound => (NEW_ROUND_NODE, None, Some(ENTRY_NODE.to_owned())),
         OnFailure::NewRoundFrom(entry) => (NEW_ROUND_NODE, None, Some(entry.clone())),
-        OnFailure::Jump { stage, continue_session } => (stage.as_str(), continue_session.then_some(crate::domain::SessionMode::Continue), None),
+        OnFailure::Jump {
+            stage,
+            continue_session,
+        } => (
+            stage.as_str(),
+            continue_session.then_some(crate::domain::SessionMode::Continue),
+            None,
+        ),
     };
-    Some(EdgeDsl { from: from.into(), to: to.into(), on: EdgeOutcome::Failure, session, new_round_entry })
+    Some(EdgeDsl {
+        from: from.into(),
+        to: to.into(),
+        on: EdgeOutcome::Failure,
+        session,
+        new_round_entry,
+    })
 }
 
 /// stage 的 output 契约映射。
@@ -233,7 +273,10 @@ fn output_contract_for(
     }
     match stage.output_kind {
         StageOutputKind::Json => {
-            let artifact = stage.artifact.clone().unwrap_or_else(|| "artifact".to_string());
+            let artifact = stage
+                .artifact
+                .clone()
+                .unwrap_or_else(|| "artifact".to_string());
             let output = OutputContractDsl {
                 kind: OutputKind::Json,
                 artifact,
@@ -276,9 +319,7 @@ fn slug_id(name: &str) -> String {
 /// 编译顺序：先 `ForgeSpec::validate_all`（收敛完整性），再确定性映射，
 /// 最后 `validate_authoring_workflow`（结构合法性）。返回**全部**结构化
 /// 错误（修正轮按清单一次修复）；[`compile`] 是只取首个错误的快捷方式。
-pub fn compile_reporting_all(
-    spec: &ForgeSpec,
-) -> Result<Vec<CompiledWorkflow>, Vec<ForgeError>> {
+pub fn compile_reporting_all(spec: &ForgeSpec) -> Result<Vec<CompiledWorkflow>, Vec<ForgeError>> {
     // 两层问题都收集：Spec 层未收敛不阻止逐工作流编译，DSL 层的问题同轮报出。
     let mut errors = spec.validate_all();
     let mut results = Vec::new();
@@ -297,10 +338,7 @@ pub fn compile_reporting_all(
             workflow.name.clone()
         };
         match crate::dsl::validate_authoring_workflow(compiled.workflow.clone()) {
-            Ok(_) => results.push(CompiledWorkflow {
-                name,
-                ..compiled
-            }),
+            Ok(_) => results.push(CompiledWorkflow { name, ..compiled }),
             Err(error) => push_unique(
                 &mut errors,
                 ForgeError::CompileFailed {

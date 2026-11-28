@@ -24,6 +24,48 @@ fn fixture_skill(app: &gold_band::app::App, body: &str) -> ForgeSourceItem {
 }
 
 #[test]
+fn skill_digest_ignores_body_bytes_and_send_rereads_a_bounded_prefix() {
+    let (app, _temp) = super::fixture();
+    let item = fixture_skill(&app, "old body");
+    let file = app.paths.project_skills_dir().join("fixture/SKILL.md");
+    let refs = std::slice::from_ref(&item);
+    let header =
+        "\u{feff}---\r\nname: selected\r\ndescription: >\r\n  same\r\n  summary\r\n---\r\n";
+    for size in [1024, 4 * 1024 * 1024] {
+        let mut doc = header.as_bytes().to_vec();
+        doc.resize(doc.len() + size, 0xff);
+        std::fs::write(&file, doc).unwrap();
+        let summary = app
+            .forge_items_digest(refs)
+            .expect("digest must not decode the body");
+        assert_eq!(summary[0].name, "selected");
+        assert_eq!(summary[0].description, "same summary");
+        assert!(
+            app.forge_items_material(refs)
+                .unwrap_err()
+                .is::<ForgeMaterialUnavailable>()
+        );
+    }
+    for character in ["x", "𐀀"] {
+        let mut doc =
+            format!("{header}Fresh at send time {}", character.repeat(20_000)).into_bytes();
+        doc.push(0xff); // outside the character budget, regardless of UTF-8 width
+        std::fs::write(&file, doc).unwrap();
+        let material = app.forge_items_material(refs).unwrap().content;
+        assert!(material.contains("Fresh at send time") && material.contains("截断"));
+        assert!(material.chars().count() <= 16_000);
+    }
+    std::fs::write(&file, "plain Skill without frontmatter").unwrap();
+    assert_eq!(app.forge_items_digest(refs).unwrap()[0].name, "fixture");
+    assert!(
+        app.forge_items_material(refs)
+            .unwrap()
+            .content
+            .contains("plain Skill without frontmatter")
+    );
+}
+
+#[test]
 fn mixed_material_authority_and_budget_apply_to_existing_skill_inputs() {
     let (app, _temp) = super::fixture();
     let item = fixture_skill(&app, &"字".repeat(20_000));

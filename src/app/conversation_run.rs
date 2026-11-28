@@ -373,7 +373,9 @@ impl App {
 
         if let Some((spec, source)) = forge_baseline {
             self.seed_forge_source(&task_id, spec, source)?;
-            if let Some(projected) = self.task_show(&task_id)?.title { prepared.title = projected; }
+            if let Some(projected) = self.task_show(&task_id)?.title {
+                prepared.title = projected;
+            }
         }
         let authoring_dir = self.paths.task_dir(&task_id).join("authoring");
         fs::create_dir_all(authoring_dir.as_std_path())?;
@@ -707,7 +709,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            source_dir.join("authoring").join("requirement.md").as_std_path(),
+            source_dir
+                .join("authoring")
+                .join("requirement.md")
+                .as_std_path(),
             "实现登录功能并补齐测试",
         )
         .unwrap();
@@ -805,7 +810,11 @@ mod tests {
         let sections: Vec<crate::provider::PromptHiddenSection> =
             read_json(&app.paths.first_prompt_hidden_sections_file(&task_id)).unwrap();
         assert_eq!(sections.len(), 1);
-        assert!(sections[0].content.contains("审查正文：逐文件核对变更与风险"));
+        assert!(
+            sections[0]
+                .content
+                .contains("审查正文：逐文件核对变更与风险")
+        );
 
         // 入口 A/B 互斥。
         let mut conflicting = command.clone();
@@ -833,7 +842,9 @@ mod tests {
             profile_name: "联调员".to_string(),
         };
         let template_id = match app.forge_compile(&spec, None, 1).unwrap() {
-            crate::app::forge_service::ForgeCompileOutcome::Saved(saved) => saved.template_ids[0].clone(),
+            crate::app::forge_service::ForgeCompileOutcome::Saved(saved) => {
+                saved.template_ids[0].clone()
+            }
             _ => panic!("expected saved outcome"),
         };
 
@@ -863,15 +874,19 @@ mod tests {
             .forge_spec(&task_id)
             .unwrap()
             .expect("baseline spec archived");
-        assert_eq!(archived.workflows[0].stages.len(), spec.workflows[0].stages.len());
-        let custom_stage = &archived.workflows[0].stages[0];
-        assert!(
-            matches!(
-                &custom_stage.role,
-                crate::forge::spec::StageRole::Custom { .. }
-            )
+        assert_eq!(
+            archived.workflows[0].stages.len(),
+            spec.workflows[0].stages.len()
         );
-        assert!(custom_stage.profile_id.is_some(), "custom role id projected");
+        let custom_stage = &archived.workflows[0].stages[0];
+        assert!(matches!(
+            &custom_stage.role,
+            crate::forge::spec::StageRole::Custom { .. }
+        ));
+        assert!(
+            custom_stage.profile_id.is_some(),
+            "custom role id projected"
+        );
         // stage id 即源模板的节点 id：重编译时节点按它对齐，用户配置的绑定得以保留。
         assert_eq!(custom_stage.id.as_deref(), Some("s1"));
 
@@ -880,13 +895,17 @@ mod tests {
         let prompt_input: crate::provider::TaskPromptInput =
             read_json(&app.paths.task_prompt_input_file(&task_id)).unwrap();
         let role = prompt_input.role.expect("forge role pinned");
-        assert!(role.content.contains("removedStageIds"), "protocol appended");
+        assert!(
+            role.content.contains("removedStageIds"),
+            "protocol appended"
+        );
         assert!(!role.content.contains("基线为空"), "{}", role.content);
         assert!(!role.content.contains("{{"), "unrendered template variable");
         let baseline = crate::app::forge_service::forge_baseline_section(&app, &task_id)
+            .expect("valid archive")
             .expect("baseline section for the first turn");
         assert!(baseline.content.contains("<边界>不做部署"));
-        assert!(baseline.content.contains("\"id\": \"s1\""));
+        assert!(baseline.content.contains("\"id\":\"s1\""));
 
         // 互斥:模板源 + skill 源被拒。
         let mut conflicting = command.clone();

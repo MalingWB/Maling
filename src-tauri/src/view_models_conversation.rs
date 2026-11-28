@@ -771,6 +771,7 @@ pub struct ConversationSessionLeafVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationAttemptLifecycleVm {
+    pub runtime_resume: Option<gold_band::app::runtime_resume::RuntimeResumeInspection>,
     pub execution_error: Option<gold_band::acp::events::AcpExecutionError>,
     pub runtime: ConversationRuntimeFacetVm,
     pub control: ConversationControlFacetVm,
@@ -1161,7 +1162,10 @@ fn read_conversation_metadata(app: &App, task_id: &str) -> Option<ConversationMe
     read_conversation_metadata_from_paths(&app.paths, task_id)
 }
 
-fn read_conversation_metadata_from_paths(paths: &GoldBandPaths, task_id: &str) -> Option<ConversationMetadata> {
+fn read_conversation_metadata_from_paths(
+    paths: &GoldBandPaths,
+    task_id: &str,
+) -> Option<ConversationMetadata> {
     read_json(&paths.task_dir(task_id).join("authoring/conversation.json")).ok()
 }
 
@@ -1410,10 +1414,16 @@ pub(crate) fn conversation_task_activity_from_prompt(
 /// 工作流名代替（随对话里的改名同步变化），草稿还没起名时才退回自动标题。用户手动
 /// 改过名的会话以用户为准。
 pub(crate) fn conversation_task_title(task: &TaskState) -> String {
-    task.title.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| task.id.clone())
+    task.title
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| task.id.clone())
 }
 
-fn conversation_title_is_automatic(task: &TaskState, metadata: Option<&ConversationMetadata>) -> bool {
+fn conversation_title_is_automatic(
+    task: &TaskState,
+    metadata: Option<&ConversationMetadata>,
+) -> bool {
     match task.forge_naming.as_ref() {
         Some(gold_band::runtime::ForgeNaming::Automatic { .. }) => true,
         Some(gold_band::runtime::ForgeNaming::Manual) => false,
@@ -3140,6 +3150,7 @@ fn derive_conversation_attempt_lifecycle_with_facets(
     };
 
     ConversationAttemptLifecycleVm {
+        runtime_resume: None,
         execution_error: None,
         runtime: ConversationRuntimeFacetVm {
             status: runtime_status.to_string(),
@@ -3239,6 +3250,50 @@ fn derive_conversation_attempt_lifecycle(
         None,
         session_status.is_some(),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_runtime_resume(
+    app: &App,
+    task_id: &str,
+    run_id: &str,
+    round_id: &str,
+    node_id: &str,
+    attempt_id: &str,
+    outer_node_id: Option<&str>,
+    outer_attempt_id: Option<&str>,
+    run: &gold_band::runtime::RunState,
+    graph: Option<&gold_band::dynamic::DynamicGraphState>,
+    lifecycle: &mut ConversationAttemptLifecycleVm,
+) {
+    if lifecycle.continue_kind.is_none() {
+        return;
+    }
+    let locator = gold_band::app::intervention::InterventionLocator {
+        project_id: app.paths.project_id.clone(),
+        task_id: task_id.into(),
+        run_id: run_id.into(),
+        round_id: round_id.into(),
+        node_id: node_id.into(),
+        attempt_id: attempt_id.into(),
+        outer_node_id: outer_node_id.map(str::to_string),
+        outer_attempt_id: outer_attempt_id.map(str::to_string),
+    };
+    lifecycle.runtime_resume = app
+        .inspect_runtime_resume_with_state(locator, run, graph)
+        .ok();
+    lifecycle.continue_kind = lifecycle
+        .runtime_resume
+        .as_ref()
+        .map(|inspection| match inspection.offer.kind {
+            gold_band::app::runtime_resume::RuntimeResumeKind::ContinueCurrentAttempt => {
+                "continue-current-attempt".into()
+            }
+            gold_band::app::runtime_resume::RuntimeResumeKind::RecoverCompletedAttempt => {
+                "recover-completed-attempt".into()
+            }
+        });
+    lifecycle.runtime.continuable = lifecycle.runtime_resume.is_some();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3363,6 +3418,19 @@ pub fn conversation_attempt_lifecycle_vm(
         attach_acp_lifecycle_header(&attempt_dir, &mut lifecycle);
         attach_direct_prompt_queue(app, task_id, &attempt_dir, &mut lifecycle);
         apply_dynamic_workspace_transition_composer(&dynamic_graph, dynamic_node, &mut lifecycle);
+        attach_runtime_resume(
+            app,
+            task_id,
+            run_id,
+            round_id,
+            node_id,
+            attempt_id,
+            Some(outer_node_id),
+            Some(outer_attempt_id),
+            &run,
+            Some(&dynamic_graph),
+            &mut lifecycle,
+        );
         return Ok(lifecycle);
     }
 
@@ -3418,6 +3486,19 @@ pub fn conversation_attempt_lifecycle_vm(
     );
     attach_acp_lifecycle_header(&attempt_dir, &mut lifecycle);
     attach_direct_prompt_queue(app, task_id, &attempt_dir, &mut lifecycle);
+    attach_runtime_resume(
+        app,
+        task_id,
+        run_id,
+        round_id,
+        node_id,
+        attempt_id,
+        None,
+        None,
+        &run,
+        None,
+        &mut lifecycle,
+    );
     Ok(lifecycle)
 }
 
@@ -4225,6 +4306,19 @@ pub fn conversation_run_vm(
                                     dyn_node,
                                     &mut lifecycle,
                                 );
+                                attach_runtime_resume(
+                                    app,
+                                    task_id,
+                                    run_id,
+                                    &round.id,
+                                    &dyn_node.id,
+                                    dyn_attempt_id,
+                                    Some(&node.node_id),
+                                    Some(&latest_attempt.attempt_id),
+                                    &run,
+                                    Some(&dynamic_graph),
+                                    &mut lifecycle,
+                                );
                                 let dyn_status = lifecycle.display_status.clone();
                                 let dyn_runtime_display = lifecycle.runtime_display.clone();
                                 let is_active = lifecycle_is_active(&lifecycle, false);
@@ -4384,6 +4478,19 @@ pub fn conversation_run_vm(
                         control.mode,
                         control.transition_cause,
                         session_presence.established,
+                    );
+                    attach_runtime_resume(
+                        app,
+                        task_id,
+                        run_id,
+                        &round.id,
+                        &node.node_id,
+                        &attempt.attempt_id,
+                        None,
+                        None,
+                        &run,
+                        None,
+                        &mut lifecycle,
                     );
                     attach_acp_lifecycle_header(&attempt_dir, &mut lifecycle);
                     attach_direct_prompt_queue(app, task_id, &attempt_dir, &mut lifecycle);
@@ -4998,11 +5105,7 @@ fn conversation_create_origin_label(input: &ConversationCreateInputVm) -> &'stat
     let forged = input.forge_source_task_id.is_some()
         || input.forge_source_items.is_some()
         || input.forge_source_template_id.is_some();
-    if forged {
-        "forge"
-    } else {
-        ""
-    }
+    if forged { "forge" } else { "" }
 }
 
 fn conversation_create_command(
@@ -6419,11 +6522,25 @@ mod tests {
         let current_node_id = "test";
         let attempt_id = "attempt-001";
         gold_band::storage::write_json(
+            &app.paths.task_file(task_id),
+            &json!({"version":gold_band::domain::VERSION,"id":task_id,"uuid":"task-current-uuid"}),
+        )
+        .unwrap();
+        gold_band::storage::write_json(
+            &app.paths
+                .task_dir(task_id)
+                .join("authoring/conversation.json"),
+            &json!({"runMode":"workflow"}),
+        )
+        .unwrap();
+        gold_band::storage::write_json(
             &app.paths.run_file(task_id, run_id),
             &json!({
                 "version": gold_band::domain::VERSION,
                 "id": run_id,
                 "task_id": task_id,
+                "task_uuid": "task-current-uuid",
+                "uuid": "run-current-uuid",
                 "status": "paused",
                 "outcome": null,
                 "started_at": "2026-08-22T00:00:00Z",
@@ -6506,6 +6623,9 @@ mod tests {
             Some("continue-current-attempt")
         );
         assert!(current.runtime.continuable);
+        let offer = &current.runtime_resume.unwrap().offer;
+        assert_eq!(offer.source_identity.task_uuid, "task-current-uuid");
+        assert_eq!(offer.source_identity.run_uuid, "run-current-uuid");
     }
 
     #[test]
@@ -6692,7 +6812,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_parent_stale_cancelled_dynamic_leaf_is_runtime_continue() {
+    fn paused_parent_stale_cancelled_dynamic_leaf_requires_canonical_pause_for_continue() {
         let repo_root = temp_repo_root();
         let app = App::new(repo_root);
         write_dynamic_lifecycle_fixture_with_cancelled_session(
@@ -6721,10 +6841,8 @@ mod tests {
             lifecycle.runtime.pause_reason.as_deref(),
             Some("process-interrupted")
         );
-        assert_eq!(
-            lifecycle.continue_kind.as_deref(),
-            Some("continue-current-attempt")
-        );
+        assert_eq!(lifecycle.continue_kind, None);
+        assert!(lifecycle.runtime_resume.is_none());
         assert_eq!(lifecycle.composer.submit_target, "acp-prompt");
     }
 
@@ -6755,10 +6873,8 @@ mod tests {
         assert_eq!(lifecycle.runtime.status, "paused");
         assert_eq!(lifecycle.runtime.phase, "paused");
         assert_eq!(lifecycle.composer.processing_kind, "processing");
-        assert_eq!(
-            lifecycle.continue_kind.as_deref(),
-            Some("continue-current-attempt")
-        );
+        assert_eq!(lifecycle.continue_kind, None);
+        assert!(lifecycle.runtime_resume.is_none());
     }
 
     #[test]
@@ -7871,8 +7987,17 @@ mod tests {
         };
         let (task_id, _, _) = create_conversation_task_vm(&app, &input).unwrap();
 
-        let task = update_task_metadata_vm(&app, "project-a", &task_id, app.task_show(&task_id).unwrap().uuid.as_deref().unwrap(), "hi", None, true, Some(2))
-            .unwrap();
+        let task = update_task_metadata_vm(
+            &app,
+            "project-a",
+            &task_id,
+            app.task_show(&task_id).unwrap().uuid.as_deref().unwrap(),
+            "hi",
+            None,
+            true,
+            Some(2),
+        )
+        .unwrap();
 
         assert_eq!(task.project_id, "project-a");
         assert_eq!(task.task_id, task_id);
@@ -8101,11 +8226,23 @@ mod tests {
             let mut with_origin: serde_json::Value =
                 gold_band::storage::read_json(&task_file).unwrap();
             with_origin["origin"] = json!(origin);
+            // These are current task instances, not UUID-less legacy sidebar rows.
+            with_origin["uuid"] = json!(format!("fixture-{task_id}"));
             gold_band::storage::write_json(&task_file, &with_origin).unwrap();
         }
-        // Explicitly model an automatically titled conversation, not a hand-named fixture.
-        let metadata_file = app.paths.task_dir("task-002").join("authoring/conversation.json");
-        let mut metadata: serde_json::Value = gold_band::storage::read_json(&metadata_file).unwrap();
+        // Saving a Forge draft reads the typed metadata, not just the sidebar projection.
+        write_sidebar_conversation_metadata_fixture(
+            &app,
+            "task-002",
+            "direct",
+            "2026-06-15T00:01:00Z",
+        );
+        let metadata_file = app
+            .paths
+            .task_dir("task-002")
+            .join("authoring/conversation.json");
+        let mut metadata: serde_json::Value =
+            gold_band::storage::read_json(&metadata_file).unwrap();
         metadata["titleAutoGenerated"] = json!(true);
         gold_band::storage::write_json(&metadata_file, &metadata).unwrap();
         // 生成会话已经有草稿：列表里的标题是工作流名，而不是创建会话时带入的标题。
@@ -8184,7 +8321,11 @@ mod tests {
         };
 
         let (sidebar_ids, page_ids, recent_ids, sidebar) = list_ids();
-        let every = vec!["task-001".to_string(), "task-002".to_string(), "task-003".to_string()];
+        let every = vec![
+            "task-001".to_string(),
+            "task-002".to_string(),
+            "task-003".to_string(),
+        ];
         assert_eq!(sidebar_ids, every);
         assert_eq!(page_ids, every);
         assert_eq!(recent_ids, every);
@@ -8379,7 +8520,11 @@ mod tests {
         assert_eq!(default_run(), "run-004");
         let history = conversation_run_summary_page_vm(&app, project, task, None, 5).unwrap();
         assert_eq!(
-            history.runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(),
+            history
+                .runs
+                .iter()
+                .map(|r| r.run_id.as_str())
+                .collect::<Vec<_>>(),
             ["run-005", "run-004", "run-003", "run-002", "run-001"]
         );
     }
@@ -8558,10 +8703,13 @@ mod tests {
         let vm = conversation_sidebar_vm_from_sources(&state, &sources);
         let task = &vm.tasks_by_workspace["workspace-a"][0];
 
+        // The default run to open is the newest root run by creation sequence,
+        // independent of which run was most recently active.
         assert_eq!(
             task.latest_run.as_ref().map(|run| run.run_id.as_str()),
-            Some("run-001")
+            Some("run-002")
         );
+        // The complete run history stays ordered by activity recency.
         assert_eq!(
             task.runs
                 .iter()
@@ -9702,10 +9850,18 @@ mod tests {
         let outer_attempt_id = "attempt-001";
         let dynamic_node_id = "good-morning";
         gold_band::storage::write_json(
+            &app.paths
+                .task_dir(task_id)
+                .join("authoring/conversation.json"),
+            &json!({"runMode":"workflow"}),
+        )
+        .unwrap();
+        gold_band::storage::write_json(
             &app.paths.task_file(task_id),
             &json!({
                 "version": gold_band::domain::VERSION,
                 "id": task_id,
+                "uuid": "task-dynamic-uuid",
                 "title": "Dynamic lifecycle",
                 "description": null
             }),
@@ -9717,6 +9873,8 @@ mod tests {
                 "version": gold_band::domain::VERSION,
                 "id": run_id,
                 "task_id": task_id,
+                "task_uuid": "task-dynamic-uuid",
+                "uuid": "run-dynamic-uuid",
                 "status": run_status,
                 "outcome": null,
                 "started_at": "2026-06-15T00:00:00Z",
@@ -9789,6 +9947,7 @@ mod tests {
             "parentNodeId": outer_node_id,
             "parentAttemptId": outer_attempt_id,
             "status": run_status,
+            "phase": "executing",
             "outcome": null,
             "pauseReason": run_pause_reason.clone(),
             "startedAt": "2026-06-15T00:00:00Z",
@@ -9805,6 +9964,13 @@ mod tests {
             "title": "Good morning",
             "task": "Say good morning",
             "status": dynamic_node_status,
+            "pauseReason": if dynamic_node_status == "paused" && !run_pause_reason.is_null() {
+                run_pause_reason.clone()
+            } else if dynamic_node_status == "paused" && cancelled_session {
+                json!("process-interrupted")
+            } else {
+                json!(null)
+            },
             "outcome": if dynamic_node_status == "completed" { json!("success") } else { json!(null) },
             "runtimeExecutionId": if run_status == "running" && dynamic_node_status == "running" { json!("execution-good-morning") } else { json!(null) },
             "runtimeExecutionPhase": match dynamic_node_status {
@@ -10340,6 +10506,9 @@ pub fn update_task_metadata_vm(
 ) -> anyhow::Result<ConversationTaskRowVm> {
     app.update_task_metadata(task_id, task_uuid, title, description)?;
     let row = conversation_task_row_vm(app, project_id, task_id, pinned, pin_order)?;
-    anyhow::ensure!(row.task_uuid.as_deref() == Some(task_uuid), gold_band::app::ConversationTaskNotFound);
+    anyhow::ensure!(
+        row.task_uuid.as_deref() == Some(task_uuid),
+        gold_band::app::ConversationTaskNotFound
+    );
     Ok(row)
 }

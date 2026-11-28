@@ -1555,7 +1555,10 @@
       "forgeLimit": "Select up to {{count}} materials.",
       "forgeModeUnavailable": "Could not read the project’s run settings. Try again.",
       "forgeProjectUnavailable": "No project is available. Add or reopen a project, then try again.",
-      "forgeAction": "Generate workflow from selected items ({{count}})",
+      "forgeSelectionChanged": "The selected materials changed while generating. This click was not applied. Review the selection and generate again.",
+      "forgeSummaryCount": "{{count}} selected",
+      "forgeSummaryTitle": "Selected materials ({{count}})",
+      "forgeRemoveItem": "Remove {{name}}",
       "forgeSelect": "Select {{name}}",
       "forgeAnchorTitle": "Choose the anchor project",
       "forgeAnchorInfo": "The generation session and its trial run attach to the chosen project; the generated workflow templates are available to every project.",
@@ -2541,6 +2544,8 @@
     "manualCheckSubmitFailed": "Manual check submission failed",
     "continueWorkflow": "Continue workflow",
     "continueWorkflowHint": "Continue running the workflow",
+    "runtimeResumeBusyStarting": "Starting, please wait",
+    "runtimeResumeBusyPromptActive": "This conversation is still processing. You can continue when it finishes.",
     "continueAndSend": "Continue and send",
     "continueAndSendHint": "Send the message and continue the workflow",
     "continueWorkflowStarting": "Continuing",
@@ -2874,6 +2879,7 @@
         "permission": "Permission requests",
         "elicitation": "Follow-up questions",
         "manualCheck": "Manual checks",
+        "workflowResume": "Workflow continuation request",
         "runSuccess": "Run succeeded",
         "runFailure": "Run failed",
         "acpTurnFinished": "ACP turn finished"
@@ -2916,7 +2922,10 @@
         "IM_STALE_GENERATION": "The connection state changed. Retry from the latest state.",
         "IM_RUNTIME_UNAVAILABLE": "The IM runtime is not ready.",
         "IM_CHANNEL_CLEANUP_PENDING": "The configuration was deleted. Local cleanup will retry in the background.",
-        "IM_OPERATION_FAILED": "The operation failed. Try again."
+        "IM_OPERATION_FAILED": "The operation failed. Try again.",
+        "IM_ACTION_BUSY": "Temporarily busy. Try again shortly.",
+        "IM_ACTION_STATE_CHANGED": "The workflow state has changed. This action is no longer valid. Try again using the latest card.",
+        "IM_ACTION_RETRYABLE_FAILURE": "The action was not submitted. Try again shortly."
       }
     },
     "avatar": {
@@ -3665,6 +3674,11 @@
       "compiledMixed": "Created {{created}} and updated {{updated}} workflow templates",
       "loadFailed": "Could not load the workflow draft",
       "stageOrdinal": "Stage {{index}}",
+      "titleSyncPending": "Draft saved. The conversation title has not synced yet.",
+      "baselineTooLarge": "The draft is too large. This change was not applied. Use fewer workflows or shorter steps.",
+      "deltaUnconfirmed": "The full reply could not be confirmed. The draft was not changed. Try again in the conversation.",
+      "turnFailed": "Generation failed this turn. The draft was not changed. Try again in the conversation.",
+      "turnCancelled": "This turn was cancelled. The draft was not changed. You can continue in the conversation.",
       "deltaInvalid": "The Spec delta in the last reply is malformed and was not applied. Ask the agent to output it again.",
       "untitled": "Untitled workflow",
       "adoptRecommendation": "Use recommendation",
@@ -3690,7 +3704,9 @@
       "restartTargetLabel": "Start next round at",
       "failureTargetPlaceholder": "Select a stage",
       "continueSessionLabel": "Continue previous session",
-      "conversationActiveHint": "Edit after the current reply finishes."
+      "conversationActiveHint": "Edit after the current reply finishes.",
+      "trialSampleLabel": "Trial sample requirement",
+      "trialSamplePlaceholder": "Enter the sample requirement for this run"
     },
     "modifyPrefill": {
       "intro": "Workflow \"{{name}}\" loaded ({{count}} stages). Describe the changes you want, then send to start the guided adjustment:",

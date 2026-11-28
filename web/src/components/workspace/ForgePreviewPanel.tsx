@@ -114,9 +114,11 @@ function ForgePreviewPanelComponent({
   const [compiledSpecKey, setCompiledSpecKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<'compile' | 'trial' | null>(null);
   const [copyTarget, setCopyTarget] = useState<string | null>(null);
+  /** 反投影草稿没有样例需求（intent 为空）时，试运行前先向用户收集一次样例。 */
+  const [sampleTarget, setSampleTarget] = useState<ForgeTrialInfo | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   /** 最近一轮回复里有 Spec 增量但无法应用（与修正回路无关的普通对话轮）。 */
-  const [deltaNotice, setDeltaNotice] = useState<'unconfirmed' | 'invalid-delta' | null>(null);
+  const [deltaNotice, setDeltaNotice] = useState<'titleSyncPending' | 'baselineTooLarge' | 'deltaUnconfirmed' | 'deltaInvalid' | 'turnFailed' | 'turnCancelled' | null>(null);
   const [repair, dispatchRepair] = useReducer(forgeRepairReducer, initialForgeRepairState);
   /** 上一轮对话改动的阶段：蓝图与卡片上标出，直到下一轮。 */
   const [changedStageIds, setChangedStageIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -187,13 +189,20 @@ function ForgePreviewPanelComponent({
   handleTurnSettledRef.current = (event) => {
     // Active repair owns its one post-settlement archive read. Ordinary refreshes must
     // not invalidate that read when a previous turn or duplicate notification arrives.
+    const titlePending = event.specUpdated && event.error?.code === 'forge/title-sync-pending';
+    if (titlePending) setDeltaNotice('titleSyncPending');
     if (!forgeRepairActive(repair)) {
       const before = specRef.current;
       void loadSpecRef.current().then((next) => {
         if (next) setChangedStageIds(changedForgeStageIds(before, next));
       });
       setAdoption(NO_ADOPTION);
-      setDeltaNotice(event.error?.code === 'forge/turn-unconfirmed' ? 'unconfirmed' : event.error ? 'invalid-delta' : null);
+      if (event.outcome === 'cancelled') setDeltaNotice('turnCancelled');
+      else if (event.outcome === 'failed') setDeltaNotice('turnFailed');
+      else if (titlePending) setDeltaNotice('titleSyncPending');
+      else if (event.error?.code === 'forge/baseline-too-large') setDeltaNotice('baselineTooLarge');
+      else if (event.error) setDeltaNotice(event.error.code === 'forge/turn-unconfirmed' ? 'deltaUnconfirmed' : 'deltaInvalid');
+      else if (event.specUpdated) setDeltaNotice(null);
       return;
     }
     dispatchRepair({
@@ -202,7 +211,7 @@ function ForgePreviewPanelComponent({
       unconfirmed: event.error?.code === 'forge/turn-unconfirmed',
       outcome: event.outcome,
       specUpdated: event.specUpdated,
-      invalidDelta: Boolean(event.error),
+      invalidDelta: !event.specUpdated && Boolean(event.error),
     });
   };
   useEffect(() => {
@@ -331,16 +340,15 @@ function ForgePreviewPanelComponent({
     }
   };
 
-  const handleStartTrial = async () => {
-    if (!spec || !compileResult || busy) return;
-    const review = compileResult.trial;
-    if (!review) return;
+  /** 启动试运行。样例需求 = 草稿里的 intent；反投影草稿没有样例时由表单收集。 */
+  const startTrial = async (review: ForgeTrialInfo, intent: string) => {
+    if (busy) return;
     setBusy('trial');
     setActionError(null);
     try {
-      // 样例需求 = 草稿里的 intent;任务创建后由持有方启动并导航——首节点即停已由
-      // 试运行任务的截断工作流保证。
-      const trial = await forgeStartTrial(resource.projectId, review.templateId, review.revision, spec.intent);
+      // 任务创建后由持有方启动并导航——首节点即停已由试运行任务的截断工作流保证。
+      const trial = await forgeStartTrial(resource.projectId, review.templateId, review.revision, intent);
+      setSampleTarget(null);
       onTrialSessionStarted?.(trial.projectId, trial.taskId);
     } catch (error) {
       const stale = error as { code?: string; params?: { current?: ForgeTrialInfo } } | null;
@@ -352,6 +360,15 @@ function ForgePreviewPanelComponent({
     } finally {
       setBusy(null);
     }
+  };
+
+  /** 试运行入口：草稿有样例需求时一键直达；没有时先收集，空白样例不发起。 */
+  const handleStartTrial = () => {
+    const review = compileResult?.trial;
+    if (!spec || !review || busy) return;
+    const intent = spec.intent.trim();
+    if (intent) void startTrial(review, intent);
+    else setSampleTarget(review);
   };
 
   /** 把待澄清项的推荐答案交给对话落实：一条消息说清采用哪几项。 */
@@ -396,7 +413,20 @@ function ForgePreviewPanelComponent({
     }
     return <PanelMessage icon={<Loader2 className="size-4 animate-spin" />} text={t('forge.preview.loading')} />;
   }
+  const turnNotice = deltaNotice && !repairText ? (
+    <div role="alert" data-forge-delta-notice className="flex shrink-0 items-start gap-1.5 border-b border-border/40 px-3 py-2 text-xs text-foreground">
+      <TriangleAlert className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 break-words">{t(`forge.preview.${deltaNotice}`)}</span>
+    </div>
+  ) : null;
   if (spec === null) {
+    if (loadError || turnNotice) return (
+      <div className="flex min-h-0 flex-1 flex-col" data-right-workspace-resource="forge-preview">
+        {turnNotice}
+        {loadError && <PanelMessage icon={<TriangleAlert className="size-4" />} text={t('forge.preview.loadFailed')}
+          action={<Button variant="outline" size="sm" onClick={() => void loadSpec()}>{t('common.retry')}</Button>} />}
+      </div>
+    );
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-sm text-muted-foreground">
         {t('forge.preview.empty')}
@@ -465,12 +495,7 @@ function ForgePreviewPanelComponent({
             <span className="min-w-0 break-words">{repairText}</span>
           </div>
         ) : null}
-        {deltaNotice && !repairText ? (
-          <div data-forge-delta-notice className="flex shrink-0 items-start gap-1.5 border-b border-border/40 px-3 py-1.5 text-xs text-muted-foreground">
-            <TriangleAlert className="mt-0.5 size-3 shrink-0" />
-            <span className="min-w-0 break-words">{t(deltaNotice === 'unconfirmed' ? 'forge.repair.unconfirmed' : 'forge.preview.deltaInvalid')}</span>
-          </div>
-        ) : null}
+        {turnNotice}
         {repairErrors.length > 0 ? (
           <section data-forge-compile-errors className="shrink-0 border-b border-border/40 px-3 py-2">
             <h3 className="text-xs font-medium text-foreground">{t('forge.repair.errorsTitle')}</h3>
@@ -527,10 +552,19 @@ function ForgePreviewPanelComponent({
                 {t('forge.preview.groupTrialScope', { branches: trialGroup.branches, cap: trialGroup.cap })}
               </p>}
               <div className="mt-2 flex flex-wrap gap-1.5">
-                <Button size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={!compileResult.trial || busy !== null} onClick={() => void handleStartTrial()}>
+                {sampleTarget && compileResult.trial === sampleTarget ? (
+                <ForgeTrialSampleForm
+                  disabled={busy !== null}
+                  actionLabel={t(trialGroup ? 'forge.preview.startGroupTrial' : 'forge.preview.startTrial')}
+                  onCancel={() => { setSampleTarget(null); setActionError(null); }}
+                  onStart={sample => void startTrial(sampleTarget, sample)}
+                />
+              ) : (
+                <Button size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={!compileResult.trial || busy !== null} onClick={handleStartTrial}>
                   {busy === 'trial' ? <Loader2 className="size-3 animate-spin" /> : <FlaskConical className="size-3" />}
                   {t(trialGroup ? 'forge.preview.startGroupTrial' : 'forge.preview.startTrial')}
                 </Button>
+                )}
                 {onViewWorkflow && savedTemplateId ? (
                   <Button size="sm" variant="outline" className="h-7 gap-1 px-2.5 text-xs" onClick={() => onViewWorkflow(savedTemplateId)}>
                     {t('forge.preview.viewWorkflow')}
@@ -593,6 +627,22 @@ function ForgePreviewPanelComponent({
       </div>
     </TooltipProvider>
   );
+}
+
+/** 反投影草稿缺少样例需求时，试运行前收集本次执行的样例；空白样例不发起。 */
+function ForgeTrialSampleForm({ disabled, actionLabel, onCancel, onStart }: { disabled: boolean; actionLabel: string; onCancel: () => void; onStart: (sample: string) => void }) {
+  const { t } = useTranslation();
+  const [sample, setSample] = useState('');
+  return <form data-forge-trial-sample className="flex w-full min-w-0 flex-wrap items-center gap-2" onSubmit={event => {
+    event.preventDefault();
+    const trimmed = sample.trim();
+    if (!disabled && trimmed) onStart(trimmed);
+  }}>
+    <Input autoFocus value={sample} onChange={event => setSample(event.target.value)} className="min-w-28 flex-1" disabled={disabled}
+      aria-label={t('forge.preview.trialSampleLabel')} placeholder={t('forge.preview.trialSamplePlaceholder')} />
+    <Button type="submit" size="sm" disabled={disabled || !sample.trim()}>{actionLabel}</Button>
+    <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={onCancel}>{t('common.cancel')}</Button>
+  </form>;
 }
 
 function ForgeCopyForm({ workflowName, disabled, onSave, onCancel }: { workflowName: string; disabled: boolean; onSave: (name: string) => void; onCancel: () => void }) {

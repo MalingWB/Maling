@@ -95,24 +95,46 @@ fn healthy_copy_detaches_generated_roles_only_after_the_name_is_accepted() {
     let source = template(&app, &id);
     let draft = app.forge_spec(&task).unwrap().unwrap();
     let key = &draft.workflows[0].id;
-    let forged_roles = || app.profiles().unwrap().profiles.into_iter()
-        .filter(|role| role.forged).map(|role| (role.id.clone(), serde_json::json!(role)))
-        .collect::<std::collections::BTreeMap<_, _>>();
+    let forged_roles = || {
+        app.profiles()
+            .unwrap()
+            .profiles
+            .into_iter()
+            .filter(|role| role.forged)
+            .map(|role| (role.id.clone(), serde_json::json!(role)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
     let originals = forged_roles();
-    let duplicate = app.forge_compile_as_copy(&draft, &task, key, &source.name, 1).unwrap();
-    assert!(matches!(duplicate, ForgeCompileOutcome::Repairable { errors, .. }
-        if errors.iter().any(|error| error.code == "forge/duplicate-workflow-name")));
+    let duplicate = app
+        .forge_compile_as_copy(&draft, &task, key, &source.name, 1)
+        .unwrap();
+    assert!(
+        matches!(duplicate, ForgeCompileOutcome::Repairable { errors, .. }
+        if errors.iter().any(|error| error.code == "forge/duplicate-workflow-name"))
+    );
     assert_eq!(forged_roles(), originals);
 
     let copy_id = saved(app.forge_compile_as_copy(&draft, &task, key, "Independent copy", 1));
     let copy = template(&app, &copy_id);
     for node in &source.workflow.nodes {
         let original_id = node.profile().unwrap();
-        let copy_id = copy.workflow.nodes.iter().find(|other| other.id() == node.id())
-            .unwrap().profile().unwrap();
+        let copy_id = copy
+            .workflow
+            .nodes
+            .iter()
+            .find(|other| other.id() == node.id())
+            .unwrap()
+            .profile()
+            .unwrap();
         assert!(!originals.contains_key(copy_id));
-        assert_eq!(serde_json::json!(app.profile_show(original_id).unwrap()), originals[original_id]);
-        assert_eq!(app.profile_show(copy_id).unwrap().content, originals[original_id]["content"].as_str().unwrap());
+        assert_eq!(
+            serde_json::json!(app.profile_show(original_id).unwrap()),
+            originals[original_id]
+        );
+        assert_eq!(
+            app.profile_show(copy_id).unwrap().content,
+            originals[original_id]["content"].as_str().unwrap()
+        );
     }
 }
 

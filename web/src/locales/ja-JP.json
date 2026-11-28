@@ -1555,7 +1555,10 @@
       "forgeLimit": "素材は {{count}} 件まで選択できます。",
       "forgeModeUnavailable": "プロジェクトの実行設定を読み取れませんでした。もう一度お試しください。",
       "forgeProjectUnavailable": "利用可能なプロジェクトがありません。プロジェクトを追加するか開き直してから、もう一度お試しください。",
-      "forgeAction": "選択した素材からワークフロー生成（{{count}}）",
+      "forgeSelectionChanged": "生成の待機中に選択した素材が変わりました。このクリックは適用されていません。選択内容を確認して再度生成してください。",
+      "forgeSummaryCount": "選択中 {{count}} 件",
+      "forgeSummaryTitle": "選択した素材（{{count}}）",
+      "forgeRemoveItem": "{{name}} を削除",
       "forgeSelect": "{{name}} を選択",
       "forgeAnchorTitle": "紐付けプロジェクトを選択",
       "forgeAnchorInfo": "生成セッションと試実行は選択したプロジェクトに紐付けられます。生成されるワークフローテンプレートは全プロジェクトで利用できます。",
@@ -2541,6 +2544,8 @@
     "manualCheckSubmitFailed": "手動 check の送信に失敗しました",
     "continueWorkflow": "ワークフローを継続する",
     "continueWorkflowHint": "ワークフローの実行を継続する",
+    "runtimeResumeBusyStarting": "起動中です。しばらくお待ちください",
+    "runtimeResumeBusyPromptActive": "会話を処理中です。完了後に続行できます。",
     "continueAndSend": "続けて送信",
     "continueAndSendHint": "メッセージを送信してワークフローを続行します",
     "continueWorkflowStarting": "継続中",
@@ -2874,6 +2879,7 @@
         "permission": "許可リクエスト",
         "elicitation": "質問",
         "manualCheck": "手動チェック",
+        "workflowResume": "ワークフロー続行リクエスト",
         "runSuccess": "Run 成功",
         "runFailure": "Run 失敗",
         "acpTurnFinished": "ACPターン終了"
@@ -2916,7 +2922,10 @@
         "IM_STALE_GENERATION": "接続状態が変化しました。最新の状態からリトライしてください。",
         "IM_RUNTIME_UNAVAILABLE": "IM ランタイムの準備ができていません。",
         "IM_CHANNEL_CLEANUP_PENDING": "構成が削除されました。ローカル クリーンアップはバックグラウンドで再試行されます。",
-        "IM_OPERATION_FAILED": "操作は失敗しました。もう一度やり直してください。"
+        "IM_OPERATION_FAILED": "操作は失敗しました。もう一度やり直してください。",
+        "IM_ACTION_BUSY": "一時的に処理中です。しばらくしてから再試行してください。",
+        "IM_ACTION_STATE_CHANGED": "ワークフローの状態が変わったため、この操作は無効です。最新のカードから再試行してください。",
+        "IM_ACTION_RETRYABLE_FAILURE": "操作は送信されていません。しばらくしてから再試行してください。"
       }
     },
     "avatar": {
@@ -3665,6 +3674,11 @@
       "compiledMixed": "{{created}} 件を作成し、{{updated}} 件のワークフローテンプレートを更新しました",
       "loadFailed": "生成草稿を読み込めませんでした",
       "stageOrdinal": "第 {{index}} ステージ",
+      "titleSyncPending": "下書きは保存されました。会話のタイトルはまだ同期されていません。",
+      "baselineTooLarge": "下書きが大きすぎるため、変更は適用されませんでした。ワークフローを減らすか、ステップを短くしてください。",
+      "deltaUnconfirmed": "返信全体を確認できなかったため、下書きは更新されていません。会話で再試行してください。",
+      "turnFailed": "今回の生成に失敗しました。下書きは更新されていません。会話で再試行してください。",
+      "turnCancelled": "今回の生成はキャンセルされました。下書きは更新されていません。会話で続けられます。",
       "deltaInvalid": "直前の返信の Spec 増分は形式が正しくなく、適用されませんでした。出力し直すよう伝えてください。",
       "untitled": "無題のワークフロー",
       "adoptRecommendation": "推奨案を採用",
@@ -3690,7 +3704,9 @@
       "restartTargetLabel": "次のラウンドの起点",
       "failureTargetPlaceholder": "ステージを選択",
       "continueSessionLabel": "前回のセッションを続行",
-      "conversationActiveHint": "返信完了後に変更できます。"
+      "conversationActiveHint": "返信完了後に変更できます。",
+      "trialSampleLabel": "試行実行のサンプル要件",
+      "trialSamplePlaceholder": "この実行で確認するサンプル要件を入力"
     },
     "modifyPrefill": {
       "intro": "ワークフロー「{{name}}」（{{count}} ステージ）を読み込みました。変更内容を記述して送信するとガイド調整が始まります：",

@@ -1555,7 +1555,10 @@
       "forgeLimit": "Selecione até {{count}} materiais.",
       "forgeModeUnavailable": "Não foi possível ler as configurações de execução do projeto. Tente novamente.",
       "forgeProjectUnavailable": "Nenhum projeto disponível. Adicione ou reabra um projeto e tente novamente.",
-      "forgeAction": "Gerar workflow dos itens selecionados ({{count}})",
+      "forgeSelectionChanged": "Os materiais selecionados mudaram durante a geração. Este clique não foi aplicado. Revise a seleção e gere novamente.",
+      "forgeSummaryCount": "{{count}} selecionados",
+      "forgeSummaryTitle": "Materiais selecionados ({{count}})",
+      "forgeRemoveItem": "Remover {{name}}",
       "forgeSelect": "Selecionar {{name}}",
       "forgeAnchorTitle": "Escolha o projeto âncora",
       "forgeAnchorInfo": "A sessão de geração e o teste se anexam ao projeto escolhido; os templates gerados ficam disponíveis para todos os projetos.",
@@ -2541,6 +2544,8 @@
     "manualCheckSubmitFailed": "Falha ao enviar o check manual",
     "continueWorkflow": "Continuar o fluxo de trabalho",
     "continueWorkflowHint": "Continuar executando o fluxo de trabalho",
+    "runtimeResumeBusyStarting": "Iniciando, aguarde",
+    "runtimeResumeBusyPromptActive": "Esta conversa ainda está sendo processada. Você poderá continuar quando ela terminar.",
     "continueAndSend": "Continuar e enviar",
     "continueAndSendHint": "Enviar a mensagem e continuar o fluxo de trabalho",
     "continueWorkflowStarting": "Continuando",
@@ -2874,6 +2879,7 @@
         "permission": "Solicitações de permissão",
         "elicitation": "Perguntas",
         "manualCheck": "Verificações manuais",
+        "workflowResume": "Solicitação para continuar o fluxo",
         "runSuccess": "Run bem-sucedido",
         "runFailure": "Run falhou",
         "acpTurnFinished": "Turno ACP concluído"
@@ -2916,7 +2922,10 @@
         "IM_STALE_GENERATION": "O estado da conexão mudou. Tente novamente a partir do estado mais recente.",
         "IM_RUNTIME_UNAVAILABLE": "O runtime de IM não está pronto.",
         "IM_CHANNEL_CLEANUP_PENDING": "A configuração foi excluída. Limpeza local tentará novamente em segundo plano.",
-        "IM_OPERATION_FAILED": "A operação falhou. Tente novamente."
+        "IM_OPERATION_FAILED": "A operação falhou. Tente novamente.",
+        "IM_ACTION_BUSY": "Temporariamente ocupado. Tente novamente em instantes.",
+        "IM_ACTION_STATE_CHANGED": "O estado do fluxo de trabalho mudou. Esta ação não é mais válida. Tente novamente usando o cartão mais recente.",
+        "IM_ACTION_RETRYABLE_FAILURE": "A ação não foi enviada. Tente novamente em instantes."
       }
     },
     "avatar": {
@@ -3665,6 +3674,11 @@
       "compiledMixed": "{{created}} templates de workflow criados e {{updated}} atualizados",
       "loadFailed": "Não foi possível carregar o rascunho de geração",
       "stageOrdinal": "Etapa {{index}}",
+      "titleSyncPending": "Rascunho salvo. O título da conversa ainda não foi sincronizado.",
+      "baselineTooLarge": "O rascunho é muito grande. A alteração não foi aplicada. Use menos fluxos de trabalho ou etapas mais curtas.",
+      "deltaUnconfirmed": "Não foi possível confirmar a resposta completa. O rascunho não mudou. Tente novamente na conversa.",
+      "turnFailed": "A geração falhou nesta rodada. O rascunho não mudou. Tente novamente na conversa.",
+      "turnCancelled": "Esta rodada foi cancelada. O rascunho não mudou. Você pode continuar na conversa.",
       "deltaInvalid": "O incremento do Spec na última resposta está malformado e não foi aplicado. Peça ao agente para gerar de novo.",
       "untitled": "Workflow sem nome",
       "adoptRecommendation": "Usar recomendação",
@@ -3690,7 +3704,9 @@
       "restartTargetLabel": "Iniciar rodada em",
       "failureTargetPlaceholder": "Selecionar etapa",
       "continueSessionLabel": "Continuar sessão anterior",
-      "conversationActiveHint": "Edite após a resposta atual."
+      "conversationActiveHint": "Edite após a resposta atual.",
+      "trialSampleLabel": "Requisito de exemplo do teste",
+      "trialSamplePlaceholder": "Informe o requisito de exemplo desta execução"
     },
     "modifyPrefill": {
       "intro": "Workflow \"{{name}}\" carregado ({{count}} estágios). Descreva as mudanças desejadas e envie para iniciar o ajuste guiado:",

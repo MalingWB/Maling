@@ -7,6 +7,8 @@ import { browserApi } from '@/api/browser';
 import { AppProviders } from '@/components/AppProviders';
 import { fileContentStore } from '@/components/workspace/files/file-content-store';
 import i18n from '@/i18n';
+import { mockErrorBlockedConversationRun } from '@/mockData';
+import type { ConversationRunVm } from '@/types';
 import { forgeHistoryFixture } from './helpers/forge-history-fixture';
 
 // Keep the real App/Shell/WorkspaceShell/sidebar/history page. Only unrelated heavy destinations and notifications are replaced.
@@ -90,5 +92,36 @@ it('renames and confirms deletion of a runless owner once, reflects sidebar copi
     await click(row('atlas').querySelector('button')!);
     expect(location.pathname).toContain('/chat/projects/atlas/tasks/task-001/runs/run-001');
     expect(browserApi.getConversationRun).toHaveBeenCalledExactlyOnceWith('atlas', 'task-001', 'run-001', null);
+  } finally { await dispose(); }
+});
+
+it('does not present a run response that lands after its task was deleted mid-flight', async () => {
+  let releaseRun: ((run: ConversationRunVm) => void) | null = null;
+  const flush = vi.spyOn(fileContentStore, 'flushAll').mockResolvedValue(true);
+  const dispose = await mount(true);
+  try {
+    vi.spyOn(browserApi, 'getConversationRun').mockImplementation(() => new Promise<ConversationRunVm>((resolve) => {
+      releaseRun = (run) => { releaseRun = null; resolve(run); };
+    }));
+    await click(button('forge.history.title', fixedNavigation()));
+    const row = (projectId: string) => document.querySelector<HTMLElement>(`[data-page="forge-history"] li[data-project-id="${projectId}"][data-task-id="task-001"]`)!;
+    // Open the atlas run; its getConversationRun response is held pending.
+    await click(row('atlas').querySelector('button')!);
+    expect(location.pathname).toContain('/chat/projects/atlas/tasks/task-001/runs/run-001');
+    expect(releaseRun).toBeTypeOf('function');
+    // Delete the very task whose run response is still in flight, from the sidebar row.
+    const sidebarRow = document.querySelector<HTMLElement>('[data-conversation-task-row="pinned"][data-project-id="atlas"]');
+    expect(sidebarRow).toBeTruthy();
+    await click(sidebarRow!.querySelector('button[aria-label="' + i18n.t('common.delete') + '"]')!);
+    const confirm = () => button('conversation.sidebar.deleteConfirmAction', document.querySelector('[role="alertdialog"]')!);
+    await act(async () => { const submit = confirm(); submit.click(); submit.click(); });
+    expect(flush.mock.calls).toEqual([['atlas']]);
+    expect(browserApi.deleteConversationTask).toHaveBeenCalledExactlyOnceWith('atlas', 'task-001', 'atlas-instance');
+    // Deletion navigated back home while the run response was still in flight.
+    expect(location.pathname).not.toContain('/chat/projects/atlas');
+    // The late run response lands now; it must not present the deleted run or raise a global error.
+    await act(async () => { releaseRun?.(structuredClone(mockErrorBlockedConversationRun) as ConversationRunVm); });
+    expect(location.pathname).not.toContain('/chat/projects/atlas');
+    expect(document.querySelector('[role="alert"]')).toBeNull();
   } finally { await dispose(); }
 });

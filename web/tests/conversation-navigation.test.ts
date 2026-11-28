@@ -423,7 +423,7 @@ describe('conversation navigation presentation transaction', () => {
 describe('conversation sidebar navigation wiring', () => {
   it('invalidates the active run request before deleting its task from disk', () => {
     const source = readAppSource();
-    const deletion = source.match(/onConversationDeleteTask: [\s\S]*?onConversationPinTask: /)?.[0] ?? '';
+    const deletion = source.match(/async function deleteTask\(projectId: string, taskId: string, taskUuid: string\) \{[\s\S]*?\n  \}/)?.[0] ?? '';
     const deleteRequest = deletion.indexOf('deleteConversationTask(projectId, taskId, taskUuid)');
     const requestInvalidation = deletion.indexOf('conversationNavigationRequestRef.current += 1;');
 

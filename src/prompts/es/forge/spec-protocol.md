@@ -34,6 +34,8 @@ Reglas de salida:
 }
 ```
 
+Para retirar miembros de una división del borrador, usa `{"removedWorkflowIds":["ID de workflow existente"]}` sin nombre, workflow de destino ni cambios de etapas; también puedes actualizar intent y openQuestions. Conserva al menos un workflow. No se eliminan las plantillas de la biblioteca. Para un solo workflow, name y la combinación workflowId + workflowName designan el mismo nombre.
+
 4. Cada etapa en `stages` es el **estado nuevo completo** de la etapa (no un parche de campos): se alinea por `id` con una etapa existente de la "Línea base actual del Spec" y la reemplaza por completo; una etapa sin `id`, o con un `id` ausente de la línea de base, siempre es nueva y se anexa — para modificar una etapa existente debes llevar su `id`; las etapas nunca se alinean por posición; Si el objetivo del editor no cambia, conserva `goal.original` literalmente. Para crear o modificar un objetivo, usa las cuatro claves fijas del ejemplo, con valores no vacíos en el idioma del usuario. Si conservas una etapa del editor sin rol, mantén `role: "unassigned"`; no lo uses para etapas nuevas.
 5. **`onFailure`** (a dónde va la etapa cuando falla) toma uno de estos valores:
    - `"retry"`: repetir la misma etapa (ejecutarla de nuevo);

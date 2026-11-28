@@ -78,7 +78,7 @@ describe('shared Forge materials', () => {
     summary: '', content: 'private definition', path: '/private/role', dynamicTemplate: false, createdAt: '', updatedAt: '' };
   const ws = { projectId: 'p1', workspacePath: '/fixture/one', name: 'Fixture' };
   const box = (name: string) => host.querySelector<HTMLButtonElement>(`[role="checkbox"][aria-label="${i18n.t('contextManagement.skills.forgeSelect', { name })}"]`);
-  const generate = (count: number) => [...host.querySelectorAll('button')].find(b => b.textContent === i18n.t('contextManagement.skills.forgeAction', { count }))!;
+  const generate = () => host.querySelector<HTMLButtonElement>('[data-slot="forge-selection-action"] button:not([data-slot="forge-selection-summary"])')!;
   async function mountForge(extraProfiles: Awaited<ReturnType<typeof getProfiles>>['profiles'] = []) {
     vi.mocked(getProfiles).mockResolvedValue({ profiles: [role, ...extraProfiles] });
     const handoff = vi.fn().mockResolvedValue(true);
@@ -93,11 +93,11 @@ describe('shared Forge materials', () => {
     expect(getConversationWorkspaces).not.toHaveBeenCalled();
     expect(listSkills).not.toHaveBeenCalled();
     handoff.mockResolvedValueOnce(false);
-    await act(async () => generate(1).click());
+    await act(async () => generate().click());
     expect(handoff).toHaveBeenCalledExactlyOnceWith([{ catalog: 'profile', source: 'global', assetId: role.id }], ws.projectId);
     expect(box(role.name)?.getAttribute('aria-checked')).toBe('true');
-    await act(async () => generate(1).click());
-    expect(generate(0).disabled).toBe(true);
+    await act(async () => generate().click());
+    expect(generate().disabled).toBe(true);
   });
   it('sends a built-in Role by its stored ID, never its display name, body or permissions', async () => {
     vi.mocked(getConversationWorkspaces).mockResolvedValue([ws]);
@@ -105,7 +105,7 @@ describe('shared Forge materials', () => {
     await act(async () => box(role.name)!.click());
     await activateTab(i18n.t('contextManagement.builtInSectionTitle'));
     await act(async () => box(role.name)!.click());
-    await act(async () => generate(1).click());
+    await act(async () => generate().click());
     expect(handoff).toHaveBeenCalledExactlyOnceWith([{ catalog: 'profile', source: 'built-in', assetId: 'sys.reviewer' }], ws.projectId);
   });
   it('enforces the combined material cap without dropping any previous choices', async () => {
@@ -113,7 +113,7 @@ describe('shared Forge materials', () => {
     const handoff = await mountForge(extra);
     await act(async () => { for (const r of extra.slice(0, 31)) box(r.name)!.click(); });
     await act(async () => box(extra[31].name)!.click());
-    expect(generate(32).disabled).toBe(false);
+    expect(generate().disabled).toBe(false);
     expect(host.textContent).toContain(i18n.t('contextManagement.skills.forgeLimit', {count:32}));
     expect(box(extra[31].name)?.getAttribute('aria-checked')).toBe('false');
     expect(handoff).not.toHaveBeenCalled();
@@ -121,11 +121,11 @@ describe('shared Forge materials', () => {
   it('does not substitute a different project or clear roles when project lookup fails or returns no projects', async () => {
     vi.mocked(getConversationWorkspaces).mockRejectedValueOnce({ code: 'app.unexpected', params: {} }).mockResolvedValueOnce([]);
     const handoff = await mountForge();
-    await act(async () => generate(1).click());
-    expect(generate(1).disabled).toBe(false);
-    await act(async () => generate(1).click());
+    await act(async () => generate().click());
+    expect(generate().disabled).toBe(false);
+    await act(async () => generate().click());
     expect(host.textContent).toContain(i18n.t('contextManagement.skills.forgeProjectUnavailable'));
-    expect(generate(1).disabled).toBe(false);
+    expect(generate().disabled).toBe(false);
     expect(handoff).not.toHaveBeenCalled();
   });
   it('asks for an anchor for global material and rejects a remembered choice that disappears before confirmation', async () => {
@@ -133,13 +133,13 @@ describe('shared Forge materials', () => {
     localStorage.setItem('gold-band:context-management:skill-project-workspace', two.workspacePath);
     vi.mocked(getConversationWorkspaces).mockResolvedValueOnce([ws, two]).mockResolvedValueOnce([ws]);
     const handoff = await mountForge();
-    await act(async () => generate(1).click());
+    await act(async () => generate().click());
     const dialog = document.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain(two.name);
     await act(async () => [...dialog.querySelectorAll('button')].find(b => b.textContent === i18n.t('contextManagement.skills.forgeAnchorConfirm'))!.click());
     expect(handoff).not.toHaveBeenCalled();
     expect(host.textContent).toContain(i18n.t('contextManagement.skills.forgeProjectUnavailable'));
-    expect(generate(1).disabled).toBe(false);
+    expect(generate().disabled).toBe(false);
     localStorage.clear();
   });
   it('reconciles against complete successful profile reads, never against search or failed refresh', async () => {
@@ -150,13 +150,13 @@ describe('shared Forge materials', () => {
       search.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(box(role.name)).toBeNull();
-    expect(generate(1).disabled).toBe(false);
+    expect(generate().disabled).toBe(false);
     const refresh = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('common.refresh')}"]`)!.click();
     vi.mocked(getProfiles).mockRejectedValueOnce({ code:'app.unexpected', params:{} }).mockResolvedValueOnce({ profiles:[] });
     await act(async () => refresh());
-    expect(generate(1).disabled).toBe(false);
+    expect(generate().disabled).toBe(false);
     await act(async () => refresh());
-    expect(generate(0).disabled).toBe(true);
+    expect(generate().disabled).toBe(true);
   });
   it('keeps global Role/Skill/Plugin choices across tab changes and a remembered project', async () => {
     localStorage.setItem('gold-band:context-management:skill-project-workspace', ws.workspacePath);
@@ -172,15 +172,15 @@ describe('shared Forge materials', () => {
     await act(async () => box('Publish')!.click());
     await activateTab(i18n.t('contextManagement.skills.projectTab'));
     await act(async () => box('Project A')!.click());
-    expect(generate(4).disabled).toBe(false);
+    expect(generate().disabled).toBe(false);
     HTMLElement.prototype.scrollIntoView ??= () => {};
     await act(async () => { host.querySelector(`[role="combobox"][aria-label="${i18n.t('contextManagement.scope')}"]`)!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     await act(async () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent === two.name)!.click());
     expect(box('Project A')).toBeNull();
     expect(box('Project B')?.getAttribute('aria-checked')).toBe('false');
-    expect(generate(3).disabled).toBe(false);
+    expect(generate().disabled).toBe(false);
     await activateTab(i18n.t('contextManagement.profileManagement'));
-    await act(async () => generate(3).click());
+    await act(async () => generate().click());
     const dialog = document.querySelector('[role="dialog"]')!;
     await act(async () => [...dialog.querySelectorAll('button')].find(b => b.textContent === i18n.t('contextManagement.skills.forgeAnchorConfirm'))!.click());
     expect(handoff).toHaveBeenCalledExactlyOnceWith([{catalog:'profile',source:'global',assetId:role.id}, {catalog:'skill',source:'global',assetId:'skill-a'}, {catalog:'plugin',source:'global',assetId:'command-a'}], two.projectId);

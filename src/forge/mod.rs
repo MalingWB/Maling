@@ -14,8 +14,8 @@ pub mod project;
 pub mod spec;
 
 pub use spec::{
-    ForgeError, ForgeSpec, ForgeStage, ForgeWorkflow, GoalElement, OnFailure, StageOutputKind,
-    StageRole, MAX_STAGES_PER_WORKFLOW, SPEC_VERSION,
+    ForgeError, ForgeSpec, ForgeStage, ForgeWorkflow, GoalElement, MAX_STAGES_PER_WORKFLOW,
+    OnFailure, SPEC_VERSION, StageOutputKind, StageRole,
 };
 
 /// Spec 存档在 task 目录下的相对路径（方案 §6 D2）。

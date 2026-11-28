@@ -923,9 +923,21 @@ mod tests {
         for text in every_language(FORGE_SPEC_PROTOCOL) {
             assert_eq!(text.matches("```json").count(), 1);
             assert!(text.contains("{{ spec_schema }}"));
-            let example = text.split_once("```json").unwrap().1.split_once("```").unwrap().0;
+            let example = text
+                .split_once("```json")
+                .unwrap()
+                .1
+                .split_once("```")
+                .unwrap()
+                .0;
             let delta: serde_json::Value = serde_json::from_str(example).unwrap();
-            assert!(delta["stages"].as_array().unwrap().iter().all(|stage| stage.get("profileId").is_none()));
+            assert!(
+                delta["stages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|stage| stage.get("profileId").is_none())
+            );
             for fragment in [
                 "removedStageIds",
                 "\"recommendation\"",
@@ -956,17 +968,53 @@ mod tests {
                 "forge/unresolved-questions",
                 "forge/duplicate-workflow-name",
             ] {
-                assert!(text.contains(fragment), "repair prompt is missing `{fragment}`");
+                assert!(
+                    text.contains(fragment),
+                    "repair prompt is missing `{fragment}`"
+                );
             }
         }
 
         // 对话方式：首轮就给完整草稿；角色以名字为身份；工作流名唯一。
-        assert_prompt_contract(PROFILE_WORKFLOW_FORGE.zh_cn, &["首轮就给完整草稿", "recommendation", "以名字为身份", "不授予权限", "不要输出 `profileId`", "必须唯一"]);
-        assert_prompt_contract(PROFILE_WORKFLOW_FORGE.en, &["complete draft in your first reply", "recommendation", "identified by its name", "not permissions", "Never output `profileId`", "must be unique"]);
+        assert_prompt_contract(
+            PROFILE_WORKFLOW_FORGE.zh_cn,
+            &[
+                "首轮就给完整草稿",
+                "recommendation",
+                "以名字为身份",
+                "不授予权限",
+                "不要输出 `profileId`",
+                "必须唯一",
+            ],
+        );
+        assert_prompt_contract(
+            PROFILE_WORKFLOW_FORGE.en,
+            &[
+                "complete draft in your first reply",
+                "recommendation",
+                "identified by its name",
+                "not permissions",
+                "Never output `profileId`",
+                "must be unique",
+            ],
+        );
         for text in every_language(PROFILE_WORKFLOW_FORGE) {
             // 拷问节奏（每轮问题数上限）不再规定：它会被模型当成规则复述给用户。
-            assert!(!text.contains("三个问题") && !text.contains("三個問題") && !text.contains("三つの質問") && !text.contains("세 개 이하") && !text.contains("three questions") && !text.contains("no máximo três") && !text.contains("tres preguntas"));
-            assert!(text.contains("openQuestions") && text.contains("recommendation") && text.contains("profileId") && text.contains("Skill"));
+            assert!(
+                !text.contains("三个问题")
+                    && !text.contains("三個問題")
+                    && !text.contains("三つの質問")
+                    && !text.contains("세 개 이하")
+                    && !text.contains("three questions")
+                    && !text.contains("no máximo três")
+                    && !text.contains("tres preguntas")
+            );
+            assert!(
+                text.contains("openQuestions")
+                    && text.contains("recommendation")
+                    && text.contains("profileId")
+                    && text.contains("Skill")
+            );
         }
     }
 

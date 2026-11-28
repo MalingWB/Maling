@@ -81,8 +81,8 @@ describe('PluginForgeAssets', () => {
   let loadingFlags: boolean[];
 
   const render = async (props: Partial<React.ComponentProps<typeof PluginForgeAssets>> = {}) => {
-    const onToggleItem = vi.fn((item: ForgeSourceItemVm) => {
-      selected = selected.some((candidate) => candidate.assetId === item.assetId) ? selected.filter((it) => it.assetId !== item.assetId) : [...selected, item];
+    const onToggleItem = vi.fn((entry: { item: ForgeSourceItemVm }) => {
+      selected = selected.some((candidate) => candidate.assetId === entry.item.assetId) ? selected.filter((it) => it.assetId !== entry.item.assetId) : [...selected, entry.item];
     });
     await act(async () => root.render(
       <PluginForgeAssets
@@ -150,8 +150,10 @@ describe('PluginForgeAssets', () => {
     expect(loadingFlags).toEqual([true, false]);
     expect([...host.querySelectorAll('button')].some(b => b.textContent === '从目录导入')).toBe(true);
     expect(selectWorkBuddySourceMock).not.toHaveBeenCalled();
-    // 清单交给父级:父级据此维护勾选与“生成工作流”的素材列表。
-    expect(listed).toEqual(deployTools.assets.map(({assetId}) => ({assetId, catalog: 'plugin', source: 'global'})));
+    // 清单交给父级:父级据此维护勾选与“生成工作流”的素材列表(带核对用展示信息)。
+    expect(listed).toEqual(deployTools.assets.map(({assetId, name, kind}) => ({
+      item: { assetId, catalog: 'plugin', source: 'global' }, name, kind, origin: 'Deploy Tools',
+    })));
   });
 
   it('leaves selection state with the parent and reports toggles', async () => {
@@ -162,7 +164,7 @@ describe('PluginForgeAssets', () => {
     expect(checkboxes(host)[0].getAttribute('aria-checked')).toBe('false');
     await act(async () => checkboxes(host)[0].click());
     expect(onToggleItem).toHaveBeenCalledTimes(1);
-    expect(onToggleItem.mock.calls[0][0]).toMatchObject({ assetId: 'fixture-deploy', catalog: 'plugin', source: 'global' });
+    expect(onToggleItem.mock.calls[0][0]).toMatchObject({ item: { assetId: 'fixture-deploy', catalog: 'plugin', source: 'global' } });
     // 组件不持有勾选:父级更新选择并重渲染后 checked 才变化。
     expect(checkboxes(host)[0].getAttribute('aria-checked')).toBe('false');
     await render();
@@ -283,7 +285,7 @@ describe('PluginForgeAssets', () => {
     expect(command.textContent).not.toContain('examples');
     expect(agent.textContent).not.toContain('examples');
     await act(async () => checkboxes(row)[0].click());
-    expect(toggle).toHaveBeenCalledExactlyOnceWith({ assetId: blocked.assetId, catalog: 'plugin', source: 'global' });
+    expect(toggle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ item: { assetId: blocked.assetId, catalog: 'plugin', source: 'global' } }));
   });
 
   it.each([

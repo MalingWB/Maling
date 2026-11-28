@@ -1568,13 +1568,14 @@ fn search_registered_conversation_tasks(
         owners.insert(root_for(workspace), (workspace, None));
     }
     let roots = owners.keys().map(ToString::to_string).collect::<Vec<_>>();
-    let results = index.search_conversation_task_instances(query, &roots, false, limit)
-    .map_err(|error| {
-        CommandErrorVm::new(
-            "search.query-failed",
-            serde_json::json!({ "message": error.to_string() }),
-        )
-    })?;
+    let results = index
+        .search_conversation_task_instances(query, &roots, false, limit)
+        .map_err(|error| {
+            CommandErrorVm::new(
+                "search.query-failed",
+                serde_json::json!({ "message": error.to_string() }),
+            )
+        })?;
 
     Ok(results
         .into_iter()
@@ -1603,7 +1604,8 @@ fn conversation_search_result_for_workspace(
     let task = workspace_app.task_show(&result.task_id).ok()?;
     // A rename or replacement can commit after the index query. Never label a
     // fresh task instance with the matched projection of its predecessor.
-    if result.task_uuid.as_deref().is_none_or(str::is_empty) || task.uuid != result.task_uuid
+    if result.task_uuid.as_deref().is_none_or(str::is_empty)
+        || task.uuid != result.task_uuid
         || task.title.as_deref().unwrap_or_default() != result.title
         || task.origin.map(|o| o.as_str()).unwrap_or_default() != result.origin
     {
@@ -2298,11 +2300,26 @@ pub async fn delete_conversation_task(
                 // Memory writers share this cross-process lock. Do not hold it while
                 // closing an ACP reader, checking all runs or updating projections.
                 {
-                    let _memory = gold_band::memory::lock_project(&workspace_app.paths, &normalized_project_id)
-                        .map_err(|error| CommandErrorVm { code: error.code.into(), params: error.params })?;
-                    let missing = || CommandErrorVm::new("conversation.task-not-found", serde_json::json!({"taskId":task_id}));
-                    let (_, current) = workspace_app.checked_task_locator(&task_id).map_err(|_| missing())?;
-                    if current.uuid.as_deref() != Some(task_uuid.as_str()) { return Err(missing()); }
+                    let _memory = gold_band::memory::lock_project(
+                        &workspace_app.paths,
+                        &normalized_project_id,
+                    )
+                    .map_err(|error| CommandErrorVm {
+                        code: error.code.into(),
+                        params: error.params,
+                    })?;
+                    let missing = || {
+                        CommandErrorVm::new(
+                            "conversation.task-not-found",
+                            serde_json::json!({"taskId":task_id}),
+                        )
+                    };
+                    let (_, current) = workspace_app
+                        .checked_task_locator(&task_id)
+                        .map_err(|_| missing())?;
+                    if current.uuid.as_deref() != Some(task_uuid.as_str()) {
+                        return Err(missing());
+                    }
                     trash(task_dir.as_std_path()).map_err(|error| {
                         CommandErrorVm::new(
                             "conversation.task-delete-failed",
@@ -2904,12 +2921,12 @@ fn base64_value(byte: u8) -> Option<u8> {
 mod tests {
     use super::{
         MaterializeAttachmentFileInput, base64_encode, conversation_project_app,
-        search_registered_conversation_tasks,
         decode_execution_history_cursor, delete_scheduled_execution_history_items,
         encode_execution_history_cursor, execution_history_vm, materialize_attachment_files_to_dir,
         message_attachment_content_from_attempt_dir, runtime_workspace_entry_for_project,
         scheduled_runtime_settings_vm, scheduled_service_error,
-        validate_execution_history_delete_batch, validate_scheduled_runtime_settings_input,
+        search_registered_conversation_tasks, validate_execution_history_delete_batch,
+        validate_scheduled_runtime_settings_input,
     };
     use camino::Utf8PathBuf;
     use gold_band::app::App;
@@ -3359,7 +3376,8 @@ mod tests {
                 });
         }
         let project_id = app.paths.project_id.clone();
-        let global = search_registered_conversation_tasks(&app, &state, &index, "Searchable", 10).unwrap();
+        let global =
+            search_registered_conversation_tasks(&app, &state, &index, "Searchable", 10).unwrap();
         assert_eq!(global.len(), 4);
         assert!(
             global
@@ -3371,7 +3389,10 @@ mod tests {
                 .iter()
                 .any(|hit| hit.task_id == "task-003" && hit.origin.is_none())
         );
-        let results: Vec<_> = global.iter().filter(|hit| hit.project_id == project_id && hit.origin.is_some()).collect();
+        let results: Vec<_> = global
+            .iter()
+            .filter(|hit| hit.project_id == project_id && hit.origin.is_some())
+            .collect();
         assert_eq!(results.len(), 2);
         let trial = results.iter().find(|hit| hit.task_id == task_id).unwrap();
         assert_eq!(trial.task_uuid, Some(format!("{project_id}-{task_id}")));

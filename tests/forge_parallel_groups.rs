@@ -16,11 +16,19 @@ fn archived_group_compiles_as_one_outer_node_not_a_worker_chain() {
     let dsl = compile(&spec).unwrap().remove(0).workflow;
     assert_eq!(dsl.entry, "gate");
     assert_eq!(dsl.nodes.len(), 5);
-    let routes: Vec<_> = dsl.edges.iter().map(|e| (e.from.as_str(), e.to.as_str(), e.on)).collect();
-    use gold_band::dsl::EdgeOutcome::{Success, Failure};
+    let routes: Vec<_> = dsl
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str(), e.on))
+        .collect();
+    use gold_band::dsl::EdgeOutcome::{Failure, Success};
     assert!(routes.contains(&("gate", "report", Success)));
     assert!(routes.contains(&("gate", "report", Failure)));
     assert!(routes.contains(&("check", "build", Failure)));
-    assert!(!routes.iter().any(|(from,_,on)| ["build","check","render"].contains(from) && *on == Success));
-    assert!(!routes.iter().any(|(from,_,_)| from == &"render"));
+    assert!(
+        !routes
+            .iter()
+            .any(|(from, _, on)| ["build", "check", "render"].contains(from) && *on == Success)
+    );
+    assert!(!routes.iter().any(|(from, _, _)| from == &"render"));
 }

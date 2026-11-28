@@ -132,8 +132,11 @@ const GENERATION_ORIGINS_SQL: &str = "origin IN ('forge','forge-trial')";
 const GENERATION_TIME_SQL: &str = "coalesce(CAST(round((julianday(updated_at)-2440587.5)*86400000) AS INTEGER), -9223372036854775808)";
 const GENERATION_SEQUENCE_SQL: &str = "CAST(substr(task_id,6) AS INTEGER)";
 fn generation_root_expression() -> &'static str {
-    if cfg!(windows) { "substr(task_path,1,length(task_path)-length(task_id)-1) COLLATE NOCASE" }
-    else { "substr(task_path,1,length(task_path)-length(task_id)-1)" }
+    if cfg!(windows) {
+        "substr(task_path,1,length(task_path)-length(task_id)-1) COLLATE NOCASE"
+    } else {
+        "substr(task_path,1,length(task_path)-length(task_id)-1)"
+    }
 }
 
 pub const GENERATION_HISTORY_PAGE_CAP: usize = 100;
@@ -247,7 +250,9 @@ impl SearchIndex {
         // 重写行;与版本号无关,幂等。置于主键迁移之后,避免被表重建覆盖。
         if tasks_table_exists {
             let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+            let columns = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
             if !columns.iter().any(|name| name == "task_uuid") {
                 conn.execute_batch("ALTER TABLE tasks ADD COLUMN task_uuid TEXT;")?;
@@ -539,7 +544,9 @@ impl SearchIndex {
                 "UPDATE tasks SET task_uuid=NULL WHERE task_path=?1 AND task_id=?2 AND task_uuid=?3",
                 params![dir.as_str(), id, stale],
             )?;
-            if changed == 0 { return Ok(()); }
+            if changed == 0 {
+                return Ok(());
+            }
             indexed_uuid = None;
         }
         if first.origin.is_none() {
@@ -1300,7 +1307,11 @@ impl SearchIndex {
         } else {
             ("", String::new())
         };
-        let verified_instance = if terms.is_empty() { "" } else { "AND task_uuid IS NOT NULL AND task_uuid<>''" };
+        let verified_instance = if terms.is_empty() {
+            ""
+        } else {
+            "AND task_uuid IS NOT NULL AND task_uuid<>''"
+        };
         let scope = generation_root_expression();
         let from = if roots.len() == 1 {
             "roots CROSS JOIN tasks t INDEXED BY tasks_generation_page"
@@ -1373,14 +1384,23 @@ impl SearchIndex {
         // The prefix includes the directory separator and is compared literally: task-100
         // is not task-1000, and `%` / `_` in a workspace path are ordinary characters.
         let (prefix, scope) = if cfg!(windows) {
-            (format!("{}/", task_path.replace('\\', "/").trim_end_matches('/')),
-             "substr(replace(attempt_path, char(92), '/'), 1, length(?1)) = ?1 COLLATE NOCASE")
+            (
+                format!("{}/", task_path.replace('\\', "/").trim_end_matches('/')),
+                "substr(replace(attempt_path, char(92), '/'), 1, length(?1)) = ?1 COLLATE NOCASE",
+            )
         } else {
-            (format!("{}/", task_path.trim_end_matches('/')),
-             "substr(attempt_path, 1, length(?1)) = ?1")
+            (
+                format!("{}/", task_path.trim_end_matches('/')),
+                "substr(attempt_path, 1, length(?1)) = ?1",
+            )
         };
-        tx.execute(&format!("DELETE FROM session_prompts WHERE attempt_path IN (
-            SELECT attempt_path FROM sessions WHERE {scope})"), [&prefix])?;
+        tx.execute(
+            &format!(
+                "DELETE FROM session_prompts WHERE attempt_path IN (
+            SELECT attempt_path FROM sessions WHERE {scope})"
+            ),
+            [&prefix],
+        )?;
         tx.execute(&format!("DELETE FROM sessions WHERE {scope}"), [&prefix])?;
         tx.execute(
             "DELETE FROM tasks WHERE task_path = ?1",
@@ -1480,13 +1500,21 @@ impl SearchIndex {
             .join(" OR ");
         let scope_clause = if generation_only {
             // The public generation query always supplies exactly one project.
-            format!(" AND {GENERATION_ORIGINS_SQL} AND {} = rtrim(?{}, '/\\')", generation_root_expression(), query_parameter_count + 1)
+            format!(
+                " AND {GENERATION_ORIGINS_SQL} AND {} = rtrim(?{}, '/\\')",
+                generation_root_expression(),
+                query_parameter_count + 1
+            )
         } else if scope_sql.is_empty() {
             String::new()
         } else {
             format!(" AND ({scope_sql})")
         };
-        let instance_clause = if verified_instances_only { " AND t.task_uuid IS NOT NULL AND t.task_uuid <> ''" } else { "" };
+        let instance_clause = if verified_instances_only {
+            " AND t.task_uuid IS NOT NULL AND t.task_uuid <> ''"
+        } else {
+            ""
+        };
         let limit_parameter = query_parameter_count + task_path_prefixes.len() + 1;
         let (from_and_match, order_by) = if use_trigram {
             (
@@ -2025,22 +2053,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = camino::Utf8PathBuf::from_path_buf(dir.path().join("search.db")).unwrap();
 
-        // v6 形态:当前 tasks 结构但无 origin 列。
         {
             let conn = Connection::open(db_path.as_std_path()).unwrap();
+            conn.execute_batch(include_str!("fixtures/search_tasks_v6.sql"))
+                .unwrap();
             conn.execute_batch(
-                "CREATE TABLE tasks (
-                    task_id      TEXT NOT NULL,
-                    task_path    TEXT NOT NULL PRIMARY KEY,
-                    title        TEXT NOT NULL DEFAULT '',
-                    description  TEXT NOT NULL DEFAULT '',
-                    requirement_text TEXT NOT NULL DEFAULT '',
-                    created_at   TEXT NOT NULL DEFAULT '',
-                    updated_at   TEXT NOT NULL DEFAULT ''
-                );
-                INSERT INTO tasks (task_id, task_path, title, description, requirement_text, created_at, updated_at)
-                VALUES ('task-6', '/tmp/task-6', 'V6 Task', '', 'v6 body', '', '');
-                PRAGMA user_version = 6;",
+                "INSERT INTO tasks (task_id, task_path, title, description, requirement_text, created_at, updated_at)
+                VALUES ('task-6', '/tmp/task-6', 'V6 Task', '', 'v6 body', '', '');",
             )
             .unwrap();
         }
@@ -2087,7 +2106,9 @@ mod tests {
         let db = root.join("search.db");
         let projects = root.join("projects");
         let tasks = projects.join("project-a").join("tasks");
-        let index = Arc::new(SearchIndex::open(&db).unwrap());
+        let v6 = Connection::open(db.as_std_path()).unwrap();
+        v6.execute_batch(include_str!("fixtures/search_tasks_v6.sql"))
+            .unwrap();
         let draft = br#"{"name":"Saved workflow","futureField":42}"#;
         for (id, origin) in [
             ("task-1", "forge"),
@@ -2107,7 +2128,7 @@ mod tests {
                 std::fs::create_dir_all(dir.join("forge")).unwrap();
                 std::fs::write(crate::forge::archive::spec_archive_path(&dir), draft).unwrap();
             }
-            index.conn.lock().unwrap().execute(
+            v6.execute(
                 "INSERT INTO tasks(task_path,task_id,title,requirement_text) VALUES(?1,?2,'Original title','Preserved search body')",
                 params![dir.as_str(), id],
             ).unwrap();
@@ -2122,8 +2143,7 @@ mod tests {
             "Preserved search body",
         )
         .unwrap();
-        index.conn.lock().unwrap().execute_batch("DROP INDEX tasks_generation_page; ALTER TABLE tasks DROP COLUMN origin; ALTER TABLE tasks DROP COLUMN task_uuid; PRAGMA user_version=6;").unwrap();
-        drop(index);
+        drop(v6);
         let index = Arc::new(SearchIndex::open(&db).unwrap());
         assert!(
             !index.is_empty(),
@@ -2202,7 +2222,12 @@ mod tests {
                 "Retired requirement",
                 Some("Current requirement"),
             ),
-            ("task-3", Some("also-replaced"), "Unverified requirement", None),
+            (
+                "task-3",
+                Some("also-replaced"),
+                "Unverified requirement",
+                None,
+            ),
         ] {
             let dir = tasks.join(id);
             crate::storage::write_json(
@@ -2246,8 +2271,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let db_path = camino::Utf8PathBuf::from_path_buf(dir.path().join("search.db")).unwrap();
         let index = SearchIndex::open(&db_path).unwrap();
-        let task_dir = camino::Utf8PathBuf::from_path_buf(dir.path().join("tasks").join("t1"))
-            .unwrap();
+        let task_dir =
+            camino::Utf8PathBuf::from_path_buf(dir.path().join("tasks").join("t1")).unwrap();
         std::fs::create_dir_all(task_dir.join("authoring").as_std_path()).unwrap();
         crate::storage::write_json(
             &task_dir.join("task.json"),
@@ -2263,7 +2288,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            task_dir.join("authoring").join("requirement.md").as_std_path(),
+            task_dir
+                .join("authoring")
+                .join("requirement.md")
+                .as_std_path(),
             "forge requirement body",
         )
         .unwrap();
@@ -2343,15 +2371,23 @@ mod tests {
             let path = dir.join("runs").join("attempt");
             let conn = index.conn.lock().unwrap();
             conn.execute("INSERT INTO sessions(attempt_path,task_id,run_id,round_id,node_id,attempt_id) VALUES (?1,?2,'r','round','n','a')", params![path.as_str(),dir.file_name()]).unwrap();
-            conn.execute("INSERT INTO session_prompts(id,attempt_path,text) VALUES ('p',?1,'synthetic')", [path.as_str()]).unwrap();
+            conn.execute(
+                "INSERT INTO session_prompts(id,attempt_path,text) VALUES ('p',?1,'synthetic')",
+                [path.as_str()],
+            )
+            .unwrap();
         }
         index.delete_task(&target).unwrap();
         let conn = index.conn.lock().unwrap();
-        for table in ["sessions","session_prompts"] {
+        for table in ["sessions", "session_prompts"] {
             let sql = format!("SELECT COUNT(*) FROM {table} WHERE attempt_path=?1");
-            for (dir, count) in [(&target,0), (&sibling,1), (&peer,1)] {
+            for (dir, count) in [(&target, 0), (&sibling, 1), (&peer, 1)] {
                 let path = dir.join("runs").join("attempt");
-                assert_eq!(conn.query_row(&sql,[path.as_str()], |r| r.get::<_, i64>(0)).unwrap(), count);
+                assert_eq!(
+                    conn.query_row(&sql, [path.as_str()], |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    count
+                );
             }
         }
     }

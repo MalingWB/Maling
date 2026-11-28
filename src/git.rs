@@ -465,7 +465,10 @@ pub(crate) struct GitCheckoutHead {
 
 impl GitCheckoutHead {
     pub(crate) fn is_ref_identity(reference: &str) -> bool {
-        reference == "HEAD" || reference.strip_prefix("refs/").is_some_and(|name| !name.is_empty())
+        reference == "HEAD"
+            || reference
+                .strip_prefix("refs/")
+                .is_some_and(|name| !name.is_empty())
     }
 }
 
@@ -473,13 +476,25 @@ impl GitRepositoryService {
     /// HEAD's commit and its fully qualified symbolic ref, or the literal HEAD
     /// for a detached checkout. Do not trim or lossily decode ref identities.
     pub(crate) fn checkout_head(&self, cwd: &Utf8Path) -> Result<GitCheckoutHead> {
-        let output = self.runner.run_raw(cwd, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
-        ensure!(output.status.success(), "git rev-parse HEAD failed: {}", String::from_utf8_lossy(&output.stderr));
+        let output = self
+            .runner
+            .run_raw(cwd, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
+        ensure!(
+            output.status.success(),
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let mut lines = std::str::from_utf8(&output.stdout)?.lines();
         let commit = lines.next().context("Git returned no HEAD commit")?;
         let reference = lines.next().context("Git returned no HEAD ref identity")?;
-        ensure!(GitCheckoutHead::is_ref_identity(reference) && lines.next().is_none(), "invalid Git HEAD ref identity");
-        Ok(GitCheckoutHead { commit: commit.into(), reference: reference.into() })
+        ensure!(
+            GitCheckoutHead::is_ref_identity(reference) && lines.next().is_none(),
+            "invalid Git HEAD ref identity"
+        );
+        Ok(GitCheckoutHead {
+            commit: commit.into(),
+            reference: reference.into(),
+        })
     }
 
     pub fn initialize(&self, cwd: &Utf8Path) -> Result<GitCapability> {
@@ -805,23 +820,52 @@ impl GitWorkspaceManager {
         target: &str,
     ) -> Result<()> {
         let identity = GitSourceControlService::default().repository_identity(cwd)?;
-        GitCoordinationService.with_runtime_write(&identity.common_dir, Some(&identity.workspace_path), "parallel-integrate", || {
-            let checkout = self.repository.checkout_head(cwd)?;
-            let changed = || runtime_error(manual_runtime_error_info(RuntimeErrorDomain::Workspace,
-                "parallel.target-changed", "parallel integration target changed", serde_json::json!({
-                    "workspace":cwd, "fork":base, "head":checkout.commit, "target":target,
-                    "expectedRef":expected_ref, "actualRef":checkout.reference
-                })));
-            // Refuse even on replay: another branch can contain the exact same commit.
-            if expected_ref != Some(checkout.reference.as_str()) { return Err(changed()); }
-            let head = &checkout.commit;
-            if target == base || head == target || self.runner.run(cwd, &["merge-base", "--is-ancestor", target, head])?.success { return Ok(()); }
-            if head != base || !self.repository.is_clean(cwd)? { return Err(changed()); }
-            self.ensure_no_in_progress_operation(cwd)?;
-            let update = self.runner.run(cwd, &["merge", "--ff-only", "--no-autostash", target])?;
-            ensure!(update.success, "parallel.integration-blocked: {}", details(&update));
-            Ok(())
-        })
+        GitCoordinationService.with_runtime_write(
+            &identity.common_dir,
+            Some(&identity.workspace_path),
+            "parallel-integrate",
+            || {
+                let checkout = self.repository.checkout_head(cwd)?;
+                let changed = || {
+                    runtime_error(manual_runtime_error_info(
+                        RuntimeErrorDomain::Workspace,
+                        "parallel.target-changed",
+                        "parallel integration target changed",
+                        serde_json::json!({
+                            "workspace":cwd, "fork":base, "head":checkout.commit, "target":target,
+                            "expectedRef":expected_ref, "actualRef":checkout.reference
+                        }),
+                    ))
+                };
+                // Refuse even on replay: another branch can contain the exact same commit.
+                if expected_ref != Some(checkout.reference.as_str()) {
+                    return Err(changed());
+                }
+                let head = &checkout.commit;
+                if target == base
+                    || head == target
+                    || self
+                        .runner
+                        .run(cwd, &["merge-base", "--is-ancestor", target, head])?
+                        .success
+                {
+                    return Ok(());
+                }
+                if head != base || !self.repository.is_clean(cwd)? {
+                    return Err(changed());
+                }
+                self.ensure_no_in_progress_operation(cwd)?;
+                let update = self
+                    .runner
+                    .run(cwd, &["merge", "--ff-only", "--no-autostash", target])?;
+                ensure!(
+                    update.success,
+                    "parallel.integration-blocked: {}",
+                    details(&update)
+                );
+                Ok(())
+            },
+        )
     }
 
     pub fn checkpoint(
