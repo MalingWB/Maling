@@ -3580,6 +3580,29 @@ pub struct RemoteIssueVm {
 
 ---
 
+### 12.103 改动一百零一：工作流 sink 判定只看 Success 出边——默认轻量工作流 accept 交付链路修复（M5-df，2026-11-29）
+
+**背景（内网实测事故）**：跑默认轻量工作流时，最后一个节点（accept）的隐藏上下文注入的是 prohibited 变体协议（「你未被指定产出 completion-output 块……**不要输出 completion-output 块**」）；任务完成后 completion-output 未产出，multica issue 的该字段未更新。
+
+**根因（M5-cg 设计缺口，非近期改造回归）**：M5-cg（§12.78）定义 workflow 模式产出资格判定 `workflow_node_designation`，sink 口径为「**所有**出边指向 `$end`（含无出边）」——`.all()` 直接作用在节点全部出边上，把 **Failure 返工边**也算进否决条件。默认轻量工作流的 accept 节点带两条出边：`accept→$end (Success)` + `accept→$new-round (Failure, new_round_entry: dev-test)`——返工回路让 accept 被判非 sink → **Prohibited** → 协议注入「不要输出」→ 模型不产出块 → attempt 扫描无块 → `completion_output=None` → 字段不上送（M5-ce 起无全文兜底，multica 保留 issue 现值）。整条交付链路（M5-cg 产出侧指定 → M5-cj 会籍门禁 → 中段/终态上送）对「收尾节点带返工回路」的形态全部哑火。该缺口自 M5-cg 落地即存在，默认轻量工作流自始在该形态上，非 M5-d 系列整改引入。
+
+**修复（口径修正，非补丁）**：sink = 「**Success** 出边全指向 `$end`，或无 Success 出边」——谓词先按 `edge.on == EdgeOutcome::Success` 过滤再 `.all()`。依据：① Failure 边是返工回路，仅在验收失败时被走、彼时本就无交付物可上送，不应否决 sink；② 「成功链未终止」的节点不会被漏判成 sink——DSL 校验 `SuccessNewRoundTarget` 已拒绝 `Success→$new-round`，Success 出边不指向 `$end` 的只能是普通后继节点（仍 Prohibited，正确）。反向不变量保持：mid-chain 节点（success→下一节点）仍 Prohibited。
+
+**影响面（从模板边表逐一核对）**：默认轻量工作流 accept **修复前即损坏**（本次修复）；默认完整工作流不受影响（sink = cleanup，accept 是链中节点）；WB CI/CD 模板不受影响（sink = cicd 纯收尾）；用户自建工作流的收尾节点若带 failure 返工边，同样受此影响并被本修复覆盖。
+
+**测试（先红后绿）**：
+
+1. `workflow_node_designation_rework_failure_edge_does_not_disqualify_sink`（upstream.rs，替换旧用例 `workflow_node_designation_new_round_edge_is_not_sink`——旧用例断言结论正确但理由错误，把返工边当「产出会被继续加工」）先行红（`left: Prohibited, right: Final`）→ 修复后绿。覆盖：failure→$new-round 返工边不否决 sink、failure→普通节点（Continue 回退）同样不否决、mid-chain 反向不变量（success→下一节点仍 Prohibited）。
+2. 模板级回归 `default_lightweight_workflow_accept_is_designated_final`（mod.rs）：真实默认轻量工作流模板（provider 补齐后过 `validate_workflow`）——accept = **Final**、dev-test = **Prohibited**。固化内网实测场景的模板形态不再回归。
+
+**验证结果（2026-11-29）**：`app::upstream` 9/9（含新用例）、designation 相关 6/6、组合 sweep（`app::upstream remote_task_node_protocol memory_cicd default_lightweight completion_protocol`）**14/14 绿**；旧用例删除后无悬挂引用。内网重跑默认轻量工作流（accept 节点隐藏上下文为 final 变体、完成后 issue completion-output 更新）待打包验证。
+
+**文件清单**：`src/app/upstream.rs`（谓词 + 文档注释 + 用例替换）、`src/app/mod.rs`（模板级用例）、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（M5-df 条目：sink 口径勘误）、本条。
+
+**方案自评审**：过度设计——单谓词收窄（全出边 → Success 出边），零新增抽象/状态/依赖/缓存；删除一个理由错误的旧用例、新增两个回归锚点。性能——判定仍为 O(出边数) 单次遍历，多一个条件比较，无 I/O 变化。
+
+---
+
 ## 附录 A：CLAUDE.md 合规自检
 
 - ✅ 先定数据（2.2）→ 再定接口（2.8/第 7 章）→ 再补实现（2.3–2.7/第 4 章）

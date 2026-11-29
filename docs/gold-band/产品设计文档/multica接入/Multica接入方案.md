@@ -1411,5 +1411,11 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - **方案自评审**：读侧投影零新增持久状态/aggregate；净减 2 条命令；无第 7 列/未知状态兜底体系；刷新单飞合并、页面隐藏不刷新，相比旧 fetch+reconcile 少一次 IPC 往返。
   - **验证**：desktop `multica::` **268/268**；multica 模块 clippy 零告警；tsc + demo:typecheck 零错误；M5-db 四套件 **87/87**、全量 `web:test` 3667 过 / 4 失败均为 HEAD 既有（stash 对照确认）；demo 深链 `#/remote-tasks` 浏览器实测 6 列/落列/搜索/类型过滤/无取消入口/深色主题通过（验后清理）。**待内网验收**：服务端聚合/回退/交付过滤/batch 字段上线后的 §9.3 集成项（依赖服务端先上线）。
 
+- [x] **M5-df**（2026-11-29）工作流 sink 判定勘误——Success 出边单独判定，修复默认轻量工作流 accept 无法交付 completion-output（Rust，开发设计 §12.103 改动一百零一；M5-cg sink 口径修正）：
+  - **需求（内网实测事故）**：默认轻量工作流最后一个节点（accept）的隐藏上下文为 prohibited 变体（「不要输出 completion-output 块」），任务完成后 completion-output 未产出、issue 字段未更新。
+  - **根因（M5-cg 口径缺陷，自落地即存在）**：M5-cg 定义的 sink 口径「所有出边指向 `$end`（含无出边）」把 Failure 返工边算进否决条件。默认轻量工作流 accept 带 `accept→$end (Success)` + `accept→$new-round (Failure, new_round_entry: dev-test)` 返工回路 → 被判非 sink → Prohibited → 协议禁产出 → attempt 无块 → `completion_output=None` 不上送。
+  - **修正口径**：sink = 「**Success** 出边全指向 `$end`，或无 Success 出边」；Failure 边是返工回路（仅验收失败时走、彼时无交付物），不否决 sink。成功链未终止节点不会漏判——DSL 校验 `SuccessNewRoundTarget` 拒绝 `Success→$new-round`。影响面：默认轻量工作流修复前即损坏；默认完整工作流（sink=cleanup）、WB CI/CD（sink=cicd）不受影响；用户自建工作流收尾节点带 failure 返工边者同被覆盖。
+  - **验证**：先红后绿——返工边回归用例旧实现红（Prohibited ≠ Final）、模板级用例（真实默认轻量模板 accept=Final / dev-test=Prohibited）；`app::upstream` 9/9、组合 sweep 14/14。内网重跑默认轻量工作流待打包验证。
+
 - [ ] **M6 · 测试**（开发设计 8）
   - [ ] 登录链路 / 全量 register / 任务执行循环 / 失败恢复 / 会话级续跑 各一条端到端集成测试（mock multica server）

@@ -7033,6 +7033,38 @@ mod tests {
         assert!(cicd.success_condition.is_none());
         assert_eq!(cicd.profile.as_deref(), Some("pf-builtin-cicd"));
     }
+
+    #[test]
+    fn default_lightweight_workflow_accept_is_designated_final() {
+        // 内网回归固化（M5-cg sink 判定把 failure→$new-round 返工边算进出边否决 sink，默认
+        // 轻量工作流 accept 被判 Prohibited → completion-output 链路整体失效）：内置轻量模板
+        // 的 accept（success→$end + failure→$new-round 返工）必须指定为 Final。后续改边表 /
+        // 改判定时该测试守住「内置工作流末节点可交付」不变量。
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let profiles =
+            ensure_default_user_profiles(&crate::storage::GoldBandPaths::new(root)).unwrap();
+        let template =
+            default_lightweight_workflow_template(&profiles, DesktopLanguage::En);
+        // 模板 DSL 的 provider 留空（运行时按工作区默认填充），验证前补齐——判定只读边表。
+        let mut dsl = template.workflow.clone();
+        for node in &mut dsl.nodes {
+            if let NodeDsl::Worker(worker) = node {
+                worker.provider = Some("claude-acp".to_string());
+            }
+        }
+        let validated = validate_workflow(dsl).unwrap();
+        assert_eq!(
+            super::upstream::workflow_node_designation(&validated, "accept", None, None),
+            super::upstream::CompletionProtocolDesignation::Final
+        );
+        // 中段节点不受判定收窄影响：dev-test 的 success 出边仍指向后续节点 → Prohibited。
+        assert_eq!(
+            super::upstream::workflow_node_designation(&validated, "dev-test", None, None),
+            super::upstream::CompletionProtocolDesignation::Prohibited
+        );
+    }
     use super::observability;
     use super::{
         AcpLiveEventContext, AcpPromptLifecycleEvent, AcpTurnOutcome, App,
