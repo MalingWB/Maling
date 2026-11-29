@@ -131,9 +131,15 @@ impl CompletionProtocolDesignation {
 
 /// 工作流节点的产出指定（纯函数，判定数据全部来自装配现场）。
 ///
-/// 判定优先级：sink（出边全指向 `$end` 或无出边——该节点终止执行链，产出即最终交付）>
-/// 标记声明（[`declares_staged_upload`]，goal / 角色正文与模型所见同源）> 禁止。sink 兼具
-/// 标记时按 Final 处理（产出已是最终交付，阶段性语义无意义）。
+/// 判定优先级：sink（**Success** 出边全指向 `$end` 或无 Success 出边——该节点终止成功执行
+/// 链，产出即最终交付）> 标记声明（[`declares_staged_upload`]，goal / 角色正文与模型所见
+/// 同源）> 禁止。sink 兼具标记时按 Final 处理（产出已是最终交付，阶段性语义无意义）。
+///
+/// sink 只看 Success 出边：failure 出边是**返工回路**（验收不通过重做、失败回退 Continue），
+/// 节点失败时才走、失败时本就没有交付物，不得否决成功链已到 `$end` 的交付边界（默认轻量
+/// 工作流的 accept 即 success→$end + failure→$new-round 形状）。DSL 校验禁止 success→
+/// `$new-round`（[`crate::dsl::WorkflowValidationError::SuccessNewRoundTarget`]），故收窄到
+/// Success 出边不会放进任何「成功链未终结」的节点。
 pub(crate) fn workflow_node_designation(
     workflow: &crate::dsl::ValidatedWorkflow,
     node_id: &str,
@@ -144,7 +150,7 @@ pub(crate) fn workflow_node_designation(
         .raw
         .edges
         .iter()
-        .filter(|edge| edge.from == node_id)
+        .filter(|edge| edge.from == node_id && edge.on == crate::dsl::EdgeOutcome::Success)
         .all(|edge| edge.to == crate::dsl::END_NODE);
     if is_sink {
         CompletionProtocolDesignation::Final
@@ -431,10 +437,13 @@ mod tests {
     }
 
     #[test]
-    fn workflow_node_designation_new_round_edge_is_not_sink() {
-        // 出边指向 $new-round = 还有下一轮，产出会被继续加工 → 非 sink。
+    fn workflow_node_designation_rework_failure_edge_does_not_disqualify_sink() {
+        // 内网实测回归（默认轻量工作流）：末节点 accept 带 success→$end + failure→$new-round
+        // （验收不通过重做 dev-test）。failure 出边是**返工回路**——节点失败时才走，失败时
+        // 本就没有交付物；成功链已到 $end，产出就是最终交付。sink 判定只看 Success 出边，
+        // 返工边不得否决交付边界（M5-cg 曾把全部出边算进 sink 判定，轻量工作流因此永远
+        // 无法交付 completion-output）。
         let mut workflow = designation_test_workflow();
-        workflow.raw.edges.retain(|edge| edge.from != "b");
         workflow.raw.edges.push(crate::dsl::EdgeDsl {
             from: "b".to_string(),
             to: crate::dsl::NEW_ROUND_NODE.to_string(),
@@ -444,6 +453,25 @@ mod tests {
         });
         assert_eq!(
             workflow_node_designation(&workflow, "b", None, None),
+            CompletionProtocolDesignation::Final
+        );
+        // failure 出边指向普通节点（Continue 会话返工）同样不否决：成功链仍在 $end 终结。
+        let mut fallback = designation_test_workflow();
+        fallback.raw.edges.push(crate::dsl::EdgeDsl {
+            from: "b".to_string(),
+            to: "a".to_string(),
+            on: crate::dsl::EdgeOutcome::Failure,
+            session: Some(crate::domain::SessionMode::Continue),
+            new_round_entry: None,
+        });
+        assert_eq!(
+            workflow_node_designation(&fallback, "b", None, None),
+            CompletionProtocolDesignation::Final
+        );
+        // 反向不变量：success 出边未到 $end（仍指向后续节点）依旧非 sink——判定收窄到
+        // Success 出边不放松中段节点的 Prohibited。
+        assert_eq!(
+            workflow_node_designation(&workflow, "a", None, None),
             CompletionProtocolDesignation::Prohibited
         );
     }
