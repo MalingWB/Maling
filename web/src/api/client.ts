@@ -85,7 +85,7 @@ import type {
   RuntimeAssetInstalledEventVm,
   RuntimeAssetUninstalledEventVm,
   UpstreamPullDecisionKind,
-  RemoteConversationSidebarVm,
+  RemoteIssueBoardVm,
   RemoteTaskVm,
   WorkflowDsl,
   WorkflowModelBindings,
@@ -606,20 +606,18 @@ export interface RuntimeApi {
   saveMulticaConnectionAddress(baseUrl: string | null, appUrl: string | null): Promise<MulticaSettingsVm>;
   /// 取消进行中的 multica 连接（连接确认弹窗「取消连接」）；无进行中连接时幂等 no-op。
   cancelMulticaConnect(): Promise<void>;
-  getRemoteTasks(): Promise<RemoteConversationSidebarVm>;
+  /// 远程任务看板（issue 锚）：三源 task 合并 + 一次 batch-status 现取 issue 状态 + 纯函数聚合。
+  /// 某 workspace 本轮同步失败时从 boardsByWorkspace 缺席——前端沿用上一轮成功快照。
+  getRemoteIssueBoard(): Promise<RemoteIssueBoardVm>;
   /// claim-at-send 的只读取：点击 queued 任务时拉取需求正文（pending 列表只有 thread_name，正文仅任务详情里有）。
   /// **不改动服务端任务状态**（任务仍 queued）；本地仅据此预填 composer + 绑定 chip。
   getRemoteTaskRequirement(taskId: string, workspaceId: string): Promise<RemoteTaskVm>;
   /// 远程任务「发送」时复用本地 composer 链：claim（pending→dispatched）+ start（dispatched→running）+ 建会话
   /// + 叠加远程簿记（register_active_run）。claim 成功但 start 失败时后端自动 release（dispatched→queued）回滚。
   startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string): Promise<ConversationCreateResultVm>;
-  cancelRemoteTask(taskId: string): Promise<void>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
   /// 仅终态行（completed/failed）有意义——pending/running 行不来自本地历史。
   removeRemoteCompletedTask(remoteTaskId: string): Promise<void>;
-  /// 终态任务 issue 状态对账（batch-status 分批 → diff 写回本地历史，有变更才广播刷新）。
-  /// 返回变更条数；0 = 无变化 / 未连接 / 单飞退出 / 本轮失败（静默降级，不抛错）。
-  reconcileRemoteTaskStatuses(): Promise<number>;
   /// 重新执行终态任务：server 克隆新任务（新 id、queued、同 issue、attribution 指回源任务），
   /// 成功返回新任务 id；源任务与 issue 状态不变，新任务经列表刷新自然进板（按 id 去重）。
   rerunRemoteTask(taskId: string): Promise<string>;
@@ -650,6 +648,7 @@ export interface RuntimeApi {
   getConversationRecentTaskPage(cursor?: string | null, limit?: number): Promise<ConversationRecentTaskPageVm>;
   getConversationRunSummaryPage(projectId: string, taskId: string, cursor?: string | null, limit?: number): Promise<ConversationRunSummaryPageVm>;
   acknowledgeConversationTerminalResult(projectId: string, taskId: string, eventId: string): Promise<import('../types').ConversationTerminalResultAcknowledgementVm>;
+  markConversationTaskUnread(projectId: string, taskId: string): Promise<import('../types').ConversationTerminalResultVm>;
   listScheduledTasks(projectId?: string | null): Promise<import('../types').ScheduledTaskVm[]>;
   setScheduledTaskEnabled(projectId: string | null | undefined, scheduledTaskId: string, enabled: boolean): Promise<import('../types').ScheduledTaskVm>;
   createScheduledTask(input: import('../types').CreateScheduledTaskInput): Promise<import('../types').ScheduledTaskVm>;

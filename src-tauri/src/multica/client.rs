@@ -89,15 +89,6 @@ const TRANSCRIPT_REQUEST_TIMEOUT_SECS: u64 = 10;
 /// 附件与任务启动）。
 const ATTACHMENT_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
 
-/// issue 完成态（接入方案 D2：码灵完成远程任务后用 PAT 把关联 issue 流转到 done）。
-pub const MULTICA_ISSUE_DONE_STATUS: &str = "done";
-
-/// issue 进行中态（改动五：start_task 成功后用 PAT 把关联 issue 流转到 in_progress，与 done 对称）。
-///
-/// server 设计把 issue 状态交给 agent 管（start 只 flip task→running + 广播 EventTaskRunning，
-/// 看板列由 issue.status 派生故卡片不会自动移到「进行中」列）；码灵作为中介补齐这条流转。
-pub const MULTICA_ISSUE_IN_PROGRESS_STATUS: &str = "in_progress";
-
 // ===== M2 daemon 注册/心跳 wire 类型（开发设计 2.2.7）=====
 // 字段权威源：multica `server/internal/daemon/types.go` 的 json tag。
 
@@ -393,14 +384,16 @@ pub struct BatchTaskStatusRequest {
 /// batch-status 响应行（响应为数组，可为空——全部 id 都不认识时）。
 ///
 /// 只含 token 工作空间持有的任务；缺失 id = 不存在/非本工作空间/非 issue 任务（三者不可区分，
-/// 调用方按「无对账数据」处理，不据此清除本地值）。`issue_status_category`
-/// （`todo`|`backlog`|`in_progress`|`done`|`canceled`）是客户端展示/动作判据；
-/// `issue_status_name` 仅自定义状态时携带。字段全 `#[serde(default)]`：缺字段不阻断解析。
+/// 看板读取按省略语义过滤该行）。`issue_status_category`
+/// （`backlog`|`todo`|`in_progress`|`blocked`|`done`|`cancelled`，双 L）是看板分列判据；
+/// `issue_status_name` 仅自定义状态时携带；`issue_key`/`issue_title`/`issue_updated_at`
+/// 供 issue 卡展示与排序（码灵侧看板 issue 化后新增消费，旧服务端缺失 → None 回退）。
+/// 字段全 `#[serde(default)]`：缺字段不阻断解析。
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct TaskIssueStatus {
     #[serde(default)]
     pub task_id: String,
-    /// server 侧任务状态（参考值；本地终态行的 status 是本地执行事实，对账不覆写它）。
+    /// server 侧任务状态（参考值；本地终态行的 status 是本地执行事实，读取不覆写它）。
     #[serde(default)]
     pub task_status: String,
     #[serde(default)]
@@ -412,6 +405,12 @@ pub struct TaskIssueStatus {
     pub issue_status_category: Option<String>,
     #[serde(default)]
     pub issue_status_name: Option<String>,
+    #[serde(default)]
+    pub issue_key: Option<String>,
+    #[serde(default)]
+    pub issue_title: Option<String>,
+    #[serde(default)]
+    pub issue_updated_at: Option<String>,
 }
 
 // ===== M4 终态上报/会话固定/重跑 wire 类型（开发设计 2.2.7 / 接入方案 C6-C8/D1）=====
@@ -451,19 +450,6 @@ pub struct PinTaskSessionRequest {
     pub work_dir: Option<String>,
 }
 
-/// issue 状态更新请求（接入方案 D2：`PUT /api/issues/{id}` body `{status}`）。
-///
-/// 码灵完成远程任务后用自身 PAT 把关联 issue 流转到 [`MULTICA_ISSUE_DONE_STATUS`]（码灵作为中介，
-/// 非 agent 直调 multica API）。issue 维度接口，path 不含 workspace，靠 `X-Workspace-ID` 头路由。
-///
-/// multica C6 改造（2026-10）后纯状态流转：`completion_output` 改随 [`complete_task`] 携带
-/// （单一写入来源），本 PUT 不再携带输出键；迟到补写走 [`UpdateIssueCompletionOutputRequest`]
-/// 的单键形态。
-#[derive(Debug, Serialize)]
-struct UpdateIssueStatusRequest {
-    status: String,
-}
-
 /// issue 详情的最小消费投影（`GET /api/issues/{id}`，M5-cf 拉取链路）。
 ///
 /// 只解码码灵实际消费的字段：拉取侧解析自身 issue 的 `parent_issue_id`（父寻址）与轮询父
@@ -481,8 +467,9 @@ pub struct IssueDetail {
 
 /// issue 迟到输出补发请求（issue 完成输出传递特性，多 run 场景）。
 ///
-/// 与 [`UpdateIssueStatusRequest`] 同一 `PUT /api/issues/{id}` 端点，但**只写
-/// `completion_output`、不带 `status` 键**——服务端字段级 merge「未触摸字段保留现值」，
+/// `PUT /api/issues/{id}` 端点的单键形态：**只写 `completion_output`、不带 `status` 键**
+/// （码灵对 issue 状态零写入，状态流转唯一归 Multica 服务端聚合）——服务端字段级
+/// merge「未触摸字段保留现值」，
 /// 用于任务终态后的追问 run 补交交付说明的场景：issue 状态（可能已被服务端 reopen 或
 /// 人工流转）不被码灵的迟到写入强行拉回 done。结构体上不存在 status 字段即契约本身。
 #[derive(Debug, Serialize)]
@@ -1723,38 +1710,6 @@ impl MulticaClient {
         .await
     }
 
-    /// `PUT /api/issues/{id}` —— 更新 issue 状态（接入方案 D2：码灵完成远程任务后流转 issue 到 done）。
-    ///
-    /// **码灵作为中介**：完成远程任务（[`complete_task`]）成功后，若该 task 关联了 issue，用码灵自身
-    /// PAT（**非** agent 的 task-scoped `auth_token`）把 issue 状态推进到 [`MULTICA_ISSUE_DONE_STATUS`]。
-    /// issue 维度接口，path 不含 workspace，靠 `X-Workspace-ID` 头路由（开发设计 4.1）。走一般网络重试
-    /// （3 次）；该步骤**失败仅记日志、不阻断任务终态**——complete 已送达、任务已 done，issue 状态推进
-    /// 失败由调用方兜底（issue 保持原状，不影响 multica 任务生命周期）。
-    ///
-    /// multica C6 改造后**纯状态流转**（body 恰为 `{status}`）：交付说明改随 [`complete_task`] 的
-    /// `completion_output` 携带，本接口不再写输出键。
-    ///
-    /// [`complete_task`]: MulticaClient::complete_task
-    pub async fn update_issue_status(
-        &self,
-        workspace_id: &str,
-        issue_id: &str,
-        status: &str,
-    ) -> Result<(), MulticaError> {
-        let path = format!("/api/issues/{issue_id}");
-        let body = UpdateIssueStatusRequest {
-            status: status.to_string(),
-        };
-        self.with_network_retry("update_issue_status", || async {
-            // body 丢弃：issue 状态更新只关心 HTTP 状态（map_status 已校验），无需解码响应。
-            let _resp = self
-                .json_send(Method::PUT, &path, Some(workspace_id), &body, None)
-                .await?;
-            Ok(())
-        })
-        .await
-    }
-
     /// `PUT /api/issues/{id}` —— 只补写 `completion_output`（**不带 status 键**，多 run 场景）。
     ///
     /// 任务终态后的追问 run 补交了交付说明时（首 run fail-open 标 done 时未提取到块），
@@ -1775,7 +1730,7 @@ impl MulticaClient {
             completion_output: completion_output.to_string(),
         };
         self.with_network_retry("update_issue_completion_output", || async {
-            // body 丢弃：同 update_issue_status，只关心 HTTP 状态（map_status 已校验）。
+            // body 丢弃：只关心 HTTP 状态（map_status 已校验），无需解码响应。
             let _resp = self
                 .json_send(Method::PUT, &path, Some(workspace_id), &body, None)
                 .await?;
@@ -2292,9 +2247,10 @@ mod tests {
 
     #[test]
     fn task_issue_status_rows_parse_leniently() {
-        // 全字段落位：category 是判据、name 仅自定义状态携带。
+        // 全字段落位：category 是判据、name 仅自定义状态携带；看板 issue 化新增的
+        // issue_key / issue_title / issue_updated_at 同批解析（issue 卡展示与排序消费）。
         let rows: Vec<TaskIssueStatus> = serde_json::from_str(
-            r#"[{"task_id":"t-1","task_status":"completed","issue_id":"iss-1","issue_status":"done_2","issue_status_category":"done"}]"#,
+            r#"[{"task_id":"t-1","task_status":"completed","issue_id":"iss-1","issue_status":"done_2","issue_status_category":"done","issue_key":"PROJ-7","issue_title":"修复看板排序","issue_updated_at":"2026-11-27T10:00:00Z"}]"#,
         )
         .unwrap();
         assert_eq!(rows.len(), 1);
@@ -2302,6 +2258,12 @@ mod tests {
         assert_eq!(rows[0].task_status, "completed");
         assert_eq!(rows[0].issue_status_category.as_deref(), Some("done"));
         assert!(rows[0].issue_status_name.is_none(), "标准分类无 name 键");
+        assert_eq!(rows[0].issue_key.as_deref(), Some("PROJ-7"));
+        assert_eq!(rows[0].issue_title.as_deref(), Some("修复看板排序"));
+        assert_eq!(
+            rows[0].issue_updated_at.as_deref(),
+            Some("2026-11-27T10:00:00Z")
+        );
 
         // 自定义状态：issue_status_name 携带（展示优先于分类）。
         let custom: Vec<TaskIssueStatus> = serde_json::from_str(
@@ -2309,6 +2271,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(custom[0].issue_status_name.as_deref(), Some("待产品评审"));
+        assert!(custom[0].issue_key.is_none(), "旧服务端无新键 → 缺省 None");
 
         // 空数组（全部 id 不认识）+ 字段缺省不阻断解析。
         let empty: Vec<TaskIssueStatus> = serde_json::from_str("[]").unwrap();
@@ -2855,24 +2818,6 @@ mod tests {
     }
 
     #[test]
-    fn multica_issue_done_status_constant_is_done() {
-        // 锁定完成态字面量（接入方案 D2：码灵完成远程任务后流转 issue 到 done）。
-        assert_eq!(MULTICA_ISSUE_DONE_STATUS, "done");
-    }
-
-    #[test]
-    fn update_issue_status_request_serializes_status_key() {
-        // 接入方案 D2：PUT /api/issues/{id} body 恰为 {status}——multica C6 改造后 completion_output
-        // 改随 /complete 携带，issue PUT 回归纯状态流转（单一写入来源；迟到补写走
-        // UpdateIssueCompletionOutputRequest 的单键形态）。
-        let body = serde_json::to_value(UpdateIssueStatusRequest {
-            status: "done".into(),
-        })
-        .unwrap();
-        assert_eq!(body, serde_json::json!({"status": "done"}));
-    }
-
-    #[test]
     fn update_issue_completion_output_request_omits_status_key() {
         // 多 run 迟到补发（终态后追问 run 补交交付说明）：同一 PUT 端点**只写
         // completion_output、不带 status 键**——服务端字段级 merge「未触摸字段保留现值」，
@@ -3194,14 +3139,6 @@ mod tests {
             CompletePostOutcome::Retryable(MulticaError::NetworkFailed(_))
         ));
         assert_eq!(handle.join().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn update_issue_status_path_is_workspace_scoped_put() {
-        // 锁定 PUT path 形状（issue 维度接口，靠 X-Workspace-ID 头路由，path 不含 workspace）。
-        // 头注入在 json_send 内，由 HTTP 集成测试覆盖；此处锁定 path。
-        let path = format!("/api/issues/{}", "iss-7");
-        assert_eq!(path, "/api/issues/iss-7");
     }
 
     #[test]

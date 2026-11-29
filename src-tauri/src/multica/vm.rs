@@ -1,8 +1,9 @@
-//! multica 远程任务展示 VM（开发设计 2.4 / line 650-658 TS 接口）。
+//! multica 远程任务展示 VM（开发设计 2.4 / 看板 issue 化设计 §3.2）。
 //!
-//! `RemoteTaskVm` / `RemoteConversationSidebarVm` 对齐 `ConversationSidebarVm` 形状
-//! （`workspaces` / `tasksByWorkspace` 键名一致），前端复用 ConversationSidebar
-//! 骨架直接渲染，TaskRow 零改复用。
+//! `RemoteTaskVm` 是 task 行（卡内执行徽标与动作来源）；`RemoteIssueBoardVm` /
+//! `RemoteWorkspaceBoardVm` / `RemoteIssueVm` 是看板投影——一张卡 = 一个 Multica
+//! issue，列 = 6 类 issue category。issue 状态只在读取时从 batch-status 现取
+//! （`RemoteIssueVm.status_category`），task 行不再携带 issue 状态。
 
 use std::collections::BTreeMap;
 
@@ -60,17 +61,9 @@ pub struct RemoteTaskVm {
     /// 终态行无附件展示需求，不回填（侧栏轮询不为无人消费的元数据增加负载）。旧 server
     /// 不发 `issue_attachments` → 空数组，前端不渲染。
     pub attachments: Vec<RemoteTaskAttachmentVm>,
-    /// 终态行关联 issue 的状态分类（`todo`|`backlog`|`in_progress`|`done`|`canceled`，对账
-    /// `batch-status` 回填进本地历史，仅 `from_completed` 携带）。前端判据：∈ {todo,backlog,done}
-    /// 渲染「重新执行」入口（in_progress 意味着他端在执行——multica 按 issue+agent 串行）；
-    /// ∈ {todo,backlog} 渲染 issue 状态标记（任务终了但 issue 仍未开工，回退待办的场景）。
-    /// 未对账（None）/ 旧历史条目 → 前端不渲染入口与标记（行为与引入前一致）。
-    pub issue_status_category: Option<String>,
-    /// 自定义 issue 状态名（对账回填，仅 `from_completed` 携带）：展示优先于分类（更精确）。
-    pub issue_status_name: Option<String>,
     /// rerun 血缘：本任务是 `POST /tasks/{tid}/rerun` 产生的新任务时，指回被重新执行的源
     /// 任务 id（wire `attribution.rerun_of_task_id`，pending/claim 响应携带）。前端消费点：
-    /// 看板 queued 卡片渲染「重新执行」徽标；后端消费点：`get_remote_tasks` 据此做终态行
+    /// 看板 queued 卡片渲染「重新执行」徽标；后端消费点：`get_remote_issue_board` 据此做终态行
     /// 退场过滤（移动语义——源终态行不与活跃后继同板，看板呈现「任务移回待办」的单行移动；
     /// 源行持久删除由 rerun 命令 202 后执行，过滤兜底他端发起与删除失败残留）。普通任务 /
     /// 旧 server → None。
@@ -93,22 +86,67 @@ pub struct RemoteTaskAttachmentVm {
     pub content_type: Option<String>,
 }
 
-/// 远程任务列表 sidebar（对齐 ConversationSidebarVm 形状，line 652-658）。
+/// 远程任务看板（issue 锚，`get_remote_issue_board` 的返回 VM）。
 ///
-/// - `tasks_by_workspace`：远程任务（active + 终态），按 workspace 分组（key = workspace id）。
-///   终态行来自本地 `remote_completed_tasks` 历史，按 `workspace_id` 归入对应工作空间（改动六：
-///   取代扁平全局「最近完成」桶，提升可读性；终态行带 `local_task_id`/`run_id`/`project_id` 可直达会话）。
+/// 一张卡 = 一个 Multica issue，卡落在哪一列由 issue 的 `status_category` 决定；task 降为
+/// 卡片上的执行徽标与动作来源。issue 状态由 Multica 服务端唯一维护，码灵零写入——本 VM 是
+/// **纯读侧投影**：每次看板读取时从 batch-status 现取，不落任何本地缓存（防第二事实源）。
+///
+/// - `boards_by_workspace`：按 workspace 分组（key = workspace id），一次读取覆盖全部绑定
+///   workspace（前端切换空间不再额外请求，只做投影）。
 /// - `connected`：未连接 → 前端显示空状态 + 连接入口（不另查 patSet）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RemoteConversationSidebarVm {
+pub struct RemoteIssueBoardVm {
     /// 当前任务来源（`desktop_remote_task_source` 指针取值，如 "multica"）——前端来源选择器
     /// 与 draft 绑定的通用层路由键（不变量 3）。
     pub source: String,
     pub workspaces: Vec<RemoteWorkspaceRef>,
-    pub tasks_by_workspace: BTreeMap<String, Vec<RemoteTaskVm>>,
+    pub boards_by_workspace: BTreeMap<String, RemoteWorkspaceBoardVm>,
     pub last_active_workspace_id: Option<String>,
     pub connected: bool,
+}
+
+/// 单 workspace 的看板投影（[`RemoteIssueBoardVm::boards_by_workspace`] 的值）。
+///
+/// `sync_complete == false`（pending 拉取失败 / batch-status 失败）时**不构建本板**——调用方
+/// 沿用上一轮成功快照并提示「状态同步暂不可用」，不出半成品看板（设计 §3.5-4）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkspaceBoardVm {
+    /// 本轮该 workspace 的 pending + batch-status 是否全部成功（快照保留语义的判据）。
+    pub sync_complete: bool,
+    /// issue 卡（按 issue 聚合），`issue_updated_at` 倒序（缺失回退卡内最新 task 活动时间）。
+    pub issues: Vec<RemoteIssueVm>,
+    /// 无 issue_ref 的任务（直接任务区，6 列下方独立分区）。沿用 task 级行为。
+    pub direct_tasks: Vec<RemoteTaskVm>,
+}
+
+/// issue 卡（[`RemoteWorkspaceBoardVm::issues`] 元素）：一卡一 issue，task 是卡内执行徽标。
+///
+/// 状态字段来自 batch-status 行（同 issue 任一 task 行即可，读取时现取）；`status_category`
+/// 只可能是 6 类闭集之一（`build_issue_board` 保证：闭集外/缺失按接口缺陷丢弃该卡并 warn）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteIssueVm {
+    pub issue_id: String,
+    /// 展示键（如 `PROJ-7`），旧服务端缺失 → None（前端回退 issue_id）。
+    pub issue_key: Option<String>,
+    /// 标题：`issue_title` 优先 → 缺失回退卡内最新 task title → `issue_key` → `issue_id`。
+    pub title: String,
+    /// 6 类闭集之一（`backlog`|`todo`|`in_progress`|`blocked`|`done`|`cancelled`，双 L）。
+    pub status_category: Option<String>,
+    /// 自定义状态名（仅自定义状态时携带），展示优先于分类。
+    pub status_name: Option<String>,
+    /// issue 侧更新时间（卡片排序键；旧服务端缺失 → None，排序回退 task 活动时间）。
+    pub updated_at: Option<String>,
+    /// 工作项类型（优先取 active/queued task 的 kind；卡内全终态 → 终态快照）。
+    pub kind: Option<String>,
+    /// 卡内任务，顺序固定：running → queued → 终态（`completed_at` 倒序）。前端取首个为
+    /// 「主 task」（状态徽标与动作判据）。
+    pub tasks: Vec<RemoteTaskVm>,
+    /// 卡内任一 task 待回传 DPMS 即 true（红色「DPMS」徽标）。
+    pub dpms_link_pending: bool,
 }
 
 impl RemoteTaskVm {
@@ -161,10 +199,6 @@ impl RemoteTaskVm {
             readiness: None,
             // 终态行无输入框展示场景，附件元数据不回填。
             attachments: Vec::new(),
-            // issue 状态取对账回填值（batch-status → RemoteCompletedTask）；
-            // 未对账 / 旧历史条目 None → 前端不渲染 issue 状态标记与「重新执行」入口。
-            issue_status_category: c.issue_status_category.clone(),
-            issue_status_name: c.issue_status_name.clone(),
             // rerun 血缘不持久化在终态历史（徽标只在 queued 卡片渲染）→ 恒 None。
             rerun_of_task_id: None,
             // 待回传 DPMS = 终态快照「要求创建且未回传」（旧历史缺字段缺省 false/None → 不渲染）。
@@ -194,9 +228,7 @@ impl RemoteTaskVm {
             readiness: None,
             // 执行中行无输入框展示场景，附件元数据不回填。
             attachments: Vec::new(),
-            // issue 状态是对账（终态行）语义，active 行恒 None；rerun 血缘不进本地快照 → None。
-            issue_status_category: None,
-            issue_status_name: None,
+            // rerun 血缘不进本地快照 → None。
             rerun_of_task_id: None,
             // 待回传 DPMS = claim 快照「要求创建 + 未预链接 + 本 run 尚未成功回传」
             //（与 bridge 回写守卫同源数据，回传成功后徽标即消）。
@@ -224,11 +256,8 @@ impl RemoteTaskVm {
             readiness: task.is_ready,
             // pending 列表行不展示附件；仅 from_detail 覆盖（见字段注释）。
             attachments: Vec::new(),
-            // issue 状态是对账（终态行）语义，pending/detail 行恒 None；
             // rerun 血缘透传 wire `attribution.rerun_of_task_id`（rerun 新任务进 pending
             // 列表后自然携带 → 看板「重新执行」徽标；普通任务 None）。
-            issue_status_category: None,
-            issue_status_name: None,
             rerun_of_task_id: task
                 .attribution
                 .as_ref()
@@ -618,8 +647,6 @@ mod tests {
             status: "completed".into(),
             title: String::new(),
             completed_at: "2026-08-06T01:23:45Z".into(),
-            issue_status_category: None,
-            issue_status_name: None,
             dpms_required: false,
             dpms_story_id: None,
         }
@@ -1638,8 +1665,6 @@ mod tests {
             kind: Some("test".into()),
             readiness: Some(true),
             attachments: Vec::new(),
-            issue_status_category: Some("todo".into()),
-            issue_status_name: Some("待产品评审".into()),
             rerun_of_task_id: Some("t-old".into()),
             dpms_link_pending: true,
         };
@@ -1655,9 +1680,7 @@ mod tests {
         // 中立词汇字段（web/src/types.ts 的 kind / readiness，翻译自 wire issueKind / isReady）。
         assert_eq!(json["kind"], "test");
         assert_eq!(json["readiness"], true);
-        // 状态对账 + rerun 血缘字段（状态对账改造）。
-        assert_eq!(json["issueStatusCategory"], "todo");
-        assert_eq!(json["issueStatusName"], "待产品评审");
+        // rerun 血缘字段（状态对账改造时引入，看板 issue 化后仍保留在 task 行）。
         assert_eq!(json["rerunOfTaskId"], "t-old");
         // DPMS 待回传提醒（M5-cn 后 UI 投影）：camelCase 键，前端红色「DPMS」徽标的判据。
         assert_eq!(json["dpmsLinkPending"], true);
@@ -1669,27 +1692,57 @@ mod tests {
         assert!(json["projectId"].is_null());
         // retryable / pinnedTasks 死管线已删（M1）：序列化结果不含这些键。
         assert!(json.get("retryable").is_none());
+        // issue 状态字段已删（看板 issue 化）：task 行不再序列化 issue 状态——issue 状态只
+        // 存在于 RemoteIssueVm（batch-status 现取），task 行序列化含这些键即为回归。
+        assert!(json.get("issueStatusCategory").is_none());
+        assert!(json.get("issueStatusName").is_none());
     }
 
     #[test]
-    fn sidebar_vm_serializes_aligned_sidebar_keys() {
-        let sidebar = RemoteConversationSidebarVm {
+    fn issue_board_vm_serializes_board_keys() {
+        let board = RemoteIssueBoardVm {
             source: "multica".to_string(),
             workspaces: Vec::new(),
-            tasks_by_workspace: BTreeMap::new(),
+            boards_by_workspace: BTreeMap::new(),
             last_active_workspace_id: Some("ws-1".into()),
             connected: true,
         };
-        let json = serde_json::to_value(&sidebar).unwrap();
-        // 键名与 ConversationSidebarVm 一致（前端复用骨架，line 652-658）。
+        let json = serde_json::to_value(&board).unwrap();
         assert!(json["workspaces"].is_array());
-        assert!(json["tasksByWorkspace"].is_object());
-        // retryable / pinnedTasks 死管线已删（M1）：sidebar 不再含 pinnedTasks 键。
-        assert!(json.get("pinnedTasks").is_none());
-        // 改动六：扁平「最近完成」桶已删，终态行并入 tasksByWorkspace 对应工作空间组。
-        assert!(json.get("recentlyCompleted").is_none());
+        assert!(json["boardsByWorkspace"].is_object());
+        assert_eq!(json["source"], "multica");
         assert_eq!(json["lastActiveWorkspaceId"], "ws-1");
         assert_eq!(json["connected"], true);
+        // 旧 sidebar 键已删（看板 issue 化）：tasksByWorkspace 不得再出现。
+        assert!(json.get("tasksByWorkspace").is_none());
+
+        // 单 workspace 板 + issue 卡键位（前端消费契约）。
+        let ws_board = RemoteWorkspaceBoardVm {
+            sync_complete: true,
+            issues: vec![RemoteIssueVm {
+                issue_id: "iss-1".into(),
+                issue_key: Some("PROJ-7".into()),
+                title: "修复看板排序".into(),
+                status_category: Some("in_progress".into()),
+                status_name: None,
+                updated_at: Some("2026-11-27T10:00:00Z".into()),
+                kind: Some("dev".into()),
+                tasks: Vec::new(),
+                dpms_link_pending: false,
+            }],
+            direct_tasks: Vec::new(),
+        };
+        let ws_json = serde_json::to_value(&ws_board).unwrap();
+        assert_eq!(ws_json["syncComplete"], true);
+        let issue = &ws_json["issues"][0];
+        assert_eq!(issue["issueId"], "iss-1");
+        assert_eq!(issue["issueKey"], "PROJ-7");
+        assert_eq!(issue["title"], "修复看板排序");
+        assert_eq!(issue["statusCategory"], "in_progress");
+        assert_eq!(issue["kind"], "dev");
+        assert_eq!(issue["updatedAt"], "2026-11-27T10:00:00Z");
+        assert_eq!(issue["dpmsLinkPending"], false);
+        assert!(ws_json["directTasks"].is_array());
     }
 
     #[test]
@@ -1706,8 +1759,6 @@ mod tests {
             status: "completed".into(),
             title: "Done thing".into(),
             completed_at: "2026-08-06T01:23:45Z".into(),
-            issue_status_category: Some("todo".into()),
-            issue_status_name: None,
             // DPMS 快照：要求创建且未回传 → 终态行渲染「待回传 DPMS」徽标。
             dpms_required: true,
             dpms_story_id: None,
@@ -1727,9 +1778,7 @@ mod tests {
         // story 拆分：终态行类型取本地快照（徽标不丢）；终态无就绪语义 → 恒 None。
         assert_eq!(vm.kind.as_deref(), Some("test"));
         assert!(vm.readiness.is_none());
-        // 状态对账：issue 状态字段取对账回填值；rerun 血缘终态行恒 None。
-        assert_eq!(vm.issue_status_category.as_deref(), Some("todo"));
-        assert!(vm.issue_status_name.is_none());
+        // rerun 血缘终态行恒 None。
         assert!(vm.rerun_of_task_id.is_none());
         // 要求创建且未回传 → 待回传徽标为真；已回传（dpms_story_id 有值）→ 徽标即消。
         assert!(vm.dpms_link_pending);
@@ -1742,17 +1791,12 @@ mod tests {
         // 旧历史条目（缺 kind）→ None，徽标不渲染（无迁移、无兼容层）。
         let legacy = RemoteCompletedTask {
             kind: None,
-            issue_status_category: None,
             dpms_required: false,
             ..c.clone()
         };
         let legacy_vm = RemoteTaskVm::from_completed(&legacy, "proj-1");
         assert!(legacy_vm.kind.is_none());
         assert!(legacy_vm.readiness.is_none());
-        assert!(
-            legacy_vm.issue_status_category.is_none(),
-            "未对账条目无 issue 状态"
-        );
         assert!(!legacy_vm.dpms_link_pending, "不涉及 DPMS 的终态无徽标");
 
         // title 空白 → 用 remote_task_id 兜底（不留空标签）。

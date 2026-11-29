@@ -13,7 +13,6 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('lucide-react', () => ({
-  Ban: () => null,
   Loader2: () => null,
   Play: () => null,
   RotateCcw: () => null,
@@ -22,6 +21,10 @@ vi.mock('lucide-react', () => ({
 
 vi.mock('@/lib/utils', () => ({
   cn: (...args: unknown[]) => args.filter(Boolean).join(' '),
+}));
+
+vi.mock('@/components/ReadOnlyExperience', () => ({
+  useReadOnlyExperience: () => false,
 }));
 
 vi.mock('@/components/ui/card', () => ({
@@ -39,7 +42,7 @@ vi.mock('@/components/ui/button', () => ({
 
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
-import type { RemoteTaskVm } from '@/types';
+import type { RemoteIssueVm, RemoteTaskVm } from '@/types';
 
 const FULL_TITLE = '很长的任务名：支付网关重构与灰度切换全链路回归验证（含回滚预案）';
 
@@ -58,9 +61,22 @@ function task(overrides: Partial<RemoteTaskVm> = {}): RemoteTaskVm {
     kind: null,
     readiness: null,
     attachments: [],
-    issueStatusCategory: null,
-    issueStatusName: null,
     rerunOfTaskId: null,
+    dpmsLinkPending: false,
+    ...overrides,
+  };
+}
+
+function issueCard(overrides: Partial<RemoteIssueVm> = {}): RemoteIssueVm {
+  return {
+    issueId: 'issue-1',
+    issueKey: 'GB-1',
+    title: FULL_TITLE,
+    statusCategory: 'todo',
+    statusName: null,
+    updatedAt: null,
+    kind: null,
+    tasks: [task()],
     dpmsLinkPending: false,
     ...overrides,
   };
@@ -89,16 +105,26 @@ afterEach(async () => {
   host.remove();
 });
 
-async function renderBoard(tasks: RemoteTaskVm[], onSelectRun = vi.fn()) {
+type BoardKind = 'issue' | 'direct';
+
+async function renderBoard(
+  kind: BoardKind,
+  card: RemoteIssueVm | RemoteTaskVm,
+  onSelectRun = vi.fn(),
+) {
+  const issues = kind === 'issue' ? [card as RemoteIssueVm] : [];
+  const directTasks = kind === 'direct' ? [card as RemoteTaskVm] : [];
   await act(async () => root.render(
     <TooltipProvider delayDuration={0}>
       <RemoteTaskBoard
-        tasks={tasks}
-        busyTaskId={null}
+        issues={issues}
+        directTasks={directTasks}
+        busyKey={null}
+        syncDegraded={false}
         onPrepare={vi.fn()}
-        onCancel={vi.fn()}
         onRerun={vi.fn()}
-        onRemove={vi.fn()}
+        onRemoveCard={vi.fn()}
+        onRemoveDirectTask={vi.fn()}
         onSelectRun={onSelectRun}
       />
     </TooltipProvider>,
@@ -109,8 +135,8 @@ async function renderBoard(tasks: RemoteTaskVm[], onSelectRun = vi.fn()) {
   return { trigger: trigger!, onSelectRun };
 }
 
-function measureTitle(trigger: HTMLElement, { truncated }: { truncated: boolean }) {
-  const title = trigger.querySelector('[data-remote-task-title="true"]') as HTMLElement | null;
+function measureTitle(trigger: HTMLElement, { truncated }: { truncated: boolean }, attr: string) {
+  const title = trigger.querySelector(`[data-${attr}="true"]`) as HTMLElement | null;
   expect(title).toBeTruthy();
   Object.defineProperties(title!, {
     clientWidth: { configurable: true, value: 120 },
@@ -137,25 +163,25 @@ function tooltip() {
   return document.body.querySelector('[data-slot="tooltip-content"]');
 }
 
-describe('remote task card title tooltip', () => {
-  it('shows the full task name on hover when the card title is actually truncated', async () => {
-    const { trigger } = await renderBoard([task({ status: 'queued', title: FULL_TITLE })]);
-    measureTitle(trigger, { truncated: true });
+describe('remote issue card title tooltip', () => {
+  it('shows the full issue title on hover when the card title is actually truncated', async () => {
+    const { trigger } = await renderBoard('issue', issueCard());
+    measureTitle(trigger, { truncated: true }, 'remote-issue-title');
     await hover(trigger);
     expect(tooltip()?.textContent).toBe(FULL_TITLE);
   });
 
   it('does not open for a title that fits (no meaningless empty-hover bubble)', async () => {
-    const { trigger } = await renderBoard([task({ status: 'queued', title: FULL_TITLE })]);
-    measureTitle(trigger, { truncated: false });
+    const { trigger } = await renderBoard('issue', issueCard());
+    measureTitle(trigger, { truncated: false }, 'remote-issue-title');
     await hover(trigger);
     expect(tooltip()).toBeNull();
   });
 
   it('anchors the trigger on the whole card body (title + badges), not the inner title text or action buttons', async () => {
-    const { trigger } = await renderBoard([task({ status: 'queued', title: FULL_TITLE })]);
-    // 标题与状态徽标都在 trigger 内：悬停卡片主体任意一处都能看到全名。
-    expect(trigger.querySelector('[data-remote-task-title="true"]')).toBeTruthy();
+    const { trigger } = await renderBoard('issue', issueCard());
+    // 标题与主 task 状态徽标都在 trigger 内：悬停卡片主体任意一处都能看到全名。
+    expect(trigger.querySelector('[data-remote-issue-title="true"]')).toBeTruthy();
     expect(trigger.textContent).toContain('conversation.sidebar.remoteTasks.status.queued');
     // 操作按钮保持独立控制，不并入标题 Tooltip 的命中区。
     const executeButton = host.querySelector(
@@ -168,20 +194,44 @@ describe('remote task card title tooltip', () => {
   it('keeps the full clickable terminal control as the trigger and preserves click-to-open-run', async () => {
     const onSelectRun = vi.fn();
     const { trigger } = await renderBoard(
-      [task({
-        id: 'c',
-        status: 'completed',
-        title: FULL_TITLE,
-        projectId: 'proj-1',
-        localTaskId: 't-1',
-        runId: 'r-1',
-      })],
+      'issue',
+      issueCard({
+        tasks: [task({
+          id: 'c',
+          status: 'completed',
+          title: FULL_TITLE,
+          projectId: 'proj-1',
+          localTaskId: 't-1',
+          runId: 'r-1',
+        })],
+      }),
       onSelectRun,
     );
     expect(trigger.tagName).toBe('BUTTON');
-    measureTitle(trigger, { truncated: true });
+    measureTitle(trigger, { truncated: true }, 'remote-issue-title');
     await hover(trigger);
     expect(tooltip()?.textContent).toBe(FULL_TITLE);
+    await act(async () => { (trigger as HTMLButtonElement).click(); });
+    expect(onSelectRun).toHaveBeenCalledWith('proj-1', 't-1', 'r-1');
+  });
+});
+
+describe('direct task card title tooltip', () => {
+  it('shows the full task name on hover when the card title is actually truncated', async () => {
+    const { trigger } = await renderBoard('direct', task());
+    measureTitle(trigger, { truncated: true }, 'remote-task-title');
+    await hover(trigger);
+    expect(tooltip()?.textContent).toBe(FULL_TITLE);
+  });
+
+  it('keeps the full clickable terminal control as the trigger and preserves click-to-open-run', async () => {
+    const onSelectRun = vi.fn();
+    const { trigger } = await renderBoard(
+      'direct',
+      task({ id: 'c', status: 'completed', title: FULL_TITLE, projectId: 'proj-1', localTaskId: 't-1', runId: 'r-1' }),
+      onSelectRun,
+    );
+    expect(trigger.tagName).toBe('BUTTON');
     await act(async () => { (trigger as HTMLButtonElement).click(); });
     expect(onSelectRun).toHaveBeenCalledWith('proj-1', 't-1', 'r-1');
   });

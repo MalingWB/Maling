@@ -25,7 +25,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Page, PageHeader } from '@/components/PageScaffold';
-import { RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
+import { RemoteTaskBoard, hasActiveTask } from '@/components/conversation/RemoteTaskBoard';
 import { MulticaAddWorkspaceDialog } from '@/components/conversation/MulticaAddWorkspaceDialog';
 import { MulticaConnectDialog } from '@/components/conversation/MulticaConnectDialog';
 import { MulticaConnectionSettingsDialog } from '@/components/conversation/MulticaConnectionSettingsDialog';
@@ -34,12 +34,10 @@ import { useConversationComposerDraft } from '@/lib/conversation-composer-draft'
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { isRemoteTaskSource, REMOTE_TASK_SOURCES, remoteTaskSourceLabel, type RemoteTaskSource } from '@/lib/remote-sources';
 import {
-  cancelRemoteTask,
   getMulticaSettings,
+  getRemoteIssueBoard,
   getRemoteTaskRequirement,
-  getRemoteTasks,
   openExternalUrl,
-  reconcileRemoteTaskStatuses,
   removeMulticaWorkspace,
   removeRemoteCompletedTask,
   rerunRemoteTask,
@@ -51,8 +49,10 @@ import { displayAppError } from '@/i18n';
 import type {
   MulticaSettingsVm,
   MulticaWorkspaceRefVm,
-  RemoteConversationSidebarVm,
+  RemoteIssueBoardVm,
+  RemoteIssueVm,
   RemoteTaskVm,
+  RemoteWorkspaceBoardVm,
 } from '@/types';
 
 /**
@@ -61,34 +61,67 @@ import type {
  * `bug`/`general` 只在「全部」出现——三档贴合本次拆分场景（开发/测试两条主线），
  * 不为闭集枚举铺全量过滤 UI；后续需要再扩一档，成本为零。
  * 纯客户端过滤已加载列表（O(n)，无新请求）：multica 已确认无需 `?kind=` 服务端过滤。
+ * issue 卡看板化后按 `card.kind` 过滤（后端聚合：优先 active/queued task 的 kind）。
  * 瞬时 UI 状态（useState），不持久化（ui-interaction §7：不记忆临时业务输入）。
  */
 const ISSUE_KIND_FILTERS = ['all', 'dev', 'test'] as const;
 type IssueKindFilter = (typeof ISSUE_KIND_FILTERS)[number];
 
-/// 终态对账轮询周期（毫秒，multica 状态对账改造）：页面驱动——mount 即一轮 + 周期轮询，
-/// document 隐藏时跳过。30s 在「issue 状态及时性」与「无谓 batch 请求」间取衡（本地终态
-/// 历史有界 50，单批即达；后端单飞防叠发）。
-const REMOTE_TASK_RECONCILE_INTERVAL_MS = 30_000;
+/// 看板刷新周期（毫秒）：页面驱动——mount 即一轮 + 周期轮询（读命令内含 batch-status
+/// 现取 issue 状态），document 隐藏时跳过。30s 在「issue 状态及时性」与「无谓请求」间
+/// 取衡（数据规模有界：pending 小 + active 小 + 终态历史 50/workspace + 1 次 batch）。
+const REMOTE_TASK_REFRESH_INTERVAL_MS = 30_000;
 
-/// 纯函数：按类型过滤任务（接口层可单测）。`all` 原样返回；dev/test 仅保留该类型。
-/// 未知/缺失 kind 只在「全部」出现——旧 server 不发类型字段时所有任务都是 `null`，
-/// 此时选开发/测试会把任务**全部过滤掉**（四列皆空）。这是版本解耦下的既定行为（默认「全部」
-/// 故不影响用户），不是遗漏：类型过滤的前提就是拿到了类型字段。
-export function filterTasksByIssueKind(tasks: RemoteTaskVm[], filter: IssueKindFilter): RemoteTaskVm[] {
-  if (filter === 'all') return tasks;
-  return tasks.filter((task) => task.kind === filter);
+/// 空间无移出记录时的稳定空集引用（memo deps 不因每次渲染的新 Set 失稳）。
+const EMPTY_REMOVED_IDS: ReadonlySet<string> = new Set();
+
+/// 纯函数：按类型过滤 issue 卡（接口层可单测）。`all` 原样返回；dev/test 仅保留
+/// `card.kind` 匹配的卡。未知/缺失 kind 只在「全部」出现——旧 server 不发类型字段时
+/// 所有卡都是 `null`，此时选开发/测试会把卡**全部过滤掉**（6 列皆空）。这是版本解耦下的
+/// 既定行为（默认「全部」故不影响用户），不是遗漏：类型过滤的前提就是拿到了类型字段。
+export function filterCardsByIssueKind(cards: RemoteIssueVm[], filter: IssueKindFilter): RemoteIssueVm[] {
+  if (filter === 'all') return cards;
+  return cards.filter((card) => card.kind === filter);
 }
 
-/// 纯函数：按任务名过滤（任务多了之后的检索入口）——大小写不敏感子串匹配，query trim 后
-/// 为空 = 不过滤（原样引用返回，与 `filterTasksByIssueKind` 的 `all` 同约定）。
-/// 纯客户端过滤已加载列表（O(n·m)，n = 单工作空间任务数：pending 随 backlog 增长 + 终态
-/// 硬上限 50 + running 个位数；人频按键单次执行），无新请求。退化兜底：pending 行 title
-/// 缺失时后端已回退为 remote_task_id，退化标题仍可被搜索。导出供单测固化匹配语义。
-export function filterTasksByTitle(tasks: RemoteTaskVm[], query: string): RemoteTaskVm[] {
+/// 纯函数：按检索词过滤 issue 卡——大小写不敏感子串匹配 issue 标题 / issue key / 卡内
+/// 任一 task 标题（任务名仍可检索）。query trim 后为空 = 不过滤（原样引用返回，与
+/// `filterCardsByIssueKind` 的 `all` 同约定）。纯客户端过滤（O(n·m)，n = 卡数、m = 卡内
+/// task 数，均 small；人频按键单次执行），无新请求。导出供单测固化匹配语义。
+export function filterCardsBySearch(cards: RemoteIssueVm[], query: string): RemoteIssueVm[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) return tasks;
-  return tasks.filter((task) => task.title.toLowerCase().includes(needle));
+  if (!needle) return cards;
+  return cards.filter(
+    (card) =>
+      card.title.toLowerCase().includes(needle)
+      || (card.issueKey ?? '').toLowerCase().includes(needle)
+      || card.tasks.some((task) => task.title.toLowerCase().includes(needle)),
+  );
+}
+
+/// 纯函数：快照合并（设计 §3.5-4 同步失败保留语义）：新板到达时，本轮缺席（同步失败）
+/// 且**仍绑定**（`next.workspaces`，绑定集每轮从配置现读、恒新鲜）的 workspace 沿用上一轮
+/// 成功快照——不降级、不淘汰、不跳列；返回 retainedWorkspaceIds = 发生保留的空间 id 列表
+/// （提示「状态同步暂不可用」按选定空间消费，不做成全局标志）。已解绑/换址空间的旧板整表
+/// 退场：不复活、不标记保留——否则降级提示永远关不掉。断开连接（connected=false）时整表
+/// 替换（回连接入口，不保留旧板）。导出供单测固化合并不变量。
+export function mergeBoardSnapshot(
+  previous: RemoteIssueBoardVm | null,
+  next: RemoteIssueBoardVm,
+): { board: RemoteIssueBoardVm; retainedWorkspaceIds: string[] } {
+  if (!next.connected) {
+    return { board: next, retainedWorkspaceIds: [] };
+  }
+  const boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm> = { ...next.boardsByWorkspace };
+  const boundIds = new Set(next.workspaces.map((workspace) => workspace.id));
+  const retainedWorkspaceIds: string[] = [];
+  for (const [workspaceId, prevBoard] of Object.entries(previous?.boardsByWorkspace ?? {})) {
+    if (boundIds.has(workspaceId) && !boardsByWorkspace[workspaceId]) {
+      boardsByWorkspace[workspaceId] = prevBoard;
+      retainedWorkspaceIds.push(workspaceId);
+    }
+  }
+  return { board: { ...next, boardsByWorkspace }, retainedWorkspaceIds };
 }
 
 interface RemoteTaskManagementPageProps {
@@ -99,16 +132,18 @@ interface RemoteTaskManagementPageProps {
 }
 
 /**
- * 远程任务管理页（容器）--会话模式专用整页。
+ * 远程任务管理页（容器）——会话模式专用整页（issue 锚看板）。
  *
  * 页头与定时任务/运行模式管理页同构：`variant="integrated"` + icon + 标题，无 actions/副标题。
  * 来源/工作空间/账号/刷新等 multica 专属控件统一下沉到底部工具条，且仅在 `source === 'multica'`
- * 且已连接时渲染--工作空间与 PAT 账号都是 multica 专属概念，未来接入其他来源未必有；source 门控
+ * 且已连接时渲染——工作空间与 PAT 账号都是 multica 专属概念，未来接入其他来源未必有；source 门控
  * 让本页前向兼容（新来源只需在自己的 body 分支自绘控件，不污染 multica 路径）。
  *
- * 工作空间控件是 Popover picker：选定工作空间 + 内嵌「添加/移除工作空间」（移除走 AlertDialog 确认，
- * 对齐定时任务 delete 模式 + ui-interaction §1）。选定值持久化到 `active_workspace_id`
- * （`setActiveMulticaWorkspace`），默认 `lastActiveWorkspaceId`。
+ * 数据流（设计 §7.3）：`getRemoteIssueBoard()` 单次取数；30s tick、手动刷新、
+ * `remote-tasks-updated` 事件都走同一 single-flight 刷新（in-flight + pending 合并，
+ * generation 拒绝迟到响应）。成功快照经 `mergeBoardSnapshot` 整表合并；某 workspace
+ * 本轮同步失败 → 保留上一轮成功快照 + 「状态同步暂不可用」提示；冷启动即失败 →
+ * 错误 + 重试入口（不出半成品看板）。
  */
 export function RemoteTaskManagementPage({
   onSelectRun,
@@ -117,46 +152,42 @@ export function RemoteTaskManagementPage({
   const { t } = useTranslation();
   const readOnly = useReadOnlyExperience();
   const composerDraft = useConversationComposerDraft();
-  const [vm, setVm] = useState<RemoteConversationSidebarVm | null>(null);
+  const [vm, setVm] = useState<RemoteIssueBoardVm | null>(null);
   const [settingsVm, setSettingsVm] = useState<MulticaSettingsVm | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  // 本轮发生「同步失败保留快照」的空间 id 集合（设计 §3.5-4）：提示按选定空间派生
+  // （`syncDegraded`，见 effectiveWorkspaceId 之后），不做全局标志——他空间保留快照不该
+  // 把当前新鲜视图误标为「暂不可用」。整轮 fetch 失败时所有已知空间都算保留。
+  const [retainedWorkspaceIds, setRetainedWorkspaceIds] = useState<ReadonlySet<string>>(new Set());
   // 连接弹窗（M5-ay）：null=关闭；'connect'=连接按钮入口（纯确认后连接）；'settings'=设置
   // icon 入口（地址设置，只保存不连接）。两弹窗互斥单飞行（同一时刻至多一个连接流程）。
   const [connectionDialog, setConnectionDialog] = useState<'connect' | 'settings' | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [source, setSource] = useState<RemoteTaskSource>('multica');
   const [issueKindFilter, setIssueKindFilter] = useState<IssueKindFilter>('all');
-  // 任务名搜索（列表检索增强）：与类型筛选同层的纯客户端过滤，见 `filterTasksByTitle`。
+  // 卡片/任务检索：与类型筛选同层的纯客户端过滤，见 `filterCardsBySearch`。
   // 瞬时 UI 状态（useState），不持久化（ui-interaction §7：不记忆临时业务输入）。
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('');
   const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
   const [pendingRemoveWorkspace, setPendingRemoveWorkspace] = useState<MulticaWorkspaceRefVm | null>(null);
-  // 「移出列表」的任务 id（本页视图过滤层）：终态行（completed/failed）的唯一数据源是本地
-  // remote_completed_tasks 历史（服务端不回传终态），移出时已真删除本地条目（见
-  // handleRemoveTask）——此集合只为删除到下一次 fetch 之间提供即时移除；pending/running 行
-  // 每次从服务端/内存重建，视图过滤即全部语义（服务端删除后自然消失）。任何一次成功
-  // re-fetch 都清空此集合。瞬时 UI 状态，不持久化（ui-interaction §7）。
-  const [removedTaskIds, setRemovedTaskIds] = useState<ReadonlySet<string>>(new Set());
+  // 「移出列表」的视图隐藏层，按 workspace 分桶（issue id / direct task id）：全终态卡移出时
+  // 已真删除本地历史（见 handleRemoveCard）——此集合只为删除到下一次 fetch 之间提供即时移除；
+  // 含 active 卡与 pending/running 行每次从服务端/内存重建，视图过滤即全部语义。「刷新即恢复」
+  // 按空间生效：仅本轮出新鲜板的空间清空其隐藏集——保留旧快照的空间数据未更新，被移出的卡
+  // 不从旧快照复活（否则读作「移出不生效」）。瞬时 UI 状态，不持久化（ui-interaction §7）。
+  const [removedByWorkspace, setRemovedByWorkspace] = useState<Record<string, ReadonlySet<string>>>({});
   const mountRef = useRef(true);
-
-  const fetchTasks = useCallback(() => {
-    setError(null);
-    // 返回 promise 供手动刷新链接 refreshing 收尾（mount/event 调用忽略返回值）。
-    return getRemoteTasks()
-      .then((next) => {
-        if (mountRef.current) {
-          setVm(next);
-          // 新数据到达 = 一次「刷新」：视图级移出全部恢复（刷新即恢复语义）。
-          setRemovedTaskIds(new Set());
-        }
-      })
-      .catch((err) => { if (mountRef.current) setError(displayAppError(t, err)); })
-      .finally(() => { if (mountRef.current) setLoading(false); });
-  }, [t]);
+  // single-flight 刷新（设计 §7.3）：in-flight + pending 合并 + generation 拒绝迟到响应。
+  const refreshGenerationRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
+  const refreshPendingRef = useRef(false);
+  // 最新 vm 镜像（fetch 回调内读当前快照做合并，避免 setState 异步读到旧值）。
+  const vmRef = useRef<RemoteIssueBoardVm | null>(null);
+  vmRef.current = vm;
 
   const fetchSettings = useCallback(() => {
     return getMulticaSettings()
@@ -164,20 +195,69 @@ export function RemoteTaskManagementPage({
       .catch((err) => { if (mountRef.current) setError(displayAppError(t, err)); });
   }, [t]);
 
+  const fetchBoard = useCallback((generation: number) => {
+    return getRemoteIssueBoard()
+      .then((next) => {
+        // 迟到响应拒绝：generation 不匹配说明已有更新的刷新在途/完成（state §4 单调收敛）。
+        if (!mountRef.current || generation !== refreshGenerationRef.current) return;
+        const merged = mergeBoardSnapshot(vmRef.current, next);
+        setVm(merged.board);
+        setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
+        // 本轮出新鲜板的空间：视图级移出恢复（「刷新即恢复」按空间生效；保留快照的空间
+        // 数据未更新，隐藏集保留，被移出的卡不从旧快照复活）。
+        setRemovedByWorkspace((prev) => {
+          let changed = false;
+          const nextMap = { ...prev };
+          for (const workspaceId of Object.keys(next.boardsByWorkspace)) {
+            if (nextMap[workspaceId]) {
+              delete nextMap[workspaceId];
+              changed = true;
+            }
+          }
+          return changed ? nextMap : prev;
+        });
+      })
+      .catch((err) => {
+        if (!mountRef.current || generation !== refreshGenerationRef.current) return;
+        if (vmRef.current) {
+          // 已有成功快照：全部已知空间沿用快照（按保留语义提示，不弹错误、不清板）。
+          setRetainedWorkspaceIds(new Set(Object.keys(vmRef.current.boardsByWorkspace)));
+        } else {
+          // 冷启动即失败：不出半成品看板，显示错误 + 重试入口。
+          setError(displayAppError(t, err));
+        }
+      });
+  }, [t]);
+
+  /// single-flight 刷新：30s tick、手动刷新、事件刷新共用——同一时间至多 1 个在跑、
+  /// 至多 1 个待重跑；generation 自增使迟到响应作废。
   const refreshAll = useCallback((): Promise<void> => {
-    // 返回 Promise 供 useEventDrivenRefresh 做事件去重计时（in-flight + pending 合并）。
-    return Promise.all([fetchTasks(), fetchSettings()]).then(() => undefined);
-  }, [fetchTasks, fetchSettings]);
+    if (refreshInFlightRef.current) {
+      refreshPendingRef.current = true;
+      return Promise.resolve();
+    }
+    refreshInFlightRef.current = true;
+    const generation = ++refreshGenerationRef.current;
+    setError(null);
+    return Promise.all([fetchBoard(generation), fetchSettings()])
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        refreshInFlightRef.current = false;
+        if (mountRef.current) setLoading(false);
+        if (refreshPendingRef.current && mountRef.current) {
+          refreshPendingRef.current = false;
+          void refreshAll();
+        }
+      });
+  }, [fetchBoard, fetchSettings]);
 
   const handleManualRefresh = useCallback(() => {
     setRefreshing(true);
-    // 手动刷新附带一轮终态对账（静默——列表/设置错误照常回显，对账是增强路径失败不打扰；
-    // 后端有变更会 emit remote-tasks-updated，经事件通道再触发一次合并刷新）。
-    reconcileRemoteTaskStatuses().catch(() => undefined);
-    Promise.all([fetchTasks(), fetchSettings()]).finally(() => {
+    void refreshAll().finally(() => {
       if (mountRef.current) setRefreshing(false);
     });
-  }, [fetchTasks, fetchSettings]);
+  }, [refreshAll]);
 
   // mountRef 守卫卸载后的 setState（fetch 链异步 resolve 可能晚于 unmount）。
   useEffect(() => {
@@ -194,6 +274,21 @@ export function RemoteTaskManagementPage({
     { refreshOnMount: true },
   );
 
+  const connected = vm?.connected ?? false;
+  const workspaces = vm?.workspaces ?? [];
+  const hasWorkspaces = workspaces.length > 0;
+
+  // 30s 周期刷新（读命令内含 batch-status 现取 issue 状态，取代独立对账轮询）：与事件/手动
+  // 刷新共用 single-flight；document 隐藏时跳过（frontend-performance §5：不可见不刷新）。
+  useEffect(() => {
+    if (source !== 'multica' || !connected || !hasWorkspaces) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshAll();
+    }, REMOTE_TASK_REFRESH_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [source, connected, hasWorkspaces, refreshAll]);
+
   // 来源指针来自服务端 VM（`desktop_remote_task_source`，如 "multica"）：vm 到达后同步到本地选择器
   // 镜像 state。注册表外的值不进选择器（保持 UI 闭集），prefill 绑定仍以 vm.source 为准。
   const vmSource = vm?.source;
@@ -202,9 +297,6 @@ export function RemoteTaskManagementPage({
       setSource(vmSource);
     }
   }, [vmSource, source]);
-
-  const connected = vm?.connected ?? false;
-  const workspaces = vm?.workspaces ?? [];
 
   // 有效选定工作空间：用户选择优先；失效（被移除/未绑定）则回退 lastActive -> 首个。恒为合法 id 或 ''。
   // lastActive 也要校验是否仍存在于当前 workspaces，避免移除活跃空间后回退到已失效 id（state §4）。
@@ -220,37 +312,35 @@ export function RemoteTaskManagementPage({
     return workspaces[0].id;
   }, [workspaces, selectedWorkspaceId, vm?.lastActiveWorkspaceId]);
 
-  const hasWorkspaces = workspaces.length > 0;
-
-  // 终态对账轮询（multica 状态对账改造，页面驱动）：mount 即一轮 + 30s 周期，document 隐藏时
-  // 跳过（frontend-performance §5：不可见不刷新）。后端单飞（叠发触发整体退出）+ 静默降级
-  // （旧 server 404 / 网络失败返回 0），故前端 catch 后无事可做；有变更时后端 emit
-  // remote-tasks-updated → useEventDrivenRefresh 合并触发列表刷新（issue 状态标记与
-  // 「重新执行」入口随 re-fetch 到达）。
-  useEffect(() => {
-    if (source !== 'multica' || !connected || !hasWorkspaces) return;
-    const tick = () => {
-      if (document.visibilityState !== 'visible') return;
-      reconcileRemoteTaskStatuses().catch(() => undefined);
-    };
-    tick();
-    const timer = window.setInterval(tick, REMOTE_TASK_RECONCILE_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [source, connected, hasWorkspaces]);
-  const workspaceTasks = vm?.tasksByWorkspace[effectiveWorkspaceId] ?? [];
-  // 投影 = 类型过滤 ∩ 标题过滤 ∩ 未移出：三级都是纯客户端过滤，不触碰数据源。
-  const selectedTasks = useMemo(
-    () =>
-      filterTasksByTitle(filterTasksByIssueKind(workspaceTasks, issueKindFilter), searchQuery).filter(
-        (task) => !removedTaskIds.has(task.id),
-      ),
-    [workspaceTasks, issueKindFilter, searchQuery, removedTaskIds],
-  );
+  const workspaceBoard = vm?.boardsByWorkspace[effectiveWorkspaceId] ?? null;
+  // 选定空间从未成功同步（本轮缺席且无上一轮快照）→ 同步降级态（提示 + 重试）。
+  const boardMissing = connected && hasWorkspaces && vm !== null && !workspaceBoard;
+  // 「状态同步暂不可用」跟随选定空间（设计 §7.3「板面保留上一轮」）：本轮保留快照的正是
+  // 用户看着的板才提示；他空间保留不污染当前新鲜视图。切换空间即时重算（派生态）。
+  const syncDegraded = retainedWorkspaceIds.has(effectiveWorkspaceId);
+  const removedIds = removedByWorkspace[effectiveWorkspaceId] ?? EMPTY_REMOVED_IDS;
+  // 投影 = 类型过滤 ∩ 检索过滤 ∩ 未移出：三级都是纯客户端过滤，不触碰数据源。
+  const selectedIssues = useMemo(() => {
+    const cards = workspaceBoard?.issues ?? [];
+    return filterCardsBySearch(filterCardsByIssueKind(cards, issueKindFilter), searchQuery).filter(
+      (card) => !removedIds.has(card.issueId),
+    );
+  }, [workspaceBoard, issueKindFilter, searchQuery, removedIds]);
+  const selectedDirectTasks = useMemo(() => {
+    const tasks = workspaceBoard?.directTasks ?? [];
+    const needle = searchQuery.trim().toLowerCase();
+    return tasks.filter((task) => {
+      if (removedIds.has(task.id)) return false;
+      if (issueKindFilter !== 'all' && task.kind !== issueKindFilter) return false;
+      if (needle && !task.title.toLowerCase().includes(needle)) return false;
+      return true;
+    });
+  }, [workspaceBoard, issueKindFilter, searchQuery, removedIds]);
   const activeWorkspaceName = workspaces.find((w) => w.id === effectiveWorkspaceId)?.name ?? '';
 
   async function handlePrepareRemoteTask(task: RemoteTaskVm) {
     if (!task.workspaceId) return;
-    setBusyTaskId(task.id);
+    setBusyKey(task.id);
     setError(null);
     try {
       // claim-at-send 的只读取：拿到需求正文（pending 列表只有 thread_name，正文仅任务详情里有），
@@ -274,71 +364,80 @@ export function RemoteTaskManagementPage({
     } catch (err) {
       setError(displayAppError(t, err));
     } finally {
-      setBusyTaskId(null);
+      setBusyKey(null);
     }
   }
 
-  async function handleCancel(task: RemoteTaskVm) {
-    if (readOnly) return;
-    setBusyTaskId(task.id);
-    setError(null);
-    try {
-      await cancelRemoteTask(task.id);
-      fetchTasks();
-    } catch (err) {
-      setError(displayAppError(t, err));
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  // 重新执行（multica 任务重试改造）：rerun 202 后直接重取列表（server pending 单一事实源，
+  // 重新执行（multica 任务重试改造）：rerun 202 后直接重取看板（server pending 单一事实源，
   // 新任务按 id 天然去重，不做本地注入）。非 202/网络错误按错误码原样回显（可重试）；
-  // 400 的业务 message 已由后端透传进错误 params。
+  // 400 的业务 message 已由后端透传进错误 params。目标 = 卡内最新带本地链接的终态 task。
   async function handleRerun(task: RemoteTaskVm) {
     if (readOnly) return;
-    setBusyTaskId(task.id);
+    setBusyKey(task.id);
     setError(null);
     try {
       await rerunRemoteTask(task.id);
-      await fetchTasks();
+      await refreshAll();
     } catch (err) {
       setError(displayAppError(t, err));
     } finally {
-      setBusyTaskId(null);
+      setBusyKey(null);
     }
   }
 
-  // 行级「移出列表」，按行数据源分派：
-  // - 终态行（completed/failed）：唯一数据源是本地 remote_completed_tasks 历史——真删除
-  //   本地条目（后端命令），刷新不再「复活」；删除的是列表回看索引，不动本地会话本体。
-  // - pending/running 行：每次 re-fetch 从服务端/内存重建——纯视图过滤即全部语义
-  //   （服务端侧删除后自然消失），不调服务端。
-  async function handleRemoveTask(task: RemoteTaskVm) {
+  // issue 卡「移出列表」，按卡内构成分派（设计 §7.2 移出语义）：
+  // - 全终态卡：删除该 issue 下全部本地终态历史（真删除，刷新不复活）——逐条调
+  //   removeRemoteCompletedTask（幂等：他端完成的终态行本地无历史时不报错）。
+  // - 含 active task 卡（含 active+终态混合卡）：仅当前视图隐藏（刷新恢复）——本地终态
+  //   历史保留（回看/徽标不丢），卡随 active 行每次从服务端/内存重建，视图过滤即全部语义。
+  async function handleRemoveCard(card: RemoteIssueVm) {
+    if (readOnly) return;
+    if (hasActiveTask(card)) {
+      markRemovedFromView(effectiveWorkspaceId, card.issueId);
+      return;
+    }
+    setBusyKey(card.issueId);
+    setError(null);
+    try {
+      for (const task of card.tasks) {
+        await removeRemoteCompletedTask(task.id);
+      }
+      markRemovedFromView(effectiveWorkspaceId, card.issueId);
+    } catch (err) {
+      setError(displayAppError(t, err));
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  // 直接任务移出（原语义）：终态行真删除本地历史；active 行纯视图过滤。
+  async function handleRemoveDirectTask(task: RemoteTaskVm) {
     if (readOnly) return;
     const terminal = task.status === 'completed' || task.status === 'failed';
     if (terminal) {
-      setBusyTaskId(task.id);
+      setBusyKey(task.id);
       setError(null);
       try {
         await removeRemoteCompletedTask(task.id);
-        markRemovedFromView(task.id);
+        markRemovedFromView(effectiveWorkspaceId, task.id);
       } catch (err) {
         setError(displayAppError(t, err));
       } finally {
-        setBusyTaskId(null);
+        setBusyKey(null);
       }
       return;
     }
-    markRemovedFromView(task.id);
+    markRemovedFromView(effectiveWorkspaceId, task.id);
   }
 
-  function markRemovedFromView(taskId: string) {
-    setRemovedTaskIds((prev) => {
-      if (prev.has(taskId)) return prev;
-      const next = new Set(prev);
-      next.add(taskId);
-      return next;
+  function markRemovedFromView(workspaceId: string, id: string) {
+    if (!workspaceId) return;
+    setRemovedByWorkspace((prev) => {
+      const current = prev[workspaceId];
+      if (current?.has(id)) return prev;
+      const nextSet = new Set(current ?? []);
+      nextSet.add(id);
+      return { ...prev, [workspaceId]: nextSet };
     });
   }
 
@@ -346,6 +445,7 @@ export function RemoteTaskManagementPage({
     setSelectedWorkspaceId(id);
     if (readOnly) return;
     // 持久化活跃工作空间（best-effort；本地已即时切换，失败只回显错误，不回滚选择）。
+    // 工作空间切换不再额外请求：board 已含全部 workspace，选定空间只做投影（设计 §7.3）。
     try {
       await setActiveMulticaWorkspace(id);
     } catch (err) {
@@ -407,13 +507,185 @@ export function RemoteTaskManagementPage({
         }
       />
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-5 xl:p-6">
-        {source !== 'multica' ? null : loading ? (
-          <div className="flex items-center justify-center py-8">
+      {/*
+        顶部工具栏（内网初测上移）：工作空间管理（Popover picker，内嵌添加/移除）+ 类型过滤 +
+        搜索在左，账号 / 平台跳转 / 刷新在右——筛选控件一眼可见。固定在滚动区外，不随板面滚走。
+        来源（根选择器）在页头 actions；此处仅 multica 专属控件，受 source + 连接态门控。
+      */}
+      {source === 'multica' && connected && (
+        <div
+          data-testid="remote-board-toolbar"
+          className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border/60 bg-background/60 px-5 py-2.5 backdrop-blur xl:px-6"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 工作空间 Popover picker：board 已含全部 workspace，切换只做投影（无额外请求）；内嵌添加/移除工作空间 */}
+            {hasWorkspaces && (
+              <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" size="sm" className="max-w-[220px] gap-1.5">
+                    <Folders className="size-3.5 shrink-0" />
+                    <span className="truncate">{activeWorkspaceName}</span>
+                    <ChevronDown className="size-3 shrink-0 opacity-50" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="w-[260px] p-0">
+                  <div className="p-1">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full justify-start gap-1.5"
+                      disabled={readOnly}
+                      onClick={() => {
+                        setWorkspacePickerOpen(false);
+                        setAddWorkspaceOpen(true);
+                      }}
+                    >
+                      <Plus className="size-3.5" />
+                      {t('conversation.sidebar.remoteTasks.addWorkspace')}
+                    </Button>
+                  </div>
+                  <Separator />
+                  <div className="max-h-64 overflow-auto p-1">
+                    {workspaces.map((w) => (
+                      <div
+                        key={w.id}
+                        className={cn(
+                          'flex items-center gap-1 rounded-sm p-1',
+                          w.id === effectiveWorkspaceId && 'bg-accent text-accent-foreground',
+                        )}
+                      >
+                        <button
+                          type="button"
+                          data-testid={`ws-pick-${w.id}`}
+                          className="flex min-w-0 flex-1 items-center px-1 py-0.5 text-left text-sm"
+                          onClick={() => {
+                            void handleWorkspaceChange(w.id);
+                            setWorkspacePickerOpen(false);
+                          }}
+                        >
+                          <span className="truncate">{w.name}</span>
+                        </button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-6 shrink-0 hover:text-destructive"
+                          disabled={readOnly}
+                          data-testid={`ws-remove-${w.id}`}
+                          aria-label={t('remote.taskManagement.workspace.remove')}
+                          onClick={() => handleRemoveWorkspaceRequest(w.id)}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </PopoverContent>
+              </Popover>
+            )}
+
+            {/* 类型过滤（story dev/test 拆分）：纯客户端过滤已加载卡列表，瞬时状态不持久化。 */}
+            {hasWorkspaces && (
+              <Select value={issueKindFilter} onValueChange={(v) => setIssueKindFilter(v as IssueKindFilter)}>
+                <SelectTrigger size="sm" className="w-[120px]" aria-label={t('remote.taskManagement.issueKindFilter.label')}>
+                  <ListFilter className="size-3.5 shrink-0 text-muted-foreground" />
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  {ISSUE_KIND_FILTERS.map((value) => (
+                    <SelectItem key={value} value={value}>
+                      {t(`remote.taskManagement.issueKindFilter.${value}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            {/* 卡片/任务检索：纯客户端大小写不敏感子串过滤（issue 标题/key + 卡内 task 标题），瞬时状态不持久化。 */}
+            {hasWorkspaces && (
+              <div className="relative w-[180px]">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="h-8 pl-8"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder={t('remote.taskManagement.searchPlaceholder')}
+                  aria-label={t('remote.taskManagement.searchPlaceholder')}
+                  data-testid="task-search-input"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="ml-auto flex items-center gap-2">
+            {/* 账号标识（纯展示）：连接身份信息。不设切换账号/断开连接入口——用户只在首次连接，
+                后续无切换/断开场景（换账号/换地址走连接与地址设置弹窗即可覆盖）。 */}
+            <span className="flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground">
+              <User className="size-3.5 shrink-0" />
+              <span className="truncate">{accountLabel}</span>
+            </span>
+
+            {/* 快捷跳转 multica 平台（app_url = 平台 Web 前端地址，settings VM 已加载）：
+                工具栏已受 source === 'multica' 门控；地址未配置（null）时不渲染。 */}
+            {settingsVm?.multicaAppUrl && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-7"
+                    aria-label={t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+                    onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
+                  >
+                    <ExternalLink className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top" className="text-xs">
+                  {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+                </TooltipContent>
+              </Tooltip>
+            )}
+
+            {/* 手动刷新 */}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  disabled={refreshing}
+                  onClick={handleManualRefresh}
+                  aria-label={t('common.refresh')}
+                >
+                  <RotateCw className={cn('size-3.5', refreshing && 'animate-spin')} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="text-xs">{t('common.refresh')}</TooltipContent>
+            </Tooltip>
+          </div>
+        </div>
+      )}
+
+      {/* 穿模修复（内网三测反馈）：滚动容器不带顶部 padding——sticky 列头吸附在内容顶边、
+          裁剪在 padding box 顶边，容器 pt 会让卡片从列头上方穿出。顶部留白由吸顶 header
+          自带 pt 承担；下列非看板状态容器各自补回等量留白（pt-13/xl:pt-14 = 旧 pt + py-8）。 */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5 xl:px-6 xl:pb-6">
+        {source !== 'multica' ? null : loading && !vm ? (
+          <div className="flex items-center justify-center pt-13 pb-8 xl:pt-14">
             <Loader2 className="size-4 animate-spin text-muted-foreground" />
           </div>
+        ) : vm === null && error ? (
+          /* 冷启动即失败（设计 §3.5-4）：不出半成品看板，显示错误 + 重试入口。 */
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
+            <WifiOff className="size-5 text-muted-foreground" />
+            <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.syncUnavailable')}</p>
+            <p className="max-w-[420px] text-xs text-muted-foreground">{error}</p>
+            <Button size="sm" variant="outline" disabled={refreshing} onClick={handleManualRefresh}>
+              <RotateCw className={cn('mr-1.5 size-3.5', refreshing && 'animate-spin')} />
+              {t('common.retry')}
+            </Button>
+          </div>
         ) : !connected ? (
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <WifiOff className="size-5 text-muted-foreground" />
             <p className="text-sm font-medium text-sidebar-foreground">{t('conversation.sidebar.remoteTasks.emptyTitle', { source: sourceLabel })}</p>
             <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.emptyDescription', { source: sourceLabel })}</p>
@@ -441,182 +713,40 @@ export function RemoteTaskManagementPage({
           </div>
         ) : !hasWorkspaces ? (
           /* 未绑定任何工作空间 -> 引导添加（工作空间 picker 内亦可进添加弹窗） */
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.noWorkspacesBound')}</p>
             <Button size="sm" variant="outline" onClick={() => setAddWorkspaceOpen(true)}>
               {t('conversation.sidebar.remoteTasks.addWorkspace')}
             </Button>
           </div>
+        ) : boardMissing ? (
+          /* 选定空间本轮同步失败且无上一轮快照（冷启动部分失败）：提示 + 重试，不出空 6 列
+             （空列会被误读为「无 issue」，设计 §3.5-4 不出半成品看板）。 */
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
+            <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.syncUnavailable')}</p>
+            <Button size="sm" variant="outline" disabled={refreshing} onClick={handleManualRefresh}>
+              <RotateCw className={cn('mr-1.5 size-3.5', refreshing && 'animate-spin')} />
+              {t('common.retry')}
+            </Button>
+          </div>
         ) : (
+          // key：切换工作空间时重挂载，重置列内「加载更多」的分批呈现状态。
           <RemoteTaskBoard
-            tasks={selectedTasks}
-            busyTaskId={busyTaskId}
+            key={effectiveWorkspaceId}
+            issues={selectedIssues}
+            directTasks={selectedDirectTasks}
+            busyKey={busyKey}
+            syncDegraded={syncDegraded}
             onPrepare={(task) => void handlePrepareRemoteTask(task)}
-            onCancel={(task) => void handleCancel(task)}
-            onRerun={(task) => void handleRerun(task)}
-            onRemove={handleRemoveTask}
+            onRerun={(card, task) => void handleRerun(task)}
+            onRemoveCard={handleRemoveCard}
+            onRemoveDirectTask={handleRemoveDirectTask}
             onSelectRun={onSelectRun}
           />
         )}
 
-        {error && <p className="px-1 pt-2 text-xs text-destructive">{error}</p>}
+        {error && vm !== null && <p className="px-1 pt-2 text-xs text-destructive">{error}</p>}
       </div>
-
-      {/*
-        底部工具条：工作空间管理（Popover picker，内嵌添加/移除）+ 账号 + 刷新。
-        来源（根选择器）已上移到页头 actions；此处仅 multica 专属控件，受 source + 连接态门控。
-      */}
-      {source === 'multica' && connected && (
-        <footer className="shrink-0 border-t border-border/60 bg-background/60 px-5 py-3 backdrop-blur xl:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              {/* 工作空间 Popover picker：选定后只看该空间任务；内嵌添加/移除工作空间（选定值 = active workspace，持久化） */}
-              {hasWorkspaces && (
-                <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
-                  <PopoverTrigger asChild>
-                    <Button variant="outline" size="sm" className="max-w-[220px] gap-1.5">
-                      <Folders className="size-3.5 shrink-0" />
-                      <span className="truncate">{activeWorkspaceName}</span>
-                      <ChevronDown className="size-3 shrink-0 opacity-50" />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" className="w-[260px] p-0">
-                    <div className="p-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="w-full justify-start gap-1.5"
-                        disabled={readOnly}
-                        onClick={() => {
-                          setWorkspacePickerOpen(false);
-                          setAddWorkspaceOpen(true);
-                        }}
-                      >
-                        <Plus className="size-3.5" />
-                        {t('conversation.sidebar.remoteTasks.addWorkspace')}
-                      </Button>
-                    </div>
-                    <Separator />
-                    <div className="max-h-64 overflow-auto p-1">
-                      {workspaces.map((w) => (
-                        <div
-                          key={w.id}
-                          className={cn(
-                            'flex items-center gap-1 rounded-sm p-1',
-                            w.id === effectiveWorkspaceId && 'bg-accent text-accent-foreground',
-                          )}
-                        >
-                          <button
-                            type="button"
-                            data-testid={`ws-pick-${w.id}`}
-                            className="flex min-w-0 flex-1 items-center px-1 py-0.5 text-left text-sm"
-                            onClick={() => {
-                              void handleWorkspaceChange(w.id);
-                              setWorkspacePickerOpen(false);
-                            }}
-                          >
-                            <span className="truncate">{w.name}</span>
-                          </button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="size-6 shrink-0 hover:text-destructive"
-                            disabled={readOnly}
-                            data-testid={`ws-remove-${w.id}`}
-                            aria-label={t('remote.taskManagement.workspace.remove')}
-                            onClick={() => handleRemoveWorkspaceRequest(w.id)}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  </PopoverContent>
-                </Popover>
-              )}
-
-              {/* 类型过滤（story dev/test 拆分）：纯客户端过滤已加载列表，瞬时状态不持久化。 */}
-              {hasWorkspaces && (
-                <Select value={issueKindFilter} onValueChange={(v) => setIssueKindFilter(v as IssueKindFilter)}>
-                  <SelectTrigger size="sm" className="w-[120px]" aria-label={t('remote.taskManagement.issueKindFilter.label')}>
-                    <ListFilter className="size-3.5 shrink-0 text-muted-foreground" />
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align="start">
-                    {ISSUE_KIND_FILTERS.map((value) => (
-                      <SelectItem key={value} value={value}>
-                        {t(`remote.taskManagement.issueKindFilter.${value}`)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-
-              {/* 任务名搜索（列表检索增强）：纯客户端大小写不敏感子串过滤，瞬时状态不持久化。 */}
-              {hasWorkspaces && (
-                <div className="relative w-[180px]">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    className="h-8 pl-8"
-                    value={searchQuery}
-                    onChange={(event) => setSearchQuery(event.target.value)}
-                    placeholder={t('remote.taskManagement.searchPlaceholder')}
-                    aria-label={t('remote.taskManagement.searchPlaceholder')}
-                    data-testid="task-search-input"
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {/* 账号标识（纯展示）：连接身份信息。不设切换账号/断开连接入口——用户只在首次连接，
-                  后续无切换/断开场景（换账号/换地址走连接与地址设置弹窗即可覆盖）。 */}
-              <span className="flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground">
-                <User className="size-3.5 shrink-0" />
-                <span className="truncate">{accountLabel}</span>
-              </span>
-
-              {/* 快捷跳转 multica 平台（app_url = 平台 Web 前端地址，settings VM 已加载）：
-                  footer 已受 source === 'multica' 门控；地址未配置（null）时不渲染。 */}
-              {settingsVm?.multicaAppUrl && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-7"
-                      aria-label={t('remote.taskManagement.openPlatform', { source: sourceLabel })}
-                      onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
-                    >
-                      <ExternalLink className="size-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" className="text-xs">
-                    {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
-                  </TooltipContent>
-                </Tooltip>
-              )}
-
-              {/* 手动刷新 */}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="size-7"
-                    disabled={refreshing}
-                    onClick={handleManualRefresh}
-                    aria-label={t('common.refresh')}
-                  >
-                    <RotateCw className={cn('size-3.5', refreshing && 'animate-spin')} />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="top" className="text-xs">{t('common.refresh')}</TooltipContent>
-              </Tooltip>
-            </div>
-          </div>
-        </footer>
-      )}
 
       <MulticaAddWorkspaceDialog
         open={addWorkspaceOpen}
@@ -649,7 +779,7 @@ export function RemoteTaskManagementPage({
           <AlertDialogFooter>
             <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              className="bg-destructive text-destructive-foreground hover:bg-destructive-90"
               onClick={() => void handleConfirmRemove()}
             >
               {t('common.confirm')}

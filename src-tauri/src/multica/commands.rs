@@ -1,6 +1,7 @@
 //! multica 远程任务命令（开发设计 2.4 / 第 6 章表）。
 //!
-//! - [`get_remote_tasks`]：按 workspace 分组的远程 pending 列表 + 本地终态历史（`remote_completed_tasks`）。
+//! - [`get_remote_issue_board`]：看板读取（issue 锚）——三源 task 合并 + 一次 batch-status
+//!   现取 issue 状态 + 纯函数聚合为 issue 卡板（按 workspace 分组）。
 //! - [`get_remote_task_requirement`]：claim-at-send 只读取——拉任务详情 + 需求正文预填 composer、绑定 chip，
 //!   不改 server 状态（任务仍 queued）。删除 chip 即解绑回普通会话。
 //! - [`start_remote_conversation_run`]：发送预填好的远程任务——发送即事务边界：先 claim（pending→dispatched）
@@ -21,9 +22,8 @@ use crate::commands::{
     command_error, schedule_agent_command_catalog_refresh,
 };
 use crate::conversation_workspace::workspace_entry_for_project;
-use crate::multica::client::{
-    MULTICA_ISSUE_IN_PROGRESS_STATUS, MulticaClient, RemoteTask, TaskIssueStatus, WorkspaceInfo,
-};
+use crate::multica::board::build_issue_board;
+use crate::multica::client::{MulticaClient, RemoteTask, TaskIssueStatus, WorkspaceInfo};
 use crate::multica::config::{
     MulticaSettingsVm, get_daemon_id, get_pat, multica_base_url, multica_settings,
 };
@@ -34,7 +34,7 @@ use crate::multica::local_skills::{
 use crate::multica::state::{ActiveRemoteRun, SharedMulticaState, UpstreamPullDecision};
 use crate::multica::vm::{
     AttachmentFailure, MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillListItemVm,
-    MulticaUpstreamPullPendingVm, RemoteConversationSidebarVm, RemoteTaskVm,
+    MulticaUpstreamPullPendingVm, RemoteIssueBoardVm, RemoteTaskVm, RemoteWorkspaceBoardVm,
     remote_task_hidden_section,
 };
 use crate::remote::remote_task_source;
@@ -48,20 +48,26 @@ use crate::view_models_conversation::{
 /// 判定（不永久阻塞用户发送，不劣于无等待语义），下一轮重试自愈。
 const MULTICA_RESUME_STARTUP_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `batch-status` 单批 task_id 上限（server 侧硬上限，超出 400）——本地终态历史有界 50，
+/// `batch-status` 单批 task_id 上限（server 侧硬上限，超出 400）——issue-bound 任务三源
+/// 合并后跨 workspace 总数有界（active 在飞小 + pending 队列小 + 终态历史 50/workspace），
 /// 当前一批即够；常量锁定分片契约，历史上限调整后仍按 server 上限分批。
 const BATCH_STATUS_MAX_IDS: usize = 500;
 
-/// 远程任务列表（按 workspace 分组，对齐 `ConversationSidebarVm` 形状）。
+/// 远程任务看板（issue 锚，唯一消费方是远程任务管理页）。
 ///
-/// 数据源：远程 queued（`list_pending_tasks`，逐已注册 workspace）+ 本地终态历史
-/// （`remote_completed_tasks`，按 workspace 归组）。未连接（无 PAT）→ 空状态 sidebar
-/// （`connected=false`，前端展示连接入口，不报错、不另查 patSet）。
+/// 流程（设计 §5）：读本地 state（一次）→ 取 active_runs / runtime id（一次锁/workspace）→
+/// 逐 workspace 拉 pending（单 workspace 失败不阻断其他）→ 汇总 issue-bound task ids →
+/// 1 次 batch-status（≤500/批）→ 纯函数 [`build_issue_board`] 聚合。
+///
+/// 快照保留语义（设计 §3.5-4）：某 workspace 的 pending 失败、或 batch-status 整轮失败
+/// （旧服务端 404 / 网络）→ 该 workspace **不构建新板**（从 `boards_by_workspace` 缺席），
+/// 前端沿用上一轮成功快照并提示「状态同步暂不可用」；冷启动即失败时前端显示错误 + 重试。
+/// 未连接（无 PAT）→ 空板（`connected=false`，前端展示连接入口，不报错、不另查 patSet）。
 #[tauri::command]
-pub async fn get_remote_tasks(
+pub async fn get_remote_issue_board(
     state: State<'_, DesktopState>,
     shared: State<'_, SharedMulticaState>,
-) -> CommandResult<RemoteConversationSidebarVm> {
+) -> CommandResult<RemoteIssueBoardVm> {
     let context = state.context().map_err(command_error)?;
     let settings = multica_settings(&context.config);
     let workspaces = context.config.desktop_multica_workspaces.clone();
@@ -69,10 +75,10 @@ pub async fn get_remote_tasks(
 
     // 未连接 → 空状态（前端展示连接入口，开发设计 2.4）。
     if !settings.connected {
-        return Ok(RemoteConversationSidebarVm {
+        return Ok(RemoteIssueBoardVm {
             source: remote_task_source(&context.config),
             workspaces,
-            tasks_by_workspace: BTreeMap::new(),
+            boards_by_workspace: BTreeMap::new(),
             last_active_workspace_id,
             connected: false,
         });
@@ -82,9 +88,10 @@ pub async fn get_remote_tasks(
     let pat = get_pat(&context.config).unwrap_or_default();
     let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
 
-    // 本地终态历史（remote_completed_tasks，最新在前）：同一次 load_state 读取。读失败不阻断列表（仅记日志返回空）。
-    // 改动六：终态行不再进扁平全局「最近完成」桶，改为按 workspace_id 归入对应工作空间组。
-    let completed_by_workspace = match context.app().load_state() {
+    // 本地终态历史（remote_completed_tasks，最新在前）：同一次 load_state 读取。读失败按
+    // 「同步不完整」处理（终态历史是三源之一，缺失即不出半成品板）——失败轮所有 workspace
+    // 一律不建板（保守，下一轮自愈），不用空历史冒充「无终态」。
+    let (state_loaded, completed_by_workspace) = match context.app().load_state() {
         Ok(state_cfg) => {
             // 终态行按 workspace_id 分组。local_project_id 在 finalize 时从 ActiveRemoteRun 快照到
             // RemoteCompletedTask（绑定模型下沉到任务级），terminal 行据此做本地深链，无需再查工作区绑定。
@@ -95,22 +102,23 @@ pub async fn get_remote_tasks(
                     .or_default()
                     .push(RemoteTaskVm::from_completed(c, &c.local_project_id));
             }
-            by_ws
+            (true, by_ws)
         }
         Err(error) => {
-            warn!(%error, "multica load_state for completed failed");
-            BTreeMap::new()
+            warn!(%error, "multica load_state for completed failed (board not built this round)");
+            (false, BTreeMap::new())
         }
     };
 
-    // 远程任务（running + pending + 终态）按 workspace 分组：每个 workspace 单次取锁取在飞 running 行
-    // （active_runs，改动七）与 runtime_id，再按 runtime_id 拉 server pending，最后并入本地终态行
-    // （按 remote_task_id 去重：running > pending > terminal，避免同一任务同时显多个状态）。
-    // 终态行先经 rerun 血缘退场过滤（[`filter_rerun_retired_terminal`]，移动语义：有活跃排队
-    // 后继的源终态行不进响应）。
-    let mut tasks_by_workspace: BTreeMap<String, Vec<RemoteTaskVm>> = BTreeMap::new();
+    // 三源 task 合并（running > pending > terminal，按 remote_task_id 去重）逐 workspace 进行；
+    // pending 拉取失败的 workspace 标记 sync_ok=false（不建板），不阻断其他 workspace。
+    struct WorkspaceFetch {
+        tasks: Vec<RemoteTaskVm>,
+        sync_ok: bool,
+    }
+    let mut fetched: BTreeMap<String, WorkspaceFetch> = BTreeMap::new();
     for workspace in &workspaces {
-        // 单次取锁：在飞 running 行（active_runs，改动七：执行中任务不再从侧栏消失）+ workspace 的 runtime_id。
+        // 单次取锁：在飞 running 行（active_runs）+ workspace 的 runtime_id。
         let (running, runtime_id) = match shared.lock() {
             Ok(guard) => {
                 let running: Vec<RemoteTaskVm> = guard
@@ -124,23 +132,27 @@ pub async fn get_remote_tasks(
             }
             Err(_) => (Vec::new(), None),
         };
-        // pending 行：server 可领取队列（逐已注册 workspace；未注册 workspace 无 pending，仍有 running/终态）。
-        let pending: Vec<RemoteTaskVm> = match runtime_id {
+        // pending 行：server 可领取队列（逐已注册 workspace；未注册 workspace 无 pending，
+        // 仍有 running/终态——不视为同步失败）。
+        let (pending, pending_ok) = match runtime_id {
             Some(runtime_id) => match client.list_pending_tasks(&runtime_id).await {
-                Ok(tasks) => tasks
-                    .iter()
-                    .map(|task| RemoteTaskVm::from_pending(task, &workspace.id))
-                    .collect(),
+                Ok(tasks) => (
+                    tasks
+                        .iter()
+                        .map(|task| RemoteTaskVm::from_pending(task, &workspace.id))
+                        .collect(),
+                    true,
+                ),
                 Err(error) => {
                     warn!(
                         workspace = %workspace.id,
                         %error,
-                        "multica list_pending failed (skipped workspace)"
+                        "multica list_pending failed (board not built this round)"
                     );
-                    Vec::new()
+                    (Vec::new(), false)
                 }
             },
-            None => Vec::new(),
+            None => (Vec::new(), true),
         };
         let terminal = completed_by_workspace
             .get(&workspace.id)
@@ -154,19 +166,75 @@ pub async fn get_remote_tasks(
         // → 血缘集合为空 → 不过滤（失败安全，不误删显示）。
         record_observed_rerun_lineage(&shared, &pending);
         let terminal = filter_rerun_retired_terminal(&pending, terminal);
-        tasks_by_workspace.insert(
+        let merged = merge_workspace_tasks(running, pending, &terminal);
+        fetched.insert(
             workspace.id.clone(),
-            merge_workspace_tasks(running, pending, &terminal),
+            WorkspaceFetch {
+                tasks: merged,
+                sync_ok: pending_ok && state_loaded,
+            },
         );
     }
 
-    Ok(RemoteConversationSidebarVm {
+    // 汇总 issue-bound task ids（direct 任务不发送——缺席语义只对 issue-bound 成立，
+    // batch 也只为 issue 状态/展示字段而发）；只收集本轮 sync_ok 的 workspace。
+    let mut issue_bound_ids: Vec<String> = fetched
+        .values()
+        .filter(|f| f.sync_ok)
+        .flat_map(|f| f.tasks.iter())
+        .filter(|t| is_issue_bound(t))
+        .map(|t| t.id.clone())
+        .collect();
+    issue_bound_ids.sort();
+    issue_bound_ids.dedup();
+
+    // 1 次 batch-status（分块 ≤500/批）。任一块失败 → 本轮整体降级：所有含 issue-bound
+    // 任务的 workspace 不建板（设计 §3.5-4：不降级出半成品、不淘汰缺席行）。
+    let mut rows: Vec<TaskIssueStatus> = Vec::new();
+    let mut batch_ok = true;
+    for chunk in issue_bound_ids.chunks(BATCH_STATUS_MAX_IDS) {
+        match client.batch_task_statuses(chunk).await {
+            Ok(batch) => rows.extend(batch),
+            Err(error) => {
+                // 旧 server 无此端点（404）或网络失败：无 issue 状态可得，看板无法分列 → 整轮降级。
+                warn!(%error, "multica board: batch-status failed (retain last snapshot)");
+                batch_ok = false;
+                break;
+            }
+        }
+    }
+
+    // 逐 workspace 投影：sync 失败的 workspace 缺席（前端保留上一轮）；本轮无 issue-bound
+    // 任务的 workspace 不受 batch 失败影响（issues 恒空，仍可出 direct 区）。
+    let mut boards_by_workspace: BTreeMap<String, RemoteWorkspaceBoardVm> = BTreeMap::new();
+    for (workspace_id, fetch) in fetched {
+        if !fetch.sync_ok {
+            continue;
+        }
+        let has_issue_bound = fetch.tasks.iter().any(is_issue_bound);
+        if has_issue_bound && !batch_ok {
+            continue;
+        }
+        if let Some(board) = build_issue_board(&fetch.tasks, &rows, true) {
+            boards_by_workspace.insert(workspace_id, board);
+        }
+    }
+
+    Ok(RemoteIssueBoardVm {
         source: remote_task_source(&context.config),
         workspaces,
-        tasks_by_workspace,
+        boards_by_workspace,
         last_active_workspace_id,
         connected: true,
     })
+}
+
+/// issue-bound 判定（看板分组 + batch 汇总共用）：issue_ref 非空（纯空白视为 direct，脏数据防御）。
+fn is_issue_bound(task: &RemoteTaskVm) -> bool {
+    task.issue_ref
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
 }
 
 /// 合并某工作空间的 running / pending / 终态行（改动六 + 改动七，纯逻辑可单测）。
@@ -700,33 +768,6 @@ fn seed_dpms_story_memory(app: &App, project_id: &str, task_id: &str, story_id: 
     }
 }
 
-async fn mark_issue_in_progress(
-    client: &MulticaClient,
-    workspace_id: &str,
-    issue_id: Option<&str>,
-) {
-    if let Some(issue) = in_progress_target(issue_id) {
-        if let Err(e) = client
-            .update_issue_status(workspace_id, issue, MULTICA_ISSUE_IN_PROGRESS_STATUS)
-            .await
-        {
-            warn!(
-                issue = %issue,
-                %e,
-                "multica update_issue_status(in_progress) failed (task already started; ignored)"
-            );
-        }
-    }
-}
-
-/// 纯判定（无 I/O，可单测）：是否需要把 issue 流转到「进行中」，返回应推进的 issue id 引用。
-///
-/// None / 空 / 纯空白 → None（跳过：非 issue 来源任务，或脏数据，避免对 issue-less 任务发空 id 的
-/// `PUT /api/issues/`）。与 `bridge.rs` done 路径的 issue 过滤同构。
-fn in_progress_target(issue_id: Option<&str>) -> Option<&str> {
-    issue_id.filter(|s| !s.trim().is_empty())
-}
-
 /// 发送预填好的远程任务：claim-at-send（点发送才 claim+start）+ 复用本地会话创建链路 + multica 簿记
 /// （开发设计 2.5 / 2.8 / 4.3，接入方案 B2/C2/B4）。
 ///
@@ -1001,7 +1042,6 @@ pub async fn start_remote_conversation_run(
                     );
                     if action == StartFailureAction::Continue {
                         // start 实际成功（响应丢失）：续跑 run 正在执行、server running，一致 → 继续。
-                        mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
                         crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
                         return Ok(vm);
                     }
@@ -1041,8 +1081,8 @@ pub async fn start_remote_conversation_run(
                     crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
                     return Err(command_error(start_err.into()));
                 }
-                // start 成功 → 把关联 issue 流转到「进行中」（改动五：与完成时 done 对称）。
-                mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
+                // start 成功（issue 的 in_progress 由 Multica 服务端在 StartTask 内按交付判定写入，
+                // 码灵对 issue 状态零写入——看板 issue 化）。
                 // 通知侧栏刷新：active_runs 已登记，前端即时显示 running 行（改动七）。
                 crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
                 return Ok(vm);
@@ -1219,7 +1259,6 @@ pub async fn start_remote_conversation_run(
                 );
                 if action == StartFailureAction::Continue {
                     // start 实际成功（响应丢失）：本地 run 正在执行、server running，一致 → 继续。
-                    mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
                     crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
                     return Ok(created);
                 }
@@ -1258,8 +1297,8 @@ pub async fn start_remote_conversation_run(
                 crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
                 return Err(command_error(start_err.into()));
             }
-            // start 成功 → 把关联 issue 流转到「进行中」（改动五：与完成时 done 对称）。
-            mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
+            // start 成功（issue 的 in_progress 由 Multica 服务端在 StartTask 内按交付判定写入，
+            // 码灵对 issue 状态零写入——看板 issue 化）。
             // 通知侧栏刷新：active_runs 已登记，前端即时显示 running 行（改动七）。
             crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
             Ok(created)
@@ -1271,110 +1310,6 @@ pub async fn start_remote_conversation_run(
             Err(command_error(error))
         }
     }
-}
-
-/// 用户手动中断 multica 远程任务（前端看板 running 列「取消」按钮触发）。
-///
-/// 双通道收尾，缺一即致 running 孤儿（🔴 根因：webank 对 running 任务无逐任务 liveness，
-/// 码灵静默 drop 会让它永久卡 running）：
-/// 1. **远端终态上报**：`fail_task(reason=agent_error)` 把 remote running 任务终态化为 failed。
-///    bare `agent_error` 是**不可重试**（webank retryableReasons 不含），用户主动取消的任务不自动 requeue。
-///    best-effort：任务已被 sweeper/他端终态化时 fail 返回 4xx，吞掉即可（与 fail_after_run_start_failure
-///    同语义；失败不阻断本地收尾，本地 run 无论如何都要作废）。
-/// 2. **本地收尾**：`run_pause(ProcessInterrupted)` + 杀 ACP + 清 `active_runs`/`task_conversations`，
-///    cancelled task 不再断点续跑。bridge 对 RunPaused 不上报终态（Paused 盲区）——远端终态由通道 1 负责，
-///    本地 pause 事件不复用为远端上报，两通道职责分离。
-///
-/// 注：取消检测（remote 已 cancelled/failed/404，loop 命中）是**独立路径**，不经本命令；那里 remote 已
-/// terminal，无需 fail。本命令恒为「码灵侧 running 任务的主动取消」。
-#[tauri::command]
-pub async fn cancel_remote_task(
-    app_handle: AppHandle,
-    state: State<'_, DesktopState>,
-    shared: State<'_, SharedMulticaState>,
-    task_id: String,
-) -> CommandResult<()> {
-    let context = state.context().map_err(command_error)?;
-    // 反查在飞映射（remote_task_id → 本地 task/run + workspace）。
-    let run = shared
-        .lock()
-        .ok()
-        .and_then(|guard| guard.active_run(&task_id))
-        .ok_or(MulticaError::TaskNotFound)
-        .map_err(|e| command_error(e.into()))?;
-    // 解析 workspace 目录（任务级 local_project_id → workspace_path；绑定模型已下沉到任务级，
-    // 工作区不再绑本地目录，故从在飞 run 取 local_project_id 而非 workspace 绑定）。
-    let home_state = context.app().load_state().map_err(command_error)?;
-    let Some((workspace_path, _)) = workspace_entry_for_project(&home_state, &run.local_project_id)
-    else {
-        return Err(command_error(MulticaError::TaskNotFound.into()));
-    };
-    let workspace_app = state
-        .app()
-        .map_err(command_error)?
-        .with_repo_root(Utf8PathBuf::from(workspace_path), context.config.clone());
-
-    // 执行记录：取消是终态——先落 error 行并排空（3s 上限，取消要响应快），再上报远端 fail。
-    // 排空后 reporter 已摘除，teardown 杀 ACP 时产生的残余事件不会再上报。
-    crate::multica::transcript::report_error(
-        &app_handle,
-        &run.local_task_id,
-        &run.local_run_id,
-        "cancelled by user (manual cancel)",
-    );
-    crate::multica::transcript::finish_run(
-        &app_handle,
-        &run.local_task_id,
-        &run.local_run_id,
-        std::time::Duration::from_secs(3),
-    )
-    .await;
-
-    // 通道 1：远端终态上报（best-effort）。码灵主动取消的 running 任务须 fail 化，否则永久卡 running。
-    // bare agent_error 非重试——用户取消不应被 webank 自动 requeue。
-    if let (Some(base_url), Some(pat)) =
-        (multica_base_url(&context.config), get_pat(&context.config))
-    {
-        if let Ok(client) = MulticaClient::new(base_url, Some(pat)) {
-            if let Err(fail_err) = client
-                .fail_task(&task_id, "cancelled by user (manual cancel)", "agent_error")
-                .await
-            {
-                warn!(
-                    error = %fail_err,
-                    task_id = %task_id,
-                    "multica cancel: best-effort fail_task failed (task may already be terminal); proceeding with local teardown"
-                );
-            }
-        }
-    }
-    // M5-cl 建立取消路径回写；M5-cm 改走统一入口（自建 client）：取消也是 failed 终态——角色
-    // 可能在取消前已创建 DPMS 需求并写入记忆，链接事实照样要落。teardown 前执行（本地收尾后
-    // active_runs 即清，条件快照与 last_dpms_report 去重都依赖在飞映射）。
-    crate::multica::bridge::report_dpms_story_if_changed(&context, shared.inner(), &task_id, &run)
-        .await;
-
-    let local_task_id = run.local_task_id.clone();
-    let local_run_id = run.local_run_id.clone();
-    let remote = task_id.clone();
-    let shared_clone = shared.inner().clone();
-    let home_app = context.app();
-
-    tauri::async_runtime::spawn_blocking(move || {
-        // 通道 2：作废本地 run（Paused，bridge 不上报）+ 杀 ACP + 清 active_runs/task_conversations。
-        // 复用 bridge::teardown_active_run（取消检测 / 启动 reconcile 共用同一收尾）。
-        crate::multica::bridge::teardown_active_run(
-            &workspace_app,
-            &shared_clone,
-            &home_app,
-            &remote,
-            &local_task_id,
-            &local_run_id,
-        );
-    })
-    .await
-    .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
-    Ok(())
 }
 
 /// 移出终态行的「最近完成」历史条目（`remote_completed_tasks`，真删除）。
@@ -1499,88 +1434,7 @@ pub async fn list_upstream_pull_pendings(
     Ok(pendings)
 }
 
-// ===== 状态对账 + 任务重新执行（multica 任务重试改造）=====
-
-/// 终态任务 issue 状态对账（页面 mount / 30s 周期 / 手动刷新驱动）。
-///
-/// 收集本地终态历史（`remote_completed_tasks`，有界 50）全部 task id，按 server 上限
-/// （[`BATCH_STATUS_MAX_IDS`]）分批调 `batch-status`，把回执的 issue 状态分类/自定义名 diff 写回
-/// 历史条目；有变更才落盘 + 广播 `remote-tasks-updated`（前端 re-fetch 即见 issue 状态标记与
-/// 「重新执行」入口）。返回变更条数（0 = 无变化 / 无终态历史 / 未连接 / 单飞退出 / 本轮失败）。
-///
-/// **静默降级**：任何失败（旧 server 无端点 → 404、网络抖动、读盘失败）只 warn 返回 0——
-/// 对账是刷新路径的增强，失败不影响基础列表（下一次周期自然重试），不得弹错误打扰用户。
-#[tauri::command]
-pub async fn reconcile_remote_task_statuses(
-    state: State<'_, DesktopState>,
-    shared: State<'_, SharedMulticaState>,
-    app_handle: AppHandle,
-) -> CommandResult<u64> {
-    let context = state.context().map_err(command_error)?;
-    if !multica_settings(&context.config).connected {
-        return Ok(0);
-    }
-    // 对账单飞：在飞期间的后续触发（mount/周期/手动刷新叠合）整体退出，结果由在飞方广播。
-    // 锁中毒按放行处理——对账本身幂等（值 diff 后写），认领只是防重复扇出。
-    let claimed = shared
-        .lock()
-        .map(|mut guard| guard.begin_reconcile())
-        .unwrap_or(true);
-    if !claimed {
-        return Ok(0);
-    }
-    // 认领必须释放（成功/失败皆然）：主体包进 async 块，出口统一 end_reconcile。
-    let outcome = async {
-        let task_ids: Vec<String> = context
-            .app()
-            .load_state()
-            .map_err(command_error)?
-            .remote_completed_tasks
-            .iter()
-            .map(|c| c.remote_task_id.clone())
-            .collect();
-        if task_ids.is_empty() {
-            return Ok(0);
-        }
-        let base_url = multica_base_url(&context.config).unwrap_or_default();
-        let pat = get_pat(&context.config).unwrap_or_default();
-        let client =
-            MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-        let mut rows: Vec<TaskIssueStatus> = Vec::new();
-        for chunk in task_ids.chunks(BATCH_STATUS_MAX_IDS) {
-            match client.batch_task_statuses(chunk).await {
-                Ok(batch) => rows.extend(batch),
-                Err(MulticaError::TaskNotFound) => {
-                    // 旧 server 无此端点（404）→ 静默降级：无对账数据，前端不渲染新标记。
-                    warn!("multica reconcile: batch-status 404 (legacy server? skip round)");
-                    return Ok(0);
-                }
-                Err(error) => {
-                    warn!(%error, "multica reconcile: batch-status failed (skip round)");
-                    return Ok(0);
-                }
-            }
-        }
-        let changed = context
-            .app()
-            .with_state(|state_cfg| {
-                let changed =
-                    crate::multica::bridge::apply_reconciled_issue_status(state_cfg, &rows);
-                (changed > 0, changed as u64)
-            })
-            .map_err(command_error)?;
-        if changed > 0 {
-            crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-            info!(changed, "multica reconcile updated issue statuses");
-        }
-        Ok(changed)
-    }
-    .await;
-    if let Ok(mut guard) = shared.lock() {
-        guard.end_reconcile();
-    }
-    outcome
-}
+// ===== 任务重新执行（multica 任务重试改造）=====
 
 /// 重新执行终态任务（multica 任务重试改造，移动语义）。
 ///
@@ -2754,23 +2608,6 @@ mod tests {
     }
 
     #[test]
-    fn in_progress_status_constant_is_in_progress() {
-        // 锁定状态字符串（改动五）：与 server validIssueStatuses 的 in_progress 一致。
-        assert_eq!(MULTICA_ISSUE_IN_PROGRESS_STATUS, "in_progress");
-    }
-
-    #[test]
-    fn in_progress_target_skips_absent_or_blank_issue() {
-        // 非 issue 来源任务（issue_id=None）→ 跳过，不发空 id 的 PUT。
-        assert_eq!(in_progress_target(None), None);
-        // 空字符串 / 纯空白 → 跳过（脏数据兜底）。
-        assert_eq!(in_progress_target(Some("")), None);
-        assert_eq!(in_progress_target(Some("   ")), None);
-        // 合法 issue id → 返回该 id（应推进到 in_progress）。
-        assert_eq!(in_progress_target(Some("iss-42")), Some("iss-42"));
-    }
-
-    #[test]
     fn merge_workspace_tasks_orders_running_pending_terminal_with_dedup() {
         // 顺序：running（在跑）→ pending（可领取）→ terminal（历史）。
         let running = vec![task_vm("rt-1", "running")];
@@ -2854,8 +2691,6 @@ mod tests {
             kind: None,
             readiness: None,
             attachments: Vec::new(),
-            issue_status_category: None,
-            issue_status_name: None,
             rerun_of_task_id: None,
             dpms_link_pending: false,
         }

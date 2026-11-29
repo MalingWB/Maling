@@ -10,14 +10,16 @@
 //! - `loop_`（M2）：启动全量 register / 常驻 3s 心跳（连接后即持续）/ recover-orphans / 取消检测
 //! - `runtime_assets`（M5-cq）：角色共享通道 B 工单（list 盘点 / export 提取 / push-install 安装）
 //! - `state`（M2+）：运行期内存状态（runtime_id 映射、在飞任务映射）
-//! - `vm`（M3）：远程任务展示 VM（RemoteTaskVm / RemoteConversationSidebarVm）
-//! - `commands`（M3）：远程任务命令（get_remote_tasks / get_remote_task_requirement /
+//! - `vm`（M3）：远程任务展示 VM（RemoteTaskVm / RemoteIssueBoardVm——看板 issue 化）
+//! - `board`（M5-db）：看板 issue 投影纯函数（task 行 → issue 卡聚合 / 省略过滤 / 闭集校验）
+//! - `commands`（M3）：远程任务命令（get_remote_issue_board / get_remote_task_requirement /
 //!   start_remote_conversation_run）
 //! - `bridge`（M4）：lifecycle 事件转译 multica 终态（NodeCompleted 采 session pin /
 //!   RunCompleted 4 分支 complete/fail；订阅 `RuntimeLifecycleBus`）
 //! - `handoff`（issue 完成输出）：从最终 assistant 回复提取 `completion-output` 围栏块，
-//!   随 issue done 流转一次 PUT 上送（fail-open）
+//!   随 complete 同事务上送（fail-open）
 
+pub mod board;
 pub mod bridge;
 pub mod client;
 pub mod commands;

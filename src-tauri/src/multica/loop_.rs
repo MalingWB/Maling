@@ -230,7 +230,7 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
             }
             trace_stage("heartbeat", stage);
 
-            // ②.5 rerun 血缘退场排空（#4）：读路径（get_remote_tasks）观察到的血缘在此持久化
+            // ②.5 rerun 血缘退场排空（#4）：读路径（get_remote_issue_board）观察到的血缘在此持久化
             //     （读命令不写回，data-loading §5——维护写归心跳生命周期）。空集零开销（锁内
             //     判空即返回）；命中本地终态历史即真删除并广播，源行不再随后继离场回现。
             let stage = Instant::now();

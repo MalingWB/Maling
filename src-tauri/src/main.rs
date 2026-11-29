@@ -98,8 +98,9 @@ use commands_conversation::{
     get_conversation_run_summary_page, get_conversation_sidebar_bootstrap,
     get_conversation_task_page, get_conversation_task_summary, get_conversation_workspaces,
     get_scheduled_runtime_settings, get_scheduled_task, get_scheduled_task_diagnostics,
-    list_scheduled_execution_history, list_scheduled_tasks, materialize_conversation_attachments,
-    pin_conversation, preflight_conversation_execution_plan_save,
+    list_scheduled_execution_history, list_scheduled_tasks, mark_conversation_task_unread,
+    materialize_conversation_attachments, pin_conversation,
+    preflight_conversation_execution_plan_save,
     recover_conversation_execution_plan_operation, remove_conversation_workspace,
     reorder_pinned_conversations, rerun_conversation_task, run_scheduled_task_now,
     save_conversation_execution_plan, save_conversation_preference, save_conversation_run_mode,
@@ -113,11 +114,11 @@ use gold_band::observability::{init_tracing, touch_log_file_best_effort};
 use gold_band::storage::sqlite::init_search_index;
 use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
-    add_multica_workspace, cancel_remote_task, decide_upstream_pull, get_remote_task_requirement,
-    get_remote_tasks, list_remote_skills, list_server_multica_workspaces,
-    list_upstream_pull_pendings, pull_remote_skills, reconcile_remote_task_statuses,
-    recover_remote_work_dir_sessions, remove_multica_workspace, remove_remote_completed_task,
-    rerun_remote_task, set_active_multica_workspace, start_remote_conversation_run,
+    add_multica_workspace, decide_upstream_pull, get_remote_issue_board,
+    get_remote_task_requirement, list_remote_skills, list_server_multica_workspaces,
+    list_upstream_pull_pendings, pull_remote_skills, recover_remote_work_dir_sessions,
+    remove_multica_workspace, remove_remote_completed_task, rerun_remote_task,
+    set_active_multica_workspace, start_remote_conversation_run,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
 use image_actions::{copy_image_to_clipboard, save_image_as};
@@ -528,6 +529,7 @@ fn run() -> anyhow::Result<()> {
             copy_image_to_clipboard,
             save_image_as,
             acknowledge_conversation_terminal_result,
+            mark_conversation_task_unread,
             get_system_fonts,
             check_local_claude,
             get_agent_registry,
@@ -680,14 +682,12 @@ fn run() -> anyhow::Result<()> {
             disconnect_multica,
             cancel_multica_connect,
             save_multica_connection_address,
-            get_remote_tasks,
+            get_remote_issue_board,
             get_remote_task_requirement,
             start_remote_conversation_run,
-            cancel_remote_task,
             decide_upstream_pull,
             list_upstream_pull_pendings,
             remove_remote_completed_task,
-            reconcile_remote_task_statuses,
             rerun_remote_task,
             list_server_multica_workspaces,
             list_remote_skills,

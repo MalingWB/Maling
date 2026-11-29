@@ -743,8 +743,8 @@ export function cancelMulticaConnect() {
   return getRuntimeApi().cancelMulticaConnect();
 }
 
-export function getRemoteTasks() {
-  return getRuntimeApi().getRemoteTasks();
+export function getRemoteIssueBoard() {
+  return getRuntimeApi().getRemoteIssueBoard();
 }
 
 export function getRemoteTaskRequirement(taskId: string, workspaceId: string) {
@@ -759,16 +759,8 @@ export function startRemoteConversationRun(
   return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId);
 }
 
-export function cancelRemoteTask(taskId: string) {
-  return getRuntimeApi().cancelRemoteTask(taskId);
-}
-
 export function removeRemoteCompletedTask(remoteTaskId: string) {
   return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId);
-}
-
-export function reconcileRemoteTaskStatuses() {
-  return getRuntimeApi().reconcileRemoteTaskStatuses();
 }
 
 export function rerunRemoteTask(taskId: string) {
@@ -848,6 +840,10 @@ export function getConversationRunSummaryPage(projectId: string, taskId: string,
 
 export function acknowledgeConversationTerminalResult(projectId: string, taskId: string, eventId: string) {
   return getRuntimeApi().acknowledgeConversationTerminalResult(projectId, taskId, eventId);
+}
+
+export function markConversationTaskUnread(projectId: string, taskId: string) {
+  return getRuntimeApi().markConversationTaskUnread(projectId, taskId);
 }
 
 export function setAcpSessionConfigOption(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, optionId: string, optionValue: string | null, outerNodeId?: string | null, outerAttemptId?: string | null) {

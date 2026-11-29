@@ -1033,6 +1033,7 @@
     },
     "conversation": {
       "task-not-found": "找不到该会话。",
+      "unread-unavailable": "这条会话没有可标为未读的 AI 回复。",
       "session-superseded": "此会话已由 {{nodeId}} / {{attemptId}} 接续，请前往该 attempt 继续。",
       "task-running": "该会话仍在运行，请先停止后再删除。",
       "task-delete-failed": "删除会话失败：{{message}}",
@@ -3112,7 +3113,6 @@
         "emptyDescription": "连接后可在此查看并领取{{source}}需求。",
         "connectButton": "连接{{source}}",
         "connectionSettings": "连接地址设置",
-        "cancelTask": "取消任务",
         "executeTask": "执行",
         "removeTask": "移出列表",
         "removeTaskHint": "仅从码灵侧列表移除，刷新后恢复",
@@ -3139,6 +3139,7 @@
       },
       "keepResident": "常驻会话",
       "releaseResident": "解除常驻",
+      "markUnread": "标为未读",
       "keepResidentHint": "Agent 有定时任务等需要长时间运行的工作时，请开启常驻，避免会话空闲后被回收",
       "releaseResidentHint": "已常驻，空闲时不会被回收。点击解除常驻",
       "resident": "常驻会话"
@@ -3368,12 +3369,19 @@
         "hint": "该任务需创建 DPMS 系统需求并回传关联，回传完成后此标签自动消失"
       },
       "issueStatus": {
+        "backlog": "待办池",
         "todo": "待办",
-        "backlog": "待办池"
+        "in_progress": "进行中",
+        "blocked": "已阻塞",
+        "done": "已完成",
+        "cancelled": "已取消"
       },
       "column": {
-        "empty": "暂无任务"
+        "empty": "暂无需求",
+        "loadMore": "加载更多（剩 {{count}}）"
       },
+      "directTasks": "直接任务",
+      "syncUnavailable": "状态同步暂不可用",
       "account": {
         "connected": "已连接"
       },
