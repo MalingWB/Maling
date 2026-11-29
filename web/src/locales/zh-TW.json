@@ -3400,7 +3400,7 @@
         "backlog": "待辦池",
         "todo": "待辦",
         "in_progress": "進行中",
-        "blocked": "受阻",
+        "blocked": "已阻塞",
         "done": "已完成",
         "cancelled": "已取消"
       },

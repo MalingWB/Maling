@@ -665,14 +665,17 @@ export function RemoteTaskManagementPage({
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-5 xl:p-6">
+      {/* 穿模修复（内网三测反馈）：滚动容器不带顶部 padding——sticky 列头吸附在内容顶边、
+          裁剪在 padding box 顶边，容器 pt 会让卡片从列头上方穿出。顶部留白由吸顶 header
+          自带 pt 承担；下列非看板状态容器各自补回等量留白（pt-13/xl:pt-14 = 旧 pt + py-8）。 */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5 xl:px-6 xl:pb-6">
         {source !== 'multica' ? null : loading && !vm ? (
-          <div className="flex items-center justify-center py-8">
+          <div className="flex items-center justify-center pt-13 pb-8 xl:pt-14">
             <Loader2 className="size-4 animate-spin text-muted-foreground" />
           </div>
         ) : vm === null && error ? (
           /* 冷启动即失败（设计 §3.5-4）：不出半成品看板，显示错误 + 重试入口。 */
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <WifiOff className="size-5 text-muted-foreground" />
             <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.syncUnavailable')}</p>
             <p className="max-w-[420px] text-xs text-muted-foreground">{error}</p>
@@ -682,7 +685,7 @@ export function RemoteTaskManagementPage({
             </Button>
           </div>
         ) : !connected ? (
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <WifiOff className="size-5 text-muted-foreground" />
             <p className="text-sm font-medium text-sidebar-foreground">{t('conversation.sidebar.remoteTasks.emptyTitle', { source: sourceLabel })}</p>
             <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.emptyDescription', { source: sourceLabel })}</p>
@@ -710,7 +713,7 @@ export function RemoteTaskManagementPage({
           </div>
         ) : !hasWorkspaces ? (
           /* 未绑定任何工作空间 -> 引导添加（工作空间 picker 内亦可进添加弹窗） */
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.noWorkspacesBound')}</p>
             <Button size="sm" variant="outline" onClick={() => setAddWorkspaceOpen(true)}>
               {t('conversation.sidebar.remoteTasks.addWorkspace')}
@@ -719,7 +722,7 @@ export function RemoteTaskManagementPage({
         ) : boardMissing ? (
           /* 选定空间本轮同步失败且无上一轮快照（冷启动部分失败）：提示 + 重试，不出空 6 列
              （空列会被误读为「无 issue」，设计 §3.5-4 不出半成品看板）。 */
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.syncUnavailable')}</p>
             <Button size="sm" variant="outline" disabled={refreshing} onClick={handleManualRefresh}>
               <RotateCw className={cn('mr-1.5 size-3.5', refreshing && 'animate-spin')} />

@@ -532,6 +532,29 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(connectedContainer.querySelector('button[aria-label="common.refresh"]')).not.toBeNull();
   });
 
+  // 穿模修复（内网三测反馈）：sticky 列头吸附在滚动区内容顶边、滚动裁剪在 padding box
+  // 顶边——容器顶部 padding 会让卡片从列头上方穿出（只被遮一部分）。因此看板滚动容器
+  // 只保留横向与底部 padding，顶部留白由吸顶 header 自带 pt 承担（配套契约见
+  // remote-task-board 套件 sticky 用例）。
+  it('keeps the board scroll container free of top padding so sticky headers cover the full lane', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004],
+      lastActiveWorkspaceId: 'ws-004',
+      boardsByWorkspace: { 'ws-004': boardOf([]) },
+    }));
+    const { container } = await renderPage();
+    const scroller = container.querySelector('div.overflow-y-auto');
+    expect(scroller).not.toBeNull();
+    const cls = (scroller as HTMLElement).className;
+    expect(cls).toContain('px-5');
+    expect(cls).toContain('pb-5');
+    expect(cls).toContain('xl:px-6');
+    expect(cls).toContain('xl:pb-6');
+    // 整面 padding（含顶部）不得回潮——那是卡片可穿的泳道来源。
+    expect(cls.split(/\s+/)).not.toContain('p-5');
+    expect(cls.split(/\s+/)).not.toContain('xl:p-6');
+  });
+
   // 快捷跳转 multica 平台：顶部工具条（source==='multica' 门控）右侧组的 ExternalLink 按钮，
   // 点击用 settings VM 的 multicaAppUrl（平台 Web 前端地址）调 openExternalUrl。
   it('opens the multica platform (app_url) from the toolbar button when connected', async () => {

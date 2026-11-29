@@ -161,7 +161,7 @@ describe('bucketIssuesByCategory', () => {
   });
 });
 
-// 6 类 issue category → 看板词汇配色（待办池/已取消=灰、待办=蓝、进行中=黄、受阻=红、已完成=绿）。
+// 6 类 issue category → 看板词汇配色（待办池/已取消=灰、待办=蓝、进行中=黄、已阻塞=红、已完成=绿）。
 describe('issue category tone config', () => {
   it('maps every category to its board-vocabulary color', () => {
     expect(ISSUE_CATEGORY_TONE.backlog).toMatch(/muted/);
@@ -388,6 +388,10 @@ describe('RemoteTaskBoard render', () => {
 
   // 列头吸顶（内网初测反馈）：标题 + 数量行 sticky 在滚动区顶部，卡片从其下方滚过时被
   // 主题背景遮罩（真实滚动行为由浏览器实证；jsdom 固化类契约）。
+  // 穿模修复（内网三测反馈）：sticky 吸附在滚动区内容顶边、裁剪在 padding box 顶边——
+  // 容器顶部 padding 会形成卡片可穿的泳道。因此顶部留白由 header 自带 pt 承担
+  // （pt-6/xl:pt-7 = 24/28px，静态视觉与旧容器 p-5/xl:p-6 + py-1 一致），吸顶时
+  // 遮罩自滚动区 0px 满覆盖；配套契约见 page 套件「滚动容器无顶部 padding」。
   it('sticks every column header and the direct-zone header to the scroll top', async () => {
     const { container } = await renderBoard({
       issues: [issueCard({ statusCategory: 'todo', tasks: [task({ status: 'queued' })] })],
@@ -401,6 +405,9 @@ describe('RemoteTaskBoard render', () => {
       expect(header.className).toContain('top-0');
       expect(header.className).toContain('z-10');
       expect(header.className).toContain('bg-background');
+      // 遮罩带：header 自带顶部内边距（页面容器已去 pt，见 page 套件）。
+      expect(header.className).toContain('pt-6');
+      expect(header.className).toContain('xl:pt-7');
     }
   });
 

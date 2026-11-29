@@ -85,7 +85,7 @@ function CardTimeText({ value, testId }: { value: string; testId: string }) {
   );
 }
 
-/// issue category → 列头计数色调（看板词汇：待办池=灰、待办=蓝、进行中=黄、受阻=红、
+/// issue category → 列头计数色调（看板词汇：待办池=灰、待办=蓝、进行中=黄、已阻塞=红、
 /// 已完成=绿、已取消=灰）。结构化管理（杜绝硬编码）：每个 category 一个色调类，经 Badge
 /// className（twMerge 合并）应用。导出供单测固化「6 个 category 各有色调」这一接口层验收。
 export const ISSUE_CATEGORY_TONE: Record<BoardColumnCategory, string> = {
@@ -280,7 +280,7 @@ export function RemoteTaskBoard({
            不淘汰、不跳列；一行轻量提示，下一 tick 自动重试。 */
         <p
           data-testid="remote-board-sync-degraded"
-          className="shrink-0 rounded-md border border-dashed border-border/60 px-3 py-1.5 text-xs text-muted-foreground"
+          className="mt-5 shrink-0 rounded-md border border-dashed border-border/60 px-3 py-1.5 text-xs text-muted-foreground xl:mt-6"
         >
           {t('remote.taskManagement.syncUnavailable')}
         </p>
@@ -294,8 +294,10 @@ export function RemoteTaskBoard({
           return (
             <section key={category} className="flex min-h-0 min-w-0 flex-col gap-2">
               {/* 列头吸顶（内网初测反馈）：标题 + 数量行与工具条同为固定元素——sticky 在页面
-                  滚动区顶部，主题背景遮罩滚过的卡片；纯 CSS（合成器路径），无 JS 滚动监听。 */}
-              <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 py-1">
+                  滚动区顶部，主题背景遮罩滚过的卡片；纯 CSS（合成器路径），无 JS 滚动监听。
+                  穿模修复（内网三测反馈）：顶部留白由 header 自带 pt 承担（页面容器已去 pt），
+                  吸顶时遮罩自滚动区 0px 满覆盖，卡片无处可穿。 */}
+              <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 pt-6 pb-1 xl:pt-7">
                 <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
                   {t(`remote.taskManagement.issueStatus.${category}`)}
                 </h2>
@@ -353,8 +355,8 @@ export function RemoteTaskBoard({
         /* 直接任务区（设计 §7.2）：6 列下方独立分区，仅非空时展示——沿用 task 卡片动作
            （执行 / 移出 / 回看），无 issue 关联故无 rerun。 */
         <section className="flex shrink-0 flex-col gap-2">
-          {/* 与列头同款吸顶：滚到直接任务区时接棒固定（grid 区结束后才轮到本区，不与列头同屏碰撞）。 */}
-          <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 py-1">
+          {/* 与列头同款吸顶（含自带 pt，见列头注释）：滚到直接任务区时接棒固定（grid 区结束后才轮到本区，不与列头同屏碰撞）。 */}
+          <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 pt-6 pb-1 xl:pt-7">
             <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
               {t('remote.taskManagement.directTasks')}
             </h2>

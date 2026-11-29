@@ -3555,6 +3555,31 @@ pub struct RemoteIssueVm {
 
 ---
 
+### 12.102 改动一百：列头吸顶穿模修复 + 受阻列更名（M5-de，2026-11-29）
+
+**背景**：内网三测反馈 2 项：① 列头吸顶后卡片从列头上方穿出（行只遮住卡片一部分）；② 「受阻」列更名「已阻塞」。
+
+**根因（①，好设计实现细节缺陷）**：sticky 列头吸附在滚动区**内容顶边**（页面容器 `p-5 xl:p-6` 的 20/24px 顶边距之下），而滚动**裁剪**发生在 padding box 顶边（0px）——两界之间的 20/24px 泳道里滚过的卡片不被遮罩，从列头上方穿出。M5-dd 浏览器实证数据其实已含此事实（滚动后卡片 topDelta 为负、列头钉在 24px），当时验证截图恰好裁掉泳道，漏判。
+
+**决策与实现**：
+
+1. **顶部留白从滚动容器挪进吸顶 header 自身（修根因）**：页面滚动容器 `p-5 xl:p-6` → `px-5 pb-5 xl:px-6 xl:pb-6`（去 pt，泳道消除）；列头与直接任务区标题 `py-1` → `pt-6 pb-1 xl:pt-7`（自带 24/28px 顶部内边距 = 旧容器 pt + py-1，静态视觉逐像素一致：文字 28px、首卡 71px 均不变）；吸顶时遮罩自滚动区 0px 满覆盖。容器内 5 个非看板状态（loading / 冷启动错误 / 未连接 / 无工作空间 / 板缺失）`py-8` → `pt-13 pb-8 xl:pt-14` 补回等量留白；看板同步降级横幅补 `mt-5 xl:mt-6`。否决备选：header 负 margin 抵消容器 pt（sticky 约束语义下不可靠）、伪元素向上扩遮罩（补丁式）。
+2. **受阻 → 已阻塞**：zh-CN / zh-TW `remote.taskManagement.issueStatus.blocked` 改「已阻塞」（对齐 已完成/已取消 命名；其余 5 语言已是 Blocked / 차단됨 等同语义，不动）；代码注释与设计文档列名同步。
+
+**测试（先红后绿）**：2 个断言先行失败（其余 90 过）→ 实现后 board 47 + page 46 + i18n catalog **99/99 绿**、`tsc -p web/tsconfig.build.json` 零错误。用例：board sticky 契约补 `pt-6`/`xl:pt-7`（遮罩带归 header 自带）；page 新增「滚动容器无顶部 padding」契约（`px-5`/`pb-5`/`xl:px-6`/`xl:pb-6` 在场、整面 `p-5`/`xl:p-6` 不得回潮）。
+
+**验证结果（2026-11-29，浏览器实证，demo 深链 `#remote-tasks` + CDP，注入列高模拟多卡列）**：
+
+- 修复前复现：scrollTop 59 时首卡 topDelta 12 落在泳道（0..24px），`laneBleed=true`，裁剪放大截图可见「auto 受阻」残条穿出列头上方。
+- 修复后：容器 `padding-top:0`；列头钉在 0..52px 全程覆盖（scrollTop 59/300/700 一致），原复现点 `laneBleed=false` 且卡片被遮罩（`cardCoveredByHeader=true`）；带上方像素干净无残条；静态布局不变（文字 28px、首卡 71px）；列头显示「已阻塞」。
+- 验后已停 dev server、关 Chrome 并清理临时脚本、截图与 profile。
+
+**文件清单**：`web/src/pages/RemoteTaskManagementPage.tsx`（容器去 pt + 5 状态容器补留白）、`web/src/components/conversation/RemoteTaskBoard.tsx`（两处 header pt + 横幅 mt + 注释）、`web/src/locales/{zh-CN,zh-TW}.json`（已阻塞）、`marketing/demo/management.ts`（注释）、`web/tests/{remote-task-board,remote-task-management-page}.test.tsx`（契约 + 注释）、`docs/gold-band/产品设计文档/multica接入/issue状态一一对应-码灵侧设计.md`（§7.2 吸顶实现细节）、本条。
+
+**方案自评审**：过度设计——纯类调整与文案，无新增抽象/状态/依赖；否决了两条补丁式路径，从泳道根源（容器顶部 padding）消除。性能——仍是纯 CSS sticky 合成器路径，无 JS 监听；header 盒增高 24px 不影响布局算法与渲染范围。
+
+---
+
 ## 附录 A：CLAUDE.md 合规自检
 
 - ✅ 先定数据（2.2）→ 再定接口（2.8/第 7 章）→ 再补实现（2.3–2.7/第 4 章）

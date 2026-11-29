@@ -36,7 +36,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       kind: null, readiness: null, attachments: [], rerunOfTaskId: null, dpmsLinkPending: false }));
   }
   // 演示看板（issue 锚）：每条需求一格 issue 卡，task 状态映射到对应列（queued→待办、
-  // running→进行中、completed→已完成、failed→受阻）——展示层与真实 board 投影同构。
+  // running→进行中、completed→已完成、failed→已阻塞）——展示层与真实 board 投影同构。
   function issueBoard() {
     const categories = { queued: 'todo', running: 'in_progress', completed: 'done', failed: 'blocked' } as const;
     return {
