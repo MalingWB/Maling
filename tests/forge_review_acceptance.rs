@@ -16,6 +16,8 @@ mod material;
 mod roles;
 #[path = "support/forge_source_exchange.rs"]
 mod source_exchange;
+#[path = "support/forge_review_stage_identity.rs"]
+mod stage_identity;
 #[path = "support/forge_review_topology.rs"]
 mod topology;
 

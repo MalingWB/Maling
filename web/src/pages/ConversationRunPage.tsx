@@ -19,7 +19,7 @@ import { ConversationRunHeader } from '@/components/conversation/ConversationRun
 import { ConversationSessionSwitcher } from '@/components/conversation/ConversationSessionSwitcher';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
 import { confirmCloseConversationRunWorkspaceResource, ConversationRunWorkspaceResourcePanel } from '@/components/workspace/ConversationRunWorkspaceResourcePanel';
-import { conversationRunWorkspaceResourceKey, useRightWorkspace, type ConversationDirectoryWorkspaceEntry, type RightWorkspaceResource } from '@/components/workspace/right-workspace-context';
+import { conversationRunWorkspaceResourceKey, useRightWorkspace, type ConversationDirectoryWorkspaceEntry, type ConversationRunLocator, type RightWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import { canViewConversationRuntimeWorkflow, conversationSessionLeafForGraphNode } from '@/lib/conversation-runtime-workflow';
 import { conversationPageForSession } from '@/lib/conversation-navigation';
 import type { ConversationSessionLocator } from '@/lib/conversation-navigation';
@@ -91,8 +91,8 @@ interface ConversationRunPageProps {
   /// 铸造为工作流（入口 A）：携带本会话上下文预填 composer。带时间戳为
   /// 右键消息"从此处铸造"变体（截断其后上下文,§5.1）。
   onForgeWorkflow?: (session?: import('@/types').ForgeSourceSessionVm) => void;
-  /// 试运行任务创建后启动并导航到该会话（方案 §5.6）。
-  onForgeTrialSessionStarted?: (projectId: string, taskId: string) => void;
+  /// 试运行启动成功且原预览仍有效时导航到该运行。
+  onForgeTrialSessionStarted?: (locator: ConversationRunLocator) => void;
   /// 打开已保存的工作流查看（预览完成态的「查看工作流」）。
   onViewForgeWorkflow?: (templateId: string) => void;
   workflowTemplates?: WorkflowTemplateStore | null;
@@ -354,8 +354,8 @@ export function ConversationRunPage({
     await onNodeRetryRef.current?.(node);
   }, []);
 
-  const onForgeTrialSessionStartedStable = useCallback((projectId: string, taskId: string) => {
-    onForgeTrialSessionStartedRef.current?.(projectId, taskId);
+  const onForgeTrialSessionStartedStable = useCallback((locator: ConversationRunLocator) => {
+    onForgeTrialSessionStartedRef.current?.(locator);
   }, []);
   const onWorkflowTemplatesChangeStable = useCallback((store: WorkflowTemplateStore) => {
     onWorkflowTemplatesChangeRef.current?.(store);

@@ -1200,6 +1200,7 @@
       "role-definition-conflict": "阶段 {{stages}} 对「{{role}}」的职责定义不一致",
       "unavailable-role": "{{stage}}引用的角色「{{role}}」已不可用",
       "readonly-role": "阶段「{{stage}}」引用的角色「{{role}}」为只读",
+      "role-revision-conflict": "草稿无法覆盖角色「{{role}}」的当前版本。请从当前工作流新开会话，或将草稿另存为新工作流。",
       "target-unavailable": "原工作流已删除、被替换或无法继续修改。可以将草稿另存为新工作流。",
       "source-session-unavailable": "无法读取所选会话的消息。请重新打开源会话后重试。",
       "stale-message": "所选消息已更改。请回到源会话，重新选择起始消息。",

@@ -1200,6 +1200,7 @@
       "role-definition-conflict": "階段 {{stages}} 對「{{role}}」的職責定義不一致",
       "unavailable-role": "{{stage}} 參照的角色「{{role}}」已無法使用",
       "readonly-role": "階段「{{stage}}」參照的角色「{{role}}」為唯讀",
+      "role-revision-conflict": "草稿無法覆寫角色「{{role}}」的目前版本。請從目前的工作流程開啟新對話，或將草稿另存為新的工作流程。",
       "target-unavailable": "原工作流程已刪除、遭取代或無法繼續修改。你可以將草稿另存為新的工作流程。",
       "source-session-unavailable": "無法讀取所選對話的訊息。請重新開啟來源對話後再試一次。",
       "stale-message": "所選訊息已變更。請回到來源對話，重新選取起始訊息。",

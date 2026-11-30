@@ -85,7 +85,7 @@ impl App {
             !expected_uuid.is_empty() && task.uuid.as_deref() == Some(expected_uuid),
             ForgeTaskAccessError::InvalidLocator
         );
-        let mut draft = prepare_full_draft(spec, load_draft(&dir)?)?;
+        let mut draft = prepare_full_draft(spec, self.load_authoring_draft(&dir)?)?;
         self.checkpoint_forge_draft(&dir, &mut draft)?;
         Ok(draft.spec)
     }
@@ -206,7 +206,7 @@ impl App {
             .iter()
             .find(|t| t.id == template_id)
             .with_context(|| format!("workflow template `{template_id}` not found"))?;
-        let mut spec = crate::forge::project::from_dsl(
+        let (mut spec, roles) = crate::forge::project::from_dsl_with_role_baselines(
             &self.paths,
             self.config.desktop_language,
             &source.workflow,
@@ -214,7 +214,10 @@ impl App {
             "",
         )?;
         spec.workflows[0].id = crate::app::ids::next_workflow_id();
-        Ok((spec, source.into()))
+        Ok((
+            spec,
+            TemplateBinding::from(source).with_editable_roles(roles),
+        ))
     }
 
     /// Both the spec and its binding came from the same server-side template snapshot.
@@ -274,7 +277,7 @@ impl App {
         let dir = task_id.map(|id| self.forge_task_dir(id)).transpose()?;
         let base = dir
             .as_ref()
-            .map(|dir| load_draft(dir))
+            .map(|dir| self.load_authoring_draft(dir))
             .transpose()?
             .flatten();
         let mut draft = if let Some((workflow_id, name)) = copy {
@@ -323,27 +326,13 @@ impl App {
                 },
             }
         };
-        forge_baseline_payload(&draft.spec)?;
+        let mut projected_bytes = forge_baseline_payload(&draft.spec)?.len();
         let mut to_compile = draft.spec.clone();
         if let Some((id, _)) = copy {
             to_compile.workflows.retain(|w| w.id == id);
             to_compile.name = Some(to_compile.workflows[0].name.clone());
         }
-        let mut store = self.workflow_templates()?;
         let mut errors = Vec::new();
-        let mut target_ids = Vec::new();
-        for w in &to_compile.workflows {
-            // Save As always creates: even a healthy bound source must not be exempt
-            // from name uniqueness or become an update destination.
-            let target_id = if copy.is_some() {
-                None
-            } else {
-                self.resolve_forge_binding(&store, draft.targets.get(&w.id), &w.id)?
-                    .filter(|t| !t.is_built_in)
-                    .map(|t| t.id.clone())
-            };
-            target_ids.push(target_id);
-        }
         let compiled_list = match crate::forge::compiler::compile_reporting_all(&to_compile) {
             Ok(list) => list,
             Err(validation) => {
@@ -351,122 +340,201 @@ impl App {
                 Vec::new()
             }
         };
-        errors.extend(self.forge_preflight_errors(&to_compile, &target_ids, &store)?);
-        if !errors.is_empty() {
-            return self.forge_repair_outcome(&errors, repair_attempt);
+        // Lock order is always task → configuration. The whole role plan is checked
+        // against one live snapshot and consumed before any competing writer can enter.
+        let task_guard = task_id.map(|id| self.forge_write_lock(id)).transpose()?;
+        if let Some(dir) = &dir {
+            check_forge_revision(draft.spec.revision, load_draft(dir)?.as_ref())?;
         }
-        let mut saved = ForgeCompileSaved::default();
-        for ((w, mut compiled), target_id) in to_compile
-            .workflows
-            .iter()
-            .zip(compiled_list)
-            .zip(target_ids)
-        {
-            // No lock during parsing, DSL compilation, or model execution. Each local template
-            // commit has its own checkpoint: subsequent members must pass the task CAS again.
-            let _lock = task_id.map(|id| self.forge_write_lock(id)).transpose()?;
-            if let Some(dir) = &dir {
-                check_forge_revision(draft.spec.revision, load_draft(dir)?.as_ref())?;
-            }
-            // Verify the library snapshot before touching profiles, under the writer lock
-            // shared with template installation, deletion and ordinary template edits.
-            let (committed, dropped, template_id) =
-                crate::storage::configuration::with_configuration(
-                    &self.paths.user_gold_band_dir(),
-                    || {
-                        let mut store = store;
-                        crate::storage::configuration::verify_revision(
-                            &self.paths.workflow_templates_file(),
-                            &store.storage_revision,
-                        )?;
-                        let source = match self.resolve_forge_binding(
-                            &store,
-                            draft.targets.get(&w.id),
-                            &w.id,
-                        ) {
+        let mut recycle = Vec::new();
+        let outcome = crate::storage::configuration::with_configuration(
+            &self.paths.user_gold_band_dir(),
+            || {
+                // Read both libraries after acquiring the writer lock: a concurrent
+                // role-only commit must be compared with its specific role receipt,
+                // not rejected by an unrelated store-wide revision check.
+                let mut store = self.workflow_templates()?;
+                let mut target_ids = Vec::with_capacity(to_compile.workflows.len());
+                for w in &to_compile.workflows {
+                    let target = if copy.is_some() {
+                        None // Save As always creates, even for a healthy source.
+                    } else {
+                        self.resolve_forge_binding(&store, draft.targets.get(&w.id), &w.id)?
+                            .filter(|t| !t.is_built_in)
+                            .map(|t| t.id.clone())
+                    };
+                    target_ids.push(target);
+                }
+                let mut roles = RoleWritePlan::read(self, &to_compile)?;
+                errors.extend(self.forge_preflight_errors(
+                    &to_compile,
+                    &target_ids,
+                    &store,
+                    &roles,
+                )?);
+                if !errors.is_empty() {
+                    return self.forge_repair_outcome(&errors, repair_attempt);
+                }
+                // Only structurally valid proposals have a meaningful three-way comparison.
+                for (w, target_id) in to_compile.workflows.iter().zip(&target_ids) {
+                    let former = target_id
+                        .as_ref()
+                        .and_then(|id| store.templates.iter().find(|t| t.id == *id))
+                        .map(|t| t.name.as_str());
+                    roles.plan_workflow_edits(w, draft.targets.get(&w.id), former)?;
+                }
+                let mut members = Vec::with_capacity(compiled_list.len());
+                let mut revision = draft.spec.revision;
+                for ((w, mut compiled), target_id) in to_compile
+                    .workflows
+                    .iter()
+                    .zip(compiled_list)
+                    .zip(target_ids)
+                {
+                    let personas = prepare_pending_profiles(
+                        &self.paths,
+                        &mut compiled,
+                        &draft.spec.intent,
+                        &roles,
+                    )?;
+                    let mut projected = w.clone();
+                    let mut names = std::collections::BTreeMap::new();
+                    let mut receipts = std::collections::BTreeMap::new();
+                    for p in &personas {
+                        let name = p.persona(&w.name);
+                        if names
+                            .insert(name, &p.entry.id)
+                            .is_some_and(|id| *id != p.entry.id)
+                        {
+                            return Err(ForgeError::RoleRevisionConflict {
+                                workflow: w.id.clone(),
+                                role: name.into(),
+                            }
+                            .into());
+                        }
+                        if let Some((id, receipt)) =
+                            p.project(&mut projected, draft.targets.get(&w.id))
+                        {
+                            receipts.insert(id, receipt);
+                        }
+                    }
+                    if dir.is_some() {
+                        let next = revision
+                            .checked_add(1)
+                            .context("draft revision exhausted")?;
+                        // Only these two JSON fields change at this checkpoint. Account for
+                        // the whole draft, including untouched siblings, without reserializing them.
+                        projected_bytes = projected_bytes - serde_json::to_vec(w)?.len()
+                            + serde_json::to_vec(&projected)?.len()
+                            + next.to_string().len()
+                            - revision.to_string().len();
+                        if projected_bytes > FORGE_BASELINE_BYTE_BUDGET {
+                            return Err(ForgeError::BaselineTooLarge {
+                                bytes: projected_bytes,
+                                budget: FORGE_BASELINE_BYTE_BUDGET,
+                                workflows: draft.spec.workflows.len(),
+                            }
+                            .into());
+                        }
+                        revision = next;
+                    }
+                    members.push((projected, compiled, target_id, personas, receipts));
+                }
+                let mut saved = ForgeCompileSaved::default();
+                for (w, mut compiled, target_id, personas, receipts) in members {
+                    // A checkpoint per committed workflow preserves the existing retry contract.
+                    let source =
+                        match self.resolve_forge_binding(&store, draft.targets.get(&w.id), &w.id) {
                             // Recovery can use the archived draft, never the settings of a
                             // changed or replaced source. Ordinary updates still fail closed.
                             Err(ForgeError::TargetUnavailable { .. }) if copy.is_some() => None,
                             result => result?,
                         };
-                        if let Some(t) = source {
-                            compiled.workflow =
-                                crate::forge::project::write_back(&t.workflow, &compiled)?;
-                        }
-                        let ids = backfill_pending_profiles(
-                            &self.paths,
-                            self.config.desktop_language,
-                            &mut compiled,
-                            &draft.spec.intent,
-                            source.map(|s| s.name.as_str()),
+                    if let Some(t) = source {
+                        compiled.workflow =
+                            crate::forge::project::write_back(&t.workflow, &compiled)?;
+                    }
+                    // Existing per-member failures retain their checkpoint/retry semantics;
+                    // every version, identity and budget check has already passed for the batch.
+                    anyhow::ensure!(
+                        compiled
+                            .pending_profiles
+                            .iter()
+                            .all(|p| !p.name.trim().is_empty()),
+                        "custom role profile name cannot be empty"
+                    );
+                    for persona in personas {
+                        persona.commit(&self.paths, &mut roles)?;
+                    }
+                    let definition = compiled.workflow;
+                    let bindings = source.map(|t| t.model_bindings.clone()).unwrap_or_default();
+                    let (definition, bindings) =
+                        self.forge_authoring_for_save(definition, bindings)?;
+                    let (template_id, dropped) = if let Some(id) = target_id {
+                        let (updated, dropped) = self.update_workflow_template_in_store(
+                            store,
+                            &id,
+                            Some(&compiled.name),
+                            definition,
+                            bindings,
                         )?;
-                        let definition = compiled.workflow;
-                        let bindings = source.map(|t| t.model_bindings.clone()).unwrap_or_default();
-                        let (definition, bindings) =
-                            self.forge_authoring_for_save(definition, bindings)?;
-                        let (template_id, dropped) = if let Some(id) = target_id {
-                            let (updated, dropped) = self.update_workflow_template_in_store(
-                                store,
-                                &id,
-                                Some(&compiled.name),
-                                definition,
-                                bindings,
-                            )?;
-                            store = updated;
-                            saved.updated_count += 1;
-                            (id, dropped)
-                        } else {
-                            let (new_store, id) = self.save_workflow_template_with_source(
-                                compiled.name,
-                                definition,
-                                bindings,
-                                crate::app::TemplateSource::Forged,
-                            )?;
-                            store = new_store;
-                            saved.created_count += 1;
-                            (id, Vec::new())
-                        };
-                        if let Some(dir) = &dir {
-                            let target = draft
-                                .spec
-                                .workflows
-                                .iter_mut()
-                                .find(|item| item.id == w.id)
-                                .expect("compiled archived workflow");
-                            for (stage, id, charter) in ids {
-                                target.stages[stage].profile_id = Some(id);
-                                target.stages[stage].role_definition = charter;
-                            }
-                            let template = store
-                                .templates
-                                .iter()
-                                .find(|t| t.id == template_id)
-                                .expect("just saved");
-                            draft.targets.insert(w.id.clone(), template.into());
-                            // Authoring size was checked before publishing. Never reject the
-                            // binding receipt of an already committed template on that basis.
-                            checkpoint(dir, &mut draft)?;
-                            self.project_committed_forge_title(dir, &draft.spec)?;
-                        }
-                        Ok((store, dropped, template_id))
-                    },
-                )?;
-            store = committed;
-            drop(_lock);
-            self.recycle_forged_profiles(dropped)?;
-            if saved.trial.is_none() {
-                // Derive disclosure from the commit result, never a later library read.
-                let template = store
-                    .templates
-                    .iter()
-                    .find(|t| t.id == template_id)
-                    .expect("just saved");
-                saved.trial = Some(self.prepare_forge_trial(template)?.0);
-            }
-            saved.template_ids.push(template_id);
-        }
-        saved.spec = dir.map(|_| draft.spec);
-        Ok(ForgeCompileOutcome::Saved(saved))
+                        store = updated;
+                        saved.updated_count += 1;
+                        (id, dropped)
+                    } else {
+                        let (new_store, id) = self.save_workflow_template_with_source(
+                            compiled.name,
+                            definition,
+                            bindings,
+                            crate::app::TemplateSource::Forged,
+                        )?;
+                        store = new_store;
+                        saved.created_count += 1;
+                        (id, Vec::new())
+                    };
+                    if let Some(dir) = &dir {
+                        let target = draft
+                            .spec
+                            .workflows
+                            .iter_mut()
+                            .find(|item| item.id == w.id)
+                            .expect("compiled archived workflow");
+                        let workflow_id = w.id.clone();
+                        *target = w;
+                        let template = store
+                            .templates
+                            .iter()
+                            .find(|t| t.id == template_id)
+                            .expect("just saved");
+                        draft.targets.insert(
+                            workflow_id,
+                            TemplateBinding::from(template).with_editable_roles(receipts),
+                        );
+                        // Authoring size was checked before publishing. Never reject the
+                        // binding receipt of an already committed template on that basis.
+                        checkpoint(dir, &mut draft)?;
+                        self.project_committed_forge_title(dir, &draft.spec)?;
+                    }
+                    recycle.extend(dropped);
+                    if saved.trial.is_none() {
+                        // Derive disclosure from the commit result, never a later library read.
+                        let template = store
+                            .templates
+                            .iter()
+                            .find(|t| t.id == template_id)
+                            .expect("just saved");
+                        saved.trial = Some(self.prepare_forge_trial(template)?.0);
+                    }
+                    saved.template_ids.push(template_id);
+                }
+                saved.spec = dir.map(|_| draft.spec);
+                Ok(ForgeCompileOutcome::Saved(saved))
+            },
+        );
+        drop(task_guard);
+        // Usage checks can traverse task/run stores; never hold the batch lock for them.
+        self.recycle_forged_profiles(recycle)?;
+        outcome
     }
 
     /// 落库前的核对（要读角色库与模板库，所以不放在纯函数的 Spec 校验里）：
@@ -478,15 +546,9 @@ impl App {
         spec: &ForgeSpec,
         target_ids: &[Option<String>],
         store: &crate::app::WorkflowTemplateStore,
+        roles: &RoleWritePlan,
     ) -> Result<Vec<ForgeError>> {
-        let language = self.config.desktop_language;
         let mut errors = Vec::new();
-        enum Binding {
-            Editable,
-            ReadOnly(String),
-            Missing,
-        }
-        let mut bindings = std::collections::BTreeMap::new();
         let mut proposed_names = std::collections::BTreeSet::new();
         for (index, workflow) in spec.workflows.iter().enumerate() {
             let name = if spec.workflows.len() == 1 {
@@ -509,40 +571,26 @@ impl App {
                 else {
                     continue;
                 };
-                if !bindings.contains_key(profile_id) {
-                    let binding = match crate::app::profiles::find_profile_by_id(
-                        &self.paths,
-                        profile_id,
-                        language,
-                    )? {
-                        None => Binding::Missing,
-                        Some(entry) if entry.is_built_in || !entry.forged => {
-                            Binding::ReadOnly(entry.name)
-                        }
-                        Some(_) => Binding::Editable,
-                    };
-                    bindings.insert(profile_id.to_string(), binding);
-                }
                 let stage_id = || {
                     stage
                         .id
                         .clone()
                         .unwrap_or_else(|| format!("#{}", position + 1))
                 };
-                match &bindings[profile_id] {
-                    Binding::Missing => errors.push(ForgeError::UnavailableRole {
+                match roles.live.get(profile_id) {
+                    None => errors.push(ForgeError::UnavailableRole {
                         stage: stage_id(),
                         role: persona.into(),
                     }),
-                    Binding::ReadOnly(name)
-                        if name.trim() != persona || stage.role_definition.is_some() =>
-                    {
-                        errors.push(ForgeError::ReadonlyRole {
-                            stage: stage_id(),
-                            role: name.clone(),
-                        });
+                    Some(entry) if entry.is_built_in || !entry.forged => {
+                        if stage.role_definition.is_some() {
+                            errors.push(ForgeError::ReadonlyRole {
+                                stage: stage_id(),
+                                role: entry.name.clone(),
+                            });
+                        }
                     }
-                    _ => {}
+                    Some(_) => {}
                 }
             }
         }
@@ -665,6 +713,52 @@ impl App {
         Ok((task_dir, task))
     }
 
+    /// Older bindings did not record which worker IDs belong to the published definition.
+    /// Recover only from the exact authoring snapshot, never from names or the submitted spec.
+    fn load_authoring_draft(&self, dir: &camino::Utf8Path) -> Result<Option<ForgeDraft>> {
+        let Some(mut draft) = load_draft(dir)? else {
+            return Ok(None);
+        };
+        if draft.targets.values().any(|b| {
+            matches!(
+                b,
+                TemplateBinding::Bound {
+                    bound_stage_ids: None,
+                    ..
+                }
+            )
+        }) {
+            let store = self.workflow_templates()?;
+            for (id, binding) in &mut draft.targets {
+                if matches!(
+                    binding,
+                    TemplateBinding::Bound {
+                        bound_stage_ids: None,
+                        ..
+                    }
+                ) {
+                    let proven_ids = self
+                        .resolve_forge_binding(&store, Some(binding), id)
+                        .ok()
+                        .flatten()
+                        .map(crate::forge::archive::template_worker_ids);
+                    if let (
+                        Some(ids),
+                        TemplateBinding::Bound {
+                            bound_stage_ids, ..
+                        },
+                    ) = (proven_ids, &mut *binding)
+                    {
+                        *bound_stage_ids = Some(ids);
+                    } else {
+                        *binding = TemplateBinding::Unverified;
+                    }
+                }
+            }
+        }
+        Ok(Some(draft))
+    }
+
     fn resolve_forge_binding<'a>(
         &self,
         store: &'a crate::app::WorkflowTemplateStore,
@@ -681,6 +775,7 @@ impl App {
             template_id,
             instance_id,
             authoring_etag: Some(expected),
+            ..
         } = binding
         else {
             return Err(unavailable());
@@ -850,11 +945,13 @@ impl App {
             attempt_id,
             prompt_id,
         );
-        let mut draft = load_draft(&dir)?.unwrap_or_else(|| ForgeDraft {
-            spec: initial_forge_spec_baseline(),
-            targets: Default::default(),
-            settled_turns: Default::default(),
-        });
+        let mut draft = self
+            .load_authoring_draft(&dir)?
+            .unwrap_or_else(|| ForgeDraft {
+                spec: initial_forge_spec_baseline(),
+                targets: Default::default(),
+                settled_turns: Default::default(),
+            });
         if draft.settled_turns.contains(&turn_key) {
             self.project_committed_forge_title(&dir, &draft.spec)?;
             return Ok(Some(draft.spec));
@@ -867,7 +964,9 @@ impl App {
         };
         let delta = crate::forge::interview::SpecDelta::parse(&delta_json)
             .map_err(|error| anyhow::anyhow!("{}", error.to_string()))?;
-        draft.spec = crate::forge::interview::merge_delta(&draft.spec, &delta)?;
+        let mut next = crate::forge::interview::merge_delta(&draft.spec, &delta)?;
+        assign_draft_stage_ids(&mut next, Some(&draft))?;
+        draft.spec = next;
         for id in &delta.removed_workflow_ids {
             draft.targets.remove(id);
         }
@@ -876,7 +975,6 @@ impl App {
                 workflow.id = crate::app::ids::next_workflow_id();
             }
         }
-        crate::forge::interview::assign_stage_ids(&mut draft.spec);
         draft.settled_turns.insert(turn_key);
         self.checkpoint_forge_draft(&dir, &mut draft)?;
         Ok(Some(draft.spec))
@@ -1249,6 +1347,55 @@ fn settled_turn_key(
     .to_string()
 }
 
+/// Explicit IDs update surviving workers. A deleted published worker no longer grants
+/// its execution slot to a new stage, even while the template still contains that worker.
+fn assign_draft_stage_ids(next: &mut ForgeSpec, baseline: Option<&ForgeDraft>) -> Result<()> {
+    let Some(draft) = baseline else {
+        crate::forge::interview::assign_stage_ids(next);
+        return Ok(());
+    };
+    // A live ID belongs to exactly one workflow. An ID still present only in the
+    // published definition is reserved, but has no live owner that can submit it.
+    let mut owners = std::collections::BTreeMap::new();
+    for w in &draft.spec.workflows {
+        for id in w.stages.iter().filter_map(|s| s.id.as_deref()) {
+            owners.insert(id, Some(w.id.as_str()));
+        }
+        if let Some(TemplateBinding::Bound {
+            bound_stage_ids: Some(published),
+            ..
+        }) = draft.targets.get(&w.id)
+        {
+            for id in published {
+                owners.entry(id.as_str()).or_insert(None);
+            }
+        }
+    }
+    for w in &next.workflows {
+        for id in w.stages.iter().filter_map(|s| s.id.as_deref()) {
+            if owners
+                .get(id)
+                .is_some_and(|owner| *owner != Some(w.id.as_str()))
+            {
+                return Err(ForgeError::InvalidSpec {
+                    detail: format!("stage ID is not owned by this workflow: {id}"),
+                }
+                .into());
+            }
+        }
+    }
+    let group_ids = draft
+        .spec
+        .workflows
+        .iter()
+        .flat_map(|w| w.parallel_groups.iter().map(|g| g.id.as_str()));
+    crate::forge::interview::assign_stage_ids_avoiding(
+        next,
+        owners.keys().copied().chain(group_ids),
+    );
+    Ok(())
+}
+
 fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Result<ForgeDraft> {
     check_forge_revision(submitted.revision, baseline.as_ref())?;
     let mut spec = submitted.clone();
@@ -1294,7 +1441,7 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
         w.validate_groups()?;
         crate::forge::interview::reconcile_workflow_authority(previous, w)?;
     }
-    crate::forge::interview::assign_stage_ids(&mut spec);
+    assign_draft_stage_ids(&mut spec, baseline.as_ref())?;
     let mut targets = baseline
         .as_ref()
         .map(|b| b.targets.clone())
@@ -1717,31 +1864,182 @@ fn with_default_agent_bindings(
     bindings
 }
 
-/// custom 角色的落库与节点引用回填（对话反哺的落点），对一条工作流的编译产物逐个处理。
-///
-/// 编译器为 custom stage 置占位 profile（`<node_id>-profile`，无法通过保存链路的
-/// profile 解析）。角色以名字为身份（Spec 层已校验同名 stage 的 profileId 与职责正文
-/// 一致），落库时按名字归组：
-/// - 同名的 stage 共用一个角色：Spec 里已回填的 profileId 是这一组的锚点，还没回填的
-///   stage 归入同一个角色，首次编译时整组只新建一次；
-/// - `profileId` 指向内置角色的，是只读引用：节点直接引用它，不改名、不改正文；
-/// - 其余按 id 原地更新（对话里改了名字或职责直接反哺），没有 id 的新建 User scope
-///   profile 并打上铸造标记（随工作流回收，见 [`App::recycle_forged_profiles`]）。
-///
-/// 角色显示名（`forge::project::forge_role_name`）：角色库是用户级的，而每次铸造
-/// 都会新建角色，所以新角色叫「工作流名 · 角色名」，工作流一多也分得清归属。
-/// 更新既有角色时，名字带本工作流前缀的才是这个工作流铸造出来的角色，保持这个格式
-/// （对话里改了角色名、或工作流改名都跟随）；别的工作流铸造出来的角色归那边所有，
-/// 名字不动；模板本来就引用的用户角色，名字是用户的资产——只有对话里明确改了角色名
-/// 才改名，且不加前缀。
-fn backfill_pending_profiles(
+/// Snapshot and proposed writes live only for one locked compile, keyed by canonical ID.
+#[derive(Default)]
+struct RoleWritePlan {
+    live: std::collections::BTreeMap<String, crate::app::ProfileEntry>,
+    updates: std::collections::BTreeMap<String, crate::app::ProfileInput>,
+}
+
+impl RoleWritePlan {
+    fn read(app: &App, spec: &ForgeSpec) -> Result<Self> {
+        let ids = spec
+            .workflows
+            .iter()
+            .flat_map(|w| &w.stages)
+            .filter_map(|s| s.profile_id.as_deref())
+            .collect();
+        Ok(Self {
+            live: crate::app::profiles::find_profiles_by_ids(
+                &app.paths,
+                ids,
+                app.config.desktop_language,
+            )?,
+            updates: Default::default(),
+        })
+    }
+
+    fn plan_workflow_edits(
+        &mut self,
+        workflow: &crate::forge::ForgeWorkflow,
+        binding: Option<&TemplateBinding>,
+        former: Option<&str>,
+    ) -> Result<()> {
+        for stage in &workflow.stages {
+            let (Some(id), Some(persona)) = (stage.profile_id.as_deref(), stage.custom_role_name())
+            else {
+                continue;
+            };
+            if self
+                .live
+                .get(id)
+                .is_some_and(|e| e.forged && !e.is_built_in)
+            {
+                self.plan_edit(
+                    id,
+                    binding.and_then(|b| b.editable_role(id)),
+                    workflow,
+                    former,
+                    persona,
+                    stage.role_definition.as_deref(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_edit(
+        &mut self,
+        id: &str,
+        baseline: Option<&crate::forge::archive::RoleBaseline>,
+        workflow: &crate::forge::ForgeWorkflow,
+        former: Option<&str>,
+        persona: &str,
+        charter: Option<&str>,
+    ) -> Result<()> {
+        use crate::forge::archive::RoleBaseline;
+        let conflict = || ForgeError::RoleRevisionConflict {
+            workflow: workflow.id.clone(),
+            role: persona.into(),
+        };
+        let entry = &self.live[id];
+        let live = RoleBaseline::new(&entry.name, &entry.content);
+        let original_name = baseline.map_or(entry.name.as_str(), |b| b.name.as_str());
+        let name =
+            if crate::forge::project::is_forged_role_name(original_name, &workflow.name, former) {
+                crate::forge::project::forge_role_name(&workflow.name, persona)
+            } else {
+                persona.to_owned()
+            };
+        let charter = charter.ok_or_else(conflict)?;
+        let desired = RoleBaseline::new(&name, charter);
+        // Old bound drafts may reuse exactly the existing role, but cannot publish
+        // differences or mint a receipt from the live value on a subsequent checkpoint.
+        if desired == live {
+            return Ok(());
+        }
+        let baseline = baseline.ok_or_else(conflict)?;
+        // No role intent, or independent writers reached the same result: keep the
+        // actual library entry, including its summary, dynamic flag and timestamps.
+        if desired == *baseline {
+            return Ok(());
+        }
+        if live != *baseline {
+            return Err(conflict().into());
+        }
+        if let Some(planned) = self.updates.get(id) {
+            anyhow::ensure!(
+                planned.name == name && planned.content == charter,
+                conflict()
+            );
+        } else {
+            let input = crate::app::ProfileInput {
+                name,
+                content: charter.into(),
+                summary: entry.summary.clone(),
+                dynamic_template: entry.dynamic_template,
+            };
+            crate::app::profiles::ensure_profile_input(&input)?;
+            self.updates.insert(id.into(), input);
+        }
+        Ok(())
+    }
+}
+
+struct PlannedPersona {
+    entry: crate::app::ProfileEntry,
+    stages: Vec<usize>,
+    created: bool,
+}
+
+impl PlannedPersona {
+    fn commit(self, paths: &crate::storage::GoldBandPaths, plan: &mut RoleWritePlan) -> Result<()> {
+        if self.created {
+            crate::app::profiles::write_profile(paths, &self.entry)?;
+        } else if let Some(input) = plan.updates.remove(&self.entry.id) {
+            crate::app::profiles::update_resolved_profile(
+                paths,
+                &plan.live[&self.entry.id],
+                input,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn persona(&self, workflow_name: &str) -> &str {
+        if self.entry.forged {
+            crate::forge::project::forge_role_persona(&self.entry.name, workflow_name.trim())
+                .unwrap_or(&self.entry.name)
+        } else {
+            &self.entry.name
+        }
+    }
+
+    fn project(
+        &self,
+        workflow: &mut crate::forge::ForgeWorkflow,
+        previous: Option<&TemplateBinding>,
+    ) -> Option<(String, crate::forge::archive::RoleBaseline)> {
+        let entry = &self.entry;
+        let persona = self.persona(&workflow.name);
+        for &i in &self.stages {
+            let stage = &mut workflow.stages[i];
+            stage.profile_id = Some(entry.id.clone());
+            stage.role = crate::forge::StageRole::Custom {
+                profile_name: persona.to_owned(),
+            };
+            stage.role_definition = entry.forged.then(|| entry.content.clone());
+        }
+        let authorized =
+            self.created || previous.is_some_and(|b| b.editable_role(&entry.id).is_some());
+        (entry.forged && authorized).then(|| {
+            (
+                entry.id.clone(),
+                crate::forge::archive::RoleBaseline::new(&entry.name, &entry.content),
+            )
+        })
+    }
+}
+
+/// Resolve compiler placeholders from preflighted role IDs. Only a persona without
+/// any bound stage is newly created; all stages sharing it get the same committed entry.
+fn prepare_pending_profiles(
     paths: &crate::storage::GoldBandPaths,
-    language: crate::config::DesktopLanguage,
     compiled: &mut crate::forge::compiler::CompiledWorkflow,
     intent: &str,
-    former_workflow_name: Option<&str>,
-) -> Result<Vec<(usize, String, Option<String>)>> {
-    use crate::forge::project::{forge_role_name, is_forged_role_name};
+    roles: &RoleWritePlan,
+) -> Result<Vec<PlannedPersona>> {
+    use crate::forge::project::forge_role_name;
     let workflow_name = compiled.name.trim().to_owned();
     let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
     for role in compiled.pending_profiles.clone() {
@@ -1750,71 +2048,43 @@ fn backfill_pending_profiles(
             .or_default()
             .push(role);
     }
-    // Resolve every bound role for this member under the same commit lock, before the first
-    // profile write. No additional library read: the write pass consumes these results.
-    let mut resolved = std::collections::BTreeMap::new();
-    for (persona, stages) in &groups {
-        if persona.is_empty() {
-            bail!("custom role profile name cannot be empty");
-        }
-        if let Some(role) = stages.iter().find(|s| s.profile_id.is_some()) {
-            let id = role.profile_id.as_deref().expect("bound role");
-            let entry = crate::app::profiles::find_profile_by_id(paths, id, language)?.ok_or_else(
-                || ForgeError::UnavailableRole {
-                    stage: role.node_id.clone(),
-                    role: persona.clone(),
-                },
-            )?;
-            if (entry.is_built_in || !entry.forged)
-                && (entry.name.trim() != persona || role.role_definition.is_some())
-            {
-                return Err(ForgeError::ReadonlyRole {
-                    stage: role.node_id.clone(),
-                    role: entry.name,
-                }
-                .into());
-            }
-            resolved.insert(persona.clone(), entry);
-        }
-    }
-    let mut forged_ids = Vec::new();
+    let mut personas = Vec::new();
     for (persona, stages) in groups {
-        let definition = stages
-            .iter()
-            .find_map(|s| s.role_definition.clone())
-            .unwrap_or_else(|| stages[0].definition.clone());
-        let summary: String = definition
-            .lines()
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or(intent)
-            .trim()
-            .chars()
-            .take(80)
-            .collect();
-        let input = |name| crate::app::profiles::ProfileInput {
-            name,
-            summary,
-            content: definition,
-            dynamic_template: false,
-        };
-        let entry = if let Some(existing) = resolved.remove(&persona) {
-            if existing.is_built_in || !existing.forged {
-                existing // A template reference grants use, not permission to edit a library role.
-            } else {
-                let name =
-                    if is_forged_role_name(&existing.name, &workflow_name, former_workflow_name) {
-                        forge_role_name(&workflow_name, &persona)
-                    } else {
-                        existing.name
-                    };
-                crate::app::profiles::update_profile(paths, &existing.id, input(name))?
+        let bound_id = stages.iter().find_map(|s| s.profile_id.as_deref());
+        let created = bound_id.is_none();
+        let entry = if let Some(id) = bound_id {
+            let mut entry = roles.live[id].clone();
+            if let Some(update) = roles.updates.get(id) {
+                entry.name.clone_from(&update.name);
+                entry.content.clone_from(&update.content);
             }
+            entry
         } else {
-            crate::app::profiles::create_forged_profile(
+            let content = stages
+                .iter()
+                .find_map(|s| s.role_definition.as_ref())
+                .unwrap_or(&stages[0].definition)
+                .clone();
+            let summary = content
+                .lines()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or(intent)
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            crate::app::profiles::prepare_profile_entry(
                 paths,
-                input(forge_role_name(&workflow_name, &persona)),
+                crate::app::ProfileInput {
+                    name: forge_role_name(&workflow_name, &persona),
+                    summary,
+                    content,
+                    dynamic_template: false,
+                },
+                true,
             )?
         };
+        let mut indices = Vec::with_capacity(stages.len());
         for stage in stages {
             point_node_to_profile(
                 compiled,
@@ -1822,14 +2092,15 @@ fn backfill_pending_profiles(
                 &format!("{}-profile", stage.node_id),
                 &entry.id,
             );
-            forged_ids.push((
-                stage.stage_index,
-                entry.id.clone(),
-                entry.forged.then(|| entry.content.clone()),
-            ));
+            indices.push(stage.stage_index);
         }
+        personas.push(PlannedPersona {
+            entry,
+            created,
+            stages: indices,
+        });
     }
-    Ok(forged_ids)
+    Ok(personas)
 }
 
 /// 把节点上的占位 profile 引用换成真实 profile id。
@@ -2941,7 +3212,9 @@ pub(crate) mod tests {
             )
             .unwrap()
             .expect("first delta merged");
-        assert_eq!(stage_ids(&first), ["plan-1", "dev-1"]);
+        let initial_ids = stage_ids(&first);
+        assert_eq!(initial_ids.len(), 2);
+        assert!(initial_ids[0].starts_with("plan-") && initial_ids[1].starts_with("dev-"));
 
         // 第二轮只说“改一下测试阶段”却没带 id：是新 stage，不能按序号覆盖到第一个阶段上。
         write_forge_turn(
@@ -2961,7 +3234,10 @@ pub(crate) mod tests {
             )
             .unwrap()
             .expect("second delta merged");
-        assert_eq!(stage_ids(&second), ["plan-1", "dev-1", "test-1"]);
+        let second_ids = stage_ids(&second);
+        assert_eq!(second_ids.len(), 3);
+        assert_eq!(second_ids[..2], initial_ids);
+        assert!(second_ids[2].starts_with("test-"));
         assert_eq!(
             second.workflows[0].stages[0].goal,
             first.workflows[0].stages[0].goal
@@ -2972,7 +3248,10 @@ pub(crate) mod tests {
             &app,
             &task_id,
             "attempt-3",
-            "```json\n{\"stages\":[{\"id\":\"dev-1\",\"role\":\"dev\",\"goal\":\"<输入>计划\\n<产出>代码与说明\\n<边界>不做部署\\n<验收>测试通过\",\"outputKind\":\"none\",\"onFailure\":\"manual-check\",\"manualCheck\":true}]}\n```",
+            &format!(
+                "```json\n{}\n```",
+                serde_json::json!({"stages":[{"id":initial_ids[1], "role":"dev", "goal":"<输入>计划\n<产出>代码与说明\n<边界>不做部署\n<验收>测试通过", "outputKind":"none", "onFailure":"manual-check", "manualCheck":true}]})
+            ),
         );
         let third = app
             .forge_extract_turn_delta(
@@ -2985,7 +3264,7 @@ pub(crate) mod tests {
             )
             .unwrap()
             .expect("third delta merged");
-        assert_eq!(stage_ids(&third), ["plan-1", "dev-1", "test-1"]);
+        assert_eq!(stage_ids(&third), second_ids);
         assert!(
             third.workflows[0].stages[1]
                 .goal
@@ -2999,7 +3278,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             stage_ids(&app.forge_spec(&task_id).unwrap().unwrap()),
-            ["plan-1", "dev-1", "test-1"]
+            second_ids
         );
     }
 

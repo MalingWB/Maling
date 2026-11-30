@@ -594,19 +594,13 @@ pub(crate) fn show_profile(
 }
 
 pub(crate) fn create_profile(paths: &GoldBandPaths, input: ProfileInput) -> Result<ProfileEntry> {
-    create_profile_entry(paths, input, false)
+    let entry = prepare_profile_entry(paths, input, false)?;
+    write_profile(paths, &entry)?;
+    show_profile(paths, &entry.id, DesktopLanguage::ZhCn)
 }
 
-/// 工作流铸造落库的角色：与手工创建同一条写入链路，只在 frontmatter 里多一个
-/// forged: true 标记，供工作流回收时识别。
-pub(crate) fn create_forged_profile(
-    paths: &GoldBandPaths,
-    input: ProfileInput,
-) -> Result<ProfileEntry> {
-    create_profile_entry(paths, input, true)
-}
-
-fn create_profile_entry(
+/// Allocate the exact identity and canonical fields without publishing the profile.
+pub(super) fn prepare_profile_entry(
     paths: &GoldBandPaths,
     input: ProfileInput,
     forged: bool,
@@ -628,8 +622,7 @@ fn create_profile_entry(
         path: String::new(),
     };
     entry.path = profile_path(paths, entry.scope, &entry.name, &entry.id)?.to_string();
-    write_profile(paths, &entry)?;
-    show_profile(paths, &entry.id, DesktopLanguage::ZhCn)
+    Ok(entry)
 }
 
 pub(crate) fn import_profiles_from_folder(
@@ -1122,8 +1115,19 @@ pub(crate) fn update_profile(
     id: &str,
     input: ProfileInput,
 ) -> Result<ProfileEntry> {
+    crate::storage::configuration::with_configuration(&paths.user_gold_band_dir(), || {
+        let existing = show_profile(paths, id, DesktopLanguage::ZhCn)?;
+        update_resolved_profile(paths, &existing, input)
+    })
+}
+
+/// Caller has resolved the canonical role under the configuration writer lock.
+pub(super) fn update_resolved_profile(
+    paths: &GoldBandPaths,
+    existing: &ProfileEntry,
+    input: ProfileInput,
+) -> Result<ProfileEntry> {
     ensure_profile_input(&input)?;
-    let existing = show_profile(paths, id, DesktopLanguage::ZhCn)?;
     if existing.is_built_in {
         return Err(ProfileCommandError::ReadonlyBuiltIn.into());
     }
@@ -1131,13 +1135,17 @@ pub(crate) fn update_profile(
         id: existing.id.clone(),
         name: input.name.trim().to_string(),
         summary: input.summary.trim().to_string(),
-        summary_source: input.summary.trim().to_string(),
+        summary_source: if input.summary.trim() == existing.summary {
+            existing.summary_source.clone()
+        } else {
+            input.summary.trim().to_string()
+        },
         content: input.content,
         dynamic_template: input.dynamic_template,
         scope: ProfileScope::User,
         is_built_in: false,
         forged: existing.forged,
-        created_at: existing.created_at,
+        created_at: existing.created_at.clone(),
         updated_at: local_timestamp(),
         path: String::new(),
     };
@@ -1155,6 +1163,12 @@ pub(crate) fn update_profile(
 }
 
 pub(crate) fn delete_profile(paths: &GoldBandPaths, id: &str) -> Result<()> {
+    crate::storage::configuration::with_configuration(&paths.user_gold_band_dir(), || {
+        delete_profile_locked(paths, id)
+    })
+}
+
+fn delete_profile_locked(paths: &GoldBandPaths, id: &str) -> Result<()> {
     let existing = show_profile(paths, id, DesktopLanguage::ZhCn)?;
     if existing.is_built_in {
         return Err(ProfileCommandError::ReadonlyBuiltIn.into());
@@ -1180,6 +1194,29 @@ pub(crate) fn find_profile_by_id(
     Ok(read_profile_dir(paths, ProfileScope::User)?
         .into_iter()
         .find(|profile| profile.id == id))
+}
+
+/// Resolve one authoring batch with at most one pass through the user directory.
+/// Filenames are display metadata; the stored ID remains authoritative.
+pub(crate) fn find_profiles_by_ids(
+    paths: &GoldBandPaths,
+    ids: BTreeSet<&str>,
+    language: DesktopLanguage,
+) -> Result<BTreeMap<String, ProfileEntry>> {
+    let mut found: BTreeMap<_, _> = ids
+        .iter()
+        .filter_map(|id| {
+            built_in_profile_by_id(id, language).map(|entry| (entry.id.clone(), entry))
+        })
+        .collect();
+    if found.len() < ids.len() {
+        for entry in read_profile_dir(paths, ProfileScope::User)? {
+            if ids.contains(entry.id.as_str()) {
+                found.entry(entry.id.clone()).or_insert(entry);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// A selection is reference material, not a ProfileEntry that can be executed or updated.
@@ -1454,7 +1491,7 @@ fn parse_profile_file(path: &Utf8Path) -> Result<ParsedProfile> {
     })
 }
 
-fn write_profile(paths: &GoldBandPaths, profile: &ProfileEntry) -> Result<()> {
+pub(super) fn write_profile(paths: &GoldBandPaths, profile: &ProfileEntry) -> Result<()> {
     if profile.is_built_in || profile.scope == ProfileScope::BuiltIn {
         return Err(ProfileCommandError::ReadonlyBuiltIn.into());
     }
@@ -1539,7 +1576,7 @@ fn profile_frontmatter_updates(profile: &ProfileEntry) -> Vec<FrontmatterUpdate<
     updates
 }
 
-fn ensure_profile_input(input: &ProfileInput) -> Result<()> {
+pub(super) fn ensure_profile_input(input: &ProfileInput) -> Result<()> {
     if input.name.trim().is_empty() {
         bail!("profile name cannot be empty");
     }

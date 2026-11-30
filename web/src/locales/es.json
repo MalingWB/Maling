@@ -1200,6 +1200,7 @@
       "role-definition-conflict": "Las etapas {{stages}} definen «{{role}}» de forma distinta",
       "unavailable-role": "El rol «{{role}}» de {{stage}} ya no está disponible",
       "readonly-role": "El rol «{{role}}» de la etapa «{{stage}}» es de solo lectura",
+      "role-revision-conflict": "El borrador no puede sobrescribir la versión actual del rol «{{role}}». Inicia una conversación nueva desde el flujo actual o guarda el borrador como un flujo nuevo.",
       "target-unavailable": "El flujo original se eliminó, se sustituyó o ya no se puede editar aquí. Puedes guardar el borrador como un flujo nuevo.",
       "source-session-unavailable": "No se pudieron leer los mensajes de la conversación seleccionada. Vuelve a abrir la conversación de origen e inténtalo de nuevo.",
       "stale-message": "El mensaje seleccionado ha cambiado. Vuelve a la conversación de origen y selecciona de nuevo el mensaje inicial.",

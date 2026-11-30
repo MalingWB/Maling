@@ -1,5 +1,6 @@
 #[path = "support/forge_delivery_case.rs"]
 mod forge_delivery_case;
+include!("support/forge_parallel_parent_inputs.rs");
 mod support;
 
 use camino::Utf8PathBuf;
@@ -988,8 +989,14 @@ enum ProbeLoad {
     SwitchBranch,
     AttachDetached,
     DetachBranch,
+    ReadOnly,
+    ReadOnlyAdvanceHead,
 }
 impl ProbeLoad {
+    fn read_only(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::ReadOnlyAdvanceHead)
+    }
+
     fn switches_checkout(self) -> bool {
         matches!(
             self,
@@ -1070,6 +1077,8 @@ impl ProviderAdapter for BranchProbe {
             match self.load {
                 ProbeLoad::Verify
                 | ProbeLoad::DirtySource
+                | ProbeLoad::ReadOnly
+                | ProbeLoad::ReadOnlyAdvanceHead
                 | ProbeLoad::SwitchBranch
                 | ProbeLoad::AttachDetached
                 | ProbeLoad::DetachBranch
@@ -1086,7 +1095,7 @@ impl ProviderAdapter for BranchProbe {
                 }
             }
         }
-        if id.starts_with("step-") {
+        if id.starts_with("step-") && !self.load.read_only() {
             let file = if self.conflict {
                 "conflict.txt".to_string()
             } else {
@@ -1191,7 +1200,13 @@ fn run_group_fixture(
         .find(|p| p.name == "开发")
         .unwrap()
         .id;
-    let width = if load.recovery() { 3 } else { 6 };
+    let width = if load.read_only() {
+        2
+    } else if load.recovery() {
+        3
+    } else {
+        6
+    };
     let mut nodes=(0..width).map(|i|serde_json::json!({"type":"worker","provider":"claude-acp","id":format!("step-{i}"),"profile":profile,"output":{"kind":"json","artifact":"implementation-result"},"success_condition":{"path":"pass","equals":true}})).collect::<Vec<_>>();
     let branches = (0..width)
         .map(|i| serde_json::json!({"id":format!("b-{i}"),"stages":[format!("step-{i}")]}))
@@ -1204,9 +1219,21 @@ fn run_group_fixture(
     // public API, then reconstruct App from disk; there are no production failpoints.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut fork = String::new();
-    let app = if load.switches_checkout() {
+    if load.read_only() || load.switches_checkout() {
         fork = fixture_git(&repo, &["rev-parse", "HEAD"]);
         fixture_git(&repo, &["switch", "-c", "source"]);
+    }
+    let app = if matches!(load, ProbeLoad::ReadOnlyAdvanceHead) {
+        let source = repo.clone();
+        app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
+            if matches!(&event, gold_band::app::RuntimeLifecycleEvent::NodeCompleted {node_id, ..} if node_id == "step-0") {
+                fixture_git(&source, &[
+                    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--allow-empty", "-m", "advance source",
+                ]);
+            }
+        }))
+    } else if load.switches_checkout() {
         fixture_git(&repo, &["branch", "other"]);
         for branch in ["source", "other"] {
             assert_eq!(fixture_git(&repo, &["rev-parse", branch]), fork);
@@ -1284,6 +1311,40 @@ fn run_group_fixture(
     };
     let start = std::time::Instant::now();
     let mut execution = app.run_start(task, None);
+    if matches!(load, ProbeLoad::ReadOnlyAdvanceHead) {
+        assert_eq!(fixture_git(&repo, &["branch", "--show-current"]), "source");
+        assert_eq!(fixture_git(&repo, &["rev-parse", "HEAD^"]), fork);
+        assert_eq!(
+            app.run_status(task, "run-001").unwrap().status,
+            RunStatus::Paused,
+            "read-only join must not deliver on an advanced source: {execution:?}"
+        );
+        assert!(
+            std::fs::read_to_string(app.paths.run_events_file(task, "run-001"))
+                .unwrap()
+                .contains("parallel.target-changed")
+        );
+        assert_eq!(
+            provider
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .2
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["step-0", "step-1"],
+            "both branches must finish without starting report"
+        );
+        fixture_git(&repo, &["reset", "--keep", &fork]);
+        let recovered = app_with_provider(repo.clone(), Box::new(provider.clone()));
+        execution = recovered.run_continue(task, "run-001", None, None);
+    }
+    if load.read_only() {
+        assert_eq!(fixture_git(&repo, &["branch", "--show-current"]), "source");
+        assert_eq!(fixture_git(&repo, &["rev-parse", "HEAD"]), fork);
+    }
     if load.switches_checkout() {
         let actual = fixture_git(&repo, &["branch", "--show-current"]);
         assert_eq!(
@@ -1433,7 +1494,10 @@ fn run_group_fixture(
             "{execution:?}"
         );
         for i in 0..width {
-            assert_eq!(repo.join(format!("step-{i}.txt")).exists(), !fail_first);
+            assert_eq!(
+                repo.join(format!("step-{i}.txt")).exists(),
+                !fail_first && !load.read_only()
+            );
         }
     }
     let resolved: WorkflowDsl =
@@ -1481,6 +1545,16 @@ fn static_parallel_group_budget_matrix() {
             );
         }
     }
+}
+
+#[test]
+fn static_parallel_group_read_only_refuses_advanced_head_then_resumes() {
+    static_group_fixture(false, false, 1, ProbeLoad::ReadOnlyAdvanceHead);
+}
+
+#[test]
+fn static_parallel_group_read_only_reports_once_at_fork() {
+    static_group_fixture(false, false, 1, ProbeLoad::ReadOnly);
 }
 
 #[test]

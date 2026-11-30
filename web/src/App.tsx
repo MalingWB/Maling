@@ -3488,21 +3488,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
             }
           }}
           onViewForgeWorkflow={(templateId) => onSelectConversation({ kind: 'run-mode-management', templateId })}
-          onForgeTrialSessionStarted={(projectId, taskId) => {
-            // 试运行任务是工作流型任务(origin=ForgeTrial,首节点截断工作流,无会话
-            // 元数据):走 start_run(工作流任务标准启动)而非会话 rerun,启动后导航
-            // 到试运行会话(方案 §5.6)。
-            startRun(projectId, taskId)
-              .then((run) => {
-                rememberConversationWorkspace(projectId);
-                onSelectConversation({
-                  kind: 'conversation-run',
-                  projectId,
-                  taskId,
-                  runId: run.id,
-                });
-              })
-              .catch((err) => setError(displayAppError(t, err)));
+          onForgeTrialSessionStarted={(locator) => {
+            rememberConversationWorkspace(locator.projectId);
+            onSelectConversation({ kind: 'conversation-run', ...locator });
           }}
           workflowTemplates={conversationWorkflowTemplates}
           onWorkflowTemplatesChange={setConversationWorkflowTemplates}

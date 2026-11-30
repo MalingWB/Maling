@@ -1,8 +1,8 @@
-import { memo, useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Check, ChevronDown, FlaskConical, Loader2, Pencil, Square, TriangleAlert } from 'lucide-react';
-import { forgeCompile, forgeGetSpec, forgeSetStageFailure, forgeStartTrial, subscribeForgeTurnSettled } from '../../api';
+import { forgeCompile, forgeGetSpec, forgeSetStageFailure, forgeStartTrial, startRun, subscribeForgeTurnSettled } from '../../api';
 import type { ForgeTurnSettledEventVm } from '../../api/client';
 import { GraphView } from '../GraphView';
 import type { GraphVm, WorkflowGraphDirectionPreference } from '../../types';
@@ -16,7 +16,7 @@ import {
   TERMINAL_NODE_HEIGHT,
   WORKFLOW_FIT_MAX_ZOOM,
 } from '@/components/workflowGraph';
-import type { ForgePreviewWorkspaceResource } from './right-workspace-context';
+import type { ConversationRunLocator, ForgePreviewWorkspaceResource } from './right-workspace-context';
 import type {
   ForgeCompileOutcomeVm,
   ForgeErrorVm,
@@ -60,7 +60,7 @@ interface ForgePreviewPanelProps {
   /// 编译落库后刷新持有方的模板库(工作流模板管理/选择器共用)。
   onWorkflowTemplatesChange?: (store: WorkflowTemplateStore) => void;
   /// 试运行任务创建并启动后,由持有方导航到该会话(方案 §5.6)。
-  onTrialSessionStarted?: (projectId: string, taskId: string) => void;
+  onTrialSessionStarted?: (locator: ConversationRunLocator) => void;
   /// 经当前会话的对话栏发出一条消息：自动修正轮与「采用推荐」共用这条提交路径。缺省时只展示、不发送。
   onSubmitPrompt?: (prompt: string, promptId?: string) => Promise<AcpPromptSubmitResult>;
   /// 把一段文字带进对话输入框（不发送）。缺省时阶段卡片上没有「改这一步」。
@@ -115,7 +115,8 @@ function ForgePreviewPanelComponent({
   const [busy, setBusy] = useState<'compile' | 'trial' | null>(null);
   const [copyTarget, setCopyTarget] = useState<string | null>(null);
   /** 反投影草稿没有样例需求（intent 为空）时，试运行前先向用户收集一次样例。 */
-  const [sampleTarget, setSampleTarget] = useState<ForgeTrialInfo | null>(null);
+  const [sampleTemplateId, setSampleTemplateId] = useState<string | null>(null);
+  const pendingTrial = useRef<symbol | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   /** 最近一轮回复里有 Spec 增量但无法应用（与修正回路无关的普通对话轮）。 */
   const [deltaNotice, setDeltaNotice] = useState<'titleSyncPending' | 'baselineTooLarge' | 'deltaUnconfirmed' | 'deltaInvalid' | 'turnFailed' | 'turnCancelled' | null>(null);
@@ -295,6 +296,16 @@ function ForgePreviewPanelComponent({
   const converged = spec !== null && spec !== undefined && questions.length === 0;
   /** 草稿已收敛，但与上一次保存的内容不同（或还没保存过）。 */
   const needsSave = converged && compiledSpecKey !== forgeSpecContentKey(spec);
+  // The host keys this panel by project/task. Within it the form and its request
+  // belong to the displayed template, not the revision the user is reviewing.
+  const trialTemplateId = converged && !needsSave ? compileResult?.trial?.templateId : undefined;
+  useLayoutEffect(() => () => {
+    setSampleTemplateId(null);
+    if (pendingTrial.current !== null) {
+      pendingTrial.current = null;
+      setBusy(null);
+    }
+  }, [trialTemplateId]);
   const repairActive = forgeRepairActive(repair);
   const repairErrors: ForgeErrorVm[] = 'errors' in repair ? repair.errors : [];
   const repairText = forgeRepairText(t, repair);
@@ -331,7 +342,9 @@ function ForgePreviewPanelComponent({
       }
     } catch (error) {
       const failure = error as { code?: string; params?: { workflow?: string } } | null;
-      if (failure?.code === 'forge/target-unavailable' && failure.params?.workflow) setCopyTarget(failure.params.workflow);
+      if ((failure?.code === 'forge/target-unavailable' || failure?.code === 'forge/role-revision-conflict') && failure.params?.workflow) {
+        setCopyTarget(failure.params.workflow);
+      }
       setActionError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
       // A batch may have checkpointed earlier members before the failure.
       await loadSpec();
@@ -342,15 +355,20 @@ function ForgePreviewPanelComponent({
 
   /** 启动试运行。样例需求 = 草稿里的 intent；反投影草稿没有样例时由表单收集。 */
   const startTrial = async (review: ForgeTrialInfo, intent: string) => {
-    if (busy) return;
+    if (busy || pendingTrial.current !== null) return;
+    const request = Symbol();
+    pendingTrial.current = request;
     setBusy('trial');
     setActionError(null);
     try {
-      // 任务创建后由持有方启动并导航——首节点即停已由试运行任务的截断工作流保证。
       const trial = await forgeStartTrial(resource.projectId, review.templateId, review.revision, intent);
-      setSampleTarget(null);
-      onTrialSessionStarted?.(trial.projectId, trial.taskId);
+      // 创建回执确认了本次用户操作；即使原预览已离开，也要启动原项目中的这个任务。
+      const run = await startRun(trial.projectId, trial.taskId);
+      if (pendingTrial.current !== request) return;
+      setSampleTemplateId(null);
+      onTrialSessionStarted?.({ projectId: trial.projectId, taskId: trial.taskId, runId: run.id });
     } catch (error) {
+      if (pendingTrial.current !== request) return;
       const stale = error as { code?: string; params?: { current?: ForgeTrialInfo } } | null;
       const current = stale?.params?.current;
       if (stale?.code === 'forge/stale-trial' && current?.templateId === review.templateId) {
@@ -358,7 +376,10 @@ function ForgePreviewPanelComponent({
         setActionError(t('forge.preview.trialChanged'));
       } else setActionError(displayAppError(t, error));
     } finally {
-      setBusy(null);
+      if (pendingTrial.current === request) {
+        pendingTrial.current = null;
+        setBusy(null);
+      }
     }
   };
 
@@ -368,7 +389,7 @@ function ForgePreviewPanelComponent({
     if (!spec || !review || busy) return;
     const intent = spec.intent.trim();
     if (intent) void startTrial(review, intent);
-    else setSampleTarget(review);
+    else setSampleTemplateId(review.templateId);
   };
 
   /** 把待澄清项的推荐答案交给对话落实：一条消息说清采用哪几项。 */
@@ -437,7 +458,8 @@ function ForgePreviewPanelComponent({
   const workflowName = spec.name?.trim() || spec.workflows?.[0]?.name?.trim() || t('forge.preview.untitled');
   const savedTemplateId = compileResult?.templateIds[0];
   const savedTemplate = compileResult?.templates.templates.find((template) => template.id === savedTemplateId);
-  const trialGroup = compileResult?.trial?.group;
+  const reviewedTrial = compileResult?.trial;
+  const trialGroup = reviewedTrial?.group;
   const savedMessage = compileResult
     ? compileResult.createdCount > 0 && compileResult.updatedCount > 0
       ? t('forge.preview.compiledMixed', { created: compileResult.createdCount, updated: compileResult.updatedCount })
@@ -552,12 +574,13 @@ function ForgePreviewPanelComponent({
                 {t('forge.preview.groupTrialScope', { branches: trialGroup.branches, cap: trialGroup.cap })}
               </p>}
               <div className="mt-2 flex flex-wrap gap-1.5">
-                {sampleTarget && compileResult.trial === sampleTarget ? (
+                {reviewedTrial && reviewedTrial.templateId === sampleTemplateId ? (
                 <ForgeTrialSampleForm
+                  key={sampleTemplateId}
                   disabled={busy !== null}
                   actionLabel={t(trialGroup ? 'forge.preview.startGroupTrial' : 'forge.preview.startTrial')}
-                  onCancel={() => { setSampleTarget(null); setActionError(null); }}
-                  onStart={sample => void startTrial(sampleTarget, sample)}
+                  onCancel={() => { setSampleTemplateId(null); setActionError(null); }}
+                  onStart={sample => void startTrial(reviewedTrial, sample)}
                 />
               ) : (
                 <Button size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={!compileResult.trial || busy !== null} onClick={handleStartTrial}>

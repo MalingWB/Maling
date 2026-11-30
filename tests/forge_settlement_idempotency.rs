@@ -412,7 +412,8 @@ fn settled_receipts_survive_full_spec_saves_and_stage_edits() {
     let mut saved = app.forge_spec(&task_id).unwrap().unwrap();
     saved.intent = "edited".into();
     app.save_forge_spec(&task_id, &saved).unwrap();
-    app.forge_update_stage_failure(&task_id, "dev-1", OnFailure::End)
+    let stage_id = saved.workflows[0].stages[0].id.as_deref().unwrap();
+    app.forge_update_stage_failure(&task_id, stage_id, OnFailure::End)
         .unwrap();
 
     let replay = settle(&app, &task_id, "round-1", "attempt-1", "p1");

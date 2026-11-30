@@ -1333,7 +1333,7 @@ fn prepare_run_snapshot(
         run_dir,
         runtime_candidate: None,
     };
-    let round_id = "round-001".to_string();
+    let round_id = super::ids::round_id_for_index(1);
     let attempt_id = "attempt-001".to_string();
     let now = now_rfc3339_like();
     let creating_worktree = worktree_fork_commit.is_some();
@@ -1664,11 +1664,20 @@ pub(crate) fn attempt_session_workspace_dir(
 
 pub(crate) fn run_workspace_dir(app: &App, task_id: &str, run_id: &str) -> Result<Utf8PathBuf> {
     let run = app.run_status(task_id, run_id)?;
-    let Some(worktree) = run.worktree else {
+    workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())
+}
+
+pub(super) fn workspace_dir_for_run(
+    app: &App,
+    task_id: &str,
+    run_id: &str,
+    worktree: Option<&RunWorktreeState>,
+) -> Result<Utf8PathBuf> {
+    let Some(worktree) = worktree else {
         return Ok(app.paths.repo_root.clone());
     };
     if let Some(owner) = &worktree.graph_owner {
-        return parallel_group::owned_workspace(app, task_id, run_id, &worktree, owner);
+        return parallel_group::owned_workspace(app, task_id, run_id, worktree, owner);
     }
     let expected_root = app.paths.conversation_worktrees_dir();
     let canonical_root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(
@@ -1690,7 +1699,7 @@ pub(crate) fn run_workspace_dir(app: &App, task_id: &str, run_id: &str) -> Resul
     let worktree_manager = GitWorkspaceManager::default();
     worktree_manager.ensure_worktree_registration(&app.paths.repo_root, &worktree.path)?;
     worktree_manager.validate_worktree(&worktree.path, &worktree.branch)?;
-    Ok(worktree.path)
+    Ok(worktree.path.clone())
 }
 
 #[derive(Debug, Clone)]
@@ -5873,7 +5882,7 @@ fn apply_control_decision(
 
             run.new_rounds_opened += 1;
             let next_round_index = round.index + 1;
-            let next_round_id = format!("round-{next_round_index:03}");
+            let next_round_id = super::ids::round_id_for_index(next_round_index);
             *round = RoundState {
                 version: VERSION.to_string(),
                 id: next_round_id.clone(),
@@ -14975,6 +14984,7 @@ fn dynamic_predecessor_contexts(
         .iter()
         .filter_map(|dependency| graph.nodes.iter().find(|item| item.id == *dependency))
         .map(|dependency| crate::provider::PromptPredecessorContext {
+            source: None,
             round_id: ctx.round_id.to_string(),
             node_id: dependency.id.clone(),
             attempt_id: dynamic_attempt_id(dependency),

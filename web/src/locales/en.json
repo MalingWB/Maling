@@ -1200,6 +1200,7 @@
       "role-definition-conflict": "Stages {{stages}} define “{{role}}” differently",
       "unavailable-role": "The role “{{role}}” referenced by {{stage}} is no longer available",
       "readonly-role": "Stage “{{stage}}” uses read-only role “{{role}}”",
+      "role-revision-conflict": "The draft cannot safely update the current version of “{{role}}”. Start a new conversation from the current workflow or save the draft as a new workflow.",
       "target-unavailable": "The original workflow was deleted, replaced, or can no longer be edited here. You can save the draft as a new workflow.",
       "source-session-unavailable": "The messages in this conversation could not be read. Reopen the source conversation and try again.",
       "stale-message": "The selected message has changed. Return to the source conversation and select the starting message again.",

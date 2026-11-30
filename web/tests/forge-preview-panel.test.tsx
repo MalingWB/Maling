@@ -18,6 +18,7 @@ vi.mock('../src/api', async () => {
     forgeGetSpec: (...args: unknown[]) => forgeGetSpecMock(...args),
     forgeCompile: (...args: unknown[]) => forgeCompileMock(...args),
     forgeStartTrial: (...args: unknown[]) => forgeStartTrialMock(...args),
+    startRun: async () => ({ id: 'fixture-run' }),
     subscribeForgeTurnSettled: (listener: (event: ForgeTurnSettledEventVm) => void) => {
       settledListener = listener;
       return Promise.resolve(() => {});
@@ -232,6 +233,41 @@ describe('ForgePreviewPanel', () => {
     expect(host.querySelector('[data-forge-copy]')).toBeNull();
   });
 
+  it('offers role-conflict recovery only for the reported workflow and forgets a cancelled copy name', async () => {
+    const workflows = ['first', 'second'].map(id => ({ id, name: `Review (${id})`, stages: [{
+      ...stage, id: `stage-${id}`, role: { custom: { profileName: 'reviewer' } }, profileId: `reviewer-${id}`, roleDefinition: 'Review the output.',
+    }] }));
+    const spec = { ...converged, revision: 7, workflows };
+    const conflict = (workflow: string) => ({ code: 'forge/role-revision-conflict', params: { workflow, role: 'reviewer' } });
+    forgeGetSpecMock.mockResolvedValue(spec);
+    forgeCompileMock.mockRejectedValueOnce(conflict('second')).mockRejectedValueOnce(conflict('first'))
+      .mockResolvedValueOnce({ ...savedCreated, spec: { ...spec, revision: 8 } });
+    const save = () => act(async () => host.querySelector<HTMLButtonElement>('[data-forge-save]')!.click());
+    const formFor = (id: string) => host.querySelector(`[data-forge-stage-card="stage-${id}"]`)!.closest('section')!.querySelector<HTMLFormElement>('[data-forge-copy]');
+    const typeName = (form: HTMLFormElement, name: string) => act(async () => {
+      const input = form.querySelector('input')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, name);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+    await save();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('reviewer');
+    expect(formFor('first')).toBeNull();
+    expect(formFor('second')).not.toBeNull();
+    await typeName(formFor('second')!, 'discard this name');
+    await act(async () => button(formFor('second')!, '取消')!.click());
+    expect(host.querySelector('[data-forge-copy]')).toBeNull();
+    expect(forgeCompileMock).toHaveBeenCalledTimes(1);
+    await save();
+    expect(formFor('second')).toBeNull();
+    expect(formFor('first')?.querySelector('input')?.value).toBe('');
+    await typeName(formFor('first')!, 'Recovered');
+    await act(async () => formFor('first')!.requestSubmit());
+    expect(forgeCompileMock).toHaveBeenCalledTimes(3);
+    expect(forgeCompileMock).toHaveBeenLastCalledWith(resource.projectId, spec, resource.taskId, 1, { workflowId: 'first', name: 'Recovered' });
+    expect(host.querySelector('[data-forge-copy]')).toBeNull();
+  });
+
   it('shows the empty guidance while the session has produced no spec archive', async () => {
     forgeGetSpecMock.mockResolvedValue(null);
     await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
@@ -389,7 +425,7 @@ describe('ForgePreviewPanel', () => {
 
     await act(async () => button(host, '试运行第一步')?.click());
     expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, converged.intent);
-    expect(onTrialStarted).toHaveBeenCalledWith('project-a', 'task-trial');
+    expect(onTrialStarted).toHaveBeenCalledWith({ projectId: 'project-a', taskId: 'task-trial', runId: 'fixture-run' });
 
     expect(host.querySelector('[data-forge-saved]')).not.toBeNull();
     expect(host.textContent).not.toContain('升级对照');
@@ -431,7 +467,122 @@ describe('ForgePreviewPanel', () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('重新确认');
     await act(async () => button(host, '试运行首个并行组')!.click());
     expect(forgeStartTrialMock.mock.calls[1]).toEqual([resource.projectId, latest.templateId, latest.revision, converged.intent]);
-    expect(started).toHaveBeenCalledExactlyOnceWith(resource.projectId, 'trial-b');
+    expect(started).toHaveBeenCalledExactlyOnceWith({ projectId: resource.projectId, taskId: 'trial-b', runId: 'fixture-run' });
+  });
+
+  describe('manual trial review', () => {
+    const sample = '  合成验收样例：保留原输入  ';
+    const latest = { ...trial, revision: 'review-B', group: { branches: 3, cap: 2 } };
+    const stale = { code: 'forge/stale-trial', params: { current: latest } };
+    const input = () => host.querySelector<HTMLInputElement>('[data-forge-trial-sample] input');
+    const form = () => host.querySelector<HTMLFormElement>('[data-forge-trial-sample]')!;
+    const openSample = async () => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-saved] button')!.click());
+    };
+    const renderResource = async (target: ForgePreviewWorkspaceResource, started: () => void) => {
+      // Match the public workspace host's keyed resource boundary.
+      await act(async () => root.render(<ForgePreviewPanel key={target.key} resource={target} onTrialSessionStarted={started} />));
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-save]')!.click());
+    };
+    const setup = async () => {
+      const started = vi.fn();
+      forgeGetSpecMock.mockResolvedValue({ ...converged, intent: '' });
+      forgeCompileMock.mockResolvedValue(savedCreated);
+      await renderResource(resource, started);
+      await openSample();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), sample);
+        input()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      return started;
+    };
+    const submit = async () => act(async () => form().requestSubmit());
+
+    it('retains the exact typed sample across a stale disclosure and waits for reconfirmation', async () => {
+      const started = await setup();
+      forgeStartTrialMock.mockRejectedValueOnce(stale).mockResolvedValueOnce({ projectId: resource.projectId, taskId: 'trial-b' });
+      await submit();
+      expect(host.querySelector('[data-forge-group-trial]')?.textContent).toContain('3 个分支');
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('重新确认');
+      expect(input()?.value).toBe(sample);
+      expect(started).not.toHaveBeenCalled();
+      expect(forgeStartTrialMock.mock.calls).toEqual([[resource.projectId, trial.templateId, trial.revision, sample.trim()]]);
+      await submit();
+      expect(forgeStartTrialMock.mock.calls[1]).toEqual([resource.projectId, trial.templateId, latest.revision, sample.trim()]);
+      expect(started).toHaveBeenCalledExactlyOnceWith({ projectId: resource.projectId, taskId: 'trial-b', runId: 'fixture-run' });
+      expect(input()).toBeNull();
+      await openSample();
+      expect(input()?.value).toBe('');
+    });
+
+    it('clears the stale sample and notice on cancel without retrying', async () => {
+      await setup();
+      forgeStartTrialMock.mockRejectedValueOnce(stale);
+      await submit();
+      expect(button(host, '取消')).toBeDefined();
+      await act(async () => button(host, '取消')!.click());
+      expect(input()).toBeNull();
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      await openSample();
+      expect(input()?.value).toBe('');
+      expect(forgeStartTrialMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts only one request for repeated submissions before React disables the form', async () => {
+      await setup();
+      forgeStartTrialMock.mockReturnValue(new Promise(() => {}));
+      await act(async () => { form().requestSubmit(); form().requestSubmit(); });
+      expect(input()?.disabled).toBe(true);
+      expect(forgeStartTrialMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not carry a sample, stale disclosure or request completion into a replacement template', async () => {
+      const started = await setup();
+      let abandon!: () => void;
+      forgeStartTrialMock.mockReturnValueOnce(new Promise((_, reject) => { abandon = () => reject(stale); }));
+      await submit();
+      // A new draft arrives while the old template's command is in flight.
+      forgeGetSpecMock.mockResolvedValueOnce({ ...converged, intent: '', revision: 2, name: 'Replacement' });
+      await act(async () => settledListener?.(settled('completed', true)));
+      const replacement = { ...trial, templateId: 'wf-2' };
+      forgeCompileMock.mockResolvedValueOnce({ ...savedCreated, trial: replacement, templateIds: [replacement.templateId] });
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-save]')!.click());
+      await openSample();
+      expect(input()?.value).toBe('');
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), 'second sample');
+        input()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      let finish!: () => void;
+      forgeStartTrialMock.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ projectId: resource.projectId, taskId: 'second-trial' }); }));
+      await submit();
+      await act(async () => abandon());
+      expect(input()?.disabled).toBe(true);
+      expect(input()?.value).toBe('second sample');
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      expect(started).not.toHaveBeenCalled();
+      await act(async () => finish());
+      expect(forgeStartTrialMock.mock.calls).toEqual([
+        [resource.projectId, trial.templateId, trial.revision, sample.trim()],
+        [resource.projectId, replacement.templateId, replacement.revision, 'second sample'],
+      ]);
+      expect(started).toHaveBeenCalledExactlyOnceWith({ projectId: resource.projectId, taskId: 'second-trial', runId: 'fixture-run' });
+    });
+
+    it.each(['projectId', 'taskId'] as const)('ignores a late trial completion after changing %s', async field => {
+      const started = await setup();
+      let finish!: () => void;
+      forgeStartTrialMock.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ projectId: resource.projectId, taskId: 'abandoned' }); }));
+      await submit();
+      const next = { ...resource, [field]: 'other', key: `preview-other-${field}` };
+      await renderResource(next, started);
+      await openSample();
+      expect(input()?.value).toBe('');
+      await act(async () => finish());
+      expect(started).not.toHaveBeenCalled();
+      expect(input()?.value).toBe('');
+      expect(forgeStartTrialMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('collects a sample requirement when the archived intent is blank before starting a trial', async () => {
@@ -470,7 +621,7 @@ describe('ForgePreviewPanel', () => {
     });
     await act(async () => submit.click());
     expect(forgeStartTrialMock).toHaveBeenCalledWith('project-a', 'wf-1', trial.revision, '合成交付样例');
-    expect(onTrialStarted).toHaveBeenCalledWith('project-a', 'task-trial');
+    expect(onTrialStarted).toHaveBeenCalledWith({ projectId: 'project-a', taskId: 'task-trial', runId: 'fixture-run' });
     // 成功启动后表单收起，不再重复收集。
     expect(host.querySelector('[data-forge-trial-sample]')).toBeNull();
   });

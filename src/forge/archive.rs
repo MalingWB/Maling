@@ -17,8 +17,16 @@ use std::collections::{BTreeMap, BTreeSet};
 )]
 pub(crate) enum TemplateBinding {
     Bound {
+        /// Server-only receipts for the role fields Forge can edit. An old archive
+        /// without a receipt cannot acquire one from a submitted or current role.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        editable_roles: BTreeMap<String, RoleBaseline>,
         template_id: String,
         instance_id: String,
+        /// Worker identities of the bound definition, not the editable draft. A later
+        /// turn cannot resurrect a removed worker by spelling its old ID explicitly.
+        #[serde(default)]
+        bound_stage_ids: Option<BTreeSet<String>>,
         /// Missing in older instance-only checkpoints: readable, but copy-only.
         #[serde(default)]
         authoring_etag: Option<String>,
@@ -27,14 +35,59 @@ pub(crate) enum TemplateBinding {
     Unverified,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RoleBaseline {
+    pub name: String,
+    pub charter_digest: String,
+}
+
+impl RoleBaseline {
+    pub fn new(name: &str, charter: &str) -> Self {
+        Self {
+            name: name.into(),
+            charter_digest: blake3::hash(charter.as_bytes()).to_hex().to_string(),
+        }
+    }
+}
+
+impl TemplateBinding {
+    pub fn with_editable_roles(mut self, roles: BTreeMap<String, RoleBaseline>) -> Self {
+        if let Self::Bound { editable_roles, .. } = &mut self {
+            *editable_roles = roles;
+        }
+        self
+    }
+
+    pub fn editable_role(&self, id: &str) -> Option<&RoleBaseline> {
+        match self {
+            Self::Bound { editable_roles, .. } => editable_roles.get(id),
+            Self::Unverified => None,
+        }
+    }
+}
+
 impl From<&crate::app::WorkflowTemplate> for TemplateBinding {
     fn from(template: &crate::app::WorkflowTemplate) -> Self {
         Self::Bound {
+            editable_roles: BTreeMap::new(),
             template_id: template.id.clone(),
             instance_id: template.workflow.id.clone(),
+            bound_stage_ids: Some(template_worker_ids(template)),
             authoring_etag: Some(authoring_etag(template)),
         }
     }
+}
+
+pub(crate) fn template_worker_ids(template: &crate::app::WorkflowTemplate) -> BTreeSet<String> {
+    template
+        .workflow
+        .nodes
+        .iter()
+        .filter_map(|node| match node {
+            crate::dsl::NodeDsl::Worker(worker) => Some(worker.id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Template fields that `project::write_back` can replace. Bind to the actual source or

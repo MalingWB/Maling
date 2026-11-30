@@ -842,12 +842,17 @@ impl GitWorkspaceManager {
                     return Err(changed());
                 }
                 let head = &checkout.commit;
-                if target == base
-                    || head == target
-                    || self
-                        .runner
-                        .run(cwd, &["merge-base", "--is-ancestor", target, head])?
-                        .success
+                if head == target {
+                    return Ok(());
+                }
+                // An empty integration has no new commit to prove delivery on a later HEAD.
+                if target == base {
+                    return Err(changed());
+                }
+                if self
+                    .runner
+                    .run(cwd, &["merge-base", "--is-ancestor", target, head])?
+                    .success
                 {
                     return Ok(());
                 }
@@ -1450,6 +1455,25 @@ mod tests {
                 .map(|error| error.code),
             Some("run.git-head-required")
         );
+    }
+
+    #[test]
+    fn nonempty_checkpoint_replay_accepts_target_and_its_descendant() {
+        let (_dir, root) = initialized_repository();
+        let manager = GitWorkspaceManager::default();
+        let base = manager.repository.checkout_head(&root).unwrap();
+        std::fs::write(root.join("result.txt"), "branch work").unwrap();
+        let target = manager.checkpoint(&root, "child", None).unwrap().unwrap();
+        let replay = || {
+            manager
+                .integrate_checkpoint(&root, Some(&base.reference), &base.commit, &target)
+                .unwrap();
+        };
+        replay();
+        std::fs::write(root.join("later.txt"), "later work").unwrap();
+        let later = manager.checkpoint(&root, "main", None).unwrap().unwrap();
+        replay();
+        assert_eq!(manager.repository.head(&root).unwrap(), later);
     }
 
     #[test]

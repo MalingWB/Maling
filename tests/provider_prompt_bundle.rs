@@ -70,6 +70,7 @@ fn invocation() -> WorkerInvocation {
         }),
         runtime_context: runtime_context(),
         predecessors: vec![PromptPredecessorContext {
+            source: None,
             round_id: "round-001".to_string(),
             node_id: "plan".to_string(),
             attempt_id: "attempt-001".to_string(),
@@ -270,6 +271,7 @@ fn render_prompt_bundle_marks_new_round_transitions() {
     req.runtime_context.node_id = "plan".to_string();
     req.runtime_context.attempt_id = "attempt-001".to_string();
     req.predecessors = vec![PromptPredecessorContext {
+        source: None,
         round_id: "round-001".to_string(),
         node_id: "accept".to_string(),
         attempt_id: "attempt-001".to_string(),
@@ -757,6 +759,7 @@ fn render_prompt_bundle_runtime_repair_sends_repair_prompt_without_hidden_contex
 fn render_prompt_bundle_shows_predecessor_attachments() {
     let mut req = invocation();
     req.predecessors = vec![PromptPredecessorContext {
+        source: None,
         round_id: "round-001".to_string(),
         node_id: "dev".to_string(),
         attempt_id: "attempt-001".to_string(),
@@ -785,6 +788,7 @@ fn render_prompt_bundle_shows_predecessor_attachments() {
 fn render_prompt_bundle_shows_multi_file_attachments() {
     let mut req = invocation();
     req.predecessors = vec![PromptPredecessorContext {
+        source: None,
         round_id: "round-001".to_string(),
         node_id: "dev".to_string(),
         attempt_id: "attempt-001".to_string(),
@@ -818,6 +822,7 @@ fn render_prompt_bundle_shows_reflow_attachments() {
     let mut req = invocation();
     req.predecessors = vec![
         PromptPredecessorContext {
+            source: None,
             round_id: "round-001".to_string(),
             node_id: "dev".to_string(),
             attempt_id: "attempt-001".to_string(),
@@ -832,6 +837,7 @@ fn render_prompt_bundle_shows_reflow_attachments() {
             }],
         },
         PromptPredecessorContext {
+            source: None,
             round_id: "round-001".to_string(),
             node_id: "review".to_string(),
             attempt_id: "attempt-001".to_string(),
@@ -846,6 +852,7 @@ fn render_prompt_bundle_shows_reflow_attachments() {
             }],
         },
         PromptPredecessorContext {
+            source: None,
             round_id: "round-001".to_string(),
             node_id: "dev".to_string(),
             attempt_id: "attempt-002".to_string(),
@@ -886,6 +893,7 @@ fn render_prompt_bundle_shows_new_round_trigger_reason() {
     req.runtime_context.round_id = "round-002".to_string();
     req.runtime_context.node_id = "dev".to_string();
     req.predecessors = vec![PromptPredecessorContext {
+        source: None,
         round_id: "round-001".to_string(),
         node_id: "plan".to_string(),
         attempt_id: "attempt-001".to_string(),
@@ -900,6 +908,7 @@ fn render_prompt_bundle_shows_new_round_trigger_reason() {
         }],
     }];
     req.new_round_trigger = Some(PromptPredecessorContext {
+        source: None,
         round_id: "round-001".to_string(),
         node_id: "accept".to_string(),
         attempt_id: "attempt-001".to_string(),
@@ -961,6 +970,7 @@ fn render_prompt_bundle_shows_new_round_trigger_reason() {
 fn render_prompt_bundle_shows_empty_attachments() {
     let mut req = invocation();
     req.predecessors = vec![PromptPredecessorContext {
+        source: None,
         round_id: "round-001".to_string(),
         node_id: "plan".to_string(),
         attempt_id: "attempt-001".to_string(),
@@ -982,6 +992,7 @@ fn render_prompt_bundle_shows_empty_attachments() {
 fn render_prompt_bundle_attachment_section_in_hidden_block() {
     let mut req = invocation();
     req.predecessors = vec![PromptPredecessorContext {
+        source: None,
         round_id: "round-001".to_string(),
         node_id: "dev".to_string(),
         attempt_id: "attempt-001".to_string(),

@@ -37,7 +37,7 @@ pub struct SpecDelta {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
-    /// 增量 stage：按 id（或序号）对齐基线，未匹配则追加。
+    /// 增量 stage：仅按 id 对齐基线，未匹配则追加。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<crate::forge::spec::ForgeStage>,
     /// A complete topology replacement for the selected workflow; omission preserves it.
@@ -248,6 +248,14 @@ pub fn merge_delta(base: &ForgeSpec, delta: &SpecDelta) -> Result<ForgeSpec, For
     if !delta.removed_stage_ids.is_empty() {
         let removed: std::collections::BTreeSet<&str> =
             delta.removed_stage_ids.iter().map(String::as_str).collect();
+        if delta
+            .stages
+            .iter()
+            .filter_map(|stage| stage.id.as_deref())
+            .any(|id| removed.contains(id))
+        {
+            return Err(invalid("cannot both remove and upsert the same stage id"));
+        }
         workflow.stages.retain(|stage| {
             stage
                 .id
@@ -379,19 +387,29 @@ pub fn reconcile_workflow_authority(
 /// 系统补齐；补齐后的基线随每轮消息注入，模型据此对齐。先出现的保留，
 /// 重复出现的视为无效并重新分配。
 pub fn assign_stage_ids(spec: &mut ForgeSpec) -> bool {
-    // An earlier anonymous stage must not take a later worker's explicit ID (and thereby
-    // silently take its slot, role or branch membership), or collide with a structural node.
-    let reserved: std::collections::BTreeSet<String> = spec
-        .workflows
-        .iter()
-        .flat_map(|w| {
-            w.stages
-                .iter()
-                .filter_map(|s| s.id.clone())
-                .chain(w.parallel_groups.iter().map(|g| g.id.clone()))
-        })
-        .collect();
-    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    assign_stage_ids_avoiding(spec, std::iter::empty())
+}
+
+/// Reserve IDs from the previous draft and its published targets when assigning anonymous
+/// workers. Reservations only constrain *new* IDs; surviving explicit IDs remain unchanged.
+/// The verified base revision is the allocation generation: a later turn cannot reissue
+/// an earlier generated ID even when the earlier worker is no longer in either document.
+pub(crate) fn assign_stage_ids_avoiding<'a>(
+    spec: &mut ForgeSpec,
+    reserved_ids: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut reserved: BTreeSet<String> = reserved_ids.into_iter().map(str::to_owned).collect();
+    for w in &spec.workflows {
+        for s in &w.stages {
+            reserved.extend(s.id.iter().cloned());
+            // Unfinished drafts may contain dangling jumps. Do not silently redirect them.
+            reserved.extend(s.failure_target().map(str::to_owned));
+        }
+        reserved.extend(w.parallel_groups.iter().map(|g| g.id.clone()));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordinals = BTreeMap::new();
     let mut changed = false;
     for workflow in &mut spec.workflows {
         for stage in &mut workflow.stages {
@@ -404,11 +422,11 @@ pub fn assign_stage_ids(spec: &mut ForgeSpec) -> bool {
                 continue;
             }
             let prefix = system_stage_id_prefix(&stage.role);
-            let mut ordinal = 1usize;
+            let ordinal = ordinals.entry(prefix).or_insert(0usize);
             let assigned = loop {
-                let candidate = format!("{prefix}-{ordinal}");
-                ordinal += 1;
-                if !reserved.contains(&candidate) && seen.insert(candidate.clone()) {
+                *ordinal += 1;
+                let candidate = format!("{prefix}-r{}-{ordinal}", spec.revision);
+                if !reserved.contains(&candidate) {
                     break candidate;
                 }
             };
@@ -419,7 +437,7 @@ pub fn assign_stage_ids(spec: &mut ForgeSpec) -> bool {
     changed
 }
 
-/// 系统 stage id 的角色前缀：`<角色>-<该角色内的序号>`（如 `test-1`、`custom-2`）。
+/// 系统 stage id 的角色前缀：`<角色>-r<草稿基线修订号>-<本次角色内序号>`。
 ///
 /// 节点 id 就是工作流编辑器画布上的节点名，按角色命名比纯序号可读。前缀只在
 /// 分配那一刻取自角色，之后角色变了 id 也不变——id 是稳定身份，不是显示名。
@@ -489,14 +507,20 @@ mod tests {
         let mut base = base_spec();
         base.workflows[0].stages = vec![
             stage_with(None, &base_goal()),
-            stage_with(Some("dev-1"), &base_goal()),
+            stage_with(Some("dev-r0-1"), &base_goal()),
             stage_with(Some("ui"), &base_goal()),
         ];
-        let delta = SpecDelta::parse(r#"{"parallelGroups":[{"id":"dev-2","branches":[{"id":"one","stages":["dev-1"]},{"id":"two","stages":["ui"]}],"maxParallel":1,"onFailure":"end"}]}"#).unwrap();
+        let delta = SpecDelta::parse(r#"{"parallelGroups":[{"id":"dev-r0-2","branches":[{"id":"one","stages":["dev-r0-1"]},{"id":"two","stages":["ui"]}],"maxParallel":1,"onFailure":"end"}]}"#).unwrap();
         let mut grouped = merge_delta(&base, &delta).unwrap();
         assign_stage_ids(&mut grouped);
-        assert_eq!(grouped.workflows[0].stages[1].id.as_deref(), Some("dev-1"));
-        assert_eq!(grouped.workflows[0].stages[0].id.as_deref(), Some("dev-3"));
+        assert_eq!(
+            grouped.workflows[0].stages[1].id.as_deref(),
+            Some("dev-r0-1")
+        );
+        assert_eq!(
+            grouped.workflows[0].stages[0].id.as_deref(),
+            Some("dev-r0-3")
+        );
         let unchanged = merge_delta(
             &grouped,
             &SpecDelta {
@@ -507,7 +531,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             unchanged.workflows[0].parallel_groups[0].branches[0].stages,
-            ["dev-1"]
+            ["dev-r0-1"]
         );
         let cleared = merge_delta(
             &unchanged,
@@ -782,7 +806,7 @@ mod tests {
             with_role(None, StageRole::Test),
             with_role(None, StageRole::Test),
             // 显式身份优先于前方待分配阶段，不能被匿名阶段占用。
-            with_role(Some("test-2"), StageRole::Dev),
+            with_role(Some("test-r0-2"), StageRole::Dev),
             with_role(Some("release-review"), StageRole::Review),
         ];
 
@@ -799,17 +823,27 @@ mod tests {
             ids,
             [
                 "s1",
-                "dev-1",
-                "dev-2",
-                "custom-1",
-                "test-1",
-                "test-3",
-                "test-2",
+                "dev-r0-1",
+                "dev-r0-2",
+                "custom-r0-1",
+                "test-r0-1",
+                "test-r0-3",
+                "test-r0-2",
                 "release-review",
             ]
         );
         // 再次分配是幂等的。
         assert!(!assign_stage_ids(&mut spec));
+    }
+
+    #[test]
+    fn generated_stage_ids_respect_prior_workers_and_pending_failure_targets() {
+        let mut spec = base_spec();
+        spec.revision = 7;
+        spec.workflows[0].stages[0].on_failure = OnFailure::NewRoundFrom("dev-r7-2".into());
+        spec.workflows[0].stages[1].id = None;
+        assert!(assign_stage_ids_avoiding(&mut spec, ["dev-r7-1"]));
+        assert_eq!(spec.workflows[0].stages[1].id.as_deref(), Some("dev-r7-3"));
     }
 
     #[test]
@@ -832,7 +866,7 @@ mod tests {
             .iter()
             .filter_map(|stage| stage.id.as_deref())
             .collect();
-        assert_eq!(ids, ["dev-1", "dev-2"]);
+        assert_eq!(ids, ["dev-r0-1", "dev-r0-2"]);
     }
 
     #[test]

@@ -129,8 +129,7 @@ fn on_failure_for(workflow: &WorkflowDsl, node_id: &str, manual_check: bool) -> 
 /// 从 DSL 还原一个 stage（best effort：goal 缺失时给出最小占位文本，
 /// 保证反投影产物可进 Forge 会话继续拷打收敛）。
 fn stage_from_worker(
-    paths: &crate::storage::GoldBandPaths,
-    language: crate::config::DesktopLanguage,
+    profiles: &std::collections::BTreeMap<String, crate::app::ProfileEntry>,
     workflow: &WorkflowDsl,
     // 工作流显示名：还原铸造角色的名字时用来识别「工作流名 · 」前缀。
     workflow_name: &str,
@@ -169,11 +168,7 @@ fn stage_from_worker(
     // profile 解析失败时保留节点引用文本作为名称,不阻塞反投影。
     let (role, profile_id, role_definition) = match role_from_profile(worker.profile.as_deref()) {
         StageRole::Custom { .. } => {
-            let resolved = worker.profile.as_deref().and_then(|profile_id| {
-                crate::app::profiles::find_profile_by_id(paths, profile_id, language)
-                    .ok()
-                    .flatten()
-            });
+            let resolved = worker.profile.as_deref().and_then(|id| profiles.get(id));
             match resolved {
                 // 五类之外的内置角色是只读引用：带上 profileId 与显示名，但不把内置正文
                 // 当作可编辑的 roleDefinition 带进草稿（改了也不会生效）。
@@ -181,7 +176,7 @@ fn stage_from_worker(
                     StageRole::Custom {
                         profile_name: entry.name.clone(),
                     },
-                    Some(entry.id),
+                    Some(entry.id.clone()),
                     None,
                 ),
                 Some(entry) => (
@@ -192,8 +187,8 @@ fn stage_from_worker(
                             .unwrap_or(&entry.name)
                             .to_string(),
                     },
-                    Some(entry.id),
-                    Some(entry.content),
+                    Some(entry.id.clone()),
+                    Some(entry.content.clone()),
                 ),
                 None => (
                     StageRole::Custom {
@@ -306,37 +301,78 @@ pub fn from_dsl(
     name: &str,
     intent: &str,
 ) -> Result<ForgeSpec, ForgeError> {
+    from_dsl_with_role_baselines(paths, language, workflow, name, intent).map(|(spec, _)| spec)
+}
+
+pub(crate) fn from_dsl_with_role_baselines(
+    paths: &crate::storage::GoldBandPaths,
+    language: crate::config::DesktopLanguage,
+    workflow: &WorkflowDsl,
+    name: &str,
+    intent: &str,
+) -> Result<
+    (
+        ForgeSpec,
+        std::collections::BTreeMap<String, crate::forge::archive::RoleBaseline>,
+    ),
+    ForgeError,
+> {
     let order = ordered_worker_ids(workflow)?;
+    let ids = workflow
+        .nodes
+        .iter()
+        .filter_map(NodeDsl::profile)
+        .filter(|id| matches!(role_from_profile(Some(id)), StageRole::Custom { .. }))
+        .collect();
+    let profiles =
+        crate::app::profiles::find_profiles_by_ids(paths, ids, language).map_err(|error| {
+            ForgeError::InvalidSpec {
+                detail: error.to_string(),
+            }
+        })?;
     let stages = order
         .iter()
-        .map(|node_id| stage_from_worker(paths, language, workflow, name, node_id))
+        .map(|node_id| stage_from_worker(&profiles, workflow, name, node_id))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ForgeSpec {
-        revision: 0,
-        spec_version: SPEC_VERSION.to_string(),
-        name: Some(name.to_string()),
-        intent: intent.to_string(),
-        source_skills: vec![],
-        workflows: vec![ForgeWorkflow {
-            id: String::new(),
-            parallel_groups: workflow
-                .nodes
-                .iter()
-                .filter_map(|n| match n {
-                    NodeDsl::ParallelGroup(g) => Some(crate::forge::spec::ForgeParallelGroup {
-                        id: g.id.clone(),
-                        branches: g.branches.clone(),
-                        max_parallel: g.max_parallel,
-                        on_failure: on_failure_for(workflow, &g.id, false),
-                    }),
-                    _ => None,
-                })
-                .collect(),
-            name: name.to_string(),
-            stages,
-        }],
-        open_questions: vec![],
-    })
+    let baselines = profiles
+        .into_values()
+        .filter(|p| p.forged && !p.is_built_in)
+        .map(|p| {
+            (
+                p.id,
+                crate::forge::archive::RoleBaseline::new(&p.name, &p.content),
+            )
+        })
+        .collect();
+    Ok((
+        ForgeSpec {
+            revision: 0,
+            spec_version: SPEC_VERSION.to_string(),
+            name: Some(name.to_string()),
+            intent: intent.to_string(),
+            source_skills: vec![],
+            workflows: vec![ForgeWorkflow {
+                id: String::new(),
+                parallel_groups: workflow
+                    .nodes
+                    .iter()
+                    .filter_map(|n| match n {
+                        NodeDsl::ParallelGroup(g) => Some(crate::forge::spec::ForgeParallelGroup {
+                            id: g.id.clone(),
+                            branches: g.branches.clone(),
+                            max_parallel: g.max_parallel,
+                            on_failure: on_failure_for(workflow, &g.id, false),
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+                name: name.to_string(),
+                stages,
+            }],
+            open_questions: vec![],
+        },
+        baselines,
+    ))
 }
 
 /// 无损回写：以原模板 DSL 为基底应用重编译结果。

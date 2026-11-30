@@ -40,6 +40,8 @@ pub enum ForgeError {
     RevisionConflict { expected: u64, actual: u64 },
     #[error("forge/target-unavailable")]
     TargetUnavailable { workflow: String },
+    #[error("forge/role-revision-conflict")]
+    RoleRevisionConflict { workflow: String, role: String },
     /// JSON 反序列化失败或字段类型非法。
     #[error("invalid forge spec: {detail}")]
     InvalidSpec { detail: String },
@@ -106,6 +108,7 @@ impl ForgeError {
             Self::TitleSyncPending => "forge/title-sync-pending",
             Self::RevisionConflict { .. } => "forge/revision-conflict",
             Self::TargetUnavailable { .. } => "forge/target-unavailable",
+            Self::RoleRevisionConflict { .. } => "forge/role-revision-conflict",
             Self::InvalidSpec { .. } => "forge/invalid-spec",
             Self::TooManyStages { .. } => "forge/too-many-stages",
             Self::MissingName => "forge/missing-name",

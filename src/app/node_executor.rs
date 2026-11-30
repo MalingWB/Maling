@@ -105,6 +105,9 @@ fn load_rounds_through_current(
     run_id: &str,
     current_round: &RoundState,
 ) -> Vec<RoundState> {
+    if current_round.trigger != crate::domain::RoundTrigger::NewRound {
+        return vec![current_round.clone()];
+    }
     let rounds_dir = app.paths.run_dir(task_id, run_id).join("rounds");
     let mut rounds = std::fs::read_dir(rounds_dir.as_std_path())
         .ok()
@@ -145,10 +148,27 @@ fn current_round_entry_step(round: &RoundState) -> Option<RoundTraceStep> {
     round.trace.iter().min_by_key(|step| step.sequence).cloned()
 }
 
+const WORKER_ENTRY_EDGES: &[&str] = &["retry"];
+const PARALLEL_ENTRY_EDGES: &[&str] = &["retry", "failure"];
+
 fn is_current_round_entry_attempt(
     round: &RoundState,
     current_node_id: &str,
     current_attempt_id: &str,
+) -> bool {
+    entry_lineage_through(
+        round,
+        current_node_id,
+        current_attempt_id,
+        WORKER_ENTRY_EDGES,
+    )
+}
+
+fn entry_lineage_through(
+    round: &RoundState,
+    current_node_id: &str,
+    current_attempt_id: &str,
+    retry_edges: &[&str],
 ) -> bool {
     let Some(entry) = current_round_entry_step(round) else {
         return false;
@@ -164,8 +184,8 @@ fn is_current_round_entry_attempt(
         return false;
     };
 
-    // Entry context follows an uninterrupted retry lineage. A workflow edge
-    // returning to the same node starts a different visit within this round.
+    // Only an uninterrupted sequence of accepted self-edges belongs to this entry.
+    // Returning through another stage is always a new visit.
     round
         .trace
         .iter()
@@ -176,7 +196,10 @@ fn is_current_round_entry_attempt(
             } else {
                 step.node_id == entry.node_id
                     && step.from_node_id.as_deref() == Some(entry.node_id.as_str())
-                    && step.edge_outcome.as_deref() == Some("retry")
+                    && step
+                        .edge_outcome
+                        .as_deref()
+                        .is_some_and(|edge| retry_edges.contains(&edge))
             }
         })
 }
@@ -219,6 +242,7 @@ fn scoped_predecessor_trace_refs(
     current_round: &RoundState,
     current_node_id: &str,
     current_attempt_id: &str,
+    retry_edges: &[&str],
 ) -> Vec<TraceRef> {
     let current_round_refs =
         trace_refs_before_current_attempt(current_round, current_node_id, current_attempt_id);
@@ -226,12 +250,16 @@ fn scoped_predecessor_trace_refs(
         .iter()
         .map(|trace_ref| trace_ref.step.node_id.clone())
         .collect::<HashSet<_>>();
-    let prefix_node_ids =
-        if is_current_round_entry_attempt(current_round, current_node_id, current_attempt_id) {
-            stable_prefix_node_ids(rounds, current_round)
-        } else {
-            Vec::new()
-        };
+    let prefix_node_ids = if entry_lineage_through(
+        current_round,
+        current_node_id,
+        current_attempt_id,
+        retry_edges,
+    ) {
+        stable_prefix_node_ids(rounds, current_round)
+    } else {
+        Vec::new()
+    };
     let mut scoped = Vec::new();
 
     for node_id in prefix_node_ids {
@@ -304,17 +332,28 @@ fn output_contract_reason(_worker: &WorkerNode) -> Option<String> {
 }
 
 fn artifact_preview(path: &Utf8PathBuf) -> Option<String> {
-    let content = std::fs::read_to_string(path.as_std_path()).ok()?;
-    const LIMIT: usize = 2048;
-    if content.len() > LIMIT {
-        let preview = content.chars().take(LIMIT).collect::<String>();
-        Some(format!(
-            "{}\n... preview omitted; read the file if needed",
-            preview
-        ))
-    } else {
-        Some(content)
+    use std::io::Read;
+    const PREVIEW_BYTES: usize = 2048;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take((PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() <= PREVIEW_BYTES {
+        return String::from_utf8(buf).ok();
     }
+    let prefix = &buf[..PREVIEW_BYTES];
+    let text = match std::str::from_utf8(prefix) {
+        Ok(text) => text,
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&prefix[..err.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    Some(format!(
+        "{text}\n... preview omitted; read the file if needed"
+    ))
 }
 
 fn output_artifact_for_predecessor(
@@ -354,24 +393,42 @@ fn predecessor_attachments(
     run_id: &str,
     round_id: &str,
     trace: &RoundTraceStep,
-) -> Vec<PromptAttachmentRef> {
+    cross_run: bool,
+) -> (
+    Vec<PromptAttachmentRef>,
+    Option<crate::provider::PromptPredecessorSource>,
+) {
+    // Fan-out repeats this projection per branch; excess files remain available via the directory.
+    const BRANCH_ATTACHMENT_ENTRIES: usize = 10;
     let dir =
         app.paths
             .attachments_dir(task_id, run_id, round_id, &trace.node_id, &trace.attempt_id);
-    let mut refs = std::fs::read_dir(dir.as_std_path())
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let path = Utf8PathBuf::from_path_buf(entry.path()).ok()?;
-                    let name = path.file_name()?.to_string();
-                    (path.is_file() && !name.starts_with('.')).then(|| PromptAttachmentRef { name })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mut refs = Vec::new();
+    let mut truncated = false;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for (index, entry) in entries.enumerate() {
+            if cross_run && index == BRANCH_ATTACHMENT_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with('.') && entry.file_type().is_ok_and(|t| t.is_file()) {
+                refs.push(PromptAttachmentRef { name });
+            }
+        }
+    }
     refs.sort_by(|a, b| a.name.cmp(&b.name));
-    refs
+    let source = cross_run.then(|| crate::provider::PromptPredecessorSource {
+        run_id: run_id.to_owned(),
+        attachments_dir: dir,
+        attachments_truncated: truncated,
+    });
+    (refs, source)
 }
 
 fn predecessor_context_from_trace_ref(
@@ -395,6 +452,7 @@ fn predecessor_context_from_trace_ref(
         NodeDsl::AiDynamic(_) | NodeDsl::ParallelGroup(_) => None,
     };
     PromptPredecessorContext {
+        source: None,
         round_id: trace_ref.round_id.clone(),
         node_id: trace_ref.step.node_id.clone(),
         attempt_id: trace_ref.step.attempt_id.clone(),
@@ -419,25 +477,27 @@ fn predecessor_context_from_trace_ref(
             run_id,
             &trace_ref.round_id,
             &trace_ref.step,
-        ),
+            false,
+        )
+        .0,
     }
 }
 
-fn inherited_predecessor_context(
+fn recorded_predecessor_context(
     app: &App,
     task_id: &str,
     run_id: &str,
     trace_ref: &TraceRef,
     branch_direction: Option<String>,
-) -> Option<PromptPredecessorContext> {
+    cross_run: bool,
+) -> Result<PromptPredecessorContext> {
     let node: NodeState = read_json(&app.paths.node_file(
         task_id,
         run_id,
         &trace_ref.round_id,
         &trace_ref.step.node_id,
         &trace_ref.step.attempt_id,
-    ))
-    .ok()?;
+    ))?;
     let artifact = node
         .resolved_config
         .get("outputArtifact")
@@ -461,7 +521,16 @@ fn inherited_predecessor_context(
             path,
         }
     });
-    Some(PromptPredecessorContext {
+    let (attachments, source) = predecessor_attachments(
+        app,
+        task_id,
+        run_id,
+        &trace_ref.round_id,
+        &trace_ref.step,
+        cross_run,
+    );
+    Ok(PromptPredecessorContext {
+        source,
         round_id: trace_ref.round_id.clone(),
         node_id: node.node_id.clone(),
         attempt_id: node.attempt_id.clone(),
@@ -485,78 +554,164 @@ fn inherited_predecessor_context(
         branch_direction,
         output_artifact,
         branch_reason: None,
-        attachments: predecessor_attachments(
-            app,
-            task_id,
-            run_id,
-            &trace_ref.round_id,
-            &trace_ref.step,
-        ),
+        attachments,
     })
+}
+
+// Select exactly the same incoming edges for ordinary workers and static group boundaries.
+fn predecessor_edges(
+    rounds: &[RoundState],
+    round: &RoundState,
+    node: &str,
+    attempt: &str,
+    retry_edges: &[&str],
+) -> Vec<(TraceRef, Option<String>)> {
+    let traces = scoped_predecessor_trace_refs(rounds, round, node, attempt, retry_edges);
+    let current = round
+        .trace
+        .iter()
+        .find(|s| s.node_id == node && s.attempt_id == attempt);
+    let mut traces = traces.into_iter().peekable();
+    let mut edges = Vec::new();
+    while let Some(trace) = traces.next() {
+        let direction = traces
+            .peek()
+            .and_then(|next| next.step.edge_outcome.clone())
+            .or_else(|| {
+                current
+                    .filter(|s| {
+                        trace.round_id == round.id
+                            && s.from_node_id.as_deref() == Some(&trace.step.node_id)
+                    })
+                    .and_then(|s| s.edge_outcome.clone())
+            });
+        edges.push((trace, direction));
+    }
+    edges
 }
 
 fn build_predecessor_contexts(
     app: &App,
     task_id: &str,
-    run_id: &str,
+    run: &crate::runtime::RunState,
     current_round: &RoundState,
     current_node_id: &str,
     current_attempt_id: &str,
     workflow: &ValidatedWorkflow,
 ) -> Vec<PromptPredecessorContext> {
+    let run_id = run.id.as_str();
     let rounds = load_rounds_through_current(app, task_id, run_id, current_round);
-    let run = app.run_status(task_id, run_id).ok();
-    let traces =
-        scoped_predecessor_trace_refs(&rounds, current_round, current_node_id, current_attempt_id);
-
-    traces
-        .iter()
-        .enumerate()
-        .filter_map(|(index, trace_ref)| {
-            let next = traces.get(index + 1);
-            let branch_direction = next
-                .and_then(|next| next.step.edge_outcome.clone())
-                .or_else(|| {
-                    if trace_ref.round_id == current_round.id {
-                        current_round
-                            .trace
-                            .iter()
-                            .find(|step| {
-                                step.node_id == current_node_id
-                                    && step.attempt_id == current_attempt_id
-                                    && step.from_node_id.as_deref()
-                                        == Some(trace_ref.step.node_id.as_str())
-                            })
-                            .and_then(|step| step.edge_outcome.clone())
-                    } else {
-                        None
-                    }
-                });
-            if run.as_ref().is_some_and(|run| {
-                rounds
-                    .iter()
-                    .find(|round| round.id == trace_ref.round_id)
-                    .is_some_and(|round| run.is_inherited_step(round, &trace_ref.step))
-            }) {
-                return inherited_predecessor_context(
-                    app,
-                    task_id,
-                    run_id,
-                    trace_ref,
-                    branch_direction,
-                );
-            }
-            let node_dsl = workflow.get_node(&trace_ref.step.node_id)?;
-            Some(predecessor_context_from_trace_ref(
+    predecessor_edges(
+        &rounds,
+        current_round,
+        current_node_id,
+        current_attempt_id,
+        WORKER_ENTRY_EDGES,
+    )
+    .into_iter()
+    .filter_map(|(trace_ref, branch_direction)| {
+        let trace_ref = &trace_ref;
+        if rounds
+            .iter()
+            .find(|round| round.id == trace_ref.round_id)
+            .is_some_and(|round| run.is_inherited_step(round, &trace_ref.step))
+        {
+            return recorded_predecessor_context(
                 app,
                 task_id,
                 run_id,
                 trace_ref,
-                node_dsl,
                 branch_direction,
-            ))
-        })
-        .collect()
+                false,
+            )
+            .ok();
+        }
+        let node_dsl = workflow.get_node(&trace_ref.step.node_id)?;
+        Some(predecessor_context_from_trace_ref(
+            app,
+            task_id,
+            run_id,
+            trace_ref,
+            node_dsl,
+            branch_direction,
+        ))
+    })
+    .collect()
+}
+
+/// The owning group attempt is an immutable boundary in its parent's append-only trace.
+/// No graph scan, task authoring lookup, or latest-attempt lookup participates in recovery.
+fn branch_entry_inputs(
+    app: &App,
+    task_id: &str,
+    owner: &crate::runtime::BranchWorkspaceOwner,
+) -> Result<(
+    Vec<PromptPredecessorContext>,
+    Option<PromptPredecessorContext>,
+)> {
+    let round: RoundState = read_json(&app.paths.round_file(
+        task_id,
+        &owner.run_id,
+        &owner.round_id,
+    ))?;
+    ensure!(
+        round.run_id == owner.run_id
+            && round.id == owner.round_id
+            && round
+                .trace
+                .iter()
+                .any(|s| s.node_id == owner.group_id && s.attempt_id == owner.group_attempt_id),
+        "missing owning parallel group attempt"
+    );
+    let new_round_entry = round.trigger == crate::domain::RoundTrigger::NewRound
+        && entry_lineage_through(
+            &round,
+            &owner.group_id,
+            &owner.group_attempt_id,
+            PARALLEL_ENTRY_EDGES,
+        );
+    // A new-round entry needs its stable prefix and the immediately preceding round's
+    // feedback. Do not use the ordinary reader's best-effort directory scan: a missing
+    // round would silently substitute older feedback. Other group visits need no history.
+    let mut rounds = Vec::new();
+    if new_round_entry {
+        ensure!(round.index > 1, "parallel.invalid-new-round-entry");
+        for index in 1..round.index {
+            let id = super::ids::round_id_for_index(index);
+            let prior: RoundState = read_json(&app.paths.round_file(task_id, &owner.run_id, &id))?;
+            crate::runtime::validate_round_state(&prior)?;
+            ensure!(
+                prior.id == id
+                    && prior.index == index
+                    && prior.run_id == owner.run_id
+                    && prior.status == RunStatus::Completed
+                    && !prior.trace.is_empty(),
+                "parallel.invalid-predecessor-round"
+            );
+            rounds.push(prior);
+        }
+    }
+    let project = |trace: &TraceRef, direction| {
+        recorded_predecessor_context(app, task_id, &owner.run_id, trace, direction, true)
+    };
+    let inputs = predecessor_edges(
+        &rounds,
+        &round,
+        &owner.group_id,
+        &owner.group_attempt_id,
+        PARALLEL_ENTRY_EDGES,
+    )
+    .into_iter()
+    .map(|(trace, direction)| project(&trace, direction))
+    .collect::<Result<_>>()?;
+    let trigger = if new_round_entry {
+        new_round_trigger_trace_ref(&rounds, &round)
+            .map(|trace| project(&trace, Some("$new-round".into())))
+            .transpose()?
+    } else {
+        None
+    };
+    Ok((inputs, trigger))
 }
 
 pub(super) fn build_new_round_trigger_context(
@@ -579,13 +734,15 @@ pub(super) fn build_new_round_trigger_context(
             .find(|round| round.id == trigger.round_id)
             .is_some_and(|round| run.is_inherited_step(round, &trigger.step))
     }) {
-        return inherited_predecessor_context(
+        return recorded_predecessor_context(
             app,
             task_id,
             run_id,
             &trigger,
             Some("$new-round".to_string()),
-        );
+            false,
+        )
+        .ok();
     }
     let node_dsl = workflow.get_node(&trigger.step.node_id)?;
     Some(predecessor_context_from_trace_ref(
@@ -738,10 +895,34 @@ pub(crate) fn build_worker_invocation(
         permission_mode_override,
         capabilities,
     );
-    let predecessors =
-        build_predecessor_contexts(app, task_id, run_id, round, node_id, attempt_id, workflow);
-    let new_round_trigger =
-        build_new_round_trigger_context(app, task_id, run_id, round, node_id, attempt_id, workflow);
+    // Validate child-to-graph ownership before following its cross-run input locator.
+    let run = app.run_status(task_id, run_id)?;
+    let workspace_dir =
+        super::orchestrator::workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())?;
+    let local =
+        build_predecessor_contexts(app, task_id, &run, round, node_id, attempt_id, workflow);
+    let owner = run
+        .worktree
+        .as_ref()
+        .and_then(|ws| ws.graph_owner.as_ref())
+        .filter(|_| {
+            // An authored branch retry is a failure self-edge, while a runtime retry
+            // is tagged retry. Both still execute the same branch entry assignment.
+            round.trigger == crate::domain::RoundTrigger::Initial
+                && entry_lineage_through(round, node_id, attempt_id, PARALLEL_ENTRY_EDGES)
+        });
+    let (predecessors, new_round_trigger) = if let Some(owner) = owner {
+        let (mut parent, trigger) = branch_entry_inputs(app, task_id, owner)?;
+        parent.extend(local);
+        (parent, trigger)
+    } else {
+        (
+            local,
+            build_new_round_trigger_context(
+                app, task_id, run_id, round, node_id, attempt_id, workflow,
+            ),
+        )
+    };
     let (task_input_attachment_paths, task_prompt_input, user_input_attachment_paths) =
         match session_mode {
             SessionMode::New => (
@@ -785,7 +966,6 @@ pub(crate) fn build_worker_invocation(
         "worker invocation built"
     );
 
-    let workspace_dir = super::orchestrator::run_workspace_dir(app, task_id, run_id)?;
     let workspace_file_roots = if !task_prompt_input.workspace_files.is_empty()
         || prompt_display
             .as_ref()
@@ -1828,19 +2008,64 @@ mod tests {
         );
         let rounds = vec![round1, round2.clone()];
 
-        let dev_predecessors =
-            scoped_predecessor_trace_refs(&rounds, &round2, "dev", "attempt-001");
+        let dev_predecessors = scoped_predecessor_trace_refs(
+            &rounds,
+            &round2,
+            "dev",
+            "attempt-001",
+            WORKER_ENTRY_EDGES,
+        );
         assert_eq!(dev_predecessors.len(), 1);
         assert_eq!(dev_predecessors[0].round_id, "round-001");
         assert_eq!(dev_predecessors[0].step.node_id, "plan");
 
-        let accept_predecessors =
-            scoped_predecessor_trace_refs(&rounds, &round2, "accept", "attempt-001");
+        let accept_predecessors = scoped_predecessor_trace_refs(
+            &rounds,
+            &round2,
+            "accept",
+            "attempt-001",
+            WORKER_ENTRY_EDGES,
+        );
         let locators = accept_predecessors
             .iter()
             .map(|trace_ref| format!("{}/{}", trace_ref.round_id, trace_ref.step.node_id))
             .collect::<Vec<_>>();
         assert_eq!(locators, vec!["round-002/dev"]);
+    }
+
+    #[test]
+    fn group_input_boundary_stops_at_the_owning_attempt_not_the_latest_visit() {
+        let mut later_plan = trace_step(3, "plan", Some("group"));
+        later_plan.attempt_id = "attempt-002".into();
+        let mut later_group = trace_step(4, "group", Some("plan"));
+        later_group.attempt_id = "attempt-002".into();
+        let round = traced_round(
+            "round-001",
+            1,
+            crate::domain::RoundTrigger::Initial,
+            vec![
+                trace_step(1, "plan", None),
+                trace_step(2, "group", Some("plan")),
+                later_plan,
+                later_group,
+            ],
+        );
+        let anchored = predecessor_edges(
+            std::slice::from_ref(&round),
+            &round,
+            "group",
+            "attempt-001",
+            PARALLEL_ENTRY_EDGES,
+        );
+        assert_eq!(anchored.len(), 1);
+        assert_eq!(
+            (
+                &*anchored[0].0.step.node_id,
+                &*anchored[0].0.step.attempt_id,
+                anchored[0].1.as_deref()
+            ),
+            ("plan", "attempt-001", Some("success"))
+        );
     }
 
     #[test]
@@ -1882,7 +2107,13 @@ mod tests {
         );
         let rounds = vec![previous, current.clone()];
         for attempt in ["attempt-001", "attempt-002", "attempt-003"] {
-            let contexts = scoped_predecessor_trace_refs(&rounds, &current, "dev", attempt);
+            let contexts = scoped_predecessor_trace_refs(
+                &rounds,
+                &current,
+                "dev",
+                attempt,
+                WORKER_ENTRY_EDGES,
+            );
             assert_eq!(contexts[0].round_id, "round-001", "{attempt}");
             assert_eq!(contexts[0].step.node_id, "plan", "{attempt}");
         }
@@ -1892,7 +2123,8 @@ mod tests {
             ("dev", "attempt-005"),
             ("dev", "missing-attempt"),
         ] {
-            let contexts = scoped_predecessor_trace_refs(&rounds, &current, node, attempt);
+            let contexts =
+                scoped_predecessor_trace_refs(&rounds, &current, node, attempt, WORKER_ENTRY_EDGES);
             assert!(
                 contexts
                     .iter()
@@ -1909,8 +2141,13 @@ mod tests {
                 .unwrap();
             step.edge_outcome = Some(outcome.to_string());
             step.from_node_id = Some(from.to_string());
-            let contexts =
-                scoped_predecessor_trace_refs(&rounds, &same_node_edge, "dev", "attempt-002");
+            let contexts = scoped_predecessor_trace_refs(
+                &rounds,
+                &same_node_edge,
+                "dev",
+                "attempt-002",
+                WORKER_ENTRY_EDGES,
+            );
             assert!(
                 contexts
                     .iter()

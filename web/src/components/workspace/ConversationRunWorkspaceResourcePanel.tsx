@@ -57,6 +57,7 @@ import type {
 } from '@/types';
 import {
   type AutoConfigWorkspaceResource,
+  type ConversationRunLocator,
   type ForgePreviewWorkspaceResource,
   type RawFramesWorkspaceResource,
   type RightWorkspaceResource,
@@ -82,8 +83,8 @@ interface ConversationRunWorkspaceResourcePanelProps {
   agentRegistry: AgentRegistryVm | null;
   workflowTemplates?: WorkflowTemplateStore | null;
   onWorkflowTemplatesChange?: (store: WorkflowTemplateStore) => void;
-  /// 试运行任务创建后,由持有方启动并导航(方案 §5.6)。
-  onForgeTrialSessionStarted?: (projectId: string, taskId: string) => void;
+  /// 试运行启动成功且原预览仍有效时导航到该运行。
+  onForgeTrialSessionStarted?: (locator: ConversationRunLocator) => void;
   /// 预览里的自动修正与「采用推荐」：经当前会话的对话栏发出消息（与手动发送同一条链路）。
   onForgePrompt?: (prompt: string, promptId?: string) => Promise<AcpPromptSubmitResult>;
   /// 把一段文字带进当前会话的对话输入框（不发送）。

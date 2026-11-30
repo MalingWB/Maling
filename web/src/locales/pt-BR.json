@@ -1200,6 +1200,7 @@
       "role-definition-conflict": "As etapas {{stages}} definem «{{role}}» de formas diferentes",
       "unavailable-role": "O papel «{{role}}» usado em {{stage}} não está mais disponível",
       "readonly-role": "O papel «{{role}}» da etapa «{{stage}}» é somente leitura",
+      "role-revision-conflict": "O rascunho não pode sobrescrever a versão atual do papel «{{role}}». Inicie uma nova conversa a partir do fluxo atual ou salve o rascunho como um novo fluxo.",
       "target-unavailable": "O fluxo original foi excluído, substituído ou não pode mais ser editado aqui. Você pode salvar o rascunho como um novo fluxo.",
       "source-session-unavailable": "Não foi possível ler as mensagens da conversa selecionada. Reabra a conversa de origem e tente novamente.",
       "stale-message": "A mensagem selecionada foi alterada. Volte à conversa de origem e selecione novamente a mensagem inicial.",

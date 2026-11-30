@@ -25,20 +25,32 @@ vi.mock('@/pages/ConversationRunPage', () => ({ ConversationRunPage: ({ run, onF
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it.each([true, false])('opens a trial only after start_run succeeds (startup success: %s)', async (canStart) => {
+it.each([
+  { pause: null, canStart: true, stale: false },
+  { pause: null, canStart: false, stale: false },
+  { pause: 'create', canStart: true, stale: false },
+  { pause: 'create', canStart: true, stale: true },
+  { pause: 'start', canStart: true, stale: false },
+  { pause: 'start', canStart: false, stale: false },
+])('starts the created task once and navigates only while its source is current ($pause, $canStart, $stale)', async ({ pause, canStart, stale }) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} })));
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   const owner = 'project-owner', other = 'project-default', taskId = 'task-shared';
   const tasks = new Map([[other, new Map([[taskId, [] as string[]]])], [owner, new Map<string, string[]>()]]);
-  ipc.mockImplementation(async (name, args) => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  ipc.mockClear().mockImplementation(async (name, args) => {
     const pid = args.projectId ?? other;
     const project = tasks.get(pid)!;
     if (name === 'forge_start_trial') {
+      if (pause === 'create') await gate;
+      if (stale) throw { code: 'forge/stale-trial', params: { current: { templateId: 'workflow', revision: 'review-B', group: null } } };
       project.set(taskId, []);
       return { projectId: pid, taskId, title: 'Trial' };
     }
     if (name === 'start_run') {
+      if (pause === 'start') await gate;
       if (!canStart) throw new Error('synthetic-start-failure');
       const id = `run-${pid}`;
       project.get(args.taskId)!.push(id);
@@ -71,6 +83,23 @@ it.each([true, false])('opens a trial only after start_run succeeds (startup suc
     await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-save]')!.click());
     await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-saved] button')!.click());
     expect(ipc).toHaveBeenCalledWith('forge_start_trial', { projectId: owner, templateId: 'workflow', revision: 'review-A', intent: 'sample requirement' });
+    if (pause) {
+      const nextPath = `/chat/projects/${other}/tasks/${taskId}/runs/other-run`;
+      await act(async () => {
+        window.history.pushState({}, '', nextPath);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      expect(host.querySelector('output')?.textContent).toBe(`${other}/${taskId}/other-run`);
+      await act(async () => release());
+      expect(tasks.get(owner)!.get(taskId)).toEqual(stale ? undefined : canStart ? [`run-${owner}`] : []);
+      expect(ipc.mock.calls.map(([name]) => name)).toEqual(stale ? ['forge_start_trial'] : ['forge_start_trial', 'start_run']);
+      expect(tasks.get(other)!.get(taskId)).toEqual([]);
+      expect(window.location.pathname).toBe(nextPath);
+      expect(host.querySelector('output')?.textContent).toBe(`${other}/${taskId}/other-run`);
+      expect(document.body.textContent).not.toContain('synthetic-start-failure');
+      expect(document.body.textContent).not.toContain('重新确认');
+      return;
+    }
     expect(tasks.get(other)!.get(taskId)).toEqual([]);
     if (!canStart) {
       expect(tasks.get(owner)!.get(taskId)).toEqual([]);

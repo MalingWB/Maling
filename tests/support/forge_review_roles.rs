@@ -16,6 +16,9 @@ fn saved(outcome: anyhow::Result<ForgeCompileOutcome>) -> String {
         .unwrap()
 }
 
+#[path = "forge_role_versions.rs"]
+mod versions;
+
 fn paired_roles() -> ForgeSpec {
     let mut draft = spec();
     let original = draft.workflows[0].stages[0].clone();
