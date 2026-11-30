@@ -39,8 +39,8 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
   function remoteSkills(): RemoteSkillListItemVm[] {
     const en = language() === 'en';
     return [
-      { id: 'demo-skill-review', name: 'project-review', description: en ? 'Review project structure and record findings.' : '检查项目结构，记录审阅结果。', localState: 'new', updatedAt: '2026-11-28T02:30:00Z' },
-      { id: 'demo-skill-release', name: 'release-notes', description: en ? 'Draft release notes from merged changes.' : '依据已合并改动起草发布说明。', localState: 'exists', updatedAt: '2026-11-20T09:00:00Z' },
+      { id: 'demo-skill-review', name: '项目代码评审流程规范助手', description: en ? 'Review project structure and record findings.' : '在代码提交后自动运行项目评审流程，逐项检查目录结构、关键链路与潜在风险点，并输出结构化评审结论与后续行动建议，支持多工作空间并行执行与结果归档。', localState: 'new', updatedAt: '2026-11-28T02:30:00Z' },
+      { id: 'demo-skill-release', name: 'release-notes', description: en ? 'Draft release notes from merged changes and long running feature branches into a structured changelog.' : '依据已合并改动起草发布说明，并自动汇总长周期特性分支的变更记录。', localState: 'exists', updatedAt: '2026-11-20T09:00:00Z' },
       { id: 'demo-skill-board', name: 'issue-board-report', description: en ? 'Summarize the issue board into a progress report.' : '汇总需求看板并输出进展报告。', localState: 'new', updatedAt: null },
     ];
   }

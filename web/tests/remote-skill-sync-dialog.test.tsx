@@ -504,6 +504,32 @@ describe('remote skill sync dialog', () => {
     expect(container.textContent).toContain(`${BASE}.updatedAtLabel`);
   });
 
+  it('long descriptions render as block+truncate so fixed-height rows never overlap', async () => {
+    // 压测数据：约 90 字的长中文描述。曾因 line-clamp-1 + block 组合失效（.block 覆盖
+    // line-clamp 的 display:-webkit-box）导致描述换行溢出 h-16 卡片、叠到相邻行文字。
+    const longDescription =
+      '在代码提交后自动运行项目评审流程，逐项检查目录结构、关键链路与潜在风险点，并输出结构化评审结论与后续行动建议，支持多工作空间并行执行与结果归档。';
+    mocks.listRemoteSkills.mockResolvedValue([
+      { id: 's-long', name: '项目代码评审流程规范助手', description: longDescription, localState: 'new', updatedAt: '2026-11-30T10:00:00Z' },
+    ]);
+    const { container, root } = renderDialog();
+    await act(async () => {
+      root.render(<RemoteSkillSyncDialog open onOpenChange={() => {}} onFinished={() => {}} />);
+    });
+    await flushEffects();
+
+    // 卡片固定高度且裁剪溢出：内容再长也只能在行内截断，不会越出卡片叠到相邻行。
+    const card = cardButton(container, '项目代码评审流程规范助手').parentElement!;
+    expect(card.className).toContain('h-16');
+    expect(card.className).toContain('overflow-hidden');
+    // 描述必须是 block + truncate（单行省略），且不得回退到失效的 line-clamp-1 + block 组合。
+    const description = [...card.querySelectorAll('span')].find((span) => span.textContent === longDescription);
+    expect(description).toBeDefined();
+    expect(description!.className).toContain('block');
+    expect(description!.className).toContain('truncate');
+    expect(description!.className).not.toContain('line-clamp');
+  });
+
   it('sync in flight: progress events update rows, cancel button works, close is blocked, report lands after resolve', async () => {
     // 捕获进度监听器（订阅桩实现内存住 listener，供测试注入事件）。
     let progressListener: ((progress: {

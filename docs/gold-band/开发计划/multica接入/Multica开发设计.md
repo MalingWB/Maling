@@ -3805,7 +3805,7 @@ pub struct RemoteIssueVm {
 
 **实现（界面形态重做 + 进行中反馈链路补齐）**：
 
-1. **弹窗重构为 max-w-5xl 双栏 master-detail**：左列（340px）来源/工作空间/搜索/全选 + 卡片式列表（独立卡片统一高度 h-16：勾选框 + 名称/描述单行截断/更新时间 + new/exists 徽标），右列为选中卡片的 SKILL.md 正文预览（`<Markdown flavor="document">`）。报告阶段维持窄弹窗不变。
+1. **弹窗重构为 max-w-6xl（1152px）双栏 master-detail**：左列（340px）来源/工作空间/搜索/全选 + 卡片式列表（独立卡片统一高度 h-16：勾选框 + 名称/描述单行截断/更新时间 + new/exists 徽标），右列为选中卡片的 SKILL.md 正文预览（`<Markdown flavor="document">`）。报告阶段维持窄弹窗不变。
 2. **不预勾选（用户明确要求）**：列表加载后全部不勾选，同步按钮空选禁用；全选作用于可见项 + 跨搜索累积的既有语义保留。
 3. **预览按需拉取**：新命令 `get_remote_skill_detail`（1 次详情 GET）；后端纯函数 `remote_skill_preview_body` 剥离 frontmatter（零字段/解析失败/水平线开头原样返回，不误伤以 `---` 开头的正文）；弹窗会话内 Map 缓存，切卡片单飞行（cancelled 标志丢弃迟到响应），换工作空间/重开弹窗清缓存。
 4. **逐项进度**：`pull_remote_skills` 每项收尾 emit `gold-band://multica-skill-pull-progress`（`MulticaSkillPullProgressVm {done, total, item}`，done 从 1 计，emit 失败不阻断批次）；前端在 pulling 生命周期内订阅（收尾自动退订），列表行实时显示结果徽标 + 进行中项 spinner（提交顺序 = selectedIds 顺序推算），footer 显示 `同步中 {{done}} / {{total}}`。
@@ -3813,9 +3813,11 @@ pub struct RemoteIssueVm {
 6. **防误关**：pulling 中 `handleClose` 拦截（ESC/遮罩点击同路径），footer 提供「取消同步」；报告阶段关闭仍触发 `onFinished` 刷新本地列表。
 7. **updated_at 入列表 VM**：老 server 无该列 null 透传，可解析则卡片显示「更新于 {{time}}」，否则原样透传。
 
-**测试**：后端——`remote_skill_preview_body` 三分支（剥离/水平线/纯正文）+ 取消槽 3 项（cancel 幂等 / clear_if_same 不误清新注册 / 重注册取消 stale token）；web dialog 套件 10 例——滚动区契约、不预勾选三态全选、重载门控、过滤、跨搜索累积、重开清查询、预览按需拉取+会话缓存、updatedAt 展示、进度+取消+防误关+报告落位、未连接分支。
+**测试**：后端——`remote_skill_preview_body` 三分支（剥离/水平线/纯正文）+ 取消槽 3 项（cancel 幂等 / clear_if_same 不误清新注册 / 重注册取消 stale token）；web dialog 套件 11 例——滚动区契约、不预勾选三态全选、重载门控、过滤、跨搜索累积、重开清查询、预览按需拉取+会话缓存、updatedAt 展示、进度+取消+防误关+报告落位、未连接分支、长描述 block+truncate 防回归。
 
 **验证结果（2026-11-30）**：`cargo test --bin gold-band-desktop multica::` **279/279** 绿；`tsc -p tsconfig.build.json` 零错误；vitest dialog + i18n parity **14/14** 绿。内网验收（真机预览/取消/防误关体验）待打包验证。
+
+**修复（2026-11-30 用户实测回归：卡片文字重叠 + 弹窗未感知变大）**：根因是描述行 `line-clamp-1 block` 字面量组合——Tailwind v4 中 `.block` 的 `display:block` 在层叠中覆盖了 `line-clamp-1` 的 `display:-webkit-box`，截断整体失效，长描述换行溢出固定高度 h-16 卡片、叠压相邻行文字（demo 原短假数据从未暴露；数值验证量的是 64px 盒高，量不到盒内溢出，故首轮漏检）。修复：描述行改用 `block truncate`（与标题同款单行省略，无 display 冲突、不依赖类顺序），卡片容器加 `overflow-hidden` 兜底（溢出裁剪而非叠字），弹窗宽度 5xl→6xl（1024→1152px）使变大可感；demo 假数据改为长中文真实长度常态压测防回归。验证：实测 1152×640、三行卡片 64/64/64 且 scrollH=clientH（零溢出）、长描述单行省略生效、vitest **11/11** 绿（新增长描述防回归用例）。
 
 **文件清单**：`src-tauri/src/multica/{commands,local_skills,state,vm,mod}.rs`、`src-tauri/src/main.rs`（manage + 命令注册）、`web/src/{types.ts, components/RemoteSkillSyncDialog.tsx, api.ts, api/client.ts, api/desktop.ts, api/browser.ts, lib/app-events.ts}`、`web/src/locales/*.json` ×7、`web/tests/remote-skill-sync-dialog.test.tsx`、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（M5-dh 条目）、本条。
 
