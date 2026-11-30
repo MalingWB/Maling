@@ -1464,5 +1464,11 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - **修正口径**：sink = 「**Success** 出边全指向 `$end`，或无 Success 出边」；Failure 边是返工回路（仅验收失败时走、彼时无交付物），不否决 sink。成功链未终止节点不会漏判——DSL 校验 `SuccessNewRoundTarget` 拒绝 `Success→$new-round`。影响面：默认轻量工作流修复前即损坏；默认完整工作流（sink=cleanup）、WB CI/CD（sink=cicd）不受影响；用户自建工作流收尾节点带 failure 返工边者同被覆盖。
   - **验证**：先红后绿——返工边回归用例旧实现红（Prohibited ≠ Final）、模板级用例（真实默认轻量模板 accept=Final / dev-test=Prohibited）；`app::upstream` 9/9、组合 sweep 14/14。内网重跑默认轻量工作流待打包验证。
 
+- [x] **M5-dg**（2026-11-30）PAT 续期轮询 + 401 重登录分流——修复需求管理「状态同步暂不可用」死循环（Rust + web，开发设计 §12.104 改动一百零二）：
+  - **需求（同事环境实测）**：PAT（90 天）自然过期后客户端从不续期，所有 multica API 返回 401 且被降级为网络同步失败 → 看板永久「状态同步暂不可用」+ 重试无效，用户无恢复路径。
+  - **服务端契约（server 团队确认）**：`POST /api/tokens/current/renew`（PAT bearer）幂等可盲调；剩余 >7d no-op、≤7d 续 90d、过期/吊销 401（不可恢复，只能重登录）；响应 expires_at 权威；轮询周期必须 <7d（取 3d，失败 1h 重试）。
+  - **实现**：① 401/403 分流——401 新增 `MulticaError::TokenInvalid`（凭据失效可重登录恢复），403 保持 AuthFailed；② 心跳循环新增 PAT 续期 stage（3d），401 观察（renewal/heartbeat/self-heal/cancel-detect/启动校验/看板 pending）首次置位 `auth_invalidated` 并 emit，置位后 loop 跳过全部 server stages；③ 看板命令失效态本地早返回 `{connected, authInvalidated, boardsByWorkspace:{}}` 零网络；④ 前端失效态整表替换（不保留旧快照）、渲染优先于空态分支、工具条隐藏，「重新连接」按钮复用既有连接确认弹窗（重登录铸新 PAT）；connect/disconnect/改服务器地址重置失效态；⑤ 7 语言 i18n。
+  - **验证**：后端目标测试 10/10（错误码/401·403 分流/renew_pat socket/生命周期/3d<7d 契约/VM 序列化）；web page + i18n parity 58/58；tsc 无新增错误。内网验收（同事环境续期正常、过期出现重登录面板并可恢复）待打包验证。
+
 - [ ] **M6 · 测试**（开发设计 8）
   - [ ] 登录链路 / 全量 register / 任务执行循环 / 失败恢复 / 会话级续跑 各一条端到端集成测试（mock multica server）

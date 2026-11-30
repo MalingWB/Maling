@@ -40,7 +40,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
   function issueBoard() {
     const categories = { queued: 'todo', running: 'in_progress', completed: 'done', failed: 'blocked' } as const;
     return {
-      source: 'multica', connected: true, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id,
+      source: 'multica', connected: true, authInvalidated: false, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id,
       boardsByWorkspace: {
         [workspace.id]: {
           syncComplete: true,

@@ -17,6 +17,11 @@ pub enum MulticaError {
     NotConfigured,
     #[error("multica auth failed: {0}")]
     AuthFailed(String),
+    /// PAT 已失效（HTTP 401：过期/吊销）。与 403 的 [`MulticaError::AuthFailed`] 分流——401 是
+    /// 凭据本身失效，重新登录即恢复（心跳循环置 `auth_invalidated`，看板转「登录已失效，
+    /// 请重新连接」）；403 是权限不足，重登录无济于事，维持既有 auth-failed 语义。
+    #[error("multica token invalid: {0}")]
+    TokenInvalid(String),
     #[error("multica network failed: {0}")]
     NetworkFailed(String),
     #[error("multica register failed: {0}")]
@@ -66,6 +71,7 @@ impl MulticaError {
         match self {
             Self::NotConfigured => "remote.source-not-configured",
             Self::AuthFailed(_) => "multica.auth-failed",
+            Self::TokenInvalid(_) => "multica.token-invalid",
             Self::NetworkFailed(_) => "multica.network-failed",
             Self::RegisterFailed(_) => "multica.register-failed",
             Self::ClaimConflict => "multica.claim-conflict",
@@ -84,7 +90,10 @@ impl MulticaError {
     /// 错误参数（上下文，无对客文案）。
     pub fn params(&self) -> Value {
         match self {
-            Self::AuthFailed(msg) | Self::NetworkFailed(msg) | Self::RegisterFailed(msg) => {
+            Self::AuthFailed(msg)
+            | Self::TokenInvalid(msg)
+            | Self::NetworkFailed(msg)
+            | Self::RegisterFailed(msg) => {
                 json!({ "message": msg })
             }
             Self::AttachmentStageFailed(msg) => json!({ "message": msg }),
@@ -106,6 +115,10 @@ mod tests {
         assert_eq!(
             MulticaError::AuthFailed("401".into()).code(),
             "multica.auth-failed"
+        );
+        assert_eq!(
+            MulticaError::TokenInvalid("expired".into()).code(),
+            "multica.token-invalid"
         );
         assert_eq!(
             MulticaError::NetworkFailed("timeout".into()).code(),

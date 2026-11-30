@@ -81,6 +81,24 @@ pub async fn get_remote_issue_board(
             boards_by_workspace: BTreeMap::new(),
             last_active_workspace_id,
             connected: false,
+            auth_invalidated: false,
+        });
+    }
+
+    // PAT 已失效（401 过期/吊销，M5-dg）→ 早退重登录态：不发出任何 server 请求（只会 401），
+    // 前端整表切「登录已失效，请重新连接」——快照保留语义不适用（数据不可能再新鲜）。
+    if shared
+        .lock()
+        .map(|guard| guard.auth_invalidated)
+        .unwrap_or(false)
+    {
+        return Ok(RemoteIssueBoardVm {
+            source: remote_task_source(&context.config),
+            workspaces,
+            boards_by_workspace: BTreeMap::new(),
+            last_active_workspace_id,
+            connected: true,
+            auth_invalidated: true,
         });
     }
 
@@ -149,6 +167,13 @@ pub async fn get_remote_issue_board(
                         %error,
                         "multica list_pending failed (board not built this round)"
                     );
+                    // PAT 失效观察（M5-dg）：撞 401 → 置运行期标志（loop 尚未观察时的兜底；
+                    // 本轮照常按同步失败降级，下轮命令走早退重登录态）。
+                    if matches!(error, MulticaError::TokenInvalid(_)) {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.mark_auth_invalidated();
+                        }
+                    }
                     (Vec::new(), false)
                 }
             },
@@ -226,6 +251,7 @@ pub async fn get_remote_issue_board(
         boards_by_workspace,
         last_active_workspace_id,
         connected: true,
+        auth_invalidated: false,
     })
 }
 

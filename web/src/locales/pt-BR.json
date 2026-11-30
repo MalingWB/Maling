@@ -1172,6 +1172,7 @@
       "runtime-offline": "O runtime ainda não está pronto. Tente novamente em breve.",
       "session-resume-failed": "Falha ao retomar sessão. Uma nova execução será iniciada.",
       "task-not-found": "Esta tarefa multica não foi encontrada.",
+      "token-invalid": "A sessão do Multica expirou. Reconecte-se.",
       "upstream-pull-invalid-decision": "Escolha inválida. Verifique e tente novamente.",
       "upstream-pull-not-pending": "Esta busca já foi concluída; nenhuma escolha é necessária.",
       "workspace-already-bound": "Este espaço de trabalho já está vinculado.",
@@ -3405,7 +3406,12 @@
         "cancelled": "Cancelado"
       },
       "directTasks": "Tarefas diretas",
-      "syncUnavailable": "Sincronização de status indisponível"
+      "syncUnavailable": "Sincronização de status indisponível",
+      "authInvalidated": {
+        "title": "Sessão expirada",
+        "description": "A credencial de conexão expirou ou foi revogada. Reconecte-se ao {{source}} para retomar a sincronização.",
+        "reconnect": "Reconectar"
+      }
     },
     "upstreamPull": {
       "title": "Entrega do upstream ainda não obtida",

@@ -1175,6 +1175,7 @@
       "runtime-offline": "运行时未就绪，请稍后重试。",
       "session-resume-failed": "会话恢复失败，将以全新任务重跑。",
       "task-not-found": "找不到该 Multica 任务。",
+      "token-invalid": "Multica 登录已失效，请重新连接。",
       "upstream-pull-invalid-decision": "决策无效，请检查后重试。",
       "upstream-pull-not-pending": "该拉取已结束，无需再选择。",
       "workspace-already-bound": "该工作空间已绑定。",
@@ -3382,6 +3383,11 @@
       },
       "directTasks": "直接任务",
       "syncUnavailable": "状态同步暂不可用",
+      "authInvalidated": {
+        "title": "登录已失效",
+        "description": "连接凭据已过期或已失效，请重新连接{{source}}以恢复同步。",
+        "reconnect": "重新连接"
+      },
       "account": {
         "connected": "已连接"
       },

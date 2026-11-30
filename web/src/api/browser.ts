@@ -3286,6 +3286,7 @@ export const browserApi: RuntimeApi = {
       boardsByWorkspace: {},
       lastActiveWorkspaceId: null,
       connected: false,
+      authInvalidated: false,
     });
   },
   getRemoteTaskRequirement(_taskId: string, _workspaceId: string) {

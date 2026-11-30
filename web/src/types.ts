@@ -225,6 +225,9 @@ export interface RemoteIssueBoardVm {
   boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm>;
   lastActiveWorkspaceId: string | null;
   connected: boolean;
+  /// PAT 已失效（401 过期/吊销，M5-dg）：true → 整表切「登录已失效，请重新连接」重登录态，
+  /// 快照保留语义不适用（数据不可能再新鲜）；boardsByWorkspace 恒空。
+  authInvalidated: boolean;
 }
 
 /// 单 workspace 看板：issue 卡 + 直接任务（无 issue_ref）两个分区。

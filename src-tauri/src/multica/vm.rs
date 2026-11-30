@@ -95,6 +95,8 @@ pub struct RemoteTaskAttachmentVm {
 /// - `boards_by_workspace`：按 workspace 分组（key = workspace id），一次读取覆盖全部绑定
 ///   workspace（前端切换空间不再额外请求，只做投影）。
 /// - `connected`：未连接 → 前端显示空状态 + 连接入口（不另查 patSet）。
+/// - `auth_invalidated`：PAT 已失效（401 过期/吊销，M5-dg）→ 前端整表切「登录已失效，
+///   请重新连接」重登录态——快照保留语义不适用（数据不可能再新鲜），旧板立即退场。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteIssueBoardVm {
@@ -105,6 +107,9 @@ pub struct RemoteIssueBoardVm {
     pub boards_by_workspace: BTreeMap<String, RemoteWorkspaceBoardVm>,
     pub last_active_workspace_id: Option<String>,
     pub connected: bool,
+    /// PAT 失效（重登录态判据）：loop/看板任一路径观察到 401 即置位（`auth_invalidated`
+    /// 运行期标志）；`connect_multica` 清除。true 时本 VM 只含身份字段，无看板数据。
+    pub auth_invalidated: bool,
 }
 
 /// 单 workspace 的看板投影（[`RemoteIssueBoardVm::boards_by_workspace`] 的值）。
@@ -1706,6 +1711,7 @@ mod tests {
             boards_by_workspace: BTreeMap::new(),
             last_active_workspace_id: Some("ws-1".into()),
             connected: true,
+            auth_invalidated: true,
         };
         let json = serde_json::to_value(&board).unwrap();
         assert!(json["workspaces"].is_array());
@@ -1713,6 +1719,8 @@ mod tests {
         assert_eq!(json["source"], "multica");
         assert_eq!(json["lastActiveWorkspaceId"], "ws-1");
         assert_eq!(json["connected"], true);
+        // M5-dg：PAT 失效标志 camelCase 键（前端重登录态判据）。
+        assert_eq!(json["authInvalidated"], true);
         // 旧 sidebar 键已删（看板 issue 化）：tasksByWorkspace 不得再出现。
         assert!(json.get("tasksByWorkspace").is_none());
 

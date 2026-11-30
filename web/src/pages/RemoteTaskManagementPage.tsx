@@ -103,13 +103,13 @@ export function filterCardsBySearch(cards: RemoteIssueVm[], query: string): Remo
 /// 且**仍绑定**（`next.workspaces`，绑定集每轮从配置现读、恒新鲜）的 workspace 沿用上一轮
 /// 成功快照——不降级、不淘汰、不跳列；返回 retainedWorkspaceIds = 发生保留的空间 id 列表
 /// （提示「状态同步暂不可用」按选定空间消费，不做成全局标志）。已解绑/换址空间的旧板整表
-/// 退场：不复活、不标记保留——否则降级提示永远关不掉。断开连接（connected=false）时整表
-/// 替换（回连接入口，不保留旧板）。导出供单测固化合并不变量。
+/// 退场：不复活、不标记保留——否则降级提示永远关不掉。断开连接（connected=false）与
+/// PAT 失效（authInvalidated，M5-dg：数据不可能再新鲜）时整表替换、不保留旧板。导出供单测固化合并不变量。
 export function mergeBoardSnapshot(
   previous: RemoteIssueBoardVm | null,
   next: RemoteIssueBoardVm,
 ): { board: RemoteIssueBoardVm; retainedWorkspaceIds: string[] } {
-  if (!next.connected) {
+  if (!next.connected || next.authInvalidated) {
     return { board: next, retainedWorkspaceIds: [] };
   }
   const boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm> = { ...next.boardsByWorkspace };
@@ -275,6 +275,8 @@ export function RemoteTaskManagementPage({
   );
 
   const connected = vm?.connected ?? false;
+  // PAT 失效（M5-dg）：重登录态判据——整表替换快照、隐藏工具条、渲染重连入口。
+  const authInvalidated = vm?.authInvalidated ?? false;
   const workspaces = vm?.workspaces ?? [];
   const hasWorkspaces = workspaces.length > 0;
 
@@ -510,9 +512,10 @@ export function RemoteTaskManagementPage({
       {/*
         顶部工具栏（内网初测上移）：工作空间管理（Popover picker，内嵌添加/移除）+ 类型过滤 +
         搜索在左，账号 / 平台跳转 / 刷新在右——筛选控件一眼可见。固定在滚动区外，不随板面滚走。
-        来源（根选择器）在页头 actions；此处仅 multica 专属控件，受 source + 连接态门控。
+        来源（根选择器）在页头 actions；此处仅 multica 专属控件，受 source + 连接态门控；
+        PAT 失效（重登录态）下账号/刷新控件随板面一并隐藏，不渲染空壳工具条。
       */}
-      {source === 'multica' && connected && (
+      {source === 'multica' && connected && !authInvalidated && (
         <div
           data-testid="remote-board-toolbar"
           className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border/60 bg-background/60 px-5 py-2.5 backdrop-blur xl:px-6"
@@ -710,6 +713,18 @@ export function RemoteTaskManagementPage({
                 <TooltipContent side="top" className="text-xs">{t('conversation.sidebar.remoteTasks.connectionSettings')}</TooltipContent>
               </Tooltip>
             </div>
+          </div>
+        ) : authInvalidated ? (
+          /* PAT 已失效（M5-dg）：重登录态优先于一切看板状态——保留快照/降级提示/工具条全部
+             让位（数据不可能再新鲜），按钮复用连接确认弹窗（重连即 connect_multica 换发新 PAT）。 */
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
+            <WifiOff className="size-5 text-muted-foreground" />
+            <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.authInvalidated.title')}</p>
+            <p className="max-w-[420px] text-xs text-muted-foreground">{t('remote.taskManagement.authInvalidated.description', { source: sourceLabel })}</p>
+            <Button size="sm" variant="outline" onClick={() => setConnectionDialog('connect')}>
+              <Wifi className="mr-1.5 size-3.5" />
+              {t('remote.taskManagement.authInvalidated.reconnect')}
+            </Button>
           </div>
         ) : !hasWorkspaces ? (
           /* 未绑定任何工作空间 -> 引导添加（工作空间 picker 内亦可进添加弹窗） */

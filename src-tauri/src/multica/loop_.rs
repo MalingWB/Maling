@@ -42,6 +42,14 @@ use crate::state::DesktopState;
 /// 随同一节奏加速：正常态零 server 调用，有任务在飞时为每 run 一次轻量 GET（可接受）。
 pub const MULTICA_HEARTBEAT_INTERVAL_SECS: u64 = 3;
 
+/// PAT 续期轮询周期（M5-dg）。**必须 < server 续期阈值 7d**（剩余 ≤7d 才实际顺延，server
+/// 契约 2026-11-30 确认）——3d 保证任一 90d 生命周期内至少两次落入阈值窗口（首查后即使
+/// 一次失败/休眠错峰，仍有余量）。每周期一次 no-op HTTP（renewed=false），负载可忽略。
+pub const PAT_RENEW_INTERVAL_SECS: u64 = 3 * 24 * 3600;
+
+/// 续期失败（非 401）后的重试间隔：网络抖动/暂态 5xx 不该等满 3d 周期才再试。
+const PAT_RENEW_RETRY_SECS: u64 = 3600;
+
 /// 注册单个 workspace 并缓存 runtime_id（启动全量 / 自愈增量 / connect 触发 / 绑定即时 共用底层）。
 ///
 /// 统一 register 逻辑，杜绝四处复制：构造 `RegisterRequest`（device_name/cli_version 内部推导）
@@ -145,12 +153,18 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
 
-    // 4.1: verify_pat -> 200 才全量 register；否则静默（首启不弹登录）。
+    // 4.1: verify_pat -> 200 才全量 register；否则静默（首启不弹登录）。401（PAT 过期/
+    // 吊销）是确定性失效（M5-dg）：置 auth_invalidated，看板走重登录态而非「同步暂不可用」
+    // 重试死胡同；其余（网络不可达等）维持静默跳过。
     if let Err(error) = client.verify_pat().await {
-        tracing::info!(
-            %error,
-            "multica pat invalid or unreachable, skip startup register"
-        );
+        if matches!(error, MulticaError::TokenInvalid(_)) {
+            observe_token_invalid(&app);
+        } else {
+            tracing::info!(
+                %error,
+                "multica pat invalid or unreachable, skip startup register"
+            );
+        }
         return;
     }
 
@@ -204,9 +218,11 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
     reconcile_startup_orphans(app, &client).await;
 }
 
-/// 常驻心跳循环（3s）：自愈注册 + 心跳 + 取消检测。
+/// 常驻心跳循环（3s）：PAT 续期 + 自愈注册 + 心跳 + 取消检测。
 ///
 /// 与 multica 建立连接后即持续维持在线（不再仅任务执行期间）。每 tick 顺序：
+/// 0. PAT 续期（M5-dg）：到点调 `POST /api/tokens/current/renew`；401 → 置 `auth_invalidated`
+///    并**跳过本 tick 全部 server 调用**（失效态下心跳/自愈只会刷 401，等重连清除）；
 /// 1. 自愈注册：已连接但 runtime_ids 缺失的已绑定 workspace -> 重注册（根因修复 Bug 1）；
 /// 2. 心跳：遍历 `(workspace_id, runtime_id)`，runtime 行失效 404 -> 清缓存触发自愈重注册；
 /// 3. 取消检测：在飞 active_run 的 remote 若已 terminal（failed/cancelled/404）-> 作废本地 run（C5）。
@@ -215,32 +231,40 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
         // tick 耗时埋点：量化退化网络下单 tick 耗时，观测是否威胁常驻心跳的 runtime 在线判定（S2 验证依据）。
         let tick_start = Instant::now();
         if let Some(client) = build_client(&app) {
-            // ① 自愈注册：已连接但 runtime_ids 缺失的已绑定 workspace -> 重注册（根因修复 Bug 1）。
-            //    旧实现心跳源 runtime_ids 缺失时永久空转 -> runtime 离线 -> 任务被 server 回收回 pending。
+            // ⓪ PAT 续期 + 失效门控（M5-dg）：90d 滚动顺延；401 观察转重登录态并停摆 server 调用。
             let stage = Instant::now();
-            self_heal_registration(&app, &client).await;
-            trace_stage("self_heal", stage);
+            run_pat_renewal(&app, &client).await;
+            trace_stage("pat_renew", stage);
 
-            // ② 心跳：遍历 (workspace_id, runtime_id)。runtime 行失效 404 -> 清缓存，下 tick 自愈重注册。
-            //    ack 携带 skill 待办时 spawn 独立任务处理（dispatch_pending_skill_work，不阻塞 tick）。
-            let stage = Instant::now();
-            let pairs = collect_runtime_id_pairs(&app);
-            for (workspace_id, runtime_id) in &pairs {
-                heartbeat_once(&app, &client, workspace_id, runtime_id).await;
+            if !is_auth_invalidated(&app) {
+                // ① 自愈注册：已连接但 runtime_ids 缺失的已绑定 workspace -> 重注册（根因修复 Bug 1）。
+                //    旧实现心跳源 runtime_ids 缺失时永久空转 -> runtime 离线 -> 任务被 server 回收回 pending。
+                let stage = Instant::now();
+                self_heal_registration(&app, &client).await;
+                trace_stage("self_heal", stage);
+
+                // ② 心跳：遍历 (workspace_id, runtime_id)。runtime 行失效 404 -> 清缓存，下 tick 自愈重注册。
+                //    ack 携带 skill 待办时 spawn 独立任务处理（dispatch_pending_skill_work，不阻塞 tick）。
+                let stage = Instant::now();
+                let pairs = collect_runtime_id_pairs(&app);
+                for (workspace_id, runtime_id) in &pairs {
+                    heartbeat_once(&app, &client, workspace_id, runtime_id).await;
+                }
+                trace_stage("heartbeat", stage);
+
+                // ③ 取消检测：active run 的 remote terminal -> 作废本地（接入方案 C5）。
+                let stage = Instant::now();
+                detect_cancelled_active_runs(&app, &client).await;
+                trace_stage("cancel_detect", stage);
             }
-            trace_stage("heartbeat", stage);
 
             // ②.5 rerun 血缘退场排空（#4）：读路径（get_remote_issue_board）观察到的血缘在此持久化
             //     （读命令不写回，data-loading §5——维护写归心跳生命周期）。空集零开销（锁内
             //     判空即返回）；命中本地终态历史即真删除并广播，源行不再随后继离场回现。
+            //     纯本地维护，不受失效门控影响。
             let stage = Instant::now();
             crate::multica::bridge::drain_observed_rerun_retirements(&app);
             trace_stage("rerun_retire", stage);
-
-            // ③ 取消检测：active run 的 remote terminal -> 作废本地（接入方案 C5）。
-            let stage = Instant::now();
-            detect_cancelled_active_runs(&app, &client).await;
-            trace_stage("cancel_detect", stage);
         }
         // tick 总耗时：正常 <1s；超 30s 视为 overrun（warn），便于弱网回归观测 S2 改善（单 tick 不再阻塞数分钟）。
         let tick_elapsed = tick_start.elapsed();
@@ -299,7 +323,11 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
             dispatch_pending_skill_work(app, client, workspace_id, runtime_id, ack)
         }
         Err(error) => {
-            if matches!(error, MulticaError::TaskNotFound) {
+            if matches!(error, MulticaError::TokenInvalid(_)) {
+                // PAT 失效（401 过期/吊销，M5-dg）：置标志停摆 server 调用，转重登录态；
+                // 不清缓存（runtime 行本身没问题，重连后注册链路自会重建）。
+                observe_token_invalid(app);
+            } else if matches!(error, MulticaError::TaskNotFound) {
                 // runtime 行已被 server 删除/失效：旧 runtime_id 永久 404，清缓存触发自愈重注册。
                 tracing::warn!(
                     workspace_id = %workspace_id,
@@ -320,6 +348,78 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
             }
         }
     }
+}
+
+/// PAT 续期 tick（M5-dg）：到点调 `POST /api/tokens/current/renew`（幂等安全，盲调）。
+///
+/// - 成功（含 no-op）→ +3d 再查；`expires_at` 为权威到期时间，仅进日志（客户端不自行推算）。
+/// - 401（[`MulticaError::TokenInvalid`]）→ 置 `auth_invalidated`（本 tick 起循环停摆 server
+///   调用，看板早退重登录态，`connect_multica` 清除）。
+/// - 其余失败（网络/暂态 5xx）→ 1h 后重试，不吃满 3d 周期。
+/// 已失效时不再发起任何调用（等重连）；未到点零开销（锁内判断即返回）。
+async fn run_pat_renewal<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient) {
+    let Some(shared) = app.try_state::<SharedMulticaState>() else {
+        return;
+    };
+    let due = shared
+        .lock()
+        .map(|g| {
+            !g.auth_invalidated
+                && g.pat_renew_not_before.map_or(true, |t| t <= Instant::now())
+        })
+        .unwrap_or(false);
+    if !due {
+        return;
+    }
+    match client.renew_pat().await {
+        Ok(resp) => {
+            tracing::info!(
+                renewed = resp.renewed,
+                expires_at = resp.expires_at.as_deref().unwrap_or(""),
+                "multica pat renew ok"
+            );
+            if let Ok(mut guard) = shared.lock() {
+                guard.pat_renew_not_before =
+                    Some(Instant::now() + Duration::from_secs(PAT_RENEW_INTERVAL_SECS));
+            }
+        }
+        Err(MulticaError::TokenInvalid(_)) => {
+            observe_token_invalid(app);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "multica pat renew failed (will retry)");
+            if let Ok(mut guard) = shared.lock() {
+                guard.pat_renew_not_before =
+                    Some(Instant::now() + Duration::from_secs(PAT_RENEW_RETRY_SECS));
+            }
+        }
+    }
+}
+
+/// 观察 PAT 失效（401）→ 置标志；**首次**置位记 warn + 发 `remote-tasks-updated`（页面立即
+/// 重取看板，后端早退重登录态 VM，UI 转「登录已失效，请重新连接」）。多路径（续期/心跳/
+/// 自愈注册/启动 verify）都会撞同一 401——幂等，只发一次事件。
+fn observe_token_invalid<R: Runtime>(app: &AppHandle<R>) {
+    let Some(shared) = app.try_state::<SharedMulticaState>() else {
+        return;
+    };
+    let newly = shared
+        .lock()
+        .map(|mut g| g.mark_auth_invalidated())
+        .unwrap_or(false);
+    if newly {
+        tracing::warn!(
+            "multica pat expired or revoked (401), server calls suspended until reconnect"
+        );
+        emit_remote_tasks_updated(app);
+    }
+}
+
+/// PAT 失效门控读取（心跳 tick 用）。
+fn is_auth_invalidated<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.try_state::<SharedMulticaState>()
+        .and_then(|shared| shared.lock().ok().map(|g| g.auth_invalidated))
+        .unwrap_or(false)
 }
 
 /// 单阶段耗时埋点（trace 级，低噪声）：观测心跳 tick 内哪一阶段在退化网络下变慢。
@@ -400,6 +500,11 @@ async fn self_heal_registration<R: Runtime>(app: &AppHandle<R>, client: &Multica
                 runtime_id = %runtime_id,
                 "multica self-heal register ok"
             ),
+            Err(error) if matches!(error, MulticaError::TokenInvalid(_)) => {
+                // PAT 失效（401，M5-dg）：置标志停摆，不再逐 workspace 重试（同因失败）。
+                observe_token_invalid(app);
+                break;
+            }
             Err(error) => tracing::warn!(
                 workspace = %workspace.id,
                 %error,
@@ -562,6 +667,10 @@ async fn detect_cancelled_active_runs<R: Runtime>(app: &AppHandle<R>, client: &M
     for remote in active_run_remote_ids(app) {
         let invalidate = match client.get_task_status(&remote).await {
             Ok(status) => is_active_terminal(&status),
+            Err(MulticaError::TokenInvalid(_)) => {
+                observe_token_invalid(app); // 401：PAT 失效，同因不再逐 run 重试
+                return;
+            }
             Err(MulticaError::TaskNotFound) => true, // 404：task 已删
             Err(_) => false,                         // 暂态网络/解码 -> 下 tick 重试
         };
@@ -706,8 +815,8 @@ fn invalidate_remote_task<R: Runtime>(app: &AppHandle<R>, remote: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MULTICA_HEARTBEAT_INTERVAL_SECS, ack_signals_readiness_change, is_active_terminal,
-        is_orphan_terminal,
+        MULTICA_HEARTBEAT_INTERVAL_SECS, PAT_RENEW_INTERVAL_SECS, ack_signals_readiness_change,
+        is_active_terminal, is_orphan_terminal,
     };
     use crate::multica::client::HeartbeatAck;
 
@@ -716,6 +825,18 @@ mod tests {
     #[test]
     fn heartbeat_interval_is_multica_aligned_3s() {
         assert_eq!(MULTICA_HEARTBEAT_INTERVAL_SECS, 3);
+    }
+
+    /// M5-dg 契约：续期轮询周期必须严格小于 server 续期阈值 7d（剩余 ≤7d 才实际顺延）。
+    /// ≥7d 时每次轮询都落在 no-op 窗口外，PAT 将在 90d 后自然过期（本次修复的根因）。
+    #[test]
+    fn pat_renew_interval_stays_under_server_threshold() {
+        assert!(
+            PAT_RENEW_INTERVAL_SECS < 7 * 24 * 3600,
+            "renew poll must fire inside the server's 7-day renewal window"
+        );
+        // 同时不应过于激进：分钟级轮询纯属浪费（每周期一次 no-op HTTP 已是最小负载）。
+        assert!(PAT_RENEW_INTERVAL_SECS >= 24 * 3600);
     }
 
     #[test]
