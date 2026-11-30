@@ -32,6 +32,18 @@ struct TokenResponse {
     token: String,
 }
 
+/// PAT 续期响应（`POST /api/tokens/current/renew` resp，server 契约 2026-11-30 确认）。
+///
+/// `expires_at` 为**权威**到期时间（客户端不自行推算）：剩余 >7d 时 no-op 回当前值、
+/// `renewed=false`；≤7d 时顺延 now+90d、`renewed=true`。NULL 过期 token → 字段缺失/空。
+#[derive(Debug, Deserialize)]
+pub struct RenewPatResponse {
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub renewed: bool,
+}
+
 /// `/api/me` 响应（verify_pat）。字段均可缺失（旧 server）。
 #[derive(Debug, Default, Deserialize)]
 pub struct UserInfo {
@@ -1010,6 +1022,21 @@ impl MulticaClient {
         Ok(token_resp.token)
     }
 
+    /// `POST /api/tokens/current/renew` —— PAT 续期（M5-dg，幂等安全可盲调）。
+    ///
+    /// server 契约：剩余 >7d → 200 no-op（`renewed=false`）；≤7d → 200 顺延 now+90d；已过期/
+    /// 吊销 → 401（[`MulticaError::TokenInvalid`]）；非 `mul_` token → 400。到期时间以响应
+    /// `expires_at` 为准。client 内不重试：401/4xx 是确定结论，网络失败由调用方（心跳循环）
+    /// 按短周期重试（`PAT_RENEW_RETRY_SECS`，不吃满 3d 轮询间隔）。
+    pub async fn renew_pat(&self) -> Result<RenewPatResponse, MulticaError> {
+        let resp = self
+            .send(Method::POST, "/api/tokens/current/renew", None, None)
+            .await?;
+        resp.json::<RenewPatResponse>().await.map_err(|e| {
+            MulticaError::NetworkFailed(format!("decode /api/tokens/current/renew failed: {e}"))
+        })
+    }
+
     /// `GET /api/workspaces` —— workspace 成员列表（容错包装/裸数组）。
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>, MulticaError> {
         let resp = self
@@ -1826,12 +1853,17 @@ impl MulticaClient {
 }
 
 /// 按状态码映射 multica 错误（开发设计第 5 章码表）。
+/// 按状态码映射 multica 错误（开发设计第 5 章码表）。
+///
+/// 401 与 403 分流（M5-dg）：401 = PAT 本身失效（过期/吊销）→ [`MulticaError::TokenInvalid`]
+/// （重登录可恢复）；403 = 权限不足 → `AuthFailed`（重登录无济于事）。
 fn map_status(path: &str, status: StatusCode) -> Result<(), MulticaError> {
     if status.is_success() {
         return Ok(());
     }
     match status.as_u16() {
-        401 | 403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
+        401 => Err(MulticaError::TokenInvalid(format!("{path}: HTTP {status}"))),
+        403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
         404 => Err(MulticaError::TaskNotFound),
         409 => Err(MulticaError::ClaimConflict),
         _ => Err(MulticaError::NetworkFailed(format!(
@@ -2027,9 +2059,10 @@ mod tests {
     fn map_status_translates_http_codes_to_multica_errors() {
         assert!(map_status("/x", StatusCode::OK).is_ok());
         assert!(map_status("/x", StatusCode::NO_CONTENT).is_ok());
+        // M5-dg：401 与 403 分流——401 = PAT 失效（重登录可恢复），403 = 权限不足。
         assert!(matches!(
             map_status("/x", StatusCode::UNAUTHORIZED),
-            Err(MulticaError::AuthFailed(_))
+            Err(MulticaError::TokenInvalid(_))
         ));
         assert!(matches!(
             map_status("/x", StatusCode::FORBIDDEN),
@@ -2995,6 +3028,53 @@ mod tests {
             CompletePostOutcome::Retryable(MulticaError::NetworkFailed(_))
         ));
         assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    // ===== M5-dg：PAT 续期（POST /api/tokens/current/renew）真 socket 集成测试 =====
+
+    #[tokio::test]
+    async fn renew_pat_posts_current_renew_with_pat_bearer_and_parses_response() {
+        // 契约：PAT bearer 认证 + 空 body POST；响应 expires_at（权威）与 renewed 均解析。
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{"expires_at":"2027-02-28T10:00:00Z","renewed":true}"#,
+        )]);
+        let client = test_client(base);
+        let resp = client.renew_pat().await.expect("renew must succeed");
+        assert_eq!(resp.expires_at.as_deref(), Some("2027-02-28T10:00:00Z"));
+        assert!(resp.renewed);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("POST /api/tokens/current/renew"),
+            "应 POST 续期端点：{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].to_lowercase().contains("authorization: bearer pat-test"),
+            "应携带 PAT bearer：{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn renew_pat_maps_401_to_token_invalid_without_retry() {
+        // 过期/吊销 → 401 → TokenInvalid（确定结论，client 内不重试，单次请求）。
+        let (base, handle) = mock_http_responses(vec![(401, r#"{"error":"token is no longer valid"}"#)]);
+        let client = test_client(base);
+        assert!(matches!(
+            client.renew_pat().await,
+            Err(MulticaError::TokenInvalid(_))
+        ));
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn renew_pat_response_tolerates_missing_fields() {
+        // NULL 过期 token：expires_at 缺失 + renewed 缺失（serde default）→ 不报错。
+        let resp: RenewPatResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(resp.expires_at, None);
+        assert!(!resp.renewed);
     }
 
     #[test]

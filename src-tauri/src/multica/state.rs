@@ -49,6 +49,14 @@ pub struct MulticaRuntimeState {
     /// 有界：单批 ≤ 一次 pending 拉取的行数，排空即清；进程重启丢失无害——丢失窗口内
     /// 退化为仅视图过滤（本机制引入前的行为）。
     pub observed_rerun_sources: HashSet<String>,
+    /// PAT 已失效（401 过期/吊销，M5-dg）：任一 server 路径观察到 [`crate::multica::error::MulticaError::TokenInvalid`]
+    /// 即置位。置位后心跳循环跳过全部 server 调用（只会刷 401），看板命令早退重登录态；
+    /// `connect_multica`（新 PAT 落盘）/ `disconnect_multica` 清除。**瞬态内存**：重启后由
+    /// 启动 verify_pat / 首轮 renew 重新观察（server 事实不变，观察可重放）。
+    pub auth_invalidated: bool,
+    /// PAT 续期调度（M5-dg）：下次允许发起 renew 的时刻；None = 立即（进程启动首 tick 探测
+    /// 一次，兼作启动期 401 检测）。成功（含 no-op）+3d；非 401 失败短周期重试。
+    pub pat_renew_not_before: Option<std::time::Instant>,
 }
 
 /// 上游拉取的等待决策（M5-ch）：父 `completion_output` 首拉为空时交还控制权。
@@ -225,6 +233,22 @@ impl MulticaConnectCancel {
 }
 
 impl MulticaRuntimeState {
+    /// 置 PAT 失效标志，返回是否**首次**置位（true = 本次观察才失效，调用方据此只记一次
+    /// warn + 发一次前端刷新事件；重复观察静默幂等）。
+    pub fn mark_auth_invalidated(&mut self) -> bool {
+        let newly = !self.auth_invalidated;
+        self.auth_invalidated = true;
+        newly
+    }
+
+    /// 清除失效态并重置续期调度（connect 新 PAT 落盘 / disconnect / 服务器变更作废时调用）。
+    ///
+    /// 续期调度回 None：下个心跳 tick 立即 renew 一次（no-op 即 200，兼作新凭据的活性确认）。
+    pub fn reset_auth_state(&mut self) {
+        self.auth_invalidated = false;
+        self.pat_renew_not_before = None;
+    }
+
     /// 写入 workspace → runtime_id 映射（register 成功后调用）。
     pub fn set_runtime_id(&mut self, workspace_id: &str, runtime_id: &str) {
         self.runtime_ids
@@ -806,6 +830,33 @@ mod tests {
     }
 
     // ---- M5-bp：完成路径认领（RunCompleted / AcpTurnFinished 双事件竞态单飞）----
+
+    #[test]
+    fn mark_auth_invalidated_fires_only_on_first_observation() {
+        // 首次观察 → true（调用方记 warn + 发刷新事件）；后续重复观察（心跳/看板/续期多路径
+        // 都会撞同一 401）→ false，静默幂等，不刷屏。
+        let mut state = MulticaRuntimeState::default();
+        assert!(!state.auth_invalidated, "默认未失效");
+        assert!(state.mark_auth_invalidated(), "首次置位返回 true");
+        assert!(state.auth_invalidated);
+        assert!(!state.mark_auth_invalidated(), "重复置位返回 false");
+        assert!(state.auth_invalidated);
+    }
+
+    #[test]
+    fn reset_auth_state_clears_flag_and_renews_immediately() {
+        // connect/disconnect 清除失效态：标志复位 + 续期调度回 None（下 tick 立即探测，
+        // 兼作新凭据活性确认）。
+        let mut state = MulticaRuntimeState::default();
+        state.mark_auth_invalidated();
+        state.pat_renew_not_before =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+
+        state.reset_auth_state();
+
+        assert!(!state.auth_invalidated);
+        assert!(state.pat_renew_not_before.is_none());
+    }
 
     #[test]
     fn begin_completion_for_run_claims_only_on_live_mapping() {

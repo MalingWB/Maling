@@ -5826,6 +5826,11 @@ pub async fn connect_multica(
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
+    // 重连清除失效态（M5-dg）：上轮 PAT 401 观察挂起的 `auth_invalidated` 随新 PAT 落盘解除；
+    // 续期调度重置为首 tick 立即探测一次（no-op 即 200，兼作新凭据的活性确认）。
+    if let Ok(mut guard) = shared.lock() {
+        guard.reset_auth_state();
+    }
     // 连接态变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
     crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
     // 即时注册所有已绑定 workspace（根因修复 Bug 1：旧实现 connect 不注册，首连后心跳空转）。
@@ -5863,9 +5868,11 @@ pub fn disconnect_multica(
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
-    // 清 register 缓存（active_runs 保留：在飞本地 run 的 remote 映射，断开不改其归属）。
+    // 清 register 缓存 + 失效态（M5-dg：auth_invalidated 是 PAT 作用域运行期标志，随登录态
+    // 一并作废；active_runs 保留：在飞本地 run 的 remote 映射，断开不改其归属）。
     if let Ok(mut guard) = shared.lock() {
         guard.clear_runtime_ids();
+        guard.reset_auth_state();
     }
     // 连接态变更 → 通知任务列表 + 设置页 re-fetch（回到「连接 Multica」空状态）。
     crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
@@ -5926,6 +5933,7 @@ pub fn save_multica_connection_address(
         }
         if let Ok(mut guard) = shared.lock() {
             guard.clear_runtime_ids();
+            guard.reset_auth_state(); // 服务器变更作废：旧 PAT 的失效观察一并作废（M5-dg）
         }
     }
     app.save_settings(&existing).map_err(command_error)?;

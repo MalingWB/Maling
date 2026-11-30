@@ -3601,6 +3601,28 @@ pub struct RemoteIssueVm {
 
 **方案自评审**：过度设计——单谓词收窄（全出边 → Success 出边），零新增抽象/状态/依赖/缓存；删除一个理由错误的旧用例、新增两个回归锚点。性能——判定仍为 O(出边数) 单次遍历，多一个条件比较，无 I/O 变化。
 
+### 12.104 改动一百零二：PAT 续期轮询 + 401 重登录分流——修复需求管理「状态同步暂不可用」死循环（M5-dg，2026-11-30）
+
+**背景（同事环境实测）**：应用发给同事安装后，需求管理界面永久显示「状态同步暂不可用」，重试无效；本机正常。日志比对定位：同事机器的 PAT（2026-08-31 签发、90 天）于 2026-11-29 10:01:36 自然过期，而客户端自 M1 起从不续期 PAT；过期后所有 multica API 返回 401，客户端把 401 归入 NetworkFailed 降级处理 → 看板按「同步失败」渲染 → 重试仍是 401 → 死循环。属于**设计缺口**（生命周期缺失续期环节 + 凭据失效态缺失），非实现瑕疵。
+
+**服务端续期契约（multica server 团队确认，RenewCurrentPersonalAccessToken）**：`POST /api/tokens/current/renew`（PAT bearer，mul_ 前缀）；幂等、可盲调；剩余有效期 >7d → 200 `{expires_at, renewed:false}` no-op；≤7d → 续 90d、`renewed:true`；过期/吊销 → 401 `{"error":"token is no longer valid"}`（不可经 renew 恢复，只能重新登录）；非 mul_ token → 400；无过期时间的 token → 200 + 空 expires_at；响应中的 `expires_at` 权威；客户端轮询周期必须 <7d（取 3d）。
+
+**实现（生命周期补全，非补丁）**：
+
+1. **client.rs**：401/403 语义分流——401 新增 `MulticaError::TokenInvalid`（凭据本身失效，重登录即恢复；code `multica.token-invalid`），403 保持 `AuthFailed`（权限不足，重登录无济于事）。新增 `RenewPatResponse {expires_at, renewed}` 与 `renew_pat()`。
+2. **loop_.rs**：心跳循环新增 stage ⓪ PAT 续期——`PAT_RENEW_INTERVAL_SECS = 3 * 24 * 3600`（<7d 服务端阈值，契约测试固化不变量），网络失败按 `PAT_RENEW_RETRY_SECS = 3600` 重试（不等满 3d）；续期成功按响应语义记日志（renewed/expires_at）。401 观察点 `observe_token_invalid` 贯穿 renewal/heartbeat/self-heal-register/cancel-detect/startup verify_pat/board list_pending（续期最快 3d 后才到，吊销场景靠其余观察点先发现）；**首次**观察才 warn + `emit_remote_tasks_updated`。置位后 loop 跳过全部 server stages（①②③，防 401 连环打点）；rerun_retire drain 是纯本地维护，留在门外不受影响。
+3. **state.rs**：`MulticaRuntimeState` 新增瞬态 `auth_invalidated` 与续期调度 `pat_renew_not_before`（§5 瞬态原则：不持久化，重启后由下一次 401 观察回放）；`reset_auth_state()` 在 connect_multica / disconnect_multica / save-address 服务器变更时清空——重连铸新 PAT 且续期调度归零，下个 tick 立即续期一次（兼做新凭据活性确认）。
+4. **vm.rs / multica/commands.rs**：`RemoteIssueBoardVm` 新增 `authInvalidated`；board 命令在失效态**本地早返回** `{connected:true, authInvalidated:true, boardsByWorkspace:{}}`（零网络）；list_pending 遇 TokenInvalid 标记失效态（30s 页面轮询自然收敛，不额外 emit）。
+5. **前端**：`mergeBoardSnapshot` 把 `!connected || authInvalidated` 一并整表替换（失效时旧快照不可能新鲜，不保留）；渲染态机在 `!connected` 之后新增 authInvalidated 分支（优先于 `!hasWorkspaces`），展示「登录已失效」标题/说明 + 「重新连接」按钮——按钮复用既有连接确认弹窗（`connect_multica` 浏览器登录重新铸 PAT 90d，与首次连接同一条流程，零新代码路径）；失效时工具条隐藏。7 语言 i18n：`remote.taskManagement.authInvalidated.{title,description,reconnect}` + `errors.multica."token-invalid"`。
+
+**测试**：后端 10 项——TokenInvalid 错误码、map_status 401/403 分流、renew_pat socket ×2（200 no-op / 200 renewed）+ 响应解析、state lifecycle ×2（首查标记重查幂等、reset 清空）、`PAT_RENEW_INTERVAL_SECS < 7d` 服务端阈值契约、VM 序列化含 authInvalidated。web 3 套件 58/58——新增 3 例：失效态渲染重登录面板且隐藏工具条/看板、重连按钮打开连接确认弹窗、失效时 mergeBoardSnapshot 整表替换无保留。
+
+**验证结果（2026-11-30）**：`cargo check --bin gold-band-desktop` 零错误；后端目标测试 10/10 绿；`tsc --noEmit` 无本次改动相关错误（剩余均为既有 noise）；vitest page + i18n parity + locale parity **58/58 绿**。内网验收（同事环境重装后续期正常、过期场景出现重登录面板且可经重连恢复）待打包验证。
+
+**文件清单**：`src-tauri/src/multica/{error,client,state,loop_,vm,commands}.rs`、`src-tauri/src/commands.rs`（重连/断开/改地址清失效态）、`web/src/{types.ts, pages/RemoteTaskManagementPage.tsx, api/browser.ts}`、`marketing/demo/management.ts`、`web/src/locales/*.json` ×7、`web/tests/remote-task-management-page.test.tsx`、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（M5-dg 条目）、本条。
+
+**方案自评审**：过度设计——复用既有心跳 stage 结构与 `MulticaRuntimeState`，零新增线程/任务/持久化/队列；失效态是单布尔瞬态 + 单方法重置，不引入 aggregate。性能——续期 3d 一次单发 POST；失效后所有 server 调用短路（比旧行为省 401 重试流量）；board 失效态零网络早返回；无新增轮询面。
+
 ---
 
 ## 附录 A：CLAUDE.md 合规自检

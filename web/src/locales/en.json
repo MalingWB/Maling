@@ -1175,6 +1175,7 @@
       "runtime-offline": "Runtime is not ready. Please try again shortly.",
       "session-resume-failed": "Session resume failed. It will rerun as a new task.",
       "task-not-found": "This multica task could not be found.",
+      "token-invalid": "Multica sign-in has expired. Please reconnect.",
       "upstream-pull-invalid-decision": "Invalid decision. Please check and try again.",
       "upstream-pull-not-pending": "This pull has already finished; no choice is needed.",
       "workspace-already-bound": "This workspace is already bound.",
@@ -3387,6 +3388,11 @@
       },
       "directTasks": "Direct tasks",
       "syncUnavailable": "Status sync is temporarily unavailable",
+      "authInvalidated": {
+        "title": "Sign-in expired",
+        "description": "The connection credential has expired or been revoked. Reconnect to {{source}} to resume syncing.",
+        "reconnect": "Reconnect"
+      },
       "account": {
         "connected": "Connected"
       },

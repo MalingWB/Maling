@@ -1172,6 +1172,7 @@
       "runtime-offline": "Runtime no está listo. Vuelva a intentarlo en breve.",
       "session-resume-failed": "La reanudación de la sesión falló. Se iniciará una ejecución nueva.",
       "task-not-found": "No se pudo encontrar esta tarea de Multica.",
+      "token-invalid": "La sesión de Multica caducó. Vuelve a conectarte.",
       "upstream-pull-invalid-decision": "Elección no válida. Compruébala e inténtalo de nuevo.",
       "upstream-pull-not-pending": "Esta obtención ya finalizó; no se necesita elegir.",
       "workspace-already-bound": "Este espacio de trabajo ya está vinculado.",
@@ -3405,7 +3406,12 @@
         "cancelled": "Cancelado"
       },
       "directTasks": "Tareas directas",
-      "syncUnavailable": "Sincronización de estado no disponible"
+      "syncUnavailable": "Sincronización de estado no disponible",
+      "authInvalidated": {
+        "title": "Sesión caducada",
+        "description": "La credencial de conexión caducó o fue revocada. Reconéctate a {{source}} para reanudar la sincronización.",
+        "reconnect": "Reconectar"
+      }
     },
     "upstreamPull": {
       "title": "Entrega del upstream aún no obtenida",

@@ -1172,6 +1172,7 @@
       "runtime-offline": "ランタイムの準備ができていません。しばらくしてからもう一度お試しください。",
       "session-resume-failed": "セッションの再開に失敗しました。新たな実行が開始されます。",
       "task-not-found": "この Multica タスクが見つかりませんでした。",
+      "token-invalid": "Multica のサインインが無効になりました。再接続してください。",
       "upstream-pull-invalid-decision": "選択が無効です。確認してもう一度お試しください。",
       "upstream-pull-not-pending": "この取得はすでに終了しました。選択は不要です。",
       "workspace-already-bound": "このワークスペースはすでにバインドされています。",
@@ -3405,7 +3406,12 @@
         "cancelled": "取り消し"
       },
       "directTasks": "直接タスク",
-      "syncUnavailable": "状態の同期は現在利用できません"
+      "syncUnavailable": "状態の同期は現在利用できません",
+      "authInvalidated": {
+        "title": "サインインの有効期限が切れました",
+        "description": "接続資格情報の有効期限が切れたか失効しました。同期を再開するには{{source}}に再接続してください。",
+        "reconnect": "再接続"
+      }
     },
     "upstreamPull": {
       "title": "上流の成果物説明を未取得",

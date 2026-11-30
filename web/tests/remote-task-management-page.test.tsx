@@ -253,6 +253,7 @@ function baseVm(overrides: Partial<RemoteIssueBoardVm> = {}): RemoteIssueBoardVm
     workspaces: [],
     boardsByWorkspace: {},
     lastActiveWorkspaceId: null,
+    authInvalidated: false,
     ...overrides,
   };
 }
@@ -349,6 +350,38 @@ describe('RemoteTaskManagementPage (container)', () => {
     await act(async () => { connectBtn.click(); });
 
     // 连接按钮只开确认弹窗；连接动作与地址设置弹窗互斥不出现。
+    expect(container.querySelector('[data-testid="connect-dialog"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="address-settings-dialog"]')).toBeNull();
+  });
+
+  // M5-dg：PAT 失效（401 过期/吊销）→ 重登录态优先于一切看板状态——快照保留语义不适用。
+  it('shows the re-login panel when the PAT is invalidated and hides the toolbar', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004],
+      lastActiveWorkspaceId: 'ws-004',
+      authInvalidated: true,
+      boardsByWorkspace: {},
+    }));
+    const { container } = await renderPage();
+
+    expect(container.textContent).toContain('remote.taskManagement.authInvalidated.title');
+    expect(container.querySelector('[data-testid="board"]')).toBeNull();
+    expect(container.querySelector('[data-testid="remote-board-toolbar"]')).toBeNull();
+    const reconnectBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'remote.taskManagement.authInvalidated.reconnect',
+    ) as HTMLButtonElement;
+    expect(reconnectBtn).toBeTruthy();
+  });
+
+  it('opens the connect confirm dialog from the re-login button (reconnect reuses the connect flow)', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], authInvalidated: true }));
+    const { container } = await renderPage();
+
+    const reconnectBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'remote.taskManagement.authInvalidated.reconnect',
+    ) as HTMLButtonElement;
+    await act(async () => { reconnectBtn.click(); });
+
     expect(container.querySelector('[data-testid="connect-dialog"]')).toBeTruthy();
     expect(container.querySelector('[data-testid="address-settings-dialog"]')).toBeNull();
   });
@@ -1072,6 +1105,15 @@ describe('mergeBoardSnapshot', () => {
   it('replaces wholesale (no retention) when the next board is disconnected', () => {
     const previous = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardA } });
     const next = baseVm({ connected: false, workspaces: [ws1], boardsByWorkspace: {} });
+    const merged = mergeBoardSnapshot(previous, next);
+    expect(merged.retainedWorkspaceIds).toEqual([]);
+    expect(merged.board).toBe(next);
+  });
+
+  it('replaces wholesale (no retention) when the PAT is invalidated (M5-dg)', () => {
+    // authInvalidated：数据不可能再新鲜，快照保留语义不适用——旧板整表退场，不进降级提示。
+    const previous = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardA } });
+    const next = baseVm({ workspaces: [ws1], authInvalidated: true, boardsByWorkspace: {} });
     const merged = mergeBoardSnapshot(previous, next);
     expect(merged.retainedWorkspaceIds).toEqual([]);
     expect(merged.board).toBe(next);

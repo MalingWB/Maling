@@ -1172,6 +1172,7 @@
       "runtime-offline": "런타임이 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요.",
       "session-resume-failed": "세션 재개에 실패했습니다. 새 작업으로 다시 실행됩니다.",
       "task-not-found": "이 Multica 작업을 찾을 수 없습니다.",
+      "token-invalid": "Multica 로그인이 만료되었습니다. 다시 연결해 주세요.",
       "upstream-pull-invalid-decision": "선택이 올바르지 않습니다. 확인 후 다시 시도하세요.",
       "upstream-pull-not-pending": "이 가져오기는 이미 종료되었습니다. 선택이 필요하지 않습니다.",
       "workspace-already-bound": "이 워크스페이스는 이미 바인딩되어 있습니다.",
@@ -3405,7 +3406,12 @@
         "cancelled": "취소됨"
       },
       "directTasks": "직접 작업",
-      "syncUnavailable": "상태 동기를 일시적으로 사용할 수 없음"
+      "syncUnavailable": "상태 동기를 일시적으로 사용할 수 없음",
+      "authInvalidated": {
+        "title": "로그인 만료",
+        "description": "연결 자격 증명이 만료되었거나 해지되었습니다. 동기화를 재개하려면 {{source}}에 다시 연결하세요.",
+        "reconnect": "다시 연결"
+      }
     },
     "upstreamPull": {
       "title": "업스트림 산출물 설명 미수신",

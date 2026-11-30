@@ -1172,6 +1172,7 @@
       "runtime-offline": "執行時未就緒，請稍後重試。",
       "session-resume-failed": "工作階段還原失敗，將以全新任務重跑。",
       "task-not-found": "找不到該 Multica 任務。",
+      "token-invalid": "Multica 登入已失效，請重新連線。",
       "upstream-pull-invalid-decision": "決策無效，請檢查後再試。",
       "upstream-pull-not-pending": "該拉取已結束，無需再選擇。",
       "workspace-already-bound": "該工作區已綁定。",
@@ -3405,7 +3406,12 @@
         "cancelled": "已取消"
       },
       "directTasks": "直接任務",
-      "syncUnavailable": "狀態同步暫無法使用"
+      "syncUnavailable": "狀態同步暫無法使用",
+      "authInvalidated": {
+        "title": "登入已失效",
+        "description": "連線憑證已過期或已失效，請重新連線{{source}}以恢復同步。",
+        "reconnect": "重新連線"
+      }
     },
     "upstreamPull": {
       "title": "上游交付說明待拉取",
