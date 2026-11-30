@@ -78,6 +78,8 @@ import type {
   MulticaSettingsVm,
   MulticaServerWorkspaceVm,
   RemoteSkillListItemVm,
+  RemoteSkillDetailVm,
+  RemoteSkillPullProgressVm,
   RemoteSkillPullReportVm,
   MulticaWorkspaceRefVm,
   MulticaUpstreamPullEventVm,
@@ -628,8 +630,15 @@ export interface RuntimeApi {
   setActiveMulticaWorkspace(workspaceId: string): Promise<MulticaSettingsVm>;
   /// 「从远程同步」勾选列表：远端 workspace skill + 本地同名匹配（1 次 GET + 本地匹配）。
   listRemoteSkills(workspaceId: string): Promise<RemoteSkillListItemVm[]>;
+  /// 远程 skill 预览详情（SKILL.md 正文，已剥离 frontmatter；点击列表卡片时按需拉取）。
+  getRemoteSkillDetail(workspaceId: string, skillId: string): Promise<RemoteSkillDetailVm>;
   /// 拉取选中项落全局库；返回逐项结果（created/overwritten/skipped/failed + 结构化错误码）。
+  /// 逐项完成时经 subscribeSkillPullProgress 增量上报；批次可经 cancelRemoteSkillPull 中止。
   pullRemoteSkills(workspaceId: string, skillIds: string[]): Promise<RemoteSkillPullReportVm>;
+  /// 取消进行中的批量同步（同步弹窗「取消同步」）；无进行中批次时幂等 no-op。
+  cancelRemoteSkillPull(): Promise<void>;
+  /// 订阅逐项同步进度（批次收尾后不再发事件）；无进度通道的运行时静默降级为 no-op。
+  subscribeSkillPullProgress?(listener: (progress: RemoteSkillPullProgressVm) => void): Promise<() => void>;
   recordActivity(): Promise<void>;
   reportFrontendError(input: FrontendErrorReportInput): Promise<void>;
   getUpdateStatus(): Promise<UpdateStatusVm>;

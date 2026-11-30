@@ -3799,6 +3799,28 @@ pub struct RemoteIssueVm {
 
 **方案自评审**：过度设计——复用既有心跳 stage 结构与 `MulticaRuntimeState`，零新增线程/任务/持久化/队列；失效态是单布尔瞬态 + 单方法重置，不引入 aggregate。性能——续期 3d 一次单发 POST；失效后所有 server 调用短路（比旧行为省 401 重试流量）；board 失效态零网络早返回；无新增轮询面。
 
+### 12.105 改动一百零三：远程 SKILL 同步弹窗 master-detail 重构——左列表+右预览、不预勾选、逐项进度与取消（M5-dh，2026-11-30）
+
+**背景（用户实测反馈）**：「从远程同步 SKILL」体验差，界面形态与使用问题为主：① 旧弹窗窄（max-w-md），全部 skill 挤在一个勾选列表里，看不到内容就要决定同步范围；② 列表按 localState 预勾选（new 全选）——多数用户只想挑几个，反而要先手动清空；③ 同步进行中只有按钮 spinner、全部控件禁用，逐项 2 RTT 串行拉取期间零反馈（ui-interaction §10 违例）；④ 弹窗可中途关闭——报告视图丢失而后端继续写盘；⑤ 失败项要重开弹窗重新找。
+
+**实现（界面形态重做 + 进行中反馈链路补齐）**：
+
+1. **弹窗重构为 max-w-5xl 双栏 master-detail**：左列（340px）来源/工作空间/搜索/全选 + 卡片式列表（独立卡片统一高度 h-16：勾选框 + 名称/描述单行截断/更新时间 + new/exists 徽标），右列为选中卡片的 SKILL.md 正文预览（`<Markdown flavor="document">`）。报告阶段维持窄弹窗不变。
+2. **不预勾选（用户明确要求）**：列表加载后全部不勾选，同步按钮空选禁用；全选作用于可见项 + 跨搜索累积的既有语义保留。
+3. **预览按需拉取**：新命令 `get_remote_skill_detail`（1 次详情 GET）；后端纯函数 `remote_skill_preview_body` 剥离 frontmatter（零字段/解析失败/水平线开头原样返回，不误伤以 `---` 开头的正文）；弹窗会话内 Map 缓存，切卡片单飞行（cancelled 标志丢弃迟到响应），换工作空间/重开弹窗清缓存。
+4. **逐项进度**：`pull_remote_skills` 每项收尾 emit `gold-band://multica-skill-pull-progress`（`MulticaSkillPullProgressVm {done, total, item}`，done 从 1 计，emit 失败不阻断批次）；前端在 pulling 生命周期内订阅（收尾自动退订），列表行实时显示结果徽标 + 进行中项 spinner（提交顺序 = selectedIds 顺序推算），footer 显示 `同步中 {{done}} / {{total}}`。
+5. **取消**：`MulticaSkillPullCancel`（复用 connect 取消槽形态，独立实例防串扰）+ `cancel_remote_skill_pull` 命令；循环每项开始前检查 token——未开始项按 `multica.skill.cancelled` skipped 入报告（前端 i18n 映射），已开始项写完不半途丢弃；批次收尾 `clear_if_same`（含 join 失败早返回路径）。
+6. **防误关**：pulling 中 `handleClose` 拦截（ESC/遮罩点击同路径），footer 提供「取消同步」；报告阶段关闭仍触发 `onFinished` 刷新本地列表。
+7. **updated_at 入列表 VM**：老 server 无该列 null 透传，可解析则卡片显示「更新于 {{time}}」，否则原样透传。
+
+**测试**：后端——`remote_skill_preview_body` 三分支（剥离/水平线/纯正文）+ 取消槽 3 项（cancel 幂等 / clear_if_same 不误清新注册 / 重注册取消 stale token）；web dialog 套件 10 例——滚动区契约、不预勾选三态全选、重载门控、过滤、跨搜索累积、重开清查询、预览按需拉取+会话缓存、updatedAt 展示、进度+取消+防误关+报告落位、未连接分支。
+
+**验证结果（2026-11-30）**：`cargo test --bin gold-band-desktop multica::` **279/279** 绿；`tsc -p tsconfig.build.json` 零错误；vitest dialog + i18n parity **14/14** 绿。内网验收（真机预览/取消/防误关体验）待打包验证。
+
+**文件清单**：`src-tauri/src/multica/{commands,local_skills,state,vm,mod}.rs`、`src-tauri/src/main.rs`（manage + 命令注册）、`web/src/{types.ts, components/RemoteSkillSyncDialog.tsx, api.ts, api/client.ts, api/desktop.ts, api/browser.ts, lib/app-events.ts}`、`web/src/locales/*.json` ×7、`web/tests/remote-skill-sync-dialog.test.tsx`、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（M5-dh 条目）、本条。
+
+**方案自评审**：过度设计——预览缓存是弹窗会话内 Map（重开即弃），取消槽复用既有 slot 形态，进度是单事件流；零新增 aggregate/持久化/状态机；几十项短列表不引入虚拟化。性能——预览按需单发 GET（列表阶段行为不变，非批量 N+1——详情只在点击时拉且缓存）；进度事件每项一条，与既有 remote-tasks-updated 同通道量级；取消检查为 O(1) 原子标志读取，无锁竞争面。
+
 ---
 
 ## 附录 A：CLAUDE.md 合规自检

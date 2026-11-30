@@ -1498,6 +1498,7 @@
       "storageProject": "專案級。儲存到 {{path}}",
       "remoteSync": {
         "action": "同步遠端 SKILL",
+        "cancelSync": "取消同步",
         "confirm": "同步",
         "confirmWithOverwrite": "同步（覆蓋 {{count}}）",
         "connect": "連接{{source}}",
@@ -1510,9 +1511,16 @@
         "outcomeFailed": "失敗",
         "outcomeOverwritten": "覆蓋",
         "outcomeSkipped": "跳過",
+        "preview": {
+          "emptyContent": "該 SKILL 暫無正文內容",
+          "emptyHint": "點擊左側卡片預覽 SKILL 內容",
+          "failed": "預覽載入失敗",
+          "retry": "重試"
+        },
         "reason": {
           "multica.not-connected": "未連接遠端來源",
           "multica.remote-error": "伺服器錯誤",
+          "multica.skill.cancelled": "已取消",
           "multica.skill.name-collision": "本批次內名稱衝突",
           "multica.skill.not-found": "遠端已被刪除"
         },
@@ -1522,7 +1530,9 @@
         "searchPlaceholder": "搜尋名稱或描述…",
         "selectAll": "全選",
         "selectedCount": "已選 {{selected}} / {{total}}",
+        "syncingProgress": "同步中 {{done}} / {{total}}",
         "title": "從遠端同步 SKILL",
+        "updatedAtLabel": "更新於 {{time}}",
         "workspace": "工作區"
       }
     },

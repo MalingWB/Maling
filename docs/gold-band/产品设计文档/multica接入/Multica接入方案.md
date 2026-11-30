@@ -1470,5 +1470,10 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - **实现**：① 401/403 分流——401 新增 `MulticaError::TokenInvalid`（凭据失效可重登录恢复），403 保持 AuthFailed；② 心跳循环新增 PAT 续期 stage（3d），401 观察（renewal/heartbeat/self-heal/cancel-detect/启动校验/看板 pending）首次置位 `auth_invalidated` 并 emit，置位后 loop 跳过全部 server stages；③ 看板命令失效态本地早返回 `{connected, authInvalidated, boardsByWorkspace:{}}` 零网络；④ 前端失效态整表替换（不保留旧快照）、渲染优先于空态分支、工具条隐藏，「重新连接」按钮复用既有连接确认弹窗（重登录铸新 PAT）；connect/disconnect/改服务器地址重置失效态；⑤ 7 语言 i18n。
   - **验证**：后端目标测试 10/10（错误码/401·403 分流/renew_pat socket/生命周期/3d<7d 契约/VM 序列化）；web page + i18n parity 58/58；tsc 无新增错误。内网验收（同事环境续期正常、过期出现重登录面板并可恢复）待打包验证。
 
+- [x] **M5-dh**（2026-11-30）远程 SKILL 同步弹窗 master-detail 重构——左列表+右预览、不预勾选、逐项进度与取消（Rust + web，开发设计 §12.105 改动一百零三）：
+  - **需求（用户实测反馈）**：同步弹窗窄且无预览（看不到内容就要决定同步范围）、按 new/exists 预勾选反而要先手动清空、同步进行中零反馈且弹窗可误关（报告丢失、后端继续写盘）。
+  - **实现**：① 弹窗 max-w-5xl 双栏——左列来源/工作空间/搜索/全选 + 卡片式列表（统一高度紧凑卡：勾选框、名称/描述单行截断/更新时间、new/exists 徽标），右列点击卡片预览 SKILL.md 正文（新命令 `get_remote_skill_detail` 按需拉取，后端剥离 frontmatter 后以文档形态 Markdown 渲染，弹窗会话内缓存）；② 全部不预勾选，空选禁同步，全选/跨搜索累积语义保留；③ 逐项进度事件（`gold-band://multica-skill-pull-progress`）驱动行内结果徽标 + footer done/total；④ `cancel_remote_skill_pull` + `MulticaSkillPullCancel`——未开始项按 `multica.skill.cancelled` skipped 入报告、已开始项写完不半途丢弃；pulling 中禁止误关；⑤ updated_at 入列表 VM（老 server null 透传）；⑥ 7 语言 i18n。
+  - **验证**：`cargo test multica::` 279/279；vitest dialog + i18n parity 14/14；tsc 零错误。内网验收（真机预览/取消/防误关体验）待打包验证。
+
 - [ ] **M6 · 测试**（开发设计 8）
   - [ ] 登录链路 / 全量 register / 任务执行循环 / 失败恢复 / 会话级续跑 各一条端到端集成测试（mock multica server）

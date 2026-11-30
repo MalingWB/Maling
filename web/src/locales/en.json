@@ -1508,10 +1508,19 @@
         "selectedCount": "{{selected}} / {{total}} selected",
         "confirm": "Sync",
         "confirmWithOverwrite": "Sync (overwrite {{count}})",
+        "cancelSync": "Cancel sync",
+        "syncingProgress": "Syncing {{done}} / {{total}}",
+        "updatedAtLabel": "Updated {{time}}",
         "empty": "No SKILLs in this workspace",
         "notConnected": "Not connected to {{source}}",
         "connect": "Connect {{source}}",
         "loadFailed": "Failed to load remote SKILLs",
+        "preview": {
+          "emptyHint": "Click a card on the left to preview the SKILL",
+          "failed": "Failed to load preview",
+          "retry": "Retry",
+          "emptyContent": "This SKILL has no content"
+        },
         "reportTitle": "Sync Results",
         "reportSummary": "Created {{created}} · Overwritten {{overwritten}} · Skipped {{skipped}} · Failed {{failed}}",
         "outcomeCreated": "Created",
@@ -1521,6 +1530,7 @@
         "reason": {
           "multica.skill.not-found": "Already deleted on the remote",
           "multica.skill.name-collision": "Name conflict within this batch",
+          "multica.skill.cancelled": "Cancelled",
           "multica.remote-error": "Server error",
           "multica.not-connected": "Remote source not connected"
         }

@@ -1498,6 +1498,7 @@
       "storageProject": "プロジェクトレベル。 {{path}} に保存されました",
       "remoteSync": {
         "action": "リモート SKILL を同期",
+        "cancelSync": "同期をキャンセル",
         "confirm": "同期",
         "confirmWithOverwrite": "同期（{{count}}件を上書き）",
         "connect": "{{source}}に接続",
@@ -1510,9 +1511,16 @@
         "outcomeFailed": "失敗",
         "outcomeOverwritten": "上書き",
         "outcomeSkipped": "スキップ",
+        "preview": {
+          "emptyContent": "この SKILL には本文がありません",
+          "emptyHint": "左のカードをクリックして SKILL の内容をプレビュー",
+          "failed": "プレビューの読み込みに失敗しました",
+          "retry": "再試行"
+        },
         "reason": {
           "multica.not-connected": "リモートソースに接続されていません",
           "multica.remote-error": "サーバーエラー",
+          "multica.skill.cancelled": "キャンセル済み",
           "multica.skill.name-collision": "このバッチ内で名前が重複しています",
           "multica.skill.not-found": "リモート側で既に削除されています"
         },
@@ -1522,7 +1530,9 @@
         "searchPlaceholder": "名前または説明を検索…",
         "selectAll": "すべて選択",
         "selectedCount": "{{selected}} / {{total}} 件を選択中",
+        "syncingProgress": "同期中 {{done}} / {{total}}",
         "title": "リモートから SKILL を同期",
+        "updatedAtLabel": "更新: {{time}}",
         "workspace": "ワークスペース"
       }
     },

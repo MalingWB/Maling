@@ -3337,8 +3337,17 @@ export const browserApi: RuntimeApi = {
   listRemoteSkills(_workspaceId: string) {
     return Promise.resolve([]);
   },
+  getRemoteSkillDetail(_workspaceId: string, _skillId: string) {
+    return Promise.resolve({ id: '', name: '', description: '', content: '' });
+  },
   pullRemoteSkills(_workspaceId: string, _skillIds: string[]) {
     return Promise.resolve({ results: [] });
+  },
+  cancelRemoteSkillPull() {
+    return Promise.resolve();
+  },
+  async subscribeSkillPullProgress(_listener) {
+    return () => {};
   },
   getUpdateStatus() {
     return Promise.resolve(browserPreviewState.getUpdateStatus());

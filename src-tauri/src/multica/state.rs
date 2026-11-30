@@ -232,6 +232,51 @@ impl MulticaConnectCancel {
     }
 }
 
+/// 进行中「从远程同步」批量拉取的取消槽（M5-dh：同步弹窗「取消同步」）。
+///
+/// 形态与 [`MulticaConnectCancel`] 同款：[`pull_remote_skills`](crate::multica::commands::pull_remote_skills)
+/// 在进入循环前登记 [`CancellationToken`](tokio_util::sync::CancellationToken)，
+/// [`cancel_remote_skill_pull`](crate::multica::commands::cancel_remote_skill_pull) 触发之；
+/// 命令收尾凭登记 id 经 [`Self::clear_if_same`] 只清理自己的登记。批内每项开始前检查
+/// `is_cancelled`——已开始的项写完（不半途丢弃），未开始项按 `multica.skill.cancelled` 跳过。
+#[derive(Default)]
+pub struct MulticaSkillPullCancel(Mutex<MulticaConnectCancelSlot>);
+
+impl MulticaSkillPullCancel {
+    /// 注册本次批量拉取的取消 token，返回登记 id（收尾凭 id 清理）；槽内仍有旧 token
+    /// （异常残留）时先取消再覆盖。
+    pub fn register(&self, token: &tokio_util::sync::CancellationToken) -> u64 {
+        let mut guard = self.0.lock().expect("multica skill pull cancel slot poisoned");
+        guard.next_id += 1;
+        let id = guard.next_id;
+        if let Some((_, stale)) = guard.current.replace((id, token.clone())) {
+            stale.cancel();
+        }
+        id
+    }
+
+    /// 取消当前进行中的批量拉取（若有）；无进行中拉取时为幂等 no-op。
+    pub fn cancel_current(&self) {
+        if let Some((_, token)) = self
+            .0
+            .lock()
+            .expect("multica skill pull cancel slot poisoned")
+            .current
+            .as_ref()
+        {
+            token.cancel();
+        }
+    }
+
+    /// 命令收尾清理：仅当槽内仍是自己的登记。
+    pub fn clear_if_same(&self, id: u64) {
+        let mut guard = self.0.lock().expect("multica skill pull cancel slot poisoned");
+        if guard.current.as_ref().map(|(cur, _)| *cur) == Some(id) {
+            guard.current = None;
+        }
+    }
+}
+
 impl MulticaRuntimeState {
     /// 置 PAT 失效标志，返回是否**首次**置位（true = 本次观察才失效，调用方据此只记一次
     /// warn + 发一次前端刷新事件；重复观察静默幂等）。
@@ -933,6 +978,56 @@ mod tests {
     fn connect_cancel_register_replaces_and_cancels_stale_token() {
         // 异常残留（前次连接未正常收尾）：新注册先取消旧 token，杜绝孤儿登录等待。
         let slot = MulticaConnectCancel::default();
+        let stale = tokio_util::sync::CancellationToken::new();
+        let fresh = tokio_util::sync::CancellationToken::new();
+        slot.register(&stale);
+        slot.register(&fresh);
+
+        assert!(stale.is_cancelled(), "被顶替的旧 token 应立即取消");
+        assert!(!fresh.is_cancelled(), "新 token 不受影响");
+        slot.cancel_current();
+        assert!(fresh.is_cancelled());
+    }
+
+    // ---- M5-dh：skill 批量拉取取消槽（同步弹窗「取消同步」）----
+
+    #[test]
+    fn skill_pull_cancel_cancel_current_cancels_registered_token_idempotently() {
+        let slot = MulticaSkillPullCancel::default();
+        let token = tokio_util::sync::CancellationToken::new();
+        slot.register(&token);
+
+        // 无 token 时 no-op；注册后 cancel_current 触发之（幂等：重复取消无副作用）。
+        MulticaSkillPullCancel::default().cancel_current();
+        assert!(!token.is_cancelled());
+        slot.cancel_current();
+        slot.cancel_current();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn skill_pull_cancel_clear_if_same_does_not_remove_next_registration() {
+        let slot = MulticaSkillPullCancel::default();
+        let first = tokio_util::sync::CancellationToken::new();
+        let first_id = slot.register(&first);
+
+        // 第一批结束：清掉自己的登记 → 后续 cancel 不影响任何人。
+        slot.clear_if_same(first_id);
+        slot.cancel_current();
+        assert!(!first.is_cancelled());
+
+        // 第二批注册后，第一批凭旧 id 的迟到清理已是 no-op，不误删第二批的登记。
+        let second = tokio_util::sync::CancellationToken::new();
+        slot.register(&second);
+        slot.clear_if_same(first_id);
+        slot.cancel_current();
+        assert!(second.is_cancelled());
+    }
+
+    #[test]
+    fn skill_pull_cancel_register_replaces_and_cancels_stale_token() {
+        // 异常残留（前批未正常收尾）：新注册先取消旧 token。
+        let slot = MulticaSkillPullCancel::default();
         let stale = tokio_util::sync::CancellationToken::new();
         let fresh = tokio_util::sync::CancellationToken::new();
         slot.register(&stale);
