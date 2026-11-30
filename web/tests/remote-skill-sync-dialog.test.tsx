@@ -18,13 +18,35 @@ vi.mock('@/i18n', () => ({
 }));
 
 vi.mock('lucide-react', () => ({
+  FileText: () => null,
   Loader2: () => null,
   RefreshCw: () => null,
   Search: () => null,
 }));
 
+vi.mock('@/components/prompt-kit/markdown', () => ({
+  Markdown: ({ children }: { children: ReactNode }) => (
+    <div data-testid="preview-markdown">{children}</div>
+  ),
+}));
+
 vi.mock('@/components/ui/dialog', () => ({
-  Dialog: ({ open, children }: { open: boolean; children: ReactNode }) => (open ? children : null),
+  Dialog: ({
+    open,
+    onOpenChange,
+    children,
+  }: {
+    open: boolean;
+    onOpenChange?: (open: boolean) => void;
+    children: ReactNode;
+  }) =>
+    open ? (
+      <div>
+        {children}
+        {/* 暴露关闭触发器：模拟 Radix ESC / 遮罩点击路径（同步进行中应被拦截）。 */}
+        <button type="button" data-testid="dialog-close" onClick={() => onOpenChange?.(false)} />
+      </div>
+    ) : null,
   DialogContent: ({ children }: { children: ReactNode }) => children,
   DialogHeader: ({ children }: { children: ReactNode }) => children,
   DialogTitle: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
@@ -52,12 +74,14 @@ vi.mock('@/components/ui/checkbox', () => ({
     checked?: boolean | 'indeterminate';
     disabled?: boolean;
     className?: string;
+    'aria-label'?: string;
     onCheckedChange?: (checked: boolean) => void;
   }) => (
     <input
       type="checkbox"
       className={props.className}
       disabled={props.disabled}
+      aria-label={props['aria-label']}
       data-checked={String(props.checked)}
       onClick={() => props.onCheckedChange?.(props.checked !== true)}
     />
@@ -95,12 +119,18 @@ const mocks = vi.hoisted(() => ({
   getMulticaSettings: vi.fn(),
   listRemoteSkills: vi.fn(),
   pullRemoteSkills: vi.fn(),
+  getRemoteSkillDetail: vi.fn(),
+  cancelRemoteSkillPull: vi.fn(),
+  subscribeSkillPullProgress: vi.fn(),
 }));
 
 vi.mock('@/api', () => ({
   getMulticaSettings: mocks.getMulticaSettings,
   listRemoteSkills: mocks.listRemoteSkills,
   pullRemoteSkills: mocks.pullRemoteSkills,
+  getRemoteSkillDetail: mocks.getRemoteSkillDetail,
+  cancelRemoteSkillPull: mocks.cancelRemoteSkillPull,
+  subscribeSkillPullProgress: mocks.subscribeSkillPullProgress,
 }));
 
 import { RemoteSkillSyncDialog } from '@/components/RemoteSkillSyncDialog';
@@ -121,17 +151,17 @@ async function flushEffects() {
   }
 }
 
-// 通过所在 <label> 的文本定位 Checkbox（skill 名是原始数据；mock t 返回 key 文本），
-// 不给生产组件加纯测试用属性。
+// 勾选框独立于卡片点击区（M5-dh：勾选只由 Checkbox 承担），按 aria-label（skill 名）定位。
 function itemCheckbox(container: HTMLElement, name: string): HTMLInputElement {
-  const label = [...container.querySelectorAll('label')].find(
-    (l) => l.textContent?.includes(name),
+  const input = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find(
+    (candidate) => candidate.getAttribute('aria-label') === name,
   );
-  const input = label?.querySelector<HTMLInputElement>('input');
   if (!input) throw new Error(`checkbox for ${name} not found`);
   return input;
 }
 
+// 通过所在 <label> 的文本定位全选框（skill 名是原始数据；mock t 返回 key 文本），
+// 不给生产组件加纯测试用属性。
 function selectAllCheckbox(container: HTMLElement): HTMLInputElement {
   const label = [...container.querySelectorAll('label')].find(
     (l) => l.textContent?.includes(`${BASE}.selectAll`),
@@ -139,6 +169,15 @@ function selectAllCheckbox(container: HTMLElement): HTMLInputElement {
   const input = label?.querySelector<HTMLInputElement>('input');
   if (!input) throw new Error('select-all checkbox not found');
   return input;
+}
+
+// 卡片主体点击区：切预览不切勾选。
+function cardButton(container: HTMLElement, name: string): HTMLButtonElement {
+  const button = [...container.querySelectorAll('button')].find(
+    (b) => b.textContent?.includes(name),
+  );
+  if (!button) throw new Error(`card for ${name} not found`);
+  return button;
 }
 
 function syncButton(container: HTMLElement): HTMLButtonElement {
@@ -186,10 +225,13 @@ beforeEach(() => {
     addressOverrideSet: false,
   });
   mocks.listRemoteSkills.mockResolvedValue([
-    { id: 's-new', name: 'New One', description: '', localState: 'new' },
-    { id: 's-exists', name: 'Old One', description: '', localState: 'exists' },
+    { id: 's-new', name: 'New One', description: '', localState: 'new', updatedAt: '2026-11-30T10:00:00Z' },
+    { id: 's-exists', name: 'Old One', description: '', localState: 'exists', updatedAt: null },
   ]);
   mocks.pullRemoteSkills.mockResolvedValue({ results: [] });
+  mocks.cancelRemoteSkillPull.mockResolvedValue(undefined);
+  // 默认订阅桩：返回退订函数，不捕获监听器（进度用例自行覆盖实现捕获 listener）。
+  mocks.subscribeSkillPullProgress.mockResolvedValue(() => {});
 });
 
 afterEach(() => {
@@ -216,11 +258,11 @@ describe('remote skill sync dialog', () => {
     expect(scroller?.className).toContain('flex-1');
     expect(scroller?.className).toContain('gold-themed-scrollbar');
 
-    // 列表加载后应渲染两个 skill 行。
-    expect(container.querySelectorAll('label input')).toHaveLength(3); // 2 项 + 1 全选
+    // 列表加载后应渲染两个 skill 行 + 1 个全选框。
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(3);
   });
 
-  it('tri-state select-all: default partial → all → none, then single item still selectable', async () => {
+  it('no preselection: all unchecked, select-all none → all → none, then single item still selectable', async () => {
     const { container, root } = renderDialog();
     await act(async () => {
       root.render(
@@ -229,12 +271,13 @@ describe('remote skill sync dialog', () => {
     });
     await flushEffects();
 
-    // 默认「新增勾选、已存在不勾」的部分态：全选框 indeterminate。
-    expect(itemCheckbox(container, 'New One').dataset.checked).toBe('true');
+    // M5-dh 契约：列表加载后全部不预勾选，同步按钮因空选禁用。
+    expect(itemCheckbox(container, 'New One').dataset.checked).toBe('false');
     expect(itemCheckbox(container, 'Old One').dataset.checked).toBe('false');
-    expect(selectAllCheckbox(container).dataset.checked).toBe('indeterminate');
+    expect(selectAllCheckbox(container).dataset.checked).toBe('false');
+    expect(syncButton(container).disabled).toBe(true);
 
-    // 第一次点击：全部勾选。
+    // 第一次点击全选：全部勾选。
     await act(async () => { selectAllCheckbox(container).click(); });
     expect(itemCheckbox(container, 'New One').dataset.checked).toBe('true');
     expect(itemCheckbox(container, 'Old One').dataset.checked).toBe('true');
@@ -261,7 +304,7 @@ describe('remote skill sync dialog', () => {
     expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-exists']);
   });
 
-  it('reload in flight → sync disabled, stale selection cleared, submit only after fresh list lands', async () => {
+  it('reload in flight → sync disabled, submit only after fresh list lands with explicit selection', async () => {
     const { container, root } = renderDialog();
     await act(async () => {
       root.render(
@@ -270,10 +313,10 @@ describe('remote skill sync dialog', () => {
     });
     await flushEffects();
 
-    // 首次加载完成：默认勾选新增项，同步按钮可用。
-    expect(syncButton(container).disabled).toBe(false);
+    // 首次加载完成：无预勾选 → 同步按钮禁用。
+    expect(syncButton(container).disabled).toBe(true);
 
-    // 手动重载：列表请求挂起期间，旧选择不得留在后台被提交——按钮必须禁用。
+    // 手动重载：列表请求挂起期间，同步按钮必须禁用（无选择可提交）。
     let resolveReload!: (list: unknown) => void;
     mocks.listRemoteSkills.mockImplementationOnce(
       () => new Promise((resolve) => { resolveReload = resolve; }),
@@ -289,25 +332,27 @@ describe('remote skill sync dialog', () => {
     await act(async () => { syncButton(container).click(); });
     expect(mocks.pullRemoteSkills).not.toHaveBeenCalled();
 
-    // 重载完成：以新列表重建默认勾选后按钮恢复，提交的是新选择而非挂起期的旧选择。
+    // 重载完成后显式勾选一项 → 按钮恢复，提交的是重载后列表上的选择。
     await act(async () => {
       resolveReload([
-        { id: 's-new', name: 'New One', description: '', localState: 'new' },
-        { id: 's-exists', name: 'Old One', description: '', localState: 'exists' },
+        { id: 's-new', name: 'New One', description: '', localState: 'new', updatedAt: null },
+        { id: 's-exists', name: 'Old One', description: '', localState: 'exists', updatedAt: null },
       ]);
     });
     await flushEffects();
+    expect(syncButton(container).disabled).toBe(true);
+    await act(async () => { itemCheckbox(container, 'Old One').click(); });
     expect(syncButton(container).disabled).toBe(false);
     await act(async () => { syncButton(container).click(); });
     await flushEffects();
     expect(mocks.pullRemoteSkills).toHaveBeenCalledTimes(1);
-    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-new']);
+    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-exists']);
   });
 
   it('filters by name or description and distinguishes empty from no matching results', async () => {
     mocks.listRemoteSkills.mockResolvedValue([
-      { id: 's-deploy', name: 'Deploy Helper', description: 'Automates deployment', localState: 'new' },
-      { id: 's-old', name: 'Old One', description: '', localState: 'exists' },
+      { id: 's-deploy', name: 'Deploy Helper', description: 'Automates deployment', localState: 'new', updatedAt: null },
+      { id: 's-old', name: 'Old One', description: '', localState: 'exists', updatedAt: null },
     ]);
     const { container, root } = renderDialog();
     await act(async () => {
@@ -330,11 +375,11 @@ describe('remote skill sync dialog', () => {
     expect(container.textContent).toContain('Deploy Helper');
     expect(container.textContent).not.toContain('Old One');
 
-    // 无命中：显示既有 common.noResults，只剩全选行（禁用的空可见集合）。
+    // 无命中：显示既有 common.noResults，只剩全选框（禁用的空可见集合）。
     await typeSearch(container, 'zzz');
     expect(container.textContent).toContain('common.noResults');
     expect(container.textContent).not.toContain('Deploy Helper');
-    expect(container.querySelectorAll('label input')).toHaveLength(1);
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
 
     // 过滤是纯客户端投影，不触发再次拉取。
     expect(mocks.listRemoteSkills).toHaveBeenCalledTimes(1);
@@ -349,23 +394,25 @@ describe('remote skill sync dialog', () => {
     });
     await flushEffects();
 
-    // 默认：新增已勾、旧项未勾。
-    expect(itemCheckbox(container, 'New One').dataset.checked).toBe('true');
+    // 默认：全部未勾选。
+    expect(itemCheckbox(container, 'New One').dataset.checked).toBe('false');
     expect(itemCheckbox(container, 'Old One').dataset.checked).toBe('false');
 
-    // 搜索到旧项后全选：只勾当前可见项，隐藏的新增项保持原勾选。
+    // 搜索到旧项后全选：只勾当前可见项。
     await typeSearch(container, 'Old');
     expect(container.textContent).not.toContain('New One');
     await act(async () => { selectAllCheckbox(container).click(); });
     expect(itemCheckbox(container, 'Old One').dataset.checked).toBe('true');
 
-    // 清空搜索：两次搜索的选择累积，全选框回到全选态。
+    // 清空搜索：两次搜索的选择累积，全选框为部分态（隐藏项未勾）。
     await typeSearch(container, '');
-    expect(itemCheckbox(container, 'New One').dataset.checked).toBe('true');
+    expect(itemCheckbox(container, 'New One').dataset.checked).toBe('false');
     expect(itemCheckbox(container, 'Old One').dataset.checked).toBe('true');
-    expect(selectAllCheckbox(container).dataset.checked).toBe('true');
+    expect(selectAllCheckbox(container).dataset.checked).toBe('indeterminate');
 
-    // 提交的是累积后的完整集合，而非最后一次过滤的可见项。
+    // 手动补勾隐藏项 → 提交的是累积后的完整集合，而非最后一次过滤的可见项。
+    await act(async () => { itemCheckbox(container, 'New One').click(); });
+    expect(selectAllCheckbox(container).dataset.checked).toBe('true');
     await act(async () => { syncButton(container).click(); });
     await flushEffects();
     expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-new', 's-exists']);
@@ -396,6 +443,144 @@ describe('remote skill sync dialog', () => {
     await flushEffects();
 
     expect(searchInput(container).value).toBe('');
+  });
+
+  it('clicking a card fetches the preview once and caches it within the dialog session', async () => {
+    mocks.getRemoteSkillDetail.mockImplementation(async (_workspaceId: string, skillId: string) => ({
+      id: skillId,
+      name: skillId === 's-new' ? 'New One' : 'Old One',
+      description: '',
+      content: `# Body of ${skillId}`,
+    }));
+    const { container, root } = renderDialog();
+    await act(async () => {
+      root.render(
+        <RemoteSkillSyncDialog open onOpenChange={() => {}} onFinished={() => {}} />,
+      );
+    });
+    await flushEffects();
+
+    // 未点击卡片：右侧空态提示，未发起预览请求。
+    expect(container.textContent).toContain(`${BASE}.preview.emptyHint`);
+    expect(mocks.getRemoteSkillDetail).not.toHaveBeenCalled();
+
+    // 点击卡片 → 预览正文渲染（Markdown 文档形态），按需拉取详情一次。
+    await act(async () => { cardButton(container, 'New One').click(); });
+    await flushEffects();
+    expect(mocks.getRemoteSkillDetail).toHaveBeenCalledTimes(1);
+    expect(mocks.getRemoteSkillDetail).toHaveBeenCalledWith('ws-1', 's-new');
+    expect(container.querySelector('[data-testid="preview-markdown"]')?.textContent).toContain(
+      '# Body of s-new',
+    );
+
+    // 切换卡片 → 拉取第二个详情。
+    await act(async () => { cardButton(container, 'Old One').click(); });
+    await flushEffects();
+    expect(mocks.getRemoteSkillDetail).toHaveBeenCalledTimes(2);
+    expect(mocks.getRemoteSkillDetail).toHaveBeenLastCalledWith('ws-1', 's-exists');
+    expect(container.querySelector('[data-testid="preview-markdown"]')?.textContent).toContain(
+      '# Body of s-exists',
+    );
+
+    // 切回第一个卡片 → 命中弹窗会话缓存，不重复请求，正文随切换恢复。
+    await act(async () => { cardButton(container, 'New One').click(); });
+    await flushEffects();
+    expect(mocks.getRemoteSkillDetail).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-testid="preview-markdown"]')?.textContent).toContain(
+      '# Body of s-new',
+    );
+  });
+
+  it('shows the remote updated time on cards', async () => {
+    const { container, root } = renderDialog();
+    await act(async () => {
+      root.render(
+        <RemoteSkillSyncDialog open onOpenChange={() => {}} onFinished={() => {}} />,
+      );
+    });
+    await flushEffects();
+
+    // updatedAt 可解析 → updatedAtLabel 文案；null → 不渲染。
+    expect(container.textContent).toContain(`${BASE}.updatedAtLabel`);
+  });
+
+  it('sync in flight: progress events update rows, cancel button works, close is blocked, report lands after resolve', async () => {
+    // 捕获进度监听器（订阅桩实现内存住 listener，供测试注入事件）。
+    let progressListener: ((progress: {
+      done: number;
+      total: number;
+      item: { id: string; name: string; outcome: string; reason: string | null };
+    }) => void) | null = null;
+    mocks.subscribeSkillPullProgress.mockImplementation(async (listener: typeof progressListener) => {
+      progressListener = listener;
+      return () => {};
+    });
+    // 拉取挂起：模拟批次进行中。
+    let resolvePull!: (report: unknown) => void;
+    mocks.pullRemoteSkills.mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePull = resolve; }),
+    );
+    const onOpenChange = vi.fn();
+    const onFinished = vi.fn();
+    const { container, root } = renderDialog();
+    await act(async () => {
+      root.render(
+        <RemoteSkillSyncDialog open onOpenChange={onOpenChange} onFinished={onFinished} />,
+      );
+    });
+    await flushEffects();
+
+    await act(async () => {
+      itemCheckbox(container, 'New One').click();
+      itemCheckbox(container, 'Old One').click();
+    });
+    await act(async () => { syncButton(container).click(); });
+    await flushEffects();
+
+    // 进行中：footer 显示进度 + 取消按钮，同步按钮消失（不可重复提交）。
+    expect(container.textContent).toContain(`${BASE}.syncingProgress`);
+    const cancelBtn = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === `${BASE}.cancelSync`,
+    );
+    expect(cancelBtn).toBeTruthy();
+
+    // 逐项进度事件 → 对应行显示结果徽标（outcome key 文案）。
+    await act(async () => {
+      progressListener?.({
+        done: 1,
+        total: 2,
+        item: { id: 's-new', name: 'New One', outcome: 'created', reason: null },
+      });
+    });
+    expect(container.textContent).toContain(`${BASE}.outcomeCreated`);
+
+    // 进行中关闭弹窗被拦截：外部 onOpenChange 不被调用。
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]')!.click();
+    });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    // 取消同步 → 调用取消命令。
+    await act(async () => { cancelBtn!.click(); });
+    expect(mocks.cancelRemoteSkillPull).toHaveBeenCalledTimes(1);
+
+    // 批次收尾：报告阶段呈现（含已取消行的原因文案），关闭回调触发列表刷新。
+    await act(async () => {
+      resolvePull({
+        results: [
+          { id: 's-new', name: 'New One', outcome: 'created', reason: null },
+          { id: 's-exists', name: 'Old One', outcome: 'skipped', reason: 'multica.skill.cancelled' },
+        ],
+      });
+    });
+    await flushEffects();
+    expect(container.textContent).toContain(`${BASE}.reportTitle`);
+    expect(container.textContent).toContain(`${BASE}.reason.multica.skill.cancelled`);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]')!.click();
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onFinished).toHaveBeenCalledTimes(1);
   });
 
   it('not connected → source selector + inline connect entry; connected via dialog refetches settings', async () => {

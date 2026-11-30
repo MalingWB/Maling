@@ -1,4 +1,4 @@
-import type { AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AppearancePreference, AppBootstrapVm, AppExitRequestVm, AutoTemplate, ConversationAutoConfigVm, ConversationCreateInput, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSessionTreeVm, ConversationSidebarBootstrapVm, ConversationSidebarVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InterventionNavigateEventVm, ManagedAgentInput, MulticaServerWorkspaceVm, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, MulticaWorkspaceRefVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillListItemVm, RemoteSkillPullReportVm, RemoteTaskVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AppearancePreference, AppBootstrapVm, AppExitRequestVm, AutoTemplate, ConversationAutoConfigVm, ConversationCreateInput, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSessionTreeVm, ConversationSidebarBootstrapVm, ConversationSidebarVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InterventionNavigateEventVm, ManagedAgentInput, MulticaServerWorkspaceVm, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, MulticaWorkspaceRefVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullProgressVm, RemoteSkillPullReportVm, RemoteTaskVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
@@ -11,6 +11,7 @@ import {
   GIT_STATE_CHANGED_EVENT,
   GITHUB_OPERATION_UPDATED_EVENT,
   INTERVENTION_NAVIGATE_EVENT,
+  MULTICA_SKILL_PULL_PROGRESS_EVENT,
   MULTICA_UPSTREAM_PULL_PENDING_EVENT,
   MULTICA_UPSTREAM_PULL_SETTLED_EVENT,
   PERSONAL_ANALYTICS_UPDATED_EVENT,
@@ -729,8 +730,21 @@ export const desktopApi: RuntimeApi = {
   listRemoteSkills(workspaceId: string) {
     return invokeCommand<RemoteSkillListItemVm[]>('list_remote_skills', { workspaceId });
   },
+  getRemoteSkillDetail(workspaceId: string, skillId: string) {
+    return invokeCommand<RemoteSkillDetailVm>('get_remote_skill_detail', { workspaceId, skillId });
+  },
   pullRemoteSkills(workspaceId: string, skillIds: string[]) {
     return invokeCommand<RemoteSkillPullReportVm>('pull_remote_skills', { workspaceId, skillIds });
+  },
+  cancelRemoteSkillPull() {
+    return invokeCommand<void>('cancel_remote_skill_pull', {});
+  },
+  async subscribeSkillPullProgress(listener) {
+    if (!isTauriRuntime()) return noopUnlisten;
+    const unlisten: UnlistenFn = await listen<RemoteSkillPullProgressVm>(MULTICA_SKILL_PULL_PROGRESS_EVENT, (event) => {
+      if (event.payload) listener(event.payload);
+    });
+    return () => unlisten();
   },
   recordActivity() {
     return invokeCommand('record_activity');

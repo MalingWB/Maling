@@ -303,9 +303,19 @@ export interface RemoteSkillListItemVm {
   description: string;
   /// "new" | "exists"：exists = 本地全局库已有清洗后同名目录，同步将覆盖。
   localState: string;
+  /// 远端最后更新时间（server 原样透传；老 server 无该列时为 null）。
+  updatedAt: string | null;
 }
 
-/// 单个选中项的同步结果（pull_remote_skills 返回）。
+/// 远程 skill 预览详情（get_remote_skill_detail 返回；content 已剥离 frontmatter）。
+export interface RemoteSkillDetailVm {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+}
+
+/// 单个选中项的同步结果（pull_remote_skills 返回 / 逐项进度事件携带）。
 export interface RemoteSkillPullItemResultVm {
   id: string;
   name: string;
@@ -313,6 +323,13 @@ export interface RemoteSkillPullItemResultVm {
   outcome: string;
   /// skipped/failed 时的结构化错误码（如 multica.skill.not-found；failed 也可能是落库错误原文）。
   reason: string | null;
+}
+
+/// 逐项同步进度事件（gold-band://multica-skill-pull-progress；done 从 1 计）。
+export interface RemoteSkillPullProgressVm {
+  done: number;
+  total: number;
+  item: RemoteSkillPullItemResultVm;
 }
 
 export interface RemoteSkillPullReportVm {

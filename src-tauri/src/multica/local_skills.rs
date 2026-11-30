@@ -37,6 +37,13 @@ use crate::state::DesktopState;
 /// 即使 MALING 构建全局目录是 `~/.maling/skills`，该标识也恒为 `.gold-band`（渠道无关的库身份）。
 const OWN_LIBRARY_AGENT_SOURCE: &str = ".gold-band";
 
+/// 「从远程同步」逐项进度事件（每完成一项发一次，载荷 `MulticaSkillPullProgressVm`）。
+///
+/// 批量拉取原为单个阻塞 IPC（整批结束才返回报告），勾几十个 skill 时只有按钮 spinner，
+/// 观感等同卡死（ui-interaction.md §10 中间态约束）；逐项事件让列表行即时进入
+/// 进行中/结果状态。幂等重复项由前端按 item.id 以最后到达为准覆盖。
+pub(crate) const MULTICA_SKILL_PULL_PROGRESS_EVENT: &str = "gold-band://multica-skill-pull-progress";
+
 /// multica 导入尺寸约束（对齐服务端，超限即 failed 上报；问题清单附录）。
 ///
 /// 唯一事实源在 `gold_band::skill`（推送打包与拉取落库共用同一组常量），此处按推送侧

@@ -1,5 +1,5 @@
 import type { RuntimeApi } from '@/api/client';
-import type { DesktopLanguage, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
+import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteSkillPullProgressVm, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID } from './fixtures';
 
 const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'multica' };
@@ -35,6 +35,31 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       localTaskId: index > 1 ? 'demo-review' : null, runId: index > 1 ? index === 2 ? DEMO_RUN_ID : 'run-051' : null, projectId: index > 1 ? DEMO_PROJECT_ID : null,
       kind: null, readiness: null, attachments: [], rerunOfTaskId: null, dpmsLinkPending: false }));
   }
+  // 远程 skill 同步演示：三个远端 skill（一个本地已存在、一个无更新时间），详情返回已剥离 frontmatter 的正文。
+  function remoteSkills(): RemoteSkillListItemVm[] {
+    const en = language() === 'en';
+    return [
+      { id: 'demo-skill-review', name: 'project-review', description: en ? 'Review project structure and record findings.' : '检查项目结构，记录审阅结果。', localState: 'new', updatedAt: '2026-11-28T02:30:00Z' },
+      { id: 'demo-skill-release', name: 'release-notes', description: en ? 'Draft release notes from merged changes.' : '依据已合并改动起草发布说明。', localState: 'exists', updatedAt: '2026-11-20T09:00:00Z' },
+      { id: 'demo-skill-board', name: 'issue-board-report', description: en ? 'Summarize the issue board into a progress report.' : '汇总需求看板并输出进展报告。', localState: 'new', updatedAt: null },
+    ];
+  }
+  function remoteSkillBody(id: string) {
+    const en = language() === 'en';
+    if (id === 'demo-skill-release') {
+      return en
+        ? '# Release notes\n\n1. Collect merged changes from the current milestone.\n2. Group them into features, fixes and chores.\n3. Draft user-facing notes per group.\n\nKeep notes concise and avoid internal identifiers.\n'
+        : '# 发布说明\n\n1. 收集当前里程碑已合并的改动。\n2. 按功能、修复与杂项分组。\n3. 为每组起草面向用户的说明。\n\n说明应保持精简，避免出现内部标识符。\n';
+    }
+    if (id === 'demo-skill-board') {
+      return en
+        ? '# Issue board report\n\n1. Read the requirement board columns.\n2. Summarize progress per column with counts.\n3. Highlight blocked items and their owners.\n\nOutput a short report suitable for the weekly sync.\n'
+        : '# 看板报告\n\n1. 读取需求看板各列状态。\n2. 按列汇总进展与数量。\n3. 标出受阻项与负责人。\n\n输出一份适合周会同步的简短报告。\n';
+    }
+    return en
+      ? '# Project review\n\n1. Read the project documentation.\n2. Inspect the relevant implementation.\n3. Record findings with file references.\n4. Verify the result.\n'
+      : '# 项目审阅\n\n1. 阅读项目说明与设计文档。\n2. 检查相关实现。\n3. 记录问题及对应的文件位置。\n4. 验证结果。\n';
+  }
   // 演示看板（issue 锚）：每条需求一格 issue 卡，task 状态映射到对应列（queued→待办、
   // running→进行中、completed→已完成、failed→已阻塞）——展示层与真实 board 投影同构。
   function issueBoard() {
@@ -54,6 +79,9 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       },
     };
   }
+  // 逐项 600ms 推进并推送进度；取消后剩余项记为 skipped（与后端「未开始项跳过」语义一致）。
+  let skillPullListener: ((progress: RemoteSkillPullProgressVm) => void) | null = null;
+  let skillPullCancelled = false;
   return {
     async listScheduledTasks(projectId) { return tasks().filter((item) => !projectId || item.projectId === projectId); },
     async getScheduledTask(projectId, id) {
@@ -117,6 +145,27 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     async getRemoteTaskRequirement(id, workspaceId) {
       const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId) ?? missing();
       return { ...item, requirement: item.title };
+    },
+    async listRemoteSkills(_workspaceId) { return remoteSkills(); },
+    async getRemoteSkillDetail(_workspaceId, skillId) {
+      const item = remoteSkills().find((skill) => skill.id === skillId) ?? missing();
+      return { id: item.id, name: item.name, description: item.description, content: remoteSkillBody(item.id) };
+    },
+    async cancelRemoteSkillPull() { skillPullCancelled = true; },
+    async subscribeSkillPullProgress(listener) { skillPullListener = listener; return () => { skillPullListener = null; }; },
+    async pullRemoteSkills(_workspaceId, skillIds) {
+      skillPullCancelled = false;
+      const results: RemoteSkillPullItemResultVm[] = [];
+      for (let index = 0; index < skillIds.length; index++) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        const item = remoteSkills().find((skill) => skill.id === skillIds[index]) ?? missing();
+        const result: RemoteSkillPullItemResultVm = skillPullCancelled
+          ? { id: item.id, name: item.name, outcome: 'skipped', reason: 'multica.skill.cancelled' }
+          : { id: item.id, name: item.name, outcome: item.localState === 'exists' ? 'overwritten' : 'created', reason: null };
+        results.push(result);
+        skillPullListener?.({ done: index + 1, total: skillIds.length, item: result });
+      }
+      return { results };
     },
   };
 }

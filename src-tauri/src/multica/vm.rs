@@ -550,11 +550,35 @@ pub struct MulticaSkillListItemVm {
     pub name: String,
     pub description: String,
     pub local_state: &'static str,
+    /// 远端最后更新时间（server 原样透传，前端格式化展示；老 server 无该列时为 null）。
+    pub updated_at: Option<String>,
+}
+
+/// 「从 Multica 同步」卡片预览详情（`get_remote_skill_detail` 返回）。
+///
+/// `content` 为 SKILL.md **正文**（frontmatter 已在命令层判别剥离）——名称/描述由卡片与
+/// 元信息区展示，正文只承载用户要读的内容。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticaSkillDetailVm {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub content: String,
+}
+
+/// 「从远程同步」逐项进度事件载荷（每完成一项发一次；`done`/`total` 为批次计数）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticaSkillPullProgressVm {
+    pub done: usize,
+    pub total: usize,
+    pub item: MulticaPullItemResultVm,
 }
 
 /// 单项同步结果。`outcome`："created" | "overwritten" | "skipped" | "failed"；`reason` 为
 /// 结构化错误码（`multica.skill.not-found` 等，前端 i18n 映射）或本地落库错误原文透传。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MulticaPullItemResultVm {
     pub id: String,

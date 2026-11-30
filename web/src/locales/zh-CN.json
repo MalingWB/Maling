@@ -1508,10 +1508,19 @@
         "selectedCount": "已选 {{selected}} / {{total}}",
         "confirm": "同步",
         "confirmWithOverwrite": "同步（覆盖 {{count}}）",
+        "cancelSync": "取消同步",
+        "syncingProgress": "同步中 {{done}} / {{total}}",
+        "updatedAtLabel": "更新于 {{time}}",
         "empty": "该工作空间暂无 SKILL",
         "notConnected": "未连接{{source}}",
         "connect": "连接{{source}}",
         "loadFailed": "加载远端 SKILL 失败",
+        "preview": {
+          "emptyHint": "点击左侧卡片预览 SKILL 内容",
+          "failed": "预览加载失败",
+          "retry": "重试",
+          "emptyContent": "该 SKILL 暂无正文内容"
+        },
         "reportTitle": "同步结果",
         "reportSummary": "新建 {{created}} · 覆盖 {{overwritten}} · 跳过 {{skipped}} · 失败 {{failed}}",
         "outcomeCreated": "新建",
@@ -1521,6 +1530,7 @@
         "reason": {
           "multica.skill.not-found": "远端已被删除",
           "multica.skill.name-collision": "本批次内名称冲突",
+          "multica.skill.cancelled": "已取消",
           "multica.remote-error": "服务器错误",
           "multica.not-connected": "未连接远程来源"
         }

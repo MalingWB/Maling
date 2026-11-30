@@ -1498,6 +1498,7 @@
       "storageProject": "프로젝트 수준. {{path}}에 저장",
       "remoteSync": {
         "action": "원격 SKILL 동기화",
+        "cancelSync": "동기화 취소",
         "confirm": "동기화",
         "confirmWithOverwrite": "동기화({{count}}개 덮어쓰기)",
         "connect": "{{source}} 연결",
@@ -1510,9 +1511,16 @@
         "outcomeFailed": "실패",
         "outcomeOverwritten": "덮어쓰기",
         "outcomeSkipped": "건너뜀",
+        "preview": {
+          "emptyContent": "이 SKILL에는 본문이 없습니다",
+          "emptyHint": "왼쪽 카드를 클릭하여 SKILL 내용을 미리 보기",
+          "failed": "미리 보기를 불러오지 못했습니다",
+          "retry": "다시 시도"
+        },
         "reason": {
           "multica.not-connected": "원격 소스에 연결되어 있지 않습니다",
           "multica.remote-error": "서버 오류",
+          "multica.skill.cancelled": "취소됨",
           "multica.skill.name-collision": "이 배치 내에서 이름이 충돌합니다",
           "multica.skill.not-found": "원격에서 이미 삭제되었습니다"
         },
@@ -1522,7 +1530,9 @@
         "searchPlaceholder": "이름 또는 설명 검색…",
         "selectAll": "모두 선택",
         "selectedCount": "{{selected}} / {{total}} 선택됨",
+        "syncingProgress": "동기화 중 {{done}} / {{total}}",
         "title": "원격에서 SKILL 동기화",
+        "updatedAtLabel": "업데이트: {{time}}",
         "workspace": "워크스페이스"
       }
     },

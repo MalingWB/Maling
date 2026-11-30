@@ -43,4 +43,4 @@ pub use config::{
 };
 pub use error::MulticaError;
 pub use loop_::start_multica_loop;
-pub use state::{MulticaConnectCancel, shared_state};
+pub use state::{MulticaConnectCancel, MulticaSkillPullCancel, shared_state};

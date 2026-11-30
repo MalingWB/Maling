@@ -42,6 +42,9 @@ export const RUNTIME_ASSET_INSTALLED_EVENT = 'gold-band://runtime-asset-installe
 // multica 被动卸载落地（M5-cw：runtime-assets uninstall 成功移除后按 assetType 重拉对应
 // 列表，与安装事件对称——否则本地运行中列表仍显示已删条目），Rust 侧同上对应。
 export const RUNTIME_ASSET_UNINSTALLED_EVENT = 'gold-band://runtime-asset-uninstalled';
+// multica 远程 skill 批量同步逐项进度（M5-dh：同步弹窗列表行实时反馈），与 Rust 侧
+// `src-tauri/src/multica/local_skills.rs` 的 `MULTICA_SKILL_PULL_PROGRESS_EVENT` 对应。
+export const MULTICA_SKILL_PULL_PROGRESS_EVENT = 'gold-band://multica-skill-pull-progress';
 
 // ── 个人分析 / 排程 ──
 export const PERSONAL_ANALYTICS_UPDATED_EVENT = 'gold-band://personal-analytics-updated';

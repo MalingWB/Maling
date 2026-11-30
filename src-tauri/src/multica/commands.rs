@@ -14,7 +14,9 @@ use camino::Utf8PathBuf;
 use gold_band::app::{App, is_run_continuable};
 use gold_band::config::{RemoteTaskConversation, RemoteWorkspaceRef};
 use gold_band::domain::{PauseReason, RunStatus};
+use gold_band::frontmatter::parse_optional_frontmatter_document;
 use tauri::{AppHandle, State};
+use tauri::Emitter;
 use tracing::{info, warn};
 
 use crate::commands::{
@@ -29,13 +31,16 @@ use crate::multica::config::{
 };
 use crate::multica::error::MulticaError;
 use crate::multica::local_skills::{
-    assemble_pulled_skill_md, multica_skill_dir_name, own_global_skill_dir,
+    MULTICA_SKILL_PULL_PROGRESS_EVENT, assemble_pulled_skill_md, multica_skill_dir_name,
+    own_global_skill_dir,
 };
-use crate::multica::state::{ActiveRemoteRun, SharedMulticaState, UpstreamPullDecision};
+use crate::multica::state::{
+    ActiveRemoteRun, MulticaSkillPullCancel, SharedMulticaState, UpstreamPullDecision,
+};
 use crate::multica::vm::{
-    AttachmentFailure, MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillListItemVm,
-    MulticaUpstreamPullPendingVm, RemoteIssueBoardVm, RemoteTaskVm, RemoteWorkspaceBoardVm,
-    remote_task_hidden_section,
+    AttachmentFailure, MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillDetailVm,
+    MulticaSkillListItemVm, MulticaSkillPullProgressVm, MulticaUpstreamPullPendingVm,
+    RemoteIssueBoardVm, RemoteTaskVm, RemoteWorkspaceBoardVm, remote_task_hidden_section,
 };
 use crate::remote::remote_task_source;
 use crate::state::DesktopState;
@@ -1705,9 +1710,50 @@ pub async fn list_remote_skills(
                 name: s.name,
                 description: s.description,
                 local_state: if exists { "exists" } else { "new" },
+                updated_at: s.updated_at,
             }
         })
         .collect())
+}
+
+/// 「从 Multica 同步」卡片预览详情：远端 skill 的名称/描述/正文（渐进加载——列表阶段
+/// 不取详情，点开卡片才按 id 取一次，前端会话内按 id 缓存）。
+///
+/// `content` 返回**剥离 frontmatter 后的正文**：名称/描述已由元信息区承载，正文只给
+/// 用户要读的内容。判别式与 [`assemble_pulled_skill_md`] 同源——`---` 开头且能解析出
+/// 闭合 frontmatter 与至少一个有效字段才剥，防水平分割线误判。
+#[tauri::command]
+pub async fn get_remote_skill_detail(
+    state: State<'_, DesktopState>,
+    workspace_id: String,
+    skill_id: String,
+) -> CommandResult<MulticaSkillDetailVm> {
+    let context = state.context().map_err(command_error)?;
+    if !multica_settings(&context.config).connected {
+        return Err(command_error(MulticaError::NotConfigured.into()));
+    }
+    let base_url = multica_base_url(&context.config).unwrap_or_default();
+    let pat = get_pat(&context.config).unwrap_or_default();
+    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
+    let detail = client
+        .get_remote_skill(&workspace_id, &skill_id)
+        .await
+        .map_err(|e| command_error(e.into()))?;
+    Ok(MulticaSkillDetailVm {
+        id: detail.id,
+        name: detail.name,
+        description: detail.description,
+        content: remote_skill_preview_body(&detail.content),
+    })
+}
+
+/// 预览正文剥离（纯函数）：`---` 开头且能解析出闭合 frontmatter 与至少一个有效字段 →
+/// 返回 body；其余（含水平分割线开头、零字段 frontmatter、解析失败）原样返回。
+fn remote_skill_preview_body(content: &str) -> String {
+    match parse_optional_frontmatter_document(content).ok() {
+        Some(doc) if !doc.fields.is_empty() => doc.body,
+        _ => content.to_string(),
+    }
 }
 
 /// 「从 Multica 同步」拉取落库（设计 §5.3-§5.4）：逐项 详情 → 支撑文件（含正文）→ 清洗目录名 →
@@ -1722,10 +1768,16 @@ pub async fn list_remote_skills(
 ///
 /// exists 判定基于**批前**扫描 + `seen` 集合：同批先 created 的目录名会被 seen 捕获为
 /// name-collision，不会误判 overwritten。落库后统一刷新 agent 命令目录（与 `write_skill` 同款）。
+///
+/// 中间态与可取消（M5-dh）：进入循环前登记 [`MulticaSkillPullCancel`] 取消槽（`cancel_remote_skill_pull`
+/// 触发），每完成一项 emit `MULTICA_SKILL_PULL_PROGRESS_EVENT`——前端列表行即时进入进行中/结果
+/// 状态，整批结束后命令仍返回完整报告（报告语义不变，进度事件只是逐项投影）。取消只影响
+/// **未开始**的项（按 `multica.skill.cancelled` skipped 入报告）；已开始的项写完不半途丢弃。
 #[tauri::command]
 pub async fn pull_remote_skills(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
+    pull_cancel: State<'_, MulticaSkillPullCancel>,
     workspace_id: String,
     skill_ids: Vec<String>,
 ) -> CommandResult<MulticaPullReportVm> {
@@ -1749,21 +1801,46 @@ pub async fn pull_remote_skills(
     let mut results: Vec<MulticaPullItemResultVm> = Vec::new();
     let mut any_written = false;
 
-    for skill_id in skill_ids {
+    // 取消槽登记（所有早期错误路径之后——此时才可能被取消命令命中）；命令收尾凭 id 清理。
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    let cancel_registration = pull_cancel.register(&cancel_token);
+    let total = skill_ids.len();
+
+    for (index, skill_id) in skill_ids.into_iter().enumerate() {
+        // 取消检查：未开始的项按 `multica.skill.cancelled` skipped 入报告（已开始的项写完，
+        // 不半途丢弃——写一半的 skill 目录比「多写一个完整 skill」更伤一致性）。
+        if cancel_token.is_cancelled() {
+            finish_pull_item(
+                &app_handle,
+                &mut results,
+                index + 1,
+                total,
+                skipped_result(&skill_id, &skill_id, "multica.skill.cancelled"),
+            );
+            continue;
+        }
         // ① 详情（含 SKILL.md 正文）。
         let detail = match client.get_remote_skill(&workspace_id, &skill_id).await {
             Ok(detail) => detail,
             Err(MulticaError::TaskNotFound) => {
-                results.push(skipped_result(
-                    &skill_id,
-                    &skill_id,
-                    "multica.skill.not-found",
-                ));
+                finish_pull_item(
+                    &app_handle,
+                    &mut results,
+                    index + 1,
+                    total,
+                    skipped_result(&skill_id, &skill_id, "multica.skill.not-found"),
+                );
                 continue;
             }
             Err(error) => {
                 warn!(skill = %skill_id, %error, "multica pull: get skill detail failed");
-                results.push(failed_result(&skill_id, &skill_id, "multica.remote-error"));
+                finish_pull_item(
+                    &app_handle,
+                    &mut results,
+                    index + 1,
+                    total,
+                    failed_result(&skill_id, &skill_id, "multica.remote-error"),
+                );
                 continue;
             }
         };
@@ -1776,12 +1853,24 @@ pub async fn pull_remote_skills(
         {
             Ok(files) => files,
             Err(MulticaError::TaskNotFound) => {
-                results.push(skipped_result(&skill_id, &name, "multica.skill.not-found"));
+                finish_pull_item(
+                    &app_handle,
+                    &mut results,
+                    index + 1,
+                    total,
+                    skipped_result(&skill_id, &name, "multica.skill.not-found"),
+                );
                 continue;
             }
             Err(error) => {
                 warn!(skill = %skill_id, %error, "multica pull: get skill files failed");
-                results.push(failed_result(&skill_id, &name, "multica.remote-error"));
+                finish_pull_item(
+                    &app_handle,
+                    &mut results,
+                    index + 1,
+                    total,
+                    failed_result(&skill_id, &name, "multica.remote-error"),
+                );
                 continue;
             }
         };
@@ -1789,11 +1878,13 @@ pub async fn pull_remote_skills(
         // ③ 清洗目录名 + 批内重名（seen 含本批已 created 的目录名）。
         let dir_name = multica_skill_dir_name(&detail.name, &skill_id);
         if !seen.insert(dir_name.clone()) {
-            results.push(skipped_result(
-                &skill_id,
-                &name,
-                "multica.skill.name-collision",
-            ));
+            finish_pull_item(
+                &app_handle,
+                &mut results,
+                index + 1,
+                total,
+                skipped_result(&skill_id, &name, "multica.skill.name-collision"),
+            );
             continue;
         }
         // 既有目录绝对路径（None = 新建）；作为 write_bundle_instance 的 current_directory_path，
@@ -1816,7 +1907,7 @@ pub async fn pull_remote_skills(
             dir_name.clone()
         };
         let write_dir = existing_dir;
-        let write = tauri::async_runtime::spawn_blocking(move || {
+        let write = match tauri::async_runtime::spawn_blocking(move || {
             write_app.skill_manager().write_bundle_instance(
                 &write_name,
                 gold_band::config::SkillSource::Global,
@@ -1828,29 +1919,40 @@ pub async fn pull_remote_skills(
             )
         })
         .await
-        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
+        {
+            Ok(write) => write,
+            // join 失败 = 运行时已死，批次到此为止；先归还取消槽再上抛。
+            Err(_) => {
+                pull_cancel.clear_if_same(cancel_registration);
+                return Err(CommandErrorVm::new("app.task-join-failed", serde_json::json!({})));
+            }
+        };
 
-        match write {
+        let result = match write {
             Ok(_) => {
                 any_written = true;
-                results.push(MulticaPullItemResultVm {
+                MulticaPullItemResultVm {
                     id: skill_id,
                     name,
                     outcome: if exists { "overwritten" } else { "created" },
                     reason: None,
-                });
+                }
             }
             Err(error) => {
                 warn!(skill = %skill_id, %error, "multica pull: write_instance failed");
-                results.push(MulticaPullItemResultVm {
+                MulticaPullItemResultVm {
                     id: skill_id,
                     name,
                     outcome: "failed",
                     reason: Some(format!("{error:#}")),
-                });
+                }
             }
-        }
+        };
+        finish_pull_item(&app_handle, &mut results, index + 1, total, result);
     }
+
+    // 批次收尾：归还取消槽（凭注册 id，防误清新一轮注册）。
+    pull_cancel.clear_if_same(cancel_registration);
 
     // 落库后统一刷新 agent 命令目录（后台线程，与 write_skill 同款；全局库 → home repo root）。
     if any_written {
@@ -1859,6 +1961,33 @@ pub async fn pull_remote_skills(
     }
 
     Ok(MulticaPullReportVm { results })
+}
+
+/// 单项收尾：入报告 + emit 逐项进度事件（`done` 从 1 计）。emit 失败不阻断批次——
+/// 报告仍随命令返回，进度事件只是 UI 增量反馈。
+fn finish_pull_item(
+    app_handle: &AppHandle,
+    results: &mut Vec<MulticaPullItemResultVm>,
+    done: usize,
+    total: usize,
+    item: MulticaPullItemResultVm,
+) {
+    results.push(item.clone());
+    let _ = app_handle.emit(
+        MULTICA_SKILL_PULL_PROGRESS_EVENT,
+        MulticaSkillPullProgressVm { done, total, item },
+    );
+}
+
+/// 取消进行中的远程 skill 批量同步（M5-dh：同步弹窗「取消同步」按钮）。
+///
+/// 触发 [`MulticaSkillPullCancel::cancel_current`]，使 [`pull_remote_skills`] 在下一项开始前
+/// 停止拉取——未开始的项按 `multica.skill.cancelled` skipped 入报告，已开始的项写完不半途丢弃。
+/// 无进行中批次时幂等 no-op。
+#[tauri::command]
+pub fn cancel_remote_skill_pull(pull_cancel: State<'_, MulticaSkillPullCancel>) -> CommandResult<()> {
+    pull_cancel.cancel_current();
+    Ok(())
 }
 
 /// 逐项报告构造助手：skipped + 结构化原因码（前端 i18n 映射）。
@@ -2821,6 +2950,20 @@ mod tests {
             disambiguate_attachment_filename("README", &mut used3),
             "README-2"
         );
+    }
+
+    #[test]
+    fn remote_skill_preview_body_strips_frontmatter_only() {
+        // 有效 frontmatter（含至少一个字段）→ 剥离后返回正文（仅吃掉闭合围栏后的首个换行，
+        // 作者写的空行保留；Markdown 渲染会忽略前导空白，无需二次规整）。
+        let with_fm = "---\nname: demo\n---\n\n# 正文标题\n\n正文段落。";
+        assert_eq!(remote_skill_preview_body(with_fm), "\n# 正文标题\n\n正文段落。");
+        // 开头的水平分割线（`---` 后直接空行/正文，零字段）不是 frontmatter → 原样返回。
+        let hr = "---\n\n这是一段以水平分割线开头的正文。";
+        assert_eq!(remote_skill_preview_body(hr), hr);
+        // 无 frontmatter 的普通正文 → 原样返回。
+        let plain = "# 直接正文\n\n没有 frontmatter。";
+        assert_eq!(remote_skill_preview_body(plain), plain);
     }
 
     #[tokio::test]

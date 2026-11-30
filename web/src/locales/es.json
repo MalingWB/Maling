@@ -1498,6 +1498,7 @@
       "storageProject": "Nivel de proyecto. Guardado en {{path}}",
       "remoteSync": {
         "action": "Sincronizar SKILL remotos",
+        "cancelSync": "Cancelar sincronización",
         "confirm": "Sincronizar",
         "confirmWithOverwrite": "Sincronizar (sobrescribir {{count}})",
         "connect": "Conectar {{source}}",
@@ -1510,9 +1511,16 @@
         "outcomeFailed": "Fallido",
         "outcomeOverwritten": "Sobrescrito",
         "outcomeSkipped": "Omitido",
+        "preview": {
+          "emptyContent": "Este SKILL no tiene contenido",
+          "emptyHint": "Haz clic en una tarjeta de la izquierda para previsualizar el SKILL",
+          "failed": "No se pudo cargar la vista previa",
+          "retry": "Reintentar"
+        },
         "reason": {
           "multica.not-connected": "Origen remoto no conectado",
           "multica.remote-error": "Error del servidor",
+          "multica.skill.cancelled": "Cancelado",
           "multica.skill.name-collision": "Conflicto de nombres en este lote",
           "multica.skill.not-found": "Ya fue eliminado en el remoto"
         },
@@ -1522,7 +1530,9 @@
         "searchPlaceholder": "Buscar nombre o descripción…",
         "selectAll": "Seleccionar todo",
         "selectedCount": "{{selected}} / {{total}} seleccionados",
+        "syncingProgress": "Sincronizando {{done}} / {{total}}",
         "title": "Sincronizar SKILL desde el remoto",
+        "updatedAtLabel": "Actualizado {{time}}",
         "workspace": "Espacio de trabajo"
       }
     },
