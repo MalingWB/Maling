@@ -1425,7 +1425,7 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
 
 - [x] **M5-dh**（2026-11-30）远程 SKILL 同步弹窗 master-detail 重构——左列表+右预览、不预勾选、逐项进度与取消（Rust + web，开发设计 §12.105 改动一百零三）：
   - **需求（用户实测反馈）**：同步弹窗窄且无预览（看不到内容就要决定同步范围）、按 new/exists 预勾选反而要先手动清空、同步进行中零反馈且弹窗可误关（报告丢失、后端继续写盘）。
-  - **实现**：① 弹窗 max-w-5xl 双栏——左列来源/工作空间/搜索/全选 + 卡片式列表（统一高度紧凑卡：勾选框、名称/描述单行截断/更新时间、new/exists 徽标），右列点击卡片预览 SKILL.md 正文（新命令 `get_remote_skill_detail` 按需拉取，后端剥离 frontmatter 后以文档形态 Markdown 渲染，弹窗会话内缓存）；② 全部不预勾选，空选禁同步，全选/跨搜索累积语义保留；③ 逐项进度事件（`gold-band://multica-skill-pull-progress`）驱动行内结果徽标 + footer done/total；④ `cancel_remote_skill_pull` + `MulticaSkillPullCancel`——未开始项按 `multica.skill.cancelled` skipped 入报告、已开始项写完不半途丢弃；pulling 中禁止误关；⑤ updated_at 入列表 VM（老 server null 透传）；⑥ 7 语言 i18n。
+  - **实现**：① 弹窗 max-w-6xl（1152px）双栏；卡片描述与名称统一 block+truncate 单行省略（不用 line-clamp-1+block——.block 覆盖 display:-webkit-box 致截断失效）——左列来源/工作空间/搜索/全选 + 卡片式列表（统一高度紧凑卡：勾选框、名称/描述单行截断/更新时间、new/exists 徽标），右列点击卡片预览 SKILL.md 正文（新命令 `get_remote_skill_detail` 按需拉取，后端剥离 frontmatter 后以文档形态 Markdown 渲染，弹窗会话内缓存）；② 全部不预勾选，空选禁同步，全选/跨搜索累积语义保留；③ 逐项进度事件（`gold-band://multica-skill-pull-progress`）驱动行内结果徽标 + footer done/total；④ `cancel_remote_skill_pull` + `MulticaSkillPullCancel`——未开始项按 `multica.skill.cancelled` skipped 入报告、已开始项写完不半途丢弃；pulling 中禁止误关；⑤ updated_at 入列表 VM（老 server null 透传）；⑥ 7 语言 i18n。
   - **验证**：`cargo test multica::` 279/279；vitest dialog + i18n parity 14/14；tsc 零错误。内网验收（真机预览/取消/防误关体验）待打包验证。
 
 - [ ] **M6 · 测试**（开发设计 8）

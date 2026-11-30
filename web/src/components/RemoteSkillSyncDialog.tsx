@@ -438,7 +438,7 @@ export function RemoteSkillSyncDialog({
                       <div
                         key={item.id}
                         className={cn(
-                          'flex h-16 items-center gap-2 rounded-md border px-2 py-1.5 transition-colors',
+                          'flex h-16 items-center gap-2 overflow-hidden rounded-md border px-2 py-1.5 transition-colors',
                           previewSkillId === item.id
                             ? 'border-primary/40 bg-accent/60'
                             : 'border-border/50 hover:bg-muted/50',
@@ -471,7 +471,7 @@ export function RemoteSkillSyncDialog({
                             )}
                           </span>
                           {item.description && (
-                            <span className="mt-0.5 line-clamp-1 block text-[11px] leading-snug text-muted-foreground">
+                            <span className="mt-0.5 block truncate text-[11px] leading-snug text-muted-foreground">
                               {item.description}
                             </span>
                           )}
@@ -637,7 +637,7 @@ export function RemoteSkillSyncDialog({
       <DialogContent
         className={cn(
           'flex flex-col overflow-hidden gap-0 p-0',
-          phase === 'select' ? 'h-[640px] max-h-[85vh] sm:max-w-5xl' : 'max-h-[85vh] sm:max-w-md',
+          phase === 'select' ? 'h-[640px] max-h-[85vh] sm:max-w-6xl' : 'max-h-[85vh] sm:max-w-md',
         )}
       >
         <DialogHeader className="shrink-0 p-5 pb-0">
