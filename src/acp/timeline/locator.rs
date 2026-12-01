@@ -2,8 +2,9 @@ use super::*;
 
 #[derive(Debug, thiserror::Error)]
 #[error("acp.timeline-index-locator-corrupt")]
-struct InvalidLocator {
+pub(super) struct InvalidLocator {
     item_id: String,
+    generation: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -12,17 +13,95 @@ pub(super) struct InvalidTimelineRecord {
     pub(super) offset: u64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordLocation {
+    offset: u64,
+    length: u64,
+    revision: u64,
+}
+
+/// Some historical patches carry a new start for an existing item. Keep the
+/// canonical placement next to its physical locator, without copying its body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReplayPlacement {
+    source: Option<RecordLocation>,
+    seq: u64,
+    timestamp: String,
+    started_seq: Option<u64>,
+    ended_seq: Option<u64>,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    timing_source: Option<RecordLocation>,
+}
+
+impl ReplayPlacement {
+    pub(super) fn merge(
+        previous: &TimelineItemLocator,
+        prior: &AcpUiEvent,
+        incoming: AcpUiEvent,
+    ) -> (AcpUiEvent, Self) {
+        let previous_source = previous
+            .replay_placement
+            .as_deref()
+            .and_then(|p| p.source)
+            .unwrap_or(RecordLocation {
+                offset: previous.offset,
+                length: previous.line_length,
+                revision: previous.revision,
+            });
+        let prior_timing = previous
+            .replay_placement
+            .as_deref()
+            .and_then(|p| p.timing_source);
+        let keep_body = crate::acp::events::retains_previous_timeline_payload(prior, &incoming);
+        let original_timing = incoming.timing.clone();
+        let item = merge_timeline_item_revision(prior, incoming);
+        let timing_source = if keep_body {
+            prior_timing
+        } else if item.timing != original_timing {
+            Some(prior_timing.unwrap_or(previous_source))
+        } else {
+            None
+        };
+        let placement = Self {
+            source: keep_body.then_some(previous_source),
+            timing_source,
+            seq: item.seq,
+            timestamp: item.timestamp.clone(),
+            started_seq: item.started_seq,
+            ended_seq: item.ended_seq,
+            started_at: item.started_at.clone(),
+            ended_at: item.ended_at.clone(),
+        };
+        (item, placement)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.timestamp.capacity()
+            + self.started_at.as_ref().map_or(0, String::capacity)
+            + self.ended_at.as_ref().map_or(0, String::capacity)
+    }
+}
+
 pub(super) struct RecordReader<'a> {
     path: &'a Utf8Path,
+    generation: u64,
     opened: Option<(File, u64)>,
 }
 
 impl<'a> RecordReader<'a> {
-    pub(super) fn new(path: &'a Utf8Path) -> Self {
-        Self { path, opened: None }
+    pub(super) fn new(path: &'a Utf8Path, generation: u64) -> Self {
+        Self {
+            path,
+            generation,
+            opened: None,
+        }
     }
 
-    pub(super) fn read(
+    fn read_raw(
         &mut self,
         id: &str,
         offset: u64,
@@ -31,6 +110,7 @@ impl<'a> RecordReader<'a> {
     ) -> Result<AcpUiEvent> {
         let invalid = || InvalidLocator {
             item_id: id.to_owned(),
+            generation: self.generation,
         };
         let (file, file_len) = match &mut self.opened {
             Some(opened) => opened,
@@ -61,12 +141,46 @@ impl<'a> RecordReader<'a> {
         Ok(event)
     }
 
+    pub(super) fn read(
+        &mut self,
+        id: &str,
+        offset: u64,
+        length: u64,
+        revision: u64,
+        placement: Option<&ReplayPlacement>,
+    ) -> Result<AcpUiEvent> {
+        let mut event = self.read_raw(id, offset, length, revision)?;
+        if let Some(p) = placement {
+            if let Some(source) = &p.source {
+                event = self.read_raw(id, source.offset, source.length, source.revision)?;
+            }
+            event.seq = p.seq;
+            event.timestamp.clone_from(&p.timestamp);
+            event.started_seq = p.started_seq;
+            event.ended_seq = p.ended_seq;
+            event.started_at.clone_from(&p.started_at);
+            event.ended_at.clone_from(&p.ended_at);
+            if let Some(source) = p.timing_source {
+                event.timing = self
+                    .read_raw(id, source.offset, source.length, source.revision)?
+                    .timing;
+            }
+        }
+        Ok(event)
+    }
+
     pub(super) fn read_locator(
         &mut self,
         id: &str,
         locator: &TimelineItemLocator,
     ) -> Result<AcpUiEvent> {
-        self.read(id, locator.offset, locator.line_length, locator.revision)
+        self.read(
+            id,
+            locator.offset,
+            locator.line_length,
+            locator.revision,
+            locator.replay_placement.as_deref(),
+        )
     }
 }
 
@@ -84,42 +198,36 @@ pub(super) fn with_locator_recovery<T>(
         let Some(invalid) = error.downcast_ref::<InvalidLocator>() else {
             return Err(error);
         };
-        let mode = repair_locator_index_unlocked(path, &invalid.item_id)?;
+        let mode = repair_locator_index_unlocked(path, invalid)?;
         item_reader::invalidate(path);
         operation(Some(mode))
     })
 }
 
-fn repair_locator_index_unlocked(path: &Utf8Path, id: &str) -> Result<TimelineRestoreMode> {
-    // A resident reader can predate another reader's repair. Check that checkpoint
-    // directly: ordinary index migration may compact the journal, whereas repairing
-    // a derived offset must preserve every original byte and revision.
-    let index: TimelineMaterializedIndex = crate::storage::read_json(&timeline_index_path(path))?;
-    if index.format_version == TIMELINE_INDEX_FORMAT_VERSION
-        && index.covered_offset == timeline_file_len(path)
+fn repair_locator_index_unlocked(
+    path: &Utf8Path,
+    invalid: &InvalidLocator,
+) -> Result<TimelineRestoreMode> {
+    let id = &invalid.item_id;
+    // A resident reader can predate either a repair or the loss of the sidecar.
+    let checkpoint = read_timeline_checkpoint(&timeline_index_path(path))?;
+    if let Some(index) = &checkpoint
+        && index.format_version == TIMELINE_INDEX_FORMAT_VERSION
+        && index.covered_offset == journal_len(path)?
         && timeline_prefix_fingerprint(path, index.covered_offset)?
             == index.covered_prefix_fingerprint
     {
         let Some(locator) = index.item_locators.get(id) else {
             return Ok(TimelineRestoreMode::IndexHit);
         };
-        match RecordReader::new(path).read_locator(id, locator) {
+        match RecordReader::new(path, index.generation).read_locator(id, locator) {
             Ok(_) => return Ok(TimelineRestoreMode::IndexHit),
             Err(error) if error.is::<InvalidLocator>() => {}
             Err(error) => return Err(error),
         }
     }
-    let generation = index.generation;
-    drop(index);
-    let (mut rebuilt, _) = rebuild_index_unlocked(path)?;
-    if !rebuilt.item_locators.contains_key(id) {
-        return Err(InvalidLocator {
-            item_id: id.to_owned(),
-        }
-        .into());
-    }
-    rebuilt.generation = generation;
-    persist_index_unlocked(path, &rebuilt)?;
+    let generation = checkpoint.map_or(invalid.generation, |index| index.generation);
+    rebuild_checkpoint_unlocked(path, generation)?;
     tracing::warn!(target: "gold_band::timeline_index", %path, item_id = id, generation, "rebuilt ACP index after invalid locator");
     Ok(TimelineRestoreMode::FullRebuild)
 }

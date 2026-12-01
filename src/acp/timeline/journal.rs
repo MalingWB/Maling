@@ -1,0 +1,99 @@
+use super::*;
+
+/// Older checkpoints may have included an unterminated fragment in their
+/// fingerprint. Validate only that last record, even if a newer revision
+/// elsewhere in the journal means it has no current locator.
+pub(super) fn prefix_ends_with_record(path: &Utf8Path, end: u64) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut start = end;
+    let mut block = [0; 4096];
+    while start != 0 {
+        let len = start.min(block.len() as u64) as usize;
+        start -= len as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut block[..len])?;
+        if let Some(newline) = block[..len].iter().rposition(|&b| b == b'\n') {
+            start += newline as u64 + 1;
+            break;
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(end - start).read_to_end(&mut bytes)?;
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(parse_timeline_record)
+        .is_some())
+}
+
+pub(super) struct JournalRecord {
+    pub(super) offset: u64,
+    pub(super) length: u64,
+    pub(super) revision: u64,
+    pub(super) item: AcpUiEvent,
+    pub(super) is_patch: bool,
+}
+
+/// The offset advances only across complete records or newline-terminated blank lines.
+pub(super) struct JournalReader<'a> {
+    path: &'a Utf8Path,
+    reader: BufReader<File>,
+    line: Vec<u8>,
+    pub(super) offset: u64,
+}
+
+impl<'a> JournalReader<'a> {
+    pub(super) fn open(path: &'a Utf8Path, offset: u64) -> Result<Self> {
+        let mut file = File::open(path)?;
+        if offset != 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        Ok(Self {
+            path,
+            reader: BufReader::new(file),
+            line: Vec::new(),
+            offset,
+        })
+    }
+
+    pub(super) fn next_record(&mut self) -> Result<Option<JournalRecord>> {
+        loop {
+            self.line.clear();
+            let length = self.reader.read_until(b'\n', &mut self.line)? as u64;
+            if length == 0 {
+                return Ok(None);
+            }
+            let terminated = self.line.last() == Some(&b'\n');
+            let text = std::str::from_utf8(&self.line);
+            if text.is_ok_and(|line| line.trim().is_empty()) {
+                if !terminated {
+                    return Ok(None);
+                }
+                self.offset += length;
+                continue;
+            }
+            let offset = self.offset;
+            if let Some((revision, item, is_patch)) = text.ok().and_then(parse_timeline_record) {
+                self.offset += length;
+                return Ok(Some(JournalRecord {
+                    offset,
+                    length,
+                    revision,
+                    item,
+                    is_patch,
+                }));
+            }
+            // A complete but unrecognized JSON value is a bad historical record even
+            // without LF. Only a parse stopped by EOF may be completed by the writer.
+            if !terminated
+                && text.err().is_none_or(|error| error.error_len().is_none())
+                && serde_json::from_slice::<Value>(&self.line).is_err_and(|error| error.is_eof())
+            {
+                return Ok(None);
+            }
+            let error = locator::InvalidTimelineRecord { offset };
+            tracing::warn!(target: "gold_band::timeline_index", path = %self.path, offset = error.offset, "invalid canonical ACP timeline record");
+            return Err(error.into());
+        }
+    }
+}

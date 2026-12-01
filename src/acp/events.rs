@@ -1897,14 +1897,19 @@ pub(crate) fn normalize_timeline_items_for_storage(items: &mut Vec<AcpUiEvent>) 
     remove_reclassified_local_provider_history(items);
 }
 
+pub(super) fn retains_previous_timeline_payload(
+    existing: &AcpUiEvent,
+    incoming: &AcpUiEvent,
+) -> bool {
+    existing.kind == "scheduledTrigger"
+        || (is_provider_history_event(incoming) && !is_provider_history_event(existing))
+}
+
 pub(crate) fn merge_timeline_item_revision(
     existing: &AcpUiEvent,
     mut incoming: AcpUiEvent,
 ) -> AcpUiEvent {
-    if existing.kind == "scheduledTrigger" {
-        return existing.clone();
-    }
-    if is_provider_history_event(&incoming) && !is_provider_history_event(existing) {
+    if retains_previous_timeline_payload(existing, &incoming) {
         return existing.clone();
     }
     let existing_start = existing.started_seq.unwrap_or(existing.seq);

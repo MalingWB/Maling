@@ -14,6 +14,7 @@ pub(super) struct Position {
     pub(super) length: u64,
     pub(super) revision: u64,
     pub(super) started_seq: u64,
+    replay_placement: Option<Box<locator::ReplayPlacement>>,
     tool: bool,
     pub(super) composer: Option<ComposerPosition>,
 }
@@ -21,6 +22,7 @@ pub(super) struct ReadIndex {
     key: String,
     signature: TimelineFileSignature,
     pub(super) generation: u64,
+    covered_offset: u64,
     fingerprint: u64,
     pub(super) positions: HashMap<String, Position>,
     tools: BTreeSet<(u64, String)>,
@@ -41,6 +43,9 @@ impl ReadIndex {
     }
 
     fn remove_secondary_indexes(&mut self, id: &str, position: &Position) {
+        if let Some(placement) = &position.replay_placement {
+            self.string_bytes -= placement.bytes();
+        }
         if position.tool {
             self.tools.remove(&(position.started_seq, id.to_owned()));
             self.string_bytes = self.string_bytes.saturating_sub(id.len());
@@ -74,6 +79,9 @@ impl ReadIndex {
     }
 
     fn add_secondary_indexes(&mut self, id: &str, position: &Position) {
+        if let Some(placement) = &position.replay_placement {
+            self.string_bytes += placement.bytes();
+        }
         if position.tool {
             self.tools.insert((position.started_seq, id.to_owned()));
             self.string_bytes += id.len();
@@ -116,44 +124,48 @@ impl ReadIndex {
         if signature == self.signature {
             return Ok(true);
         }
-        if signature.len <= self.signature.len
-            || timeline_prefix_fingerprint(path, self.signature.len)? != self.fingerprint
+        if signature.len <= self.covered_offset
+            || timeline_prefix_fingerprint(path, self.covered_offset)? != self.fingerprint
         {
             return Ok(false);
         }
-        let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(self.signature.len))?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        let mut offset = self.signature.len;
-        for _ in 0..DEFAULT_TIMELINE_TAIL_REPLAY_LIMIT {
-            line.clear();
-            let length = reader.read_line(&mut line)? as u64;
-            if length == 0 {
+        let mut reader = JournalReader::open(path, self.covered_offset)?;
+        for processed in 0..=DEFAULT_TIMELINE_TAIL_REPLAY_LIMIT {
+            let Some(record) = reader.next_record()? else {
                 break;
+            };
+            if processed == DEFAULT_TIMELINE_TAIL_REPLAY_LIMIT {
+                return Ok(false);
             }
-            if let Some((revision, event, _)) = parse_timeline_record(&line) {
-                let started_seq = event.started_seq.unwrap_or(event.seq);
-                let tool = matches!(event.kind.as_str(), "toolCall" | "toolCallUpdate");
-                let composer = composer_position_from_event(&event);
-                self.insert(
-                    event.id,
-                    Position {
-                        offset,
-                        length,
-                        revision,
-                        started_seq,
-                        tool,
-                        composer,
-                    },
-                );
+            let event = record.item;
+            if self
+                .positions
+                .get(&event.id)
+                .is_some_and(|p| p.revision > record.revision)
+            {
+                continue;
             }
-            offset += length;
+            let started_seq = event.started_seq.unwrap_or(event.seq);
+            if self
+                .positions
+                .get(&event.id)
+                .is_some_and(|previous| started_seq > previous.started_seq)
+            {
+                return Ok(false);
+            }
+            let position = Position {
+                offset: record.offset,
+                length: record.length,
+                revision: record.revision,
+                started_seq,
+                replay_placement: None,
+                tool: matches!(event.kind.as_str(), "toolCall" | "toolCallUpdate"),
+                composer: composer_position_from_event(&event),
+            };
+            self.insert(event.id, position);
         }
-        if offset != signature.len {
-            return Ok(false);
-        }
-        self.fingerprint = timeline_prefix_fingerprint(path, offset)?;
+        self.covered_offset = reader.offset;
+        self.fingerprint = timeline_prefix_fingerprint(path, self.covered_offset)?;
         self.signature = signature;
         Ok(true)
     }
@@ -198,11 +210,12 @@ pub(super) fn read_position(
         .positions
         .get(id)
         .map(|position| {
-            let event = RecordReader::new(path).read(
+            let event = RecordReader::new(path, index.generation).read(
                 id,
                 position.offset,
                 position.length,
                 position.revision,
+                position.replay_placement.as_deref(),
             )?;
             Ok(TimelineIndexedItem {
                 event,
@@ -242,7 +255,8 @@ pub(super) fn with_index<T>(
                 key: key.clone(),
                 signature: timeline_file_signature(path),
                 generation: index.generation,
-                fingerprint: timeline_prefix_fingerprint(path, timeline_file_len(path))?,
+                covered_offset: index.covered_offset,
+                fingerprint: index.covered_prefix_fingerprint,
                 positions: HashMap::with_capacity(index.item_locators.len()),
                 tools: BTreeSet::new(),
                 composer: BTreeSet::new(),
@@ -258,6 +272,7 @@ pub(super) fn with_index<T>(
                         length: locator.line_length,
                         revision: locator.revision,
                         started_seq: locator.started_seq,
+                        replay_placement: locator.replay_placement,
                         tool: matches!(locator.kind.as_str(), "toolCall" | "toolCallUpdate"),
                         composer,
                     },
@@ -383,6 +398,7 @@ mod tests {
                 modified: None,
             },
             generation: 1,
+            covered_offset: 0,
             fingerprint: 0,
             positions: HashMap::new(),
             tools: BTreeSet::new(),
@@ -420,6 +436,7 @@ mod tests {
                 modified: None,
             },
             generation: 1,
+            covered_offset: 0,
             fingerprint: 0,
             positions: HashMap::new(),
             tools: BTreeSet::new(),
@@ -434,6 +451,7 @@ mod tests {
                 length: 10,
                 revision: 1,
                 started_seq: 1,
+                replay_placement: None,
                 tool: true,
                 composer: None,
             },
@@ -445,6 +463,7 @@ mod tests {
                 length: 10,
                 revision: 2,
                 started_seq: 2,
+                replay_placement: None,
                 tool: true,
                 composer: None,
             },
@@ -460,6 +479,7 @@ mod tests {
                 length: 10,
                 revision: 3,
                 started_seq: 2,
+                replay_placement: None,
                 tool: false,
                 composer: None,
             },

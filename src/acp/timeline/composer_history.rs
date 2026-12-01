@@ -174,7 +174,7 @@ pub(crate) fn migrate_raw_agent_initial_text(attempt_dir: &Utf8Path) -> Result<b
         if locator.hidden_from_chat || locator.kind != "userTextDelta" {
             return Ok(false);
         }
-        let mut event = read_event_at_locator(&path, item_id, locator)?;
+        let mut event = read_event_at_locator(&path, index.generation, item_id, locator)?;
         let Some(raw) = event.raw.as_mut() else {
             return Ok(false);
         };

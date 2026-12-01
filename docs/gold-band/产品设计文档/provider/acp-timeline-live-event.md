@@ -57,9 +57,11 @@ Gold Band 的 ACP 会话同时服务两类读取路径：
 - 批量 upsert 返回结果和 durable watermark 必须与输入 identity 对齐；批内重复 identity 是调用契约错误，不能产生顺序不确定的双写。
 - 更新已有 item 时复用同一个 Timeline reader，通过 index locator seek 读取 canonical item；不得为同批每个 identity 重复打开文件。
 - 批量提交和单条状态更新均使用 JSONL 追加返回的实际字节位置。追加前，完整但缺换行的尾记录补换行，未写完的尾记录截断。索引根据修整后的起点和每条已编码记录的字节数定位。
-- 读取正文时在同一文件锁内核对记录边界、item ID 和 revision。若位置失效，先复查当前 checkpoint；仍失效时按原始 JSONL 重建该 Timeline 的索引，原子发布后重读一次。仅修复索引时保留历史字节、generation 和每条 revision。无法解析的历史记录保留现场并返回错误。
+- 读取正文时在同一文件锁内核对记录边界、item ID 和 revision。若位置失效，先复查当前 checkpoint。位置仍失效、索引缺失或无法解码时，从同一 Timeline 的原始 JSONL 重建索引并原子发布，随后重读一次。重建保留日志字节和各条 patch 自带的 revision。索引恢复沿用已知 generation。冷启动且缺少可用索引时按初始 generation 建立索引。历史压缩由既有压缩策略单独触发。
+- 全量重建、尾部重放和单条读取缓存共用记录边界。完整末条即使缺换行也可读。文件尾仍可补全的 JSON 暂不计入 `coveredOffset`，`observedLength` 记录实际长度。补写后从该条开头重放。已换行的坏记录、无效字节或结构不符的完整记录返回 `acp.timeline-record-corrupt`，保留日志和先前的 checkpoint。
 - 同一 Timeline 的读缓存随索引修复失效。常驻写入者发布 checkpoint 前确认磁盘上的索引仍是自己加载的版本，防止再次写回旧位置。
-- 当前 Timeline index V13 保证 locator 指向完整 canonical item，并包含 metrics follow-up prompt 投影。旧 index 首次打开时通过有界读取入口触发一次历史 replay 重建；之后压缩直接读取最终 locator，不再扫描全部 patch，压缩复杂度由历史 revision 数降为最终 canonical item 数。
+- 对同一条目逐次改写开始位置的历史 patch，重建时沿用写入端的 revision 合并规则。定位仍校验最新原始行和 revision。仅此类条目的索引额外保存合并后的时间位置，必要时引用已有的正文或计时记录。单条读取、分页和策略压缩使用相同结果。
+- 当前写入端将完整 canonical item 落盘，V13 locator 指向其原始行，并包含 metrics follow-up prompt 投影。旧 index 首次打开时通过有界读取入口触发一次历史 replay 重建。之后压缩按最终 locator 读取，历史片段所需的正文或计时来源也按位置直接读取。压缩工作量取决于最终条目数。
 - ratio 压缩必须同时满足 patch 数超过 `uniqueItems × 4` 且至少达到 4,096；8 MiB 文件大小上限独立生效。这样避免小日志每 5 次更新就全量重写，同时仍保证文件增长有界。
 
 ## Raw 持久化 group commit 契约
