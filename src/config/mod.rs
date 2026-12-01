@@ -2473,7 +2473,8 @@ mod tests {
         AcpAdapterConfig, AppearancePreference, BrowserPreferences, BrowserSearchEngine,
         ColorSchemePreference, ConversationDirectConfig, ConversationRunMode,
         ConversationRunModeEntry, DEFAULT_ACP_PROMPT_TERMINAL_ROUTE_TIMEOUT_MS,
-        DEFAULT_DESKTOP_WALLPAPER_OPACITY_PERCENT, DesktopAvailableUpdate, DesktopLanguage,
+        DEFAULT_DESKTOP_WALLPAPER_OPACITY_PERCENT, DEFAULT_MULTICA_PROVIDER,
+        DesktopAvailableUpdate, DesktopLanguage,
         DesktopUpdateBadgeState, FontSizePreference, FontStackPreference, ManagedAgentConfig,
         ManagedAgentId, MulticaAccountRef, PersonalizationPreference, ProjectAppConfig,
         ProjectIdentityConfig, RemoteCompletedTask, RemoteTaskConversation, RemoteWorkspaceRef,
@@ -4186,11 +4187,29 @@ mod tests {
             id: "ws-1".to_string(),
             name: "Gold Band".to_string(),
             slug: "gold-band".to_string(),
+            provider: "claude-acp".to_string(),
         };
         let json = serde_json::to_value(&workspace).unwrap();
         assert_eq!(json["id"], "ws-1");
+        assert_eq!(json["provider"], "claude-acp");
         let roundtripped: RemoteWorkspaceRef = serde_json::from_value(json).unwrap();
         assert_eq!(roundtripped.slug, "gold-band");
+    }
+
+    #[test]
+    fn remote_workspace_ref_provider_defaults_for_m5di_erased_files() {
+        // 0.22.99（M5-di）落盘的配置没有 provider 键——反序列化按默认值自愈为 claude-acp，
+        // re-register 才能命中存量 runtime 行（provider 是服务端 runtime 行键的一部分）。
+        let erased = serde_json::json!({ "id": "ws-1", "name": "Gold Band", "slug": "gold-band" });
+        let parsed: RemoteWorkspaceRef = serde_json::from_value(erased).unwrap();
+        assert_eq!(parsed.provider, DEFAULT_MULTICA_PROVIDER);
+
+        // 更早的配置（M5-di 前）显式存了 provider——必须原样保留，不得被默认值覆写。
+        let explicit = serde_json::json!({
+            "id": "ws-2", "name": "Gold Band", "slug": "gold-band", "provider": "codex-acp"
+        });
+        let parsed: RemoteWorkspaceRef = serde_json::from_value(explicit).unwrap();
+        assert_eq!(parsed.provider, "codex-acp");
     }
 
     #[test]
@@ -4227,6 +4246,7 @@ mod tests {
                 id: "ws-1".to_string(),
                 name: "Gold Band".to_string(),
                 slug: "gold-band".to_string(),
+                provider: "claude-acp".to_string(),
             }]),
             ..SettingsConfig::default()
         });
@@ -4237,6 +4257,7 @@ mod tests {
         );
         assert_eq!(config.desktop_multica_workspaces.len(), 1);
         assert_eq!(config.desktop_multica_workspaces[0].id, "ws-1");
+        assert_eq!(config.desktop_multica_workspaces[0].provider, "claude-acp");
     }
 
     #[test]
@@ -4250,6 +4271,7 @@ mod tests {
                 id: "ws-1".to_string(),
                 name: "Gold Band".to_string(),
                 slug: "gold-band".to_string(),
+                provider: "claude-acp".to_string(),
             }]),
             desktop_multica_account: Some(MulticaAccountRef {
                 name: Some("张三".to_string()),
@@ -4498,6 +4520,14 @@ pub struct ConversationPin {
     pub order: usize,
 }
 
+/// multica 绑定的默认 provider（register `type` 路由键）。
+///
+/// **是 multica 服务端 runtime 行唯一键 `(workspace_id, daemon_id, provider)` 的一部分**——
+/// 换值 = 服务端新建 runtime 行，旧行上的 queued 任务/agent 绑定全部滞留旧行（不可迁移）。
+/// 因此该值一经绑定不可变；镜像自动添加的工作区也固定写此默认值（claude-acp = 旧手动添加
+/// 弹窗的默认选项，保证存量 runtime 行命中）。执行 provider 与此无关（发送时由 composer 选定）。
+pub const DEFAULT_MULTICA_PROVIDER: &str = "claude-acp";
+
 /// multica 远程工作区引用（SettingsConfig.desktop_multica_workspaces 条目）。
 ///
 /// 绑定列表 ≡ multica 成员资格列表（自动镜像：登录/连接/心跳 30 分钟 diff 自动增删，
@@ -4510,6 +4540,16 @@ pub struct RemoteWorkspaceRef {
     pub id: String,
     pub name: String,
     pub slug: String,
+    /// multica runtime 行键（register `type`）。serde 默认 [`DEFAULT_MULTICA_PROVIDER`]：
+    /// 0.22.99（M5-di）曾删除该字段，其落盘的配置缺键——重新加回后按默认值反序列化自愈，
+    /// 命中存量 claude-acp runtime 行。
+    #[serde(default = "default_multica_provider")]
+    pub provider: String,
+}
+
+/// [`RemoteWorkspaceRef::provider`] 的 serde 缺省（迁移自愈）。
+fn default_multica_provider() -> String {
+    DEFAULT_MULTICA_PROVIDER.to_string()
 }
 
 /// multica 登录账号身份（connect 时由 `/api/me` 返回的 `UserInfo`，disconnect 时清空）。

@@ -21,7 +21,7 @@
 use std::time::{Duration, Instant};
 
 use camino::Utf8PathBuf;
-use gold_band::config::RemoteWorkspaceRef;
+use gold_band::config::{DEFAULT_MULTICA_PROVIDER, RemoteWorkspaceRef};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::channel::current_channel_config;
@@ -29,8 +29,7 @@ use crate::conversation_workspace::workspace_entry_for_project;
 use crate::metrics::get_system_username;
 use crate::multica::bridge::{emit_remote_tasks_updated, teardown_active_run};
 use crate::multica::client::{
-    GOLD_BAND_RUNTIME_TYPE, HeartbeatAck, MulticaClient, PendingRuntimeAssetsRef, RegisterRequest,
-    RuntimeSpec,
+    HeartbeatAck, MulticaClient, PendingRuntimeAssetsRef, RegisterRequest, RuntimeSpec,
 };
 use crate::multica::config::{get_daemon_id, get_pat, multica_base_url, multica_settings};
 use crate::multica::error::MulticaError;
@@ -71,8 +70,9 @@ const WORKSPACE_SYNC_RETRY_SECS: u64 = 300;
 /// 返回 runtime_id 供调用方日志；失败返回错误，调用方按场景定日志级别
 /// （启动 warn / 自愈 warn-and-retry / 镜像 best-effort）。
 ///
-/// runtime `type` 恒 [`GOLD_BAND_RUNTIME_TYPE`]——码灵在 multica 上的智能体身份就是自身；
-/// 执行 provider 与 runtime 身份解耦（发送时由 composer 选定）。
+/// runtime `type` = 绑定的 `provider`（服务端 runtime 行键 `(workspace_id, daemon_id, provider)`
+/// 的一部分，**一经绑定不可变**——换值 = 服务端新建 runtime 行，旧行上的 queued 任务/agent
+/// 绑定全部滞留旂数，M5-dk 教训）。执行 provider 与此解耦（发送时由 composer 选定）。
 ///
 /// `retried` 区分一次性 vs 循环驱动：启动 / connect 传 `true`（无上层循环兜底，走 client 内
 /// `with_network_retry` 3 次）；常驻心跳自愈传 `false`（循环即重试，走单次 `register_once` + liveness
@@ -80,6 +80,7 @@ const WORKSPACE_SYNC_RETRY_SECS: u64 = 300;
 pub(crate) async fn register_workspace(
     client: &MulticaClient,
     workspace_id: &str,
+    provider: &str,
     daemon_id: &str,
     shared: &SharedMulticaState,
     retried: bool,
@@ -92,9 +93,9 @@ pub(crate) async fn register_workspace(
         device_name,
         cli_version: cli_version.clone(),
         runtimes: vec![RuntimeSpec {
-            // name = 客户端展示名（channel app_name，默认 "Gold Band"）；type = 码灵固定身份，二者分离。
+            // name = 客户端展示名（channel app_name，默认 "Gold Band"）；type = provider 路由键，二者分离。
             name: current_channel_config().app_name.to_string(),
-            runtime_type: GOLD_BAND_RUNTIME_TYPE.to_string(),
+            runtime_type: provider.to_string(),
             version: cli_version,
             status: "ready".to_string(),
         }],
@@ -139,6 +140,7 @@ pub(crate) async fn register_all_bound_workspaces<R: Runtime>(app: &AppHandle<R>
         match register_workspace(
             &client,
             &workspace.id,
+            &workspace.provider,
             &daemon_id,
             shared.inner(),
             true,
@@ -200,7 +202,16 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
     };
 
     for workspace in &workspaces {
-        match register_workspace(&client, &workspace.id, &daemon_id, shared.inner(), true).await {
+        match register_workspace(
+            &client,
+            &workspace.id,
+            &workspace.provider,
+            &daemon_id,
+            shared.inner(),
+            true,
+        )
+        .await
+        {
             Ok(runtime_id) => tracing::info!(
                 workspace = %workspace.id,
                 runtime_id = %runtime_id,
@@ -322,8 +333,10 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
 ///
 /// - 已退出（本地有、server 无）→ 清绑定 + 清 runtime_id 缓存（防心跳对已退出 workspace 持续
 ///   404 自愈循环）；active 指针指向被清理项时回退首个保留项（无则清空）。
-/// - 新加入（server 有、本地无）→ 补绑定（slug 用 id 兜底：`list_workspaces` 不含 slug，
-///   slug 不在关键路径）；name 已变 → 就地刷新（web 改名后 UI 不滞后到下个周期之外）。
+/// - 新加入（server 有、本地无）→ 补绑定（provider 固定 [`DEFAULT_MULTICA_PROVIDER`]——
+///   provider 是服务端 runtime 行键的一部分，自动添加无从选择，固定默认值保证与手动添加
+///   时代的存量行为一致；slug 用 id 兜底：`list_workspaces` 不含 slug，slug 不在关键路径）；
+///   name 已变 → 就地刷新（web 改名后 UI 不滞后到下个周期之外）。
 /// - 绑定列表 ≡ 成员资格列表：本地不提供手动添加/移除入口，退出工作区在 multica 网页操作
 ///   （对照 native daemon `syncWorkspacesFromAPI` 的全量镜像惯例）。
 ///
@@ -333,7 +346,10 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
 /// 无差异零写入零事件（幂等快速路径，覆盖周期内大多数调用）。新增 workspace 的 register
 /// 不在此做——自愈 tick（3s）与 connect/startup 全量 register 已兜底，避免两条注册路径。
 /// 返回 false = server 列表或落盘失败（调用方按退避间隔重试）。
-async fn sync_workspace_memberships<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient) -> bool {
+async fn sync_workspace_memberships<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &MulticaClient,
+) -> bool {
     // 先取 server 成员列表：失败即退避重试，不触碰本地状态（server 是权威，取不到就不动）。
     let server = match client.list_workspaces().await {
         Ok(workspaces) => workspaces,
@@ -379,6 +395,7 @@ async fn sync_workspace_memberships<R: Runtime>(app: &AppHandle<R>, client: &Mul
                 id: ws.id.clone(),
                 name: ws.name.clone(),
                 slug: ws.id.clone(),
+                provider: DEFAULT_MULTICA_PROVIDER.to_string(),
             });
             added += 1;
         }
@@ -465,7 +482,7 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
                 runtime_id,
                 ack.pending_runtime_assets.as_ref(),
             );
-            dispatch_pending_skill_work(app, client, runtime_id, ack)
+            dispatch_pending_skill_work(app, client, workspace_id, runtime_id, ack)
         }
         Err(error) => {
             if matches!(error, MulticaError::TokenInvalid(_)) {
@@ -509,8 +526,7 @@ async fn run_pat_renewal<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient)
     let due = shared
         .lock()
         .map(|g| {
-            !g.auth_invalidated
-                && g.pat_renew_not_before.map_or(true, |t| t <= Instant::now())
+            !g.auth_invalidated && g.pat_renew_not_before.map_or(true, |t| t <= Instant::now())
         })
         .unwrap_or(false);
     if !due {
@@ -630,7 +646,16 @@ async fn self_heal_registration<R: Runtime>(app: &AppHandle<R>, client: &Multica
         if already {
             continue;
         }
-        match register_workspace(client, &workspace.id, &daemon_id, &shared, false).await {
+        match register_workspace(
+            client,
+            &workspace.id,
+            &workspace.provider,
+            &daemon_id,
+            &shared,
+            false,
+        )
+        .await
+        {
             Ok(runtime_id) => tracing::info!(
                 workspace = %workspace.id,
                 runtime_id = %runtime_id,
@@ -689,11 +714,13 @@ fn collect_runtime_id_pairs<R: Runtime>(app: &AppHandle<R>) -> Vec<(String, Stri
 ///
 /// **绝不阻塞心跳 tick**——发现（扫描全局库）与导入（读目录打包 + 上报，client 内 3 次网络重试）
 /// 的耗时与失败都不得影响 runtime 在线维持与取消检测；上报彻底失败由服务端 60s running 超时
-/// 终态化兜底（multica 对迟到/重复上报幂等）。上报 body 的 `provider` 恒
-/// [`GOLD_BAND_RUNTIME_TYPE`]（码灵 runtime 身份，与执行 provider 解耦）。
+/// 终态化兜底（multica 对迟到/重复上报幂等）。provider 从绑定配置取（发现/导入上报 body 需要，
+/// 与 register 的 runtime `type` 同源），绑定被并发移除的竞态窗口下记日志跳过（下 tick 若
+/// server 重发待办自然重试）。
 fn dispatch_pending_skill_work<R: Runtime>(
     app: &AppHandle<R>,
     client: &MulticaClient,
+    workspace_id: &str,
     runtime_id: &str,
     ack: HeartbeatAck,
 ) {
@@ -705,11 +732,19 @@ fn dispatch_pending_skill_work<R: Runtime>(
     if !has_work {
         return;
     }
+    let Some(provider) = provider_for_workspace(app, workspace_id) else {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            "multica skill pending work but workspace binding missing (skipped)"
+        );
+        return;
+    };
     if let Some(pending) = ack.pending_local_skills {
         tauri::async_runtime::spawn(local_skills::handle_local_skill_discovery(
             app.clone(),
             client.clone(),
             runtime_id.to_string(),
+            provider.clone(),
             pending.id,
         ));
     }
@@ -718,11 +753,24 @@ fn dispatch_pending_skill_work<R: Runtime>(
             tauri::async_runtime::spawn(local_skills::handle_local_skill_import(
                 client.clone(),
                 runtime_id.to_string(),
+                provider.clone(),
                 import.id,
                 import.skill_key,
             ));
         }
     }
+}
+
+/// 绑定配置中 workspace 的 provider（skill 发现/导入上报 body 字段；绑定已删则 None）。
+fn provider_for_workspace<R: Runtime>(app: &AppHandle<R>, workspace_id: &str) -> Option<String> {
+    let desktop = app.try_state::<DesktopState>()?;
+    let context = desktop.context().ok()?;
+    context
+        .config
+        .desktop_multica_workspaces
+        .iter()
+        .find(|ws| ws.id == workspace_id)
+        .map(|ws| ws.provider.clone())
 }
 
 /// 心跳 ack 是否携带就绪变化（story dev/test 拆分，R8 方案 1）。

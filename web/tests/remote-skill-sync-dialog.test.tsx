@@ -217,7 +217,7 @@ beforeEach(() => {
     multicaAppUrl: null,
     patSet: true,
     daemonIdSet: true,
-    workspaces: [{ id: 'ws-1', name: 'Alpha', slug: 'alpha' }],
+    workspaces: [{ id: 'ws-1', name: 'Alpha', slug: 'alpha', provider: 'claude-acp' }],
     activeWorkspaceId: 'ws-1',
     connected: true,
     connectedAccount: null,

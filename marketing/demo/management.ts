@@ -2,7 +2,7 @@ import type { RuntimeApi } from '@/api/client';
 import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteSkillPullProgressVm, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID } from './fixtures';
 
-const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling' };
+const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
 const timestamp = '2026-09-09T01:00:00Z';
 const missing = () => { throw { code: 'demo.resource-not-found', params: {} }; };
 

@@ -248,8 +248,8 @@ function baseSettings(overrides: Record<string, unknown> = {}) {
   };
 }
 
-const ws004 = { id: 'ws-004', name: '004', slug: 'ws-004' };
-const ws005 = { id: 'ws-005', name: '005', slug: 'ws-005' };
+const ws004 = { id: 'ws-004', name: '004', slug: 'ws-004', provider: 'claude-acp' };
+const ws005 = { id: 'ws-005', name: '005', slug: 'ws-005', provider: 'claude-acp' };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -1037,8 +1037,8 @@ describe('RemoteTaskManagementPage (container)', () => {
 describe('mergeBoardSnapshot', () => {
   const boardA = boardOf([issueCard({ issueId: 'i-a' })]);
   const boardB = boardOf([issueCard({ issueId: 'i-b' })]);
-  const ws1 = { id: 'ws-1', name: '1', slug: 'ws-1' };
-  const ws2 = { id: 'ws-2', name: '2', slug: 'ws-2' };
+  const ws1 = { id: 'ws-1', name: '1', slug: 'ws-1', provider: 'claude-acp' };
+  const ws2 = { id: 'ws-2', name: '2', slug: 'ws-2', provider: 'claude-acp' };
 
   it('returns the next board unchanged when every previous workspace is still present (no retention)', () => {
     const previous = baseVm({ workspaces: [ws1], boardsByWorkspace: { 'ws-1': boardA } });

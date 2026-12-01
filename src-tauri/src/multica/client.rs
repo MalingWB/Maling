@@ -94,13 +94,6 @@ const ATTACHMENT_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
 // ===== M2 daemon 注册/心跳 wire 类型（开发设计 2.2.7）=====
 // 字段权威源：multica `server/internal/daemon/types.go` 的 json tag。
 
-/// 码灵在 multica 上的 runtime 身份标识（register `type` 与 skill 上报 `provider`）。
-///
-/// 码灵注册到 multica 的智能体类型就是自身（web 侧显示 Gold Band 智能体），不再是具体执行
-/// provider（claude-acp / codex-acp）——执行 provider 在每次发送时由 composer 选定，与 runtime
-/// 身份解耦。server `normalizeProvider` 仅 trim+lowercase，接受任意字符串。
-pub const GOLD_BAND_RUNTIME_TYPE: &str = "gold-band";
-
 /// daemon 注册请求（`POST /api/daemon/register` body）。
 ///
 /// 幂等：同一 (workspace_id, daemon_id) 永远稳定取回 runtime_id（已绑 agent 直接复用）。
@@ -111,15 +104,17 @@ pub struct RegisterRequest {
     pub device_name: String,
     /// 码灵 cli 版本（`env!("CARGO_PKG_VERSION")`）。
     pub cli_version: String,
-    /// 本 daemon 暴露的执行 runtime 列表（码灵每 workspace 一个 runtime，type 恒 [`GOLD_BAND_RUNTIME_TYPE`]）。
+    /// 本 daemon 暴露的执行 runtime 列表（码灵每 workspace 绑一个 provider → 一个 runtime）。
     pub runtimes: Vec<RuntimeSpec>,
 }
 
-/// 单个执行 runtime。`type` = 码灵固定身份（[`GOLD_BAND_RUNTIME_TYPE`]）；其余为展示/版本字段。
+/// 单个执行 runtime。`type` = provider 路由键（如 `claude-acp`，**服务端 runtime 行唯一键
+/// `(workspace_id, daemon_id, provider)` 的一部分，一经绑定不可变**——换值 = 服务端新建
+/// runtime 行，旧行上的 queued 任务/agent 绑定滞留旧行）；其余为展示/版本字段。
 #[derive(Debug, Serialize)]
 pub struct RuntimeSpec {
     pub name: String,
-    /// runtime 类型固定值（"gold-band"），序列化为 `"type"` 键。
+    /// provider 值（claude-acp / codex-acp），序列化为 `"type"` 键。
     #[serde(rename = "type")]
     pub runtime_type: String,
     pub version: String,
@@ -2135,9 +2130,9 @@ mod tests {
             device_name: "maling-host".into(),
             cli_version: "0.1.0".into(),
             runtimes: vec![RuntimeSpec {
-                // name = 客户端展示名（channel app_name，默认 "Gold Band"），≠ type(=码灵身份)。
+                // name = 客户端展示名（channel app_name，默认 "Gold Band"），≠ type(=provider 路由键)。
                 name: "Gold Band".into(),
-                runtime_type: GOLD_BAND_RUNTIME_TYPE.into(),
+                runtime_type: "claude-acp".into(),
                 version: "0.1.0".into(),
                 status: "ready".into(),
             }],
@@ -2147,9 +2142,9 @@ mod tests {
         assert_eq!(json["daemon_id"], "d-abc");
         assert_eq!(json["device_name"], "maling-host");
         assert_eq!(json["cli_version"], "0.1.0");
-        // name 是展示名（独立序列化键），type 是 runtime 身份键（恒 gold-band）——二者分离。
+        // name 是展示名（独立序列化键），type 是 provider（服务端 runtime 行键的一部分）——二者分离。
         assert_eq!(json["runtimes"][0]["name"], "Gold Band");
-        assert_eq!(json["runtimes"][0]["type"], "gold-band");
+        assert_eq!(json["runtimes"][0]["type"], "claude-acp");
         assert_eq!(json["runtimes"][0]["status"], "ready");
     }
 
@@ -3056,7 +3051,9 @@ mod tests {
             requests[0]
         );
         assert!(
-            requests[0].to_lowercase().contains("authorization: bearer pat-test"),
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: bearer pat-test"),
             "应携带 PAT bearer：{}",
             requests[0]
         );
@@ -3065,7 +3062,8 @@ mod tests {
     #[tokio::test]
     async fn renew_pat_maps_401_to_token_invalid_without_retry() {
         // 过期/吊销 → 401 → TokenInvalid（确定结论，client 内不重试，单次请求）。
-        let (base, handle) = mock_http_responses(vec![(401, r#"{"error":"token is no longer valid"}"#)]);
+        let (base, handle) =
+            mock_http_responses(vec![(401, r#"{"error":"token is no longer valid"}"#)]);
         let client = test_client(base);
         assert!(matches!(
             client.renew_pat().await,

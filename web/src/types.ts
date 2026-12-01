@@ -144,6 +144,8 @@ export interface MulticaWorkspaceRefVm {
   id: string;
   name: string;
   slug: string;
+  /// 绑定的执行 provider（multica runtime 行键的一部分，如 "claude-acp"）。
+  provider: string;
 }
 
 /// 已连接 multica 账号身份（`/api/me`）；仅 UI 展示用，非凭证。

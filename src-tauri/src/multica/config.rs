@@ -491,6 +491,7 @@ mod tests {
             id: id.into(),
             name: format!("ws {id}"),
             slug: id.into(),
+            provider: "claude-acp".into(),
         }
     }
 

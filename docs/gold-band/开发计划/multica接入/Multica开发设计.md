@@ -3667,6 +3667,8 @@ pub struct RemoteIssueVm {
 
 **方案自评审**：过度设计——镜像复用既有心跳 stage 结构与 SettingsConfig 落盘路径，零新增线程/队列/持久化结构/aggregate；「绑定列表 ≡ 成员列表」消除了手动子集模型的漂移面，净删 3 命令 1 组件，状态比旧模型更少。性能——30 分钟一次单发 GET diff，无差异零写入零事件；removed 比对 O(n) 哈希；绑定规模 = 用户加入的工作区数（个位到十位），无规模风险。
 
+> **⚠ 2026-12-01 勘误（M5-dk 回退）**：本条实现第 2/3/5 点（`GOLD_BAND_RUNTIME_TYPE` 身份固定、绑定瘦身删 provider、一次性迁移重绑）在内网 0.22.99 实测引发回归——待办列任务全部消失（根因与回退方案见 §12.108）。强镜像（第 1 点）与手动入口删除（第 4 点）保留。上述「过度设计」自评审结论对身份重设计部分不成立：`type` 恰是 server runtime 行唯一键的一部分，"身份解耦"低估了换键的迁移代价。上文的 `"gold-band"` 断言、无 provider 契约描述以 §12.108 为准。
+
 ### 12.107 改动一百零五：issue 卡状态徽标瘦身——待办/已完成不再渲染，仅进行中/失败保留（M5-dj，2026-12-01）
 
 **背景（用户反馈）**：multica 状态同步（`get_remote_issue_board` 的 batch-status）后，用户可直接在 multica 流转 issue 状态。看板列 = issue `statusCategory`（multica 维护），issue 卡主 task 状态徽标 = 码灵本地 task 执行状态——两个独立数据源，issue 被 multica 手工挪列后「待办」「已完成」徽标与列位置互相矛盾（违和）。且这两个徽标语义与列头本就重复（待办列/已完成列），不携带增量信息。
@@ -3680,6 +3682,26 @@ pub struct RemoteIssueVm {
 **文件清单**：`web/src/components/conversation/RemoteTaskBoard.tsx`（闭集 + 谓词 + issue 卡徽标门控）、`web/tests/{remote-task-board.test.tsx, remote-task-board-title-tooltip.test.tsx}`、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（顶部增量更新摘要 + M5-dj 条目）、本条。
 
 **方案自评审**：过度设计——纯呈现层闭集判断，零新增状态/依赖/请求，复用 `visibleIssueKind` 既有模式。性能——渲染分支少一个 Badge，无影响。
+
+### 12.108 改动一百零六：回退 M5-di 身份固定 gold-band——恢复按绑定 provider 注册，保留成员强镜像（M5-dk，2026-12-01）
+
+**背景（0.22.99 内网实测回归 + 用户设计澄清）**：M5-di 包安装后「需求管理待办列任务全部消失」。根因定位（server 源码证据）：`runtimes[].type` 从 `claude-acp` 改为常量 `gold-band` → register upsert 行唯一键 `(workspace_id, daemon_id, provider)` 不命中 → server **新建 runtime 行**（新 runtime_id）；待办列表是 runtime 作用域接口（`ListPendingTasksByRuntime`：`WHERE runtime_id = $1 AND status IN ('queued','dispatched')`），新行上无任务 → 待办列空。进行中/终态卡走本地 active run 与 workspace 作用域 batch-status，不受影响——症状精确吻合。用户澄清设计意图：「只是希望加入工作区后码灵自动感知并自动添加绑定」——M5-di 应只做自动触发（强镜像），身份重设计属过度设计。
+
+**实现（回退身份，保留镜像）**：
+
+1. **绑定恢复 provider 字段**：`RemoteWorkspaceRef` 恢复 `provider: String` + `src/config/mod.rs` 新增 `DEFAULT_MULTICA_PROVIDER = "claude-acp"`，`#[serde(default = "default_multica_provider")]`——0.22.99（M5-di）落盘的配置缺键，重新加回后按默认值反序列化**自愈**，register 命中存量 `claude-acp` runtime 行（返回原 runtime_id，queued 任务随之回来）；更早显式存了 `codex-acp` 的配置原样保留。新增迁移单测（缺键 → 默认值；显式值 → 保留）。
+2. **register 恢复按绑定 provider**：`register_workspace` 恢复 provider 参数（`register_all_bound_workspaces` / `run_startup_registration` / `self_heal_registration` 三处调用方全部传 `workspace.provider`）；`GOLD_BAND_RUNTIME_TYPE` 常量删除；`RuntimeSpec` 文档标明 type 是行键一部分、**一经绑定不可变**（M5-dk 教训）。强镜像 `sync_workspace_memberships` 新增绑定写 `DEFAULT_MULTICA_PROVIDER` 固定默认值（无 UI 选择入口）。
+3. **SKILL 发现/导入恢复 provider**：`local_skills.rs` 的 `own_global_skill_summaries` / `read_local_skill_bundle` / 两个 handler 恢复 provider 参数；loop_.rs 心跳 ack 分发恢复 `provider_for_workspace`（按绑定查 provider，绑定被并发移除的竞态窗口记 warn 跳过，下 tick server 重发待办自然重试）。
+4. **不恢复项（镜像已覆盖）**：`desktop_multica_default_provider` 配置、手动添加/移除弹窗与 3 命令、前端选择 UI——M5-di 的删除保持；镜像自动写默认值已覆盖唯一消费场景（自动新增绑定）。web `MulticaWorkspaceRefVm` 恢复 `provider` 字段，demo fixture 同步。
+5. **内网恢复步骤**：装回修复版 → register upsert 命中存量行（原 runtime_id）→ queued 任务回来；multica web 手动删除遗留离线 `gold-band` runtime 行；被 sweeper 2h queued TTL 终态化（`queued_expired`）的任务需重新触发。
+
+**测试**：config 迁移单测（缺键自愈默认值 / 显式 provider 保留 / roundtrip 序列化含 provider）；`register_request_serializes_multica_body_keys` 回退断言 `"claude-acp"`；local_skills provider 断言回退 `"claude-acp"`；config.rs 测试助手 `multica_ref` 补 provider。
+
+**验证结果（2026-12-01）**：`cargo check -p gold-band` + `-p gold-band-desktop --tests` 零错误；`cargo test -p gold-band --lib`：`remote_workspace_ref` **2/2**（含 0.22.99 缺键自愈迁移测）+ multica 契约 **13/13**（apply_settings/roundtrip 含 provider）；desktop `cargo test multica::` **279/279**（local_skills/client/config/loop 契约回退 claude-acp）；`tsc -p web/tsconfig.build.json` 零错误（根 tsconfig 含 tests/marketing 的既有无关错误）；vitest page/skill/connect/settings 四套件 **71/71**；`cargo fmt` 本改动五文件过。内网验收（重装后待办列任务恢复）待打包验证。
+
+**文件清单**：`src/config/mod.rs`（provider 字段 + 常量 + serde 缺省 + 迁移测试）、`src-tauri/src/multica/{loop_.rs, client.rs, config.rs, local_skills.rs}`、`web/src/types.ts`、`marketing/demo/management.ts`、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（M5-di 勘误 + M5-dk 条目 + 绑定模型/register 契约段回退）、本条。
+
+**方案自评审**：过度设计——纯回退 + 单常量 + serde 缺省，零新增机制；不恢复 `desktop_multica_default_provider`（无消费者）。性能——无新请求，心跳 ack 分发内一次绑定列表线性查找（绑定规模个位到十位）。教训固化为规则候选：「外部系统行键字段不得因本地建模偏好改名——改键 = 对侧数据分裂」（是否沉淀入 rules/ 待用户决定）。
 
 ---
 
