@@ -3712,7 +3712,7 @@ fn mark_terminal_history_ended(
     while ended.len() > MAX_ENDED_TERMINAL_HISTORIES {
         let Some(oldest_id) = ended
             .iter()
-            .min_by_key(|(_, &seq)| *seq)
+            .min_by_key(|(_, seq)| *seq)
             .map(|(id, _)| id.clone())
         else {
             break;
@@ -3902,9 +3902,13 @@ pub async fn open_remote_terminal(
     // Resolve the connection + its credential (from the OS keyring) into a
     // request, then open non-blocking. Credentials never cross IPC as plaintext.
     // Recent-connection metadata (review item 15) is captured before `request`
-    // is moved into the worker thread.
+    // is moved into the worker thread; `env` lives on the connection entity,
+    // not on the SSH request.
     let (request, recent) = {
         let app = state.app().map_err(command_error)?;
+        let connection = app
+            .get_server_connection(&connection_id)
+            .map_err(command_error)?;
         let request = app
             .resolve_ssh_request(&connection_id)
             .map_err(command_error)?;
@@ -3912,7 +3916,7 @@ pub async fn open_remote_terminal(
             request.connection_id.clone(),
             request.host.clone(),
             request.username.clone(),
-            request.env,
+            connection.env,
         );
         (request, recent)
     };
