@@ -798,8 +798,11 @@ pub struct RuntimeAssetsUninstallResult {
 fn shared_http() -> &'static Client {
     static HTTP: OnceLock<Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        Client::builder()
-            .timeout(Duration::from_secs(30))
+        let builder = Client::builder();
+        // Loopback HTTP tests must not inherit the Windows desktop proxy.
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder.timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client build with default settings must not fail")
     })

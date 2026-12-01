@@ -141,6 +141,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
         workspaces: [{ ...workspace }], activeWorkspaceId: workspace.id, connected: true,
         connectedAccount: { name: 'Demo', email: 'demo@example.com' }, addressOverrideSet: false };
     },
+    async requestMulticaWorkspaceSync() { /* Demo membership is fixed. */ },
     async getRemoteIssueBoard() { return issueBoard(); },
     async getRemoteTaskRequirement(id, workspaceId) {
       const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId) ?? missing();

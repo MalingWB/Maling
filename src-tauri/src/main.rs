@@ -360,6 +360,7 @@ fn run() -> anyhow::Result<()> {
         .manage(browser_history::BrowserHistoryHost::default())
         .manage(browser_bookmarks::BrowserBookmarkHost::default())
         .manage(multica::shared_state())
+        .manage(multica::loop_::WorkspaceSync::default())
         .manage(multica::MulticaConnectCancel::default())
         .manage(multica::MulticaSkillPullCancel::default())
         .manage(wallpaper_runtime);
@@ -677,6 +678,7 @@ fn run() -> anyhow::Result<()> {
             send_scheduled_native_notification,
             save_metrics_settings,
             get_multica_settings,
+            commands::request_multica_workspace_sync,
             connect_multica,
             disconnect_multica,
             cancel_multica_connect,

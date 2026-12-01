@@ -299,7 +299,7 @@ run 终局（订阅器穷举 4 分支，源码依据 provider/mod.rs:1086-1100 +
 | `multica/client.rs` | reqwest client 封装 + **重试/退避**（项目目前缺失，见 3.2.4）+ 所有 multica HTTP 调用 |
 | `multica/config.rs` | PAT / base url / daemon_id / multica_workspaces（**成员资格自动镜像列表**，`{id, name, slug}`，无 provider/本地目录）/ active_workspace_id 等配置 VM 与读写 |
 | `multica/state.rs` | 运行期状态：per-workspace runtime_id 映射、在飞 remote_task↔本地 task 映射（`multica_pending_issues` 失败待重试 issue 持久化在 StateConfig，非 state.rs 内存）；**执行注入**：claim 后由 composer 下拉选定的本地工作区 → 发送时随 `start_multica_conversation_run` 写入 `ActiveRemoteRun.local_project_id` → 按 `workspace_entry_for_project(&home_state, &local_project_id)` 解析 `workspace_path` → `App::with_repo_root`（参考 `commands_conversation.rs:257`）。**原 workspace 级 `binding_for_multica()` 已删除（M5-z）** |
-| `multica/loop.rs` | 心跳循环、**成员资格自动镜像**（connect 后 + 每 30 分钟 diff server 成员列表增删绑定）/启动与自愈全量 register/recover-orphans/失败任务供 rerun、取消检测轮询 |
+| `multica/loop.rs` | 心跳循环、**成员资格自动镜像**（连接后镜像；心跳合并前台需求，并保留 30 分钟后台兜底，见 §3.2.6）/启动与自愈全量 register/recover-orphans/失败任务供 rerun、取消检测轮询 |
 | `multica/bridge.rs` | remote_task ↔ 本地 task/run 衔接（**直接调 `gold-band` 库层 App API** + 订阅 lifecycle bus；不走 Tauri command 层） |
 | `multica/handoff.rs` | issue 完成输出传递（M5-bj）：从 assistant 回复提取 `completion-output` 围栏块（纯函数提取 + timeline 投影），M5-cd 起随 `/complete` 同事务回传（+ 16k 预截断带尾部标记——multica 协议改造对接，开发设计 §12.72；~~此前随 issue done 流转一次 PUT 上送~~；~~块优先、最终回复全文兜底~~ M5-ce 起工作流口径改 **attempt 级倒序找块**（last-block-wins）、direct 门控/补交仍最后一条消息口径，开发设计 §12.73）；M5-bp 起提取结果兼作 direct 模式完成门控判据（有块才 complete，无块扣留——开发设计 §12.55），非 issue / workflow 路径仍 fail-open |
 | `multica/upstream.rs` | 上游交付拉取（M5-cf 读侧）：`$upstream.completion-output` 令牌的桌面侧解析器 `MulticaUpstreamResolver`（实现库层 `UpstreamOutputResolver` 回调 trait）——自身 issue detail 解析 `parent_issue_id` → 有限退避轮询（15s/×1.5/60s 上限/15 分钟预算）父 `completion_output` 非空 → 按界面语言渲染 `remote_task_upstream_pull.md`（父状态行 + 阶段性快照口径）替换令牌；单次快照语义（重新进节点才刷新）；错误结构化（NoResolver/NoParentIssue/Timeout/Network）。main.rs setup 装入 DesktopState、`app()` 组装挂载（开发设计 §12.74） |
@@ -340,7 +340,7 @@ run 终局（订阅器穷举 4 分支，源码依据 provider/mod.rs:1086-1100 +
   "desktop_multica_app_url": "",              // multica Web 前端地址（浏览器登录页 cli_callback 用；常与 base_url 同源，分离配置便于 API/Web 分部署）。与 base_url 同生命周期：**分端口形态（API 8080 / 登录页 3000）只由渠道编译期默认产生，运行期保存一律两值同址**
   "desktop_multica_pat": "",                  // 明文 PAT，永不回显，只暴露 pat_set: bool
   "desktop_multica_daemon_id": "",            // 本机持久 UUID v7，首次启动生成
-  "desktop_multica_workspaces": [],           // **成员资格自动镜像列表（M5-di）**：server 成员列表为权威事实源，登录后与心跳每 30 分钟 diff 自动增删——[{ "id": "<uuid>", "name": "...", "slug": "...", "provider": "claude-acp" }]，provider 是 runtime 行键（register `type`，M5-dk 恢复，自动镜像新增时写默认值），无本地目录字段。本地工作目录在每次执行时由 composer 下拉选并写入任务级结构（`ActiveRemoteRun.local_project_id` / `MulticaCompletedTask.local_project_id`）
+  "desktop_multica_workspaces": [],           // **成员资格自动镜像列表（M5-di）**：server 成员列表为权威事实源，登录后镜像，心跳按前台需求或后台兜底周期 diff 自动增删——[{ "id": "<uuid>", "name": "...", "slug": "...", "provider": "claude-acp" }]，provider 是 runtime 行键（register `type`，M5-dk 恢复，自动镜像新增时写默认值），无本地目录字段。本地工作目录在每次执行时由 composer 下拉选并写入任务级结构（`ActiveRemoteRun.local_project_id` / `MulticaCompletedTask.local_project_id`）
   "desktop_multica_active_workspace_id": ""   // 当前查看的 workspace（workspaces 之一）；切换=纯视图，不触发 register
 }
 ```
@@ -422,7 +422,7 @@ multica.session-resume-failed   // 保留在码表但 M4-d 起不 emit（resume 
      → 为空：前端空态提示先在 multica web 建 workspace（无错误码——empty 由前端空态 UI 守卫，见开发设计 §12.29 / M5-aq）
      → 拉全量后**自动镜像成员资格**（M5-di 强镜像）：server 成员列表 diff 本地绑定列表——新加入自动补绑定、已退出自动清绑定（含 runtime_id 缓存）+ name 变更就地刷新，随后对镜像出的全部绑定全量 register；首个 workspace 设为 active。**本地无手动添加/移除入口**（加入/退出工作区在 multica 网页操作，客户端自动跟随）
 ⑧ 持久化 PAT + workspaces 绑定列表（**镜像产物，`{id, name, slug, provider}`**）+ active_workspace_id（SettingsConfig 明文）+ 一个稳定 daemon_id（首启生成 UUID 后持久化，register/心跳/claim 全程复用）
-⑨ 镜像出的全部绑定已在 ⑦ register；此后每次启动遍历绑定列表全量 register（见下「workspace」段），常驻心跳每 30 分钟再 diff 一次成员列表（失败 5 分钟退避）
+⑨ 镜像出的全部绑定已在 ⑦ register；此后每次启动遍历绑定列表全量 register（见下「workspace」段），常驻心跳负责后续成员检查（前台按需；后台 30 分钟兜底，失败退避 5 分钟，见下）
 ⑩ 此后所有请求统一用 Authorization: Bearer <mul_...>
    PAT 临期(<7天)调 POST /api/tokens/current/renew 续期（原串不变，顺延 90 天）
 ```
@@ -430,7 +430,7 @@ multica.session-resume-failed   // 保留在码表但 M4-d 起不 emit（resume 
 **安全边界**：localhost callback 是 Multica CLI 同款机制，回调地址由 Multica Web 白名单校验（仅 localhost / 127.0.0.1 / RFC1918 私网，见 `validateCliCallback`），不会把 token 回跳到任意公网域名；临时 server 仅监听本机环回、登录完成后立即关停。登录本身走 Multica 原生邮箱/OAuth，凭证只在浏览器与 Multica Web 之间流转，码灵只接收一次性 JWT 再换 PAT，**全程不接触用户邮箱密码**。
 
 **workspace：绑定 = 成员资格自动镜像（M5-di，强镜像）**：`multica_workspaces` 不再是用户手动挑选的子集，而是 **multica 成员资格列表的本地镜像**（绑定列表 ≡ 成员资格列表，server 成员列表为权威事实源），每条含 `{id, name, slug, provider}`（provider = register `type`，M5-dk 恢复；自动镜像新增时写默认值 `claude-acp`，无 UI 选择入口）。**本地无手动添加/移除入口**——加入/退出工作区在 multica 网页操作，客户端自动跟随。**切换 active 仍是纯 UI 视图切换，不触发 register、也不切换执行目录**（执行目录由该次任务自己的 `local_project_id` 决定）。
-- **镜像触发**：① connect 成功后（镜像先行，再对镜像结果全量 register）；② 常驻心跳每 30 分钟 diff 一次（失败 5 分钟退避重试）。
+- **镜像触发**：连接成功后先镜像、再对绑定全量 register。之后，需求管理页可见时（含已连接但尚无工作区的空态），或主窗口从其他应用切回时（不限页面），客户端向心跳提交成员检查需求。重复需求合并，按需检查的最短间隔为 60 秒：切回不一定立即访问服务端，也不保证 60 秒内出现新工作区。没有前台需求时仍按 30 分钟兜底，检查失败则保留原绑定、退避 5 分钟。
 - **镜像规则**（`sync_workspace_memberships`）：server 列表拉取失败 → 不触碰本地状态（权威取不到就不动），按退避重试；新加入 → 补绑定（name 取 server 值，slug=id 兜底——list 接口不含 slug，slug 不在关键路径）；已退出 → 清绑定 + 清 runtime_id 缓存（防心跳对已退出 workspace 持续 404 自愈循环）；name 变更 → 就地刷新（web 改名后 UI 不滞后到下个周期之外）；active 指针指向被清理项 → 回退首个保留项（无则清空）。有变更才落盘/镜像运行期配置/发事件刷新前端；无差异零写入零事件（幂等快速路径，覆盖周期内大多数调用）。
 - **register 时机（单一注册职责）**：镜像本身不做 register——启动/connect 时遍历镜像出的绑定列表全量 register，镜像新增的绑定由常驻自愈 tick（3s）兜底 register。
 - register 幂等 ⇒ 同一 workspace 无关镜像/启动次数，runtime_id 永远稳定：
@@ -438,8 +438,8 @@ multica.session-resume-failed   // 保留在码表但 M4-d 起不 emit（resume 
   - 该 workspace **首次 register**（新 runtime 行）→ 需管理员在 multica web 绑 agent。
 - 历史注：M5-z 时代绑定 = 用户手动选远程 workspace + 选 provider（远程任务管理页常驻【添加工作空间】行 → `MulticaAddWorkspaceDialog` 弹窗；命令 `list_server_multica_workspaces` / `add_multica_workspace` / `remove_multica_workspace`；picker 行内 Trash2 移除 + AlertDialog 确认；`desktop_multica_default_provider` 配置项）——**M5-di 全链路删除**（开发阶段破坏式更新，无兼容层；M5-dk 未恢复这些手动入口，仅恢复绑定条目的 provider 字段并由镜像写默认值），设置页/需求管理页只保留 active 激活切换。
 - **执行时落地（M5-z 核心机制，claim-at-click → 执行时落地）**：在远程任务管理页点 play → `claimMulticaTask` 领取（后端登记 45s prepare lease，常驻心跳续期）→ 预填 composer（正文 + multica 绑定 `{remoteTaskId, workspaceId}`，**不含 localProjectId**；**DPMS 溯源块与上游交付说明块预填在需求正文之前**（用户发送前核对目标环境与父任务交付内容），完成输出协议不进预填、随首条 prompt 隐式隐藏区段下发）→ 落到 conversation-home。App 预选最近活跃本地工作区（`activeWorkspaceId ?? lastActiveWorkspaceId`），composer **强制显示本地工作区下拉**（即便只有 1 个，只要 multica 绑定激活就强制显示），用户可改；改工作区时**保留 multica 绑定与预填正文**。点击发送 → `startMulticaConversationRun`（用下拉选中的 `projectId`）→ 该远程任务出现在本地侧栏对应工作区。**0 个本地工作区时** composer 显示「请先添加本地工作空间」引导并禁用发送。`local_project_id` 写入 `ActiveRemoteRun`，执行/作废路径用 `workspace_entry_for_project(&home_state, &run.local_project_id)` 解析 `workspace_path` → 构造绑定该目录的 App 实例 → `create_task_from_requirement`(requirement 作首轮 prompt) + `run_start_background`（按该 workspace 选定的 provider 编码进 Direct WorkflowDsl，见 3.2.2 执行映射）；**一个 task ↔ 一个本地 task**，断点续跑见 3.2.7。**同一个远程 workspace 可在不同本地目录重复执行**（每次执行由 composer 下拉选不同本地工作区，各自独立落地）。
-- **需求管理**页形态独立成页（M5-z）：产品对客名称由“远程任务管理”统一调整为“需求管理”/`Requirements`；内部 `multica-tasks` 路由、`RemoteTask` 类型和 Multica 远程任务协议保持不变，展示名称不参与稳定身份。`MulticaTaskManagementPage`（路由 `/chat/multica-tasks`）镜像 `MulticaRemoteTaskList`——左侧 multica workspace 分组（sticky header）→ 每个 workspace 下展开该 workspace 的 queued 需求列表 → 末尾【添加工作空间】（不限于 active，每个 workspace 一组、按各自 runtime_id + `X-Workspace-ID` 拉取 queued）；**失败可重试需求与 queued 同列混排**，仅多一个 `retryable` 标记 + 【rerun】入口（数据源：远程 queued + 本地 `multica_pending_issues` 未完成 issue）；**provider 由需求所属 workspace 决定；本地工作目录由该次执行自己的 `local_project_id` 决定**，与 active 视图无关。active 仅影响默认展开/高亮哪一组。
-- 会话侧栏不再长期平铺需求管理入口：运行模式下方使用独立“更多”折叠组。`default` 渠道暂不投影“需求管理”，组内只显示“定时任务”；其他渠道仍承载“需求管理 / 定时任务”。可见展开项仍是同级页面入口，图标与文字分别沿一级导航左对齐，不增加子级缩进。组默认折叠；仅当当前渠道投影需求管理时，`/chat/multica-tasks` 激活才自动展开并选中该入口。渠道过滤只调整导航投影，不删除或改写需求管理页面、路由、数据与生命周期。
+- **需求管理**（`Requirements`）是独立页面，现行路由为 `/chat/remote-tasks`。`RemoteTaskManagementPage` 展示选中远程工作区的 issue 看板（列与状态规则见 B4），不提供手动添加工作区入口。切换工作区只影响当前视图：provider 由需求所属绑定决定，本地执行目录由本次任务的 `local_project_id` 决定。
+- 会话侧栏不再长期平铺需求管理入口：运行模式下方使用独立“更多”折叠组。`default` 渠道暂不投影“需求管理”，组内只显示“定时任务”；其他渠道仍承载“需求管理 / 定时任务”。可见展开项仍是同级页面入口，图标与文字分别沿一级导航左对齐，不增加子级缩进。组默认折叠；仅当当前渠道投影需求管理时，`/chat/remote-tasks` 激活才自动展开并选中该入口。渠道过滤只调整导航投影，不删除或改写需求管理页面、路由、数据与生命周期。
 - **页头 UX（M5-aa）**：页头右侧含「任务来源」下拉（i18n `multica.taskManagement.source.label`，当前唯一项 Multica，由 `REMOTE_TASK_SOURCES` 配置数组驱动、页级 `source` state 作渲染分流唯一键，为未来多来源接入保留切换位）+ 副标题 `multica.taskManagement.subtitle`「查看并执行远程任务」（M5-ab 再精简：页头「任务来源」下拉已点名来源，副标题不再重复 "multica" 限定词；原尾部关于执行时选本地目录的半句早已删除——该流程已被 claim-at-click → composer 覆盖）；列表区内右侧常驻手动刷新按钮（`RotateCw` ghost 图标，`aria-label="common.refresh"`，`refreshing` 态驱动 `animate-spin`，调与 mount/事件订阅同源的 `fetchTasks()`）；状态词以有色 Badge 呈现，色调按看板词汇锁定并由导出常量 `MULTICA_STATUS_TONE` 集中管理（待办=灰 / 进行中=黄 / 已完成=绿 / 失败=红），`queued` 文案对齐看板列为「待办」（码灵作为 daemon 直接驱动 board issue.status，本地任务生命周期与看板词汇 1:1，不再用暗示独立「领取」中间态的旧词）。
 - **列表视觉/层级系统（M5-ab，统一一次做完非补丁）**：workspace→任务树状列表建立一致的间距节奏与层级表达——**workspace 分组头**=可折叠容器（统一 `ChevronDown` 折叠箭头规格 + 名称左侧 `Server` 图标标识「工作空间容器行」+ 名称右侧轻量任务计数 `（N个任务）`/`(N tasks)`，仅在该工作空间有任务时显示 + 整行 `rounded-md hover:bg-muted/40` 容器 hover 底色）；**任务行**=其下叶子节点（标题 14px font-medium 主文本、Badge 居左 + 时间戳 `ml-auto` 推右、相对组头统一缩进）；组间距 `mb-2` 加大、任务间距 `space-y-0.5`、水平 padding 组头 `px-1.5`/任务行 `px-2` 对齐；组内空状态居中带垂直留白（`px-2 py-4 text-center`），文案「该工作空间下暂无远程任务」明确所属与对象。pinned 失败段同规格（折叠箭头 + hover 底色 + 间距），但非 workspace 故不加 Server 图标。「服务器图标 = workspace 容器行 / 无图标 = 任务叶子行」一眼可读。
 
@@ -576,7 +576,7 @@ start_multica_conversation_run(...)   # Req D：会话级续跑并入 classify_r
 **B4. 终态批量状态对账 → issue 看板读取**（M5-cb 引入；M5-db 起并入选板读取）｜ **multica 任务重试改造新增接口**
 - `POST /api/daemon/tasks/batch-status` ｜ PAT ｜ 请求 `{ "task_ids": ["<id>", ...] }`（**≤500 id/批**，超限 400；空数组 400；重复 id 服务端自动去重）
 - 响应 200：数组（可为空）`[{ "task_id", "task_status", "issue_id", "issue_status", "issue_status_category", "issue_status_name", "issue_key", "issue_title", "issue_updated_at" }]`——M5-db 起后三字段追加（`#[serde(default)]`，旧 server 缺字段不阻断）；`issue_status_category ∈ {backlog, todo, in_progress, blocked, done, cancelled}`（**6 类闭集、双 L**）是看板列锚点；`issue_status_name` 仅自定义状态回填；**缺席的 id = 不存在 / 不属本 daemon / 未绑 issue**（三者不可区分）
-- 码灵消费（M5-db 起）：`get_remote_issue_board` 单次读取内联调用——只对 issue-bound task id 发起（direct 任务不发送），按行合并 `issue_key/title/category/name/updated_at` 构建 issue 卡；**`sync_complete=true` 时缺席 id = 任务已删除 → 每次投影过滤该行**（本地终态历史保留、会话可直达，不参与看板）；`sync_complete=false`（旧 server 404 / 网络失败 / pending 失败）→ 该 workspace 保留上一轮成功快照 + 顶部「状态同步暂不可用」，冷启动失败不出半成品看板。闭集外 / 缺失 category 按接口未对齐缺陷处理：卡不渲染、后端 `warn!` 留痕、无 UI 出口（不设第 7 列）。页面驱动同前（mount + 30s 轮询 single-flight、页面隐藏跳过、手动刷新与 `remote-tasks-updated` 事件共用同一刷新）。
+- 码灵消费（M5-db 起）：`get_remote_issue_board` 单次读取内联调用——只对 issue-bound task id 发起（direct 任务不发送），按行合并 `issue_key/title/category/name/updated_at` 构建 issue 卡；**`sync_complete=true` 时缺席 id = 任务已删除 → 每次投影过滤该行**（本地终态历史保留、会话可直达，不参与看板）；`sync_complete=false`（旧 server 404 / 网络失败 / pending 失败）→ 该 workspace 保留上一轮成功快照 + 顶部「状态同步暂不可用」，冷启动失败不出半成品看板。闭集外 / 缺失 category 按接口未对齐缺陷处理：卡不渲染、后端 `warn!` 留痕、无 UI 出口（不设第 7 列）。需求管理页（`/chat/remote-tasks`）进入时读取看板。已连接且有工作区时，可见页面每 10 秒只刷新看板，重新可见或重获焦时补读；隐藏时跳过周期刷新，离页停止。定时采样遇到在途读取不排队；手动刷新和 `remote-tasks-updated` 事件共用同一入口，最多合并为一轮后续读取。看板刷新不等待成员镜像完成，10 秒也不是成员列表的拉取周期（见 §3.2.6）。
 
 #### C. 任务执行与上报
 
@@ -1451,6 +1451,8 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - **内网恢复**：装回修复版后 register upsert 命中存量 `claude-acp` 行（返回原 runtime_id），queued 任务随之回来；multica web 手动删除遗留的离线 `gold-band` runtime 行；被 sweeper 2h queued TTL 终态化（`queued_expired`）的任务需在 multica 重新触发。
   - **方案自评审**：纯回退 + 单常量 + serde 缺省，零新增状态/机制；镜像不变。性能——无新请求，心跳内一次配置查找。
   - **验证**：见开发设计 §12.108。
+
+- **M5-dl**（2026-12-01）需求看板与成员资格分开刷新：可见看板按 10 秒刷新；成员镜像由页面可见或主窗口重获焦提出需求，按 60 秒最短间隔合并；保留 30 分钟兜底和 5 分钟失败退避。空工作区同样能发现新加入的工作区。验收口径与本地单向分支同步范围见开发设计 §12.109。
 
 - [ ] **M6 · 测试**（开发设计 8）
   - [ ] 登录链路 / 全量 register / 任务执行循环 / 失败恢复 / 会话级续跑 各一条端到端集成测试（mock multica server）
