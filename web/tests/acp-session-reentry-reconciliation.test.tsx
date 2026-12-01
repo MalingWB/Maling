@@ -3136,23 +3136,18 @@ describe('ACP session re-entry reconciliation', () => {
     }
   });
 
-  it('settles a background wake reply into a quotable message when background activity ends', async () => {
+  it.each([
+    { lifecycleAvailable: true, arrivesAfterExpiry: false },
+    { lifecycleAvailable: true, arrivesAfterExpiry: true },
+    { lifecycleAvailable: false, arrivesAfterExpiry: false },
+    { lifecycleAvailable: false, arrivesAfterExpiry: true },
+  ])('settles a background wake reply (lifecycle available: $lifecycleAvailable, delivery after expiry: $arrivesAfterExpiry)', async ({ lifecycleAvailable, arrivesAfterExpiry }) => {
     const prompt = event('prompt-done', 1, 'userTextDelta', '设个定时任务', {
       raw: { source: 'goldBandPrompt', promptId: 'prompt-done' },
     });
     const answer = event('answer-done', 2, 'textDelta', '已设置');
     const current = session([prompt, answer], 'completed');
     vi.mocked(getAcpSession).mockResolvedValue(current);
-    const lifecycle = terminalLifecycle('turn-done');
-    lifecycle.composer = {
-      ...lifecycle.composer,
-      backgroundControl: {
-        sessionId: 'session-watermark',
-        connectionGeneration: 1,
-        activeTools: 0,
-        expiresAtMs: Date.now() + 400,
-      },
-    };
     let resolveHandshake: (() => void) | null = null;
     const handshake = new Promise<void>((resolve) => {
       resolveHandshake = resolve;
@@ -3167,26 +3162,54 @@ describe('ACP session re-entry reconciliation', () => {
       undefined,
       locator,
       undefined,
-      lifecycle,
+      lifecycleAvailable ? terminalLifecycle('turn-done') : undefined,
     );
     try {
       await act(async () => handshake);
+      vi.useFakeTimers();
+      const graceMs = 1_000;
+      const backgroundControl = {
+        sessionId: current.sessionId!,
+        connectionGeneration: 1,
+        activeTools: 0,
+        expiresAtMs: Date.now() + graceMs,
+      };
+      if (arrivesAfterExpiry) {
+        await act(async () => {
+          runtime.listener?.({ ...locator, branchId: 'root', backgroundControl });
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(graceMs); });
+      }
       await act(async () => {
-        runtime.listener?.(update(event('answer-wake', 3, 'textDelta', '定时任务已触发', {
-          raw: { sessionUpdate: 'agent_message_chunk', _meta: { goldBandBackground: true } },
-        })));
-        await new Promise((resolve) => window.setTimeout(resolve, 150));
+        runtime.listener?.({
+          ...update(event('answer-wake', 3, 'textDelta', '定时任务已触发', {
+            raw: { sessionUpdate: 'agent_message_chunk', _meta: { goldBandBackground: true } },
+          })),
+          backgroundControl,
+        });
+        await vi.advanceTimersByTimeAsync(graceMs / 2);
       });
       const wake = () => [...container.querySelectorAll('[data-testid="markdown"]')]
         .find((node) => node.textContent === '定时任务已触发');
-      expect(wake()?.getAttribute('data-streaming')).toBe('true');
+      expect(wake()?.getAttribute('data-streaming')).toBe(arrivesAfterExpiry ? 'false' : 'true');
+      expect(Boolean(wake()?.closest('[data-agent-quotable-text="true"]'))).toBe(arrivesAfterExpiry);
 
       await act(async () => {
-        await new Promise((resolve) => window.setTimeout(resolve, 500));
+        await vi.advanceTimersByTimeAsync(graceMs / 2);
+      });
+      expect(wake()?.getAttribute('data-streaming')).toBe('false');
+      expect(wake()?.closest('[data-agent-quotable-text="true"]')).not.toBeNull();
+      await act(async () => {
+        runtime.listener?.({
+          ...locator,
+          branchId: 'root',
+          backgroundControl: { ...backgroundControl, expiresAtMs: Date.now() + graceMs },
+        });
       });
       expect(wake()?.getAttribute('data-streaming')).toBe('false');
       expect(wake()?.closest('[data-agent-quotable-text="true"]')).not.toBeNull();
     } finally {
+      vi.useRealTimers();
       await unmount(root);
     }
   });

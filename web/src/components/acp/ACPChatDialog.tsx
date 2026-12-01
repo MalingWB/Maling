@@ -2590,6 +2590,7 @@ export function ACPChatDialog(
     ? currentSession
     : restoredSession;
   const projectionLifecycle = localRuntimeLifecycle ?? runtimeComposerContext?.lifecycle;
+  const liveTurnActive = (projectionLifecycle?.acp.liveTurnActivity ?? 'idle') !== 'idle';
   const runtimeActiveFromContext = !runtimeStopAccepted && (runtimeComposerContext?.lifecycle?.runtime.active ?? isRuntimeActiveStatus(runtimeComposerContext?.runtimeStatus));
   const cancelledDirectAttemptShell = shouldCreateCancelledDirectAttemptShell({
     isOrchestrated: runtimeComposerContext?.isOrchestrated ?? true,
@@ -2599,7 +2600,7 @@ export function ACPChatDialog(
     (!runtimeStopAccepted || localRuntimeLifecycle != null)
     && (
       projectionLifecycle?.runtime.active
-      || (projectionLifecycle?.acp.liveTurnActivity ?? 'idle') !== 'idle'
+      || liveTurnActive
       || projectionLifecycle?.acp.stopping
       || projectionLifecycle?.composer.mode === 'runtime-active'
       || projectionLifecycle?.composer.mode === 'stopping'
@@ -2917,7 +2918,7 @@ export function ACPChatDialog(
   );
   const acpSessionActive = isSessionActiveStatus(effective?.status)
     && !sessionSnapshotSettled;
-  const sessionActive = acpSessionActive || (!executionExited && (runtimeActive || projectionLifecycle?.acp.liveTurnActivity !== "idle")) || promptCommandPending;
+  const sessionActive = acpSessionActive || (!executionExited && (runtimeActive || liveTurnActive)) || promptCommandPending;
   const messageAttachmentLocator = useMemo<MessageAttachmentLocator>(
     () => ({
       projectId,
@@ -3210,12 +3211,13 @@ export function ACPChatDialog(
     setStreamingMarkdownItemKey(target.key);
   }, [normalizeEventUpdate, settleLiveStreamingMarkdown]);
 
-  // Live output ends when neither a user turn nor retained background work is
-  // active; a background wake reply has no turn terminal to settle it.
   const liveOutputActive = sessionActive || backgroundActive;
+  // A delayed frame can select a target after its background activity expired.
+  // Clear it before a later activity can animate that historical reply again.
+  const hasInactiveStreamingTarget = !liveOutputActive && streamingMarkdownItemKey !== null;
   useEffect(() => {
-    if (!liveOutputActive) settleLiveStreamingMarkdown();
-  }, [liveOutputActive, settleLiveStreamingMarkdown]);
+    if (hasInactiveStreamingTarget) settleLiveStreamingMarkdown();
+  }, [hasInactiveStreamingTarget, settleLiveStreamingMarkdown]);
 
   const applySessionUpdate = useCallback((
     updated: AcpSessionVm | null,
@@ -7299,7 +7301,7 @@ export function ACPChatDialog(
                       >
                         <ACPTimelineItemRenderer
                           event={item}
-                          streamingMarkdownItemKey={streamingMarkdownItemKey}
+                          streamingMarkdownItemKey={liveOutputActive ? streamingMarkdownItemKey : null}
                           messageAttachmentLocator={messageAttachmentLocator}
                           onMessageAttachmentClick={handleOpenMessageAttachment}
                         />
