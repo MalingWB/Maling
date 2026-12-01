@@ -175,8 +175,10 @@ function ConversationRunWorkspaceResourcePanelComponent({
     return <CompactionSummaryWorkspacePanel key={resource.key} resource={resource} />;
   }
   if (resource.kind === 'forge-preview') {
+    if (!resource.taskUuid || run.projectId !== resource.projectId || run.taskId !== resource.taskId || run.taskUuid !== resource.taskUuid) return null;
     return (
       <ForgePreviewPanel
+        key={resource.key}
         resource={resource}
         onWorkflowTemplatesChange={onWorkflowTemplatesChange}
         onTrialSessionStarted={onForgeTrialSessionStarted}

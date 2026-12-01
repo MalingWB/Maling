@@ -15,29 +15,66 @@ pub struct FrontmatterUpdate<'a> {
     pub source: Option<&'a str>,
 }
 
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const INVENTORY_BUFFER_BYTES: usize = 1024;
+
+/// Directory projections share the selected-material YAML grammar but never request body data.
+/// Limit physical I/O below the buffer too: 3 optional BOM bytes and one overflow probe.
+/// No delimiter (including short unterminated Markdown) yields empty metadata; malformed
+/// closed headers or headers over budget invalidate only the individual entry.
+pub(crate) fn read_inventory_header(
+    reader: impl std::io::Read,
+) -> Result<BTreeMap<String, String>> {
+    let mut reader = std::io::BufReader::with_capacity(
+        INVENTORY_BUFFER_BYTES,
+        reader.take((3 + MAX_HEADER_BYTES + 1) as u64),
+    );
+    if optional_header_start(&mut reader)?.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    Ok(read_header_fields(&mut reader)?.unwrap_or_default())
+}
+
 /// Read only the YAML header of selected material; a plain Markdown file keeps its body.
 /// The reader remains on the same file handle for an optional bounded content read.
 pub(crate) fn read_material_header<R: std::io::BufRead + std::io::Seek>(
     reader: &mut R,
 ) -> Result<Option<BTreeMap<String, String>>> {
-    use std::io::{BufRead, Read};
-    const MAX_HEADER_BYTES: usize = 16 * 1024;
-    let prefix = reader.fill_buf()?;
-    let bom = prefix.starts_with(b"\xef\xbb\xbf");
+    let Some(start_offset) = optional_header_start(reader)? else {
+        return Ok(None);
+    };
+    // An unterminated header is plain Markdown for selected material.
+    let fields = read_header_fields(reader)?;
+    if fields.is_none() {
+        reader.seek(std::io::SeekFrom::Start(start_offset))?;
+    }
+    Ok(fields)
+}
+
+fn optional_header_start(reader: &mut impl std::io::BufRead) -> Result<Option<u64>> {
+    let bom = reader.fill_buf()?.starts_with(b"\xef\xbb\xbf");
     if bom {
         reader.consume(3);
     }
     let start = reader.fill_buf()?;
-    if !(start.starts_with(b"---\n") || start.starts_with(b"---\r\n")) {
-        return Ok(None);
-    }
+    Ok(
+        (start.starts_with(b"---\n") || start.starts_with(b"---\r\n")).then_some(if bom {
+            3
+        } else {
+            0
+        }),
+    )
+}
+
+fn read_header_fields(
+    reader: &mut impl std::io::BufRead,
+) -> Result<Option<BTreeMap<String, String>>> {
+    use std::io::{BufRead, Read};
     let mut limited = (&mut *reader).take(MAX_HEADER_BYTES as u64 + 1);
     let mut header = Vec::new();
     loop {
         let start = header.len();
         if limited.read_until(b'\n', &mut header)? == 0 {
-            // An unterminated optional header is plain Markdown, not empty material.
-            reader.seek(std::io::SeekFrom::Start(if bom { 3 } else { 0 }))?;
             return Ok(None);
         }
         anyhow::ensure!(
@@ -45,9 +82,9 @@ pub(crate) fn read_material_header<R: std::io::BufRead + std::io::Seek>(
             "material header exceeds byte budget"
         );
         if start != 0 && matches!(&header[start..], b"---" | b"---\n" | b"---\r\n") {
-            return Ok(Some(
-                parse_frontmatter_document(std::str::from_utf8(&header)?)?.fields,
-            ));
+            let parts = split_frontmatter(std::str::from_utf8(&header)?)
+                .context("invalid header delimiter")?;
+            return Ok(Some(parse_frontmatter_fields(parts.frontmatter)?));
         }
     }
 }
@@ -418,6 +455,24 @@ fn detect_line_ending(content: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_header_bounds_physical_io_even_for_a_single_long_line() {
+        use std::io::Cursor;
+        for (prefix, expected, valid) in [
+            ("# legacy", INVENTORY_BUFFER_BYTES, true),
+            ("---\nname: ok\n---\n", INVENTORY_BUFFER_BYTES, true),
+            ("\u{feff}---\r\nname: ", 3 + MAX_HEADER_BYTES + 1, false),
+        ] {
+            for body_bytes in [64 * 1024, 4 * 1024 * 1024] {
+                let mut bytes = prefix.as_bytes().to_vec();
+                bytes.resize(body_bytes, b'x');
+                let mut source = Cursor::new(bytes);
+                assert_eq!(read_inventory_header(&mut source).is_ok(), valid);
+                assert_eq!(source.position(), expected as u64);
+            }
+        }
+    }
 
     #[test]
     fn material_summary_io_depends_on_header_not_body_size() {

@@ -197,6 +197,7 @@ export type ScheduledTaskConfigWorkspaceResource = RightWorkspaceResourceBase & 
  */
 export type ForgePreviewWorkspaceResource = RightWorkspaceResourceBase & {
   kind: 'forge-preview';
+  taskUuid: string;
   projectId: string;
   taskId: string;
 };

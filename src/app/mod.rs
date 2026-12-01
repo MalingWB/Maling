@@ -4091,15 +4091,30 @@ impl App {
     fn save_workflow_template_with_source(
         &self,
         name: String,
+        workflow: WorkflowDsl,
+        model_bindings: WorkflowModelBindings,
+        source: TemplateSource,
+    ) -> Result<(WorkflowTemplateStore, String)> {
+        let mut store = self.load_workflow_template_store()?;
+        let template =
+            self.prepare_workflow_template(&store, name, workflow, model_bindings, source)?;
+        let id = template.id.clone();
+        self.insert_prepared_template(&mut store, template)?;
+        Ok((store, id))
+    }
+
+    fn prepare_workflow_template(
+        &self,
+        store: &WorkflowTemplateStore,
+        name: String,
         mut workflow: WorkflowDsl,
         mut model_bindings: WorkflowModelBindings,
         source: TemplateSource,
-    ) -> Result<(WorkflowTemplateStore, String)> {
+    ) -> Result<WorkflowTemplate> {
         let name = name.trim();
         if name.is_empty() {
             bail!("workflow template name cannot be empty");
         }
-        let mut store = self.load_workflow_template_store()?;
         for attempt in 0..3 {
             workflow.id = next_workflow_id();
             let conflicts = store
@@ -4119,15 +4134,13 @@ impl App {
         );
         reconcile_authoring_workflow_for_save(&mut workflow, &mut model_bindings, None, None)?;
         let validated = validate_authoring_workflow(workflow)?;
-        resolve_workflow_profiles(&self.paths, &validated.raw, self.config.desktop_language)?;
-        validate_unique_workflow_template_id(&store, &validated.raw, name, None)?;
-        validate_unique_workflow_template_name(&store, name, None)?;
-        validate_ai_dynamic_allowed_workflows(&validated.raw, &store)?;
+        validate_unique_workflow_template_id(store, &validated.raw, name, None)?;
+        validate_unique_workflow_template_name(store, name, None)?;
+        validate_ai_dynamic_allowed_workflows(&validated.raw, store)?;
 
         let now = now_rfc3339_like();
-        let id = next_workflow_template_id();
-        store.templates.push(WorkflowTemplate {
-            id: id.clone(),
+        Ok(WorkflowTemplate {
+            id: next_workflow_template_id(),
             name: name.to_string(),
             is_built_in: false,
             source: Some(source),
@@ -4136,10 +4149,24 @@ impl App {
             model_bindings,
             created_at: now.clone(),
             updated_at: now,
-        });
-        store.last_used_template_id = Some(id.clone());
-        self.save_workflow_template_store(&mut store)?;
-        Ok((store, id))
+        })
+    }
+
+    // The template identity is already final. Forge can record it before publishing
+    // any role files; profile resolution still runs against disk before installation.
+    fn insert_prepared_template(
+        &self,
+        store: &mut WorkflowTemplateStore,
+        template: WorkflowTemplate,
+    ) -> Result<()> {
+        resolve_workflow_profiles(
+            &self.paths,
+            &template.workflow,
+            self.config.desktop_language,
+        )?;
+        store.last_used_template_id = Some(template.id.clone());
+        store.templates.push(template);
+        self.save_workflow_template_store(store)
     }
 
     pub fn update_workflow_template(

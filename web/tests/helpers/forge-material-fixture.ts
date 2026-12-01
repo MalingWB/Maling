@@ -17,8 +17,8 @@ export function forgeMaterialFixture(direct = false) {
   return {
     getProfiles: async () => ({ profiles: [{ id: materialLocators[0].assetId, name: summaries[0].name, scope: 'user', isBuiltIn: false,
       summary: summaries[0].description, content: 'private role file contents', path: '/private/role', createdAt: '2026-01-01', updatedAt: '2026-01-01', dynamicTemplate: false }] }),
-    listSkills: async () => ({ global: [{ assetId: materialLocators[1].assetId, name: summaries[1].name, source: 'global', description: summaries[1].description,
-      agentSource: '.maling', directoryPath: '/private/skill', syncedAgentTypes: [], loadWarnings: [] }], project: [] }),
+    listGlobalSkills: async () => [{ assetId: materialLocators[1].assetId, name: summaries[1].name, source: 'global', description: summaries[1].description,
+      agentSource: '.maling', directoryPath: '/private/skill', syncedAgentTypes: [], loadWarnings: [] }],
     listInstalledPlugins: async () => [{ pluginId: 'fixture-tools', providerId: 'workbuddy', provenance: 'desktop-registry', name: 'Release tools', displayName: 'Release tools',
       version: '', description: '', source: 'global', assets: [{ assetId: materialLocators[2].assetId, name: summaries[2].name, kind: 'command', importable: false, description: summaries[2].description }] }],
     getConversationRunMode: async () => direct ? { mode: 'direct', directConfig: directFixture } : { mode: 'workflow' },

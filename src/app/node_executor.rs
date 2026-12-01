@@ -1417,17 +1417,7 @@ fn matches_simple_schema(value: &serde_json::Value, schema: &serde_json::Value) 
 }
 
 fn matches_simple_type(value: &serde_json::Value, type_name: &str) -> bool {
-    match type_name.trim().to_ascii_lowercase().as_str() {
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "boolean" => value.is_boolean(),
-        "bool" => value.is_boolean(),
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "null" => value.is_null(),
-        _ => true,
-    }
+    crate::dsl::simple_type_check(type_name).is_none_or(|check| check(value))
 }
 
 pub(crate) fn finalize_ai_attempt(

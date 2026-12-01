@@ -15,11 +15,22 @@ mod session_source;
 pub use session_source::{ForgeSourceMessage, ForgeSourceSession};
 
 use crate::app::{App, CreateTaskInput, TaskSummary, WorkflowModelBindings};
-use crate::forge::archive::{ForgeDraft, TemplateBinding, checkpoint, load_draft};
+use crate::forge::archive::{
+    FirstPublication, ForgeDraft, TemplateBinding, checkpoint, load_draft,
+};
 use crate::forge::spec::ForgeError;
 use crate::forge::spec::ForgeSpec;
 use crate::runtime::TaskOrigin;
 use anyhow::{Context, Result, bail};
+
+/// Values the user actually saw; unrelated edits at a newer revision are mergeable.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeStageFailureBaseline {
+    pub revision: u64,
+    pub on_failure: crate::forge::OnFailure,
+    pub manual_check: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ForgeTaskAccessError {
@@ -57,7 +68,15 @@ impl App {
             origin: Some(TaskOrigin::Forge),
         })?;
         if let Some(spec) = &context.initial_spec {
-            self.save_forge_spec(&summary.task.id, spec)?;
+            self.save_forge_spec_for_instance(
+                &summary.task.id,
+                summary
+                    .task
+                    .uuid
+                    .as_deref()
+                    .ok_or(ForgeTaskAccessError::InvalidLocator)?,
+                spec,
+            )?;
             summary.task = self.task_show(&summary.task.id)?;
         }
         Ok(summary)
@@ -80,11 +99,7 @@ impl App {
         spec: &ForgeSpec,
     ) -> Result<ForgeSpec> {
         let _lock = self.forge_write_lock(task_id)?;
-        let (dir, task) = self.checked_forge_task(task_id)?;
-        anyhow::ensure!(
-            !expected_uuid.is_empty() && task.uuid.as_deref() == Some(expected_uuid),
-            ForgeTaskAccessError::InvalidLocator
-        );
+        let dir = self.forge_instance_dir(task_id, Some(expected_uuid))?;
         let mut draft = prepare_full_draft(spec, self.load_authoring_draft(&dir)?)?;
         self.checkpoint_forge_draft(&dir, &mut draft)?;
         Ok(draft.spec)
@@ -142,6 +157,18 @@ impl App {
         Ok(crate::execution_plan::acquire_plan_write_wait(&key)?)
     }
 
+    /// Preview read: pin the directory and archive read to the same task instance.
+    pub fn forge_spec_for_instance(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+    ) -> Result<Option<ForgeSpec>> {
+        let _lock = self.forge_write_lock(task_id)?;
+        let dir = self.forge_instance_dir(task_id, Some(task_uuid))?;
+        Ok(crate::forge::archive::load_spec_archive(&dir)?)
+    }
+
+    /// Current-task access for internal runtime callers, not preview IPC.
     pub fn forge_spec(&self, task_id: &str) -> Result<Option<ForgeSpec>> {
         Ok(crate::forge::archive::load_spec_archive(
             &self.forge_task_dir(task_id)?,
@@ -241,16 +268,18 @@ impl App {
         )
     }
 
+    /// Current-task or detached compilation. Bound desktop requests must use `forge_compile_for_instance`.
     pub fn forge_compile(
         &self,
         spec: &ForgeSpec,
         task_id: Option<&str>,
         repair_attempt: u32,
     ) -> Result<ForgeCompileOutcome> {
-        self.forge_compile_inner(spec, task_id, repair_attempt, None)
+        self.forge_compile_inner(spec, task_id, None, repair_attempt, None)
     }
 
-    /// Explicitly copy one bound workflow under a new unique name; siblings are untouched.
+    /// Trusted current-task fixture API; never use this for a captured preview or IPC request.
+    #[doc(hidden)]
     pub fn forge_compile_as_copy(
         &self,
         spec: &ForgeSpec,
@@ -262,26 +291,127 @@ impl App {
         self.forge_compile_inner(
             spec,
             Some(task_id),
+            None,
             repair_attempt,
             Some((workflow_id, new_name)),
         )
+    }
+
+    /// Compile/copy from a preview whose instance was captured when it opened.
+    pub fn forge_compile_for_instance(
+        &self,
+        spec: &ForgeSpec,
+        task_id: &str,
+        task_uuid: &str,
+        repair_attempt: u32,
+        copy: Option<(&str, &str)>,
+    ) -> Result<ForgeCompileOutcome> {
+        self.forge_compile_inner(spec, Some(task_id), Some(task_uuid), repair_attempt, copy)
     }
 
     fn forge_compile_inner(
         &self,
         spec: &ForgeSpec,
         task_id: Option<&str>,
+        expected_uuid: Option<&str>,
         repair_attempt: u32,
         copy: Option<(&str, &str)>,
     ) -> Result<ForgeCompileOutcome> {
-        let dir = task_id.map(|id| self.forge_task_dir(id)).transpose()?;
-        let base = dir
-            .as_ref()
-            .map(|dir| self.load_authoring_draft(dir))
-            .transpose()?
-            .flatten();
-        let mut draft = if let Some((workflow_id, name)) = copy {
-            check_forge_revision(spec.revision, base.as_ref())?;
+        // Snapshot under the authoring lock; compile outside it, then revalidate both
+        // instance and revision under the publication lock before any side effect.
+        let mut resumed = ForgeCompileSaved::default();
+        let mut copy_revision = spec.revision;
+        let (dir, base, instance) = if let Some(id) = task_id {
+            let _lock = self.forge_write_lock(id)?;
+            let (dir, task) = self.forge_instance(id, expected_uuid)?;
+            let uuid = task
+                .uuid
+                .filter(|id| !id.is_empty())
+                .ok_or(ForgeTaskAccessError::InvalidLocator)?;
+            let mut base = self.load_authoring_draft(&dir)?;
+            if let Some(pending) = FirstPublication::load(&dir)? {
+                anyhow::ensure!(
+                    pending.task_uuid == uuid,
+                    ForgeTaskAccessError::InvalidLocator
+                );
+                if base
+                    .as_ref()
+                    .is_some_and(|d| d.spec.revision > pending.spec.revision)
+                {
+                    // Every writer uses the task lock. Only the canonical checkpoint can
+                    // advance past a pending receipt (including a failed derived title sync).
+                    FirstPublication::clear(&dir, pending.installing)?;
+                } else if copy.is_some_and(|(id, name)| {
+                    id == pending.workflow_id
+                        && !name.trim().is_empty()
+                        && name.trim() != pending.template.name
+                }) {
+                    // Explicit Save As abandons the uncertain installation. Persist a
+                    // copy-only baseline *before* releasing its receipt: a subsequent
+                    // name/validation failure can never grant write rights to the old ID.
+                    check_forge_revision(spec.revision, base.as_ref())?;
+                    anyhow::ensure!(
+                        spec.revision == pending.spec.revision,
+                        ForgeError::TargetUnavailable {
+                            workflow: pending.workflow_id
+                        }
+                    );
+                    let mut detached = ForgeDraft::publication_checkpoint(
+                        pending.spec,
+                        base.take(),
+                        pending.workflow_id,
+                        TemplateBinding::Unverified,
+                    );
+                    checkpoint(&dir, &mut detached)?;
+                    FirstPublication::clear(&dir, pending.installing)?;
+                    self.project_committed_forge_title(&dir, &detached.spec)?;
+                    copy_revision = detached.spec.revision;
+                    base = Some(detached);
+                } else {
+                    check_forge_revision(spec.revision, base.as_ref())?;
+                    let request = FirstPublication::digest(spec, copy)?;
+                    let archived = base
+                        .as_ref()
+                        .map(|d| FirstPublication::digest(&d.spec, copy))
+                        .transpose()?;
+                    anyhow::ensure!(
+                        spec.revision == pending.spec.revision
+                            && archived == pending.reopened_request
+                            && (request == pending.request || Some(&request) == archived.as_ref()),
+                        ForgeError::TargetUnavailable {
+                            workflow: pending.workflow_id
+                        }
+                    );
+                    let (recovered, saved) = crate::storage::configuration::with_configuration(
+                        &self.paths.user_gold_band_dir(),
+                        || {
+                            self.resume_first_publication(
+                                &dir,
+                                base.take(),
+                                pending,
+                                copy.is_some(),
+                            )
+                        },
+                    )?;
+                    if copy.is_some() || saved.template_ids.len() == recovered.spec.workflows.len()
+                    {
+                        return Ok(ForgeCompileOutcome::Saved(ForgeCompileSaved {
+                            spec: Some(recovered.spec),
+                            ..saved
+                        }));
+                    }
+                    resumed = saved;
+                    base = Some(recovered);
+                }
+            }
+            (Some(dir), base, Some(uuid))
+        } else {
+            (None, None, None)
+        };
+        let mut draft = if !resumed.template_ids.is_empty() {
+            base.expect("resumed publication has a checkpoint")
+        } else if let Some((workflow_id, name)) = copy {
+            check_forge_revision(copy_revision, base.as_ref())?;
             let mut draft = base.context("save as requires a persisted draft")?;
             let single = draft.spec.workflows.len() == 1;
             if draft
@@ -331,20 +461,31 @@ impl App {
         if let Some((id, _)) = copy {
             to_compile.workflows.retain(|w| w.id == id);
             to_compile.name = Some(to_compile.workflows[0].name.clone());
-        }
-        let mut errors = Vec::new();
-        let compiled_list = match crate::forge::compiler::compile_reporting_all(&to_compile) {
-            Ok(list) => list,
-            Err(validation) => {
-                errors.extend(validation);
-                Vec::new()
+        } else if !resumed.template_ids.is_empty() {
+            // The receipt is from this exact approved batch. Do not consult a
+            // previously completed member's current template or role library state.
+            to_compile.workflows.drain(..resumed.template_ids.len());
+            if let [single] = to_compile.workflows.as_slice() {
+                to_compile.name = Some(single.name.clone());
             }
-        };
+        }
         // Lock order is always task → configuration. The whole role plan is checked
         // against one live snapshot and consumed before any competing writer can enter.
         let task_guard = task_id.map(|id| self.forge_write_lock(id)).transpose()?;
-        if let Some(dir) = &dir {
-            check_forge_revision(draft.spec.revision, load_draft(dir)?.as_ref())?;
+        let mut archived_input = None;
+        if let Some(id) = task_id {
+            let current = self.forge_instance_dir(id, instance.as_deref())?;
+            let archived = load_draft(&current)?;
+            check_forge_revision(draft.spec.revision, archived.as_ref())?;
+            archived_input = archived.map(|d| d.spec);
+            if let Some(pending) = FirstPublication::load(&current)?
+                && pending.spec.revision >= draft.spec.revision
+            {
+                return Err(ForgeError::TargetUnavailable {
+                    workflow: pending.workflow_id,
+                }
+                .into());
+            }
         }
         let mut recycle = Vec::new();
         let outcome = crate::storage::configuration::with_configuration(
@@ -355,16 +496,30 @@ impl App {
                 // not rejected by an unrelated store-wide revision check.
                 let mut store = self.workflow_templates()?;
                 let mut target_ids = Vec::with_capacity(to_compile.workflows.len());
+                let mut sources = std::collections::HashMap::new();
                 for w in &to_compile.workflows {
-                    let target = if copy.is_some() {
-                        None // Save As always creates, even for a healthy source.
-                    } else {
-                        self.resolve_forge_binding(&store, draft.targets.get(&w.id), &w.id)?
-                            .filter(|t| !t.is_built_in)
-                            .map(|t| t.id.clone())
-                    };
-                    target_ids.push(target);
+                    let source =
+                        match self.resolve_forge_binding(&store, draft.targets.get(&w.id), &w.id) {
+                            Err(ForgeError::TargetUnavailable { .. }) if copy.is_some() => None,
+                            result => result?,
+                        };
+                    if let Some(t) = source {
+                        sources.insert(w.id.as_str(), &t.workflow);
+                    }
+                    target_ids.push(
+                        source
+                            .filter(|t| copy.is_none() && !t.is_built_in)
+                            .map(|t| t.id.clone()),
+                    );
                 }
+                let (compiled_list, mut errors) =
+                    match crate::forge::compiler::compile_with_verified_sources(
+                        &to_compile,
+                        &sources,
+                    ) {
+                        Ok(list) => (list, Vec::new()),
+                        Err(validation) => (Vec::new(), validation),
+                    };
                 let mut roles = RoleWritePlan::read(self, &to_compile)?;
                 errors.extend(self.forge_preflight_errors(
                     &to_compile,
@@ -440,7 +595,7 @@ impl App {
                     }
                     members.push((projected, compiled, target_id, personas, receipts));
                 }
-                let mut saved = ForgeCompileSaved::default();
+                let mut saved = resumed;
                 for (w, mut compiled, target_id, personas, receipts) in members {
                     // A checkpoint per committed workflow preserves the existing retry contract.
                     let source =
@@ -463,14 +618,15 @@ impl App {
                             .all(|p| !p.name.trim().is_empty()),
                         "custom role profile name cannot be empty"
                     );
-                    for persona in personas {
-                        persona.commit(&self.paths, &mut roles)?;
-                    }
                     let definition = compiled.workflow;
                     let bindings = source.map(|t| t.model_bindings.clone()).unwrap_or_default();
                     let (definition, bindings) =
                         self.forge_authoring_for_save(definition, bindings)?;
+                    let creating = target_id.is_none();
                     let (template_id, dropped) = if let Some(id) = target_id {
+                        for persona in personas {
+                            persona.commit(&self.paths, &mut roles)?;
+                        }
                         let (updated, dropped) = self.update_workflow_template_in_store(
                             store,
                             &id,
@@ -482,13 +638,45 @@ impl App {
                         saved.updated_count += 1;
                         (id, dropped)
                     } else {
-                        let (new_store, id) = self.save_workflow_template_with_source(
+                        let template = self.prepare_workflow_template(
+                            &store,
                             compiled.name,
                             definition,
                             bindings,
                             crate::app::TemplateSource::Forged,
                         )?;
-                        store = new_store;
+                        if let Some(dir) = &dir {
+                            let mut projected = draft.spec.clone();
+                            *projected
+                                .workflows
+                                .iter_mut()
+                                .find(|m| m.id == w.id)
+                                .expect("compiled member") = w.clone();
+                            FirstPublication {
+                                task_uuid: instance.clone().expect("archived task UUID"),
+                                request: FirstPublication::digest(spec, copy)?,
+                                reopened_request: if saved.template_ids.is_empty() {
+                                    archived_input.as_ref()
+                                } else {
+                                    Some(&draft.spec)
+                                }
+                                .map(|s| FirstPublication::digest(s, copy))
+                                .transpose()?,
+                                workflow_id: w.id.clone(),
+                                spec: projected,
+                                binding: TemplateBinding::from(&template)
+                                    .with_editable_roles(receipts.clone()),
+                                template: template.clone(),
+                                completed: saved.clone(),
+                                installing: false,
+                            }
+                            .stage(dir)?;
+                        }
+                        for persona in personas {
+                            persona.commit(&self.paths, &mut roles)?;
+                        }
+                        let id = template.id.clone();
+                        self.install_forge_creation(dir.as_deref(), &mut store, template)?;
                         saved.created_count += 1;
                         (id, Vec::new())
                     };
@@ -513,6 +701,9 @@ impl App {
                         // Authoring size was checked before publishing. Never reject the
                         // binding receipt of an already committed template on that basis.
                         checkpoint(dir, &mut draft)?;
+                        if creating {
+                            FirstPublication::checkpoint_committed(dir);
+                        }
                         self.project_committed_forge_title(dir, &draft.spec)?;
                     }
                     recycle.extend(dropped);
@@ -535,6 +726,128 @@ impl App {
         // Usage checks can traverse task/run stores; never hold the batch lock for them.
         self.recycle_forged_profiles(recycle)?;
         outcome
+    }
+
+    fn install_forge_creation(
+        &self,
+        dir: Option<&camino::Utf8Path>,
+        store: &mut crate::app::WorkflowTemplateStore,
+        template: crate::app::WorkflowTemplate,
+    ) -> Result<()> {
+        let Some(dir) = dir else {
+            return self.insert_prepared_template(store, template);
+        };
+        // Once installation starts, absence is ambiguous (crash vs later deletion).
+        // Never resurrect a deleted template, even if the library bytes are back at
+        // their initial hash. A known failed replacement can safely retry.
+        FirstPublication::begin_install(dir)?;
+        let id = template.id.clone();
+        let result = self.insert_prepared_template(store, template);
+        if result.is_err()
+            && self
+                .read_workflow_templates()
+                .is_ok_and(|s| !s.templates.iter().any(|t| t.id == id))
+        {
+            FirstPublication::install_aborted(dir)?;
+        }
+        result
+    }
+
+    // Called under the task and configuration locks. Complete a single approved
+    // creation, never rerun a published member or infer ownership from a name.
+    fn resume_first_publication(
+        &self,
+        dir: &camino::Utf8Path,
+        base: Option<ForgeDraft>,
+        pending: FirstPublication,
+        copy: bool,
+    ) -> Result<(ForgeDraft, ForgeCompileSaved)> {
+        let unavailable = || ForgeError::TargetUnavailable {
+            workflow: pending.workflow_id.clone(),
+        };
+        // Confirm the completed prefix against its task archive, not a mutable library.
+        let member = pending
+            .spec
+            .workflows
+            .iter()
+            .position(|w| w.id == pending.workflow_id)
+            .ok_or_else(&unavailable)?;
+        let prefix = &pending.spec.workflows[..if copy { 0 } else { member }];
+        anyhow::ensure!(prefix.len() == pending.completed.template_ids.len() && prefix.iter().zip(&pending.completed.template_ids).all(|(w, id)| matches!(base.as_ref().and_then(|d| d.targets.get(&w.id)), Some(TemplateBinding::Bound { template_id, .. }) if template_id == id)), unavailable());
+        let mut store = self.workflow_templates()?;
+        let installed = store.templates.iter().any(|t| t.id == pending.template.id);
+        if installed {
+            anyhow::ensure!(pending.installing, unavailable());
+            let live = self
+                .resolve_forge_binding(&store, Some(&pending.binding), &pending.workflow_id)?
+                .ok_or_else(&unavailable)?;
+            anyhow::ensure!(
+                serde_json::to_value(live)? == serde_json::to_value(&pending.template)?,
+                unavailable()
+            );
+        } else {
+            anyhow::ensure!(!pending.installing, unavailable());
+            // No install was admitted; recheck uniqueness, never adopt an occupant.
+            let t = &pending.template;
+            super::validate_unique_workflow_template_id(&store, &t.workflow, &t.name, None)
+                .map_err(|_| unavailable())?;
+            super::validate_unique_workflow_template_name(&store, &t.name, None)
+                .map_err(|_| unavailable())?;
+            super::validate_ai_dynamic_allowed_workflows(&t.workflow, &store)?;
+        }
+        let TemplateBinding::Bound { editable_roles, .. } = &pending.binding else {
+            return Err(unavailable().into());
+        };
+        let live = crate::app::profiles::find_profiles_by_ids(
+            &self.paths,
+            editable_roles.keys().map(String::as_str).collect(),
+            self.config.desktop_language,
+        )?;
+        // An absent role may have been externally deleted after its file was written.
+        // Only the original call creates role IDs; replay validates them or offers Save As.
+        for (id, expected) in editable_roles {
+            match live.get(id) {
+                Some(entry)
+                    if entry.forged
+                        && !entry.is_built_in
+                        && crate::forge::archive::RoleBaseline::new(
+                            &entry.name,
+                            &entry.content,
+                        ) == *expected => {}
+                _ => {
+                    return Err(ForgeError::RoleRevisionConflict {
+                        workflow: pending.workflow_id.clone(),
+                        role: expected.name.clone(),
+                    }
+                    .into());
+                }
+            }
+        }
+        let template_id = pending.template.id.clone();
+        if !installed {
+            self.install_forge_creation(Some(dir), &mut store, pending.template)?;
+        }
+        let mut draft = ForgeDraft::publication_checkpoint(
+            pending.spec,
+            base,
+            pending.workflow_id.clone(),
+            pending.binding,
+        );
+        let mut saved = pending.completed;
+        if saved.trial.is_none() {
+            let template = store
+                .templates
+                .iter()
+                .find(|t| t.id == template_id)
+                .expect("installed member");
+            saved.trial = Some(self.prepare_forge_trial(template)?.0);
+        }
+        saved.template_ids.push(template_id);
+        saved.created_count += 1;
+        checkpoint(dir, &mut draft)?;
+        FirstPublication::checkpoint_committed(dir);
+        self.project_committed_forge_title(dir, &draft.spec)?;
+        Ok((draft, saved))
     }
 
     /// 落库前的核对（要读角色库与模板库，所以不放在纯函数的 Spec 校验里）：
@@ -687,7 +1000,30 @@ impl App {
     }
 
     fn forge_task_dir(&self, task_id: &str) -> Result<camino::Utf8PathBuf> {
-        Ok(self.checked_forge_task(task_id)?.0)
+        self.forge_instance_dir(task_id, None)
+    }
+
+    fn forge_instance_dir(
+        &self,
+        task_id: &str,
+        expected_uuid: Option<&str>,
+    ) -> Result<camino::Utf8PathBuf> {
+        Ok(self.forge_instance(task_id, expected_uuid)?.0)
+    }
+
+    fn forge_instance(
+        &self,
+        task_id: &str,
+        expected_uuid: Option<&str>,
+    ) -> Result<(camino::Utf8PathBuf, crate::runtime::TaskState)> {
+        let (dir, task) = self.checked_forge_task(task_id)?;
+        if let Some(uuid) = expected_uuid {
+            anyhow::ensure!(
+                !uuid.trim().is_empty() && task.uuid.as_deref() == Some(uuid),
+                ForgeTaskAccessError::InvalidLocator
+            );
+        }
+        Ok((dir, task))
     }
 
     fn checked_forge_task(
@@ -700,7 +1036,12 @@ impl App {
         }
         let canonical = task_dir.canonicalize_utf8()?;
         let dir = canonical.join(crate::forge::FORGE_DIR_NAME);
-        for path in [&dir, &crate::forge::archive::spec_archive_path(&canonical)] {
+        for path in [
+            &dir,
+            &crate::forge::archive::spec_archive_path(&canonical),
+            &FirstPublication::path(&canonical),
+            &FirstPublication::installing_path(&canonical),
+        ] {
             match std::fs::symlink_metadata(path) {
                 Ok(_) if path.canonicalize_utf8()? != *path => {
                     bail!(ForgeTaskAccessError::InvalidLocator)
@@ -848,6 +1189,8 @@ impl App {
     /// 没有增量 / 增量无法应用），调用方据此通知前端——预览 Tab 与自动修正回路读到
     /// 的就是这一轮之后的存档，不依赖各事件之间的到达顺序。轮次一旦结束就必须收口：
     /// 提取失败若只记日志而不通知，自动修正回路会一直停在“正在修正”。
+    /// Trusted current-task fixture entry. Runtime callbacks must use their captured instance.
+    #[doc(hidden)]
     pub fn forge_settle_turn(
         &self,
         task_id: &str,
@@ -858,8 +1201,53 @@ impl App {
         prompt_id: Option<&str>,
         outcome: super::AcpTurnOutcome,
     ) -> Result<Option<ForgeTurnSettlement>> {
-        if self.task_show(task_id)?.origin != Some(TaskOrigin::Forge) {
+        self.forge_settle_turn_inner(
+            task_id, None, run_id, round_id, node_id, attempt_id, prompt_id, outcome,
+        )
+    }
+
+    pub fn forge_settle_turn_for_instance(
+        &self,
+        ctx: &super::AcpLiveEventContext,
+        prompt_id: Option<&str>,
+        outcome: super::AcpTurnOutcome,
+    ) -> Result<Option<ForgeTurnSettlement>> {
+        let uuid = ctx
+            .task_uuid
+            .as_deref()
+            .ok_or(ForgeTaskAccessError::InvalidLocator)?;
+        self.forge_settle_turn_inner(
+            &ctx.task_id,
+            Some(uuid),
+            &ctx.run_id,
+            &ctx.round_id,
+            &ctx.node_id,
+            &ctx.attempt_id,
+            prompt_id,
+            outcome,
+        )
+    }
+
+    fn forge_settle_turn_inner(
+        &self,
+        task_id: &str,
+        expected_uuid: Option<&str>,
+        run_id: &str,
+        round_id: &str,
+        node_id: &str,
+        attempt_id: &str,
+        prompt_id: Option<&str>,
+        outcome: super::AcpTurnOutcome,
+    ) -> Result<Option<ForgeTurnSettlement>> {
+        let task = self.task_show(task_id)?;
+        if task.origin != Some(TaskOrigin::Forge) {
             return Ok(None);
+        }
+        if let Some(uuid) = expected_uuid {
+            anyhow::ensure!(
+                !uuid.trim().is_empty() && task.uuid.as_deref() == Some(uuid),
+                ForgeTaskAccessError::InvalidLocator
+            );
         }
         if outcome != super::AcpTurnOutcome::Completed {
             // A cancelled/failed reply may already contain a valid-looking but partial fence.
@@ -868,9 +1256,15 @@ impl App {
                 error: None,
             }));
         }
-        let settlement = match self
-            .forge_extract_turn_delta(task_id, run_id, round_id, node_id, attempt_id, prompt_id)
-        {
+        let settlement = match self.forge_extract_turn_delta(
+            task_id,
+            expected_uuid,
+            run_id,
+            round_id,
+            node_id,
+            attempt_id,
+            prompt_id,
+        ) {
             Ok(Some(_)) => ForgeTurnSettlement {
                 spec_updated: true,
                 error: None,
@@ -902,10 +1296,11 @@ impl App {
     /// 拼接为最后一条助手消息,提取其中最后一个 ```json 围栏作为
     /// SpecDelta,合并进存档(无存档时以单空工作流骨架起步)。普通
     /// 对话轮(无围栏)返回 Ok(None),不产生副作用;非铸造会话同样返回
-    /// Ok(None)。生产调用方走 [`Self::forge_settle_turn`]。
+    /// Ok(None)。生产调用方走 [`Self::forge_settle_turn_for_instance`]。
     fn forge_extract_turn_delta(
         &self,
         task_id: &str,
+        expected_uuid: Option<&str>,
         run_id: &str,
         round_id: &str,
         node_id: &str,
@@ -923,10 +1318,10 @@ impl App {
         let prompt_id = prompt_id
             .filter(|id| !id.is_empty())
             .ok_or(ForgeError::TurnUnconfirmed)?;
-        let dir = self.forge_task_dir(task_id)?;
         // Serialize the bounded read and merge so a delayed older callback cannot write
         // after a newer turn has been applied to this draft.
         let _lock = self.forge_write_lock(task_id)?;
+        let dir = self.forge_instance_dir(task_id, expected_uuid)?;
         // Durable idempotency: applying a delta is a persistent side effect keyed
         // by the full turn locator. A redelivered terminal (retry, replay after
         // reopening the session) hits the receipt recorded in the same checkpoint
@@ -986,14 +1381,44 @@ impl App {
     ///
     /// 失败目标不是同一条工作流的 stage 时不落盘，返回 `forge/unknown-failure-target`。
     /// 只校验这次改动会破坏的约束：草稿里别处尚未收敛的问题由对话和编译去处理。
+    /// Trusted current-task fixture entry, not the preview write boundary.
+    #[doc(hidden)]
     pub fn forge_update_stage_failure(
         &self,
         task_id: &str,
         stage_id: &str,
         on_failure: crate::forge::OnFailure,
     ) -> Result<ForgeSpec> {
-        let task_dir = self.forge_task_dir(task_id)?;
+        self.forge_update_stage_failure_inner(task_id, None, stage_id, on_failure, None)
+    }
+
+    pub fn forge_update_stage_failure_for_instance(
+        &self,
+        task_id: &str,
+        task_uuid: &str,
+        stage_id: &str,
+        on_failure: crate::forge::OnFailure,
+        expected: &ForgeStageFailureBaseline,
+    ) -> Result<ForgeSpec> {
+        self.forge_update_stage_failure_inner(
+            task_id,
+            Some(task_uuid),
+            stage_id,
+            on_failure,
+            Some(expected),
+        )
+    }
+
+    fn forge_update_stage_failure_inner(
+        &self,
+        task_id: &str,
+        expected_uuid: Option<&str>,
+        stage_id: &str,
+        on_failure: crate::forge::OnFailure,
+        expected: Option<&ForgeStageFailureBaseline>,
+    ) -> Result<ForgeSpec> {
         let _lock = self.forge_write_lock(task_id)?;
+        let task_dir = self.forge_instance_dir(task_id, expected_uuid)?;
         let mut draft =
             load_draft(&task_dir)?.with_context(|| format!("no forge draft for `{task_id}`"))?;
         let base = &draft.spec;
@@ -1006,13 +1431,30 @@ impl App {
                     .iter()
                     .any(|stage| stage.id.as_deref() == Some(stage_id))
             })
-            .with_context(|| format!("stage `{stage_id}` not found"))?;
+            .ok_or_else(|| match expected {
+                Some(seen) => anyhow::Error::from(ForgeError::RevisionConflict {
+                    expected: seen.revision,
+                    actual: base.revision,
+                }),
+                None => anyhow::anyhow!("stage `{stage_id}` not found"),
+            })?;
         let mut next = workflow
             .stages
             .iter()
             .find(|stage| stage.id.as_deref() == Some(stage_id))
             .cloned()
             .expect("stage found above");
+        if let Some(seen) = expected {
+            anyhow::ensure!(
+                seen.revision <= base.revision
+                    && seen.on_failure == next.on_failure
+                    && seen.manual_check == next.manual_check,
+                ForgeError::RevisionConflict {
+                    expected: seen.revision,
+                    actual: base.revision
+                }
+            );
+        }
         next.manual_check = on_failure == crate::forge::OnFailure::ManualCheck;
         next.on_failure = on_failure;
         let workflow_id = workflow.id.clone();
@@ -1744,7 +2186,7 @@ pub enum ForgeCompileOutcome {
     },
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeTrialInfo {
     pub template_id: String,
@@ -1752,7 +2194,7 @@ pub struct ForgeTrialInfo {
     pub group: Option<ForgeTrialGroup>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ForgeTrialGroup {
     pub branches: usize,
     pub cap: usize,
@@ -1765,7 +2207,7 @@ pub struct StaleForgeTrial {
 }
 
 /// 编译落库结果。
-#[derive(Debug, Default, Clone, serde::Serialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeCompileSaved {
     pub trial: Option<ForgeTrialInfo>,
@@ -2587,6 +3029,7 @@ pub(crate) mod tests {
         let merged = app
             .forge_extract_turn_delta(
                 &task_id,
+                None,
                 "run-1",
                 "round-1",
                 "node-1",
@@ -2636,6 +3079,7 @@ pub(crate) mod tests {
         assert!(
             app.forge_extract_turn_delta(
                 &normal.task.id,
+                None,
                 "run-1",
                 "round-1",
                 "node-1",
@@ -2683,6 +3127,7 @@ pub(crate) mod tests {
         assert!(
             app.forge_extract_turn_delta(
                 &forge.task.id,
+                None,
                 "run-1",
                 "round-1",
                 "node-1",
@@ -3204,6 +3649,7 @@ pub(crate) mod tests {
         let first = app
             .forge_extract_turn_delta(
                 &task_id,
+                None,
                 "run-1",
                 "round-1",
                 "node-1",
@@ -3226,6 +3672,7 @@ pub(crate) mod tests {
         let second = app
             .forge_extract_turn_delta(
                 &task_id,
+                None,
                 "run-1",
                 "round-1",
                 "node-1",
@@ -3256,6 +3703,7 @@ pub(crate) mod tests {
         let third = app
             .forge_extract_turn_delta(
                 &task_id,
+                None,
                 "run-1",
                 "round-1",
                 "node-1",

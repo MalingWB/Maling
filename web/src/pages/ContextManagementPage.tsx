@@ -8,7 +8,7 @@ import {
   createProfile, deleteProfile, getProfile, getProfiles, importProfilesFromFiles, importProfilesFromFolder, updateProfile,
   listMcpServers, addMcpServer, updateMcpServer, deleteMcpServer,
   toggleMcpServer, checkMcpServerHealth, listMcpTools,
-  listSkills, listProjectSkills, readSkill, writeSkill, deleteSkill, getSkillSyncStatus,
+  listGlobalSkills, listProjectSkills, readSkill, writeSkill, deleteSkill, getSkillSyncStatus,
   checkSkillNameConflict, updateSkillSyncTargets,
   getConversationWorkspaces, doctorAgent,
 } from '../api';
@@ -159,7 +159,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   }, [builtInMcpServers, customMcpServers, mcpListTab, mcpQuery]);
 
   // ── SKILL state ──
-  const [skillList, setSkillList] = useState<SkillListVm | null>(null);
+  const [globalSkills, setGlobalSkills] = useState<SkillMetaVm[] | null>(null);
   const [projectSkills, setProjectSkills] = useState<SkillMetaVm[]>([]);
   const [skillLoading, setSkillLoading] = useState(false);
   const [skillError, setSkillError] = useState<string | null>(null);
@@ -238,7 +238,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   const filteredSkills = useMemo(() => {
     if (skillTab === 'project' && !selectedWorkspace) return [];
     const q = skillQuery.trim().toLowerCase();
-    let items = skillTab === 'global' ? (skillList?.global ?? []) : projectSkills;
+    let items = skillTab === 'global' ? (globalSkills ?? []) : projectSkills;
     if (q) {
       items = items.filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q));
     }
@@ -246,7 +246,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
       items = items.filter((skill) => skillAvailableAgentTypes(skill, configuredAgents).includes(skillAgentFilter));
     }
     return items;
-  }, [configuredAgents, projectSkills, skillAgentFilter, skillList, skillQuery, skillTab, selectedWorkspace]);
+  }, [configuredAgents, projectSkills, skillAgentFilter, globalSkills, skillQuery, skillTab, selectedWorkspace]);
 
   const latestSelection = useRef(forgeSelection);
   latestSelection.current = forgeSelection;
@@ -366,10 +366,10 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     void loadProjectSkills(selectedWorkspace);
   }, [selectedProjectId, selectedWorkspace, skillTab, activeTab, projectImportVersion]);
 
-  function applySkillInventory(next: SkillListVm) {
-    setSkillList(next);
+  function applyGlobalSkills(next: SkillMetaVm[]) {
+    setGlobalSkills(next);
     // The write APIs return the app inventory, not the selected project's inventory.
-    setForgeSelection(prev => prev.size ? pruneForgeSelection(prev, item => item.catalog === 'skill' && item.source !== 'project', next.global.map(skill => skillForgeEntry(skill, skillHostLabel(skill)))) : prev);
+    setForgeSelection(prev => prev.size ? pruneForgeSelection(prev, item => item.catalog === 'skill' && item.source !== 'project', next.map(skill => skillForgeEntry(skill, skillHostLabel(skill)))) : prev);
   }
 
   /// 清单核对用的 Skill 来源标识：宿主目录（Agent 或 MALING）。
@@ -402,7 +402,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
         skill.directoryPath,
         [...nextTargets],
       );
-      applySkillInventory(next);
+      applyGlobalSkills(next.global);
       if (skillTab === 'project' && selectedWorkspace) {
         await loadProjectSkills(selectedWorkspace);
       }
@@ -452,8 +452,8 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     setSkillLoading(true);
     setSkillError(null);
     try {
-      const next = await reads.current.run('global-skills', listSkills, true);
-      applySkillInventory(next);
+      const next = await reads.current.run('global-skills', listGlobalSkills, true);
+      applyGlobalSkills(next);
       globalLoadedVersion.current = skillImportVersion;
     } catch (err) { setSkillError(displayAppError(t, err)); }
     finally { setSkillLoading(false); }
@@ -1086,11 +1086,11 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
               />
             ) : (
             <>
-            {skillLoading && !skillList ? <div className="p-5"><EmptyState>{t('common.loading')}</EmptyState></div> : null}
+            {skillLoading && !globalSkills ? <div className="p-5"><EmptyState>{t('common.loading')}</EmptyState></div> : null}
             {skillTab === 'project' && !selectedWorkspace ? <div className="p-5"><EmptyState>{t('contextManagement.skills.selectProjectEmpty', '选择项目以查看项目级 SKILL')}</EmptyState></div> : null}
-            {skillTab === 'global' && skillList && skillList.global.length === 0 ? <div className="p-5"><EmptyState>{t('contextManagement.skills.emptySkills', '暂无 SKILL')}</EmptyState></div> : null}
+            {skillTab === 'global' && globalSkills && globalSkills.length === 0 ? <div className="p-5"><EmptyState>{t('contextManagement.skills.emptySkills', '暂无 SKILL')}</EmptyState></div> : null}
             {skillTab === 'project' && selectedWorkspace && !skillLoading && projectSkills.length === 0 ? <div className="p-5"><EmptyState>{t('contextManagement.skills.emptySkills', '暂无 SKILL')}</EmptyState></div> : null}
-            {skillList && filteredSkills && filteredSkills.length === 0 && (skillQuery || skillAgentFilter !== 'all') ? <div className="p-5"><EmptyState>{t('common.noResults', '无匹配结果')}</EmptyState></div> : null}
+            {globalSkills && filteredSkills && filteredSkills.length === 0 && (skillQuery || skillAgentFilter !== 'all') ? <div className="p-5"><EmptyState>{t('common.noResults', '无匹配结果')}</EmptyState></div> : null}
             <AssetCardGrid>
               {filteredSkills && filteredSkills.map((skill) => {
                 const sourceAgents = skillSourceAgents(skill, configuredAgents);
@@ -1235,7 +1235,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
                 setSkillDeleting(true);
                 deleteSkill(skillDeleteTarget.name, skillDeleteTarget.source, wsPath, skillDeleteTarget.directoryPath)
                   .then(async (next) => {
-                    applySkillInventory(next);
+                    applyGlobalSkills(next.global);
                     if (skillTab === 'project' && selectedWorkspace) {
                       await loadProjectSkills(selectedWorkspace);
                     }
@@ -1368,7 +1368,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
         skillTab={skillTab === 'plugins' ? 'global' : skillTab}
         selectedWorkspace={selectedWorkspace}
         onOpenChange={(open) => { if (!open) setSkillSheetMode(null); }}
-        onSaved={applySkillInventory}
+        onSaved={next => applyGlobalSkills(next.global)}
         onReloadProjectSkills={loadProjectSkills}
         onError={setSkillError}
       />

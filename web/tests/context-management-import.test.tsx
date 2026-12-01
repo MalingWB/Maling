@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/api', () => ({
-  getProfiles: vi.fn(), getConversationWorkspaces: vi.fn(), listSkills: vi.fn(),
+  getProfiles: vi.fn(), getConversationWorkspaces: vi.fn(), listSkills: vi.fn(), listGlobalSkills: vi.fn(),
   listInstalledPlugins: vi.fn(), listProjectSkills: vi.fn(), importPluginAsset: vi.fn(),
   importProfilesFromFiles: vi.fn(),
 }));
@@ -15,7 +15,7 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
 }));
 
 import { open } from '@tauri-apps/plugin-dialog';
-import { getProfiles, importProfilesFromFiles, getConversationWorkspaces, listSkills, listProjectSkills, listInstalledPlugins, importPluginAsset } from '@/api';
+import { getProfiles, importProfilesFromFiles, getConversationWorkspaces, listSkills, listGlobalSkills, listProjectSkills, listInstalledPlugins, importPluginAsset } from '@/api';
 import i18n from '@/i18n';
 import { ContextManagementPage } from '@/pages/ContextManagementPage';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -52,11 +52,21 @@ async function activateTab(label: string) {
   await act(async () => { tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); });
 }
 
+it('opens the global Skill list without querying the current or selected project', async () => {
+  vi.mocked(getConversationWorkspaces).mockResolvedValue([]);
+  vi.mocked(listGlobalSkills).mockResolvedValue([]);
+  vi.mocked(listSkills).mockResolvedValue({ global: [], project: [] });
+  await activateTab(i18n.t('contextManagement.tabs.skills'));
+  expect(listGlobalSkills).toHaveBeenCalledTimes(1);
+  expect(listSkills).not.toHaveBeenCalled();
+  expect(listProjectSkills).not.toHaveBeenCalled();
+});
+
 describe('plugin imports from standalone context management', () => {
   it.each(['skill', 'agent'] as const)('refreshes only the %s destination when the user returns', async (kind) => {
     vi.mocked(getConversationWorkspaces).mockResolvedValue([]);
     vi.mocked(listInstalledPlugins).mockResolvedValue([{ pluginId: 'tools', providerId: 'workbuddy', provenance: 'manual-directory', source: 'global', name: 'Tools', displayName: 'Tools', description: '', version: '', assets: [{ assetId: 'fixture', name: 'Fixture', description: '', kind, importable: true }] }]);
-    vi.mocked(listSkills).mockResolvedValue({ global: [], project: [] });
+    vi.mocked(listGlobalSkills).mockResolvedValue([]);
     await activateTab(i18n.t('contextManagement.tabs.skills'));
     await activateTab('Plugin');
     const importButton = [...host.querySelectorAll('button')].find(b => b.textContent === i18n.t(kind === 'skill' ? 'plugin.importSkill' : 'plugin.importRole'))!;
@@ -64,9 +74,9 @@ describe('plugin imports from standalone context management', () => {
     const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(b => b.textContent === i18n.t('common.confirm'))!;
     await act(async () => { confirm.click(); confirm.click(); });
     expect(importPluginAsset).toHaveBeenCalledExactlyOnceWith({ projectId: null, assetId: 'fixture' });
-    expect(listSkills).toHaveBeenCalledTimes(1); expect(getProfiles).toHaveBeenCalledTimes(1);
+    expect(listGlobalSkills).toHaveBeenCalledTimes(1); expect(getProfiles).toHaveBeenCalledTimes(1);
     await activateTab(i18n.t('contextManagement.skills.globalTab'));
-    expect(listSkills).toHaveBeenCalledTimes(kind === 'skill' ? 2 : 1);
+    expect(listGlobalSkills).toHaveBeenCalledTimes(kind === 'skill' ? 2 : 1);
     await activateTab(i18n.t('contextManagement.profileManagement'));
     expect(getProfiles).toHaveBeenCalledTimes(kind === 'agent' ? 2 : 1);
     expect(listProjectSkills).not.toHaveBeenCalled(); expect(listInstalledPlugins).toHaveBeenCalledTimes(1);
@@ -163,7 +173,7 @@ describe('shared Forge materials', () => {
     const two = { projectId: 'p2', workspacePath: '/fixture/two', name: 'Two' };
     vi.mocked(getConversationWorkspaces).mockResolvedValue([ws, two]);
     vi.mocked(listProjectSkills).mockImplementation(async path => [{ name: path === ws.workspacePath ? 'Project A' : 'Project B', assetId: 'local-id', source: 'project', description: '', directoryPath: path, agentSource: '', syncedAgentTypes: [], loadWarnings: [] }]);
-    vi.mocked(listSkills).mockResolvedValue({ global: [{ name: 'Audit', assetId: 'skill-a', source: 'global', description: '', directoryPath: '/fixture', agentSource: '', syncedAgentTypes: [], loadWarnings: [] }], project: [] });
+    vi.mocked(listGlobalSkills).mockResolvedValue([{ name: 'Audit', assetId: 'skill-a', source: 'global', description: '', directoryPath: '/fixture', agentSource: '', syncedAgentTypes: [], loadWarnings: [] }]);
     vi.mocked(listInstalledPlugins).mockResolvedValue([{ pluginId: 'tools', providerId: 'workbuddy', provenance: 'manual-directory', source: 'global', name: 'Tools', displayName: '', description: '', version: '', assets: [{ assetId: 'command-a', name: 'Publish', description: '', kind: 'command', importable: false }] }]);
     const handoff = await mountForge();
     await activateTab(i18n.t('contextManagement.tabs.skills'));

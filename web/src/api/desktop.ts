@@ -927,14 +927,14 @@ export const desktopApi: RuntimeApi = {
   forgeItemsDigest(projectId, items) {
     return invokeCommand<ForgeSourceSummaryVm[]>('forge_items_digest', { projectId, items });
   },
-  forgeGetSpec(projectId, taskId) {
-    return invokeCommand<ForgeSpecVm | null>('forge_get_spec', { projectId, taskId });
+  forgeGetSpec(projectId, taskId, taskUuid) {
+    return invokeCommand<ForgeSpecVm | null>('forge_get_spec', { projectId, taskId, taskUuid });
   },
   forgeSaveSpec(projectId, taskId, spec, taskUuid) {
     return invokeCommand<ForgeSpecVm>('forge_save_spec', { projectId, taskId, spec, taskUuid });
   },
-  forgeCompile(projectId, spec, taskId, repairAttempt = 1, copy) {
-    return invokeCommand<ForgeCompileOutcomeVm>('forge_compile', { projectId, spec, taskId: taskId ?? null, repairAttempt, copy });
+  forgeCompile(projectId, spec, task, repairAttempt = 1, copy) {
+    return invokeCommand<ForgeCompileOutcomeVm>('forge_compile', { projectId, spec, taskId: task?.taskId ?? null, taskUuid: task?.taskUuid ?? null, repairAttempt, copy });
   },
   importPluginAsset(input) { return invokeCommand<void>('import_plugin_asset', { input }); },
   forgetWorkBuddySource(projectId, pluginId) {
@@ -949,11 +949,14 @@ export const desktopApi: RuntimeApi = {
   forgeFromWorkflow(templateId) {
     return invokeCommand<ForgeSpecVm>('forge_from_workflow', { templateId });
   },
+  forgeLaunchTrial(projectId, taskId, taskUuid) {
+    return invokeCommand('forge_launch_trial', { projectId, taskId, taskUuid });
+  },
   forgeStartTrial(projectId, templateId, revision, intent) {
     return invokeCommand<ForgeSessionCreatedVm>('forge_start_trial', { projectId, templateId, revision, intent });
   },
-  forgeSetStageFailure(projectId, taskId, stageId, onFailure) {
-    return invokeCommand<ForgeSpecVm>('forge_set_stage_failure', { projectId, taskId, stageId, onFailure });
+  forgeSetStageFailure(projectId, taskId, stageId, onFailure, taskUuid, expected) {
+    return invokeCommand<ForgeSpecVm>('forge_set_stage_failure', { projectId, taskId, stageId, onFailure, taskUuid, expected });
   },
   rerunConversationTask(projectId, taskId) {
     return invokeCommand<ConversationRunVm>('rerun_conversation_task', { projectId, taskId });
@@ -1231,6 +1234,9 @@ export const desktopApi: RuntimeApi = {
   },
   listMcpTools(id: string) {
     return invokeCommand('list_mcp_tools', { id });
+  },
+  listGlobalSkills() {
+    return invokeCommand('list_global_skills');
   },
   listSkills() {
     return invokeCommand('list_skills');

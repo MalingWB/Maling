@@ -101,6 +101,7 @@ async function render(direction: 'RIGHT' | 'DOWN', onFailure: 'end' | 'retry') {
       <ForgePreviewPanel
         resource={{
           kind: 'forge-preview',
+          taskUuid: 'geometry-uuid',
           key: 'fixture',
           scopeKey: 'fixture',
           title: 'Fixture',

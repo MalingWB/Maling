@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/api', () => ({
-  getProfiles: vi.fn(), getConversationWorkspaces: vi.fn(), listSkills: vi.fn(),
+  getProfiles: vi.fn(), getConversationWorkspaces: vi.fn(), listGlobalSkills: vi.fn(),
   listInstalledPlugins: vi.fn(), listProjectSkills: vi.fn(), importPluginAsset: vi.fn(),
   importProfilesFromFiles: vi.fn(),
 }));
@@ -13,7 +13,7 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
   Markdown: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
-import { getProfiles, getConversationWorkspaces, listSkills, listProjectSkills, listInstalledPlugins } from '@/api';
+import { getProfiles, getConversationWorkspaces, listGlobalSkills, listProjectSkills, listInstalledPlugins } from '@/api';
 import i18n from '@/i18n';
 import { ContextManagementPage } from '@/pages/ContextManagementPage';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -33,7 +33,7 @@ beforeEach(async () => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.mocked(getProfiles).mockResolvedValue({ profiles: [role] });
   vi.mocked(getConversationWorkspaces).mockResolvedValue([ws]);
-  vi.mocked(listSkills).mockResolvedValue({ global: [globalSkill], project: [] });
+  vi.mocked(listGlobalSkills).mockResolvedValue([globalSkill]);
   vi.mocked(listProjectSkills).mockResolvedValue([]);
   vi.mocked(listInstalledPlugins).mockResolvedValue([{
     pluginId: 'tools', providerId: 'workbuddy', provenance: 'desktop-registry', source: 'global',
@@ -202,7 +202,7 @@ describe('context management selected materials list', () => {
     await activateTab(i18n.t('contextManagement.tabs.skills'));
     await act(async () => selectBox('Verify')!.click());
     // Skill 改名后成功重读（当前 skills 标签的刷新按钮）。
-    vi.mocked(listSkills).mockResolvedValue({ global: [{ ...globalSkill, name: 'Renamed' }], project: [] });
+    vi.mocked(listGlobalSkills).mockResolvedValue([{ ...globalSkill, name: 'Renamed' }]);
     const refresh = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('common.refresh')}"]`)!.click();
     await act(async () => refresh());
     // 角色改名后回到角色标签成功重读。

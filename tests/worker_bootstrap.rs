@@ -986,15 +986,27 @@ enum ProbeLoad {
     StopOneAfterPartial,
     StopAfterJoin,
     DirtySource,
+    IgnoredFileCollision,
     SwitchBranch,
     AttachDetached,
     DetachBranch,
     ReadOnly,
     ReadOnlyAdvanceHead,
+    ReadOnlyDirty,
+    ReadOnlyMerge,
+    MergeCapability,
+    FailedJoinRecovery,
 }
 impl ProbeLoad {
     fn read_only(self) -> bool {
-        matches!(self, Self::ReadOnly | Self::ReadOnlyAdvanceHead)
+        matches!(
+            self,
+            Self::ReadOnly
+                | Self::ReadOnlyAdvanceHead
+                | Self::ReadOnlyDirty
+                | Self::ReadOnlyMerge
+                | Self::MergeCapability
+        )
     }
 
     fn switches_checkout(self) -> bool {
@@ -1078,6 +1090,10 @@ impl ProviderAdapter for BranchProbe {
                 ProbeLoad::Verify
                 | ProbeLoad::DirtySource
                 | ProbeLoad::ReadOnly
+                | ProbeLoad::ReadOnlyDirty
+                | ProbeLoad::ReadOnlyMerge
+                | ProbeLoad::MergeCapability
+                | ProbeLoad::FailedJoinRecovery
                 | ProbeLoad::ReadOnlyAdvanceHead
                 | ProbeLoad::SwitchBranch
                 | ProbeLoad::AttachDetached
@@ -1085,6 +1101,18 @@ impl ProviderAdapter for BranchProbe {
                 | ProbeLoad::StopAtAdmission
                 | ProbeLoad::StopOneAfterPartial
                 | ProbeLoad::StopAfterJoin => {}
+                ProbeLoad::IgnoredFileCollision => {
+                    if id == "step-0" {
+                        std::fs::write(
+                            req.workspace_dir.join("settings.local"),
+                            "branch settings",
+                        )?;
+                        fixture_git(
+                            &req.workspace_dir,
+                            &["add", "--force", "--", "settings.local"],
+                        );
+                    }
+                }
                 ProbeLoad::Io => std::thread::sleep(std::time::Duration::from_millis(250)),
                 ProbeLoad::Compute => {
                     let mut buf = vec![1u8; 8 * 1024 * 1024];
@@ -1187,6 +1215,29 @@ fn run_group_fixture(
             )
             .unwrap();
     }
+    if matches!(load, ProbeLoad::IgnoredFileCollision) {
+        std::fs::write(
+            repo.join(".gitignore"),
+            "*.local
+",
+        )
+        .unwrap();
+        fixture_git(&repo, &["add", ".gitignore"]);
+        fixture_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "ignore local settings",
+            ],
+        );
+        std::fs::write(repo.join("settings.local"), "private settings").unwrap();
+        std::fs::write(repo.join("unrelated.local"), "unrelated settings").unwrap();
+    }
     if matches!(load, ProbeLoad::DirtySource) {
         std::fs::write(repo.join("uncommitted-user-file.txt"), "untouched").unwrap();
     }
@@ -1200,7 +1251,11 @@ fn run_group_fixture(
         .find(|p| p.name == "开发")
         .unwrap()
         .id;
-    let width = if load.read_only() {
+    let width = if load.read_only()
+        || matches!(
+            load,
+            ProbeLoad::IgnoredFileCollision | ProbeLoad::FailedJoinRecovery
+        ) {
         2
     } else if load.recovery() {
         3
@@ -1219,18 +1274,49 @@ fn run_group_fixture(
     // public API, then reconstruct App from disk; there are no production failpoints.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut fork = String::new();
-    if load.read_only() || load.switches_checkout() {
+    if load.read_only()
+        || load.switches_checkout()
+        || matches!(load, ProbeLoad::IgnoredFileCollision)
+    {
         fork = fixture_git(&repo, &["rev-parse", "HEAD"]);
         fixture_git(&repo, &["switch", "-c", "source"]);
     }
-    let app = if matches!(load, ProbeLoad::ReadOnlyAdvanceHead) {
+    let barrier_artifact = app.paths.artifact_file(
+        task,
+        "run-001",
+        "round-001",
+        "group",
+        "attempt-001",
+        gold_band::dsl::PARALLEL_GROUP_RESULT,
+    );
+    let app = if matches!(load, ProbeLoad::FailedJoinRecovery) {
+        // Interrupt at a real durability boundary, after every terminal child has been
+        // persisted but before the failure barrier result can be atomically written.
+        let blocker = barrier_artifact.clone();
+        app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
+            if matches!(&event, gold_band::app::RuntimeLifecycleEvent::NodeStarted {node_id, ..} if node_id == "step-0") {
+                std::fs::create_dir_all(&blocker).unwrap();
+            }
+        }))
+    } else if matches!(
+        load,
+        ProbeLoad::ReadOnlyAdvanceHead | ProbeLoad::ReadOnlyDirty | ProbeLoad::ReadOnlyMerge
+    ) {
         let source = repo.clone();
         app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
             if matches!(&event, gold_band::app::RuntimeLifecycleEvent::NodeCompleted {node_id, ..} if node_id == "step-0") {
-                fixture_git(&source, &[
+                if matches!(load, ProbeLoad::ReadOnlyDirty) {
+                    std::fs::write(source.join("local.txt"), "keep me").unwrap();
+                } else if matches!(load, ProbeLoad::ReadOnlyMerge) {
+                    let head = fixture_git(&source, &["rev-parse", "HEAD"]);
+                    std::fs::write(source.join(".git/MERGE_HEAD"), format!("{head}
+")).unwrap();
+                } else {
+                    fixture_git(&source, &[
                     "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                     "commit", "--allow-empty", "-m", "advance source",
-                ]);
+                    ]);
+                }
             }
         }))
     } else if load.switches_checkout() {
@@ -1311,13 +1397,130 @@ fn run_group_fixture(
     };
     let start = std::time::Instant::now();
     let mut execution = app.run_start(task, None);
-    if matches!(load, ProbeLoad::ReadOnlyAdvanceHead) {
+    if matches!(load, ProbeLoad::FailedJoinRecovery) {
+        let graph: gold_band::dynamic::DynamicGraphState = gold_band::storage::read_json(
+            &app.paths
+                .dynamic_graph_file(task, "run-001", "round-001", "group", "attempt-001"),
+        )
+        .unwrap();
+        assert!(graph.run.outcome.is_none());
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .all(|n| n.status == gold_band::dynamic::DynamicNodeStatus::Completed)
+        );
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .any(|n| n.outcome == Some(gold_band::domain::NodeOutcome::Failure))
+        );
+        assert!(
+            graph
+                .workspaces
+                .iter()
+                .find(|w| w.kind == gold_band::dynamic::WorkspaceKind::Main)
+                .unwrap()
+                .checkpoint_commit
+                .is_none()
+        );
+        assert_eq!(
+            app.run_status(task, "run-001").unwrap().status,
+            RunStatus::Paused
+        );
+        std::fs::remove_dir(&barrier_artifact).unwrap();
+        std::fs::remove_file("upgraded").unwrap();
+        let probes = std::fs::read("probes").unwrap();
+        let recovered = app_with_provider(repo.clone(), Box::new(provider.clone()));
+        execution = recovered.run_continue(task, "run-001", None, None);
+        assert_eq!(
+            std::fs::read("probes").unwrap(),
+            probes,
+            "pure failure join must not probe merge capabilities: {execution:?}"
+        );
+        assert!(barrier_artifact.is_file());
+    }
+    if matches!(load, ProbeLoad::IgnoredFileCollision) {
+        assert_eq!(
+            std::fs::read_to_string(repo.join("settings.local")).unwrap(),
+            "private settings",
+            "delivery overwrote an ignored user file: {execution:?}"
+        );
+        assert_eq!(fixture_git(&repo, &["rev-parse", "HEAD"]), fork);
+        assert!(!repo.join("step-0.txt").exists(), "no partial fast-forward");
+        assert_eq!(
+            provider.state.0.lock().unwrap().2.len(),
+            width,
+            "no successor on refusal"
+        );
+        assert_eq!(
+            app.run_status(task, "run-001").unwrap().status,
+            RunStatus::Paused
+        );
+        assert!(
+            std::fs::read_to_string(app.paths.run_events_file(task, "run-001"))
+                .unwrap()
+                .contains("parallel.integration-blocked")
+        );
+        std::fs::remove_file(repo.join("settings.local")).unwrap();
+        let recovered = app_with_provider(repo.clone(), Box::new(provider.clone()));
+        execution = recovered.run_continue(task, "run-001", None, None);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("settings.local")).unwrap(),
+            "branch settings"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("unrelated.local")).unwrap(),
+            "unrelated settings"
+        );
+    }
+    if matches!(load, ProbeLoad::MergeCapability) {
+        let graph =
+            app.paths
+                .dynamic_graph_file(task, "run-001", "round-001", "group", "attempt-001");
+        assert!(
+            provider.state.0.lock().unwrap().2.is_empty(),
+            "unsupported Git dispatched workers: {execution:?}"
+        );
+        assert!(!graph.exists(), "unsupported Git persisted a branch graph");
+        assert!(!app.paths.run_file(task, "run-002").exists());
+        assert_eq!(
+            app.run_status(task, "run-001").unwrap().status,
+            RunStatus::Paused
+        );
+        assert!(
+            std::fs::read_to_string(app.paths.run_events_file(task, "run-001"))
+                .unwrap()
+                .contains("parallel.merge-unavailable")
+        );
+        std::fs::File::create_new("upgraded").unwrap();
+        let recovered = app_with_provider(repo.clone(), Box::new(provider.clone()));
+        execution = recovered.run_continue(task, "run-001", None, None);
+    }
+    if matches!(
+        load,
+        ProbeLoad::ReadOnlyAdvanceHead | ProbeLoad::ReadOnlyDirty | ProbeLoad::ReadOnlyMerge
+    ) {
         assert_eq!(fixture_git(&repo, &["branch", "--show-current"]), "source");
-        assert_eq!(fixture_git(&repo, &["rev-parse", "HEAD^"]), fork);
+        assert_eq!(
+            fixture_git(
+                &repo,
+                &[
+                    "rev-parse",
+                    if matches!(load, ProbeLoad::ReadOnlyAdvanceHead) {
+                        "HEAD^"
+                    } else {
+                        "HEAD"
+                    }
+                ]
+            ),
+            fork
+        );
         assert_eq!(
             app.run_status(task, "run-001").unwrap().status,
             RunStatus::Paused,
-            "read-only join must not deliver on an advanced source: {execution:?}"
+            "read-only join must refuse a changed checkout: {execution:?}"
         );
         assert!(
             std::fs::read_to_string(app.paths.run_events_file(task, "run-001"))
@@ -1337,7 +1540,19 @@ fn run_group_fixture(
             ["step-0", "step-1"],
             "both branches must finish without starting report"
         );
-        fixture_git(&repo, &["reset", "--keep", &fork]);
+        match load {
+            ProbeLoad::ReadOnlyDirty => {
+                assert_eq!(
+                    std::fs::read_to_string(repo.join("local.txt")).unwrap(),
+                    "keep me"
+                );
+                std::fs::remove_file(repo.join("local.txt")).unwrap();
+            }
+            ProbeLoad::ReadOnlyMerge => std::fs::remove_file(repo.join(".git/MERGE_HEAD")).unwrap(),
+            _ => {
+                fixture_git(&repo, &["reset", "--keep", &fork]);
+            }
+        }
         let recovered = app_with_provider(repo.clone(), Box::new(provider.clone()));
         execution = recovered.run_continue(task, "run-001", None, None);
     }
@@ -1443,8 +1658,18 @@ fn run_group_fixture(
                 "one stopped branch cannot cancel siblings or start report"
             );
         }
+        let post_delivery_edit = repo.join("user-after-join.txt");
+        if matches!(load, ProbeLoad::StopAfterJoin) {
+            std::fs::write(&post_delivery_edit, "preserve after delivery").unwrap();
+        }
         let recovered = app_with_provider(repo.clone(), Box::new(provider.clone()));
         execution = recovered.run_continue(task, "run-001", None, None);
+        if matches!(load, ProbeLoad::StopAfterJoin) {
+            assert_eq!(
+                std::fs::read_to_string(post_delivery_edit).unwrap(),
+                "preserve after delivery"
+            );
+        }
     }
     let elapsed = start.elapsed().as_millis();
     let run: RunState = gold_band::storage::read_json(&app.paths.run_file(task, "run-001"))
@@ -1553,6 +1778,82 @@ fn static_parallel_group_read_only_refuses_advanced_head_then_resumes() {
 }
 
 #[test]
+fn static_parallel_group_read_only_refuses_dirty_checkout_then_resumes() {
+    static_group_fixture(false, false, 1, ProbeLoad::ReadOnlyDirty);
+}
+
+#[test]
+fn static_parallel_group_read_only_refuses_in_progress_merge_then_resumes() {
+    static_group_fixture(false, false, 1, ProbeLoad::ReadOnlyMerge);
+}
+
+// Windows desktop acceptance: intercept only version/short help in a child process;
+// all repository operations still use real Git and temporary worktrees.
+#[cfg(windows)]
+#[test]
+fn static_parallel_group_probes_actual_merge_capability_before_dispatch() {
+    with_merge_capability_fixture(
+        "static_parallel_group_probes_actual_merge_capability_before_dispatch",
+        || {
+            static_group_fixture(false, false, 1, ProbeLoad::MergeCapability);
+        },
+    );
+}
+#[cfg(windows)]
+#[test]
+fn static_parallel_group_recovers_failed_barrier_without_merge_capability() {
+    with_merge_capability_fixture(
+        "static_parallel_group_recovers_failed_barrier_without_merge_capability",
+        || {
+            std::fs::File::create_new("upgraded").unwrap();
+            static_group_fixture(true, false, 1, ProbeLoad::FailedJoinRecovery);
+        },
+    );
+}
+#[cfg(windows)]
+fn with_merge_capability_fixture(test_name: &str, run: impl FnOnce()) {
+    const CHILD: &str = "GB_FIXTURE_MERGE_CAPABILITY_CHILD";
+    const PREFIX: &str = "gb-merge-capability-";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(
+            std::env::current_dir()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(PREFIX)
+        );
+        run();
+        return;
+    }
+    let temp = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+    let real_git = gold_band::process::find_executable_in_path("git").unwrap();
+    let mut paths = vec![temp.path().to_path_buf()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    std::fs::write(temp.path().join("git.cmd"), concat!(
+        "@echo off\r\n",
+        "if \"%~1\"==\"--version\" (echo git version 2.36.0 & exit /b 0)\r\n",
+        "if not \"%~1 %~2 %~3\"==\"--no-pager merge-tree -h\" goto real\r\n",
+        "echo probe>>\"%~dp0probes\"\r\n",
+        "if exist \"%~dp0upgraded\" (echo     --write-tree     do a real merge & exit /b 129)\r\n",
+        "echo usage: git merge-tree base branch1 branch2 1>&2\r\nexit /b 129\r\n",
+        ":real\r\n\"%GB_FIXTURE_REAL_GIT%\" %*\r\nexit /b %errorlevel%\r\n",
+    )).unwrap();
+    let result = gold_band::process::background_command(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("GB_FIXTURE_REAL_GIT", real_git)
+        .current_dir(temp.path())
+        .env(CHILD, "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", temp.path().join("no-global-config"))
+        .env_remove("GOLD_BAND_HOME")
+        .status()
+        .unwrap();
+    assert!(result.success(), "capability fixture failed: {result}");
+}
+
+#[test]
 fn static_parallel_group_read_only_reports_once_at_fork() {
     static_group_fixture(false, false, 1, ProbeLoad::ReadOnly);
 }
@@ -1570,6 +1871,10 @@ fn static_parallel_group_refuses_detachment_of_branch_target_then_resumes() {
     static_group_fixture(false, false, 1, ProbeLoad::DetachBranch);
 }
 
+#[test]
+fn static_parallel_group_refuses_ignored_file_collision_then_resumes_with_unrelated_ignored_file() {
+    static_group_fixture(false, false, 1, ProbeLoad::IgnoredFileCollision);
+}
 #[test]
 fn static_parallel_group_requires_clean_source_without_touching_local_edits() {
     static_group_fixture(false, false, 1, ProbeLoad::DirtySource);

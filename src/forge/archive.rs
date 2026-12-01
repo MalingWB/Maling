@@ -159,6 +159,111 @@ pub(crate) struct ForgeDraft {
     pub settled_turns: BTreeSet<String>,
 }
 
+impl ForgeDraft {
+    pub fn publication_checkpoint(
+        spec: ForgeSpec,
+        base: Option<Self>,
+        workflow_id: String,
+        binding: TemplateBinding,
+    ) -> Self {
+        let (mut targets, settled_turns) = base
+            .map(|d| (d.targets, d.settled_turns))
+            .unwrap_or_default();
+        let members: BTreeSet<_> = spec.workflows.iter().map(|w| w.id.as_str()).collect();
+        targets.retain(|id, _| members.contains(id.as_str()));
+        targets.insert(workflow_id, binding);
+        Self {
+            spec,
+            targets,
+            settled_turns,
+        }
+    }
+}
+
+/// At most one in-flight *creation* per task. Only this member and the approved
+/// bounded proposal are needed: prior bindings and settled turns stay in spec.json.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FirstPublication {
+    pub task_uuid: String,
+    pub request: String,
+    /// Digest of the actual on-disk input (which may differ from the submitted proposal).
+    pub reopened_request: Option<String>,
+    pub workflow_id: String,
+    pub spec: ForgeSpec,
+    pub binding: TemplateBinding,
+    pub template: crate::app::WorkflowTemplate,
+    /// Result of earlier committed members: IDs, counts and pinned trial, never a Spec.
+    pub completed: crate::app::forge_service::ForgeCompileSaved,
+    #[serde(skip)]
+    pub installing: bool,
+}
+
+impl FirstPublication {
+    pub fn path(dir: &Utf8Path) -> camino::Utf8PathBuf {
+        dir.join(FORGE_DIR_NAME).join("first-publication.json")
+    }
+
+    pub fn installing_path(dir: &Utf8Path) -> camino::Utf8PathBuf {
+        Self::path(dir).with_extension("installing")
+    }
+
+    pub fn load(dir: &Utf8Path) -> anyhow::Result<Option<Self>> {
+        for (path, installing) in [(Self::installing_path(dir), true), (Self::path(dir), false)] {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let mut receipt: Self = serde_json::from_slice(&bytes)?;
+                    receipt.installing = installing;
+                    return Ok(Some(receipt));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn begin_install(dir: &Utf8Path) -> std::io::Result<()> {
+        std::fs::rename(Self::path(dir), Self::installing_path(dir))
+    }
+
+    pub fn install_aborted(dir: &Utf8Path) -> std::io::Result<()> {
+        std::fs::rename(Self::installing_path(dir), Self::path(dir))
+    }
+
+    pub fn stage(&self, dir: &Utf8Path) -> anyhow::Result<()> {
+        crate::storage::write_json(&Self::path(dir), self)
+    }
+
+    pub fn clear(dir: &Utf8Path, installing: bool) -> std::io::Result<()> {
+        let path = if installing {
+            Self::installing_path(dir)
+        } else {
+            Self::path(dir)
+        };
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub fn checkpoint_committed(dir: &Utf8Path) {
+        // A successful checkpoint is authoritative even if cleanup is interrupted.
+        if let Err(error) = Self::clear(dir, true) {
+            tracing::warn!(%dir, %error, "could not remove completed Forge publication receipt");
+        }
+    }
+
+    pub fn digest(spec: &ForgeSpec, copy: Option<(&str, &str)>) -> anyhow::Result<String> {
+        // Save As reads the archived proposal, not client-supplied authoring fields.
+        // Both commands compare revision separately before consuming this digest.
+        let bytes = match copy {
+            Some((id, name)) => serde_json::to_vec(&(id, name.trim()))?,
+            None => serde_json::to_vec(spec)?,
+        };
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+}
+
 pub fn spec_archive_path(task_dir: &Utf8Path) -> camino::Utf8PathBuf {
     task_dir.join(FORGE_DIR_NAME).join(SPEC_ARCHIVE_FILE)
 }
@@ -218,10 +323,30 @@ pub(crate) fn load_draft(task_dir: &Utf8Path) -> Result<Option<ForgeDraft>, Forg
 }
 
 pub(crate) fn checkpoint(task_dir: &Utf8Path, draft: &mut ForgeDraft) -> Result<(), ForgeError> {
-    checkpoint_checked(task_dir, draft, |_| Ok(()))
+    replace_checkpoint(task_dir, draft, |_| Ok(()))
 }
 
 pub(crate) fn checkpoint_checked(
+    task_dir: &Utf8Path,
+    draft: &mut ForgeDraft,
+    validate: impl FnOnce(&ForgeSpec) -> Result<(), ForgeError>,
+) -> Result<(), ForgeError> {
+    // Do not let an intervening save/turn invalidate the base of a publication
+    // that still needs its binding checkpoint. Completed receipts are harmless.
+    if let Some(pending) =
+        FirstPublication::load(task_dir).map_err(|e| ForgeError::InvalidSpec {
+            detail: e.to_string(),
+        })?
+        && pending.spec.revision >= draft.spec.revision
+    {
+        return Err(ForgeError::TargetUnavailable {
+            workflow: pending.workflow_id,
+        });
+    }
+    replace_checkpoint(task_dir, draft, validate)
+}
+
+fn replace_checkpoint(
     task_dir: &Utf8Path,
     draft: &mut ForgeDraft,
     validate: impl FnOnce(&ForgeSpec) -> Result<(), ForgeError>,

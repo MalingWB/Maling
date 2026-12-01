@@ -204,28 +204,32 @@ export function subscribeForgeTurnSettled(listener: Parameters<NonNullable<Runti
   return getRuntimeApi().subscribeForgeTurnSettled?.(listener) ?? Promise.resolve(() => {});
 }
 
-export function forgeGetSpec(projectId: string, taskId: string) {
-  return getRuntimeApi().forgeGetSpec(projectId, taskId);
+export function forgeGetSpec(projectId: string, taskId: string, taskUuid: string) {
+  return getRuntimeApi().forgeGetSpec(projectId, taskId, taskUuid);
 }
 
 export function forgeSaveSpec(projectId: string, taskId: string, spec: Parameters<ReturnType<typeof getRuntimeApi>['forgeSaveSpec']>[2], taskUuid: string) {
   return getRuntimeApi().forgeSaveSpec(projectId, taskId, spec, taskUuid);
 }
 
-export function forgeCompile(projectId: string, spec: Parameters<RuntimeApi['forgeCompile']>[1], taskId?: string | null, repairAttempt?: number, copy?: Parameters<RuntimeApi['forgeCompile']>[4]) {
-  return getRuntimeApi().forgeCompile(projectId, spec, taskId, repairAttempt, copy);
+export function forgeCompile(projectId: string, spec: Parameters<RuntimeApi['forgeCompile']>[1], task?: Parameters<RuntimeApi['forgeCompile']>[2], repairAttempt?: number, copy?: Parameters<RuntimeApi['forgeCompile']>[4]) {
+  return getRuntimeApi().forgeCompile(projectId, spec, task, repairAttempt, copy);
 }
 
 export function forgeFromWorkflow(templateId: string) {
   return getRuntimeApi().forgeFromWorkflow(templateId);
 }
 
+export function forgeLaunchTrial(projectId: string, taskId: string, taskUuid: string) {
+  return getRuntimeApi().forgeLaunchTrial(projectId, taskId, taskUuid);
+}
+
 export function forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string) {
   return getRuntimeApi().forgeStartTrial(projectId, templateId, revision, intent);
 }
 
-export function forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: Parameters<RuntimeApi['forgeSetStageFailure']>[3]) {
-  return getRuntimeApi().forgeSetStageFailure(projectId, taskId, stageId, onFailure);
+export function forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: Parameters<RuntimeApi['forgeSetStageFailure']>[3], taskUuid: string, expected: Parameters<RuntimeApi['forgeSetStageFailure']>[5]) {
+  return getRuntimeApi().forgeSetStageFailure(projectId, taskId, stageId, onFailure, taskUuid, expected);
 }
 
 export function saveWorkflowTemplate(name: string, workflow: Parameters<ReturnType<typeof getRuntimeApi>['saveWorkflowTemplate']>[1], modelBindings?: Parameters<ReturnType<typeof getRuntimeApi>['saveWorkflowTemplate']>[2]) {
@@ -1212,6 +1216,10 @@ export function checkMcpServerHealth(id: string) {
 
 export function listMcpTools(id: string) {
   return getRuntimeApi().listMcpTools(id);
+}
+
+export function listGlobalSkills() {
+  return getRuntimeApi().listGlobalSkills();
 }
 
 export function listSkills() {

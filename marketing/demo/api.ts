@@ -181,6 +181,7 @@ export function createDemoApi(storage?: Pick<Storage, 'getItem' | 'setItem'>): R
     async getConversationWorkspaces() { return [{ projectId: 'default', workspacePath: '/default', name: 'MALING' }]; },
     // The curated demo contains ordinary conversations, not generated workflows.
     async getGenerationHistoryPage() { return { tasks: [], nextCursor: null, errors: [] }; },
+    async listGlobalSkills() { return [skill().meta]; },
     async listSkills() { return { global: [skill().meta], project: [] }; },
     async listProjectSkills() { return []; },
     async readSkill(name) {

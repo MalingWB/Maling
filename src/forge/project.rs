@@ -74,17 +74,61 @@ fn role_from_profile(profile: Option<&str>) -> StageRole {
     }
 }
 
+const PATH_EQUALS_SEPARATOR: &str = " == ";
+
 /// JsonConditionDsl → Spec 的表达式文本。
-fn condition_text(condition: &JsonConditionDsl) -> Option<String> {
+fn condition_text(condition: &JsonConditionDsl) -> String {
     match condition {
-        JsonConditionDsl::Expression { expression } => Some(expression.clone()),
-        JsonConditionDsl::PathEquals { path, equals } => Some(format!(
-            "{} == {}",
-            path,
-            serde_json::to_string(equals).ok()?
-        )),
+        JsonConditionDsl::Expression { expression } => expression.clone(),
+        JsonConditionDsl::PathEquals { path, equals } => {
+            format!("{path}{PATH_EQUALS_SEPARATOR}{equals}")
+        }
     }
-    .filter(|text| !text.trim().is_empty())
+}
+
+/// The display text of PathEquals is not necessarily a valid or equivalent expression.
+/// Keep its typed predicate when unchanged; the DSL validator checks any revised output.
+/// A missing predicate can only be inherited with the original output contract intact.
+pub(super) fn retained_json_worker<'a>(
+    source: Option<&'a WorkflowDsl>,
+    stage: &ForgeStage,
+) -> Option<&'a crate::dsl::WorkerNode> {
+    if stage.output_kind != StageOutputKind::Json
+        || stage.manual_check
+        || stage.on_failure == OnFailure::ManualCheck
+    {
+        return None;
+    }
+    let id = stage.id.as_deref()?;
+    let NodeDsl::Worker(worker) = source?.nodes.iter().find(|n| n.id() == id)? else {
+        return None;
+    };
+    let output = worker.output.as_ref()?;
+    let unchanged = match (
+        &worker.success_condition,
+        stage.success_condition.as_deref(),
+    ) {
+        (None, None) => {
+            output
+                .schema
+                .as_ref()
+                .is_some_and(crate::dsl::simple_schema_constrains_output)
+                && stage.artifact.as_deref() == Some(output.artifact.as_str())
+                && stage.schema_hint == output.schema
+        }
+        (Some(JsonConditionDsl::Expression { expression }), Some(text)) => expression == text,
+        // Match the known path literally; operators inside keys or arbitrary JSON values
+        // are not expression syntax. Like the authoring etag, ignore JSON object key order.
+        (Some(JsonConditionDsl::PathEquals { path, equals }), Some(text)) => {
+            text.strip_prefix(path.as_str())
+                .and_then(|rest| rest.strip_prefix(PATH_EQUALS_SEPARATOR))
+                .and_then(|rhs| serde_json::from_str::<serde_json::Value>(rhs).ok())
+                .as_ref()
+                == Some(equals)
+        }
+        _ => false,
+    };
+    unchanged.then_some(worker)
 }
 
 /// onFailure 还原：failure 出边目标决定策略。指向 `$new-round` / `$end` 的照边还原（带上
@@ -155,7 +199,7 @@ fn stage_from_worker(
             StageOutputKind::Json,
             Some(output.artifact.clone()),
             output.schema.clone(),
-            worker.success_condition.as_ref().and_then(condition_text),
+            worker.success_condition.as_ref().map(condition_text),
         )
     } else {
         // 无 output 契约的节点（markdown 语义）。
@@ -411,13 +455,7 @@ pub fn write_back(
                 profile: compiled.profile.clone(),
                 goal: compiled.goal.clone(),
                 output: compiled.output.clone(),
-                success_condition: if compiled.success_condition.as_ref().and_then(condition_text)
-                    == existing.success_condition.as_ref().and_then(condition_text)
-                {
-                    existing.success_condition.clone()
-                } else {
-                    compiled.success_condition.clone()
-                },
+                success_condition: compiled.success_condition.clone(),
                 permission_mode: existing.permission_mode.clone(),
                 auto_accept: existing.auto_accept,
                 config_options: existing.config_options.clone(),

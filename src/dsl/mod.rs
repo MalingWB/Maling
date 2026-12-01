@@ -154,6 +154,31 @@ pub fn parse_success_expression_path(expression: &str) -> Result<Vec<JsonPathSeg
     parse_json_path(left)
 }
 
+/// Type names understood by the simplified output matcher; unknown names are wildcards.
+pub(crate) fn simple_type_check(type_name: &str) -> Option<fn(&serde_json::Value) -> bool> {
+    use serde_json::Value;
+    Some(match type_name.trim().to_ascii_lowercase().as_str() {
+        "string" => Value::is_string,
+        "number" => Value::is_number,
+        "integer" => |v| v.is_i64() || v.is_u64(),
+        "boolean" | "bool" => Value::is_boolean,
+        "object" => Value::is_object,
+        "array" => Value::is_array,
+        "null" => Value::is_null,
+        _ => return None,
+    })
+}
+
+/// Even an empty object/array shape requires that container type at runtime. A scalar
+/// literal or an unknown type name, on the other hand, never rejects a JSON value.
+pub(crate) fn simple_schema_constrains_output(schema: &serde_json::Value) -> bool {
+    match schema {
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => true,
+        serde_json::Value::String(name) => simple_type_check(name).is_some(),
+        _ => false,
+    }
+}
+
 pub fn simple_schema_contains_path(schema: &serde_json::Value, path: &[JsonPathSegment]) -> bool {
     let mut cursor = schema;
     for segment in path {

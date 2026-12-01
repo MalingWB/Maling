@@ -3532,6 +3532,7 @@ export interface InstalledPluginVm {
 }
 
 export interface ForgeSessionCreatedVm {
+  taskUuid: string;
   projectId: string;
   taskId: string;
   title?: string | null;

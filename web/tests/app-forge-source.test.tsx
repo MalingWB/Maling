@@ -61,7 +61,7 @@ async function mount() {
 it.each(['draft', 'direct', 'unavailable'] as const)('hands off mixed Role/Skill/Plugin through real Context Management (%s)', async (branch) => {
   const fixture = forgeMaterialFixture(branch === 'direct');
   vi.spyOn(browserApi, 'getProfiles').mockImplementation(fixture.getProfiles);
-  vi.spyOn(browserApi, 'listSkills').mockImplementation(fixture.listSkills);
+  vi.spyOn(browserApi, 'listGlobalSkills').mockImplementation(fixture.listGlobalSkills);
   vi.spyOn(browserApi, 'listInstalledPlugins').mockImplementation(fixture.listInstalledPlugins);
   const mode = vi.spyOn(browserApi, 'getConversationRunMode').mockImplementation(fixture.getConversationRunMode);
   if (branch === 'unavailable') mode.mockRejectedValue({ code: 'app.unexpected', params: {} });

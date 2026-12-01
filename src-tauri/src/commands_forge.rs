@@ -30,6 +30,7 @@ pub struct ForgeCreateSessionInputVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeSessionCreatedVm {
+    pub task_uuid: String,
     pub project_id: String,
     pub task_id: String,
     pub title: Option<String>,
@@ -47,6 +48,7 @@ pub const FORGE_TURN_SETTLED_EVENT: &str = "gold-band://forge-turn-settled";
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeTurnSettledEventVm {
+    pub task_uuid: String,
     pub project_id: String,
     pub prompt_id: Option<String>,
     pub task_id: String,
@@ -142,6 +144,11 @@ pub async fn forge_create_session(
             .map_err(command_error)?;
         Ok(ForgeSessionCreatedVm {
             project_id,
+            task_uuid: summary.task.uuid.ok_or_else(|| {
+                command_error(
+                    gold_band::app::forge_service::ForgeTaskAccessError::InvalidLocator.into(),
+                )
+            })?,
             task_id: summary.task.id,
             title: summary.task.title,
         })
@@ -155,11 +162,13 @@ pub async fn forge_get_spec(
     state: State<'_, DesktopState>,
     project_id: String,
     task_id: String,
+    task_uuid: String,
 ) -> CommandResult<Option<ForgeSpec>> {
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
         let (app, _project_id) = project_scoped_app(&context, &project_id)?;
-        app.forge_spec(&task_id).map_err(command_error)
+        app.forge_spec_for_instance(&task_id, &task_uuid)
+            .map_err(command_error)
     })
     .await
 }
@@ -200,22 +209,23 @@ pub async fn forge_compile(
     project_id: String,
     spec: ForgeSpec,
     task_id: Option<String>,
+    task_uuid: Option<String>,
     repair_attempt: u32,
     copy: Option<ForgeCopyTarget>,
 ) -> CommandResult<ForgeCompileOutcomeVm> {
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
         let (app, _resolved_project_id) = project_scoped_app(&context, &project_id)?;
-        let result = match (copy, task_id.as_deref()) {
-            (Some(copy), Some(task_id)) => app.forge_compile_as_copy(
+        let result = match (task_id.as_deref(), task_uuid.as_deref(), copy.as_ref()) {
+            (Some(id), Some(uuid), copy) => app.forge_compile_for_instance(
                 &spec,
-                task_id,
-                &copy.workflow_id,
-                &copy.name,
+                id,
+                uuid,
                 repair_attempt,
+                copy.map(|c| (c.workflow_id.as_str(), c.name.as_str())),
             ),
-            (Some(_), None) => Err(anyhow::anyhow!("save as requires a task")),
-            (None, task_id) => app.forge_compile(&spec, task_id, repair_attempt),
+            (None, None, None) => app.forge_compile(&spec, None, repair_attempt),
+            _ => Err(gold_band::app::forge_service::ForgeTaskAccessError::InvalidLocator.into()),
         };
         match result.map_err(command_error)? {
             gold_band::app::forge_service::ForgeCompileOutcome::Saved(saved) => {
@@ -511,6 +521,11 @@ pub async fn forge_start_trial(
                 })?;
         Ok(ForgeSessionCreatedVm {
             project_id: resolved_project_id,
+            task_uuid: summary.task.uuid.ok_or_else(|| {
+                command_error(
+                    gold_band::app::forge_service::ForgeTaskAccessError::InvalidLocator.into(),
+                )
+            })?,
             task_id: summary.task.id,
             title: summary.task.title,
         })
@@ -525,14 +540,18 @@ pub async fn forge_set_stage_failure(
     state: State<'_, DesktopState>,
     project_id: String,
     task_id: String,
+    task_uuid: String,
     stage_id: String,
     on_failure: gold_band::forge::OnFailure,
+    expected: gold_band::app::forge_service::ForgeStageFailureBaseline,
 ) -> CommandResult<ForgeSpec> {
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
         let (app, _resolved_project_id) = project_scoped_app(&context, &project_id)?;
-        app.forge_update_stage_failure(&task_id, &stage_id, on_failure)
-            .map_err(command_error)
+        app.forge_update_stage_failure_for_instance(
+            &task_id, &task_uuid, &stage_id, on_failure, &expected,
+        )
+        .map_err(command_error)
     })
     .await
 }

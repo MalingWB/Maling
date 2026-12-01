@@ -497,6 +497,59 @@ impl GitRepositoryService {
         })
     }
 
+    /// Probe the installed binary, including vendor backports. Short help needs no
+    /// revisions, never computes a tree, and --no-pager prevents external pagers.
+    pub(crate) fn require_parallel_merge(&self, cwd: &Utf8Path) -> Result<()> {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let probe = || -> Result<()> {
+            const HELP_LIMIT: u64 = 16 * 1024;
+            let mut command = git_background_command().context("Git executable was not found")?;
+            let (reader, writer) = std::io::pipe()?;
+            command
+                .current_dir(cwd)
+                .args(["--no-pager", "merge-tree", "-h"])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(writer.try_clone()?)
+                .stderr(writer);
+            let mut child = crate::process::ManagedProcessGroup::spawn(&mut command)?;
+            drop(command);
+            let reader = std::thread::spawn(move || {
+                let mut help = Vec::new();
+                reader
+                    .take(HELP_LIMIT + 1)
+                    .read_to_end(&mut help)
+                    .map(|_| help)
+            });
+            let status = child.wait_timeout(std::time::Duration::from_secs(3));
+            drop(child); // Kill on timeout/error, close all writers before joining the reader.
+            let help = reader
+                .join()
+                .map_err(|_| anyhow!("Git help reader failed"))??;
+            let status = status?.context("Git short help timed out")?;
+            ensure!(
+                matches!(status.code(), Some(0 | 129))
+                    && help.len() as u64 <= HELP_LIMIT
+                    && help.split(|b| *b == b'\n').any(|line| line
+                        .split(|b| b.is_ascii_whitespace())
+                        .find(|word| !word.is_empty())
+                        == Some(b"--write-tree")),
+                "Git short help did not advertise merge-tree --write-tree"
+            );
+            Ok(())
+        };
+        probe().map_err(|error| {
+            runtime_error(manual_runtime_error_info(
+                RuntimeErrorDomain::Workspace,
+                "parallel.merge-unavailable",
+                format!("{error:#}"),
+                serde_json::json!({"workspace":cwd,"capability":"merge-tree --write-tree"}),
+            ))
+        })
+    }
+
     pub fn initialize(&self, cwd: &Utf8Path) -> Result<GitCapability> {
         if let Err(capability) = supported_git_version() {
             return Ok(capability);
@@ -636,10 +689,12 @@ impl GitRepositoryService {
     }
 
     pub fn is_clean(&self, cwd: &Utf8Path) -> Result<bool> {
+        // Do not refresh/write the user's index for a read-only precondition.
         // A boolean consumer does not need every path in an untracked directory.
         let output = self.runner.run(
             cwd,
             &[
+                "--no-optional-locks",
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=normal",
@@ -842,12 +897,21 @@ impl GitWorkspaceManager {
                     return Err(changed());
                 }
                 let head = &checkout.commit;
-                if head == target {
+                // Empty results have no delivery commit: validate the live checkout even
+                // when recovering an already composed target. Never modify it to make it fit.
+                if target == base {
+                    if head != base
+                        || !self.repository.is_clean(cwd)?
+                        || self.in_progress_operation(cwd)?.is_some()
+                    {
+                        return Err(changed());
+                    }
                     return Ok(());
                 }
-                // An empty integration has no new commit to prove delivery on a later HEAD.
-                if target == base {
-                    return Err(changed());
+                // A nonempty target in this ref's history proves delivery. Later local
+                // edits or operations must not block acknowledgement or be overwritten.
+                if head == target {
+                    return Ok(());
                 }
                 if self
                     .runner
@@ -860,14 +924,17 @@ impl GitWorkspaceManager {
                     return Err(changed());
                 }
                 self.ensure_no_in_progress_operation(cwd)?;
-                let update = self
-                    .runner
-                    .run(cwd, &["merge", "--ff-only", "--no-autostash", target])?;
-                ensure!(
-                    update.success,
-                    "parallel.integration-blocked: {}",
-                    details(&update)
-                );
+                // Ignored files are not dirty, but Git normally overwrites them when
+                // the incoming tree tracks the same path. Let Git reject just collisions.
+                let update = self.runner.run(cwd, &["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target])?;
+                if !update.success {
+                    return Err(runtime_error(manual_runtime_error_info(
+                        RuntimeErrorDomain::Workspace,
+                        "parallel.integration-blocked",
+                        details(&update),
+                        serde_json::json!({"workspace":cwd,"target":target,"exitCode":update.exit_code}),
+                    )));
+                }
                 Ok(())
             },
         )
@@ -1227,6 +1294,31 @@ impl GitWorkspaceManager {
     }
 
     fn ensure_no_in_progress_operation(&self, workspace: &Utf8Path) -> Result<()> {
+        if let Some(marker) = self.in_progress_operation(workspace)? {
+            bail!("workspace has an in-progress Git operation: {marker}");
+        }
+        Ok(())
+    }
+
+    fn in_progress_operation(&self, workspace: &Utf8Path) -> Result<Option<&'static str>> {
+        // These markers are per-worktree, not in the shared common directory.
+        let git_dir = self
+            .runner
+            .run_raw(workspace, &["rev-parse", "--absolute-git-dir"])?;
+        ensure!(
+            git_dir.status.success(),
+            "could not resolve Git metadata directory"
+        );
+        let git_dir = std::str::from_utf8(&git_dir.stdout)?
+            .strip_suffix('\n')
+            .context("missing Git path terminator")?;
+        #[cfg(windows)]
+        let git_dir = git_dir.strip_suffix('\r').unwrap_or(git_dir);
+        let git_dir = Utf8Path::new(git_dir);
+        ensure!(
+            git_dir.is_absolute(),
+            "expected an absolute Git metadata directory"
+        );
         for marker in [
             "MERGE_HEAD",
             "REBASE_HEAD",
@@ -1234,20 +1326,14 @@ impl GitWorkspaceManager {
             "rebase-apply",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
+            "sequencer",
+            "BISECT_START",
         ] {
-            let marker_path = self
-                .runner
-                .capture(
-                    workspace,
-                    &["rev-parse", "--path-format=absolute", "--git-path", marker],
-                )
-                .map(Utf8PathBuf::from);
-            ensure!(
-                !marker_path.as_ref().is_some_and(|path| path.exists()),
-                "workspace has an in-progress Git operation: {marker}"
-            );
+            if git_dir.join(marker).as_std_path().try_exists()? {
+                return Ok(Some(marker));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1469,11 +1555,16 @@ mod tests {
                 .integrate_checkpoint(&root, Some(&base.reference), &base.commit, &target)
                 .unwrap();
         };
-        replay();
         std::fs::write(root.join("later.txt"), "later work").unwrap();
+        replay();
         let later = manager.checkpoint(&root, "main", None).unwrap().unwrap();
+        std::fs::write(root.join("later.txt"), "uncommitted after delivery").unwrap();
         replay();
         assert_eq!(manager.repository.head(&root).unwrap(), later);
+        assert_eq!(
+            std::fs::read_to_string(root.join("later.txt")).unwrap(),
+            "uncommitted after delivery"
+        );
     }
 
     #[test]

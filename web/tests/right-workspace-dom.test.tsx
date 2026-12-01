@@ -283,7 +283,8 @@ describe('right workspace DOM lifecycle', () => {
     const resolved = createConversationWorkspaceScope({ projectId: 'project-1', taskId: 'task-1', taskUuid: 'task-uuid-1', runId: 'run-1' });
     const preview = {
       kind: 'forge-preview' as const,
-      key: 'forge-preview:project-1:task-1',
+      taskUuid: 'task-uuid-1',
+      key: 'forge-preview:project-1:task-1:task-uuid-1',
       scopeKey: pending.key,
       title: 'Forge preview',
       attention: false,
@@ -306,7 +307,7 @@ describe('right workspace DOM lifecycle', () => {
         root.render(<RightWorkspaceProvider scope={pending} store={store}><PreviewHost /></RightWorkspaceProvider>);
       });
       const before = container.querySelector('output');
-      expect(before?.textContent).toBe('forge-preview:project-1:task-1');
+      expect(before?.textContent).toBe('forge-preview:project-1:task-1:task-uuid-1');
       expect(before?.dataset.previewScope).toBe(pending.key);
 
       await act(async () => {

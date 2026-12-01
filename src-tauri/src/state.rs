@@ -1423,10 +1423,8 @@ impl DesktopState {
     ) -> Result<Option<AcpCommandCatalog>> {
         let project_id = project_id(workspace);
         let key = catalog_key(agent_id.as_str(), &project_id);
-        let policy = self
-            .context()?
-            .config
-            .agents
+        let agents = self.context()?.config.agents;
+        let policy = agents
             .get(agent_id)
             .map(ManagedAgentConfig::skill_directory_policy);
         // The persisted catalog is an ACP-command cache, not the authority for
@@ -1457,7 +1455,7 @@ impl DesktopState {
         }
         let skill_commands = policy
             .as_ref()
-            .map(|policy| scan_native_skill_commands(policy, workspace))
+            .map(|policy| scan_native_skill_commands(policy, workspace, &agents))
             .unwrap_or_default();
         let commands = merge_command_sources(raw_commands.clone(), skill_commands.clone());
         let catalog = AcpCommandCatalog {
@@ -1487,12 +1485,12 @@ impl DesktopState {
         commands: Vec<AcpCommandItem>,
     ) -> Result<AcpCommandCatalog> {
         let acp_commands = commands;
-        let skill_commands = self
-            .context()?
-            .config
-            .agents
+        let agents = self.context()?.config.agents;
+        let skill_commands = agents
             .get(agent_id)
-            .map(|config| scan_native_skill_commands(&config.skill_directory_policy(), workspace))
+            .map(|config| {
+                scan_native_skill_commands(&config.skill_directory_policy(), workspace, &agents)
+            })
             .unwrap_or_default();
         let commands = merge_command_sources(acp_commands.clone(), skill_commands.clone());
         let project_id = project_id(workspace);

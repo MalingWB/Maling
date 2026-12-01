@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReduc
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Check, ChevronDown, FlaskConical, Loader2, Pencil, Square, TriangleAlert } from 'lucide-react';
-import { forgeCompile, forgeGetSpec, forgeSetStageFailure, forgeStartTrial, startRun, subscribeForgeTurnSettled } from '../../api';
+import { forgeCompile, forgeGetSpec, forgeSetStageFailure, forgeStartTrial, forgeLaunchTrial, subscribeForgeTurnSettled } from '../../api';
 import type { ForgeTurnSettledEventVm } from '../../api/client';
 import { GraphView } from '../GraphView';
 import type { GraphVm, WorkflowGraphDirectionPreference } from '../../types';
@@ -140,7 +140,7 @@ function ForgePreviewPanelComponent({
   const loadSpec = useCallback(async (): Promise<ForgeSpecVm | null | undefined> => {
     const generation = ++loadGenerationRef.current;
     try {
-      const next = await forgeGetSpec(resource.projectId, resource.taskId);
+      const next = await forgeGetSpec(resource.projectId, resource.taskId, resource.taskUuid);
       // 迟到的响应不覆盖更新的读取结果。
       if (generation !== loadGenerationRef.current) return undefined;
       if (!acceptSpec(next)) return undefined;
@@ -148,15 +148,24 @@ function ForgePreviewPanelComponent({
       return next;
     } catch (error) {
       if (generation !== loadGenerationRef.current) return undefined;
-      setLoadError(displayAppError(t, error));
+      setLoadError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
       return undefined;
     }
-  }, [resource.projectId, resource.taskId, t, acceptSpec]);
+  }, [resource.projectId, resource.taskId, resource.taskUuid, t, acceptSpec]);
+
+  const onStageConflict = useCallback(async (error: unknown) => {
+    if (!previewMounted.current) return;
+    setActionError(forgeCommandErrorText(t, error) ?? displayAppError(t, error));
+    await loadSpec();
+  }, [loadSpec, t]);
+  const onStageChange = useCallback((next: ForgeSpecVm) => {
+    if (acceptSpec(next)) setActionError(null);
+  }, [acceptSpec]);
 
   const compileSpec = useCallback(
     (target: ForgeSpecVm, repairAttempt: number) =>
-      forgeCompile(resource.projectId, target, resource.taskId, repairAttempt),
-    [resource.projectId, resource.taskId],
+      forgeCompile(resource.projectId, target, { taskId: resource.taskId, taskUuid: resource.taskUuid }, repairAttempt),
+    [resource.projectId, resource.taskId, resource.taskUuid],
   );
 
   // 订阅与回路步骤在挂载后只读最新值,不因回调身份变化重新订阅或重复执行。
@@ -219,7 +228,7 @@ function ForgePreviewPanelComponent({
     let active = true;
     let dispose: (() => void) | null = null;
     void subscribeForgeTurnSettled((event) => {
-      if (!active || event.projectId !== resource.projectId || event.taskId !== resource.taskId) return;
+      if (!active || event.projectId !== resource.projectId || event.taskId !== resource.taskId || event.taskUuid !== resource.taskUuid) return;
       handleTurnSettledRef.current(event);
     }).then(
       (unlisten) => {
@@ -232,10 +241,19 @@ function ForgePreviewPanelComponent({
       active = false;
       dispose?.();
     };
-  }, [resource.projectId, resource.taskId]);
+  }, [resource.projectId, resource.taskId, resource.taskUuid]);
 
   // 回路的两个异步环节(发出修正轮、重新保存)由状态推进触发,结果再交回状态机。
   const repairStepRef = useRef<string | null>(null);
+  const previewMounted = useRef(false);
+  useLayoutEffect(() => {
+    previewMounted.current = true;
+    return () => {
+      previewMounted.current = false;
+      ++loadGenerationRef.current;
+      repairStepRef.current = null;
+    };
+  }, []);
   useEffect(() => {
     if (repair.status !== 'submitting' && repair.status !== 'recompiling') {
       // 离开异步环节后清掉标记:下一次回路可以复用同样的轮次编号。
@@ -324,8 +342,9 @@ function ForgePreviewPanelComponent({
     dispatchRepair({ type: 'reset' });
     try {
       const outcome = copy
-        ? await forgeCompile(resource.projectId, current, resource.taskId, 1, copy)
+        ? await forgeCompile(resource.projectId, current, { taskId: resource.taskId, taskUuid: resource.taskUuid }, 1, copy)
         : await compileSpec(current, 1);
+      if (!previewMounted.current) return;
       if (outcome.status === 'saved') {
         if (copy && (current.workflows?.length ?? 0) > 1) {
           // Only the selected workflow was saved. The batch still needs an explicit save.
@@ -341,6 +360,7 @@ function ForgePreviewPanelComponent({
         dispatchRepair({ type: 'repair-needed', promptId: createAcpPromptId(), prompt: outcome.repairPrompt, errors: outcome.errors });
       }
     } catch (error) {
+      if (!previewMounted.current) return;
       const failure = error as { code?: string; params?: { workflow?: string } } | null;
       if ((failure?.code === 'forge/target-unavailable' || failure?.code === 'forge/role-revision-conflict') && failure.params?.workflow) {
         setCopyTarget(failure.params.workflow);
@@ -363,10 +383,10 @@ function ForgePreviewPanelComponent({
     try {
       const trial = await forgeStartTrial(resource.projectId, review.templateId, review.revision, intent);
       // 创建回执确认了本次用户操作；即使原预览已离开，也要启动原项目中的这个任务。
-      const run = await startRun(trial.projectId, trial.taskId);
+      const run = await forgeLaunchTrial(trial.projectId, trial.taskId, trial.taskUuid);
       if (pendingTrial.current !== request) return;
       setSampleTemplateId(null);
-      onTrialSessionStarted?.({ projectId: trial.projectId, taskId: trial.taskId, runId: run.id });
+      onTrialSessionStarted?.({ projectId: trial.projectId, taskId: trial.taskId, taskUuid: trial.taskUuid, runId: run.id });
     } catch (error) {
       if (pendingTrial.current !== request) return;
       const stale = error as { code?: string; params?: { current?: ForgeTrialInfo } } | null;
@@ -640,7 +660,8 @@ function ForgePreviewPanelComponent({
                       setFocusedStageId(entry.id);
                       onPrefillPrompt?.(t('forge.preview.modifyStagePrompt', { index: entry.ordinal, name: stageTitle(t, entry.stage) }));
                     }}
-                    onSpecChange={acceptSpec}
+                    onSpecChange={onStageChange}
+                    onConflict={onStageConflict}
                   />
                 ))}
               </ol>
@@ -866,6 +887,7 @@ function ForgeStageCard({
   canPrefill,
   onPrefill,
   onSpecChange,
+  onConflict,
 }: {
   domId: string;
   resource: ForgePreviewWorkspaceResource;
@@ -879,6 +901,7 @@ function ForgeStageCard({
   canPrefill: boolean;
   onPrefill: () => void;
   onSpecChange: (spec: ForgeSpecVm) => void;
+  onConflict: (error: unknown) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -960,6 +983,7 @@ function ForgeStageCard({
           editable={editable}
           conversationActive={conversationActive}
           onSpecChange={onSpecChange}
+          onConflict={onConflict}
         />
       </div>
       <Collapsible open={detailsOpen} onOpenChange={setDetailsOpen}>
@@ -1007,6 +1031,7 @@ function FailureStrategyControl({
   editable,
   conversationActive,
   onSpecChange,
+  onConflict,
 }: {
   resource: ForgePreviewWorkspaceResource;
   spec: ForgeSpecVm;
@@ -1014,6 +1039,7 @@ function FailureStrategyControl({
   editable: boolean;
   conversationActive: boolean;
   onSpecChange: (spec: ForgeSpecVm) => void;
+  onConflict: (error: unknown) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const kind = forgeOnFailureKind(entry.stage.onFailure);
@@ -1032,9 +1058,12 @@ function FailureStrategyControl({
     setSaving(true);
     setError(null);
     try {
-      onSpecChange(await forgeSetStageFailure(resource.projectId, resource.taskId, entry.stage.id, value));
+      onSpecChange(await forgeSetStageFailure(resource.projectId, resource.taskId, entry.stage.id, value, resource.taskUuid, {
+        revision: spec.revision ?? 0, onFailure: entry.stage.onFailure, manualCheck: entry.stage.manualCheck,
+      }));
     } catch (failure) {
-      setError(forgeCommandErrorText(t, failure) ?? displayAppError(t, failure));
+      if ((failure as { code?: string } | null)?.code === 'forge/revision-conflict') await onConflict(failure);
+      else setError(forgeCommandErrorText(t, failure) ?? displayAppError(t, failure));
     } finally {
       setSaving(false);
     }

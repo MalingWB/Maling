@@ -207,6 +207,7 @@ export type AcpSessionUpdatedEventVm = AcpSessionUpdatedEventBaseVm & (
 
 /** 铸造会话一轮结束、Spec 增量提取完成后的通知（预览 Tab 与自动修正回路的驱动信号）。 */
 export interface ForgeTurnSettledEventVm {
+  taskUuid: string;
   promptId: string | null;
   projectId: string;
   taskId: string;
@@ -693,18 +694,19 @@ export interface RuntimeApi {
   createConversationRun(input: ConversationCreateInput): Promise<ConversationCreateResultVm>;
   forgeSourceDigest(projectId: string, taskId: string, session?: import('../types').ForgeSourceSessionVm): Promise<ForgeSourceDigestVm>;
   forgeItemsDigest(projectId: string, items: ForgeSourceItemVm[]): Promise<ForgeSourceSummaryVm[]>;
-  forgeGetSpec(projectId: string, taskId: string): Promise<ForgeSpecVm | null>;
+  forgeGetSpec(projectId: string, taskId: string, taskUuid: string): Promise<ForgeSpecVm | null>;
   forgeSaveSpec(projectId: string, taskId: string, spec: ForgeSpecVm, taskUuid: string): Promise<ForgeSpecVm>;
   /** repairAttempt：若未通过校验，将要发出的修正轮次（只影响修正提示词里的轮次编号）。 */
-  forgeCompile(projectId: string, spec: ForgeSpecVm, taskId?: string | null, repairAttempt?: number, copy?: { workflowId: string; name: string }): Promise<ForgeCompileOutcomeVm>;
+  forgeCompile(projectId: string, spec: ForgeSpecVm, task?: { taskId: string; taskUuid: string } | null, repairAttempt?: number, copy?: { workflowId: string; name: string }): Promise<ForgeCompileOutcomeVm>;
   importPluginAsset(input: { projectId: string | null; assetId: string }): Promise<void>;
   forgetWorkBuddySource(projectId: string | null, pluginId: string): Promise<boolean>;
   selectWorkBuddySource(projectId: string | null): Promise<InstalledPluginVm | null>;
   listInstalledPlugins(projectId?: string | null): Promise<InstalledPluginVm[]>;
   forgeFromWorkflow(templateId: string): Promise<ForgeSpecVm>;
+  forgeLaunchTrial(projectId: string, taskId: string, taskUuid: string): Promise<RunSummaryVm>;
   forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string): Promise<ForgeSessionCreatedVm>;
   /** 在预览里直接改某个阶段的失败策略；返回合并后的 Spec，目标无效时以 `forge/unknown-failure-target` 拒绝。 */
-  forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: ForgeOnFailureVm): Promise<ForgeSpecVm>;
+  forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: ForgeOnFailureVm, taskUuid: string, expected: { revision: number; onFailure: ForgeOnFailureVm; manualCheck: boolean }): Promise<ForgeSpecVm>;
   rerunConversationTask(projectId: string, taskId: string): Promise<ConversationRunVm>;
   updateTaskMetadata(projectId: string, taskId: string, taskUuid: string, title: string, description?: string | null): Promise<ConversationTaskRowVm>;
   deleteConversationTask(projectId: string, taskId: string, taskUuid: string): Promise<ConversationSidebarBootstrapVm>;
@@ -802,6 +804,7 @@ export interface RuntimeApi {
   toggleMcpServer(id: string, enabled: boolean): Promise<McpServerVm[]>;
   checkMcpServerHealth(id: string): Promise<import('../types').McpServerHealthResult>;
   listMcpTools(id: string): Promise<import('../types').ToolInfo[]>;
+  listGlobalSkills(): Promise<import('../types').SkillMetaVm[]>;
   listSkills(): Promise<SkillListVm>;
   listProjectSkills(workspacePath: string): Promise<import('../types').SkillMetaVm[]>;
   readSkill(name: string, source: string, workspacePath?: string | null, directoryPath?: string | null): Promise<SkillContentVm>;

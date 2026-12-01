@@ -1138,13 +1138,47 @@ pub(crate) fn prepare_run(
     task_id: &str,
     workflow_override: Option<&Utf8Path>,
 ) -> Result<PreparedRun> {
+    prepare_task_run(app, task_id, workflow_override, None)
+}
+
+/// A trial receipt is captured at creation, before the numeric task ID can be reused.
+/// Keep provider diagnostics outside the admission lock. Validate the same receipt again
+/// under the snapshot admission guard before publishing any run files.
+impl App {
+    pub fn forge_launch_trial(&self, task_id: &str, task_uuid: &str) -> Result<RunState> {
+        let prepared = prepare_task_run(self, task_id, None, Some(task_uuid))?.accept();
+        launch_prepared_run_background(self, task_id, prepared)
+    }
+}
+
+fn prepare_task_run(
+    app: &App,
+    task_id: &str,
+    workflow_override: Option<&Utf8Path>,
+    trial_uuid: Option<&str>,
+) -> Result<PreparedRun> {
     let (workflow, model_bindings) = match workflow_override {
         Some(path) => (
             read_json::<WorkflowDsl>(path)?,
             WorkflowModelBindings::default(),
         ),
         None => {
-            let authoring = app.task_authoring_workflow(task_id)?;
+            let authoring = if let Some(uuid) = trial_uuid {
+                let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
+                let _guard = crate::execution_plan::acquire_dispatch_read(&key)?;
+                let (_, task) = app
+                    .checked_task_locator(task_id)
+                    .map_err(|_| super::ConversationTaskNotFound)?;
+                anyhow::ensure!(
+                    !uuid.trim().is_empty()
+                        && task.uuid.as_deref() == Some(uuid)
+                        && task.origin == Some(crate::runtime::TaskOrigin::ForgeTrial),
+                    super::ConversationTaskNotFound
+                );
+                app.task_authoring_workflow(task_id)?
+            } else {
+                app.task_authoring_workflow(task_id)?
+            };
             let workflow = validate_and_inject(
                 &authoring.workflow,
                 &authoring.model_bindings,
@@ -1154,7 +1188,15 @@ pub(crate) fn prepare_run(
             (workflow, authoring.model_bindings)
         }
     };
-    prepare_run_from_workflow(app, task_id, workflow, None, model_bindings, None)
+    prepare_run_snapshot(
+        app,
+        task_id,
+        workflow,
+        None,
+        model_bindings,
+        None,
+        RunSnapshotScope::Task(trial_uuid),
+    )
 }
 
 pub(crate) fn prepare_run_in_worktree(
@@ -1282,13 +1324,13 @@ fn prepare_run_from_workflow(
         worktree_fork_commit,
         model_bindings,
         auto_config,
-        RunSnapshotScope::Task,
+        RunSnapshotScope::Task(None),
     )
 }
 
 #[derive(PartialEq, Eq)]
-enum RunSnapshotScope {
-    Task,
+enum RunSnapshotScope<'a> {
+    Task(Option<&'a str>),
     Branch(Option<RunWorktreeState>),
 }
 
@@ -1299,9 +1341,12 @@ fn prepare_run_snapshot(
     worktree_fork_commit: Option<String>,
     model_bindings: WorkflowModelBindings,
     auto_config: Option<crate::config::ConversationAutoConfig>,
-    scope: RunSnapshotScope,
+    scope: RunSnapshotScope<'_>,
 ) -> Result<PreparedRun> {
-    let task_uuid = app.task_show(task_id)?.uuid;
+    let task_uuid = match &scope {
+        RunSnapshotScope::Task(Some(uuid)) => Some((*uuid).to_owned()),
+        _ => app.task_show(task_id)?.uuid,
+    };
     let validated = validate_workflow_snapshot(workflow)?;
     if worktree_fork_commit.is_none()
         && crate::dsl::workflow_requires_branch_workspaces(&validated.raw)
@@ -1315,10 +1360,13 @@ fn prepare_run_snapshot(
     let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
     let admission = crate::execution_plan::acquire_dispatch_read(&key)?;
     anyhow::ensure!(
-        app.task_show(task_id)?.uuid == task_uuid,
-        "conversation.task-not-found"
+        app.task_show(task_id)
+            .map_err(|_| super::ConversationTaskNotFound)?
+            .uuid
+            == task_uuid,
+        super::ConversationTaskNotFound
     );
-    if scope == RunSnapshotScope::Task {
+    if matches!(scope, RunSnapshotScope::Task(_)) {
         write_json(
             &app.paths.task_workflow_resolved_file(task_id),
             &validated.raw,

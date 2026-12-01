@@ -9,8 +9,9 @@ pub(super) fn create_graph(
     workflow: &ValidatedWorkflow,
     mut main: WorkspaceState,
 ) -> Result<DynamicGraphState> {
-    ensure_repo_gold_band_root_locally_excluded(ctx.app)?;
     let repository = GitRepositoryService::default();
+    repository.require_parallel_merge(&main.path)?;
+    ensure_repo_gold_band_root_locally_excluded(ctx.app)?;
     if !repository.is_clean(&main.path)? {
         return Err(runtime_error(manual_runtime_error_info(
             RuntimeErrorDomain::Workspace,
@@ -109,6 +110,22 @@ pub(super) fn validate_members(group: &ParallelGroupNode, graph: &DynamicGraphSt
             && graph.groups.is_empty(),
         "static-group membership changed"
     );
+    // Git may have changed on recovery. A failed barrier only records its result;
+    // an already composed target only needs delivery. Neither needs merge-tree.
+    if graph.run.outcome.is_none() {
+        let main = graph
+            .workspaces
+            .iter()
+            .find(|w| w.kind == WorkspaceKind::Main)
+            .context("static group main workspace missing")?;
+        let unfinished = graph
+            .nodes
+            .iter()
+            .any(|n| n.status != DynamicNodeStatus::Completed);
+        if unfinished || (main.checkpoint_commit.is_none() && all_branches_succeeded(graph)) {
+            GitRepositoryService::default().require_parallel_merge(&main.path)?;
+        }
+    }
     for ((branch, node), snapshot) in group
         .branches
         .iter()
@@ -155,11 +172,15 @@ pub(super) fn ensure_workspace(
     })
 }
 
-pub(super) fn join(ctx: &DynamicExecutionContext<'_>, graph: &mut DynamicGraphState) -> Result<()> {
-    let success = graph
+fn all_branches_succeeded(graph: &DynamicGraphState) -> bool {
+    graph
         .nodes
         .iter()
-        .all(|n| n.outcome == Some(NodeOutcome::Success));
+        .all(|n| n.outcome == Some(NodeOutcome::Success))
+}
+
+pub(super) fn join(ctx: &DynamicExecutionContext<'_>, graph: &mut DynamicGraphState) -> Result<()> {
+    let success = all_branches_succeeded(graph);
     if success {
         let owners = graph.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
         with_dynamic_workspace_transition(ctx, graph, &owners, |graph| integrate(ctx, graph))?;

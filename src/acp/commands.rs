@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,8 +7,11 @@ use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{AgentSkillDirectoryPolicy, SKILL_FILE_NAME, SkillSource};
-use crate::skill::{parse_skill_md_public, resolve_agent_skills_dir};
+use crate::config::{
+    AgentSkillDirectoryPolicy, GOLD_BAND_DIR_NAME, ManagedAgentConfig, ManagedAgentId,
+    SKILL_FILE_NAME, SkillSource,
+};
+use crate::skill::{inventory_skill_root, read_inventory_meta};
 use crate::storage::GoldBandPaths;
 
 pub const MAX_COMMANDS_PER_CATALOG: usize = 512;
@@ -79,20 +83,13 @@ pub fn parse_available_commands(update: &Value) -> Option<Vec<AcpCommandItem>> {
     Some(parsed)
 }
 
-pub fn merge_native_skill_commands(
-    policy: &AgentSkillDirectoryPolicy,
-    workspace: &Utf8Path,
-    commands: Vec<AcpCommandItem>,
-) -> Vec<AcpCommandItem> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    merge_native_skill_commands_at_home(policy, workspace, &home, commands)
-}
-
 pub fn scan_native_skill_commands(
     policy: &AgentSkillDirectoryPolicy,
     workspace: &Utf8Path,
+    configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
 ) -> Vec<AcpCommandItem> {
-    merge_native_skill_commands(policy, workspace, Vec::new())
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    merge_native_skill_commands_at_home(policy, workspace, &home, Vec::new(), configured_agents)
 }
 
 pub fn merge_command_sources(
@@ -117,20 +114,43 @@ fn merge_native_skill_commands_at_home(
     workspace: &Utf8Path,
     home: &Path,
     commands: Vec<AcpCommandItem>,
+    configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
 ) -> Vec<AcpCommandItem> {
-    let mut skill_commands = native_skill_roots(policy, workspace.as_std_path(), home)
-        .into_iter()
-        .flat_map(|root| {
-            scan_native_skill_root(
-                &root.path,
-                root.source,
-                &root.agent_source,
-                root.directory_priority,
-                root.root_priority,
-                1,
+    // Enumerate only the receiver's roots. An explicit sync can target an inventory leaf
+    // owned by *another* configured agent, but does not expose that agent's other Skills.
+    let roots = native_skill_roots(policy, workspace.as_std_path(), home);
+    let allowed = |source, base: &Path| -> BTreeSet<PathBuf> {
+        let mut names = BTreeSet::from([GOLD_BAND_DIR_NAME.to_string()]);
+        for cfg in configured_agents.values() {
+            let policy = cfg.skill_directory_policy();
+            if let Some(scope) = policy.for_source(source) {
+                names.extend(scope.read_dir_names.iter().cloned());
+            }
+        }
+        roots
+            .iter()
+            .filter(|r| r.source == source)
+            .map(|r| r.path.clone())
+            .chain(
+                names
+                    .into_iter()
+                    .filter_map(|name| inventory_skill_root(base, &name, source)),
             )
-        })
-        .collect::<Vec<_>>();
+            .collect()
+    };
+    let global = LazyCell::new(|| allowed(SkillSource::Global, home));
+    let project = LazyCell::new(|| allowed(SkillSource::Project, workspace.as_std_path()));
+    let mut skill_commands = Vec::new();
+    for root in &roots {
+        let allows_link = |parent: &Path| {
+            if root.source == SkillSource::Global {
+                global.contains(parent)
+            } else {
+                project.contains(parent)
+            }
+        };
+        scan_native_skill_root(root, &root.path, &allows_link, true, &mut skill_commands);
+    }
     skill_commands.sort_by(native_skill_candidate_order);
     merge_command_sources(
         commands,
@@ -164,7 +184,9 @@ fn native_skill_roots(
             let Some(dir_name) = scope.read_dir_names.get(directory_priority) else {
                 continue;
             };
-            let root = resolve_agent_skills_dir(base, dir_name).into_std_path_buf();
+            let Some(root) = inventory_skill_root(base, dir_name, source) else {
+                continue;
+            };
             if seen.insert(root.clone()) {
                 roots.push(NativeSkillRoot {
                     path: root,
@@ -180,60 +202,71 @@ fn native_skill_roots(
 }
 
 fn scan_native_skill_root(
-    root: &Path,
-    source: SkillSource,
-    agent_source: &str,
-    directory_priority: usize,
-    root_priority: usize,
-    nested_depth: usize,
-) -> Vec<NativeSkillCommandCandidate> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
+    root: &NativeSkillRoot,
+    parent: &Path,
+    allows_link: &impl Fn(&Path) -> bool,
+    allow_namespace: bool,
+    commands: &mut Vec<NativeSkillCommandCandidate>,
+) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
     };
-    let mut commands = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let skill_file = path.join(SKILL_FILE_NAME);
-        if skill_file.is_file() {
-            let Ok(raw) = fs::read_to_string(&skill_file) else {
+        let is_link = is_link_path(&path);
+        let dir = if is_link {
+            let Ok(target) = path.canonicalize() else {
                 continue;
             };
-            let default_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("unknown");
-            let dir_path = path.to_string_lossy();
-            let (meta, _) =
-                parse_skill_md_public(&raw, default_name, source, &dir_path, agent_source);
-            let name = meta.name.trim().trim_start_matches('/').trim();
-            if !name.is_empty() && name.chars().all(is_command_char) {
-                commands.push(NativeSkillCommandCandidate {
-                    command: AcpCommandItem {
-                        name: name.to_string(),
-                        description: meta.description,
-                        input_hint: None,
-                    },
-                    directory_priority,
-                    link_priority: usize::from(is_link_path(&path)),
-                    root_priority,
-                    path_key: path.to_string_lossy().into_owned(),
-                });
+            if !target.parent().is_some_and(allows_link) {
+                continue;
             }
-        } else if nested_depth > 0 {
-            commands.extend(scan_native_skill_root(
-                &path,
-                source,
-                agent_source,
-                directory_priority,
-                root_priority,
-                nested_depth - 1,
-            ));
+            target
+        } else if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            path.clone()
+        } else {
+            continue;
+        };
+        let file = dir.join(SKILL_FILE_NAME);
+        match file.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound && allow_namespace && !is_link =>
+            {
+                scan_native_skill_root(root, &dir, allows_link, false, commands);
+                continue;
+            }
+            _ => continue,
+        }
+        let Some(default_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let dir_path = path.to_string_lossy();
+        let Ok(meta) = read_inventory_meta(
+            &file,
+            default_name,
+            root.source,
+            &dir_path,
+            &root.agent_source,
+            false,
+        ) else {
+            continue;
+        };
+        let name = meta.name.trim().trim_start_matches('/').trim();
+        if !name.is_empty() && name.chars().all(is_command_char) {
+            commands.push(NativeSkillCommandCandidate {
+                command: AcpCommandItem {
+                    name: name.to_owned(),
+                    description: meta.description,
+                    input_hint: None,
+                },
+                directory_priority: root.directory_priority,
+                link_priority: usize::from(is_link),
+                root_priority: root.root_priority,
+                path_key: dir_path.into_owned(),
+            });
         }
     }
-    commands
 }
 
 fn is_link_path(path: &Path) -> bool {
@@ -414,6 +447,7 @@ mod tests {
                 description: "ACP review".to_string(),
                 input_hint: Some("instructions".to_string()),
             }],
+            &Default::default(),
         );
 
         assert_eq!(commands.len(), 3);
@@ -465,8 +499,13 @@ mod tests {
             },
         };
 
-        let commands =
-            merge_native_skill_commands_at_home(&policy, &workspace, home.path(), Vec::new());
+        let commands = merge_native_skill_commands_at_home(
+            &policy,
+            &workspace,
+            home.path(),
+            Vec::new(),
+            &Default::default(),
+        );
         let names = commands
             .iter()
             .map(|command| command.name.as_str())
@@ -510,8 +549,13 @@ mod tests {
         let workspace = camino::Utf8PathBuf::from_path_buf(workspace.path().to_path_buf()).unwrap();
         let policy = shared_skill_policy(".codex", &[".agents"]);
 
-        let commands =
-            merge_native_skill_commands_at_home(&policy, &workspace, home.path(), Vec::new());
+        let commands = merge_native_skill_commands_at_home(
+            &policy,
+            &workspace,
+            home.path(),
+            Vec::new(),
+            &Default::default(),
+        );
 
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].name, "duplicate-skill");
@@ -561,8 +605,13 @@ mod tests {
         let workspace = camino::Utf8PathBuf::from_path_buf(workspace.path().to_path_buf()).unwrap();
         let policy = shared_skill_policy(".claude", &[]);
 
-        let commands =
-            merge_native_skill_commands_at_home(&policy, &workspace, home.path(), Vec::new());
+        let commands = merge_native_skill_commands_at_home(
+            &policy,
+            &workspace,
+            home.path(),
+            Vec::new(),
+            &Default::default(),
+        );
 
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].name, "claude-skill");
@@ -588,8 +637,13 @@ mod tests {
         let workspace = camino::Utf8PathBuf::from_path_buf(workspace.path().to_path_buf()).unwrap();
         let policy = shared_skill_policy(".codex", &[".agents"]);
 
-        let commands =
-            merge_native_skill_commands_at_home(&policy, &workspace, home.path(), Vec::new());
+        let commands = merge_native_skill_commands_at_home(
+            &policy,
+            &workspace,
+            home.path(),
+            Vec::new(),
+            &Default::default(),
+        );
 
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].name, "linked-skill");
@@ -622,13 +676,23 @@ mod tests {
         let workspace = camino::Utf8PathBuf::from_path_buf(workspace.path().to_path_buf()).unwrap();
         let policy = shared_skill_policy(".codex", &[".agents"]);
 
-        let commands =
-            merge_native_skill_commands_at_home(&policy, &workspace, home.path(), Vec::new());
+        let commands = merge_native_skill_commands_at_home(
+            &policy,
+            &workspace,
+            home.path(),
+            Vec::new(),
+            &Default::default(),
+        );
         assert_eq!(commands.len(), 1);
 
         fs::remove_dir_all(skill_dir).unwrap();
-        let commands =
-            merge_native_skill_commands_at_home(&policy, &workspace, home.path(), Vec::new());
+        let commands = merge_native_skill_commands_at_home(
+            &policy,
+            &workspace,
+            home.path(),
+            Vec::new(),
+            &Default::default(),
+        );
         assert!(commands.is_empty());
     }
 }

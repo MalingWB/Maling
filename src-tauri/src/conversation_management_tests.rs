@@ -57,7 +57,13 @@ fn ipc(
             cmd: command.into(),
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
-            url: "http://tauri.localhost".parse().unwrap(),
+            url: if cfg!(any(windows, target_os = "android")) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
             body: tauri::ipc::InvokeBody::Json(args),
             headers: Default::default(),
             invoke_key: tauri::test::INVOKE_KEY.into(),
@@ -269,13 +275,18 @@ fn public_task_management_lifecycle() {
     let compiled = ipc(
         &view,
         "forge_compile",
-        json!({"projectId":pid,"spec":saved,"taskId":forge,"repairAttempt":1}),
+        json!({"projectId":pid,"spec":saved,"taskId":forge,"taskUuid":forge_uuid,"repairAttempt":1}),
     )
     .unwrap();
     assert_eq!(compiled["status"], "saved", "{compiled}");
     let review = &compiled["trial"];
-    let trial = ipc(&view,"forge_start_trial",json!({"projectId":pid,"templateId":review["templateId"],"revision":review["revision"],"intent":"Synthetic trial"})).unwrap()["taskId"].as_str().unwrap().to_owned();
-    let trial_uuid = app.task_show(&trial).unwrap().uuid.unwrap();
+    let created_trial = ipc(&view,"forge_start_trial",json!({"projectId":pid,"templateId":review["templateId"],"revision":review["revision"],"intent":"Synthetic trial"})).unwrap();
+    let trial = created_trial["taskId"].as_str().unwrap().to_owned();
+    let trial_uuid = created_trial["taskUuid"].as_str().unwrap().to_owned();
+    assert_eq!(
+        app.task_show(&trial).unwrap().uuid.as_deref(),
+        Some(trial_uuid.as_str())
+    );
     // Preparing creates a durable running run but never starts a provider. Dropping the
     // unaccepted run rolls it back, leaving a manageable no-run trial conversation.
     {
@@ -468,7 +479,7 @@ fn public_task_management_lifecycle() {
         ipc(
             &reopened,
             "forge_get_spec",
-            json!({"projectId":pid,"taskId":forge})
+            json!({"projectId":pid,"taskId":forge,"taskUuid":next_forge["taskUuid"]})
         )
         .unwrap()
         .is_null()

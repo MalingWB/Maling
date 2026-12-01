@@ -21,9 +21,17 @@ mod stage_identity;
 #[path = "support/forge_review_topology.rs"]
 mod topology;
 
+#[cfg(windows)]
+#[path = "support/forge_first_publication.rs"]
+mod first_publication;
+
 fn fixture() -> (App, TempDir) {
     let temp = tempfile::tempdir().unwrap();
-    let path = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+    (app_over(temp.path()), temp)
+}
+
+fn app_over(root: &std::path::Path) -> App {
+    let path = Utf8PathBuf::from_path_buf(root.to_owned()).unwrap();
     // An unset, test-specific override makes GoldBandPaths use the repository-local temp home.
     // Verify this before App construction; never mutate process environment or a real library.
     let cfg = StoragePathConfig {
@@ -33,10 +41,7 @@ fn fixture() -> (App, TempDir) {
     };
     let paths = GoldBandPaths::new_with_path_config(path.clone(), cfg);
     assert!(paths.user_gold_band_root.starts_with(&path));
-    (
-        App::with_config_and_path_config(path, RuntimeConfig::default(), cfg),
-        temp,
-    )
+    App::with_config_and_path_config(path, RuntimeConfig::default(), cfg)
 }
 
 fn task(app: &App) -> String {
@@ -127,6 +132,231 @@ fn apply_fixture_delta(app: &App, task_id: &str, attempt: &str, delta: serde_jso
     .unwrap()
     .unwrap()
     .spec_updated
+}
+
+fn rendered_failure(spec: &ForgeSpec) -> gold_band::app::forge_service::ForgeStageFailureBaseline {
+    let stage = &spec.workflows[0].stages[0];
+    gold_band::app::forge_service::ForgeStageFailureBaseline {
+        revision: spec.revision,
+        on_failure: stage.on_failure.clone(),
+        manual_check: stage.manual_check,
+    }
+}
+
+#[test]
+fn stage_field_cas_preserves_other_edits_and_refuses_overwriting_reviewed_policy() {
+    let (app, _temp) = fixture();
+    let id = task(&app);
+    let uuid = app.task_show(&id).unwrap().uuid.unwrap();
+    let initial = app
+        .save_forge_spec_for_instance(&id, &uuid, &spec())
+        .unwrap();
+    let stage = initial.workflows[0].stages[0].id.as_deref().unwrap();
+    let seen = rendered_failure(&initial);
+    let path = gold_band::forge::archive::spec_archive_path(&app.paths.task_dir(&id));
+    let edit = |base: &gold_band::app::forge_service::ForgeStageFailureBaseline, next| {
+        app.forge_update_stage_failure_for_instance(&id, &uuid, stage, next, base)
+    };
+    // Changing this same stage's goal doesn't invalidate the rendered failure strategy.
+    let mut updated = initial.clone();
+    updated.workflows[0].stages[0].goal = serde_json::from_value(json!({"input":"Updated goal","output":"Report","boundary":"Local only","acceptance":"Pass"})).unwrap();
+    let changed = app
+        .save_forge_spec_for_instance(&id, &uuid, &updated)
+        .unwrap();
+    let merged = edit(&seen, OnFailure::End).unwrap();
+    assert!(merged.revision > changed.revision);
+    assert_eq!(
+        serde_json::to_value(&merged.workflows[0].stages[0].goal).unwrap()["input"],
+        "Updated goal"
+    );
+    let refuse = |base: &gold_band::app::forge_service::ForgeStageFailureBaseline, actual| {
+        let bytes = std::fs::read(&path).unwrap();
+        let err = edit(base, OnFailure::NewRound).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<ForgeError>(), Some(ForgeError::RevisionConflict { expected, actual: revision }) if *expected == base.revision && *revision == actual)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    };
+    refuse(&seen, merged.revision);
+    // A stage with the same failure route may have acquired a separate manual gate.
+    let seen = rendered_failure(&merged);
+    let mut manual = merged;
+    manual.workflows[0].stages[0].manual_check = true;
+    let current = app
+        .save_forge_spec_for_instance(&id, &uuid, &manual)
+        .unwrap();
+    refuse(&seen, current.revision);
+    assert!(edit(&rendered_failure(&current), OnFailure::NewRound).is_ok());
+}
+
+#[test]
+fn trial_receipt_refuses_replacement_during_launch_preflight_and_before_retry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (app, _temp) = fixture();
+    let review = expect_saved(app.forge_compile(&spec(), None, 1))
+        .trial
+        .unwrap();
+    let original = app
+        .forge_trial(&review.template_id, &review.revision, "Original sample")
+        .unwrap()
+        .task;
+    let (id, uuid) = (original.id, original.uuid.unwrap());
+    let changed = Arc::new(AtomicBool::new(false));
+    let run_app = app
+        .clone_for_background()
+        .with_provider_diagnostics_source(Arc::new({
+            let other = app.clone_for_background();
+            let (id, uuid, changed) = (id.clone(), uuid.clone(), changed.clone());
+            move || {
+                if !changed.swap(true, Ordering::SeqCst) {
+                    other.with_task_deletion_guard(&id, &uuid, |dir| {
+                        std::fs::remove_dir_all(dir)
+                    })??;
+                    let replacement = other
+                        .forge_trial(&review.template_id, &review.revision, "Replacement sample")?
+                        .task;
+                    assert_eq!(replacement.id, id);
+                    assert_ne!(replacement.uuid.as_deref(), Some(uuid.as_str()));
+                }
+                Ok(other
+                    .config
+                    .agents
+                    .keys()
+                    .map(|id| {
+                        (
+                            id.as_str().to_owned(),
+                            gold_band::config::ProviderDiagnosticSnapshot {
+                                config_fingerprint: None,
+                                available: true,
+                                error: None,
+                                checked_at: "2026-11-30T00:00:00Z".into(),
+                                capabilities: None,
+                            },
+                        )
+                    })
+                    .collect())
+            }
+        }));
+    for _ in 0..2 {
+        let error = run_app.forge_launch_trial(&id, &uuid).unwrap_err();
+        assert!(
+            error.is::<gold_band::app::ConversationTaskNotFound>(),
+            "{error:#}"
+        );
+        assert!(changed.load(Ordering::SeqCst));
+        assert!(app.run_list(&id).unwrap().is_empty());
+        assert!(!app.paths.task_workflow_resolved_file(&id).exists());
+    }
+}
+
+#[test]
+fn recycled_task_number_rejects_every_preview_operation_and_late_settlement() {
+    use gold_band::app::{AcpLiveEventContext, AcpTurnOutcome};
+    let (app, _temp) = fixture();
+    let template = expect_saved(app.forge_compile(&spec(), None, 1))
+        .template_ids
+        .remove(0);
+    let (id, old) = source_task(&app, &template);
+    let uuid = app.task_show(&id).unwrap().uuid.unwrap();
+    app.with_task_deletion_guard(&id, &uuid, |dir| std::fs::remove_dir_all(dir))
+        .unwrap()
+        .unwrap();
+    let (replacement, draft) = source_task(&app, &template);
+    let current_uuid = app.task_show(&replacement).unwrap().uuid.unwrap();
+    assert_eq!(id, replacement);
+    assert_ne!(uuid, current_uuid);
+    assert_eq!(old.revision, draft.revision);
+    let path = gold_band::forge::archive::spec_archive_path(&app.paths.task_dir(&id));
+    let before = std::fs::read(&path).unwrap();
+    let templates = serde_json::to_value(app.workflow_templates().unwrap()).unwrap();
+    let profiles = serde_json::to_value(app.profiles().unwrap()).unwrap();
+    let assert_stale =
+        |error: anyhow::Error| assert_eq!(error.to_string(), "forge/invalid-task-locator");
+    let stage = draft.workflows[0].stages[0].id.as_deref().unwrap();
+    assert_stale(app.forge_spec_for_instance(&id, &uuid).unwrap_err());
+    assert_stale(
+        app.save_forge_spec_for_instance(&id, &uuid, &old)
+            .unwrap_err(),
+    );
+    for copy in [None, Some((old.workflows[0].id.as_str(), "Stale copy"))] {
+        assert_stale(
+            app.forge_compile_for_instance(&old, &id, &uuid, 1, copy)
+                .unwrap_err(),
+        );
+    }
+    assert_stale(
+        app.forge_update_stage_failure_for_instance(
+            &id,
+            &uuid,
+            stage,
+            OnFailure::End,
+            &rendered_failure(&old),
+        )
+        .unwrap_err(),
+    );
+    let ctx = AcpLiveEventContext {
+        task_id: id.clone(),
+        task_uuid: Some(uuid),
+        run_id: "run-1".into(),
+        round_id: "round-1".into(),
+        node_id: "node-1".into(),
+        attempt_id: "a1".into(),
+        outer_node_id: None,
+        outer_attempt_id: None,
+    };
+    write_forge_turn(
+        &app,
+        &id,
+        "a1",
+        "```json\n{\"intent\":\"Replacement only\"}\n```",
+    );
+    assert_stale(
+        app.forge_settle_turn_for_instance(&ctx, Some("forge-prompt"), AcpTurnOutcome::Completed)
+            .unwrap_err(),
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        serde_json::to_value(app.workflow_templates().unwrap()).unwrap(),
+        templates
+    );
+    assert_eq!(
+        serde_json::to_value(app.profiles().unwrap()).unwrap(),
+        profiles
+    );
+    let current = AcpLiveEventContext {
+        task_uuid: Some(current_uuid.clone()),
+        ..ctx
+    };
+    assert!(
+        app.forge_settle_turn_for_instance(
+            &current,
+            Some("forge-prompt"),
+            AcpTurnOutcome::Completed
+        )
+        .unwrap()
+        .unwrap()
+        .spec_updated
+    );
+    let merged = app
+        .forge_update_stage_failure_for_instance(
+            &id,
+            &current_uuid,
+            stage,
+            OnFailure::End,
+            &rendered_failure(&draft),
+        )
+        .unwrap();
+    assert_eq!(merged.intent, "Replacement only");
+    assert!(merged.revision > draft.revision);
+    assert!(matches!(
+        app.forge_compile_for_instance(&draft, &id, &current_uuid, 1, None)
+            .unwrap_err()
+            .downcast_ref::<ForgeError>(),
+        Some(ForgeError::RevisionConflict { .. })
+    ));
 }
 
 #[test]

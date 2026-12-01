@@ -1684,13 +1684,13 @@ fn prompt_turn_lifecycle_callback(
             AcpPromptLifecycleEvent::Accepted { .. } => None,
         };
         let locator = AttemptLocator::new(
-            context.task_id,
-            context.run_id,
-            context.round_id,
-            context.node_id,
-            context.attempt_id,
-            context.outer_node_id,
-            context.outer_attempt_id,
+            context.task_id.clone(),
+            context.run_id.clone(),
+            context.round_id.clone(),
+            context.node_id.clone(),
+            context.attempt_id.clone(),
+            context.outer_node_id.clone(),
+            context.outer_attempt_id.clone(),
         );
         // 排队消息的续发不在生命周期处理内部直接调度，而是先记下来：铸造会话要先提取
         // 本轮的 Spec 增量，排队的下一条消息才能带上更新后的基线。
@@ -1709,56 +1709,52 @@ fn prompt_turn_lifecycle_callback(
             // 工作流铸造回路(方案 §3.1 增量生长):Forge 会话每轮完成后提取助手消息中的
             // Spec 增量并合并落存档,然后发出轮次收口通知——预览 Tab 与自动修正回路以它
             // 为驱动信号(存档在通知之前已更新)。普通会话/无围栏轮零副作用。
-            match app.forge_settle_turn(
-                &locator.task_id,
-                &locator.run_id,
-                &locator.round_id,
-                &locator.node_id,
-                &locator.attempt_id,
-                prompt_id.as_deref(),
-                outcome,
-            ) {
-                // 轮次已经结束：无论增量是否应用都收口。增量无法解析时带着原因通知，
-                // 自动修正回路据此停下并说明情况，而不是一直等一个不会到来的信号。
-                Ok(Some(settlement)) => {
-                    if let Some(error) = &settlement.error {
-                        warn!(
-                            code = error.code(),
-                            %error,
-                            task_id = %locator.task_id,
-                            spec_updated = settlement.spec_updated,
-                            "forge settlement requires attention"
+            if let Some(task_uuid) = context.task_uuid.as_deref() {
+                match app.forge_settle_turn_for_instance(&context, prompt_id.as_deref(), outcome) {
+                    // 轮次已经结束：无论增量是否应用都收口。增量无法解析时带着原因通知，
+                    // 自动修正回路据此停下并说明情况，而不是一直等一个不会到来的信号。
+                    Ok(Some(settlement)) => {
+                        if let Some(error) = &settlement.error {
+                            warn!(
+                                code = error.code(),
+                                %error,
+                                task_id = %locator.task_id,
+                                spec_updated = settlement.spec_updated,
+                                "forge settlement requires attention"
+                            );
+                        }
+                        emit_forge_turn_settled(
+                            &app_handle,
+                            &app,
+                            project_id.clone(),
+                            &locator,
+                            task_uuid,
+                            prompt_id,
+                            acp_turn_outcome_label(outcome),
+                            &settlement,
                         );
                     }
-                    emit_forge_turn_settled(
-                        &app_handle,
-                        &app,
-                        project_id.clone(),
-                        &locator,
-                        prompt_id,
-                        acp_turn_outcome_label(outcome),
-                        &settlement,
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    warn!(
-                        %error,
-                        task_id = %locator.task_id,
-                        "forge turn settlement failed"
-                    );
-                    emit_forge_turn_settled(
-                        &app_handle,
-                        &app,
-                        project_id.clone(),
-                        &locator,
-                        prompt_id,
-                        acp_turn_outcome_label(outcome),
-                        &gold_band::app::forge_service::ForgeTurnSettlement {
-                            spec_updated: false,
-                            error: Some(gold_band::forge::ForgeError::TurnUnconfirmed),
-                        },
-                    );
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            task_id = %locator.task_id,
+                            "forge turn settlement failed"
+                        );
+                        emit_forge_turn_settled(
+                            &app_handle,
+                            &app,
+                            project_id.clone(),
+                            &locator,
+                            task_uuid,
+                            prompt_id,
+                            acp_turn_outcome_label(outcome),
+                            &gold_band::app::forge_service::ForgeTurnSettlement {
+                                spec_updated: false,
+                                error: Some(gold_band::forge::ForgeError::TurnUnconfirmed),
+                            },
+                        );
+                    }
                 }
             }
             emit_acp_session_update(
@@ -1795,6 +1791,7 @@ fn emit_forge_turn_settled(
     app: &App,
     project_id: Option<String>,
     locator: &AttemptLocator,
+    task_uuid: &str,
     prompt_id: Option<String>,
     outcome: &'static str,
     settlement: &gold_band::app::forge_service::ForgeTurnSettlement,
@@ -1805,6 +1802,7 @@ fn emit_forge_turn_settled(
             project_id: project_id.unwrap_or_else(|| app.paths.project_id.clone()),
             prompt_id,
             task_id: locator.task_id.clone(),
+            task_uuid: task_uuid.to_owned(),
             run_id: locator.run_id.clone(),
             round_id: locator.round_id.clone(),
             node_id: locator.node_id.clone(),
@@ -3829,6 +3827,26 @@ pub async fn start_run(
     .await?;
     spawn_blocking_command(move || {
         app.run_start_background(&task_id, None)
+            .map(run_summary_vm)
+            .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn forge_launch_trial(
+    app_handle: AppHandle,
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+) -> CommandResult<RunSummaryVm> {
+    let _ = state.record_heartbeat_activity();
+    let app =
+        resolve_runtime_command_app_with_emitters(&app_handle, state.inner(), Some(&project_id))
+            .await?;
+    spawn_blocking_command(move || {
+        app.forge_launch_trial(&task_id, &task_uuid)
             .map(run_summary_vm)
             .map_err(command_error)
     })
@@ -12744,6 +12762,16 @@ pub async fn list_skills(state: State<'_, DesktopState>) -> CommandResult<SkillL
     spawn_blocking_command(move || {
         let app = context.app();
         Ok(skill_list_vm(&app.list_skills().map_err(command_error)?))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_global_skills(state: State<'_, DesktopState>) -> CommandResult<Vec<SkillMetaVm>> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let skills = gold_band::skill::SkillManager::list_global(&context.config.agents);
+        Ok(skills.iter().map(skill_meta_vm).collect())
     })
     .await
 }

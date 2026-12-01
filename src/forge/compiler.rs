@@ -120,7 +120,10 @@ fn generated_node_id_for(workflow: &ForgeWorkflow, index: usize) -> String {
 /// on_failure = manual-check 的 stage，其 outputKind 必须为 markdown/none，
 /// 由 output_contract_for 剥离，不在此报错（宽容策略：语义上人工复核
 /// 取代机器验收，剥离优于拒绝）。
-fn compile_one(workflow: &ForgeWorkflow) -> Result<CompiledWorkflow, ForgeError> {
+fn compile_one(
+    workflow: &ForgeWorkflow,
+    source: Option<&WorkflowDsl>,
+) -> Result<CompiledWorkflow, ForgeError> {
     let id = slug_id(&workflow.name);
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
@@ -175,7 +178,10 @@ fn compile_one(workflow: &ForgeWorkflow) -> Result<CompiledWorkflow, ForgeError>
             builtin_profile_id(&stage.role)
         };
 
-        let (output, success_condition, manual_check) = output_contract_for(stage)?;
+        let (output, success_condition, manual_check) = output_contract_for(
+            stage,
+            crate::forge::project::retained_json_worker(source, stage),
+        )?;
 
         nodes.push(NodeDsl::Worker(WorkerNode {
             id: node_id.clone(),
@@ -266,6 +272,7 @@ fn failure_edge(from: &str, policy: &OnFailure) -> Option<EdgeDsl> {
 ///   的互斥在 validate 阶段由编译入口统一裁决）。
 fn output_contract_for(
     stage: &ForgeStage,
+    retained: Option<&WorkerNode>,
 ) -> Result<(Option<OutputContractDsl>, Option<JsonConditionDsl>, bool), ForgeError> {
     let manual_check_requested = stage.manual_check || stage.on_failure == OnFailure::ManualCheck;
     if manual_check_requested {
@@ -282,14 +289,17 @@ fn output_contract_for(
                 artifact,
                 schema: stage.schema_hint.clone(),
             };
-            let success_condition = stage
-                .success_condition
-                .as_deref()
-                .map(str::trim)
-                .filter(|expression| !expression.is_empty())
-                .map(|expression| JsonConditionDsl::Expression {
-                    expression: expression.to_string(),
-                });
+            let success_condition = match retained {
+                Some(worker) => worker.success_condition.clone(),
+                None => stage
+                    .success_condition
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|expression| !expression.is_empty())
+                    .map(|expression| JsonConditionDsl::Expression {
+                        expression: expression.to_string(),
+                    }),
+            };
             Ok((Some(output), success_condition, false))
         }
         StageOutputKind::Markdown | StageOutputKind::None => Ok((None, None, false)),
@@ -320,11 +330,22 @@ fn slug_id(name: &str) -> String {
 /// 最后 `validate_authoring_workflow`（结构合法性）。返回**全部**结构化
 /// 错误（修正轮按清单一次修复）；[`compile`] 是只取首个错误的快捷方式。
 pub fn compile_reporting_all(spec: &ForgeSpec) -> Result<Vec<CompiledWorkflow>, Vec<ForgeError>> {
-    // 两层问题都收集：Spec 层未收敛不阻止逐工作流编译，DSL 层的问题同轮报出。
-    let mut errors = spec.validate_all();
+    compile_with_verified_sources(spec, &Default::default())
+}
+
+/// Sources are resolved by the application against its server-owned binding and current
+/// authoring etag. A serialized Spec never carries authority to supply raw DSL.
+pub(crate) fn compile_with_verified_sources(
+    spec: &ForgeSpec,
+    sources: &std::collections::HashMap<&str, &WorkflowDsl>,
+) -> Result<Vec<CompiledWorkflow>, Vec<ForgeError>> {
+    let source_for = |w: &ForgeWorkflow| sources.get(w.id.as_str()).copied();
+    let mut errors = spec.validate_all_with_retained_output(|w, s| {
+        crate::forge::project::retained_json_worker(source_for(w), s).is_some()
+    });
     let mut results = Vec::new();
     for workflow in &spec.workflows {
-        let compiled = match compile_one(workflow) {
+        let compiled = match compile_one(workflow, source_for(workflow)) {
             Ok(compiled) => compiled,
             Err(error) => {
                 push_unique(&mut errors, error);

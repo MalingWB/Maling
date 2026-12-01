@@ -635,7 +635,8 @@ describe('right workspace resource model', () => {
     expect(pending.key).not.toBe(resolved.key);
     const preview: RightWorkspaceResource = {
       kind: 'forge-preview',
-      key: 'forge-preview:project-1:task-1',
+      taskUuid: 'task-uuid-1',
+      key: 'forge-preview:project-1:task-1:task-uuid-1',
       scopeKey: pending.key,
       title: '铸造预览',
       attention: false,

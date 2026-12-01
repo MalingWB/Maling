@@ -3786,6 +3786,9 @@ export const browserApi: RuntimeApi = {
   forgeFromWorkflow(_templateId: string) {
     return Promise.reject(new Error('forge is desktop-only'));
   },
+  forgeLaunchTrial() {
+    return Promise.reject(new Error('forge is desktop-only'));
+  },
   forgeStartTrial() {
     return Promise.reject(new Error('forge is desktop-only'));
   },
@@ -4336,6 +4339,7 @@ export const browserApi: RuntimeApi = {
       { name: 'memory_write', description: 'Write shared memory with revision checks.' },
     ]);
   },
+  listGlobalSkills() { return Promise.resolve([]); },
   listSkills() { return Promise.resolve({ global: [], project: [] }); },
   listProjectSkills(_workspacePath: string) { return Promise.resolve([]); },
   readSkill(_name: string, _source: string, _workspacePath?: string | null, _directoryPath?: string | null) { return Promise.resolve({ meta: { assetId: '', name: '', description: '', source: 'global' as const, directoryPath: '', agentSource: '.gold-band', loadWarnings: [], syncedAgentTypes: [] }, body: '' }); },

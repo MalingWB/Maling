@@ -267,18 +267,20 @@ export function ConversationRunPage({
 
   // 铸造预览(方案 §5.2):Forge 会话的 Spec 只读摘要 Tab,task 级 key
   // (Spec 不随 run 变化),重开从存档全量重建。
+  const previewKey = run.taskUuid?.trim() ? `forge-preview:${run.projectId}:${run.taskId}:${run.taskUuid}` : null;
   const handleViewForgePreview = useCallback(() => {
-    if (!workspace.scopeKey) return;
+    if (!workspace.scopeKey || !previewKey || !run.taskUuid) return;
     workspace.openResource({
       kind: 'forge-preview',
-      key: `forge-preview:${run.projectId}:${run.taskId}`,
+      key: previewKey,
+      taskUuid: run.taskUuid,
       scopeKey: workspace.scopeKey,
       title: t('forge.preview.title'),
       attention: false,
       projectId: run.projectId,
       taskId: run.taskId,
     });
-  }, [run.projectId, run.taskId, t, workspace.openResource, workspace.scopeKey]);
+  }, [previewKey, run.projectId, run.taskId, run.taskUuid, t, workspace.openResource, workspace.scopeKey]);
 
   const handleWorkflowNodeOpenSession = useCallback((graphNode: GraphNodeVm) => {
     const leaf = conversationSessionLeafForGraphNode(run.sessionTree, graphNode);
@@ -294,14 +296,12 @@ export function ConversationRunPage({
   // 用户关闭后不强制重开——头部 hammer 常驻可随时再开。
   const forgePreviewAutoOpenedForRef = useRef<string | null>(null);
   useEffect(() => {
-    if (run.origin !== 'forge' || !workspace.scopeKey) return;
-    const taskKey = `${run.projectId}:${run.taskId}`;
+    if (run.origin !== 'forge' || !workspace.scopeKey || !previewKey) return;
+    const taskKey = previewKey;
     if (forgePreviewAutoOpenedForRef.current === taskKey) return;
     forgePreviewAutoOpenedForRef.current = taskKey;
     handleViewForgePreview();
-    // 仅按 task 触发一次;handleViewForgePreview 稳定依 projectId/taskId。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [run.origin, run.projectId, run.taskId, workspace.scopeKey]);
+  }, [handleViewForgePreview, previewKey, run.origin, workspace.scopeKey]);
 
   // The workspace renderer is a registry entry, not a projection of the live
   // run. Keeping its identity stable prevents RightWorkspaceProvider from
@@ -696,7 +696,7 @@ export function ConversationRunPage({
             onRerun={handleRerun}
             onEditWorkflow={handleEditWorkflow}
             onForgeWorkflow={onForgeWorkflow ? () => onForgeWorkflow() : undefined}
-            onOpenForgePreview={run.origin === 'forge' ? handleViewForgePreview : undefined}
+            onOpenForgePreview={run.origin === 'forge' && previewKey ? handleViewForgePreview : undefined}
             onConfigureAuto={readOnly ? undefined : handleConfigureAuto}
             readOnly={readOnly}
             onViewWorkflow={handleViewWorkflow}
@@ -813,7 +813,7 @@ export function ConversationRunPage({
               title: taskTitle,
               onTitleChange,
               resident: readOnly ? undefined : resident,
-              forgePreview: run.origin === 'forge' ? { onOpen: handleViewForgePreview } : undefined,
+              forgePreview: run.origin === 'forge' && previewKey ? { onOpen: handleViewForgePreview } : undefined,
               forgeWorkflow: !run.origin && onForgeWorkflow ? { onOpen: onForgeWorkflow } : undefined,
             } : undefined}
             onForgeFromHere={!run.origin && !readOnly && onForgeWorkflow ? onForgeWorkflow : undefined}

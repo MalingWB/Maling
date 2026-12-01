@@ -792,6 +792,13 @@ impl ForgeSpec {
     /// 全量校验并收集**全部**问题：修正轮按错误清单一次性修复，3 轮预算
     /// 不会被逐个报错耗尽。空列表即通过。
     pub fn validate_all(&self) -> Vec<ForgeError> {
+        self.validate_all_with_retained_output(|_, _| false)
+    }
+
+    pub(super) fn validate_all_with_retained_output(
+        &self,
+        retained: impl Fn(&ForgeWorkflow, &ForgeStage) -> bool,
+    ) -> Vec<ForgeError> {
         let mut errors = Vec::new();
         if self.workflows.is_empty() {
             errors.push(ForgeError::EmptyStages {
@@ -830,6 +837,7 @@ impl ForgeSpec {
                 }
                 if stage.output_kind == StageOutputKind::Json
                     && is_blank(stage.success_condition.as_deref())
+                    && !retained(workflow, stage)
                 {
                     errors.push(ForgeError::MissingSuccessCondition { stage: stage_id });
                 }
