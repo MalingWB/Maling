@@ -20,12 +20,16 @@ describe('agent icon helpers', () => {
     expect(agentIconClass('claude', 'size-4', { compensateWhitespace: true })).not.toContain('scale-');
   });
 
-  it('inverts bundled monochrome icons only in dark mode', () => {
-    expect(agentIconClass('claude', 'size-4')).toContain('dark:invert');
-    expect(agentIconClass(' amp-acp ', 'size-4')).toContain('dark:invert');
-    expect(agentIconClass('pi-acp', 'size-4')).toContain('dark:invert');
-    expect(agentIconClass('agent', 'size-4')).not.toContain('dark:invert');
-    expect(agentIconClass('https://example.com/icon.svg', 'size-4')).not.toContain('dark:invert');
+  it.each(['deepseek-harness', 'claude', ' amp-acp ', 'pi-acp'])('renders %s in black in light mode and white in dark mode', (iconKey) => {
+    const classes = agentIconClass(iconKey, 'size-4').split(' ');
+    expect(classes).toContain('brightness-0');
+    expect(classes).toContain('dark:invert');
+  });
+
+  it.each([DEFAULT_AGENT_ICON_KEY, 'agent', 'https://example.com/icon.svg', 'data:image/png;base64,aWNvbg=='])('preserves the original colors of %s', (iconKey) => {
+    const classes = agentIconClass(iconKey, 'size-4').split(' ');
+    expect(classes).not.toContain('brightness-0');
+    expect(classes).not.toContain('dark:invert');
   });
 
   it('routes the Gold Band icon to the app logo', () => {

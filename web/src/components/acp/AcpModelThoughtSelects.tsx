@@ -18,6 +18,7 @@ import {
   useAcpComposerConfigOverflowTooltip,
 } from '@/components/acp/AcpComposerConfigTrigger';
 import {
+  AcpConfigRadioItem,
   AcpSingleConfigMenu,
   UNSPECIFIED_ACP_CONFIG_VALUE,
 } from '@/components/acp/AcpSingleConfigMenu';
@@ -314,6 +315,7 @@ function AcpModelThoughtSelectsControl({
           items={models.map((model) => ({
             value: model.id,
             name: model.name,
+            groupName: model.groupName,
             description: model.description,
             available: model.available,
           }))}
@@ -358,6 +360,7 @@ function AcpModelThoughtSelectsControl({
 type CompositeConfigItem = {
   value: string;
   name: string;
+  groupName?: string | null;
   description?: string | null;
   available?: boolean;
 };
@@ -440,13 +443,13 @@ function CompositeConfigSection({
           {unspecifiedLabel}
         </DropdownMenuRadioItem>
       ) : null}
-      {items.map((item) => (
-        <DropdownMenuRadioItem key={item.value} value={item.value} disabled={item.available === false} className="items-start py-2" onSelect={onItemSelect}>
-          <span className="block min-w-0">
-            <span className="block truncate font-medium">{item.name}</span>
-            {item.description ? <span className="mt-0.5 block whitespace-normal break-words text-ui-caption leading-4 text-muted-foreground">{item.description}</span> : null}
-          </span>
-        </DropdownMenuRadioItem>
+      {items.map((item, index) => (
+        <AcpConfigRadioItem
+          key={item.value}
+          {...item}
+          previousGroupName={items[index - 1]?.groupName}
+          onSelect={onItemSelect}
+        />
       ))}
     </DropdownMenuRadioGroup>
   );

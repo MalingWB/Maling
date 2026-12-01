@@ -775,6 +775,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "The desktop and Web configurations for {{provider}} conflict. Update them in DSH and run diagnostics again to use this provider.",
+      "provider-invalid": "Skipped {{provider}} because its configuration in {{profile}} is invalid.",
+      "profile-unreadable": "Could not read the DSH model configuration for {{profile}}."
+    },
     "provider": {
       "auth-required": "This Agent requires authentication before it can continue.",
       "auth-required-missing-env": "This Agent requires authentication. Configure these environment variables first: {{env}}.",

@@ -775,6 +775,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "デスクトップ版と Web 版で {{provider}} の設定が異なるため、除外しました。DSH で設定をそろえてから再診断してください。",
+      "provider-invalid": "{{profile}} の {{provider}} は設定が無効なため除外しました。",
+      "profile-unreadable": "DSH の {{profile}} のモデル設定を読み取れませんでした。"
+    },
     "provider": {
       "auth-required": "この Agent を続行するには認証が必要です。",
       "auth-required-missing-env": "この Agent には認証が必要です。先に次の環境変数を設定してください：{{env}}。",

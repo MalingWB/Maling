@@ -98,7 +98,7 @@ Agent Cards
 - command
 - args
 - env（按 `KEY=VALUE` 随 Agent 配置保存到本机 settings，不是临时环境或系统密钥库；界面必须明确本机持久化语义。登录类凭据优先引导供应商登录流程，例如 Qoder 使用 `qoder login`；用户显式填入 token 时不得写入日志、诊断摘要或遥测）
-- icon（内置 key、HTTPS/data URI 或应用内绝对资源路径；也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，导入后以 data URI 随实例配置持久化，不依赖原文件路径；新建自定义 Agent 与空值使用 Gold Band Logo，已有明确保存为 `agent` 的实例继续使用通用 Bot 图标；内置单色 Agent 图标在深色主题下统一反色以保证对比度，品牌彩色、自定义和 Gold Band Logo 保持原色）
+- icon（内置 key、HTTPS/data URI 或应用内绝对资源路径；也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，导入后以 data URI 随实例配置持久化，不依赖原文件路径；新建自定义 Agent 与空值使用 Gold Band Logo，已有明确保存为 `agent` 的实例继续使用通用 Bot 图标；DeepSeek Harness 等内置单色 Agent 图标在浅色主题显示为黑色，在深色主题显示为白色，品牌彩色、自定义和 Gold Band Logo 保持原色）
 - 图标字段的 key、URL 与 data URI 属于持久化实现，不在编辑 Sheet 中暴露文本输入；界面只提供当前图标预览、系统文件选择器和恢复默认 Logo 操作。既有实例中的 URL、data URI、内置 key 与旧 `agent` 值继续正常渲染
 - “选择图片”和“恢复默认图标”是一次性命令而不是可选模式，统一使用透明 `ghost` 样式；只有当前 hover 或键盘 `focus-visible` 的命令显示交互反馈，不得让两个操作同时呈现为已选中
 - 图标操作区包含多个交互控件，必须使用 `fieldset + legend` 分组，不得复用包裹单个输入框的整行 `<label>`；每个按钮的命中范围只限自身矩形，禁止整行转发到“选择图片”

@@ -290,6 +290,8 @@ pub struct AcpModeOption {
     pub id: String,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(rename = "groupName", skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,6 +300,8 @@ pub struct AcpSelectConfigValue {
     pub value: String,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1349,35 +1353,23 @@ pub trait ProviderAdapter: Send + Sync {
     fn build_continue_command(&self, worker_ref: &SessionRef) -> Result<Option<String>>;
 }
 
-fn option_str(option: &Value, key: &str) -> Option<String> {
-    option
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+fn select_mode_options(option: &Value) -> Vec<AcpModeOption> {
+    crate::acp::session_config::select_choices(option)
+        .map(|choice| AcpModeOption {
+            id: choice.value.to_owned(),
+            name: choice.name.map(str::to_owned),
+            description: choice.description.map(str::to_owned),
+            group_name: choice.group_name.map(str::to_owned),
+        })
+        .collect()
 }
 
 pub fn supported_modes_from_capabilities(capabilities: Option<&Value>) -> Vec<AcpModeOption> {
-    if let Some(options) = capabilities
+    if let Some(option) = capabilities
         .and_then(find_mode_config_option)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
+        .filter(|option| option["options"].is_array())
     {
-        return options
-            .iter()
-            .filter_map(|option| {
-                let id = option.get("value").and_then(Value::as_str)?.trim();
-                if id.is_empty() {
-                    return None;
-                }
-                Some(AcpModeOption {
-                    id: id.to_string(),
-                    name: option_str(option, "name"),
-                    description: option_str(option, "description"),
-                })
-            })
-            .collect();
+        return select_mode_options(option);
     }
 
     capabilities
@@ -1400,6 +1392,7 @@ pub fn supported_modes_from_capabilities(capabilities: Option<&Value>) -> Vec<Ac
                     .filter(|value| !value.is_empty())
                     .map(str::to_string),
                 description: None,
+                group_name: None,
             })
         })
         .collect()
@@ -1410,37 +1403,10 @@ pub fn supported_modes_from_capabilities(capabilities: Option<&Value>) -> Vec<Ac
 /// which carries permission-mode values, and not `modes.availableModes` which also
 /// carries permission modes).
 pub fn supported_models_from_capabilities(capabilities: Option<&Value>) -> Vec<AcpModeOption> {
-    if let Some(options) = capabilities
+    capabilities
         .and_then(find_model_config_option)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
-    {
-        return options
-            .iter()
-            .filter_map(|option| {
-                let id = option.get("value").and_then(Value::as_str)?.trim();
-                if id.is_empty() {
-                    return None;
-                }
-                Some(AcpModeOption {
-                    id: id.to_string(),
-                    name: option
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
-                    description: option
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
-                })
-            })
-            .collect();
-    }
-    Vec::new()
+        .map(select_mode_options)
+        .unwrap_or_default()
 }
 
 /// Agent 对 MCP 远程传输的支持情况（stdio 由 ACP 规范保证必支持，不在此列）。
@@ -1572,21 +1538,12 @@ pub fn select_config_options_from_capabilities(
             if id.is_empty() || option.get("type").and_then(Value::as_str) != Some("select") {
                 return None;
             }
-            let values = option
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|value| {
-                    let raw_value = value.get("value").and_then(Value::as_str)?.trim();
-                    if raw_value.is_empty() {
-                        return None;
-                    }
-                    Some(AcpSelectConfigValue {
-                        value: raw_value.to_string(),
-                        name: optional_trimmed_string(value.get("name")),
-                        description: optional_trimmed_string(value.get("description")),
-                    })
+            let values = crate::acp::session_config::select_choices(option)
+                .map(|choice| AcpSelectConfigValue {
+                    value: choice.value.to_owned(),
+                    name: choice.name.map(str::to_owned),
+                    description: choice.description.map(str::to_owned),
+                    group_name: choice.group_name.map(str::to_owned),
                 })
                 .collect::<Vec<_>>();
             (!values.is_empty()).then(|| AcpSelectConfigOption {
@@ -5618,6 +5575,41 @@ mod tests {
         assert_eq!(
             classify_acp_prompt_run(&acp_prompt_run(Some("permission_requested"), None)).status,
             ProviderRunStatus::PermissionRequested
+        );
+    }
+
+    #[test]
+    fn grouped_model_catalog_exposes_both_routes_in_diagnostics_and_select_options() {
+        use agent_client_protocol_schema::v1::SessionConfigSelectOptions;
+
+        let selector: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/acp-grouped-models.json"))
+                .unwrap();
+        assert!(matches!(
+            serde_json::from_value(selector["options"].clone()).unwrap(),
+            SessionConfigSelectOptions::Grouped(_)
+        ));
+        let caps = serde_json::json!({"configOptions": [selector]});
+        let ids = [r#"["official","shared"]"#, r#"["proxy","shared"]"#];
+        let models = supported_models_from_capabilities(Some(&caps));
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ids
+        );
+        let selects = select_config_options_from_capabilities(Some(&caps));
+        let values = &selects[0].options;
+        assert_eq!(
+            values.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(values[1].description.as_deref(), Some("Proxy route"));
+        assert_eq!(
+            serde_json::to_value(&models[1]).unwrap()["groupName"],
+            "Company proxy"
+        );
+        assert_eq!(
+            serde_json::to_value(&values[1]).unwrap()["groupName"],
+            "Company proxy"
         );
     }
 

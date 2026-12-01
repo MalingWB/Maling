@@ -7,6 +7,7 @@ import {
   mergeLiveAcpSessionConfig,
 } from "@/lib/acp-session-config";
 import type { AcpSessionConfigVm, AgentRegistryVm } from "@/types";
+import groupedModels from "../../tests/fixtures/acp-grouped-models.json";
 
 function baseConfig(): AcpSessionConfigVm {
   return {
@@ -38,6 +39,21 @@ function baseConfig(): AcpSessionConfigVm {
 }
 
 describe("ACP session config view model", () => {
+  it("reprojects a grouped live catalog after a provider removes and adds a model", () => {
+    const selected = '["proxy","shared"]';
+    const snapshot = { configOptions: [groupedModels], modelOverrideId: selected };
+    const previous = createAcpSessionConfigViewModel(snapshot);
+    expect(previous.availableModels.map(item => item.id)).toEqual([groupedModels.currentValue, selected]);
+    const updated = { ...groupedModels, options: [
+      groupedModels.options[0],
+      { group: "other", name: "Other", options: [{ value: "new", name: "New" }] },
+    ] };
+    const next = createAcpSessionConfigViewModel({ ...snapshot, configOptions: [updated] });
+    expect(next.availableModels.map(item => [item.id, item.available ?? true])).toEqual([
+      [selected, false], [groupedModels.currentValue, true], ["new", true],
+    ]);
+  });
+
   const doctorCatalog = {
     observedAt: "200Z",
     models: [{ id: "gpt-new", name: "GPT New" }],

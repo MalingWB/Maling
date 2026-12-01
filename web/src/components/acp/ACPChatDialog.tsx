@@ -7926,6 +7926,7 @@ const AcpSessionConfigBar = memo(function AcpSessionConfigBar({
     options: group.options.map((option) => ({
       value: option.id,
       name: option.name,
+      groupName: option.groupName,
       description: option.description,
       available: option.available,
     })),

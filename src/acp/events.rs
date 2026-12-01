@@ -1389,10 +1389,7 @@ pub(crate) fn read_attempt_session_metadata(path: &Utf8Path) -> Option<AcpSessio
 }
 
 fn config_option_current_value(config_options: Option<&Value>, option_id: &str) -> Option<String> {
-    config_options?
-        .as_array()?
-        .iter()
-        .find(|option| option.get("id").and_then(|value| value.as_str()) == Some(option_id))
+    find_config_option(config_options, option_id)
         .and_then(|option| option.get("currentValue"))
         .and_then(|value| value.as_str())
         .map(str::to_string)
@@ -1404,17 +1401,10 @@ fn config_option_display_name(
     value: &str,
 ) -> Option<String> {
     find_config_option(config_options, option_id)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
-        .and_then(|options| {
-            options
-                .iter()
-                .find(|option| option.get("value").and_then(Value::as_str) == Some(value))
+        .and_then(|option| {
+            super::session_config::select_choices(option).find(|choice| choice.value == value)
         })
-        .and_then(|option| option.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(|choice| choice.name)
         .map(str::to_string)
 }
 
@@ -1435,13 +1425,10 @@ fn model_display_name(models: Option<&Value>, model_id: &str) -> Option<String> 
 }
 
 fn default_model_display_name(config_options: Option<&Value>) -> Option<String> {
-    let description = find_config_option(config_options, "model")?
-        .get("options")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|option| option.get("value").and_then(Value::as_str) == Some("default"))?
-        .get("description")
-        .and_then(Value::as_str)?;
+    let option = find_config_option(config_options, "model")?;
+    let description = super::session_config::select_choices(option)
+        .find(|choice| choice.value == "default")?
+        .description?;
     parse_current_model_from_description(description)
 }
 
@@ -7909,6 +7896,31 @@ mod tests {
         assert_eq!(
             super::read_attempt_session_model(&session_path).as_deref(),
             Some("override-model")
+        );
+    }
+
+    #[test]
+    fn read_attempt_session_model_uses_grouped_selector_category_and_leaf_name() {
+        let dir = TempDir::new().unwrap();
+        let session_path = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("acp.session.json");
+        let picker: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/acp-grouped-models.json"))
+                .unwrap();
+        let metadata = serde_json::json!({
+            "adapterId":"t", "adapterDisplayName":"T", "cwd":".", "status":"ok",
+            "restored":false, "capabilities":{}, "createdAt":"", "updatedAt":"",
+            "configOptions":[picker],
+        });
+        std::fs::write(&session_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        assert_eq!(
+            super::read_attempt_session_model(&session_path).as_deref(),
+            Some(r#"["official","shared"]"#)
+        );
+        assert_eq!(
+            super::read_attempt_session_model_name(&session_path).as_deref(),
+            Some("Shared")
         );
     }
 

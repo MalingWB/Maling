@@ -100,6 +100,10 @@ AgentCatalogEntry
 
 官方入口为 `dsh --profile acp`。`dsh` 是公开 launcher，ACP 是 profile，不是独立公共 bin。用户数据根目录默认 `~/.dsh`；Skill 文件系统提供方读取项目 `.dsh/skills`、项目 `.agents/skills`、用户 `~/.dsh/skills` 与用户 `~/.agents/skills`。
 
+Catalog 同步 DeepSeek 官方鲸鱼 SVG，客户端通过共用的 Agent 图标样式将鲸鱼轮廓显示为浅色主题的黑色或深色主题的白色。在线刷新图标后仍沿用同一显示规则。
+
+码灵对内置 DSH 的标准 ACP 启动使用已安装 CLI 的原生 profile 引导、Cordis 配置和模型插件。保留 ACP、全局 patch 与正常启动环境，再在进程内按代理商 ID 接入桌面和 Web 两个原生 profile 的模型声明。解析路径使用 DSH 的 `resolveProfileDir` 和 `PROFILE_PATCH_FILENAME`。启动阶段最多额外读取两份文件，处理量随这两份定义的总大小线性增长。每次建立新连接重新读取，模型选择和发送沿用该进程的 ACP 会话。冲突、无效条目和不可读文件通过现有 Agent 诊断展示，诊断只携带代理商 ID 和来源。
+
 当前验证基线为 `@deepseek-ai/dsh@0.2.1-rc.2`，Node `v22.22.3`。已完成的最小握手证据：
 
 - `initialize` 成功，`agentInfo.name = deepseek-harness-acp`。
@@ -107,6 +111,8 @@ AgentCatalogEntry
 - `mcpCapabilities.http = true`。
 - `sessionCapabilities` 声明 close/list/resume，未声明 `loadSession`。
 - `session/new` 返回模型和 `reasoning_effort` 配置目录，携带 stdio MCP server 也可建立。
+
+安装上述版本的 DSH 后，可运行 `cargo test -p gold-band --test acp_dsh_model_profiles -- --ignored` 复验模型路由。用例使用临时 `DSH_HOME`，在同一 ACP 会话中依次选择 ACP、桌面端和 Web 端的三个同名模型，核对本地网关实际收到的请求路径。它还校验配置文件内容保持原样，以及配置冲突、删除和损坏后的可用模型与诊断。
 
 旧版 `@deepseek-ai/dsh-acp` 的 automation-only 说明不能作为 0.2.1-rc.2 的完整能力依据。当前适配器已经包含 committed thought、通用 tool lifecycle、config update、usage/context update 的事件映射；但握手或源码存在映射不等于 Gold Band 已完成真实显示验收。因此发布前必须执行至少一个真实工具调用回合，确认 thought、tool start/update/completion、usage/context 和最终正文均能进入现有通用事件模型，不能只测文本回复。
 
@@ -243,6 +249,9 @@ snapshot、Catalog 和图标由单一发布函数管理同一事务；恢复判�
 - `mcpCapabilities` 只控制声明的 MCP 能力；不得因 Agent 品牌推断远程 MCP。
 - `sessionCapabilities.resume` 与顶层 `loadSession` 决定恢复策略。
 - `configOptions` 继续承载模型、`thought_level` 与其他配置。
+- 分组目录验收覆盖诊断、工作流模型绑定、已有会话和实时更新。固定样例让两个代理商发布同名模型，中间插入一个空组。两条有效路由都应可选，空组不产生选项。切换与按需探测必须发送对应的原始 `value` 并核对回复。
+- 2026-12-01 在 Windows 用 `dsh@0.2.1-rc.2` 的 ACP profile 验证。测试配置初始返回 3 个官方模型和 20 个自定义模型。切换至自定义模型后，Agent 回传的官方组选项变为 2 个。验收按当次响应比对选项与 `currentValue`。Direct 菜单重新打开后应勾选同一代理商的模型。
+- 2026-12-01 的跨 profile 回归中，原启动入口只列出 ACP 测试代理商。修复后，本机桌面端 `google-cpa` 的 9 个模型与 ACP 的 `sub2api` 的 20 个模型在同一会话列出，两组各选一个模型后均收到对应 `currentValue`。另用本地 HTTP 网关验证 ACP、桌面与 Web 三条路由，三次发送均命中所选代理商并以 `end_turn` 结束。本机真实代理商验收到列举与切换为止。
 - permission / elicitation、tool、thought、usage/context 继续进入通用 ACP 事件模型。
 - `AdapterInitializationData` 将 `capabilities` 与 `auth_methods` 作为同一连接初始化结果，由现有 `ConnectionInitialization` single-flight 管理。`initialize_once` 首次调用者、并发等待者与后续复用者均取得完整数据，运行实例统一从返回值设置认证方法，初始化回调不单独写入首个实例。
 - 连接身份仍为 provider/workspace 与现有配置签名；认证方法随连接 generation 更新，不持久化到账户或 Agent 实例配置。复用既有 AuthRequired 一次认证、一次 `session/new` 重试边界，已配置 env 方法可自动认证，terminal 与缺失 env 返回 `provider.auth-required`。

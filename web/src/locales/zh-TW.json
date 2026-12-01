@@ -775,6 +775,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "桌面版與 Web 版的供應商 {{provider}} 設定衝突，已略過。請在 DSH 統一設定後重新診斷。",
+      "provider-invalid": "已略過 {{profile}} 中設定無效的供應商 {{provider}}。",
+      "profile-unreadable": "無法讀取 DSH 的 {{profile}} 模型設定。"
+    },
     "provider": {
       "auth-required": "此 Agent 需要完成驗證後才能繼續。",
       "auth-required-missing-env": "此 Agent 需要驗證。請先設定環境變數：{{env}}。",

@@ -45,6 +45,7 @@ provider adapter 是 provider-specific 差异的隔离层。
 - 浏览器 `File`、剪贴板和拖放附件在进入 runtime 前先物化为不可变快照。物化接口不接收选择时缓存的文件大小；Base64 解码后的实际字节是快照大小的唯一事实源，空文件、单文件上限和总量上限均据此校验，返回的 `AttachmentFileVm.size` 也必须使用该值。源文件在选择与读取之间增长或缩小时，保存本次实际读取到的完整快照，不得因陈旧元数据拒绝。
 
 - Agent 的 `configOptions` 是会随 adapter 升级变化的能力目录。前端使用纯函数对已保存 override 做交集规范化；`thought_level` 按档位 value 对齐当前目录 option id，且源和目标都必须是该 category；非该 category（含 `model_config`）按 option id 保留。校验函数不得修改 React/persisted 输入对象，也不得把 stale override 当成阻塞会话的错误。Direct/AUTO 在提交前使用规范化结果，并在能力目录刷新后同步清理当前配置。ACP `initialize` 对所有 Agent 声明同一份客户端能力，包括 `_meta.parameterizedModelPicker`；该声明只表示客户端能消费独立模型参数 select，不按 Agent ID 开关。展示契约固定为：思考强度只认 `category=thought_level`，Fast 等模型参数只认 `category=model_config`，二者都只属于目录当前模型。
+- ACP `select` 接受平铺选项和按 `group` 组织的选项。诊断、工作流绑定、模型配置探测和会话切换均按顺序读取组内的 `value`，保留名称、说明和组名。菜单使用 Agent 提供的组名区分同名模型，选中和发送使用完整的选项值。正式会话、实时配置更新与已保存快照遵循同一规则。切换响应明确返回的 `currentValue` 决定实际选中模型。
 - `isDefault`
 
 ### `doctor()`
@@ -181,6 +182,14 @@ Gold Band 契约保持不变：
 - 返回原始结果给 A() 做统一收尾
 
 ## 3. 最小能力分级
+
+### DeepSeek Harness 的模型配置
+
+内置 DeepSeek Harness 在当前安装的 DSH 中启动一个 ACP 进程。DSH 负责解析 home、环境、凭据、模型选项和请求路由。桌面端、`dsh web` 分别把模型代理商写入 DSH home 下的 `profiles/desktop/cordis.patch.yml`、`profiles/web/cordis.patch.yml`。ACP 自身使用 `profiles/acp/cordis.patch.yml`，并遵循 DSH 的全局覆盖顺序。默认 home 是 `~/.dsh`，用户通过 DSH 设置的 `DSH_HOME` 同样生效。
+
+启动时只读取两个额外 profile 的 `llm-pi-ai` 模型代理商声明。ACP 已生效的同 ID 定义优先。桌面和 Web 的同 ID 定义一致时合并，定义不一致时隔离该 ID 并在 Agent 诊断中提示。其他代理商继续可用。不同代理商下的同名模型保留各自的 ACP 选项值。缺失文件视为空，无法读取的文件仅影响该来源。其他 profile 的界面、插件和可执行表达式留在原应用中。
+
+模型列表与切换结果来自当前会话。对 DSH 的修改在新连接时重读，在 Agent 管理中重新诊断可刷新列表。接入层只在进程内组合配置，沿用现有 ACP 诊断快照，不引入模型配置副本、目录选择器或网络模型发现请求。
 
 ### Claude ACP 会话选项策略
 

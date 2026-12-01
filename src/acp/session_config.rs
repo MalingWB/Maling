@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
 
@@ -6,8 +6,58 @@ pub const ACP_SESSION_CONFIG_ROLLED_BACK_CODE: &str = "acp.session-config-rolled
 pub const ACP_THOUGHT_LEVEL_CATEGORY: &str = "thought_level";
 pub const ACP_MODEL_CONFIG_CATEGORY: &str = "model_config";
 pub const ACP_MODEL_BOUND_CATALOGS_KEY: &str = "modelBoundCatalogs";
+pub const MODEL_PROVIDER_WARNINGS_KEY: &str = "modelProviderWarnings";
 pub const ACP_MODEL_BOUND_OVERRIDES_KEY: &str = "modelBoundOverrides";
 pub const ACP_CONFIG_OPTION_OVERRIDES_KEY: &str = "configOptionOverrides";
+
+/// A borrowed leaf of ACP's ungrouped or grouped SessionConfigSelectOptions.
+/// Saved adapter snapshots can omit presentation fields, so one incomplete
+/// entry must not discard the other choices in the selector.
+pub struct SelectChoice<'a> {
+    pub value: &'a str,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub group_name: Option<&'a str>,
+}
+
+pub fn select_choices(option: &Value) -> impl Iterator<Item = SelectChoice<'_>> {
+    fn label<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+        item.get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    option
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| {
+            let (group_name, items) = if let Some(id) = entry.get("group").and_then(Value::as_str) {
+                (
+                    label(entry, "name").or(Some(id)),
+                    entry
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice),
+                )
+            } else {
+                (None, std::slice::from_ref(entry))
+            };
+            items.iter().filter_map(move |item| {
+                let value = item
+                    .get("value")?
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())?;
+                Some(SelectChoice {
+                    value,
+                    name: label(item, "name"),
+                    description: label(item, "description"),
+                    group_name,
+                })
+            })
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RolledBackSessionConfig {
@@ -250,7 +300,7 @@ pub fn merge_doctor_model_bound_catalogs(
     let listed = catalog_model_ids(incoming_options);
     let mut next: ModelBoundCatalogs = previous
         .iter()
-        .filter(|(model_id, _)| listed.is_empty() || listed.contains(*model_id))
+        .filter(|(model_id, _)| listed.is_empty() || listed.contains(model_id.as_str()))
         .map(|(model_id, catalog)| (model_id.clone(), catalog.clone()))
         .collect();
     observe_session_model_bound_catalog(&mut next, Some(doctor_capabilities));
@@ -390,21 +440,13 @@ fn catalog_model_current_value(options: &[Value]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn catalog_model_ids(options: &[Value]) -> Vec<String> {
+fn catalog_model_ids(options: &[Value]) -> HashSet<&str> {
     options
         .iter()
-        .find(|option| {
-            option.get("id").and_then(Value::as_str) == Some("model")
-                || option.get("category").and_then(Value::as_str) == Some("model")
-        })
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
+        .find(|option| is_model_select_option(option))
         .into_iter()
-        .flatten()
-        .filter_map(|option| option.get("value").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        .flat_map(select_choices)
+        .map(|choice| choice.value)
         .collect()
 }
 
@@ -724,15 +766,8 @@ pub fn option_lists_value(option: &Value, value: &str) -> bool {
 }
 
 pub fn option_listed_values(option: &Value) -> Vec<String> {
-    option
-        .get("options")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.get("value").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+    select_choices(option)
+        .map(|choice| choice.value.to_owned())
         .collect()
 }
 
@@ -1017,12 +1052,7 @@ fn option_category(option: Option<&Value>) -> Option<&str> {
 }
 
 fn option_has_value(option: Option<&Value>, value: &str) -> bool {
-    option
-        .and_then(|option| option.get("options").and_then(Value::as_array))
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.get("value").and_then(Value::as_str))
-        .any(|item| item == value)
+    option.is_some_and(|option| select_choices(option).any(|choice| choice.value == value))
 }
 
 #[cfg(test)]
@@ -1672,6 +1702,23 @@ mod tests {
             observe_session_model_bound_catalog(&mut catalogs, Some(observation));
         }
         catalogs
+    }
+
+    #[test]
+    fn grouped_doctor_catalog_prunes_only_models_absent_from_the_provider_groups() {
+        let picker: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/acp-grouped-models.json"))
+                .unwrap();
+        let proxy = r#"["proxy","shared"]"#;
+        let previous = BTreeMap::from([
+            (proxy.to_owned(), json!([{"id":"proxy-effort"}])),
+            ("removed".to_owned(), json!([])),
+        ]);
+        let next = merge_doctor_model_bound_catalogs(&previous, &json!({"configOptions":[picker]}))
+            .unwrap();
+        assert_eq!(next.get(proxy), previous.get(proxy));
+        assert!(!next.contains_key("removed"));
+        assert!(next.contains_key(r#"["official","shared"]"#));
     }
 
     #[test]

@@ -775,6 +775,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "As configurações de {{provider}} no desktop e na Web são diferentes. Ajuste-as no DSH e execute o diagnóstico novamente para usar esse provedor.",
+      "provider-invalid": "O provedor {{provider}} foi ignorado porque a configuração em {{profile}} é inválida.",
+      "profile-unreadable": "Não foi possível ler a configuração de modelos do DSH para {{profile}}."
+    },
     "provider": {
       "auth-required": "Este Agent precisa de autenticação para continuar.",
       "auth-required-missing-env": "Este Agent precisa de autenticação. Configure primeiro estas variáveis de ambiente: {{env}}.",

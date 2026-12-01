@@ -649,12 +649,14 @@ export interface ManagedAgentVm {
 export interface AcpModeVm {
   id: string;
   name: string;
+  groupName?: string | null;
   description?: string | null;
 }
 
 export interface AcpSelectConfigValueVm {
   value: string;
   name: string;
+  groupName?: string | null;
   description?: string | null;
 }
 
@@ -704,6 +706,7 @@ export interface ManagedAgentDiagnosticVm {
   status: string;
   available: boolean;
   error?: AppErrorVm | null;
+  warnings?: AppErrorVm[];
   checkedAt: string;
 }
 

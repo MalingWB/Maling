@@ -34,6 +34,7 @@ export const ACP_AUTO_ACCEPT_GROUP_LABEL_CLASS =
 export type AcpSingleConfigMenuOption = {
   id: string;
   name: string;
+  groupName?: string | null;
   description?: string | null;
   available?: boolean;
 };
@@ -63,6 +64,40 @@ type Props = {
 
 export function resolveAcpSingleConfigMenuValue(value: string) {
   return value === UNSPECIFIED_ACP_CONFIG_VALUE ? null : value;
+}
+
+type AcpConfigRadioItemProps = Omit<AcpSingleConfigMenuOption, 'id'> & {
+  value: string;
+  previousGroupName?: string | null;
+  onSelect?: (event: Event) => void;
+};
+
+export function AcpConfigRadioItem({
+  value, name, groupName, previousGroupName, description, available, onSelect,
+}: AcpConfigRadioItemProps) {
+  return (
+    <>
+      {groupName && groupName !== previousGroupName && (
+        <DropdownMenuLabel>{groupName}</DropdownMenuLabel>
+      )}
+      <DropdownMenuRadioItem
+        value={value}
+        disabled={available === false}
+        onSelect={onSelect}
+        aria-label={groupName ? `${groupName} / ${name}` : undefined}
+        className="items-start py-2"
+      >
+        <span className="block min-w-0">
+          <span className="block truncate font-medium">{name}</span>
+          {description && (
+            <span className="mt-0.5 block whitespace-normal break-words text-ui-caption leading-4 text-muted-foreground">
+              {description}
+            </span>
+          )}
+        </span>
+      </DropdownMenuRadioItem>
+    </>
+  );
 }
 
 export function AcpSingleConfigMenu({
@@ -148,22 +183,16 @@ export function AcpSingleConfigMenu({
               {unspecifiedLabel}
             </DropdownMenuRadioItem>
           ) : null}
-          {options.map((option) => (
-            <DropdownMenuRadioItem
+          {options.map((option, index) => (
+            <AcpConfigRadioItem
               key={option.id}
               value={option.id}
-              disabled={option.available === false}
-              className="items-start py-2"
-            >
-              <span className="block min-w-0">
-                <span className="block truncate font-medium">{option.name}</span>
-                {option.description ? (
-                  <span className="mt-0.5 block whitespace-normal break-words text-ui-caption leading-4 text-muted-foreground">
-                    {option.description}
-                  </span>
-                ) : null}
-              </span>
-            </DropdownMenuRadioItem>
+              name={option.name}
+              description={option.description}
+              available={option.available}
+              groupName={option.groupName}
+              previousGroupName={options[index - 1]?.groupName}
+            />
           ))}
         </DropdownMenuRadioGroup>
         {onAutoAcceptChange ? (

@@ -6,6 +6,8 @@ import { AcpModelThoughtSelects } from '@/components/acp/AcpModelThoughtSelects'
 import { TooltipProvider } from '@/components/ui/tooltip';
 import type { AcpSelectConfigOptionVm, ManagedAgentVm } from '@/types';
 import i18n from '@/i18n';
+import { createAcpSessionConfigViewModel } from '@/lib/acp-session-config';
+import groupedModels from '../../tests/fixtures/acp-grouped-models.json';
 
 const fetchConfig = vi.hoisted(() => vi.fn());
 vi.mock('@/api', () => ({ fetchAgentModelConfig: fetchConfig }));
@@ -42,6 +44,27 @@ async function toggleMenu() {
 }
 const menu = () => document.querySelector('[data-slot="dropdown-menu-content"]');
 const discoveryItem = () => document.querySelector<HTMLElement>('[data-acp-model-config-discovery]');
+
+it.each(['single', 'composite'])('selects the second provider’s same-name model in the %s menu', async (layout) => {
+  const config = createAcpSessionConfigViewModel({ configOptions: [groupedModels] });
+  await act(async () => root.render(<TooltipProvider><AcpModelThoughtSelects
+    models={config.availableModels} modelValue={groupedModels.currentValue} onModelChange={onModel}
+    thoughtLevel={layout === 'composite' ? THOUGHT : null}
+  /></TooltipProvider>));
+  expect(host.querySelector('button')).not.toBeNull();
+  await toggleMenu();
+  if (layout === 'composite') {
+    const modelSection = menu()!.querySelector<HTMLElement>('[data-slot="dropdown-menu-sub-trigger"]')!;
+    await act(async () => modelSection.click());
+  }
+  const groupLabels = [...document.querySelectorAll('[data-slot="dropdown-menu-label"]')].map(label => label.textContent);
+  expect(groupLabels).toEqual(['Official', 'Company proxy']);
+  const options = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+    .filter(item => item.textContent?.includes('Shared'));
+  expect(options.map(item => item.getAttribute('aria-label'))).toEqual(['Official / Shared', 'Company proxy / Shared']);
+  await act(async () => options[1].click());
+  expect(onModel).toHaveBeenCalledWith('["proxy","shared"]');
+});
 
 it('lives in the dropdown instead of the toolbar and only fetches on selection', async () => {
   await render('a');

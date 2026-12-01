@@ -402,8 +402,9 @@ use crate::acp::pipeline_diagnostics::{AcpPipelineDiagnostics, PipelineUpdateKin
 use crate::acp::session_config::{
     ACP_SESSION_CONFIG_ROLLED_BACK_CODE, ExplicitSessionScalarPlan, ModelBoundCatalogs,
     RolledBackSessionConfig, live_catalog_model_id, observe_session_model_bound_catalog,
-    plan_explicit_session_scalar, reconcile_session_config_overrides,
-    retarget_live_model_bound_catalog, rolled_back_session_config_params,
+    option_listed_values, option_lists_value, plan_explicit_session_scalar,
+    reconcile_session_config_overrides, retarget_live_model_bound_catalog,
+    rolled_back_session_config_params, select_choices,
 };
 use crate::acp::timeline::{
     TimelineCompactionPolicy, TimelineStore, read_indexed_prompt_anchor_events,
@@ -3170,6 +3171,10 @@ fn probe_in_dir_with_control(
         }
         let commands = runtime.available_commands.clone().unwrap_or_default();
         runtime.merge_session_config_into_capabilities(&mut capabilities);
+        let warnings = runtime.connection.model_provider_warnings();
+        if !warnings.is_empty() {
+            capabilities[super::session_config::MODEL_PROVIDER_WARNINGS_KEY] = json!(warnings);
+        }
         Ok(AcpDoctorProbe {
             capabilities,
             commands,
@@ -5538,22 +5543,12 @@ impl<'a> AcpRuntime<'a> {
         if matches!(category, Some("model" | "mode")) {
             return Ok(());
         }
-        let available_values = option
-            .get("options")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.get("value").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        if !available_values.iter().any(|item| item == value) {
+        if !option_lists_value(option, value) {
             return Err(session_config_value_unavailable_error(
                 category.unwrap_or("config"),
                 config_id,
                 value,
-                available_values,
+                option_listed_values(option),
             ));
         }
         let session_id = self
@@ -5578,6 +5573,15 @@ impl<'a> AcpRuntime<'a> {
             .session_id
             .clone()
             .ok_or_else(|| anyhow!("ACP model selection requires a session id"))?;
+        let selector = self
+            .config_options
+            .as_ref()
+            .and_then(find_model_config_option);
+        let config_id = selector
+            .and_then(|option| option.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("model")
+            .to_owned();
         let model = match resolve_session_model(model, self.config_options.as_ref()) {
             SessionModelResolution::Unspecified => return Ok(()),
             SessionModelResolution::Selected(model) => model,
@@ -5586,41 +5590,51 @@ impl<'a> AcpRuntime<'a> {
                 available,
             } => {
                 return Err(session_config_value_unavailable_error(
-                    "model", "model", requested, available,
+                    "model", config_id, requested, available,
                 ));
             }
         };
-        if has_model_config_option(self.config_options.as_ref()) {
-            let config_id = self
-                .config_options
-                .as_ref()
-                .and_then(find_model_config_option)
-                .and_then(|option| option.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("model")
-                .to_string();
-            let result = self.request(
+        let result = if selector.is_some() {
+            self.request(
                 "session/set_config_option",
                 json!({
                     "sessionId": session_id,
                     "configId": config_id,
                     "value": model,
                 }),
-            )?;
-            self.capture_session_config(&result);
-            self.retarget_session_model_catalog(&model, result.get("configOptions").is_some());
-            return Ok(());
-        }
-        if self.modes.is_some() {
-            let result = self.request(
+            )?
+        } else if self.modes.is_some() {
+            self.request(
                 "session/set_mode",
                 json!({
                     "sessionId": session_id,
                     "modeId": model,
                 }),
-            )?;
-            self.capture_session_config(&result);
-            self.retarget_session_model_catalog(&model, result.get("configOptions").is_some());
+            )?
+        } else {
+            return Ok(());
+        };
+        self.capture_session_config(&result);
+        let returned_options = result.get("configOptions");
+        let confirmed = returned_options
+            .and_then(find_model_config_option)
+            .and_then(|option| option.get("currentValue"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                result
+                    .pointer("/models/currentModelId")
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or(&model);
+        self.retarget_session_model_catalog(confirmed, returned_options.is_some());
+        if confirmed != model {
+            self.persist_session_catalog_observation()?;
+            return Err(session_config_value_unavailable_error(
+                "model",
+                config_id,
+                model,
+                available_model_ids(self.config_options.as_ref()),
+            ));
         }
         Ok(())
     }
@@ -5631,15 +5645,7 @@ impl<'a> AcpRuntime<'a> {
         if selector.get("currentValue").and_then(Value::as_str) == Some(model) {
             return Ok(());
         }
-        if !selector
-            .get("options")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item.get("value").and_then(Value::as_str) == Some(model))
-            })
-        {
+        if !option_lists_value(selector, model) {
             return Err(ModelConfigUnavailable.into());
         }
         let config_id = selector
@@ -9922,8 +9928,7 @@ enum SessionModelResolution {
 }
 
 fn resolve_session_model(model: &str, config_options: Option<&Value>) -> SessionModelResolution {
-    let model = model.trim();
-    if model.is_empty() {
+    if model.trim().is_empty() {
         return SessionModelResolution::Unspecified;
     }
     let available = available_model_ids(config_options);
@@ -9939,15 +9944,8 @@ fn resolve_session_model(model: &str, config_options: Option<&Value>) -> Session
 fn available_model_ids(config_options: Option<&Value>) -> Vec<String> {
     config_options
         .and_then(find_model_config_option)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|option| option.get("value").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .collect()
+        .map(option_listed_values)
+        .unwrap_or_default()
 }
 
 fn select_option_name(
@@ -9955,7 +9953,6 @@ fn select_option_name(
     option_id: &str,
     value: &str,
 ) -> Option<String> {
-    let value = value.trim();
     config_options
         .and_then(Value::as_array)
         .and_then(|options| {
@@ -9964,18 +9961,9 @@ fn select_option_name(
                     || option.get("category").and_then(Value::as_str) == Some(option_id)
             })
         })
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
-        .and_then(|options| {
-            options.iter().find(|option| {
-                option.get("value").and_then(Value::as_str).map(str::trim) == Some(value)
-            })
-        })
-        .and_then(|option| option.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
+        .and_then(|option| select_choices(option).find(|choice| choice.value == value))
+        .and_then(|choice| choice.name)
+        .map(str::to_owned)
 }
 
 fn mode_option_name(
@@ -10003,18 +9991,11 @@ fn mode_option_name(
 }
 
 fn available_mode_ids(config_options: Option<&Value>, modes: Option<&Value>) -> Vec<String> {
-    if let Some(options) = config_options
+    if let Some(option) = config_options
         .and_then(find_mode_config_option)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
+        .filter(|option| option["options"].is_array())
     {
-        return options
-            .iter()
-            .filter_map(|option| option.get("value").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect();
+        return option_listed_values(option);
     }
 
     modes
@@ -10079,10 +10060,6 @@ fn config_option_category<'a>(
 
 fn has_mode_config_option(config_options: Option<&Value>) -> bool {
     config_options.and_then(find_mode_config_option).is_some()
-}
-
-fn has_model_config_option(config_options: Option<&Value>) -> bool {
-    config_options.and_then(find_model_config_option).is_some()
 }
 
 fn set_config_option_current_value(
@@ -11299,6 +11276,75 @@ mod tests {
     }
 
     #[test]
+    fn grouped_model_catalog_probes_and_switches_the_exact_advertised_value() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
+        let mut runtime = AcpRuntime::start_standalone(
+            "catalog-fixture",
+            &doctor_fixture_config("grouped-models"),
+            cwd.clone(),
+            cwd.join("attempt"),
+            false,
+            false,
+            1_000_000,
+            500_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let session = runtime
+            .request("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .unwrap();
+        runtime.session_id = Some("fixture".into());
+        runtime.capture_session_config(&session);
+        let target = r#"["proxy","shared"]"#;
+        assert!(
+            runtime.set_session_model("shared").is_err(),
+            "the display name is not a model ID"
+        );
+        runtime.probe_selected_model_config(target).unwrap();
+        let official = r#"["official","shared"]"#;
+        runtime.set_session_model(official).unwrap();
+        assert_eq!(
+            super::live_catalog_model_id(runtime.config_options.as_ref()).as_deref(),
+            Some(official)
+        );
+        runtime.shutdown();
+        let requests = std::fs::read_to_string(cwd.join("fixture-model-values")).unwrap();
+        assert_eq!(requests.lines().collect::<Vec<_>>(), [target, official]);
+    }
+
+    #[test]
+    fn model_switch_keeps_the_model_actually_confirmed_by_the_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
+        let mut runtime = AcpRuntime::start_standalone(
+            "catalog-fixture",
+            &doctor_fixture_config("model-config-wrong"),
+            cwd.clone(),
+            cwd.join("attempt"),
+            false,
+            false,
+            1_000_000,
+            500_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let session = runtime
+            .request("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .unwrap();
+        runtime.session_id = Some("fixture".into());
+        runtime.capture_session_config(&session);
+        assert!(runtime.set_session_model("target").is_err());
+        assert_eq!(
+            super::live_catalog_model_id(runtime.config_options.as_ref()).as_deref(),
+            Some("initial")
+        );
+        runtime.shutdown();
+    }
+
+    #[test]
     fn model_config_probe_never_prompts_and_cleans_up_on_success_or_missing_catalog() {
         for mode in ["model-config-ok", "model-config-omit", "model-config-wrong"] {
             let root = tempfile::tempdir().unwrap();
@@ -11564,6 +11610,28 @@ mod tests {
                 json!({"result":{}})
             } else if frame["method"] == "initialize" {
                 json!({"result": {"protocolVersion": 1, "agentCapabilities": if stall_method.starts_with("upgraded-acp-close") {json!({"sessionCapabilities":{"close":{}}})} else {json!({})}}})
+            } else if stall_method == "grouped-models"
+                && matches!(
+                    frame["method"].as_str(),
+                    Some("session/new" | "session/set_config_option")
+                )
+            {
+                let mut selector: Value = serde_json::from_str(include_str!(
+                    "../../tests/fixtures/acp-grouped-models.json"
+                ))
+                .unwrap();
+                if frame["method"] == "session/set_config_option" {
+                    assert_eq!(frame["params"]["configId"], selector["id"]);
+                    let value = frame["params"]["value"].as_str().unwrap();
+                    let mut sent = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("fixture-model-values")
+                        .unwrap();
+                    writeln!(sent, "{value}").unwrap();
+                    selector["currentValue"] = json!(value);
+                }
+                json!({"result":{"sessionId":"fixture","configOptions":[selector]}})
             } else if stall_method.starts_with("model-config-") && frame["method"] == "session/new"
             {
                 json!({"result": {"sessionId": "fixture", "configOptions": [{"id": "model", "category": "model", "currentValue": "initial", "options": [{"value": "initial"}, {"value": "target"}]}]}})
