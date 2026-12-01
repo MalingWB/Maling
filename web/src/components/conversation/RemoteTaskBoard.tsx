@@ -106,6 +106,18 @@ export const REMOTE_STATUS_TONE: Record<string, string> = {
   failed: 'border-transparent bg-destructive/15 text-destructive',
 };
 
+/// issue 卡主 task 状态徽标的可渲染闭集：仅 running/failed 渲染。列 = issue 状态
+/// （multica 可直接流转），徽标 = 本地 task 执行状态——两源独立，queued/completed 的
+/// 「待办」「已完成」与列头语义重复，issue 被 multica 手工挪列后还会与列位置矛盾
+/// （multica 状态同步后的违和来源）；running/failed 是列位置推不出的本地执行事实，
+/// 保留。direct task 卡无列上下文（状态徽标是唯一状态信号），不受此闭集约束。
+export const REMOTE_CARD_STATUS_BADGES = ['running', 'failed'] as const;
+
+/// 纯函数：issue 卡主 task 状态是否渲染徽标。导出供单测固化闭集（对齐 visibleIssueKind）。
+export function visibleCardStatus(status: string): boolean {
+  return (REMOTE_CARD_STATUS_BADGES as readonly string[]).includes(status);
+}
+
 /// 工作项类型徽标：只有 dev/test/bug 渲染（story dev/test 拆分）。
 ///
 /// `general` 与无类型任务不渲染——对齐来源自有 views 的 `hideGeneral` 惯例，降低噪音；
@@ -465,8 +477,10 @@ function RemoteIssueCard({
             {t(`remote.taskManagement.issueKind.${issueKind}`)}
           </Badge>
         )}
-        {primary && (
-          /* 主 task 状态徽标（task 降为卡内执行徽标）：卡内首行 = 当前真相。 */
+        {primary && visibleCardStatus(primary.status) && (
+          /* 主 task 状态徽标（task 降为卡内执行徽标）：卡内首行 = 当前真相；仅 running/
+             failed 渲染（REMOTE_CARD_STATUS_BADGES——queued/completed 与列头重复，且
+             multica 直接流转 issue 后与列位置矛盾）。 */
           <Badge
             variant="outline"
             className={cn('h-4 shrink-0 px-1 text-[10px] leading-none', REMOTE_STATUS_TONE[primary.status] ?? REMOTE_STATUS_TONE.queued)}

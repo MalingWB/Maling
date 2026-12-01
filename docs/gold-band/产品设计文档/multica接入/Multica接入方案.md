@@ -10,7 +10,7 @@
 > 4. **接口文档** —— 全部相关接口（含新增接口规格）+ 完整时序图 + 关键源码位置。
 
 > **增量更新（2026-11-27）**：远程任务看板与 issue 状态归属已改为「issue 状态一一对应」模型，以 [issue状态一一对应-码灵侧设计.md](issue状态一一对应-码灵侧设计.md) 为准（**已随 M5-db 实现，2026-11-28**，正文 B4/D1a/D2/§3.2.4 已同步）。本方案下列内容与之一致时以新设计为准：
-> - 看板锚点：task 4 列 → **一张卡 = 一个 issue，6 列 issue category**；task 降为执行徽标，无 issue 任务进「直接任务」区。
+> - 看板锚点：task 4 列 → **一张卡 = 一个 issue，6 列 issue category**；task 降为执行徽标（**M5-dj 起仅进行中/失败渲染**——待办/已完成与列头重复，multica 直接流转后与列位矛盾），无 issue 任务进「直接任务」区。
 > - issue 状态写入：码灵开工写 `in_progress`、完成写 `done` → **码灵对 issue 状态零写入**；聚合、回退、取消均由 Multica 服务端维护。
 > - 取消入口：码灵看板取消 running 任务 → **删除取消入口与命令**；远程取消检测只作废本地 run，不写终态历史、不做 DPMS 回补。
 > - 状态枚举：5 类单 L `canceled` → **6 类双 L**（`backlog / todo / in_progress / blocked / done / cancelled`）。
@@ -1435,6 +1435,12 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - **实现（根因修复：绑定模型从「手动子集」改为「成员资格强镜像」，非补丁）**：① 绑定列表 ≡ 成员资格列表——`sync_workspace_memberships`（loop_.rs）以 server 成员列表为权威事实源 diff 自动增删：新加入补绑定（slug=id 兜底）、已退出清绑定 + 清 runtime_id 缓存（防对已退出 workspace 持续 404 自愈）、name 变更就地刷新、active 指针指向被清理项回退首个保留项；拉取失败不动本地（权威取不到就不动）按退避重试；无差异零写入零事件（幂等快速路径）；触发 = connect 成功后（镜像先行再全量 register）+ 常驻心跳每 30 分钟（失败 5 分钟退避）；镜像不做 register（自愈 tick 3s + 启动/connect 全量已兜底，单一注册职责）。② runtime 身份解耦——`runtimes[].type` 固定常量 `gold-band`（`GOLD_BAND_RUNTIME_TYPE`），multica web 上创建/绑定的就是「码灵」智能体；执行 provider 不再由 workspace 预绑，发送时由 composer 模型/agent 选择决定（执行链路零改动）；SKILL 发现上报 provider 标签同步改 `gold-band`。③ 绑定瘦身——`RemoteWorkspaceRef` 缩为 `{id, name, slug}`，`desktop_multica_default_provider`（Settings/RuntimeConfig/apply_settings/前端 VM）全链路删除。④ UI 破坏式更新——删 `MulticaAddWorkspaceDialog` 组件及其测试、3 命令（`list_server_multica_workspaces`/`add_multica_workspace`/`remove_multica_workspace`）、前端 3 个 API 方法、picker 行内移除按钮；workspace picker 只剩切换；空态改为强镜像文案 + 平台跳转按钮（在 multica 加入工作区即可）。⑤ **一次性迁移**：类型变更 → 全部 workspace 生成新 runtime_id → 已绑 agent 需在 multica web 重绑一次；旧 `claude-acp` runtime 行由 server GC 兜底。
   - **方案自评审**：过度设计——镜像复用既有心跳 stage 结构与 SettingsConfig 落盘路径，零新增线程/队列/aggregate；绑定列表 ≡ 成员列表消除了「手动子集 vs 服务端成员」两套事实源的漂移问题，比旧 CRUD 更少状态。性能——30 分钟一次单发 GET diff，无差异零写入；无差异路径不落盘不发事件；removed 清理 O(n) 哈希比对。
   - **验证**：`cargo check` 零错误（仅 2 条既有无关 warning）；`cargo test multica` desktop 279/279 + lib 14/14（含 `remote_workspace_ref` 序列化契约）；`tsc` 零错误；vitest page 套件 48/48（空态强镜像文案 + 无移除入口新用例）、skill/connect/settings 三套件 23/23；7 语言 locale JSON 校验通过。内网验收（连接后自动出现已加入工作区、multica web 退出后自动消失、web 重绑 agent 后任务可派发）待打包验证。
+
+- [x] **M5-dj**（2026-12-01）issue 卡状态徽标瘦身——待办/已完成不再渲染，仅进行中/失败保留（web，开发设计 §12.107 改动一百零五）：
+  - **需求（用户反馈）**：multica 状态同步后，用户可直接在 multica 流转 issue 状态，卡上「待办」「已完成」状态徽标（本地 task 执行状态）与列头（issue 状态）两个独立数据源在挪列后互相矛盾，显得违和。
+  - **实现（呈现层闭集，非补丁）**：`RemoteTaskBoard` 新增导出闭集 `REMOTE_CARD_STATUS_BADGES = ['running', 'failed']` + 纯谓词 `visibleCardStatus()`（对齐 `visibleIssueKind` 结构化管理模式）；issue 卡主 task 状态徽标仅闭集内渲染——queued/completed 与列头（待办列/已完成列）语义重复，远端挪列后矛盾；running/failed 是列位置推不出的本地执行事实，保留。**直接任务卡不受影响**（无 issue、无列上下文，状态徽标是唯一状态信号），locale key 不删（直接任务卡仍消费全部 4 个）。
+  - **方案自评审**：无新增状态/依赖/请求，纯呈现层闭集判断；无性能影响。
+  - **验证**：vitest board + title-tooltip + page 三套件 103/103（新增闭集谓词单测 + 渲染层「queued/completed 卡无徽标」断言）；`tsc` 零错误。
 
 - [ ] **M6 · 测试**（开发设计 8）
   - [ ] 登录链路 / 全量 register / 任务执行循环 / 失败恢复 / 会话级续跑 各一条端到端集成测试（mock multica server）

@@ -179,10 +179,14 @@ describe('remote issue card title tooltip', () => {
   });
 
   it('anchors the trigger on the whole card body (title + badges), not the inner title text or action buttons', async () => {
-    const { trigger } = await renderBoard('issue', issueCard());
-    // 标题与主 task 状态徽标都在 trigger 内：悬停卡片主体任意一处都能看到全名。
+    // 主 task 用 failed（状态徽标闭集 running/failed——queued/completed 不渲染徽标），保证
+    // 「标题 + 徽标都在 trigger 内」的断言对象真实存在；再挂一个 queued task 保住执行按钮
+    // 断言（running 主 task 会触发执行串行守卫、不出执行按钮）。无本地链接故 trigger 仍是块级 div。
+    const { trigger } = await renderBoard('issue', issueCard({
+      tasks: [task({ status: 'failed' }), task({ id: 'q', status: 'queued' })],
+    }));
     expect(trigger.querySelector('[data-remote-issue-title="true"]')).toBeTruthy();
-    expect(trigger.textContent).toContain('conversation.sidebar.remoteTasks.status.queued');
+    expect(trigger.textContent).toContain('conversation.sidebar.remoteTasks.status.failed');
     // 操作按钮保持独立控制，不并入标题 Tooltip 的命中区。
     const executeButton = host.querySelector(
       'button[aria-label="conversation.sidebar.remoteTasks.executeTask"]',

@@ -3667,6 +3667,20 @@ pub struct RemoteIssueVm {
 
 **方案自评审**：过度设计——镜像复用既有心跳 stage 结构与 SettingsConfig 落盘路径，零新增线程/队列/持久化结构/aggregate；「绑定列表 ≡ 成员列表」消除了手动子集模型的漂移面，净删 3 命令 1 组件，状态比旧模型更少。性能——30 分钟一次单发 GET diff，无差异零写入零事件；removed 比对 O(n) 哈希；绑定规模 = 用户加入的工作区数（个位到十位），无规模风险。
 
+### 12.107 改动一百零五：issue 卡状态徽标瘦身——待办/已完成不再渲染，仅进行中/失败保留（M5-dj，2026-12-01）
+
+**背景（用户反馈）**：multica 状态同步（`get_remote_issue_board` 的 batch-status）后，用户可直接在 multica 流转 issue 状态。看板列 = issue `statusCategory`（multica 维护），issue 卡主 task 状态徽标 = 码灵本地 task 执行状态——两个独立数据源，issue 被 multica 手工挪列后「待办」「已完成」徽标与列位置互相矛盾（违和）。且这两个徽标语义与列头本就重复（待办列/已完成列），不携带增量信息。
+
+**实现（呈现层闭集，非补丁）**：`RemoteTaskBoard.tsx` 新增导出闭集 `REMOTE_CARD_STATUS_BADGES = ['running', 'failed']` + 纯谓词 `visibleCardStatus(status)`（对齐 `visibleIssueKind` 的结构化管理模式）；issue 卡主 task 状态徽标（`pickPrimaryTask` 首行）仅闭集内渲染。取舍依据：queued/completed 与列头重复且挪列后矛盾 → 去掉；running/failed 是列位置推不出的本地执行事实（执行中/执行失败）→ 保留。**直接任务卡（`DirectTaskCard`）不变**——无 issue、无列上下文，状态徽标是其唯一状态信号，全部 4 个状态照常渲染；locale key `conversation.sidebar.remoteTasks.status.*` 因此保留。
+
+**测试**：board 套件新增闭集谓词单测（含未知状态前向兼容断言）与渲染层用例（queued/completed 卡无状态徽标、running/failed 卡保留）；title-tooltip 套件 trigger 锚定用例 fixture 改 failed 主 task + queued 次 task（running 主 task 会触发执行串行守卫导致执行按钮断言失效）。
+
+**验证结果（2026-12-01）**：vitest board + title-tooltip + page 三套件 **103/103**；`tsc -p web/tsconfig.build.json` 零错误；demo 深链 `#remote-tasks` 浏览器实测（待办/已完成卡无徽标、进行中/失败卡保留、布局无回归）。
+
+**文件清单**：`web/src/components/conversation/RemoteTaskBoard.tsx`（闭集 + 谓词 + issue 卡徽标门控）、`web/tests/{remote-task-board.test.tsx, remote-task-board-title-tooltip.test.tsx}`、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（顶部增量更新摘要 + M5-dj 条目）、本条。
+
+**方案自评审**：过度设计——纯呈现层闭集判断，零新增状态/依赖/请求，复用 `visibleIssueKind` 既有模式。性能——渲染分支少一个 Badge，无影响。
+
 ---
 
 ## 附录 A：CLAUDE.md 合规自检
