@@ -4,12 +4,12 @@
     "officialRegistry": {
       "url": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
       "registryVersion": "1.0.0",
-      "fetchedAt": "2026-12-01T07:22:36.181Z"
+      "fetchedAt": "2026-12-01T10:14:23.808Z"
     },
     "localSupplement": {
       "path": "resources/acp-registry-local.json",
       "sha256": "a6ee69655e357d2867a7c38b1433e9abb0c196f5cae5608e03903a297603c757",
-      "fetchedAt": "2026-12-01T07:22:36.181Z"
+      "fetchedAt": "2026-12-01T10:14:23.808Z"
     }
   },
   "agents": [
