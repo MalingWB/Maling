@@ -157,7 +157,7 @@ pub(crate) fn migrate_raw_agent_initial_text(attempt_dir: &Utf8Path) -> Result<b
     if !path.exists() {
         return Ok(false);
     }
-    with_jsonl_file_lock(&path, || {
+    with_locator_recovery(&path, |_| {
         let (mut index, _) = load_or_rebuild_index_unlocked(
             &path,
             &timeline_index_path(&path),
@@ -168,13 +168,13 @@ pub(crate) fn migrate_raw_agent_initial_text(attempt_dir: &Utf8Path) -> Result<b
             .iter()
             .filter(|(_, item)| item.gold_band_prompt && item.branch_id == "root")
             .min_by_key(|(id, item)| (item.started_seq, id.as_str()));
-        let Some((_, locator)) = first else {
+        let Some((item_id, locator)) = first else {
             return Ok(false);
         };
         if locator.hidden_from_chat || locator.kind != "userTextDelta" {
             return Ok(false);
         }
-        let mut event = read_event_at_locator(&path, locator)?;
+        let mut event = read_event_at_locator(&path, item_id, locator)?;
         let Some(raw) = event.raw.as_mut() else {
             return Ok(false);
         };
@@ -280,18 +280,18 @@ pub fn read_page(path: &Utf8Path, query: HistoryQuery) -> Result<HistoryPage> {
 }
 
 pub fn read_text(path: &Utf8Path, value: HistoryCursor) -> Result<HistoryText> {
-    item_reader::with_index(path, |index| {
+    let text = item_reader::with_index(path, |index| {
         validate_cursor(&index, &value)?;
         let event = item_reader::read_position(path, index, &value.message_id)?
             .ok_or(HistoryError::NotFound)?
             .event;
-        let text = original_user_text(&event)
+        Ok(original_user_text(&event)
             .ok_or(HistoryError::NotFound)?
-            .to_owned();
-        Ok(HistoryText {
-            cursor: value,
-            text,
-        })
+            .to_owned())
+    })?;
+    Ok(HistoryText {
+        cursor: value,
+        text,
     })
 }
 

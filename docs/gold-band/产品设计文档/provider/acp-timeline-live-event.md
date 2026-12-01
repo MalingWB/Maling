@@ -56,6 +56,9 @@ Gold Band 的 ACP 会话同时服务两类读取路径：
 - 同一窗口按稳定 item identity latest-wins，再按 branch 分组。每个 branch 的一批 distinct identity 只获取一次 Timeline 文件锁、打开一次 append 文件、执行一次缓冲写与 flush，并且最多 checkpoint/compact 一次。
 - 批量 upsert 返回结果和 durable watermark 必须与输入 identity 对齐；批内重复 identity 是调用契约错误，不能产生顺序不确定的双写。
 - 更新已有 item 时复用同一个 Timeline reader，通过 index locator seek 读取 canonical item；不得为同批每个 identity 重复打开文件。
+- 批量提交和单条状态更新均使用 JSONL 追加返回的实际字节位置。追加前，完整但缺换行的尾记录补换行，未写完的尾记录截断。索引根据修整后的起点和每条已编码记录的字节数定位。
+- 读取正文时在同一文件锁内核对记录边界、item ID 和 revision。若位置失效，先复查当前 checkpoint；仍失效时按原始 JSONL 重建该 Timeline 的索引，原子发布后重读一次。仅修复索引时保留历史字节、generation 和每条 revision。无法解析的历史记录保留现场并返回错误。
+- 同一 Timeline 的读缓存随索引修复失效。常驻写入者发布 checkpoint 前确认磁盘上的索引仍是自己加载的版本，防止再次写回旧位置。
 - 当前 Timeline index V13 保证 locator 指向完整 canonical item，并包含 metrics follow-up prompt 投影。旧 index 首次打开时通过有界读取入口触发一次历史 replay 重建；之后压缩直接读取最终 locator，不再扫描全部 patch，压缩复杂度由历史 revision 数降为最终 canonical item 数。
 - ratio 压缩必须同时满足 patch 数超过 `uniqueItems × 4` 且至少达到 4,096；8 MiB 文件大小上限独立生效。这样避免小日志每 5 次更新就全量重写，同时仍保证文件增长有界。
 

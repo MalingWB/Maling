@@ -164,6 +164,14 @@ fn indexes() -> &'static Mutex<VecDeque<ReadIndex>> {
     INDEXES.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+pub(super) fn invalidate(path: &Utf8Path) {
+    let key = crate::storage::normalize_workspace_path(path);
+    indexes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|index| index.key != key);
+}
+
 fn retain_index(entries: &mut VecDeque<ReadIndex>, index: ReadIndex) {
     let bytes = index.bytes();
     if bytes > MAX_READ_INDEX_BYTES {
@@ -190,13 +198,12 @@ pub(super) fn read_position(
         .positions
         .get(id)
         .map(|position| {
-            let mut file = File::open(path)?;
-            file.seek(SeekFrom::Start(position.offset))?;
-            let mut bytes = vec![0; position.length as usize];
-            file.read_exact(&mut bytes)?;
-            let (_, event, _) = parse_timeline_record(std::str::from_utf8(&bytes)?)
-                .ok_or_else(|| anyhow::anyhow!("acp.timeline-index-locator-corrupt"))?;
-            ensure!(event.id == id, "acp.timeline-index-locator-corrupt");
+            let event = RecordReader::new(path).read(
+                id,
+                position.offset,
+                position.length,
+                position.revision,
+            )?;
             Ok(TimelineIndexedItem {
                 event,
                 generation: index.generation,
@@ -208,10 +215,10 @@ pub(super) fn read_position(
 
 pub(super) fn with_index<T>(
     path: &Utf8Path,
-    operation: impl FnOnce(&ReadIndex) -> Result<T>,
+    operation: impl Fn(&ReadIndex) -> Result<T>,
 ) -> Result<T> {
     let key = crate::storage::normalize_workspace_path(path);
-    with_jsonl_file_lock(path, || {
+    with_locator_recovery(path, |_| {
         // The per-file lock provides single-flight. The LRU lock never covers I/O.
         let mut cached = {
             let mut entries = indexes().lock().unwrap_or_else(|e| e.into_inner());
@@ -232,7 +239,7 @@ pub(super) fn with_index<T>(
                 Default::default(),
             )?;
             let mut projection = ReadIndex {
-                key,
+                key: key.clone(),
                 signature: timeline_file_signature(path),
                 generation: index.generation,
                 fingerprint: timeline_prefix_fingerprint(path, timeline_file_len(path))?,

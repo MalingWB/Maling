@@ -1285,12 +1285,22 @@ pub fn append_jsonl_lines_flushed_unlocked(path: &Utf8Path, lines: &[Vec<u8>]) -
     if lines.is_empty() {
         return Ok(());
     }
+    append_jsonl_lines_with_offset_unlocked(path, lines).map(|_| ())
+}
+
+/// The first record starts at the EOF of the append handle *after* tail repair.
+/// Callers publishing locators must hold the same file lock through index update.
+pub(crate) fn append_jsonl_lines_with_offset_unlocked(
+    path: &Utf8Path,
+    lines: &[Vec<u8>],
+) -> Result<u64> {
     ensure_parent_dir(path)?;
     repair_jsonl_tail_unlocked(path)?;
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path.as_std_path())?;
+    let offset = file.seek(SeekFrom::End(0))?;
     let encoded_bytes = lines
         .iter()
         .fold(0usize, |total, line| total.saturating_add(line.len() + 1));
@@ -1301,7 +1311,7 @@ pub fn append_jsonl_lines_flushed_unlocked(path: &Utf8Path, lines: &[Vec<u8>]) -
         writer.write_all(b"\n")?;
     }
     writer.flush()?;
-    Ok(())
+    Ok(offset)
 }
 
 fn append_jsonl_line_unlocked(path: &Utf8Path, line: &[u8]) -> Result<()> {
