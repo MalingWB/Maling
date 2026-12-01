@@ -3,20 +3,30 @@ import { useTranslation } from 'react-i18next';
 import { Dialog, DialogContent } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import type { TerminalAuthPromptVm } from '@/types';
 
 export interface TerminalOtpDialogState {
   sessionId: string;
+  /** 旧负载单条消息 / 新负载 instructions 的简化展示。 */
   message: string;
+  /** 修复11前端：多提示（RFC 4256）。缺省回退为单条通用密码提示。 */
+  prompts?: TerminalAuthPromptVm[];
   /** 连接名（用于标题展示），缺失时回退到通用标题。 */
   label?: string | null;
+}
+
+/** 多提示归一：事件缺失负载时按单条通用提示渲染（answers 数量必须与之一致）。 */
+function normalizePrompts(prompts: TerminalAuthPromptVm[] | undefined): TerminalAuthPromptVm[] {
+  return prompts && prompts.length > 0 ? prompts : [{ text: '', echo: false }];
 }
 
 /**
  * OTP 代输弹窗（连接→对话）：agent 驱动的远程会话需要动态口令时的**权威输入口**。
  * 与终端面板挂载状态完全解耦——authPrompt 事件在 App 壳层触发，无论终端面板是否
- * 打开、是否错过事件，弹窗都会出现。提交走既有 provide_terminal_auth 通道；关闭
- * （取消）表示放弃本次输入，会话将在 120s 后以 auth-required 失败，agent 可自动
- * 重试 open_connection 触发新弹窗。
+ * 打开、是否错过事件，弹窗都会出现。提交走既有 provide_terminal_auth 通道
+ * （修复11前端：answers 数组与 prompts 按序一一对应）；关闭（取消）表示放弃本次
+ * 输入，会话将在 120s 后以 auth-required 失败，agent 可自动重试 open_connection
+ * 触发新弹窗。
  */
 export function TerminalOtpDialog({
   otp,
@@ -24,26 +34,38 @@ export function TerminalOtpDialog({
   onClose,
 }: {
   otp: TerminalOtpDialogState;
-  onSubmit: (sessionId: string, answer: string) => Promise<void>;
+  onSubmit: (sessionId: string, answers: string[]) => Promise<void>;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const [answer, setAnswer] = useState('');
+  const prompts = normalizePrompts(otp.prompts);
+  const [answers, setAnswers] = useState<string[]>(() => prompts.map(() => ''));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // sessionId 变化（新弹窗）时重置输入。
   useEffect(() => {
-    setAnswer('');
+    setAnswers(prompts.map(() => ''));
     setError(null);
-  }, [otp.sessionId, otp.message]);
+    // prompts 引用随事件更新；按内容长度重置即可。
+  }, [otp.sessionId, otp.message, otp.prompts]);
+
+  const setAnswer = (index: number, value: string) => {
+    setAnswers((current) => {
+      const next = current.slice();
+      next[index] = value;
+      return next;
+    });
+  };
+
+  const allFilled = answers.every((answer) => answer.trim().length > 0);
 
   const submit = async () => {
-    if (!answer.trim() || submitting) return;
+    if (!allFilled || submitting) return;
     setSubmitting(true);
     setError(null);
     try {
-      await onSubmit(otp.sessionId, answer);
+      await onSubmit(otp.sessionId, answers);
       onClose();
     } catch {
       setError(t('terminal.otpSubmitFailed'));
@@ -61,16 +83,26 @@ export function TerminalOtpDialog({
               ? t('terminal.otpDialogTitleNamed', { name: otp.label })
               : t('terminal.otpDialogTitle')}
           </div>
-          <p className="text-xs text-muted-foreground">{otp.message}</p>
-          <Input
-            type="password"
-            value={answer}
-            onChange={(event) => setAnswer(event.target.value)}
-            placeholder={t('terminal.authPromptPlaceholder')}
-            autoFocus
-            disabled={submitting}
-            onKeyDown={(event) => { if (event.key === 'Enter') void submit(); }}
-          />
+          {otp.message ? (
+            <p className="text-xs text-muted-foreground">{otp.message}</p>
+          ) : null}
+          {prompts.map((prompt, index) => (
+            <div key={index} className="flex flex-col gap-1">
+              {prompt.text ? (
+                <span className="text-xs text-muted-foreground">{prompt.text}</span>
+              ) : null}
+              <Input
+                type={prompt.echo ? 'text' : 'password'}
+                value={answers[index] ?? ''}
+                onChange={(event) => setAnswer(index, event.target.value)}
+                placeholder={t('terminal.authPromptPlaceholder')}
+                aria-label={prompt.text || t('terminal.authPromptPlaceholder')}
+                autoFocus={index === 0}
+                disabled={submitting}
+                onKeyDown={(event) => { if (event.key === 'Enter' && index === prompts.length - 1) void submit(); }}
+              />
+            </div>
+          ))}
           {error ? (
             <p className="text-xs text-destructive" role="alert">{error}</p>
           ) : null}
@@ -78,7 +110,7 @@ export function TerminalOtpDialog({
             <Button size="sm" variant="ghost" onClick={onClose} disabled={submitting}>
               {t('common.cancel')}
             </Button>
-            <Button size="sm" onClick={() => void submit()} disabled={!answer.trim() || submitting}>
+            <Button size="sm" onClick={() => void submit()} disabled={!allFilled || submitting}>
               {t('terminal.authPromptSubmit')}
             </Button>
           </div>

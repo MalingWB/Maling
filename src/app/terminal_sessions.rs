@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
@@ -72,6 +72,16 @@ pub struct ConnectionRunLocator {
     pub run_id: String,
 }
 
+/// One keyboard-interactive prompt of the current auth round (11): the server's
+/// prompt text plus whether the input should be echoed (false = masked, the
+/// usual case for passwords / OTP codes).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthPromptField {
+    pub text: String,
+    pub echo: bool,
+}
+
 /// A read model of a live session for the frontend tab bar.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,11 +126,16 @@ pub enum TerminalEvent {
         status: TerminalSessionStatus,
     },
     /// The server needs keyboard-interactive input (e.g. an OTP) before the
-    /// connection completes. The frontend prompts once and replies via
-    /// `provide_terminal_auth`; the answer never persists.
+    /// connection completes. The frontend renders one input per entry in
+    /// `prompts` (11: RFC 4256 — the answers submitted via
+    /// `provide_terminal_auth` must be equal in number and server order) and
+    /// replies once per round; the answers never persist.
     AuthPrompt {
         session_id: String,
         message: String,
+        /// 该轮服务端要求的全部提示，按服务端顺序。空轮（纯说明）不产生本事件，
+        /// 后端直接空答回应。
+        prompts: Vec<AuthPromptField>,
         /// 发起会话的对话 run（见 [`TerminalSessionView::origin`]）。事件携带它，
         /// 会话视图无需先查列表即可直接路由口令输入。
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,19 +188,24 @@ impl TerminalSessionCommandError {
 struct LocalTerminalEntry {
     session_id: String,
     cwd: Option<String>,
-    master: Box<dyn MasterPty>,
+    master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
-    child: Option<Box<dyn portable_pty::Child>>,
+    child: Option<Box<dyn portable_pty::Child + Send>>,
     status: TerminalSessionStatus,
+    /// Whether the global session slot is still held by this entry (T07:
+    /// every removal path releases it exactly once, mirroring the remote
+    /// side's `slot_held` discipline).
+    slot_held: bool,
 }
 
-/// Owns all live terminal sessions. Interior state is guarded by the caller
-/// (the desktop crate typically behind a `Mutex`), so `write`/`resize` take
-/// `&self` while `close`-style mutations are expressed through methods that
-/// return the entry's state rather than holding a long-lived lock internally.
+/// Owns all live terminal sessions. The local map is interior-mutable behind
+/// a `Mutex` so the reader thread can run the natural-exit cleanup (07) while
+/// command contexts hold only short-lived guards. `write`/`resize` take
+/// `&self`; `close`-style mutations remove the entry under the guard and then
+/// finish their slow teardown lock-free (03).
 pub struct TerminalSessionManager {
     sink: TerminalEventSink,
-    local: HashMap<String, LocalTerminalEntry>,
+    local: Arc<Mutex<HashMap<String, LocalTerminalEntry>>>,
     /// Remote SSH sessions share this manager's slot ceiling and event sink but
     /// run their own async connect runtime internally.
     remote: Arc<SshSessionManager>,
@@ -207,34 +227,40 @@ impl TerminalSessionManager {
         ));
         Self {
             sink,
-            local: HashMap::new(),
+            local: Arc::new(Mutex::new(HashMap::new())),
             remote,
             session_count,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.local.len() + self.remote.len()
+        let local = self.local.lock().map(|local| local.len()).unwrap_or(0);
+        local + self.remote.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.local.is_empty() && self.remote.is_empty()
+        self.len() == 0
     }
 
     /// Merged read model for the tab bar: local + remote, ordered by session id.
     pub fn list(&self) -> Vec<TerminalSessionView> {
         let mut views = self
             .local
-            .values()
-            .map(|entry| TerminalSessionView {
-                session_id: entry.session_id.clone(),
-                kind: TerminalSessionKind::Local,
-                cwd: entry.cwd.clone(),
-                label: None,
-                status: entry.status,
-                origin: None,
+            .lock()
+            .map(|local| {
+                local
+                    .values()
+                    .map(|entry| TerminalSessionView {
+                        session_id: entry.session_id.clone(),
+                        kind: TerminalSessionKind::Local,
+                        cwd: entry.cwd.clone(),
+                        label: None,
+                        status: entry.status,
+                        origin: None,
+                    })
+                    .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
         views.extend(self.remote.list());
         views.sort_by(|left, right| left.session_id.cmp(&right.session_id));
         views
@@ -246,6 +272,10 @@ impl TerminalSessionManager {
         if !try_reserve_session_slot(&self.session_count) {
             return Err(TerminalSessionCommandError::SessionLimit.into());
         }
+        // T07: the slot is taken; every early-return below must give it back
+        // or the shared 4-8 ceiling leaks (8 failed opens would brick the
+        // terminal for local AND remote sessions alike).
+        let release_slot_on_drop = SlotGuard(&self.session_count);
 
         let session_id = format!("{TERMINAL_ID_PREFIX}{}", generate_uuid());
         let cwd = match cwd {
@@ -300,9 +330,16 @@ impl TerminalSessionManager {
 
         // Reader thread: drains pty output, base64-encodes each chunk, and feeds
         // the sink. It ends on EOF (shell exited or was killed), then emits the
-        // Exited event.
+        // Exited event. T07: the EOF path also cleans up — the manager entry is
+        // removed and the slot released, so `exit` inside the shell frees the
+        // session for real instead of leaving a zombie entry that holds a
+        // shared slot forever. The teardown runs on this reader thread with the
+        // entry already removed from the map, so it never blocks other
+        // sessions (03).
         let sink = Arc::clone(&self.sink);
         let reader_session_id = session_id.clone();
+        let reader_local = Arc::clone(&self.local);
+        let reader_session_count = Arc::clone(&self.session_count);
         std::thread::spawn(move || {
             let mut reader = reader;
             let mut buf = vec![0u8; READ_BUF_SIZE];
@@ -330,6 +367,14 @@ impl TerminalSessionManager {
                     }
                 }
             }
+            // Natural exit cleanup (07): remove the entry and release its slot
+            // exactly once. When an explicit close raced us to the removal,
+            // there is nothing left to clean — its slot is already released.
+            if let Ok(mut local) = reader_local.lock() {
+                if let Some(mut entry) = local.remove(&reader_session_id) {
+                    Self::teardown_local_entry(&mut entry, &reader_session_count);
+                }
+            }
             (sink)(TerminalEvent::Exited {
                 session_id: reader_session_id,
                 exit_code: 0,
@@ -344,8 +389,14 @@ impl TerminalSessionManager {
             writer,
             child: Some(child),
             status: TerminalSessionStatus::Connected,
+            slot_held: true,
         };
-        self.local.insert(session_id.clone(), entry);
+        if let Ok(mut local) = self.local.lock() {
+            local.insert(session_id.clone(), entry);
+        }
+        // The session now owns the slot: entry removal (explicit close or the
+        // reader's natural-exit cleanup) releases it, not this guard.
+        std::mem::forget(release_slot_on_drop);
 
         Ok(TerminalSessionView {
             session_id,
@@ -359,13 +410,29 @@ impl TerminalSessionManager {
 
     /// Writes base64-encoded input bytes to the session's pty (keys / paste).
     pub fn write(&mut self, session_id: &str, base64: &str) -> Result<()> {
-        if let Some(entry) = self.local.get_mut(session_id) {
-            let bytes =
-                STANDARD
-                    .decode(base64)
-                    .map_err(|error| TerminalSessionCommandError::Io {
-                        reason: format!("invalid base64 input: {error}"),
-                    })?;
+        // The write itself happens under the local-map guard but is a small
+        // buffered write to the pty master; the slow paths (child teardown)
+        // live in `close` / the reader cleanup and never hold this guard.
+        let local_hit = self
+            .local
+            .lock()
+            .ok()
+            .and_then(|mut local| local.get_mut(session_id).map(|_| ()));
+        if local_hit.is_some() {
+            let mut local = self
+                .local
+                .lock()
+                .map_err(|_| TerminalSessionCommandError::Io {
+                    reason: "session state poisoned".into(),
+                })?;
+            let entry = local
+                .get_mut(session_id)
+                .ok_or_else(|| TerminalSessionCommandError::SessionNotFound)?;
+            let bytes = STANDARD
+                .decode(base64)
+                .map_err(|error| TerminalSessionCommandError::Io {
+                    reason: format!("invalid base64 input: {error}"),
+                })?;
             entry
                 .writer
                 .write_all(&bytes)
@@ -386,7 +453,21 @@ impl TerminalSessionManager {
 
     /// Synchronizes the pty window size with the frontend terminal view.
     pub fn resize(&self, session_id: &str, rows: u16, cols: u16) -> Result<()> {
-        if let Some(entry) = self.local.get(session_id) {
+        let local_hit = self
+            .local
+            .lock()
+            .ok()
+            .and_then(|local| local.get(session_id).map(|_| ()));
+        if local_hit.is_some() {
+            let local = self
+                .local
+                .lock()
+                .map_err(|_| TerminalSessionCommandError::Io {
+                    reason: "session state poisoned".into(),
+                })?;
+            let entry = local
+                .get(session_id)
+                .ok_or_else(|| TerminalSessionCommandError::SessionNotFound)?;
             entry
                 .master
                 .resize(PtySize {
@@ -406,27 +487,54 @@ impl TerminalSessionManager {
         self.remote.resize(session_id, cols, rows)
     }
 
-    /// Closes a session: terminates the child process group and removes the
-    /// entry. The reader thread sees the pty EOF and emits `Exited`. For remote
+    /// Closes a session: removes the entry under the lock, then terminates the
+    /// child process group WITHOUT holding the manager lock (03). On Windows,
+    /// freeing a ConPTY can block for seconds; holding the shared manager lock
+    /// across that freeze stalled every other terminal's open / input / close.
+    /// The reader thread sees the pty EOF and emits `Exited`. For remote
     /// sessions the SSH connection is dropped and the slot released.
     pub fn close(&mut self, session_id: &str) -> Result<()> {
-        let Some(mut entry) = self.local.remove(session_id) else {
+        let entry = self
+            .local
+            .lock()
+            .ok()
+            .and_then(|mut local| local.remove(session_id));
+        let Some(mut entry) = entry else {
             return self.remote.close(session_id);
         };
+        // Ownership moves out of the map; the rest happens lock-free. The
+        // manager lock (held by the command wrapper) is free for other
+        // sessions while this child teardown runs.
+        Self::teardown_local_entry(&mut entry, &self.session_count);
+        Ok(())
+    }
+
+    /// Terminates a removed local entry's child and releases its slot. Must be
+    /// called with the entry already out of the map, and never under the
+    /// manager lock. Slot release is guarded by `slot_held` so the explicit
+    /// close and the reader's natural-exit cleanup can interleave without
+    /// double-releasing (07).
+    fn teardown_local_entry(entry: &mut LocalTerminalEntry, session_count: &AtomicUsize) {
         entry.status = TerminalSessionStatus::Closed;
         let mut child = entry.child.take();
         if let Some(child) = child.as_mut() {
             terminate_child(entry.master.as_ref(), child.as_mut());
             let _ = child.wait();
         }
-        release_session_slot(&self.session_count);
-        Ok(())
+        if entry.slot_held {
+            entry.slot_held = false;
+            release_session_slot(session_count);
+        }
     }
 
     /// Closes every session. Called on app teardown so no pty child is orphaned
     /// and no SSH connection is left hanging.
     pub fn close_all(&mut self) {
-        let ids = self.local.keys().cloned().collect::<Vec<_>>();
+        let ids = self
+            .local
+            .lock()
+            .map(|local| local.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
         for id in ids {
             let _ = self.close(&id);
         }
@@ -440,10 +548,10 @@ impl TerminalSessionManager {
         self.remote.open_remote(request)
     }
 
-    /// Hands a keyboard-interactive / OTP answer back to a connecting remote
-    /// session.
-    pub fn provide_auth(&self, session_id: &str, answer: &str) -> Result<()> {
-        self.remote.provide_auth(session_id, answer)
+    /// Hands the keyboard-interactive / OTP answers back to a connecting remote
+    /// session (one per pending prompt, in server order — see 11).
+    pub fn provide_auth(&self, session_id: &str, answers: Vec<String>) -> Result<()> {
+        self.remote.provide_auth(session_id, answers)
     }
 
     /// The failure code that ended `session_id`, if it already terminated.
@@ -473,6 +581,20 @@ impl TerminalSessionManager {
     ) -> Result<()> {
         self.remote
             .register_session_with_origin(session_id, connection_name, origin)
+    }
+
+    /// Overrides the reported status of a registered test session so the
+    /// settle/view paths can be exercised without a live connect flow.
+    /// Production never calls this.
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&self, session_id: &str, status: TerminalSessionStatus) {
+        if let Ok(mut local) = self.local.lock() {
+            if let Some(entry) = local.get_mut(session_id) {
+                entry.status = status;
+                return;
+            }
+        }
+        self.remote.set_status_for_test(session_id, status);
     }
 
     /// T03 ownership lookup for sessions that have left the live map (closed,
@@ -511,6 +633,17 @@ pub(crate) fn try_reserve_session_slot(count: &AtomicUsize) -> bool {
 /// Releases a previously reserved session slot.
 pub(crate) fn release_session_slot(count: &AtomicUsize) {
     count.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// T07 open-path rollback guard: releases the reserved slot on drop unless the
+/// open succeeded and disarmed it (via `mem::forget`, the session entry then
+/// owning the slot).
+struct SlotGuard<'a>(&'a AtomicUsize);
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        release_session_slot(self.0);
+    }
 }
 
 fn default_shell() -> std::ffi::OsString {

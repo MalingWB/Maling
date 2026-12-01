@@ -471,8 +471,8 @@ export const desktopApi: RuntimeApi = {
   openRemoteTerminal(connectionId: string) {
     return invokeCommand('open_remote_terminal', { connectionId });
   },
-  provideTerminalAuth(sessionId: string, answer: string) {
-    return invokeCommand('provide_terminal_auth', { sessionId, answer });
+  provideTerminalAuth(sessionId: string, answers: string[]) {
+    return invokeCommand('provide_terminal_auth', { sessionId, answers });
   },
   openDetachedWindow(kind: import('../types').DetachedWindowKind, sessionId?: string | null) {
     return invokeCommand('open_detached_window', { kind, sessionId: sessionId ?? null });

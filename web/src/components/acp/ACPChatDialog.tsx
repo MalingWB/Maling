@@ -7469,8 +7469,8 @@ export function ACPChatDialog(
             {readOnly ? null : conversationOtpRequest ? (
               <ConversationOtpCard
                 request={conversationOtpRequest}
-                onSubmit={async (sessionId, answer) => {
-                  await provideTerminalAuth(sessionId, answer);
+                onSubmit={async (sessionId, answers) => {
+                  await provideTerminalAuth(sessionId, answers);
                   resolveTerminalOtpRequest(sessionId);
                 }}
                 onDismiss={dismissTerminalOtpRequest}

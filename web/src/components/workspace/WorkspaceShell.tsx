@@ -287,6 +287,13 @@ export function WorkspaceShell(props: WorkspaceShellProps) {
         runId: activeConversation.runId,
       });
     }
+    // FIX 16: the connections management page hosts the shared terminal panel
+    // in the right dock. With no scope at all, `openTerminalResource` bailed at
+    // its `!scopeKey` guard — the title bar terminal button rendered but never
+    // responded. A stable draft scope gives that page its own dock state.
+    if (props.active.kind === 'connections-terminal') {
+      return createDraftConversationWorkspaceScope('connections-terminal');
+    }
     return null;
   }, [
     activeConversation?.projectId,
@@ -386,6 +393,9 @@ function WorkspaceShellLayout({
   // terminal tab is a self-contained dock resource that owns the shared session
   // model.
   const repoRoot = repoRootProp ?? null;
+  // 修复06：worktree 已释放/未解析时不可回退主仓库根目录——unavailable 状态
+  // 一直传递到终端创建入口，用户显式选目录之前不在主仓库自动创建 shell。
+  const activeWorkspaceUnavailable = workLocation?.kind === 'unavailable';
   const activeWorkspacePath = worktreePathOfLocation(workLocation) ?? repoRoot;
   const openTerminalResource = useCallback(() => {
     const scopeKey = workspace.scopeKey;
@@ -401,9 +411,9 @@ function WorkspaceShellLayout({
 
   useEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
     resource.kind === 'terminal'
-      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}><LazyTerminalPanel workspaceRoot={repoRoot} activeWorkspacePath={activeWorkspacePath} /></Suspense>
+      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}><LazyTerminalPanel workspaceRoot={repoRoot} activeWorkspacePath={activeWorkspacePath} activeWorkspaceUnavailable={activeWorkspaceUnavailable} /></Suspense>
       : null
-  )), [workspace.registerResourceRenderer, repoRoot, activeWorkspacePath]);
+  )), [workspace.registerResourceRenderer, repoRoot, activeWorkspacePath, activeWorkspaceUnavailable]);
 
   // Global Cmd/Ctrl+T opens the terminal dock tab (Q6), unless focus is in a
   // text field where the browser/terminal owns the keystroke.

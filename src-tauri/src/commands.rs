@@ -3535,6 +3535,15 @@ pub fn terminal_session_state_for(
     handle.manage(TerminalHistoryStore(Arc::clone(&history)));
 
     let history_for_sink = Arc::clone(&history);
+    // 08: a session that exited/failed keeps its buffered history (the agent's
+    // `read_output` must still see the final output after the session ends).
+    // Ended sessions are registered in this parallel map with a monotonic
+    // sequence and evicted oldest-first once the registry exceeds
+    // `MAX_ENDED_TERMINAL_HISTORIES`, which bounds the retained history
+    // without deleting a live session's buffer.
+    let ended_for_sink: Arc<Mutex<std::collections::HashMap<String, u64>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let ended_seq_for_sink = std::sync::atomic::AtomicU64::new(0);
     let sink: TerminalEventSink = Arc::new(move |event| {
         match &event {
             TerminalEvent::Output {
@@ -3544,12 +3553,16 @@ pub fn terminal_session_state_for(
                     append_terminal_history(&history_for_sink, session_id, &bytes);
                 }
             }
-            // A session that exited/failed is gone for good; drop its buffered
-            // history so a closed session doesn't leak.
+            // 08: keep the buffered history for ended sessions so a consumer
+            // (agent `read_output`) still sees the final output; the parallel
+            // registry bounds retention.
             TerminalEvent::Exited { session_id, .. } | TerminalEvent::Failed { session_id, .. } => {
-                if let Ok(mut map) = history_for_sink.lock() {
-                    map.remove(session_id);
-                }
+                mark_terminal_history_ended(
+                    &history_for_sink,
+                    &ended_for_sink,
+                    &ended_seq_for_sink,
+                    session_id,
+                );
             }
             TerminalEvent::AuthPrompt { .. } => {}
         }
@@ -3661,6 +3674,51 @@ fn append_terminal_history(
 ) {
     if let Ok(mut map) = store.lock() {
         map.entry(session_id.to_string()).or_default().append(bytes);
+    }
+}
+
+/// 08: how many ended sessions may keep their buffered history at once. Each
+/// buffer is already bounded to `MAX_TERMINAL_HISTORY_BYTES` (512 KiB), so
+/// this caps the worst-case retention at 32 × 512 KiB.
+const MAX_ENDED_TERMINAL_HISTORIES: usize = 32;
+
+/// 08: keeps a session's buffered history alive after `Exited`/`Failed` — the
+/// agent's `read_output` must still see the final output after the session
+/// ends (T03 dead-session reads). Instead of dropping the buffer, the session
+/// is registered in a parallel ended-map with a monotonic sequence; once the
+/// registry exceeds `MAX_ENDED_TERMINAL_HISTORIES`, the oldest ended sessions
+/// are evicted from both maps. A live session never carries an ended marker,
+/// so eviction only ever touches dead sessions. Re-registration for a session
+/// that already ended (e.g. `Failed` followed by `Exited`) is idempotent and
+/// keeps its original sequence.
+fn mark_terminal_history_ended(
+    store: &Mutex<std::collections::HashMap<String, gold_band::app::BoundedTerminalHistory>>,
+    ended: &Mutex<std::collections::HashMap<String, u64>>,
+    ended_seq: &std::sync::atomic::AtomicU64,
+    session_id: &str,
+) {
+    // Fixed lock order (store, then ended) with the only call sites being the
+    // event sink and tests — no lock-order inversion is possible.
+    let Ok(mut history) = store.lock() else {
+        return;
+    };
+    let Ok(mut ended) = ended.lock() else {
+        return;
+    };
+    if !ended.contains_key(session_id) {
+        let seq = ended_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ended.insert(session_id.to_string(), seq);
+    }
+    while ended.len() > MAX_ENDED_TERMINAL_HISTORIES {
+        let Some(oldest_id) = ended
+            .iter()
+            .min_by_key(|(_, &seq)| *seq)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        ended.remove(&oldest_id);
+        history.remove(&oldest_id);
     }
 }
 
@@ -3843,30 +3901,48 @@ pub async fn open_remote_terminal(
     ensure_remote_connections_enabled()?;
     // Resolve the connection + its credential (from the OS keyring) into a
     // request, then open non-blocking. Credentials never cross IPC as plaintext.
-    let request = {
+    // Recent-connection metadata (review item 15) is captured before `request`
+    // is moved into the worker thread.
+    let (request, recent) = {
         let app = state.app().map_err(command_error)?;
-        app.resolve_ssh_request(&connection_id)
-            .map_err(command_error)?
+        let request = app
+            .resolve_ssh_request(&connection_id)
+            .map_err(command_error)?;
+        let recent = (
+            request.connection_id.clone(),
+            request.host.clone(),
+            request.username.clone(),
+            request.env,
+        );
+        (request, recent)
     };
     let manager = Arc::clone(&terminal_state.0);
-    spawn_blocking_command(move || {
+    let view = spawn_blocking_command(move || {
         let guard = manager.lock().map_err(terminal_lock_poisoned)?;
         guard.open_remote(request).map_err(command_error)
     })
-    .await
+    .await?;
+    // The session is established: record it in the recent-connection history.
+    // Best-effort only — a history write failure must not fail an
+    // already-established session.
+    {
+        let app = state.app().map_err(command_error)?;
+        let _ = app.record_recent_connection(Some(&recent.0), &recent.1, &recent.2, recent.3);
+    }
+    Ok(view)
 }
 
 #[tauri::command]
 pub async fn provide_terminal_auth(
     state: State<'_, TerminalSessionState>,
     session_id: String,
-    answer: String,
+    answers: Vec<String>,
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
         let guard = manager.lock().map_err(terminal_lock_poisoned)?;
         guard
-            .provide_auth(&session_id, &answer)
+            .provide_auth(&session_id, answers)
             .map_err(command_error)
     })
     .await
@@ -19000,7 +19076,7 @@ mod tests {
     fn terminal_history_accumulates_and_round_trips_base64() {
         // The backend buffer is what makes a session's history survive a detach
         // to a pop-out window and back (JS module state is per-webview, not
-        // shared). Verify append → read as base64, and that exiting clears it.
+        // shared). Verify append → read as base64.
         let store: Mutex<std::collections::HashMap<String, BoundedTerminalHistory>> =
             Mutex::new(std::collections::HashMap::new());
 
@@ -19016,13 +19092,53 @@ mod tests {
         // get_terminal_history-style read returns the base64 of the buffer.
         let reencoded = STANDARD.encode(&map_get_for_test(&store, "sess-a"));
         assert_eq!(STANDARD.decode(&reencoded).unwrap(), b"hello world\n");
+    }
 
-        // Exiting a session drops its buffered history.
-        {
-            let mut map = store.lock().unwrap();
-            map.remove("sess-a");
+    #[test]
+    fn terminal_history_survives_exit_and_stays_bounded() {
+        // 08: after `Exited` the session's buffered history must survive — the
+        // agent's `read_output` reads the final output through it — and the
+        // retention must stay bounded: oldest ended sessions are evicted once
+        // more than `MAX_ENDED_TERMINAL_HISTORIES` accumulate.
+        let store: Mutex<std::collections::HashMap<String, BoundedTerminalHistory>> =
+            Mutex::new(std::collections::HashMap::new());
+        let ended: Mutex<std::collections::HashMap<String, u64>> =
+            Mutex::new(std::collections::HashMap::new());
+        let ended_seq = std::sync::atomic::AtomicU64::new(0);
+
+        append_terminal_history(&store, "sess-a", b"final output");
+        mark_terminal_history_ended(&store, &ended, &ended_seq, "sess-a");
+
+        // The history survives the exit marker.
+        assert_eq!(map_get_for_test(&store, "sess-a"), b"final output");
+        assert!(ended.lock().unwrap().contains_key("sess-a"));
+
+        // Re-registration (Failed then Exited) is idempotent and keeps the
+        // original sequence.
+        mark_terminal_history_ended(&store, &ended, &ended_seq, "sess-a");
+        assert_eq!(ended.lock().unwrap().len(), 1);
+
+        // Fill up the registry: the oldest ended session ("sess-a") is evicted
+        // from both maps once the cap is exceeded.
+        for i in 0..MAX_ENDED_TERMINAL_HISTORIES {
+            mark_terminal_history_ended(&store, &ended, &ended_seq, &format!("sess-fill-{i}"));
         }
-        assert!(map_get_for_test(&store, "sess-a").is_empty());
+        assert_eq!(ended.lock().unwrap().len(), MAX_ENDED_TERMINAL_HISTORIES);
+        assert_eq!(map_get_for_test(&store, "sess-a"), b"final output");
+
+        // One more ended session pushes the oldest out.
+        mark_terminal_history_ended(&store, &ended, &ended_seq, "sess-late");
+        assert!(ended.lock().unwrap().contains_key("sess-late"));
+        assert!(
+            !ended.lock().unwrap().contains_key("sess-a"),
+            "the oldest ended session is evicted from the registry"
+        );
+        assert!(
+            map_get_for_test(&store, "sess-a").is_empty(),
+            "the evicted session's buffered history is dropped too"
+        );
+        // The cap holds after eviction.
+        assert_eq!(ended.lock().unwrap().len(), MAX_ENDED_TERMINAL_HISTORIES);
     }
 
     #[test]

@@ -16,9 +16,6 @@ const decode = (base64: string) => {
   return bytes;
 };
 
-/** Decodes base64 output bytes to text for a single xterm write. */
-const decodeText = (base64: string) => new TextDecoder().decode(decode(base64));
-
 const encode = (input: string) => {
   const bytes = new TextEncoder().encode(input);
   let binary = '';
@@ -86,10 +83,6 @@ export function TerminalView({
     termRef.current = term;
     fitRef.current = fit;
 
-    // Restore this session's history from the backend (the single source of
-    // truth shared by every window), so a terminal's scrollback survives any
-    // remount — including detachment to a pop-out window and back.
-    //
     // T14: both sides speak the SAME absolute stream cursor. The snapshot
     // reports the window it replays (`base..end`); every live output chunk
     // carries the cursor through its last byte (`endOffset`). Joining is
@@ -101,8 +94,18 @@ export function TerminalView({
     let writtenTo = 0; // absolute cursor through everything written so far
     let pendingLive: Array<{ base64: string; end: number }> = [];
 
+    // FIX 10: the pty byte stream is split at arbitrary byte boundaries, so a
+    // multi-byte UTF-8 character (CJK, emoji) can straddle a chunk boundary.
+    // A fresh TextDecoder per chunk would emit U+FFFD for the truncated
+    // sequence and mangle the continuation bytes of the next chunk. One
+    // stateful decoder in stream mode (`{ stream: true }`) carries the
+    // incomplete sequence across writes and emits the character whole once
+    // its tail arrives. Scoped per terminal instance; a new remount starts a
+    // fresh decoder alongside a fresh history replay.
+    const decoder = new TextDecoder();
+
     const writeBase64 = (base64: string) => {
-      term.write(decodeText(base64));
+      term.write(decoder.decode(decode(base64), { stream: true }));
     };
 
     const drainPendingLive = () => {
@@ -116,6 +119,51 @@ export function TerminalView({
       pendingLive = [];
     };
 
+    // Guard against the async-subscription race: in dev React.StrictMode mounts
+    // -> unmounts -> remounts, so `subscribeTerminalEvents` can resolve after the
+    // first unmount. Without the flags below a stale listener leaks and later
+    // writes pty output to the already-disposed terminal (xterm crashes on
+    // `_renderer.value.dimensions`). Never deliver output to a dead terminal.
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    // FIX 09: subscribe BEFORE requesting the history snapshot. The two async
+    // steps race: output produced between the snapshot being taken and the
+    // listener being registered would be lost forever (the snapshot missed it
+    // and nobody was listening). Registering first means every chunk arriving
+    // during the snapshot round-trip is buffered in `pendingLive` with its
+    // absolute cursor and joined by the snapshot's own cursor logic below —
+    // no gap, no duplication, whichever order the promises settle in.
+    void subscribeTerminalEvents((event: TerminalEventVm) => {
+      if (disposed) return;
+      if (event.sessionId !== sessionId) return;
+      if (event.event === 'output') {
+        const { base64, endOffset } = event;
+        if (!joined) {
+          // Snapshot still in flight: buffer with its absolute cursor, flush
+          // after the join (same-cursor duplicates are dropped there).
+          pendingLive.push({ base64, end: endOffset });
+          return;
+        }
+        // `writtenTo` is where this view has actually written up to; a chunk
+        // ending at/below it was already rendered by the snapshot or an
+        // earlier live chunk, so replaying it would duplicate output.
+        if (endOffset <= writtenTo) return;
+        writeBase64(base64);
+        writtenTo = Math.max(writtenTo, endOffset);
+      } else if (event.event === 'exited') {
+        term.write('\r\n\x1b[90m[process exited]\x1b[0m\r\n');
+      }
+    }).then((fn) => {
+      // If we already unmounted before the subscription resolved, drop it now
+      // instead of leaving a live listener that writes to the disposed terminal.
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+
+    // Restore this session's history from the backend (the single source of
+    // truth shared by every window), so a terminal's scrollback survives any
+    // remount — including detachment to a pop-out window and back.
     void getTerminalHistory(sessionId)
       .then((snapshot) => {
         if (disposed) return;
@@ -166,40 +214,6 @@ export function TerminalView({
           setSelectedText(term.hasSelection() ? term.getSelection() : null);
         })
       : null;
-
-    // Guard against the async-subscription race: in dev React.StrictMode mounts
-    // -> unmounts -> remounts, so `subscribeTerminalEvents` can resolve after the
-    // first unmount. Without the flags below a stale listener leaks and later
-    // writes pty output to the already-disposed terminal (xterm crashes on
-    // `_renderer.value.dimensions`). Never deliver output to a dead terminal.
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    void subscribeTerminalEvents((event: TerminalEventVm) => {
-      if (disposed) return;
-      if (event.sessionId !== sessionId) return;
-      if (event.event === 'output') {
-        const { base64, endOffset } = event;
-        if (!joined) {
-          // Snapshot still in flight: buffer with its absolute cursor, flush
-          // after the join (same-cursor duplicates are dropped there).
-          pendingLive.push({ base64, end: endOffset });
-          return;
-        }
-        // `writtenTo` is where this view has actually written up to; a chunk
-        // ending at/below it was already rendered by the snapshot or an
-        // earlier live chunk, so replaying it would duplicate output.
-        if (endOffset <= writtenTo) return;
-        writeBase64(base64);
-        writtenTo = Math.max(writtenTo, endOffset);
-      } else if (event.event === 'exited') {
-        term.write('\r\n\x1b[90m[process exited]\x1b[0m\r\n');
-      }
-    }).then((fn) => {
-      // If we already unmounted before the subscription resolved, drop it now
-      // instead of leaving a live listener that writes to the disposed terminal.
-      if (disposed) fn();
-      else unlisten = fn;
-    });
 
     // Refit and sync the pty size whenever the host box resizes.
     // TAB-SWITCH GEOMETRY GUARD: the panel keeps every session mounted and

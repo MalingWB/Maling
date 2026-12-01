@@ -931,8 +931,8 @@ export function openRemoteTerminal(connectionId: string): Promise<TerminalSessio
   return getRuntimeApi().openRemoteTerminal(connectionId);
 }
 
-export function provideTerminalAuth(sessionId: string, answer: string): Promise<void> {
-  return getRuntimeApi().provideTerminalAuth(sessionId, answer);
+export function provideTerminalAuth(sessionId: string, answers: string[]): Promise<void> {
+  return getRuntimeApi().provideTerminalAuth(sessionId, answers);
 }
 
 export function openDetachedWindow(kind: DetachedWindowKind, sessionId?: string | null): Promise<DetachedWindowVm> {

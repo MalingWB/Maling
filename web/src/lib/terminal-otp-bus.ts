@@ -13,11 +13,14 @@
  */
 
 import { useSyncExternalStore } from 'react';
-import type { ConnectionRunLocatorVm, TerminalSessionVm } from '@/types';
+import type { ConnectionRunLocatorVm, TerminalAuthPromptVm, TerminalSessionVm } from '@/types';
 
 export interface TerminalOtpRequest {
   sessionId: string;
   message: string;
+  /** 修复11前端：多提示负载（RFC 4256）。reconcile 兜底恢复时不可知，缺省为
+   *  单条通用提示；事件路径始终携带完整 prompts。 */
+  prompts?: TerminalAuthPromptVm[];
   /** 连接名（标题展示），来自会话视图解析，缺失时回退通用标题。 */
   label?: string | null;
   /** 发起会话的对话 run；手动从终端面板打开的连接没有它。 */
@@ -82,6 +85,8 @@ export function reconcileTerminalOtpRequests(
       return {
         sessionId: session.sessionId,
         message: known?.message ?? '',
+        // reconcile 恢复拿不到事件负载里的多提示；已知请求保留，否则单条通用提示。
+        prompts: known?.prompts ?? [{ text: '', echo: false }],
         label: known?.label ?? labelFor?.(session) ?? session.label ?? null,
         origin: session.origin ?? known?.origin ?? null,
       };

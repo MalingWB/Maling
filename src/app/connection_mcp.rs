@@ -278,42 +278,59 @@ pub(crate) fn with_exec_newline(input: &str) -> String {
 }
 
 /// 有界等待会话离开 `Connecting`，抵达 Connected / AwaitingAuth / 结束。
-/// - `Ok(())`：已到有意义状态（调用方按视图状态组织结果）。
+/// - `Ok(view)`：已到有意义状态，或超时——返回从 manager **现拉**的最新视图。
+///   【12】修复：open 时捕获的快照（status=Connecting）是过期的；settle 观察到
+///   状态迁移后必须回读 manager，把 Connected/AwaitingAuth 的真实状态交给调用方
+///   组织工具结果，否则 agent 拿到的永远是「连接中」。
 /// - `Err(code)`：会话从存活表消失（连接失败被清理），`code` 为结构化失败码。
 pub(crate) fn settle_terminal_session(
     manager: &Arc<Mutex<TerminalSessionManager>>,
     session_id: &str,
     timeout: std::time::Duration,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<TerminalSessionView, String> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        {
-            let guard = manager
-                .lock()
-                .map_err(|_| "terminal lock poisoned".to_string())?;
-            let status = guard
-                .list()
-                .iter()
-                .find(|view| view.session_id == session_id)
-                .map(|view| view.status);
-            match status {
-                // 连接成功，或进入口令等待：都是有意义且可行动的状态。
-                Some(TerminalSessionStatus::Connected)
-                | Some(TerminalSessionStatus::AwaitingAuth)
-                | Some(TerminalSessionStatus::Closed) => return Ok(()),
-                // 从存活表消失：连接失败已被清理，带出结构化原因。
-                None => {
-                    let code = guard
-                        .recent_failure_code(session_id)
-                        .unwrap_or_else(|| "terminal.connect-timeout".to_string());
-                    return Err(code);
+        // Each pass re-reads the manager so the loop both observes the
+        // transition and holds the freshest view to return.
+        let guard = manager
+            .lock()
+            .map_err(|_| "terminal lock poisoned".to_string())?;
+        let found = guard
+            .list()
+            .iter()
+            .find(|view| view.session_id == session_id)
+            .cloned();
+        match found {
+            // 连接成功，或进入口令等待：都是有意义且可行动的状态。
+            Some(ref view)
+                if matches!(
+                    view.status,
+                    TerminalSessionStatus::Connected
+                        | TerminalSessionStatus::AwaitingAuth
+                        | TerminalSessionStatus::Closed
+                ) =>
+            {
+                let view = view.clone();
+                drop(guard);
+                return Ok(view);
+            }
+            // 从存活表消失：连接失败已被清理，带出结构化原因。
+            None => {
+                let code = guard
+                    .recent_failure_code(session_id)
+                    .unwrap_or_else(|| "terminal.connect-timeout".to_string());
+                drop(guard);
+                return Err(code);
+            }
+            Some(view) => {
+                // Still connecting: remember the current view for the timeout
+                // path, then release the lock before sleeping.
+                if std::time::Instant::now() >= deadline {
+                    return Ok(view);
                 }
-                Some(TerminalSessionStatus::Connecting) => {}
             }
         }
-        if std::time::Instant::now() >= deadline {
-            return Ok(());
-        }
+        drop(guard);
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
 }
@@ -560,6 +577,10 @@ pub struct AppConnectionMcpRuntime {
     bound_specs: Vec<ConnectionSpec>,
     manager: Arc<Mutex<TerminalSessionManager>>,
     history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
+    /// 【01】本 run 已打开的会话 → 打开时用的 connection id。与 factory 共享
+    /// （`Arc<Mutex<…>>`），跨请求存活：会话生命周期长于单个 HTTP 请求的 runtime，
+    /// 解绑断权检查要能查到「这个会话是谁开的」。
+    opened_sessions: Arc<Mutex<HashMap<String, String>>>,
     /// 发起本次调用的对话 run。打开会话时写入会话条目，口令提示据此把输入界面
     /// 路由回该对话（会话内输入框），而不是终端面板弹窗。
     origin: ConnectionRunLocator,
@@ -573,11 +594,33 @@ impl AppConnectionMcpRuntime {
         history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
         origin: ConnectionRunLocator,
     ) -> Self {
+        Self::with_opened_sessions(
+            app,
+            bound_specs,
+            manager,
+            history,
+            Arc::new(Mutex::new(HashMap::new())),
+            origin,
+        )
+    }
+
+    /// 【01】`opened_sessions` 由调用方（factory / 测试 harness）提供并与其它
+    /// runtime 实例共享：runtime 是每请求现建的，会话注册表必须跨请求存活。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_opened_sessions(
+        app: App,
+        bound_specs: Vec<ConnectionSpec>,
+        manager: Arc<Mutex<TerminalSessionManager>>,
+        history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
+        opened_sessions: Arc<Mutex<HashMap<String, String>>>,
+        origin: ConnectionRunLocator,
+    ) -> Self {
         Self {
             app,
             bound_specs,
             manager,
             history,
+            opened_sessions,
             origin,
         }
     }
@@ -595,12 +638,35 @@ impl AppConnectionMcpRuntime {
     }
 
     /// T03 ownership check: a connection-tool session is only operable by the
-    /// run that opened it. The session view's `origin` records the opening
-    /// run; user-manually-opened terminals carry `origin: None` and are never
-    /// reachable from the tools. Anything else is a structured rejection —
-    /// cross-run access, takeover of user sessions, and dangling session ids
-    /// all fail the same way so callers cannot probe which ids exist.
+    /// run that opened it, THROUGH the connection it was opened from. The
+    /// session view's `origin` records the opening run; user-manually-opened
+    /// terminals carry `origin: None` and are never reachable from the tools.
+    /// 【01】On top of the origin check, the connection the session was opened
+    /// from must still be bound to the run (`run.connection_specs`): unbinding
+    /// mid-conversation revokes access immediately — send/read/close on the
+    /// still-live session all fail with the same non-leaking error as an
+    /// unknown session; re-binding restores access. Anything else is a
+    /// structured rejection — cross-run access, takeover of user sessions, and
+    /// dangling session ids all fail the same way so callers cannot probe
+    /// which ids exist.
     fn ensure_session_owned(&self, session_id: &str) -> Result<()> {
+        // 【01】The opening connection must still be bound. Looked up through
+        // the shared opened-sessions registry so the check survives the
+        // per-request runtime rebuild.
+        let opening_connection = self
+            .opened_sessions
+            .lock()
+            .map_err(|_| anyhow!("opened-sessions lock poisoned"))?
+            .get(session_id)
+            .cloned();
+        let still_bound = opening_connection
+            .is_some_and(|connection_id| self.bound_specs.iter().any(|spec| spec.id == connection_id));
+        if !still_bound {
+            // Same error as an unknown session: unbinding must be
+            // indistinguishable from the session never having existed, so the
+            // rejection does not leak which ids are (or were) real.
+            return Err(anyhow!("terminal.session-not-owned: {session_id}"));
+        }
         let manager = self
             .manager
             .lock()
@@ -636,6 +702,9 @@ pub struct ConnectionMcpRuntimeFactory {
     app: App,
     manager: Arc<Mutex<TerminalSessionManager>>,
     history: Arc<Mutex<HashMap<String, BoundedTerminalHistory>>>,
+    /// 【01】所有 run 共享的「已打开会话 → 打开时所用连接」注册表。runtime 每
+    /// 请求现建，但会话跨请求存活，解绑断权检查必须能跨请求查到归属。
+    opened_sessions: Arc<Mutex<HashMap<String, String>>>,
     endpoint: ConnectionMcpEndpoint,
     /// Resolves a URL `projectId` to the workspace-scoped paths that own the
     /// run's data. Runs live under per-workspace data dirs
@@ -662,6 +731,7 @@ impl ConnectionMcpRuntimeFactory {
             app,
             manager,
             history,
+            opened_sessions: Arc::new(Mutex::new(HashMap::new())),
             workspace_paths_resolver,
         }
     }
@@ -684,11 +754,12 @@ impl ConnectionMcpRuntimeFactory {
         let run: crate::runtime::RunState =
             crate::storage::read_json(&paths.run_file(task_id, run_id))
                 .with_context(|| format!("failed to load run `{task_id}/{run_id}`"))?;
-        Ok(AppConnectionMcpRuntime::new(
+        Ok(AppConnectionMcpRuntime::with_opened_sessions(
             self.app.clone_for_background(),
             run.connection_specs,
             Arc::clone(&self.manager),
             Arc::clone(&self.history),
+            Arc::clone(&self.opened_sessions),
             ConnectionRunLocator {
                 project_id: project_id.to_string(),
                 task_id: task_id.to_string(),
@@ -758,6 +829,12 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 .open_remote(request)
                 .with_context(|| format!("open_connection `{connection_id}` failed"))?
         };
+        // 【01】Record which connection opened this session through the shared
+        // registry — the unbind-revokes-access check in ensure_session_owned
+        // reads it on every later send/read/close.
+        if let Ok(mut registry) = self.opened_sessions.lock() {
+            registry.insert(view.session_id.clone(), connection_id.to_string());
+        }
         // 有界等待首个有意义状态（连接成功 / 等待口令 / 失败），让工具结果对 agent
         // 可行动：Connecting 直接返回会让 agent 无从知晓该提醒用户输 OTP 还是轮询。
         let settled = settle_terminal_session(
@@ -766,8 +843,20 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
             CONNECTION_TOOL_SETTLE_TIMEOUT,
         );
         match settled {
-            // Connected / AwaitingAuth：返回当前视图（状态由调用方转成指引）。
-            Ok(()) => Ok(view),
+            // Connected / AwaitingAuth：settle 已回读 manager，返回最新视图
+            // （状态由调用方转成指引），不用 open 时的过期快照。
+            Ok(fresh_view) => {
+                // 【15】Best-effort record in the recent-connections history so
+                // the UI's「最近连接」includes agent-driven opens. A failure
+                // here must never fail an already-successful open.
+                let _ = self.app.record_recent_connection(
+                    Some(connection_id),
+                    &bound.host,
+                    &bound.username,
+                    bound.env,
+                );
+                Ok(fresh_view)
+            }
             // Failed：把结构化失败码作为工具错误抛给 agent（如 terminal.auth-required）。
             Err(failure_code) => Err(anyhow!("{failure_code}")),
         }
@@ -1301,6 +1390,24 @@ mod tests {
         (runtime, connection.id, temp)
     }
 
+    /// Test stand-in for the 【01】registration the real `open_connection`
+    /// performs: record which connection opened the session in the shared
+    /// `opened_sessions` registry so `ensure_session_owned` (unbind-revokes-
+    /// access check) sees the session as owned by this run. Sessions faked
+    /// directly through `register_session_with_origin` must call this too,
+    /// otherwise the ownership precheck rejects them like unknown sessions.
+    fn register_opened_session(
+        runtime: &AppConnectionMcpRuntime,
+        session_id: &str,
+        connection_id: &str,
+    ) {
+        runtime
+            .opened_sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), connection_id.to_string());
+    }
+
     #[test]
     fn factory_builds_runtime_scoped_to_the_run_bound_connections() {
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -1435,6 +1542,10 @@ mod tests {
             .unwrap()
             .register_session_with_origin("sess-dead", "wb", Some(runtime.origin.clone()))
             .unwrap();
+        // 【01】mirror open_connection's registration so the ownership
+        // precheck treats the fake session as opened from the bound
+        // connection `id`.
+        register_opened_session(&runtime, "sess-dead", &_id);
         runtime
             .manager
             .lock()
@@ -1466,6 +1577,8 @@ mod tests {
             .unwrap()
             .register_session_with_origin("sess-dead2", "wb", Some(runtime.origin.clone()))
             .unwrap();
+        // 【01】mirror open_connection's registration (owned via `id`).
+        register_opened_session(&runtime, "sess-dead2", &_id);
         runtime
             .manager
             .lock()
@@ -1525,6 +1638,8 @@ mod tests {
             .unwrap()
             .register_session_with_origin("sess-x", "wb", Some(runtime.origin.clone()))
             .unwrap();
+        // 【01】mirror open_connection's registration (owned via `id`).
+        register_opened_session(&runtime, "sess-x", &_id);
         // The fake entry is live (Connected); close it so the read observes the
         // dead-session path (eof) through the real close plumbing — which also
         // exercises the ended-session ownership retention the dead read needs.
@@ -1551,6 +1666,8 @@ mod tests {
             .unwrap()
             .register_session_with_origin("sess-trim", "wb", Some(runtime.origin.clone()))
             .unwrap();
+        // 【01】mirror open_connection's registration (owned via `id`).
+        register_opened_session(&runtime, "sess-trim", &_id);
         // Simulate a long-lived session whose buffer already trimmed its
         // front: 100 bytes were dropped (base=100), 500 still retained.
         runtime.history.lock().unwrap().insert(
@@ -1607,6 +1724,8 @@ mod tests {
             .unwrap()
             .register_session_with_origin("sess-dead", "wb", Some(runtime.origin.clone()))
             .unwrap();
+        // 【01】mirror open_connection's registration (owned via `id`).
+        register_opened_session(&runtime, "sess-dead", &_id);
         runtime
             .manager
             .lock()
@@ -1637,6 +1756,8 @@ mod tests {
             .unwrap()
             .register_session_with_origin("sess-live", "wb", Some(runtime.origin.clone()))
             .unwrap();
+        // 【01】mirror open_connection's registration (owned via `id`).
+        register_opened_session(&runtime, "sess-live", &_id);
         let chunk = runtime.read_output("sess-live", None).unwrap();
         assert_eq!(chunk.text, "boot ok");
         assert!(chunk.error_code.is_none());
@@ -1722,6 +1843,8 @@ mod tests {
             .unwrap()
             .register_session_with_origin("sess-own", "wb", Some(runtime.origin.clone()))
             .unwrap();
+        // 【01】mirror open_connection's registration (owned via `id`).
+        register_opened_session(&runtime, "sess-own", &_id);
 
         let chunk = runtime.read_output("sess-own", None).unwrap();
         assert_eq!(chunk.text, "hello");
@@ -1771,6 +1894,254 @@ mod tests {
         assert!(
             message.contains("10.9.9.9"),
             "the error names the new target so the user can decide: {message}"
+        );
+    }
+
+    // ── Unbind revokes access to already-opened sessions ──
+
+    #[test]
+    fn unbound_connection_closes_access_to_its_opened_sessions() {
+        // The user unbinds the connection mid-conversation; the agent's
+        // already-open session must become inoperable immediately (unbind =
+        // revoke access): send/read/close are all rejected with the same
+        // non-leaking error as an unknown session.
+        let (mut runtime, id, _temp) = runtime_harness();
+        let view = {
+            // Simulate a settled open (the harness port is unreachable, so the
+            // real open_connection would fail; record the session directly and
+            // mirror what open_connection stores in opened_sessions).
+            runtime
+                .manager
+                .lock()
+                .unwrap()
+                .register_session_with_origin("sess-unbound", "wb", Some(runtime.origin.clone()))
+                .unwrap();
+            runtime
+                .opened_sessions
+                .lock()
+                .unwrap()
+                .insert("sess-unbound".to_string(), id.clone());
+            TerminalSessionView {
+                session_id: "sess-unbound".to_string(),
+                kind: TerminalSessionKind::Remote,
+                cwd: None,
+                label: Some("wb".to_string()),
+                status: TerminalSessionStatus::Connected,
+                origin: Some(runtime.origin.clone()),
+            }
+        };
+        assert!(runtime.session_is_open(&view.session_id));
+
+        // Unbind through the real store path: the next request rebuilds the
+        // runtime with the connection no longer in bound_specs.
+        runtime.bound_specs.clear();
+
+        let error = runtime.send_input("sess-unbound", "ls").unwrap_err();
+        assert!(
+            error.to_string().contains("terminal.session-not-owned"),
+            "send after unbind is rejected: {error}"
+        );
+        let error = runtime.read_output("sess-unbound", None).unwrap_err();
+        assert!(
+            error.to_string().contains("terminal.session-not-owned"),
+            "read after unbind is rejected: {error}"
+        );
+        let error = runtime.close_connection("sess-unbound").unwrap_err();
+        assert!(
+            error.to_string().contains("terminal.session-not-owned"),
+            "close after unbind is rejected: {error}"
+        );
+    }
+
+    #[test]
+    fn rebinding_a_connection_restores_access_to_its_opened_sessions() {
+        // Unbind revoked access; re-binding the same connection restores the
+        // tool scope, so the still-live session is operable again.
+        let (mut runtime, id, _temp) = runtime_harness();
+        runtime
+            .manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-rebind", "wb", Some(runtime.origin.clone()))
+            .unwrap();
+        runtime
+            .opened_sessions
+            .lock()
+            .unwrap()
+            .insert("sess-rebind".to_string(), id.clone());
+        runtime.bound_specs.clear();
+        assert!(runtime.send_input("sess-rebind", "ls").is_err());
+
+        let spec = runtime.app.get_server_connection(&id).unwrap().spec();
+        runtime.bound_specs.push(spec);
+        // Ownership passes again; the fake entry has no channel behind it so
+        // send fails downstream with session-not-found, NOT session-not-owned.
+        let send_error = runtime.send_input("sess-rebind", "ls").unwrap_err();
+        assert!(
+            !send_error
+                .to_string()
+                .contains("terminal.session-not-owned"),
+            "re-binding restores access: {send_error}"
+        );
+    }
+
+    #[test]
+    fn unbinding_one_connection_leaves_other_bound_connections_untouched() {
+        // Only the unbound connection's sessions lose access; a session opened
+        // from a still-bound connection keeps working.
+        let (mut runtime, id, _temp) = runtime_harness();
+        let other_spec = crate::app::ConnectionSpec {
+            id: "conn-other".to_string(),
+            name: "wb-other".to_string(),
+            host: "10.0.0.6".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth_method: ConnectionAuthMethod::PublicKey,
+            env: ConnectionEnvironment::Prod,
+            jump_ref: None,
+        };
+        runtime.bound_specs.push(other_spec);
+        runtime
+            .manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-kept", "wb-other", Some(runtime.origin.clone()))
+            .unwrap();
+        runtime
+            .opened_sessions
+            .lock()
+            .unwrap()
+            .insert("sess-kept".to_string(), "conn-other".to_string());
+        runtime
+            .manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-dropped", "wb", Some(runtime.origin.clone()))
+            .unwrap();
+        runtime
+            .opened_sessions
+            .lock()
+            .unwrap()
+            .insert("sess-dropped".to_string(), id.clone());
+
+        runtime.bound_specs.retain(|spec| spec.id != id);
+
+        let error = runtime.send_input("sess-dropped", "ls").unwrap_err();
+        assert!(
+            error.to_string().contains("terminal.session-not-owned"),
+            "the unbound connection's session is rejected: {error}"
+        );
+        let send_error = runtime.send_input("sess-kept", "ls").unwrap_err();
+        assert!(
+            !send_error
+                .to_string()
+                .contains("terminal.session-not-owned"),
+            "the still-bound connection's session keeps access: {send_error}"
+        );
+    }
+
+    // ── Settle returns the freshest session view ──
+
+    #[test]
+    fn settle_terminal_session_returns_the_latest_view_after_status_change() {
+        // The view captured at open time says Connecting; by the time the
+        // settle window ends the session reached Connected. The settle result
+        // must carry the FRESH view, not the stale open-time snapshot.
+        let manager = Arc::new(Mutex::new(TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            std::env::temp_dir().join("connection-mcp-settle-fresh-known-hosts"),
+        )));
+        manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-fresh", "wb", None)
+            .unwrap();
+        // The entry registers as Connected; move it back to Connecting so the
+        // settle loop has to observe a transition.
+        {
+            let guard = manager.lock().unwrap();
+            guard.set_status_for_test("sess-fresh", TerminalSessionStatus::Connecting);
+        }
+        // A background thread flips the status to Connected shortly after the
+        // settle loop starts polling.
+        let late_manager = Arc::clone(&manager);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            late_manager
+                .lock()
+                .unwrap()
+                .set_status_for_test("sess-fresh", TerminalSessionStatus::Connected);
+        });
+
+        let view = settle_terminal_session(
+            &manager,
+            "sess-fresh",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("settle succeeds once the session is connected");
+        assert_eq!(
+            view.status,
+            TerminalSessionStatus::Connected,
+            "the returned view reflects the latest manager state"
+        );
+        assert_eq!(view.session_id, "sess-fresh");
+    }
+
+    #[test]
+    fn settle_terminal_session_returns_awaiting_auth_view() {
+        // AwaitingAuth is a meaningful settle outcome: the returned view must
+        // say so (the agent relies on it to prompt for the OTP).
+        let manager = Arc::new(Mutex::new(TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            std::env::temp_dir().join("connection-mcp-settle-auth-known-hosts"),
+        )));
+        manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-auth", "wb", None)
+            .unwrap();
+        manager
+            .lock()
+            .unwrap()
+            .set_status_for_test("sess-auth", TerminalSessionStatus::AwaitingAuth);
+
+        let view = settle_terminal_session(
+            &manager,
+            "sess-auth",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("AwaitingAuth is a settle success");
+        assert_eq!(view.status, TerminalSessionStatus::AwaitingAuth);
+    }
+
+    #[test]
+    fn settle_terminal_session_returns_connecting_view_on_timeout() {
+        // Timeout while still connecting: the fresh view honestly says
+        // Connecting instead of the caller reusing an older snapshot.
+        let manager = Arc::new(Mutex::new(TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            std::env::temp_dir().join("connection-mcp-settle-timeout-known-hosts"),
+        )));
+        manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-slow", "wb", None)
+            .unwrap();
+        manager
+            .lock()
+            .unwrap()
+            .set_status_for_test("sess-slow", TerminalSessionStatus::Connecting);
+
+        let view = settle_terminal_session(
+            &manager,
+            "sess-slow",
+            std::time::Duration::from_millis(120),
+        )
+        .expect("timeout is still a settle success with a fresh view");
+        assert_eq!(
+            view.status,
+            TerminalSessionStatus::Connecting,
+            "the timeout path returns the current (still connecting) state"
         );
     }
 }

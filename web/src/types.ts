@@ -2717,6 +2717,13 @@ export interface TerminalSessionVm {
   origin?: ConnectionRunLocatorVm | null;
 }
 
+/** 修复11前端：SSH keyboard-interactive 单条提示（RFC 4256）。
+ *  `echo=false` 的提示内容敏感，前端用密码样式输入框。 */
+export interface TerminalAuthPromptVm {
+  text: string;
+  echo: boolean;
+}
+
 /** Event payload pushed over the pty output / exit / auth channels. */
 export type TerminalEventVm =
   | {
@@ -2727,7 +2734,17 @@ export type TerminalEventVm =
       endOffset: number;
     }
   | { event: 'exited'; sessionId: string; exitCode: number; status: TerminalSessionStatus }
-  | { event: 'authPrompt'; sessionId: string; message: string; origin?: ConnectionRunLocatorVm | null }
+  /** 修复11前端：多提示认证负载（RFC 4256 keyboard-interactive）。`instructions`
+   *  可为空字符串；`prompts` 按序对应提交的 answers；为 0 时前端立即发空数组。 */
+  | {
+      event: 'authPrompt';
+      sessionId: string;
+      /** 连接名（标题展示），旧负载没有；缺失时回退会话标签。 */
+      name?: string | null;
+      instructions: string;
+      prompts: TerminalAuthPromptVm[];
+      origin?: ConnectionRunLocatorVm | null;
+    }
   | { event: 'failed'; sessionId: string; code: string; params: Record<string, unknown> };
 
 /**

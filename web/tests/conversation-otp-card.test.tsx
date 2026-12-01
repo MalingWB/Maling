@@ -13,7 +13,7 @@ import { ConversationOtpCard } from '@/components/terminal/ConversationOtpCard';
 import type { TerminalOtpRequest } from '@/lib/terminal-otp-bus';
 
 function mountCard(request: TerminalOtpRequest, handlers: {
-  onSubmit: (sessionId: string, answer: string) => Promise<void>;
+  onSubmit: (sessionId: string, answers: string[]) => Promise<void>;
   onDismiss: (sessionId: string) => void;
 }): { root: Root; container: HTMLElement } {
   const container = document.createElement('div');
@@ -67,7 +67,7 @@ describe('ConversationOtpCard', () => {
     await act(async () => {
       submit.click();
     });
-    expect(onSubmit).toHaveBeenCalledWith('sess-otp', '654321');
+    expect(onSubmit).toHaveBeenCalledWith('sess-otp', ['654321']);
     expect(onDismiss).not.toHaveBeenCalled();
     act(() => root.unmount());
     container.remove();

@@ -128,7 +128,7 @@ pub const RUNTIME_CONTROL_RESUME_WITH_MESSAGE: LocalizedText =
     localized_prompt!("runtime/runtime_control_resume_with_message.md");
 pub const RUNTIME_WORKFLOW_RESUME: LocalizedText = localized_prompt!("runtime/workflow_resume.md");
 pub const CONNECTION_TOOL_USAGE: LocalizedText =
-    localized_prompt_zh_en!("connections/tool-usage.md");
+    localized_prompt!("connections/tool-usage.md");
 pub const RUNTIME_USER_ROLE_MESSAGE: LocalizedText =
     localized_prompt!("runtime/user_role_message.md");
 pub const RUNTIME_USER_QUOTE: LocalizedText = localized_prompt!("runtime/user_quote.md");
@@ -1121,6 +1121,22 @@ mod tests {
             PROFILE_PLAN.resolve(DesktopLanguage::ZhTw),
             PROFILE_PLAN.zh_cn
         );
+        // Non-exempt prompts are maintained in all seven languages:
+        // connections/tool-usage.md must resolve to a real translation for
+        // every non-en/zh-CN language instead of silently falling back.
+        for language in [
+            DesktopLanguage::ZhTw,
+            DesktopLanguage::JaJp,
+            DesktopLanguage::KoKr,
+            DesktopLanguage::PtBr,
+            DesktopLanguage::Es,
+        ] {
+            assert_ne!(
+                CONNECTION_TOOL_USAGE.resolve(language),
+                CONNECTION_TOOL_USAGE.en,
+                "connections/tool-usage.md falls back to English for {language:?}"
+            );
+        }
 
         for (path, text) in BUNDLED_PROMPTS {
             let english_markers = template_markers(text.en);

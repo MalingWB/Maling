@@ -675,6 +675,15 @@ impl App {
         connection.env = input.env;
         connection.updated_at = now_rfc3339_like();
 
+        // Write-order transactionality: the config file is saved FIRST and the
+        // credential is only touched after the save succeeds. A failed save then
+        // leaves the previous connection + credential combination fully intact —
+        // mutating the keyring first (the old order) could not be undone, since
+        // deleted keyring entries are unrecoverable.
+        store.connections[index] = connection.clone();
+        if let Err(error) = self.save_server_connection_store(&store) {
+            return Err(error);
+        }
         if input.clear_secret {
             self.credential_store.delete_secret(id)?;
         } else if let Some(secret) = input.secret.as_deref().filter(|secret| !secret.is_empty()) {
@@ -686,9 +695,6 @@ impl App {
                     },
                 )?;
         }
-
-        store.connections[index] = connection.clone();
-        self.save_server_connection_store(&store)?;
         Ok(connection)
     }
 
@@ -703,9 +709,16 @@ impl App {
         if store.connections.len() == original_len {
             return Err(ServerConnectionCommandError::NotFound.into());
         }
-        // Deleting a connection removes its saved credential too.
-        self.credential_store.delete_secret(id)?;
+        // Write-order transactionality (see `update_server_connection`): remove
+        // the connection from the config file first; the credential is only
+        // deleted once the save succeeded. A failed save keeps both the
+        // connection and its credential — deleting the keyring entry first
+        // would permanently lose it while the connection stayed on disk.
         self.save_server_connection_store(&store)?;
+        // The connection is now gone from the config; if the keyring delete
+        // fails the leftover secret is an orphan (harmless: nothing references
+        // it), so surface the error but the removal itself stands.
+        self.credential_store.delete_secret(id)?;
         Ok(store)
     }
 
@@ -799,6 +812,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use camino::Utf8PathBuf;
     use tempfile::TempDir;
 
@@ -1193,5 +1209,262 @@ mod tests {
         assert_eq!(spec.host, "10.0.0.9");
         assert_eq!(spec.auth_method, ConnectionAuthMethod::PublicKey);
         assert!(spec.describe().contains("edge (10.0.0.9:22) user=ops"));
+    }
+
+    /// Credential store wrapper that fails `store_secret` / `delete_secret` once a
+    /// failure switch is armed. Reads (`get_secret` / `has_secret`) always succeed,
+    /// so the tests below can assert which secret values survive a failed save.
+    struct FailingWriteCredentialStore {
+        inner: Arc<dyn CredentialStore>,
+        fail_writes: AtomicBool,
+    }
+
+    impl FailingWriteCredentialStore {
+        fn armed() -> Arc<Self> {
+            Arc::new(Self {
+                inner: test_in_memory_store(),
+                fail_writes: AtomicBool::new(true),
+            })
+        }
+    }
+
+    impl CredentialStore for FailingWriteCredentialStore {
+        fn store_secret(&self, connection_id: &str, secret: &str) -> Result<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                anyhow::bail!("injected credential store failure");
+            }
+            self.inner.store_secret(connection_id, secret)
+        }
+
+        fn get_secret(&self, connection_id: &str) -> Result<Option<String>> {
+            self.inner.get_secret(connection_id)
+        }
+
+        fn delete_secret(&self, connection_id: &str) -> Result<()> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                anyhow::bail!("injected credential store failure");
+            }
+            self.inner.delete_secret(connection_id)
+        }
+
+        fn has_secret(&self, connection_id: &str) -> Result<bool> {
+            self.inner.has_secret(connection_id)
+        }
+    }
+
+    /// Makes the user context directory read-only so `write_json` fails on the
+    /// atomic temp-file creation inside that directory. Restores permissions on
+    /// drop so the `TempDir` can still be cleaned up.
+    struct ReadOnlyContextDir {
+        dir: Utf8PathBuf,
+        restored: bool,
+    }
+
+    impl ReadOnlyContextDir {
+        #[cfg(unix)]
+        fn arm(path: &camino::Utf8Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                path.as_std_path(),
+                std::fs::Permissions::from_mode(0o500),
+            )
+            .expect("set read-only context dir");
+            Self {
+                dir: path.to_path_buf(),
+                restored: false,
+            }
+        }
+    }
+
+    impl Drop for ReadOnlyContextDir {
+        fn drop(&mut self) {
+            if !self.restored {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        self.dir.as_std_path(),
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                self.restored = true;
+            }
+        }
+    }
+
+    /// Building an app whose home dir matches `connection_app` but with an
+    /// injectable credential store, so save-failure scenarios can observe both
+    /// stores independently.
+    fn connection_app_with_credential_store(
+        credential_store: Arc<dyn CredentialStore>,
+    ) -> (App, TempDir) {
+        let temp = TempDir::new().expect("create temp dir");
+        let path_config = StoragePathConfig {
+            app_key: "gold-band",
+            config_dir_name: ".gold-band",
+            home_env_var: unique_home_env_var(),
+        };
+        // SAFETY: this test's env var name is unique (see `unique_home_env_var`),
+        // so setting it cannot race with any other test's home dir resolution.
+        unsafe {
+            std::env::set_var(path_config.home_env_var, temp.path().join("home"));
+        }
+        let repo_root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap();
+        let app =
+            App::with_config_and_path_config(repo_root, RuntimeConfig::default(), path_config);
+        (App::with_credential_store(app, credential_store), temp)
+    }
+
+    fn context_dir(temp: &TempDir) -> Utf8PathBuf {
+        Utf8PathBuf::from_path_buf(temp.path().join("home/.gold-band/context")).unwrap()
+    }
+
+    /// Regression: a failed config-file save during update must leave the
+    /// previously persisted connection + credential combination intact. The
+    /// old implementation mutated the credential store first and then wrote the
+    /// config file, so a failed save left a mismatched credential (new secret /
+    /// cleared secret) behind a config that was never updated.
+    #[test]
+    fn update_with_failing_config_save_keeps_previous_connection_and_credential() {
+        let failing = FailingWriteCredentialStore::armed();
+        let (app, temp) = connection_app_with_credential_store(failing.clone());
+        // Creation must succeed (its secret write goes through the wrapper), so
+        // disarm the injected credential failure before creating; only the
+        // config-save failure (read-only context dir) is armed for the update.
+        failing
+            .fail_writes
+            .store(false, Ordering::SeqCst);
+        let connection = app
+            .create_server_connection(input("svc", "10.0.0.7"))
+            .unwrap();
+        assert_eq!(
+            app.credential_store
+                .get_secret(&connection.id)
+                .unwrap()
+                .as_deref(),
+            Some("s3cret"),
+            "precondition: the initial secret is stored"
+        );
+
+        // Arm the injected credential failure only after creation succeeded.
+        failing
+            .fail_writes
+            .store(false, Ordering::SeqCst);
+        let mut new_secret_input = input("svc", "10.0.0.8");
+        new_secret_input.secret = Some("rotated".to_string());
+        let _guard = ReadOnlyContextDir::arm(&context_dir(&temp));
+
+        let error = app
+            .update_server_connection(&connection.id, new_secret_input)
+            .unwrap_err();
+        drop(_guard);
+        assert!(
+            !error.to_string().is_empty(),
+            "the update failure must surface to the caller"
+        );
+
+        // The config file still describes the old host ...
+        let stored = app.get_server_connection(&connection.id).unwrap();
+        assert_eq!(stored.host, "10.0.0.7", "config save failed: host unchanged");
+        // ... and the credential store still serves the old secret, so the
+        // previous combination stays usable.
+        assert_eq!(
+            app.credential_store
+                .get_secret(&connection.id)
+                .unwrap()
+                .as_deref(),
+            Some("s3cret"),
+            "previous credential must survive a failed config save"
+        );
+    }
+
+    /// Same failure mode as above but for `clearSecret`: a failed config save
+    /// must not delete the old credential, otherwise the connection would point
+    /// at a credential that no longer exists.
+    #[test]
+    fn update_clear_secret_with_failing_config_save_keeps_old_credential() {
+        let failing = FailingWriteCredentialStore::armed();
+        let (app, temp) = connection_app_with_credential_store(failing.clone());
+        // Disarm before creating so the initial secret write succeeds (see the
+        // sibling test above); the failure mode under test is the config save.
+        failing
+            .fail_writes
+            .store(false, Ordering::SeqCst);
+        let connection = app
+            .create_server_connection(input("svc-clear", "10.0.0.11"))
+            .unwrap();
+
+        let mut clear_input = input("svc-clear", "10.0.0.11");
+        clear_input.secret = None;
+        clear_input.clear_secret = true;
+        let _guard = ReadOnlyContextDir::arm(&context_dir(&temp));
+
+        assert!(app.update_server_connection(&connection.id, clear_input).is_err());
+
+        drop(_guard);
+        assert_eq!(
+            app.get_server_connection(&connection.id).unwrap().host,
+            "10.0.0.11",
+            "config save failed: connection unchanged"
+        );
+        assert!(
+            app.credential_store.has_secret(&connection.id).unwrap(),
+            "clear with a failed config save must keep the old credential"
+        );
+    }
+
+    /// A failed config save during delete must keep both the connection and its
+    /// credential. The old implementation removed the credential before writing
+    /// the config file, so a failed save permanently lost the credential while
+    /// the connection stayed on disk.
+    #[test]
+    fn delete_with_failing_config_save_keeps_connection_and_credential() {
+        let (app, temp) = connection_app();
+        let connection = app
+            .create_server_connection(input("svc-del", "10.0.0.12"))
+            .unwrap();
+        assert!(app.credential_store.has_secret(&connection.id).unwrap());
+
+        let _guard = ReadOnlyContextDir::arm(&context_dir(&temp));
+        assert!(app.delete_server_connection(&connection.id).is_err());
+        drop(_guard);
+
+        let list = app.server_connections().unwrap();
+        assert!(
+            list.iter().any(|s| s.connection.id == connection.id),
+            "failed config save must keep the connection"
+        );
+        assert!(
+            app.credential_store.has_secret(&connection.id).unwrap(),
+            "failed config save must keep the credential"
+        );
+    }
+
+    /// Happy-path regression: when the config save succeeds, update applies the
+    /// new credential and delete removes the old one.
+    #[test]
+    fn successful_update_and_delete_apply_credential_changes() {
+        let (app, _temp) = connection_app();
+        let connection = app
+            .create_server_connection(input("svc-ok", "10.0.0.13"))
+            .unwrap();
+
+        // Update with a new secret rotates the stored credential.
+        let mut rotated = input("svc-ok", "10.0.0.13");
+        rotated.secret = Some("rotated-ok".to_string());
+        app.update_server_connection(&connection.id, rotated)
+            .unwrap();
+        assert_eq!(
+            app.credential_store
+                .get_secret(&connection.id)
+                .unwrap()
+                .as_deref(),
+            Some("rotated-ok"),
+            "successful update must persist the new secret"
+        );
+
+        // Delete removes the connection and its credential.
+        app.delete_server_connection(&connection.id).unwrap();
+        assert!(!app.credential_store.has_secret(&connection.id).unwrap());
     }
 }

@@ -89,6 +89,8 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 ### 最近连接
 
 - 只保存元数据历史：连接 / 主机 / 账号 / 环境 / 最近连接时间，按时间倒序，供「快速重连」与列表排序。
+- **写入时机（2026-11-30 PR-46 评审⑮）**：远程会话**成功建立**后立即记录（两个入口都接：连接页手动打开 `open_remote_terminal` 与 Agent 工具 `open_connection`，均在 open 成功后 best-effort 写入，失败不影响已建立的会话）；按 `connection_ref`（无则 host+username+env）去重置顶。
+- **重连交互**：reconnectable 条目渲染为按钮，点击即对该连接开新会话；连接已删除的条目保持纯文本不可点击。
 - 连接被删除后，其历史条目不再提供一键重连，展示时移除或标记为不可达；不反写、不自动删除历史，避免旁路写依赖。
 
 ---
@@ -192,7 +194,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 > 本节记录后续对交互的再架构确认；与上文若有出入以下文为准。
 
 - 终端会话为**全局共享**模型：任意入口（workspace dock 终端标签 / 独立连接页）显示同一会话集合，共用全局 4–8 上限，关任意处即释放 pty/SSH 与额度（对应原「多会话标签 + 会话上限」小节）。
-- 本地终端落点（三级回退）：当前 active conversation workspace 根 → 全局 repo 根 → 目录选择（不再仅依赖全局 repo 根，解决「与项目不挂钩」）。
+- 本地终端落点（三级回退）：当前 active conversation workspace 根 → 全局 repo 根 → 目录选择（不再仅依赖全局 repo 根，解决「与项目不挂钩」）。**不可用工作位置不回退（2026-11-30 PR-46 评审⑥）**：工作位置为 `unavailable`（worktree 已释放或路径未解析）时不再回退全局 repo 根自动开 shell——应用内 shell 不静默作用于主仓库文件，改走目录选择由用户显式指定；用户取消则不开会话。正常 worktree 对话仍在自己目录打开。
 - 终端头部常驻显示**完整工作路径**（monospace、可复制），会话标签仍为 basename（解决「不显示路径」）。
 - 终端主承载从「独立页」迁入 conversation workspace 视图的 **`RightWorkspaceDock` 新增 `terminal` 资源标签**：顶栏「终端」按钮 + 全局快捷键 Cmd/Ctrl+T 打开；与 agent-transcript 等面板同级分栏（解决「层级深 / 项目↔终端切换不便」）。
 - 独立「连接」页定位：连接管理为主，保留共享终端面板（与 dock 同一会话），全局活动终端概览为可选细化。
@@ -292,7 +294,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - **工具结果可行动化 + 面板 OTP 派生态（2026-09-17，用户实测反馈修复）**：①`open_connection` 不再立即返回 Connecting——`settle_terminal_session` 有界等待（30s，短于口令超时）直到 Connected / AwaitingAuth / 失败；失败以结构化错误码作为工具错误返回（agent 可读）。②`open_connection` 结果按状态附英文 `note`：AwaitingAuth →「提醒用户在终端面板输动态口令，然后 read_output 轮询」；Connecting →「read_output 轮询」——agent 知道下一步该做什么。③终端面板 OTP 输入框改为**派生态**：authPrompt 事件 或 活跃会话状态为 AwaitingAuth 均显示输入框——面板晚于事件挂载（agent 驱动的会话）时用户照样能输口令。i18n `terminal.authPending` zh/en。回归：connection_mcp 35 项（不可达主机结构化失败传播、settle 未知会话立即错误）。
 - **堡垒机流程优化（2026-09-21，CC 会话 e4d70a73 阻断点分析）**：齐治堡垒机真实走通后发现四个 agent 侧阻断点，全部在工具契约层修复——①`send_input` **自动补回车**（`with_exec_newline`：未以行尾结尾即追加；控制字符结尾如 Ctrl+C 保持原样）——现场事故：agent 发的命令缺行尾在堡垒机里永远不执行；②`read_output` 每帧带 `status`（connecting/awaiting-auth/connected）——agent 轮询不再盲猜「等口令」还是「网络慢」；③`send_input` 命中已死亡会话时错误信息带出此前的结构化失败码（如 auth-required → agent 自动重试 open_connection 拿新 OTP）；④隐藏契约追加堡垒机指引（命令自动回车执行、齐治可能自动连默认目标或呈现菜单——读菜单发数字）。回归：`with_exec_newline`、死会话失败码透出、settle 未知会话、契约指引覆盖（connection_mcp 38 项 + provider 契约测试）。范围外观察：同一会话后期 agent 调用其他 MCP（ark 图片类）连续 1210/1234 错误，属模型/服务侧问题，与连接链路无关。
 - **保活 + OTP 弹窗 + 终端选区引用（2026-09-21，用户三项优化反馈）**：
-  ①**双层保活**：russh `keepalive_interval` 30s（传输层，保 TCP/NAT）+ pty 层每 60s 注入 `space+backspace`（`spawn_pty_keepalive`，任务自终止，计入堡垒机用户活动空闲计时防止自动登出；间隔经 manager 字段可注入，生产 60s/测试 300ms）。回归：echo 服务器回显 keepalive 字节测试。**真机验证项：齐治是否将 space+backspace 计入空闲计时，不计则调整注入字节。**
+  ①**双层保活**：russh `keepalive_interval` 30s（传输层，保 TCP/NAT）+ pty 层每 60s 注入 `space+backspace`（`spawn_pty_keepalive`，任务自终止，计入堡垒机用户活动空闲计时防止自动登出；间隔经 manager 字段可注入，生产 60s/测试 300ms）。回归：echo 服务器回显 keepalive 字节测试。**真机验证项：齐治是否将 space+backspace 计入空闲计时，不计则调整注入字节。** **按键保活按会话类型门控（2026-11-30 PR-46 评审⑭）**：pty 层按键保活仅对**经跳板的堡垒机会话**（`SshOpenRequest.jump` 为 Some）注入——堡垒机不把传输层 keepalive 计为用户活动、会踢空闲连接；直连主机会话不再注入真实按键（空格会被分页器当翻页、读输入程序收到杂字节），仅依赖传输层 30s keepalive。
   ②**OTP 专用弹窗**（`TerminalOtpDialog`，App 壳层 authPrompt 事件触发，与终端面板挂载状态完全解耦）：显示连接名 + 后端原始提示 + 口令输入（提交走 `provide_terminal_auth`）；取消 = 放弃本次输入，120s 超时后 agent 自动重试 open_connection 会再触发新弹窗（不加硬上限，节奏自然缓和）。终端面板自动展开保留（可观察输出），面板内输入框保留（手动流程复用同一提交通道）。
   ③**终端选区引用**（类 CC 引用代码）：xterm `onSelectionChange` 追踪选区，选中文本后终端上方浮出「引用到对话」按钮，点击经 `terminal-quote-bus`（模块级事件桥，主窗口）跨树注入当前会话 composer 的引用列表（sourceKey `terminal:<时间戳>`）。detached 独立窗口无 composer，不渲染按钮（范围外）。回归：bus + TerminalView 按钮测试。
 - **事故全链复盘（连接→对话 事故时间线）**：①工具未注入（端口接线 bug）→ ②注入条件含绑定状态（会话中途绑定失效）→ ③日志在 tracing 前丢弃（观测盲区）→ ④setter 写克隆丢失端口 → ⑤端点 400（工厂缺工作区解析）→ ⑥预附绑定竞态（create 即启动首轮）→ ⑦`headers` 缺失被 ACP SDK 校验丢弃（最终根因）。①②④⑥为 Gold Band 代码缺陷，③⑤为可观测性/契约缺陷，⑦为对 ACP SDK 行为的契约学习——全部已修复并有回归测试。

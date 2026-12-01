@@ -41,7 +41,7 @@ use tokio::sync::oneshot;
 use super::ids::generate_uuid;
 use super::known_hosts::{KnownHostsError, KnownHostsStore};
 use super::terminal_sessions::{
-    ConnectionRunLocator, TerminalEvent, TerminalEventSink, TerminalSessionKind,
+    AuthPromptField, ConnectionRunLocator, TerminalEvent, TerminalEventSink, TerminalSessionKind,
     TerminalSessionStatus, TerminalSessionView, release_session_slot, try_reserve_session_slot,
 };
 
@@ -233,7 +233,7 @@ struct SshSessionEntry {
     /// 每次口令提示都据此路由输入界面。
     origin: Option<ConnectionRunLocator>,
     writer: Arc<tokio::sync::Mutex<Option<ChannelWriteHalf<Msg>>>>,
-    auth_tx: Option<oneshot::Sender<String>>,
+    auth_tx: Option<oneshot::Sender<Vec<String>>>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     handle: Option<Handle<ClientHandler>>,
     /// The gateway session the target's `direct-tcpip` channel rides on. Held
@@ -361,6 +361,17 @@ impl SshSessionManager {
         self
     }
 
+    /// Overrides the reported status of a registered test session so the
+    /// settle/view paths can be exercised without a live connect flow.
+    /// Production never calls this.
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&self, session_id: &str, status: TerminalSessionStatus) {
+        let mut inner = self.inner.lock().expect("session map");
+        if let Some(entry) = inner.get_mut(session_id) {
+            entry.status = status;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().map_or(0, |inner| inner.len())
     }
@@ -473,8 +484,10 @@ impl SshSessionManager {
         Ok(())
     }
 
-    /// Hands an OTP / keyboard-interactive answer back to the connecting flow.
-    pub fn provide_auth(&self, session_id: &str, answer: &str) -> Result<()> {
+    /// Hands the keyboard-interactive / OTP answers back to the connecting flow
+    /// (11): one answer per prompt of the pending round, in server order. The
+    /// count is validated by the connect flow before submission.
+    pub fn provide_auth(&self, session_id: &str, answers: Vec<String>) -> Result<()> {
         let tx = {
             let mut inner = self.inner.lock().map_err(poisoned)?;
             let entry = inner
@@ -488,7 +501,7 @@ impl SshSessionManager {
                 })?
         };
         // If the receiver is gone the connect flow ended; nothing to alert on.
-        let _ = tx.send(answer.to_string());
+        let _ = tx.send(answers);
         Ok(())
     }
 
@@ -675,7 +688,7 @@ async fn connect_and_serve(
     // the nested session.
     let (mut handle, gateway_handle) = match request.jump.as_deref() {
         Some(gateway) => {
-            let mut gateway_handler = ClientHandler {
+            let gateway_handler = ClientHandler {
                 known_hosts: manager.known_hosts.clone(),
                 host: gateway.host.clone(),
                 port: gateway.port,
@@ -802,10 +815,15 @@ async fn connect_and_serve(
         entry.reader_task = Some(reader);
         entry.status = TerminalSessionStatus::Connected;
     }
-    // pty 层保活（连接→对话）：周期性注入 space+backspace，计入堡垒机的用户活动
-    // 空闲计时，防止动态口令会话因无动作被自动登出后要求重新输入 OTP。任务自终止：
-    // 会话关闭/失败时 writer 消失或写入出错，循环退出。
-    spawn_pty_keepalive(manager, session_id);
+    // pty 层保活（连接→对话）：仅对经跳板的堡垒机会话启用（14：按
+    // `SshOpenRequest.jump` 判定，Q7 产品决策）。普通直连会话只靠传输层 30s
+    // keepalive——对它们注入 space+backspace 是发给前台程序的真实按键（分页器
+    // 会翻页、读输入的程序会收到额外字节）。堡垒机的空闲登出按「用户活动」
+    // 计时，只有注入的按键能续期；任务自终止：会话关闭/失败时 writer 消失或
+    // 写入出错，循环退出。
+    if request.jump.is_some() {
+        spawn_pty_keepalive(manager, session_id);
+    }
     Ok(())
 }
 
@@ -881,7 +899,14 @@ async fn authenticate(
 }
 
 /// Keyboard-interactive (OTP / MFA) auth. Each `InfoRequest` is surfaced to the
-/// frontend as an `AuthPrompt` event; the answer is awaited on a one-shot channel.
+/// frontend as an `AuthPrompt` event; the answers are awaited on a one-shot
+/// channel.
+///
+/// RFC 4256 §3.4 contract (11): the number of answers submitted for an
+/// info-request MUST equal the number of prompts in that round. A round with
+/// zero prompts (informational only) is answered immediately with empty
+/// strings — it never blocks on user input. A round with N prompts surfaces
+/// all N prompts and waits for N answers in server order.
 async fn keyboard_interactive(
     manager: &SshSessionManager,
     session_id: &str,
@@ -905,9 +930,19 @@ async fn keyboard_interactive(
             KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
                 instructions,
-                prompts: _,
+                prompts,
             } => {
                 let message = prompt_message(&name, &instructions);
+                // Serialize the prompts exactly as the server sent them; the
+                // frontend renders one input per prompt (echo controls masking).
+                let prompt_list: Vec<AuthPromptField> = prompts
+                    .iter()
+                    .map(|prompt| AuthPromptField {
+                        text: prompt.prompt.clone(),
+                        echo: prompt.echo,
+                    })
+                    .collect();
+                let prompt_count = prompt_list.len();
                 let (tx, rx) = oneshot::channel();
                 let origin = {
                     let mut inner = manager.inner.lock().map_err(poisoned)?;
@@ -924,27 +959,35 @@ async fn keyboard_interactive(
                     target: "gold_band::app::terminal",
                     session_id,
                     message = %message,
+                    prompt_count,
                     origin = origin.as_ref().map(|o| format!("{}/{}/{}", o.project_id, o.task_id, o.run_id)).as_deref().unwrap_or("-"),
                     timeout_ms = manager.auth_prompt_timeout.as_millis() as u64,
                     "terminal auth prompt awaited"
                 );
+                // 11: every info-request round is surfaced as an `AuthPrompt`
+                // event, empty rounds included (prompts: []). The frontend
+                // answers a zero-prompt round immediately with an empty
+                // answers array (RFC 4256 informational request needs no
+                // user input); for N>0 it collects one answer per prompt in
+                // server order.
                 (manager.sink)(TerminalEvent::AuthPrompt {
                     session_id: session_id.to_string(),
                     message,
+                    prompts: prompt_list,
                     origin,
                 });
                 // Bounded wait: a prompt nobody answers (e.g. an agent-driven
                 // `open_connection` with no user in front of the UI) must fail
                 // with a structured `terminal.auth-required` rather than hang the
                 // connect flow — and, through it, the agent's tool call forever.
-                let answer = match tokio::time::timeout(manager.auth_prompt_timeout, rx).await {
-                    Ok(Ok(answer)) => {
+                let answers = match tokio::time::timeout(manager.auth_prompt_timeout, rx).await {
+                    Ok(Ok(answers)) => {
                         tracing::debug!(
                             target: "gold_band::app::terminal",
                             session_id,
                             "terminal auth prompt answered"
                         );
-                        answer
+                        answers
                     }
                     Ok(Err(_)) => {
                         return Err(SshSessionCommandError::AuthFailed {
@@ -960,8 +1003,21 @@ async fn keyboard_interactive(
                         return Err(SshSessionCommandError::AuthRequired);
                     }
                 };
+                // RFC 4256 §3.4: the number of responses must match the number
+                // of prompts in this round. The frontend collected exactly one
+                // answer per rendered prompt, in server order. A mismatched
+                // count is a caller bug — surface it instead of submitting a
+                // malformed answer set the server would reject confusingly.
+                if answers.len() != prompt_count {
+                    return Err(SshSessionCommandError::AuthFailed {
+                        reason: format!(
+                            "keyboard-interactive expected {prompt_count} answer(s) for this round, got {}",
+                            answers.len()
+                        ),
+                    });
+                }
                 response = handle
-                    .authenticate_keyboard_interactive_respond(vec![answer])
+                    .authenticate_keyboard_interactive_respond(answers)
                     .await
                     .map_err(|error| SshSessionCommandError::AuthFailed {
                         reason: error.to_string(),
@@ -1407,7 +1463,9 @@ mod tests {
     fn provide_auth_with_unknown_session_is_not_found() {
         let (sink, _rx) = channel_sink();
         let (manager, _count) = ssh_manager(sink);
-        let error = manager.provide_auth("sess-missing", "123456").unwrap_err();
+        let error = manager
+            .provide_auth("sess-missing", vec!["123456".to_string()])
+            .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<SshSessionCommandError>(),
             Some(SshSessionCommandError::SessionNotFound)
@@ -1434,58 +1492,6 @@ mod tests {
     }
 
     // ---- in-process SSH server end-to-end ----------------------------------
-
-    #[test]
-    fn pty_keepalive_injects_activity_that_the_bastion_echoes() {
-        // 保活回归：短间隔 keepalive 向 pty 注入 space+backspace；echo 服务器把
-        // 它回显回来——证明字节真实到达了远端（即堡垒机会将其计入活动计时）。
-        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
-        let server_thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("server runtime");
-            runtime.block_on(async move {
-                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-                let port = listener.local_addr().expect("local addr").port();
-                let _ = port_tx.send(port);
-                let config = Arc::new(server::Config {
-                    keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
-                    auth_rejection_time: std::time::Duration::ZERO,
-                    auth_rejection_time_initial: Some(std::time::Duration::ZERO),
-                    ..Default::default()
-                });
-                let mut echo = EchoServer {
-                    window_changes: Arc::new(Mutex::new(Vec::new())),
-                };
-                echo.run_on_socket(config, &listener)
-                    .await
-                    .expect("server run");
-            });
-        });
-        let port = port_rx.recv().expect("server reported a port");
-
-        let (sink, rx) = channel_sink();
-        let count = Arc::new(AtomicUsize::new(0));
-        let runtime = tokio::runtime::Runtime::new().expect("ssh runtime");
-        let known_hosts = std::env::temp_dir()
-            .join(format!(
-                "gold-band-ssh-ka-{}",
-                super::super::ids::generate_uuid()
-            ))
-            .join("known_hosts");
-        let manager = Arc::new(
-            SshSessionManager::new(sink, count, known_hosts, runtime)
-                .with_pty_keepalive_interval(std::time::Duration::from_millis(300)),
-        );
-        let view = manager
-            .open_remote(request("127.0.0.1", port, None))
-            .unwrap();
-
-        // Keepalive 注入的 space+backspace 会被 echo 服务器原样回显。
-        assert!(
-            session_output_contains(&rx, " \x7f"),
-            "expected the echoed keepalive bytes (space + backspace)"
-        );
-        manager.close(&view.session_id).unwrap();
-    }
 
     fn opens_remote_session_and_streams_shell_output() {
         // An in-process SSH server that accepts a password and echoes back the
@@ -1645,7 +1651,530 @@ mod tests {
         drop(server_thread);
     }
 
+    /// 11 regression: a zero-prompt info-request round (RFC 4256 informational
+    /// only) must surface as an `AuthPrompt` event with an empty `prompts`
+    /// list — the frontend answers it immediately with `[]` without any user
+    /// input — and the flow proceeds to the next round (here: success).
+    #[test]
+    fn keyboard_interactive_zero_prompt_round_is_surfaced_and_answered_empty() {
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: std::time::Duration::ZERO,
+            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        });
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("server runtime");
+            runtime.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let port = listener.local_addr().expect("local addr").port();
+                let _ = port_tx.send(port);
+                let mut notice = NoticeServer;
+                notice.run_on_socket(config, &listener).await.expect("server run");
+            });
+        });
+        let port = port_rx.recv().expect("server reported a port");
+
+        let (sink, rx) = channel_sink();
+        let count = Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Runtime::new().expect("ssh runtime");
+        let known_hosts = std::env::temp_dir()
+            .join(format!(
+                "gold-band-ssh-zero-{}",
+                super::super::ids::generate_uuid()
+            ))
+            .join("known_hosts");
+        let manager = Arc::new(
+            SshSessionManager::new(sink, Arc::clone(&count), known_hosts, runtime)
+                .with_auth_prompt_timeout(std::time::Duration::from_secs(5)),
+        );
+
+        let view = manager
+            .open_remote(request("127.0.0.1", port, None))
+            .unwrap();
+
+        // The zero-prompt round arrives as an event with an empty prompts list.
+        let deadline = std::time::Duration::from_secs(10);
+        let mut saw_zero_prompt_event = false;
+        // The frontend answers a zero-prompt round immediately with no answers.
+        let mut answered_zero_prompt = false;
+        // Events are consumed here, so shell output is accumulated in-loop
+        // instead of being re-read from the channel afterwards.
+        let mut output = String::new();
+        let deadline_at = std::time::Instant::now() + deadline;
+        while std::time::Instant::now() < deadline_at {
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(TerminalEvent::AuthPrompt { prompts, .. }) => {
+                    if prompts.is_empty() {
+                        saw_zero_prompt_event = true;
+                        let _ = manager.provide_auth(&view.session_id, Vec::new());
+                        answered_zero_prompt = true;
+                    }
+                }
+                Ok(TerminalEvent::Output { base64, .. }) => {
+                    if let Ok(bytes) = STANDARD.decode(&base64) {
+                        output.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+                Ok(TerminalEvent::Exited { .. }) => break,
+                Ok(TerminalEvent::Failed { code, .. }) => {
+                    panic!("zero-prompt round must not fail the flow: {code}")
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_zero_prompt_event,
+            "the informational round must surface as an AuthPrompt with no prompts"
+        );
+        assert!(answered_zero_prompt, "the test answered the empty round");
+        // After the empty round the server accepts: the session reaches
+        // Connected (shell output flows) instead of hanging or failing.
+        assert!(
+            output.contains("HELLO_SSH"),
+            "the flow must proceed past the zero-prompt round to a shell"
+        );
+        manager.close(&view.session_id).unwrap();
+        drop(server_thread);
+    }
+
+    /// 11 regression: a two-prompt round (password + OTP in one request) must
+    /// surface BOTH prompts in server order, and both answers must be
+    /// submitted together — a single answer would violate RFC 4256 §3.4 and
+    /// fail the round.
+    #[test]
+    fn keyboard_interactive_two_prompt_round_carries_both_prompts_in_order() {
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: std::time::Duration::ZERO,
+            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        });
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("server runtime");
+            runtime.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let port = listener.local_addr().expect("local addr").port();
+                let _ = port_tx.send(port);
+                let mut duo = DuoPromptServer::default();
+                duo.run_on_socket(config, &listener).await.expect("server run");
+            });
+        });
+        let port = port_rx.recv().expect("server reported a port");
+
+        let (sink, rx) = channel_sink();
+        let count = Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Runtime::new().expect("ssh runtime");
+        let known_hosts = std::env::temp_dir()
+            .join(format!(
+                "gold-band-ssh-duo-{}",
+                super::super::ids::generate_uuid()
+            ))
+            .join("known_hosts");
+        let manager = Arc::new(
+            SshSessionManager::new(sink, Arc::clone(&count), known_hosts, runtime)
+                .with_auth_prompt_timeout(std::time::Duration::from_secs(5)),
+        );
+
+        let view = manager
+            .open_remote(request("127.0.0.1", port, None))
+            .unwrap();
+
+        let deadline_at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_both_prompts = false;
+        // Events are consumed here, so shell output is accumulated in-loop
+        // instead of being re-read from the channel afterwards.
+        let mut output = String::new();
+        while std::time::Instant::now() < deadline_at {
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(TerminalEvent::AuthPrompt { prompts, .. }) => {
+                    // One round, two prompts, server order, echo flags intact.
+                    if prompts.len() == 2
+                        && prompts[0].text == "Password:"
+                        && !prompts[0].echo
+                        && prompts[1].text == "Token:"
+                        && !prompts[1].echo
+                    {
+                        saw_both_prompts = true;
+                        // Both answers submitted together, in server order.
+                        manager
+                            .provide_auth(
+                                &view.session_id,
+                                vec!["secret".to_string(), "123456".to_string()],
+                            )
+                            .unwrap();
+                    }
+                }
+                Ok(TerminalEvent::Output { base64, .. }) => {
+                    if let Ok(bytes) = STANDARD.decode(&base64) {
+                        output.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+                Ok(TerminalEvent::Exited { .. }) => break,
+                Ok(TerminalEvent::Failed { code, .. }) => {
+                    panic!("two-prompt round must succeed with equal answers: {code}")
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_both_prompts,
+            "the event must carry both prompts in server order"
+        );
+        // The server validated the answer count and content; the shell starts.
+        assert!(
+            output.contains("HELLO_SSH"),
+            "the flow must complete with both answers accepted"
+        );
+        manager.close(&view.session_id).unwrap();
+        drop(server_thread);
+    }
+
+    /// 14 regression: a direct (no-jump) session must NOT receive the pty
+    /// keepalive bytes — a foreground program's input stream stays exactly
+    /// what the user typed across a keepalive interval.
+    #[test]
+    fn pty_keepalive_is_not_injected_into_direct_sessions() {
+        let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("server runtime");
+            runtime.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let port = listener.local_addr().expect("local addr").port();
+                let _ = port_tx.send(port);
+                let config = Arc::new(server::Config {
+                    keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+                    auth_rejection_time: std::time::Duration::ZERO,
+                    auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+                    ..Default::default()
+                });
+                let mut echo = EchoServer {
+                    window_changes: Arc::new(Mutex::new(Vec::new())),
+                };
+                echo.run_on_socket(config, &listener)
+                    .await
+                    .expect("server run");
+            });
+        });
+        let port = port_rx.recv().expect("server reported a port");
+
+        let (sink, rx) = channel_sink();
+        let count = Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Runtime::new().expect("ssh runtime");
+        let known_hosts = std::env::temp_dir()
+            .join(format!(
+                "gold-band-ssh-noka-{}",
+                super::super::ids::generate_uuid()
+            ))
+            .join("known_hosts");
+        // Interval far shorter than the observation window: any injection
+        // would be echoed several times over.
+        let manager = Arc::new(
+            SshSessionManager::new(sink, count, known_hosts, runtime)
+                .with_pty_keepalive_interval(std::time::Duration::from_millis(200)),
+        );
+        let view = manager
+            .open_remote(request("127.0.0.1", port, None))
+            .unwrap();
+        assert!(
+            session_output_contains(&rx, "HELLO_SSH"),
+            "expected the server's shell output first"
+        );
+
+        // The user types once; across several keepalive intervals the echo
+        // must stay exactly that input — no injected space+backspace bytes.
+        manager
+            .write(&view.session_id, &STANDARD.encode(b"user-typed\r\n".as_slice()))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let mut acc = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TerminalEvent::Output { base64, .. } = event {
+                let bytes = STANDARD.decode(&base64).expect("valid base64");
+                acc.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        assert!(
+            acc.contains("user-typed"),
+            "the user's input must be echoed: {acc:?}"
+        );
+        assert!(
+            !acc.contains(" \x7f"),
+            "direct sessions must not receive keepalive bytes (space+backspace), got {acc:?}"
+        );
+        manager.close(&view.session_id).unwrap();
+        drop(server_thread);
+    }
+
+    /// 14 companion: a bastion (jump) session DOES receive the keepalive
+    /// injection — the echo server observes the space+backspace bytes.
+    #[test]
+    fn pty_keepalive_is_injected_into_bastion_jump_sessions() {
+        // Target: the ordinary echo SSH server. Gateway: direct-tcpip bridge.
+        let (target_port_tx, target_port_rx) = std::sync::mpsc::channel::<u16>();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("target runtime");
+            runtime.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let port = listener.local_addr().expect("local addr").port();
+                let _ = target_port_tx.send(port);
+                let config = Arc::new(server::Config {
+                    keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+                    auth_rejection_time: std::time::Duration::ZERO,
+                    auth_rejection_time_initial: Some(std::time::Duration::ZERO),
+                    ..Default::default()
+                });
+                let mut echo = EchoServer {
+                    window_changes: Arc::new(Mutex::new(Vec::new())),
+                };
+                echo.run_on_socket(config, &listener)
+                    .await
+                    .expect("target run");
+            });
+        });
+        let target_port = target_port_rx.recv().expect("target reported a port");
+        let gateway_port_rx = spawn_jump_gateway("127.0.0.1".to_string(), target_port);
+        let gateway_port = gateway_port_rx.recv().expect("gateway reported a port");
+
+        let (sink, rx) = channel_sink();
+        let count = Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Runtime::new().expect("ssh runtime");
+        let known_hosts = std::env::temp_dir()
+            .join(format!(
+                "gold-band-ssh-jka-{}",
+                super::super::ids::generate_uuid()
+            ))
+            .join("known_hosts");
+        let manager = Arc::new(
+            SshSessionManager::new(sink, count, known_hosts, runtime)
+                .with_pty_keepalive_interval(std::time::Duration::from_millis(300)),
+        );
+        let view = manager
+            .open_remote(request(
+                "127.0.0.1",
+                target_port,
+                Some(format!("127.0.0.1:{gateway_port}")),
+            ))
+            .unwrap();
+        assert!(
+            session_output_contains(&rx, "HELLO_SSH"),
+            "expected the target's shell output through the gateway"
+        );
+        // The bastion session receives the injected space+backspace (echoed
+        // back by the target), proving the keepalive still applies there.
+        assert!(
+            session_output_contains(&rx, " \x7f"),
+            "bastion sessions must still receive keepalive bytes (space + backspace)"
+        );
+        manager.close(&view.session_id).unwrap();
+    }
+
     // ---- test SSH server ---------------------------------------------------
+
+    /// A server that rejects password, issues ONE zero-prompt info-request
+    /// (informational banner per RFC 4256), then accepts the next round. The
+    /// client must answer the empty round without user input and proceed.
+    struct NoticeServer;
+
+    impl server::Server for NoticeServer {
+        type Handler = NoticeHandler;
+
+        fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
+            NoticeHandler
+        }
+    }
+
+    struct NoticeHandler;
+
+    impl server::Handler for NoticeHandler {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<Auth, Self::Error> {
+            Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::KeyboardInteractive][..])),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_keyboard_interactive(
+            &mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'_>>,
+        ) -> Result<Auth, Self::Error> {
+            match response {
+                // Round 1: informational only — zero prompts.
+                None => Ok(Auth::Partial {
+                    name: std::borrow::Cow::Borrowed("Notice"),
+                    instructions: std::borrow::Cow::Borrowed("Scheduled maintenance tonight"),
+                    prompts: std::borrow::Cow::Borrowed(&[][..]),
+                }),
+                // Round 2: the client answered the empty round; accept.
+                Some(_) => Ok(Auth::Accept),
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _cw: u32,
+            _rh: u32,
+            _pw: u32,
+            _ph: u32,
+            _modes: &[(Pty, u32)],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            session.data(channel, b"HELLO_SSH\r\n".to_vec())?;
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.data(channel, data.to_vec())?;
+            Ok(())
+        }
+    }
+
+    /// A server that rejects password and issues ONE info-request with TWO
+    /// prompts (password + token) in a single round. The client must submit
+    /// two answers in server order; anything else fails the round.
+    #[derive(Default)]
+    struct DuoPromptServer;
+
+    impl server::Server for DuoPromptServer {
+        type Handler = DuoPromptHandler;
+
+        fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
+            DuoPromptHandler
+        }
+    }
+
+    struct DuoPromptHandler;
+
+    impl server::Handler for DuoPromptHandler {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<Auth, Self::Error> {
+            Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(&[MethodKind::KeyboardInteractive][..])),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_keyboard_interactive(
+            &mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'_>>,
+        ) -> Result<Auth, Self::Error> {
+            match response {
+                // Round 1: two prompts in one request.
+                None => Ok(Auth::Partial {
+                    name: std::borrow::Cow::Borrowed("Two-factor login"),
+                    instructions: std::borrow::Cow::Borrowed(""),
+                    prompts: std::borrow::Cow::Borrowed(
+                        &[
+                            (std::borrow::Cow::Borrowed("Password:"), false),
+                            (std::borrow::Cow::Borrowed("Token:"), false),
+                        ][..],
+                    ),
+                }),
+                // Round 2: validate the submitted answers (count + content).
+                Some(responses) => {
+                    let answers: Vec<String> = responses
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .collect();
+                    if answers.len() == 2 && answers[0] == "secret" && answers[1] == "123456" {
+                        Ok(Auth::Accept)
+                    } else {
+                        Ok(Auth::reject())
+                    }
+                }
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _cw: u32,
+            _rh: u32,
+            _pw: u32,
+            _ph: u32,
+            _modes: &[(Pty, u32)],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            session.data(channel, b"HELLO_SSH\r\n".to_vec())?;
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.data(channel, data.to_vec())?;
+            Ok(())
+        }
+    }
 
     /// An in-process SSH gateway: accepts the password, then bridges every
     /// `direct-tcpip` request to a fixed TCP target, pumping bytes both ways so

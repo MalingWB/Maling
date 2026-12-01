@@ -1213,8 +1213,12 @@ export function App() {
         if (disposed) return;
         upsertTerminalOtpRequest({
           sessionId: event.sessionId,
-          message: event.message,
-          label,
+          // 修复11前端：新负载多提示；口令桥按单提示简化展示（首条提示文本），
+          // 多提示完整渲染仍在终端面板的作用域状态里。
+          message: event.instructions || event.prompts.map((prompt) => prompt.text).join(' ')
+            || (event.prompts.length === 0 ? t('terminal.authPending') : ''),
+          prompts: event.prompts,
+          label: event.name ?? label,
           origin: event.origin ?? null,
         });
         return;
@@ -1231,7 +1235,7 @@ export function App() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [t]);
 
   // 状态兜底：挂载（webview 重载）与切入某个对话 run 时，用后端会话状态恢复
   // 错过事件的口令输入请求。
@@ -3321,8 +3325,8 @@ export function App() {
         {shellTerminalOtp ? (
           <TerminalOtpDialog
             otp={shellTerminalOtp}
-            onSubmit={async (sessionId, answer) => {
-              await provideTerminalAuth(sessionId, answer);
+            onSubmit={async (sessionId, answers) => {
+              await provideTerminalAuth(sessionId, answers);
               resolveTerminalOtpRequest(sessionId);
             }}
             onClose={() => dismissTerminalOtpRequest(shellTerminalOtp.sessionId)}

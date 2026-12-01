@@ -2439,7 +2439,7 @@ export const browserApi: RuntimeApi = {
     });
     return Promise.resolve(session);
   },
-  provideTerminalAuth(_sessionId: string, _answer: string) {
+  provideTerminalAuth(_sessionId: string, _answers: string[]) {
     // Browser preview never raises an auth prompt.
     return Promise.resolve();
   },

@@ -28,7 +28,7 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import type { ServerConnectionVm, TerminalEventVm, TerminalSessionVm } from '@/types';
+import type { ServerConnectionVm, TerminalAuthPromptVm, TerminalEventVm, TerminalSessionVm } from '@/types';
 
 /**
  * The live terminal panel: a session tab bar (local + remote), shared with the
@@ -40,7 +40,17 @@ import type { ServerConnectionVm, TerminalEventVm, TerminalSessionVm } from '@/t
  * workspace/repo root, then an explicit directory picker.
  */
 export function TerminalPanel(
-  { workspaceRoot, activeWorkspacePath }: { workspaceRoot?: string | null; activeWorkspacePath?: string | null },
+  {
+    workspaceRoot,
+    activeWorkspacePath,
+    activeWorkspaceUnavailable = false,
+  }: {
+    workspaceRoot?: string | null;
+    activeWorkspacePath?: string | null;
+    /** 修复06：会话工作位置不可用（worktree 已释放/未解析）时为 true，
+     * 此时不允许把主仓库根目录作为本地终端 cwd 预设，必须由用户显式选目录。 */
+    activeWorkspaceUnavailable?: boolean;
+  },
 ) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
@@ -50,13 +60,20 @@ export function TerminalPanel(
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [terminalErrorCode, setTerminalErrorCode] = useState<string | null>(null);
   const [terminalLoading, setTerminalLoading] = useState(false);
-  const [authPrompt, setAuthPrompt] = useState<{ sessionId: string; message: string } | null>(null);
-  const [authAnswer, setAuthAnswer] = useState('');
-  const [authSubmitting, setAuthSubmitting] = useState(false);
+  // 修复02：待认证状态按 sessionId 作用域化——多会话并行等待认证时各自持有
+  // 自己的提示与草稿，提交只发给对应会话，互不错投。
+  const [authPrompts, setAuthPrompts] = useState<Record<string, {
+    name: string | null;
+    instructions: string;
+    prompts: TerminalAuthPromptVm[];
+    answers: string[];
+  }>>({});
 
   // Keep the latest path inputs readable from async handlers without re-arming effects.
-  const pathRef = useRef({ workspaceRoot, activeWorkspacePath });
-  pathRef.current = { workspaceRoot, activeWorkspacePath };
+  const pathRef = useRef({ workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable });
+  pathRef.current = { workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable };
+  // 提交互斥锁（并发提交同一会话的应答会造成后端 answers 顺序错乱）。
+  const authSubmittingRef = useRef(false);
 
   // Sessions opened outside this panel (an agent driving the shared connection
   // MCP tools) surface here through the same event stream; when an event names
@@ -119,23 +136,67 @@ export function TerminalPanel(
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: session.status === 'Connected' || session.status === 'Closed' ? session.status : 'Connected' }
           : session));
-        setAuthPrompt((current) => current?.sessionId === event.sessionId ? null : current);
+        // 输出到达意味着认证已被接受：清掉该会话作用域的提示（只清它自己的）。
+        setAuthPrompts((current) => {
+          if (!(event.sessionId in current)) return current;
+          const next = { ...current };
+          delete next[event.sessionId];
+          return next;
+        });
       } else if (event.event === 'authPrompt') {
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: 'AwaitingAuth' }
           : session));
-        setAuthPrompt({ sessionId: event.sessionId, message: event.message });
+        // 修复11前端：新负载 { name, instructions, prompts }；旧负载 { message }
+        // （后端切换前的过渡）归一为单条密码提示，行为不回退。
+        const legacyPrompts: TerminalAuthPromptVm[] | null = 'message' in event && !Array.isArray(event.prompts)
+          ? [{ text: '', echo: false }]
+          : null;
+        const prompts = legacyPrompts ?? event.prompts;
+        const instructions = legacyPrompts ? (event as { message?: string }).message ?? '' : event.instructions;
+        setAuthPrompts((current) => ({
+          ...current,
+          [event.sessionId]: {
+            // 事件负载优先；旧负载（无 name）回退到会话标签。
+            name: event.name ?? sessionsRef.current.find((session) => session.sessionId === event.sessionId)?.label ?? null,
+            instructions,
+            prompts,
+            answers: prompts.map(() => ''),
+          },
+        }));
         setActiveSessionId(event.sessionId);
-        setAuthAnswer('');
+        // 修复11前端 RFC 4256：0 提示的信息请求 → 立即发送空数组，无需用户输入。
+        if (prompts.length === 0) {
+          void provideTerminalAuth(event.sessionId, []).then(() => {
+            setAuthPrompts((current) => {
+              if (!(event.sessionId in current)) return current;
+              const next = { ...current };
+              delete next[event.sessionId];
+              return next;
+            });
+          }).catch(() => {
+            // 提交失败保留状态；会话将按超时失败（failed 事件也会清理）。
+          });
+        }
       } else if (event.event === 'failed') {
         setTerminalErrorCode(event.code);
         setSessions((current) => current.filter((session) => session.sessionId !== event.sessionId));
         setActiveSessionId((current) => current === event.sessionId ? null : current);
-        setAuthPrompt((current) => current?.sessionId === event.sessionId ? null : current);
+        setAuthPrompts((current) => {
+          if (!(event.sessionId in current)) return current;
+          const next = { ...current };
+          delete next[event.sessionId];
+          return next;
+        });
       } else if (event.event === 'exited') {
         setSessions((current) => current.filter((session) => session.sessionId !== event.sessionId));
         setActiveSessionId((current) => current === event.sessionId ? null : current);
-        setAuthPrompt((current) => current?.sessionId === event.sessionId ? null : current);
+        setAuthPrompts((current) => {
+          if (!(event.sessionId in current)) return current;
+          const next = { ...current };
+          delete next[event.sessionId];
+          return next;
+        });
         // T11: a session whose detached window was natively closed (or that
         // ended while popped out) may still sit in `detachedIds` and silently
         // hide whatever remains of it. Re-sync the window registry on exit.
@@ -175,8 +236,11 @@ export function TerminalPanel(
     setTerminalErrorCode(null);
     try {
       // Q10: active workspace path → global repo root → explicit picker.
-      const { activeWorkspacePath, workspaceRoot } = pathRef.current;
-      const preset = activeWorkspacePath || workspaceRoot;
+      // 修复06：工作位置不可用（worktree 已释放/未解析）时两条预设路径都被
+      // 跳过——主仓库根目录绝不自动充当 cwd，否则 shell 会作用于主仓库文件；
+      // 仅允许用户通过目录选择器显式指定。
+      const { activeWorkspacePath, workspaceRoot, activeWorkspaceUnavailable } = pathRef.current;
+      const preset = activeWorkspaceUnavailable ? null : (activeWorkspacePath || workspaceRoot);
       const cwd = preset ?? (await pickDirectory());
       if (!cwd) return;
       const session = await openLocalTerminal(cwd);
@@ -208,7 +272,12 @@ export function TerminalPanel(
   const closeSession = async (sessionId: string) => {
     setSessions((current) => current.filter((session) => session.sessionId !== sessionId));
     setActiveSessionId((current) => current === sessionId ? null : current);
-    setAuthPrompt((current) => current?.sessionId === sessionId ? null : current);
+    setAuthPrompts((current) => {
+      if (!(sessionId in current)) return current;
+      const next = { ...current };
+      delete next[sessionId];
+      return next;
+    });
     try {
       await closeTerminalSession(sessionId);
     } catch {
@@ -216,18 +285,35 @@ export function TerminalPanel(
     }
   };
 
-  const submitAuth = async () => {
-    if (!authPrompt || !authAnswer.trim() || authSubmitting) return;
-    setAuthSubmitting(true);
+  // 修复02：提交严格绑定到该提示行所属的会话；answers 与 prompts 按序对应。
+  const submitAuth = async (sessionId: string) => {
+    const scoped = authPrompts[sessionId];
+    if (!scoped || authSubmittingRef.current) return;
+    authSubmittingRef.current = true;
     try {
-      await provideTerminalAuth(authPrompt.sessionId, authAnswer);
-      setAuthPrompt(null);
-      setAuthAnswer('');
+      await provideTerminalAuth(sessionId, scoped.answers);
+      // 成功后清掉该会话作用域的提示（其他会话不受影响）。
+      setAuthPrompts((current) => {
+        if (!(sessionId in current)) return current;
+        const next = { ...current };
+        delete next[sessionId];
+        return next;
+      });
     } catch {
       // The answer was rejected; keep the prompt so the user can retry.
     } finally {
-      setAuthSubmitting(false);
+      authSubmittingRef.current = false;
     }
+  };
+
+  const setScopedAnswer = (sessionId: string, index: number, value: string) => {
+    setAuthPrompts((current) => {
+      const scoped = current[sessionId];
+      if (!scoped) return current;
+      const answers = scoped.answers.slice();
+      answers[index] = value;
+      return { ...current, [sessionId]: { ...scoped, answers } };
+    });
   };
 
   // Sessions currently popped out to their own window are hidden here; they are
@@ -238,16 +324,9 @@ export function TerminalPanel(
   const activeSession = visibleSessions.find((session) => session.sessionId === effectiveActiveSessionId) ?? null;
   const limitReached = isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS);
 
-  // OTP input for the active session: from a live authPrompt event, or derived
-  // from the session sitting in AwaitingAuth — the panel may mount after the
-  // event fired (an agent-driven session), and the user still needs to type.
-  const awaitingAuthSession = visibleSessions.find((session) => session.status === 'AwaitingAuth');
-  const visibleAuthPrompt =
-    authPrompt && authPrompt.sessionId === effectiveActiveSessionId
-      ? authPrompt
-      : awaitingAuthSession && awaitingAuthSession.sessionId === effectiveActiveSessionId
-        ? { sessionId: awaitingAuthSession.sessionId, message: t('terminal.authPending') }
-        : null;
+  // 修复02：面板只在激活会话的作用域内渲染其提示行；提示必须属于可见会话。
+  // 面板挂载前到达的事件通过 sessions 状态（AwaitingAuth）+ authPrompts 映射恢复。
+  const scopedAuth = effectiveActiveSessionId ? authPrompts[effectiveActiveSessionId] ?? null : null;
 
   const openInNewWindow = async (sessionId: string) => {
     await openDetachedWindow('terminal', sessionId);
@@ -375,22 +454,42 @@ export function TerminalPanel(
             </Tooltip>
           </div>
         ) : null}
-        {visibleAuthPrompt ? (
-          <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2">
-            <span className="min-w-0 truncate text-xs text-muted-foreground">{visibleAuthPrompt.message}</span>
-            <Input
-              type="password"
-              value={authAnswer}
-              onChange={(event) => setAuthAnswer(event.target.value)}
-              placeholder={t('terminal.authPromptPlaceholder')}
-              className="h-8 max-w-56"
-              autoFocus
-              disabled={authSubmitting}
-              onKeyDown={(event) => { if (event.key === 'Enter') void submitAuth(); }}
-            />
-            <Button size="sm" className="h-8" onClick={() => void submitAuth()} disabled={!authAnswer.trim() || authSubmitting}>
-              {t('terminal.authPromptSubmit')}
-            </Button>
+        {scopedAuth && effectiveActiveSessionId ? (
+          <div data-terminal-auth-prompt className="flex shrink-0 flex-col gap-2 border-b border-border/60 px-3 py-2">
+            {/* 修复02：UI 明确显示哪个会话/连接在等待，避免多会话时错投 */}
+            <div className="flex items-center gap-2">
+              <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                {scopedAuth.name ?? activeSession?.label ?? t('terminal.authPending')}
+              </span>
+              {scopedAuth.instructions ? (
+                <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{scopedAuth.instructions}</span>
+              ) : null}
+            </div>
+            {scopedAuth.prompts.map((prompt, index) => (
+              <div key={index} className="flex items-center gap-2">
+                <span className="shrink-0 text-xs text-muted-foreground">{prompt.text}</span>
+                <Input
+                  type={prompt.echo ? 'text' : 'password'}
+                  value={scopedAuth.answers[index] ?? ''}
+                  onChange={(event) => setScopedAnswer(effectiveActiveSessionId, index, event.target.value)}
+                  placeholder={t('terminal.authPromptPlaceholder')}
+                  aria-label={prompt.text}
+                  className="h-8 max-w-56"
+                  autoFocus={index === 0}
+                  onKeyDown={(event) => { if (event.key === 'Enter') void submitAuth(effectiveActiveSessionId); }}
+                />
+              </div>
+            ))}
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                size="sm"
+                className="h-8"
+                disabled={scopedAuth.prompts.length > 0 && scopedAuth.answers.some((answer) => !answer.trim())}
+                onClick={() => void submitAuth(effectiveActiveSessionId)}
+              >
+                {t('terminal.authPromptSubmit')}
+              </Button>
+            </div>
           </div>
         ) : null}
         <div className="relative min-h-0 flex-1 bg-background">

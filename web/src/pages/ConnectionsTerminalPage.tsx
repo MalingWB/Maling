@@ -8,6 +8,7 @@ import {
   listRecentConnections,
   listServerConnections,
   openDetachedWindow,
+  openRemoteTerminal,
   updateServerConnection,
 } from '@/api';
 import { parseDetachedRoute } from '@/lib/detached';
@@ -306,6 +307,21 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
     }
   };
 
+  // 修复15前端：最近连接一键重连——用后端给的 connectionRef 打开同一连接的
+  // 新终端会话。提交中的条目显示 spinner 并禁用，防止重复点击开出多个会话。
+  const [reconnectingRef, setReconnectingRef] = useState<string | null>(null);
+  const reconnectRecent = async (entry: RecentConnectionVm) => {
+    if (!entry.connectionRef || reconnectingRef) return;
+    setReconnectingRef(entry.connectionRef);
+    try {
+      await openRemoteTerminal(entry.connectionRef);
+    } catch (error) {
+      setDialogError(actionErrorMessage(t, error));
+    } finally {
+      setReconnectingRef(null);
+    }
+  };
+
   // Remote connections are intranet-only. On external/public channels the
   // sidebar entry is hidden, but guard the page too in case it is reached by URL.
   if (!remoteConnectionsEnabled) {
@@ -447,9 +463,22 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
                   </div>
                   <div className="flex shrink-0 items-center gap-3">
                     <span className="text-xs text-muted-foreground">{formatTimestamp(entry.lastConnectedAt)}</span>
-                    {entry.reconnectable
-                      ? <span className="text-xs text-foreground">{t('connections.recent.reconnect')}</span>
-                      : <span className="text-xs text-muted-foreground">{t('connections.recent.notReconnectable')}</span>}
+                    {/* 修复15前端：可重连条目点击后用 connectionRef 打开同一连接的新会话；
+                        连接已删除（reconnectable=false）保持纯文本不可点击。 */}
+                    {entry.reconnectable && entry.connectionRef ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 gap-1 px-2 text-xs"
+                        disabled={reconnectingRef === entry.connectionRef}
+                        onClick={() => void reconnectRecent(entry)}
+                      >
+                        {reconnectingRef === entry.connectionRef ? <RefreshCw className="size-3 animate-spin" /> : null}
+                        {t('connections.recent.reconnect')}
+                      </Button>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">{t('connections.recent.notReconnectable')}</span>
+                    )}
                   </div>
                 </div>
               ))}
