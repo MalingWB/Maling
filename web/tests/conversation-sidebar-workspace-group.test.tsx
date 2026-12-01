@@ -265,6 +265,55 @@ describe('ConversationSidebar workspaces group', () => {
     }
   });
 
+  it('keeps long names in a shrinkable column beside actions on hover and focus', () => {
+    const vm = sidebarVm({ 'workspaces.collapsed': false });
+    const longName = '中文工作空间名称LongWorkspaceName'.repeat(4);
+    vm.workspaces[1] = { ...vm.workspaces[1], name: longName };
+    const { container, root } = mount(vm, {
+      onAddWorkspace: vi.fn(),
+      onOpenProjectMemory: vi.fn(),
+      onNewConversationInWorkspace: vi.fn(),
+      onRemoveWorkspace: vi.fn(),
+    });
+
+    try {
+      const workspace = container.querySelector<HTMLButtonElement>('[data-conversation-workspace-id="workspace-b"]')!;
+      const group = container.querySelector<HTMLButtonElement>('[data-conversation-sidebar-heading="workspaces"]')!;
+      expect(workspace.textContent).toBe(longName);
+
+      for (const [title, actionCount, inset] of [[workspace, 3, 'pr-2'], [group, 1, 'px-2']] as const) {
+        const row = title.parentElement!;
+        const actions = title.nextElementSibling!;
+
+        expect(actions.classList.contains('absolute')).toBe(false);
+        expect([...row.classList]).toEqual(expect.arrayContaining(['group', 'flex', inset]));
+        expect([...title.classList]).toEqual(expect.arrayContaining(['min-w-0', 'flex-1']));
+        expect([...title.lastElementChild!.classList]).toEqual(expect.arrayContaining(['min-w-0', 'truncate']));
+        expect(title.getAttribute('data-slot')).toBe('tooltip-trigger');
+        expect(actions.querySelectorAll('button')).toHaveLength(actionCount);
+        expect([...actions.classList]).toEqual(expect.arrayContaining([
+          'flex', 'shrink-0', 'pointer-events-none', 'opacity-0',
+          'group-hover:opacity-100', 'group-hover:pointer-events-auto',
+          'group-focus-within:opacity-100', 'group-focus-within:pointer-events-auto',
+        ]));
+      }
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it('gives the name the full row width when no workspace actions are available', () => {
+    const { container, root } = mount(sidebarVm({ 'workspaces.collapsed': false }));
+
+    try {
+      for (const selector of ['[data-conversation-workspace-id="workspace-b"]', '[data-conversation-sidebar-heading="workspaces"]']) {
+        expect(container.querySelector(selector)!.nextElementSibling).toBeNull();
+      }
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it('auto-expands for an explicit reveal request without overwriting the persisted preference', () => {
     const { container, root } = mount(sidebarVm());
     const rerender = (request: Record<string, unknown> | null) => act(() => {
