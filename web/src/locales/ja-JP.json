@@ -2296,7 +2296,7 @@
     "fetchingModelConfig": "取得中…",
     "retryModelConfig": "再試行",
     "composerHistoryError": "入力履歴を読み込めませんでした。入力をクリアして再試行してください。",
-    "damagedHistory": "履歴の一部を読み込めませんでした。破損した記録は {{count}} 件あり、最初の記録はログの先頭から {{offset}} バイトの位置にあります。",
+    "damagedHistory": "履歴が破損しているため、このセッションは読み取り専用です。破損した記録は {{count}} 件あり、最初の記録はログの先頭から {{offset}} バイトの位置にあります。",
     "restored": "復元されました",
     "sessionSuperseded": "このセッションは <attempt>{{target}}</attempt> に引き継がれました。その attempt で続行してください。",
     "noSessionId": "session id なし",

@@ -307,6 +307,7 @@ import { isTauriRuntime } from "@/api/shared";
 import type { ConversationPromptSubmitVm } from "@/api/client";
 import {
   acknowledgeConversationBranchReplay,
+  discardDamagedConversationReplay,
   conversationEventMatchesAttempt,
   ensureConversationEventRouterStarted,
   isValidConversationTimelineGeneration,
@@ -868,9 +869,11 @@ export function restoreAcpSession(sessionKey: string) {
 // The cached session only carries metadata. Timeline events live solely in the
 // cached event window, which live updates keep current; caching a second copy
 // here would let an older snapshot shadow the window on remount.
-export function storeAcpSession(sessionKey: string, session: AcpSessionVm) {
+type AcpHistoryDiagnostic = AcpSessionVm["eventPage"]["diagnostic"];
+
+export function storeAcpSession(sessionKey: string, session: AcpSessionVm, repairFrom?: AcpHistoryDiagnostic) {
   const previous = acpResourceStore.peek(sessionKey)?.session;
-  if (hasOlderAcpTimelineProjection(previous, session)) return;
+  if (hasOlderAcpTimelineProjection(previous, session, repairFrom)) return;
   storeAcpResourcePart(sessionKey, { session: { ...session, events: [] } });
 }
 
@@ -1213,6 +1216,10 @@ function reconcileAcpTimelineWatermark(
   const incomingCoveredRevision = incoming.coveredRevision
     ?? incoming.newestRevision
     ?? 0;
+  // A readable suffix has no contiguous sequence proof past the damaged line.
+  if (incoming.diagnostic && incomingGeneration >= current.generation) {
+    return { generation: incomingGeneration, coveredRevision: incomingCoveredRevision, coveredSeq: null };
+  }
   const incomingCoveredSeq = incoming.newestSeq ?? null;
   if (incomingGeneration > current.generation) {
     return {
@@ -1298,6 +1305,7 @@ function pendingAcpInteractionAdvancesCanonicalTimeline(
 }
 
 function acpSessionHasPendingInteractionSignal(session: AcpSessionVm) {
+  if (session.eventPage.diagnostic) return false;
   return session.pendingInteractions.length > 0
     || session.events.some((event) => (
       (event.kind === "permissionRequest" || event.kind === "elicitationRequest")
@@ -1326,6 +1334,7 @@ function shouldPreferObservedAcpSessionOverCanonicalResponse(
   observed: AcpSessionVm,
 ) {
   if (!isSameAcpSessionForMetadata(canonical, observed)) return false;
+  if (acpHistoryIntegrityChanged(canonical, observed)) return false;
   const canonicalGeneration = canonical.eventPage.generation ?? 0;
   const observedGeneration = observed.eventPage.generation ?? 0;
   if (canonicalGeneration !== observedGeneration) {
@@ -1341,17 +1350,33 @@ function shouldPreferObservedAcpSessionOverCanonicalResponse(
   return canonicalUpdatedAt === null || observedUpdatedAt > canonicalUpdatedAt;
 }
 
+function acpHistoryIntegrityChanged(
+  previous: AcpSessionVm | null | undefined,
+  incoming: AcpSessionVm | null | undefined,
+) {
+  return Boolean(previous && incoming
+    && Boolean(previous.eventPage.diagnostic) !== Boolean(incoming.eventPage.diagnostic));
+}
+
 function hasOlderAcpTimelineProjection(
   previous: AcpSessionVm | null | undefined,
   next: AcpSessionVm | null | undefined,
+  repairFrom?: AcpHistoryDiagnostic,
 ) {
-  if (!previous || !next || !isSameAcpSessionForMetadata(previous, next)) return false;
+  if (!previous || !next) return false;
+  // A complete disk read started under the current diagnostic owns repair.
+  // A truncated file can legitimately have a lower generation and revision.
+  if (previous.eventPage.diagnostic && !next.eventPage.diagnostic) {
+    return previous.eventPage.diagnostic !== repairFrom;
+  }
+  if (!isSameAcpSessionForMetadata(previous, next)) return false;
   const previousGeneration = previous.eventPage.generation;
   const nextGeneration = next.eventPage.generation;
   if (previousGeneration != null && nextGeneration != null) {
     if (nextGeneration < previousGeneration) return true;
     if (nextGeneration > previousGeneration) return false;
   }
+  if (!previous.eventPage.diagnostic && next.eventPage.diagnostic) return false;
   const previousRevision = previous.eventPage.coveredRevision
     ?? previous.eventPage.newestRevision;
   const nextRevision = next.eventPage.coveredRevision
@@ -1366,8 +1391,9 @@ function hasOlderAcpTimelineProjection(
 export function admitAcpSessionProjection(
   previous: AcpSessionVm | null | undefined,
   incoming: AcpSessionVm | null | undefined,
+  repairFrom?: AcpHistoryDiagnostic,
 ): AcpSessionVm | null {
-  if (!incoming || hasOlderAcpTimelineProjection(previous, incoming)) return previous ?? null;
+  if (!incoming || hasOlderAcpTimelineProjection(previous, incoming, repairFrom)) return previous ?? null;
   return reconcileAcpSessionForDisplay(previous, incoming);
 }
 
@@ -1439,7 +1465,7 @@ export function ACPChatDialog(
     outerNodeId,
     outerAttemptId,
     branchId: requestedBranchId,
-    readOnly = false,
+    readOnly: panelReadOnly = false,
     showDisabledComposer = false,
     runtimeComposerContext,
     manualCheckPending = false,
@@ -1611,7 +1637,7 @@ export function ACPChatDialog(
     trustedSeedReady: Boolean(restoredWindowSeed && (
       restoredWindowSeed.pendingInteractions.length > 0
       || restoredWindowSeed.branchExecution
-      || (readOnly && (restoredWindowSeed.events.length > 0 || isSessionTerminalStatus(restoredWindowSeed.status)))
+      || (panelReadOnly && (restoredWindowSeed.events.length > 0 || isSessionTerminalStatus(restoredWindowSeed.status)))
     )),
     needsVerification: Boolean(cachedSessionSeed?.pendingInteractions.length)
       && !(sessionSeed && cachedSessionSeed && hasAdvancedCanonicalAcpSessionRevision(cachedSessionSeed, sessionSeed))
@@ -1905,6 +1931,13 @@ export function ACPChatDialog(
   const liveEventFlushTimerRef = useRef<number | null>(null);
   const liveUpdatesDeferredUntilRef = useRef(0);
   const pendingLiveEventsSinceRef = useRef<number | null>(null);
+  const discardDamagedReplayAfterRepair = useCallback((previous: AcpSessionVm | null | undefined, next: AcpSessionVm | null) => {
+    if (previous?.eventPage.diagnostic && next && !next.eventPage.diagnostic) {
+      discardDamagedConversationReplay(attemptWorkspaceLocator, previous);
+      pendingLiveEventsRef.current.clear();
+      pendingLiveEventsSinceRef.current = null;
+    }
+  }, [attemptWorkspaceLocator]);
   const liveUpdatesPausedRef = useRef(false);
   const liveBeforeReadyLogCountRef = useRef(0);
   const liveAnimationReadyRef = useRef(false);
@@ -1923,6 +1956,7 @@ export function ACPChatDialog(
   const canonicalHeadRecoveryRetryTimerRef = useRef<number | null>(null);
   const returnToLatestPendingRef = useRef(false);
   const sessionPropSyncIdentityRef = useRef(eventWindowKey);
+  const lastSessionPropRef = useRef(sessionSeed);
   const sessionResetIdentityRef = useRef(eventWindowKey);
   const clearCanonicalHeadRecoveryRetry = useCallback((resetAttempt = true) => {
     if (canonicalHeadRecoveryRetryTimerRef.current !== null) {
@@ -2275,6 +2309,8 @@ export function ACPChatDialog(
   useLayoutEffect(() => {
     const identityChanged = sessionPropSyncIdentityRef.current !== eventWindowKey;
     sessionPropSyncIdentityRef.current = eventWindowKey;
+    const receivedSnapshot = !identityChanged && sessionSeed !== lastSessionPropRef.current;
+    lastSessionPropRef.current = sessionSeed;
     const previousCanonicalSession = identityChanged
       ? restoreAcpSession(eventWindowKey)
       : latestSessionRef.current;
@@ -2283,6 +2319,9 @@ export function ACPChatDialog(
       !identityChanged
       && hasOlderAcpTimelineProjection(previousCanonicalSession, sessionSeed)
     ) {
+      if (receivedSnapshot && previousCanonicalSession?.eventPage.diagnostic && sessionSeed && !sessionSeed.eventPage.diagnostic) {
+        setSessionQueryRetry(value => value + 1);
+      }
       return;
     }
     const pendingInteractionNeedsVisibleConvergence = Boolean(
@@ -2297,7 +2336,9 @@ export function ACPChatDialog(
         session,
       )
     );
-    const preserveVisibleTimeline = !pendingInteractionNeedsVisibleConvergence
+    const integrityChanged = acpHistoryIntegrityChanged(previousCanonicalSession, session);
+    discardDamagedReplayAfterRepair(previousCanonicalSession, session);
+    const preserveVisibleTimeline = !integrityChanged && !pendingInteractionNeedsVisibleConvergence
       && !identityChanged
       && hasExplicitHistoricalTimelineIntent()
       && (!session || compareAcpLoadedEventWindowToSession(
@@ -2362,7 +2403,7 @@ export function ACPChatDialog(
           hasStoredExplicitHistoricalTimelineIntent(restoreAcpBranchViewState(eventWindowKey)),
         )
       : loadedEventWindowRef.current;
-    const sameWindowOwner = compareAcpLoadedEventWindowToSession(
+    const sameWindowOwner = !integrityChanged && compareAcpLoadedEventWindowToSession(
       currentWindow,
       session,
     ) === "same";
@@ -2396,7 +2437,7 @@ export function ACPChatDialog(
       ),
       events: limited,
     });
-  }, [commitHasNewerEvents, commitLoadedEventWindow, effectiveLoadedEventBufferLimit, eventWindowKey, hasExplicitHistoricalTimelineIntent, resumePendingCanonicalHeadRecoveryForSnapshot, session, settleOptimisticPromptAdmissions]);
+  }, [commitHasNewerEvents, commitLoadedEventWindow, discardDamagedReplayAfterRepair, effectiveLoadedEventBufferLimit, eventWindowKey, hasExplicitHistoricalTimelineIntent, resumePendingCanonicalHeadRecoveryForSnapshot, session, settleOptimisticPromptAdmissions]);
 
   useEffect(() => {
     const identityChanged = sessionResetIdentityRef.current !== eventWindowKey;
@@ -2655,10 +2696,12 @@ export function ACPChatDialog(
     () => mergeOptimisticSession(visibleSession, optimisticEvents),
     [visibleSession, optimisticEvents],
   );
+  const historyDamaged = Boolean(effective?.eventPage.diagnostic);
+  const readOnly = panelReadOnly || Boolean(effective?.readOnly) || historyDamaged;
   const agentCommands = useAgentCommands(
-    effective?.provider,
+    historyDamaged ? null : effective?.provider,
     effective?.providerCwd ?? effective?.cwd,
-    effective?.availableCommands,
+    historyDamaged ? null : effective?.availableCommands,
   );
   const slashCatalog = useMemo(
     () => buildSlashCatalog(
@@ -2746,7 +2789,7 @@ export function ACPChatDialog(
     !hasResponseAfterActiveTurn;
   const localSubmissionPending = promptCommandPending || sending || waitingForOptimisticPrompt;
   const runtimeActive = runtimeActiveFromContext && !(isSessionCompletedStatus(effective?.status ?? baseSession?.status) && !localSubmissionPending);
-  const pendingInteractionReplay = restoredInteractionWatermark.needsVerification
+  const pendingInteractionReplay = !historyDamaged && restoredInteractionWatermark.needsVerification
     && initialSessionQueryState !== "success"
     ? readConversationBranchReplaySnapshot(attemptWorkspaceLocator, branchId)
     : null;
@@ -2758,8 +2801,9 @@ export function ACPChatDialog(
         || (event.endedSeq ?? event.seq) > restoredInteractionWatermark.seq
       ))).map(request => request.interactionId))
     : null;
-  const canDisplayPendingInteraction = (interactionId: string) => !pendingInteractionReplay
-    || Boolean(verifiedLiveInteractionIds?.has(interactionId));
+  const canDisplayPendingInteraction = (interactionId: string) => !historyDamaged && (
+    !pendingInteractionReplay || Boolean(verifiedLiveInteractionIds?.has(interactionId))
+  );
   const canInferPendingPermission = canInferPendingInteractionFromWindow(
     effective,
     hasNewerEvents,
@@ -2829,8 +2873,9 @@ export function ACPChatDialog(
       projectedSessionStatus,
       effective?.timelineProjection,
       backgroundActive,
+      historyDamaged ? attemptId : undefined,
     ),
-    [backgroundActive, effective?.timelineProjection, effectiveEvents, projectedSessionStatus],
+    [attemptId, backgroundActive, effective?.timelineProjection, effectiveEvents, historyDamaged, projectedSessionStatus],
   );
   const todoEntries = timelineProjection.todoEntries;
   const timeline = useStableAcpTimeline(timelineProjection.timeline);
@@ -3176,6 +3221,7 @@ export function ACPChatDialog(
     updated: AcpSessionVm | null,
     source = "session-update",
     paginationMode: AcpSessionPaginationUpdateMode = "replace",
+    repairFrom?: AcpHistoryDiagnostic,
   ) => {
     if (sessionIdentityRef.current !== eventWindowKey) return false;
     const incoming = normalizeSessionUpdate(updated);
@@ -3191,7 +3237,9 @@ export function ACPChatDialog(
         incoming,
       )
     );
-    const preserveVisibleTimeline = (
+    const previous = latestSessionRef.current;
+    const integrityChanged = acpHistoryIntegrityChanged(previous, incoming);
+    const preserveVisibleTimeline = !integrityChanged && source !== "damaged-head" && (
       liveUpdatesPausedRef.current
       || canonicalHeadRecoveryPendingRef.current
       || (
@@ -3203,9 +3251,9 @@ export function ACPChatDialog(
         loadedEventWindowRef.current,
         incoming,
       ) !== "different-session");
-    const previous = latestSessionRef.current;
-    if (hasOlderAcpTimelineProjection(previous, incoming)) return false;
-    const reconciled = admitAcpSessionProjection(previous, incoming);
+    if (hasOlderAcpTimelineProjection(previous, incoming, repairFrom)) return false;
+    const reconciled = admitAcpSessionProjection(previous, incoming, repairFrom);
+    discardDamagedReplayAfterRepair(previous, reconciled);
     const paginated = reconciled
       ? {
           ...reconciled,
@@ -3220,6 +3268,14 @@ export function ACPChatDialog(
       paginated,
       lifecycleProjectionRef.current,
     );
+    if (normalized && integrityChanged) {
+      canonicalTimelineCoverageRef.current = {
+        eventWindowKey,
+        watermark: repairFrom && !normalized.eventPage.diagnostic
+          ? createAcpTimelineWatermark(normalized.eventPage)
+          : { generation: normalized.eventPage.generation ?? 0, coveredRevision: 0, coveredSeq: null },
+      };
+    }
     const refEquivalent = sessionsEquivalent(previous, normalized);
     logAcpSessionReady(source, componentInstanceId, sessionIdentity, normalized, {
       refEquivalent,
@@ -3239,7 +3295,7 @@ export function ACPChatDialog(
         outerNodeId,
         outerAttemptId,
       }, normalized);
-      storeAcpSession(eventWindowKey, normalized);
+      storeAcpSession(eventWindowKey, normalized, repairFrom);
     }
     setCurrentSession((current) =>
       sessionsEquivalent(current, normalized) ? current : normalized,
@@ -3269,7 +3325,7 @@ export function ACPChatDialog(
     }
     commitHasNewerEvents(normalized.eventPage.hasNewer);
     const currentWindow = loadedEventWindowRef.current;
-    const sameWindowOwner = compareAcpLoadedEventWindowToSession(
+    const sameWindowOwner = !integrityChanged && compareAcpLoadedEventWindowToSession(
       currentWindow,
       normalized,
     ) === "same";
@@ -3306,7 +3362,7 @@ export function ACPChatDialog(
       events: limited,
     });
     return true;
-  }, [attemptId, attemptWorkspaceLocator, commitHasNewerEvents, commitLoadedEventWindow, componentInstanceId, effectiveLoadedEventBufferLimit, eventWindowKey, hasExplicitHistoricalTimelineIntent, markCanonicalHeadRecovery, nodeId, normalizeSessionUpdate, outerAttemptId, outerNodeId, projectId, resumePendingCanonicalHeadRecoveryForSnapshot, roundId, runId, sessionIdentity, settleOptimisticPromptAdmissions, taskId, taskUuid]);
+  }, [attemptId, attemptWorkspaceLocator, commitHasNewerEvents, commitLoadedEventWindow, componentInstanceId, discardDamagedReplayAfterRepair, effectiveLoadedEventBufferLimit, eventWindowKey, hasExplicitHistoricalTimelineIntent, markCanonicalHeadRecovery, nodeId, normalizeSessionUpdate, outerAttemptId, outerNodeId, projectId, resumePendingCanonicalHeadRecoveryForSnapshot, roundId, runId, sessionIdentity, settleOptimisticPromptAdmissions, taskId, taskUuid]);
 
   const refreshSessionAfterConfigUnavailable = useCallback(async (error: unknown) => {
     if (!isAcpSessionConfigValueUnavailableError(error)) return;
@@ -3617,7 +3673,7 @@ export function ACPChatDialog(
     // A contiguous live delivery covers its revision even when every item is
     // chat-hidden; gaps and detached windows leave the watermark untouched.
     const coverageWindow = loadedEventWindowRef.current;
-    const advancedCoveredRevision = coveredRevision != null
+    const advancedCoveredRevision = !latestSessionRef.current?.eventPage.diagnostic && coveredRevision != null
       && projectTimeline
       && !canonicalHeadRecoveryPendingRef.current
       && !hasExplicitHistoricalTimelineIntent()
@@ -4276,7 +4332,8 @@ export function ACPChatDialog(
       eventPage: AcpSessionVm["eventPage"],
     ) => {
       snapshotWatermark = reconcileAcpTimelineWatermark(
-        snapshotWatermark,
+        canonicalTimelineCoverageRef.current.eventWindowKey === eventWindowKey
+          ? canonicalTimelineCoverageRef.current.watermark : snapshotWatermark,
         eventPage,
       );
       if (
@@ -4311,6 +4368,7 @@ export function ACPChatDialog(
       branchRefreshRequestSeq += 1;
       const requestSeq = branchRefreshRequestSeq;
       const ownerKey = eventWindowKey;
+      const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
       void getAcpSession(
         projectId,
         taskId,
@@ -4333,8 +4391,10 @@ export function ACPChatDialog(
         ) {
           return;
         }
-        applySessionUpdate(updated, 'subscription-branch-refresh');
-        reconcileCanonicalQueryWatermark(updated.eventPage);
+        if ((diagnosticAtRequest ?? null) !== (latestSessionRef.current?.eventPage.diagnostic ?? null)) return;
+        if (applySessionUpdate(updated, 'subscription-branch-refresh', 'replace', diagnosticAtRequest)) {
+          reconcileCanonicalQueryWatermark(updated.eventPage);
+        }
       }).catch(() => {}).finally(() => {
         branchRefreshInFlight = false;
         if (
@@ -4411,7 +4471,7 @@ export function ACPChatDialog(
             return;
           }
           const pendingInteractionNeedsCanonicalRecovery =
-            initialFetchSucceeded
+            initialFetchSucceeded && !latest?.eventPage.diagnostic
             && compareAcpLoadedEventWindowToLiveEvent(
               loadedEventWindowRef.current,
               event.event,
@@ -4453,6 +4513,7 @@ export function ACPChatDialog(
             && !dynamicTerminalContentRefreshRequested
           ) {
             dynamicTerminalContentRefreshRequested = true;
+            const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
             void getAcpSession(
               projectId,
               taskId,
@@ -4472,8 +4533,10 @@ export function ACPChatDialog(
               ) {
                 return;
               }
-              applySessionUpdate(updated, 'subscription-dynamic-terminal-refresh');
-              reconcileCanonicalQueryWatermark(updated.eventPage);
+              if ((diagnosticAtRequest ?? null) !== (latestSessionRef.current?.eventPage.diagnostic ?? null)) return;
+              if (applySessionUpdate(updated, 'subscription-dynamic-terminal-refresh', 'replace', diagnosticAtRequest)) {
+                reconcileCanonicalQueryWatermark(updated.eventPage);
+              }
             }).catch(() => {});
             return;
           }
@@ -4527,7 +4590,7 @@ export function ACPChatDialog(
           const incomingGeneration = event.timelineGeneration
             ?? incoming.eventPage.generation;
           const currentGeneration = Math.max(
-            snapshotWatermark.generation,
+            canonicalTimelineCoverageRef.current.watermark.generation,
             current?.eventPage.generation ?? 0,
           );
           const sessionIdentityConflicts = Boolean(
@@ -4538,10 +4601,14 @@ export function ACPChatDialog(
           if (
             incoming.branchId !== "root"
             || sessionIdentityConflicts
-            || (incomingGeneration != null && incomingGeneration < currentGeneration)
           ) {
             return;
           }
+          if (current?.eventPage.diagnostic && !incoming.eventPage.diagnostic) {
+            requestSelectedBranchRefresh();
+            return;
+          }
+          if (incomingGeneration != null && incomingGeneration < currentGeneration) return;
           if (!applySessionUpdate(incoming, "subscription-session")) return;
           // Subscription session snapshots may advance the visible canonical
           // projection, but only full-head/delta query responses prove replay
@@ -4561,6 +4628,7 @@ export function ACPChatDialog(
         refreshSeq,
       });
       while (active && sessionRefreshSeqRef.current === refreshSeq) {
+        const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
         const requestTraceId = `${effectTraceId}:request-${retryAttempt + 1}`;
         const requestStartedAt = performance.now();
         logAcpSessionQueryTiming("request-start", requestTraceId, sessionIdentity, {
@@ -4603,10 +4671,14 @@ export function ACPChatDialog(
           });
           if (updated && active && sessionRefreshSeqRef.current === refreshSeq) {
             const updatedGeneration = updated.eventPage.generation;
+            const currentDiagnostic = latestSessionRef.current?.eventPage.diagnostic;
+            const repairing = diagnosticAtRequest && diagnosticAtRequest === currentDiagnostic && !updated.eventPage.diagnostic;
             if (
-              (initialFetchSucceeded && !isAcpSessionReadyForInitialDisplay(updated))
+              (diagnosticAtRequest && diagnosticAtRequest !== currentDiagnostic)
+              || (!diagnosticAtRequest && currentDiagnostic && !updated.eventPage.diagnostic)
+              || (initialFetchSucceeded && !isAcpSessionReadyForInitialDisplay(updated))
               || (
-                updatedGeneration != null
+                !repairing && updatedGeneration != null
                 && updatedGeneration < snapshotWatermark.generation
               )
             ) {
@@ -4614,7 +4686,7 @@ export function ACPChatDialog(
             }
             lastLoadError = null;
             setSessionLoadError(null);
-            const accepted = applySessionUpdate(updated, "initial-fetch");
+            const accepted = applySessionUpdate(updated, "initial-fetch", "replace", diagnosticAtRequest);
             if (accepted) reconcileCanonicalQueryWatermark(updated.eventPage);
             if (accepted && isAcpSessionReadyForInitialDisplay(updated)) {
               markAcpSessionContentHydrated(eventWindowKey);
@@ -4666,6 +4738,7 @@ export function ACPChatDialog(
           setInitialSessionQueryState("error");
           return;
         }
+        if (latestSessionRef.current?.eventPage.diagnostic) return;
         const replayCut = readConversationBranchReplaySnapshot(branchLocator, branchId);
         const requiredLossWatermarkGeneration = replayCut.lossWatermarkGeneration;
         const requiredLossWatermarkRevision = replayCut.lossWatermarkRevision;
@@ -4743,7 +4816,7 @@ export function ACPChatDialog(
               latestSessionRef.current,
               refreshResponse,
             );
-            applySessionUpdate(refreshed, source);
+            if (!applySessionUpdate(refreshed, source)) return false;
             catchUpCandidateSession = refreshed;
             reconcileCanonicalQueryWatermark(refreshResponse.eventPage);
             return true;
@@ -4751,6 +4824,7 @@ export function ACPChatDialog(
 
           if (snapshotWatermark.generation < requiredTimelineGeneration) {
             await refreshCanonicalSnapshot("replay-generation-refresh");
+            if (latestSessionRef.current?.eventPage.diagnostic) return;
           }
 
           const newerGenerationCoversLoss = Boolean(
@@ -4796,6 +4870,8 @@ export function ACPChatDialog(
               outerNodeId,
               outerAttemptId,
             ), recoveryDeadlineAt);
+            if (!active || sessionRefreshSeqRef.current !== refreshSeq || sessionIdentityRef.current !== eventWindowKey) return;
+            if (latestSessionRef.current?.eventPage.diagnostic) return;
             if (!delta) {
               const delay = missingAcpSessionRetryDelay(catchUpRetryAttempt);
               if (delay === null || performance.now() + delay >= recoveryDeadlineAt) {
@@ -4809,6 +4885,10 @@ export function ACPChatDialog(
             const deltaGeneration = delta.eventPage.generation
               ?? snapshotWatermark.generation;
             if (deltaGeneration !== snapshotWatermark.generation) break;
+            if (delta.eventPage.diagnostic) {
+              applySessionUpdate(delta, "replay-gap-catch-up");
+              return;
+            }
             const nextRevision = delta.eventPage.newestRevision
               ?? delta.eventPage.coveredRevision
               ?? snapshotWatermark.coveredRevision;
@@ -4862,6 +4942,7 @@ export function ACPChatDialog(
             await new Promise((resolve) => window.setTimeout(resolve, delay));
             catchUpRequestCount += 1;
             await refreshCanonicalSnapshot("replay-sequence-catch-up");
+            if (latestSessionRef.current?.eventPage.diagnostic) return;
           }
 
           const caughtUpFixedCut = snapshotWatermark.generation >= requiredTimelineGeneration
@@ -4884,6 +4965,7 @@ export function ACPChatDialog(
             liveAnimationReadyRef.current = false;
             return;
           }
+          if (latestSessionRef.current?.eventPage.diagnostic) return;
           if (caughtUpFixedCut) {
             const cutAcknowledged = acknowledgeConversationBranchReplay(
               branchLocator,
@@ -5190,6 +5272,8 @@ export function ACPChatDialog(
     if (!ownsPaginationWindowRequest(requestToken)) return false;
     liveAnimationReadyRef.current = false;
     settleLiveStreamingMarkdown();
+    // A damaged page can be read, but its suffix cannot acknowledge retained replay.
+    if (headSession.eventPage.diagnostic) return applySessionUpdate(headSession, "damaged-head");
 
     const observedDisplaySession = latestSessionRef.current;
     const preferObservedCanonicalSession = Boolean(
@@ -5223,6 +5307,7 @@ export function ACPChatDialog(
     const canonicalOwnerWasOvertaken = () => {
       const observed = latestSessionRef.current;
       if (!observed) return false;
+      if (observed.eventPage.diagnostic) return true;
       const observedSessionId = observed.sessionId?.trim() || null;
       if (
         canonicalSessionId !== null
@@ -5342,6 +5427,7 @@ export function ACPChatDialog(
       if (generationRefreshAttempted) return false;
       generationRefreshAttempted = true;
       if (!await refreshCanonicalHead(recoveryDeadlineAt)) return false;
+      if (candidateSession.eventPage.diagnostic) return applySessionUpdate(candidateSession, "damaged-head");
       if (candidateGeneration < replayCutTimelineGeneration) return false;
     }
 
@@ -5390,6 +5476,7 @@ export function ACPChatDialog(
       if (!delta) return false;
       const deltaGeneration = delta.eventPage.generation ?? candidateGeneration;
       if (deltaGeneration !== candidateGeneration) return false;
+      if (delta.eventPage.diagnostic) return applySessionUpdate(delta, "damaged-head");
       const nextRevision = delta.eventPage.newestRevision
         ?? delta.eventPage.coveredRevision
         ?? caughtThroughRevision;
@@ -5452,6 +5539,7 @@ export function ACPChatDialog(
       await new Promise((resolve) => window.setTimeout(resolve, delay));
       catchUpPageCount += 1;
       await refreshCanonicalHead(recoveryDeadlineAt);
+      if (candidateSession.eventPage.diagnostic) return applySessionUpdate(candidateSession, "damaged-head");
       if (!ownsPaginationWindowRequest(requestToken)) return false;
     }
     if (!acpTimelineWatermarkCoversSequenceLoss(
@@ -5648,7 +5736,15 @@ export function ACPChatDialog(
     }
     finishPaginationRequest(requestToken);
     return true;
-  }, [attemptId, attemptWorkspaceLocator, branchId, commitHasNewerEvents, commitLoadedEventWindow, commitShowReturnToLatest, effectiveEventPageSize, effectiveLoadedEventBufferLimit, eventIdPrefix, eventWindowKey, finishPaginationRequest, nodeId, normalizeSessionUpdate, outerAttemptId, outerNodeId, ownsPaginationWindowRequest, projectId, requestCanonicalHeadHandoff, roundId, runId, sessionIdentity, settleLiveStreamingMarkdown, settleOptimisticPromptAdmissions, taskId, taskUuid]);
+  }, [applySessionUpdate, attemptId, attemptWorkspaceLocator, branchId, commitHasNewerEvents, commitLoadedEventWindow, commitShowReturnToLatest, effectiveEventPageSize, effectiveLoadedEventBufferLimit, eventIdPrefix, eventWindowKey, finishPaginationRequest, nodeId, normalizeSessionUpdate, outerAttemptId, outerNodeId, ownsPaginationWindowRequest, projectId, requestCanonicalHeadHandoff, roundId, runId, sessionIdentity, settleLiveStreamingMarkdown, settleOptimisticPromptAdmissions, taskId, taskUuid]);
+
+  const handlePageIntegrityChange = (page: AcpSessionVm) => {
+    if (!acpSessionMatchesLocator(page, attemptWorkspaceLocator)
+      || !acpHistoryIntegrityChanged(latestSessionRef.current, page)) return false;
+    if (page.eventPage.diagnostic) applySessionUpdate(page, "damaged-head");
+    else setSessionQueryRetry(value => value + 1);
+    return true;
+  };
 
   const loadOlderEvents = async () => {
     const previousWindow = loadedEventWindowRef.current;
@@ -5700,10 +5796,8 @@ export function ACPChatDialog(
         paginationAnchorRef.current = null;
         return;
       }
-      const windowRelation = compareAcpLoadedEventWindowToSession(
-        activeWindow,
-        updated,
-      );
+      if (handlePageIntegrityChange(updated)) return;
+      const windowRelation = compareAcpLoadedEventWindowToSession(activeWindow, updated);
       if (windowRelation !== "same") {
         paginationAnchorRef.current = null;
         paginationCursorGenerationStaleRef.current = true;
@@ -5806,6 +5900,7 @@ export function ACPChatDialog(
         paginationAnchorRef.current = null;
         return;
       }
+      if (handlePageIntegrityChange(updated)) return;
       chatContainerContextRef.current?.stopScroll();
       const activeScroller = chatContainerContextRef.current?.scrollRef.current;
       const remainsAtNewerEdge = activeScroller
@@ -5873,6 +5968,7 @@ export function ACPChatDialog(
         )
       : null;
     const requestToken = beginPaginationRequest("newer");
+    const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
     liveAnimationReadyRef.current = false;
     settleLiveStreamingMarkdown();
     if (intent !== "recovery" || viewportManualIntentRef.current) {
@@ -5894,6 +5990,10 @@ export function ACPChatDialog(
       if (!ownsPaginationRequest(requestToken)) return false;
       const updated = normalizeSessionUpdate(response);
       if (!updated) return false;
+      if ((diagnosticAtRequest ?? null) !== (latestSessionRef.current?.eventPage.diagnostic ?? null)) return false;
+      if (diagnosticAtRequest && !updated.eventPage.diagnostic) {
+        return applySessionUpdate(updated, "repaired-head", "replace", diagnosticAtRequest);
+      }
       const rejoined = await rejoinLatestHead(
         updated,
         updated.events,
@@ -7363,7 +7463,7 @@ export function ACPChatDialog(
                 onStorageRetry={retryQueuedPromptStorage}
               />
             ) : null}
-            {readOnly && !showDisabledComposer ? null : composerState.externalKind && !showDisabledComposer ? (
+            {historyDamaged || (readOnly && !showDisabledComposer) ? null : composerState.externalKind && !showDisabledComposer ? (
               <AcpExternalComposerState
                 kind={composerState.externalKind}
                 message={composerState.externalMessage ?? ""}
@@ -11253,7 +11353,7 @@ export function applyPendingInteractionEventsToSession(
   session: AcpSessionVm | null | undefined,
   events: AcpUiEventVm[],
 ): AcpSessionVm | null {
-  if (!session) return session ?? null;
+  if (!session || session.eventPage.diagnostic) return session ?? null;
   const pendingInteractions = reducePendingInteractions(
     session.pendingInteractions,
     events,
@@ -11272,12 +11372,12 @@ type AcpPendingInteractionKind = "permission" | "elicitation";
  * latest session edge and the session metadata still describes that wait.
  */
 export function canInferPendingInteractionFromWindow(
-  session: Pick<AcpSessionVm, "status" | "timing"> | null | undefined,
+  session: (Pick<AcpSessionVm, "status" | "timing"> & Partial<Pick<AcpSessionVm, "eventPage">>) | null | undefined,
   hasNewerEvents: boolean,
   kind: AcpPendingInteractionKind,
 ) {
   if (
-    !session ||
+    !session || session.eventPage?.diagnostic ||
     hasNewerEvents ||
     !isSessionActiveStatus(session.status)
   )
@@ -11622,13 +11722,13 @@ function buildAcpTimelineProjection(
   sessionStatus?: string | null,
   persistedProjection?: AcpTimelineProjectionVm | null,
   backgroundActive = false,
+  trustedAttemptId?: string,
 ): AcpTimelineProjection {
-  const persistedAgents = new Map(
-    (persistedProjection?.agents ?? []).flatMap((agent) => [
-      [agentProjectionKey(agent.agentExecutionId, agent.attemptId), agent] as const,
-      [agent.agentExecutionId, agent] as const,
-    ]),
-  );
+  const persistedAgents = new Map<string, AcpAgentExecutionVm>();
+  for (const agent of persistedProjection?.agents ?? []) {
+    persistedAgents.set(agentProjectionKey(agent.agentExecutionId, agent.attemptId ?? trustedAttemptId), agent);
+    if (trustedAttemptId == null) persistedAgents.set(agent.agentExecutionId, agent);
+  }
   const topLevelPlan = events.reduce<AcpUiEventVm | null>((latest, event) => {
     if (event.kind !== "plan") return latest;
     return !latest || timelineEventPosition(event) >= timelineEventPosition(latest)
@@ -11636,7 +11736,7 @@ function buildAcpTimelineProjection(
       : latest;
   }, null);
   const flatTimeline = buildFlatAcpTimeline(events);
-  const linkedTimeline = projectAgentLinks(flatTimeline, persistedAgents);
+  const linkedTimeline = projectAgentLinks(flatTimeline, persistedAgents, trustedAttemptId);
   return {
     timeline: batchAcpActivities(
       linkedTimeline,
@@ -11766,14 +11866,16 @@ function buildFlatAcpTimeline(events: AcpUiEventVm[]) {
 
 function projectAgentLinks(
   events: AcpTimelineEvent[],
-  persistedAgents = new Map<string, AcpAgentExecutionVm>(),
+  persistedAgents: Map<string, AcpAgentExecutionVm>,
+  trustedAttemptId?: string,
 ): AcpTimelineItem[] {
   return events.map((event): AcpTimelineItem => {
     const agentExecutionId = launchedAgentExecutionId(event);
     if (!agentExecutionId) return event;
-    const eventAttemptId = attemptIdFromAcpEvent(event);
+    const eventAttemptId = attemptIdFromAcpEvent(event) ?? trustedAttemptId;
     const persisted = persistedAgents.get(agentProjectionKey(agentExecutionId, eventAttemptId))
-      ?? persistedAgents.get(agentExecutionId);
+      ?? (trustedAttemptId == null ? persistedAgents.get(agentExecutionId) : undefined);
+    if (trustedAttemptId != null && !persisted) return event;
     const status = persisted?.executionStatus ?? null;
     const terminal = isTerminalToolStatus(status);
     const startSeq = event.startedSeq ?? event.seq;
@@ -12263,7 +12365,7 @@ export function projectAcpSessionControlEvents(
   events: AcpUiEventVm[],
   lifecycle?: ConversationAttemptLifecycleVm | null,
 ): AcpSessionVm | null {
-  if (!session) return session ?? null;
+  if (!session || session.eventPage.diagnostic) return session ?? null;
   const latestTiming = latestLiveSessionTimingFromEvents(events);
   const branchResult = latestAgentBranchResult(events);
   const hasUsageUpdate = events.some((event) => event.kind === "usageUpdate");
@@ -12295,7 +12397,8 @@ export function projectLiveAcpEventBatch(
   events: AcpUiEventVm[],
   lifecycle?: ConversationAttemptLifecycleVm | null,
 ): AcpSessionVm | null {
-  const reconciledBase = reconcileAcpSessionForDisplay(latest, base) ?? base ?? null;
+  const reconciledBase = acpHistoryIntegrityChanged(latest, base)
+    ? latest : reconcileAcpSessionForDisplay(latest, base) ?? base ?? null;
   return projectAcpSessionControlEvents(reconciledBase, events, lifecycle);
 }
 
@@ -12490,6 +12593,7 @@ function preserveAcpSessionMetadataForDisplay(
   if (!next || !previous || !isSameAcpSessionForMetadata(previous, next)) {
     return next;
   }
+  if (previous.eventPage.diagnostic || next.eventPage.diagnostic) return next;
 
   const preserveSystemPrompt =
     !next.systemPromptAppend?.trim() && Boolean(previous.systemPromptAppend?.trim());
@@ -12749,6 +12853,7 @@ function hasAcpSessionCanonicalContentForInitialShell(
     session &&
     (
       (session.branchId !== 'root' && Boolean(session.branchExecution)) ||
+      Boolean(session.eventPage.diagnostic) ||
       isAcpInitialSessionReady(session) ||
       isAcpSessionDisplayableDuringInitialLoad(session) ||
       isAcpSessionCanonicalHistoryReady(session) ||
@@ -12925,6 +13030,8 @@ function acpSessionTimingSignature(session: AcpSessionVm) {
 
 function acpSessionMetadataSignature(session: AcpSessionVm) {
   return JSON.stringify({
+    readOnly: session.readOnly,
+    diagnostic: session.eventPage.diagnostic,
     sessionId: session.sessionId ?? null,
     title: session.title ?? null,
     adapterId: session.adapterId ?? null,

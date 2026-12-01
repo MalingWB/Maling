@@ -2296,7 +2296,7 @@
     "fetchingModelConfig": "正在取得…",
     "retryModelConfig": "重試",
     "composerHistoryError": "輸入歷史載入失敗，清空輸入後可重試。",
-    "damagedHistory": "有 {{count}} 筆歷史紀錄損毀，第一筆在記錄檔中的位元組偏移量為 {{offset}}。其餘可讀紀錄已顯示。",
+    "damagedHistory": "工作階段已切換為唯讀模式。有 {{count}} 筆歷史紀錄損毀，第一筆在記錄檔中的位元組偏移量為 {{offset}}。",
     "restored": "已還原",
     "sessionSuperseded": "此工作階段已由 <attempt>{{target}}</attempt> 接續，請前往該 attempt 繼續。",
     "noSessionId": "無 session id",

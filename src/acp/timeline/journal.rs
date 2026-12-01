@@ -8,6 +8,29 @@ pub struct TimelineRecordCorruption {
     pub count: usize,
 }
 
+/// Visits canonical records in journal order for consumers that require an
+/// unbroken history. A missing journal represents an empty branch.
+pub(crate) fn visit_verified_timeline_records_unlocked(
+    path: &Utf8Path,
+    mut visit: impl FnMut(u64, AcpUiEvent, bool),
+) -> Result<()> {
+    let mut reader = match JournalReader::open(path, 0) {
+        Ok(reader) => reader,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    while let Some(record) = reader.next_record()? {
+        visit(record.revision, record.item, record.is_patch);
+    }
+    Ok(())
+}
+
 /// Older checkpoints may have included an unterminated fragment in their
 /// fingerprint. Validate only that last record, even if a newer revision
 /// elsewhere in the journal means it has no current locator.

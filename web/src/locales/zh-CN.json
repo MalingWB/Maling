@@ -2296,7 +2296,7 @@
     "fetchingModelConfig": "正在获取…",
     "retryModelConfig": "重试",
     "composerHistoryError": "输入历史加载失败，清空输入后可重试。",
-    "damagedHistory": "历史记录中有 {{count}} 条损坏，首条位于日志的字节偏移 {{offset}}。其余可读记录已显示。",
+    "damagedHistory": "会话已进入只读模式。历史记录中有 {{count}} 条损坏，首条位于日志的字节偏移 {{offset}}。",
     "restored": "已恢复",
     "sessionSuperseded": "此会话已由 <attempt>{{target}}</attempt> 接续，请前往该 attempt 继续。",
     "noSessionId": "无 session id",

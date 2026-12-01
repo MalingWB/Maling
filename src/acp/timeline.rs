@@ -10,6 +10,7 @@ mod locator;
 pub use item_reader::{ActivityImagePage, read_activity_image_page};
 use journal::JournalReader;
 pub use journal::TimelineRecordCorruption;
+pub(crate) use journal::visit_verified_timeline_records_unlocked;
 use locator::{RecordReader, with_locator_recovery};
 
 use anyhow::{Result, ensure};
@@ -314,7 +315,7 @@ impl TimelineRuntimeProjection {
 #[serde(rename_all = "camelCase")]
 struct TimelineMaterializedIndex {
     #[serde(skip)]
-    diagnostic: Option<TimelineRecordCorruption>,
+    verified_prefix: Option<Box<VerifiedTimelinePrefix>>,
     format_version: u32,
     #[serde(default)]
     image_projection_pending: bool,
@@ -364,6 +365,98 @@ struct TimelineMaterializedIndex {
     runtime_projection: TimelineRuntimeProjection,
 }
 
+/// Only a damaged history needs separate locators for control state and display.
+/// The remaining control projections stop advancing when this prefix is captured.
+#[derive(Debug, Clone)]
+struct VerifiedTimelinePrefix {
+    diagnostic: TimelineRecordCorruption,
+    superseded_locators: HashMap<String, TimelineItemLocator>,
+    stale_pending_turns: HashSet<ProviderHistoryTurnKey>,
+}
+
+impl TimelineMaterializedIndex {
+    /// Page queries, pending lookups and Agent status share the same read projection.
+    /// Keep the checkpoint's pending maps intact so a later prompt revision can
+    /// make an old provider turn visible again.
+    fn with_visible_pending_interactions(mut self) -> Self {
+        let prefix = self.verified_prefix.as_deref();
+        let stale = prefix.map_or(&self.reclassified_turns, |prefix| {
+            &prefix.stale_pending_turns
+        });
+        if !stale.is_empty() {
+            let visible = |_: &String, event: &mut AcpUiEvent| {
+                self.item_locators
+                    .get(&event.id)
+                    .and_then(|locator| verified_locator(prefix, &event.id, locator))
+                    .is_some_and(|locator| {
+                        !locator
+                            .history_turn
+                            .as_ref()
+                            .is_some_and(|member| member.in_stale_turn(stale))
+                    })
+            };
+            self.pending_permissions.retain(visible);
+            self.pending_elicitations.retain(visible);
+        }
+        self
+    }
+
+    fn verified_locators(&self) -> impl Iterator<Item = (&String, &TimelineItemLocator)> {
+        let prefix = self.verified_prefix.as_deref();
+        self.item_locators.iter().filter_map(move |(id, locator)| {
+            verified_locator(prefix, id, locator).map(|verified| (id, verified))
+        })
+    }
+}
+
+fn verified_locator<'a>(
+    prefix: Option<&'a VerifiedTimelinePrefix>,
+    id: &str,
+    locator: &'a TimelineItemLocator,
+) -> Option<&'a TimelineItemLocator> {
+    match prefix {
+        Some(prefix) if locator.offset >= prefix.diagnostic.offset => {
+            prefix.superseded_locators.get(id)
+        }
+        _ => Some(locator),
+    }
+}
+
+fn stale_pending_turns(index: &TimelineMaterializedIndex) -> HashSet<ProviderHistoryTurnKey> {
+    let provider_pending = index
+        .pending_permissions
+        .values()
+        .chain(index.pending_elicitations.values())
+        .any(|event| {
+            matches!(
+                index
+                    .item_locators
+                    .get(&event.id)
+                    .and_then(|locator| locator.history_turn.as_ref()),
+                Some(HistoryTurnMember::Provider { .. })
+            )
+        });
+    if !provider_pending {
+        return HashSet::new();
+    }
+    let mut prompts = index
+        .item_locators
+        .iter()
+        .filter_map(|(id, locator)| {
+            let member = locator
+                .history_turn
+                .as_ref()
+                .filter(|member| member.can_match_prompt())?;
+            Some(((locator.started_seq, locator.seq, id), member))
+        })
+        .collect::<Vec<_>>();
+    if !prompts.iter().any(|(_, member)| member.is_legacy_prompt()) {
+        return HashSet::new();
+    }
+    prompts.sort_unstable_by_key(|(order, _)| *order);
+    stale_provider_turns(prompts.iter().map(|(_, member)| *member))
+}
+
 fn legacy_prompts_may_exist() -> bool {
     true
 }
@@ -372,7 +465,7 @@ impl Default for TimelineMaterializedIndex {
     fn default() -> Self {
         Self {
             format_version: TIMELINE_INDEX_FORMAT_VERSION,
-            diagnostic: None,
+            verified_prefix: None,
             image_projection_pending: false,
             generation: 1,
             covered_offset: 0,
@@ -571,11 +664,13 @@ pub struct TimelineBranchProjection {
     pub generation: u64,
     pub covered_revision: u64,
     pub processed_tail_records: usize,
+    /// Number of readable execution items, including history recovered after a gap.
     pub execution_event_count: usize,
     pub tool_call_count: usize,
     pub read_file_count: usize,
     pub written_file_count: usize,
     pub has_pending_interaction: bool,
+    /// Latest execution sample from the contiguous, verified journal prefix.
     pub latest_seq: Option<u64>,
     pub latest_timestamp: Option<String>,
     pub has_completion_evidence: bool,
@@ -1058,7 +1153,7 @@ fn publish_semantic_checkpoint(
         item_reader::invalidate(path);
     }
     // Only a complete projection can become the starting point for a writer.
-    if index.diagnostic.is_some() {
+    if index.verified_prefix.is_some() {
         return Ok(());
     }
     index.covered_prefix_fingerprint = timeline_prefix_fingerprint(path, index.covered_offset)?;
@@ -1126,7 +1221,7 @@ fn with_history_index<T>(
             JournalRead::ReadableHistory,
         )?;
         let generation = index.generation;
-        match read(index, processed) {
+        match read(index.with_visible_pending_interactions(), processed) {
             Err(error) if error.is::<locator::InvalidLocator>() => {
                 let index = rebuild_index_unlocked(
                     path,
@@ -1138,7 +1233,10 @@ fn with_history_index<T>(
                     None,
                 )?;
                 item_reader::invalidate(path);
-                read(index, FULL_REBUILD_RESULT_MARKER)
+                read(
+                    index.with_visible_pending_interactions(),
+                    FULL_REBUILD_RESULT_MARKER,
+                )
             }
             result => result,
         }
@@ -1230,7 +1328,8 @@ fn index_from_checkpoint_unlocked(
     if replayed == FULL_REBUILD_RESULT_MARKER {
         return rebuild(index.generation, Some(index.reclassified_turns));
     }
-    if index.diagnostic.is_some() || previous != (index.covered_offset, index.observed_length) {
+    if index.verified_prefix.is_some() || previous != (index.covered_offset, index.observed_length)
+    {
         checkpoint_index_unlocked(path, &mut index)?;
     }
     Ok((index, replayed))
@@ -1259,7 +1358,9 @@ fn rebuild_index_unlocked(
     previous: Option<HashSet<ProviderHistoryTurnKey>>,
 ) -> Result<TimelineMaterializedIndex> {
     scan_index_records(path, &mut index, journal_len(path)?, None, intent)?;
-    rebuild_runtime_projection(&mut index);
+    if index.verified_prefix.is_none() {
+        rebuild_runtime_projection(&mut index);
+    }
     publish_semantic_checkpoint(path, &mut index, previous)?;
     Ok(index)
 }
@@ -1280,7 +1381,6 @@ fn scan_index_records(
     let mut last_fragment: Option<(u64, AcpUiEvent)> = None;
     let mut processed = 0;
     let mut rows = 0;
-    let mut verified_prefix = None;
     loop {
         let row = reader.next_record();
         if matches!(row, Ok(None)) {
@@ -1296,10 +1396,14 @@ fn scan_index_records(
                 if intent == JournalRead::ReadableHistory
                     && let Some(bad) = error.downcast_ref::<TimelineRecordCorruption>()
                 {
-                    verified_prefix.get_or_insert((bad.offset, index.covered_revision));
-                    match &mut index.diagnostic {
-                        Some(diagnostic) => diagnostic.count += 1,
-                        slot @ None => *slot = Some(*bad),
+                    if let Some(prefix) = &mut index.verified_prefix {
+                        prefix.diagnostic.count += 1;
+                    } else {
+                        index.verified_prefix = Some(Box::new(VerifiedTimelinePrefix {
+                            diagnostic: *bad,
+                            stale_pending_turns: stale_pending_turns(index),
+                            superseded_locators: HashMap::new(),
+                        }));
                     }
                     continue;
                 }
@@ -1346,8 +1450,10 @@ fn scan_index_records(
         }
     }
     index.event_count = index.event_count.saturating_add(processed);
-    (index.covered_offset, index.covered_revision) =
-        verified_prefix.unwrap_or((reader.offset, index.covered_revision));
+    index.covered_offset = index
+        .verified_prefix
+        .as_ref()
+        .map_or(reader.offset, |prefix| prefix.diagnostic.offset);
     index.observed_length = len;
     Ok(processed)
 }
@@ -1442,11 +1548,19 @@ fn apply_index_event_inner(
     if !should_replace {
         return Ok(false);
     }
+    let locator = timeline_item_locator(item, revision, offset, line_length)?;
+    if let Some(prefix) = &mut index.verified_prefix {
+        if let Some(previous) = index.item_locators.insert(item.id.clone(), locator)
+            && previous.offset < prefix.diagnostic.offset
+        {
+            prefix.superseded_locators.insert(item.id.clone(), previous);
+        }
+        return Ok(false);
+    }
     let previous_metric_prompt_id = index
         .item_locators
         .get(&item.id)
         .and_then(|locator| locator.metric_follow_up_prompt_id.clone());
-    let locator = timeline_item_locator(item, revision, offset, line_length)?;
     let metric_prompt_id = locator.metric_follow_up_prompt_id.clone();
     let previous_locator = index.item_locators.get(&item.id).cloned();
     let incoming = locator.history_turn.as_ref();
@@ -2469,15 +2583,11 @@ fn read_indexed_timeline_page_unlocked(
             .iter()
             .position(|block| std::ptr::eq(block, *selected))
     });
-    let visible = |event: &AcpUiEvent| {
-        !index
-            .item_locators
-            .get(&event.id)
-            .and_then(|locator| locator.history_turn.as_ref())
-            .is_some_and(|member| member.in_stale_turn(&index.reclassified_turns))
-    };
     Ok(TimelineIndexedPage {
-        diagnostic: index.diagnostic,
+        diagnostic: index
+            .verified_prefix
+            .as_ref()
+            .map(|prefix| prefix.diagnostic),
         generation: index.generation,
         covered_revision: index.covered_revision,
         newest_revision,
@@ -2490,16 +2600,8 @@ fn read_indexed_timeline_page_unlocked(
         has_older: first_ordinal.is_some_and(|ordinal| ordinal > 0),
         has_newer: last_ordinal.is_some_and(|ordinal| ordinal + 1 < total),
         event_count: index.event_count,
-        pending_permissions: index
-            .pending_permissions
-            .into_values()
-            .filter(visible)
-            .collect(),
-        pending_elicitations: index
-            .pending_elicitations
-            .into_values()
-            .filter(visible)
-            .collect(),
+        pending_permissions: index.pending_permissions.into_values().collect(),
+        pending_elicitations: index.pending_elicitations.into_values().collect(),
         available_commands: index.available_commands,
         usage: index.usage,
         timing: index.timing,
@@ -2855,8 +2957,7 @@ pub fn read_indexed_permission_request_by_request_id(
 ) -> Result<Option<TimelineIndexedItem>> {
     with_history_index(path, |index, _| {
         let mut locators = index
-            .item_locators
-            .iter()
+            .verified_locators()
             .filter(|(_, locator)| locator.kind == "permissionRequest")
             .collect::<Vec<_>>();
         locators.sort_by_key(|(_, locator)| {
@@ -2907,7 +3008,9 @@ fn read_indexed_pending_interaction(
         let Some(event) = event else {
             return Ok(None);
         };
-        let Some(locator) = index.item_locators.get(&event.id) else {
+        let Some(locator) = index.item_locators.get(&event.id).and_then(|locator| {
+            verified_locator(index.verified_prefix.as_deref(), &event.id, locator)
+        }) else {
             return Ok(None);
         };
         Ok(Some(TimelineIndexedItem {
@@ -2925,31 +3028,29 @@ pub fn read_indexed_timeline_projection(path: &Utf8Path) -> Result<TimelineBranc
         } else {
             processed_tail_records
         };
-        let execution = index
-            .item_locators
-            .values()
-            .filter(|locator| !locator.agent_prompt)
-            .collect::<Vec<_>>();
-        let latest = execution
+        let mut execution_event_count = 0;
+        let mut tool_ids = HashSet::new();
+        let mut read_files = HashSet::<&String>::new();
+        let mut written_files = HashSet::<&String>::new();
+        let mut verified_execution = Vec::new();
+        for (id, locator) in &index.item_locators {
+            if !locator.agent_prompt {
+                execution_event_count += 1;
+                read_files.extend(&locator.read_files);
+                written_files.extend(&locator.written_files);
+            }
+            if locator.kind == "toolCall" && !locator.agent_launch {
+                tool_ids.insert(locator.tool_call_id.as_deref().unwrap_or(id));
+            }
+            if let Some(verified) = verified_locator(index.verified_prefix.as_deref(), id, locator)
+                && !verified.agent_prompt
+            {
+                verified_execution.push(verified);
+            }
+        }
+        let latest = verified_execution
             .iter()
             .max_by_key(|locator| (locator.ended_seq, locator.seq));
-        let tool_call_count = index
-            .item_locators
-            .iter()
-            .filter(|(_, locator)| locator.kind == "toolCall" && !locator.agent_launch)
-            .map(|(item_id, locator)| locator.tool_call_id.as_deref().unwrap_or(item_id))
-            .collect::<HashSet<_>>()
-            .len();
-        let read_file_count = execution
-            .iter()
-            .flat_map(|locator| locator.read_files.iter())
-            .collect::<HashSet<_>>()
-            .len();
-        let written_file_count = execution
-            .iter()
-            .flat_map(|locator| locator.written_files.iter())
-            .collect::<HashSet<_>>()
-            .len();
         let latest_plan_entries = index
             .latest_plan
             .as_ref()
@@ -2959,8 +3060,8 @@ pub fn read_indexed_timeline_projection(path: &Utf8Path) -> Result<TimelineBranc
             .cloned()
             .unwrap_or_default();
         let mut prompt_turns = index
-            .item_locators
-            .values()
+            .verified_locators()
+            .map(|(_, locator)| locator)
             .filter(|locator| locator.gold_band_prompt)
             .map(|locator| {
                 let terminal_status =
@@ -2981,8 +3082,8 @@ pub fn read_indexed_timeline_projection(path: &Utf8Path) -> Result<TimelineBranc
             .collect::<Vec<_>>();
         prompt_turns.sort_by_key(|turn| turn.started_seq);
         let latest_background_cancel = index
-            .item_locators
-            .values()
+            .verified_locators()
+            .map(|(_, locator)| locator)
             .filter(|locator| locator.background_cancel)
             .max_by_key(|locator| locator.seq)
             .map(|locator| (locator.seq, locator.timestamp.clone()));
@@ -2990,10 +3091,10 @@ pub fn read_indexed_timeline_projection(path: &Utf8Path) -> Result<TimelineBranc
             generation: index.generation,
             covered_revision: index.covered_revision,
             processed_tail_records,
-            execution_event_count: execution.len(),
-            tool_call_count,
-            read_file_count,
-            written_file_count,
+            execution_event_count,
+            tool_call_count: tool_ids.len(),
+            read_file_count: read_files.len(),
+            written_file_count: written_files.len(),
             has_pending_interaction: !index.pending_permissions.is_empty()
                 || !index.pending_elicitations.is_empty(),
             latest_seq: latest.map(|locator| locator.ended_seq),
@@ -3003,8 +3104,10 @@ pub fn read_indexed_timeline_projection(path: &Utf8Path) -> Result<TimelineBranc
                     .clone()
                     .unwrap_or_else(|| locator.timestamp.clone())
             }),
-            has_completion_evidence: execution.iter().any(|locator| locator.agent_result),
-            latest_agent_state: execution
+            has_completion_evidence: verified_execution
+                .iter()
+                .any(|locator| locator.agent_result),
+            latest_agent_state: verified_execution
                 .iter()
                 .filter(|locator| locator.kind == "agentState")
                 .max_by_key(|locator| locator.ended_seq)

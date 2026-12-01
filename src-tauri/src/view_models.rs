@@ -3927,7 +3927,9 @@ pub fn dynamic_acp_session_vm(
         .and_then(|query| query.branch_id.clone())
         .unwrap_or_else(|| gold_band::acp::branches::ROOT_BRANCH_ID.to_string());
     gold_band::acp::branches::validate_conversation_branch_id(&branch_id)?;
-    gold_band::acp::branches::prepare_agent_timeline_storage(&attempt_dir)?;
+    let branch_timeline_path =
+        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
+    gold_band::acp::branches::prepare_agent_timeline_history(&attempt_dir, &branch_timeline_path)?;
     let agent_index = if gold_band::acp::timeline::timeline_has_agent_launches(&timeline_path)? {
         gold_band::acp::branches::indexed_agent_index(&attempt_dir, &root_status)?
     } else {
@@ -3936,8 +3938,6 @@ pub fn dynamic_acp_session_vm(
     let branch_record = conversation_branch_record(&agent_index, &branch_id);
     let status = conversation_branch_status(&root_status, &branch_id, branch_record);
     let active_status = is_acp_session_active_status(&status);
-    let branch_timeline_path =
-        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
     let mut event_scan = scan_acp_timeline(
         &branch_timeline_path,
         query,
@@ -4022,7 +4022,8 @@ pub fn dynamic_acp_session_vm(
     let result = AcpSessionVm {
         branch_id: branch_id.clone(),
         parent_branch_id,
-        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID,
+        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
+            || event_scan.event_page.diagnostic.is_some(),
         branch_execution: branch_record.map(agent_execution_vm),
         session_id: continue_ref
             .and_then(|value| value.get("acpSessionId").or_else(|| value.get("sessionId")))
@@ -4300,7 +4301,9 @@ pub fn acp_session_vm(
     );
     let default_event_limit = app.config.acp_chat_event_page_size;
     gold_band::acp::branches::validate_conversation_branch_id(&branch_id)?;
-    gold_band::acp::branches::prepare_agent_timeline_storage(&attempt_dir)?;
+    let branch_timeline_path =
+        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
+    gold_band::acp::branches::prepare_agent_timeline_history(&attempt_dir, &branch_timeline_path)?;
     let agent_index = if gold_band::acp::timeline::timeline_has_agent_launches(&timeline_path)? {
         gold_band::acp::branches::indexed_agent_index(&attempt_dir, &root_status)?
     } else {
@@ -4314,8 +4317,6 @@ pub fn acp_session_vm(
     let branch_record = conversation_branch_record(&agent_index, &branch_id);
     let status = conversation_branch_status(&root_status, &branch_id, branch_record);
     let active_status = is_acp_session_active_status(&status);
-    let branch_timeline_path =
-        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
     let mut event_scan = scan_acp_timeline(
         &branch_timeline_path,
         query,
@@ -4443,7 +4444,8 @@ pub fn acp_session_vm(
     let result = AcpSessionVm {
         branch_id: branch_id.clone(),
         parent_branch_id,
-        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID,
+        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
+            || event_scan.event_page.diagnostic.is_some(),
         branch_execution: branch_record.map(agent_execution_vm),
         session_id,
         title: session
@@ -11818,17 +11820,85 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        assert!(read().event_page.diagnostic.is_none());
+        let healthy = read();
+        assert!(healthy.event_page.diagnostic.is_none());
+        assert!(!healthy.read_only);
         let offset = path.metadata().unwrap().len();
         gold_band::storage::append_jsonl(&path, &json!({"unexpected":"not a timeline event"}))
             .unwrap();
         let recovered = read();
         assert_eq!(recovered.events[0].content.as_deref(), Some("message 0"));
         assert_eq!(recovered.event_page.total, 1);
+        assert!(recovered.read_only);
         assert_eq!(
             serde_json::to_value(recovered.event_page).unwrap()["diagnostic"],
             json!({"code":"acp.timeline-record-corrupt", "offset":offset, "count":1})
         );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(offset)
+            .unwrap();
+        assert!(!read().read_only);
+
+        // An old attempt visits storage migration before opening the same history.
+        write_json(&node, &json!({ "acpStorageSchemaVersion": 0 })).unwrap();
+        gold_band::storage::append_jsonl(&path, &json!({"unexpected": true})).unwrap();
+        let mut legacy_request = event_sequence(2, 1000).pop().unwrap();
+        legacy_request.kind = "permissionRequest".into();
+        legacy_request.status = Some("pending".into());
+        gold_band::storage::append_jsonl(&path, &json!({"item": legacy_request})).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let legacy = read();
+        assert!(legacy.event_page.diagnostic.is_some());
+        assert!(legacy.read_only);
+        assert!(legacy.pending_interactions.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            read_json::<Value>(&node).unwrap()["acpStorageSchemaVersion"],
+            0
+        );
+    }
+
+    #[test]
+    fn dynamic_acp_session_vm_marks_a_damaged_root_read_only() {
+        let dir = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap());
+        let attempt = app.paths.dynamic_node_attempt_dir(
+            "t",
+            "r",
+            "round",
+            "outer",
+            "outer-attempt",
+            "agent",
+            "attempt",
+        );
+        fs::create_dir_all(&attempt).unwrap();
+        let node =
+            app.paths
+                .dynamic_node_file("t", "r", "round", "outer", "outer-attempt", "agent");
+        let schema = gold_band::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION;
+        write_json(&node, &json!({ "acpStorageSchemaVersion": schema })).unwrap();
+        let path = write_timeline_file(&attempt, "acp.timeline.jsonl", &event_sequence(1, 1000));
+        gold_band::storage::append_jsonl(&path, &json!({"unexpected": true})).unwrap();
+        let vm = dynamic_acp_session_vm(
+            &app,
+            "t",
+            "r",
+            "round",
+            "outer",
+            "outer-attempt",
+            "agent",
+            "attempt",
+            None,
+            Some(json!({"sessionId":"s1", "availability":"established"})),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(vm.events[0].content.as_deref(), Some("message 0"));
+        assert!(vm.event_page.diagnostic.is_some());
+        assert!(vm.read_only);
     }
 
     #[test]

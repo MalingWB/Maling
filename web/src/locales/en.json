@@ -2296,7 +2296,7 @@
     "fetchingModelConfig": "Fetching…",
     "retryModelConfig": "Retry",
     "composerHistoryError": "Could not load input history. Clear the input to retry.",
-    "damagedHistory": "History is incomplete. The first unreadable record starts at byte {{offset}} ({{count}} in total).",
+    "damagedHistory": "This session is read-only because its history is damaged. The first unreadable record starts at byte {{offset}} ({{count}} in total).",
     "restored": "Restored",
     "sessionSuperseded": "This session was continued by <attempt>{{target}}</attempt>. Continue in that attempt.",
     "noSessionId": "No session id",

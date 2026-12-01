@@ -113,6 +113,265 @@ fn review_corrupt_row_preserves_verified_page() {
 }
 
 #[test]
+fn corrupt_history_does_not_project_actions_past_the_gap() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let mut permission = event("permission", 1, "");
+    permission.kind = "permissionRequest".into();
+    permission.raw = Some(json!({"requestId":"request"}));
+    permission.status = Some("selected".into());
+    append_revisions(&path, [(100, permission.clone())]);
+    let mut store = TimelineStore::open(path.clone(), Default::default()).unwrap();
+    store.force_checkpoint().unwrap();
+    let offset = std::fs::metadata(&path).unwrap().len();
+    append_bytes(&path, b"{\"unexpected\":true}\n");
+
+    permission.ended_seq = Some(102);
+    permission.status = Some("pending".into());
+    let mut elicitation = event("elicitation", 103, "");
+    elicitation.kind = "elicitationRequest".into();
+    elicitation.status = Some("pending".into());
+    let mut commands = event("commands", 104, "");
+    commands.raw = Some(json!({
+        "sessionUpdate":"available_commands_update", "availableCommands":[{"name":"after-gap"}]
+    }));
+    let mut launch = event("launch", 105, "");
+    launch.kind = "toolCall".into();
+    launch.tool_call_id = Some("agent".into());
+    launch.raw = Some(json!({
+        "_meta":{"goldBandConversation":{
+            "branchId":"root", "launchedAgentExecutionId":"run", "toolName":"Agent"
+        }},
+        "rawInput":{"description":"agent"}
+    }));
+    append_revisions(
+        &path,
+        [
+            (102, permission),
+            (103, elicitation),
+            (104, commands),
+            (105, launch),
+            (106, event("after-gap", 106, "readable text")),
+        ],
+    );
+
+    for cold in [false, true] {
+        if cold {
+            std::fs::remove_file(timeline_index_path(&path)).unwrap();
+        }
+        let page = read_indexed_timeline_page(&path, None, None, None, 10).unwrap();
+        assert_eq!(page.covered_revision, 100);
+        assert_eq!(page.diagnostic.unwrap().offset, offset);
+        assert!(page.events.iter().any(|item| item.id == "after-gap"));
+        assert_eq!(
+            (
+                page.pending_permissions.len(),
+                page.pending_elicitations.len(),
+                page.available_commands.unwrap_or_default().len(),
+                super::super::timeline_has_agent_launches(&path).unwrap(),
+                read_indexed_timeline_projection(&path)
+                    .unwrap()
+                    .agent_launches
+                    .len(),
+            ),
+            (0, 0, 0, false, 0),
+            "permissions, elicitations, commands and agent launches crossed the gap (cold={cold})"
+        );
+        assert!(
+            super::super::read_indexed_pending_permission(&path, "request")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::super::read_indexed_pending_elicitation(&path, "elicitation")
+                .unwrap()
+                .is_none()
+        );
+        let trusted = read_indexed_permission_request_by_request_id(&path, "request")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (trusted.revision, trusted.event.status.as_deref()),
+            (100, Some("selected"))
+        );
+    }
+}
+
+#[test]
+fn corrupt_history_preserves_actions_and_lifecycle_from_the_verified_prefix() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let mut permission = event("permission", 1, "");
+    permission.kind = "permissionRequest".into();
+    permission.raw = Some(json!({"requestId":"request"}));
+    permission.status = Some("pending".into());
+    let mut question = event("question", 2, "");
+    question.kind = "elicitationRequest".into();
+    question.status = Some("pending".into());
+    let mut commands = event("commands", 3, "");
+    commands.raw = Some(json!({
+        "sessionUpdate":"available_commands_update", "availableCommands":[{"name":"prefix"}]
+    }));
+    let mut launch = event("launch", 4, "");
+    launch.kind = "toolCall".into();
+    launch.tool_call_id = Some("agent".into());
+    launch.status = Some("pending".into());
+    launch.raw = Some(json!({"_meta":{"goldBandConversation":{"launchedAgentExecutionId":"run"}}}));
+    let mut prompt = metric_follow_up_event("prompt", 5, "turn");
+    prompt.status = Some("processing".into());
+    let mut state = event("state", 6, "");
+    state.kind = "agentState".into();
+    state.status = Some("running".into());
+    append_revisions(
+        &path,
+        [
+            (1, permission.clone()),
+            (2, question),
+            (3, commands.clone()),
+            (4, launch.clone()),
+            (5, prompt.clone()),
+            (6, state.clone()),
+        ],
+    );
+    TimelineStore::open(path.clone(), Default::default())
+        .unwrap()
+        .force_checkpoint()
+        .unwrap();
+    append_bytes(&path, b"bad\n");
+    permission.status = Some("selected".into());
+    permission.ended_seq = Some(7);
+    let mut answer = event("question-response", 8, "");
+    answer.kind = "elicitationResponse".into();
+    answer.raw = Some(json!({"elicitationId":"question"}));
+    commands.raw.as_mut().unwrap()["availableCommands"] = json!([]);
+    // This late replay also falls below the verified revision watermark.
+    commands.ended_seq = Some(5);
+    launch.status = Some("failed".into());
+    launch.ended_seq = Some(10);
+    prompt.status = Some("completed".into());
+    prompt.ended_seq = Some(11);
+    state.status = Some("completed".into());
+    state.ended_seq = Some(12);
+    let mut result = event("result", 13, "done");
+    result.raw = Some(json!({"source":"agentBranchResult"}));
+    let stop = crate::acp::events::background_cancel_marker_event(14, Some("session-1".into()));
+    append_revisions(
+        &path,
+        [
+            (7, permission),
+            (8, answer),
+            (5, commands),
+            (10, launch),
+            (11, prompt),
+            (12, state),
+            (13, result),
+            (14, stop),
+        ],
+    );
+
+    for cold in [false, true] {
+        if cold {
+            std::fs::remove_file(timeline_index_path(&path)).unwrap();
+        }
+        let page = read_indexed_timeline_page(&path, None, None, None, 10).unwrap();
+        assert_eq!(page.covered_revision, 6);
+        assert_eq!(page.pending_permissions.len(), 1);
+        assert_eq!(page.pending_permissions[0].id, "permission");
+        assert_eq!(page.pending_elicitations.len(), 1);
+        assert_eq!(page.pending_elicitations[0].id, "question");
+        assert_eq!(
+            page.available_commands,
+            Some(vec![json!({"name":"prefix"})])
+        );
+        let pending = super::super::read_indexed_pending_permission(&path, "request")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (pending.revision, pending.event.status.as_deref()),
+            (1, Some("pending"))
+        );
+        let pending = super::super::read_indexed_pending_elicitation(&path, "question")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (pending.revision, pending.event.status.as_deref()),
+            (2, Some("pending"))
+        );
+        let projection = read_indexed_timeline_projection(&path).unwrap();
+        assert!(projection.has_pending_interaction);
+        assert!(super::super::timeline_has_agent_launches(&path).unwrap());
+        assert_eq!(projection.agent_launches.len(), 1);
+        assert_eq!(
+            projection.agent_launches[0].status.as_deref(),
+            Some("pending")
+        );
+        let state = projection.latest_agent_state.unwrap();
+        assert_eq!((state.seq, state.status.as_str()), (6, "running"));
+        assert_eq!(projection.prompt_turns.len(), 1);
+        assert_eq!(projection.prompt_turns[0].terminal_seq, None);
+        assert!(!projection.has_completion_evidence);
+        assert_eq!(projection.latest_background_cancel, None);
+    }
+}
+
+#[test]
+fn corrupt_history_freezes_pending_visibility_when_a_replayed_turn_is_reclassified() {
+    for (prefix, suffix, pending_before_gap) in [("other", "same", true), ("same", "other", false)]
+    {
+        let dir = tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+        let mut local = metric_follow_up_event("prompt", 1, "turn");
+        local.content = Some(prefix.into());
+        let mut echo = event("echo", 2, "same");
+        echo.kind = "userTextDelta".into();
+        echo.raw = Some(
+            json!({"source":"providerHistory","historyProvider":"provider","historyTurnIndex":0}),
+        );
+        let mut permission = event("permission", 3, "");
+        permission.kind = "permissionRequest".into();
+        permission.status = Some("pending".into());
+        permission.raw = echo.raw.clone();
+        append_revisions(&path, [(1, local.clone()), (2, echo), (3, permission)]);
+        let before = read_indexed_timeline_page(&path, None, None, None, 5).unwrap();
+        assert_eq!(
+            before.pending_permissions.len(),
+            usize::from(pending_before_gap)
+        );
+        append_bytes(&path, b"bad\n");
+        local.content = Some(suffix.into());
+        append_revisions(&path, [(4, local)]);
+        for cold in [false, true] {
+            if cold {
+                std::fs::remove_file(timeline_index_path(&path)).unwrap();
+            }
+            let page = read_indexed_timeline_page(&path, None, None, None, 5).unwrap();
+            assert_eq!(page.covered_revision, 3);
+            assert_eq!(
+                page.events.iter().any(|event| event.id == "echo"),
+                !pending_before_gap
+            );
+            assert_eq!(
+                page.pending_permissions.len(),
+                usize::from(pending_before_gap)
+            );
+            let pending = super::super::read_indexed_pending_permission(&path, "permission")
+                .unwrap()
+                .is_some();
+            let attention = read_indexed_timeline_projection(&path)
+                .unwrap()
+                .has_pending_interaction;
+            assert_eq!(
+                (pending, attention),
+                (pending_before_gap, pending_before_gap)
+            );
+            if pending_before_gap {
+                assert_eq!(page.pending_permissions[0].id, "permission");
+            }
+        }
+    }
+}
+
+#[test]
 fn review_equal_start_replay_preserves_local_body_and_latest_revision() {
     for warm in [true, false] {
         let dir = tempdir().unwrap();

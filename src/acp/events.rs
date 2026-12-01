@@ -1813,6 +1813,13 @@ pub fn load_timeline_items(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
     with_jsonl_file_lock(path, || load_timeline_items_unlocked(path))
 }
 
+pub(crate) fn load_verified_timeline_items(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
+    with_jsonl_file_lock(path, || {
+        let items = read_timeline_items_for_storage(path, TimelineRead::Verified)?;
+        hydrate_timeline_items(path, items)
+    })
+}
+
 pub fn annotate_runtime_control_output(
     path: &Utf8Path,
     item_id: &str,
@@ -1824,7 +1831,10 @@ pub fn annotate_runtime_control_output(
 }
 
 pub(crate) fn load_timeline_items_unlocked(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
-    let mut items = load_timeline_items_for_storage_unlocked(path)?;
+    hydrate_timeline_items(path, load_timeline_items_for_storage_unlocked(path)?)
+}
+
+fn hydrate_timeline_items(path: &Utf8Path, mut items: Vec<AcpUiEvent>) -> Result<Vec<AcpUiEvent>> {
     for item in &mut items {
         if let Some(raw) = item.raw.as_mut() {
             crate::acp::timeline::hydrate_timeline_value(path, raw)?;
@@ -1842,15 +1852,17 @@ pub fn load_timeline_items_without_hydration(path: &Utf8Path) -> Result<Vec<AcpU
 }
 
 pub(crate) fn load_timeline_items_for_storage_unlocked(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
-    let Ok(file) = std::fs::File::open(path.as_std_path()) else {
-        return Ok(Vec::new());
-    };
+    read_timeline_items_for_storage(path, TimelineRead::Display)
+}
+
+enum TimelineRead {
+    Display,
+    Verified,
+}
+
+fn read_timeline_items_for_storage(path: &Utf8Path, mode: TimelineRead) -> Result<Vec<AcpUiEvent>> {
     let mut latest_by_item = HashMap::<String, (u64, AcpUiEvent)>::new();
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        let Some((revision, item, patch)) = super::timeline::parse_timeline_record(&line) else {
-            continue;
-        };
+    let mut merge = |revision, item: AcpUiEvent, patch| {
         let rank = if patch { revision } else { 0 };
         match latest_by_item.entry(item.id.clone()) {
             std::collections::hash_map::Entry::Occupied(mut entry) if rank >= entry.get().0 => {
@@ -1861,6 +1873,23 @@ pub(crate) fn load_timeline_items_for_storage_unlocked(path: &Utf8Path) -> Resul
                 entry.insert((rank, item));
             }
             _ => {}
+        }
+    };
+    match mode {
+        TimelineRead::Verified => {
+            super::timeline::visit_verified_timeline_records_unlocked(path, merge)?
+        }
+        TimelineRead::Display => {
+            let Ok(file) = std::fs::File::open(path.as_std_path()) else {
+                return Ok(Vec::new());
+            };
+            for line in BufReader::new(file).lines() {
+                if let Some((revision, item, patch)) =
+                    super::timeline::parse_timeline_record(&line?)
+                {
+                    merge(revision, item, patch);
+                }
+            }
         }
     }
     let mut items = latest_by_item

@@ -7404,15 +7404,118 @@ it('shows a memory-only execution error before persistence and after reentry', a
   await unmount(second.root);
 });
 
-it('shows verified history alongside the damaged record location', async () => {
-  const verified = session([event('good', 1, 'textDelta', 'Verified history')]);
+it('keeps both sides of damaged history readable without exposing session actions until repair', async () => {
+  const permission = event('disk-permission', 4, 'permissionRequest', null, {
+    status: 'pending', title: 'Disk permission', raw: {
+      requestId: '4', options: [{ optionId: 'allow', name: 'Approve fixture', kind: 'allow_once' }],
+    },
+  });
+  const verified = session([
+    event('good', 1, 'textDelta', 'Verified prefix'),
+    event('later', 3, 'textDelta', 'Readable suffix'),
+    permission,
+  ]);
+  verified.readOnly = true;
   verified.eventPage.diagnostic = { code: 'acp.timeline-record-corrupt', offset: 4321, count: 1 };
   vi.mocked(getAcpSession).mockResolvedValue(verified);
   const { container, root } = await renderDialog(null);
   try {
-    expect(container.textContent).toContain('Verified history');
+    expect(container.textContent).toContain('Verified prefix');
+    expect(container.textContent).toContain('Readable suffix');
     const warning = container.querySelector('[role="status"][data-acp-history-diagnostic]');
     expect(warning?.textContent).toContain('4321');
+    expect(warning?.textContent).toContain('只读');
+    const approval = () => container.querySelector<HTMLButtonElement>('button[aria-label="Approve fixture"]');
+    expect(approval()).toBeNull();
+    expect(container.querySelector('textarea')).toBeNull();
+    const repaired = session(verified.events);
+    let resolveDisk!: (value: AcpSessionVm) => void;
+    vi.mocked(getAcpSession).mockClear().mockReturnValue(new Promise(resolve => { resolveDisk = resolve; }));
+    await act(async () => runtime.listener?.({ ...locator, branchId: 'root', session: repaired }));
+    expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+    expect(approval()).toBeNull();
+    expect(getAcpSession).toHaveBeenCalled();
+    await act(async () => resolveDisk(repaired));
+    expect(container.querySelector('[data-acp-history-diagnostic]')).toBeNull();
+    expect(approval()?.disabled).toBe(false);
+  } finally {
+    await unmount(root);
+  }
+});
+
+it('keeps a damaged session locked when a previously submitted command returns a same-generation healthy snapshot', async () => {
+  const healthy = session([event('before', 1, 'textDelta', 'Previous answer')], 'completed');
+  const damaged = {
+    ...healthy, readOnly: true, eventPage: {
+      ...healthy.eventPage, diagnostic: { code: 'acp.timeline-record-corrupt', offset: 321, count: 1 },
+    },
+  };
+  let resolveCommand!: (value: Awaited<ReturnType<typeof submitConversationPrompt>>) => void;
+  vi.mocked(submitConversationPrompt).mockReturnValue(new Promise(resolve => { resolveCommand = resolve; }));
+  vi.mocked(getAcpSession).mockResolvedValue(healthy);
+  const { container, root } = await renderDialog(healthy, 'root', undefined, undefined, locator, undefined, terminalLifecycle('old-turn'));
+  try {
+    await setTextareaValue(container.querySelector('textarea')!, 'Follow up');
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-acp-send="true"]')!.click());
+    expect(submitConversationPrompt).toHaveBeenCalledOnce();
+    await act(async () => runtime.listener?.({ ...locator, branchId: 'root', session: damaged }));
+    expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+    vi.mocked(getAcpSession).mockClear();
+    await act(async () => resolveCommand({ kind: 'acp-session', session: healthy, run: null, lifecycle: null }));
+    expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+    expect(container.querySelector('textarea')).toBeNull();
+    expect(restoreAcpSession(createAcpEventWindowCacheKey({ ...locator, branchId: 'root' }))?.eventPage.diagnostic).toEqual(damaged.eventPage.diagnostic);
+    expect(getAcpSession).not.toHaveBeenCalled();
+  } finally {
+    await unmount(root);
+  }
+});
+
+it('holds a damaged cached window read-only across reentry until the truncated disk snapshot arrives', async () => {
+  const cacheKey = createAcpEventWindowCacheKey({ ...locator, branchId: 'root' });
+  const stale = session([event('stale', 20, 'textDelta', 'Removed suffix')]);
+  stale.pendingInteractions = [{
+    kind: 'elicitation', interactionId: 'stale-question', message: 'Old cached question',
+    requestedSchema: { type: 'object', properties: { answer: { type: 'string' } } }, raw: {},
+  }];
+  const damaged = {
+    ...stale, readOnly: true, pendingInteractions: [], eventPage: {
+      ...stale.eventPage, generation: 2, coveredRevision: 2,
+      diagnostic: { code: 'acp.timeline-record-corrupt', offset: 300, count: 1 },
+    },
+  };
+  storeAcpSession(cacheKey, stale);
+  storeAcpSession(cacheKey, damaged);
+  storeAcpSession(cacheKey, { ...stale, eventPage: { ...stale.eventPage, generation: 2 } });
+  storeAcpLoadedEventWindow(cacheKey, {
+    sessionId: damaged.sessionId!, timelineGeneration: 2, coveredRevision: 2, events: damaged.events,
+  }, 1000);
+  markAcpSessionContentHydrated(cacheKey);
+  expect(restoreAcpSession(cacheKey)?.eventPage.diagnostic).toEqual(damaged.eventPage.diagnostic);
+  let resolveDisk!: (value: AcpSessionVm) => void;
+  vi.mocked(getAcpSession).mockReturnValue(new Promise(resolve => { resolveDisk = resolve; }));
+  const { container, root } = await renderDialog(stale);
+  try {
+    expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+    expect(container.textContent).toContain('Removed suffix');
+    expect(container.textContent).not.toContain('Old cached question');
+    await act(async () => runtime.listener?.({ ...update(event('new-question', 21, 'elicitationRequest', 'Live question', {
+      status: 'pending', raw: { requestedSchema: { type: 'object', properties: { answer: { type: 'string' } } } },
+    })), timelineGeneration: 2 }));
+    expect(container.textContent).not.toContain('Live question');
+    expect(restoreAcpSession(cacheKey)?.pendingInteractions).toEqual([]);
+    await act(async () => applyConversationEventToBranchSnapshots({
+      ...update(event('unverified', 22, 'permissionRequest', null)),
+      timelineGeneration: 3,
+    }));
+    expect(readConversationBranchReplaySnapshot(locator, 'root').events).toHaveLength(1);
+    await act(async () => resolveDisk(session([event('fixed', 1, 'textDelta', 'Repaired body')], 'completed')));
+    expect(readConversationBranchReplaySnapshot(locator, 'root').events).toEqual([]);
+    expect(container.querySelector('[data-acp-history-diagnostic]')).toBeNull();
+    expect(container.textContent).toContain('Repaired body');
+    expect(container.textContent).not.toContain('Removed suffix');
+    expect(container.textContent).not.toContain('Live question');
+    expect(container.querySelector('textarea')).not.toBeNull();
   } finally {
     await unmount(root);
   }
