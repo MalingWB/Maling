@@ -15,7 +15,7 @@ use gold_band::app::{App, is_run_continuable};
 use gold_band::config::RemoteTaskConversation;
 use gold_band::domain::{PauseReason, RunStatus};
 use gold_band::frontmatter::parse_optional_frontmatter_document;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tracing::{info, warn};
 
 use crate::commands::{
@@ -24,20 +24,20 @@ use crate::commands::{
 };
 use crate::conversation_workspace::workspace_entry_for_project;
 use crate::multica::board::build_issue_board;
-use crate::multica::client::{MulticaClient, RemoteTask, TaskIssueStatus};
+use crate::multica::client::{MulticaClient, RemoteTask};
 use crate::multica::config::{MulticaSettingsVm, get_pat, multica_base_url, multica_settings};
 use crate::multica::error::MulticaError;
-use crate::multica::local_skills::{
-    MULTICA_SKILL_PULL_PROGRESS_EVENT, assemble_pulled_skill_md, multica_skill_dir_name,
-    own_global_skill_dir,
+use crate::multica::local_skills::{assemble_pulled_skill_md, multica_skill_dir_name};
+use crate::multica::skill_pull::{
+    MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillPullCancel, SkillPullBusy, SkillPullEvent,
 };
 use crate::multica::state::{
-    ActiveRemoteRun, MulticaSkillPullCancel, SharedMulticaState, UpstreamPullDecision,
+    ActiveRemoteRun, SharedMulticaState, UpstreamPullDecision,
 };
 use crate::multica::vm::{
-    AttachmentFailure, MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillDetailVm,
-    MulticaSkillListItemVm, MulticaSkillPullProgressVm, MulticaUpstreamPullPendingVm,
-    RemoteIssueBoardVm, RemoteTaskVm, RemoteWorkspaceBoardVm, remote_task_hidden_section,
+    AttachmentFailure, MulticaSkillDetailVm,
+    MulticaSkillListItemVm, MulticaUpstreamPullPendingVm,
+    RemoteIssueBoardVm, RemoteTaskVm, remote_task_hidden_section,
 };
 use crate::remote::remote_task_source;
 use crate::state::DesktopState;
@@ -51,220 +51,149 @@ use crate::view_models_conversation::{
 const MULTICA_RESUME_STARTUP_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `batch-status` 单批 task_id 上限（server 侧硬上限，超出 400）——issue-bound 任务三源
-/// 合并后跨 workspace 总数有界（active 在飞小 + pending 队列小 + 终态历史 50/workspace），
+/// 合并后所选 workspace 总数有界（active 在飞小 + pending 队列小 + 终态历史 50/workspace），
 /// 当前一批即够；常量锁定分片契约，历史上限调整后仍按 server 上限分批。
 const BATCH_STATUS_MAX_IDS: usize = 500;
 
 /// 远程任务看板（issue 锚，唯一消费方是远程任务管理页）。
 ///
-/// 流程（设计 §5）：读本地 state（一次）→ 取 active_runs / runtime id（一次锁/workspace）→
-/// 逐 workspace 拉 pending（单 workspace 失败不阻断其他）→ 汇总 issue-bound task ids →
-/// 1 次 batch-status（≤500/批）→ 纯函数 [`build_issue_board`] 聚合。
-///
-/// 快照保留语义（设计 §3.5-4）：某 workspace 的 pending 失败、或 batch-status 整轮失败
-/// （旧服务端 404 / 网络）→ 该 workspace **不构建新板**（从 `boards_by_workspace` 缺席），
-/// 前端沿用上一轮成功快照并提示「状态同步暂不可用」；冷启动即失败时前端显示错误 + 重试。
-/// 未连接（无 PAT）→ 空板（`connected=false`，前端展示连接入口，不报错、不另查 patSet）。
+/// 初次读取（workspace_id=None）按本地活跃空间、首个成员空间选取；显式 ID 不回退。
+/// 身份列表来自本地绑定，重数据只读取一个空间。任何必要来源不完整时不发布新板。
 #[tauri::command]
 pub async fn get_remote_issue_board<R: tauri::Runtime>(
     app_handle: AppHandle<R>,
     state: State<'_, DesktopState>,
     shared: State<'_, SharedMulticaState>,
+    workspace_id: Option<String>,
 ) -> CommandResult<RemoteIssueBoardVm> {
     let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
     let (session, context) = {
         let binding = sync.binding().map_err(|e| command_error(e.into()))?;
         (*binding, state.context().map_err(command_error)?)
     };
-    let settings = multica_settings(&context.config);
-    let workspaces = context.config.desktop_multica_workspaces.clone();
-    let last_active_workspace_id = context.config.desktop_multica_active_workspace_id.clone();
-
-    // 未连接 → 空状态（前端展示连接入口，开发设计 2.4）。
-    if !settings.connected {
-        return Ok(RemoteIssueBoardVm {
-            source: remote_task_source(&context.config),
-            workspaces,
-            boards_by_workspace: BTreeMap::new(),
-            last_active_workspace_id,
-            connected: false,
-            auth_invalidated: false,
-        });
+    let mut result = RemoteIssueBoardVm {
+        binding_generation: session,
+        source: remote_task_source(&context.config),
+        workspaces: context.config.desktop_multica_workspaces.clone(),
+        boards_by_workspace: BTreeMap::new(),
+        last_active_workspace_id: context.config.desktop_multica_active_workspace_id.clone(),
+        connected: get_pat(&context.config).is_some(),
+        auth_invalidated: false,
+    };
+    if !result.connected {
+        return Ok(result);
     }
-
-    // PAT 已失效（401 过期/吊销，M5-dg）→ 早退重登录态：不发出任何 server 请求（只会 401），
-    // 前端整表切「登录已失效，请重新连接」——快照保留语义不适用（数据不可能再新鲜）。
-    if shared
-        .lock()
-        .map(|guard| guard.auth_invalidated)
-        .unwrap_or(false)
-    {
-        return Ok(RemoteIssueBoardVm {
-            source: remote_task_source(&context.config),
-            workspaces,
-            boards_by_workspace: BTreeMap::new(),
-            last_active_workspace_id,
-            connected: true,
-            auth_invalidated: true,
-        });
-    }
-
-    let base_url = multica_base_url(&context.config).unwrap_or_default();
-    let pat = get_pat(&context.config).unwrap_or_default();
-    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-
-    // 本地终态历史（remote_completed_tasks，最新在前）：同一次 load_state 读取。读失败按
-    // 「同步不完整」处理（终态历史是三源之一，缺失即不出半成品板）——失败轮所有 workspace
-    // 一律不建板（保守，下一轮自愈），不用空历史冒充「无终态」。
-    let (state_loaded, completed_by_workspace) = match context.app().load_state() {
-        Ok(state_cfg) => {
-            // 终态行按 workspace_id 分组。local_project_id 在 finalize 时从 ActiveRemoteRun 快照到
-            // RemoteCompletedTask（绑定模型下沉到任务级），terminal 行据此做本地深链，无需再查工作区绑定。
-            let mut by_ws: BTreeMap<String, Vec<RemoteTaskVm>> = BTreeMap::new();
-            for c in state_cfg.remote_completed_tasks.iter() {
-                by_ws
-                    .entry(c.workspace_id.clone())
-                    .or_default()
-                    .push(RemoteTaskVm::from_completed(c, &c.local_project_id));
-            }
-            (true, by_ws)
+    let selected = match workspace_id {
+        Some(id) => result.workspaces.iter().find(|w| w.id == id),
+        None => result
+            .workspaces
+            .iter()
+            .find(|w| Some(&w.id) == result.last_active_workspace_id.as_ref())
+            .or_else(|| result.workspaces.first()),
+    };
+    let (id, running, runtime_id) = {
+        let Ok(guard) = shared.lock() else {
+            return Ok(result);
+        };
+        if guard.auth_invalidated {
+            result.auth_invalidated = true;
+            return Ok(result);
         }
+        let Some(workspace) = selected else {
+            return Ok(result);
+        };
+        // No runtime is not evidence of an empty queue. Do not publish partial running/history rows.
+        let Some(runtime_id) = guard.runtime_id(&workspace.id) else {
+            return Ok(result);
+        };
+        let running = guard
+            .active_runs
+            .iter()
+            .filter(|(_, run)| run.workspace_id == workspace.id)
+            .map(|(rid, run)| RemoteTaskVm::from_active_run(rid, run, &run.local_project_id))
+            .collect();
+        (workspace.id.clone(), running, runtime_id.to_owned())
+    };
+    let client = MulticaClient::new(
+        multica_base_url(&context.config).unwrap_or_default(),
+        get_pat(&context.config),
+    )
+    .map_err(|e| command_error(e.into()))?;
+    let pending: Vec<_> = match client.list_pending_tasks(&runtime_id).await {
+        Ok(tasks) => tasks
+            .iter()
+            .map(|task| RemoteTaskVm::from_pending(task, &id))
+            .collect(),
         Err(error) => {
-            warn!(%error, "multica load_state for completed failed (board not built this round)");
-            (false, BTreeMap::new())
+            if matches!(error, MulticaError::TokenInvalid(_)) {
+                crate::multica::loop_::observe_token_invalid(&app_handle, session);
+                result.auth_invalidated = true;
+            }
+            warn!(workspace = %id, %error, "multica pending unavailable; retain last board");
+            let _binding = sync
+                .current_binding(session)
+                .map_err(|e| command_error(e.into()))?;
+            return Ok(result);
         }
     };
-
-    // 三源 task 合并（running > pending > terminal，按 remote_task_id 去重）逐 workspace 进行；
-    // pending 拉取失败的 workspace 标记 sync_ok=false（不建板），不阻断其他 workspace。
-    struct WorkspaceFetch {
-        tasks: Vec<RemoteTaskVm>,
-        sync_ok: bool,
+    {
+        let _binding = sync
+            .current_binding(session)
+            .map_err(|e| command_error(e.into()))?;
+        record_observed_rerun_lineage(&shared, &pending);
     }
-    let mut fetched: BTreeMap<String, WorkspaceFetch> = BTreeMap::new();
-    for workspace in &workspaces {
-        // 单次取锁：在飞 running 行（active_runs）+ workspace 的 runtime_id。
-        let (running, runtime_id) = match shared.lock() {
-            Ok(guard) => {
-                let running: Vec<RemoteTaskVm> = guard
-                    .active_runs
-                    .iter()
-                    .filter(|(_, r)| r.workspace_id == workspace.id)
-                    .map(|(rid, r)| RemoteTaskVm::from_active_run(rid, r, &r.local_project_id))
-                    .collect();
-                let runtime_id = guard.runtime_id(&workspace.id).map(str::to_string);
-                (running, runtime_id)
-            }
-            Err(_) => (Vec::new(), None),
-        };
-        // pending 行：server 可领取队列（逐已注册 workspace；未注册 workspace 无 pending，
-        // 仍有 running/终态——不视为同步失败）。
-        let (pending, pending_ok) = match runtime_id {
-            Some(runtime_id) => match client.list_pending_tasks(&runtime_id).await {
-                Ok(tasks) => (
-                    tasks
-                        .iter()
-                        .map(|task| RemoteTaskVm::from_pending(task, &workspace.id))
-                        .collect(),
-                    true,
-                ),
-                Err(error) => {
-                    warn!(
-                        workspace = %workspace.id,
-                        %error,
-                        "multica list_pending failed (board not built this round)"
-                    );
-                    // PAT 失效观察（M5-dg）：撞 401 → 置运行期标志（loop 尚未观察时的兜底；
-                    // 本轮照常按同步失败降级，下轮命令走早退重登录态）。
-                    if matches!(error, MulticaError::TokenInvalid(_)) {
-                        crate::multica::loop_::observe_token_invalid(&app_handle, session);
-                    }
-                    (Vec::new(), false)
-                }
-            },
-            None => (Vec::new(), true),
-        };
-        let terminal = completed_by_workspace
-            .get(&workspace.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        // 移动语义兜底：rerun 血缘活跃的源终态行不进本次响应（纯视图过滤，不写回——读命令不顺便
-        // 执行维护写，data-loading 规则 §5）。持久退场两路：rerun 命令 202 后本机真删除；他端
-        // 发起的 rerun 由「此处记入观察备忘 + 心跳循环排空真删除」（#4，见
-        // record_observed_rerun_lineage / bridge::drain_observed_rerun_retirements）补齐——否则
-        // 后继被领取/完成后 pending 不再回传血缘，源行在本机回现且永不过时。pending 拉取失败
-        // → 血缘集合为空 → 不过滤（失败安全，不误删显示）。
-        {
-            let _binding = sync.current_binding(session).map_err(|e| command_error(e.into()))?;
-            record_observed_rerun_lineage(&shared, &pending);
+    let terminal: Vec<_> = match context.app().load_state() {
+        Ok(history) => history
+            .remote_completed_tasks
+            .iter()
+            .filter(|row| row.workspace_id == id)
+            .map(|row| RemoteTaskVm::from_completed(row, &row.local_project_id))
+            .collect(),
+        Err(error) => {
+            warn!(workspace = %id, %error, "multica history unavailable; retain last board");
+            let _binding = sync
+                .current_binding(session)
+                .map_err(|e| command_error(e.into()))?;
+            return Ok(result);
         }
-        let terminal = filter_rerun_retired_terminal(&pending, terminal);
-        let merged = merge_workspace_tasks(running, pending, &terminal);
-        fetched.insert(
-            workspace.id.clone(),
-            WorkspaceFetch {
-                tasks: merged,
-                sync_ok: pending_ok && state_loaded,
-            },
-        );
-    }
-
-    // 汇总 issue-bound task ids（direct 任务不发送——缺席语义只对 issue-bound 成立，
-    // batch 也只为 issue 状态/展示字段而发）；只收集本轮 sync_ok 的 workspace。
-    let mut issue_bound_ids: Vec<String> = fetched
-        .values()
-        .filter(|f| f.sync_ok)
-        .flat_map(|f| f.tasks.iter())
+    };
+    let terminal = filter_rerun_retired_terminal(&pending, &terminal);
+    let tasks = merge_workspace_tasks(running, pending, &terminal);
+    let ids: Vec<_> = tasks
+        .iter()
         .filter(|t| is_issue_bound(t))
         .map(|t| t.id.clone())
         .collect();
-    issue_bound_ids.sort();
-    issue_bound_ids.dedup();
-
-    // 1 次 batch-status（分块 ≤500/批）。任一块失败 → 本轮整体降级：所有含 issue-bound
-    // 任务的 workspace 不建板（设计 §3.5-4：不降级出半成品、不淘汰缺席行）。
-    let mut rows: Vec<TaskIssueStatus> = Vec::new();
-    let mut batch_ok = true;
-    for chunk in issue_bound_ids.chunks(BATCH_STATUS_MAX_IDS) {
+    let mut rows = Vec::new();
+    for chunk in ids.chunks(BATCH_STATUS_MAX_IDS) {
         match client.batch_task_statuses(chunk).await {
             Ok(batch) => rows.extend(batch),
             Err(error) => {
-                // 旧 server 无此端点（404）或网络失败：无 issue 状态可得，看板无法分列 → 整轮降级。
                 if matches!(error, MulticaError::TokenInvalid(_)) {
                     crate::multica::loop_::observe_token_invalid(&app_handle, session);
+                    result.auth_invalidated = true;
                 }
-                warn!(%error, "multica board: batch-status failed (retain last snapshot)");
-                batch_ok = false;
-                break;
+                warn!(workspace = %id, %error, "multica batch-status failed; retain last board");
+                let _binding = sync
+                    .current_binding(session)
+                    .map_err(|e| command_error(e.into()))?;
+                return Ok(result);
             }
         }
     }
-
-    // 逐 workspace 投影：sync 失败的 workspace 缺席（前端保留上一轮）；本轮无 issue-bound
-    // 任务的 workspace 不受 batch 失败影响（issues 恒空，仍可出 direct 区）。
-    let mut boards_by_workspace: BTreeMap<String, RemoteWorkspaceBoardVm> = BTreeMap::new();
-    for (workspace_id, fetch) in fetched {
-        if !fetch.sync_ok {
-            continue;
-        }
-        let has_issue_bound = fetch.tasks.iter().any(is_issue_bound);
-        if has_issue_bound && !batch_ok {
-            continue;
-        }
-        if let Some(board) = build_issue_board(&fetch.tasks, &rows, true) {
-            boards_by_workspace.insert(workspace_id, board);
+    let board = build_issue_board(&tasks, &rows, true);
+    let _binding = sync
+        .current_binding(session)
+        .map_err(|e| command_error(e.into()))?;
+    if let Ok(guard) = shared.lock() {
+        result.auth_invalidated = guard.auth_invalidated;
+        if !guard.auth_invalidated && guard.runtime_id(&id) == Some(runtime_id.as_str()) {
+            if let Some(board) = board {
+                result.boards_by_workspace.insert(id, board);
+            }
         }
     }
-
-    let _binding = sync.current_binding(session).map_err(|e| command_error(e.into()))?;
-    Ok(RemoteIssueBoardVm {
-        source: remote_task_source(&context.config),
-        workspaces,
-        boards_by_workspace,
-        last_active_workspace_id,
-        connected: true,
-        auth_invalidated: false,
-    })
+    Ok(result)
 }
 
 /// issue-bound 判定（看板分组 + batch 汇总共用）：issue_ref 非空（纯空白视为 direct，脏数据防御）。
@@ -1564,8 +1493,7 @@ pub fn set_active_multica_workspace(
     state
         .update_settings_config(&settings)
         .map_err(command_error)?;
-    // 工作空间绑定变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
-    crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
+    // 只保存当前选择，不改变成员资格或连接；调用方已按选定 ID 读取看板。
     let updated_context = state.context().map_err(command_error)?;
     Ok(multica_settings(&updated_context.config))
 }
@@ -1595,18 +1523,17 @@ pub async fn list_remote_skills(
         .await
         .map_err(|e| command_error(e.into()))?;
 
-    // 本地全局自有库单次扫描（exists 判定基准；与 discovery 上报同源，spawn_blocking 隔离盘 I/O）。
-    let scan_app = context.app();
-    let local = tauri::async_runtime::spawn_blocking(move || scan_app.skill_manager().list())
-        .await
-        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?
-        .map_err(command_error)?;
+    let local = tauri::async_runtime::spawn_blocking(|| {
+        gold_band::skill::owned_global_skill_dirs(|| false)
+    })
+    .await
+    .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
 
     Ok(remote
         .into_iter()
         .map(|s| {
             let dir_name = multica_skill_dir_name(&s.name, &s.id);
-            let exists = own_global_skill_dir(&local.global, &dir_name).is_some();
+            let exists = local.contains_key(&dir_name);
             MulticaSkillListItemVm {
                 id: s.id,
                 name: s.name,
@@ -1671,10 +1598,8 @@ fn remote_skill_preview_body(content: &str) -> String {
 /// exists 判定基于**批前**扫描 + `seen` 集合：同批先 created 的目录名会被 seen 捕获为
 /// name-collision，不会误判 overwritten。落库后统一刷新 agent 命令目录（与 `write_skill` 同款）。
 ///
-/// 中间态与可取消（M5-dh）：进入循环前登记 [`MulticaSkillPullCancel`] 取消槽（`cancel_remote_skill_pull`
-/// 触发），每完成一项 emit `MULTICA_SKILL_PULL_PROGRESS_EVENT`——前端列表行即时进入进行中/结果
-/// 状态，整批结束后命令仍返回完整报告（报告语义不变，进度事件只是逐项投影）。取消只影响
-/// **未开始**的项（按 `multica.skill.cancelled` skipped 入报告）；已开始的项写完不半途丢弃。
+/// 登记后经本次 IPC 通道确认并报告逐项进度。扫描和网络准备可取消；已经开始的
+/// bundle 写入等待真实结果，未安装项入报告为 skipped，已安装项不回滚。
 #[tauri::command]
 pub async fn pull_remote_skills(
     app_handle: AppHandle,
@@ -1682,6 +1607,7 @@ pub async fn pull_remote_skills(
     pull_cancel: State<'_, MulticaSkillPullCancel>,
     workspace_id: String,
     skill_ids: Vec<String>,
+    events: tauri::ipc::Channel<SkillPullEvent>,
 ) -> CommandResult<MulticaPullReportVm> {
     let context = state.context().map_err(command_error)?;
     if !multica_settings(&context.config).connected {
@@ -1691,204 +1617,112 @@ pub async fn pull_remote_skills(
     let pat = get_pat(&context.config).unwrap_or_default();
     let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
 
-    // 批前一次性扫描本地全局自有库（exists 判定基准）。
-    let scan_app = context.app();
-    let local = tauri::async_runtime::spawn_blocking(move || scan_app.skill_manager().list())
-        .await
-        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?
-        .map_err(command_error)?;
-    let global_metas = local.global;
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut results: Vec<MulticaPullItemResultVm> = Vec::new();
-    let mut any_written = false;
-
-    // 取消槽登记（所有早期错误路径之后——此时才可能被取消命令命中）；命令收尾凭 id 清理。
-    let cancel_token = tokio_util::sync::CancellationToken::new();
-    let cancel_registration = pull_cancel.register(&cancel_token);
-    let total = skill_ids.len();
-
-    for (index, skill_id) in skill_ids.into_iter().enumerate() {
-        // 取消检查：未开始的项按 `multica.skill.cancelled` skipped 入报告（已开始的项写完，
-        // 不半途丢弃——写一半的 skill 目录比「多写一个完整 skill」更伤一致性）。
-        if cancel_token.is_cancelled() {
-            finish_pull_item(
-                &app_handle,
-                &mut results,
-                index + 1,
-                total,
-                skipped_result(&skill_id, &skill_id, "multica.skill.cancelled"),
-            );
-            continue;
-        }
-        // ① 详情（含 SKILL.md 正文）。
-        let detail = match client.get_remote_skill(&workspace_id, &skill_id).await {
-            Ok(detail) => detail,
-            Err(MulticaError::TaskNotFound) => {
-                finish_pull_item(
-                    &app_handle,
-                    &mut results,
-                    index + 1,
-                    total,
-                    skipped_result(&skill_id, &skill_id, "multica.skill.not-found"),
-                );
-                continue;
-            }
-            Err(error) => {
-                warn!(skill = %skill_id, %error, "multica pull: get skill detail failed");
-                finish_pull_item(
-                    &app_handle,
-                    &mut results,
-                    index + 1,
-                    total,
-                    failed_result(&skill_id, &skill_id, "multica.remote-error"),
-                );
-                continue;
-            }
-        };
-        let name = detail.name.clone();
-
-        // ② 支撑文件（含正文；根 SKILL.md 由 detail.content 承载，不在 files 列表——multica 契约）。
-        let files = match client
-            .get_remote_skill_files(&workspace_id, &skill_id)
-            .await
-        {
-            Ok(files) => files,
-            Err(MulticaError::TaskNotFound) => {
-                finish_pull_item(
-                    &app_handle,
-                    &mut results,
-                    index + 1,
-                    total,
-                    skipped_result(&skill_id, &name, "multica.skill.not-found"),
-                );
-                continue;
-            }
-            Err(error) => {
-                warn!(skill = %skill_id, %error, "multica pull: get skill files failed");
-                finish_pull_item(
-                    &app_handle,
-                    &mut results,
-                    index + 1,
-                    total,
-                    failed_result(&skill_id, &name, "multica.remote-error"),
-                );
-                continue;
-            }
-        };
-
-        // ③ 清洗目录名 + 批内重名（seen 含本批已 created 的目录名）。
-        let dir_name = multica_skill_dir_name(&detail.name, &skill_id);
-        if !seen.insert(dir_name.clone()) {
-            finish_pull_item(
-                &app_handle,
-                &mut results,
-                index + 1,
-                total,
-                skipped_result(&skill_id, &name, "multica.skill.name-collision"),
-            );
-            continue;
-        }
-        // 既有目录绝对路径（None = 新建）；作为 write_bundle_instance 的 current_directory_path，
-        // 不能传裸目录名（会被当作相对路径按进程 CWD 解析 → `SKILL dir not found`）。
-        let existing_dir = own_global_skill_dir(&global_metas, &dir_name);
-        let exists = existing_dir.is_some();
-
-        // ④ 落库：SKILL.md = 远端正文 + 名称/描述覆写组装（设计 §5.3）；支撑文件原样落盘。
-        //    new 建目录；exists 经 directory_path 定位既有目录做镜像覆盖（远端已删的本地
-        //    支撑文件随之清除）。bundle 尺寸/路径契约在写入入口统一校验，超限整项 failed。
-        let content = assemble_pulled_skill_md(&detail.name, &detail.description, &detail.content);
-        let support_files: Vec<(String, String)> = files
-            .into_iter()
-            .map(|file| (file.path, file.content))
-            .collect();
-        let write_app = context.app();
-        let write_name = if exists {
-            detail.name.clone()
-        } else {
-            dir_name.clone()
-        };
-        let write_dir = existing_dir;
-        let write = match tauri::async_runtime::spawn_blocking(move || {
-            write_app.skill_manager().write_bundle_instance(
-                &write_name,
-                gold_band::config::SkillSource::Global,
-                &content,
-                &support_files,
-                None,
-                write_dir.as_deref(),
-                None,
-            )
+    let scan = |token: tokio_util::sync::CancellationToken| async move {
+        tauri::async_runtime::spawn_blocking(move || {
+            gold_band::skill::owned_global_skill_dirs(|| token.is_cancelled())
         })
         .await
-        {
-            Ok(write) => write,
-            // join 失败 = 运行时已死，批次到此为止；先归还取消槽再上抛。
-            Err(_) => {
-                pull_cancel.clear_if_same(cancel_registration);
-                return Err(CommandErrorVm::new("app.task-join-failed", serde_json::json!({})));
-            }
-        };
-
-        let result = match write {
-            Ok(_) => {
-                any_written = true;
-                MulticaPullItemResultVm {
-                    id: skill_id,
-                    name,
-                    outcome: if exists { "overwritten" } else { "created" },
-                    reason: None,
+        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))
+    };
+    let mut seen = HashSet::new();
+    let report = pull_cancel
+        .run(
+            skill_ids,
+            scan,
+            |skill_id| {
+                let (client, workspace_id) = (&client, &workspace_id);
+                async move {
+                let remote_error = |name: &str, error: MulticaError| match error {
+                    MulticaError::TaskNotFound => {
+                        skipped_result(&skill_id, name, "multica.skill.not-found")
+                    }
+                    error => {
+                        warn!(skill = %skill_id, %error, "multica pull: read remote bundle failed");
+                        failed_result(&skill_id, name, "multica.remote-error")
+                    }
+                };
+                let detail = client
+                    .get_remote_skill(workspace_id, &skill_id)
+                    .await
+                    .map_err(|error| remote_error(&skill_id, error))?;
+                let files = client
+                    .get_remote_skill_files(workspace_id, &skill_id)
+                    .await
+                    .map_err(|error| remote_error(&detail.name, error))?;
+                Ok((detail, files))
                 }
-            }
-            Err(error) => {
-                warn!(skill = %skill_id, %error, "multica pull: write_instance failed");
-                MulticaPullItemResultVm {
-                    id: skill_id,
-                    name,
-                    outcome: "failed",
-                    reason: Some(format!("{error:#}")),
+            },
+            |global, skill_id, (detail, files)| {
+                let dir_name = multica_skill_dir_name(&detail.name, &skill_id);
+                let duplicate = !seen.insert(dir_name.clone());
+                let write_dir = global.get(&dir_name).cloned();
+                let exists = write_dir.is_some();
+                let write_app = context.app();
+                async move {
+                    if duplicate { return skipped_result(&skill_id, &detail.name, "multica.skill.name-collision"); }
+                    let name = detail.name.clone();
+                    let write = tauri::async_runtime::spawn_blocking(move || {
+                        let content = assemble_pulled_skill_md(
+                            &detail.name,
+                            &detail.description,
+                            &detail.content,
+                        );
+                        let support_files: Vec<_> =
+                            files.into_iter().map(|f| (f.path, f.content)).collect();
+                        write_app.skill_manager().write_bundle_instance(
+                            if exists { &detail.name } else { &dir_name },
+                            gold_band::config::SkillSource::Global,
+                            &content,
+                            &support_files,
+                            None,
+                            write_dir.as_deref(),
+                            None,
+                        )
+                    })
+                    .await;
+                    match write {
+                        Ok(Ok(_)) => MulticaPullItemResultVm {
+                            id: skill_id,
+                            name,
+                            outcome: if exists { "overwritten" } else { "created" },
+                            reason: None,
+                        },
+                        Ok(Err(error)) => {
+                            warn!(skill = %skill_id, %error, "multica pull: write_instance failed");
+                            failed_result(&skill_id, &name, &format!("{error:#}"))
+                        }
+                        Err(_) => failed_result(&skill_id, &name, "app.task-join-failed"),
+                    }
                 }
-            }
-        };
-        finish_pull_item(&app_handle, &mut results, index + 1, total, result);
+            },
+            |event| {
+                let _ = events.send(event);
+            },
+        )
+        .await?;
+    if report
+        .results
+        .iter()
+        .any(|item| matches!(item.outcome, "created" | "overwritten"))
+    {
+        schedule_agent_command_catalog_refresh(app_handle, context.app().paths.repo_root.clone());
     }
-
-    // 批次收尾：归还取消槽（凭注册 id，防误清新一轮注册）。
-    pull_cancel.clear_if_same(cancel_registration);
-
-    // 落库后统一刷新 agent 命令目录（后台线程，与 write_skill 同款；全局库 → home repo root）。
-    if any_written {
-        let app = context.app();
-        schedule_agent_command_catalog_refresh(app_handle, app.paths.repo_root.clone());
-    }
-
-    Ok(MulticaPullReportVm { results })
+    Ok(report)
 }
 
-/// 单项收尾：入报告 + emit 逐项进度事件（`done` 从 1 计）。emit 失败不阻断批次——
-/// 报告仍随命令返回，进度事件只是 UI 增量反馈。
-fn finish_pull_item(
-    app_handle: &AppHandle,
-    results: &mut Vec<MulticaPullItemResultVm>,
-    done: usize,
-    total: usize,
-    item: MulticaPullItemResultVm,
-) {
-    results.push(item.clone());
-    let _ = app_handle.emit(
-        MULTICA_SKILL_PULL_PROGRESS_EVENT,
-        MulticaSkillPullProgressVm { done, total, item },
-    );
+impl From<SkillPullBusy> for CommandErrorVm {
+    fn from(_: SkillPullBusy) -> Self {
+        Self::new("multica.skill-pull-busy", serde_json::json!({}))
+    }
 }
 
-/// 取消进行中的远程 skill 批量同步（M5-dh：同步弹窗「取消同步」按钮）。
-///
-/// 触发 [`MulticaSkillPullCancel::cancel_current`]，使 [`pull_remote_skills`] 在下一项开始前
-/// 停止拉取——未开始的项按 `multica.skill.cancelled` skipped 入报告，已开始的项写完不半途丢弃。
-/// 无进行中批次时幂等 no-op。
+/// 只取消对应登记；重复取消或上一批的迟到请求都是 no-op。
 #[tauri::command]
-pub fn cancel_remote_skill_pull(pull_cancel: State<'_, MulticaSkillPullCancel>) -> CommandResult<()> {
-    pull_cancel.cancel_current();
+pub fn cancel_remote_skill_pull(
+    pull_cancel: State<'_, MulticaSkillPullCancel>,
+    registration: u64,
+) -> CommandResult<()> {
+    pull_cancel.cancel(registration);
     Ok(())
 }
 

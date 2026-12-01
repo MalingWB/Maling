@@ -1162,6 +1162,7 @@
       "stale-package": "O pacote baixado não é mais recente que a versão em execução."
     },
     "multica": {
+      "skill-pull-busy": "Há outra sincronização de SKILL em andamento. Tente novamente quando ela terminar.",
       "attachment-stage-failed": "Falha ao baixar os anexos da tarefa: {{message}}",
       "auth-failed": "Falha na autenticação Multica: {{message}}",
       "claim-conflict": "Esta tarefa já foi reivindicada por outro daemon.",
@@ -3404,6 +3405,7 @@
         "cancelled": "Cancelado"
       },
       "directTasks": "Tarefas diretas",
+      "staleBoard": "Não foi possível sincronizar. Exibindo o último quadro sincronizado.",
       "syncUnavailable": "Sincronização de status indisponível",
       "authInvalidated": {
         "title": "Sessão expirada",

@@ -1,6 +1,6 @@
 pub mod symlink;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1013,10 +1013,44 @@ pub(crate) fn scan_skills_dir(
     agent_source: &str,
 ) -> Vec<SkillMeta> {
     let mut skills = Vec::new();
+    visit_skills_dir(
+        dir,
+        source,
+        agent_source,
+        || false,
+        |meta| skills.push(meta),
+    );
+    skills.sort_by(skill_sort_key);
+    skills
+}
+
+/// Directory identity for remote sync: only valid entries directly under the owned global
+/// library. Do not inspect project/agent roots or compute per-agent synchronization state.
+pub fn owned_global_skill_dirs(cancelled: impl FnMut() -> bool) -> HashMap<String, String> {
+    owned_skill_dirs(&GoldBandPaths::global_skills_dir(), cancelled)
+}
+
+fn owned_skill_dirs(root: &Utf8Path, cancelled: impl FnMut() -> bool) -> HashMap<String, String> {
+    let mut dirs = HashMap::new();
+    visit_skills_dir(root, SkillSource::Global, ".gold-band", cancelled, |meta| {
+        if let Some(name) = skill_dir_name_from_str(&meta.directory_path) {
+            dirs.insert(name.to_owned(), meta.directory_path);
+        }
+    });
+    dirs
+}
+
+fn visit_skills_dir(
+    dir: &Utf8Path,
+    source: SkillSource,
+    agent_source: &str,
+    mut cancelled: impl FnMut() -> bool,
+    mut visit: impl FnMut(SkillMeta),
+) {
     let Ok(entries) = fs::read_dir(dir.as_std_path()) else {
-        return skills;
+        return;
     };
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take_while(|_| !cancelled()) {
         let path = entry.path();
         if path.is_symlink() || path.read_link().is_ok() {
             continue;
@@ -1037,12 +1071,10 @@ pub(crate) fn scan_skills_dir(
             .unwrap_or("unknown");
         let dir_path = Utf8PathBuf::from_path_buf(path.clone()).unwrap_or_default();
         match parse_skill_md(&raw, name, source, dir_path.as_str(), agent_source) {
-            Ok((meta, _)) => skills.push(meta),
+            Ok((meta, _)) => visit(meta),
             Err(_) => continue,
         }
     }
-    skills.sort_by(skill_sort_key);
-    skills
 }
 
 pub fn parse_skill_md_public(
@@ -1491,6 +1523,32 @@ mod tests {
         assert_eq!(results[0].agent_source, ".claude");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn owned_sync_index_uses_valid_owned_directory_identity_and_obeys_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("owned");
+        let valid = tmp_skill_dir(&root, "local-key");
+        fs::write(
+            valid.join(SKILL_FILE_NAME),
+            "---
+name: display-name
+---
+body",
+        )
+        .unwrap();
+        tmp_skill_dir(&temp.path().join("agent"), "external");
+        fs::create_dir_all(root.join("missing-manifest")).unwrap();
+        let invalid = tmp_skill_dir(&root, "invalid-utf8");
+        fs::write(invalid.join(SKILL_FILE_NAME), [0xff]).unwrap();
+        let root = Utf8Path::from_path(&root).unwrap();
+        let dirs = owned_skill_dirs(root, || false);
+        assert_eq!(
+            dirs,
+            HashMap::from([("local-key".into(), valid.to_str().unwrap().to_owned())])
+        );
+        assert!(owned_skill_dirs(root, || true).is_empty());
     }
 
     #[test]

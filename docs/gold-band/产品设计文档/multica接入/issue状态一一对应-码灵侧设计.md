@@ -40,7 +40,7 @@
 
 1. **锚点从 task 换成 issue**：列 = 6 类 issue category（`backlog / todo / in_progress / blocked / done / cancelled`，`cancelled` 双 L）。
 2. **码灵对 issue 状态彻底只读**：不提供任何人工改状态入口（无右键、无拖卡、无状态菜单），不写 done、不写 in_progress、不提供取消入口。
-3. **看板只有三条更新路径**：执行待办任务、重试任务、拉取 Multica 状态（30s tick / 手动刷新 / 事件驱动均走同一读取命令）。
+3. **看板只有三条更新路径**：执行待办任务、重试任务、拉取 Multica 状态（10 秒 tick / 手动刷新 / 事件驱动均走同一读取命令）。
 
 ### 2.2 状态归属总表（事件 → 谁写 → 目标状态）
 
@@ -165,10 +165,10 @@ RemoteIssueVm {
 ```
 读本地 state（一次）
 → 取 active_runs / runtime id（一次锁）
-→ 逐 workspace 拉 pending（单 workspace 失败不阻断其他）
-→ 汇总 issue-bound task ids
-→ 1 次 batch-status（可分块，≤500/批）
-→ 纯函数 build_issue_board(tasks, status_rows, sync_complete) 生成 boards_by_workspace
+→ 仅拉当前 workspace 的 pending；缺少 runtime 或读取失败不等于空队列
+→ 去重该 workspace 的 issue-bound task ids
+→ 按需 batch-status（≤500/批，无 ID 不请求）
+→ 用已完整取得的输入构建当前工作区板面；读取不完整时标明未同步
 ```
 
 ---
@@ -202,7 +202,7 @@ RemoteIssueVm {
 - 卡片 = issue：key + 标题（截断 + 溢出 tooltip）、kind、主 task 状态徽标、DPMS、就绪、rerun 血缘、任务数 `+N`、更新时间。
 - 卡内布局防溢出：徽标行 `flex-wrap`（徽标集合无上界，窄列折行而非溢出）、issue key `max-w-[45%] truncate`；时间两段式（见下）。
 - 卡内时间两段式（内网初测反馈）：日期段恒显；时钟段挂在卡片内容容器（`@container`）做 CSS 容器查询——容器 ≥264px 显示完整时间，更窄只显示日期（无 JS 测量、无重渲染）；悬停 Tooltip 给完整本地时间。
-- 列内分批呈现（内网初测反馈）：每列首屏 10 张（`COLUMN_PAGE_SIZE`），列底「加载更多（剩 N）」再放一批；列头计数始终是总量。纯渲染窗口——数据仍一次全量返回（每 workspace 卡数有界），不引入后端分页；30s 刷新重渲染不折叠已展开的列，切换 workspace 由容器 `key` 重挂重置。
+- 列内分批呈现（内网初测反馈）：每列首屏 10 张（`COLUMN_PAGE_SIZE`），列底「加载更多（剩 N）」再放一批；列头计数始终是总量。纯渲染窗口——数据仍一次全量返回（每 workspace 卡数有界），不引入后端分页；10 秒 刷新重渲染不折叠已展开的列，切换 workspace 由容器 `key` 重挂重置。
 - 列头吸顶（内网二测反馈；三测修正穿模）：列头「标题 + 数量」行 `sticky top-0`，随页面滚动固定在滚动区顶部、主题背景遮罩滚过的卡片；滚过看板后列头随板面离场，直接任务区标题同款吸顶接棒。纯 CSS 合成器路径，无 JS 滚动监听。**顶部留白归 header 自带**（`pt-6 xl:pt-7`）：sticky 吸附在滚动区内容顶边、裁剪在 padding box 顶边，页面滚动容器不得带顶部 padding（`px/pb` only），否则其间泳道会让卡片从列头上方穿出（内网三测实测）；容器内非看板状态（loading / 冷启动错误 / 未连接 / 无工作空间 / 板缺失）各自 `pt-13 pb-8 xl:pt-14` 补回等量留白。
 - 操作：执行（卡内 queued task，且 issue category = todo）/ 重新执行（无 active 且最新终态）/ 移出列表 / 卡片主体点击跳转会话（目标选择见下）。
 - **不提供任何改 issue 状态的入口**（无右键、无拖卡、无状态菜单）。
@@ -220,12 +220,12 @@ RemoteIssueVm {
 
 ### 7.3 `RemoteTaskManagementPage`
 
-- 数据流：`getRemoteIssueBoard()` 单次取数；30s tick、手动刷新、`remote-tasks-updated` 事件都走同一 single-flight 刷新（in-flight + pending 合并，generation 拒绝迟到响应）。
+- 数据流：页面可见时每 10 秒读取当前工作区的看板；手动刷新与任务更新事件沿用同一刷新入口。相同目标的在途刷新合并；切换后的读取不等待旧目标，迟到结果不得覆盖当前工作区。
 - 成功快照整表替换；`sync_complete=false` 按 workspace 保留上一轮成功快照并提示；冷启动失败显示错误 + 重试。
 - 删除 `handleCancel`、cancel 按钮、`reconcileRemoteTaskStatuses` 调用。
 - **顶部工具条（内网初测定版，原底部 footer 上移）**：板面上方一行，受 `source === 'multica' && connected` 门控——左侧工作空间 Popover picker（内嵌添加/移除）+ kind 过滤 + 搜索，右侧账号标识 + 平台跳转（`multicaAppUrl` 未配置不渲染）+ 手动刷新。底部不再有 footer。
 - 过滤：kind 过滤按 `card.kind`；搜索匹配 issue title/key + 卡内 task title。
-- 工作空间切换不再额外请求（board 已含全部 workspace，选定空间只做投影）；`<RemoteTaskBoard key={workspace}>` 重挂以重置列内分批呈现状态。
+- 切换工作区即读取新目标，不预取其他工作区的板面；`<RemoteTaskBoard key={workspace}>` 重挂以重置列内分批呈现状态。
 
 ### 7.4 文案（7 种语言）
 
@@ -282,7 +282,7 @@ RemoteIssueVm {
 - rerun 门控真值表（blocked / cancelled / in_progress / 有 active task）。
 - 移出：全终态 → 删历史；含 active → 仅视图隐藏。
 - 卡片主 task / 可用动作映射。
-- 页面：取消入口不存在、30s 刷新单飞、搜索/类型过滤作用于卡片。
+- 页面：取消入口不存在、10 秒 刷新单飞、搜索/类型过滤作用于卡片。
 - i18n parity（7 语言键齐平）。
 
 ### 9.3 集成/手工验收
@@ -342,7 +342,7 @@ RemoteIssueVm {
 ### 13.2 性能影响评审
 
 - 数据规模：pending 为 agent 队列（小）+ active（小）+ 终态历史（每 workspace 有界）+ issue 聚合（≤ task 数）。
-- 调用：每次刷新 1 次 pending/workspace（现状）+ 1 次 batch（≤500/批，跨 workspace 总数有界）；相比现状减少一次 IPC 往返（fetch + reconcile 合并为一个命令）。
-- 刷新：30s + 事件 + 手动，单飞 + 合并，页面不可见不刷新。
+- 调用：每次读板仅对所选且已注册的工作区取一次 pending；状态查询按该工作区去重后的任务 ID 分批（≤500/批，无 ID 不请求）。其他工作区不产生看板 HTTP。
+- 刷新：10 秒 + 事件 + 手动，单飞 + 合并，页面不可见不刷新。
 - 渲染：卡片数 = issue 数（≤ task 数），分桶 O(n log n)；不引入全量历史、N+1 或详情预取。
-- 结论：无新增性能风险。
+- 成本边界：10 秒周期提高可见页读取频率，但单次只查选中工作区；总网络负载仍取决于活跃客户端数与该工作区任务量，本地浏览器验收不代表内网压测。

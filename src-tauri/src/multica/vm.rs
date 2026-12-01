@@ -92,14 +92,14 @@ pub struct RemoteTaskAttachmentVm {
 /// 卡片上的执行徽标与动作来源。issue 状态由 Multica 服务端唯一维护，码灵零写入——本 VM 是
 /// **纯读侧投影**：每次看板读取时从 batch-status 现取，不落任何本地缓存（防第二事实源）。
 ///
-/// - `boards_by_workspace`：按 workspace 分组（key = workspace id），一次读取覆盖全部绑定
-///   workspace（前端切换空间不再额外请求，只做投影）。
+/// - `boards_by_workspace`：本轮仅包含请求的工作空间。未取得完整快照时为空。
 /// - `connected`：未连接 → 前端显示空状态 + 连接入口（不另查 patSet）。
 /// - `auth_invalidated`：PAT 已失效（401 过期/吊销，M5-dg）→ 前端整表切「登录已失效，
 ///   请重新连接」重登录态——快照保留语义不适用（数据不可能再新鲜），旧板立即退场。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteIssueBoardVm {
+    pub binding_generation: u64,
     /// 当前任务来源（`desktop_remote_task_source` 指针取值，如 "multica"）——前端来源选择器
     /// 与 draft 绑定的通用层路由键（不变量 3）。
     pub source: String,
@@ -565,33 +565,6 @@ pub struct MulticaSkillDetailVm {
     pub name: String,
     pub description: String,
     pub content: String,
-}
-
-/// 「从远程同步」逐项进度事件载荷（每完成一项发一次；`done`/`total` 为批次计数）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MulticaSkillPullProgressVm {
-    pub done: usize,
-    pub total: usize,
-    pub item: MulticaPullItemResultVm,
-}
-
-/// 单项同步结果。`outcome`："created" | "overwritten" | "skipped" | "failed"；`reason` 为
-/// 结构化错误码（`multica.skill.not-found` 等，前端 i18n 映射）或本地落库错误原文透传。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MulticaPullItemResultVm {
-    pub id: String,
-    pub name: String,
-    pub outcome: &'static str,
-    pub reason: Option<String>,
-}
-
-/// 同步报告（逐项结果，前端汇总统计 + 逐行展示）。
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MulticaPullReportVm {
-    pub results: Vec<MulticaPullItemResultVm>,
 }
 
 /// 待决上游拉取槽（M5-cj 卡片水合）：重进会话后恢复「拉取决策卡片/等待态」的数据源。
@@ -1730,6 +1703,7 @@ mod tests {
     #[test]
     fn issue_board_vm_serializes_board_keys() {
         let board = RemoteIssueBoardVm {
+            binding_generation: 7,
             source: "multica".to_string(),
             workspaces: Vec::new(),
             boards_by_workspace: BTreeMap::new(),
@@ -1741,6 +1715,7 @@ mod tests {
         assert!(json["workspaces"].is_array());
         assert!(json["boardsByWorkspace"].is_object());
         assert_eq!(json["source"], "multica");
+        assert_eq!(json["bindingGeneration"], 7);
         assert_eq!(json["lastActiveWorkspaceId"], "ws-1");
         assert_eq!(json["connected"], true);
         // M5-dg：PAT 失效标志 camelCase 键（前端重登录态判据）。

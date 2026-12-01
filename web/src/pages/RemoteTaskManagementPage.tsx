@@ -98,16 +98,30 @@ export function mergeBoardSnapshot(
   if (!next.connected || next.authInvalidated) {
     return { board: next, retainedWorkspaceIds: [] };
   }
-  const boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm> = { ...next.boardsByWorkspace };
+  const boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm> = Object.fromEntries(
+    Object.entries(next.boardsByWorkspace).filter(([, board]) => board.syncComplete),
+  );
   const boundIds = new Set(next.workspaces.map((workspace) => workspace.id));
   const retainedWorkspaceIds: string[] = [];
-  for (const [workspaceId, prevBoard] of Object.entries(previous?.boardsByWorkspace ?? {})) {
+  for (const [workspaceId, prevBoard] of Object.entries(previous?.bindingGeneration === next.bindingGeneration ? previous.boardsByWorkspace : {})) {
     if (boundIds.has(workspaceId) && !boardsByWorkspace[workspaceId]) {
       boardsByWorkspace[workspaceId] = prevBoard;
       retainedWorkspaceIds.push(workspaceId);
     }
   }
   return { board: { ...next, boardsByWorkspace }, retainedWorkspaceIds };
+}
+
+type BoardIdentity = Pick<RemoteIssueBoardVm, 'bindingGeneration' | 'workspaces' | 'lastActiveWorkspaceId' | 'connected'>;
+
+function selectBoardWorkspace(identity: BoardIdentity, desired: string | null) {
+  return identity.workspaces.find(w => w.id === desired)?.id
+    ?? identity.workspaces.find(w => w.id === identity.lastActiveWorkspaceId)?.id ?? identity.workspaces[0]?.id ?? null;
+}
+
+function authorizedBoards(boards: RemoteIssueBoardVm['boardsByWorkspace'], identity: BoardIdentity) {
+  const allowed = new Set(identity.workspaces.map(w => w.id));
+  return Object.fromEntries(Object.entries(boards).filter(([id]) => identity.connected && allowed.has(id)));
 }
 
 interface RemoteTaskManagementPageProps {
@@ -142,6 +156,7 @@ export function RemoteTaskManagementPage({
   const [settingsVm, setSettingsVm] = useState<MulticaSettingsVm | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [boardError, setBoardError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   // 本轮发生「同步失败保留快照」的空间 id 集合（设计 §3.5-4）：提示按选定空间派生
   // （`syncDegraded`，见 effectiveWorkspaceId 之后），不做全局标志——他空间保留快照不该
@@ -150,13 +165,12 @@ export function RemoteTaskManagementPage({
   // 连接弹窗（M5-ay）：null=关闭；'connect'=连接按钮入口（纯确认后连接）；'settings'=设置
   // icon 入口（地址设置，只保存不连接）。两弹窗互斥单飞行（同一时刻至多一个连接流程）。
   const [connectionDialog, setConnectionDialog] = useState<'connect' | 'settings' | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [source, setSource] = useState<RemoteTaskSource>('multica');
   const [issueKindFilter, setIssueKindFilter] = useState<IssueKindFilter>('all');
   // 卡片/任务检索：与类型筛选同层的纯客户端过滤，见 `filterCardsBySearch`。
   // 瞬时 UI 状态（useState），不持久化（ui-interaction §7：不记忆临时业务输入）。
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('');
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
   // 「移出列表」的视图隐藏层，按 workspace 分桶（issue id / direct task id）：全终态卡移出时
   // 已真删除本地历史（见 handleRemoveCard）——此集合只为删除到下一次 fetch 之间提供即时移除；
@@ -165,104 +179,191 @@ export function RemoteTaskManagementPage({
   // 不从旧快照复活（否则读作「移出不生效」）。瞬时 UI 状态，不持久化（ui-interaction §7）。
   const [removedByWorkspace, setRemovedByWorkspace] = useState<Record<string, ReadonlySet<string>>>({});
   const mountRef = useRef(true);
-  // single-flight 刷新（设计 §7.3）：in-flight + pending 合并 + generation 拒绝迟到响应。
-  const refreshGenerationRef = useRef(0);
-  const refreshInFlightRef = useRef(false);
-  const refreshPendingRef = useRef(false);
-  // 最新 vm 镜像（fetch 回调内读当前快照做合并，避免 setState 异步读到旧值）。
+  // One flight per requested workspace. Switching does not queue behind another workspace;
+  // only the current selection generation can publish data, errors or loading state.
+  const desired = useRef<string | null>(null);
+  const selectionGeneration = useRef(0);
+  const flights = useRef(new Map<string | null, { pending: boolean; promise: Promise<void> }>());
   const vmRef = useRef<RemoteIssueBoardVm | null>(null);
-  vmRef.current = vm;
-
-  const fetchSettings = useCallback(() => {
-    return getMulticaSettings()
-      .then((next) => { if (mountRef.current) setSettingsVm(next); })
-      .catch((err) => { if (mountRef.current) setError(displayAppError(t, err)); });
-  }, [t]);
-
-  const fetchBoard = useCallback((generation: number) => {
-    return getRemoteIssueBoard()
-      .then((next) => {
-        // 迟到响应拒绝：generation 不匹配说明已有更新的刷新在途/完成（state §4 单调收敛）。
-        if (!mountRef.current || generation !== refreshGenerationRef.current) return;
-        const merged = mergeBoardSnapshot(vmRef.current, next);
-        setVm(merged.board);
-        setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
-        // 本轮出新鲜板的空间：视图级移出恢复（「刷新即恢复」按空间生效；保留快照的空间
-        // 数据未更新，隐藏集保留，被移出的卡不从旧快照复活）。
-        setRemovedByWorkspace((prev) => {
-          let changed = false;
-          const nextMap = { ...prev };
-          for (const workspaceId of Object.keys(next.boardsByWorkspace)) {
-            if (nextMap[workspaceId]) {
-              delete nextMap[workspaceId];
-              changed = true;
-            }
-          }
-          return changed ? nextMap : prev;
-        });
-      })
-      .catch((err) => {
-        if (!mountRef.current || generation !== refreshGenerationRef.current) return;
-        if (vmRef.current) {
-          // 已有成功快照：全部已知空间沿用快照（按保留语义提示，不弹错误、不清板）。
-          setRetainedWorkspaceIds(new Set(Object.keys(vmRef.current.boardsByWorkspace)));
-        } else {
-          // 冷启动即失败：不出半成品看板，显示错误 + 重试入口。
-          setError(displayAppError(t, err));
-        }
-      });
-  }, [t]);
-
-  // tick/focus 只是采样，在途读取即满足；设置/任务变更等显式失效才需要一次尾随重读。
-  const refreshAll = useCallback((scope: 'full' | 'poll-board' = 'full'): Promise<void> => {
-    if (refreshInFlightRef.current) {
-      if (scope === 'full') refreshPendingRef.current = true;
+  const [refreshing, setRefreshing] = useState(false);
+  const binding = useRef<number | null>(null);
+  // Settings and board commands both capture local identities before board HTTP. Order their
+  // observations by request start, not completion; cards are never membership authority.
+  const readSequence = useRef(0);
+  const membership = useRef<{ order: number; identity: BoardIdentity } | null>(null);
+  const hiddenBoardDemand = useRef<'none' | 'sample' | 'invalidate'>('none');
+  const hiddenSettingsDirty = useRef(false);
+  const settingsGeneration = useRef(0);
+  const refreshBoard = useCallback(function refreshBoard(invalidate = true): Promise<void> {
+    if (document.visibilityState !== 'visible') {
+      if (invalidate) hiddenBoardDemand.current = 'invalidate';
       return Promise.resolve();
     }
-    refreshInFlightRef.current = true;
-    const generation = ++refreshGenerationRef.current;
-    if (scope === 'full') setError(null);
-    return Promise.all([fetchBoard(generation), scope === 'full' && fetchSettings()])
-      .then(() => undefined)
-      .catch(() => undefined)
-      .finally(() => {
-        refreshInFlightRef.current = false;
-        if (mountRef.current) setLoading(false);
-        if (refreshPendingRef.current && mountRef.current) {
-          refreshPendingRef.current = false;
-          void refreshAll();
+    const id = desired.current;
+    const existing = flights.current.get(id);
+    if (existing) {
+      if (invalidate) existing.pending = true;
+      return existing.promise;
+    }
+    const generation = selectionGeneration.current;
+    const order = ++readSequence.current;
+    const current = () => mountRef.current && generation === selectionGeneration.current;
+    setRefreshing(true);
+    const flight = { pending: false, promise: Promise.resolve() };
+    flights.current.set(id, flight);
+    flight.promise = getRemoteIssueBoard(id).then(response => {
+      const next = { ...response };
+      if (!current()) return;
+      if (binding.current !== null && next.bindingGeneration < binding.current) {
+        if (!vmRef.current) flight.pending = true;
+        return;
+      }
+      setBoardError(null);
+      if (binding.current !== null && binding.current !== next.bindingGeneration) {
+        setSettingsVm(null);
+        setError(null);
+        setBusyKey(null);
+      }
+      binding.current = next.bindingGeneration;
+      const known = membership.current;
+      if (known && known.order > order && known.identity.bindingGeneration === next.bindingGeneration) {
+        Object.assign(next, known.identity);
+        next.boardsByWorkspace = authorizedBoards(next.boardsByWorkspace, known.identity);
+      } else {
+        const { bindingGeneration, workspaces, lastActiveWorkspaceId, connected } = next;
+        membership.current = { order, identity: { bindingGeneration, workspaces, lastActiveWorkspaceId, connected } };
+      }
+      const active = selectBoardWorkspace(next, id);
+      const previous = vmRef.current;
+      const merged = mergeBoardSnapshot(previous, next);
+      vmRef.current = merged.board;
+      setVm(merged.board);
+      setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
+      setRemovedByWorkspace(prev => Object.fromEntries(Object.entries(prev).filter(([key]) =>
+        previous?.bindingGeneration === next.bindingGeneration && next.connected && !next.authInvalidated
+        && next.workspaces.some(w => w.id === key) && !next.boardsByWorkspace[key]?.syncComplete,
+      )));
+      desired.current = active;
+      setSelectedWorkspaceId(active);
+      // An explicitly requested workspace was unbound. Its response contains identities only;
+      // the newly selected fallback must be read under its own ID.
+      if (next.connected && !next.authInvalidated && id && active && active !== id) {
+        ++selectionGeneration.current;
+        setLoading(true);
+        void refreshBoard();
+      }
+    }).catch(err => {
+      if (!current()) return;
+      if (id && vmRef.current?.boardsByWorkspace[id]) {
+        setRetainedWorkspaceIds(prev => new Set([...prev, id]));
+      } else {
+        setBoardError(displayAppError(t, err));
+      }
+    }).finally(() => {
+      if (flights.current.get(id) !== flight) return;
+      flights.current.delete(id);
+      if (mountRef.current && flight.pending && (current() || desired.current === id)) {
+        if (document.visibilityState === 'visible') return refreshBoard(false);
+        hiddenBoardDemand.current = 'invalidate';
+      }
+      if (current()) { setLoading(false); setRefreshing(false); }
+    });
+    return flight.promise;
+  }, [t]);
+
+  const fetchSettings = useCallback(async (invalidation = false) => {
+    const order = ++readSequence.current;
+    const gen = ++settingsGeneration.current;
+    try {
+      const next = await getMulticaSettings();
+      if (!mountRef.current || gen !== settingsGeneration.current || (binding.current !== null && next.bindingGeneration < binding.current)) return;
+      const replacement = binding.current !== null && binding.current !== next.bindingGeneration;
+      binding.current = next.bindingGeneration;
+      const identity: BoardIdentity = { bindingGeneration: next.bindingGeneration, connected: next.connected, workspaces: next.workspaces, lastActiveWorkspaceId: next.activeWorkspaceId };
+      if (replacement || !membership.current || order > membership.current.order) {
+        membership.current = { order, identity };
+        const previous = vmRef.current;
+        if (previous || invalidation) {
+          const projected: RemoteIssueBoardVm = {
+            source: previous?.source ?? 'multica', ...identity,
+            authInvalidated: !replacement && (previous?.authInvalidated ?? false),
+            boardsByWorkspace: authorizedBoards(replacement ? {} : previous?.boardsByWorkspace ?? {}, identity),
+          };
+          vmRef.current = projected;
+          setVm(projected);
+          const allowed = new Set(identity.workspaces.map(w => w.id));
+          setRemovedByWorkspace(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => !replacement && allowed.has(id))));
+          setRetainedWorkspaceIds(prev => new Set([...prev].filter(id => !replacement && allowed.has(id))));
         }
-      });
-  }, [fetchBoard, fetchSettings]);
+        const active = identity.connected ? selectBoardWorkspace(identity, desired.current) : null;
+        if (replacement || (invalidation && active !== desired.current)) {
+          ++selectionGeneration.current;
+          if (replacement) flights.current.clear();
+          desired.current = active;
+          setSelectedWorkspaceId(active);
+          setBoardError(null);
+          setBusyKey(null);
+          setError(null);
+          setLoading(active !== null);
+          setRefreshing(active !== null);
+          if (active !== null) void refreshBoard();
+        }
+      }
+      setSettingsVm(next);
+    } catch (err) {
+      if (mountRef.current && gen === settingsGeneration.current) setError(displayAppError(t, err));
+    }
+  }, [t, refreshBoard]);
 
   const handleManualRefresh = useCallback(() => {
-    setRefreshing(true);
-    void refreshAll().finally(() => {
-      if (mountRef.current) setRefreshing(false);
-    });
-  }, [refreshAll]);
+    setError(null);
+    setBoardError(null);
+    void refreshBoard();
+  }, [refreshBoard]);
+  const refreshConnection = useCallback(() => {
+    if (document.visibilityState !== 'visible') {
+      hiddenSettingsDirty.current = true;
+      return refreshBoard();
+    }
+    // No board read for known empty membership; discovery starts the new explicit scope.
+    const board = desired.current || !vmRef.current || flights.current.has(null)
+      ? refreshBoard() : Promise.resolve();
+    void fetchSettings(true);
+    return board;
+  }, [fetchSettings, refreshBoard]);
 
-  // mountRef 守卫卸载后的 setState（fetch 链异步 resolve 可能晚于 unmount）。
+  useEventDrivenRefresh(() => { void refreshBoard(); }, [subscribeRemoteTaskUpdates]);
+  useEventDrivenRefresh(() => { void refreshConnection(); }, [subscribeRemoteSourceSettingsUpdates]);
   useEffect(() => {
     mountRef.current = true;
-    return () => { mountRef.current = false; };
-  }, []);
+    const initialize = () => {
+      if (document.visibilityState !== 'visible') {
+        const previous = vmRef.current;
+        if (previous?.connected && !previous.authInvalidated && previous.workspaces.length && hiddenBoardDemand.current === 'none') hiddenBoardDemand.current = 'sample';
+        return;
+      }
+      if (hiddenSettingsDirty.current) {
+        hiddenSettingsDirty.current = false;
+        hiddenBoardDemand.current = 'none';
+        void refreshConnection();
+        return;
+      }
+      if (settingsGeneration.current === 0) void fetchSettings();
+      if (hiddenBoardDemand.current !== 'none' || !vmRef.current) {
+        const invalidate = hiddenBoardDemand.current === 'invalidate';
+        hiddenBoardDemand.current = 'none';
+        void refreshBoard(invalidate);
+      }
+    };
+    initialize();
+    document.addEventListener('visibilitychange', initialize);
+    return () => { mountRef.current = false; document.removeEventListener('visibilitychange', initialize); };
+  }, [refreshBoard, fetchSettings, refreshConnection]);
 
-  // 两个事件通道只同步投递失效信号；refreshAll 与手动/轮询入口共享唯一的 in-flight/pending。
-  // 不把刷新 Promise 交给订阅 hook，否则它会为同一慢读再排一次尾随刷新。
-  useEventDrivenRefresh(
-    () => { void refreshAll(); },
-    [subscribeRemoteTaskUpdates, subscribeRemoteSourceSettingsUpdates],
-  );
-  // 初始化不是失效信号；StrictMode 重放挂载时复用在途首读，不排入尾随队列。
-  useEffect(() => {
-    if (!vmRef.current && !refreshInFlightRef.current) void refreshAll();
-  }, [refreshAll]);
-
-  const connected = vm?.connected ?? false;
+  const connected = vm?.connected ?? settingsVm?.connected ?? false;
   // PAT 失效（M5-dg）：重登录态判据——整表替换快照、隐藏工具条、渲染重连入口。
   const authInvalidated = vm?.authInvalidated ?? false;
-  const workspaces = vm?.workspaces ?? [];
+  const workspaces = vm?.workspaces ?? settingsVm?.workspaces ?? [];
   const hasWorkspaces = workspaces.length > 0;
 
   // 成员资格由后端限频校准；即便空间为空也发需求信号，变更由设置事件回流。
@@ -276,7 +377,7 @@ export function RemoteTaskManagementPage({
       if (now - lastWake < BOARD_WAKE_COALESCE_MS) return;
       lastWake = now;
       void requestMulticaWorkspaceSync().catch(() => { /* best effort; retry on next tick */ });
-      if (!initial && vmRef.current?.workspaces.length) void refreshAll('poll-board');
+      if (!initial && vmRef.current?.workspaces.length) void refreshBoard(false);
     };
     requestVisibleData(true); // mount/连接事件已读板，不能再拉一次。
     const wake = () => requestVisibleData(false);
@@ -288,7 +389,7 @@ export function RemoteTaskManagementPage({
       window.removeEventListener('focus', wake);
       document.removeEventListener('visibilitychange', wake);
     };
-  }, [source, connected, authInvalidated, refreshAll]);
+  }, [source, connected, authInvalidated, refreshBoard]);
 
   // 来源指针来自服务端 VM（`desktop_remote_task_source`，如 "multica"）：vm 到达后同步到本地选择器
   // 镜像 state。注册表外的值不进选择器（保持 UI 闭集），prefill 绑定仍以 vm.source 为准。
@@ -306,16 +407,16 @@ export function RemoteTaskManagementPage({
     if (selectedWorkspaceId && workspaces.some((w) => w.id === selectedWorkspaceId)) {
       return selectedWorkspaceId;
     }
-    const lastActive = vm?.lastActiveWorkspaceId;
+    const lastActive = vm?.lastActiveWorkspaceId ?? settingsVm?.activeWorkspaceId;
     if (lastActive && workspaces.some((w) => w.id === lastActive)) {
       return lastActive;
     }
     return workspaces[0].id;
-  }, [workspaces, selectedWorkspaceId, vm?.lastActiveWorkspaceId]);
+  }, [workspaces, selectedWorkspaceId, vm?.lastActiveWorkspaceId, settingsVm?.activeWorkspaceId]);
 
   const workspaceBoard = vm?.boardsByWorkspace[effectiveWorkspaceId] ?? null;
   // 选定空间从未成功同步（本轮缺席且无上一轮快照）→ 同步降级态（提示 + 重试）。
-  const boardMissing = connected && hasWorkspaces && vm !== null && !workspaceBoard;
+  const boardMissing = connected && hasWorkspaces && !workspaceBoard;
   // 「状态同步暂不可用」跟随选定空间（设计 §7.3「板面保留上一轮」）：本轮保留快照的正是
   // 用户看着的板才提示；他空间保留不污染当前新鲜视图。切换空间即时重算（派生态）。
   const syncDegraded = retainedWorkspaceIds.has(effectiveWorkspaceId);
@@ -339,8 +440,16 @@ export function RemoteTaskManagementPage({
   }, [workspaceBoard, issueKindFilter, searchQuery, removedIds]);
   const activeWorkspaceName = workspaces.find((w) => w.id === effectiveWorkspaceId)?.name ?? '';
 
+  // Scope a user operation to its original binding and selection, including a return to the same ID.
+  function actionScope() {
+    const identity = binding.current;
+    const generation = selectionGeneration.current;
+    return () => mountRef.current && identity === binding.current && generation === selectionGeneration.current;
+  }
+
   async function handlePrepareRemoteTask(task: RemoteTaskVm) {
-    if (!task.workspaceId) return;
+    if (!task.workspaceId || syncDegraded) return;
+    const current = actionScope();
     setBusyKey(task.id);
     setError(null);
     try {
@@ -348,6 +457,7 @@ export function RemoteTaskManagementPage({
       // **不领取任务**（任务仍 queued）——只在发送时由 start_remote_conversation_run claim+start。
       // 删 chip 只清本地绑定、不触碰服务端，故此处不持有任何 lease。
       const detail = await getRemoteTaskRequirement(task.id, task.workspaceId);
+      if (!current()) return;
       const requirement = detail.requirement ?? detail.title ?? '';
       // 绑定记 source + remoteTaskId + workspaceId（决策 a/c）：source 是通用层路由键，
       // 本地工作区延迟到执行时由 composer 下拉选，不再随绑定钉死。
@@ -363,9 +473,9 @@ export function RemoteTaskManagementPage({
       // 落 conversation-home：composer 已预填正文 + 远程绑定；本地工作区由 App 预选最近活跃，用户可改（决策 c/d）。
       onPrepareRemoteTask();
     } catch (err) {
-      setError(displayAppError(t, err));
+      if (current()) setError(displayAppError(t, err));
     } finally {
-      setBusyKey(null);
+      if (current()) setBusyKey(null);
     }
   }
 
@@ -373,16 +483,17 @@ export function RemoteTaskManagementPage({
   // 新任务按 id 天然去重，不做本地注入）。非 202/网络错误按错误码原样回显（可重试）；
   // 400 的业务 message 已由后端透传进错误 params。目标 = 卡内最新带本地链接的终态 task。
   async function handleRerun(task: RemoteTaskVm) {
-    if (readOnly) return;
+    if (readOnly || syncDegraded) return;
+    const current = actionScope();
     setBusyKey(task.id);
     setError(null);
     try {
       await rerunRemoteTask(task.id);
-      await refreshAll();
+      if (current()) await refreshBoard();
     } catch (err) {
-      setError(displayAppError(t, err));
+      if (current()) setError(displayAppError(t, err));
     } finally {
-      setBusyKey(null);
+      if (current()) setBusyKey(null);
     }
   }
 
@@ -392,39 +503,42 @@ export function RemoteTaskManagementPage({
   // - 含 active task 卡（含 active+终态混合卡）：仅当前视图隐藏（刷新恢复）——本地终态
   //   历史保留（回看/徽标不丢），卡随 active 行每次从服务端/内存重建，视图过滤即全部语义。
   async function handleRemoveCard(card: RemoteIssueVm) {
-    if (readOnly) return;
+    if (readOnly || syncDegraded) return;
+    const current = actionScope();
     if (hasActiveTask(card)) {
-      markRemovedFromView(effectiveWorkspaceId, card.issueId);
+      if (current()) markRemovedFromView(effectiveWorkspaceId, card.issueId);
       return;
     }
     setBusyKey(card.issueId);
     setError(null);
     try {
       for (const task of card.tasks) {
+        if (!current()) return;
         await removeRemoteCompletedTask(task.id);
       }
-      markRemovedFromView(effectiveWorkspaceId, card.issueId);
+      if (current()) markRemovedFromView(effectiveWorkspaceId, card.issueId);
     } catch (err) {
-      setError(displayAppError(t, err));
+      if (current()) setError(displayAppError(t, err));
     } finally {
-      setBusyKey(null);
+      if (current()) setBusyKey(null);
     }
   }
 
   // 直接任务移出（原语义）：终态行真删除本地历史；active 行纯视图过滤。
   async function handleRemoveDirectTask(task: RemoteTaskVm) {
-    if (readOnly) return;
+    if (readOnly || syncDegraded) return;
+    const current = actionScope();
     const terminal = task.status === 'completed' || task.status === 'failed';
     if (terminal) {
       setBusyKey(task.id);
       setError(null);
       try {
         await removeRemoteCompletedTask(task.id);
-        markRemovedFromView(effectiveWorkspaceId, task.id);
+        if (current()) markRemovedFromView(effectiveWorkspaceId, task.id);
       } catch (err) {
-        setError(displayAppError(t, err));
+        if (current()) setError(displayAppError(t, err));
       } finally {
-        setBusyKey(null);
+        if (current()) setBusyKey(null);
       }
       return;
     }
@@ -443,13 +557,23 @@ export function RemoteTaskManagementPage({
   }
 
   async function handleWorkspaceChange(id: string) {
+    if (desired.current === id) return;
+    const generation = ++selectionGeneration.current;
+    setBoardError(null);
+    setBusyKey(null);
+    desired.current = id;
     setSelectedWorkspaceId(id);
+    setLoading(true);
+    setError(null);
+    if (vmRef.current?.boardsByWorkspace[id]) setRetainedWorkspaceIds(prev => new Set([...prev, id]));
+    void refreshBoard();
     if (readOnly) return;
     // 持久化活跃工作空间（best-effort；本地已即时切换，失败只回显错误，不回滚选择）。
-    // 工作空间切换不再额外请求：board 已含全部 workspace，选定空间只做投影（设计 §7.3）。
+    // 选择写入与新空间读取独立，不等待持久化。
     try {
       await setActiveMulticaWorkspace(id);
     } catch (err) {
+      if (selectionGeneration.current !== generation || !mountRef.current) return;
       setError(displayAppError(t, err));
     }
   }
@@ -496,7 +620,7 @@ export function RemoteTaskManagementPage({
           className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border/60 bg-background/60 px-5 py-2.5 backdrop-blur xl:px-6"
         >
           <div className="flex flex-wrap items-center gap-2">
-            {/* 工作空间 Popover picker：board 已含全部 workspace，切换只做投影（无额外请求）。
+            {/* 工作空间 Popover picker：选择立即切换，仅读取选定空间。
                 绑定列表 ≡ multica 成员资格列表（自动镜像），无本地添加/移除入口。 */}
             {hasWorkspaces && (
               <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
@@ -621,16 +745,16 @@ export function RemoteTaskManagementPage({
           裁剪在 padding box 顶边，容器 pt 会让卡片从列头上方穿出。顶部留白由吸顶 header
           自带 pt 承担；下列非看板状态容器各自补回等量留白（pt-13/xl:pt-14 = 旧 pt + py-8）。 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5 xl:px-6 xl:pb-6">
-        {source !== 'multica' ? null : loading && !vm ? (
+        {source !== 'multica' ? null : loading && (!vm || boardMissing) ? (
           <div className="flex items-center justify-center pt-13 pb-8 xl:pt-14">
             <Loader2 className="size-4 animate-spin text-muted-foreground" />
           </div>
-        ) : vm === null && error ? (
+        ) : vm === null && boardError ? (
           /* 冷启动即失败（设计 §3.5-4）：不出半成品看板，显示错误 + 重试入口。 */
           <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <WifiOff className="size-5 text-muted-foreground" />
             <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.syncUnavailable')}</p>
-            <p className="max-w-[420px] text-xs text-muted-foreground">{error}</p>
+            <p className="max-w-[420px] text-xs text-muted-foreground">{boardError}</p>
             <Button size="sm" variant="outline" disabled={refreshing} onClick={handleManualRefresh}>
               <RotateCw className={cn('mr-1.5 size-3.5', refreshing && 'animate-spin')} />
               {t('common.retry')}
@@ -717,7 +841,7 @@ export function RemoteTaskManagementPage({
           />
         )}
 
-        {error && vm !== null && <p className="px-1 pt-2 text-xs text-destructive">{error}</p>}
+        {(error || (vm && boardError)) && <p className="px-1 pt-2 text-xs text-destructive">{error || boardError}</p>}
       </div>
 
       {/* 连接确认弹窗（纯确认 + 连接中取消）与地址设置弹窗（只保存）互斥单飞行 */}
@@ -726,7 +850,7 @@ export function RemoteTaskManagementPage({
         onOpenChange={(open) => { if (!open) setConnectionDialog(null); }}
         settingsVm={settingsVm}
         sourceLabel={sourceLabel}
-        onConnected={refreshAll}
+        onConnected={refreshConnection}
       />
       <MulticaConnectionSettingsDialog
         open={connectionDialog === 'settings'}

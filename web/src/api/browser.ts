@@ -3236,6 +3236,7 @@ export const browserApi: RuntimeApi = {
   },
   getMulticaSettings() {
     return Promise.resolve({
+      bindingGeneration: 0,
       enabled: false,
       toggleLocked: false,
       multicaBaseUrl: browserMulticaAddressOverride?.baseUrl ?? null,
@@ -3281,8 +3282,9 @@ export const browserApi: RuntimeApi = {
   requestMulticaWorkspaceSync() {
     return Promise.resolve();
   },
-  getRemoteIssueBoard() {
+  getRemoteIssueBoard(_workspaceId) {
     return Promise.resolve({
+      bindingGeneration: 0,
       source: 'multica',
       workspaces: [],
       boardsByWorkspace: {},
@@ -3338,9 +3340,6 @@ export const browserApi: RuntimeApi = {
   },
   cancelRemoteSkillPull() {
     return Promise.resolve();
-  },
-  async subscribeSkillPullProgress(_listener) {
-    return () => {};
   },
   getUpdateStatus() {
     return Promise.resolve(browserPreviewState.getUpdateStatus());

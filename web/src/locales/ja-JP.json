@@ -1162,6 +1162,7 @@
       "stale-package": "ダウンロード済みのパッケージは現在のバージョンより新しくありません。"
     },
     "multica": {
+      "skill-pull-busy": "別の SKILL 同期が進行中です。完了後にもう一度お試しください。",
       "attachment-stage-failed": "タスクの添付ファイルのダウンロードに失敗しました: {{message}}",
       "auth-failed": "Multica 認証が失敗しました: {{message}}",
       "claim-conflict": "このタスクは、別の Daemon がすでに受け取っています。",
@@ -3404,6 +3405,7 @@
         "cancelled": "取り消し"
       },
       "directTasks": "直接タスク",
+      "staleBoard": "現在同期できません。最後に同期したボードを表示しています。",
       "syncUnavailable": "状態の同期は現在利用できません",
       "authInvalidated": {
         "title": "サインインの有効期限が切れました",

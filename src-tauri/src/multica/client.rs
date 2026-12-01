@@ -1304,10 +1304,7 @@ impl MulticaClient {
         self.with_network_retry("list_pending", || async {
             let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/pending");
             let resp = self.send(Method::GET, &path, None, None).await?;
-            let parsed = resp
-                .json::<TasksListResponse>()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+            let parsed = complete_board_source::<TasksListResponse>(&path, resp).await?;
             Ok(match parsed {
                 TasksListResponse::Wrapped { tasks } => tasks,
                 TasksListResponse::Bare(v) => v,
@@ -1494,9 +1491,7 @@ impl MulticaClient {
                 Some(Duration::from_secs(LIVENESS_TIMEOUT_SECS)),
             )
             .await?;
-        resp.json::<Vec<TaskIssueStatus>>()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("decode {PATH} failed: {e}")))
+        complete_board_source(PATH, resp).await
     }
 
     /// `POST /api/daemon/tasks/{tid}/rerun` —— 重新执行终态任务（multica 任务重试改造）。
@@ -1910,7 +1905,23 @@ impl MulticaClient {
     }
 }
 
-/// 按状态码映射 multica 错误（开发设计第 5 章码表）。
+/// Both board endpoints return complete JSON on 200. A parseable 206 slice is not an empty queue
+/// or an authoritative batch omission and must not replace the last complete projection.
+async fn complete_board_source<T: DeserializeOwned>(
+    path: &str,
+    resp: Response,
+) -> Result<T, MulticaError> {
+    if resp.status() != StatusCode::OK {
+        return Err(MulticaError::NetworkFailed(format!(
+            "{path}: HTTP {}",
+            resp.status()
+        )));
+    }
+    resp.json()
+        .await
+        .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
+}
+
 /// 按状态码映射 multica 错误（开发设计第 5 章码表）。
 ///
 /// 401 与 403 分流（M5-dg）：401 = PAT 本身失效（过期/吊销）→ [`MulticaError::TokenInvalid`]

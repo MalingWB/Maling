@@ -1175,21 +1175,51 @@ mod tests {
         body: &str,
         before_reply: impl FnOnce(),
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (mut stream, _) =
+        capture_request(&listener, status, body, before_reply).await;
+    }
+
+    async fn capture_request(
+        listener: &tokio::net::TcpListener,
+        status: &str,
+        body: &str,
+        before_reply: impl FnOnce(),
+    ) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) =
             tokio::time::timeout(std::time::Duration::from_secs(8), listener.accept())
                 .await
                 .expect("loopback server did not receive request")
                 .unwrap();
-        let mut buf = [0; 4096];
-        assert!(stream.read(&mut buf).await.unwrap() > 0);
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            assert_ne!(stream.read_line(&mut header).await.unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut request_body = vec![0; length];
+        stream.read_exact(&mut request_body).await.unwrap();
         before_reply();
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
-        stream.write_all(response.as_bytes()).await.unwrap();
+        stream
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        (line, request_body)
     }
 
     async fn loopback_client() -> (tokio::net::TcpListener, super::MulticaClient) {
@@ -1224,6 +1254,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_board_scopes_pending_and_batch_and_only_publishes_complete_reads() {
+        use crate::state::{DesktopContext, DesktopState};
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(super::WorkspaceSync::default());
+        app.manage(crate::multica::shared_state());
+        let root = tempfile::tempdir().unwrap();
+        let mut config = gold_band::config::RuntimeConfig::default();
+        let (listener, _) = loopback_client().await;
+        config.desktop_multica_base_url =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.desktop_multica_pat = Some("test".into());
+        config.desktop_multica_workspaces = ["ws-a", "ws-b"]
+            .iter()
+            .map(|id| super::RemoteWorkspaceRef {
+                id: (*id).into(),
+                name: (*id).into(),
+                slug: (*id).into(),
+                provider: "provider".into(),
+            })
+            .collect();
+        app.manage(DesktopState::new(DesktopContext {
+            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
+            config,
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        }));
+        let read = |id: Option<&str>| {
+            crate::multica::commands::get_remote_issue_board(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                id.map(str::to_owned),
+            )
+        };
+        let board = read(None).await.unwrap();
+        assert_eq!(board.workspaces.len(), 2);
+        assert!(
+            board.boards_by_workspace.is_empty(),
+            "missing runtime cannot establish an empty pending queue"
+        );
+        {
+            let shared = app.state::<super::SharedMulticaState>();
+            let mut guard = shared.lock().unwrap();
+            guard.set_runtime_id("ws-a", "runtime-a");
+            guard.set_runtime_id("ws-b", "runtime-b");
+        }
+        let unknown =
+            tokio::time::timeout(std::time::Duration::from_secs(1), read(Some("unbound")))
+                .await
+                .expect("explicit unbound ID must not wait for any runtime")
+                .unwrap();
+        assert_eq!(unknown.workspaces.len(), 2);
+        assert!(unknown.boards_by_workspace.is_empty());
+
+        let server = async {
+            let (pending, _) = capture_request(
+                &listener,
+                "200 OK",
+                r#"[{"id":"b-issue-task","issue_id":"b-issue"},{"id":"b-direct"}]"#,
+                || {},
+            )
+            .await;
+            assert!(pending.starts_with("GET /api/daemon/runtimes/runtime-b/tasks/pending "));
+            let (batch, body) = capture_request(&listener, "200 OK", "[]", || {}).await;
+            assert!(batch.starts_with("POST /api/daemon/tasks/batch-status "));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"task_ids": ["b-issue-task"]})
+            );
+        };
+        let (board, _) = tokio::join!(read(Some("ws-b")), server);
+        let boards = board.unwrap().boards_by_workspace;
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards["ws-b"].direct_tasks[0].id, "b-direct");
+        assert!(
+            boards["ws-b"].issues.is_empty(),
+            "valid batch omission is authoritative"
+        );
+
+        let (empty, request) = tokio::join!(
+            read(None),
+            capture_request(&listener, "200 OK", "[]", || {})
+        );
+        assert!(
+            request
+                .0
+                .starts_with("GET /api/daemon/runtimes/runtime-a/tasks/pending ")
+        );
+        let boards = empty.unwrap().boards_by_workspace;
+        assert!(
+            boards["ws-a"].sync_complete
+                && boards["ws-a"].issues.is_empty()
+                && boards["ws-a"].direct_tasks.is_empty()
+        );
+        let partial_batch = async {
+            capture_request(
+                &listener,
+                "200 OK",
+                r#"[{"id":"b-issue-task","issue_id":"b-issue"}]"#,
+                || {},
+            )
+            .await;
+            capture_request(&listener, "206 Partial Content", "[]", || {}).await;
+        };
+        let (partial, _) = tokio::join!(read(Some("ws-b")), partial_batch);
+        assert!(
+            partial.unwrap().boards_by_workspace.is_empty(),
+            "partial batch cannot publish a board"
+        );
+        let (failed, _) = tokio::join!(
+            read(Some("ws-b")),
+            capture_request(&listener, "401 Unauthorized", "{}", || {})
+        );
+        let failed = failed.unwrap();
+        assert!(failed.boards_by_workspace.is_empty());
+        assert!(failed.auth_invalidated);
+    }
+
+    #[tokio::test]
     async fn multica_auth_scope_late_board_401_ignores_replacement_connection() {
         use crate::state::{DesktopContext, DesktopState};
         use tauri::Manager;
@@ -1255,6 +1405,7 @@ mod tests {
             app.handle().clone(),
             app.state(),
             app.state(),
+            None,
         );
         let server = reply_after_request(listener, "401 Unauthorized", "{}", || {
             *sync.binding().unwrap() += 1;

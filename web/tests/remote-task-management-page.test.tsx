@@ -224,6 +224,7 @@ function boardOf(issues: RemoteIssueVm[], directTasks: RemoteTaskVm[] = []): Rem
 function baseVm(overrides: Partial<RemoteIssueBoardVm> = {}): RemoteIssueBoardVm {
   return {
     source: 'multica',
+    bindingGeneration: 0,
     connected: true,
     workspaces: [],
     boardsByWorkspace: {},
@@ -235,6 +236,7 @@ function baseVm(overrides: Partial<RemoteIssueBoardVm> = {}): RemoteIssueBoardVm
 
 function baseSettings(overrides: Record<string, unknown> = {}) {
   return {
+    bindingGeneration: 0,
     enabled: true,
     toggleLocked: false,
     multicaBaseUrl: 'https://m.example',
@@ -479,7 +481,7 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(container.textContent).not.toContain('Card B');
   });
 
-  it('switches the projected workspace via the popover picker (persists active, no extra fetch)', async () => {
+  it('switches the workspace via the popover picker and reads its board without unrelated requests', async () => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004, ws005],
       lastActiveWorkspaceId: 'ws-004',
@@ -500,8 +502,8 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(setActiveMulticaWorkspace).toHaveBeenCalledWith('ws-005');
     expect(container.textContent).toContain('Card B');
     expect(container.textContent).not.toContain('Card A');
-    // 工作空间切换只做投影：board 已含全部 workspace，不产生额外请求（设计 §7.3）。
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null], [ws005.id]]);
+    expect(getMulticaSettings).toHaveBeenCalledTimes(1);
   });
 
   // 强镜像：工作空间 picker 只有切换行为（无行内移除按钮）——移除在 multica 平台操作，
@@ -749,6 +751,145 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(getMulticaSettings).toHaveBeenCalledTimes(1);
   });
 
+  it('does not wait for unrelated settings, previous workspace, or preference persistence on switch', async () => {
+    vi.useFakeTimers();
+    const scope = { workspaces: [ws004, ws005], lastActiveWorkspaceId: ws004.id };
+    const first = baseVm({ ...scope, boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title: 'Card A' })]) } });
+    const second = baseVm({ ...scope, boardsByWorkspace: { [ws005.id]: boardOf([issueCard({ title: 'Card B' })]) } });
+    let finishOld!: (vm: RemoteIssueBoardVm) => void;
+    let finishNew!: (vm: RemoteIssueBoardVm) => void;
+    getRemoteIssueBoard.mockResolvedValueOnce(first)
+      .mockReturnValueOnce(new Promise(resolve => { finishOld = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNew = resolve; })).mockResolvedValue(second);
+    getMulticaSettings.mockReturnValueOnce(new Promise(() => {}));
+    setActiveMulticaWorkspace.mockReturnValueOnce(new Promise(() => {}));
+    const { container } = await renderPage();
+    await advance(10_000);
+    expect(getRemoteIssueBoard).toHaveBeenLastCalledWith(ws004.id);
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="ws-pick-ws-005"]')!.click(); });
+    expect(getRemoteIssueBoard).toHaveBeenLastCalledWith(ws005.id);
+    expect(container.textContent).not.toContain('Card A');
+    expect(container.textContent).not.toContain('remote.taskManagement.syncUnavailable');
+    await act(async () => { finishNew(second); finishOld(first); });
+    expect(container.textContent).toContain('Card B');
+    await advance(10_000);
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null], [ws004.id], [ws005.id], [ws005.id]]);
+    expect(getMulticaSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers the independent workspace picker before the default board completes', async () => {
+    const scope = { workspaces: [ws004, ws005], lastActiveWorkspaceId: ws004.id };
+    getMulticaSettings.mockResolvedValue(baseSettings({ ...scope, bindingGeneration: 0 }));
+    let finish!: (vm: RemoteIssueBoardVm) => void;
+    getRemoteIssueBoard.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue(baseVm({ ...scope, boardsByWorkspace: { [ws005.id]: boardOf([issueCard({ title: 'Picked B' })]) } }));
+    const { container } = await renderPage();
+    const pick = container.querySelector<HTMLButtonElement>('[data-testid="ws-pick-ws-005"]');
+    expect(pick).not.toBeNull();
+    await act(async () => { pick!.click(); });
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null], [ws005.id]]);
+    await act(async () => { finish(baseVm(scope)); });
+    expect(container.textContent).toContain('Picked B');
+  });
+
+  it('replays one hidden membership change even without a previously visible board', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    getRemoteIssueBoard.mockResolvedValueOnce(baseVm()).mockResolvedValue(populated);
+    const { container } = await renderPage();
+    getMulticaSettings.mockResolvedValue(baseSettings({ workspaces: [ws004] }));
+    visibility.mockReturnValue('hidden');
+    await act(async () => { subscribeRemoteSourceSettingsUpdates.mock.calls[0][0](); });
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-testid="board"]')).not.toBeNull();
+  });
+
+  it('does not consume a hidden membership invalidation with an old pending empty read', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    let oldEmpty!: (vm: RemoteIssueBoardVm) => void;
+    getRemoteIssueBoard.mockReturnValueOnce(new Promise(resolve => { oldEmpty = resolve; })).mockResolvedValue(populated);
+    getMulticaSettings.mockResolvedValueOnce(baseSettings()).mockResolvedValue(baseSettings({ workspaces: [ws004] }));
+    const { container } = await renderPage();
+    visibility.mockReturnValue('hidden');
+    await act(async () => { subscribeRemoteSourceSettingsUpdates.mock.calls[0][0](); });
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await act(async () => { oldEmpty(baseVm()); });
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null], [ws004.id]]);
+    expect(container.querySelector('[data-testid="board"]')).not.toBeNull();
+  });
+
+  it('evicts a removed membership and its actions while its same-binding board read is still pending', async () => {
+    let finishA!: (vm: RemoteIssueBoardVm) => void;
+    let finishB!: (vm: RemoteIssueBoardVm) => void;
+    const a = baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([], [task({ title: 'Removed A' })]) } });
+    const b = baseVm({ workspaces: [ws005], boardsByWorkspace: { [ws005.id]: boardOf([issueCard({ title: 'Authorized B' })]) } });
+    getMulticaSettings.mockResolvedValueOnce(baseSettings({ workspaces: [ws004] })).mockResolvedValue(baseSettings({ workspaces: [ws005] }));
+    getRemoteIssueBoard.mockResolvedValueOnce(a).mockReturnValueOnce(new Promise(resolve => { finishA = resolve; })).mockReturnValueOnce(new Promise(resolve => { finishB = resolve; }));
+    const { container } = await renderPage();
+    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
+    await act(async () => { subscribeRemoteSourceSettingsUpdates.mock.calls[0][0](); });
+    expect(container.querySelector('[data-testid="ws-pick-ws-005"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="ws-pick-ws-004"]')).toBeNull();
+    expect(container.textContent).not.toContain('Removed A');
+    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null], [ws004.id], [ws005.id]]);
+    await act(async () => { finishB(b); finishA(a); });
+    expect(container.textContent).toContain('Authorized B');
+    expect(container.textContent).not.toContain('Removed A');
+  });
+
+  it('retires previous cards and flights when lightweight settings report a new binding with the same workspace ID', async () => {
+    const card = (bindingGeneration: number, title: string) => baseVm({ bindingGeneration, workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title })]) } });
+    let finishOld!: (board: RemoteIssueBoardVm) => void;
+    let finishNew!: (board: RemoteIssueBoardVm) => void;
+    getMulticaSettings.mockResolvedValueOnce(baseSettings({ bindingGeneration: 1, workspaces: [ws004] }))
+      .mockResolvedValue(baseSettings({ bindingGeneration: 2, workspaces: [ws004], connectedAccount: { name: 'New owner' } }));
+    getRemoteIssueBoard.mockResolvedValueOnce(card(1, 'Previous account card'))
+      .mockReturnValueOnce(new Promise(resolve => { finishOld = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNew = resolve; }));
+    const { container } = await renderPage();
+    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
+    await act(async () => { subscribeRemoteSourceSettingsUpdates.mock.calls[0][0](); });
+    expect(container.textContent).not.toContain('Previous account card');
+    await act(async () => { finishOld(card(1, 'Late old card')); });
+    expect(container.textContent).not.toContain('Late old card');
+    await act(async () => { finishNew(card(2, 'Replacement card')); });
+    expect(container.textContent).toContain('Replacement card');
+  });
+
+  it('does not open a previous connection’s task when its delayed details arrive after a rebind', async () => {
+    let complete!: (value: RemoteTaskVm) => void;
+    getRemoteTaskRequirement.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    getMulticaSettings.mockResolvedValueOnce(baseSettings()).mockResolvedValue(baseSettings({ bindingGeneration: 1, workspaces: [ws004] }));
+    getRemoteIssueBoard.mockResolvedValueOnce(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([], [task()]) } }))
+      .mockResolvedValue({ ...populated, bindingGeneration: 1 });
+    const navigate = vi.fn();
+    const { container } = await renderPage(vi.fn(), navigate);
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')!.click(); });
+    await act(async () => { subscribeRemoteSourceSettingsUpdates.mock.calls[0][0](); });
+    await act(async () => { complete(task()); });
+    expect(navigate).not.toHaveBeenCalled();
+    expect(draftMocks.prefill).not.toHaveBeenCalled();
+  });
+
+  it('retains last complete pending cards through partial results and then accepts a successful empty board', async () => {
+    const vm = (board: RemoteWorkspaceBoardVm) => baseVm({workspaces: [ws004], boardsByWorkspace: { [ws004.id]: board } });
+    getRemoteIssueBoard.mockResolvedValueOnce(vm(boardOf([issueCard({ title: 'Last pending' })])))
+      .mockResolvedValueOnce(vm({ ...boardOf([]), syncComplete: false })).mockResolvedValueOnce(vm(boardOf([])));
+    const { container } = await renderPage();
+    const refresh = () => act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="common.refresh"]')!.click(); });
+    await refresh();
+    expect(container.textContent).toContain('Last pending');
+    expect(container.querySelector('[data-testid="remote-board-sync-degraded"]')).not.toBeNull();
+    await refresh();
+    expect(container.textContent).not.toContain('Last pending');
+    expect(container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeNull();
+    expect(container.querySelector('[data-testid="board"]')).not.toBeNull();
+  });
+
   it('refreshes immediately on focus and coalesces a burst and the adjacent timer tick', async () => {
     vi.useFakeTimers();
     getRemoteIssueBoard.mockResolvedValue(populated);
@@ -765,6 +906,7 @@ describe('RemoteTaskManagementPage (container)', () => {
   });
 
   it('coalesces manual and settings invalidation into one trailing read during a slow task event', async () => {
+    getMulticaSettings.mockResolvedValue(baseSettings({ workspaces: [ws004] }));
     getRemoteIssueBoard.mockResolvedValue(populated);
     const { container } = await renderPage();
     let finishRead!: (board: RemoteIssueBoardVm) => void;
@@ -781,6 +923,7 @@ describe('RemoteTaskManagementPage (container)', () => {
 
   it('shares an in-flight poll with focus and preserves a follow-up read for real changes', async () => {
     vi.useFakeTimers();
+    getMulticaSettings.mockResolvedValue(baseSettings({ workspaces: [ws004] }));
     getRemoteIssueBoard.mockResolvedValue(populated);
     await renderPage();
     let finishPoll!: (board: RemoteIssueBoardVm) => void;
@@ -798,10 +941,33 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(getMulticaSettings).toHaveBeenCalledTimes(2);
   });
 
+  it.each([false, true])('coalesces an old visible flight but preserves genuine hidden invalidation=%s', async (changed) => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    getRemoteIssueBoard.mockResolvedValue(populated);
+    await renderPage();
+    let finish!: (value: RemoteIssueBoardVm) => void;
+    getRemoteIssueBoard.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
+    visibility.mockReturnValue('hidden');
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      if (changed) {
+        subscribeRemoteTaskUpdates.mock.calls[0][0]();
+        subscribeRemoteTaskUpdates.mock.calls[0][0]();
+      }
+    });
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
+    await act(async () => { finish(populated); });
+    expect(getRemoteIssueBoard.mock.calls).toEqual(changed ? [[null], [ws004.id], [ws004.id]] : [[null], [ws004.id]]);
+  });
+
   it('requests discovery for an empty membership without polling the board; a settings event reveals the first workspace', async () => {
     vi.useFakeTimers();
     getRemoteIssueBoard.mockResolvedValue(baseVm());
     const { container } = await renderPage();
+    getMulticaSettings.mockResolvedValue(baseSettings({ workspaces: [ws004] }));
     await advance(10_000);
     await advance(2_000);
     await focus();
@@ -824,12 +990,35 @@ describe('RemoteTaskManagementPage (container)', () => {
     await advance(30_000);
     await focus();
     expect(mocks.requestMulticaWorkspaceSync).not.toHaveBeenCalled();
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
+    expect(getRemoteIssueBoard).not.toHaveBeenCalled();
     visibility.mockReturnValue('visible');
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
     await focus();
     expect(mocks.requestMulticaWorkspaceSync).toHaveBeenCalledTimes(1);
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null]]);
+    visibility.mockReturnValue('hidden');
+    await advance(20_000);
+    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await focus();
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null], [ws004.id]]);
+  });
+
+  it('refreshes the selected board after even a short hide without repeating the membership demand', async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    getRemoteIssueBoard.mockResolvedValue(populated);
+    await renderPage();
+    visibility.mockReturnValue('hidden');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await advance(50);
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await focus();
+    expect(getRemoteIssueBoard.mock.calls).toEqual([[null], [ws004.id]]);
+    expect(mocks.requestMulticaWorkspaceSync).toHaveBeenCalledTimes(1);
   });
 
   it.each([{ connected: false }, { authInvalidated: true }])('skips tick and focus when %j', async (state) => {

@@ -1165,6 +1165,7 @@
       "source-not-configured": "尚未配置任务来源，请先完成连接。"
     },
     "multica": {
+      "skill-pull-busy": "另一项 SKILL 同步正在进行，结束后可重试。",
       "attachment-stage-failed": "下载任务附件失败：{{message}}",
       "auth-failed": "Multica 鉴权失败：{{message}}",
       "claim-conflict": "该任务已被其他 Daemon 领取。",
@@ -3380,6 +3381,7 @@
         "loadMore": "加载更多（剩 {{count}}）"
       },
       "directTasks": "直接任务",
+      "staleBoard": "同步暂不可用，当前显示上次同步的看板。",
       "syncUnavailable": "状态同步暂不可用",
       "authInvalidated": {
         "title": "登录已失效",

@@ -1,4 +1,4 @@
-import type { AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AppearancePreference, AppBootstrapVm, AppExitRequestVm, AutoTemplate, ConversationAutoConfigVm, ConversationCreateInput, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSessionTreeVm, ConversationSidebarBootstrapVm, ConversationSidebarVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InterventionNavigateEventVm, ManagedAgentInput, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, MulticaWorkspaceRefVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullProgressVm, RemoteSkillPullReportVm, RemoteTaskVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AppearancePreference, AppBootstrapVm, AppExitRequestVm, AutoTemplate, ConversationAutoConfigVm, ConversationCreateInput, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSessionTreeVm, ConversationSidebarBootstrapVm, ConversationSidebarVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InterventionNavigateEventVm, ManagedAgentInput, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, MulticaWorkspaceRefVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, RemoteTaskVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
@@ -11,7 +11,6 @@ import {
   GIT_STATE_CHANGED_EVENT,
   GITHUB_OPERATION_UPDATED_EVENT,
   INTERVENTION_NAVIGATE_EVENT,
-  MULTICA_SKILL_PULL_PROGRESS_EVENT,
   MULTICA_UPSTREAM_PULL_PENDING_EVENT,
   MULTICA_UPSTREAM_PULL_SETTLED_EVENT,
   PERSONAL_ANALYTICS_UPDATED_EVENT,
@@ -28,7 +27,7 @@ import {
 } from '../lib/app-events';
 import { invokeCommand, isTauriRuntime, toRoundSelectionInput } from './shared';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc } from '@tauri-apps/api/core';
 
 // ── Metrics Settings ──
 
@@ -678,7 +677,7 @@ export const desktopApi: RuntimeApi = {
     return invokeCommand<MetricsSettingsVm>('save_metrics_settings', { enabled, metricsBaseUrl, apiKey });
   },
   getMulticaSettings() {
-    return invokeCommand<MulticaSettingsVm>('get_multica_settings');
+    return invokeCommand<MulticaSettingsVm & { bindingGeneration: number }>('get_multica_settings');
   },
   connectMultica() {
     return invokeCommand<MulticaSettingsVm>('connect_multica');
@@ -695,8 +694,8 @@ export const desktopApi: RuntimeApi = {
   requestMulticaWorkspaceSync() {
     return invokeCommand<void>('request_multica_workspace_sync');
   },
-  getRemoteIssueBoard() {
-    return invokeCommand<RemoteIssueBoardVm>('get_remote_issue_board');
+  getRemoteIssueBoard(workspaceId) {
+    return invokeCommand<RemoteIssueBoardVm>('get_remote_issue_board', { workspaceId });
   },
   getRemoteTaskRequirement(taskId: string, workspaceId: string) {
     return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId });
@@ -723,18 +722,12 @@ export const desktopApi: RuntimeApi = {
   getRemoteSkillDetail(workspaceId: string, skillId: string) {
     return invokeCommand<RemoteSkillDetailVm>('get_remote_skill_detail', { workspaceId, skillId });
   },
-  pullRemoteSkills(workspaceId: string, skillIds: string[]) {
-    return invokeCommand<RemoteSkillPullReportVm>('pull_remote_skills', { workspaceId, skillIds });
+  pullRemoteSkills(workspaceId, skillIds, notify) {
+    const events = new Channel<RemoteSkillPullEventVm>(notify);
+    return invokeCommand<RemoteSkillPullReportVm>('pull_remote_skills', { workspaceId, skillIds, events });
   },
-  cancelRemoteSkillPull() {
-    return invokeCommand<void>('cancel_remote_skill_pull', {});
-  },
-  async subscribeSkillPullProgress(listener) {
-    if (!isTauriRuntime()) return noopUnlisten;
-    const unlisten: UnlistenFn = await listen<RemoteSkillPullProgressVm>(MULTICA_SKILL_PULL_PROGRESS_EVENT, (event) => {
-      if (event.payload) listener(event.payload);
-    });
-    return () => unlisten();
+  cancelRemoteSkillPull(registration) {
+    return invokeCommand<void>('cancel_remote_skill_pull', { registration });
   },
   recordActivity() {
     return invokeCommand('record_activity');

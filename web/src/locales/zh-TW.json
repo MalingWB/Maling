@@ -1162,6 +1162,7 @@
       "stale-package": "已下載的更新套件不高於目前版本。"
     },
     "multica": {
+      "skill-pull-busy": "另一項 SKILL 同步正在進行，結束後可重試。",
       "attachment-stage-failed": "下載任務附件失敗：{{message}}",
       "auth-failed": "Multica 鑑權失敗：{{message}}",
       "claim-conflict": "該任務已被其他 Daemon 領取。",
@@ -3404,6 +3405,7 @@
         "cancelled": "已取消"
       },
       "directTasks": "直接任務",
+      "staleBoard": "暫時無法同步，目前顯示上次同步的看板。",
       "syncUnavailable": "狀態同步暫無法使用",
       "authInvalidated": {
         "title": "登入已失效",

@@ -78,7 +78,7 @@ import type {
   MulticaSettingsVm,
   RemoteSkillListItemVm,
   RemoteSkillDetailVm,
-  RemoteSkillPullProgressVm,
+  RemoteSkillPullEventVm,
   RemoteSkillPullReportVm,
   MulticaWorkspaceRefVm,
   MulticaUpstreamPullEventVm,
@@ -600,7 +600,7 @@ export interface RuntimeApi {
   updateNotificationAttention?(input: NotificationAttentionInput): Promise<void>;
   getMetricsSettings(): Promise<MetricsSettingsVm>;
   saveMetricsSettings(enabled: boolean, metricsBaseUrl: string | null, apiKey: string | null): Promise<MetricsSettingsVm>;
-  getMulticaSettings(): Promise<MulticaSettingsVm>;
+  getMulticaSettings(): Promise<MulticaSettingsVm & { bindingGeneration: number }>;
   connectMultica(): Promise<MulticaSettingsVm>;
   disconnectMultica(): Promise<MulticaSettingsVm>;
   /// 保存连接地址覆盖（双 null = 清除覆盖回落渠道默认）；返回新 VM。
@@ -611,7 +611,7 @@ export interface RuntimeApi {
   requestMulticaWorkspaceSync(): Promise<void>;
   /// 远程任务看板（issue 锚）：三源 task 合并 + 一次 batch-status 现取 issue 状态 + 纯函数聚合。
   /// 某 workspace 本轮同步失败时从 boardsByWorkspace 缺席——前端沿用上一轮成功快照。
-  getRemoteIssueBoard(): Promise<RemoteIssueBoardVm>;
+  getRemoteIssueBoard(workspaceId: string | null): Promise<RemoteIssueBoardVm>;
   /// claim-at-send 的只读取：点击 queued 任务时拉取需求正文（pending 列表只有 thread_name，正文仅任务详情里有）。
   /// **不改动服务端任务状态**（任务仍 queued）；本地仅据此预填 composer + 绑定 chip。
   getRemoteTaskRequirement(taskId: string, workspaceId: string): Promise<RemoteTaskVm>;
@@ -631,12 +631,8 @@ export interface RuntimeApi {
   /// 远程 skill 预览详情（SKILL.md 正文，已剥离 frontmatter；点击列表卡片时按需拉取）。
   getRemoteSkillDetail(workspaceId: string, skillId: string): Promise<RemoteSkillDetailVm>;
   /// 拉取选中项落全局库；返回逐项结果（created/overwritten/skipped/failed + 结构化错误码）。
-  /// 逐项完成时经 subscribeSkillPullProgress 增量上报；批次可经 cancelRemoteSkillPull 中止。
-  pullRemoteSkills(workspaceId: string, skillIds: string[]): Promise<RemoteSkillPullReportVm>;
-  /// 取消进行中的批量同步（同步弹窗「取消同步」）；无进行中批次时幂等 no-op。
-  cancelRemoteSkillPull(): Promise<void>;
-  /// 订阅逐项同步进度（批次收尾后不再发事件）；无进度通道的运行时静默降级为 no-op。
-  subscribeSkillPullProgress?(listener: (progress: RemoteSkillPullProgressVm) => void): Promise<() => void>;
+  pullRemoteSkills(workspaceId: string, skillIds: string[], notify: (event: RemoteSkillPullEventVm) => void): Promise<RemoteSkillPullReportVm>;
+  cancelRemoteSkillPull(registration: number): Promise<void>;
   recordActivity(): Promise<void>;
   reportFrontendError(input: FrontendErrorReportInput): Promise<void>;
   getUpdateStatus(): Promise<UpdateStatusVm>;
