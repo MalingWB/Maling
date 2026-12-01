@@ -28,8 +28,6 @@ pub struct MulticaSettingsVm {
     pub daemon_id_set: bool,
     pub workspaces: Vec<RemoteWorkspaceRef>,
     pub active_workspace_id: Option<String>,
-    /// 添加 workspace 时的默认 provider 预选（claude-acp）。
-    pub default_provider: String,
     /// 视为已连接：PAT 存在即乐观认为有效；实际失效时操作报 auth-failed 引导重连。
     pub connected: bool,
     /// 已连接 multica 账号身份（`/api/me`）；仅 UI 展示，让用户核对连了哪个账号。非凭证。
@@ -131,7 +129,6 @@ pub fn multica_settings(config: &RuntimeConfig) -> MulticaSettingsVm {
         daemon_id_set: get_daemon_id(config).is_some(),
         workspaces: config.desktop_multica_workspaces.clone(),
         active_workspace_id: config.desktop_multica_active_workspace_id.clone(),
-        default_provider: config.desktop_multica_default_provider.clone(),
         connected: pat_set,
         connected_account: config.desktop_multica_account.clone(),
         address_override_set: config.desktop_multica_base_url.is_some(),
@@ -158,7 +155,8 @@ pub fn ensure_daemon_id(settings: &mut SettingsConfig) -> bool {
 ///
 /// 仅清绑定，**保留** PAT / 账号身份 / daemon_id。换号重连专用：旧账号 PAT 发现的 `workspace_id`
 /// 对新账号无意义（且新账号可能根本不是其成员），换号即作废；但 PAT / 账号身份紧接着由新登录覆写，
-/// daemon_id 是本机持久标识，均不在此清。运行期 register 缓存（`MulticaRuntimeState::runtime_ids`，
+/// daemon_id 是本机持久标识，均不在此清。重连后由成员资格自动镜像按新账号成员列表重建绑定。
+/// 运行期 register 缓存（`MulticaRuntimeState::runtime_ids`，
 /// workspace→runtime_id）由命令层另行清。
 pub fn clear_multica_workspace_bindings(settings: &mut SettingsConfig) {
     settings.desktop_multica_workspaces = None;
@@ -195,7 +193,7 @@ pub fn multica_account_changed(
 /// workspace 绑定与 active workspace——它们的 `workspace_id` 都由当前账号 PAT 发现、仅在登录态下有效，
 /// 断开/换号后残留即脏数据，故与登录态同生共灭（杜绝「断开后设置页仍展示上个账号绑定的工作空间」，
 /// 与左侧远程任务列表 `connected=false` 空态对齐）。**保留** daemon_id（本机持久标识，换账号/重连不变）；
-/// 断开后回到干净入口，重连同账号需重新绑定 workspace。State 侧任务/会话索引（`task_conversations`/
+/// 断开后回到干净入口，重连后由成员资格自动镜像按成员列表重建绑定。State 侧任务/会话索引（`task_conversations`/
 /// `completed_tasks`）由命令层在断开时另行调 [`clear_multica_state_indices`] 清（同样账号作用域，换号/断开须一并作废）。
 /// 运行期 register 缓存由命令层另行清 `MulticaRuntimeState`。
 pub fn clear_multica_session(settings: &mut SettingsConfig) {
@@ -284,7 +282,6 @@ mod tests {
         );
         assert!(!vm.pat_set);
         assert!(!vm.connected);
-        assert_eq!(vm.default_provider, "claude-acp");
         // VM 结构体本身无明文 PAT 字段（编译期保证永不回显）。
     }
 
@@ -307,7 +304,7 @@ mod tests {
         let mut settings = gold_band::config::SettingsConfig::default();
         settings.desktop_multica_pat = Some("secret-token".into());
         ensure_daemon_id(&mut settings);
-        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1", "claude-acp")]);
+        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1")]);
         settings.desktop_multica_active_workspace_id = Some("ws-1".into());
         settings.desktop_multica_account = Some(gold_band::config::MulticaAccountRef {
             name: Some("Demo".into()),
@@ -433,7 +430,7 @@ mod tests {
             name: Some("Demo".into()),
             email: Some("demo@maling.local".into()),
         });
-        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1", "claude-acp")]);
+        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1")]);
         settings.desktop_multica_active_workspace_id = Some("ws-1".into());
 
         clear_multica_workspace_bindings(&mut settings);
@@ -489,32 +486,28 @@ mod tests {
         assert!(!multica_account_changed(None, None));
     }
 
-    fn multica_ref(id: &str, provider: &str) -> RemoteWorkspaceRef {
+    fn multica_ref(id: &str) -> RemoteWorkspaceRef {
         RemoteWorkspaceRef {
             id: id.into(),
             name: format!("ws {id}"),
             slug: id.into(),
-            provider: provider.into(),
+            provider: "claude-acp".into(),
         }
     }
 
     #[test]
     fn multica_settings_exposes_bound_workspaces_and_active() {
-        // add_multica_workspace 落绑后，VM 应回显 workspaces 列表 + activeWorkspaceId（M5-c 设置页契约）。
+        // 绑定落盘后，VM 应回显 workspaces 列表 + activeWorkspaceId（M5-c 设置页契约）。
         let mut config = RuntimeConfig::default();
-        config
-            .desktop_multica_workspaces
-            .push(multica_ref("ws-1", "claude-acp"));
-        config
-            .desktop_multica_workspaces
-            .push(multica_ref("ws-2", "claude-acp"));
+        config.desktop_multica_workspaces.push(multica_ref("ws-1"));
+        config.desktop_multica_workspaces.push(multica_ref("ws-2"));
         config.desktop_multica_active_workspace_id = Some("ws-2".into());
         let vm = multica_settings(&config);
         assert_eq!(vm.workspaces.len(), 2);
         assert_eq!(vm.workspaces[0].id, "ws-1");
         assert_eq!(vm.workspaces[1].id, "ws-2");
         assert_eq!(vm.active_workspace_id.as_deref(), Some("ws-2"));
-        // slug=id 兜底（add_multica_workspace 路径，server list_workspaces 不含 slug）。
+        // slug=id 兜底（成员镜像路径，server list_workspaces 不含 slug）。
         assert_eq!(vm.workspaces[0].slug, "ws-1");
     }
 

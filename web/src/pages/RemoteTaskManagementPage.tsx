@@ -1,7 +1,7 @@
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ExternalLink, Folders, Globe, ListFilter, Loader2, Plus, RotateCw, Search, Settings, Trash2, User, Wifi, WifiOff } from 'lucide-react';
+import { ChevronDown, ExternalLink, Folders, Globe, ListFilter, Loader2, RotateCw, Search, Settings, User, Wifi, WifiOff } from 'lucide-react';
 import {
   Select,
   SelectContent,
@@ -9,24 +9,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Page, PageHeader } from '@/components/PageScaffold';
 import { RemoteTaskBoard, hasActiveTask } from '@/components/conversation/RemoteTaskBoard';
-import { MulticaAddWorkspaceDialog } from '@/components/conversation/MulticaAddWorkspaceDialog';
 import { MulticaConnectDialog } from '@/components/conversation/MulticaConnectDialog';
 import { MulticaConnectionSettingsDialog } from '@/components/conversation/MulticaConnectionSettingsDialog';
 import { cn } from '@/lib/utils';
@@ -38,7 +26,6 @@ import {
   getRemoteIssueBoard,
   getRemoteTaskRequirement,
   openExternalUrl,
-  removeMulticaWorkspace,
   removeRemoteCompletedTask,
   rerunRemoteTask,
   setActiveMulticaWorkspace,
@@ -48,7 +35,6 @@ import {
 import { displayAppError } from '@/i18n';
 import type {
   MulticaSettingsVm,
-  MulticaWorkspaceRefVm,
   RemoteIssueBoardVm,
   RemoteIssueVm,
   RemoteTaskVm,
@@ -171,9 +157,7 @@ export function RemoteTaskManagementPage({
   // 瞬时 UI 状态（useState），不持久化（ui-interaction §7：不记忆临时业务输入）。
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('');
-  const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-  const [pendingRemoveWorkspace, setPendingRemoveWorkspace] = useState<MulticaWorkspaceRefVm | null>(null);
   // 「移出列表」的视图隐藏层，按 workspace 分桶（issue id / direct task id）：全终态卡移出时
   // 已真删除本地历史（见 handleRemoveCard）——此集合只为删除到下一次 fetch 之间提供即时移除；
   // 含 active 卡与 pending/running 行每次从服务端/内存重建，视图过滤即全部语义。「刷新即恢复」
@@ -455,30 +439,6 @@ export function RemoteTaskManagementPage({
     }
   }
 
-  // 行级移除：Popover 列表每行一个 Trash2 -> 走 AlertDialog 确认（对齐定时任务 delete 模式）。
-  function handleRemoveWorkspaceRequest(id: string) {
-    if (readOnly) return;
-    const target = workspaces.find((w) => w.id === id) ?? null;
-    setPendingRemoveWorkspace(target);
-  }
-
-  async function handleConfirmRemove() {
-    if (readOnly) return;
-    const target = pendingRemoveWorkspace;
-    if (!target) return;
-    setError(null);
-    try {
-      await removeMulticaWorkspace(target.id);
-      // 若移除的正是当前选择，清空选择让 effectiveWorkspaceId 回退到 lastActive/首个。
-      setSelectedWorkspaceId((prev) => (prev === target.id ? '' : prev));
-      setPendingRemoveWorkspace(null);
-      refreshAll();
-    } catch (err) {
-      setError(displayAppError(t, err));
-      setPendingRemoveWorkspace(null);
-    }
-  }
-
   const accountLabel = settingsVm?.connectedAccount?.email
     ?? settingsVm?.connectedAccount?.name
     ?? t('remote.taskManagement.account.connected');
@@ -521,7 +481,8 @@ export function RemoteTaskManagementPage({
           className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border/60 bg-background/60 px-5 py-2.5 backdrop-blur xl:px-6"
         >
           <div className="flex flex-wrap items-center gap-2">
-            {/* 工作空间 Popover picker：board 已含全部 workspace，切换只做投影（无额外请求）；内嵌添加/移除工作空间 */}
+            {/* 工作空间 Popover picker：board 已含全部 workspace，切换只做投影（无额外请求）。
+                绑定列表 ≡ multica 成员资格列表（自动镜像），无本地添加/移除入口。 */}
             {hasWorkspaces && (
               <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
                 <PopoverTrigger asChild>
@@ -532,22 +493,6 @@ export function RemoteTaskManagementPage({
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent align="start" className="w-[260px] p-0">
-                  <div className="p-1">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="w-full justify-start gap-1.5"
-                      disabled={readOnly}
-                      onClick={() => {
-                        setWorkspacePickerOpen(false);
-                        setAddWorkspaceOpen(true);
-                      }}
-                    >
-                      <Plus className="size-3.5" />
-                      {t('conversation.sidebar.remoteTasks.addWorkspace')}
-                    </Button>
-                  </div>
-                  <Separator />
                   <div className="max-h-64 overflow-auto p-1">
                     {workspaces.map((w) => (
                       <div
@@ -568,17 +513,6 @@ export function RemoteTaskManagementPage({
                         >
                           <span className="truncate">{w.name}</span>
                         </button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-6 shrink-0 hover:text-destructive"
-                          disabled={readOnly}
-                          data-testid={`ws-remove-${w.id}`}
-                          aria-label={t('remote.taskManagement.workspace.remove')}
-                          onClick={() => handleRemoveWorkspaceRequest(w.id)}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
                       </div>
                     ))}
                   </div>
@@ -727,12 +661,20 @@ export function RemoteTaskManagementPage({
             </Button>
           </div>
         ) : !hasWorkspaces ? (
-          /* 未绑定任何工作空间 -> 引导添加（工作空间 picker 内亦可进添加弹窗） */
+          /* 已连接但无工作空间（强镜像）：加入的工作区自动出现在这里——引导去 multica 平台加入 */
           <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
-            <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.noWorkspacesBound')}</p>
-            <Button size="sm" variant="outline" onClick={() => setAddWorkspaceOpen(true)}>
-              {t('conversation.sidebar.remoteTasks.addWorkspace')}
-            </Button>
+            <Folders className="size-5 text-muted-foreground" />
+            <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.noWorkspacesBound', { source: sourceLabel })}</p>
+            {settingsVm?.multicaAppUrl && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
+              >
+                <ExternalLink className="mr-1.5 size-3.5" />
+                {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+              </Button>
+            )}
           </div>
         ) : boardMissing ? (
           /* 选定空间本轮同步失败且无上一轮快照（冷启动部分失败）：提示 + 重试，不出空 6 列
@@ -763,13 +705,6 @@ export function RemoteTaskManagementPage({
         {error && vm !== null && <p className="px-1 pt-2 text-xs text-destructive">{error}</p>}
       </div>
 
-      <MulticaAddWorkspaceDialog
-        open={addWorkspaceOpen}
-        onOpenChange={setAddWorkspaceOpen}
-        boundWorkspaceIds={workspaces.map((w) => w.id)}
-        onAdded={refreshAll}
-      />
-
       {/* 连接确认弹窗（纯确认 + 连接中取消）与地址设置弹窗（只保存）互斥单飞行 */}
       <MulticaConnectDialog
         open={connectionDialog === 'connect'}
@@ -783,25 +718,6 @@ export function RemoteTaskManagementPage({
         onOpenChange={(open) => { if (!open) setConnectionDialog(null); }}
         settingsVm={settingsVm}
       />
-
-      {/* 移除工作空间确认（对齐定时任务 delete 模式 + ui-interaction §1 删除确认用 Dialog） */}
-      <AlertDialog open={!!pendingRemoveWorkspace} onOpenChange={(open) => { if (!open) setPendingRemoveWorkspace(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('remote.taskManagement.workspace.remove')}</AlertDialogTitle>
-            <AlertDialogDescription>{t('remote.taskManagement.workspace.removeConfirm')}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive-90"
-              onClick={() => void handleConfirmRemove()}
-            >
-              {t('common.confirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Page>
   );
 }

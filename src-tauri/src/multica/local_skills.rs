@@ -42,7 +42,8 @@ const OWN_LIBRARY_AGENT_SOURCE: &str = ".gold-band";
 /// 批量拉取原为单个阻塞 IPC（整批结束才返回报告），勾几十个 skill 时只有按钮 spinner，
 /// 观感等同卡死（ui-interaction.md §10 中间态约束）；逐项事件让列表行即时进入
 /// 进行中/结果状态。幂等重复项由前端按 item.id 以最后到达为准覆盖。
-pub(crate) const MULTICA_SKILL_PULL_PROGRESS_EVENT: &str = "gold-band://multica-skill-pull-progress";
+pub(crate) const MULTICA_SKILL_PULL_PROGRESS_EVENT: &str =
+    "gold-band://multica-skill-pull-progress";
 
 /// multica 导入尺寸约束（对齐服务端，超限即 failed 上报；问题清单附录）。
 ///
@@ -102,6 +103,8 @@ fn is_windows_illegal(c: char) -> bool {
 /// 仅上报码灵自有库（`agent_source == ".gold-band"`）；name/description 取 frontmatter
 /// （`parse_skill_md` 已做目录名回退，无需二次兜底）；file_count 递归统计目录内全部文件
 /// （含 SKILL.md）。key 为空（directory_path 无文件名段，理论不可达）的条目跳过。
+/// `provider` 为该 workspace 绑定的执行 provider（与 register `type` 同值，服务端按
+/// provider 维度聚合展示）。
 pub fn own_global_skill_summaries(skills: &[SkillMeta], provider: &str) -> Vec<LocalSkillSummary> {
     skills
         .iter()
@@ -153,6 +156,7 @@ fn count_skill_files(dir: &Path) -> i64 {
 /// content 为 SKILL.md **原文**（含 frontmatter 与附加字段——multica DB 不强制 body-only，
 /// 2026-09-09 Q5 修正：原样透传即天然保真）；name/description 从 frontmatter 解析
 /// （name 缺失回退目录名）。支撑文件路径为相对路径（`/` 分隔），按路径排序保证上报确定性。
+/// `provider` 为该 workspace 绑定的执行 provider（与 register `type` 同值）。
 pub fn read_local_skill_bundle(
     dir: &Utf8Path,
     skill_key: &str,
@@ -404,6 +408,8 @@ pub fn own_global_skill_dir(skills: &[SkillMeta], dir_name: &str) -> Option<Stri
 ///
 /// 无状态消费：requestId 不持久化，上报失败经 client 内 3 次网络重试后放弃并记日志，
 /// 服务端 60s running 超时终态化兜底（multica 对迟到/重复上报幂等返回 200）。
+/// `provider` 为该 workspace 绑定的执行 provider（loop_.rs 经 `provider_for_workspace`
+/// 从绑定查得后传入）。
 pub(crate) async fn handle_local_skill_discovery<R: Runtime>(
     app: AppHandle<R>,
     client: MulticaClient,
@@ -446,6 +452,8 @@ pub(crate) async fn handle_local_skill_discovery<R: Runtime>(
 /// 处理导入待办：按 skill_key 读目录打包 → 上报结果（completed/failed）。
 ///
 /// skill 在发现后被本地删除/破坏 → failed 上报（Web 端可见原因），不静默吞掉。
+/// `provider` 为该 workspace 绑定的执行 provider（loop_.rs 经 `provider_for_workspace`
+/// 从绑定查得后传入）。
 pub(crate) async fn handle_local_skill_import(
     client: MulticaClient,
     runtime_id: String,
@@ -461,6 +469,7 @@ pub(crate) async fn handle_local_skill_import(
         },
         Ok(dir) => {
             let key = skill_key.clone();
+            let provider = provider.clone();
             let bundle = tauri::async_runtime::spawn_blocking(move || {
                 read_local_skill_bundle(&dir, &key, &provider)
             })

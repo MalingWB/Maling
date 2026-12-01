@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use camino::Utf8PathBuf;
 use gold_band::app::{App, is_run_continuable};
-use gold_band::config::{RemoteTaskConversation, RemoteWorkspaceRef};
+use gold_band::config::RemoteTaskConversation;
 use gold_band::domain::{PauseReason, RunStatus};
 use gold_band::frontmatter::parse_optional_frontmatter_document;
 use tauri::{AppHandle, State};
@@ -25,10 +25,8 @@ use crate::commands::{
 };
 use crate::conversation_workspace::workspace_entry_for_project;
 use crate::multica::board::build_issue_board;
-use crate::multica::client::{MulticaClient, RemoteTask, TaskIssueStatus, WorkspaceInfo};
-use crate::multica::config::{
-    MulticaSettingsVm, get_daemon_id, get_pat, multica_base_url, multica_settings,
-};
+use crate::multica::client::{MulticaClient, RemoteTask, TaskIssueStatus};
+use crate::multica::config::{MulticaSettingsVm, get_pat, multica_base_url, multica_settings};
 use crate::multica::error::MulticaError;
 use crate::multica::local_skills::{
     MULTICA_SKILL_PULL_PROGRESS_EVENT, assemble_pulled_skill_md, multica_skill_dir_name,
@@ -1527,166 +1525,6 @@ pub async fn rerun_remote_task(
 // 绑定**，推迟到每次任务执行时由用户在 composer 下拉选定，并随任务生命周期落到任务级结构体
 // （`ActiveRemoteRun` / `RemoteCompletedTask`，见 Multica远程任务管理设计 §3）。故此处不再派生
 // project_id、不再落 conversation_workspaces 条目。
-
-/// 列出 multica server 侧可见的 workspace（下拉单选用，id+name）。
-///
-/// 未连接（无 PAT）-> `remote.source-not-configured`，前端引导连接。
-#[tauri::command]
-pub async fn list_server_multica_workspaces(
-    state: State<'_, DesktopState>,
-) -> CommandResult<Vec<WorkspaceInfo>> {
-    let context = state.context().map_err(command_error)?;
-    if !multica_settings(&context.config).connected {
-        return Err(command_error(MulticaError::NotConfigured.into()));
-    }
-    let base_url = multica_base_url(&context.config).unwrap_or_default();
-    let pat = get_pat(&context.config).unwrap_or_default();
-    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-    client
-        .list_workspaces()
-        .await
-        .map_err(|e| command_error(e.into()))
-}
-
-/// 添加一个 multica 远程工作区绑定（首个自动设为 active），并即时 register。
-///
-/// 仅绑定 provider（执行器类型，绑定后不可变）；本地工作目录推迟到任务执行时由 composer 下拉
-/// 选定，不在工作区级绑定（见 Multica远程任务管理设计 §3）。
-///
-/// `slug`：server `list_workspaces` 不暴露 slug，用 `id` 兜底（slug 不在任何关键路径）。
-///
-/// 绑定后即时 register（取回 runtime_id）——「绑定即可用」，无需重启等启动 loop 全量 register
-/// （复刻 `loop_.rs::run_startup_registration` 单 workspace 逻辑，失败非致命，启动 loop 兜底）。
-#[tauri::command]
-pub async fn add_multica_workspace(
-    state: State<'_, DesktopState>,
-    shared: State<'_, SharedMulticaState>,
-    app_handle: AppHandle,
-    workspace_id: String,
-    workspace_name: String,
-    provider: String,
-) -> CommandResult<MulticaSettingsVm> {
-    let context = state.context().map_err(command_error)?;
-    let app = context.app();
-
-    // 落 multica 绑定（去重 by multica workspace id；SettingsConfig 字段为 Option<Vec>）
-    let mut settings = app.load_settings().map_err(command_error)?;
-    let workspaces = settings
-        .desktop_multica_workspaces
-        .get_or_insert_with(Vec::new);
-    if workspaces.iter().any(|w| w.id == workspace_id) {
-        return Err(CommandErrorVm::new(
-            "multica.workspace-already-bound",
-            serde_json::json!({ "workspaceId": workspace_id }),
-        ));
-    }
-    workspaces.push(RemoteWorkspaceRef {
-        id: workspace_id.clone(),
-        name: workspace_name,
-        slug: workspace_id.clone(),
-        provider: provider.clone(),
-    });
-    if settings.desktop_multica_active_workspace_id.is_none() {
-        settings.desktop_multica_active_workspace_id = Some(workspace_id.clone());
-    }
-    app.save_settings(&settings).map_err(command_error)?;
-    state
-        .update_settings_config(&settings)
-        .map_err(command_error)?;
-
-    // 即时 register：绑定后立即可用（无需重启等启动 loop）。失败非致命——启动 loop 兜底重试。
-    register_workspace_best_effort(&state, &shared, &workspace_id, &provider).await;
-
-    // 工作空间绑定变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
-    crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
-
-    let updated_context = state.context().map_err(command_error)?;
-    Ok(multica_settings(&updated_context.config))
-}
-
-/// 绑定后即时 register 单个 workspace（取回 runtime_id 缓存到 [`SharedMulticaState`]）。
-///
-/// 复刻 `loop_.rs::run_startup_registration` 的单 workspace 注册逻辑。未连接（无 PAT/daemon_id）
-/// 或 register 失败 → 静默跳过（非致命：启动 loop 会兜底全量 register）。
-async fn register_workspace_best_effort(
-    state: &State<'_, DesktopState>,
-    shared: &State<'_, SharedMulticaState>,
-    workspace_id: &str,
-    provider: &str,
-) {
-    let Ok(context) = state.context() else {
-        return;
-    };
-    let Some(base_url) = multica_base_url(&context.config) else {
-        return;
-    };
-    let Some(pat) = get_pat(&context.config) else {
-        return;
-    };
-    let Some(daemon_id) = get_daemon_id(&context.config) else {
-        return;
-    };
-    let Ok(client) = MulticaClient::new(base_url, Some(pat)) else {
-        return;
-    };
-    // 委托共享 register 逻辑（与启动全量 / 自愈 / connect 触发同一实现，杜绝复制）。
-    match crate::multica::loop_::register_workspace(
-        &client,
-        workspace_id,
-        provider,
-        &daemon_id,
-        shared.inner(),
-        true,
-    )
-    .await
-    {
-        Ok(runtime_id) => info!(
-            workspace = %workspace_id,
-            runtime_id = %runtime_id,
-            "multica register-on-add ok"
-        ),
-        Err(error) => warn!(
-            workspace = %workspace_id,
-            %error,
-            "multica register-on-add failed (non-fatal, startup loop will retry)"
-        ),
-    }
-}
-
-/// 移除 multica workspace 绑定（不删 conversation_workspaces 条目--其可能被本地会话复用）。
-/// 移除的是 active -> 回退到首个绑定（无则清空）。
-#[tauri::command]
-pub fn remove_multica_workspace(
-    state: State<'_, DesktopState>,
-    app_handle: AppHandle,
-    workspace_id: String,
-) -> CommandResult<MulticaSettingsVm> {
-    let context = state.context().map_err(command_error)?;
-    let app = context.app();
-    let mut settings = app.load_settings().map_err(command_error)?;
-    let workspaces = settings
-        .desktop_multica_workspaces
-        .get_or_insert_with(Vec::new);
-    let before = workspaces.len();
-    workspaces.retain(|w| w.id != workspace_id);
-    if workspaces.len() == before {
-        return Err(CommandErrorVm::new(
-            "multica.workspace-not-found",
-            serde_json::json!({ "workspaceId": workspace_id }),
-        ));
-    }
-    if settings.desktop_multica_active_workspace_id.as_deref() == Some(workspace_id.as_str()) {
-        settings.desktop_multica_active_workspace_id = workspaces.first().map(|w| w.id.clone());
-    }
-    app.save_settings(&settings).map_err(command_error)?;
-    state
-        .update_settings_config(&settings)
-        .map_err(command_error)?;
-    // 工作空间绑定变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
-    crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
-    let updated_context = state.context().map_err(command_error)?;
-    Ok(multica_settings(&updated_context.config))
-}
 
 /// 设当前活跃 multica workspace（纯视图切换，不触发 register--register 由 loop 全量/增量处理）。
 #[tauri::command]

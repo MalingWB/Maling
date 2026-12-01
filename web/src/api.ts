@@ -767,20 +767,8 @@ export function rerunRemoteTask(taskId: string) {
   return getRuntimeApi().rerunRemoteTask(taskId);
 }
 
-export function listServerMulticaWorkspaces() {
-  return getRuntimeApi().listServerMulticaWorkspaces();
-}
-
 export function pickLocalDirectory() {
   return getRuntimeApi().pickLocalDirectory();
-}
-
-export function addMulticaWorkspace(workspaceId: string, workspaceName: string, provider: string) {
-  return getRuntimeApi().addMulticaWorkspace(workspaceId, workspaceName, provider);
-}
-
-export function removeMulticaWorkspace(workspaceId: string) {
-  return getRuntimeApi().removeMulticaWorkspace(workspaceId);
 }
 
 export function setActiveMulticaWorkspace(workspaceId: string) {

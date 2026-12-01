@@ -73,6 +73,7 @@ import {
   canRerunIssueCard,
   canRemoveIssueCard,
   hasActiveTask,
+  visibleCardStatus,
   EXECUTABLE_ISSUE_CATEGORIES,
   RERUN_ELIGIBLE_ISSUE_CATEGORIES,
   ISSUE_CATEGORY_TONE,
@@ -182,6 +183,17 @@ describe('remote status tone config', () => {
     expect(REMOTE_STATUS_TONE.completed).toMatch(/emerald/);
     expect(REMOTE_STATUS_TONE.failed).toMatch(/destructive/);
     expect(Object.keys(REMOTE_STATUS_TONE).sort()).toEqual(['completed', 'failed', 'queued', 'running']);
+  });
+
+  // issue 卡主 task 状态徽标闭集：queued/completed 与列头重复，multica 直接流转 issue
+  // 后与列位置矛盾（违和）——不渲染；running/failed 是列位置推不出的本地执行事实，保留。
+  it('flags only running/failed as badge-visible on issue cards (queued/completed duplicate the column)', () => {
+    expect(visibleCardStatus('running')).toBe(true);
+    expect(visibleCardStatus('failed')).toBe(true);
+    expect(visibleCardStatus('queued')).toBe(false);
+    expect(visibleCardStatus('completed')).toBe(false);
+    // 未知状态不渲染（前向兼容：新状态不猜文案）。
+    expect(visibleCardStatus('cancelling')).toBe(false);
   });
 });
 
@@ -587,6 +599,23 @@ describe('RemoteTaskBoard render', () => {
     // 主 task = 首行 running；+2 提示。
     expect(container.textContent).toContain('conversation.sidebar.remoteTasks.status.running');
     expect(container.textContent).toContain('+2');
+  });
+
+  // issue 卡状态徽标闭集（multica 状态同步后 queued/completed 与列头重复且挪列后矛盾）：
+  // 待办/已完成卡不渲染状态徽标；进行中/失败卡保留（列位置推不出的本地执行事实）。
+  it('omits the status badge on queued/completed issue cards but keeps it for running/failed', async () => {
+    const { container } = await renderBoard({
+      issues: [
+        issueCard({ issueId: 'i-q', statusCategory: 'todo', tasks: [task({ id: 'q', status: 'queued' })] }),
+        issueCard({ issueId: 'i-c', statusCategory: 'done', tasks: [task({ id: 'c', status: 'completed' })] }),
+        issueCard({ issueId: 'i-r', statusCategory: 'in_progress', tasks: [task({ id: 'r', status: 'running' })] }),
+        issueCard({ issueId: 'i-f', statusCategory: 'blocked', tasks: [task({ id: 'f', status: 'failed' })] }),
+      ],
+    });
+    expect(container.textContent).not.toContain('conversation.sidebar.remoteTasks.status.queued');
+    expect(container.textContent).not.toContain('conversation.sidebar.remoteTasks.status.completed');
+    expect(container.textContent).toContain('conversation.sidebar.remoteTasks.status.running');
+    expect(container.textContent).toContain('conversation.sidebar.remoteTasks.status.failed');
   });
 
   // DPMS 待回传徽标：issue 卡 dpmsLinkPending 时渲染红徽标 + 语义提示。

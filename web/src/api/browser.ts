@@ -3244,7 +3244,6 @@ export const browserApi: RuntimeApi = {
       daemonIdSet: false,
       workspaces: [],
       activeWorkspaceId: null,
-      defaultProvider: 'claude-acp',
       connected: false,
       connectedAccount: null,
       addressOverrideSet: browserMulticaAddressOverride !== null,
@@ -3319,17 +3318,8 @@ export const browserApi: RuntimeApi = {
     // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。
     return Promise.reject({ code: 'remote.source-not-configured', params: {} });
   },
-  listServerMulticaWorkspaces() {
-    return Promise.resolve([]);
-  },
   pickLocalDirectory() {
     return Promise.resolve(null);
-  },
-  addMulticaWorkspace(_workspaceId: string, _workspaceName: string, _provider: string) {
-    return this.getMulticaSettings();
-  },
-  removeMulticaWorkspace(_workspaceId: string) {
-    return this.getMulticaSettings();
   },
   setActiveMulticaWorkspace(_workspaceId: string) {
     return this.getMulticaSettings();

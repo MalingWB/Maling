@@ -59,7 +59,6 @@ function baseSettings(overrides: Record<string, unknown> = {}): MulticaSettingsV
     daemonIdSet: false,
     workspaces: [],
     activeWorkspaceId: null,
-    defaultProvider: 'claude-acp',
     connected: false,
     connectedAccount: null,
     addressOverrideSet: false,

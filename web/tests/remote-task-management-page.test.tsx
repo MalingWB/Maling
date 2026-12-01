@@ -21,11 +21,9 @@ vi.mock('lucide-react', () => ({
   Globe: () => null,
   ListFilter: () => null,
   Loader2: () => null,
-  Plus: () => null,
   RotateCw: () => null,
   Search: () => null,
   Settings: () => null,
-  Trash2: () => null,
   User: () => null,
   Wifi: () => null,
   WifiOff: () => null,
@@ -70,26 +68,7 @@ vi.mock('@/components/ui/popover', () => ({
   PopoverContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
 
-// AlertDialog 桩：按 open 门控渲染；AlertDialogAction/Cancel 暴露为按钮，使测试可单击确认/取消。
-vi.mock('@/components/ui/alert-dialog', () => ({
-  AlertDialog: ({ children, open }: { children?: ReactNode; open?: boolean }) =>
-    open ? <>{children}</> : null,
-  AlertDialogContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  AlertDialogHeader: ({ children }: { children?: ReactNode }) => <>{children}</>,
-  AlertDialogFooter: ({ children }: { children?: ReactNode }) => <>{children}</>,
-  AlertDialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
-  AlertDialogDescription: ({ children }: { children?: ReactNode }) => <p>{children}</p>,
-  AlertDialogAction: (props: Record<string, unknown> & { children?: ReactNode }) => (
-    <button {...(props as object)}>{props.children}</button>
-  ),
-  AlertDialogCancel: (props: Record<string, unknown> & { children?: ReactNode }) => (
-    <button {...(props as object)}>{props.children}</button>
-  ),
-}));
-
-vi.mock('@/components/ui/separator', () => ({
-  Separator: () => <hr />,
-}));
+// AlertDialog/Separator 桩已随工作区手动移除入口一并删除（强镜像：无本地移除）。
 
 vi.mock('@/components/ui/button', () => ({
   Button: (props: Record<string, unknown> & { children?: ReactNode }) => (
@@ -146,10 +125,6 @@ vi.mock('@/components/conversation/RemoteTaskBoard', async (importOriginal) => (
   ),
 }));
 
-vi.mock('@/components/conversation/MulticaAddWorkspaceDialog', () => ({
-  MulticaAddWorkspaceDialog: () => null,
-}));
-
 // 连接/设置两弹窗桩：暴露 open 供容器断言「连接按钮开确认弹窗 / 设置 icon 开地址设置」
 // （弹窗内部行为在各自专属套件覆盖）；两弹窗互斥单飞行。
 vi.mock('@/components/conversation/MulticaConnectDialog', () => ({
@@ -166,7 +141,6 @@ const mocks = vi.hoisted(() => ({
   getMulticaSettings: vi.fn(),
   getRemoteTaskRequirement: vi.fn(),
   removeRemoteCompletedTask: vi.fn(),
-  removeMulticaWorkspace: vi.fn(),
   rerunRemoteTask: vi.fn(),
   setActiveMulticaWorkspace: vi.fn(),
   openExternalUrl: vi.fn(),
@@ -179,7 +153,6 @@ vi.mock('@/api', () => ({
   getMulticaSettings: mocks.getMulticaSettings,
   getRemoteTaskRequirement: mocks.getRemoteTaskRequirement,
   removeRemoteCompletedTask: mocks.removeRemoteCompletedTask,
-  removeMulticaWorkspace: mocks.removeMulticaWorkspace,
   rerunRemoteTask: mocks.rerunRemoteTask,
   setActiveMulticaWorkspace: mocks.setActiveMulticaWorkspace,
   openExternalUrl: mocks.openExternalUrl,
@@ -268,7 +241,6 @@ function baseSettings(overrides: Record<string, unknown> = {}) {
     daemonIdSet: true,
     workspaces: [],
     activeWorkspaceId: null,
-    defaultProvider: 'claude-acp',
     connected: true,
     connectedAccount: { name: 'Demo', email: 'demo@example.com' },
     addressOverrideSet: false,
@@ -398,12 +370,17 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(container.querySelector('[data-testid="connect-dialog"]')).toBeNull();
   });
 
-  it('shows the no-workspaces empty state when connected but no workspaces are bound', async () => {
+  // 强镜像：绑定列表 ≡ 成员资格列表，本地无「添加工作区」入口；空态给平台跳转引导去加入。
+  it('shows the auto-mirror empty state with a platform entry when connected but no workspaces are bound', async () => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [] }));
     const { container } = await renderPage();
 
     expect(container.textContent).toContain('conversation.sidebar.remoteTasks.noWorkspacesBound');
-    expect(container.textContent).toContain('conversation.sidebar.remoteTasks.addWorkspace');
+    expect(container.textContent).not.toContain('conversation.sidebar.remoteTasks.addWorkspace');
+    const openBtn = container.querySelector('button[aria-label="remote.taskManagement.openPlatform"]') as HTMLButtonElement;
+    expect(openBtn).toBeTruthy();
+    await act(async () => { openBtn.click(); });
+    expect(mocks.openExternalUrl).toHaveBeenCalledWith('https://app.example');
   });
 
   // 冷启动即失败（设计 §3.5-4）：不出半成品看板，显示错误 + 重试入口；重试成功后出板。
@@ -516,29 +493,20 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
   });
 
-  it('removes a workspace via the picker row trash + AlertDialog confirm', async () => {
+  // 强镜像：工作空间 picker 只有切换行为（无行内移除按钮）——移除在 multica 平台操作，
+  // 由成员资格镜像自动清理本地绑定。
+  it('has no per-workspace removal entry in the picker (strong mirror)', async () => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004, ws005],
       lastActiveWorkspaceId: 'ws-004',
       boardsByWorkspace: { 'ws-004': boardOf([]), 'ws-005': boardOf([]) },
     }));
-    mocks.removeMulticaWorkspace.mockResolvedValue(baseSettings());
     const { container } = await renderPage();
 
-    // 行内移除按钮（data-testid="ws-remove-ws-005"）→ 打开 AlertDialog。
-    const removeBtn = container.querySelector('[data-testid="ws-remove-ws-005"]') as HTMLButtonElement;
-    expect(removeBtn).toBeTruthy();
-    await act(async () => { removeBtn.click(); });
-
-    // AlertDialog 确认按钮（文案 = common.confirm）。
-    const confirmBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'common.confirm',
-    ) as HTMLButtonElement;
-    expect(confirmBtn).toBeTruthy();
-    await act(async () => { confirmBtn.click(); });
-    await act(async () => { await flushAsync(); });
-
-    expect(mocks.removeMulticaWorkspace).toHaveBeenCalledWith('ws-005');
+    expect(container.querySelector('[data-testid="ws-remove-ws-005"]')).toBeNull();
+    expect(container.querySelector('[data-testid="ws-remove-ws-004"]')).toBeNull();
+    // 切换行为保留。
+    expect(container.querySelector('[data-testid="ws-pick-ws-005"]')).toBeTruthy();
   });
 
   it('renders the top toolbar only when connected (source lives in header, toolbar is gated)', async () => {

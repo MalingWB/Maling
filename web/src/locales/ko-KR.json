@@ -3124,19 +3124,9 @@
       "settings": "설정",
       "remoteTaskManagement": "요구사항",
       "remoteTasks": {
-        "addWorkspace": "워크스페이스 추가",
         "connectionSettings": "연결 주소 설정",
-        "dialog": {
-          "add": "추가",
-          "allWorkspacesBound": "모든 원격 워크스페이스가 이미 바인딩되어 있습니다.",
-          "needWorkspace": "원격 워크스페이스를 선택해 주세요",
-          "noServerWorkspaces": "서버에 아직 바인딩할 워크스페이스가 없습니다. 먼저 multica Web에서 워크스페이스를 만드세요.",
-          "provider": "Provider",
-          "remoteWorkspace": "원격 워크스페이스",
-          "title": "워크스페이스 추가"
-        },
         "executeTask": "실행",
-        "noWorkspacesBound": "바인딩된 워크스페이스 없음",
+        "noWorkspacesBound": "여기에는 {{source}}에 가입한 워크스페이스가 자동으로 표시됩니다. 아직 가입한 워크스페이스가 없다면 먼저 플랫폼에서 가입하세요.",
         "sectionTitle": "요구사항",
         "status": {
           "completed": "완료",
@@ -3383,9 +3373,7 @@
       },
       "title": "요구사항 관리",
       "workspace": {
-        "label": "워크스페이스",
-        "remove": "워크스페이스 제거",
-        "removeConfirm": "이 워크스페이스를 제거할까요? 해당 요구사항은 더 이상 표시되지 않습니다."
+        "label": "워크스페이스"
       },
       "issueKind": {
         "bug": "버그",

@@ -2,7 +2,7 @@ import type { RuntimeApi } from '@/api/client';
 import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteSkillPullProgressVm, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID } from './fixtures';
 
-const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'multica' };
+const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
 const timestamp = '2026-09-09T01:00:00Z';
 const missing = () => { throw { code: 'demo.resource-not-found', params: {} }; };
 
@@ -138,7 +138,7 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     },
     async getMulticaSettings() {
       return { enabled: true, toggleLocked: true, multicaBaseUrl: null, multicaAppUrl: null, patSet: true, daemonIdSet: true,
-        workspaces: [{ ...workspace }], activeWorkspaceId: workspace.id, defaultProvider: 'multica', connected: true,
+        workspaces: [{ ...workspace }], activeWorkspaceId: workspace.id, connected: true,
         connectedAccount: { name: 'Demo', email: 'demo@example.com' }, addressOverrideSet: false };
     },
     async getRemoteIssueBoard() { return issueBoard(); },

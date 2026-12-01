@@ -53,9 +53,7 @@ pub struct UserInfo {
 }
 
 /// multica workspace 成员（id+name，对齐 server 侧 `WorkspaceInfo`）。
-///
-/// `Serialize` 供 `list_server_multica_workspaces` 命令直接回传前端（下拉单选用，开发设计 M3.5）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceInfo {
     pub id: String,
     pub name: String,
@@ -118,11 +116,13 @@ pub struct RegisterRequest {
     pub runtimes: Vec<RuntimeSpec>,
 }
 
-/// 单个执行 runtime。`type` = provider（如 `claude-acp`），固定；其余为展示/版本字段。
+/// 单个执行 runtime。`type` = provider 路由键（如 `claude-acp`，**服务端 runtime 行唯一键
+/// `(workspace_id, daemon_id, provider)` 的一部分，一经绑定不可变**——换值 = 服务端新建
+/// runtime 行，旧行上的 queued 任务/agent 绑定滞留旧行）；其余为展示/版本字段。
 #[derive(Debug, Serialize)]
 pub struct RuntimeSpec {
     pub name: String,
-    /// provider 固定值（claude-acp / codex-acp），序列化为 `"type"` 键。
+    /// provider 值（claude-acp / codex-acp），序列化为 `"type"` 键。
     #[serde(rename = "type")]
     pub runtime_type: String,
     pub version: String,
@@ -2185,7 +2185,7 @@ mod tests {
             device_name: "maling-host".into(),
             cli_version: "0.1.0".into(),
             runtimes: vec![RuntimeSpec {
-                // name = 客户端展示名（channel app_name，默认 "Gold Band"），≠ type(=provider)。
+                // name = 客户端展示名（channel app_name，默认 "Gold Band"），≠ type(=provider 路由键)。
                 name: "Gold Band".into(),
                 runtime_type: "claude-acp".into(),
                 version: "0.1.0".into(),
@@ -2197,7 +2197,7 @@ mod tests {
         assert_eq!(json["daemon_id"], "d-abc");
         assert_eq!(json["device_name"], "maling-host");
         assert_eq!(json["cli_version"], "0.1.0");
-        // name 是展示名（独立序列化键），type 是 provider 路由键——二者分离。
+        // name 是展示名（独立序列化键），type 是 provider（服务端 runtime 行键的一部分）——二者分离。
         assert_eq!(json["runtimes"][0]["name"], "Gold Band");
         assert_eq!(json["runtimes"][0]["type"], "claude-acp");
         assert_eq!(json["runtimes"][0]["status"], "ready");
@@ -3195,7 +3195,9 @@ mod tests {
             requests[0]
         );
         assert!(
-            requests[0].to_lowercase().contains("authorization: bearer pat-test"),
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: bearer pat-test"),
             "应携带 PAT bearer：{}",
             requests[0]
         );
@@ -3204,7 +3206,8 @@ mod tests {
     #[tokio::test]
     async fn renew_pat_maps_401_to_token_invalid_without_retry() {
         // 过期/吊销 → 401 → TokenInvalid（确定结论，client 内不重试，单次请求）。
-        let (base, handle) = mock_http_responses(vec![(401, r#"{"error":"token is no longer valid"}"#)]);
+        let (base, handle) =
+            mock_http_responses(vec![(401, r#"{"error":"token is no longer valid"}"#)]);
         let client = test_client(base);
         assert!(matches!(
             client.renew_pat().await,
