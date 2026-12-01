@@ -3124,19 +3124,9 @@
       "settings": "設定",
       "remoteTaskManagement": "需求管理",
       "remoteTasks": {
-        "addWorkspace": "新增工作區",
         "connectionSettings": "連線網址設定",
-        "dialog": {
-          "add": "新增",
-          "allWorkspacesBound": "所有遠端工作區均已綁定。",
-          "needWorkspace": "請選擇遠端工作區",
-          "noServerWorkspaces": "服務端沒有可綁定的工作區，請先在 multica Web 建立工作區。",
-          "provider": "Provider",
-          "remoteWorkspace": "遠端工作區",
-          "title": "新增工作區"
-        },
         "executeTask": "執行",
-        "noWorkspacesBound": "尚未綁定工作區",
+        "noWorkspacesBound": "這裡會自動展示你在{{source}}加入的工作區；尚未加入任何工作區，可先到平台加入。",
         "sectionTitle": "需求",
         "status": {
           "completed": "已完成",
@@ -3383,9 +3373,7 @@
       },
       "title": "需求管理",
       "workspace": {
-        "label": "工作區",
-        "remove": "移除工作區",
-        "removeConfirm": "確定移除該工作區？該空間的需求將不再展示。"
+        "label": "工作區"
       },
       "issueKind": {
         "bug": "缺陷",

@@ -1,4 +1,4 @@
-import type { AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AppearancePreference, AppBootstrapVm, AppExitRequestVm, AutoTemplate, ConversationAutoConfigVm, ConversationCreateInput, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSessionTreeVm, ConversationSidebarBootstrapVm, ConversationSidebarVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InterventionNavigateEventVm, ManagedAgentInput, MulticaServerWorkspaceVm, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, MulticaWorkspaceRefVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullProgressVm, RemoteSkillPullReportVm, RemoteTaskVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AppearancePreference, AppBootstrapVm, AppExitRequestVm, AutoTemplate, ConversationAutoConfigVm, ConversationCreateInput, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSessionTreeVm, ConversationSidebarBootstrapVm, ConversationSidebarVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InterventionNavigateEventVm, ManagedAgentInput, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, MulticaWorkspaceRefVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullProgressVm, RemoteSkillPullReportVm, RemoteTaskVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
@@ -707,22 +707,9 @@ export const desktopApi: RuntimeApi = {
   rerunRemoteTask(taskId: string) {
     return invokeCommand<string>('rerun_remote_task', { taskId });
   },
-  listServerMulticaWorkspaces() {
-    return invokeCommand<MulticaServerWorkspaceVm[]>('list_server_multica_workspaces');
-  },
   async pickLocalDirectory() {
     const { open } = await import('@tauri-apps/plugin-dialog');
     return open({ directory: true });
-  },
-  addMulticaWorkspace(workspaceId: string, workspaceName: string, provider: string) {
-    return invokeCommand<MulticaSettingsVm>('add_multica_workspace', {
-      workspaceId,
-      workspaceName,
-      provider,
-    });
-  },
-  removeMulticaWorkspace(workspaceId: string) {
-    return invokeCommand<MulticaSettingsVm>('remove_multica_workspace', { workspaceId });
   },
   setActiveMulticaWorkspace(workspaceId: string) {
     return invokeCommand<MulticaSettingsVm>('set_active_multica_workspace', { workspaceId });

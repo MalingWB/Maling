@@ -26,8 +26,8 @@ use gold_band::storage::GoldBandPaths;
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::multica::client::{
-    LocalSkillBundle, LocalSkillFile, LocalSkillImportReport, LocalSkillListReport,
-    LocalSkillSummary, MulticaClient,
+    GOLD_BAND_RUNTIME_TYPE, LocalSkillBundle, LocalSkillFile, LocalSkillImportReport,
+    LocalSkillListReport, LocalSkillSummary, MulticaClient,
 };
 use crate::state::DesktopState;
 
@@ -102,7 +102,8 @@ fn is_windows_illegal(c: char) -> bool {
 /// 仅上报码灵自有库（`agent_source == ".gold-band"`）；name/description 取 frontmatter
 /// （`parse_skill_md` 已做目录名回退，无需二次兜底）；file_count 递归统计目录内全部文件
 /// （含 SKILL.md）。key 为空（directory_path 无文件名段，理论不可达）的条目跳过。
-pub fn own_global_skill_summaries(skills: &[SkillMeta], provider: &str) -> Vec<LocalSkillSummary> {
+/// `provider` 恒 [`GOLD_BAND_RUNTIME_TYPE`]（码灵 runtime 身份，仅展示用标签）。
+pub fn own_global_skill_summaries(skills: &[SkillMeta]) -> Vec<LocalSkillSummary> {
     skills
         .iter()
         .filter(|meta| meta.agent_source == OWN_LIBRARY_AGENT_SOURCE)
@@ -114,7 +115,7 @@ pub fn own_global_skill_summaries(skills: &[SkillMeta], provider: &str) -> Vec<L
                 name: meta.name.clone(),
                 description: meta.description.clone(),
                 source_path: meta.directory_path.clone(),
-                provider: provider.to_string(),
+                provider: GOLD_BAND_RUNTIME_TYPE.to_string(),
                 root: "provider",
             })
         })
@@ -153,11 +154,7 @@ fn count_skill_files(dir: &Path) -> i64 {
 /// content 为 SKILL.md **原文**（含 frontmatter 与附加字段——multica DB 不强制 body-only，
 /// 2026-09-09 Q5 修正：原样透传即天然保真）；name/description 从 frontmatter 解析
 /// （name 缺失回退目录名）。支撑文件路径为相对路径（`/` 分隔），按路径排序保证上报确定性。
-pub fn read_local_skill_bundle(
-    dir: &Utf8Path,
-    skill_key: &str,
-    provider: &str,
-) -> Result<LocalSkillBundle, String> {
+pub fn read_local_skill_bundle(dir: &Utf8Path, skill_key: &str) -> Result<LocalSkillBundle, String> {
     if !dir.is_dir() {
         return Err(format!("skill not found: {skill_key}"));
     }
@@ -211,7 +208,7 @@ pub fn read_local_skill_bundle(
         description: meta.description,
         content,
         source_path: dir_string,
-        provider: provider.to_string(),
+        provider: GOLD_BAND_RUNTIME_TYPE.to_string(),
         files,
     })
 }
@@ -408,7 +405,6 @@ pub(crate) async fn handle_local_skill_discovery<R: Runtime>(
     app: AppHandle<R>,
     client: MulticaClient,
     runtime_id: String,
-    provider: String,
     request_id: String,
 ) {
     let report = match home_app(&app) {
@@ -420,7 +416,7 @@ pub(crate) async fn handle_local_skill_discovery<R: Runtime>(
             match scan {
                 Ok(Ok(list)) => LocalSkillListReport {
                     status: "completed",
-                    skills: own_global_skill_summaries(&list.global, &provider),
+                    skills: own_global_skill_summaries(&list.global),
                     supported: true,
                     mcp_supported: false,
                     error: None,
@@ -449,7 +445,6 @@ pub(crate) async fn handle_local_skill_discovery<R: Runtime>(
 pub(crate) async fn handle_local_skill_import(
     client: MulticaClient,
     runtime_id: String,
-    provider: String,
     request_id: String,
     skill_key: String,
 ) {
@@ -461,10 +456,9 @@ pub(crate) async fn handle_local_skill_import(
         },
         Ok(dir) => {
             let key = skill_key.clone();
-            let bundle = tauri::async_runtime::spawn_blocking(move || {
-                read_local_skill_bundle(&dir, &key, &provider)
-            })
-            .await;
+            let bundle =
+                tauri::async_runtime::spawn_blocking(move || read_local_skill_bundle(&dir, &key))
+                    .await;
             match bundle {
                 Ok(Ok(bundle)) => LocalSkillImportReport {
                     status: "completed",
@@ -645,12 +639,12 @@ mod tests {
             meta("C:/home/.claude/skills/pr-review", ".claude"),
             meta("C:/home/.gold-band/skills/other", ".gold-band"),
         ];
-        let out = own_global_skill_summaries(&skills, "claude-acp");
+        let out = own_global_skill_summaries(&skills);
         // agent_source 过滤：.claude 来源排除（agent 只读来源/symlink 副本，防重复上报）。
         assert_eq!(out.len(), 2);
         let first = out.iter().find(|s| s.key == "pr-review").unwrap();
         assert_eq!(first.name, "name-C:/home/.gold-band/skills/pr-review");
-        assert_eq!(first.provider, "claude-acp");
+        assert_eq!(first.provider, "gold-band");
         assert_eq!(first.root, "provider");
         assert_eq!(first.source_path, "C:/home/.gold-band/skills/pr-review");
     }
@@ -752,7 +746,7 @@ mod tests {
                 ("nested/deep/ref.md", "ref"),
             ],
         );
-        let bundle = read_local_skill_bundle(&dir, "pr-review", "claude-acp").unwrap();
+        let bundle = read_local_skill_bundle(&dir, "pr-review").unwrap();
         // content = SKILL.md 原文（含 frontmatter 与附加字段，Q5 修正：原样透传）。
         assert_eq!(
             bundle.content,
@@ -765,7 +759,7 @@ mod tests {
         assert_eq!(bundle.files[0].content, "# tpl");
         assert_eq!(bundle.files[1].path, "nested/deep/ref.md");
         assert!(!bundle.files.iter().any(|file| file.path == "SKILL.md"));
-        assert_eq!(bundle.provider, "claude-acp");
+        assert_eq!(bundle.provider, "gold-band");
         assert_eq!(bundle.source_path, dir.as_str());
     }
 
@@ -782,7 +776,7 @@ mod tests {
             "---\nname: e\n---\nbody",
             &files,
         );
-        let bundle = read_local_skill_bundle(&dir, "edge-files", "claude-acp").unwrap();
+        let bundle = read_local_skill_bundle(&dir, "edge-files").unwrap();
         assert_eq!(bundle.files.len(), IMPORT_MAX_FILES - 1);
     }
 
@@ -792,7 +786,7 @@ mod tests {
         let absent =
             camino::Utf8PathBuf::from_path_buf(tmp.path().join("ghost").to_path_buf()).unwrap();
         assert_eq!(
-            read_local_skill_bundle(&absent, "ghost", "claude-acp").unwrap_err(),
+            read_local_skill_bundle(&absent, "ghost").unwrap_err(),
             "skill not found: ghost"
         );
 
@@ -801,7 +795,7 @@ mod tests {
                 .unwrap();
         fs::create_dir_all(no_md.as_std_path()).unwrap();
         assert!(
-            read_local_skill_bundle(&no_md, "no-skill-md", "claude-acp")
+            read_local_skill_bundle(&no_md, "no-skill-md")
                 .unwrap_err()
                 .contains("SKILL.md missing")
         );
@@ -819,7 +813,7 @@ mod tests {
             "---\nname: many\n---\nbody",
             &many,
         );
-        let err = read_local_skill_bundle(&dir, "many", "claude-acp").unwrap_err();
+        let err = read_local_skill_bundle(&dir, "many").unwrap_err();
         assert!(err.contains("256 file limit"), "{err}");
 
         // 深度超限：a/b/c/d/e.md = 5 层。
@@ -829,7 +823,7 @@ mod tests {
             "---\nname: deep\n---\nbody",
             &[("a/b/c/d/e.md", "x")],
         );
-        let err = read_local_skill_bundle(&deep, "deep", "claude-acp").unwrap_err();
+        let err = read_local_skill_bundle(&deep, "deep").unwrap_err();
         assert!(err.contains("depth exceeds 4"), "{err}");
 
         // 单文件超限：2MiB 支撑文件。
@@ -840,7 +834,7 @@ mod tests {
         fs::write(dir3.join("SKILL.md"), "---\nname: b\n---\nx").unwrap();
         fs::write(dir3.join("big.bin"), &big).unwrap();
         let dir3 = camino::Utf8PathBuf::from_path_buf(dir3).unwrap();
-        let err = read_local_skill_bundle(&dir3, "bigfile", "claude-acp").unwrap_err();
+        let err = read_local_skill_bundle(&dir3, "bigfile").unwrap_err();
         assert!(err.contains("1MiB limit"), "{err}");
 
         // 深度 4 合法边界：a/b/c/d.md 恰好 4 层，通过。
@@ -850,7 +844,7 @@ mod tests {
             "---\nname: e\n---\nbody",
             &[("a/b/c/d.md", "x")],
         );
-        assert!(read_local_skill_bundle(&ok, "edge", "claude-acp").is_ok());
+        assert!(read_local_skill_bundle(&ok, "edge").is_ok());
     }
 
     #[test]
@@ -866,7 +860,7 @@ mod tests {
         .unwrap();
         let dir = camino::Utf8PathBuf::from_path_buf(dir).unwrap();
         // 二进制文件无法经文本契约透传 → 整包 failed 并列明路径（不静默丢失）。
-        let err = read_local_skill_bundle(&dir, "binary", "claude-acp").unwrap_err();
+        let err = read_local_skill_bundle(&dir, "binary").unwrap_err();
         assert!(err.contains("non-utf8"), "{err}");
         assert!(err.contains("icon.png"), "{err}");
     }

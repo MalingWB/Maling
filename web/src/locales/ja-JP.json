@@ -3124,19 +3124,9 @@
       "settings": "設定",
       "remoteTaskManagement": "要件",
       "remoteTasks": {
-        "addWorkspace": "ワークスペースの追加",
         "connectionSettings": "接続アドレスの設定",
-        "dialog": {
-          "add": "追加",
-          "allWorkspacesBound": "すべてのリモート ワークスペースはすでにバインドされています。",
-          "needWorkspace": "リモート ワークスペースを選択してください",
-          "noServerWorkspaces": "サーバーには、まだ紐付けできるワークスペースがありません。先に multica Web で作成してください。",
-          "provider": "Provider",
-          "remoteWorkspace": "リモートワークスペース",
-          "title": "ワークスペースの追加"
-        },
         "executeTask": "実行",
-        "noWorkspacesBound": "バインドされたワークスペースはありません",
+        "noWorkspacesBound": "ここには{{source}}に参加したワークスペースが自動的に表示されます。まだ参加していない場合は、先にプラットフォームで参加してください。",
         "sectionTitle": "要件",
         "status": {
           "completed": "完了",
@@ -3383,9 +3373,7 @@
       },
       "title": "要件",
       "workspace": {
-        "label": "ワークスペース",
-        "remove": "ワークスペースを削除する",
-        "removeConfirm": "このワークスペースを削除しますか?その要件は表示されなくなります。"
+        "label": "ワークスペース"
       },
       "issueKind": {
         "bug": "バグ",

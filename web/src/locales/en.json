@@ -3135,22 +3135,12 @@
         "removeTaskTerminalHint": "Removes the local completion record; it will not reappear on refresh",
         "rerunTask": "Re-run",
         "rerunBadge": "Re-run",
-        "addWorkspace": "Add Workspace",
-        "noWorkspacesBound": "No workspaces bound",
+        "noWorkspacesBound": "Workspaces you join on {{source}} appear here automatically. You haven't joined any yet — join one on the platform first.",
         "status": {
           "queued": "Todo",
           "running": "Running",
           "completed": "Completed",
           "failed": "Failed"
-        },
-        "dialog": {
-          "title": "Add Workspace",
-          "remoteWorkspace": "Remote workspace",
-          "provider": "Provider",
-          "add": "Add",
-          "needWorkspace": "Please select a remote workspace",
-          "noServerWorkspaces": "No bindable workspaces on the server yet. Create one in multica Web first.",
-          "allWorkspacesBound": "All remote workspaces are already bound."
         }
       },
       "keepResident": "Keep session running",
@@ -3360,9 +3350,7 @@
         "multica": "Multica"
       },
       "workspace": {
-        "label": "Workspace",
-        "remove": "Remove workspace",
-        "removeConfirm": "Remove this workspace? Its requirements will no longer be shown."
+        "label": "Workspace"
       },
       "issueKind": {
         "dev": "Dev",

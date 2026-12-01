@@ -3124,19 +3124,9 @@
       "settings": "Configuración",
       "remoteTaskManagement": "Requisitos",
       "remoteTasks": {
-        "addWorkspace": "Agregar espacio de trabajo",
         "connectionSettings": "Configuración de la dirección de conexión",
-        "dialog": {
-          "add": "Agregar",
-          "allWorkspacesBound": "Todos los espacios de trabajo remotos ya están vinculados.",
-          "needWorkspace": "Seleccione un espacio de trabajo remoto",
-          "noServerWorkspaces": "Aún no hay espacios de trabajo vinculables en el servidor. Cree uno primero en multica Web.",
-          "provider": "Provider",
-          "remoteWorkspace": "Espacio de trabajo remoto",
-          "title": "Agregar espacio de trabajo"
-        },
         "executeTask": "Ejecutar",
-        "noWorkspacesBound": "No hay espacios de trabajo vinculados",
+        "noWorkspacesBound": "Los espacios de trabajo a los que te has unido en {{source}} aparecen aquí automáticamente. Aún no te has unido a ninguno: únete primero en la plataforma.",
         "sectionTitle": "Requisitos",
         "status": {
           "completed": "Hecho",
@@ -3383,9 +3373,7 @@
       },
       "title": "Requisitos",
       "workspace": {
-        "label": "Espacio de trabajo",
-        "remove": "Quitar espacio de trabajo",
-        "removeConfirm": "¿Quitar este espacio de trabajo? Sus requisitos ya no se mostrarán."
+        "label": "Espacio de trabajo"
       },
       "issueKind": {
         "bug": "Defecto",

@@ -1067,7 +1067,6 @@ pub struct SettingsConfig {
     pub desktop_multica_daemon_id: Option<String>,
     pub desktop_multica_workspaces: Option<Vec<RemoteWorkspaceRef>>,
     pub desktop_multica_active_workspace_id: Option<String>,
-    pub desktop_multica_default_provider: Option<String>,
     /// 已连接 multica 账号身份（connect 写、disconnect 清）；仅 UI 展示用，非凭证。
     pub desktop_multica_account: Option<MulticaAccountRef>,
     // —— 远程来源指针（远程来源解耦不变量 3：任务来源与 SKILL 来源是两个独立指针）——
@@ -2126,7 +2125,6 @@ pub struct RuntimeConfig {
     pub desktop_multica_daemon_id: Option<String>,
     pub desktop_multica_workspaces: Vec<RemoteWorkspaceRef>,
     pub desktop_multica_active_workspace_id: Option<String>,
-    pub desktop_multica_default_provider: String,
     pub desktop_multica_account: Option<MulticaAccountRef>,
     // —— 远程来源指针镜像（apply_settings 灌入，缺省 multica；不变量 3：任务/SKILL 独立）——
     pub desktop_remote_task_source: String,
@@ -2202,7 +2200,6 @@ impl Default for RuntimeConfig {
             desktop_multica_daemon_id: None,
             desktop_multica_workspaces: Vec::new(),
             desktop_multica_active_workspace_id: None,
-            desktop_multica_default_provider: "claude-acp".to_string(),
             desktop_multica_account: None,
             desktop_remote_task_source: "multica".to_string(),
             desktop_remote_skill_source: "multica".to_string(),
@@ -2262,10 +2259,6 @@ impl RuntimeConfig {
             .unwrap_or_default();
         self.desktop_multica_active_workspace_id =
             settings.desktop_multica_active_workspace_id.clone();
-        self.desktop_multica_default_provider = settings
-            .desktop_multica_default_provider
-            .clone()
-            .unwrap_or_else(|| "claude-acp".to_string());
         self.desktop_multica_account = settings.desktop_multica_account.clone();
         self.desktop_remote_task_source = settings
             .desktop_remote_task_source
@@ -4193,13 +4186,11 @@ mod tests {
             id: "ws-1".to_string(),
             name: "Gold Band".to_string(),
             slug: "gold-band".to_string(),
-            provider: "claude-acp".to_string(),
         };
         let json = serde_json::to_value(&workspace).unwrap();
         assert_eq!(json["id"], "ws-1");
-        assert_eq!(json["provider"], "claude-acp");
         let roundtripped: RemoteWorkspaceRef = serde_json::from_value(json).unwrap();
-        assert_eq!(roundtripped.provider, "claude-acp");
+        assert_eq!(roundtripped.slug, "gold-band");
     }
 
     #[test]
@@ -4219,26 +4210,23 @@ mod tests {
     }
 
     #[test]
-    fn runtime_config_defaults_multica_disabled_with_default_provider() {
+    fn runtime_config_defaults_multica_disabled() {
         let config = RuntimeConfig::default();
         assert!(!config.desktop_multica_enabled);
-        assert_eq!(config.desktop_multica_default_provider, "claude-acp");
         assert!(config.desktop_multica_base_url.is_none());
         assert!(config.desktop_multica_workspaces.is_empty());
     }
 
     #[test]
-    fn apply_settings_propagates_multica_fields_with_provider_fallback() {
+    fn apply_settings_propagates_multica_fields() {
         let config = RuntimeConfig::default().apply_settings(&SettingsConfig {
             desktop_multica_enabled: Some(true),
             desktop_multica_base_url: Some("http://example.invalid".to_string()),
             desktop_multica_app_url: Some("http://example.invalid".to_string()),
-            desktop_multica_default_provider: None,
             desktop_multica_workspaces: Some(vec![RemoteWorkspaceRef {
                 id: "ws-1".to_string(),
                 name: "Gold Band".to_string(),
                 slug: "gold-band".to_string(),
-                provider: "claude-acp".to_string(),
             }]),
             ..SettingsConfig::default()
         });
@@ -4247,17 +4235,8 @@ mod tests {
             config.desktop_multica_base_url.as_deref(),
             Some("http://example.invalid")
         );
-        // default_provider=None 时 fallback 到 claude-acp（与 Default 一致）。
-        assert_eq!(config.desktop_multica_default_provider, "claude-acp");
         assert_eq!(config.desktop_multica_workspaces.len(), 1);
         assert_eq!(config.desktop_multica_workspaces[0].id, "ws-1");
-
-        // 显式 provider 覆盖 fallback。
-        let with_provider = RuntimeConfig::default().apply_settings(&SettingsConfig {
-            desktop_multica_default_provider: Some("codex-acp".to_string()),
-            ..SettingsConfig::default()
-        });
-        assert_eq!(with_provider.desktop_multica_default_provider, "codex-acp");
     }
 
     #[test]
@@ -4271,9 +4250,7 @@ mod tests {
                 id: "ws-1".to_string(),
                 name: "Gold Band".to_string(),
                 slug: "gold-band".to_string(),
-                provider: "claude-acp".to_string(),
             }]),
-            desktop_multica_default_provider: Some("claude-acp".to_string()),
             desktop_multica_account: Some(MulticaAccountRef {
                 name: Some("张三".to_string()),
                 email: Some("zhangsan@maling.local".to_string()),
@@ -4523,16 +4500,16 @@ pub struct ConversationPin {
 
 /// multica 远程工作区引用（SettingsConfig.desktop_multica_workspaces 条目）。
 ///
-/// 一个 multica workspace 只绑定一个执行 provider（绑定后不可变）；**本地工作目录不在
-/// 工作区级绑定**，推迟到每次任务执行时由用户在 composer 下拉选定，并随任务生命周期落到
-/// 任务级结构体（`ActiveRemoteRun` / `RemoteCompletedTask`）。详见 Multica远程任务管理设计 §3。
+/// 绑定列表 ≡ multica 成员资格列表（自动镜像：登录/连接/心跳 30 分钟 diff 自动增删，
+/// 不提供本地手动添加/移除入口）；**本地工作目录不在工作区级绑定**，推迟到每次任务执行时
+/// 由用户在 composer 下拉选定，并随任务生命周期落到任务级结构体
+/// （`ActiveRemoteRun` / `RemoteCompletedTask`）。详见 Multica远程任务管理设计 §3。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteWorkspaceRef {
     pub id: String,
     pub name: String,
     pub slug: String,
-    pub provider: String,
 }
 
 /// multica 登录账号身份（connect 时由 `/api/me` 返回的 `UserInfo`，disconnect 时清空）。

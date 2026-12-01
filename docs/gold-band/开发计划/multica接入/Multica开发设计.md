@@ -3647,6 +3647,26 @@ pub struct RemoteIssueVm {
 
 **方案自评审**：过度设计——预览缓存是弹窗会话内 Map（重开即弃），取消槽复用既有 slot 形态，进度是单事件流；零新增 aggregate/持久化/状态机；几十项短列表不引入虚拟化。性能——预览按需单发 GET（列表阶段行为不变，非批量 N+1——详情只在点击时拉且缓存）；进度事件每项一条，与既有 remote-tasks-updated 同通道量级；取消检查为 O(1) 原子标志读取，无锁竞争面。
 
+### 12.106 改动一百零四：工作区绑定强镜像 + 码灵身份固定 gold-band——手动添加/移除全链路删除（M5-di，2026-12-01）
+
+**背景（用户实测反馈 + 设计勘误）**：① 用户在 multica 加入工作区后仍需到码灵客户端手动点【添加工作空间】才能在 multica 上创建对应智能体——native multica daemon 本身是全量镜像成员工作区（`syncWorkspacesFromAPI` + 30 分钟 `workspaceSyncLoop`），码灵的手动子集模型既多一步操作又引入「本地子集 vs 服务端成员」两套事实源的漂移面；② 旧模型把 ACP provider 选择暴露给用户（每 workspace 绑 claude-acp/codex-acp…），而 multica 视角加入的智能体就是「码灵」——provider 是实现细节，不该由用户挑选。
+
+**实现（根因修复：绑定模型「手动子集」→「成员资格强镜像」；身份与执行 provider 解耦）**：
+
+1. **成员资格自动镜像**（`loop_.rs::sync_workspace_memberships`）：`list_workspaces`（server 权威事实源）diff `desktop_multica_workspaces`——新加入补绑定（name 取 server、slug=id 兜底）、已退出清绑定 + `clear_runtime_id`（防对已退出 workspace 持续 404 自愈循环）、name 变更就地刷新、active 指针指向被清理项回退首个保留项（无则清空）。拉取失败直接返回不动本地状态（权威取不到就不动），由调用方退避重试；有变更才 `save_settings` + `update_settings_config` + `emit_remote_source_settings_updated`，无差异零写入零事件（幂等快速路径）。触发：`register_all_bound_workspaces` 头部（覆盖 connect + 启动路径，镜像先行、再从 config 重读绑定做全量 register）+ 常驻心跳 stage ⓪.5（`next_workspace_sync` 30 分钟调度、失败 5 分钟退避；首个 tick 即同步，启动路径不重复做）。镜像不做 register——自愈 tick（3s）与全量 register 已兜底，单一注册职责。
+2. **runtime 身份固定**：`client.rs` 新增 `GOLD_BAND_RUNTIME_TYPE = "gold-band"`，`register_workspace` 去掉 provider 参数改用常量；multica web 上创建/绑定的就是「码灵」智能体；SKILL 发现上报 provider 标签同步用常量（local_skills.rs 全链路去 provider 参数）。执行链路零改动——执行 provider 由 composer 发送时的模型/agent 选择决定（claim-at-send 既有机制）。
+3. **绑定瘦身**：`RemoteWorkspaceRef` 缩为 `{id, name, slug}`；删 `desktop_multica_default_provider`（SettingsConfig/RuntimeConfig/Default/apply_settings/`MulticaSettingsVm`/browser mock）。
+4. **UI/IPC 破坏式更新**（无兼容层）：删命令 `list_server_multica_workspaces`/`add_multica_workspace`/`remove_multica_workspace`（保留 `set_active_multica_workspace`）+ main.rs 注册 + 前端 api.ts/client.ts/desktop.ts/browser.ts 三方法；删 `MulticaAddWorkspaceDialog` 组件及其测试；`RemoteTaskManagementPage` workspace picker 只剩切换（去 Plus 添加行、行内 Trash2、AlertDialog 确认），空态改强镜像文案 + multica 平台跳转按钮（`multicaAppUrl` 存在时渲染）；7 语言 locale 同步（删 `addWorkspace`/`dialog.*`/`workspace.remove*`，`noWorkspacesBound` 改自动展示语义）。
+5. **一次性迁移**：`runtimes[].type` 变更 = upsert 仲裁键变化 → 全部 workspace 生成新 runtime_id → 已绑 agent 需在 multica web 重绑一次；旧 `claude-acp` runtime 行由 server GC 兜底（无 agent 引用即回收）。
+
+**测试**：后端——`register_request_serializes_multica_body_keys` 断言 `"gold-band"`；config 序列化/roundtrip/apply_settings 测试去 provider 断言；local_skills 8 处 provider 断言改 `"gold-band"`。web——page 套件重写空态用例（强镜像文案 + 平台跳转 + 无添加入口断言）与「picker 无移除入口（强镜像）」新用例，删工作区移除用例与 dialog mock；skill/connect/settings 三套件 fixture 去 `defaultProvider`。
+
+**验证结果（2026-12-01）**：`cargo check --workspace` 零错误（仅 2 条与本次改动无关的既有 unused-import warning，git diff 确认非本次引入）；`cargo test multica` desktop bin **279/279** + lib **13/13**（config multica 契约）、`remote_workspace_ref` **1/1**；`tsc -p web/tsconfig.build.json` 零错误；vitest page **48/48** + skill/connect/settings **23/23**；7 语言 locale JSON `JSON.parse` 全通过。内网验收（连接后自动出现已加入工作区、multica web 退出后自动消失、web 重绑 agent 后任务可派发）待打包验证。
+
+**文件清单**：`src-tauri/src/multica/{loop_,client,config,commands,local_skills}.rs`、`src-tauri/src/main.rs`（命令注册）、`src/config/mod.rs`、`web/src/{types.ts, api.ts, api/client.ts, api/desktop.ts, api/browser.ts, pages/RemoteTaskManagementPage.tsx}`、删 `web/src/components/conversation/MulticaAddWorkspaceDialog.tsx`、`web/src/locales/*.json` ×7、`web/tests/{remote-task-management-page.test.tsx, multica-add-workspace-dialog.test.tsx(删), remote-skill-sync-dialog.test.tsx, multica-connect-dialog.test.tsx, multica-connection-settings-dialog.test.tsx}`、`docs/gold-band/产品设计文档/multica接入/Multica接入方案.md`（M5-di 条目 + 绑定模型/设置字段/register 契约段同步）、本条。
+
+**方案自评审**：过度设计——镜像复用既有心跳 stage 结构与 SettingsConfig 落盘路径，零新增线程/队列/持久化结构/aggregate；「绑定列表 ≡ 成员列表」消除了手动子集模型的漂移面，净删 3 命令 1 组件，状态比旧模型更少。性能——30 分钟一次单发 GET diff，无差异零写入零事件；removed 比对 O(n) 哈希；绑定规模 = 用户加入的工作区数（个位到十位），无规模风险。
+
 ---
 
 ## 附录 A：CLAUDE.md 合规自检

@@ -3130,22 +3130,12 @@
         "removeTaskTerminalHint": "移出并删除本地完成记录，刷新不再显示",
         "rerunTask": "重新执行",
         "rerunBadge": "重新执行",
-        "addWorkspace": "添加工作空间",
-        "noWorkspacesBound": "尚未绑定工作空间",
+        "noWorkspacesBound": "这里会自动展示你在{{source}}加入的工作区；尚未加入任何工作区，可先到平台加入。",
         "status": {
           "queued": "待办",
           "running": "进行中",
           "completed": "已完成",
           "failed": "失败"
-        },
-        "dialog": {
-          "title": "添加工作空间",
-          "remoteWorkspace": "远程工作空间",
-          "provider": "Provider",
-          "add": "添加",
-          "needWorkspace": "请选择远程工作空间",
-          "noServerWorkspaces": "服务端暂无可绑定的工作空间，请先在 multica Web 创建工作空间。",
-          "allWorkspacesBound": "所有远程工作空间均已绑定。"
         }
       },
       "keepResident": "常驻会话",
@@ -3355,9 +3345,7 @@
         "multica": "Multica"
       },
       "workspace": {
-        "label": "工作空间",
-        "remove": "移除工作空间",
-        "removeConfirm": "确定移除该工作空间？该空间的需求将不再展示。"
+        "label": "工作空间"
       },
       "issueKind": {
         "dev": "开发",

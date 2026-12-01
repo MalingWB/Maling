@@ -139,16 +139,11 @@ export interface MetricsSettingsVm {
   apiKeySet: boolean;
 }
 
+/// multica 远程工作区引用（绑定列表 ≡ multica 成员资格列表，自动镜像增删，无本地手动入口）。
 export interface MulticaWorkspaceRefVm {
   id: string;
   name: string;
   slug: string;
-  provider: string;
-}
-
-export interface MulticaServerWorkspaceVm {
-  id: string;
-  name: string;
 }
 
 /// 已连接 multica 账号身份（`/api/me`）；仅 UI 展示用，非凭证。
@@ -166,7 +161,6 @@ export interface MulticaSettingsVm {
   daemonIdSet: boolean;
   workspaces: MulticaWorkspaceRefVm[];
   activeWorkspaceId: string | null;
-  defaultProvider: string;
   connected: boolean;
   connectedAccount: MulticaAccountRefVm | null;
   /// 是否存在运行期地址覆盖（desktop_multica_base_url 已设置）；false = 使用渠道编译期默认。

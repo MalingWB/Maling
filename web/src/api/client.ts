@@ -76,7 +76,6 @@ import type {
   FeishuScanMode,
   ImScanAuthorizationVm,
   MulticaSettingsVm,
-  MulticaServerWorkspaceVm,
   RemoteSkillListItemVm,
   RemoteSkillDetailVm,
   RemoteSkillPullProgressVm,
@@ -623,10 +622,7 @@ export interface RuntimeApi {
   /// 重新执行终态任务：server 克隆新任务（新 id、queued、同 issue、attribution 指回源任务），
   /// 成功返回新任务 id；源任务与 issue 状态不变，新任务经列表刷新自然进板（按 id 去重）。
   rerunRemoteTask(taskId: string): Promise<string>;
-  listServerMulticaWorkspaces(): Promise<MulticaServerWorkspaceVm[]>;
   pickLocalDirectory(): Promise<string | null>;
-  addMulticaWorkspace(workspaceId: string, workspaceName: string, provider: string): Promise<MulticaSettingsVm>;
-  removeMulticaWorkspace(workspaceId: string): Promise<MulticaSettingsVm>;
   setActiveMulticaWorkspace(workspaceId: string): Promise<MulticaSettingsVm>;
   /// 「从远程同步」勾选列表：远端 workspace skill + 本地同名匹配（1 次 GET + 本地匹配）。
   listRemoteSkills(workspaceId: string): Promise<RemoteSkillListItemVm[]>;

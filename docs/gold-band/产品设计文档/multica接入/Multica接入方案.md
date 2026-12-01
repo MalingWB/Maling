@@ -129,9 +129,11 @@ Multica server 有一个后台 sweeper（每 30s 扫一次），相关阈值**�
 2. **首次 register**：客户端生成 `daemon_id`（UUID），调 register → server 返回 `runtime_id`。
 3. **建 agent 绑 runtime**：管理员/开发者在 Multica Web UI 上建一个 agent，把它的 runtime 选成刚 register 出来的 runtime_id。（这一步在 Web UI 做，客户端无感知。）
 
-完成后本地持久化：**PAT、daemon_id、已添加 workspace 列表（每条只含 `provider`，**不再绑定本地目录**——见下「绑定模型下沉」）、active workspace、默认 provider**。**`runtime_id` 不必落盘**——register 是幂等的：启动时遍历已添加 workspace 全量 register、新添加 workspace 时 register 该 workspace，都带上同一个 `daemon_id`，server 命中同一行返回**同一个 `runtime_id`**（同一 workspace 永远稳定），所以现取即可（详见 3.2.6）。
+完成后本地持久化：**PAT、daemon_id、workspace 绑定列表（每条只含 `{id, name, slug}`，由成员资格自动镜像维护——见下「绑定模型强镜像」）、active workspace**。**`runtime_id` 不必落盘**——register 是幂等的：启动时遍历绑定列表全量 register、镜像新增的绑定由常驻自愈 tick 兜底 register，都带上同一个 `daemon_id`，server 命中同一行返回**同一个 `runtime_id`**（同一 workspace 永远稳定），所以现取即可（详见 3.2.6）。
 
-> **绑定模型下沉到任务级（当前模型，M5-z）**：远程 workspace **只绑 provider**，**不再绑本地目录**——本地工作目录推迟到**每次执行时**由 composer 下拉选择，选中的本地工作区在发送时随 `start_multica_conversation_run` 写入任务级生命周期结构（`ActiveRemoteRun.local_project_id`、`MulticaCompletedTask.local_project_id`）。即绑定从「workspace 级」下沉到「task 级」：同一个远程 workspace 可在不同本地目录重复执行（每次执行独立落地）。原 workspace → `local_project_id` → `workspace_path` 的 `binding_for_multica()` 查找函数已删除；执行/作废路径改为直接用任务级 `local_project_id` 经 `workspace_entry_for_project(&home_state, &local_project_id)` 解析路径。
+> **绑定模型下沉到任务级（M5-z）**：远程 workspace **不再绑本地目录**——本地工作目录推迟到**每次执行时**由 composer 下拉选择，选中的本地工作区在发送时随 `start_multica_conversation_run` 写入任务级生命周期结构（`ActiveRemoteRun.local_project_id`、`MulticaCompletedTask.local_project_id`）。即绑定从「workspace 级」下沉到「task 级」：同一个远程 workspace 可在不同本地目录重复执行（每次执行独立落地）。原 workspace → `local_project_id` → `workspace_path` 的 `binding_for_multica()` 查找函数已删除；执行/作废路径改为直接用任务级 `local_project_id` 经 `workspace_entry_for_project(&home_state, &local_project_id)` 解析路径。
+>
+> **绑定模型强镜像（当前模型，M5-di）**：workspace 绑定不再由用户手动添加/移除——登录后与常驻心跳周期性 diff server 成员列表自动增删（`sync_workspace_memberships`，见 3.2.6「workspace」段），**本地绑定列表 ≡ multica 成员资格列表**（server 为权威事实源；加入/退出工作区在 multica 网页操作）。同批删除：绑定条目的 `provider` 字段与 `desktop_multica_default_provider` 配置全链路移除，`runtimes[].type` 改为固定常量 `"gold-band"`（multica web 上创建/绑定的就是「码灵」智能体，身份与执行 provider 解耦）；执行 provider 不再由 workspace 预先决定，发送时由 composer 模型/agent 选择决定（M5-z 的任务级 `local_project_id` 机制不变）。
 
 ### 2.3 日常使用流程（产品形态）
 
@@ -229,14 +231,14 @@ multica 的核心实体与码灵自有概念**同名但语义完全不同**，�
 | **runtime** | 执行目标实例（`agent_runtime` 一行） | 本地工作流运行时（task→run→round…） | `multica_runtime_id` |
 | **task** | issue 派生的远程任务 | 本地工作流任务（preset→task→run） | `remote_task` |
 | **agent** | workspace 智能体配置（绑 runtime） | ACP agent / provider（如 claude-acp） | `multica_agent` |
-| **workspace** | multica 多租户隔离边界（团队/组织资源池，agent/issue/task/runtime/member 均以其为外键硬隔离） | 本地项目目录（task 执行的 work_dir，码灵会话模式的 `conversation_workspaces` 条目） | `multica_workspaces`（已添加列表，**只绑 `provider`，不绑本地目录**）+ `active_workspace_id` |
+| **workspace** | multica 多租户隔离边界（团队/组织资源池，agent/issue/task/runtime/member 均以其为外键硬隔离） | 本地项目目录（task 执行的 work_dir，码灵会话模式的 `conversation_workspaces` 条目） | `multica_workspaces`（**成员资格自动镜像列表**，每条只含 `{id, name, slug}`，无 provider/本地目录——M5-di）+ `active_workspace_id` |
 | **daemon** | multica 拉取/执行/回传桥 | —— | 码灵客户端本身即扮演此角色 |
 
 > 下文凡指 multica 侧的 runtime/task/agent/workspace，一律加 `multica_`/`remote_` 前缀。
 
-> **workspace 与本地目录的关系（绑定模型下沉到任务级，M5-z）**：multica workspace 是远端 SaaS 多租户边界（决定「任务从哪个团队派来」），码灵本地项目目录是 work_dir（决定「任务在哪执行」）。**两者通过任务级 `local_project_id` 关联，不再在 workspace 级绑定**——添加 multica workspace 时**只选远程工作空间 + provider**（不弹本地目录 folder picker），本地工作目录推迟到每次执行时由 composer 下拉选择，随 `start_multica_conversation_run` 写入该次任务的生命周期结构（`ActiveRemoteRun.local_project_id` / `MulticaCompletedTask.local_project_id`）。同一个远程 workspace 可在不同本地目录重复执行（每次执行独立落地），`multica_workspaces` 列表本身无 `local_project_id` 字段。
+> **workspace 与本地目录的关系（绑定模型下沉到任务级，M5-z；M5-di 进一步强镜像）**：multica workspace 是远端 SaaS 多租户边界（决定「任务从哪个团队派来」），码灵本地项目目录是 work_dir（决定「任务在哪执行」）。**两者通过任务级 `local_project_id` 关联，不再在 workspace 级绑定**——本地工作目录推迟到每次执行时由 composer 下拉选择，随 `start_multica_conversation_run` 写入该次任务的生命周期结构（`ActiveRemoteRun.local_project_id` / `MulticaCompletedTask.local_project_id`）。同一个远程 workspace 可在不同本地目录重复执行（每次执行独立落地），`multica_workspaces` 列表本身无 `local_project_id` 字段（M5-di 起该列表由成员资格自动镜像维护、亦无 provider 字段）。
 >
-> **三层 workspace 概念勿混**：① multica workspace（远端，`multica_workspaces` 条目，只绑 provider）；② 码灵本地工作目录（`conversation_workspaces` 条目，`workspace_path`，**执行时**由 composer 下拉选并写入任务级结构）；③ 码灵本地会话实例（一次会话打开的某个本地目录）。本方案中某次 multica 任务的「执行落点」= 该任务 `ActiveRemoteRun.local_project_id` 在 `conversation_workspaces` 解析出的 ② 的 `workspace_path`（不再是 workspace 级固定绑定）。
+> **三层 workspace 概念勿混**：① multica workspace（远端，`multica_workspaces` 条目，M5-di 起由成员资格自动镜像、无 provider 字段）；② 码灵本地工作目录（`conversation_workspaces` 条目，`workspace_path`，**执行时**由 composer 下拉选并写入任务级结构）；③ 码灵本地会话实例（一次会话打开的某个本地目录）。本方案中某次 multica 任务的「执行落点」= 该任务 `ActiveRemoteRun.local_project_id` 在 `conversation_workspaces` 解析出的 ② 的 `workspace_path`（不再是 workspace 级固定绑定）。
 
 #### 3.2.2 核心设计决策：remote_task → 码灵会话执行的映射
 
@@ -293,9 +295,9 @@ run 终局（订阅器穷举 4 分支，源码依据 provider/mod.rs:1086-1100 +
 | 子模块 | 职责 |
 |---|---|
 | `multica/client.rs` | reqwest client 封装 + **重试/退避**（项目目前缺失，见 3.2.4）+ 所有 multica HTTP 调用 |
-| `multica/config.rs` | PAT / base url / daemon_id / multica_workspaces（已添加列表，**只含 provider，不绑本地目录**）/ active_workspace_id / provider 等配置 VM 与读写 |
+| `multica/config.rs` | PAT / base url / daemon_id / multica_workspaces（**成员资格自动镜像列表**，`{id, name, slug}`，无 provider/本地目录）/ active_workspace_id 等配置 VM 与读写 |
 | `multica/state.rs` | 运行期状态：per-workspace runtime_id 映射、在飞 remote_task↔本地 task 映射（`multica_pending_issues` 失败待重试 issue 持久化在 StateConfig，非 state.rs 内存）；**执行注入**：claim 后由 composer 下拉选定的本地工作区 → 发送时随 `start_multica_conversation_run` 写入 `ActiveRemoteRun.local_project_id` → 按 `workspace_entry_for_project(&home_state, &local_project_id)` 解析 `workspace_path` → `App::with_repo_root`（参考 `commands_conversation.rs:257`）。**原 workspace 级 `binding_for_multica()` 已删除（M5-z）** |
-| `multica/loop.rs` | 心跳循环、**启动全量 register 已添加 workspace / 新添加 workspace 时 register**/recover-orphans/失败任务供 rerun、取消检测轮询 |
+| `multica/loop.rs` | 心跳循环、**成员资格自动镜像**（connect 后 + 每 30 分钟 diff server 成员列表增删绑定）/启动与自愈全量 register/recover-orphans/失败任务供 rerun、取消检测轮询 |
 | `multica/bridge.rs` | remote_task ↔ 本地 task/run 衔接（**直接调 `gold-band` 库层 App API** + 订阅 lifecycle bus；不走 Tauri command 层） |
 | `multica/handoff.rs` | issue 完成输出传递（M5-bj）：从 assistant 回复提取 `completion-output` 围栏块（纯函数提取 + timeline 投影），M5-cd 起随 `/complete` 同事务回传（+ 16k 预截断带尾部标记——multica 协议改造对接，开发设计 §12.72；~~此前随 issue done 流转一次 PUT 上送~~；~~块优先、最终回复全文兜底~~ M5-ce 起工作流口径改 **attempt 级倒序找块**（last-block-wins）、direct 门控/补交仍最后一条消息口径，开发设计 §12.73）；M5-bp 起提取结果兼作 direct 模式完成门控判据（有块才 complete，无块扣留——开发设计 §12.55），非 issue / workflow 路径仍 fail-open |
 | `multica/upstream.rs` | 上游交付拉取（M5-cf 读侧）：`$upstream.completion-output` 令牌的桌面侧解析器 `MulticaUpstreamResolver`（实现库层 `UpstreamOutputResolver` 回调 trait）——自身 issue detail 解析 `parent_issue_id` → 有限退避轮询（15s/×1.5/60s 上限/15 分钟预算）父 `completion_output` 非空 → 按界面语言渲染 `remote_task_upstream_pull.md`（父状态行 + 阶段性快照口径）替换令牌；单次快照语义（重新进节点才刷新）；错误结构化（NoResolver/NoParentIssue/Timeout/Network）。main.rs setup 装入 DesktopState、`app()` 组装挂载（开发设计 §12.74） |
@@ -336,9 +338,8 @@ run 终局（订阅器穷举 4 分支，源码依据 provider/mod.rs:1086-1100 +
   "desktop_multica_app_url": "",              // multica Web 前端地址（浏览器登录页 cli_callback 用；常与 base_url 同源，分离配置便于 API/Web 分部署）。与 base_url 同生命周期：**分端口形态（API 8080 / 登录页 3000）只由渠道编译期默认产生，运行期保存一律两值同址**
   "desktop_multica_pat": "",                  // 明文 PAT，永不回显，只暴露 pat_set: bool
   "desktop_multica_daemon_id": "",            // 本机持久 UUID v7，首次启动生成
-  "desktop_multica_workspaces": [],           // 已添加的 multica workspace 列表，**只绑 provider 不绑本地目录**：[{ "id": "<uuid>", "name": "...", "slug": "...", "provider": "claude-acp" }]。本地工作目录在每次执行时由 composer 下拉选并写入任务级结构（`ActiveRemoteRun.local_project_id` / `MulticaCompletedTask.local_project_id`）；provider 选定后不可变（变了=新 runtime=需重绑 agent，见 3.2.6）
-  "desktop_multica_active_workspace_id": "",  // 当前查看的 workspace（workspaces 之一）；切换=纯视图，不触发 register
-  "desktop_multica_default_provider": "claude-acp",  // 添加 workspace 时的默认 provider 预选项（码灵 ACP provider 标识，如 claude-acp/codex-acp/gemini-acp）；每个 workspace 实际选定的 provider 存在 desktop_multica_workspaces 条目里
+  "desktop_multica_workspaces": [],           // **成员资格自动镜像列表（M5-di）**：server 成员列表为权威事实源，登录后与心跳每 30 分钟 diff 自动增删——[{ "id": "<uuid>", "name": "...", "slug": "..." }]，无 provider/本地目录字段。本地工作目录在每次执行时由 composer 下拉选并写入任务级结构（`ActiveRemoteRun.local_project_id` / `MulticaCompletedTask.local_project_id`）
+  "desktop_multica_active_workspace_id": ""   // 当前查看的 workspace（workspaces 之一）；切换=纯视图，不触发 register
 }
 ```
 
@@ -417,22 +418,23 @@ multica.session-resume-failed   // 保留在码表但 M4-d 起不 emit（resume 
      → { "token": "mul_..." }（明文仅此一次）；JWT 用完即弃，不落盘
 ⑦ GET <MULTICA_BASE_URL>/api/workspaces (Bearer mul_...)  拉取用户在 server 的所有 workspace
      → 为空：前端空态提示先在 multica web 建 workspace（无错误码——empty 由前端空态 UI 守卫，见开发设计 §12.29 / M5-aq）
-     → 否则进入【添加工作空间】（M5-z：**只收远程工作空间 + provider 两个下拉**）：**从下拉列表选一个未添加的远程 workspace** → 为其选 ACP provider（默认 claude-acp）→ register（用该 provider，取回 runtime_id）→ 写入 desktop_multica_workspaces（**只带 provider，不带本地目录**——本地目录在每次执行时由 composer 下拉选，见下「执行时落地」）；若为首个 workspace 则设为 active
-⑧ 持久化 PAT + workspaces 列表（**只含 provider，不含本地目录绑定**）+ active_workspace_id（SettingsConfig 明文）+ 一个稳定 daemon_id（首启生成 UUID 后持久化，register/心跳/claim 全程复用）
-⑨ 新添加的 workspace 已在 ⑦ register；此后每次启动遍历已添加列表全量 register（见下「workspace」段）
+     → 拉全量后**自动镜像成员资格**（M5-di 强镜像）：server 成员列表 diff 本地绑定列表——新加入自动补绑定、已退出自动清绑定（含 runtime_id 缓存）+ name 变更就地刷新，随后对镜像出的全部绑定全量 register；首个 workspace 设为 active。**本地无手动添加/移除入口**（加入/退出工作区在 multica 网页操作，客户端自动跟随）
+⑧ 持久化 PAT + workspaces 绑定列表（**镜像产物，`{id, name, slug}`**）+ active_workspace_id（SettingsConfig 明文）+ 一个稳定 daemon_id（首启生成 UUID 后持久化，register/心跳/claim 全程复用）
+⑨ 镜像出的全部绑定已在 ⑦ register；此后每次启动遍历绑定列表全量 register（见下「workspace」段），常驻心跳每 30 分钟再 diff 一次成员列表（失败 5 分钟退避）
 ⑩ 此后所有请求统一用 Authorization: Bearer <mul_...>
    PAT 临期(<7天)调 POST /api/tokens/current/renew 续期（原串不变，顺延 90 天）
 ```
 
 **安全边界**：localhost callback 是 Multica CLI 同款机制，回调地址由 Multica Web 白名单校验（仅 localhost / 127.0.0.1 / RFC1918 私网，见 `validateCliCallback`），不会把 token 回跳到任意公网域名；临时 server 仅监听本机环回、登录完成后立即关停。登录本身走 Multica 原生邮箱/OAuth，凭证只在浏览器与 Multica Web 之间流转，码灵只接收一次性 JWT 再换 PAT，**全程不接触用户邮箱密码**。
 
-**workspace：添加 = 选远程 + 选 provider + register（M5-z：本地目录改为执行时选）**：`multica_workspaces` 是用户从 server **主动添加**的 workspace 子集（≠ server 全量），**每条只绑 provider、不绑本地目录**，外加 active 指针。**切换 active 是纯 UI 视图切换，不触发 register、也不切换执行目录**（执行目录由该次任务自己的 `local_project_id` 决定，与 workspace 绑定无关）。register 只在两个时机发生：
-- **新添加 workspace 时**（**唯一入口：远程任务管理页的常驻【添加工作空间】**）：① `GET /api/workspaces` 拉 server 全量（去除已添加的）→ **从下拉列表选一个要添加的远程 workspace**（每次只添加一个，可重复操作添加多个，name 从 server 列表取）；② 为该 workspace **选一个 ACP provider**（下拉来自码灵已配置 provider 列表，默认 `claude-acp`；选定后不可变）；③ 写入 `desktop_multica_workspaces`（**只带 `provider`，不带 `local_project_id`**）；④ 用同一持久化 `daemon_id` + 该 workspace 的 `provider` 调 register（幂等，取回 runtime_id 并缓存）。**每个 workspace 恰好一个 provider = 一个 runtime**（要换 provider = 换 runtime 行，需在 web 重绑 agent）。**不再有 folder picker / `pickLocalDirectory` / `rebindMulticaWorkspace`**（M5-z 全链路删除，无兼容层）。
-  > **添加入口形态（M5-z 后）**：远程任务管理页（`MulticaTaskManagementPage`）常驻一个【添加工作空间】行（Plus 图标，连接态始终可见），点击弹**模态对话框 `MulticaAddWorkspaceDialog`**——内含「远程工作空间」下拉（`listServerMulticaWorkspaces` 数据源，过滤掉已添加）+「provider」下拉（claude-acp/codex-acp）+ 底部【添加】（两项齐全才可点）；**不再有「绑定本地目录」按钮**。`addMulticaWorkspace(workspaceId, workspaceName, provider)`（三参，无 localPath）。**设置页 multica 区块不再保留添加行**（开发阶段破坏式更新：删除旧入口/旧字段/旧消费路径，不留灰度/fallback），设置页只留配置 + 已添加工作空间的管理（激活/删除；**rebind 已删除**）。仅会话模式（新 UI）有此入口，工作台（旧 UI）不做双胞胎。
-- **客户端启动时**：遍历 `desktop_multica_workspaces` 已添加列表，**逐个 register**（全量刷新 runtime_id 缓存，recover-orphans 依赖每个 workspace 的 runtime_id）。
-- register 幂等 ⇒ 同一 workspace 无关添加/启动次数，runtime_id 永远稳定：
+**workspace：绑定 = 成员资格自动镜像（M5-di，强镜像）**：`multica_workspaces` 不再是用户手动挑选的子集，而是 **multica 成员资格列表的本地镜像**（绑定列表 ≡ 成员资格列表，server 成员列表为权威事实源），每条只含 `{id, name, slug}`。**本地无手动添加/移除入口**——加入/退出工作区在 multica 网页操作，客户端自动跟随。**切换 active 仍是纯 UI 视图切换，不触发 register、也不切换执行目录**（执行目录由该次任务自己的 `local_project_id` 决定）。
+- **镜像触发**：① connect 成功后（镜像先行，再对镜像结果全量 register）；② 常驻心跳每 30 分钟 diff 一次（失败 5 分钟退避重试）。
+- **镜像规则**（`sync_workspace_memberships`）：server 列表拉取失败 → 不触碰本地状态（权威取不到就不动），按退避重试；新加入 → 补绑定（name 取 server 值，slug=id 兜底——list 接口不含 slug，slug 不在关键路径）；已退出 → 清绑定 + 清 runtime_id 缓存（防心跳对已退出 workspace 持续 404 自愈循环）；name 变更 → 就地刷新（web 改名后 UI 不滞后到下个周期之外）；active 指针指向被清理项 → 回退首个保留项（无则清空）。有变更才落盘/镜像运行期配置/发事件刷新前端；无差异零写入零事件（幂等快速路径，覆盖周期内大多数调用）。
+- **register 时机（单一注册职责）**：镜像本身不做 register——启动/connect 时遍历镜像出的绑定列表全量 register，镜像新增的绑定由常驻自愈 tick（3s）兜底 register。
+- register 幂等 ⇒ 同一 workspace 无关镜像/启动次数，runtime_id 永远稳定：
   - 该 workspace **已绑过 agent** → runtime_id 不变 → **直接复用，无需重绑**；
   - 该 workspace **首次 register**（新 runtime 行）→ 需管理员在 multica web 绑 agent。
+- 历史注：M5-z 时代绑定 = 用户手动选远程 workspace + 选 provider（远程任务管理页常驻【添加工作空间】行 → `MulticaAddWorkspaceDialog` 弹窗；命令 `list_server_multica_workspaces` / `add_multica_workspace` / `remove_multica_workspace`；picker 行内 Trash2 移除 + AlertDialog 确认；`desktop_multica_default_provider` 配置项）——**M5-di 全链路删除**（开发阶段破坏式更新，无兼容层），设置页/需求管理页只保留 active 激活切换。
 - **执行时落地（M5-z 核心机制，claim-at-click → 执行时落地）**：在远程任务管理页点 play → `claimMulticaTask` 领取（后端登记 45s prepare lease，常驻心跳续期）→ 预填 composer（正文 + multica 绑定 `{remoteTaskId, workspaceId}`，**不含 localProjectId**；**DPMS 溯源块与上游交付说明块预填在需求正文之前**（用户发送前核对目标环境与父任务交付内容），完成输出协议不进预填、随首条 prompt 隐式隐藏区段下发）→ 落到 conversation-home。App 预选最近活跃本地工作区（`activeWorkspaceId ?? lastActiveWorkspaceId`），composer **强制显示本地工作区下拉**（即便只有 1 个，只要 multica 绑定激活就强制显示），用户可改；改工作区时**保留 multica 绑定与预填正文**。点击发送 → `startMulticaConversationRun`（用下拉选中的 `projectId`）→ 该远程任务出现在本地侧栏对应工作区。**0 个本地工作区时** composer 显示「请先添加本地工作空间」引导并禁用发送。`local_project_id` 写入 `ActiveRemoteRun`，执行/作废路径用 `workspace_entry_for_project(&home_state, &run.local_project_id)` 解析 `workspace_path` → 构造绑定该目录的 App 实例 → `create_task_from_requirement`(requirement 作首轮 prompt) + `run_start_background`（按该 workspace 选定的 provider 编码进 Direct WorkflowDsl，见 3.2.2 执行映射）；**一个 task ↔ 一个本地 task**，断点续跑见 3.2.7。**同一个远程 workspace 可在不同本地目录重复执行**（每次执行由 composer 下拉选不同本地工作区，各自独立落地）。
 - **需求管理**页形态独立成页（M5-z）：产品对客名称由“远程任务管理”统一调整为“需求管理”/`Requirements`；内部 `multica-tasks` 路由、`RemoteTask` 类型和 Multica 远程任务协议保持不变，展示名称不参与稳定身份。`MulticaTaskManagementPage`（路由 `/chat/multica-tasks`）镜像 `MulticaRemoteTaskList`——左侧 multica workspace 分组（sticky header）→ 每个 workspace 下展开该 workspace 的 queued 需求列表 → 末尾【添加工作空间】（不限于 active，每个 workspace 一组、按各自 runtime_id + `X-Workspace-ID` 拉取 queued）；**失败可重试需求与 queued 同列混排**，仅多一个 `retryable` 标记 + 【rerun】入口（数据源：远程 queued + 本地 `multica_pending_issues` 未完成 issue）；**provider 由需求所属 workspace 决定；本地工作目录由该次执行自己的 `local_project_id` 决定**，与 active 视图无关。active 仅影响默认展开/高亮哪一组。
 - 会话侧栏不再长期平铺需求管理入口：运行模式下方使用独立“更多”折叠组。`default` 渠道暂不投影“需求管理”，组内只显示“定时任务”；其他渠道仍承载“需求管理 / 定时任务”。可见展开项仍是同级页面入口，图标与文字分别沿一级导航左对齐，不增加子级缩进。组默认折叠；仅当当前渠道投影需求管理时，`/chat/multica-tasks` 激活才自动展开并选中该入口。渠道过滤只调整导航投影，不删除或改写需求管理页面、路由、数据与生命周期。
@@ -533,13 +535,13 @@ start_multica_conversation_run(...)   # Req D：会话级续跑并入 classify_r
     "device_name":  "dev-host-A",
     "cli_version":  "1.0.0",
     "runtimes": [
-      { "name": "码灵客户端", "type": "claude-acp", "version": "1.0.0", "status": "online" }
+      { "name": "码灵客户端", "type": "gold-band", "version": "1.0.0", "status": "online" }
     ]
   }
   ```
-  > `runtimes[].type`（provider）= 该 workspace 添加时选定的 ACP provider（默认 `claude-acp`，可选 `codex-acp`/`gemini-acp` 等，下拉来自码灵已配置 provider 列表）。无 DB 约束、不影响路由，但**绑定后不可变**——它是 upsert 仲裁键 `(workspace_id, daemon_id, provider)` 的一部分，变了会生成新 runtime_id（旧 runtime 废弃、agent 需在 web 重绑）。因此**每个 workspace 恰好一个 provider = 一个 runtime**；要换 provider 等于换 runtime 行。
+  > `runtimes[].type` = **固定常量 `"gold-band"`**（M5-di：码灵身份与执行 provider 解耦——multica web 上创建/绑定的就是「码灵」智能体；执行模型/agent 在发送时由 composer 选择）。无 DB 约束、不影响路由，但**不可变**——它是 upsert 仲裁键 `(workspace_id, daemon_id, type)` 的一部分，变了会生成新 runtime_id（旧 runtime 废弃、agent 需在 web 重绑；M5-di 的类型切换正属此类**一次性重绑**：旧 claude-acp runtime 行由 server GC 兜底）。因此**每个 workspace 恰好一个 runtime**。
 - 响应：`{ "runtimes": [{ "id": "<runtime_id>", ... }], "repos": [...], "settings": {...} }`
-- 说明：**幂等**。持久化 `daemon_id`，同一 `(workspace_id, daemon_id, provider)` 命中同一行返回同一个 runtime_id，故同一 workspace 无论添加/启动多少次 runtime_id 永远稳定（已绑 agent 直接复用，无需重绑）；首次 register 的新 workspace 才需在 web 绑 agent。**全量 register**：启动时遍历 `desktop_multica_workspaces` 已添加列表逐个 register，新添加 workspace 时 register 该 workspace；不 register server 全量、也不在切换 active 时 register。runtime_id 不必本地落盘。
+- 说明：**幂等**。持久化 `daemon_id`，同一 `(workspace_id, daemon_id, type)` 命中同一行返回同一个 runtime_id，故同一 workspace 无关镜像/启动次数 runtime_id 永远稳定（已绑 agent 直接复用，无需重绑）；首次 register 的新 workspace 才需在 web 绑 agent。**全量 register**：启动/connect 时遍历镜像出的绑定列表逐个 register，镜像新增的绑定由常驻自愈 tick 兜底 register；不 register server 全量、也不在切换 active 时 register。runtime_id 不必本地落盘。
 
 **A3. 清理残留任务**（每次启动、register 后立即调）
 - `POST /api/daemon/runtimes/{runtimeId}/recover-orphans` ｜ PAT ｜ 请求体 `{}`
@@ -679,7 +681,7 @@ Web    用户邮箱登录 → setLoggedInCookie → 校验 cli_callback 白名�
 App    收 JWT → 向浏览器回 302 → Web 根（带 cookie 落 multica web 登录态）→ 关 callback server → POST /api/tokens (Bearer JWT) → PAT（本地持久化）；JWT 用完即弃
 App    ──POST /api/daemon/register {daemon_id,...}──▶ Srv ──▶ runtime_id（每添加的 workspace 一次）
 管理员 ──Web UI 建 agent，runtime 绑本机──▶ Srv
-App    本地持久化：PAT / daemon_id / workspaces(只含 provider，本地目录执行时选) / active_workspace_id
+App    本地持久化：PAT / daemon_id / workspaces(成员资格镜像 {id,name,slug}——M5-di) / active_workspace_id
 
 ━━━ 每次启动 ━━━
 App ──GET /api/me──▶ Srv   校验 PAT（无效则回到「一次性准备」的浏览器登录）
@@ -700,7 +702,7 @@ App    本地记 multica_task_conversations[task_id] + prepare_leases[task_id]�
 App    start_multica_conversation_run：复用本地 create_conversation_run_vm 构造会话
 App ──POST /tasks/<id>/start──▶ Srv   → running（消费 prepare lease）
 App    取 task 级 local_project_id → 解析 workspace_path → App::with_config(ws,config).with_lifecycle_bus(bus)
-       → 构造 Direct WorkflowDsl（gold_band::dsl::presets，provider 编码进 Worker 节点）
+       → 构造 Direct WorkflowDsl（gold_band::dsl::presets，执行 provider 由 composer 发送时的模型/agent 选择决定——M5-di 起 workspace 不再预绑 provider）
        → create_task_from_requirement(content=requirement)（首轮 prompt = requirement.md，不走 submit）
        → run_start_background(task_id)（后台驱动单节点工作流）
        NodeCompleted 后 worker_ref_show 读 continue_ref.acpSessionId → session_id
@@ -1427,6 +1429,12 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - **需求（用户实测反馈）**：同步弹窗窄且无预览（看不到内容就要决定同步范围）、按 new/exists 预勾选反而要先手动清空、同步进行中零反馈且弹窗可误关（报告丢失、后端继续写盘）。
   - **实现**：① 弹窗 max-w-6xl（1152px）双栏；卡片描述与名称统一 block+truncate 单行省略（不用 line-clamp-1+block——.block 覆盖 display:-webkit-box 致截断失效）——左列来源/工作空间/搜索/全选 + 卡片式列表（统一高度紧凑卡：勾选框、名称/描述单行截断/更新时间、new/exists 徽标），右列点击卡片预览 SKILL.md 正文（新命令 `get_remote_skill_detail` 按需拉取，后端剥离 frontmatter 后以文档形态 Markdown 渲染，弹窗会话内缓存）；② 全部不预勾选，空选禁同步，全选/跨搜索累积语义保留；③ 逐项进度事件（`gold-band://multica-skill-pull-progress`）驱动行内结果徽标 + footer done/total；④ `cancel_remote_skill_pull` + `MulticaSkillPullCancel`——未开始项按 `multica.skill.cancelled` skipped 入报告、已开始项写完不半途丢弃；pulling 中禁止误关；⑤ updated_at 入列表 VM（老 server null 透传）；⑥ 7 语言 i18n。
   - **验证**：`cargo test multica::` 279/279；vitest dialog + i18n parity 14/14；tsc 零错误。内网验收（真机预览/取消/防误关体验）待打包验证。
+
+- [x] **M5-di**（2026-12-01）工作区绑定强镜像 + 码灵身份固定 gold-band——手动添加/移除全链路删除（Rust + web，开发设计 §12.106 改动一百零四）：
+  - **需求（用户实测反馈）**：① 用户在 multica 加入工作区后，还要到码灵客户端手动点【添加工作空间】才能在 multica 上创建对应智能体——重复操作、易遗漏；② 对 multica 而言加入的智能体本应是「码灵」本身，而旧模型要求用户挑选 ACP provider（claude-acp/codex-acp…），把实现细节暴露给了用户。
+  - **实现（根因修复：绑定模型从「手动子集」改为「成员资格强镜像」，非补丁）**：① 绑定列表 ≡ 成员资格列表——`sync_workspace_memberships`（loop_.rs）以 server 成员列表为权威事实源 diff 自动增删：新加入补绑定（slug=id 兜底）、已退出清绑定 + 清 runtime_id 缓存（防对已退出 workspace 持续 404 自愈）、name 变更就地刷新、active 指针指向被清理项回退首个保留项；拉取失败不动本地（权威取不到就不动）按退避重试；无差异零写入零事件（幂等快速路径）；触发 = connect 成功后（镜像先行再全量 register）+ 常驻心跳每 30 分钟（失败 5 分钟退避）；镜像不做 register（自愈 tick 3s + 启动/connect 全量已兜底，单一注册职责）。② runtime 身份解耦——`runtimes[].type` 固定常量 `gold-band`（`GOLD_BAND_RUNTIME_TYPE`），multica web 上创建/绑定的就是「码灵」智能体；执行 provider 不再由 workspace 预绑，发送时由 composer 模型/agent 选择决定（执行链路零改动）；SKILL 发现上报 provider 标签同步改 `gold-band`。③ 绑定瘦身——`RemoteWorkspaceRef` 缩为 `{id, name, slug}`，`desktop_multica_default_provider`（Settings/RuntimeConfig/apply_settings/前端 VM）全链路删除。④ UI 破坏式更新——删 `MulticaAddWorkspaceDialog` 组件及其测试、3 命令（`list_server_multica_workspaces`/`add_multica_workspace`/`remove_multica_workspace`）、前端 3 个 API 方法、picker 行内移除按钮；workspace picker 只剩切换；空态改为强镜像文案 + 平台跳转按钮（在 multica 加入工作区即可）。⑤ **一次性迁移**：类型变更 → 全部 workspace 生成新 runtime_id → 已绑 agent 需在 multica web 重绑一次；旧 `claude-acp` runtime 行由 server GC 兜底。
+  - **方案自评审**：过度设计——镜像复用既有心跳 stage 结构与 SettingsConfig 落盘路径，零新增线程/队列/aggregate；绑定列表 ≡ 成员列表消除了「手动子集 vs 服务端成员」两套事实源的漂移问题，比旧 CRUD 更少状态。性能——30 分钟一次单发 GET diff，无差异零写入；无差异路径不落盘不发事件；removed 清理 O(n) 哈希比对。
+  - **验证**：`cargo check` 零错误（仅 2 条既有无关 warning）；`cargo test multica` desktop 279/279 + lib 14/14（含 `remote_workspace_ref` 序列化契约）；`tsc` 零错误；vitest page 套件 48/48（空态强镜像文案 + 无移除入口新用例）、skill/connect/settings 三套件 23/23；7 语言 locale JSON 校验通过。内网验收（连接后自动出现已加入工作区、multica web 退出后自动消失、web 重绑 agent 后任务可派发）待打包验证。
 
 - [ ] **M6 · 测试**（开发设计 8）
   - [ ] 登录链路 / 全量 register / 任务执行循环 / 失败恢复 / 会话级续跑 各一条端到端集成测试（mock multica server）
