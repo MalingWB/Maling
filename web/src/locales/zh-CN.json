@@ -582,6 +582,13 @@
     "currentWorkspaceLocked": "当前工作空间正在使用"
   },
   "workspace": {
+    "windows": {
+      "open": "在独立窗口打开",
+      "focus": "切换到独立窗口",
+      "return": "收回主窗口",
+      "busy": "正在切换窗口…",
+      "failed": "窗口切换失败，请重试。"
+    },
     "rightWorkspace": "右侧工作区",
     "openWorkspace": "展开右侧工作区",
     "closeWorkspace": "收起右侧工作区",
@@ -1971,6 +1978,11 @@
     "noAttachments": "暂无附件"
   },
   "turnFiles": {
+    "viewChanges": "查看变更",
+    "openCurrentFile": "打开当前文件",
+    "copySelection": "复制选区",
+    "copySelectedOriginal": "复制所选原文",
+    "copySelectionFailed": "复制选区失败。",
     "title": "已记录变更 · {{count}} 个文件",
     "incompleteTitle": "变更记录不完整",
     "recordedOnly": "仅含工具已记录的修改；同一文件多次编辑的行数按次累加，不代表最终 Git diff。",

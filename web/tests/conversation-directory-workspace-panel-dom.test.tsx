@@ -35,7 +35,8 @@ vi.mock('@/components/workspace/files/WorkspaceFileEditor', () => ({
 }));
 
 import { ConversationDirectoryWorkspacePanel } from '@/components/workspace/ConversationDirectoryWorkspacePanel';
-import { conversationDirectoryWorkspaceResourceKey, RightWorkspaceProvider, useRightWorkspace, type ConversationDirectoryWorkspaceResource } from '@/components/workspace/right-workspace-context';
+import { conversationDirectoryView, rememberDirectoryView } from '@/components/workspace/conversation-directory-view';
+import { conversationDirectoryWorkspaceDataKey, conversationDirectoryWorkspaceResourceKey, RightWorkspaceProvider, useRightWorkspace, type ConversationDirectoryWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import type { FileWorkspaceLayoutVm, WorkspaceDirectoryEntryVm } from '@/types';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -129,6 +130,7 @@ describe('conversation directory responsive tree lifecycle', () => {
   let clientHeightDescriptor: PropertyDescriptor | undefined;
 
   beforeEach(() => {
+    rememberDirectoryView(conversationDirectoryWorkspaceDataKey(resource.locator), { expanded: [], selected: null });
     panelWidth = 0;
     treeHeight = 0;
     animationFrameId = 0;
@@ -174,6 +176,28 @@ describe('conversation directory responsive tree lifecycle', () => {
     vi.clearAllMocks();
     if (clientWidthDescriptor) Object.defineProperty(HTMLElement.prototype, 'clientWidth', clientWidthDescriptor);
     if (clientHeightDescriptor) Object.defineProperty(HTMLElement.prototype, 'clientHeight', clientHeightDescriptor);
+  });
+
+  it('restores only the expanded run directories and reads the selected file using its attempt locator', async () => {
+    const key = conversationDirectoryWorkspaceDataKey(resource.locator);
+    const folder = { ...artifact, name: 'logs', relativePath: 'logs', canonicalPath: 'D:/attempt/logs', kind: 'directory' as const, hasChildren: true };
+    const entry = { ...artifact, relativePath: 'logs/artifact.md', canonicalPath: 'D:/attempt/logs/artifact.md' };
+    const unopened = { ...folder, name: 'other', relativePath: 'other' };
+    rememberDirectoryView(key, { expanded: ['logs'], selected: entry });
+    apiMocks.listConversationDirectory.mockImplementation(async (input) => input.relativePath === '' ? [folder, unopened] : [entry]);
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<RightWorkspaceProvider initialWidth={397}>
+        <ConversationDirectoryWorkspacePanel resource={resource} layout={layout} />
+      </RightWorkspaceProvider>));
+      expect(apiMocks.listConversationDirectory.mock.calls.map(([input]) => input.relativePath)).toEqual(['', 'logs']);
+      expect(apiMocks.readConversationDirectoryFile).toHaveBeenCalledWith({ ...resource.locator, relativePath: entry.relativePath });
+      expect(conversationDirectoryView(key)).toEqual({ expanded: ['logs'], selected: entry });
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 
   it('remeasures the tree when restored width moves it from compact to split layout', async () => {

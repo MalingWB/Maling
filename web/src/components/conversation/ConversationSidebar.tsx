@@ -40,6 +40,7 @@ export function conversationSidebarTerminalResultDotClass(
 }
 
 export type ConversationSidebarNavigationKey =
+  | 'browser'
   | 'quick-chat'
   | 'agents'
   | 'contexts'
@@ -52,6 +53,7 @@ export function conversationSidebarNavigationKey(page: ConversationPage): Conver
     case 'conversation-home':
     case 'scheduled-task-create':
       return 'quick-chat';
+    case 'browser':
     case 'agents':
     case 'contexts':
     case 'run-mode-management':
@@ -68,7 +70,8 @@ export function conversationSidebarNavigationKey(page: ConversationPage): Conver
 }
 
 export function isConversationSidebarMoreNavigationActive(page: ConversationPage): boolean {
-  return page.kind === 'remote-tasks'
+  return page.kind === 'browser'
+    || page.kind === 'remote-tasks'
     || page.kind === 'scheduled-tasks'
     || page.kind === 'scheduled-task-detail';
 }
@@ -513,6 +516,13 @@ export const ConversationSidebar = memo(function ConversationSidebar({
               data-conversation-sidebar-more-content
               className="flex flex-col gap-0.5 overflow-hidden pt-0.5 data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down"
             >
+              <SidebarButton
+                compact
+                active={activeNavigationKey === 'browser'}
+                icon={<Globe className="size-3.5" />}
+                label={t('workspace.browser.title')}
+                onClick={() => onSelect({ kind: 'browser' })}
+              />
               {showRemoteTaskManagement ? (
                 <SidebarButton
                   compact

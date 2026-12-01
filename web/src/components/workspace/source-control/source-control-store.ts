@@ -91,6 +91,14 @@ export interface SourceControlSessionSnapshot {
   body: string;
 }
 
+export type SourceControlWindowView = Pick<SourceControlSessionSnapshot,
+  'activeTab' | 'repositoryTab' | 'subject' | 'body' | 'focusedCommitOid' | 'selectionAnchorOid'> & {
+  selectedCommitOids: string[];
+  historyRevision: string | null;
+  historyPage: number;
+  commitScroll: number;
+};
+
 interface SourceControlApi {
   reportLoad?: typeof reportSourceControlLoad;
   reportWatch?: typeof reportSourceControlWatch;
@@ -217,6 +225,29 @@ export class SourceControlStore {
 
   session(projectId: string, workspacePath?: string | null) {
     return this.runtime(projectId, workspacePath, false).snapshot;
+  }
+
+  captureWindowView(projectId: string, workspacePath: string | null): SourceControlWindowView {
+    const runtime = this.runtime(projectId, workspacePath, false);
+    if ((runtime.snapshot.pendingAction && runtime.snapshot.pendingAction.kind !== 'history-more')
+      || (runtime.snapshot.activeOperation && isOperationPending(runtime.snapshot.activeOperation))) throw { code: 'workspace-window.busy' };
+    const { activeTab, repositoryTab, subject, body, focusedCommitOid, selectionAnchorOid, selectedCommitOids, history, historyPage } = runtime.snapshot;
+    return { activeTab, repositoryTab, subject, body, focusedCommitOid, selectionAnchorOid, selectedCommitOids: [...selectedCommitOids], historyRevision: history?.revision ?? null, historyPage, commitScroll: runtime.historyCommitScrollTop };
+  }
+
+  restoreWindowView(projectId: string, workspacePath: string | null, view: SourceControlWindowView) {
+    const runtime = this.runtime(projectId, workspacePath);
+    const { historyPage, historyRevision, commitScroll, selectedCommitOids, ...preferences } = view;
+    const history = runtime.snapshot.history;
+    const availablePage = history && history.revision === historyRevision && historyPage * HISTORY_PAGE_SIZE < history.commits.length ? historyPage : 0;
+    runtime.historyCommitScrollTop = availablePage === historyPage ? commitScroll : 0;
+    this.update(runtime, { ...runtime.snapshot, ...preferences, selectedCommitOids: new Set(selectedCommitOids), historyPage: availablePage,
+      commitReview: null, commitReachability: null, historyDetailLoading: selectedCommitOids.length > 0 });
+    if (runtime.snapshot.status === 'ready') {
+      void this.setActiveTab(projectId, workspacePath, view.activeTab).then(() => {
+        if (runtime.snapshot.activeTab === 'history') void this.loadCommitReview(projectId, workspacePath, selectedCommitOids);
+      });
+    }
   }
 
   ensureLoaded(projectId: string, workspacePath?: string | null) {
@@ -813,6 +844,17 @@ export class SourceControlStore {
     } catch (reason) {
       this.update(runtime, { ...runtime.snapshot, error: structuredErrorFrom(reason, 'git.operation-failed') });
     }
+  }
+
+  async releaseWindowSession(projectId: string, workspacePath: string | null) {
+    const runtime = this.runtime(projectId, workspacePath, false);
+    await runtime.loadPromise;
+    await runtime.monitorStartPromise?.catch(() => {});
+    if (runtime.monitorStarted && this.api.stopMonitor) {
+      runtime.monitorStarted = false;
+      await this.api.stopMonitor(projectId, runtime.snapshot.requestedWorkspacePath);
+    }
+    this.clear(projectId, workspacePath);
   }
 
   clear(projectId: string, workspacePath?: string | null) {

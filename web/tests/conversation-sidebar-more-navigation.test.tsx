@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const labels: Record<string, string> = {
+  'workspace.browser.title': 'Browser',
   'conversation.sidebar.more': '更多',
   'conversation.sidebar.remoteTaskManagement': '需求管理',
   'scheduled.management.title': '定时任务',
@@ -99,6 +100,8 @@ describe('ConversationSidebar more navigation', () => {
       expect(requirementsButton).toBeDefined();
       expect(findButton(container, '定时任务')).toBeDefined();
 
+      await act(async () => findButton(container, 'Browser')?.click());
+      expect(onSelect).toHaveBeenCalledWith({ kind: 'browser' });
       await act(async () => requirementsButton?.click());
       expect(onSelect).toHaveBeenCalledWith({ kind: 'remote-tasks' });
     } finally {

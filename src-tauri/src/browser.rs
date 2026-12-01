@@ -55,10 +55,15 @@ pub struct BrowserHost {
     /// this lock two requests can race the same webview label (one create fails)
     /// and a stale request can hide the overlay a newer one just displayed.
     overlay: tokio::sync::Mutex<()>,
+    // Ordinary page operations share a read guard; a cross-window handoff takes
+    // the write guard so stale hide/discard requests cannot affect the new shell.
+    ownership: tokio::sync::RwLock<()>,
 }
 
 #[derive(Debug, Default)]
 struct BrowserHostInner {
+    owner_label: Option<String>,
+    lost_owner: Option<String>,
     pages: HashMap<String, BrowserNativePage>,
     lru: VecDeque<String>,
     engine_desktop_user_agent: Option<String>,
@@ -288,13 +293,125 @@ pub fn discard_all_browser_webviews(app: &AppHandle) {
 /// IPC command: wry waits inside a nested message pump while the main WebView
 /// is still inside a `WebResourceRequested` callback. These commands must stay
 /// async so Tauri runs them off that callback thread.
+async fn browser_operation<'a>(
+    host: &'a BrowserHost,
+    caller: &tauri::Webview,
+) -> CommandResult<tokio::sync::RwLockReadGuard<'a, ()>> {
+    let guard = host.ownership.read().await;
+    if browser_owner(host)? != caller.label() {
+        return Err(webview_unavailable("owner", None, None));
+    }
+    Ok(guard)
+}
+
+// The OS can destroy a parent window after claim but before the ready
+// acknowledgement. Its children cease to be live even if the logical tabs remain.
+pub(crate) fn browser_window_destroyed(app: AppHandle, label: String) {
+    tauri::async_runtime::spawn(async move {
+        let host = app.state::<BrowserHost>();
+        let _handoff = host.ownership.write().await;
+        if let Ok(Some(children)) =
+            lock_host(&host).map(|mut inner| inner.release_destroyed_owner(&label))
+        {
+            for (_, child) in children {
+                crate::browser_location::detach_document_location_watch(&app, &child);
+            }
+            let _ = app.emit_to(
+                tauri::EventTarget::webview(MAIN_WEBVIEW_LABEL),
+                "workspace-browser-owner-lost",
+                label,
+            );
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn browser_claim_host(
+    app: AppHandle,
+    webview: tauri::Webview,
+    windows: State<'_, crate::detached_window::WorkspaceWindows>,
+    host: State<'_, BrowserHost>,
+    lost_owner: Option<String>,
+) -> CommandResult<HashMap<String, Option<String>>> {
+    if webview.label() != MAIN_WEBVIEW_LABEL && !windows.owns_browser_panel(webview.label()) {
+        return Err(webview_unavailable("claim", None, None));
+    }
+    let _handoff = host.ownership.write().await;
+    let previous_label = browser_owner(&host)?;
+    if let Some(lost) = lost_owner {
+        if webview.label() != MAIN_WEBVIEW_LABEL
+            || previous_label != MAIN_WEBVIEW_LABEL
+            || lock_host(&host)?.lost_owner.as_deref() != Some(lost.as_str())
+        {
+            return Err(webview_unavailable("stale-recovery", None, None));
+        }
+    }
+    let next = webview.window();
+    let previous = match app.get_window(&previous_label) {
+        Some(window) => window,
+        None if next.label() == MAIN_WEBVIEW_LABEL => {
+            if let Some(children) = lock_host(&host)?.release_destroyed_owner(&previous_label) {
+                for (_, child) in children {
+                    crate::browser_location::detach_document_location_watch(&app, &child);
+                }
+            }
+            lock_host(&host)?.lost_owner = None;
+            return Ok(HashMap::new());
+        }
+        None => return Err(webview_unavailable("claim", None, Some(&previous_label))),
+    };
+    let pages = lock_host(&host)?.entries();
+    if next.label() != previous.label() {
+        let _overlay = host.overlay.lock().await;
+        // The overlay is transient and renders coordinates and revisions supplied
+        // by one address bar. Recreate it on demand under the destination window.
+        close_label(&app, BROWSER_ADDRESS_SUGGESTION_WEBVIEW_LABEL)?;
+        invalidate_address_suggestion_projection(&mut *lock_host(&host)?);
+        let mut moved: Vec<tauri::Webview> = Vec::new();
+        for (_, label) in &pages {
+            let result = app
+                .get_webview(label)
+                .ok_or_else(|| webview_unavailable("reparent", None, Some(label)))
+                .and_then(|child| {
+                    child
+                        .hide()
+                        .map_err(|error| webview_operation_error("hide", error))?;
+                    // Tauri updates its parent handle before the platform call.
+                    // Include the current child in rollback even when reparent fails.
+                    moved.push(child.clone());
+                    child
+                        .reparent(&next)
+                        .map_err(|error| webview_operation_error("reparent", error))
+                });
+            if let Err(error) = result {
+                for child in moved.iter().rev() {
+                    if let Err(reason) = child.reparent(&previous) {
+                        warn!(%reason, "could not restore browser page parent");
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+    let mut inner = lock_host(&host)?;
+    inner.owner_label = Some(next.label().to_owned());
+    inner.lost_owner = None;
+    Ok(inner
+        .pages
+        .iter()
+        .map(|(id, page)| (id.clone(), page.last_location.clone()))
+        .collect())
+}
+
 #[tauri::command]
 pub async fn browser_create_page(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     state: State<'_, DesktopState>,
     input: BrowserCreatePageInput,
 ) -> CommandResult<BrowserPageVm> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let resolved = resolve_browser_target(&input.url)?;
     let workspace_paths = registered_workspace_paths(&state, &resolved);
@@ -444,10 +561,12 @@ pub(crate) fn system_browser_url(raw: &str) -> CommandResult<Url> {
 
 #[tauri::command]
 pub async fn browser_set_bounds(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserBoundsInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let label = host_label(&host, page_id)?;
     apply_bounds(&app, &label, input.bounds)
@@ -455,10 +574,12 @@ pub async fn browser_set_bounds(
 
 #[tauri::command]
 pub async fn browser_show_page(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserPageIdInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let label = {
         let mut inner = lock_host(&host)?;
@@ -479,10 +600,12 @@ pub async fn browser_show_page(
 
 #[tauri::command]
 pub async fn browser_hide_page(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserPageIdInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let label = host_label(&host, page_id)?;
     hide_label(&app, Some(page_id), &label)?;
@@ -490,7 +613,12 @@ pub async fn browser_hide_page(
 }
 
 #[tauri::command]
-pub async fn browser_hide_all(app: AppHandle, host: State<'_, BrowserHost>) -> CommandResult<()> {
+pub async fn browser_hide_all(
+    webview: tauri::Webview,
+    app: AppHandle,
+    host: State<'_, BrowserHost>,
+) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let entries = lock_host(&host)?.entries();
     info!(target: "gold_band::browser", operation = "hide-all", count = entries.len(), "browser webview command started");
     for (page_id, label) in entries {
@@ -508,10 +636,12 @@ pub async fn browser_hide_all(app: AppHandle, host: State<'_, BrowserHost>) -> C
 
 #[tauri::command]
 pub async fn browser_show_address_suggestions(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserAddressSuggestionOverlayInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     validate_address_suggestion_overlay(&input)?;
     info!(
         target: "gold_band::browser",
@@ -605,10 +735,12 @@ pub async fn browser_show_address_suggestions(
 
 #[tauri::command]
 pub async fn browser_hide_address_suggestions(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserAddressSuggestionOverlayRevisionInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     info!(
         target: "gold_band::browser",
         operation = "hide-address-suggestions",
@@ -640,6 +772,8 @@ pub async fn browser_hide_address_suggestions(
 #[tauri::command]
 pub async fn browser_address_suggestion_action(
     app: AppHandle,
+    host: State<'_, BrowserHost>,
+    webview: tauri::Webview,
     input: BrowserAddressSuggestionActionVm,
 ) -> CommandResult<()> {
     info!(
@@ -650,9 +784,12 @@ pub async fn browser_address_suggestion_action(
         key_bytes = input.key.len(),
         "browser address suggestion action received"
     );
+    if webview.label() != BROWSER_ADDRESS_SUGGESTION_WEBVIEW_LABEL {
+        return Err(address_suggestions_invalid());
+    }
     validate_address_suggestion_action(&input)?;
     app.emit_to(
-        MAIN_WEBVIEW_LABEL,
+        tauri::EventTarget::webview(browser_owner(&host)?),
         BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT,
         input.clone(),
     )
@@ -717,11 +854,13 @@ fn validate_address_suggestion_action(
 
 #[tauri::command]
 pub async fn browser_navigate(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     state: State<'_, DesktopState>,
     input: BrowserNavigateInput,
 ) -> CommandResult<BrowserPageVm> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let resolved = resolve_browser_target(&input.url)?;
     let current_grant = current_local_grant(&host, page_id);
@@ -739,14 +878,23 @@ pub async fn browser_navigate(
         target_url = %browser_log_target(&resolved.url),
         "browser webview command started"
     );
-    {
+    let previous_probe = {
         let mut inner = lock_host(&host)?;
-        if let Some(page) = inner.pages.get_mut(page_id) {
-            page.local_grant = local_grant;
-        }
         inner.touch(page_id);
-    }
+        inner.pages.get_mut(page_id).map(|page| {
+            page.local_grant = local_grant;
+            page.location_probe
+        })
+    };
     navigate_label(&app, &label, &resolved.navigation_url)?;
+    // The address bar commits a successful explicit navigation immediately. A
+    // handoff before the first load callback must see that same destination.
+    if let Some(page) = lock_host(&host)?.pages.get_mut(page_id) {
+        if Some(page.location_probe) == previous_probe {
+            page.last_location = Some(resolved.url.to_string());
+            page.location_probe = page.location_probe.wrapping_add(1);
+        }
+    }
     info!(target: "gold_band::browser", operation = "navigate", page_id, label, "browser webview command completed");
     Ok(BrowserPageVm {
         page_id: page_id.to_string(),
@@ -759,9 +907,11 @@ pub async fn browser_navigate(
 /// directories still pending for this page are accepted; the caller reloads.
 #[tauri::command]
 pub async fn browser_allow_local_access(
+    webview: tauri::Webview,
     host: State<'_, BrowserHost>,
     input: BrowserAllowLocalAccessInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let directories: Vec<PathBuf> = input.directories.iter().map(PathBuf::from).collect();
     let allowed = {
@@ -787,46 +937,56 @@ pub async fn browser_allow_local_access(
 
 #[tauri::command]
 pub async fn browser_go_back(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserPageIdInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     eval_history(&app, &host, &input.page_id, "history.back()")
 }
 
 #[tauri::command]
 pub async fn browser_go_forward(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserPageIdInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     eval_history(&app, &host, &input.page_id, "history.forward()")
 }
 
 #[tauri::command]
 pub async fn browser_reload(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserPageIdInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     eval_history(&app, &host, &input.page_id, "location.reload()")
 }
 
 #[tauri::command]
 pub async fn browser_stop(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserPageIdInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     eval_history(&app, &host, &input.page_id, "window.stop()")
 }
 
 #[tauri::command]
 pub async fn browser_set_view_mode(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserSetViewModeInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let label = host_label(&host, page_id)?;
     apply_view_mode(&app, &host, page_id, &label, input.view_mode)?;
@@ -844,10 +1004,12 @@ pub async fn browser_set_view_mode(
 
 #[tauri::command]
 pub async fn browser_close_page(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
     input: BrowserPageIdInput,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let page_id = validate_page_id(&input.page_id)?;
     let candidate = lock_host(&host)?.entry(page_id);
     if let Some(candidate) = candidate {
@@ -858,9 +1020,11 @@ pub async fn browser_close_page(
 
 #[tauri::command]
 pub async fn browser_discard_all(
+    webview: tauri::Webview,
     app: AppHandle,
     host: State<'_, BrowserHost>,
 ) -> CommandResult<()> {
+    let _owner = browser_operation(&host, &webview).await?;
     let candidates = lock_host(&host)?.entries();
     info!(target: "gold_band::browser", operation = "discard-all", count = candidates.len(), "browser webview command started");
     close_registered_pages(&app, host.inner(), candidates)?;
@@ -881,7 +1045,7 @@ pub async fn browser_discard_all(
 /// `commands::apply_interface_zoom_to_app_webviews`, which also updates an
 /// already-live overlay; creation reads the same persisted fact once so a
 /// first-show overlay matches even before any preference event arrives.
-fn persisted_interface_zoom_percent(app: &AppHandle) -> u16 {
+pub(crate) fn persisted_interface_zoom_percent(app: &AppHandle) -> u16 {
     app.try_state::<DesktopState>()
         .and_then(|state| state.context().ok())
         .and_then(|context| context.app().load_settings().ok())
@@ -931,7 +1095,7 @@ fn create_address_suggestion_webview(
         height = bounds.height,
         "browser webview command started"
     );
-    let window = main_window(app)?;
+    let window = owner_window(app)?;
     let load_app = app.clone();
     let profile_dir = address_suggestion_profile_dir(app)?;
     let theme_json = serde_json::to_string(&state.theme)
@@ -1174,8 +1338,11 @@ fn emit_address_suggestion_dismiss_for_page_focus(app: &AppHandle) {
         kind: "dismiss".into(),
         key: "page-focus".into(),
     };
+    let Ok(owner) = browser_owner(&host) else {
+        return;
+    };
     if let Err(error) = app.emit_to(
-        MAIN_WEBVIEW_LABEL,
+        tauri::EventTarget::webview(owner),
         BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT,
         payload,
     ) {
@@ -1424,7 +1591,7 @@ fn create_or_reuse_page(
         );
     }
 
-    let window = main_window(app)?;
+    let window = owner_window(app)?;
     let label = webview_label(page_id);
     let profile_dir = browser_profile_dir(app)?;
     let builder = browser_webview_builder(
@@ -2036,8 +2203,16 @@ fn browser_profile_dir(app: &AppHandle) -> CommandResult<PathBuf> {
     Ok(dir)
 }
 
-fn main_window(app: &AppHandle) -> CommandResult<Window> {
-    app.get_window(MAIN_WEBVIEW_LABEL)
+fn browser_owner(host: &BrowserHost) -> CommandResult<String> {
+    Ok(lock_host(host)?
+        .owner_label
+        .as_deref()
+        .unwrap_or(MAIN_WEBVIEW_LABEL)
+        .to_owned())
+}
+
+fn owner_window(app: &AppHandle) -> CommandResult<Window> {
+    app.get_window(&browser_owner(&app.state::<BrowserHost>())?)
         .ok_or_else(|| CommandErrorVm::new("browser.webview.unavailable", serde_json::json!({})))
 }
 
@@ -2364,7 +2539,17 @@ fn browser_log_target(url: &Url) -> String {
 }
 
 fn emit_page_event(app: &AppHandle, event: BrowserPageEventVm) {
-    if let Err(error) = app.emit(BROWSER_PAGE_EVENT, event) {
+    let Some(host) = app.try_state::<BrowserHost>() else {
+        return;
+    };
+    let Ok(owner) = browser_owner(&host) else {
+        return;
+    };
+    if let Err(error) = app.emit_to(
+        tauri::EventTarget::webview(owner),
+        BROWSER_PAGE_EVENT,
+        event,
+    ) {
         warn!(error = %error, "failed to emit browser page event");
     }
 }
@@ -2414,6 +2599,21 @@ fn local_html_grant_failed() -> CommandErrorVm {
 }
 
 impl BrowserHostInner {
+    fn release_destroyed_owner(&mut self, label: &str) -> Option<Vec<(String, String)>> {
+        if self.owner_label.as_deref() != Some(label) {
+            return None;
+        }
+        self.lost_owner = self.owner_label.take();
+        invalidate_address_suggestion_projection(self);
+        self.lru.clear();
+        Some(
+            self.pages
+                .drain()
+                .map(|(id, page)| (id, page.label))
+                .collect(),
+        )
+    }
+
     fn insert(&mut self, page_id: String, page: BrowserNativePage) {
         self.pages.insert(page_id.clone(), page);
         self.touch(&page_id);
@@ -2473,6 +2673,30 @@ impl BrowserHostInner {
 mod tests {
     use super::*;
     use tauri::http::header;
+
+    #[test]
+    fn destroyed_owner_releases_only_its_own_children_once() {
+        let mut host = BrowserHostInner {
+            owner_label: Some("panel-a".into()),
+            ..Default::default()
+        };
+        host.insert(
+            "page".into(),
+            BrowserNativePage {
+                label: "gb-b-page".into(),
+                local_grant: None,
+                view_mode: BrowserViewMode::Desktop,
+                last_http_url: None,
+                last_location: None,
+                location_probe: 0,
+            },
+        );
+        assert!(host.release_destroyed_owner("older-panel").is_none());
+        assert!(host.label_for("page").is_ok());
+        assert_eq!(host.release_destroyed_owner("panel-a").unwrap().len(), 1);
+        assert!(host.lru.is_empty() && host.pages.is_empty() && host.owner_label.is_none());
+        assert!(host.release_destroyed_owner("panel-a").is_none());
+    }
 
     #[test]
     fn local_html_href_separates_path_before_decoding() {

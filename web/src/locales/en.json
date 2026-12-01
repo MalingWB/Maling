@@ -582,6 +582,13 @@
     "currentWorkspaceLocked": "Current workspace is in use"
   },
   "workspace": {
+    "windows": {
+      "open": "Open in separate window",
+      "focus": "Focus separate window",
+      "return": "Return to main window",
+      "busy": "Moving view…",
+      "failed": "Couldn’t move the view. Try again."
+    },
     "rightWorkspace": "Right workspace",
     "openWorkspace": "Expand right workspace",
     "closeWorkspace": "Collapse right workspace",
@@ -1971,6 +1978,11 @@
     "noAttachments": "No attachments"
   },
   "turnFiles": {
+    "viewChanges": "View changes",
+    "openCurrentFile": "Open current file",
+    "copySelection": "Copy selection",
+    "copySelectedOriginal": "Copy selected text verbatim",
+    "copySelectionFailed": "Couldn’t copy the selection.",
     "title": "Recorded changes · {{count}} files",
     "incompleteTitle": "Recorded changes incomplete",
     "recordedOnly": "Only tool-recorded changes. Line counts for a file edited several times add up each edit; not the final Git diff.",

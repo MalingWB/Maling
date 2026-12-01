@@ -24,6 +24,19 @@ describe('browser session store', () => {
     expect(canonicalizeBrowserUrl('https://example.com/docs#section')).toBe('https://example.com/docs');
   });
 
+  it('moves stable tabs, selection and mobile mode while reconciling native liveness', () => {
+    const first = store.openUrl('https://example.com/retained');
+    const second = store.addBlankPage();
+    store.setViewMode(first, 'mobile');
+    const destination = new BrowserSessionStore();
+    destination.restoreHandoff(store.snapshot(), { [first]: 'https://example.com/redirected' });
+    expect(destination.snapshot().activePageId).toBe(second);
+    expect(destination.page(first)).toMatchObject({ live: true, viewMode: 'mobile', url: 'https://example.com/redirected' });
+    destination.close(second);
+    expect(store.snapshot().pages).toHaveLength(2);
+    destination.resetForTests();
+  });
+
   it('does not reuse blank pages', () => {
     const first = store.addBlankPage();
     const second = store.addBlankPage();

@@ -582,6 +582,13 @@
     "currentWorkspaceLocked": "目前工作區正在使用"
   },
   "workspace": {
+    "windows": {
+      "open": "在獨立視窗開啟",
+      "focus": "切換到獨立視窗",
+      "return": "收回主視窗",
+      "busy": "正在切換視窗…",
+      "failed": "無法切換視窗，請重試。"
+    },
     "rightWorkspace": "右側工作區",
     "openWorkspace": "展開右側工作區",
     "closeWorkspace": "收起右側工作區",
@@ -1971,6 +1978,11 @@
     "noAttachments": "沒有附件"
   },
   "turnFiles": {
+    "viewChanges": "檢視變更",
+    "openCurrentFile": "開啟目前檔案",
+    "copySelection": "複製選取範圍",
+    "copySelectedOriginal": "複製選取的原文",
+    "copySelectionFailed": "無法複製選取範圍。",
     "title": "已記錄變更 · {{count}} 個檔案",
     "incompleteTitle": "變更記錄不完整",
     "recordedOnly": "僅含工具已記錄的修改；同一檔案多次編輯的行數按次累加，不代表最終 Git diff。",

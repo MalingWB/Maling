@@ -26,7 +26,7 @@ vi.mock('@/api', () => ({
     return () => native.exitListeners.delete(listener);
   },
 }));
-vi.mock('@/api/shared', () => ({ isTauriRuntime: () => true }));
+vi.mock('@/api/shared', () => ({ isTauriRuntime: () => true, invokeCommand: async () => ({ owners: [] }) }));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
     show: async () => {},

@@ -234,6 +234,13 @@ pub fn complete_main_window_close(
             lifecycle.cancel_main_window_close();
             return Err(lifecycle_error("main-window-missing"));
         };
+        // A detached panel still needs the main host for return and application quit.
+        if crate::detached_window::has_workspace_windows(&app_handle) {
+            lifecycle.cancel_main_window_close();
+            return window
+                .hide()
+                .map_err(|_| lifecycle_error("main-window-close-failed"));
+        }
         if let Err(error) = window.destroy() {
             lifecycle.cancel_main_window_close();
             return Err(CommandErrorVm::new(

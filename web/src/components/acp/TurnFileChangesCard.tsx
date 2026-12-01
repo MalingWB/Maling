@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type ReactElement,
 } from 'react';
 import { ChevronDown, FileDiff, FileMinus2, FilePlus2, FileText, Info, Paperclip } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -34,6 +35,8 @@ import type {
 } from '@/types';
 import { useOptionalRightWorkspaceCommands } from '@/components/workspace/right-workspace-context';
 import { TurnFileDiffPreview } from './TurnFileDiffPreview';
+import { WorkspaceSourceFileMenu } from '@/components/workspace/RightWorkspaceFileMenu';
+import { ContextMenuItem, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger } from '@/components/ui/context-menu';
 
 export const DEFAULT_TURN_FILE_CARD_PREVIEW_LIMIT = 3;
 export const DEFAULT_TURN_ATTACHMENT_CARD_PREVIEW_LIMIT = 1;
@@ -120,12 +123,11 @@ export function TurnFileChangesCard({ event, locator }: { event: AcpUiEventVm; l
     setExpanded(open);
   };
 
-  const openChange = (change: TurnFileChangeVm) => {
-    if (!workspace?.scopeKey || !locator || change.changeKind === 'deleted') return;
-    const kind = change.changeKind === 'added' ? 'file-version' : 'file-diff';
+  const openChange: OpenTurnFileChange = (change, kind = change.changeKind === 'added' ? 'file-version' : 'file-diff') => {
+    if (!workspace?.scopeKey || !locator) return;
     void workspace.openResource({
       kind,
-      key: `${kind}:${changeSetId}:${change.id}`,
+      key: `${kind}:${encodeURIComponent(turnFileChangeSetCacheKey(locator, changeSetId))}:${change.id}`,
       scopeKey: workspace.scopeKey,
       title: fileName(change.logicalPath),
       description: change.logicalPath,
@@ -326,12 +328,45 @@ function TurnAttachmentRow({
   );
 }
 
+type OpenTurnFileChange = (change: TurnFileChangeVm, kind?: 'file-version' | 'file-diff') => void;
+
+function RecordedChangeMenu({ edits, locator, changeSetId, onOpen, onOpenChange, children }: {
+  edits: readonly TurnFileChangeVm[];
+  locator: TurnFileLocatorVm | null;
+  changeSetId: string;
+  onOpen: OpenTurnFileChange;
+  onOpenChange?: (open: boolean) => void;
+  children: ReactElement;
+}) {
+  const workspace = useOptionalRightWorkspaceCommands();
+  const { t } = useTranslation();
+  if (!workspace?.scopeKey || !locator) return children;
+  const last = edits[edits.length - 1]!;
+  const source = { kind: 'turn-file' as const, locator, changeSetId, changeId: last.id };
+  const historyItem = (change: TurnFileChangeVm, label: string) => (
+    <ContextMenuItem className="h-8 px-2 py-1 text-xs" key={change.id}
+      onSelect={event => { event.stopPropagation(); onOpen(change, 'file-diff'); }}>
+      {label}
+    </ContextMenuItem>
+  );
+  const historyItems = edits.length === 1 ? historyItem(last, t('turnFiles.viewChanges')) : (
+    <ContextMenuSub>
+      <ContextMenuSubTrigger className="h-8 px-2 py-1 text-xs">{t('turnFiles.viewChanges')}</ContextMenuSubTrigger>
+      <ContextMenuSubContent className="max-h-64 overflow-y-auto">
+        {edits.map((change, index) => historyItem(change, t('turnFiles.editNumber', { number: index + 1 })))}
+      </ContextMenuSubContent>
+    </ContextMenuSub>
+  );
+  return <WorkspaceSourceFileMenu key={workspace.scopeKey} menuKey={last.id} source={source}
+    onOpenChange={onOpenChange} historyItems={historyItems}>{children}</WorkspaceSourceFileMenu>;
+}
+
 function RecordedFileGroup({ edits, workspaceRoot, locator, changeSetId, onOpen }: {
   edits: TurnFileChangeVm[];
   workspaceRoot: string | null;
   locator: TurnFileLocatorVm | null;
   changeSetId: string;
-  onOpen: (change: TurnFileChangeVm) => void;
+  onOpen: OpenTurnFileChange;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -346,28 +381,30 @@ function RecordedFileGroup({ edits, workspaceRoot, locator, changeSetId, onOpen 
   }
   return (
     <Collapsible open={expanded} onOpenChange={setExpanded}>
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          role="listitem"
-          data-recorded-file-group={first.logicalPath}
-          className={cn(FILE_ROW_CLASS, FILE_ROW_INTERACTIVE_CLASS)}
-          aria-label={`${first.logicalPath} · ${t('turnFiles.editCount', { count: edits.length })}`}
-        >
-          <FileRowContent
-            kind={pathChangeKind(edits)}
-            name={path.name}
-            directory={path.directory}
-            stats={recordedStats(edits)}
-            trailing={(
-              <>
-                <span data-file-edit-count className="tabular-nums">×{edits.length}</span>
-                <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', expanded && 'rotate-180')} />
-              </>
-            )}
-          />
-        </button>
-      </CollapsibleTrigger>
+      <RecordedChangeMenu edits={edits} locator={locator} changeSetId={changeSetId} onOpen={onOpen}>
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            role="listitem"
+            data-recorded-file-group={first.logicalPath}
+            className={cn(FILE_ROW_CLASS, FILE_ROW_INTERACTIVE_CLASS)}
+            aria-label={`${first.logicalPath} · ${t('turnFiles.editCount', { count: edits.length })}`}
+          >
+            <FileRowContent
+              kind={pathChangeKind(edits)}
+              name={path.name}
+              directory={path.directory}
+              stats={recordedStats(edits)}
+              trailing={(
+                <>
+                  <span data-file-edit-count className="tabular-nums">×{edits.length}</span>
+                  <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', expanded && 'rotate-180')} />
+                </>
+              )}
+            />
+          </button>
+        </CollapsibleTrigger>
+      </RecordedChangeMenu>
       <CollapsibleContent>
         <ScrollArea className={edits.length > 6 ? 'h-60' : 'h-auto'}>
           <div className={cn(FILE_LIST_CLASS, 'border-t border-border/35')}>
@@ -435,11 +472,12 @@ function TurnFileChangeRow({
   change: TurnFileChangeVm;
   locator: TurnFileLocatorVm | null;
   changeSetId: string;
-  onOpen: (change: TurnFileChangeVm) => void;
+  onOpen: OpenTurnFileChange;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
   const [previewOpen, setPreviewOpen] = useState(false);
+  const menuOpen = useRef(false);
   const diagnosticInstanceIdRef = useRef<string | null>(null);
   const previewContentRef = useRef<HTMLDivElement>(null);
   const pointerFocusPendingRef = useRef(false);
@@ -535,7 +573,7 @@ function TurnFileChangeRow({
       blockedByPointerFocus: pointerFocusBlocked,
       suppression: summarizePreviewSuppression(suppression),
     });
-    if (pointerFocusBlocked || (open && suppression)) return;
+    if (pointerFocusBlocked || (open && (menuOpen.current || suppression))) return;
     setPreviewOpen(open);
   };
   const handlePreviewBlur = () => {
@@ -543,7 +581,7 @@ function TurnFileChangeRow({
       previewOpen,
       suppression: summarizePreviewSuppression(previewSuppressionRef.current),
     });
-    if (previewSuppressionRef.current?.kind === 'keyboard') {
+    if (!menuOpen.current && previewSuppressionRef.current?.kind === 'keyboard') {
       previewSuppressionRef.current = null;
     }
     setPreviewOpen(false);
@@ -607,7 +645,7 @@ function TurnFileChangeRow({
       });
     }
     if (
-      suppression?.kind === 'pointer'
+      !menuOpen.current && suppression?.kind === 'pointer'
       && (event.clientX !== suppression.clientX || event.clientY !== suppression.clientY)
     ) {
       logDiagnostic('pointer-suppression-cleared', {
@@ -643,7 +681,19 @@ function TurnFileChangeRow({
   if (!locator) return row;
   return (
     <HoverCard open={previewOpen} onOpenChange={handlePreviewOpenChange} openDelay={TURN_FILE_HOVER_OPEN_DELAY_MS} closeDelay={TURN_FILE_HOVER_CLOSE_DELAY_MS}>
-      <HoverCardTrigger asChild>{row}</HoverCardTrigger>
+      <RecordedChangeMenu edits={[change]} locator={locator} changeSetId={changeSetId} onOpen={onOpen}
+        onOpenChange={open => {
+          menuOpen.current = open;
+          if (open) {
+            pointerFocusPendingRef.current = false;
+            previewSuppressionRef.current ??= { kind: 'keyboard' };
+            setPreviewOpen(false);
+          }
+        }}>
+        <HoverCardTrigger asChild data-slot="hover-card-trigger" onContextMenu={event => {
+          previewSuppressionRef.current = { kind: 'pointer', clientX: event.clientX, clientY: event.clientY };
+        }}>{row}</HoverCardTrigger>
+      </RecordedChangeMenu>
       <HoverCardContent
         ref={previewContentRef}
         side="top"

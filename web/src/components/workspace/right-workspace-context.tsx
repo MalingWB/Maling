@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
 import { BoundedLruCache } from '@/lib/bounded-lru-cache';
 import { mermaidSourceDigest } from '@/lib/mermaid-diagram';
 import { revokeAttachmentPreviewUrls, type AttachmentItem } from '@/lib/attachment-service';
@@ -289,7 +290,7 @@ export type RightWorkspaceResourceCloseResolver = (
 ) => boolean | Promise<boolean>;
 
 export type RightWorkspaceAction =
-  | { type: 'open'; resource: RightWorkspaceResource }
+  | { type: 'open'; resource: RightWorkspaceResource; standaloneFile?: boolean }
   | { type: 'synchronize'; resource: RightWorkspaceResource }
   | { type: 'activate'; key: string }
   | { type: 'close'; key: string };
@@ -335,6 +336,17 @@ function createInitialRightWorkspacePresentation(): RightWorkspacePresentationSt
 }
 
 export class ConversationWorkspaceStore {
+  private readonly windowListeners = new Set<(scopeKey: string) => void>();
+
+  onWindowRestore(listener: (scopeKey: string) => void) {
+    this.windowListeners.add(listener);
+    return () => { this.windowListeners.delete(listener); };
+  }
+
+  publishWindowRestore(scopeKey: string) {
+    this.windowListeners.forEach((listener) => listener(scopeKey));
+  }
+
   private readonly entries = new BoundedLruCache<string, StoredConversationWorkspace>(CONVERSATION_WORKSPACE_LRU_LIMIT);
   private width = RIGHT_WORKSPACE_DEFAULT_WIDTH;
   private widthInitialized = false;
@@ -507,7 +519,7 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
       const existingFileBrowser = fileProjectId
         ? state.tabs.find((tab): tab is FileBrowserWorkspaceResource => tab.kind === 'file-browser' && tab.projectId === fileProjectId)
         : null;
-      const resource = action.resource.kind === 'file'
+      const resource = action.resource.kind === 'file' && !action.standaloneFile
         ? {
           kind: 'file-browser' as const,
           key: fileBrowserWorkspaceResourceKey(action.resource.projectId),
@@ -598,6 +610,7 @@ export function RightWorkspaceProvider({
   scope = DEFAULT_SCOPE,
   store,
   workLocation = null,
+  interceptOpen,
   children,
 }: {
   initialWidth?: number;
@@ -605,6 +618,7 @@ export function RightWorkspaceProvider({
   store?: ConversationWorkspaceStore;
   /** Work location of the presented session; `null` uses the project root. */
   workLocation?: SessionWorkLocationVm | null;
+  interceptOpen?: (resource: RightWorkspaceResource) => Promise<boolean>;
   children: ReactNode;
 }) {
   const workspaceFileReferenceBridge = useWorkspaceFileReferenceBridgeState();
@@ -619,6 +633,9 @@ export function RightWorkspaceProvider({
   const sessionRootIdentity = `${sessionRoot.kind}:${sessionRoot.kind === 'unavailable' ? sessionRoot.reason : ''}:${normalizeWorkspacePath(sessionRoot.workspacePath) ?? ''}`;
   const [conversationDirectoryEntry, setConversationDirectoryEntryState] = useState<ConversationDirectoryWorkspaceEntry | null>(null);
   const [revision, render] = useReducer((currentRevision) => currentRevision + 1, 0);
+  useEffect(() => effectiveStore.onWindowRestore((key) => {
+    if (scopeRef.current?.key === key) render();
+  }), [effectiveStore]);
   const rendererRegistryRef = useRef(new Map<RightWorkspaceResourceKind, RightWorkspaceResourceRenderer>());
   const closeResolverRegistryRef = useRef(new Map<RightWorkspaceResourceKind, RightWorkspaceResourceCloseResolver>());
   const previousScopeRef = useRef<ConversationWorkspaceScope | null>(scope);
@@ -670,6 +687,8 @@ export function RightWorkspaceProvider({
     return next;
   }, [effectiveStore, peekProjectedState]);
   const openResource = useCallback(async (resource: RightWorkspaceResource) => {
+    if (interceptOpen && await interceptOpen(resource)) return;
+    if (workspaceWindowOwner(resource) && await focusWorkspaceWindow(resource)) return;
     const currentScope = scopeRef.current;
     if (!currentScope) return;
     const current = peekProjectedState(currentScope);
@@ -677,10 +696,12 @@ export function RightWorkspaceProvider({
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
     }
-    if (!commit({ type: 'open', resource })) return;
+    const fileTree = resource.kind === 'file' && current.tabs.find((tab) => tab.kind === 'file-browser' && tab.projectId === resource.projectId);
+    const standaloneFile = Boolean(resource.kind === 'file' && (current.tabs.some((tab) => tab.key === resource.key) || (fileTree && workspaceWindowOwner(fileTree))));
+    if (!commit({ type: 'open', resource, standaloneFile })) return;
     effectiveStore.openWorkspace(currentScope, { explicit: true });
     render();
-  }, [commit, effectiveStore, peekProjectedState]);
+  }, [commit, effectiveStore, interceptOpen, peekProjectedState]);
   const getResource = useCallback((key: string) => {
     const currentScope = scopeRef.current;
     if (!currentScope) return null;
@@ -704,6 +725,8 @@ export function RightWorkspaceProvider({
   const activateTab = useCallback(async (key: string) => {
     if (!scope) return;
     const current = peekProjectedState(scope);
+    const target = current.tabs.find((tab) => tab.key === key);
+    if (target && workspaceWindowOwner(target) && await focusWorkspaceWindow(target)) return;
     if (current.activeTabKey && current.activeTabKey !== key) {
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
@@ -927,9 +950,7 @@ export function conversationDirectoryWorkspaceDataKey(locator: ConversationDirec
 }
 
 export function fileWorkspaceResourceKey(projectId: string, canonicalPath: string) {
-  const normalizedPath = canonicalPath.replaceAll('\\', '/');
-  const platformPath = /^[a-z]:\//iu.test(normalizedPath) ? normalizedPath.toLocaleLowerCase() : normalizedPath;
-  return `file:${projectId}:${platformPath}`;
+  return `file:${projectId}:${normalizeWorkspacePath(canonicalPath) ?? ''}`;
 }
 
 export function acpAttemptWorkspaceResourceKey(kind: 'system-prompt' | 'raw-frames', locator: AcpAttemptWorkspaceLocator) {

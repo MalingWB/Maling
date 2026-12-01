@@ -73,6 +73,10 @@ export interface FileExplorerSnapshot {
   pendingPath: string | null;
 }
 
+export type FileExplorerWindowView = Pick<FileExplorerSnapshot, 'treeScrollTop' | 'treeWidth' | 'displayMode' | 'searchQuery'> & {
+  expanded: string[];
+};
+
 interface RootRuntime {
   snapshot: FileExplorerSnapshot;
   operations: FileTreeOperation[];
@@ -476,6 +480,22 @@ export class FileExplorerStore {
   }
 
   snapshot = (root: WorkspaceRootRef) => this.runtime(root, false).snapshot;
+
+  captureWindowView(root: WorkspaceRootRef): FileExplorerWindowView {
+    const snapshot = this.snapshot(root);
+    if (snapshot.pendingPath !== null || snapshot.draft) throw { code: 'workspace-window.busy' };
+    const { expanded, treeScrollTop, treeWidth, displayMode, searchQuery } = snapshot;
+    return { expanded: [...expanded], treeScrollTop, treeWidth, displayMode, searchQuery };
+  }
+
+  restoreWindowView(root: WorkspaceRootRef, view: FileExplorerWindowView, selectedPath?: string | null) {
+    const runtime = this.runtime(root);
+    const { expanded, searchQuery, ...layout } = view;
+    runtime.revealedSelectionPath = selectedPath ? normalizePath(selectedPath) : null;
+    this.setSnapshot(runtime, { ...runtime.snapshot, ...layout, expanded: new Set(expanded) });
+    this.setSearchQuery(root, searchQuery);
+    // Activation's normal reconcile loads only the root and previously expanded directories.
+  }
 
   setTreeScrollTop(root: WorkspaceRootRef, treeScrollTop: number) {
     const runtime = this.runtime(root);

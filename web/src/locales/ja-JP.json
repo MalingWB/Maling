@@ -582,6 +582,13 @@
     "currentWorkspaceLocked": "現在のワークスペースは使用中です"
   },
   "workspace": {
+    "windows": {
+      "open": "別ウィンドウで開く",
+      "focus": "別ウィンドウに切り替える",
+      "return": "メインウィンドウに戻す",
+      "busy": "ウィンドウを切り替えています…",
+      "failed": "ウィンドウを切り替えられませんでした。もう一度お試しください。"
+    },
     "rightWorkspace": "右側のワークスペース",
     "openWorkspace": "右側のワークスペースを展開します",
     "closeWorkspace": "右側のワークスペースを折りたたむ",
@@ -1971,6 +1978,11 @@
     "noAttachments": "添付ファイルなし"
   },
   "turnFiles": {
+    "viewChanges": "変更を表示",
+    "openCurrentFile": "現在のファイルを開く",
+    "copySelection": "選択範囲をコピー",
+    "copySelectedOriginal": "選択した原文をコピー",
+    "copySelectionFailed": "選択範囲をコピーできませんでした。",
     "title": "記録された変更 · {{count}} ファイル",
     "incompleteTitle": "変更記録が不完全です",
     "recordedOnly": "ツールが記録した変更のみ。複数回編集したファイルの行数は各編集の合計で、最終的な Git diff ではありません。",

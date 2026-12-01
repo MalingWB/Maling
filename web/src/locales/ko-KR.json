@@ -582,6 +582,13 @@
     "currentWorkspaceLocked": "현재 워크스페이스가 사용 중입니다"
   },
   "workspace": {
+    "windows": {
+      "open": "별도 창에서 열기",
+      "focus": "별도 창으로 전환",
+      "return": "메인 창으로 되돌리기",
+      "busy": "창 전환 중…",
+      "failed": "창을 전환하지 못했습니다. 다시 시도하세요."
+    },
     "rightWorkspace": "오른쪽 워크스페이스",
     "openWorkspace": "오른쪽 워크스페이스 펼치기",
     "closeWorkspace": "오른쪽 워크스페이스 접기",
@@ -1971,6 +1978,11 @@
     "noAttachments": "첨부 파일 없음"
   },
   "turnFiles": {
+    "viewChanges": "변경 내용 보기",
+    "openCurrentFile": "현재 파일 열기",
+    "copySelection": "선택 영역 복사",
+    "copySelectedOriginal": "선택한 원문 복사",
+    "copySelectionFailed": "선택 영역을 복사하지 못했습니다.",
     "title": "기록된 변경 · 파일 {{count}}개",
     "incompleteTitle": "변경 기록이 불완전합니다",
     "recordedOnly": "도구가 기록한 변경만 포함합니다. 여러 번 편집한 파일의 줄 수는 편집별 합계이며 최종 Git diff가 아닙니다.",

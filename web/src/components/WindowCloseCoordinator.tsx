@@ -14,7 +14,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { fileContentStore } from '@/components/workspace/files/file-content-store';
+import { flushWorkspaceWindows } from '@/lib/workspace-window-close';
 import {
   createWindowCloseTransaction,
   type WindowCloseSaveFailureDecision,
@@ -84,7 +84,7 @@ export function WindowCloseCoordinator({ platform }: { platform?: DesktopPlatfor
     let unlistenClose: (() => void) | null = null;
     let unlistenExit: (() => void) | null = null;
     const handleCloseRequested = createWindowCloseTransaction({
-      flushPendingChanges: () => fileContentStore.flushAll(),
+      flushPendingChanges: flushWorkspaceWindows,
       requestSaveFailureDecision,
       completeClose: completeMainWindowClose,
     });

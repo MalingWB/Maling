@@ -3,6 +3,7 @@ import { overlayOwnerAttribute, overlayPortalHostId, overlayCollisionBoundaryAtt
 import {
   browserSessionStore,
   type BrowserPage,
+  type BrowserSessionState,
   type BrowserViewMode,
   BLANK_BROWSER_URL,
   canonicalizeBrowserUrl,
@@ -130,6 +131,8 @@ function api() {
 }
 
 class BrowserWebviewHost {
+  private transferred = false;
+  private readonly handoffListeners = new Set<(event: BrowserNativePageEvent) => void>();
   private started = false;
   private startPromise: Promise<void> | null = null;
   private unlisten: (() => void) | null = null;
@@ -177,16 +180,21 @@ class BrowserWebviewHost {
   }
 
   handleNativeEvent(event: BrowserNativePageEvent) {
+    for (const record of this.handoffListeners) record(event);
+    if (this.transferred) return;
     if (event.kind === 'new-window' && event.url) {
-      browserSessionStore.openUrl(event.url);
+      try { browserSessionStore.openUrl(event.url); }
+      catch (error) { browserSessionStore.reportNotice(event.pageId, browserErrorCode(error)); }
       return;
     }
     browserSessionStore.applyNativeEvent(event);
   }
 
   async ensurePage(page: BrowserPage, bounds: BrowserBounds, visible: boolean) {
+    if (this.transferred) return;
     await this.ensureStarted();
     if (this.releasePromise) await this.releasePromise;
+    if (this.transferred) return;
     // The caller's page may predate a release that finished meanwhile; use the current record.
     page = browserSessionStore.page(page.pageId) ?? page;
     const next = roundBounds(bounds);
@@ -222,6 +230,7 @@ class BrowserWebviewHost {
   }
 
   async show(pageId: string) {
+    if (this.transferred) return;
     if (this.overlayOpen || this.suppressed) {
       await this.hideAll();
       return;
@@ -251,6 +260,7 @@ class BrowserWebviewHost {
   }
 
   async hideAll() {
+    if (this.transferred) return;
     if (this.hidePromise) return this.hidePromise;
     if (this.visiblePageId == null && !browserSessionStore.livePageIds().length) return;
     this.visiblePageId = null;
@@ -271,6 +281,7 @@ class BrowserWebviewHost {
   }
 
   async suppress() {
+    if (this.transferred) return;
     const changed = !this.suppressed;
     this.suppressed = true;
     if (changed) {
@@ -283,7 +294,7 @@ class BrowserWebviewHost {
   }
 
   resume() {
-    if (!this.suppressed) return;
+    if (this.transferred || !this.suppressed) return;
     this.suppressed = false;
     this.visibilityRevision += 1;
     // Timers may fire late (sleep, background throttling): judge by elapsed time on return.
@@ -322,6 +333,7 @@ class BrowserWebviewHost {
   }
 
   async discardAll() {
+    if (this.transferred) return;
     await this.suppress();
     this.clearHiddenRelease();
     await this.releaseLivePages();
@@ -363,6 +375,7 @@ class BrowserWebviewHost {
   }
 
   commitNavigation(pageId: string, url: string) {
+    if (this.transferred) return Promise.resolve();
     const target = canonicalizeBrowserUrl(url);
     const pending = this.pendingNavigations.get(pageId);
     if (pending) {
@@ -520,7 +533,60 @@ class BrowserWebviewHost {
     return this.onVisibilityChange(listener);
   }
 
+  async prepareHandoff() {
+    browserSessionStore.pauseTargetInput();
+    const hide = this.visiblePageId || this.showPromise ? this.hideAll() : null;
+    this.transferred = true;
+    this.visibilityRevision += 1;
+    this.clearHiddenRelease();
+    await Promise.allSettled([
+      ...this.pendingCreates.values(),
+      ...[...this.pendingNavigations.values(), ...this.pendingBounds.values()].map((op) => op.promise),
+      this.releasePromise, this.showPromise, hide ?? this.hidePromise,
+    ]);
+    return browserSessionStore.snapshot();
+  }
+
+  async restoreHandoff(snapshot: BrowserSessionState, claim: () => Promise<Record<string, string | null>>) {
+    await this.ensureStarted();
+    const pages = new Set(snapshot.pages.map(({ pageId }) => pageId));
+    const changes = new Map<string, BrowserNativePageEvent>();
+    // The native owner can receive a history change before the claim IPC resolves.
+    // Keep only the latest address, load phase and title per existing tab.
+    const record = (event: BrowserNativePageEvent) => {
+      if (!pages.has(event.pageId)) return;
+      const kind = event.kind === 'load-start' || event.kind === 'load-finish' ? 'load' : event.kind;
+      if (kind !== 'load' && kind !== 'url' && kind !== 'title') return;
+      const key = event.pageId + ':' + kind;
+      changes.delete(key);
+      changes.set(key, event);
+    };
+    this.handoffListeners.add(record);
+    try {
+      const locations = await claim();
+      browserSessionStore.restoreHandoff(snapshot, locations);
+      for (const event of changes.values()) {
+        if (Object.hasOwn(locations, event.pageId)) browserSessionStore.applyNativeEvent(event);
+      }
+      this.receiveHandoff();
+    } finally {
+      this.handoffListeners.delete(record);
+    }
+  }
+
+  receiveHandoff() {
+    this.transferred = false;
+    this.suppressed = false;
+    this.clearHiddenRelease();
+    this.visiblePageId = null;
+    this.lastBounds.clear();
+    this.appliedBounds.clear();
+    this.visibilityRevision += 1;
+    this.visibilityListener?.();
+  }
+
   resetForTests() {
+    this.transferred = false;
     this.overlayObserver?.disconnect();
     this.overlayObserver = null;
     this.overlayResizeObserver?.disconnect();
@@ -670,6 +736,7 @@ class BrowserWebviewHost {
   }
 
   private async performNavigation(pageId: string, target: string) {
+    // prepareHandoff drains every navigation accepted before the ownership change.
     await this.ensureStarted();
     if (this.releasePromise) await this.releasePromise;
     const current = browserSessionStore.page(pageId);

@@ -2614,6 +2614,7 @@ export type RoundSelection = RoundSelectionContext & (
 export type DesktopUiMode = 'conversation' | 'workbench';
 
 export type ConversationPage =
+  | { kind: 'browser' }
   | { kind: 'conversation-home' }
   | { kind: 'personal-analytics' }
   | { kind: 'scheduled-task-create' }

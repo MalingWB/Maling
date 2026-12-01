@@ -582,6 +582,13 @@
     "currentWorkspaceLocked": "El espacio de trabajo actual está en uso"
   },
   "workspace": {
+    "windows": {
+      "open": "Abrir en una ventana independiente",
+      "focus": "Ir a la ventana independiente",
+      "return": "Volver a la ventana principal",
+      "busy": "Moviendo la vista…",
+      "failed": "No se pudo mover la vista. Vuelve a intentarlo."
+    },
     "rightWorkspace": "Área de trabajo derecha",
     "openWorkspace": "Expandir área de trabajo derecha",
     "closeWorkspace": "Contraer área de trabajo derecha",
@@ -1971,6 +1978,11 @@
     "noAttachments": "Sin adjuntos"
   },
   "turnFiles": {
+    "viewChanges": "Ver cambios",
+    "openCurrentFile": "Abrir archivo actual",
+    "copySelection": "Copiar selección",
+    "copySelectedOriginal": "Copiar el texto seleccionado tal cual",
+    "copySelectionFailed": "No se pudo copiar la selección.",
     "title": "Cambios registrados · {{count}} archivos",
     "incompleteTitle": "Registro de cambios incompleto",
     "recordedOnly": "Solo cambios registrados por las herramientas. En archivos editados varias veces, las líneas suman cada edición; no es el Git diff final.",

@@ -26,6 +26,7 @@ import {
   WORKSPACE_FILE_CHANGED_EVENT,
 } from '../lib/app-events';
 import { invokeCommand, isTauriRuntime, toRoundSelectionInput } from './shared';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { convertFileSrc } from '@tauri-apps/api/core';
 
@@ -1106,14 +1107,14 @@ export const desktopApi: RuntimeApi = {
   },
   async subscribeBrowserPageEvents(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
-    const unlisten: UnlistenFn = await listen<import('./client').BrowserPageNativeEventVm>('gold-band://browser-page', (event) => {
+    const unlisten: UnlistenFn = await getCurrentWebview().listen<import('./client').BrowserPageNativeEventVm>('gold-band://browser-page', (event) => {
       if (event.payload) listener(event.payload);
     });
     return () => unlisten();
   },
   async subscribeBrowserAddressSuggestionActions(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
-    const unlisten: UnlistenFn = await listen<import('./client').BrowserAddressSuggestionActionVm>(BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT, (event) => {
+    const unlisten: UnlistenFn = await getCurrentWebview().listen<import('./client').BrowserAddressSuggestionActionVm>(BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT, (event) => {
       if (event.payload) listener(event.payload);
     });
     return () => unlisten();

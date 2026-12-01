@@ -12,6 +12,20 @@ import type {
 } from '@/types';
 
 describe('source control session store', () => {
+  it('moves the visible tab, repository section and pending commit draft without copying repository data', async () => {
+    const source = new SourceControlStore(fakeApi());
+    source.setSubject('project-1', null, 'pending subject');
+    source.setBody('project-1', null, 'pending body');
+    await source.setActiveTab('project-1', null, 'repository');
+    const view = source.captureWindowView('project-1', null);
+    expect(view).not.toHaveProperty('snapshot');
+    expect(view).not.toHaveProperty('history');
+    const next = new SourceControlStore(fakeApi());
+    next.restoreWindowView('project-1', null, structuredClone(view));
+    expect(next.session('project-1', null)).toMatchObject({ activeTab: 'repository', repositoryTab: view.repositoryTab,
+      subject: 'pending subject', body: 'pending body', snapshot: null });
+  });
+
   it.each(['same-row', 'new-path', 'old-path', 'kind', 'group', 'head', 'workspace', 'binary'] as const)('bounds retained statistics to the same comparison: %s', async (change) => {
     const api = fakeApi();
     const initial = repositorySnapshot('D:/repo');
