@@ -426,10 +426,24 @@ describe('RemoteTaskBoard render', () => {
   it('renders the sync-degraded notice only when syncDegraded is set', async () => {
     const degraded = await renderBoard({ issues: [], syncDegraded: true });
     expect(degraded.container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeTruthy();
-    expect(degraded.container.textContent).toContain('remote.taskManagement.syncUnavailable');
+    expect(degraded.container.textContent).toContain('remote.taskManagement.staleBoard');
 
     const healthy = await renderBoard({ issues: [], syncDegraded: false });
     expect(healthy.container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeNull();
+  });
+
+  it('blocks status-dependent actions on stale cards but keeps local session navigation', async () => {
+    const { container, onSelectRun } = await renderBoard({
+      syncDegraded: true,
+      issues: [issueCard({ tasks: [task()] }), issueCard({ issueId: 'done', title: 'Linked stale session', statusCategory: 'done', tasks: [task({ status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' })] })],
+      directTasks: [task({ id: 'direct' })],
+    });
+    const actions = Array.from(container.querySelectorAll<HTMLButtonElement>('button[aria-label]'));
+    expect(actions.length).toBeGreaterThan(3);
+    expect(actions.every(button => button.disabled)).toBe(true);
+    const link = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Linked stale session'))!;
+    await act(async () => { link.click(); });
+    expect(onSelectRun).toHaveBeenCalledWith('p', 't', 'r');
   });
 
   it('renders no cancel entry anywhere (码灵对 issue 状态零写入：运行中任务无取消入口)', async () => {

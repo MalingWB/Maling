@@ -30,7 +30,6 @@ import {
   getRemoteSkillDetail,
   listRemoteSkills,
   pullRemoteSkills,
-  subscribeSkillPullProgress,
 } from '../api';
 import { displayAppError } from '../i18n';
 import type {
@@ -40,6 +39,11 @@ import type {
   MulticaSettingsVm,
   RemoteSkillListItemVm,
 } from '../types';
+
+interface PullOperation {
+  registration?: number;
+  cancelRequested: boolean;
+}
 
 interface RemoteSkillSyncDialogProps {
   open: boolean;
@@ -76,7 +80,9 @@ export function RemoteSkillSyncDialog({
   // 勾选默认全部为空：不预勾选（M5-dh），同步范围由用户显式勾选/全选决定。
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [loadingList, setLoadingList] = useState(false);
-  const [pulling, setPulling] = useState(false);
+  const [pullState, setPullState] = useState<'idle' | 'running' | 'cancelling'>('idle');
+  const pulling = pullState !== 'idle';
+  const activePull = useRef<PullOperation | null>(null);
   // 同步进行中的逐项进度：pullStatus[item.id] = 该项已完成结果；done/total 供 footer 计数。
   const [pullStatus, setPullStatus] = useState<Record<string, RemoteSkillPullItemResultVm>>({});
   const [pullDone, setPullDone] = useState(0);
@@ -163,22 +169,6 @@ export function RemoteSkillSyncDialog({
     return () => { cancelled = true; };
   }, [open, workspaceId, reloadNonce, t]);
 
-  // 同步进行中订阅逐项进度事件（订阅生命周期 = pulling 生命周期，收尾自动退订）。
-  useEffect(() => {
-    if (!pulling) return;
-    let cancelled = false;
-    const unlistening = subscribeSkillPullProgress((progress) => {
-      if (cancelled) return;
-      setPullStatus((prev) => ({ ...prev, [progress.item.id]: progress.item }));
-      setPullDone(progress.done);
-      setPullTotal(progress.total);
-    });
-    return () => {
-      cancelled = true;
-      void unlistening.then((unlisten) => unlisten());
-    };
-  }, [pulling]);
-
   // 预览详情按需拉取：缓存命中即渲染；未命中拉取并在成功后入缓存。快速切换卡片时
   // 上一次挂起请求经 cancelled 标志丢弃，仅最后一次落 UI（单飞行语义）。
   useEffect(() => {
@@ -255,8 +245,10 @@ export function RemoteSkillSyncDialog({
 
   async function handleSync() {
     // 列表加载中不提交：此时勾选属于上一份列表，提交会同步到错误的工作空间/内容集。
-    if (loadingList || selectedIds.length === 0 || !workspaceId) return;
-    setPulling(true);
+    if (activePull.current || loadingList || selectedIds.length === 0 || !workspaceId) return;
+    const operation: PullOperation = { cancelRequested: false };
+    activePull.current = operation;
+    setPullState('running');
     setPullStatus({});
     setPullDone(0);
     setPullTotal(selectedIds.length);
@@ -265,28 +257,52 @@ export function RemoteSkillSyncDialog({
       const nextReport = await pullRemoteSkills(
         workspaceId,
         selectedIds.map((item) => item.id),
+        (event) => {
+          if (activePull.current !== operation) return;
+          if (event.kind === 'registered') {
+            operation.registration = event.registration;
+            if (operation.cancelRequested) void sendCancel(operation);
+          } else {
+            setPullStatus((prev) => ({ ...prev, [event.item.id]: event.item }));
+            setPullDone(event.done);
+            setPullTotal(event.total);
+          }
+        },
       );
       setReport(nextReport);
       setPhase('report');
     } catch (err) {
       setError(displayAppError(t, err));
     } finally {
-      setPulling(false);
+      activePull.current = null;
+      setPullState('idle');
     }
   }
 
-  async function handleCancelSync() {
+  function handleCancelSync() {
+    const operation = activePull.current;
+    if (!operation || operation.cancelRequested) return;
+    operation.cancelRequested = true;
+    setPullState('cancelling');
+    if (operation.registration !== undefined) void sendCancel(operation);
+  }
+
+  async function sendCancel(operation: PullOperation) {
+    if (operation.registration === undefined) return;
     try {
-      await cancelRemoteSkillPull();
-    } catch {
-      // 取消命令失败不阻断 UI：批次继续跑完，报告照常返回。
+      await cancelRemoteSkillPull(operation.registration);
+    } catch (err) {
+      if (activePull.current !== operation) return;
+      operation.cancelRequested = false;
+      setPullState('running');
+      setError(displayAppError(t, err));
     }
   }
 
   function handleClose() {
     // 同步进行中禁止误关：中途关闭会丢弃已写入项的结果视图且后端仍在写盘；
     // 先「取消同步」或等待批次收尾进报告。
-    if (pulling) return;
+    if (activePull.current) return;
     onOpenChange(false);
     // 有同步结果（即使部分失败）才刷新列表；纯取消不触发。
     if (report) onFinished();
@@ -514,8 +530,10 @@ export function RemoteSkillSyncDialog({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => void handleCancelSync()}
+                disabled={pullState === 'cancelling'}
+                onClick={handleCancelSync}
               >
+                {pullState === 'cancelling' && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
                 {t('contextManagement.skills.remoteSync.cancelSync')}
               </Button>
               <Button type="button" size="sm" disabled>
@@ -635,6 +653,7 @@ export function RemoteSkillSyncDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) handleClose(); else onOpenChange(next); }}>
       <DialogContent
+        showCloseButton={!pulling}
         className={cn(
           'flex flex-col overflow-hidden gap-0 p-0',
           phase === 'select' ? 'h-[640px] max-h-[85vh] sm:max-w-6xl' : 'max-h-[85vh] sm:max-w-md',

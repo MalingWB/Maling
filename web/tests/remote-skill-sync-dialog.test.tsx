@@ -13,10 +13,6 @@ vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => {} },
 }));
 
-vi.mock('@/i18n', () => ({
-  displayAppError: () => 'mock-error',
-}));
-
 vi.mock('lucide-react', () => ({
   FileText: () => null,
   Loader2: () => null,
@@ -121,7 +117,6 @@ const mocks = vi.hoisted(() => ({
   pullRemoteSkills: vi.fn(),
   getRemoteSkillDetail: vi.fn(),
   cancelRemoteSkillPull: vi.fn(),
-  subscribeSkillPullProgress: vi.fn(),
 }));
 
 vi.mock('@/api', () => ({
@@ -130,7 +125,6 @@ vi.mock('@/api', () => ({
   pullRemoteSkills: mocks.pullRemoteSkills,
   getRemoteSkillDetail: mocks.getRemoteSkillDetail,
   cancelRemoteSkillPull: mocks.cancelRemoteSkillPull,
-  subscribeSkillPullProgress: mocks.subscribeSkillPullProgress,
 }));
 
 import { RemoteSkillSyncDialog } from '@/components/RemoteSkillSyncDialog';
@@ -229,8 +223,7 @@ beforeEach(() => {
   ]);
   mocks.pullRemoteSkills.mockResolvedValue({ results: [] });
   mocks.cancelRemoteSkillPull.mockResolvedValue(undefined);
-  // 默认订阅桩：返回退订函数，不捕获监听器（进度用例自行覆盖实现捕获 listener）。
-  mocks.subscribeSkillPullProgress.mockResolvedValue(() => {});
+
 });
 
 afterEach(() => {
@@ -300,7 +293,7 @@ describe('remote skill sync dialog', () => {
     await flushEffects();
 
     expect(mocks.pullRemoteSkills).toHaveBeenCalledTimes(1);
-    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-exists']);
+    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-exists'], expect.any(Function));
   });
 
   it('reload in flight → sync disabled, submit only after fresh list lands with explicit selection', async () => {
@@ -345,7 +338,7 @@ describe('remote skill sync dialog', () => {
     await act(async () => { syncButton(container).click(); });
     await flushEffects();
     expect(mocks.pullRemoteSkills).toHaveBeenCalledTimes(1);
-    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-exists']);
+    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-exists'], expect.any(Function));
   });
 
   it('filters by name or description and distinguishes empty from no matching results', async () => {
@@ -414,7 +407,7 @@ describe('remote skill sync dialog', () => {
     expect(selectAllCheckbox(container).dataset.checked).toBe('true');
     await act(async () => { syncButton(container).click(); });
     await flushEffects();
-    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-new', 's-exists']);
+    expect(mocks.pullRemoteSkills).toHaveBeenCalledWith('ws-1', ['s-new', 's-exists'], expect.any(Function));
   });
 
   it('clears the search query when the dialog reopens', async () => {
@@ -530,16 +523,6 @@ describe('remote skill sync dialog', () => {
   });
 
   it('sync in flight: progress events update rows, cancel button works, close is blocked, report lands after resolve', async () => {
-    // 捕获进度监听器（订阅桩实现内存住 listener，供测试注入事件）。
-    let progressListener: ((progress: {
-      done: number;
-      total: number;
-      item: { id: string; name: string; outcome: string; reason: string | null };
-    }) => void) | null = null;
-    mocks.subscribeSkillPullProgress.mockImplementation(async (listener: typeof progressListener) => {
-      progressListener = listener;
-      return () => {};
-    });
     // 拉取挂起：模拟批次进行中。
     let resolvePull!: (report: unknown) => void;
     mocks.pullRemoteSkills.mockImplementationOnce(
@@ -569,9 +552,18 @@ describe('remote skill sync dialog', () => {
     );
     expect(cancelBtn).toBeTruthy();
 
+    // 即使后端尚未确认登记，第一次点击也要保留；重复点击不发送无作用域的取消命令。
+    await act(async () => { cancelBtn!.click(); cancelBtn!.click(); });
+    expect(mocks.cancelRemoteSkillPull).not.toHaveBeenCalled();
+    expect(cancelBtn!.disabled).toBe(true);
+    const notify = mocks.pullRemoteSkills.mock.calls[0][2];
+    await act(async () => { notify({ kind: 'registered', registration: 42 }); });
+    expect(mocks.cancelRemoteSkillPull).toHaveBeenCalledWith(42);
+
     // 逐项进度事件 → 对应行显示结果徽标（outcome key 文案）。
     await act(async () => {
-      progressListener?.({
+      notify({
+        kind: 'progress',
         done: 1,
         total: 2,
         item: { id: 's-new', name: 'New One', outcome: 'created', reason: null },
@@ -585,7 +577,7 @@ describe('remote skill sync dialog', () => {
     });
     expect(onOpenChange).not.toHaveBeenCalled();
 
-    // 取消同步 → 调用取消命令。
+    // 取消请求中重复点击幂等。
     await act(async () => { cancelBtn!.click(); });
     expect(mocks.cancelRemoteSkillPull).toHaveBeenCalledTimes(1);
 
@@ -600,12 +592,32 @@ describe('remote skill sync dialog', () => {
     });
     await flushEffects();
     expect(container.textContent).toContain(`${BASE}.reportTitle`);
+    expect(container.textContent).toContain(`${BASE}.outcomeCreated`);
+    expect(container.textContent).toContain(`${BASE}.outcomeSkipped`);
+    await act(async () => { notify({ kind: 'registered', registration: 99 }); });
+    expect(mocks.cancelRemoteSkillPull.mock.calls).toEqual([[42]]);
     expect(container.textContent).toContain(`${BASE}.reason.multica.skill.cancelled`);
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]')!.click();
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(onFinished).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a busy pull without losing selection or cancelling the active batch', async () => {
+    mocks.pullRemoteSkills.mockRejectedValueOnce({ code: 'multica.skill-pull-busy', params: {} });
+    const { container, root } = renderDialog();
+    await act(async () => {
+      root.render(<RemoteSkillSyncDialog open onOpenChange={() => {}} onFinished={() => {}} />);
+    });
+    await flushEffects();
+    await act(async () => { itemCheckbox(container, 'New One').click(); });
+    await act(async () => { syncButton(container).click(); });
+    expect(container.textContent).toContain('errors.multica.skill-pull-busy');
+    expect(itemCheckbox(container, 'New One').dataset.checked).toBe('true');
+    expect(syncButton(container).disabled).toBe(false);
+    expect(mocks.cancelRemoteSkillPull).not.toHaveBeenCalled();
+    await act(async () => { root.unmount(); });
   });
 
   it('not connected → source selector + inline connect entry; connected via dialog refetches settings', async () => {

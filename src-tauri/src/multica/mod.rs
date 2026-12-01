@@ -30,6 +30,7 @@ pub mod local_skills;
 pub mod loop_;
 pub mod markdown_source;
 pub mod runtime_assets;
+pub mod skill_pull;
 pub mod state;
 pub mod upstream;
 pub mod vm;
@@ -43,4 +44,5 @@ pub use config::{
 };
 pub use error::MulticaError;
 pub use loop_::start_multica_loop;
-pub use state::{MulticaConnectCancel, MulticaSkillPullCancel, shared_state};
+pub use skill_pull::MulticaSkillPullCancel;
+pub use state::{MulticaConnectCancel, shared_state};

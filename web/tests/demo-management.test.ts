@@ -25,7 +25,7 @@ describe('demo management read contracts', () => {
   it('exposes four requirement states and reads only the selected requirement', async () => {
     const api = createDemoApi();
     await expect(api.requestMulticaWorkspaceSync()).resolves.toBeUndefined();
-    const board = await api.getRemoteIssueBoard();
+    const board = await api.getRemoteIssueBoard(null);
     const cards = board.boardsByWorkspace[board.workspaces[0].id].issues;
     // 一卡一 issue：卡内单 task，四条状态覆盖 queued/running/completed/failed。
     expect(cards.map((card) => card.tasks[0].status)).toEqual(['queued', 'running', 'completed', 'failed']);

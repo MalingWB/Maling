@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { CreateWorkspaceEntryInput, FeishuScanMode, RemoteSkillPullProgressVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, WorkspaceRootRef } from './types';
+import type { CreateWorkspaceEntryInput, FeishuScanMode, RemoteSkillPullEventVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -747,8 +747,8 @@ export function requestMulticaWorkspaceSync(): Promise<void> {
   return getRuntimeApi().requestMulticaWorkspaceSync();
 }
 
-export function getRemoteIssueBoard() {
-  return getRuntimeApi().getRemoteIssueBoard();
+export function getRemoteIssueBoard(workspaceId: string | null) {
+  return getRuntimeApi().getRemoteIssueBoard(workspaceId);
 }
 
 export function getRemoteTaskRequirement(taskId: string, workspaceId: string) {
@@ -787,18 +787,12 @@ export function getRemoteSkillDetail(workspaceId: string, skillId: string) {
   return getRuntimeApi().getRemoteSkillDetail(workspaceId, skillId);
 }
 
-export function pullRemoteSkills(workspaceId: string, skillIds: string[]) {
-  return getRuntimeApi().pullRemoteSkills(workspaceId, skillIds);
+export function pullRemoteSkills(workspaceId: string, skillIds: string[], notify: (event: RemoteSkillPullEventVm) => void) {
+  return getRuntimeApi().pullRemoteSkills(workspaceId, skillIds, notify);
 }
 
-export function cancelRemoteSkillPull() {
-  return getRuntimeApi().cancelRemoteSkillPull();
-}
-
-export function subscribeSkillPullProgress(
-  listener: (progress: RemoteSkillPullProgressVm) => void,
-): Promise<() => void> {
-  return getRuntimeApi().subscribeSkillPullProgress?.(listener) ?? Promise.resolve(() => {});
+export function cancelRemoteSkillPull(registration: number) {
+  return getRuntimeApi().cancelRemoteSkillPull(registration);
 }
 
 export function recordActivity() {

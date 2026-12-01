@@ -5754,9 +5754,16 @@ pub fn save_metrics_settings(
 }
 
 #[tauri::command]
-pub fn get_multica_settings(state: State<'_, DesktopState>) -> CommandResult<MulticaSettingsVm> {
+pub fn get_multica_settings(
+    state: State<'_, DesktopState>,
+    sync: State<'_, crate::multica::loop_::WorkspaceSync>,
+) -> CommandResult<crate::multica::config::MulticaSettingsSnapshotVm> {
+    let binding = sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
-    Ok(multica_settings(&context.config))
+    Ok(crate::multica::config::MulticaSettingsSnapshotVm {
+        binding_generation: *binding,
+        settings: multica_settings(&context.config),
+    })
 }
 
 /// Fire-and-forget freshness hint, not a request to wait for an HTTP result.

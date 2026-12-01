@@ -1,5 +1,5 @@
 import type { RuntimeApi } from '@/api/client';
-import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteSkillPullProgressVm, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
+import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
 import { DEMO_PROJECT_ID, DEMO_RUN_ID } from './fixtures';
 
 const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
@@ -62,11 +62,11 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
   }
   // 演示看板（issue 锚）：每条需求一格 issue 卡，task 状态映射到对应列（queued→待办、
   // running→进行中、completed→已完成、failed→已阻塞）——展示层与真实 board 投影同构。
-  function issueBoard() {
+  function issueBoard(workspaceId: string | null) {
     const categories = { queued: 'todo', running: 'in_progress', completed: 'done', failed: 'blocked' } as const;
     return {
-      source: 'multica', connected: true, authInvalidated: false, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id,
-      boardsByWorkspace: {
+      source: 'multica', bindingGeneration: 0, connected: true, authInvalidated: false, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id,
+      boardsByWorkspace: workspaceId !== null && workspaceId !== workspace.id ? {} : {
         [workspace.id]: {
           syncComplete: true,
           directTasks: [],
@@ -80,8 +80,9 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     };
   }
   // 逐项 600ms 推进并推送进度；取消后剩余项记为 skipped（与后端「未开始项跳过」语义一致）。
-  let skillPullListener: ((progress: RemoteSkillPullProgressVm) => void) | null = null;
-  let skillPullCancelled = false;
+  let nextPull = 0;
+  let currentPull: number | undefined;
+  let cancelledPull: number | undefined;
   return {
     async listScheduledTasks(projectId) { return tasks().filter((item) => !projectId || item.projectId === projectId); },
     async getScheduledTask(projectId, id) {
@@ -137,12 +138,12 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       return { scheduledTaskId: id, projectId, nextAt: task(projectId, id).nextAt, lastStatus: 'succeeded', runCount: 2, retryCount: 0, occurrences: occurrences(projectId, id) };
     },
     async getMulticaSettings() {
-      return { enabled: true, toggleLocked: true, multicaBaseUrl: null, multicaAppUrl: null, patSet: true, daemonIdSet: true,
+      return { bindingGeneration: 0, enabled: true, toggleLocked: true, multicaBaseUrl: null, multicaAppUrl: null, patSet: true, daemonIdSet: true,
         workspaces: [{ ...workspace }], activeWorkspaceId: workspace.id, connected: true,
         connectedAccount: { name: 'Demo', email: 'demo@example.com' }, addressOverrideSet: false };
     },
     async requestMulticaWorkspaceSync() { /* Demo membership is fixed. */ },
-    async getRemoteIssueBoard() { return issueBoard(); },
+    async getRemoteIssueBoard(workspaceId) { return issueBoard(workspaceId); },
     async getRemoteTaskRequirement(id, workspaceId) {
       const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId) ?? missing();
       return { ...item, requirement: item.title };
@@ -152,21 +153,27 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       const item = remoteSkills().find((skill) => skill.id === skillId) ?? missing();
       return { id: item.id, name: item.name, description: item.description, content: remoteSkillBody(item.id) };
     },
-    async cancelRemoteSkillPull() { skillPullCancelled = true; },
-    async subscribeSkillPullProgress(listener) { skillPullListener = listener; return () => { skillPullListener = null; }; },
-    async pullRemoteSkills(_workspaceId, skillIds) {
-      skillPullCancelled = false;
-      const results: RemoteSkillPullItemResultVm[] = [];
-      for (let index = 0; index < skillIds.length; index++) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        const item = remoteSkills().find((skill) => skill.id === skillIds[index]) ?? missing();
-        const result: RemoteSkillPullItemResultVm = skillPullCancelled
-          ? { id: item.id, name: item.name, outcome: 'skipped', reason: 'multica.skill.cancelled' }
-          : { id: item.id, name: item.name, outcome: item.localState === 'exists' ? 'overwritten' : 'created', reason: null };
-        results.push(result);
-        skillPullListener?.({ done: index + 1, total: skillIds.length, item: result });
+    async cancelRemoteSkillPull(registration) { if (currentPull === registration) cancelledPull = registration; },
+    async pullRemoteSkills(_workspaceId, skillIds, notify) {
+      if (currentPull !== undefined) throw { code: 'multica.skill-pull-busy', params: {} };
+      const registration = ++nextPull;
+      currentPull = registration;
+      try {
+        notify({ kind: 'registered', registration });
+        const results: RemoteSkillPullItemResultVm[] = [];
+        for (let index = 0; index < skillIds.length; index++) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          const item = remoteSkills().find((skill) => skill.id === skillIds[index]) ?? missing();
+          const result: RemoteSkillPullItemResultVm = cancelledPull === registration
+            ? { id: item.id, name: item.name, outcome: 'skipped', reason: 'multica.skill.cancelled' }
+            : { id: item.id, name: item.name, outcome: item.localState === 'exists' ? 'overwritten' : 'created', reason: null };
+          results.push(result);
+          notify({ kind: 'progress', done: index + 1, total: skillIds.length, item: result });
+        }
+        return { results };
+      } finally {
+        currentPull = undefined;
       }
-      return { results };
     },
   };
 }

@@ -1165,6 +1165,7 @@
       "source-not-configured": "Task source is not configured. Connect first."
     },
     "multica": {
+      "skill-pull-busy": "Another SKILL sync is in progress. Try again when it finishes.",
       "attachment-stage-failed": "Failed to download task attachments: {{message}}",
       "auth-failed": "Multica authentication failed: {{message}}",
       "claim-conflict": "This task has already been claimed by another daemon.",
@@ -3385,6 +3386,7 @@
         "loadMore": "Load more ({{count}} left)"
       },
       "directTasks": "Direct tasks",
+      "staleBoard": "Sync is unavailable. Showing the last synced board.",
       "syncUnavailable": "Status sync is temporarily unavailable",
       "authInvalidated": {
         "title": "Sign-in expired",

@@ -37,6 +37,15 @@ pub struct MulticaSettingsVm {
     pub address_override_set: bool,
 }
 
+/// Lightweight settings read, captured under the same binding as scoped board reads.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticaSettingsSnapshotVm {
+    pub binding_generation: u64,
+    #[serde(flatten)]
+    pub settings: MulticaSettingsVm,
+}
+
 /// 容错归一化 multica 根 URL（同 `normalize_metrics_base_url` 的 scheme/host 校验）。
 ///
 /// multica 无固定 API 后缀需剥离，仅做 scheme(http/https)+host 校验 + 去尾斜杠/query/fragment。

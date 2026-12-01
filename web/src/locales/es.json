@@ -1162,6 +1162,7 @@
       "stale-package": "El paquete descargado no es más reciente que la versión en ejecución."
     },
     "multica": {
+      "skill-pull-busy": "Hay otra sincronización de SKILL en curso. Vuelve a intentarlo cuando termine.",
       "attachment-stage-failed": "Error al descargar los archivos adjuntos de la tarea: {{message}}",
       "auth-failed": "La autenticación de Multica falló: {{message}}",
       "claim-conflict": "Esta tarea ya fue reclamada por otro daemon.",
@@ -3404,6 +3405,7 @@
         "cancelled": "Cancelado"
       },
       "directTasks": "Tareas directas",
+      "staleBoard": "No se puede sincronizar. Se muestra el último tablero sincronizado.",
       "syncUnavailable": "Sincronización de estado no disponible",
       "authInvalidated": {
         "title": "Sesión caducada",

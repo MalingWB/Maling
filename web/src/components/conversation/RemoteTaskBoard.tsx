@@ -294,7 +294,7 @@ export function RemoteTaskBoard({
           data-testid="remote-board-sync-degraded"
           className="mt-5 shrink-0 rounded-md border border-dashed border-border/60 px-3 py-1.5 text-xs text-muted-foreground xl:mt-6"
         >
-          {t('remote.taskManagement.syncUnavailable')}
+          {t('remote.taskManagement.staleBoard')}
         </p>
       )}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-5">
@@ -327,6 +327,7 @@ export function RemoteTaskBoard({
                       <RemoteIssueCard
                         key={card.issueId}
                         card={card}
+                        stale={syncDegraded}
                         busy={busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
                         onPrepare={onPrepare}
                         onRerun={onRerun}
@@ -381,6 +382,7 @@ export function RemoteTaskBoard({
               <DirectTaskCard
                 key={task.id}
                 task={task}
+                stale={syncDegraded}
                 busy={busyKey === task.id}
                 onPrepare={onPrepare}
                 onRemove={onRemoveDirectTask}
@@ -414,6 +416,7 @@ function titleTooltipTriggerEvents(hooks: ReturnType<typeof useTitleOverflowTool
 function RemoteIssueCard({
   card,
   busy,
+  stale,
   onPrepare,
   onRerun,
   onRemove,
@@ -422,6 +425,7 @@ function RemoteIssueCard({
 }: {
   card: RemoteIssueVm;
   busy: boolean;
+  stale: boolean;
   onPrepare: (task: RemoteTaskVm) => void;
   onRerun: (card: RemoteIssueVm, task: RemoteTaskVm) => void;
   onRemove: (card: RemoteIssueVm) => void;
@@ -586,7 +590,7 @@ function RemoteIssueCard({
                 size="icon"
                 variant="ghost"
                 className="size-7"
-                disabled={busy}
+                disabled={stale || busy}
                 onClick={() => onPrepare(executable)}
                 aria-label={t('conversation.sidebar.remoteTasks.executeTask')}
               >
@@ -602,7 +606,7 @@ function RemoteIssueCard({
                     size="icon"
                     variant="ghost"
                     className="size-7"
-                    disabled={readOnly || busy}
+                    disabled={stale || readOnly || busy}
                     onClick={() => onRerun(card, latestTerminal)}
                     aria-label={t('conversation.sidebar.remoteTasks.rerunTask')}
                   >
@@ -621,7 +625,7 @@ function RemoteIssueCard({
                     size="icon"
                     variant="ghost"
                     className="size-7 hover:text-destructive"
-                    disabled={readOnly || busy}
+                    disabled={stale || readOnly || busy}
                     onClick={() => onRemove(card)}
                     aria-label={t('conversation.sidebar.remoteTasks.removeTask')}
                   >
@@ -651,6 +655,7 @@ export function hasActiveTask(card: Pick<RemoteIssueVm, 'tasks'>): boolean {
 function DirectTaskCard({
   task,
   busy,
+  stale,
   onPrepare,
   onRemove,
   onSelectRun,
@@ -658,6 +663,7 @@ function DirectTaskCard({
 }: {
   task: RemoteTaskVm;
   busy: boolean;
+  stale: boolean;
   onPrepare: (task: RemoteTaskVm) => void;
   onRemove: (task: RemoteTaskVm) => void;
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
@@ -773,7 +779,7 @@ function DirectTaskCard({
                 size="icon"
                 variant="ghost"
                 className="size-7"
-                disabled={busy}
+                disabled={stale || busy}
                 onClick={() => onPrepare(task)}
                 aria-label={t('conversation.sidebar.remoteTasks.executeTask')}
               >
@@ -786,7 +792,7 @@ function DirectTaskCard({
                   size="icon"
                   variant="ghost"
                   className="size-7 hover:text-destructive"
-                  disabled={readOnly || busy}
+                  disabled={stale || readOnly || busy}
                   onClick={() => onRemove(task)}
                   aria-label={t('conversation.sidebar.remoteTasks.removeTask')}
                 >

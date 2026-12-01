@@ -214,6 +214,7 @@ export interface RemoteTaskAttachmentVm {
 /// 远程任务看板（issue 锚）：一张卡 = 一个 Multica issue，列 = 6 类 issue category。
 /// 码灵对 issue 状态零写入——看板只由执行、重试、拉取三条路径更新。
 export interface RemoteIssueBoardVm {
+  bindingGeneration: number;
   /// 当前任务来源指针取值（`desktop_remote_task_source`，如 "multica"）——来源选择器的选中值。
   source: string;
   workspaces: MulticaWorkspaceRefVm[];
@@ -321,12 +322,10 @@ export interface RemoteSkillPullItemResultVm {
   reason: string | null;
 }
 
-/// 逐项同步进度事件（gold-band://multica-skill-pull-progress；done 从 1 计）。
-export interface RemoteSkillPullProgressVm {
-  done: number;
-  total: number;
-  item: RemoteSkillPullItemResultVm;
-}
+/// 本次 pull IPC 的私有通道：先确认可取消的登记，再逐项报告真实结果。
+export type RemoteSkillPullEventVm =
+  | { kind: 'registered'; registration: number }
+  | { kind: 'progress'; done: number; total: number; item: RemoteSkillPullItemResultVm };
 
 export interface RemoteSkillPullReportVm {
   results: RemoteSkillPullItemResultVm[];

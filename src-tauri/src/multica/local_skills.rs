@@ -37,14 +37,6 @@ use crate::state::DesktopState;
 /// 即使 MALING 构建全局目录是 `~/.maling/skills`，该标识也恒为 `.gold-band`（渠道无关的库身份）。
 const OWN_LIBRARY_AGENT_SOURCE: &str = ".gold-band";
 
-/// 「从远程同步」逐项进度事件（每完成一项发一次，载荷 `MulticaSkillPullProgressVm`）。
-///
-/// 批量拉取原为单个阻塞 IPC（整批结束才返回报告），勾几十个 skill 时只有按钮 spinner，
-/// 观感等同卡死（ui-interaction.md §10 中间态约束）；逐项事件让列表行即时进入
-/// 进行中/结果状态。幂等重复项由前端按 item.id 以最后到达为准覆盖。
-pub(crate) const MULTICA_SKILL_PULL_PROGRESS_EVENT: &str =
-    "gold-band://multica-skill-pull-progress";
-
 /// multica 导入尺寸约束（对齐服务端，超限即 failed 上报；问题清单附录）。
 ///
 /// 唯一事实源在 `gold_band::skill`（推送打包与拉取落库共用同一组常量），此处按推送侧
@@ -385,23 +377,6 @@ pub fn assemble_pulled_skill_md(
     render_frontmatter_document(&updates, &body)
 }
 
-/// 拉取「已存在」判定 + 覆盖定位：全局自有库（`agent_source == ".gold-band"`）中存在同名目录时，
-/// 返回该 skill 的 `directory_path`（**绝对路径**）。
-///
-/// 返回值直接作为 `write_instance` 的 `current_directory_path`——该参数是路径而非目录名
-/// （`save_target_dir` 原样取其作目标目录、`write_instance` 校验其存在），传裸目录名会被当作
-/// 相对路径按进程 CWD 解析而报 `SKILL dir not found`。同时该目录也是覆盖时读取旧内容
-/// （保留本地未知 frontmatter 字段）的基准。
-pub fn own_global_skill_dir(skills: &[SkillMeta], dir_name: &str) -> Option<String> {
-    skills
-        .iter()
-        .find(|meta| {
-            meta.agent_source == OWN_LIBRARY_AGENT_SOURCE
-                && skill_dir_name_from_str(&meta.directory_path) == Some(dir_name)
-        })
-        .map(|meta| meta.directory_path.clone())
-}
-
 // ── 心跳 ack 待办处理（loop_.rs spawn 调用；绝不阻塞心跳 tick）──────────────────────
 
 /// 处理发现待办：扫描全局库 → 上报结果（completed/failed）。
@@ -662,23 +637,6 @@ mod tests {
         assert_eq!(first.provider, "claude-acp");
         assert_eq!(first.root, "provider");
         assert_eq!(first.source_path, "C:/home/.gold-band/skills/pr-review");
-    }
-
-    #[test]
-    fn own_global_skill_dir_returns_absolute_dir_of_matching_own_library_skill() {
-        let skills = vec![
-            meta("C:/home/.gold-band/skills/to-spec", ".gold-band"),
-            meta("C:/home/.gold-band/skills/pr-review", ".gold-band"),
-            meta("C:/home/.claude/skills/other", ".claude"),
-        ];
-        // 命中自有库同名目录 → 返回既有 skill 的 directory_path（绝对路径，覆盖写入定位用）。
-        assert_eq!(
-            own_global_skill_dir(&skills, "to-spec").as_deref(),
-            Some("C:/home/.gold-band/skills/to-spec")
-        );
-        // 仅 agent 来源命中（.claude）不算存在——那是外部库，覆盖会误伤。
-        assert_eq!(own_global_skill_dir(&skills, "other"), None);
-        assert_eq!(own_global_skill_dir(&skills, "absent"), None);
     }
 
     /// 回归用户实测症状：覆盖拉取必须把**既有目录绝对路径**交给 `write_instance`，
