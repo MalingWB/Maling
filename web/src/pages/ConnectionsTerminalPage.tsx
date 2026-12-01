@@ -310,13 +310,18 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
   // 修复15前端：最近连接一键重连——用后端给的 connectionRef 打开同一连接的
   // 新终端会话。提交中的条目显示 spinner 并禁用，防止重复点击开出多个会话。
   const [reconnectingRef, setReconnectingRef] = useState<string | null>(null);
+  // C-3（评审 round 2）：重连失败此前写入 dialogError，而该错误位只在
+  // ConnectionDialog 打开时才渲染——重连从不打开弹窗，错误就永久不可见。
+  // 改用独立的页面级错误位：出现在最近连接区块，可手动关闭。
+  const [reconnectError, setReconnectError] = useState<string | null>(null);
   const reconnectRecent = async (entry: RecentConnectionVm) => {
     if (!entry.connectionRef || reconnectingRef) return;
     setReconnectingRef(entry.connectionRef);
     try {
       await openRemoteTerminal(entry.connectionRef);
+      setReconnectError(null);
     } catch (error) {
-      setDialogError(actionErrorMessage(t, error));
+      setReconnectError(actionErrorMessage(t, error));
     } finally {
       setReconnectingRef(null);
     }
@@ -448,6 +453,15 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
           <div className="flex items-center justify-between border-b border-border/60 pb-2">
             <h2 className="text-sm font-medium text-foreground">{t('connections.recent.title')}</h2>
           </div>
+          {/* C-3：重连失败用页面级错误位展示（弹窗未必打开），手动关闭。 */}
+          {reconnectError ? (
+            <div className="mt-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+              <span className="min-w-0 flex-1">{reconnectError}</span>
+              <button type="button" onClick={() => setReconnectError(null)} aria-label={t('connections.dialog.dismissError')} className="shrink-0 rounded p-0.5 hover:bg-destructive/10">
+                <X className="size-3.5" />
+              </button>
+            </div>
+          ) : null}
           {recent.length === 0 ? (
             <p className="py-6 text-center text-sm text-muted-foreground">{t('connections.recent.empty')}</p>
           ) : (

@@ -268,7 +268,7 @@ impl TerminalSessionManager {
 
     /// Opens a new local shell session. `cwd` defaults to the user's home when
     /// `None`.
-    pub fn open_local(&mut self, cwd: Option<String>) -> Result<TerminalSessionView> {
+    pub fn open_local(&self, cwd: Option<String>) -> Result<TerminalSessionView> {
         if !try_reserve_session_slot(&self.session_count) {
             return Err(TerminalSessionCommandError::SessionLimit.into());
         }
@@ -336,51 +336,61 @@ impl TerminalSessionManager {
         // shared slot forever. The teardown runs on this reader thread with the
         // entry already removed from the map, so it never blocks other
         // sessions (03).
+        //
+        // F3 (review round 2): the thread is spawned only AFTER the entry is
+        // inserted below. If it ran before the insert, an instantly-exiting
+        // shell could hit the EOF cleanup before the insert — the cleanup
+        // would find nothing to remove (its `slot_held` still lives inside the
+        // not-yet-inserted entry), then open_local would insert a zombie entry
+        // that holds a shared slot forever while the UI already dropped the
+        // tab.
         let sink = Arc::clone(&self.sink);
         let reader_session_id = session_id.clone();
         let reader_local = Arc::clone(&self.local);
         let reader_session_count = Arc::clone(&self.session_count);
-        std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut buf = vec![0u8; READ_BUF_SIZE];
-            // T14: absolute stream cursor through everything this session has
-            // produced (single producer thread, so plain local counting is
-            // exact and race-free).
-            let mut end_offset: u64 = 0;
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        end_offset += count as u64;
-                        let base64 = STANDARD.encode(&buf[..count]);
-                        (sink)(TerminalEvent::Output {
-                            session_id: reader_session_id.clone(),
-                            base64,
-                            end_offset,
-                        });
-                    }
-                    Err(error) => {
-                        if error.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
+        let spawn_reader = || {
+            std::thread::spawn(move || {
+                let mut reader = reader;
+                let mut buf = vec![0u8; READ_BUF_SIZE];
+                // T14: absolute stream cursor through everything this session has
+                // produced (single producer thread, so plain local counting is
+                // exact and race-free).
+                let mut end_offset: u64 = 0;
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            end_offset += count as u64;
+                            let base64 = STANDARD.encode(&buf[..count]);
+                            (sink)(TerminalEvent::Output {
+                                session_id: reader_session_id.clone(),
+                                base64,
+                                end_offset,
+                            });
                         }
-                        break;
+                        Err(error) => {
+                            if error.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
                     }
                 }
-            }
-            // Natural exit cleanup (07): remove the entry and release its slot
-            // exactly once. When an explicit close raced us to the removal,
-            // there is nothing left to clean — its slot is already released.
-            if let Ok(mut local) = reader_local.lock() {
-                if let Some(mut entry) = local.remove(&reader_session_id) {
-                    Self::teardown_local_entry(&mut entry, &reader_session_count);
+                // Natural exit cleanup (07): remove the entry and release its slot
+                // exactly once. When an explicit close raced us to the removal,
+                // there is nothing left to clean — its slot is already released.
+                if let Ok(mut local) = reader_local.lock() {
+                    if let Some(mut entry) = local.remove(&reader_session_id) {
+                        Self::teardown_local_entry(&mut entry, &reader_session_count);
+                    }
                 }
-            }
-            (sink)(TerminalEvent::Exited {
-                session_id: reader_session_id,
-                exit_code: 0,
-                status: TerminalSessionStatus::Closed,
-            });
-        });
+                (sink)(TerminalEvent::Exited {
+                    session_id: reader_session_id,
+                    exit_code: 0,
+                    status: TerminalSessionStatus::Closed,
+                });
+            })
+        };
 
         let entry = LocalTerminalEntry {
             session_id: session_id.clone(),
@@ -397,6 +407,8 @@ impl TerminalSessionManager {
         // The session now owns the slot: entry removal (explicit close or the
         // reader's natural-exit cleanup) releases it, not this guard.
         std::mem::forget(release_slot_on_drop);
+        // Insert first (above), then start the reader — see the F3 note above.
+        spawn_reader();
 
         Ok(TerminalSessionView {
             session_id,
@@ -409,7 +421,10 @@ impl TerminalSessionManager {
     }
 
     /// Writes base64-encoded input bytes to the session's pty (keys / paste).
-    pub fn write(&mut self, session_id: &str, base64: &str) -> Result<()> {
+    /// Forwards user input to the session's pty. `&self`: the state lives in
+    /// interior-mutable fields, so callers (command wrappers) may drop the
+    /// outer manager lock before invoking this (F2: no cross-session stall).
+    pub fn write(&self, session_id: &str, base64: &str) -> Result<()> {
         // The write itself happens under the local-map guard but is a small
         // buffered write to the pty master; the slow paths (child teardown)
         // live in `close` / the reader cleanup and never hold this guard.
@@ -487,13 +502,21 @@ impl TerminalSessionManager {
         self.remote.resize(session_id, cols, rows)
     }
 
-    /// Closes a session: removes the entry under the lock, then terminates the
-    /// child process group WITHOUT holding the manager lock (03). On Windows,
-    /// freeing a ConPTY can block for seconds; holding the shared manager lock
-    /// across that freeze stalled every other terminal's open / input / close.
-    /// The reader thread sees the pty EOF and emits `Exited`. For remote
-    /// sessions the SSH connection is dropped and the slot released.
-    pub fn close(&mut self, session_id: &str) -> Result<()> {
+    /// Closes a session: removes the entry under the inner local-map lock and
+    /// terminates the child process group without holding either that inner
+    /// lock or (for command-wrapper callers) the outer manager lock (03/F2).
+    /// On Windows, freeing a ConPTY can block for seconds; holding the shared
+    /// manager lock across that freeze stalled every other terminal's open /
+    /// input / close. The manager's state lives in interior-mutable fields
+    /// (`Arc<Mutex<...>>` / `Arc<AtomicUsize>`), so `close` — like `resize`,
+    /// `open_remote` and `provide_auth` — takes `&self`, letting the command
+    /// wrapper drop its outer guard before the slow teardown starts. The
+    /// reader thread sees the pty EOF and emits `Exited`. For remote sessions
+    /// the SSH connection is dropped and the slot released.
+    pub fn close(&self, session_id: &str) -> Result<()> {
+        // Detach from the map under the inner lock only; everything below is
+        // lock-free with respect to BOTH the inner local-map lock and the
+        // outer manager lock held by command wrappers / the MCP runtime.
         let entry = self
             .local
             .lock()
@@ -502,9 +525,6 @@ impl TerminalSessionManager {
         let Some(mut entry) = entry else {
             return self.remote.close(session_id);
         };
-        // Ownership moves out of the map; the rest happens lock-free. The
-        // manager lock (held by the command wrapper) is free for other
-        // sessions while this child teardown runs.
         Self::teardown_local_entry(&mut entry, &self.session_count);
         Ok(())
     }
@@ -529,7 +549,7 @@ impl TerminalSessionManager {
 
     /// Closes every session. Called on app teardown so no pty child is orphaned
     /// and no SSH connection is left hanging.
-    pub fn close_all(&mut self) {
+    pub fn close_all(&self) {
         let ids = self
             .local
             .lock()

@@ -168,6 +168,12 @@ export function TerminalPanel(
         // 修复11前端 RFC 4256：0 提示的信息请求 → 立即发送空数组，无需用户输入。
         if (prompts.length === 0) {
           void provideTerminalAuth(event.sessionId, []).then(() => {
+            // C-1：与 submitAuth 同款乐观状态——0 提示轮放行后把会话置
+            // Connected，否则兜底行（以 AwaitingAuth 为条件）会立即顶上。
+            // 真实结果由事件流纠正。
+            setSessions((current) => current.map((session) => session.sessionId === event.sessionId
+              ? { ...session, status: 'Connected' }
+              : session));
             setAuthPrompts((current) => {
               if (!(event.sessionId in current)) return current;
               const next = { ...current };
@@ -292,7 +298,14 @@ export function TerminalPanel(
     authSubmittingRef.current = true;
     try {
       await provideTerminalAuth(sessionId, scoped.answers);
-      // 成功后清掉该会话作用域的提示（其他会话不受影响）。
+      // 成功后清掉该会话作用域的提示（其他会话不受影响），并乐观把会话置为
+      // Connected：C-1 兜底行以 status==='AwaitingAuth' 为条件，不清状态的话
+      // 提示行一消失兜底行就顶上来。真实结果由事件流纠正——认证成功后
+      // output 事件维持 Connected；服务器拒绝时 failed 事件移除会话；新一轮
+      // 提示（InfoRequest）重建 authPrompts 并把 status 置回 AwaitingAuth。
+      setSessions((current) => current.map((session) => session.sessionId === sessionId
+        ? { ...session, status: 'Connected' }
+        : session));
       setAuthPrompts((current) => {
         if (!(sessionId in current)) return current;
         const next = { ...current };
@@ -316,6 +329,37 @@ export function TerminalPanel(
     });
   };
 
+  // C-1：兜底提示行的答案与提交。草稿存本组件 state（重挂载即丢，可接受——
+  // 兜底行本来就在会话恢复的第一现场）；提交一条答案给该会话，真实提示数由
+  // 后端按 RFC 4256 校验。成功提交后把该会话的作用域提示清掉，防止兜底行与
+  // 迟到的 authPrompt 状态互相覆盖。
+  const [fallbackAuthAnswer, setFallbackAuthAnswer] = useState('');
+  const submitFallbackAuth = async () => {
+    const sessionId = effectiveActiveSessionId;
+    if (!sessionId || authSubmittingRef.current) return;
+    authSubmittingRef.current = true;
+    try {
+      await provideTerminalAuth(sessionId, [fallbackAuthAnswer]);
+      // 与 submitAuth 同款乐观状态：提示行消失的同时把会话置 Connected，
+      // 否则兜底行（以 AwaitingAuth 为条件）会立刻重新出现。真实结果由
+      // 事件流纠正（output / failed / 新一轮 authPrompt）。
+      setSessions((current) => current.map((session) => session.sessionId === sessionId
+        ? { ...session, status: 'Connected' }
+        : session));
+      setFallbackAuthAnswer('');
+      setAuthPrompts((current) => {
+        if (!(sessionId in current)) return current;
+        const next = { ...current };
+        delete next[sessionId];
+        return next;
+      });
+    } catch {
+      // The answer was rejected; keep the input so the user can retry.
+    } finally {
+      authSubmittingRef.current = false;
+    }
+  };
+
   // Sessions currently popped out to their own window are hidden here; they are
   // still live in the backend and reappear when the detached window closes.
   const visibleSessions = sessions.filter((session) => !detachedIds.has(session.sessionId));
@@ -325,8 +369,16 @@ export function TerminalPanel(
   const limitReached = isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS);
 
   // 修复02：面板只在激活会话的作用域内渲染其提示行；提示必须属于可见会话。
-  // 面板挂载前到达的事件通过 sessions 状态（AwaitingAuth）+ authPrompts 映射恢复。
+  // C-1（评审 round 2）：authPrompts 是内存 state——webview 重载 / 面板重挂载 /
+  // 错过 authPrompt 事件时它为空，而会话状态 `AwaitingAuth` 由后端
+  // loadSessions() 持续恢复。此时若什么都不渲染，用户永久失去输入口令的入口
+  // （后端在 120s 窗口后以 terminal.auth-required 失败）。兜底：激活会话处于
+  // AwaitingAuth 且作用域提示缺失时，渲染单条通用提示行（覆盖最常见的
+  // 堡垒机单提示 OTP 场景）；提交一条答案，后端按 RFC 4256 校验数量。
   const scopedAuth = effectiveActiveSessionId ? authPrompts[effectiveActiveSessionId] ?? null : null;
+  const showFallbackAuth = !scopedAuth
+    && activeSession?.kind === 'remote'
+    && activeSession.status === 'AwaitingAuth';
 
   const openInNewWindow = async (sessionId: string) => {
     await openDetachedWindow('terminal', sessionId);
@@ -486,6 +538,41 @@ export function TerminalPanel(
                 className="h-8"
                 disabled={scopedAuth.prompts.length > 0 && scopedAuth.answers.some((answer) => !answer.trim())}
                 onClick={() => void submitAuth(effectiveActiveSessionId)}
+              >
+                {t('terminal.authPromptSubmit')}
+              </Button>
+            </div>
+          </div>
+        ) : showFallbackAuth && effectiveActiveSessionId ? (
+          // C-1：作用域提示缺失（面板重挂载 / 错过事件）但会话确实在等待口令。
+          // 单条通用提示行让用户重新获得输入入口；prompt 文案缺失无法逐条渲染，
+          // 就提交单条答案——堡垒机 OTP 是单提示场景，多提示轮次由后端
+          // RFC 4256 数量校验拒绝后可重试。
+          <div data-terminal-auth-prompt data-terminal-auth-fallback className="flex shrink-0 flex-col gap-2 border-b border-border/60 px-3 py-2">
+            <div className="flex items-center gap-2">
+              <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                {activeSession?.label ?? t('terminal.authPending')}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{t('terminal.authPending')}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                type="password"
+                value={fallbackAuthAnswer}
+                onChange={(event) => setFallbackAuthAnswer(event.target.value)}
+                placeholder={t('terminal.authPromptPlaceholder')}
+                aria-label={t('terminal.authPromptPlaceholder')}
+                className="h-8 max-w-56"
+                autoFocus
+                onKeyDown={(event) => { if (event.key === 'Enter') void submitFallbackAuth(); }}
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                size="sm"
+                className="h-8"
+                disabled={!fallbackAuthAnswer.trim()}
+                onClick={() => void submitFallbackAuth()}
               >
                 {t('terminal.authPromptSubmit')}
               </Button>

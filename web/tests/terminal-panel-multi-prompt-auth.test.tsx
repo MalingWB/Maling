@@ -328,4 +328,72 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     await flush();
     expect(h.state.authCalls).toEqual([{ sessionId: 'sess-a', answers: ['answer-a'] }]);
   });
+
+  // C-1（评审 round 2）：authPrompts 是内存 state，面板重挂载 / webview 重载 /
+  // 错过 authPrompt 事件时它为空，而会话状态 AwaitingAuth 由 loadSessions()
+  // 恢复。此时必须渲染兜底输入行，否则用户永久失去输入口令的入口。
+  it('renders a fallback input row for an AwaitingAuth session without a scoped prompt (C-1)', async () => {
+    await render();
+    await flush();
+    // 会话列表恢复了一个 AwaitingAuth 会话，但没有任何 authPrompt 事件到达
+    // （模拟面板重挂载后事件丢失）。
+    h.setSessionList([
+      { sessionId: 'sess-orphan', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-orphan' },
+    ]);
+    // 触发 unknown-session refresh 使 tab 出现并成为激活会话。
+    await act(async () => {
+      h.emit({ event: 'output', sessionId: 'sess-orphan' });
+    });
+    await flush();
+
+    const row = host.querySelector('[data-terminal-auth-prompt][data-terminal-auth-fallback]');
+    expect(row).not.toBeNull();
+    expect(row?.textContent).toContain('conn-orphan');
+    const inputs = inputsInPromptRow();
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].type).toBe('password');
+
+    typeInto(inputs[0], 'fallback-otp');
+    const submit = Array.from(row!.querySelectorAll('button')).find((b) => !b.disabled) as HTMLButtonElement;
+    await act(async () => { submit.click(); });
+    await flush();
+    // 兜底行提交单条答案给该会话
+    expect(h.state.authCalls).toEqual([{ sessionId: 'sess-orphan', answers: ['fallback-otp'] }]);
+  });
+
+  it('prefers the scoped prompt row over the fallback (C-1)', async () => {
+    await render();
+    await flush();
+    h.setSessionList([
+      { sessionId: 'sess-scoped', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-scoped' },
+    ]);
+    await act(async () => {
+      h.emit({
+        event: 'authPrompt', sessionId: 'sess-scoped', name: 'conn-scoped', instructions: 'round 1',
+        prompts: [{ text: 'Username:', echo: true }, { text: 'Password:', echo: false }],
+      });
+    });
+    await flush();
+    // 有作用域提示时：渲染完整逐条行（两个输入框），不是兜底行
+    const fallbackRow = host.querySelector('[data-terminal-auth-fallback]');
+    expect(fallbackRow).toBeNull();
+    const row = host.querySelector('[data-terminal-auth-prompt]');
+    expect(row).not.toBeNull();
+    expect(inputsInPromptRow()).toHaveLength(2);
+    expect(row?.textContent).toContain('Username:');
+    expect(row?.textContent).toContain('Password:');
+  });
+
+  it('never renders the fallback for a connected session (C-1)', async () => {
+    await render();
+    await flush();
+    h.setSessionList([
+      { sessionId: 'sess-ok', kind: 'remote', status: 'Connected', cwd: null, label: 'conn-ok' },
+    ]);
+    await act(async () => {
+      h.emit({ event: 'output', sessionId: 'sess-ok' });
+    });
+    await flush();
+    expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+  });
 });

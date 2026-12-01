@@ -13,8 +13,9 @@ const h = vi.hoisted(() => {
     connections: Record<string, unknown>[];
     recent: Array<Record<string, unknown>>;
     openRemoteCalls: string[];
+    openRemoteRejects: boolean;
     detachedCalls: string[];
-  } = { connections: [], recent: [], openRemoteCalls: [], detachedCalls: [] };
+  } = { connections: [], recent: [], openRemoteCalls: [], openRemoteRejects: false, detachedCalls: [] };
   return { state };
 });
 
@@ -26,6 +27,9 @@ vi.mock('@/api', () => ({
   deleteServerConnection: () => Promise.reject(new Error('not used')),
   openRemoteTerminal: (connectionId: string) => {
     h.state.openRemoteCalls.push(connectionId);
+    if (h.state.openRemoteRejects) {
+      return Promise.reject({ code: 'terminal.session-limit', params: {} });
+    }
     return Promise.resolve({ sessionId: 'sess-new', kind: 'remote', status: 'Connecting', cwd: null, label: 'web-01' });
   },
   openDetachedWindow: (kind: string) => {
@@ -54,6 +58,7 @@ beforeEach(() => {
   h.state.connections = [];
   h.state.recent = [];
   h.state.openRemoteCalls = [];
+  h.state.openRemoteRejects = false;
   h.state.detachedCalls = [];
 });
 
@@ -127,5 +132,67 @@ describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
     await act(async () => { await Promise.resolve(); });
 
     expect(h.state.openRemoteCalls).toEqual([]);
+  });
+
+  // C-3（评审 round 2）：重连失败此前写入 dialogError，而它只在 ConnectionDialog
+  // 打开时才渲染——重连从不打开弹窗，错误就永久不可见。必须用页面级错误位展示，
+  // 且可手动关闭。
+  it('shows a page-level error when reconnect fails, without any dialog open (C-3)', async () => {
+    h.state.recent = [{
+      connectionRef: 'conn-gone',
+      host: '10.0.0.8',
+      username: 'ops',
+      env: 'test',
+      lastConnectedAt: '2026-11-30T10:00:00Z',
+      reconnectable: true,
+    }];
+    h.state.openRemoteRejects = true;
+    await render();
+
+    const row = recentRows()[0];
+    const control = reconnectControl(row) as HTMLElement;
+    expect(control?.tagName).toBe('BUTTON');
+    await act(async () => { control.click(); });
+    await act(async () => { await Promise.resolve(); });
+
+    // 没有任何弹窗打开（DOM 里不存在 dialog role），错误条依然在页面上可见
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    const errorText = Array.from(host.querySelectorAll('span'))
+      .find((el) => el.textContent?.includes('errors.terminal.session-limit'));
+    expect(errorText).toBeDefined();
+
+    // 手动关闭后消失
+    const dismiss = Array.from(host.querySelectorAll('button'))
+      .find((button) => button.getAttribute('aria-label') === 'connections.dialog.dismissError');
+    expect(dismiss).toBeDefined();
+    await act(async () => { dismiss!.click(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(Array.from(host.querySelectorAll('span'))
+      .find((el) => el.textContent?.includes('errors.terminal.session-limit'))).toBeUndefined();
+  });
+
+  it('clears the reconnect error banner after a subsequent successful reconnect (C-3)', async () => {
+    h.state.recent = [{
+      connectionRef: 'conn-1',
+      host: '10.0.0.5',
+      username: 'ops',
+      env: 'test',
+      lastConnectedAt: '2026-11-30T10:00:00Z',
+      reconnectable: true,
+    }];
+    h.state.openRemoteRejects = true;
+    await render();
+    const control = reconnectControl(recentRows()[0]) as HTMLElement;
+    await act(async () => { control.click(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(Array.from(host.querySelectorAll('span'))
+      .find((el) => el.textContent?.includes('errors.terminal.session-limit'))).toBeDefined();
+
+    // 第二次重连成功：错误位被清掉
+    h.state.openRemoteRejects = false;
+    await act(async () => { control.click(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(Array.from(host.querySelectorAll('span'))
+      .find((el) => el.textContent?.includes('errors.terminal.session-limit'))).toBeUndefined();
   });
 });

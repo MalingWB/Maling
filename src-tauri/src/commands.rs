@@ -3844,8 +3844,14 @@ pub async fn open_local_terminal(
 ) -> CommandResult<TerminalSessionView> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        let mut guard = manager.lock().map_err(terminal_lock_poisoned)?;
-        guard.open_local(cwd).map_err(command_error)
+        // The manager is interior-mutable (`&self` methods); holding the outer
+        // guard only for the duration of the call keeps F2's no-cross-session-
+        // stall contract uniform across commands.
+        let result = {
+            let guard = manager.lock().map_err(terminal_lock_poisoned)?;
+            guard.open_local(cwd)
+        };
+        result.map_err(command_error)
     })
     .await
 }
@@ -3858,8 +3864,11 @@ pub async fn write_terminal_input(
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        let mut guard = manager.lock().map_err(terminal_lock_poisoned)?;
-        guard.write(&session_id, &base64).map_err(command_error)
+        let result = {
+            let guard = manager.lock().map_err(terminal_lock_poisoned)?;
+            guard.write(&session_id, &base64)
+        };
+        result.map_err(command_error)
     })
     .await
 }
@@ -3886,8 +3895,16 @@ pub async fn close_terminal_session(
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        let mut guard = manager.lock().map_err(terminal_lock_poisoned)?;
-        guard.close(&session_id).map_err(command_error)
+        // F2 (review round 2): the manager is interior-mutable, so the outer
+        // guard is dropped BEFORE `close` runs — on Windows the ConPTY
+        // teardown inside `close` can block for seconds, and holding the
+        // outer lock across it would stall every other terminal command
+        // (open/write/resize/list/close) for the whole freeze.
+        let result = {
+            let guard = manager.lock().map_err(terminal_lock_poisoned)?;
+            guard.close(&session_id)
+        };
+        result.map_err(command_error)
     })
     .await
 }
@@ -19122,9 +19139,10 @@ mod tests {
         mark_terminal_history_ended(&store, &ended, &ended_seq, "sess-a");
         assert_eq!(ended.lock().unwrap().len(), 1);
 
-        // Fill up the registry: the oldest ended session ("sess-a") is evicted
-        // from both maps once the cap is exceeded.
-        for i in 0..MAX_ENDED_TERMINAL_HISTORIES {
+        // Fill the registry up to (not past) the cap so "sess-a" — the oldest
+        // ended session so far — still fits alongside the fill entries. One
+        // more ended session then exceeds the cap and evicts it.
+        for i in 0..MAX_ENDED_TERMINAL_HISTORIES - 1 {
             mark_terminal_history_ended(&store, &ended, &ended_seq, &format!("sess-fill-{i}"));
         }
         assert_eq!(ended.lock().unwrap().len(), MAX_ENDED_TERMINAL_HISTORIES);

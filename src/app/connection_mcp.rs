@@ -259,6 +259,14 @@ pub struct ConnectionOutputChunk {
 /// 由 agent 提醒用户输口令），只覆盖纯网络/握手阶段的等待。
 pub const CONNECTION_TOOL_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// 【P2-1】`opened_sessions` 注册表容量上限。该注册表记录「已打开会话 → 打开时
+/// 所用连接」，供解绑断权检查跨请求查询；此前只有 insert 没有任何移除路径，长会话
+/// 的桌面进程会无界增长。容量取 128：为死会话的事后 read_output（读最终输出与失败
+/// 码）保留足够的容量窗口，同时与 ssh 层 `RECENT_FAILURE_CAPACITY`（64）同一量级。
+/// 满员时 open 前优先淘汰已结束会话的条目——活会话受 `MAX_TERMINAL_SESSIONS`（8）
+/// 全局上限约束，不可能挤满 128 个条目，因此淘汰永不触及活会话。
+const OPENED_SESSIONS_CAPACITY: usize = 128;
+
 /// 命令执行语义：为未以行尾结束的输入补回车（agent 发送即执行）。以 `\r`/`\n`
 /// 结尾、或输入本身就是控制字符（如 `\u{3}` 中断堡垒机菜单）时保持原样——
 /// 现场事故：agent 发的命令没有行尾，在堡垒机里只「敲了字符没按回车」，永远不会执行。
@@ -637,6 +645,68 @@ impl AppConnectionMcpRuntime {
             .unwrap_or(false)
     }
 
+    /// 【P2-1】Removes a session's entry from the shared opened-sessions
+    /// registry. Called when the agent explicitly closes the session — at that
+    /// point the run is done with it and the post-mortem `read_output` path
+    /// (final output + failure code) has no legitimate consumer left, so the
+    /// entry can go immediately instead of waiting for capacity pressure.
+    fn forget_opened_session(&self, session_id: &str) {
+        if let Ok(mut registry) = self.opened_sessions.lock() {
+            registry.remove(session_id);
+        }
+    }
+
+    /// 【P2-1】Bounds the shared opened-sessions registry. Insert-only growth
+    /// was the review finding: long-lived desktop processes accumulated one
+    /// entry per tool-opened session forever. When the registry is full, the
+    /// next `open_connection` first evicts entries for sessions that have
+    /// already ended — they only serve the post-mortem read path, so dropping
+    /// the oldest dead entries keeps recent post-mortems available while
+    /// bounding memory. Live sessions are never evicted: they are capped by
+    /// `MAX_TERMINAL_SESSIONS` (8), far below this capacity, and a poisoned
+    /// manager lock makes the sweep a no-op rather than misjudging every
+    /// entry as dead.
+    fn evict_ended_opened_sessions(&self) {
+        if let Ok(mut registry) = self.opened_sessions.lock() {
+            if registry.len() < OPENED_SESSIONS_CAPACITY {
+                return;
+            }
+            // The manager lock is taken while the registry lock is held; the
+            // reverse nesting never exists (everywhere else these locks are
+            // taken one at a time), so no deadlock is possible. A poisoned
+            // manager lock yields an empty sweep rather than misjudging
+            // every entry as dead.
+            let ended: Vec<String> = self
+                .manager
+                .lock()
+                .map(|guard| {
+                    // Materialize the list so `live`'s lifetimes stay inside
+                    // the closure even though `guard` drops at block end.
+                    let views = guard.list().to_vec();
+                    let live: std::collections::HashSet<&str> = views
+                        .iter()
+                        .map(|view| view.session_id.as_str())
+                        .collect();
+                    registry
+                        .keys()
+                        .filter(|session_id| !live.contains(session_id.as_str()))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            // `HashMap` iteration order is unspecified, so this is not a
+            // strict LRU — dropping dead entries until the registry fits
+            // just closes their post-mortem windows. Live sessions are
+            // never in `ended`.
+            for session_id in ended {
+                if registry.len() < OPENED_SESSIONS_CAPACITY / 2 {
+                    break;
+                }
+                registry.remove(&session_id);
+            }
+        }
+    }
+
     /// T03 ownership check: a connection-tool session is only operable by the
     /// run that opened it, THROUGH the connection it was opened from. The
     /// session view's `origin` records the opening run; user-manually-opened
@@ -829,6 +899,11 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 .open_remote(request)
                 .with_context(|| format!("open_connection `{connection_id}` failed"))?
         };
+        // 【P2-1】Bound the shared registry before growing it: once it hits
+        // capacity, entries for already-ended sessions are swept so the next
+        // insert fits. Best-effort — an insertion that still lands on a full
+        // registry is functionally identical to before this fix.
+        self.evict_ended_opened_sessions();
         // 【01】Record which connection opened this session through the shared
         // registry — the unbind-revokes-access check in ensure_session_owned
         // reads it on every later send/read/close.
@@ -867,7 +942,7 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
         self.ensure_session_owned(session_id)?;
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(with_exec_newline(input).as_bytes());
-        let mut guard = self
+        let guard = self
             .manager
             .lock()
             .map_err(|_| anyhow!("terminal lock poisoned"))?;
@@ -961,13 +1036,23 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
     fn close_connection(&self, session_id: &str) -> Result<()> {
         // T03: only the opening run may close a session.
         self.ensure_session_owned(session_id)?;
-        let mut guard = self
-            .manager
-            .lock()
-            .map_err(|_| anyhow!("terminal lock poisoned"))?;
-        guard
-            .close(session_id)
-            .with_context(|| format!("close_connection `{session_id}` failed"))
+        // F2 (review round 2): the manager is interior-mutable, so the guard
+        // is dropped before `close` runs — the ConPTY teardown inside can
+        // block for seconds on Windows and must not stall other sessions'
+        // manager operations.
+        let result = {
+            let guard = self
+                .manager
+                .lock()
+                .map_err(|_| anyhow!("terminal lock poisoned"))?;
+            guard.close(session_id)
+        };
+        // 【P2-1】The run said goodbye explicitly: drop the registry entry now
+        // instead of waiting for capacity pressure to sweep it.
+        if result.is_ok() {
+            self.forget_opened_session(session_id);
+        }
+        result.with_context(|| format!("close_connection `{session_id}` failed"))
     }
 }
 
@@ -2038,6 +2123,125 @@ mod tests {
                 .contains("terminal.session-not-owned"),
             "the still-bound connection's session keeps access: {send_error}"
         );
+    }
+
+    // ── P2-1: the opened-sessions registry stays bounded and honors closes ──
+
+    #[test]
+    fn close_connection_drops_the_opened_sessions_registry_entry() {
+        // The agent said goodbye explicitly: the registry entry must go away
+        // right then, not wait for capacity pressure to sweep it.
+        let (runtime, id, _temp) = runtime_harness();
+        runtime
+            .manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-close", "wb", Some(runtime.origin.clone()))
+            .unwrap();
+        register_opened_session(&runtime, "sess-close", &id);
+        assert!(
+            runtime
+                .opened_sessions
+                .lock()
+                .unwrap()
+                .contains_key("sess-close"),
+            "the entry exists before the close"
+        );
+
+        runtime.close_connection("sess-close").unwrap();
+
+        assert!(
+            !runtime
+                .opened_sessions
+                .lock()
+                .unwrap()
+                .contains_key("sess-close"),
+            "an explicit close removes the registry entry"
+        );
+    }
+
+    #[test]
+    fn opened_sessions_registry_stays_bounded_across_many_ended_sessions() {
+        // Open far more than the capacity: each session dies after close, so
+        // the capacity sweep evicts dead entries and the registry never grows
+        // past the bound. Live sessions (at most MAX_TERMINAL_SESSIONS=8) can
+        // never be evicted.
+        let (runtime, id, _temp) = runtime_harness();
+        for i in 0..(OPENED_SESSIONS_CAPACITY * 2) {
+            let session_id = format!("sess-cycle-{i}");
+            runtime
+                .manager
+                .lock()
+                .unwrap()
+                .register_session_with_origin(&session_id, "wb", Some(runtime.origin.clone()))
+                .unwrap();
+            register_opened_session(&runtime, &session_id, &id);
+            runtime.close_connection(&session_id).unwrap();
+        }
+        let registry = runtime.opened_sessions.lock().unwrap();
+        assert!(
+            registry.len() <= OPENED_SESSIONS_CAPACITY,
+            "explicit closes keep the registry well under the bound: {}",
+            registry.len()
+        );
+    }
+
+    #[test]
+    fn opened_sessions_capacity_sweep_evicts_only_ended_sessions() {
+        // Fill the registry past capacity with dead sessions plus a few live
+        // ones; the next open's sweep must shrink the registry without
+        // dropping any live session's entry.
+        let (runtime, id, _temp) = runtime_harness();
+        // Dead-but-registered entries: the session ends without an explicit
+        // close (failure / natural exit), so the registry entry lingers —
+        // exactly the residue the capacity sweep exists to collect.
+        for i in 0..OPENED_SESSIONS_CAPACITY {
+            let session_id = format!("sess-dead-{i}");
+            runtime
+                .manager
+                .lock()
+                .unwrap()
+                .register_session_with_origin(&session_id, "wb", Some(runtime.origin.clone()))
+                .unwrap();
+            register_opened_session(&runtime, &session_id, &id);
+            runtime.manager.lock().unwrap().close(&session_id).unwrap();
+        }
+        // Three live sessions that must survive the sweep.
+        let live_ids: Vec<String> = (0..3)
+            .map(|i| format!("sess-live-{i}"))
+            .collect();
+        for session_id in &live_ids {
+            runtime
+                .manager
+                .lock()
+                .unwrap()
+                .register_session_with_origin(session_id, "wb", Some(runtime.origin.clone()))
+                .unwrap();
+            register_opened_session(&runtime, session_id, &id);
+        }
+        assert_eq!(
+            runtime.opened_sessions.lock().unwrap().len(),
+            OPENED_SESSIONS_CAPACITY + 3,
+            "set up: registry is past capacity"
+        );
+
+        // The sweep runs on the next open; trigger it directly (open itself
+        // fails against the harness's unreachable port, which is fine — the
+        // sweep happens before the dial).
+        runtime.evict_ended_opened_sessions();
+
+        let registry = runtime.opened_sessions.lock().unwrap();
+        assert!(
+            registry.len() <= OPENED_SESSIONS_CAPACITY / 2,
+            "the sweep shrank the registry: {}",
+            registry.len()
+        );
+        for session_id in &live_ids {
+            assert!(
+                registry.contains_key(session_id),
+                "live session `{session_id}` survived the sweep"
+            );
+        }
     }
 
     // ── Settle returns the freshest session view ──
