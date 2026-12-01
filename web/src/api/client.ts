@@ -607,6 +607,8 @@ export interface RuntimeApi {
   saveMulticaConnectionAddress(baseUrl: string | null, appUrl: string | null): Promise<MulticaSettingsVm>;
   /// 取消进行中的 multica 连接（连接确认弹窗「取消连接」）；无进行中连接时幂等 no-op。
   cancelMulticaConnect(): Promise<void>;
+  /// 请求后端校准成员资格；后端限频，有变更时通过设置事件通知。
+  requestMulticaWorkspaceSync(): Promise<void>;
   /// 远程任务看板（issue 锚）：三源 task 合并 + 一次 batch-status 现取 issue 状态 + 纯函数聚合。
   /// 某 workspace 本轮同步失败时从 boardsByWorkspace 缺席——前端沿用上一轮成功快照。
   getRemoteIssueBoard(): Promise<RemoteIssueBoardVm>;

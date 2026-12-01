@@ -3278,6 +3278,9 @@ export const browserApi: RuntimeApi = {
     // 浏览器态无连接流程，取消为幂等 no-op（与 desktop cancel_multica_connect 语义对齐）。
     return Promise.resolve();
   },
+  requestMulticaWorkspaceSync() {
+    return Promise.resolve();
+  },
   getRemoteIssueBoard() {
     return Promise.resolve({
       source: 'multica',

@@ -692,6 +692,9 @@ export const desktopApi: RuntimeApi = {
   cancelMulticaConnect() {
     return invokeCommand<void>('cancel_multica_connect');
   },
+  requestMulticaWorkspaceSync() {
+    return invokeCommand<void>('request_multica_workspace_sync');
+  },
   getRemoteIssueBoard() {
     return invokeCommand<RemoteIssueBoardVm>('get_remote_issue_board');
   },

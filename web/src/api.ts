@@ -743,6 +743,10 @@ export function cancelMulticaConnect() {
   return getRuntimeApi().cancelMulticaConnect();
 }
 
+export function requestMulticaWorkspaceSync(): Promise<void> {
+  return getRuntimeApi().requestMulticaWorkspaceSync();
+}
+
 export function getRemoteIssueBoard() {
   return getRuntimeApi().getRemoteIssueBoard();
 }

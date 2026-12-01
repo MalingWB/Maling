@@ -341,6 +341,7 @@ pub(crate) async fn handle_runtime_assets_request<R: Runtime>(
     workspace_id: String,
     runtime_id: String,
     request_id: String,
+    session: u64,
 ) {
     let detail = match client
         .get_runtime_assets_request(&runtime_id, &request_id)
@@ -406,7 +407,7 @@ pub(crate) async fn handle_runtime_assets_request<R: Runtime>(
     }
     // 上报完成 → 节流补发心跳认领下一个工单（M5-cx 改动 2，注释见函数 doc）。
     tokio::time::sleep(Duration::from_secs(DRAIN_REHEARTBEAT_THROTTLE_SECS)).await;
-    crate::multica::loop_::heartbeat_once(&app, &client, &workspace_id, &runtime_id).await;
+    crate::multica::loop_::heartbeat_once(&app, &client, &workspace_id, &runtime_id, session).await;
 }
 
 /// list 工单的资产类型 → 盘点范围（纯函数，可单测）。

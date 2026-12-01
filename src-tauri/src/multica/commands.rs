@@ -15,8 +15,7 @@ use gold_band::app::{App, is_run_continuable};
 use gold_band::config::RemoteTaskConversation;
 use gold_band::domain::{PauseReason, RunStatus};
 use gold_band::frontmatter::parse_optional_frontmatter_document;
-use tauri::{AppHandle, State};
-use tauri::Emitter;
+use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{info, warn};
 
 use crate::commands::{
@@ -67,11 +66,16 @@ const BATCH_STATUS_MAX_IDS: usize = 500;
 /// 前端沿用上一轮成功快照并提示「状态同步暂不可用」；冷启动即失败时前端显示错误 + 重试。
 /// 未连接（无 PAT）→ 空板（`connected=false`，前端展示连接入口，不报错、不另查 patSet）。
 #[tauri::command]
-pub async fn get_remote_issue_board(
+pub async fn get_remote_issue_board<R: tauri::Runtime>(
+    app_handle: AppHandle<R>,
     state: State<'_, DesktopState>,
     shared: State<'_, SharedMulticaState>,
 ) -> CommandResult<RemoteIssueBoardVm> {
-    let context = state.context().map_err(command_error)?;
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let (session, context) = {
+        let binding = sync.binding().map_err(|e| command_error(e.into()))?;
+        (*binding, state.context().map_err(command_error)?)
+    };
     let settings = multica_settings(&context.config);
     let workspaces = context.config.desktop_multica_workspaces.clone();
     let last_active_workspace_id = context.config.desktop_multica_active_workspace_id.clone();
@@ -173,9 +177,7 @@ pub async fn get_remote_issue_board(
                     // PAT 失效观察（M5-dg）：撞 401 → 置运行期标志（loop 尚未观察时的兜底；
                     // 本轮照常按同步失败降级，下轮命令走早退重登录态）。
                     if matches!(error, MulticaError::TokenInvalid(_)) {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.mark_auth_invalidated();
-                        }
+                        crate::multica::loop_::observe_token_invalid(&app_handle, session);
                     }
                     (Vec::new(), false)
                 }
@@ -192,7 +194,10 @@ pub async fn get_remote_issue_board(
         // record_observed_rerun_lineage / bridge::drain_observed_rerun_retirements）补齐——否则
         // 后继被领取/完成后 pending 不再回传血缘，源行在本机回现且永不过时。pending 拉取失败
         // → 血缘集合为空 → 不过滤（失败安全，不误删显示）。
-        record_observed_rerun_lineage(&shared, &pending);
+        {
+            let _binding = sync.current_binding(session).map_err(|e| command_error(e.into()))?;
+            record_observed_rerun_lineage(&shared, &pending);
+        }
         let terminal = filter_rerun_retired_terminal(&pending, terminal);
         let merged = merge_workspace_tasks(running, pending, &terminal);
         fetched.insert(
@@ -225,6 +230,9 @@ pub async fn get_remote_issue_board(
             Ok(batch) => rows.extend(batch),
             Err(error) => {
                 // 旧 server 无此端点（404）或网络失败：无 issue 状态可得，看板无法分列 → 整轮降级。
+                if matches!(error, MulticaError::TokenInvalid(_)) {
+                    crate::multica::loop_::observe_token_invalid(&app_handle, session);
+                }
                 warn!(%error, "multica board: batch-status failed (retain last snapshot)");
                 batch_ok = false;
                 break;
@@ -248,6 +256,7 @@ pub async fn get_remote_issue_board(
         }
     }
 
+    let _binding = sync.current_binding(session).map_err(|e| command_error(e.into()))?;
     Ok(RemoteIssueBoardVm {
         source: remote_task_source(&context.config),
         workspaces,
@@ -1533,6 +1542,8 @@ pub fn set_active_multica_workspace(
     app_handle: AppHandle,
     workspace_id: String,
 ) -> CommandResult<MulticaSettingsVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let _binding = sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
     let app = context.app();
     let mut settings = app.load_settings().map_err(command_error)?;

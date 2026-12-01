@@ -27,6 +27,7 @@ import {
   getRemoteTaskRequirement,
   openExternalUrl,
   removeRemoteCompletedTask,
+  requestMulticaWorkspaceSync,
   rerunRemoteTask,
   setActiveMulticaWorkspace,
   subscribeRemoteSourceSettingsUpdates,
@@ -53,10 +54,9 @@ import type {
 const ISSUE_KIND_FILTERS = ['all', 'dev', 'test'] as const;
 type IssueKindFilter = (typeof ISSUE_KIND_FILTERS)[number];
 
-/// 看板刷新周期（毫秒）：页面驱动——mount 即一轮 + 周期轮询（读命令内含 batch-status
-/// 现取 issue 状态），document 隐藏时跳过。30s 在「issue 状态及时性」与「无谓请求」间
-/// 取衡（数据规模有界：pending 小 + active 小 + 终态历史 50/workspace + 1 次 batch）。
-const REMOTE_TASK_REFRESH_INTERVAL_MS = 30_000;
+const REMOTE_TASK_REFRESH_INTERVAL_MS = 10_000;
+// 系统可能连续发送 focus / visibilitychange；与相邻 tick 合并，第一次唤醒不等待。
+const BOARD_WAKE_COALESCE_MS = 1_000;
 
 /// 空间无移出记录时的稳定空集引用（memo deps 不因每次渲染的新 Set 失稳）。
 const EMPTY_REMOVED_IDS: ReadonlySet<string> = new Set();
@@ -125,7 +125,7 @@ interface RemoteTaskManagementPageProps {
  * 且已连接时渲染——工作空间与 PAT 账号都是 multica 专属概念，未来接入其他来源未必有；source 门控
  * 让本页前向兼容（新来源只需在自己的 body 分支自绘控件，不污染 multica 路径）。
  *
- * 数据流（设计 §7.3）：`getRemoteIssueBoard()` 单次取数；30s tick、手动刷新、
+ * 数据流（设计 §7.3）：`getRemoteIssueBoard()` 单次取数；10s tick、窗口唤醒、手动刷新、
  * `remote-tasks-updated` 事件都走同一 single-flight 刷新（in-flight + pending 合并，
  * generation 拒绝迟到响应）。成功快照经 `mergeBoardSnapshot` 整表合并；某 workspace
  * 本轮同步失败 → 保留上一轮成功快照 + 「状态同步暂不可用」提示；冷启动即失败 →
@@ -213,17 +213,16 @@ export function RemoteTaskManagementPage({
       });
   }, [t]);
 
-  /// single-flight 刷新：30s tick、手动刷新、事件刷新共用——同一时间至多 1 个在跑、
-  /// 至多 1 个待重跑；generation 自增使迟到响应作废。
-  const refreshAll = useCallback((): Promise<void> => {
+  // tick/focus 只是采样，在途读取即满足；设置/任务变更等显式失效才需要一次尾随重读。
+  const refreshAll = useCallback((scope: 'full' | 'poll-board' = 'full'): Promise<void> => {
     if (refreshInFlightRef.current) {
-      refreshPendingRef.current = true;
+      if (scope === 'full') refreshPendingRef.current = true;
       return Promise.resolve();
     }
     refreshInFlightRef.current = true;
     const generation = ++refreshGenerationRef.current;
-    setError(null);
-    return Promise.all([fetchBoard(generation), fetchSettings()])
+    if (scope === 'full') setError(null);
+    return Promise.all([fetchBoard(generation), scope === 'full' && fetchSettings()])
       .then(() => undefined)
       .catch(() => undefined)
       .finally(() => {
@@ -249,14 +248,16 @@ export function RemoteTaskManagementPage({
     return () => { mountRef.current = false; };
   }, []);
 
-  // 任务生命周期（remote-tasks-updated）+ 连接/工作空间配置变更（remote-source-settings-updated）
-  // 都触发 refreshAll；两通道经 useEventDrivenRefresh 合并去重（事件风暴→1 in-flight + 1 pending，
-  // 不再每事件双 fetch），并修复异步 unlisten 泄漏 + 解耦 refreshAll 身份变化（不再因 t 重订阅）。
+  // 两个事件通道只同步投递失效信号；refreshAll 与手动/轮询入口共享唯一的 in-flight/pending。
+  // 不把刷新 Promise 交给订阅 hook，否则它会为同一慢读再排一次尾随刷新。
   useEventDrivenRefresh(
-    refreshAll,
+    () => { void refreshAll(); },
     [subscribeRemoteTaskUpdates, subscribeRemoteSourceSettingsUpdates],
-    { refreshOnMount: true },
   );
+  // 初始化不是失效信号；StrictMode 重放挂载时复用在途首读，不排入尾随队列。
+  useEffect(() => {
+    if (!vmRef.current && !refreshInFlightRef.current) void refreshAll();
+  }, [refreshAll]);
 
   const connected = vm?.connected ?? false;
   // PAT 失效（M5-dg）：重登录态判据——整表替换快照、隐藏工具条、渲染重连入口。
@@ -264,16 +265,30 @@ export function RemoteTaskManagementPage({
   const workspaces = vm?.workspaces ?? [];
   const hasWorkspaces = workspaces.length > 0;
 
-  // 30s 周期刷新（读命令内含 batch-status 现取 issue 状态，取代独立对账轮询）：与事件/手动
-  // 刷新共用 single-flight；document 隐藏时跳过（frontend-performance §5：不可见不刷新）。
+  // 成员资格由后端限频校准；即便空间为空也发需求信号，变更由设置事件回流。
+  // 不等待 sync 结果、不以其完成为由重读看板；空集没有可轮询的板。
   useEffect(() => {
-    if (source !== 'multica' || !connected || !hasWorkspaces) return;
-    const timer = window.setInterval(() => {
+    if (source !== 'multica' || !connected || authInvalidated) return;
+    let lastWake = -Infinity;
+    const requestVisibleData = (initial: boolean) => {
       if (document.visibilityState !== 'visible') return;
-      void refreshAll();
-    }, REMOTE_TASK_REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [source, connected, hasWorkspaces, refreshAll]);
+      const now = performance.now();
+      if (now - lastWake < BOARD_WAKE_COALESCE_MS) return;
+      lastWake = now;
+      void requestMulticaWorkspaceSync().catch(() => { /* best effort; retry on next tick */ });
+      if (!initial && vmRef.current?.workspaces.length) void refreshAll('poll-board');
+    };
+    requestVisibleData(true); // mount/连接事件已读板，不能再拉一次。
+    const wake = () => requestVisibleData(false);
+    const timer = window.setInterval(wake, REMOTE_TASK_REFRESH_INTERVAL_MS);
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', wake);
+      document.removeEventListener('visibilitychange', wake);
+    };
+  }, [source, connected, authInvalidated, refreshAll]);
 
   // 来源指针来自服务端 VM（`desktop_remote_task_source`，如 "multica"）：vm 到达后同步到本地选择器
   // 镜像 state。注册表外的值不进选择器（保持 UI 闭集），prefill 绑定仍以 vm.source 为准。

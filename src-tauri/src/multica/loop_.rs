@@ -63,6 +63,80 @@ pub const WORKSPACE_SYNC_INTERVAL_SECS: u64 = 30 * 60;
 /// 也不退化为每 3s tick 连打（打点风暴防护）。
 const WORKSPACE_SYNC_RETRY_SECS: u64 = 300;
 
+/// Focus and IPC only set one bit. The heartbeat and the awaited connect bootstrap
+/// share the same single-flight permit; neither holds the binding write lock over HTTP.
+#[derive(Default)]
+pub struct WorkspaceSync {
+    demand: std::sync::atomic::AtomicBool,
+    pub(crate) flight: tokio::sync::Mutex<WorkspaceSyncSchedule>,
+    binding: std::sync::Mutex<u64>,
+}
+
+impl WorkspaceSync {
+    pub fn request(&self) {
+        self.demand
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn binding(&self) -> Result<std::sync::MutexGuard<'_, u64>, MulticaError> {
+        self.binding
+            .lock()
+            .map_err(|_| MulticaError::RuntimeOffline)
+    }
+
+    pub(crate) fn current_binding(
+        &self,
+        session: u64,
+    ) -> Result<std::sync::MutexGuard<'_, u64>, MulticaError> {
+        let binding = self.binding()?;
+        if *binding != session {
+            return Err(MulticaError::ConnectCancelled);
+        }
+        Ok(binding)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceSyncSchedule {
+    next_periodic: Option<Instant>,
+    demand_not_before: Option<Instant>,
+}
+
+impl WorkspaceSyncSchedule {
+    fn begin_if_due(&self, sync: &WorkspaceSync, now: Instant) -> bool {
+        let periodic = self.next_periodic.is_none_or(|t| t <= now);
+        let eligible = self.demand_not_before.is_none_or(|t| t <= now);
+        // Clear only when starting, never on completion: demand arriving during HTTP survives.
+        if eligible
+            && sync
+                .demand
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        periodic
+    }
+
+    fn finished(&mut self, now: Instant, ok: bool) {
+        const DEMAND_SPACING_SECS: u64 = 60;
+        let retry = Duration::from_secs(WORKSPACE_SYNC_RETRY_SECS);
+        self.next_periodic = Some(
+            now + if ok {
+                Duration::from_secs(WORKSPACE_SYNC_INTERVAL_SECS)
+            } else {
+                retry
+            },
+        );
+        self.demand_not_before = Some(
+            now + if ok {
+                Duration::from_secs(DEMAND_SPACING_SECS)
+            } else {
+                retry
+            },
+        );
+    }
+}
+
 /// 注册单个 workspace 并缓存 runtime_id（启动全量 / 自愈增量 / connect 触发 / 镜像新增 共用底层）。
 ///
 /// 统一 register 逻辑，杜绝四处复制：构造 `RegisterRequest`（device_name/cli_version 内部推导）
@@ -77,25 +151,27 @@ const WORKSPACE_SYNC_RETRY_SECS: u64 = 300;
 /// `retried` 区分一次性 vs 循环驱动：启动 / connect 传 `true`（无上层循环兜底，走 client 内
 /// `with_network_retry` 3 次）；常驻心跳自愈传 `false`（循环即重试，走单次 `register_once` + liveness
 /// 短超时——避免弱网下单 tick 嵌套 3×30s 退避阻塞后续取消检测）。
-pub(crate) async fn register_workspace(
+async fn register_workspace(
     client: &MulticaClient,
-    workspace_id: &str,
-    provider: &str,
+    workspace: &RemoteWorkspaceRef,
     daemon_id: &str,
     shared: &SharedMulticaState,
     retried: bool,
+    sync: &WorkspaceSync,
+    session: u64,
 ) -> Result<String, MulticaError> {
+    drop(sync.current_binding(session)?);
     let device_name = get_system_username();
     let cli_version = env!("CARGO_PKG_VERSION").to_string();
     let request = RegisterRequest {
-        workspace_id: workspace_id.to_string(),
+        workspace_id: workspace.id.clone(),
         daemon_id: daemon_id.to_string(),
         device_name,
         cli_version: cli_version.clone(),
         runtimes: vec![RuntimeSpec {
             // name = 客户端展示名（channel app_name，默认 "Gold Band"）；type = provider 路由键，二者分离。
             name: current_channel_config().app_name.to_string(),
-            runtime_type: provider.to_string(),
+            runtime_type: workspace.provider.clone(),
             version: cli_version,
             status: "ready".to_string(),
         }],
@@ -110,8 +186,9 @@ pub(crate) async fn register_workspace(
         .first()
         .ok_or_else(|| MulticaError::RegisterFailed("register returned no runtime".into()))?;
     let runtime_id = row.id.clone();
+    let _binding = sync.current_binding(session)?;
     if let Ok(mut guard) = shared.lock() {
-        guard.set_runtime_id(workspace_id, &runtime_id);
+        guard.set_runtime_id(&workspace.id, &runtime_id);
     }
     Ok(runtime_id)
 }
@@ -123,12 +200,29 @@ pub(crate) async fn register_workspace(
 /// 绑定列表先对齐 server 成员列表（新加入的 workspace 随即注册，断开期间在 multica 网页加入的
 /// 工作区连上即用），再按对齐后的绑定全量 register。best-effort：逐条尝试，失败仅 warn
 /// （自愈 tick 兜底重试）。
-pub(crate) async fn register_all_bound_workspaces<R: Runtime>(app: &AppHandle<R>) {
+pub(crate) async fn register_all_bound_workspaces<R: Runtime>(
+    app: &AppHandle<R>,
+    session: u64,
+    schedule: &mut WorkspaceSyncSchedule,
+) {
+    let sync = app.state::<WorkspaceSync>();
+    if sync.current_binding(session).is_err() {
+        return;
+    }
     let Some(client) = build_client(app) else {
         return;
     };
     // 成员资格镜像先行：绑定列表 ≡ 成员资格列表，连上立即对齐（幂等，无差异零写入）。
-    sync_workspace_memberships(app, &client).await;
+    *schedule = WorkspaceSyncSchedule::default();
+    schedule.begin_if_due(&sync, Instant::now());
+    let ok = sync_workspace_memberships(app, &client, &sync, session, |rows| {
+        apply_workspace_memberships(app, rows)
+    })
+    .await;
+    schedule.finished(Instant::now(), ok);
+    if sync.current_binding(session).is_err() || is_auth_invalidated(app) {
+        return;
+    }
     let Some(shared) = app.try_state::<SharedMulticaState>() else {
         return;
     };
@@ -139,11 +233,12 @@ pub(crate) async fn register_all_bound_workspaces<R: Runtime>(app: &AppHandle<R>
     for workspace in &workspaces {
         match register_workspace(
             &client,
-            &workspace.id,
-            &workspace.provider,
+            workspace,
             &daemon_id,
             shared.inner(),
             true,
+            &sync,
+            session,
         )
         .await
         {
@@ -174,10 +269,13 @@ pub fn start_multica_loop<R: Runtime>(app: AppHandle<R>) {
 
 /// 启动一次性注册：verify_pat -> 全量 register -> recover-orphans（开发设计 4.1 / 4.2）。
 ///
-/// 成员资格对齐不在此做：常驻心跳首 tick 的 workspace_sync 调度立即到期（`next_workspace_sync`
-/// 初始 None），启动后 ~3s 内即镜像成员列表，新增绑定由同 tick 自愈注册兜底——单一镜像实现，
+/// 成员资格对齐不在此做：常驻心跳首 tick 的 workspace_sync 调度立即到期（初始无冷却），启动后 ~3s 内即镜像成员列表，新增绑定由同 tick 自愈注册兜底——单一镜像实现，
 /// 不在启动路径重复一份。
 async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
+    let sync = app.state::<WorkspaceSync>();
+    let Ok(session) = sync.binding().map(|g| *g) else {
+        return;
+    };
     let Some((client, workspaces, daemon_id)) = resolve_startup_params(app) else {
         return;
     };
@@ -187,7 +285,7 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
     // 重试死胡同；其余（网络不可达等）维持静默跳过。
     if let Err(error) = client.verify_pat().await {
         if matches!(error, MulticaError::TokenInvalid(_)) {
-            observe_token_invalid(&app);
+            observe_token_invalid(app, session);
         } else {
             tracing::info!(
                 %error,
@@ -204,11 +302,12 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
     for workspace in &workspaces {
         match register_workspace(
             &client,
-            &workspace.id,
-            &workspace.provider,
+            workspace,
             &daemon_id,
             shared.inner(),
             true,
+            &sync,
+            session,
         )
         .await
         {
@@ -258,49 +357,51 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
 /// 2. 心跳：遍历 `(workspace_id, runtime_id)`，runtime 行失效 404 -> 清缓存触发自愈重注册；
 /// 3. 取消检测：在飞 active_run 的 remote 若已 terminal（failed/cancelled/404）-> 作废本地 run（C5）。
 async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
-    // 成员镜像调度：None = 立即到期（首 tick 对齐一次）；成功 +30 分钟，失败 +5 分钟退避。
-    let mut next_workspace_sync: Option<Instant> = None;
+    let sync = app.state::<WorkspaceSync>();
     loop {
         // tick 耗时埋点：量化退化网络下单 tick 耗时，观测是否威胁常驻心跳的 runtime 在线判定（S2 验证依据）。
         let tick_start = Instant::now();
-        if let Some(client) = build_client(&app) {
+        let session = sync.binding().ok().map(|g| *g);
+        if let (Some(session), Some(client)) = (session, build_client(&app)) {
             // ⓪ PAT 续期 + 失效门控（M5-dg）：90d 滚动顺延；401 观察转重登录态并停摆 server 调用。
             let stage = Instant::now();
-            run_pat_renewal(&app, &client).await;
+            run_pat_renewal(&app, &client, session).await;
             trace_stage("pat_renew", stage);
 
             if !is_auth_invalidated(&app) {
                 // ⓪.5 成员资格镜像：到期则 diff server 成员列表与本地绑定（强镜像，自动增删）。
                 //     失效门控内执行——PAT 失效时 list_workspaces 只会刷 401。
                 let stage = Instant::now();
-                if next_workspace_sync.map_or(true, |due| Instant::now() >= due) {
-                    let interval_secs = if sync_workspace_memberships(&app, &client).await {
-                        WORKSPACE_SYNC_INTERVAL_SECS
-                    } else {
-                        WORKSPACE_SYNC_RETRY_SECS
-                    };
-                    next_workspace_sync = Some(Instant::now() + Duration::from_secs(interval_secs));
+                // Connect reserves this permit *before* publishing its PAT. A half-open
+                // bootstrap owns both mirroring and registration; the tick never queues behind it.
+                if let Ok(mut schedule) = sync.flight.try_lock() {
+                    if sync.current_binding(session).is_ok() && schedule.begin_if_due(&sync, stage)
+                    {
+                        let ok =
+                            sync_workspace_memberships(&app, &client, &sync, session, |rows| {
+                                apply_workspace_memberships(&app, rows)
+                            })
+                            .await;
+                        schedule.finished(Instant::now(), ok);
+                    }
+                    trace_stage("workspace_sync", stage);
+                    let stage = Instant::now();
+                    self_heal_registration(&app, &client, &sync, session).await;
+                    trace_stage("self_heal", stage);
                 }
-                trace_stage("workspace_sync", stage);
-
-                // ① 自愈注册：已连接但 runtime_ids 缺失的已绑定 workspace -> 重注册（根因修复 Bug 1）。
-                //    旧实现心跳源 runtime_ids 缺失时永久空转 -> runtime 离线 -> 任务被 server 回收回 pending。
-                let stage = Instant::now();
-                self_heal_registration(&app, &client).await;
-                trace_stage("self_heal", stage);
 
                 // ② 心跳：遍历 (workspace_id, runtime_id)。runtime 行失效 404 -> 清缓存，下 tick 自愈重注册。
                 //    ack 携带 skill 待办时 spawn 独立任务处理（dispatch_pending_skill_work，不阻塞 tick）。
                 let stage = Instant::now();
                 let pairs = collect_runtime_id_pairs(&app);
                 for (workspace_id, runtime_id) in &pairs {
-                    heartbeat_once(&app, &client, workspace_id, runtime_id).await;
+                    heartbeat_once(&app, &client, workspace_id, runtime_id, session).await;
                 }
                 trace_stage("heartbeat", stage);
 
                 // ③ 取消检测：active run 的 remote terminal -> 作废本地（接入方案 C5）。
                 let stage = Instant::now();
-                detect_cancelled_active_runs(&app, &client).await;
+                detect_cancelled_active_runs(&app, &client, session).await;
                 trace_stage("cancel_detect", stage);
             }
 
@@ -349,15 +450,33 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
 async fn sync_workspace_memberships<R: Runtime>(
     app: &AppHandle<R>,
     client: &MulticaClient,
+    sync: &WorkspaceSync,
+    session: u64,
+    apply: impl FnOnce(Vec<crate::multica::client::WorkspaceInfo>) -> bool,
 ) -> bool {
     // 先取 server 成员列表：失败即退避重试，不触碰本地状态（server 是权威，取不到就不动）。
     let server = match client.list_workspaces().await {
         Ok(workspaces) => workspaces,
         Err(error) => {
-            tracing::warn!(%error, "multica workspace sync failed (will retry)");
+            if matches!(error, MulticaError::TokenInvalid(_)) {
+                observe_token_invalid(app, session);
+            } else {
+                tracing::warn!(%error, "multica workspace sync failed (will retry)");
+            }
             return false;
         }
     };
+    // Protect the account check AND the complete local RMW against disconnect/rebind.
+    let Ok(_binding) = sync.current_binding(session) else {
+        return false;
+    };
+    apply(server)
+}
+
+fn apply_workspace_memberships<R: Runtime>(
+    app: &AppHandle<R>,
+    server: Vec<crate::multica::client::WorkspaceInfo>,
+) -> bool {
     let Some(desktop) = app.try_state::<DesktopState>() else {
         return false;
     };
@@ -416,6 +535,14 @@ async fn sync_workspace_memberships<R: Runtime>(
         settings.desktop_multica_active_workspace_id = current.first().map(|w| w.id.clone());
     }
 
+    if let Err(error) = context.app().save_settings(&settings) {
+        tracing::warn!(%error, "multica workspace sync: save settings failed (will retry)");
+        return false;
+    }
+    if let Err(error) = desktop.update_settings_config(&settings) {
+        tracing::warn!(%error, "multica workspace sync: apply runtime config failed");
+        return false;
+    }
     // 清理项 runtime_id 缓存：防心跳对已退出 workspace 持续 404 自愈循环（误删自愈）。
     if let Some(shared) = app.try_state::<SharedMulticaState>() {
         if let Ok(mut guard) = shared.lock() {
@@ -425,14 +552,6 @@ async fn sync_workspace_memberships<R: Runtime>(
         }
     }
 
-    if let Err(error) = context.app().save_settings(&settings) {
-        tracing::warn!(%error, "multica workspace sync: save settings failed (will retry)");
-        return false;
-    }
-    if let Err(error) = desktop.update_settings_config(&settings) {
-        tracing::warn!(%error, "multica workspace sync: apply runtime config failed");
-        return false;
-    }
     tracing::info!(
         added,
         renamed,
@@ -456,7 +575,12 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
     client: &MulticaClient,
     workspace_id: &str,
     runtime_id: &str,
+    session: u64,
 ) {
+    let sync = app.state::<WorkspaceSync>();
+    if sync.current_binding(session).is_err() || is_auth_invalidated(app) {
+        return;
+    }
     let shared = app.try_state::<SharedMulticaState>();
     match client.heartbeat(runtime_id).await {
         Ok(ack) => {
@@ -481,6 +605,7 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
                 workspace_id,
                 runtime_id,
                 ack.pending_runtime_assets.as_ref(),
+                session,
             );
             dispatch_pending_skill_work(app, client, workspace_id, runtime_id, ack)
         }
@@ -488,7 +613,7 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
             if matches!(error, MulticaError::TokenInvalid(_)) {
                 // PAT 失效（401 过期/吊销，M5-dg）：置标志停摆 server 调用，转重登录态；
                 // 不清缓存（runtime 行本身没问题，重连后注册链路自会重建）。
-                observe_token_invalid(app);
+                observe_token_invalid(app, session);
             } else if matches!(error, MulticaError::TaskNotFound) {
                 // runtime 行已被 server 删除/失效：旧 runtime_id 永久 404，清缓存触发自愈重注册。
                 tracing::warn!(
@@ -496,6 +621,9 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
                     runtime_id = %runtime_id,
                     "multica runtime gone (404), clearing for re-register"
                 );
+                let Ok(_binding) = sync.current_binding(session) else {
+                    return;
+                };
                 if let Some(shared) = shared.as_ref() {
                     if let Ok(mut guard) = shared.lock() {
                         guard.clear_runtime_id(workspace_id);
@@ -519,7 +647,7 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
 ///   调用，看板早退重登录态，`connect_multica` 清除）。
 /// - 其余失败（网络/暂态 5xx）→ 1h 后重试，不吃满 3d 周期。
 /// 已失效时不再发起任何调用（等重连）；未到点零开销（锁内判断即返回）。
-async fn run_pat_renewal<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient) {
+async fn run_pat_renewal<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient, session: u64) {
     let Some(shared) = app.try_state::<SharedMulticaState>() else {
         return;
     };
@@ -532,27 +660,24 @@ async fn run_pat_renewal<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient)
     if !due {
         return;
     }
-    match client.renew_pat().await {
+    let interval = match client.renew_pat().await {
         Ok(resp) => {
-            tracing::info!(
-                renewed = resp.renewed,
-                expires_at = resp.expires_at.as_deref().unwrap_or(""),
-                "multica pat renew ok"
-            );
-            if let Ok(mut guard) = shared.lock() {
-                guard.pat_renew_not_before =
-                    Some(Instant::now() + Duration::from_secs(PAT_RENEW_INTERVAL_SECS));
-            }
+            tracing::debug!(renewed = resp.renewed, expires_at = ?resp.expires_at, "multica pat renew ok");
+            PAT_RENEW_INTERVAL_SECS
         }
         Err(MulticaError::TokenInvalid(_)) => {
-            observe_token_invalid(app);
+            observe_token_invalid(app, session);
+            return;
         }
         Err(error) => {
             tracing::warn!(%error, "multica pat renew failed (will retry)");
-            if let Ok(mut guard) = shared.lock() {
-                guard.pat_renew_not_before =
-                    Some(Instant::now() + Duration::from_secs(PAT_RENEW_RETRY_SECS));
-            }
+            PAT_RENEW_RETRY_SECS
+        }
+    };
+    let sync = app.state::<WorkspaceSync>();
+    if let Ok(_binding) = sync.current_binding(session) {
+        if let Ok(mut guard) = shared.lock() {
+            guard.pat_renew_not_before = Some(Instant::now() + Duration::from_secs(interval));
         }
     }
 }
@@ -560,7 +685,11 @@ async fn run_pat_renewal<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient)
 /// 观察 PAT 失效（401）→ 置标志；**首次**置位记 warn + 发 `remote-tasks-updated`（页面立即
 /// 重取看板，后端早退重登录态 VM，UI 转「登录已失效，请重新连接」）。多路径（续期/心跳/
 /// 自愈注册/启动 verify）都会撞同一 401——幂等，只发一次事件。
-fn observe_token_invalid<R: Runtime>(app: &AppHandle<R>) {
+pub(crate) fn observe_token_invalid<R: Runtime>(app: &AppHandle<R>, session: u64) {
+    let sync = app.state::<WorkspaceSync>();
+    let Ok(_binding) = sync.current_binding(session) else {
+        return;
+    };
     let Some(shared) = app.try_state::<SharedMulticaState>() else {
         return;
     };
@@ -633,7 +762,15 @@ fn build_client<R: Runtime>(app: &AppHandle<R>) -> Option<MulticaClient> {
 /// runtime_ids 缺失/失效的任意场景（启动时 server 不可达 / PAT 暂态校验失败 / runtime 行被 server
 /// 清理后心跳 404 已清缓存）-> 心跳永久空转 -> runtime 离线 -> 任务被 server 回收回 pending。
 /// 每 tick 对缺失 workspace 试注册一次，失败下 tick 重试（开发设计 4.1 自愈）。
-async fn self_heal_registration<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient) {
+async fn self_heal_registration<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &MulticaClient,
+    sync: &WorkspaceSync,
+    session: u64,
+) {
+    if is_auth_invalidated(app) {
+        return;
+    }
     let Some((workspaces, daemon_id, shared)) = resolve_self_heal_inputs(app) else {
         return;
     };
@@ -646,15 +783,7 @@ async fn self_heal_registration<R: Runtime>(app: &AppHandle<R>, client: &Multica
         if already {
             continue;
         }
-        match register_workspace(
-            client,
-            &workspace.id,
-            &workspace.provider,
-            &daemon_id,
-            &shared,
-            false,
-        )
-        .await
+        match register_workspace(client, workspace, &daemon_id, &shared, false, sync, session).await
         {
             Ok(runtime_id) => tracing::info!(
                 workspace = %workspace.id,
@@ -663,7 +792,7 @@ async fn self_heal_registration<R: Runtime>(app: &AppHandle<R>, client: &Multica
             ),
             Err(error) if matches!(error, MulticaError::TokenInvalid(_)) => {
                 // PAT 失效（401，M5-dg）：置标志停摆，不再逐 workspace 重试（同因失败）。
-                observe_token_invalid(app);
+                observe_token_invalid(app, session);
                 break;
             }
             Err(error) => tracing::warn!(
@@ -795,6 +924,7 @@ fn dispatch_pending_runtime_assets<R: Runtime>(
     workspace_id: &str,
     runtime_id: &str,
     pending: Option<&PendingRuntimeAssetsRef>,
+    session: u64,
 ) {
     if let Some(pending) = pending {
         tauri::async_runtime::spawn(runtime_assets::handle_runtime_assets_request(
@@ -803,6 +933,7 @@ fn dispatch_pending_runtime_assets<R: Runtime>(
             workspace_id.to_string(),
             runtime_id.to_string(),
             pending.id.clone(),
+            session,
         ));
     }
 }
@@ -825,12 +956,19 @@ fn is_orphan_terminal(status: &str) -> bool {
 ///
 /// active run 场景：本地正在执行，remote 已 terminal -> 停本地（省算力、同步状态）。无 resume
 /// 冲突--resume 是崩溃后 Paused run 的 re-claim 路径，与在飞 active run 互斥。
-async fn detect_cancelled_active_runs<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient) {
+async fn detect_cancelled_active_runs<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &MulticaClient,
+    session: u64,
+) {
+    if is_auth_invalidated(app) {
+        return;
+    }
     for remote in active_run_remote_ids(app) {
         let invalidate = match client.get_task_status(&remote).await {
             Ok(status) => is_active_terminal(&status),
             Err(MulticaError::TokenInvalid(_)) => {
-                observe_token_invalid(app); // 401：PAT 失效，同因不再逐 run 重试
+                observe_token_invalid(app, session); // 401：PAT 失效，同因不再逐 run 重试
                 return;
             }
             Err(MulticaError::TaskNotFound) => true, // 404：task 已删
@@ -981,6 +1119,252 @@ mod tests {
         is_active_terminal, is_orphan_terminal,
     };
     use crate::multica::client::HeartbeatAck;
+
+    #[test]
+    fn multica_workspace_sync_coalesces_and_preserves_demand_during_flight() {
+        use super::{WorkspaceSync, WorkspaceSyncSchedule};
+        use std::time::{Duration, Instant};
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(WorkspaceSync::default());
+        let sync = app.state::<WorkspaceSync>();
+        let hint = || crate::commands::request_multica_workspace_sync(app.state());
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut flight = sync.flight.try_lock().unwrap();
+        assert!(flight.begin_if_due(&sync, t)); // startup/connect
+        for _ in 0..100 {
+            hint(); // even while the connection owns the gate; requires no DesktopState or HTTP
+        }
+        assert!(sync.flight.try_lock().is_err());
+        flight.finished(at(10), true);
+        assert!(!flight.begin_if_due(&sync, at(69)));
+        assert!(flight.begin_if_due(&sync, at(70)));
+        flight.finished(at(71), true);
+        assert!(!flight.begin_if_due(&sync, at(131))); // burst was consumed once
+        assert!(!flight.begin_if_due(&sync, at(1870)));
+        assert!(flight.begin_if_due(&sync, at(1871))); // 30 min fallback without any hint
+        *flight = WorkspaceSyncSchedule::default();
+        assert!(flight.begin_if_due(&sync, t)); // explicit new connection bypasses old cooldown
+    }
+
+    #[test]
+    fn multica_workspace_sync_demand_cannot_bypass_failure_backoff() {
+        use super::WorkspaceSync;
+        use std::time::{Duration, Instant};
+        let sync = WorkspaceSync::default();
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut flight = sync.flight.try_lock().unwrap();
+        assert!(flight.begin_if_due(&sync, t));
+        flight.finished(t, false);
+        for s in [1, 60, 299] {
+            sync.request();
+            assert!(!flight.begin_if_due(&sync, at(s)));
+        }
+        assert!(flight.begin_if_due(&sync, at(300)));
+        flight.finished(at(300), false);
+        assert!(flight.begin_if_due(&sync, at(600))); // even without a new hint
+        flight.finished(at(600), true);
+        assert!(!flight.begin_if_due(&sync, at(660)));
+    }
+
+    async fn reply_after_request(
+        listener: tokio::net::TcpListener,
+        status: &str,
+        body: &str,
+        before_reply: impl FnOnce(),
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(8), listener.accept())
+                .await
+                .expect("loopback server did not receive request")
+                .unwrap();
+        let mut buf = [0; 4096];
+        assert!(stream.read(&mut buf).await.unwrap() > 0);
+        before_reply();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn loopback_client() -> (tokio::net::TcpListener, super::MulticaClient) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = super::MulticaClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("test".into()),
+        )
+        .unwrap();
+        (listener, client)
+    }
+
+    #[tokio::test]
+    async fn multica_auth_scope_membership_401_suspends_even_without_workspaces() {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(super::WorkspaceSync::default());
+        let shared = crate::multica::shared_state();
+        app.manage(shared.clone());
+        let sync = app.state::<super::WorkspaceSync>();
+        let (listener, client) = loopback_client().await;
+        let mirror = super::sync_workspace_memberships(app.handle(), &client, &sync, 0, |_| {
+            panic!("401 cannot apply memberships")
+        });
+        let server = reply_after_request(listener, "401 Unauthorized", "{}", || {});
+        let (ok, _) = tokio::join!(mirror, server);
+        assert!(!ok);
+        assert!(
+            shared.lock().unwrap().auth_invalidated,
+            "current membership 401 must request re-login"
+        );
+    }
+
+    #[tokio::test]
+    async fn multica_auth_scope_late_board_401_ignores_replacement_connection() {
+        use crate::state::{DesktopContext, DesktopState};
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(super::WorkspaceSync::default());
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "old-runtime");
+        app.manage(shared.clone());
+        let sync = app.state::<super::WorkspaceSync>();
+        let (listener, _) = loopback_client().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut config = gold_band::config::RuntimeConfig::default();
+        config.desktop_multica_base_url =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.desktop_multica_pat = Some("test".into());
+        config.desktop_multica_workspaces = vec![super::RemoteWorkspaceRef {
+            id: "ws".into(),
+            name: "Workspace".into(),
+            slug: "ws".into(),
+            provider: "provider".into(),
+        }];
+        app.manage(DesktopState::new(DesktopContext {
+            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
+            config,
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        }));
+        let read = crate::multica::commands::get_remote_issue_board(
+            app.handle().clone(),
+            app.state(),
+            app.state(),
+        );
+        let server = reply_after_request(listener, "401 Unauthorized", "{}", || {
+            *sync.binding().unwrap() += 1;
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(read, server)
+        })
+        .await
+        .unwrap();
+        assert!(
+            !shared.lock().unwrap().auth_invalidated,
+            "old board must not invalidate replacement PAT"
+        );
+    }
+
+    #[tokio::test]
+    async fn multica_auth_scope_old_renewal_cannot_suspend_or_reschedule_new_login() {
+        use tauri::Manager;
+        for status in ["401 Unauthorized", "200 OK", "500 Server Error"] {
+            let app = tauri::test::mock_app();
+            app.manage(super::WorkspaceSync::default());
+            let shared = crate::multica::shared_state();
+            app.manage(shared.clone());
+            let sync = app.state::<super::WorkspaceSync>();
+            let (listener, client) = loopback_client().await;
+            let renewal = super::run_pat_renewal(app.handle(), &client, 0);
+            let server = reply_after_request(listener, status, r#"{"renewed":false}"#, || {
+                *sync.binding().unwrap() += 1;
+            });
+            tokio::join!(renewal, server);
+            let guard = shared.lock().unwrap();
+            assert!(
+                !guard.auth_invalidated,
+                "stale renewal must not invalidate new login"
+            );
+            assert_eq!(
+                guard.pat_renew_not_before, None,
+                "stale renewal must not move new deadline"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multica_membership_response_applies_only_to_its_own_connection() {
+        use super::{WorkspaceSync, sync_workspace_memberships};
+        let sync = WorkspaceSync::default();
+        let app = tauri::test::mock_app();
+        for disconnect in [false, true] {
+            let (listener, client) = loopback_client().await;
+            let session = *sync.binding().unwrap();
+            let mut applied = Vec::new();
+            let mirror =
+                sync_workspace_memberships(app.handle(), &client, &sync, session, |rows| {
+                    applied.extend(rows.into_iter().map(|row| row.id));
+                    true
+                });
+            let server = reply_after_request(
+                listener,
+                "200 OK",
+                r#"[{"id":"ws","name":"Workspace"}]"#,
+                || {
+                    if disconnect {
+                        *sync.binding().unwrap() += 1;
+                    }
+                },
+            );
+            let (ok, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(mirror, server)
+            })
+            .await
+            .unwrap();
+            assert_eq!(ok, !disconnect);
+            if disconnect {
+                assert!(applied.is_empty());
+            } else {
+                assert_eq!(applied, ["ws"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multica_late_register_cannot_restore_runtime_cache_after_disconnect() {
+        use super::{MulticaError, WorkspaceSync, register_workspace};
+        let (listener, client) = loopback_client().await;
+        let sync = WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        let session = *sync.binding().unwrap();
+        let ws = super::RemoteWorkspaceRef {
+            id: "ws".into(),
+            name: "Workspace".into(),
+            slug: "ws".into(),
+            provider: "provider".into(),
+        };
+        let register = register_workspace(&client, &ws, "daemon", &shared, false, &sync, session);
+        let server = reply_after_request(
+            listener,
+            "200 OK",
+            r#"{"runtimes":[{"id":"old-runtime"}]}"#,
+            || {
+                *sync.binding().unwrap() += 1; // disconnect while register is pending
+            },
+        );
+        let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(register, server)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(MulticaError::ConnectCancelled)));
+        assert!(shared.lock().unwrap().runtime_id("ws").is_none());
+    }
 
     /// M5-cx 契约：心跳间隔 3s 与 multica 侧心跳优化对齐（拉取式通道下操作等待 avg ~1.5s /
     /// max 3s 的前提）。漂移会直接改变网页端操作的感知延迟，先红。
