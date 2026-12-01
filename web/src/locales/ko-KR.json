@@ -2296,6 +2296,7 @@
     "fetchingModelConfig": "가져오는 중…",
     "retryModelConfig": "다시 시도",
     "composerHistoryError": "입력 기록을 불러올 수 없습니다. 입력을 지운 후 다시 시도하세요.",
+    "damagedHistory": "손상된 기록 {{count}}개를 제외한 기록을 표시합니다. 첫 번째 손상 기록은 로그 시작 지점에서 {{offset}}바이트 떨어진 위치에 있습니다.",
     "restored": "복원됨",
     "sessionSuperseded": "이 세션은 <attempt>{{target}}</attempt>에서 이어졌습니다. 해당 attempt에서 계속하세요.",
     "noSessionId": "session id 없음",

@@ -955,6 +955,8 @@ fn trace_acp_session_query(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpEventPageVm {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<gold_band::acp::timeline::TimelineRecordCorruption>,
     pub generation: u64,
     pub covered_revision: u64,
     pub newest_revision: Option<u64>,
@@ -4863,6 +4865,7 @@ fn indexed_timeline_page_to_scan(
     Ok(AcpEventScan {
         events,
         event_page: AcpEventPageVm {
+            diagnostic: indexed.diagnostic,
             generation: indexed.generation,
             covered_revision: indexed.covered_revision,
             newest_revision: indexed.newest_revision,
@@ -5525,6 +5528,7 @@ fn paginate_timeline(
             .rposition(|block| block.newest_seq == selected.newest_seq)
     });
     let event_page = AcpEventPageVm {
+        diagnostic: None,
         generation: 0,
         covered_revision: newest_seq.unwrap_or_default(),
         newest_revision: newest_seq,
@@ -11781,6 +11785,50 @@ mod tests {
         assert_eq!(session.turn_error.as_ref(), Some(&error));
         assert!(session.events.is_empty());
         assert_eq!(session.event_page.total, 0);
+    }
+
+    #[test]
+    fn acp_session_vm_returns_verified_history_with_a_record_diagnostic() {
+        let dir = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap());
+        let node = app.paths.node_file("t", "r", "round", "agent", "attempt");
+        let schema = gold_band::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION;
+        write_json(&node, &json!({ "acpStorageSchemaVersion": schema })).unwrap();
+        let path = write_timeline_file(
+            &node.parent().unwrap().to_owned(),
+            "acp.timeline.jsonl",
+            &event_sequence(1, 1000),
+        );
+        let session = json!({
+            "sessionId": "s1",
+            "availability": "established",
+            "latestTurnStatus": "completed"
+        });
+        let read = || {
+            acp_session_vm(
+                &app,
+                "t",
+                "r",
+                "round",
+                "agent",
+                "attempt",
+                None,
+                Some(session.clone()),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert!(read().event_page.diagnostic.is_none());
+        let offset = path.metadata().unwrap().len();
+        gold_band::storage::append_jsonl(&path, &json!({"unexpected":"not a timeline event"}))
+            .unwrap();
+        let recovered = read();
+        assert_eq!(recovered.events[0].content.as_deref(), Some("message 0"));
+        assert_eq!(recovered.event_page.total, 1);
+        assert_eq!(
+            serde_json::to_value(recovered.event_page).unwrap()["diagnostic"],
+            json!({"code":"acp.timeline-record-corrupt", "offset":offset, "count":1})
+        );
     }
 
     #[test]

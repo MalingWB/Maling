@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename = "acp.timeline-record-corrupt")]
+#[error("acp.timeline-record-corrupt")]
+pub struct TimelineRecordCorruption {
+    pub offset: u64,
+    pub count: usize,
+}
+
 /// Older checkpoints may have included an unterminated fragment in their
 /// fingerprint. Validate only that last record, even if a newer revision
 /// elsewhere in the journal means it has no current locator.
@@ -34,7 +42,8 @@ pub(super) struct JournalRecord {
     pub(super) is_patch: bool,
 }
 
-/// The offset advances only across complete records or newline-terminated blank lines.
+/// Advances over each complete physical row, including a corrupt row reported
+/// to the caller. An interrupted final row stays at its original offset.
 pub(super) struct JournalReader<'a> {
     path: &'a Utf8Path,
     reader: BufReader<File>,
@@ -91,7 +100,8 @@ impl<'a> JournalReader<'a> {
             {
                 return Ok(None);
             }
-            let error = locator::InvalidTimelineRecord { offset };
+            self.offset += length;
+            let error = TimelineRecordCorruption { offset, count: 1 };
             tracing::warn!(target: "gold_band::timeline_index", path = %self.path, offset = error.offset, "invalid canonical ACP timeline record");
             return Err(error.into());
         }

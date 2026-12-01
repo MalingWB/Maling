@@ -7107,12 +7107,22 @@ export function ACPChatDialog(
         options={systemPromptOptions}
         onOpenChange={setSystemPromptOpen}
       />
-      <AcpSessionErrorBanner
+      <AcpSessionNotices
         key={JSON.stringify([eventWindowKey, effective.sessionId])}
         error={visibleError}
         identity={acpBannerErrorIdentity(visibleError, localLifecycle, effective)}
         title={visibleError?.source === 'runtime' ? runtimeComposerContext?.runtimeErrorTitle ?? undefined : undefined}
-      />
+      >
+        {effective.eventPage.diagnostic && (
+          <p
+            role="status"
+            data-acp-history-diagnostic={effective.eventPage.diagnostic.code}
+            className="shrink-0 px-5 py-2 text-sm text-muted-foreground"
+          >
+            {t("acp.damagedHistory", effective.eventPage.diagnostic)}
+          </p>
+        )}
+      </AcpSessionNotices>
       <div className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
         {canvasMode !== "raw" ? (
           <ConversationTurnRail
@@ -7818,23 +7828,25 @@ function AcpChatSkeleton() {
   );
 }
 
-function AcpSessionErrorBanner({ error, identity, title }: {
+function AcpSessionNotices({ error, identity, title, children }: {
   error: AcpBannerError | null;
   identity: string | null;
   title?: string;
+  children: React.ReactNode;
 }) {
   const [dismissed, setDismissed] = useState<{ source: AcpBannerError['source']; identity: string | null } | null>(null);
   if (!error) {
     // Unidentified errors can only be dismissed for this visible occurrence.
     if (dismissed && dismissed.identity === null) setDismissed(null);
-    return null;
+    return children ?? null;
   }
-  if (dismissed?.source === error.source && dismissed.identity === identity) return null;
-  return <AcpErrorBanner
+  if (dismissed?.source === error.source && dismissed.identity === identity) return children ?? null;
+  const banner = <AcpErrorBanner
     reason={error.reason}
     title={title}
     onDismiss={() => setDismissed({ source: error.source, identity })}
   />;
+  return children ? <>{banner}{children}</> : banner;
 }
 
 function AcpErrorBanner({ reason, title, onDismiss }: {

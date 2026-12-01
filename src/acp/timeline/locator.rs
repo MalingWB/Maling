@@ -7,18 +7,22 @@ pub(super) struct InvalidLocator {
     generation: u64,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("acp.timeline-record-corrupt")]
-pub(super) struct InvalidTimelineRecord {
-    pub(super) offset: u64,
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RecordLocation {
-    offset: u64,
-    length: u64,
-    revision: u64,
+pub(super) struct RecordLocation {
+    pub(super) offset: u64,
+    pub(super) length: u64,
+    pub(super) revision: u64,
+}
+
+impl From<&TimelineItemLocator> for RecordLocation {
+    fn from(locator: &TimelineItemLocator) -> Self {
+        Self {
+            offset: locator.offset,
+            length: locator.line_length,
+            revision: locator.revision,
+        }
+    }
 }
 
 /// Some historical patches carry a new start for an existing item. Keep the
@@ -38,35 +42,41 @@ pub(super) struct ReplayPlacement {
 
 impl ReplayPlacement {
     pub(super) fn merge(
-        previous: &TimelineItemLocator,
+        previous: RecordLocation,
+        previous_placement: Option<&Self>,
         prior: &AcpUiEvent,
         incoming: AcpUiEvent,
-    ) -> (AcpUiEvent, Self) {
-        let previous_source = previous
-            .replay_placement
-            .as_deref()
+    ) -> (AcpUiEvent, Option<Box<Self>>) {
+        let previous_source = previous_placement
             .and_then(|p| p.source)
-            .unwrap_or(RecordLocation {
-                offset: previous.offset,
-                length: previous.line_length,
-                revision: previous.revision,
-            });
-        let prior_timing = previous
-            .replay_placement
-            .as_deref()
-            .and_then(|p| p.timing_source);
+            .unwrap_or(previous);
+        let prior_timing = previous_placement.and_then(|p| p.timing_source);
         let keep_body = crate::acp::events::retains_previous_timeline_payload(prior, &incoming);
-        let original_timing = incoming.timing.clone();
+        let timing_would_change = incoming.timing != prior.timing;
+        let original = Self::from_event(&incoming, None, None);
         let item = merge_timeline_item_revision(prior, incoming);
         let timing_source = if keep_body {
             prior_timing
-        } else if item.timing != original_timing {
+        } else if timing_would_change && item.timing == prior.timing {
             Some(prior_timing.unwrap_or(previous_source))
         } else {
             None
         };
-        let placement = Self {
-            source: keep_body.then_some(previous_source),
+        if !keep_body && timing_source.is_none() && original.matches(&item) {
+            return (item, None);
+        }
+        let placement =
+            Self::from_event(&item, keep_body.then_some(previous_source), timing_source);
+        (item, Some(Box::new(placement)))
+    }
+
+    fn from_event(
+        item: &AcpUiEvent,
+        source: Option<RecordLocation>,
+        timing_source: Option<RecordLocation>,
+    ) -> Self {
+        Self {
+            source,
             timing_source,
             seq: item.seq,
             timestamp: item.timestamp.clone(),
@@ -74,8 +84,16 @@ impl ReplayPlacement {
             ended_seq: item.ended_seq,
             started_at: item.started_at.clone(),
             ended_at: item.ended_at.clone(),
-        };
-        (item, placement)
+        }
+    }
+
+    fn matches(&self, item: &AcpUiEvent) -> bool {
+        self.seq == item.seq
+            && self.timestamp == item.timestamp
+            && self.started_seq == item.started_seq
+            && self.ended_seq == item.ended_seq
+            && self.started_at == item.started_at
+            && self.ended_at == item.ended_at
     }
 
     pub(super) fn bytes(&self) -> usize {

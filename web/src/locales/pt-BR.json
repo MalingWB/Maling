@@ -2296,6 +2296,7 @@
     "fetchingModelConfig": "Obtendo…",
     "retryModelConfig": "Tentar novamente",
     "composerHistoryError": "Não foi possível carregar histórico de entrada. Limpe a entrada para tentar novamente.",
+    "damagedHistory": "O histórico está incompleto. O primeiro registro ilegível começa no byte {{offset}} ({{count}} no total).",
     "restored": "Restaurado",
     "sessionSuperseded": "Esta sessão foi continuada por <attempt>{{target}}</attempt>. Continue nesse attempt.",
     "noSessionId": "Sem session id",

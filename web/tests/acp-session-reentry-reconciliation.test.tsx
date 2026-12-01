@@ -3471,7 +3471,12 @@ describe('ACP session re-entry reconciliation', () => {
       await act(async () => {
         contentHeight += 300;
         scroller.dispatchEvent(new Event('scroll'));
-        await new Promise((resolve) => window.setTimeout(resolve, 50));
+        if (upAgain) {
+          await new Promise((resolve) => window.setTimeout(resolve, 50));
+        } else {
+          // Follow recovery and the library's scroll write run on separate frames.
+          await vi.waitFor(() => expect(scroller.scrollTop).toBeGreaterThanOrEqual(contentHeight - 601), { timeout: 3000 });
+        }
       });
       if (upAgain) {
         expect(container.textContent).not.toContain('Live after pending downward rejoin');
@@ -3489,7 +3494,6 @@ describe('ACP session re-entry reconciliation', () => {
         expect(container.querySelector('[data-acp-return-to-latest="true"]')).toBeNull();
       } else {
         expect(container.textContent).toContain('Live after pending downward rejoin');
-        expect(scroller.scrollTop).toBeGreaterThanOrEqual(contentHeight - 601);
         expect(container.querySelector('[data-acp-return-to-latest="true"]')).toBeNull();
       }
       expect(vi.mocked(getAcpSession)).toHaveBeenCalledTimes(3);
@@ -7398,4 +7402,18 @@ it('shows a memory-only execution error before persistence and after reentry', a
   expect(second.container.textContent).toContain('TEST_DISK_FULL');
   expect(second.container.textContent).toContain('Preserved reply');
   await unmount(second.root);
+});
+
+it('shows verified history alongside the damaged record location', async () => {
+  const verified = session([event('good', 1, 'textDelta', 'Verified history')]);
+  verified.eventPage.diagnostic = { code: 'acp.timeline-record-corrupt', offset: 4321, count: 1 };
+  vi.mocked(getAcpSession).mockResolvedValue(verified);
+  const { container, root } = await renderDialog(null);
+  try {
+    expect(container.textContent).toContain('Verified history');
+    const warning = container.querySelector('[role="status"][data-acp-history-diagnostic]');
+    expect(warning?.textContent).toContain('4321');
+  } finally {
+    await unmount(root);
+  }
 });

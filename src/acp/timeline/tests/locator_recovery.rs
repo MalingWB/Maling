@@ -44,6 +44,353 @@ fn append_revisions(path: &camino::Utf8Path, records: impl IntoIterator<Item = (
 }
 
 #[test]
+fn review_corrupt_row_preserves_verified_page() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    append_revisions(&path, [(1, event("good", 1, "hello"))]);
+    let mut store = TimelineStore::open(path.clone(), Default::default()).unwrap();
+    store.force_checkpoint().unwrap();
+    let before = std::fs::read(timeline_index_path(&path)).unwrap();
+    let offset = std::fs::metadata(&path).unwrap().len();
+    append_bytes(&path, b"{\"unexpected\":\"not a timeline event\"}\n");
+    let bytes = std::fs::read(&path).unwrap();
+    let page = read_indexed_timeline_page(&path, None, None, None, 1).unwrap();
+    assert_eq!(page.events[0].id, "good");
+    assert_eq!(page.total_semantic_blocks, 1);
+    assert_eq!(
+        serde_json::to_value(page.diagnostic.unwrap()).unwrap(),
+        json!({
+            "code": "acp.timeline-record-corrupt", "offset": offset, "count": 1,
+        })
+    );
+    assert_eq!(std::fs::read(timeline_index_path(&path)).unwrap(), before);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    append_revisions(&path, [(3, event("after", 3, "after the damaged row"))]);
+    append_bytes(&path, b"\xff\n");
+    let bytes = std::fs::read(&path).unwrap();
+    for cold in [false, true] {
+        if cold {
+            std::fs::remove_file(timeline_index_path(&path)).unwrap();
+        }
+        let page = read_indexed_timeline_page(&path, None, None, None, 2).unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["good", "after"]
+        );
+        assert_eq!((page.covered_revision, page.newest_revision), (1, Some(3)));
+        let diagnostic = page.diagnostic.unwrap();
+        assert_eq!((diagnostic.offset, diagnostic.count), (offset, 2));
+        assert!(!super::super::timeline_has_agent_launches(&path).unwrap());
+        assert_eq!(
+            read_indexed_timeline_projection(&path)
+                .unwrap()
+                .execution_event_count,
+            2
+        );
+        assert_eq!(
+            store
+                .upsert(4, &event("new", 4, "new"))
+                .unwrap_err()
+                .to_string(),
+            "acp.timeline-record-corrupt"
+        );
+        store.policy.max_size_bytes = 0;
+        assert_eq!(
+            store.compact_if_needed().unwrap_err().to_string(),
+            "acp.timeline-record-corrupt"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        if cold {
+            assert!(!timeline_index_path(&path).exists());
+        } else {
+            assert_eq!(std::fs::read(timeline_index_path(&path)).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn review_equal_start_replay_preserves_local_body_and_latest_revision() {
+    for warm in [true, false] {
+        let dir = tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+        let mut local = event("shared", 1, "local");
+        local.raw = None;
+        append_revisions(&path, [(100, local.clone())]);
+        if warm {
+            assert_eq!(
+                read_indexed_timeline_item(&path, "shared")
+                    .unwrap()
+                    .unwrap()
+                    .revision,
+                100
+            );
+        }
+        append_revisions(&path, [(200, event("shared", 1, "provider replay"))]);
+        assert_eq!(
+            load_timeline_items(&path).unwrap()[0].content,
+            local.content
+        );
+        let indexed = read_indexed_timeline_item(&path, "shared")
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed.revision, 200);
+        assert_eq!(indexed.event.content, local.content);
+        let page = read_indexed_timeline_page(&path, None, None, Some(100), 1).unwrap();
+        assert_eq!(page.newest_revision, Some(200));
+        assert_eq!(page.events[0].content, local.content);
+        let mut store = TimelineStore::open(path.clone(), Default::default()).unwrap();
+        store.policy.max_size_bytes = 0;
+        assert!(store.compact_if_needed().unwrap());
+        assert_eq!(
+            load_timeline_items(&path).unwrap()[0].content,
+            local.content
+        );
+    }
+}
+
+#[test]
+fn review_legacy_provider_turn_uses_no_page_slots() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let mut local = metric_follow_up_event("prompt", 1, "turn");
+    local.content = Some("hello".into());
+    let mut replay = event("echo", 2, "hello");
+    replay.kind = "userTextDelta".into();
+    replay.raw =
+        Some(json!({"source":"providerHistory","historyProvider":"provider","historyTurnIndex":0}));
+    let mut answer = event("answer", 3, "replayed answer");
+    answer.raw = replay.raw.clone();
+    append_revisions(&path, [(1, local), (2, replay), (3, answer)]);
+    let full = load_timeline_items(&path).unwrap();
+    assert_eq!(
+        full.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["prompt"]
+    );
+    let page = read_indexed_timeline_page(&path, None, None, None, 1).unwrap();
+    let original_generation = page.generation;
+    assert_eq!(original_generation, 1);
+    assert_eq!(
+        read_indexed_timeline_item(&path, "prompt")
+            .unwrap()
+            .unwrap()
+            .generation,
+        original_generation
+    );
+    assert_eq!(page.total_semantic_blocks, 1);
+    assert_eq!(page.events[0].id, full[0].id);
+    assert!(!page.has_older);
+    assert!(
+        read_indexed_timeline_page(&path, None, None, Some(1), 1)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    // A new local prompt revision can unmatch the historical turn; its original
+    // rows must still exist. Placed and other-session prompts remain independent.
+    let mut edited = full[0].clone();
+    edited.content = Some("different".into());
+    append_revisions(&path, [(4, edited.clone())]);
+    let delta = read_indexed_timeline_page(&path, None, None, Some(3), 5).unwrap();
+    assert_eq!(
+        delta.generation,
+        original_generation + 1,
+        "an old cursor misses the newly visible rows"
+    );
+    assert_eq!(
+        read_indexed_timeline_item(&path, "prompt")
+            .unwrap()
+            .unwrap()
+            .generation,
+        delta.generation
+    );
+    assert_eq!(
+        read_indexed_timeline_page(&path, None, None, None, 1)
+            .unwrap()
+            .total_semantic_blocks,
+        3
+    );
+    edited.content = Some("hello".into());
+    let mut external = event("placed", 5, "hello");
+    external.kind = "userTextDelta".into();
+    external.raw = Some(
+        json!({"source":"providerHistory","historyProvider":"provider","historyTurnIndex":1,"historyPlacement":{"version":1}}),
+    );
+    let mut other = external.clone();
+    other.id = "different-session".into();
+    other.seq = 6;
+    other.started_seq = Some(6);
+    other.ended_seq = Some(6);
+    other.session_id = Some("another session".into());
+    other
+        .raw
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("historyPlacement");
+    append_revisions(&path, [(5, edited.clone()), (6, external), (7, other)]);
+    let page = read_indexed_timeline_page(&path, None, None, None, 5).unwrap();
+    assert_eq!(
+        page.generation,
+        delta.generation + 1,
+        "old windows must drop the hidden rows"
+    );
+    assert_eq!(
+        read_indexed_timeline_page(&path, None, None, Some(7), 1)
+            .unwrap()
+            .generation,
+        page.generation
+    );
+    assert_eq!(page.total_semantic_blocks, 3);
+    assert_eq!(
+        page.events.iter().map(|e| &e.id).collect::<Vec<_>>(),
+        load_timeline_items(&path)
+            .unwrap()
+            .iter()
+            .map(|e| &e.id)
+            .collect::<Vec<_>>()
+    );
+
+    // A bounded-tail fallback must compare with the already published window.
+    edited.content = Some("different".into());
+    append_revisions(&path, [(8, edited.clone())]);
+    append_revisions(
+        &path,
+        (9..9 + super::super::DEFAULT_TIMELINE_TAIL_REPLAY_LIMIT as u64)
+            .map(|n| (n, event(&format!("note-{n}"), n, "note"))),
+    );
+    let rebuilt = read_indexed_timeline_page(&path, None, None, Some(7), 1).unwrap();
+    assert_eq!(rebuilt.generation, page.generation + 1);
+
+    // An existing writer must observe a reader's checkpoint and publish the
+    // same generation. An unrelated write must never invalidate the window.
+    let good_offset = checkpoint(&path)["itemLocators"]["note-9"]["offset"].clone();
+    let mut damaged = checkpoint(&path);
+    damaged["itemLocators"]["note-9"]["offset"] = json!(1);
+    crate::storage::write_json(&timeline_index_path(&path), &damaged).unwrap();
+    let mut writer = TimelineStore::open(path.clone(), Default::default()).unwrap();
+    read_indexed_timeline_page(&path, Some(10), None, None, 1).unwrap();
+    assert_eq!(
+        checkpoint(&path)["itemLocators"]["note-9"]["offset"],
+        good_offset
+    );
+    edited.content = Some("hello".into());
+    writer.upsert(400, &edited).unwrap();
+    assert_eq!(
+        checkpoint(&path)["itemLocators"]["note-9"]["offset"],
+        good_offset,
+        "an early visibility checkpoint must retain the reader's locator repair"
+    );
+    let hidden = read_indexed_timeline_page(&path, None, None, Some(300), 1).unwrap();
+    assert_eq!(hidden.generation, rebuilt.generation + 1);
+    assert_eq!(writer.generation(), hidden.generation);
+    writer
+        .upsert(401, &event("answer-401", 401, "normal"))
+        .unwrap();
+    writer.force_checkpoint().unwrap();
+    assert_eq!(writer.generation(), hidden.generation);
+    assert_eq!(
+        read_indexed_timeline_page(&path, None, None, None, 1)
+            .unwrap()
+            .generation,
+        hidden.generation
+    );
+    edited.content = Some("different".into());
+    writer.upsert(402, &edited).unwrap();
+    writer.force_checkpoint().unwrap();
+    assert_eq!(writer.generation(), hidden.generation + 1);
+}
+
+#[test]
+fn degraded_page_recovers_a_bad_checkpoint_locator_without_publishing_over_damage() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    append_revisions(&path, [(1, event("good", 1, "good"))]);
+    TimelineStore::open(path.clone(), Default::default()).unwrap();
+    let mut index = checkpoint(&path);
+    index["itemLocators"]["good"]["offset"] = json!(1);
+    crate::storage::write_json(&timeline_index_path(&path), &index).unwrap();
+    let before = std::fs::read(timeline_index_path(&path)).unwrap();
+    append_bytes(&path, b"wrong\n");
+    let page = read_indexed_timeline_page(&path, None, None, None, 5).unwrap();
+    assert_eq!(page.events[0].id, "good");
+    assert_eq!(page.diagnostic.unwrap().count, 1);
+    assert_eq!(std::fs::read(timeline_index_path(&path)).unwrap(), before);
+}
+
+#[test]
+fn review_invalid_patch_revision_cannot_reopen_a_permission() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let mut permission = event("perm", 1, "");
+    permission.kind = "permissionRequest".into();
+    permission.raw = Some(json!({"requestId":"request"}));
+    permission.status = Some("selected".into());
+    append_revisions(&path, [(100, permission.clone())]);
+    permission.status = Some("pending".into());
+    permission.ended_seq = Some(201);
+    crate::storage::append_jsonl(&path, &json!({
+        "patchType":"timelinePatch", "itemId":"perm", "op":"upsert", "revision":null, "item":permission
+    })).unwrap();
+    let pending = super::super::read_indexed_pending_permission(&path, "request").unwrap();
+    assert!(
+        pending.is_none(),
+        "invalid revision reopened the settled request: {pending:?}"
+    );
+    let page = read_indexed_timeline_page(&path, None, None, None, 1).unwrap();
+    assert_eq!(page.covered_revision, 100);
+    assert!(page.pending_permissions.is_empty());
+    assert_eq!(page.diagnostic.unwrap().count, 1);
+    let selected = read_indexed_permission_request_by_request_id(&path, "request")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (selected.revision, selected.event.status.as_deref()),
+        (100, Some("selected"))
+    );
+    assert_eq!(crate::acp::events::latest_timeline_source_seq(&path), 100);
+    assert_eq!(
+        load_timeline_items(&path).unwrap()[0].status.as_deref(),
+        Some("selected")
+    );
+}
+
+#[test]
+fn v13_checkpoint_with_the_wrong_body_is_rebuilt_before_use() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let mut local = event("shared", 1, "local");
+    local.raw = None;
+    append_revisions(
+        &path,
+        [(100, local), (200, event("shared", 1, "provider replay"))],
+    );
+    let store = TimelineStore::open(path.clone(), Default::default()).unwrap();
+    let mut old = checkpoint(&path);
+    old["formatVersion"] = json!(13);
+    old["itemLocators"]["shared"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replayPlacement");
+    crate::storage::write_json(&timeline_index_path(&path), &old).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let page = read_indexed_timeline_page(&path, None, None, None, 1).unwrap();
+    assert_eq!(page.generation, store.generation() + 1);
+    assert_eq!(page.newest_revision, Some(200));
+    assert_eq!(page.events[0].content.as_deref(), Some("local"));
+    assert_eq!(
+        read_indexed_runtime_restore(&path).unwrap().restore_mode,
+        TimelineRestoreMode::IndexHit
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn refreshing_a_replaced_checkpoint_preserves_journal_and_revisions() {
     for missing in [true, false] {
         let dir = tempdir().unwrap();
@@ -559,7 +906,11 @@ fn captured_checkpoint_recovers_prompt_history_on_a_copy() {
     let anchors = read_indexed_prompt_anchor_events(&path).unwrap();
     let first_read = started.elapsed();
     let after = checkpoint(&path);
-    assert_eq!(after["generation"], before["generation"]);
+    let upgraded = before["formatVersion"] != TIMELINE_INDEX_FORMAT_VERSION;
+    assert_eq!(
+        after["generation"],
+        before["generation"].as_u64().unwrap() + u64::from(upgraded)
+    );
     assert_eq!(after["coveredRevision"], before["coveredRevision"]);
     let locators = after["itemLocators"].as_object().unwrap();
     assert_eq!(

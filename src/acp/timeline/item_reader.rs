@@ -130,6 +130,7 @@ impl ReadIndex {
             return Ok(false);
         }
         let mut reader = JournalReader::open(path, self.covered_offset)?;
+        let mut prior_reader = RecordReader::new(path, self.generation);
         for processed in 0..=DEFAULT_TIMELINE_TAIL_REPLAY_LIMIT {
             let Some(record) = reader.next_record()? else {
                 break;
@@ -137,28 +138,32 @@ impl ReadIndex {
             if processed == DEFAULT_TIMELINE_TAIL_REPLAY_LIMIT {
                 return Ok(false);
             }
-            let event = record.item;
-            if self
-                .positions
-                .get(&event.id)
-                .is_some_and(|p| p.revision > record.revision)
-            {
-                continue;
-            }
-            let started_seq = event.started_seq.unwrap_or(event.seq);
-            if self
-                .positions
-                .get(&event.id)
-                .is_some_and(|previous| started_seq > previous.started_seq)
-            {
-                return Ok(false);
-            }
+            let (event, replay_placement) = match self.positions.get(&record.item.id) {
+                Some(previous) if previous.revision > record.revision => continue,
+                Some(previous) => {
+                    let location = locator::RecordLocation {
+                        offset: previous.offset,
+                        length: previous.length,
+                        revision: previous.revision,
+                    };
+                    let placement = previous.replay_placement.as_deref();
+                    let prior = prior_reader.read(
+                        &record.item.id,
+                        location.offset,
+                        location.length,
+                        location.revision,
+                        placement,
+                    )?;
+                    locator::ReplayPlacement::merge(location, placement, &prior, record.item)
+                }
+                None => (record.item, None),
+            };
             let position = Position {
                 offset: record.offset,
                 length: record.length,
                 revision: record.revision,
-                started_seq,
-                replay_placement: None,
+                started_seq: event.started_seq.unwrap_or(event.seq),
+                replay_placement,
                 tool: matches!(event.kind.as_str(), "toolCall" | "toolCallUpdate"),
                 composer: composer_position_from_event(&event),
             };
