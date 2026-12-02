@@ -15,9 +15,11 @@ export interface TerminalOtpDialogState {
   label?: string | null;
 }
 
-/** 多提示归一：事件缺失负载时按单条通用提示渲染（answers 数量必须与之一致）。 */
+/** 多提示归一：`undefined`（reconcile 兜底，提示不可知）按单条通用提示渲染；
+ *  `[]` 是合法的 0 提示轮（RFC 4256 InfoRequest），必须保持为空——伪造一个
+ *  输入框会让 answers 数量与后端 prompt_count 不符（F4-1，评审 round 4）。 */
 function normalizePrompts(prompts: TerminalAuthPromptVm[] | undefined): TerminalAuthPromptVm[] {
-  return prompts && prompts.length > 0 ? prompts : [{ text: '', echo: false }];
+  return prompts === undefined ? [{ text: '', echo: false }] : prompts;
 }
 
 /**
@@ -46,9 +48,11 @@ export function TerminalOtpDialog({
   // C-9（评审 round 1）：重置条件必须是提示的**内容指纹**，不是 `otp.prompts`
   // 引用。reconcile / 事件重放会用内容相同的重建数组驱动重渲染，引用一变
   // 旧实现就清空用户已输入的答案——用户在输入过程中被打断。
-  const promptSignature = prompts
-    .map((prompt) => `${prompt.echo ? '1' : '0'}|${prompt.text}`)
-    .join('\u0001');
+  // F4-4（评审 round 4）：用 JSON 编码而非分隔符拼接——`join('\u0001')`
+  // 不是单射（text 含分隔符/形如 `0|` 的片段时，一个提示与两个提示可产生
+  // 相同指纹，新一轮就不会复位 answers，提交数量与后端不符）。JSON 的转义
+  // 保证任意文本都可区分。
+  const promptSignature = JSON.stringify(prompts.map((prompt) => [prompt.echo ? 1 : 0, prompt.text]));
 
   // sessionId 变化（新弹窗）或提示内容真正变化（新一轮）时重置输入。
   useEffect(() => {

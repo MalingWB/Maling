@@ -134,10 +134,10 @@ describe('TerminalView subscribes before reading history (fix 09)', () => {
     delete h.history['sess-gap'];
   });
 
-  // C-12（评审 round 1）：快照在途期间的实时输出缓冲必须有上限。IPC 卡顿 /
-  // 后端繁忙时，高产会话（日志 tail、`yes`）会在窗口内无限堆积。超过上限
-  // 丢弃最旧的块，并在 join 时显式提示缺口（不静默假装连续）。
-  it('bounds the pending live buffer and surfaces the gap when it overflows (C-12)', async () => {
+  // C-12（评审 round 1）+ F4-3（评审 round 4）：快照在途期间的实时输出缓冲
+  // 必须有上限，且按**字节**计量（单块可达 32 KiB 原文 → ~43 KiB base64，
+  // 条数上限会放大到百 MB 级）。超限丢弃最旧，join 时提示真实缺口。
+  it('bounds the pending live buffer by bytes and surfaces a real gap (C-12/F4-3)', async () => {
     h.history['sess-bound'] = { base64: btoa('SNAP'), base: 0, end: 4, trimmed: false };
     h.hold.history = true;
     h.hold.release = null;
@@ -149,16 +149,24 @@ describe('TerminalView subscribes before reading history (fix 09)', () => {
     const term = h.terms[0];
     expect(term).toBeDefined();
 
-    // 600 chunks > the 512-chunk cap, all emitted while the snapshot hangs.
+    // 30 × ~400 KB base64 (300 KB plain) = ~12 MB, well past the 4 MB cap;
+    // a small TAIL block last proves the newest chunk survives the overflow.
+    const big = btoa('A'.repeat(300_000));
     await act(async () => {
-      for (let index = 0; index < 600; index += 1) {
+      for (let index = 0; index < 30; index += 1) {
         h.emit({
           event: 'output',
           sessionId: 'sess-bound',
-          base64: btoa(`#${index}`),
-          endOffset: 4 + index + 1,
+          base64: big,
+          endOffset: 4 + (index + 1) * 1_000,
         });
       }
+      h.emit({
+        event: 'output',
+        sessionId: 'sess-bound',
+        base64: btoa('TAIL'),
+        endOffset: 4 + 31 * 1_000,
+      });
     });
 
     await act(async () => {
@@ -172,11 +180,55 @@ describe('TerminalView subscribes before reading history (fix 09)', () => {
     expect(joined).toContain('SNAP');
     expect(joined).toContain('output gap while loading history');
     // The newest chunk still lands (only the oldest overflow is dropped).
-    expect(joined).toContain('#599');
+    expect(joined.endsWith('TAIL')).toBe(true);
 
     await act(async () => root.unmount());
     h.hold.history = false;
     h.hold.release = null;
     delete h.history['sess-bound'];
+  });
+
+  // F4-2（评审 round 4）：缺口提示只在**快照未覆盖**被丢弃区间时出现。
+  // 快照的 end 已经很大时，丢弃最旧块是无害的——无条件提示会误报缺内容。
+  it('does not report a gap when the snapshot already covers the dropped chunks (F4-2)', async () => {
+    // Snapshot end far beyond every emitted cursor: the dropped prefix is
+    // fully covered by the replay.
+    h.history['sess-covered'] = { base64: btoa('SNAP'), base: 0, end: 10_000_000, trimmed: false };
+    h.hold.history = true;
+    h.hold.release = null;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root: Root = createRoot(host);
+    await act(async () => root.render(<TerminalView sessionId="sess-covered" />));
+    const term = h.terms[0];
+
+    const big = btoa('A'.repeat(300_000));
+    await act(async () => {
+      for (let index = 0; index < 30; index += 1) {
+        h.emit({
+          event: 'output',
+          sessionId: 'sess-covered',
+          base64: big,
+          endOffset: 4 + (index + 1) * 1_000,
+        });
+      }
+    });
+
+    await act(async () => {
+      h.hold.release?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const joined = term.writes.join('');
+    expect(joined).toContain('SNAP');
+    expect(joined).not.toContain('output gap while loading history');
+
+    await act(async () => root.unmount());
+    h.hold.history = false;
+    h.hold.release = null;
+    delete h.history['sess-covered'];
   });
 });

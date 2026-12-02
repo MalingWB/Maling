@@ -363,6 +363,14 @@ fn ensure_jump_not_referenced(
     Err(ServerConnectionCommandError::JumpReferenced { referents })
 }
 
+/// C4-7（评审 round 4）：the id is `conn-` + a UUIDv4 (122 random bits, see
+/// `generate_uuid`), NOT a monotonic counter (`conn-1`, `conn-2`, ...). The
+/// collision loop only guards against live collisions; uniqueness across
+/// DELETED ids relies on the UUID's randomness. P3-6's "orphan credential is
+/// unreachable" claim depends on this: if this ever becomes a reused
+/// counter, a new connection could inherit a deleted one's orphan secret —
+/// implement the pending-delete journal (see `delete_server_connection`)
+/// before making ids reusable.
 fn next_server_connection_id(store: &ServerConnectionStore) -> String {
     loop {
         let candidate = format!("{SERVER_CONNECTION_ID_PREFIX}{}", generate_uuid());
@@ -596,9 +604,10 @@ impl App {
     ) -> Result<ServerConnection> {
         validate_connection_input(&input)?;
         // 【P3-10】Serialized load-modify-save: the id is derived from the
-        // current store (`next_server_connection_id`), so two concurrent
-        // creates could otherwise pick the same `conn-N` and the second save
-        // would silently overwrite the first. Same file lock as bind/unbind.
+        // current store (`next_server_connection_id`, a UUIDv4 — see C4-7
+        // below), so two concurrent creates could otherwise read the same
+        // snapshot and the second save would silently overwrite the first.
+        // Same file lock as bind/unbind.
         let path = self.paths.server_connections_file();
         crate::storage::with_file_lock(&path, || self.create_server_connection_locked(input))
     }
@@ -769,21 +778,40 @@ impl App {
         })?;
         // 【P3-6】The config removal is authoritative: the connection is gone.
         // A keyring delete failure leaves an ORPHAN secret (nothing references
-        // it, ids are monotonic and never reused, so it can never be served to
-        // another connection) — best-effort cleanup with a diagnosable warning,
-        // NOT an error return. Returning Err here was the review finding: the
-        // caller believed the delete failed, retried, and got NotFound with no
-        // way to learn that the connection was already removed and only the
-        // keyring entry had leaked. Enumerating the keyring to sweep orphans is
-        // not portable (no enumeration API on all backends), so the warning is
-        // the supported diagnostic path.
-        if let Err(error) = self.credential_store.delete_secret(id) {
-            tracing::warn!(
-                target: "gold_band::app::server_connections",
-                connection_id = id,
-                error = %error,
-                "server connection removed from config but its keyring credential could not be deleted; the orphan entry is unreachable (connection ids are never reused)"
-            );
+        // it, and ids are `conn-<UUIDv4>` — 122 random bits, so a future
+        // connection practically never reuses it, see
+        // `next_server_connection_id`) — best-effort cleanup with a
+        // diagnosable warning, NOT an error return. Returning Err here was the
+        // review finding: the caller believed the delete failed, retried, and
+        // got NotFound with no way to learn that the connection was already
+        // removed and only the keyring entry had leaked. Enumerating the
+        // keyring to sweep orphans is not portable (no enumeration API on all
+        // backends), so the warning is the supported diagnostic path.
+        //
+        // C4-4（评审 round 4）：transient keyring failures (locked keychain,
+        // Secret Service not unlocked, daemon hiccup) are the common cause —
+        // retry once before falling back to the warning. A persistently
+        // failing delete still leaves an orphan only a manual keychain visit
+        // can clear (a durable pending-delete journal is the follow-up).
+        if let Err(first_error) = self.credential_store.delete_secret(id) {
+            match self.credential_store.delete_secret(id) {
+                Ok(()) => {
+                    tracing::info!(
+                        target: "gold_band::app::server_connections",
+                        connection_id = id,
+                        "keyring credential delete succeeded on retry after: {first_error}"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "gold_band::app::server_connections",
+                        connection_id = id,
+                        error = %error,
+                        first_error = %first_error,
+                        "server connection removed from config but its keyring credential could not be deleted; the orphan entry is unreachable (connection ids are never reused) and needs manual keychain cleanup"
+                    );
+                }
+            }
         }
         Ok(store)
     }
@@ -817,6 +845,13 @@ impl App {
     /// Records a connection attempt as the most recent history entry. Called by
     /// the session layer when a terminal session is opened. De-duplicated by
     /// `connection_ref` (when present) or by host+username+env.
+    ///
+    /// C4-6（评审 round 4）：the load-modify-save runs under the recent store's
+    /// file lock. Two writers race here in practice — the MCP worker thread
+    /// (after settle) and the manual-open worker thread — and an unlocked
+    /// read-modify-write lets one entry silently overwrite the other's
+    /// (whole-`Vec` rewrite), the same bug class as P3-10 on the connections
+    /// store.
     pub fn record_recent_connection(
         &self,
         connection_ref: Option<&str>,
@@ -824,27 +859,30 @@ impl App {
         username: &str,
         env: ConnectionEnvironment,
     ) -> Result<()> {
-        let mut store = self.load_recent_connection_store()?;
-        store.recent.retain(
-            |recent| match (recent.connection_ref.as_deref(), connection_ref) {
-                (Some(existing), Some(current)) => existing != current,
-                _ => !(recent.host == host && recent.username == username && recent.env == env),
-            },
-        );
-        store.recent.insert(
-            0,
-            RecentConnection {
-                connection_ref: connection_ref.map(str::to_string),
-                host: host.to_string(),
-                username: username.to_string(),
-                env,
-                last_connected_at: now_rfc3339_like(),
-            },
-        );
-        if store.recent.len() > RECENT_CONNECTION_LIMIT {
-            store.recent.truncate(RECENT_CONNECTION_LIMIT);
-        }
-        self.save_recent_connection_store(&store)
+        let path = self.paths.recent_connections_file();
+        crate::storage::with_file_lock(&path, || {
+            let mut store = self.load_recent_connection_store()?;
+            store.recent.retain(
+                |recent| match (recent.connection_ref.as_deref(), connection_ref) {
+                    (Some(existing), Some(current)) => existing != current,
+                    _ => !(recent.host == host && recent.username == username && recent.env == env),
+                },
+            );
+            store.recent.insert(
+                0,
+                RecentConnection {
+                    connection_ref: connection_ref.map(str::to_string),
+                    host: host.to_string(),
+                    username: username.to_string(),
+                    env,
+                    last_connected_at: now_rfc3339_like(),
+                },
+            );
+            if store.recent.len() > RECENT_CONNECTION_LIMIT {
+                store.recent.truncate(RECENT_CONNECTION_LIMIT);
+            }
+            self.save_recent_connection_store(&store)
+        })
     }
 
     fn load_server_connection_store(&self) -> Result<ServerConnectionStore> {
@@ -1587,10 +1625,16 @@ mod tests {
     fn concurrent_creates_do_not_collide_on_the_same_id() {
         let (app, _temp) = connection_app();
         let app = Arc::new(app);
+        // C4-1：a Barrier makes all writers enter together — plain spawns tend
+        // to run one after another, which hides the race (and, before the lock
+        // key fix, hid that the first create sits on a different lock key).
+        let barrier = Arc::new(std::sync::Barrier::new(8));
         let handles: Vec<_> = (0..8)
             .map(|index| {
                 let app = Arc::clone(&app);
+                let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
+                    barrier.wait();
                     app.create_server_connection(input(&format!("svc-{index}"), "10.0.0.20"))
                 })
             })

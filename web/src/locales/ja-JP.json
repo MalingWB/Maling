@@ -3641,7 +3641,9 @@
       "empty": "最近の接続はありません",
       "reconnect": "再接続",
       "notReconnectable": "接続は削除済みです",
-      "reconnectOpened": "新しいセッションを開きました"
+      "reconnectOpened": "新しいセッションを開きました",
+      "reconnectBusy": "別の再接続が進行中です",
+      "dismissNotice": "通知を閉じる"
     },
     "reference": {
       "groupLabel": "接続参照",

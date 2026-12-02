@@ -12,6 +12,10 @@ import '@/i18n';
 import { ConversationOtpCard } from '@/components/terminal/ConversationOtpCard';
 import type { TerminalOtpRequest } from '@/lib/terminal-otp-bus';
 
+// F4-8（评审 round 4）：缺这个标志时 act() 的批处理/刷新契约不生效，
+// stderr 会刷 "not configured to support act(...)"，断言虽能过但属隐患。
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
 function mountCard(request: TerminalOtpRequest, handlers: {
   onSubmit: (sessionId: string, answers: string[]) => Promise<void>;
   onDismiss: (sessionId: string) => void;
@@ -167,6 +171,18 @@ describe('ConversationOtpCard', () => {
     });
 
     expect(container.querySelector<HTMLInputElement>('input[type="password"]')!.value).toBe('keep-me');
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  // F4-1（评审 round 4）：合法的 0 提示轮保持在卡片里也是 0 个输入框
+  // （壳层会直接空答、不创建请求；这里是防御性断言）。
+  it('renders no input for a legitimate zero-prompt request (F4-1)', () => {
+    const { root, container } = mountCard(
+      { ...request, prompts: [] },
+      { onSubmit: vi.fn(), onDismiss: vi.fn() },
+    );
+    expect(container.querySelectorAll('input')).toHaveLength(0);
     act(() => root.unmount());
     container.remove();
   });

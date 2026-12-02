@@ -3641,7 +3641,9 @@
       "empty": "Sin conexiones recientes",
       "reconnect": "Reconectar",
       "notReconnectable": "Conexión eliminada",
-      "reconnectOpened": "Se abrió una nueva sesión"
+      "reconnectOpened": "Se abrió una nueva sesión",
+      "reconnectBusy": "Otra reconexión está en curso",
+      "dismissNotice": "Cerrar aviso"
     },
     "reference": {
       "groupLabel": "Referencias de conexión",

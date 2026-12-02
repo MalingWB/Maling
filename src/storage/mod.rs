@@ -1234,11 +1234,33 @@ fn storage_file_lock_for(path: &Utf8Path) -> Result<Arc<Mutex<()>>> {
         .clone())
 }
 
+/// C4-1（评审 round 4）：the lock key must NOT depend on whether the file
+/// exists yet. `canonicalize(file)` only succeeds once the file exists and
+/// resolves symlinked parents (`/tmp` → `/private/tmp`, `TempDir` → `/var`),
+/// so the same logical file had two keys around the create moment — two
+/// writers could enter "the same" lock concurrently (one on the pre-create
+/// key, one on the post-create key) and one whole-store overwrite was lost.
+/// Canonicalizing the PARENT (always present) + the file name keeps one key
+/// before and after creation, and still resolves symlinked directories.
 fn storage_file_lock_key(path: &Utf8Path) -> String {
-    let normalized = std::fs::canonicalize(path.as_std_path())
-        .ok()
-        .and_then(|path| Utf8PathBuf::from_path_buf(path).ok())
-        .unwrap_or_else(|| path.to_path_buf())
+    // C4-1（评审 round 4）：the lock key must NOT depend on whether the file
+    // exists yet. `canonicalize(file)` only succeeds once the file exists and
+    // resolves symlinked parents (`/tmp` → `/private/tmp`, `TempDir` →
+    // `/var`), so the same logical file had two keys around the create
+    // moment — two writers could enter "the same" lock concurrently (one on
+    // the pre-create key, one on the post-create key) and one whole-store
+    // overwrite was lost. Canonicalizing the PARENT (always present) + the
+    // file name keeps one key before and after creation, and still resolves
+    // symlinked directories.
+    let resolved = path
+        .parent()
+        .and_then(|parent| {
+            let canonical_parent = std::fs::canonicalize(parent.as_std_path()).ok()?;
+            let name = path.file_name()?;
+            Utf8Path::from_path(&canonical_parent.join(name)).map(Utf8Path::to_path_buf)
+        })
+        .unwrap_or_else(|| path.to_path_buf());
+    let normalized = resolved
         .to_string()
         .replace('\\', "/")
         .trim_start_matches("//?/")
@@ -1529,6 +1551,46 @@ mod tests {
             Utf8PathBuf::from_path_buf(std::env::temp_dir().join("gold-band-test-repo")).unwrap();
 
         assert!(is_under_system_temp(&repo_root));
+    }
+
+    /// C4-1（评审 round 4）：the lock key must be identical before and after
+    /// the file is created — otherwise two writers take "the same" lock under
+    /// two different keys and a whole-store overwrite is lost. Reproduces the
+    /// real defect: canonicalize(file) only works once the file exists.
+    #[test]
+    fn storage_file_lock_key_is_stable_across_file_creation() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = Utf8PathBuf::from_path_buf(temp.path().join("locks.json")).unwrap();
+
+        let before = storage_file_lock_key(&path);
+        std::fs::write(path.as_std_path(), b"{}").unwrap();
+        let after = storage_file_lock_key(&path);
+
+        assert_eq!(
+            before, after,
+            "the lock key must not change when the file appears"
+        );
+    }
+
+    /// C4-1: symlinked parent directories resolve to one key in both states
+    /// (macOS `/var` → `/private/var` is the common TempDir case).
+    #[test]
+    fn storage_file_lock_key_resolves_symlinked_parents_both_states() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().join("nested");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.join("locks.json")).unwrap();
+
+        let before = storage_file_lock_key(&path);
+        std::fs::write(path.as_std_path(), b"{}").unwrap();
+        let after = storage_file_lock_key(&path);
+
+        assert_eq!(before, after);
+        // The canonical parent is what makes /var and /private/var agree.
+        assert!(
+            !before.contains("/var/") || before.contains("/private/var/"),
+            "the key resolves the symlinked parent: {before}"
+        );
     }
 
     #[test]

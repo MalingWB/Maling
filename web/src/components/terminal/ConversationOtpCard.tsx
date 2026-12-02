@@ -5,11 +5,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import type { TerminalOtpRequest } from '@/lib/terminal-otp-bus';
 
-/** 多提示归一：请求缺失负载（reconcile 兜底恢复）时按单条通用密码提示渲染。 */
+/** 多提示归一：`undefined`（reconcile 兜底，提示不可知）按单条通用提示渲染；
+ *  `[]` 是合法的 0 提示轮（RFC 4256 InfoRequest），保持为空——伪造输入框会让
+ *  answers 数量与后端 prompt_count 不符（F4-1，评审 round 4）。 */
 function normalizePrompts(request: TerminalOtpRequest) {
-  return request.prompts && request.prompts.length > 0
-    ? request.prompts
-    : [{ text: '', echo: false }];
+  return request.prompts === undefined ? [{ text: '', echo: false }] : request.prompts;
 }
 
 /**
@@ -38,9 +38,11 @@ export function ConversationOtpCard({
   // 更新成新一轮（提示数量变化）时，answers 仍是上一轮的长度，提交时后端
   // 数量校验失败，且多出的输入框为空、少掉的答案无法表达。
   // 用内容指纹而非引用：reconcile 重建相同内容的数组不应清空用户输入。
-  const promptSignature = prompts
-    .map((prompt) => `${prompt.echo ? '1' : '0'}|${prompt.text}`)
-    .join('\u0001');
+  // F4-4（评审 round 4）：用 JSON 编码而非分隔符拼接——`join('\u0001')`
+  // 不是单射（text 含分隔符/形如 `0|` 的片段时，一个提示与两个提示可产生
+  // 相同指纹，新一轮就不会复位 answers，提交数量与后端不符）。JSON 的转义
+  // 保证任意文本都可区分。
+  const promptSignature = JSON.stringify(prompts.map((prompt) => [prompt.echo ? 1 : 0, prompt.text]));
 
   useEffect(() => {
     setAnswers(prompts.map(() => ''));

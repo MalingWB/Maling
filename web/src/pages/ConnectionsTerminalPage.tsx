@@ -457,7 +457,7 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
           </section>
         ) : null}
 
-        <section className="mt-6 w-full min-w-0">
+        <section data-testid="recent-connections" className="mt-6 w-full min-w-0">
           <div className="flex items-center justify-between border-b border-border/60 pb-2">
             <h2 className="text-sm font-medium text-foreground">{t('connections.recent.title')}</h2>
           </div>
@@ -467,16 +467,23 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
           {reconnectError ? (
             <div data-testid="reconnect-error" className="mt-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
               <span className="min-w-0 flex-1">{reconnectError}</span>
-              <button type="button" onClick={() => setReconnectError(null)} aria-label={t('connections.dialog.dismissError')} className="shrink-0 rounded p-0.5 hover:bg-destructive/10">
+              <button type="button" onClick={() => setReconnectError(null)} aria-label={t('connections.dialog.dismissError')} data-testid="reconnect-error-dismiss" className="shrink-0 rounded p-0.5 hover:bg-destructive/10">
                 <X className="size-3.5" />
               </button>
             </div>
           ) : null}
-          {/* C-8：重连成功的可见反馈（页面不切换，没有提示用户无法判断点击生效）。 */}
+          {/* C-8：重连成功的可见反馈（页面不切换，没有提示用户无法判断点击生效）。
+              F4-6（评审 round 4）：role=status + aria-live 让屏幕阅读器播报；
+              关闭按钮用专用文案，不再复用「关闭错误」。 */}
           {reconnectNotice ? (
-            <div data-testid="reconnect-notice" className="mt-3 flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-400">
+            <div
+              data-testid="reconnect-notice"
+              role="status"
+              aria-live="polite"
+              className="mt-3 flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-400"
+            >
               <span className="min-w-0 flex-1">{reconnectNotice}</span>
-              <button type="button" onClick={() => setReconnectNotice(null)} aria-label={t('connections.dialog.dismissError')} className="shrink-0 rounded p-0.5 hover:bg-emerald-500/10">
+              <button type="button" onClick={() => setReconnectNotice(null)} aria-label={t('connections.recent.dismissNotice')} data-testid="reconnect-notice-dismiss" className="shrink-0 rounded p-0.5 hover:bg-emerald-500/10">
                 <X className="size-3.5" />
               </button>
             </div>
@@ -505,7 +512,14 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
                         className="h-6 gap-1 px-2 text-xs"
                         // C-8：单飞是全局的——任何重连在途时所有条目都禁用，
                         // 与 `reconnectRecent` 的早退保持同一语义。
+                        // F4-7（评审 round 4）：被阻塞的条目用 aria-label 说明
+                        // 原因（不用原生 title——项目契约禁止 Button 透传 title）。
                         disabled={reconnectingRef !== null}
+                        aria-label={
+                          reconnectingRef !== null && reconnectingRef !== entry.connectionRef
+                            ? t('connections.recent.reconnectBusy')
+                            : t('connections.recent.reconnect')
+                        }
                         data-testid="reconnect-button"
                         onClick={() => void reconnectRecent(entry)}
                       >
@@ -513,7 +527,7 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
                         {t('connections.recent.reconnect')}
                       </Button>
                     ) : (
-                      <span className="text-xs text-muted-foreground">{t('connections.recent.notReconnectable')}</span>
+                      <span data-testid="reconnect-not-reconnectable" className="text-xs text-muted-foreground">{t('connections.recent.notReconnectable')}</span>
                     )}
                   </div>
                 </div>

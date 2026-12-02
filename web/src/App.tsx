@@ -1199,6 +1199,14 @@ export function App() {
   // 写入口令请求桥——会话驱动的连接由 ACPChatDialog 在 composer 上方渲染输入卡片，
   // 手动连接（或发起对话不在屏幕上）由壳层弹窗兜底。事件只做加速器；webview
   // 重载 / 错过事件时用会话状态 reconcile 恢复（AwaitingAuth 是持续状态）。
+  //
+  // F4-1（评审 round 4）：零提示轮（RFC 4256 InfoRequest，`prompts: []`）必须
+  // 由前端立即回空数组放行，绝不渲染输入框。此前壳层无条件 upsert，弹窗把
+  // `[]` 归一成一个伪造的通用提示 → 用户被迫输入 → answers.len()=1 与后端
+  // prompt_count=0 不符 → AuthFailed 一次性终结整个 connect flow；若无人
+  // 应答则干等 120s 超时。per-session 守卫避免与 TerminalPanel 的自动空答
+  // 重复提交（后端 auth_tx 一次性消费，重复调用会报 Io 噪音）。
+  const otpAutoAnswerRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -1216,6 +1224,17 @@ export function App() {
         // {message} 与 prompts 缺失在此处归一——壳层此前无条件访问
         // event.prompts.map，旧负载/契约违反会抛 TypeError 使口令弹窗不出现。
         const normalized = normalizeAuthPromptEvent(event);
+        if (normalized.prompts.length === 0) {
+          // 合法的 0 提示信息轮：立即空答放行，且清掉可能残留的旧请求。
+          if (!otpAutoAnswerRef.current.has(event.sessionId)) {
+            otpAutoAnswerRef.current.add(event.sessionId);
+            void provideTerminalAuth(event.sessionId, []).finally(() => {
+              otpAutoAnswerRef.current.delete(event.sessionId);
+            });
+          }
+          resolveTerminalOtpRequest(event.sessionId);
+          return;
+        }
         upsertTerminalOtpRequest({
           sessionId: event.sessionId,
           // 修复11前端：多提示按序拼接为首条提示文本；桥按单提示简化展示，

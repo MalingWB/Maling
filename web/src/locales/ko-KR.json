@@ -3641,7 +3641,9 @@
       "empty": "최근 연결 없음",
       "reconnect": "다시 연결",
       "notReconnectable": "연결이 삭제됨",
-      "reconnectOpened": "새 세션이 열렸습니다"
+      "reconnectOpened": "새 세션이 열렸습니다",
+      "reconnectBusy": "다른 재연결이 진행 중입니다",
+      "dismissNotice": "알림 닫기"
     },
     "reference": {
       "groupLabel": "연결 참조",

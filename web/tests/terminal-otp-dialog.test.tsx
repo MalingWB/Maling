@@ -3,7 +3,7 @@
 // 事件重放 / reconcile 会用内容相同的新数组驱动重渲染——引用变化不算新轮次，
 // 不能清空用户已输入的答案。旧实现的 useEffect 依赖 `otp.prompts` 引用，
 // 一次重建就把输入抹掉（用户输入过程被打断）。
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 
@@ -20,6 +20,12 @@ beforeEach(() => {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
+});
+
+// F4-8：Radix Dialog 会 portal 到 body 并挂监听，不 unmount 会跨用例泄漏。
+afterEach(() => {
+  act(() => root.unmount());
+  document.body.replaceChildren();
 });
 
 const renderDialog = async (otp: TerminalOtpDialogState) => {
@@ -76,5 +82,12 @@ describe('TerminalOtpDialog answer reset (C-9)', () => {
 
     await renderDialog({ ...base, sessionId: 'sess-other' });
     expect(answerInput().value).toBe('');
+  });
+
+  // F4-1（评审 round 4）：合法的 0 提示轮（RFC 4256 InfoRequest）绝不能伪造
+  // 输入框——否则用户提交 1 个答案，与后端 prompt_count=0 不符 → AuthFailed。
+  it('renders no input for a legitimate zero-prompt round (F4-1)', async () => {
+    await renderDialog({ ...base, prompts: [] });
+    expect(document.querySelectorAll('[data-terminal-otp-dialog="true"] input')).toHaveLength(0);
   });
 });

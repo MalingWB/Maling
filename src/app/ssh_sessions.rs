@@ -1493,6 +1493,10 @@ mod tests {
 
     // ---- in-process SSH server end-to-end ----------------------------------
 
+    /// T4-4（评审 round 4）：此前缺少 `#[test]` 属性，这个唯一覆盖"直连
+    /// （非跳板）建立 shell + 输出流 + 输入回显 + close 归零"的端到端用例
+    /// 一直是死代码（编译器报 never used）。
+    #[test]
     fn opens_remote_session_and_streams_shell_output() {
         // An in-process SSH server that accepts a password and echoes back the
         // client's input on a bound loopback channel. It runs on its own OS

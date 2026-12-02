@@ -8,6 +8,10 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 
+// F4-9（评审 round 4）：真的接线 i18n，证明所有断言都走结构化锚点——若仍有
+// 测试依赖 `t()` 回显 key，这里会立刻碎。setup-i18n.ts 提供资源。
+import '@/i18n';
+
 const h = vi.hoisted(() => {
   const state: {
     connections: Record<string, unknown>[];
@@ -91,17 +95,17 @@ const render = async () => {
   await act(async () => { await Promise.resolve(); });
 };
 
-const recentRows = () => {
-  const title = Array.from(host.querySelectorAll('h2')).find((el) => el.textContent?.includes('connections.recent.title'));
-  const section = title?.closest('section');
-  return section ? Array.from(section.querySelectorAll('.divide-y > div')) : [];
-};
+// F4-9（评审 round 4）：行/按钮全部用 data-testid 结构化定位，不再依赖
+// i18n key 回显文本——该文件未 import '@/i18n' 时 t() 回显 key，一旦接线
+// 修复（真实文案）所有文本匹配都会碎裂。
+const recentRows = () =>
+  Array.from(host.querySelectorAll('[data-testid="recent-connections"] .divide-y > div'));
 
 const reconnectControl = (row: Element) =>
-  Array.from(row.querySelectorAll('button, span')).find((el) => el.textContent?.includes('connections.recent.reconnect'));
+  row.querySelector('[data-testid="reconnect-button"]');
 
 const notReconnectableControl = (row: Element) =>
-  Array.from(row.querySelectorAll('button, span')).find((el) => el.textContent?.includes('connections.recent.notReconnectable'));
+  row.querySelector('[data-testid="reconnect-not-reconnectable"]');
 
 describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
   it('opens a new session of the same connection when a reconnectable entry is clicked', async () => {
@@ -181,8 +185,7 @@ describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
     expect(errorBanner).not.toBeNull();
 
     // 手动关闭后消失
-    const dismiss = Array.from(host.querySelectorAll('button'))
-      .find((button) => button.getAttribute('aria-label') === 'connections.dialog.dismissError');
+    const dismiss = host.querySelector('[data-testid="reconnect-error-dismiss"]') as HTMLElement | null;
     expect(dismiss).toBeDefined();
     await act(async () => { dismiss!.click(); });
     await act(async () => { await Promise.resolve(); });

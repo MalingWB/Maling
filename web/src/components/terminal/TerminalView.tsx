@@ -95,11 +95,17 @@ export function TerminalView({
     let pendingLive: Array<{ base64: string; end: number }> = [];
     // C-12（评审 round 1）：快照在途期间的实时输出缓冲必须有上限。后端快照
     // 通常毫秒级返回，但 IPC 卡顿 / 后端繁忙时可拉长；长期运行的高产会话
-    // （如 `yes`、日志 tail）会在窗口内无限堆积 base64 字符串。超限时丢弃
-    // 最旧的块（保留最新），并在 join 时若确有丢弃就显式提示缺口——不静默
-    // 假装连续。上限按条数计（每块 ≤ READ_BUF_SIZE 量级），512 条≈数 MiB。
-    const MAX_PENDING_LIVE_CHUNKS = 512;
+    // （如 `yes`、日志 tail）会在窗口内无限堆积 base64 字符串。
+    // F4-3（评审 round 4）：按**字节**计量而不是条数——单块最多 32 KiB
+    // （后端 READ_BUF_SIZE），base64 膨胀 4/3 后每块约 42.7 KiB，512 条看似
+    // 有限实则约 22 MiB/视图，而面板同时挂载全部会话（上限 8）→ 最坏约
+    // 175 MiB。4 MiB 上限约等于 100 块，量级明确且与视图数无关地有界。
+    const MAX_PENDING_LIVE_BYTES = 4 * 1024 * 1024;
+    let pendingLiveBytes = 0;
     let pendingLiveDropped = false;
+    // F4-2：last dropped chunk's end — the gap prompt is only correct when the
+    // snapshot did NOT already cover the dropped range.
+    let lastDroppedEnd = 0;
 
     // FIX 10: the pty byte stream is split at arbitrary byte boundaries, so a
     // multi-byte UTF-8 character (CJK, emoji) can straddle a chunk boundary.
@@ -116,12 +122,13 @@ export function TerminalView({
     };
 
     const drainPendingLive = () => {
-      // C-12: a dropped prefix means the buffered stream is no longer
-      // contiguous with the snapshot — say so instead of silently skipping.
-      if (pendingLiveDropped) {
+      // F4-2（评审 round 4）：只在实际存在快照未覆盖的缺口时提示。被丢弃的是
+      // 最旧的块（end 最小），快照的 `end` 常常已经覆盖它们——此时丢弃无害，
+      // 无条件打印缺口就是假阳性（把完整回放误报成缺内容）。
+      if (pendingLiveDropped && writtenTo < lastDroppedEnd) {
         term.write('\x1b[90m[output gap while loading history]\x1b[0m\r\n');
-        pendingLiveDropped = false;
       }
+      pendingLiveDropped = false;
       // Flush buffered live chunks in arrival order, skipping the part the
       // snapshot already replayed.
       for (const pending of pendingLive) {
@@ -130,6 +137,7 @@ export function TerminalView({
         writtenTo = Math.max(writtenTo, pending.end);
       }
       pendingLive = [];
+      pendingLiveBytes = 0;
     };
 
     // Guard against the async-subscription race: in dev React.StrictMode mounts
@@ -155,12 +163,16 @@ export function TerminalView({
         if (!joined) {
           // Snapshot still in flight: buffer with its absolute cursor, flush
           // after the join (same-cursor duplicates are dropped there).
-          // C-12: bounded — drop the oldest chunk past the cap and remember
-          // that a gap exists (surfaced in `drainPendingLive`).
+          // C-12/F4-3: bounded by BYTES — drop the oldest chunk past the cap
+          // and remember the dropped range's end (F4-2 decides whether it is
+          // a real gap once the snapshot cursor is known).
           pendingLive.push({ base64, end: endOffset });
-          while (pendingLive.length > MAX_PENDING_LIVE_CHUNKS) {
-            pendingLive.shift();
+          pendingLiveBytes += base64.length;
+          while (pendingLiveBytes > MAX_PENDING_LIVE_BYTES && pendingLive.length > 1) {
+            const dropped = pendingLive.shift()!;
+            pendingLiveBytes -= dropped.base64.length;
             pendingLiveDropped = true;
+            lastDroppedEnd = dropped.end;
           }
           return;
         }

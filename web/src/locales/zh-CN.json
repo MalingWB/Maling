@@ -3641,7 +3641,9 @@
       "empty": "暂无最近连接",
       "reconnect": "重连",
       "notReconnectable": "连接已删除",
-      "reconnectOpened": "已打开新会话"
+      "reconnectOpened": "已打开新会话",
+      "reconnectBusy": "另一重连正在进行，请稍候",
+      "dismissNotice": "关闭提示"
     },
     "reference": {
       "groupLabel": "连接参考",

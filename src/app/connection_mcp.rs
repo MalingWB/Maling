@@ -766,6 +766,10 @@ impl AppConnectionMcpRuntime {
             return Err(anyhow!("terminal.session-not-owned: {session_id}"));
         }
         // R3-1: no outer manager lock — direct `&self` calls.
+        // C4-5（评审 round 4）：`live_owned` 故意**不**过滤 `status == Closed`：
+        // 这里判的是「所有权」而不是「存活」——死会话仍允许开启方读取最终输出
+        // 与失败码（T03 post-mortem 契约）；存活判定只用于 `session_is_open`
+        // 与容量 sweep。三处语义不同是刻意的。
         let live_owned = self.manager.list().iter().any(|view| {
             view.session_id == session_id
                 && view
@@ -981,7 +985,15 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 Ok(fresh_view)
             }
             // Failed：把结构化失败码作为工具错误抛给 agent（如 terminal.auth-required）。
-            Err(failure_code) => Err(anyhow!("{failure_code}")),
+            Err(failure_code) => {
+                // C4-5（评审 round 4）：a FAILED open is exactly the residue the
+                // capacity sweep exists to collect — the registry entry was
+                // inserted before the settle and nothing else would ever evict
+                // it (the sweep otherwise only runs after a SUCCESSFUL open, so
+                // a run that keeps failing never triggers collection).
+                self.evict_ended_opened_sessions();
+                Err(anyhow!("{failure_code}"))
+            }
         }
     }
 

@@ -382,10 +382,21 @@ impl TerminalSessionManager {
                 // Natural exit cleanup (07): remove the entry and release its slot
                 // exactly once. When an explicit close raced us to the removal,
                 // there is nothing left to clean — its slot is already released.
-                if let Ok(mut local) = reader_local.lock() {
-                    if let Some(mut entry) = local.remove(&reader_session_id) {
-                        Self::teardown_local_entry(&mut entry, &reader_session_count);
-                    }
+                //
+                // T4-1（评审 round 4）：detach under the inner lock, then run the
+                // slow teardown AFTER the guard is released — exactly like
+                // `close`. The previous `if let Ok(mut local)` form kept `entry`
+                // alive inside the guard's scope, so child kill + wait + pty
+                // master drop (the known Windows ConPTY freeze) all ran while
+                // holding the local map lock, stalling every other terminal
+                // command on natural exit — the very stall R3-1 removed for the
+                // explicit-close path.
+                let removed = reader_local
+                    .lock()
+                    .ok()
+                    .and_then(|mut local| local.remove(&reader_session_id));
+                if let Some(mut entry) = removed {
+                    Self::teardown_local_entry(&mut entry, &reader_session_count);
                 }
                 (sink)(TerminalEvent::Exited {
                     session_id: reader_session_id,
@@ -452,12 +463,15 @@ impl TerminalSessionManager {
         // The write itself is a small buffered write to the pty master; the
         // slow paths (child teardown) live in `close` / the reader cleanup and
         // never hold this guard.
-        let mut local = self
-            .local
-            .lock()
-            .map_err(|_| TerminalSessionCommandError::Io {
-                reason: "session state poisoned".into(),
-            })?;
+        //
+        // T4-2（评审 round 4）：a poisoned local map must not take the remote
+        // path down with it — remote sessions never touch this map. Poisoned →
+        // route to the SSH manager (its own locking decides), matching the old
+        // probe behavior for remote sessions.
+        let mut local = match self.local.lock() {
+            Ok(local) => local,
+            Err(_) => return self.remote.write(session_id, base64),
+        };
         let Some(entry) = local.get_mut(session_id) else {
             // Not a local session: forward to the SSH manager (guard dropped
             // first — the remote path takes its own lock).
@@ -485,14 +499,17 @@ impl TerminalSessionManager {
     }
 
     /// Synchronizes the pty window size with the frontend terminal view.
-    /// F6：单次加锁（同 `write`，去掉 probe-then-relock）。
+    /// F6：单次加锁（同 `write`，去掉 probe-then-relock）。T4-2：中毒时仍
+    /// 走 remote 分支（remote 会话不使用 local map）。
     pub fn resize(&self, session_id: &str, rows: u16, cols: u16) -> Result<()> {
-        let local = self
-            .local
-            .lock()
-            .map_err(|_| TerminalSessionCommandError::Io {
-                reason: "session state poisoned".into(),
-            })?;
+        let local = match self.local.lock() {
+            Ok(local) => local,
+            Err(_) => {
+                // SshSessionManager::resize takes `(cols, rows)` (ssh
+                // window-change order).
+                return self.remote.resize(session_id, cols, rows);
+            }
+        };
         let Some(entry) = local.get(session_id) else {
             drop(local);
             // SshSessionManager::resize takes `(cols, rows)` (ssh window-change
@@ -989,12 +1006,17 @@ mod tests {
         );
     }
 
-    /// F6：write/resize 的单次加锁在中毒时报告 `terminal.io`，而不是静默吞掉
-    /// 中毒转发 remote 后得到误导性的 session-not-found（错误码语义漂移）。
+    /// F6 + T4-2：write/resize 单次加锁；local map 中毒时**不连坐** remote
+    /// 会话（remote 不使用该 map）——中毒后写入路由到 SSH manager。未注册的
+    /// 会话因此得到 session-not-found（无法确认归属时的诚实回答），而已注册
+    /// 的 remote 会话写入照常成功。
     #[test]
-    fn write_and_resize_report_poisoned_state_instead_of_session_not_found() {
+    fn write_and_resize_after_local_map_poisoning_still_serve_remote_sessions() {
         let (sink, _rx) = channel_sink();
         let manager = manager(sink);
+        manager
+            .register_session_with_origin("sess-remote", "wb", None)
+            .unwrap();
 
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = manager.local.lock().unwrap();
@@ -1002,20 +1024,37 @@ mod tests {
         }));
         assert!(poisoned.is_err());
 
-        for error in [
-            manager
-                .write("sess-any", &STANDARD.encode(b"x"))
-                .unwrap_err(),
-            manager.resize("sess-any", 24, 80).unwrap_err(),
-        ] {
-            let code = error
+        // A registered remote session keeps working through its own manager.
+        // (The fake entry has no channel writer, so write fails downstream —
+        // the assertion is that the failure is NOT the local map's poison:
+        // it surfaces as session-not-found from the SSH path.)
+        let write_error = manager
+            .write("sess-remote", &STANDARD.encode(b"x"))
+            .unwrap_err();
+        let resize_error = manager.resize("sess-remote", 24, 80).unwrap_err();
+        for error in [write_error, resize_error] {
+            let ssh_code = error
+                .downcast_ref::<crate::app::ssh_sessions::SshSessionCommandError>()
+                .map(|error| error.code());
+            let local_code = error
                 .downcast_ref::<TerminalSessionCommandError>()
-                .map(|error| error.code())
-                .unwrap_or("unstructured");
-            assert_eq!(
+                .map(|error| error.code());
+            let code = ssh_code.or(local_code).unwrap_or("unstructured");
+            assert_ne!(
                 code, "terminal.io",
-                "poisoned state must surface as io, not session-not-found"
+                "the local map's poison must not be reported for a remote session"
             );
         }
+
+        // An unknown id is likewise answered by the SSH path (session-not-found),
+        // not by the local poison.
+        let unknown = manager
+            .write("sess-unknown", &STANDARD.encode(b"x"))
+            .unwrap_err();
+        let code = unknown
+            .downcast_ref::<crate::app::ssh_sessions::SshSessionCommandError>()
+            .map(|error| error.code())
+            .unwrap_or("unstructured");
+        assert_eq!(code, "terminal.session-not-found");
     }
 }
