@@ -249,7 +249,8 @@ snapshot、Catalog 和图标由单一发布函数管理同一事务；恢复判�
 - `mcpCapabilities` 只控制声明的 MCP 能力；不得因 Agent 品牌推断远程 MCP。
 - `sessionCapabilities.resume` 与顶层 `loadSession` 决定恢复策略。
 - `configOptions` 继续承载模型、`thought_level` 与其他配置。
-- 分组目录验收覆盖诊断、工作流模型绑定、已有会话和实时更新。固定样例让两个代理商发布同名模型，中间插入一个空组。两条有效路由都应可选，空组不产生选项。切换与按需探测必须发送对应的原始 `value` 并核对回复。
+- 分组目录验收覆盖诊断、工作流模型绑定、已有会话和实时更新。固定样例让两个代理商发布同名模型，中间插入一个空组。两条有效路由都应可选，空组不产生选项。代理商显示名也相同时，单层和组合菜单分别以协议组 ID 区分可见分组、选中项和读屏名称。切换与按需探测必须发送对应的原始 `value` 并核对回复。
+- 发送前的模型切换收到不同的 `currentValue` 时，原子保存会话观察结果。只有当前 turn 仍拥有运行权且模型选择修订未变时，才把被拒绝的 override 改为 Agent 确认的模型，并恢复对应的 model-bound 配置。测试覆盖拒绝后不发送 prompt、恢复按模型记忆的配置，以及 RPC 期间重选同一值后仍保留新选择。
 - 2026-12-01 在 Windows 用 `dsh@0.2.1-rc.2` 的 ACP profile 验证。测试配置初始返回 3 个官方模型和 20 个自定义模型。切换至自定义模型后，Agent 回传的官方组选项变为 2 个。验收按当次响应比对选项与 `currentValue`。Direct 菜单重新打开后应勾选同一代理商的模型。
 - 2026-12-01 的跨 profile 回归中，原启动入口只列出 ACP 测试代理商。修复后，本机桌面端 `google-cpa` 的 9 个模型与 ACP 的 `sub2api` 的 20 个模型在同一会话列出，两组各选一个模型后均收到对应 `currentValue`。另用本地 HTTP 网关验证 ACP、桌面与 Web 三条路由，三次发送均命中所选代理商并以 `end_turn` 结束。本机真实代理商验收到列举与切换为止。
 - permission / elicitation、tool、thought、usage/context 继续进入通用 ACP 事件模型。

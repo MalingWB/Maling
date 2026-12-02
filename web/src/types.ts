@@ -649,6 +649,7 @@ export interface ManagedAgentVm {
 export interface AcpModeVm {
   id: string;
   name: string;
+  groupId?: string | null;
   groupName?: string | null;
   description?: string | null;
 }
@@ -656,6 +657,7 @@ export interface AcpModeVm {
 export interface AcpSelectConfigValueVm {
   value: string;
   name: string;
+  groupId?: string | null;
   groupName?: string | null;
   description?: string | null;
 }

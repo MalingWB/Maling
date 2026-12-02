@@ -2294,7 +2294,7 @@ fn session_metadata_lock(path: &Utf8Path) -> &Mutex<()> {
     &SESSION_METADATA_LOCKS[(hasher.finish() as usize) % SESSION_METADATA_LOCK_STRIPES]
 }
 
-fn lifecycle_header_from_value(value: &Value) -> AcpLifecycleHeader {
+pub(crate) fn lifecycle_header_from_value(value: &Value) -> AcpLifecycleHeader {
     let persisted_availability = value
         .get("availability")
         .cloned()
@@ -2871,6 +2871,7 @@ fn merge_session_lifecycle(current: Option<&Value>, incoming: &mut Value) {
         .is_some_and(|session_id| !session_id.trim().is_empty());
     for key in [
         "modelOverride",
+        crate::acp::session_config::ACP_MODEL_SELECTION_REVISION_KEY,
         "permissionModeOverride",
         "autoAccept",
         "configOptionOverrides",

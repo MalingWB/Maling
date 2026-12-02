@@ -191,6 +191,10 @@ Gold Band 契约保持不变：
 
 模型列表与切换结果来自当前会话。对 DSH 的修改在新连接时重读，在 Agent 管理中重新诊断可刷新列表。接入层只在进程内组合配置，沿用现有 ACP 诊断快照，不引入模型配置副本、目录选择器或网络模型发现请求。
 
+ACP 分组选项的组 ID 与名称分别保留在实时会话和 Agent 诊断投影中。不同组使用相同显示名时，选择器会同时显示组 ID，并让可见选中项与读屏名称使用同一组标识。保存和发送仍使用 Agent 宣告的选项值。
+
+发送前应用会话模型时，若 Agent 明确确认了另一个模型，本次发送以模型不可用结束，用户消息保留供重试。该请求对应的会话选择恢复为 Agent 确认的模型，并恢复该模型记住的配置。RPC 期间保存的新选择保持有效。
+
 ### Claude ACP 会话选项策略
 
 Claude 私有会话选项经 `_meta.claudeCode.options` 下发。是否下发只看 adapter 在 `initialize` 协商的 `agentCapabilities._meta.claudeCode` 对象，不按 provider ID、显示名或启动命令推断；`claude-acp` 与用户自建的 `my-claude` 等实例共用同一 claude-agent-acp 时一致生效，未声明该扩展的 adapter 不注入任何字段。

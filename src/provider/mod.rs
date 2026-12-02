@@ -290,6 +290,8 @@ pub struct AcpModeOption {
     pub id: String,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(rename = "groupId", skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     #[serde(rename = "groupName", skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
 }
@@ -300,6 +302,8 @@ pub struct AcpSelectConfigValue {
     pub value: String,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
 }
@@ -1359,6 +1363,7 @@ fn select_mode_options(option: &Value) -> Vec<AcpModeOption> {
             id: choice.value.to_owned(),
             name: choice.name.map(str::to_owned),
             description: choice.description.map(str::to_owned),
+            group_id: choice.group_id.map(str::to_owned),
             group_name: choice.group_name.map(str::to_owned),
         })
         .collect()
@@ -1392,6 +1397,7 @@ pub fn supported_modes_from_capabilities(capabilities: Option<&Value>) -> Vec<Ac
                     .filter(|value| !value.is_empty())
                     .map(str::to_string),
                 description: None,
+                group_id: None,
                 group_name: None,
             })
         })
@@ -1543,6 +1549,7 @@ pub fn select_config_options_from_capabilities(
                     value: choice.value.to_owned(),
                     name: choice.name.map(str::to_owned),
                     description: choice.description.map(str::to_owned),
+                    group_id: choice.group_id.map(str::to_owned),
                     group_name: choice.group_name.map(str::to_owned),
                 })
                 .collect::<Vec<_>>();
@@ -5603,6 +5610,14 @@ mod tests {
             ids
         );
         assert_eq!(values[1].description.as_deref(), Some("Proxy route"));
+        assert_eq!(
+            serde_json::to_value(&models[1]).unwrap()["groupId"],
+            "proxy"
+        );
+        assert_eq!(
+            serde_json::to_value(&values[1]).unwrap()["groupId"],
+            "proxy"
+        );
         assert_eq!(
             serde_json::to_value(&models[1]).unwrap()["groupName"],
             "Company proxy"

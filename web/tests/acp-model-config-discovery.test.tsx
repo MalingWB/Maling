@@ -66,6 +66,36 @@ it.each(['single', 'composite'])('selects the second provider’s same-name mode
   expect(onModel).toHaveBeenCalledWith('["proxy","shared"]');
 });
 
+it.each(['single', 'composite'])('distinguishes different providers with identical names in the %s menu', async (layout) => {
+  const selector = {
+    ...groupedModels,
+    options: groupedModels.options.map(group => ({
+      ...group,
+      name: 'Company',
+      options: group.options.map(({ value, name }) => ({ value, name })),
+    })),
+  };
+  const config = createAcpSessionConfigViewModel({ configOptions: [selector] });
+  await act(async () => root.render(<TooltipProvider><AcpModelThoughtSelects
+    models={config.availableModels} modelValue={selector.currentValue} onModelChange={onModel}
+    thoughtLevel={layout === 'composite' ? THOUGHT : null}
+  /></TooltipProvider>));
+  expect(host.querySelector('[data-acp-config-value]')?.textContent).toContain('Company (official) / Shared');
+  await toggleMenu();
+  if (layout === 'composite') {
+    const modelSection = menu()!.querySelector<HTMLElement>('[data-slot="dropdown-menu-sub-trigger"]')!;
+    await act(async () => modelSection.click());
+  }
+  const groupLabels = [...document.querySelectorAll('[data-slot="dropdown-menu-label"]')].map(label => label.textContent);
+  expect(groupLabels).toEqual(['Company (official)', 'Company (proxy)']);
+  const options = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+    .filter(item => item.textContent?.includes('Shared'));
+  expect(options.map(item => item.getAttribute('aria-label')))
+    .toEqual(['Company (official) / Shared', 'Company (proxy) / Shared']);
+  await act(async () => options[1].click());
+  expect(onModel).toHaveBeenCalledWith('["proxy","shared"]');
+});
+
 it('lives in the dropdown instead of the toolbar and only fetches on selection', async () => {
   await render('a');
   expect(host.textContent).not.toContain('获取模型配置');

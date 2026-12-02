@@ -9,6 +9,29 @@ import {
 import type { AcpSessionConfigVm, AgentRegistryVm } from "@/types";
 import groupedModels from "../../tests/fixtures/acp-grouped-models.json";
 
+it("preserves protocol group IDs in both live and Doctor catalogs", () => {
+  const configOption = {
+    ...groupedModels,
+    options: groupedModels.options.flatMap((group) => group.options.map((option) => ({
+      ...option,
+      groupId: group.group,
+      groupName: group.name,
+    }))),
+  };
+  const live = createAcpSessionConfigViewModel({ configOptions: [groupedModels] });
+  const doctor = createAcpSessionConfigViewModel(null, {
+    observedAt: "1Z",
+    models: configOption.options.map((option) => ({
+      ...option,
+      id: option.value,
+    })),
+    modes: [],
+    configOptions: [configOption],
+  });
+  expect(live.availableModels.map((model) => model.groupId)).toEqual(["official", "proxy"]);
+  expect(doctor.availableModels).toEqual(live.availableModels);
+});
+
 function baseConfig(): AcpSessionConfigVm {
   return {
     modelOverrideId: "gpt-5",

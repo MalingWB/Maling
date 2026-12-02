@@ -401,10 +401,11 @@ use crate::acp::permission::{
 use crate::acp::pipeline_diagnostics::{AcpPipelineDiagnostics, PipelineUpdateKind};
 use crate::acp::session_config::{
     ACP_SESSION_CONFIG_ROLLED_BACK_CODE, ExplicitSessionScalarPlan, ModelBoundCatalogs,
-    RolledBackSessionConfig, live_catalog_model_id, observe_session_model_bound_catalog,
-    option_listed_values, option_lists_value, plan_explicit_session_scalar,
-    reconcile_session_config_overrides, retarget_live_model_bound_catalog,
-    rolled_back_session_config_params, select_choices,
+    RolledBackSessionConfig, apply_session_snapshot_model_switch_with_authoring,
+    live_catalog_model_id, observe_session_model_bound_catalog, option_listed_values,
+    option_lists_value, plan_explicit_session_scalar, reconcile_session_config_overrides,
+    retarget_live_model_bound_catalog, rolled_back_session_config_params, select_choices,
+    session_model_override, session_model_selection_revision,
 };
 use crate::acp::timeline::{
     TimelineCompactionPolicy, TimelineStore, read_indexed_prompt_anchor_events,
@@ -2674,6 +2675,7 @@ struct AcpRuntime<'a> {
     config_catalog_observed_at: Option<String>,
     config_catalog_refresh_required_at: Option<String>,
     model_override: Option<String>,
+    model_selection_revision: u64,
     permission_mode_override: Option<String>,
     auto_accept: bool,
     config_option_overrides: BTreeMap<String, String>,
@@ -4584,7 +4586,13 @@ impl<'a> AcpRuntime<'a> {
         let prior_metadata = [paths.snapshot.as_path(), paths.session.as_path()]
             .into_iter()
             .find(|path| path.exists())
-            .and_then(|path| load_session_metadata(path, None).ok());
+            .and_then(|path| crate::acp::events::load_session_metadata_value(path, None).ok());
+        let model_selection_revision = prior_metadata
+            .as_ref()
+            .map(session_model_selection_revision)
+            .unwrap_or_default();
+        let prior_metadata: Option<AcpSessionMetadata> =
+            prior_metadata.and_then(|value| serde_json::from_value(value).ok());
         let prompt_retry = prior_metadata
             .as_ref()
             .and_then(|metadata| metadata.prompt_retry.clone());
@@ -4675,6 +4683,7 @@ impl<'a> AcpRuntime<'a> {
                 .as_ref()
                 .and_then(|metadata| metadata.config_catalog_refresh_required_at.clone()),
             model_override: None,
+            model_selection_revision,
             permission_mode_override: None,
             auto_accept: prior_metadata
                 .as_ref()
@@ -5001,7 +5010,7 @@ impl<'a> AcpRuntime<'a> {
                         &self.connection,
                     )?;
                     if catalog_updated {
-                        self.persist_session_catalog_observation()?;
+                        self.persist_session_catalog_observation(None)?;
                     }
                     if restore_method == SessionRestoreMethod::Resume {
                         self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
@@ -5382,7 +5391,10 @@ impl<'a> AcpRuntime<'a> {
         observed_catalog
     }
 
-    fn persist_session_catalog_observation(&self) -> Result<()> {
+    fn persist_session_catalog_observation(
+        &self,
+        rejected_model: Option<(&str, &str)>,
+    ) -> Result<()> {
         let path = if self.paths.snapshot.exists() {
             self.paths.snapshot.as_path()
         } else if self.paths.session.exists() {
@@ -5391,6 +5403,15 @@ impl<'a> AcpRuntime<'a> {
             return Ok(());
         };
         crate::acp::events::patch_session_metadata(path, |metadata| {
+            if let Some(owner) = self.lifecycle_owner.as_ref() {
+                let current = crate::acp::events::lifecycle_header_from_value(metadata);
+                if current.revision != owner.revision
+                    || current.turn_id.as_deref() != Some(owner.turn_id.as_str())
+                    || current.operation_id.as_deref() != Some(owner.operation_id.as_str())
+                {
+                    return Ok(());
+                }
+            }
             metadata["models"] = self.models.clone().unwrap_or(Value::Null);
             metadata["modes"] = self.modes.clone().unwrap_or(Value::Null);
             metadata["configOptions"] = self.config_options.clone().unwrap_or(Value::Null);
@@ -5401,15 +5422,27 @@ impl<'a> AcpRuntime<'a> {
                 .clone()
                 .map(Value::String)
                 .unwrap_or(Value::Null);
-            metadata["configCatalogRefreshRequiredAt"] = self
-                .config_catalog_refresh_required_at
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null);
-            metadata["configOptionOverrides"] =
-                serde_json::to_value(&self.config_option_overrides).unwrap_or_else(|_| json!({}));
-            metadata["modelBoundOverrides"] =
-                serde_json::to_value(&self.model_bound_overrides).unwrap_or_else(|_| json!({}));
+            if session_model_selection_revision(metadata) == self.model_selection_revision {
+                metadata["configCatalogRefreshRequiredAt"] = self
+                    .config_catalog_refresh_required_at
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                if let Some((requested, confirmed)) = rejected_model {
+                    if session_model_override(metadata) == Some(requested) {
+                        apply_session_snapshot_model_switch_with_authoring(
+                            metadata,
+                            Some(confirmed),
+                            Some(&self.authoring_model_bound_catalogs),
+                        );
+                    }
+                } else {
+                    metadata["configOptionOverrides"] =
+                        serde_json::to_value(&self.config_option_overrides)?;
+                    metadata["modelBoundOverrides"] =
+                        serde_json::to_value(&self.model_bound_overrides)?;
+                }
+            }
             Ok(())
         })?;
         Ok(())
@@ -5488,7 +5521,7 @@ impl<'a> AcpRuntime<'a> {
         for (config_id, value) in &pending {
             self.apply_generic_config_option(config_id, value, catalog_at_start.as_ref())?;
         }
-        let _ = self.persist_session_catalog_observation();
+        let _ = self.persist_session_catalog_observation(None);
         Ok(())
     }
 
@@ -5628,7 +5661,7 @@ impl<'a> AcpRuntime<'a> {
             .unwrap_or(&model);
         self.retarget_session_model_catalog(confirmed, returned_options.is_some());
         if confirmed != model {
-            self.persist_session_catalog_observation()?;
+            self.persist_session_catalog_observation(Some((&model, confirmed)))?;
             return Err(session_config_value_unavailable_error(
                 "model",
                 config_id,
@@ -11316,13 +11349,35 @@ mod tests {
 
     #[test]
     fn model_switch_keeps_the_model_actually_confirmed_by_the_agent() {
+        for (mode, expected_model, expected_effort) in [
+            ("model-config-wrong", "initial", "low"),
+            ("model-config-reselected", "target", "high"),
+        ] {
+            assert_model_switch_rejection(mode, expected_model, expected_effort);
+        }
+    }
+
+    fn assert_model_switch_rejection(mode: &str, expected_model: &str, expected_effort: &str) {
         let root = tempfile::tempdir().unwrap();
         let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
+        let attempt = cwd.join("attempt");
+        let snapshot = attempt.join("acp.snapshot.json");
+        crate::acp::events::patch_session_metadata(&snapshot, |metadata| {
+            metadata["sessionId"] = json!("fixture");
+            crate::acp::session_config::apply_session_snapshot_model_switch(
+                metadata,
+                Some("target"),
+            );
+            metadata["configOptionOverrides"] = json!({"effort": "high"});
+            metadata["modelBoundOverrides"] = json!({"initial": {"effort": "low"}});
+            Ok(())
+        })
+        .unwrap();
         let mut runtime = AcpRuntime::start_standalone(
             "catalog-fixture",
-            &doctor_fixture_config("model-config-wrong"),
+            &doctor_fixture_config(mode),
             cwd.clone(),
-            cwd.join("attempt"),
+            attempt,
             false,
             false,
             1_000_000,
@@ -11336,12 +11391,41 @@ mod tests {
             .unwrap();
         runtime.session_id = Some("fixture".into());
         runtime.capture_session_config(&session);
-        assert!(runtime.set_session_model("target").is_err());
+        runtime.model_override = Some("target".into());
+        let error = runtime
+            .apply_session_mode_options(None, Some("target"), &Default::default(), false)
+            .unwrap_err();
+        let error = error
+            .downcast_ref::<crate::runtime_error::RuntimeError>()
+            .unwrap();
+        assert_eq!(
+            error.info.code_str(),
+            super::ACP_SESSION_CONFIG_VALUE_UNAVAILABLE_CODE
+        );
         assert_eq!(
             super::live_catalog_model_id(runtime.config_options.as_ref()).as_deref(),
             Some("initial")
         );
+        let metadata = crate::acp::events::read_session_metadata_value(&snapshot, None).unwrap();
+        assert_eq!(metadata["configOptions"][0]["currentValue"], "initial");
+        assert_eq!(metadata["modelOverride"], expected_model, "{mode}");
+        assert_eq!(
+            metadata["configOptionOverrides"]["effort"], expected_effort,
+            "{mode}"
+        );
+        assert_eq!(
+            metadata["modelBoundOverrides"]["target"]["effort"], "high",
+            "{mode}"
+        );
+        assert_eq!(
+            super::session_model_selection_revision(&metadata),
+            2,
+            "{mode}"
+        );
         runtime.shutdown();
+        let methods = std::fs::read_to_string(cwd.join("fixture-methods")).unwrap();
+        assert!(methods.contains("session/set_config_option"));
+        assert!(!methods.contains("session/prompt"));
     }
 
     #[test]
@@ -11641,9 +11725,22 @@ mod tests {
                 if stall_method == "model-config-omit" {
                     json!({"result": {}})
                 } else {
+                    if stall_method == "model-config-reselected" {
+                        crate::acp::events::patch_session_metadata(
+                            camino::Utf8Path::new("attempt/acp.snapshot.json"),
+                            |metadata| {
+                                crate::acp::session_config::apply_session_snapshot_model_switch(
+                                    metadata,
+                                    Some("target"),
+                                );
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    }
                     json!({"result": {"configOptions": [
-                        {"id": "model", "category": "model", "currentValue": if stall_method == "model-config-wrong" { "initial" } else { "target" }, "options": [{"value": "target"}]},
-                        {"id": "effort", "category": "thought_level", "currentValue": "high", "options": [{"value": "high"}]}
+                        {"id": "model", "category": "model", "currentValue": if stall_method == "model-config-ok" { "target" } else { "initial" }, "options": [{"value": "initial"}, {"value": "target"}]},
+                        {"id": "effort", "category": "thought_level", "currentValue": "high", "options": [{"value": "high"}, {"value": "low"}]}
                     ]}})
                 }
             } else {

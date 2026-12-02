@@ -226,6 +226,8 @@ pub struct AcpModeVm {
     pub name: String,
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
 }
 
@@ -246,6 +248,8 @@ pub struct AcpSelectConfigValueVm {
     pub value: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
 }
@@ -1560,6 +1564,7 @@ fn acp_select_config_option_vms(
                     name: value.name.unwrap_or_else(|| value.value.clone()),
                     value: value.value,
                     description: value.description,
+                    group_id: value.group_id,
                     group_name: value.group_name,
                 })
                 .collect(),
@@ -1642,6 +1647,7 @@ pub(crate) fn managed_agent_vm(
                     id: mode.id.clone(),
                     name: mode.name.unwrap_or_else(|| mode.id.clone()),
                     description: mode.description.clone(),
+                    group_id: mode.group_id,
                     group_name: mode.group_name,
                 })
                 .collect::<Vec<_>>();
@@ -1654,6 +1660,7 @@ pub(crate) fn managed_agent_vm(
                     id: model.id.clone(),
                     name: model.name.unwrap_or_else(|| model.id.clone()),
                     description: model.description.clone(),
+                    group_id: model.group_id,
                     group_name: model.group_name,
                 })
                 .collect::<Vec<_>>();

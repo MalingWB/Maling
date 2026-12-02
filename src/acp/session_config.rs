@@ -9,6 +9,18 @@ pub const ACP_MODEL_BOUND_CATALOGS_KEY: &str = "modelBoundCatalogs";
 pub const MODEL_PROVIDER_WARNINGS_KEY: &str = "modelProviderWarnings";
 pub const ACP_MODEL_BOUND_OVERRIDES_KEY: &str = "modelBoundOverrides";
 pub const ACP_CONFIG_OPTION_OVERRIDES_KEY: &str = "configOptionOverrides";
+pub(crate) const ACP_MODEL_SELECTION_REVISION_KEY: &str = "modelSelectionRevision";
+
+pub(crate) fn session_model_selection_revision(session: &Value) -> u64 {
+    session
+        .get(ACP_MODEL_SELECTION_REVISION_KEY)
+        .and_then(Value::as_u64)
+        .unwrap_or_default()
+}
+
+pub(crate) fn session_model_override(session: &Value) -> Option<&str> {
+    session.get("modelOverride").and_then(Value::as_str)
+}
 
 /// A borrowed leaf of ACP's ungrouped or grouped SessionConfigSelectOptions.
 /// Saved adapter snapshots can omit presentation fields, so one incomplete
@@ -17,6 +29,7 @@ pub struct SelectChoice<'a> {
     pub value: &'a str,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
+    pub group_id: Option<&'a str>,
     pub group_name: Option<&'a str>,
 }
 
@@ -33,7 +46,8 @@ pub fn select_choices(option: &Value) -> impl Iterator<Item = SelectChoice<'_>> 
         .into_iter()
         .flatten()
         .flat_map(|entry| {
-            let (group_name, items) = if let Some(id) = entry.get("group").and_then(Value::as_str) {
+            let group_id = entry.get("group").and_then(Value::as_str);
+            let (group_name, items) = if let Some(id) = group_id {
                 (
                     label(entry, "name").or(Some(id)),
                     entry
@@ -53,6 +67,7 @@ pub fn select_choices(option: &Value) -> impl Iterator<Item = SelectChoice<'_>> 
                     value,
                     name: label(item, "name"),
                     description: label(item, "description"),
+                    group_id,
                     group_name,
                 })
             })
@@ -555,6 +570,10 @@ pub fn apply_session_snapshot_model_switch_with_authoring(
     write_session_string_map(session, ACP_CONFIG_OPTION_OVERRIDES_KEY, &applied);
     write_session_remembered_override_map(session, &remembered);
     write_session_model_override(session, next_model);
+    let revision = session_model_selection_revision(session).saturating_add(1);
+    if let Some(object) = session.as_object_mut() {
+        object.insert(ACP_MODEL_SELECTION_REVISION_KEY.into(), revision.into());
+    }
 }
 
 /// Thought / model_config edits belong to the currently selected model.
@@ -576,9 +595,7 @@ fn trimmed_model_id(model_id: Option<&str>) -> Option<String> {
 }
 
 fn session_selected_model_id(session: &Value) -> Option<String> {
-    session
-        .get("modelOverride")
-        .and_then(Value::as_str)
+    session_model_override(session)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
