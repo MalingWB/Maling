@@ -547,7 +547,7 @@ class BrowserWebviewHost {
     return browserSessionStore.snapshot();
   }
 
-  async restoreHandoff(snapshot: BrowserSessionState, claim: () => Promise<Record<string, string | null>>) {
+  async restoreHandoff(snapshot: BrowserSessionState, claim: () => Promise<Record<string, string | null>>, signal?: AbortSignal) {
     await this.ensureStarted();
     const pages = new Set(snapshot.pages.map(({ pageId }) => pageId));
     const changes = new Map<string, BrowserNativePageEvent>();
@@ -564,6 +564,7 @@ class BrowserWebviewHost {
     this.handoffListeners.add(record);
     try {
       const locations = await claim();
+      signal?.throwIfAborted();
       browserSessionStore.restoreHandoff(snapshot, locations);
       for (const event of changes.values()) {
         if (Object.hasOwn(locations, event.pageId)) browserSessionStore.applyNativeEvent(event);

@@ -398,7 +398,7 @@ export class FileExplorerStore {
     }, [parentRelativePath(entry.relativePath)]);
   }
 
-  /** Invert the most recent operation. A failed undo is dropped, like a failed redo target in editors. */
+  /** Invert the most recent operation. Keep it when an open editor temporarily blocks the inverse. */
   async undo(root: WorkspaceRootRef): Promise<FileTreeOperationResult> {
     const runtime = this.runtime(root);
     const operation = runtime.operations.at(-1);
@@ -413,7 +413,16 @@ export class FileExplorerStore {
         }, [parentRelativePath(operation.entry.relativePath)]);
       case 'rename':
         return this.runOperation(runtime, operation.to.relativePath, async () => {
-          const entry = await this.renameWithContent(root, operation.to, operation.from.name);
+          let entry: WorkspaceDirectoryEntryVm;
+          try {
+            entry = await this.renameWithContent(root, operation.to, operation.from.name);
+          } catch (reason) {
+            const failure = failedOperation(reason, 'workspace-file.write-failed');
+            if (failure.status === 'failed' && failure.errorCode === 'workspace-file.open-in-detached-window') {
+              this.pushOperation(runtime, operation);
+            }
+            return failure;
+          }
           return { status: 'done', entry };
         }, [parentRelativePath(operation.to.relativePath)]);
       case 'delete':

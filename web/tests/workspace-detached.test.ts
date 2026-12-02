@@ -27,6 +27,51 @@ beforeEach(() => {
 });
 
 describe('workspace window ownership and handoff', () => {
+  it('leaves the main directory view intact when a return expires during preparation', async () => {
+    const { acceptPanel } = await import('@/lib/workspace-detached');
+    const { conversationDirectoryView } = await import('@/components/workspace/conversation-directory-view');
+    const cancellation = new AbortController();
+    const returned = acceptPanel({
+      resource: tree, environment, file: null, browser: null,
+      view: { kind: 'conversation-directory', key: 'expired', value: { expanded: ['old-folder'], selected: null } },
+      appearance: { language: 'en', dark: false, theme: '', colorScheme: '', visualQuality: '', materialModel: '', style: '' },
+    }, { signal: cancellation.signal });
+    cancellation.abort();
+    await returned.catch(() => {});
+    expect(conversationDirectoryView('expired').expanded).toEqual([]);
+  }, 30_000);
+
+  it('carries the pop-out draft revision through capture and rolls back an unacknowledged return', async () => {
+    const { acceptPanel, capturePanel } = await import('@/lib/workspace-detached');
+    const { sourceControlStore } = await import('@/components/workspace/source-control/source-control-store');
+    const resource = {
+      ...tree, kind: 'source-control', key: 'source-control:p', title: 'Source control',
+      root: { kind: 'available', workspacePath: null },
+    } as const satisfies PanelResource;
+    const label = 'workspace-panel-source-control';
+    try {
+      sourceControlStore.setSubject('p', null, 'Original draft');
+      const opened = await capturePanel(resource, environment);
+      sourceControlStore.clear('p', null);
+
+      native.label = label;
+      await acceptPanel(opened);
+      sourceControlStore.setSubject('p', null, 'Detached draft');
+      const returning = await capturePanel(resource, environment);
+      sourceControlStore.clear('p', null);
+
+      native.label = 'main';
+      await acceptPanel(opened);
+      const rollback = await acceptPanel(returning, { returning: { label, requestId: 'return' } });
+      expect(sourceControlStore.session('p', null).subject).toBe('Detached draft');
+      expect(rollback).toBeTypeOf('function');
+      rollback?.();
+      expect(sourceControlStore.session('p', null).subject).toBe('Original draft');
+    } finally {
+      sourceControlStore.clear('p', null);
+    }
+  }, 30_000);
+
   it('scopes navigators to the conversation and deduplicates canonical files and the browser across conversations', async () => {
     const { panelKey, isWorkspaceWindowShell } = await import('@/lib/workspace-detached');
     expect(panelKey(tree)).not.toBe(panelKey({ ...tree, scopeKey: 'other' }));

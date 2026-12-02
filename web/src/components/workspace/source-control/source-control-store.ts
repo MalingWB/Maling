@@ -93,6 +93,8 @@ export interface SourceControlSessionSnapshot {
 
 export type SourceControlWindowView = Pick<SourceControlSessionSnapshot,
   'activeTab' | 'repositoryTab' | 'subject' | 'body' | 'focusedCommitOid' | 'selectionAnchorOid'> & {
+  draftRevision: string | null;
+  draftBaseRevision: string | null;
   selectedCommitOids: string[];
   historyRevision: string | null;
   historyPage: number;
@@ -126,6 +128,8 @@ interface SourceControlApi {
 interface SessionRuntime {
   storageKey: string;
   snapshot: SourceControlSessionSnapshot;
+  draftRevision: string | null;
+  detachedDraftBase: string | null;
   listeners: Set<() => void>;
   repositoryRequestRevision: number;
   historyRequestRevision: number;
@@ -210,6 +214,8 @@ export class SourceControlStore {
   private readonly earlyOperationUpdates = new Map<string, GitOperationVm>();
   private readonly commitReviews = new Map<string, CommitReviewCacheSlot>();
   private readonly workspaceEventDiagnostics = new Map<string, WorkspaceEventDiagnosticBatch>();
+  private draftOrigin: string | undefined;
+  private draftSequence = 0;
   private subscriptionsPromise: Promise<void> | null = null;
   private workspaceEventDiagnosticTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -227,26 +233,56 @@ export class SourceControlStore {
     return this.runtime(projectId, workspacePath, false).snapshot;
   }
 
-  captureWindowView(projectId: string, workspacePath: string | null): SourceControlWindowView {
+  captureWindowView(
+    projectId: string,
+    workspacePath: string | null,
+    mode: 'open' | 'return' = 'open',
+  ): SourceControlWindowView {
     const runtime = this.runtime(projectId, workspacePath, false);
     if ((runtime.snapshot.pendingAction && runtime.snapshot.pendingAction.kind !== 'history-more')
       || (runtime.snapshot.activeOperation && isOperationPending(runtime.snapshot.activeOperation))) throw { code: 'workspace-window.busy' };
     const { activeTab, repositoryTab, subject, body, focusedCommitOid, selectionAnchorOid, selectedCommitOids, history, historyPage } = runtime.snapshot;
-    return { activeTab, repositoryTab, subject, body, focusedCommitOid, selectionAnchorOid, selectedCommitOids: [...selectedCommitOids], historyRevision: history?.revision ?? null, historyPage, commitScroll: runtime.historyCommitScrollTop };
+    return {
+      activeTab, repositoryTab, subject, body, focusedCommitOid, selectionAnchorOid,
+      draftRevision: runtime.draftRevision,
+      draftBaseRevision: mode === 'open' ? runtime.draftRevision : runtime.detachedDraftBase ?? null,
+      selectedCommitOids: [...selectedCommitOids], historyRevision: history?.revision ?? null,
+      historyPage, commitScroll: runtime.historyCommitScrollTop,
+    };
   }
 
-  restoreWindowView(projectId: string, workspacePath: string | null, view: SourceControlWindowView) {
+  restoreWindowView(
+    projectId: string,
+    workspacePath: string | null,
+    view: SourceControlWindowView,
+    mode: 'open' | 'return' = 'open',
+  ): (() => void) | undefined {
     const runtime = this.runtime(projectId, workspacePath);
-    const { historyPage, historyRevision, commitScroll, selectedCommitOids, ...preferences } = view;
+    const { historyPage, historyRevision, commitScroll, selectedCommitOids, subject, body,
+      draftRevision, draftBaseRevision, ...preferences } = view;
+    const applyDraft = mode === 'open' || returnedDraftChanges(runtime, view);
+    const previousDraft = { subject: runtime.snapshot.subject, body: runtime.snapshot.body, revision: runtime.draftRevision };
+    if (mode === 'open') runtime.detachedDraftBase = draftBaseRevision;
+    const installedRevision = applyDraft ? (mode === 'open' ? draftRevision : this.nextDraftRevision()) : undefined;
     const history = runtime.snapshot.history;
     const availablePage = history && history.revision === historyRevision && historyPage * HISTORY_PAGE_SIZE < history.commits.length ? historyPage : 0;
     runtime.historyCommitScrollTop = availablePage === historyPage ? commitScroll : 0;
-    this.update(runtime, { ...runtime.snapshot, ...preferences, selectedCommitOids: new Set(selectedCommitOids), historyPage: availablePage,
-      commitReview: null, commitReachability: null, historyDetailLoading: selectedCommitOids.length > 0 });
+    this.update(runtime, {
+      ...runtime.snapshot, ...preferences, ...(applyDraft ? { subject, body } : {}),
+      selectedCommitOids: new Set(selectedCommitOids), historyPage: availablePage,
+      commitReview: null, commitReachability: null, historyDetailLoading: selectedCommitOids.length > 0,
+    }, installedRevision);
     if (runtime.snapshot.status === 'ready') {
       void this.setActiveTab(projectId, workspacePath, view.activeTab).then(() => {
         if (runtime.snapshot.activeTab === 'history') void this.loadCommitReview(projectId, workspacePath, selectedCommitOids);
       });
+    }
+    if (mode === 'return' && applyDraft) {
+      return () => {
+        if (this.sessions.get(runtime.storageKey) !== runtime || runtime.draftRevision !== installedRevision) return;
+        const { revision, ...draft } = previousDraft;
+        this.update(runtime, { ...runtime.snapshot, ...draft }, revision);
+      };
     }
   }
 
@@ -1402,6 +1438,8 @@ export class SourceControlStore {
       runtime = {
         storageKey,
         snapshot: idleSnapshot(projectId, workspacePath),
+        draftRevision: null,
+        detachedDraftBase: null,
         listeners: new Set(),
         repositoryRequestRevision: 0,
         historyRequestRevision: 0,
@@ -1496,12 +1534,34 @@ export class SourceControlStore {
     }
   }
 
-  private update(runtime: SessionRuntime, snapshot: SourceControlSessionSnapshot) {
+  private update(runtime: SessionRuntime, snapshot: SourceControlSessionSnapshot, draftRevision?: string | null) {
     const actionFinished = runtime.snapshot.pendingAction !== null && snapshot.pendingAction === null;
+    if (draftRevision !== undefined) {
+      runtime.draftRevision = draftRevision;
+    } else if (runtime.snapshot.subject !== snapshot.subject || runtime.snapshot.body !== snapshot.body) {
+      runtime.draftRevision = this.nextDraftRevision();
+    }
     runtime.snapshot = snapshot;
     for (const listener of runtime.listeners) listener();
     if (actionFinished) this.armInvalidation(runtime);
   }
+
+  private nextDraftRevision() {
+    this.draftOrigin ??= crypto.randomUUID();
+    return `${this.draftOrigin}:${++this.draftSequence}`;
+  }
+}
+
+function returnedDraftChanges(runtime: SessionRuntime, view: SourceControlWindowView) {
+  if (runtime.snapshot.subject === view.subject && runtime.snapshot.body === view.body) return false;
+  const currentRevision = runtime.draftRevision;
+  // A missing main draft runtime may have been evicted. Its blank projection can be restored from the handoff.
+  if (currentRevision !== null) {
+    if (view.draftRevision === view.draftBaseRevision) return false;
+    if (currentRevision !== view.draftBaseRevision) throw { code: 'source-control.commit-draft-conflict', params: {} };
+  }
+  if (runtime.snapshot.pendingAction?.kind === 'commit') throw { code: 'workspace-window.busy', params: {} };
+  return true;
 }
 
 function idleSnapshot(projectId: string, workspacePath: string | null | undefined): SourceControlSessionSnapshot {

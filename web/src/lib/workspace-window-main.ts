@@ -3,7 +3,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { isTauriRuntime, invokeCommand } from '@/api/shared';
 import type { ConversationPage } from '@/types';
 import { rightWorkspaceReducer, type ConversationWorkspaceStore } from '@/components/workspace/right-workspace-context';
-import { acceptPanel, workspaceWindowOwner, focusWorkspaceWindow, openWorkspaceWindow, watchWorkspaceWindows, type PanelEnvironment, type PanelOpenRequest, type PanelReturnRequest } from './workspace-detached';
+import { acceptPanel, workspaceWindowOwner, focusWorkspaceWindow, openWorkspaceWindow, watchWorkspaceWindows, type PanelEnvironment, type PanelOpenRequest, type PanelReturnKey, type PanelReturnRequest } from './workspace-detached';
 
 export function presentWorkspaceWindow(
   store: ConversationWorkspaceStore,
@@ -36,26 +36,50 @@ export function useWorkspaceWindowMain(
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let disposed = false;
+    const pending = new Map<string, { label: string; cancellation: AbortController }>();
     const stop = async () => {
       const main = getCurrentWebview();
       const present = (request: PanelOpenRequest, reveal: boolean) => presentWorkspaceWindow(store, request, reveal, callbacks.current);
       const listeners = await Promise.all([
+        main.listen<PanelReturnKey>('workspace-window-return-cancelled', ({ payload }) => {
+          const request = pending.get(payload.requestId);
+          if (request?.label === payload.label) {
+            pending.delete(payload.requestId);
+            request.cancellation.abort();
+          }
+        }),
         main.listen<PanelReturnRequest>('workspace-window-return', async ({ payload }) => {
-          if (disposed) return;
-          const {label, requestId, reveal, data} = payload;
+          if (disposed || pending.has(payload.requestId)) return;
+          const { label, requestId, reveal, data } = payload;
+          const returning = { label, requestId };
+          const cancellation = new AbortController();
+          const { signal } = cancellation;
+          pending.set(requestId, { label, cancellation });
           try {
-            await invokeCommand('workspace_window_claim_return', { label, requestId });
-          } catch { return; }
-          let accepted = false;
-          try {
-            await acceptPanel(data);
-            accepted = true;
-          } catch { /* Negative acknowledgment keeps the originating host open. */ }
-          try {
-            await invokeCommand('workspace_window_ack_return', { label, requestId, accepted, reveal });
+            await invokeCommand('workspace_window_claim_return', returning);
+            signal.throwIfAborted();
+            let rollback: void | (() => void) = undefined;
+            let accepted = false;
+            let failureCode: string | null = null;
+            try {
+              rollback = await acceptPanel(data, { signal, returning });
+              accepted = true;
+            } catch (reason) {
+              const failure = reason as { code?: unknown } | undefined;
+              if (typeof failure?.code === 'string') failureCode = failure.code;
+            }
+            try {
+              signal.throwIfAborted();
+              await invokeCommand('workspace_window_ack_return', { ...returning, accepted, failureCode, reveal });
+            } catch {
+              rollback?.();
+              return;
+            }
             if (accepted) present(data, reveal);
           } catch {
-            // The request was superseded or the origin window was already destroyed.
+            // A return that already expired cannot publish a new projection.
+          } finally {
+            pending.delete(requestId);
           }
         }),
         main.listen<PanelOpenRequest>('workspace-window-open-resource', async ({payload}) => {
@@ -75,6 +99,11 @@ export function useWorkspaceWindowMain(
       return listeners;
     };
     const ready = stop();
-    return () => { disposed = true; void ready.then((listeners) => listeners.forEach((unlisten) => unlisten())).catch(() => {}); };
+    return () => {
+      disposed = true;
+      for (const request of pending.values()) request.cancellation.abort();
+      pending.clear();
+      void ready.then((listeners) => listeners.forEach((unlisten) => unlisten())).catch(() => {});
+    };
   }, [store]);
 }

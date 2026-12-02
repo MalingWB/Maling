@@ -6,7 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { LoaderCircle, PanelRightClose } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { invokeCommand } from '@/api/shared';
-import { loadI18nLanguage } from '@/i18n';
+import { displayAppError, loadI18nLanguage } from '@/i18n';
 import { supportedLocaleTag } from '@/languages';
 import { registerDetachedEditorFlush } from '@/lib/workspace-window-close';
 import { WorkspaceWindowCloseProgress } from '@/components/WindowCloseCoordinator';
@@ -99,24 +99,32 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
   const latest = useRef(resource);
   latest.current = resource;
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
   const [released, setReleased] = useState(false);
+  const browserRecovery = useRef<PanelTransfer | null>(null);
   const pending = useRef<{id: string; snapshot?: PanelTransfer} | null>(null);
-  const restore = useCallback(async (snapshot?: PanelTransfer) => {
-    try { if (snapshot) await acceptPanel(snapshot); }
-    finally {
+  const restore = useCallback(async (snapshot: PanelTransfer | undefined, reason: unknown) => {
+    try {
+      if (snapshot && snapshot.resource.kind !== 'file') await acceptPanel(snapshot);
+      setReleased(false);
+      browserRecovery.current = null;
+    } catch (error) {
+      reason ??= error;
+      if (snapshot?.browser) browserRecovery.current = snapshot;
+      else setReleased(false);
+    } finally {
       pending.current = null;
       setBusy(false);
-      setReleased(false);
-      setFailed(true);
+      const code = (reason as { code?: unknown } | undefined)?.code;
+      setFailure(!reason ? null : code === 'source-control.commit-draft-conflict' ? displayAppError(t, reason) : t('workspace.windows.failed'));
     }
-  }, []);
+  }, [t]);
   const returnToMain = useCallback(async (reveal: boolean) => {
-    if (pending.current || document.getElementById('root')?.hasAttribute('inert')) return;
+    if (pending.current || browserRecovery.current || document.getElementById('root')?.hasAttribute('inert')) return;
     const request = { id: crypto.randomUUID(), snapshot: undefined as PanelTransfer | undefined };
     pending.current = request;
     setBusy(true);
-    setFailed(false);
+    setFailure(null);
     try {
       const snapshot = await capturePanel(latest.current, data.environment);
       request.snapshot = snapshot;
@@ -128,37 +136,38 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
         await sourceControlStore.releaseWindowSession(target.projectId, target.root.workspacePath);
       }
       await fileContentStore.finishWindowWatches();
-      if (target.kind === 'file') await fileContentStore.release(target.key);
       await invokeCommand('workspace_window_return', { requestId: request.id, reveal, data: snapshot });
-    } catch {
-      await restore(request.snapshot).catch(() => {});
+    } catch (error) {
+      await restore(request.snapshot, error);
     }
   }, [data.environment, restore]);
+  const retryBrowserRecovery = () => {
+    const snapshot = browserRecovery.current;
+    if (!snapshot || pending.current) return;
+    pending.current = { id: crypto.randomUUID(), snapshot };
+    setBusy(true);
+    setFailure(null);
+    void restore(snapshot, null);
+  };
   useEffect(() => {
     let stopped = false;
     const native = getCurrentWindow();
-    const setup = Promise.all([
-      native.onCloseRequested((event) => { event.preventDefault(); void returnToMain(false); }),
-      getCurrentWebview().listen<string>('workspace-window-return-failed', async ({payload}) => {
-        if (pending.current?.id !== payload) return;
-        await restore(pending.current.snapshot).catch(() => {});
-      }),
-    ]);
+    const setup = native.onCloseRequested((event) => { event.preventDefault(); void returnToMain(false); });
     void setup.then(async () => {
       if (!stopped) await invokeCommand('workspace_window_ready');
     }).catch(() => { void native.destroy(); });
-    return () => { stopped = true; void setup.then((stops) => stops.forEach((stop) => stop())); };
-  }, [restore, returnToMain]);
+    return () => { stopped = true; void setup.then((stop) => stop()).catch(() => {}); };
+  }, [returnToMain]);
   return (
     <main className="flex h-screen min-h-0 min-w-0 flex-col bg-background text-foreground">
       <header className="flex min-h-10 shrink-0 items-center gap-2 border-b px-3">
         <h1 className="min-w-0 flex-1 truncate text-sm font-medium">{resource.title}</h1>
-        <Button variant="ghost" size="sm" disabled={busy} onClick={() => void returnToMain(true)}>
+        <Button variant="ghost" size="sm" disabled={busy} onClick={() => browserRecovery.current ? retryBrowserRecovery() : void returnToMain(true)}>
           {busy ? <LoaderCircle className="size-4 animate-spin" /> : <PanelRightClose className="size-4" />}
-          {t('workspace.windows.return')}
+          {t(browserRecovery.current ? 'common.retry' : 'workspace.windows.return')}
         </Button>
       </header>
-      {failed && <p role="alert" className="px-3 text-xs text-destructive">{t('workspace.windows.failed')}</p>}
+      {failure && <p role="alert" className="px-3 text-xs text-destructive">{failure}</p>}
       <div className="flex min-h-0 flex-1 flex-col" inert={busy}>
         {released ? null : resource.kind === 'file' ? <DetachedFileContent resource={resource} /> : renderResource(resource)}
       </div>

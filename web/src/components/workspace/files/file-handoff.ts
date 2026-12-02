@@ -58,20 +58,24 @@ export async function prepareWorkspaceFileHandoff(resource: RightWorkspaceResour
   };
 }
 
-export async function acceptWorkspaceFileHandoff(handoff: WorkspaceFileHandoff | null, store = fileContentStore) {
+export async function acceptWorkspaceFileHandoff(handoff: WorkspaceFileHandoff | null, store = fileContentStore, signal?: AbortSignal) {
   if (!handoff) return;
+  signal?.throwIfAborted();
   const { resource } = handoff;
   await flushHandoffFile(store, resource.key);
+  signal?.throwIfAborted();
   // External grants rotate on renewal. Each host resolves its own grant instead of sharing a token.
   if (resource.locator.scope === 'external') {
     const root = workspaceRootRef(resource.projectId, resource.workspacePath);
     const { externalAccessGrant } = await resolveWorkspaceFileLink(root, resource.locator.canonicalPath);
+    signal?.throwIfAborted();
     if (!externalAccessGrant) throw { code: 'workspace-file.external-access-denied' };
     if (!await store.reauthorize(resource.key, externalAccessGrant)) {
       store.primeExternalGrant(resource.key, resource.projectId, resource.locator.canonicalPath, externalAccessGrant);
     }
   }
   const entry = await store.load(resource, handoff.preferSource, true);
+  signal?.throwIfAborted();
   if (!entry?.snapshot || entry.status !== 'ready') throw { code: entry?.errorCode ?? 'workspace-file.read-failed' };
   if (entry.snapshot.kind !== 'text' || entry.snapshot.revision.contentHash !== handoff.contentHash) return;
   const state = handoff.selection

@@ -332,12 +332,25 @@ pub async fn browser_claim_host(
     windows: State<'_, crate::detached_window::WorkspaceWindows>,
     host: State<'_, BrowserHost>,
     lost_owner: Option<String>,
+    return_origin: Option<crate::detached_window::ReturnKey>,
 ) -> CommandResult<HashMap<String, Option<String>>> {
     if webview.label() != MAIN_WEBVIEW_LABEL && !windows.owns_browser_panel(webview.label()) {
         return Err(webview_unavailable("claim", None, None));
     }
     let _handoff = host.ownership.write().await;
     let previous_label = browser_owner(&host)?;
+    let stale_return = || webview_unavailable("stale-return", None, None);
+    let check_return = || {
+        if let Some(origin) = &return_origin
+            && (webview.label() != MAIN_WEBVIEW_LABEL
+                || origin.label != previous_label
+                || !windows.has_claimed_return(origin))
+        {
+            return Err(stale_return());
+        }
+        Ok(())
+    };
+    check_return()?;
     if let Some(lost) = lost_owner {
         if webview.label() != MAIN_WEBVIEW_LABEL
             || previous_label != MAIN_WEBVIEW_LABEL
@@ -361,46 +374,57 @@ pub async fn browser_claim_host(
         None => return Err(webview_unavailable("claim", None, Some(&previous_label))),
     };
     let pages = lock_host(&host)?.entries();
+    let publish_owner = || {
+        let mut inner = lock_host(&host)?;
+        inner.owner_label = Some(next.label().to_owned());
+        inner.lost_owner = None;
+        Ok(inner
+            .pages
+            .iter()
+            .map(|(id, page)| (id.clone(), page.last_location.clone()))
+            .collect())
+    };
     if next.label() != previous.label() {
         let _overlay = host.overlay.lock().await;
+        check_return()?;
         // The overlay is transient and renders coordinates and revisions supplied
         // by one address bar. Recreate it on demand under the destination window.
         close_label(&app, BROWSER_ADDRESS_SUGGESTION_WEBVIEW_LABEL)?;
         invalidate_address_suggestion_projection(&mut *lock_host(&host)?);
         let mut moved: Vec<tauri::Webview> = Vec::new();
-        for (_, label) in &pages {
-            let result = app
-                .get_webview(label)
-                .ok_or_else(|| webview_unavailable("reparent", None, Some(label)))
-                .and_then(|child| {
-                    child
-                        .hide()
-                        .map_err(|error| webview_operation_error("hide", error))?;
-                    // Tauri updates its parent handle before the platform call.
-                    // Include the current child in rollback even when reparent fails.
-                    moved.push(child.clone());
-                    child
-                        .reparent(&next)
-                        .map_err(|error| webview_operation_error("reparent", error))
-                });
-            if let Err(error) = result {
-                for child in moved.iter().rev() {
-                    if let Err(reason) = child.reparent(&previous) {
-                        warn!(%reason, "could not restore browser page parent");
-                    }
+        let result = (|| {
+            for (_, label) in &pages {
+                check_return()?;
+                let child = app
+                    .get_webview(label)
+                    .ok_or_else(|| webview_unavailable("reparent", None, Some(label)))?;
+                child
+                    .hide()
+                    .map_err(|error| webview_operation_error("hide", error))?;
+                // Tauri changes the parent handle before the native call. Roll back this child too.
+                moved.push(child.clone());
+                child
+                    .reparent(&next)
+                    .map_err(|error| webview_operation_error("reparent", error))?;
+            }
+            if let Some(origin) = &return_origin {
+                windows
+                    .with_claimed_return(origin, publish_owner)
+                    .ok_or_else(stale_return)?
+            } else {
+                publish_owner()
+            }
+        })();
+        if result.is_err() {
+            for child in moved.iter().rev() {
+                if let Err(reason) = child.reparent(&previous) {
+                    warn!(%reason, "could not restore browser page parent");
                 }
-                return Err(error);
             }
         }
+        return result;
     }
-    let mut inner = lock_host(&host)?;
-    inner.owner_label = Some(next.label().to_owned());
-    inner.lost_owner = None;
-    Ok(inner
-        .pages
-        .iter()
-        .map(|(id, page)| (id.clone(), page.last_location.clone()))
-        .collect())
+    publish_owner()
 }
 
 #[tauri::command]

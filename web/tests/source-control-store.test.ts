@@ -26,6 +26,106 @@ describe('source control session store', () => {
       subject: 'pending subject', body: 'pending body', snapshot: null });
   });
 
+  it('preserves both drafts when the same Git root was edited in both windows', () => {
+    const main = new SourceControlStore(fakeApi());
+    const detached = new SourceControlStore(fakeApi());
+    main.setSubject('project-1', null, 'original subject');
+    detached.restoreWindowView('project-1', null, structuredClone(main.captureWindowView('project-1', null)));
+
+    main.setSubject('project-1', null, 'main subject');
+    detached.setBody('project-1', null, 'detached body');
+    const returning = structuredClone(detached.captureWindowView('project-1', null, 'return'));
+    expect(() => main.restoreWindowView('project-1', null, returning, 'return')).toThrow(expect.objectContaining({
+      code: 'source-control.commit-draft-conflict',
+    }));
+    expect(main.session('project-1', null)).toMatchObject({ subject: 'main subject', body: '' });
+    expect(detached.session('project-1', null)).toMatchObject({ subject: 'original subject', body: 'detached body' });
+  });
+
+  it('preserves a newer main draft when the detached draft was never edited', () => {
+    const main = new SourceControlStore(fakeApi());
+    const detached = new SourceControlStore(fakeApi());
+    main.setSubject('project-1', null, 'original subject');
+    detached.restoreWindowView('project-1', null, structuredClone(main.captureWindowView('project-1', null)));
+
+    main.setSubject('project-1', null, 'newer subject');
+    main.setBody('project-1', null, 'newer body');
+    main.restoreWindowView('project-1', null, detached.captureWindowView('project-1', null, 'return'), 'return');
+    expect(main.session('project-1', null)).toMatchObject({ subject: 'newer subject', body: 'newer body' });
+  });
+
+  it('keeps a returned draft conflict after reopening the detached view until both versions agree', () => {
+    const main = new SourceControlStore(fakeApi());
+    const detached = new SourceControlStore(fakeApi());
+    detached.restoreWindowView('project-1', null, main.captureWindowView('project-1', null));
+    main.setSubject('project-1', null, 'main draft');
+    detached.setSubject('project-1', null, 'detached draft');
+    const returning = structuredClone(detached.captureWindowView('project-1', null, 'return'));
+    expect(() => main.restoreWindowView('project-1', null, returning, 'return')).toThrow(expect.objectContaining({
+      code: 'source-control.commit-draft-conflict',
+    }));
+
+    detached.clear('project-1', null);
+    detached.restoreWindowView('project-1', null, returning);
+    expect(() => main.restoreWindowView('project-1', null, detached.captureWindowView('project-1', null, 'return'), 'return'))
+      .toThrow(expect.objectContaining({ code: 'source-control.commit-draft-conflict' }));
+    detached.setSubject('project-1', null, 'main draft');
+    expect(main.restoreWindowView('project-1', null, detached.captureWindowView('project-1', null, 'return'), 'return')).toBeUndefined();
+    expect(main.session('project-1', null).subject).toBe('main draft');
+  });
+
+  it('treats clearing a draft as an edit in either window', () => {
+    const main = new SourceControlStore(fakeApi());
+    const detached = new SourceControlStore(fakeApi());
+    main.setSubject('project-1', null, 'original subject');
+    detached.restoreWindowView('project-1', null, main.captureWindowView('project-1', null));
+    detached.setSubject('project-1', null, '');
+    main.restoreWindowView('project-1', null, detached.captureWindowView('project-1', null, 'return'), 'return');
+    expect(main.session('project-1', null).subject).toBe('');
+
+    main.setSubject('project-1', null, 'next subject');
+    detached.restoreWindowView('project-1', null, main.captureWindowView('project-1', null));
+    main.setSubject('project-1', null, '');
+    detached.setBody('project-1', null, 'detached body');
+    expect(() => main.restoreWindowView('project-1', null, detached.captureWindowView('project-1', null, 'return'), 'return'))
+      .toThrow(expect.objectContaining({ code: 'source-control.commit-draft-conflict' }));
+    expect(main.session('project-1', null)).toMatchObject({ subject: '', body: '' });
+  });
+
+  it('protects the main draft when the detached panel first opens that root after pop-out', () => {
+    const main = new SourceControlStore(fakeApi());
+    const detached = new SourceControlStore(fakeApi());
+    main.setSubject('project-1', null, 'main subject');
+    detached.setSubject('project-1', null, 'detached subject');
+    const view = detached.captureWindowView('project-1', null, 'return');
+    expect(() => main.restoreWindowView('project-1', null, view, 'return'))
+      .toThrow(expect.objectContaining({ code: 'source-control.commit-draft-conflict' }));
+    expect(main.session('project-1', null).subject).toBe('main subject');
+
+    const emptyMain = new SourceControlStore(fakeApi());
+    emptyMain.restoreWindowView('project-1', null, view, 'return');
+    expect(emptyMain.session('project-1', null).subject).toBe('detached subject');
+  });
+
+  it('restores the preceding draft after a failed handoff only if the returned draft is still current', () => {
+    const main = new SourceControlStore(fakeApi());
+    const detached = new SourceControlStore(fakeApi());
+    main.setSubject('project-1', null, 'original subject');
+    detached.restoreWindowView('project-1', null, structuredClone(main.captureWindowView('project-1', null)));
+    detached.setSubject('project-1', null, 'detached subject');
+    const view = detached.captureWindowView('project-1', null, 'return');
+
+    const rollback = main.restoreWindowView('project-1', null, view, 'return');
+    expect(main.session('project-1', null).subject).toBe('detached subject');
+    rollback?.();
+    expect(main.session('project-1', null).subject).toBe('original subject');
+
+    const staleRollback = main.restoreWindowView('project-1', null, view, 'return');
+    main.setSubject('project-1', null, 'next main subject');
+    staleRollback?.();
+    expect(main.session('project-1', null).subject).toBe('next main subject');
+  });
+
   it.each(['same-row', 'new-path', 'old-path', 'kind', 'group', 'head', 'workspace', 'binary'] as const)('bounds retained statistics to the same comparison: %s', async (change) => {
     const api = fakeApi();
     const initial = repositorySnapshot('D:/repo');

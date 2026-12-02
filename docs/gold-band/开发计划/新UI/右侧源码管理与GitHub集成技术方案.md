@@ -629,6 +629,8 @@ runtime 内部分支 push 默认禁用，避免发布 `gb-dyn/*` 等内部 refs�
 - commit detail、relations detail、详情加载状态和请求 revision。
 - commit subject/body 草稿、结构化 pending action `kind + path`、当前 Git operation 及事件订阅状态。
 
+独立窗交接沿用同一工作位置的会话。窗口快照携带草稿当前版本及弹出时的版本。收回时，未修改的投影保留主窗口后续草稿，已修改的投影在主窗口仍处于原版本时应用。若两边版本都已变化且内容不同，以 `source-control.commit-draft-conflict` 拒绝本次交接并保留源窗口和两个草稿。收回未完成时，仅当本次应用的版本仍是当前版本才回滚。交接只比较当前会话草稿，不增加 Git 查询或额外缓存。
+
 失效规则：
 
 - 首次无缓存时加载，普通 Right Workspace Tab 切换、打开 Diff 和返回不失效。
@@ -1140,6 +1142,7 @@ Git CLI 失败时，`params` 还必须包含 `exitCode` 和可选 `reason`。`re
 - 右键短/完整 SHA 与提交归属；同一审阅会话切换文件不增加 Tab。
 - 下一差异越过当前文件末尾后进入下一文件，上一差异反向进入前一文件末尾。
 - 源码管理 -> Diff -> 返回不得重新请求 snapshot/history，并恢复内部 Tab、分页、多选、详情和 commit 草稿。
+- 两个会话在同一 Git 工作位置分别修改提交标题和正文时，独立窗收回或直接关闭不得覆盖主窗草稿。验证单边修改、两边整理成相同内容，以及失败回滚和主窗新编辑的顺序。
 - workspace/Git metadata watcher、typed mutation 和长操作完成必须使对应本地领域失效并刷新；普通 workspace 事件不得读取 history，metadata/ref 事件才刷新 snapshot/history；首次 monitor 建立在权威快照之前，pending 操作期间的失效不能丢失，持续事件必须在 1 秒内触发一次刷新。不同 project/worktree 缓存和 monitor 身份隔离，旧请求不得覆盖新状态。GitHub 查询仍保留自身的显式刷新。
 - Stage/Unstage 不请求 snapshot/history，只合并 status-scoped 结果；refs 变化 mutation 的 snapshot/history 必须并行发起。
 - 单文件 Stage/Unstage pending 时目标按钮显示 spinner，其他 Git 写入口全部禁用，重复点击不得发起第二个接口请求。

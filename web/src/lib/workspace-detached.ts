@@ -116,7 +116,7 @@ async function captureView(resource: PanelResource): Promise<PanelViewState | nu
   }
   if (resource.kind === 'source-control' && resource.root.kind === 'available') {
     const { sourceControlStore } = await import('@/components/workspace/source-control/source-control-store');
-    return { kind: resource.kind, value: sourceControlStore.captureWindowView(resource.projectId, resource.root.workspacePath) };
+    return { kind: resource.kind, value: sourceControlStore.captureWindowView(resource.projectId, resource.root.workspacePath, isWorkspaceWindowShell() ? 'return' : 'open') };
   }
   return null;
 }
@@ -139,21 +139,42 @@ export async function capturePanel(resource: PanelResource, environment: PanelEn
   return { resource, environment, appearance, file, browser, view: await captureView(resource) };
 }
 
-export async function acceptPanel(data: PanelTransfer) {
+export interface PanelReturnKey {
+  label: string;
+  requestId: string;
+}
+
+interface PanelAcceptanceOptions {
+  signal?: AbortSignal;
+  returning?: PanelReturnKey;
+}
+
+export async function acceptPanel(data: PanelTransfer, { signal, returning }: PanelAcceptanceOptions = {}) {
+  signal?.throwIfAborted();
   const { view, resource } = data;
   if (view?.kind === 'conversation-directory') {
-    (await import('@/components/workspace/conversation-directory-view')).rememberDirectoryView(view.key, view.value);
+    const { rememberDirectoryView } = await import('@/components/workspace/conversation-directory-view');
+    signal?.throwIfAborted();
+    rememberDirectoryView(view.key, view.value);
   }
   if (view?.kind === 'file-browser' && resource.kind === 'file-browser' && resource.root.kind === 'available') {
     const { fileExplorerStore } = await import('@/components/workspace/files/file-explorer-store');
+    signal?.throwIfAborted();
     fileExplorerStore.restoreWindowView(workspaceRootRef(resource.projectId, resource.root.workspacePath), view.value, resource.selectedFile?.locator.canonicalPath);
   }
   if (view?.kind === 'source-control' && resource.kind === 'source-control' && resource.root.kind === 'available') {
     const { sourceControlStore } = await import('@/components/workspace/source-control/source-control-store');
-    sourceControlStore.restoreWindowView(resource.projectId, resource.root.workspacePath, view.value);
+    signal?.throwIfAborted();
+    return sourceControlStore.restoreWindowView(resource.projectId, resource.root.workspacePath, view.value, returning ? 'return' : 'open');
   }
-  if (data.file) await (await import('@/components/workspace/files/file-handoff')).acceptWorkspaceFileHandoff(data.file);
-  if (data.browser) await (await import('@/components/workspace/browser/browser-window-handoff')).acceptBrowserHandoff(data.browser);
+  if (data.file) {
+    const { acceptWorkspaceFileHandoff } = await import('@/components/workspace/files/file-handoff');
+    await acceptWorkspaceFileHandoff(data.file, undefined, signal);
+  }
+  if (data.browser) {
+    const { acceptBrowserHandoff } = await import('@/components/workspace/browser/browser-window-handoff');
+    await acceptBrowserHandoff(data.browser, undefined, { signal, returning });
+  }
 }
 
 export function openWorkspaceWindow(resource: PanelResource, environment: PanelEnvironment) {
@@ -195,9 +216,7 @@ export function useWorkspaceWindow(resource: RightWorkspaceResource | null) {
   };
 }
 
-export interface PanelReturnRequest {
-  label: string;
-  requestId: string;
+export interface PanelReturnRequest extends PanelReturnKey {
   reveal: boolean;
   data: PanelTransfer;
 }

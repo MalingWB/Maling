@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +15,10 @@ use uuid::Uuid;
 use crate::commands::{CommandErrorVm, CommandResult};
 use crate::desktop_lifecycle::DesktopLifecycleCoordinator;
 
+mod file_mutations;
+
 const MAIN: &str = "main";
+const RETURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const WORKSPACE_WINDOW_PREFIX: &str = "workspace-panel-";
 
 #[derive(Clone, Serialize)]
@@ -32,7 +38,13 @@ struct Entry {
     owner: Owner,
     transfer: Transfer,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
-    pending_return: Option<(String, Option<tokio::sync::oneshot::Sender<()>>)>,
+    pending_return: Option<PendingReturn>,
+}
+
+struct PendingReturn {
+    id: String,
+    claimed: bool,
+    completion: tokio::sync::oneshot::Sender<CommandResult<()>>,
 }
 
 #[derive(Default)]
@@ -40,6 +52,7 @@ struct Registry {
     revision: u64,
     entries: HashMap<String, Entry>,
     close_id: Option<String>,
+    file_renames: Vec<std::path::PathBuf>,
 }
 
 impl Registry {
@@ -110,10 +123,32 @@ impl Registry {
         }
         false
     }
+
+    fn pending_return(&mut self, key: &ReturnKey) -> CommandResult<&mut PendingReturn> {
+        self.entries
+            .get_mut(&key.label)
+            .and_then(|entry| entry.pending_return.as_mut())
+            .filter(|pending| pending.id == key.request_id)
+            .ok_or_else(error)
+    }
+
+    fn claim_return(&mut self, key: &ReturnKey) -> CommandResult<()> {
+        let pending = self.pending_return(key)?;
+        if pending.claimed {
+            return Err(error());
+        }
+        pending.claimed = true;
+        Ok(())
+    }
+
+    fn take_return(&mut self, key: &ReturnKey) -> Option<PendingReturn> {
+        self.pending_return(key).ok()?;
+        self.entries.get_mut(&key.label)?.pending_return.take()
+    }
 }
 
-#[derive(Default)]
-pub struct WorkspaceWindows(Mutex<Registry>);
+#[derive(Clone, Default)]
+pub struct WorkspaceWindows(Arc<Mutex<Registry>>);
 
 #[cfg(target_os = "macos")]
 pub(crate) fn has_workspace_windows(app: &AppHandle) -> bool {
@@ -129,6 +164,22 @@ impl WorkspaceWindows {
             .lock()
             .map_err(|_| error())?
             .begin_close(close_id.to_owned())
+    }
+
+    pub(crate) fn has_claimed_return(&self, key: &ReturnKey) -> bool {
+        self.with_claimed_return(key, || ()).is_some()
+    }
+
+    pub(crate) fn with_claimed_return<T>(
+        &self,
+        key: &ReturnKey,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut registry = self.0.lock().ok()?;
+        if !registry.pending_return(key).ok()?.claimed {
+            return None;
+        }
+        Some(commit())
     }
 
     pub(crate) fn owns_browser_panel(&self, label: &str) -> bool {
@@ -311,6 +362,7 @@ pub async fn workspace_window_open(
         if registry.close_id.is_some() || !trusted(&registry, &webview) || transfer.key.is_empty() {
             return Err(error());
         }
+        registry.check_file_window_open(&transfer)?;
         registry.reserve(transfer.clone())
     };
     let Some(ready) = create else {
@@ -415,11 +467,17 @@ pub async fn workspace_window_focus(
     window.set_focus().map_err(|_| error())
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ReturnRequest {
-    label: String,
+pub struct ReturnKey {
+    pub(crate) label: String,
     request_id: String,
+}
+
+#[derive(Clone, Serialize)]
+struct ReturnRequest {
+    #[serde(flatten)]
+    key: ReturnKey,
     reveal: bool,
     data: Value,
 }
@@ -433,22 +491,28 @@ pub async fn workspace_window_return(
     reveal: bool,
     data: Value,
 ) -> CommandResult<()> {
-    let label = webview.label().to_owned();
-    let (sender, receipt) = tokio::sync::oneshot::channel();
+    let key = ReturnKey {
+        label: webview.label().to_owned(),
+        request_id,
+    };
+    let (completion, mut receipt) = tokio::sync::oneshot::channel();
     {
         let mut registry = windows.0.lock().map_err(|_| error())?;
         if registry.close_id.is_some() {
             return Err(error());
         }
-        let entry = registry.entries.get_mut(&label).ok_or_else(error)?;
+        let entry = registry.entries.get_mut(&key.label).ok_or_else(error)?;
         if entry.pending_return.is_some() {
             return Err(error());
         }
-        entry.pending_return = Some((request_id.clone(), Some(sender)));
+        entry.pending_return = Some(PendingReturn {
+            id: key.request_id.clone(),
+            claimed: false,
+            completion,
+        });
     }
     let request = ReturnRequest {
-        label: label.clone(),
-        request_id: request_id.clone(),
+        key: key.clone(),
         reveal,
         data,
     };
@@ -458,26 +522,29 @@ pub async fn workspace_window_return(
             "workspace-window-return",
             request,
         )
-        .is_ok()
-        && matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(10), receipt).await,
-            Ok(Ok(()))
-        )
+        .is_err()
     {
-        return Ok(());
+        windows.0.lock().map_err(|_| error())?.take_return(&key);
+        return Err(error());
     }
-    let mut registry = windows.0.lock().map_err(|_| error())?;
-    if let Some(entry) = registry.entries.get_mut(&label) {
-        if entry
-            .pending_return
-            .as_ref()
-            .is_some_and(|(id, sender)| id == &request_id && sender.is_some())
-        {
-            entry.pending_return = None;
-        } else {
-            return Ok(());
-        } // The main window claimed the request at the timeout boundary.
+    if let Ok(result) = tokio::time::timeout(RETURN_TIMEOUT, &mut receipt).await {
+        return result.map_err(|_| error())?;
     }
+    let expired = windows
+        .0
+        .lock()
+        .map_err(|_| error())?
+        .take_return(&key)
+        .is_some();
+    if !expired {
+        // A terminal acknowledgment has already won the registry lock.
+        return receipt.await.map_err(|_| error())?;
+    }
+    let _ = app.emit_to(
+        EventTarget::webview(MAIN),
+        "workspace-window-return-cancelled",
+        &key,
+    );
     Err(error())
 }
 
@@ -491,17 +558,11 @@ pub fn workspace_window_claim_return(
     if webview.label() != MAIN {
         return Err(error());
     }
-    let mut registry = windows.0.lock().map_err(|_| error())?;
-    let pending = registry
-        .entries
-        .get_mut(&label)
-        .and_then(|entry| entry.pending_return.as_mut())
-        .ok_or_else(error)?;
-    if pending.0 != request_id {
-        return Err(error());
-    }
-    let _ = pending.1.take().ok_or_else(error)?.send(());
-    Ok(())
+    windows
+        .0
+        .lock()
+        .map_err(|_| error())?
+        .claim_return(&ReturnKey { label, request_id })
 }
 
 #[tauri::command]
@@ -512,41 +573,36 @@ pub async fn workspace_window_ack_return(
     label: String,
     request_id: String,
     accepted: bool,
+    failure_code: Option<String>,
     reveal: bool,
 ) -> CommandResult<()> {
     if webview.label() != MAIN {
         return Err(error());
     }
-    {
+    let key = ReturnKey { label, request_id };
+    let pending = {
         let mut registry = windows.0.lock().map_err(|_| error())?;
-        let entry = registry.entries.get_mut(&label).ok_or_else(error)?;
-        if !entry
-            .pending_return
-            .as_ref()
-            .is_some_and(|(id, sender)| id == &request_id && sender.is_none())
-        {
+        if !registry.pending_return(&key)?.claimed {
             return Err(error());
         }
-        entry.pending_return = None;
-    }
+        registry.take_return(&key).ok_or_else(error)?
+    };
     if !accepted {
-        return app
-            .emit_to(
-                EventTarget::webview(label),
-                "workspace-window-return-failed",
-                request_id,
-            )
-            .map_err(|_| error());
+        let failure = failure_code
+            .map(|code| CommandErrorVm::new(code, serde_json::json!({})))
+            .unwrap_or_else(error);
+        let _ = pending.completion.send(Err(failure));
+        return Ok(());
     }
-    if app.get_window(&label).ok_or_else(error)?.destroy().is_err() {
-        let _ = app.emit_to(
-            EventTarget::webview(label),
-            "workspace-window-return-failed",
-            request_id,
-        );
+    if !app
+        .get_window(&key.label)
+        .is_some_and(|window| window.destroy().is_ok())
+    {
+        let _ = pending.completion.send(Err(error()));
         return Err(error());
     }
-    remove(&app, &label);
+    remove(&app, &key.label);
+    let _ = pending.completion.send(Ok(()));
     if reveal {
         if let Some(main) = app.get_window(MAIN) {
             let _ = main.show();
@@ -642,6 +698,37 @@ mod tests {
         assert_ne!(first.label, new_owner.label);
         assert!(!registry.remove(&first.label));
         assert_eq!(registry.revision, 4);
+    }
+
+    #[test]
+    fn claim_keeps_return_waiting_for_terminal_acknowledgment() {
+        let mut registry = Registry::default();
+        let (owner, _) = registry.reserve(transfer("browser"));
+        let key = ReturnKey {
+            label: owner.label,
+            request_id: "first".into(),
+        };
+        let (completion, mut receipt) = tokio::sync::oneshot::channel();
+        registry.entries.get_mut(&key.label).unwrap().pending_return = Some(PendingReturn {
+            id: key.request_id.clone(),
+            claimed: false,
+            completion,
+        });
+
+        registry.claim_return(&key).unwrap();
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(registry.claim_return(&key).is_err());
+        // Deadline expiration removes only this request and makes a late acknowledgement stale.
+        assert!(registry.take_return(&key).is_some());
+        assert!(registry.pending_return(&key).is_err());
+        assert!(registry.entries.contains_key(&key.label));
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[test]

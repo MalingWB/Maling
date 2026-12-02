@@ -737,6 +737,7 @@
           "trash-failed": "Não foi possível mover para a lixeira. Tente novamente.",
           "restore-unavailable": "Não é possível desfazer: o item não está mais na lixeira.",
           "unsaved-changes": "Não foi possível salvar as alterações pendentes, então a renomeação foi cancelada.",
+          "open-in-detached-window": "Recolha para a janela principal ou feche a janela separada com o arquivo afetado e tente novamente.",
           "system-open-failed": "O aplicativo do sistema não conseguiu abrir este arquivo.",
           "workspace-unavailable": "O worktree da sessão não está disponível. Ele pode ter sido recolhido ou excluído.",
           "workspace-outside-project": "Esta pasta não é um worktree Git do projeto atual."
@@ -833,6 +834,9 @@
     "SCHEDULED_COORDINATOR_UNAVAILABLE": "O serviço de tarefas agendadas está indisponível. Tente novamente.",
     "SCHEDULED_NOT_FOUND": "A execução agendada a retomar não existe mais. Atualize e tente novamente.",
     "SCHEDULED_STORAGE_FAILED": "O estado da execução agendada não pôde ser atualizado. Tente novamente.",
+    "source-control": {
+      "commit-draft-conflict": "O rascunho do commit foi editado nas duas janelas. As duas versões foram mantidas. Deixe o título e o corpo iguais nas duas janelas e tente novamente."
+    },
     "git": {
       "version-unsupported": "Git {{installedVersion}} é muito antigo. É necessário Git {{minimumVersion}} ou superior.",
       "version-unavailable": "A versão instalada do Git não pôde ser identificada. Repare ou reinstale o Git e tente novamente.",

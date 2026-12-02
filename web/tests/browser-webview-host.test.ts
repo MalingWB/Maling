@@ -146,6 +146,20 @@ describe('browser webview host lifecycle', () => {
     });
   });
 
+  it('ignores a native claim reply that arrives after the browser return is cancelled', async () => {
+    const page = liveNativePage();
+    const snapshot = await browserWebviewHost.prepareHandoff();
+    const cancellation = new AbortController();
+
+    await expect(browserWebviewHost.restoreHandoff(snapshot, async () => {
+      cancellation.abort();
+      return { [page.pageId]: 'https://example.com/expired' };
+    }, cancellation.signal)).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(browserSessionStore.page(page.pageId)?.url).toBe(page.url);
+    expect(browserSessionStore.openTarget('https://example.com/next')).toBeNull();
+  });
+
   it('ignores late cleanup from the old window and reuses the native page after transfer', async () => {
     const page = liveNativePage();
     await browserWebviewHost.ensurePage(page, bounds, true);
