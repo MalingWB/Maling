@@ -15,6 +15,7 @@ import {
   subscribeTerminalEvents,
 } from '@/api';
 import { detachedTerminalSessionId } from '@/lib/detached';
+import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { emitTerminalQuote } from '@/lib/terminal-quote-bus';
 import { useFeatureAvailability } from '@/lib/feature-availability';
 import { TerminalView } from '@/components/terminal/TerminalView';
@@ -72,8 +73,6 @@ export function TerminalPanel(
   // Keep the latest path inputs readable from async handlers without re-arming effects.
   const pathRef = useRef({ workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable });
   pathRef.current = { workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable };
-  // 提交互斥锁（并发提交同一会话的应答会造成后端 answers 顺序错乱）。
-  const authSubmittingRef = useRef(false);
 
   // Sessions opened outside this panel (an agent driving the shared connection
   // MCP tools) surface here through the same event stream; when an event names
@@ -147,26 +146,27 @@ export function TerminalPanel(
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: 'AwaitingAuth' }
           : session));
-        // 修复11前端：新负载 { name, instructions, prompts }；旧负载 { message }
-        // （后端切换前的过渡）归一为单条密码提示，行为不回退。
-        const legacyPrompts: TerminalAuthPromptVm[] | null = 'message' in event && !Array.isArray(event.prompts)
-          ? [{ text: '', echo: false }]
-          : null;
-        const prompts = legacyPrompts ?? event.prompts;
-        const instructions = legacyPrompts ? (event as { message?: string }).message ?? '' : event.instructions;
+        // 修复11前端 / C-2：负载归一抽到共享 lib（terminal-auth-prompt.ts），
+        // 与 App 壳层订阅点共用同一解释——旧负载 {message}、新契约、prompts
+        // 缺失（C-7）都在一处归一，防御不再不对称。
+        const normalized = normalizeAuthPromptEvent(event);
+        const prompts = normalized.prompts;
         setAuthPrompts((current) => ({
           ...current,
           [event.sessionId]: {
             // 事件负载优先；旧负载（无 name）回退到会话标签。
-            name: event.name ?? sessionsRef.current.find((session) => session.sessionId === event.sessionId)?.label ?? null,
-            instructions,
+            name: normalized.name ?? sessionsRef.current.find((session) => session.sessionId === event.sessionId)?.label ?? null,
+            instructions: normalized.instructions,
             prompts,
             answers: prompts.map(() => ''),
           },
         }));
         setActiveSessionId(event.sessionId);
         // 修复11前端 RFC 4256：0 提示的信息请求 → 立即发送空数组，无需用户输入。
-        if (prompts.length === 0) {
+        // C-4/C-6：自动提交同样走 per-session 互斥守卫（ref 真源，事件闭包里
+        // 可同步读取），防止同一会话短时间两轮 0 提示事件并发两次调用。
+        if (prompts.length === 0 && !authSubmittingRef.current[event.sessionId]) {
+          markAuthSubmitting(event.sessionId, true);
           void provideTerminalAuth(event.sessionId, []).then(() => {
             // C-1：与 submitAuth 同款乐观状态——0 提示轮放行后把会话置
             // Connected，否则兜底行（以 AwaitingAuth 为条件）会立即顶上。
@@ -182,6 +182,8 @@ export function TerminalPanel(
             });
           }).catch(() => {
             // 提交失败保留状态；会话将按超时失败（failed 事件也会清理）。
+          }).finally(() => {
+            markAuthSubmitting(event.sessionId, false);
           });
         }
       } else if (event.event === 'failed') {
@@ -292,10 +294,27 @@ export function TerminalPanel(
   };
 
   // 修复02：提交严格绑定到该提示行所属的会话；answers 与 prompts 按序对应。
+  // C-4（评审 round 2）：互斥从全局布尔 ref 改为 per-session Record。旧实现的
+  // 两个缺陷：(a) 单布尔无法驱动 UI，提交飞行中按钮/输入框不禁用，重复点击
+  // 全部静默 no-op；(b) 全局互斥使 A 会话提交在途时 B 会话的提交被静默吞掉
+  // （用户以为已提交，实际 B 仍在等待）。后端按会话状态机处理提交，跨会话
+  // 本就无需互斥；同一会话的并发提交才会造成 answers 顺序错乱。
+  // 实现说明：ref Record 是唯一真源（事件闭包需要同步读），tick state 只负责
+  // 在 ref 变化时触发重渲染让 UI 跟上——单一真源，不存在两份状态漂移。
+  const authSubmittingRef = useRef<Record<string, boolean>>({});
+  const [authSubmittingTick, setAuthSubmittingTick] = useState(0);
+  const isAuthSubmitting = (sessionId: string | null | undefined) =>
+    Boolean(sessionId && authSubmittingRef.current[sessionId]);
+  const markAuthSubmitting = (sessionId: string, submitting: boolean) => {
+    if (submitting) authSubmittingRef.current[sessionId] = true;
+    else delete authSubmittingRef.current[sessionId];
+    setAuthSubmittingTick((tick) => tick + 1);
+  };
+
   const submitAuth = async (sessionId: string) => {
     const scoped = authPrompts[sessionId];
-    if (!scoped || authSubmittingRef.current) return;
-    authSubmittingRef.current = true;
+    if (!scoped || isAuthSubmitting(sessionId)) return;
+    markAuthSubmitting(sessionId, true);
     try {
       await provideTerminalAuth(sessionId, scoped.answers);
       // 成功后清掉该会话作用域的提示（其他会话不受影响），并乐观把会话置为
@@ -315,7 +334,7 @@ export function TerminalPanel(
     } catch {
       // The answer was rejected; keep the prompt so the user can retry.
     } finally {
-      authSubmittingRef.current = false;
+      markAuthSubmitting(sessionId, false);
     }
   };
 
@@ -336,8 +355,8 @@ export function TerminalPanel(
   const [fallbackAuthAnswer, setFallbackAuthAnswer] = useState('');
   const submitFallbackAuth = async () => {
     const sessionId = effectiveActiveSessionId;
-    if (!sessionId || authSubmittingRef.current) return;
-    authSubmittingRef.current = true;
+    if (!sessionId || isAuthSubmitting(sessionId)) return;
+    markAuthSubmitting(sessionId, true);
     try {
       await provideTerminalAuth(sessionId, [fallbackAuthAnswer]);
       // 与 submitAuth 同款乐观状态：提示行消失的同时把会话置 Connected，
@@ -356,7 +375,7 @@ export function TerminalPanel(
     } catch {
       // The answer was rejected; keep the input so the user can retry.
     } finally {
-      authSubmittingRef.current = false;
+      markAuthSubmitting(sessionId, false);
     }
   };
 
@@ -508,10 +527,14 @@ export function TerminalPanel(
         ) : null}
         {scopedAuth && effectiveActiveSessionId ? (
           <div data-terminal-auth-prompt className="flex shrink-0 flex-col gap-2 border-b border-border/60 px-3 py-2">
-            {/* 修复02：UI 明确显示哪个会话/连接在等待，避免多会话时错投 */}
+            {/* 修复02：UI 明确显示哪个会话/连接在等待，避免多会话时错投；
+                C-5：同一连接开两个会话时连接名相同，补 sessionId 尾号区分。 */}
             <div className="flex items-center gap-2">
               <span className="min-w-0 truncate text-xs font-medium text-foreground">
                 {scopedAuth.name ?? activeSession?.label ?? t('terminal.authPending')}
+                <span className="ml-1 shrink-0 font-mono text-[10px] text-muted-foreground">
+                  #{effectiveActiveSessionId.slice(-4)}
+                </span>
               </span>
               {scopedAuth.instructions ? (
                 <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{scopedAuth.instructions}</span>
@@ -528,15 +551,18 @@ export function TerminalPanel(
                   aria-label={prompt.text}
                   className="h-8 max-w-56"
                   autoFocus={index === 0}
+                  disabled={isAuthSubmitting(effectiveActiveSessionId)}
                   onKeyDown={(event) => { if (event.key === 'Enter') void submitAuth(effectiveActiveSessionId); }}
                 />
               </div>
             ))}
             <div className="flex items-center justify-end gap-2">
+              {/* C-4：提交飞行中禁用按钮——ref 互斥时代此处不禁用，重复点击
+                  全部静默 no-op；现在状态可见且与互斥一致。 */}
               <Button
                 size="sm"
                 className="h-8"
-                disabled={scopedAuth.prompts.length > 0 && scopedAuth.answers.some((answer) => !answer.trim())}
+                disabled={(scopedAuth.prompts.length > 0 && scopedAuth.answers.some((answer) => !answer.trim())) || isAuthSubmitting(effectiveActiveSessionId)}
                 onClick={() => void submitAuth(effectiveActiveSessionId)}
               >
                 {t('terminal.authPromptSubmit')}
@@ -552,6 +578,9 @@ export function TerminalPanel(
             <div className="flex items-center gap-2">
               <span className="min-w-0 truncate text-xs font-medium text-foreground">
                 {activeSession?.label ?? t('terminal.authPending')}
+                <span className="ml-1 shrink-0 font-mono text-[10px] text-muted-foreground">
+                  #{effectiveActiveSessionId.slice(-4)}
+                </span>
               </span>
               <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{t('terminal.authPending')}</span>
             </div>
@@ -564,6 +593,7 @@ export function TerminalPanel(
                 aria-label={t('terminal.authPromptPlaceholder')}
                 className="h-8 max-w-56"
                 autoFocus
+                disabled={isAuthSubmitting(effectiveActiveSessionId)}
                 onKeyDown={(event) => { if (event.key === 'Enter') void submitFallbackAuth(); }}
               />
             </div>
@@ -571,7 +601,7 @@ export function TerminalPanel(
               <Button
                 size="sm"
                 className="h-8"
-                disabled={!fallbackAuthAnswer.trim()}
+                disabled={!fallbackAuthAnswer.trim() || isAuthSubmitting(effectiveActiveSessionId)}
                 onClick={() => void submitFallbackAuth()}
               >
                 {t('terminal.authPromptSubmit')}

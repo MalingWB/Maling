@@ -76,6 +76,16 @@ pub(crate) fn load_run_workflow(app: &App, task_id: &str, run_id: &str) -> Resul
         .map_err(|error| anyhow!(error))
 }
 
+/// True when the anyhow error wraps a std::io NotFound (the "run.json does
+/// not exist yet" case, legal on a first persist from a test harness).
+/// 【P3-9】Every other read failure must be observable, not silently folded
+/// into the same in-memory fallback.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub(crate) fn persist_runtime_state(
     app: &App,
     task_id: &str,
@@ -96,13 +106,29 @@ pub(crate) fn persist_runtime_state(
     // 直接落盘），worker 内存里的 run 是绑定前加载的——整体回写会把用户 mid-run
     // 的绑定冲掉。磁盘上的 durable 值是权威：同一把 file lock 内现读并带入后再
     // 回写（读写同锁，bind/unbind 无法插入），绑定变更得以存活。
+    //
+    // 【P2-3】互斥范围边界：本保护只覆盖 persist_runtime_state 这一条整体回写
+    // 路径。run.json 还有多个不参与 file lock 的生产读-改-写者（transition_execution、
+    // pause/pause_attempt、run_list reconcile、orchestrator/node_executor 的状态
+    // 回写等）——bind 在它们「读 run.json」与「写回」之间插入时，回写仍可能不含
+    // 新 binding。窗口为毫秒级且这些写者通常基于现读磁盘（specs 大概率不丢），但
+    // 并非零风险；若要彻底关闭需把全部写者收进同一把锁（后续轮次）。
     let run_path = app.paths.run_file(task_id, &run.id);
     crate::storage::with_file_lock(&run_path, || {
+        // 【P3-9】「文件不存在」（全新 run 未落盘，部分测试 harness 的合法首次
+        // persist）回退内存值；其他读取错误（权限/IO/损坏）不再静默吞掉——
+        // 回退内存值可能把 mid-run 绑定冲掉，至少要可观测。
         let durable_specs = match read_json::<RunState>(&run_path) {
             Ok(durable) => durable.connection_specs,
-            // 全新 run 尚未落盘（部分测试 harness 直接从内存状态首次 persist）：
-            // 保留内存值。
-            Err(_) => run.connection_specs.clone(),
+            Err(error) if is_not_found(&error) => run.connection_specs.clone(),
+            Err(error) => {
+                tracing::warn!(
+                    target: "gold_band::app::state_access",
+                    run_id = %run.id,
+                    "run.json unreadable while persisting runtime state; falling back to in-memory specs ({error:#})"
+                );
+                run.connection_specs.clone()
+            }
         };
         let mut persisted = run.clone();
         persisted.connection_specs = durable_specs;

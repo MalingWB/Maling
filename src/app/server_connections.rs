@@ -680,6 +680,16 @@ impl App {
         // leaves the previous connection + credential combination fully intact —
         // mutating the keyring first (the old order) could not be undone, since
         // deleted keyring entries are unrecoverable.
+        //
+        // 【P3-5】Known trade-off on the SECOND failure branch: when the config
+        // save succeeds but the keyring call fails, the caller sees
+        // CredentialStoreFailed while the new config is already on disk —
+        // "new config + old credential" until the user retries. Undoing the
+        // config here would need a read-old-then-rewrite round trip that can
+        // itself fail; retrying the update is always safe (retry saves the
+        // same config, then redoes the keyring call), so we accept the window
+        // instead of complicating the rollback. This branch is the only place
+        // the "fully intact" claim above does not hold.
         store.connections[index] = connection.clone();
         if let Err(error) = self.save_server_connection_store(&store) {
             return Err(error);

@@ -653,6 +653,16 @@ impl AppConnectionMcpRuntime {
     fn forget_opened_session(&self, session_id: &str) {
         if let Ok(mut registry) = self.opened_sessions.lock() {
             registry.remove(session_id);
+        } else {
+            // P2-2: a poisoned lock is permanent (std Mutex never recovers);
+            // failing to record the removal means later opens of the same
+            // session id would still be silently accepted from a stale entry.
+            // Best-effort removal must not fail the close, but it must be
+            // observable in the logs.
+            tracing::warn!(
+                target: "gold_band::app::connection_mcp",
+                "opened-sessions registry lock poisoned; stale entry for `{session_id}` not removed"
+            );
         }
     }
 
@@ -667,43 +677,50 @@ impl AppConnectionMcpRuntime {
     /// manager lock makes the sweep a no-op rather than misjudging every
     /// entry as dead.
     fn evict_ended_opened_sessions(&self) {
-        if let Ok(mut registry) = self.opened_sessions.lock() {
-            if registry.len() < OPENED_SESSIONS_CAPACITY {
-                return;
+        let Ok(mut registry) = self.opened_sessions.lock() else {
+            // P2-2: sweep is best-effort, but the permanent-poisoned state
+            // behind it must stay observable.
+            tracing::warn!(
+                target: "gold_band::app::connection_mcp",
+                "opened-sessions registry lock poisoned; capacity sweep skipped"
+            );
+            return;
+        };
+        if registry.len() < OPENED_SESSIONS_CAPACITY {
+            return;
+        }
+        // The manager lock is taken while the registry lock is held; the
+        // reverse nesting never exists (everywhere else these locks are
+        // taken one at a time), so no deadlock is possible. A poisoned
+        // manager lock yields an empty sweep rather than misjudging
+        // every entry as dead.
+        let ended: Vec<String> = self
+            .manager
+            .lock()
+            .map(|guard| {
+                // Materialize the list so `live`'s lifetimes stay inside
+                // the closure even though `guard` drops at block end.
+                let views = guard.list().to_vec();
+                let live: std::collections::HashSet<&str> = views
+                    .iter()
+                    .map(|view| view.session_id.as_str())
+                    .collect();
+                registry
+                    .keys()
+                    .filter(|session_id| !live.contains(session_id.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `HashMap` iteration order is unspecified, so this is not a
+        // strict LRU — dropping dead entries until the registry fits
+        // just closes their post-mortem windows. Live sessions are
+        // never in `ended`.
+        for session_id in ended {
+            if registry.len() < OPENED_SESSIONS_CAPACITY / 2 {
+                break;
             }
-            // The manager lock is taken while the registry lock is held; the
-            // reverse nesting never exists (everywhere else these locks are
-            // taken one at a time), so no deadlock is possible. A poisoned
-            // manager lock yields an empty sweep rather than misjudging
-            // every entry as dead.
-            let ended: Vec<String> = self
-                .manager
-                .lock()
-                .map(|guard| {
-                    // Materialize the list so `live`'s lifetimes stay inside
-                    // the closure even though `guard` drops at block end.
-                    let views = guard.list().to_vec();
-                    let live: std::collections::HashSet<&str> = views
-                        .iter()
-                        .map(|view| view.session_id.as_str())
-                        .collect();
-                    registry
-                        .keys()
-                        .filter(|session_id| !live.contains(session_id.as_str()))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            // `HashMap` iteration order is unspecified, so this is not a
-            // strict LRU — dropping dead entries until the registry fits
-            // just closes their post-mortem windows. Live sessions are
-            // never in `ended`.
-            for session_id in ended {
-                if registry.len() < OPENED_SESSIONS_CAPACITY / 2 {
-                    break;
-                }
-                registry.remove(&session_id);
-            }
+            registry.remove(&session_id);
         }
     }
 
@@ -719,6 +736,18 @@ impl AppConnectionMcpRuntime {
     /// structured rejection — cross-run access, takeover of user sessions, and
     /// dangling session ids all fail the same way so callers cannot probe
     /// which ids exist.
+    ///
+    /// 【P2-4】Revocation granularity: `bound_specs` is the snapshot
+    /// `build_for_run` took at request start, so an unbind that lands while a
+    /// request is already in flight (worst case the 30s `settle` window of an
+    /// `open_connection`) is only enforced by the NEXT request — the in-flight
+    /// one still completes and may return an operable session. This is an
+    /// accepted design constraint, not an oversight: closing it would mean
+    /// re-reading durable specs (one `read_json`) per tool call or polling
+    /// bindings inside the settle loop, both traded against per-request
+    /// consistency that the rest of the runtime already assumes. Revisit if
+    /// the 30s exposure ever matters in practice; tighten then, with a test
+    /// asserting per-round rechecks.
     fn ensure_session_owned(&self, session_id: &str) -> Result<()> {
         // 【01】The opening connection must still be bound. Looked up through
         // the shared opened-sessions registry so the check survives the
@@ -907,8 +936,19 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
         // 【01】Record which connection opened this session through the shared
         // registry — the unbind-revokes-access check in ensure_session_owned
         // reads it on every later send/read/close.
+        // P2-2: registration failure must stay non-fatal (the session IS
+        // established), but a poisoned lock is permanent — every later
+        // operation on this session would be rejected as session-not-owned
+        // with no way to recover. That gap between "established" and
+        // "operable" must be observable; warn loudly.
         if let Ok(mut registry) = self.opened_sessions.lock() {
             registry.insert(view.session_id.clone(), connection_id.to_string());
+        } else {
+            tracing::warn!(
+                target: "gold_band::app::connection_mcp",
+                "opened-sessions registry lock poisoned; session `{}` established but will be inoperable (all tool calls rejected as session-not-owned)",
+                view.session_id,
+            );
         }
         // 有界等待首个有意义状态（连接成功 / 等待口令 / 失败），让工具结果对 agent
         // 可行动：Connecting 直接返回会让 agent 无从知晓该提醒用户输 OTP 还是轮询。
@@ -924,12 +964,24 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 // 【15】Best-effort record in the recent-connections history so
                 // the UI's「最近连接」includes agent-driven opens. A failure
                 // here must never fail an already-successful open.
-                let _ = self.app.record_recent_connection(
-                    Some(connection_id),
-                    &bound.host,
-                    &bound.username,
-                    bound.env,
-                );
+                // 【P3-7】Record timing tightened: only a settled meaningful
+                // state (Connected / AwaitingAuth) is recorded. The Ok branch
+                // of `settle_terminal_session` also covers a settle-timeout
+                // that leaves the session stuck in Connecting and a session
+                // that closed immediately — both would have written a
+                // "recent connection" the user never successfully reached,
+                // rendered as a working reconnect button. AwaitingAuth still
+                // records (the host was reached; auth is a user action).
+                let record_worthy = fresh_view.status == TerminalSessionStatus::Connected
+                    || fresh_view.status == TerminalSessionStatus::AwaitingAuth;
+                if record_worthy {
+                    let _ = self.app.record_recent_connection(
+                        Some(connection_id),
+                        &bound.host,
+                        &bound.username,
+                        bound.env,
+                    );
+                }
                 Ok(fresh_view)
             }
             // Failed：把结构化失败码作为工具错误抛给 agent（如 terminal.auth-required）。
@@ -2242,6 +2294,42 @@ mod tests {
                 "live session `{session_id}` survived the sweep"
             );
         }
+    }
+
+    #[test]
+    fn poisoned_registry_yields_an_explicit_error_not_session_not_owned() {
+        // P2-2: a poisoned registry lock is a permanent, global failure — the
+        // ownership check must surface it as a distinct "registry unusable"
+        // error instead of masquerading as session-not-owned (which tells the
+        // agent to re-open a session it cannot possibly operate).
+        let (runtime, id, _temp) = runtime_harness();
+        runtime
+            .manager
+            .lock()
+            .unwrap()
+            .register_session_with_origin("sess-poison", "wb", Some(runtime.origin.clone()))
+            .unwrap();
+        register_opened_session(&runtime, "sess-poison", &id);
+        // Poison the registry: lock, poison a panic inside, drop.
+        {
+            let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut guard = runtime.opened_sessions.lock().unwrap();
+                guard.insert("sess-poison".to_string(), id.clone());
+                panic!("poison the registry lock");
+            }));
+            assert!(poison_result.is_err(), "the poisoning panic must propagate");
+        }
+
+        let error = runtime.read_output("sess-poison", None).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("opened-sessions lock poisoned"),
+            "a poisoned registry is an explicit, distinct error: {message}"
+        );
+        assert!(
+            !message.contains("terminal.session-not-owned"),
+            "the error must NOT masquerade as session-not-owned: {message}"
+        );
     }
 
     // ── Settle returns the freshest session view ──

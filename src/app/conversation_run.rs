@@ -443,7 +443,16 @@ impl App {
             }
             accepted_run.set_connection_specs(specs.clone());
             let run_id = accepted_run.run().id.clone();
-            write_json(&self.paths.run_file(&task_id, &run_id), accepted_run.run())?;
+            // 【P3-8】Take the same per-run file lock every other run.json
+            // writer uses (bind/unbind, persist_runtime_state). The write
+            // happens before the worker spawns, so today there is no real
+            // concurrent writer for a brand-new run — but the run_list
+            // reconcile path can rewrite run.json for legacy runs, and the
+            // lock costs nothing here while keeping the "all run.json writes
+            // go through with_file_lock" convention uniform.
+            crate::storage::with_file_lock(&self.paths.run_file(&task_id, &run_id), || {
+                write_json(&self.paths.run_file(&task_id, &run_id), accepted_run.run())
+            })?;
         }
         let (run, (task_id, task_uuid, title)) = match launch {
             ConversationRunLaunch::Background => {

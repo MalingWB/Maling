@@ -34,7 +34,7 @@ import { BrowserNativeLifecycle, notifyBrowserLayoutFrame, resolveBrowserResourc
 import { revokeAttachmentPreviewUrls } from '@/lib/attachment-service';
 import { fileContentStore } from './files/file-content-store';
 import { fileExplorerStore } from './files/file-explorer-store';
-import { worktreePathOfLocation } from '@/lib/workspace-root';
+import { isWorkLocationUnavailable, worktreePathOfLocation } from '@/lib/workspace-root';
 import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { WorkspaceFileReferencePresentationProvider } from './workspace-file-reference-bridge';
 import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen';
@@ -395,7 +395,8 @@ function WorkspaceShellLayout({
   const repoRoot = repoRootProp ?? null;
   // 修复06：worktree 已释放/未解析时不可回退主仓库根目录——unavailable 状态
   // 一直传递到终端创建入口，用户显式选目录之前不在主仓库自动创建 shell。
-  const activeWorkspaceUnavailable = workLocation?.kind === 'unavailable';
+  // C-11：判定复用 workspace-root 的 helper（此前与导出的 helper 重复内联）。
+  const activeWorkspaceUnavailable = isWorkLocationUnavailable(workLocation);
   const activeWorkspacePath = worktreePathOfLocation(workLocation) ?? repoRoot;
   const openTerminalResource = useCallback(() => {
     const scopeKey = workspace.scopeKey;

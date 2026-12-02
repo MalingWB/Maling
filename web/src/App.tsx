@@ -10,6 +10,7 @@ import {
   upsertTerminalOtpRequest,
   useTerminalOtpRequests,
 } from '@/lib/terminal-otp-bus';
+import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import {
@@ -1211,15 +1212,19 @@ export function App() {
           // 标签解析失败不阻塞输入框
         }
         if (disposed) return;
+        // C-2：负载归一与 TerminalPanel 共用（terminal-auth-prompt.ts）。旧负载
+        // {message} 与 prompts 缺失在此处归一——壳层此前无条件访问
+        // event.prompts.map，旧负载/契约违反会抛 TypeError 使口令弹窗不出现。
+        const normalized = normalizeAuthPromptEvent(event);
         upsertTerminalOtpRequest({
           sessionId: event.sessionId,
-          // 修复11前端：新负载多提示；口令桥按单提示简化展示（首条提示文本），
+          // 修复11前端：多提示按序拼接为首条提示文本；桥按单提示简化展示，
           // 多提示完整渲染仍在终端面板的作用域状态里。
-          message: event.instructions || event.prompts.map((prompt) => prompt.text).join(' ')
-            || (event.prompts.length === 0 ? t('terminal.authPending') : ''),
-          prompts: event.prompts,
-          label: event.name ?? label,
-          origin: event.origin ?? null,
+          message: normalized.instructions || normalized.prompts.map((prompt) => prompt.text).join(' ')
+            || (normalized.prompts.length === 0 ? t('terminal.authPending') : ''),
+          prompts: normalized.prompts,
+          label: normalized.name ?? label,
+          origin: normalized.origin ?? null,
         });
         return;
       }

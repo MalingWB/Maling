@@ -22,7 +22,11 @@ const h = vi.hoisted(() => {
     sessionList: Record<string, unknown>[];
     loads: number[];
     authCalls: Array<{ sessionId: string; answers: string[] }>;
-  } = { listeners: [], sessionList: [], loads: [], authCalls: [] };
+    provideImpl: ((sessionId: string, answers: string[]) => Promise<void>) | null;
+  } = {
+    listeners: [], sessionList: [], loads: [], authCalls: [],
+    provideImpl: null,
+  };
   return {
     state,
     emit(event: Record<string, unknown>) {
@@ -30,6 +34,9 @@ const h = vi.hoisted(() => {
       for (const listener of state.listeners) listener(event);
     },
     setSessionList(next: typeof state.sessionList) { state.sessionList = next; },
+    setProvideTerminalAuthImpl(impl: (sessionId: string, answers: string[]) => Promise<void>) {
+      state.provideImpl = impl;
+    },
   };
 });
 
@@ -54,6 +61,7 @@ vi.mock('@/api', () => ({
   openDetachedWindow: () => Promise.resolve(),
   pickDirectory: () => Promise.resolve(null),
   provideTerminalAuth: (sessionId: string, answers: string[]) => {
+    if (h.state.provideImpl) return h.state.provideImpl(sessionId, answers);
     h.state.authCalls.push({ sessionId, answers });
     return Promise.resolve();
   },
@@ -112,6 +120,7 @@ beforeEach(() => {
   h.state.loads.length = 0;
   h.state.listeners.length = 0;
   h.state.authCalls.length = 0;
+  h.state.provideImpl = null;
 });
 
 const render = async () => {
@@ -271,14 +280,12 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
       });
     });
     await flush();
-    // 0 提示：无输入框渲染（没有提示可填）
-    const rows = host.querySelectorAll('[data-terminal-auth-prompt]');
-    if (rows.length > 0) {
-      expect(Array.from(rows[rows.length - 1].querySelectorAll('input'))).toHaveLength(0);
-    }
-    // RFC 4256：0 提示 → 立即自动发送空数组，无需用户操作
-    await flush();
+    // RFC 4256：0 提示 → 立即自动发送空数组，无需用户操作（C-6：无条件断言，
+    // 此前的 `if (rows.length > 0)` 条件断言等于放弃断言）。
     expect(h.state.authCalls).toEqual([{ sessionId: 'sess-empty', answers: [] }]);
+    // 自动提交成功后乐观置 Connected：0 提示行（无输入框的空壳）随之清理消失，
+    // 不会留下一个"看起来渲染残缺"的空行。
+    expect(host.querySelectorAll('[data-terminal-auth-prompt]').length).toBe(0);
   });
 
   it('clears only the scoped prompt of a session that exits or fails', async () => {
@@ -393,6 +400,111 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     await act(async () => {
       h.emit({ event: 'output', sessionId: 'sess-ok' });
     });
+    await flush();
+    expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+  });
+
+  // C-4（评审 round 2）：per-session 提交互斥——A 会话提交在途时 B 会话的提交
+  // 必须照常发出（旧全局互斥会静默吞掉 B）；提交飞行中按钮禁用（可见反馈）。
+  it('lets a second session submit while the first session is still in flight (C-4)', async () => {
+    // provideTerminalAuth 对 sess-a 挂起不返回，模拟慢网络。
+    let resolveA: ((value: void) => void) | null = null;
+    h.setProvideTerminalAuthImpl((sessionId: string, answers: string[]) => {
+      h.state.authCalls.push({ sessionId, answers });
+      if (sessionId === 'sess-a') {
+        return new Promise<void>((resolve) => { resolveA = resolve; });
+      }
+      return Promise.resolve();
+    });
+
+    await render();
+    await flush();
+    h.setSessionList([
+      { sessionId: 'sess-a', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-a' },
+      { sessionId: 'sess-b', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-b' },
+    ]);
+    await act(async () => {
+      h.emit({
+        event: 'authPrompt', sessionId: 'sess-a', name: 'conn-a', instructions: '',
+        prompts: [{ text: 'A:', echo: false }],
+      });
+      h.emit({
+        event: 'authPrompt', sessionId: 'sess-b', name: 'conn-b', instructions: '',
+        prompts: [{ text: 'B:', echo: false }],
+      });
+    });
+    await flush();
+
+    // authPrompt 事件把激活会话切到最后到达的 B；先切回 A 的 tab 再提交 A。
+    const tabA = Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('conn-a'))!;
+    await act(async () => { tabA.click(); });
+    await flush();
+    typeInto(inputsInPromptRow()[0], 'answer-a');
+    const submitA = Array.from(host.querySelectorAll('[data-terminal-auth-prompt] button'))
+      .find((b) => !b.disabled) as HTMLButtonElement;
+    await act(async () => { submitA.click(); });
+    await flush();
+    expect(h.state.authCalls).toEqual([{ sessionId: 'sess-a', answers: ['answer-a'] }]);
+
+    // 切到 B 提交：A 在途不得阻塞 B（per-session 互斥的核心验收）。
+    const tabB = Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('conn-b'))!;
+    await act(async () => { tabB.click(); });
+    await flush();
+    typeInto(inputsInPromptRow()[0], 'answer-b');
+    const submitB = Array.from(host.querySelectorAll('[data-terminal-auth-prompt] button'))
+      .find((b) => !b.disabled) as HTMLButtonElement;
+    await act(async () => { submitB.click(); });
+    await flush();
+    expect(h.state.authCalls).toEqual([
+      { sessionId: 'sess-a', answers: ['answer-a'] },
+      { sessionId: 'sess-b', answers: ['answer-b'] },
+    ]);
+
+    // A 完成后，A 的提示行消失（乐观状态 + 成功清理）。
+    await act(async () => { resolveA?.(); });
+    await flush();
+    expect(h.state.authCalls).toEqual([
+      { sessionId: 'sess-a', answers: ['answer-a'] },
+      { sessionId: 'sess-b', answers: ['answer-b'] },
+    ]);
+  });
+
+  it('disables inputs and the submit button while a submission is in flight (C-4)', async () => {
+    let resolveSubmit: ((value: void) => void) | null = null;
+    h.setProvideTerminalAuthImpl((sessionId: string, answers: string[]) => {
+      h.state.authCalls.push({ sessionId, answers });
+      return new Promise<void>((resolve) => { resolveSubmit = resolve; });
+    });
+
+    await render();
+    await flush();
+    h.setSessionList([
+      { sessionId: 'sess-slow', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-slow' },
+    ]);
+    await act(async () => {
+      h.emit({
+        event: 'authPrompt', sessionId: 'sess-slow', name: 'conn-slow', instructions: '',
+        prompts: [{ text: 'OTP:', echo: false }],
+      });
+    });
+    await flush();
+
+    typeInto(inputsInPromptRow()[0], 'answer-slow');
+    const row = host.querySelector('[data-terminal-auth-prompt]')!;
+    const submit = Array.from(row.querySelectorAll('button')).find((b) => !b.disabled) as HTMLButtonElement;
+    await act(async () => { submit.click(); });
+    await flush();
+
+    // 在途：输入框与按钮都禁用（可见反馈，旧实现缺失）。
+    const rowInFlight = host.querySelector('[data-terminal-auth-prompt]')!;
+    const inputInFlight = rowInFlight.querySelector('input') as HTMLInputElement;
+    const buttonInFlight = Array.from(rowInFlight.querySelectorAll('button'))
+      .find((button) => button.textContent?.includes('terminal.authPromptSubmit')) as HTMLButtonElement;
+    expect(inputInFlight.disabled).toBe(true);
+    expect(buttonInFlight.disabled).toBe(true);
+
+    // 完成后恢复（提示行成功清理消失）。
+    await act(async () => { resolveSubmit?.(); });
     await flush();
     expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
   });
