@@ -3066,10 +3066,17 @@ export interface AppExitRequestVm {
 }
 
 export type AppExitDecision = 'proceed' | 'cancel';
+export type MainWindowCloseOutcome = 'window-closed' | 'app-exiting';
 
 export interface ResolveAppExitInput {
   requestId: string;
   decision: AppExitDecision;
+}
+
+export interface UpdateAppExitPreparationInput {
+  requestId: string;
+  closeId: string;
+  phase: 'saving' | 'awaiting-decision';
 }
 
 export type ConversationQueuedPromptState = 'queued' | 'editing' | 'dispatching';

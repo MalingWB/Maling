@@ -9,6 +9,7 @@ import { invokeCommand } from '@/api/shared';
 import { loadI18nLanguage } from '@/i18n';
 import { supportedLocaleTag } from '@/languages';
 import { registerDetachedEditorFlush } from '@/lib/workspace-window-close';
+import { WorkspaceWindowCloseProgress } from '@/components/WindowCloseCoordinator';
 import { capturePanel, acceptPanel, PanelEnvironmentContext, sendResourceToMain, watchWorkspaceWindows, type PanelTransfer, type PanelResource } from '@/lib/workspace-detached';
 import { RightWorkspaceProvider, useRightWorkspace, createDraftConversationWorkspaceScope, type RightWorkspaceResource } from './right-workspace-context';
 import { effectiveWorkspaceTabRoot, workspaceTabRootForLocation } from '@/lib/workspace-root';
@@ -21,7 +22,7 @@ import { fileExplorerStore } from './files/file-explorer-store';
 
 interface LoadedWindow { data: PanelTransfer; dispose: () => void }
 
-async function loadWindow(): Promise<LoadedWindow> {
+async function loadWindow(onInputPaused: (paused: boolean) => void): Promise<LoadedWindow> {
   const { data } = await invokeCommand<{ data: PanelTransfer }>('workspace_window_load');
   const { dark, theme, colorScheme, visualQuality, materialModel, style, language } = data.appearance;
   const root = document.documentElement;
@@ -32,7 +33,7 @@ async function loadWindow(): Promise<LoadedWindow> {
   fileContentStore.configure(data.environment.config);
   fileExplorerStore.configure(data.environment.config);
   await watchWorkspaceWindows();
-  const dispose = await registerDetachedEditorFlush(getCurrentWebview().label);
+  const dispose = await registerDetachedEditorFlush(getCurrentWebview().label, onInputPaused);
   try {
     await acceptPanel(data);
     return { data, dispose };
@@ -44,17 +45,21 @@ async function loadWindow(): Promise<LoadedWindow> {
 
 export function DetachedWorkspaceApp() {
   const [loaded, setLoaded] = useState<LoadedWindow | null>(null);
+  const [inputPaused, setInputPaused] = useState(false);
   useEffect(() => {
     let stopped = false;
     let release: (() => void) | undefined;
-    void loadWindow().then((result) => {
+    void loadWindow((paused) => { if (!stopped) setInputPaused(paused); }).then((result) => {
       if (stopped) { result.dispose(); return; }
       release = result.dispose;
       setLoaded(result);
     }).catch(() => { void getCurrentWindow().destroy(); });
     return () => { stopped = true; release?.(); };
   }, []);
-  return loaded ? <WorkspaceWindowContent data={loaded.data} /> : null;
+  return <>
+    {inputPaused && <WorkspaceWindowCloseProgress />}
+    {loaded && <WorkspaceWindowContent data={loaded.data} />}
+  </>;
 }
 
 function WorkspaceWindowContent({ data }: { data: PanelTransfer }) {
@@ -107,7 +112,7 @@ function PanelView({ data, resource }: { data: PanelTransfer; resource: PanelRes
     }
   }, []);
   const returnToMain = useCallback(async (reveal: boolean) => {
-    if (pending.current) return;
+    if (pending.current || document.getElementById('root')?.hasAttribute('inert')) return;
     const request = { id: crypto.randomUUID(), snapshot: undefined as PanelTransfer | undefined };
     pending.current = request;
     setBusy(true);

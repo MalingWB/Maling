@@ -10,6 +10,7 @@ use tauri::{
 use uuid::Uuid;
 
 use crate::commands::{CommandErrorVm, CommandResult};
+use crate::desktop_lifecycle::DesktopLifecycleCoordinator;
 
 const MAIN: &str = "main";
 pub(crate) const WORKSPACE_WINDOW_PREFIX: &str = "workspace-panel-";
@@ -38,9 +39,41 @@ struct Entry {
 struct Registry {
     revision: u64,
     entries: HashMap<String, Entry>,
+    close_id: Option<String>,
 }
 
 impl Registry {
+    fn ownership(&self) -> Ownership {
+        Ownership {
+            revision: self.revision,
+            owners: self
+                .entries
+                .values()
+                .map(|entry| entry.owner.clone())
+                .collect(),
+        }
+    }
+
+    fn begin_close(&mut self, close_id: String) -> CommandResult<Ownership> {
+        if self
+            .close_id
+            .as_ref()
+            .is_some_and(|active| active != &close_id)
+        {
+            return Err(error());
+        }
+        self.close_id = Some(close_id);
+        Ok(self.ownership())
+    }
+
+    fn end_close(&mut self, close_id: &str) -> Vec<String> {
+        if self.close_id.as_deref() != Some(close_id) {
+            return Vec::new();
+        }
+        self.close_id = None;
+        self.entries.keys().cloned().collect()
+    }
+
     fn reserve(
         &mut self,
         transfer: Transfer,
@@ -91,6 +124,13 @@ pub(crate) fn has_workspace_windows(app: &AppHandle) -> bool {
 }
 
 impl WorkspaceWindows {
+    pub(crate) fn begin_close(&self, close_id: &str) -> CommandResult<Ownership> {
+        self.0
+            .lock()
+            .map_err(|_| error())?
+            .begin_close(close_id.to_owned())
+    }
+
     pub(crate) fn owns_browser_panel(&self, label: &str) -> bool {
         self.0.lock().is_ok_and(|registry| {
             registry
@@ -111,9 +151,9 @@ fn error() -> CommandErrorVm {
     CommandErrorVm::new("workspace-window.unavailable", serde_json::json!({}))
 }
 
-fn changed(app: &AppHandle) {
+fn changed(app: &AppHandle, removed_label: Option<&str>) {
     // The global invalidation carries no file paths or browser session data.
-    let _ = app.emit("workspace-windows-changed", ());
+    let _ = app.emit("workspace-windows-changed", removed_label);
 }
 
 fn remove(app: &AppHandle, label: &str) {
@@ -123,7 +163,7 @@ fn remove(app: &AppHandle, label: &str) {
         .lock()
         .is_ok_and(|mut registry| registry.remove(label))
     {
-        changed(app);
+        changed(app, Some(label));
     }
 }
 
@@ -140,14 +180,68 @@ pub fn workspace_window_owners(
     if !trusted(&registry, &webview) {
         return Err(error());
     }
-    Ok(Ownership {
-        revision: registry.revision,
-        owners: registry
-            .entries
-            .values()
-            .map(|entry| entry.owner.clone())
-            .collect(),
-    })
+    Ok(registry.ownership())
+}
+
+#[tauri::command]
+pub fn workspace_window_begin_close(
+    webview: Webview,
+    windows: State<'_, WorkspaceWindows>,
+    lifecycle: State<'_, DesktopLifecycleCoordinator>,
+    close_id: String,
+    exit_request_id: Option<String>,
+) -> CommandResult<Ownership> {
+    if webview.label() != MAIN {
+        return Err(error());
+    }
+    match exit_request_id {
+        Some(request_id) => {
+            lifecycle.with_exit_save(&request_id, &close_id, || windows.begin_close(&close_id))
+        }
+        None => windows.begin_close(&close_id),
+    }
+}
+
+#[tauri::command]
+pub fn workspace_window_end_close(
+    app: AppHandle,
+    webview: Webview,
+    windows: State<'_, WorkspaceWindows>,
+    close_id: String,
+) -> CommandResult<()> {
+    if webview.label() != MAIN {
+        return Err(error());
+    }
+    resume_workspace_input(&app, &windows, &close_id)
+}
+
+pub(crate) fn resume_workspace_input<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    windows: &WorkspaceWindows,
+    close_id: &str,
+) -> CommandResult<()> {
+    let labels = windows.0.lock().map_err(|_| error())?.end_close(close_id);
+    for label in labels {
+        let _ = app.emit_to(
+            EventTarget::webview(label),
+            "workspace-window-resume",
+            close_id,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn resume_after_window_only_close(app: &AppHandle) {
+    let windows = app.state::<WorkspaceWindows>();
+    let close_id = windows
+        .0
+        .lock()
+        .ok()
+        .and_then(|registry| registry.close_id.clone());
+    if let Some(close_id) = close_id {
+        let _ = resume_workspace_input(app, &windows, &close_id);
+    }
 }
 
 // A WebView2 browser process can only share a profile between matching environment options.
@@ -214,7 +308,7 @@ pub async fn workspace_window_open(
 ) -> CommandResult<Ownership> {
     let (owner, create) = {
         let mut registry = windows.0.lock().map_err(|_| error())?;
-        if !trusted(&registry, &webview) || transfer.key.is_empty() {
+        if registry.close_id.is_some() || !trusted(&registry, &webview) || transfer.key.is_empty() {
             return Err(error());
         }
         registry.reserve(transfer.clone())
@@ -225,7 +319,7 @@ pub async fn workspace_window_open(
         }
         return workspace_window_owners(webview, windows);
     };
-    changed(&app);
+    changed(&app, None);
     let window = match build_workspace_window(&app, &owner.label, transfer.title) {
         Ok(window) => window,
         Err(reason) => {
@@ -273,14 +367,11 @@ pub async fn workspace_window_ready(
     webview: Webview,
     windows: State<'_, WorkspaceWindows>,
 ) -> CommandResult<()> {
-    if !windows
-        .0
-        .lock()
-        .map_err(|_| error())?
-        .entries
-        .contains_key(webview.label())
     {
-        return Err(error());
+        let registry = windows.0.lock().map_err(|_| error())?;
+        if registry.close_id.is_some() || !registry.entries.contains_key(webview.label()) {
+            return Err(error());
+        }
     }
     let window = app.get_window(webview.label()).ok_or_else(error)?;
     window.show().map_err(|_| error())?;
@@ -346,6 +437,9 @@ pub async fn workspace_window_return(
     let (sender, receipt) = tokio::sync::oneshot::channel();
     {
         let mut registry = windows.0.lock().map_err(|_| error())?;
+        if registry.close_id.is_some() {
+            return Err(error());
+        }
         let entry = registry.entries.get_mut(&label).ok_or_else(error)?;
         if entry.pending_return.is_some() {
             return Err(error());
@@ -548,5 +642,20 @@ mod tests {
         assert_ne!(first.label, new_owner.label);
         assert!(!registry.remove(&first.label));
         assert_eq!(registry.revision, 4);
+    }
+
+    #[test]
+    fn close_retries_share_ownership_and_only_current_session_can_resume() {
+        let mut registry = Registry::default();
+        let (owner, _) = registry.reserve(transfer("file"));
+        for _ in 0..2 {
+            let owners = registry.begin_close("active".into()).unwrap();
+            assert_eq!(owners.owners[0].label, owner.label);
+        }
+        assert!(registry.begin_close("another".into()).is_err());
+        assert!(registry.end_close("another").is_empty());
+        assert_eq!(registry.close_id.as_deref(), Some("active"));
+        assert_eq!(registry.end_close("active"), [owner.label]);
+        assert!(registry.close_id.is_none());
     }
 }

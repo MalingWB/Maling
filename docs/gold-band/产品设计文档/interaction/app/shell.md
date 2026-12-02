@@ -112,8 +112,8 @@ Agent 管理
 - Tab 与激活态只保存在当前应用进程内，重启后清空；右侧工作区像素宽度不属于会话内容，继续写入用户级 conversation preference 并跨重启全局恢复，切换会话不得造成宽度跳变。
 - 会话模式的 `WorkspaceShell` 必须在中间主工作区、右侧 Dock 和紧凑 Sheet 的共同稳定边界提供一次 shadcn `TooltipProvider`。资源面板可以直接复用主会话中含 Tooltip 的标题、工具和操作组件；不得要求每种右侧资源自行补 Provider，否则 Agent 内容异步加载后会使整个工作区渲染树异常退出。
 - 资源 renderer 与关闭 resolver 按 `RightWorkspaceResource.kind` 注册，文件、工作流和诊断资源不能使用会相互覆盖的单例回调。文件资源切换、收起和关闭前由异步 resolver 冲刷自动保存；保存失败或 revision 冲突时保留 Tab。
-- 应用整窗关闭由根壳唯一的关闭事务接管，旧 Workbench deep link 与会话 UI 不得各自注册关闭生命周期。原生标题栏按钮、任务栏“关闭窗口”和系统快捷键触发 `onCloseRequested` 后立即阻止默认关闭；并发请求复用当前事务，不重复保存、停止会话或销毁窗口。事务先冲刷全部文件保存队列：成功则继续；失败或异常则使用 shadcn `AlertDialog` 提供“重试保存 / 取消关闭 / 放弃修改并退出”。重试只重新执行保存，取消必须保持窗口和所有运行会话不变，放弃只丢弃本进程尚未落盘的文件修改。
-- 文件保存决策通过后，前端调用唯一的 Rust `prepare_app_exit` 接口，按顺序暂停运行中 Run、取消活跃 ACP attempt、关闭 ACP 连接、清理 Agent 诊断进程并处理待安装更新。各清理步骤保持 best-effort，并只返回结构化 warning code；禁止在 Rust `WindowEvent::CloseRequested` 中提前执行这些副作用，否则保存失败后取消关闭仍会停止会话。退出准备结束后前端显式调用一次 `destroy()`，关闭回调内禁止递归调用 `close()`。主窗口 capability 必须同时声明 `core:window:allow-close` 与 `core:window:allow-destroy`。
+- 应用整窗关闭由根壳唯一的关闭事务接管。原生标题栏按钮、任务栏“关闭窗口”和系统快捷键触发 `onCloseRequested` 后立即阻止默认关闭。并发请求复用当前保存事务。主窗和所有独立工作区窗口在保存前暂停输入并显示本地化的“保存中”状态，窗口各自的保存确认持续有效至退出，期间不新开独立编辑窗。保存失败或异常时，使用 shadcn `AlertDialog` 提供“重试保存 / 取消关闭 / 放弃修改并退出”。重试沿用同一暂停范围，取消恢复输入并保留窗口和运行会话。macOS 只关闭主窗口时，操作结束后恢复仍打开的独立窗口的输入。
+- 文件保存决策通过后，由 Rust 应用生命周期处理关闭或退出请求。原生关闭回执区分仅关闭主窗口和应用退出。应用退出按顺序暂停运行中的 Run、取消活跃 ACP attempt、关闭 ACP 连接、清理 Agent 诊断进程并处理待安装更新。各清理步骤保持 best-effort，失败记录结构化 warning code。清理从前端确认退出后开始，避免保存失败并取消退出时提前停止会话。应用退出和主窗销毁由 Rust 执行，关闭回调禁止递归调用 `close()`。
 - 右栏像素宽度仍是用户级偏好；文件资源首次挂载时可请求现有最大宽度以优先形成“左详情、右目录”双栏，用户之后的手动 resize 不得被持续回弹。可用宽度低于文件 split 阈值时使用文件/目录单栏切换。
 
 ---
@@ -200,8 +200,9 @@ Agent 管理
 - 根会话耗时使用根 ACP attempt 的墙钟耗时，不把并行或串行 Agent 分支耗时求和。Agent 会话耗时只使用该 Agent execution 自身的开始与最后更新时间。
 - 根会话 Token 使用 ACP provider 对整个根 attempt 返回的累计 usage；Claude Agent ACP 的该累计值包含同一 turn 内嵌套 Agent 的模型调用。Gold Band 不从各分支 transcript 重复求和，Agent 分支在 provider 未提供独立 usage 时不伪造 Token 数字。
 - Todo、直属子 Agent 与活动统计按当前 branch ID 投影；Agent 会话标题区和任务列表只展示该 Agent 自身的数据，不能平铺到根会话或兄弟 Agent。
-- 主窗口关闭与应用退出是两个不同的生命周期动作。macOS 红色关闭只在前端冲刷编辑队列后销毁 `main` WebViewWindow，Rust runtime、ACP/MCP 连接和系统 Dock 应用继续存活；Windows/Linux 关闭主窗口则进入应用退出事务。Cmd+Q、系统菜单退出、updater 退出和无窗口退出统一由 Rust `DesktopLifecycleCoordinator` 协调，不能由前端直接销毁进程。
-- 应用退出状态固定为 `Running / ClosingMainWindow / AwaitingFrontend / Cleaning / ReadyToExit`。存在主窗口时，宿主发送带 `requestId` 的退出请求，前端复用同一保存事务并通过 `resolve_app_exit` 返回 `Proceed / Cancel`；监听失败或 15 秒内未响应必须取消退出，不能静默丢弃未保存内容。后端清理全局上限为 15 秒，超时后强制终止受管进程组，最终只调用一次 `app.exit(0)`。
+- 主窗口关闭与应用退出是两个不同的生命周期动作。前端冲刷编辑队列后，macOS 红色关闭在独立工作区仍打开时隐藏主窗，否则销毁 `main` WebViewWindow。Rust runtime、ACP/MCP 连接和系统 Dock 应用继续存活。Windows/Linux 关闭主窗口进入应用退出事务。Rust 返回关闭结果，前端据此恢复仍打开的窗口，平台信息只用于选择关闭提示文案。Cmd+Q、系统菜单退出、updater 退出和无窗口退出统一由 Rust `DesktopLifecycleCoordinator` 协调。
+- 整应用退出请求与当前工作区保存事务绑定。自动保存阶段最多等待 15 秒。保存失败时先显示、还原并聚焦主窗，再打开保存失败确认。用户决定阶段无倒计时，重试复用同一工作区保存事务并重新计时。取消、自动保存超时或确认窗口不可用时，恢复各窗口的输入并保留本地草稿和运行会话。旧请求或旧保存轮次的回执不能结束新的事务。
+- 应用退出状态为 `Running / ClosingMainWindow / AwaitingFrontend / AwaitingDecision / Cleaning / ReadyToExit`。存在主窗口时，宿主发送带 `requestId` 的退出请求，前端复用同一保存事务并通过 `resolve_app_exit` 返回 `Proceed / Cancel`。发送退出请求失败时取消退出。后端清理最多等待 15 秒，超时后强制终止受管进程组，再按请求退出或重启。
 - macOS `RunEvent::Reopen` 和通知点击统一调用 `ensure_main_window()`：已有 `main` 时 show、unminimize、focus；窗口已销毁时使用 `WebviewWindowBuilder::from_config` 从权威 Tauri window config 重建，并继续复用 bootstrap 完成后的显示流程。此处 Dock 指 macOS 系统 Dock，与右侧 `RightWorkspaceDock` 无关。
 - 会话侧栏 Direct 任务在活动态保持 Agent 图标的呼吸效果，该呼吸不因系统 reduced-motion 停止，不增加旋转环或终局状态点。
 - Direct turn 到达终局且对应会话尚未成功呈现时，在 Agent 图标右上角叠加未查看结果点：完成使用 `gold-success`，停止/取消使用 `gold-warning`，失败/异常使用 `gold-danger`。该点表达“未查看的终局事件”，不是 run 的权威状态；不得因查看而修改 `run.status`、`outcome` 或 ACP lifecycle。

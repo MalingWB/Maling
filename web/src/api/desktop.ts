@@ -4,6 +4,7 @@ import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
 import {
   ACP_SESSION_UPDATED_EVENT,
+  APP_EXIT_CANCELLED_EVENT,
   APP_EXIT_REQUESTED_EVENT,
   CONVERSATION_RUN_STATE_UPDATED_EVENT,
   CONVERSATION_TERMINAL_RESULT_UPDATED_EVENT,
@@ -196,6 +197,9 @@ export const desktopApi: RuntimeApi = {
   completeMainWindowClose() {
     return invokeCommand('complete_main_window_close');
   },
+  updateAppExitPreparation(input) {
+    return invokeCommand('update_app_exit_preparation', { input });
+  },
   resolveAppExit(input: ResolveAppExitInput) {
     return invokeCommand('resolve_app_exit', { input });
   },
@@ -239,6 +243,13 @@ export const desktopApi: RuntimeApi = {
   async subscribeAppExitRequested(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
     const unlisten: UnlistenFn = await listen<AppExitRequestVm>(APP_EXIT_REQUESTED_EVENT, (event) => {
+      if (event.payload) listener(event.payload);
+    });
+    return () => unlisten();
+  },
+  async subscribeAppExitCancelled(listener) {
+    if (!isTauriRuntime()) return noopUnlisten;
+    const unlisten: UnlistenFn = await listen<AppExitRequestVm>(APP_EXIT_CANCELLED_EVENT, (event) => {
       if (event.payload) listener(event.payload);
     });
     return () => unlisten();

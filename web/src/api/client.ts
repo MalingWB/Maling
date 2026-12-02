@@ -31,6 +31,7 @@ import type {
   InterventionNavigateEventVm,
   NotificationAttentionInput,
   ResolveAppExitInput,
+  UpdateAppExitPreparationInput,
   PinRef,
   CreateTaskInput,
   DesktopLanguage,
@@ -40,6 +41,7 @@ import type {
   PersonalAnalyticsOperationVm,
   AppearancePreference,
   LocalClaudeStatusVm,
+  MainWindowCloseOutcome,
   LogPageVm,
   LogQueryInput,
   ManagedAgentInput,
@@ -450,7 +452,8 @@ export interface RuntimeApi {
   getGitHubIssue(projectId: string, workspacePath: string | null | undefined, host: string, repository: string, number: number): Promise<GitHubIssueDetailVm>;
   checkLocalClaude(): Promise<LocalClaudeStatusVm>;
   getAppBootstrap(): Promise<AppBootstrapVm>;
-  completeMainWindowClose(): Promise<void>;
+  completeMainWindowClose(): Promise<MainWindowCloseOutcome>;
+  updateAppExitPreparation(input: UpdateAppExitPreparationInput): Promise<void>;
   resolveAppExit(input: ResolveAppExitInput): Promise<void>;
   getSystemFonts(): Promise<string[]>;
   getAgentRegistry(): Promise<AgentRegistryVm>;
@@ -546,6 +549,7 @@ export interface RuntimeApi {
   // 干预通知：OS Toast「查看详情」点击后后端转发导航事件，前端订阅做 deep-link。
   subscribeInterventionNavigate?(listener: (event: InterventionNavigateEventVm) => void): Promise<() => void>;
   subscribeAppExitRequested?(listener: (event: AppExitRequestVm) => void): Promise<() => void>;
+  subscribeAppExitCancelled?(listener: (event: AppExitRequestVm) => void): Promise<() => void>;
   takePendingInterventionNavigations(): Promise<InterventionNavigateEventVm[]>;
   submitConversationPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, input: import('../types').ConversationPromptInput, promptId?: string | null, fallback?: AcpSessionVm | null, outerNodeId?: string | null, outerAttemptId?: string | null, attachmentPaths?: string[]): Promise<ConversationPromptSubmitVm>;
   reorderConversationQueuedPrompts(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, expectedRevision: number, orderedItemIds: string[], outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
