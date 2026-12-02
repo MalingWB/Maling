@@ -18,6 +18,7 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
 }));
 
 import { ACPChatDialog } from '@/components/acp/ACPChatDialog';
+import { ReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
   deriveAcpRuntimeComposerState,
@@ -47,7 +48,7 @@ function TestProviders({ children }: { children: React.ReactNode }) {
  * open. Stop must route to the background control path.
  */
 function idleDirectLifecycleWithBackground(
-  backgroundControl: DirectBackgroundControl,
+  backgroundControl?: DirectBackgroundControl,
 ): ConversationAttemptLifecycleVm {
   return {
     runtime: {
@@ -203,7 +204,7 @@ describe('routesAcpStopToBackgroundControl', () => {
 });
 
 describe('ACP stop routing for session-owned interactions', () => {
-  it('routes Stop through the background control path while a background question is pending', async () => {
+  it.each([false, true])('routes Stop through background control while a question is pending (damaged history: %s)', async (damaged) => {
     const backgroundControl: DirectBackgroundControl = {
       sessionId: 'session-bg',
       connectionGeneration: 12,
@@ -211,6 +212,7 @@ describe('ACP stop routing for session-owned interactions', () => {
       expiresAtMs: Date.now() + 60_000,
     };
     const session = sessionWithPendingBackgroundQuestion('session-bg');
+    if (damaged) markHistoryDamaged(session);
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
@@ -239,6 +241,7 @@ describe('ACP stop routing for session-owned interactions', () => {
       );
     });
     try {
+      if (damaged) expect(container.querySelector('textarea, [data-acp-send]')).toBeNull();
       const stop = container.querySelector('svg.lucide-circle-stop')?.closest('button');
       expect(stop).toBeTruthy();
       await act(async () => {
@@ -255,7 +258,7 @@ describe('ACP stop routing for session-owned interactions', () => {
     }
   });
 
-  it('routes Stop through the foreground path while a foreground turn is active', async () => {
+  it.each([false, true])('routes Stop through the foreground path while a turn is active (damaged history: %s)', async (damaged) => {
     const backgroundControl: DirectBackgroundControl = {
       sessionId: 'session-fg',
       connectionGeneration: 12,
@@ -263,6 +266,7 @@ describe('ACP stop routing for session-owned interactions', () => {
       expiresAtMs: Date.now() + 60_000,
     };
     const session = sessionWithPendingBackgroundQuestion('session-fg');
+    if (damaged) markHistoryDamaged(session);
     const lifecycle = idleDirectLifecycleWithBackground(backgroundControl);
     lifecycle.acp = {
       ...lifecycle.acp,
@@ -270,6 +274,8 @@ describe('ACP stop routing for session-owned interactions', () => {
       liveTurnActivity: 'running',
       latestTurnStatus: 'none',
     };
+    let completeStop!: (result: unknown) => void;
+    apiMocks.stopActiveSession.mockReturnValue(new Promise(resolve => { completeStop = resolve; }));
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
@@ -298,18 +304,67 @@ describe('ACP stop routing for session-owned interactions', () => {
       );
     });
     try {
+      if (damaged) expect(container.querySelector('textarea, [data-acp-send]')).toBeNull();
       const stop = container.querySelector('svg.lucide-circle-stop')?.closest('button');
       expect(stop).toBeTruthy();
-      await act(async () => {
-        stop!.click();
-        await new Promise((resolve) => window.setTimeout(resolve, 0));
-      });
-
+      await act(async () => stop!.click());
+      expect(stop?.disabled).toBe(true);
+      await act(async () => stop!.click());
       expect(apiMocks.stopActiveSession).toHaveBeenCalledTimes(1);
       const args = apiMocks.stopActiveSession.mock.calls[0]!;
       expect(args[9]).toBeUndefined();
+      await act(async () => completeStop({
+        status: 'accepted',
+        lifecycle: idleDirectLifecycleWithBackground(),
+      }));
+      expect(container.contains(stop!)).toBe(false);
+      if (damaged) expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it.each(['idle', 'Agent branch', 'read-only panel', 'read-only demo'])('keeps Stop hidden in a damaged %s view', async (mode) => {
+    const session = sessionWithPendingBackgroundQuestion(`session-${mode}`);
+    markHistoryDamaged(session);
+    const lifecycle = idleDirectLifecycleWithBackground();
+    if (mode !== 'idle') {
+      lifecycle.acp.liveTurnActivity = 'running';
+      lifecycle.acp.latestTurnStatus = 'none';
+    }
+    if (mode === 'Agent branch') session.branchId = 'agent-1';
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <ReadOnlyExperience.Provider value={mode === 'read-only demo'}>
+            <TestProviders>
+              <ACPChatDialog
+                session={session}
+                projectId="project-1"
+                taskId="task-1"
+                runId="run-1"
+                roundId={session.roundId}
+                nodeId={session.nodeId}
+                attemptId={session.attemptId}
+                readOnly={mode === 'read-only panel'}
+                runtimeComposerContext={{ isOrchestrated: false, lifecycle, workflowValid: true }}
+              />
+            </TestProviders>
+          </ReadOnlyExperience.Provider>,
+        );
+      });
+      expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+      expect(container.querySelector('textarea, [data-acp-send], svg.lucide-circle-stop')).toBeNull();
     } finally {
       await act(async () => root.unmount());
     }
   });
 });
+
+function markHistoryDamaged(session: AcpSessionVm) {
+  session.readOnly = true;
+  session.eventPage.diagnostic = { code: 'acp.timeline-record-corrupt', offset: 4321, count: 1 };
+}

@@ -993,7 +993,7 @@ pub fn prepare_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<bool> {
     // before the first rewrite or schema advancement.
     for path in migration_timeline_paths(attempt_dir)? {
         crate::storage::with_jsonl_file_lock(&path, || {
-            visit_verified_timeline_records_unlocked(&path, |_, _, _| {})
+            visit_verified_timeline_records_unlocked(&path, |_, _, _| {}).map(|_| ())
         })
         .map_err(|error| {
             if error.is::<TimelineRecordCorruption>() {

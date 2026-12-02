@@ -4,9 +4,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::{Duration, Instant};
 
+mod interaction_response;
 mod item_reader;
 mod journal;
 mod locator;
+pub(super) use interaction_response::{
+    commit_interaction_response, elicitation_response_item, permission_response_item,
+};
 pub use item_reader::{ActivityImagePage, read_activity_image_page};
 use journal::JournalReader;
 pub use journal::TimelineRecordCorruption;
@@ -778,6 +782,12 @@ pub enum TimelineUpsertOutcome {
     AppendedAndCompacted,
 }
 
+enum CompactionOutcome {
+    Skipped,
+    Compacted,
+    Corrupt(TimelineRecordCorruption),
+}
+
 #[derive(Debug)]
 pub struct TimelineStore {
     path: Utf8PathBuf,
@@ -1026,7 +1036,12 @@ impl TimelineStore {
             return Ok(outcomes);
         }
         let compaction_started_at = Instant::now();
-        if self.compact_if_needed()? {
+        // The append and its watermark are already committed. Journal
+        // validation may refuse the optional compaction before it rewrites.
+        if matches!(
+            self.compact_journal_if_needed()?,
+            CompactionOutcome::Compacted
+        ) {
             self.last_compaction_elapsed = Some(compaction_started_at.elapsed());
             for outcome in &mut outcomes {
                 if matches!(outcome, TimelineUpsertOutcome::Appended) {
@@ -1042,17 +1057,40 @@ impl TimelineStore {
     }
 
     pub fn compact_if_needed(&mut self) -> Result<bool> {
+        match self.compact_journal_if_needed()? {
+            CompactionOutcome::Skipped => Ok(false),
+            CompactionOutcome::Compacted => Ok(true),
+            CompactionOutcome::Corrupt(error) => Err(error.into()),
+        }
+    }
+
+    fn compact_journal_if_needed(&mut self) -> Result<CompactionOutcome> {
         let unique_items = self.index.item_locators.len().max(1);
         let patch_heavy = self.patch_count >= DEFAULT_TIMELINE_COMPACT_MIN_PATCH_COUNT
             && self.patch_count > unique_items.saturating_mul(self.policy.patch_ratio);
         let patch_bytes_heavy = self.patch_bytes > self.policy.max_size_bytes;
         if !patch_bytes_heavy && !patch_heavy && self.redundant_revision_count == 0 {
-            return Ok(false);
+            return Ok(CompactionOutcome::Skipped);
         }
 
         let path = self.path.clone();
         let index_path = timeline_index_path(&path);
         with_locator_recovery(&path, |_| {
+            // A checkpoint can still match after a superseded row is damaged.
+            // Validate before loading an index that might publish a checkpoint.
+            let verified_offset =
+                match visit_verified_timeline_records_unlocked(&path, |_, _, _| {}) {
+                    Ok(offset) => offset,
+                    Err(error) => {
+                        return match error.downcast::<TimelineRecordCorruption>() {
+                            Ok(corruption) => Ok(CompactionOutcome::Corrupt(corruption)),
+                            Err(error) => Err(error),
+                        };
+                    }
+                };
+            if verified_offset < journal_len(&path)? {
+                return Ok(CompactionOutcome::Skipped);
+            }
             // Another TimelineStore may have appended or compacted after this
             // instance released its last write lock. Re-read the projection
             // while holding the same timeline lock so compaction never moves
@@ -1068,7 +1106,7 @@ impl TimelineStore {
             let current_patch_bytes_heavy = current_stats.patch_bytes > self.policy.max_size_bytes;
             if !current_patch_bytes_heavy && !current_patch_heavy {
                 self.replace_index_projection(current_index);
-                return Ok(false);
+                return Ok(CompactionOutcome::Skipped);
             }
 
             let items =
@@ -1079,7 +1117,7 @@ impl TimelineStore {
                 current_index.generation.saturating_add(1),
             )?;
             self.replace_index_projection(index);
-            Ok(true)
+            Ok(CompactionOutcome::Compacted)
         })
     }
 
@@ -3303,7 +3341,7 @@ pub fn settle_permission_item(
         if expected_revision.is_some_and(|revision| revision != locator.revision) {
             return Ok(TimelineSettleOutcome::RevisionConflict);
         }
-        let mut event = read_event_at_locator(path, index.generation, item_id, &locator)?;
+        let event = read_event_at_locator(path, index.generation, item_id, &locator)?;
         if event.kind != "permissionRequest"
             || event
                 .status
@@ -3313,25 +3351,14 @@ pub fn settle_permission_item(
             return Ok(TimelineSettleOutcome::AlreadyTerminal);
         }
         let revision = index.covered_revision.saturating_add(1);
-        event.status = Some(if cancelled { "cancelled" } else { "selected" }.to_string());
-        event.ended_seq = Some(revision);
-        event.ended_at = Some(decided_at.clone());
-        let raw = event.raw.get_or_insert_with(|| serde_json::json!({}));
-        if !raw.is_object() {
-            *raw = serde_json::json!({});
-        }
-        raw["requestId"] = Value::String(request_id.to_string());
-        if cancelled {
-            raw["cancelled"] = Value::Bool(true);
-            if let Some(object) = raw.as_object_mut() {
-                object.remove("optionId");
-            }
-        } else {
-            if let Some(object) = raw.as_object_mut() {
-                object.remove("cancelled");
-            }
-            raw["optionId"] = option_id.clone().map(Value::String).unwrap_or(Value::Null);
-        }
+        let event = interaction_response::permission_response_item(
+            event,
+            revision,
+            request_id,
+            option_id.clone(),
+            cancelled,
+            &decided_at,
+        );
         append_indexed_patch_unlocked(path, &mut index, revision, event)?;
         Ok(TimelineSettleOutcome::Applied)
     })
@@ -3370,23 +3397,14 @@ pub fn append_elicitation_response_item(
             return Ok(TimelineSettleOutcome::AlreadyTerminal);
         }
         let revision = index.covered_revision.saturating_add(1);
-        let mut event = crate::acp::events::elicitation_response_event(
+        let event = interaction_response::elicitation_response_item(
+            request,
             revision,
-            elicitation_id.to_string(),
-            action.to_string(),
+            elicitation_id,
+            action,
             content.clone(),
+            &decided_at,
         );
-        event.timestamp = decided_at.clone();
-        event.started_seq = Some(revision);
-        event.ended_seq = Some(revision);
-        event.started_at = Some(decided_at.clone());
-        event.ended_at = Some(decided_at.clone());
-        if let (Some(request_meta), Some(event_raw)) = (
-            request.raw.as_ref().and_then(|raw| raw.get("_meta")),
-            event.raw.as_mut(),
-        ) {
-            event_raw["_meta"] = request_meta.clone();
-        }
         append_indexed_patch_unlocked(path, &mut index, revision, event)?;
         Ok(TimelineSettleOutcome::Applied)
     })

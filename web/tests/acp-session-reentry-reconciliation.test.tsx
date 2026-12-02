@@ -98,6 +98,7 @@ import {
   updateAcpOptimisticEvents,
 } from '@/components/acp/ACPChatDialog';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import i18n from '@/i18n';
 import {
   applyConversationEventToBranchSnapshots,
   CONVERSATION_EVENT_REPLAY_LIMITS,
@@ -7461,6 +7462,92 @@ it('keeps both sides of damaged history readable without exposing session action
     await act(async () => resolveDisk(repaired));
     expect(container.querySelector('[data-acp-history-diagnostic]')).toBeNull();
     expect(approval()?.disabled).toBe(false);
+  } finally {
+    await unmount(root);
+  }
+});
+
+it('releases damaged history pagination on same-generation repair and ignores its late response', async () => {
+  const repaired = session([
+    event('event-10', 10, 'textDelta', 'Repaired head'),
+    event('event-11', 11, 'textDelta', 'Readable suffix'),
+  ], 'completed');
+  Object.assign(repaired.eventPage, { hasOlder: true, total: 4, coveredRevision: 101 });
+  const diagnostic = { code: 'acp.timeline-record-corrupt', offset: 4321, count: 1 } as const;
+  const damaged = {
+    ...repaired,
+    readOnly: true,
+    events: [
+      event('event-11', 11, 'textDelta', 'Damaged head'),
+      event('event-12', 12, 'textDelta', 'Readable suffix'),
+    ],
+    eventPage: { ...repaired.eventPage, oldestSeq: 11, newestSeq: 12, newestRevision: 12, diagnostic },
+  };
+  const older = session([event('repaired-older', 1, 'textDelta', 'Repaired older history')], 'completed');
+  const stale = {
+    ...older,
+    readOnly: true,
+    events: [event('stale-older', 2, 'textDelta', 'Stale damaged page')],
+    eventPage: { ...older.eventPage, diagnostic, coveredRevision: 10 },
+  };
+  let resolveStale!: (value: AcpSessionVm) => void;
+  let resolveOlder!: (value: AcpSessionVm) => void;
+  const stalePage = new Promise<AcpSessionVm>(resolve => { resolveStale = resolve; });
+  const olderPage = new Promise<AcpSessionVm>(resolve => { resolveOlder = resolve; });
+  let resolveRepair!: (value: AcpSessionVm) => void;
+  const repairedPage = new Promise<AcpSessionVm>(resolve => { resolveRepair = resolve; });
+  let diskHead: AcpSessionVm | Promise<AcpSessionVm> = damaged;
+  const read = vi.mocked(getAcpSession);
+  read.mockImplementation(async (...args) => {
+    const beforeSeq = args[6]?.beforeSeq;
+    if (beforeSeq === 11) return stalePage;
+    if (beforeSeq === 10) return olderPage;
+    return diskHead;
+  });
+  const olderCursors = () => read.mock.calls.flatMap(call => (
+    call[6]?.beforeSeq == null ? [] : [call[6].beforeSeq]
+  ));
+  const { container, root } = await renderDialog(null, 'root', undefined, undefined, locator, 2);
+  try {
+    const loadingLabel = i18n.t('acp.loadingOlderEvents');
+    const scroller = container.querySelector<HTMLDivElement>('.h-full.overflow-y-auto')!;
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, value: 600 },
+      scrollHeight: { configurable: true, value: 600 },
+      scrollTop: { configurable: true, value: 0, writable: true },
+    });
+    const scrollUp = () => act(async () => {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, bubbles: true }));
+    });
+    await scrollUp();
+    expect(olderCursors()).toEqual([11]);
+    expect(container.textContent).toContain(loadingLabel);
+
+    diskHead = repairedPage;
+    await act(async () => runtime.listener?.({ ...locator, branchId: 'root', session: repaired }));
+    expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+    expect(container.textContent).toContain(loadingLabel);
+    expect(read.mock.calls.filter(call => call[6]?.beforeSeq == null)).toHaveLength(2);
+    await act(async () => resolveRepair(repaired));
+    expect(container.querySelector('[data-acp-history-diagnostic]')).toBeNull();
+    expect(container.textContent).toContain('Repaired head');
+    expect(container.textContent).not.toContain('Damaged head');
+    expect(container.textContent).not.toContain(loadingLabel);
+    await scrollUp();
+    expect(olderCursors()).toEqual([11, 10]);
+    expect(container.textContent).toContain(loadingLabel);
+
+    await act(async () => resolveStale(stale));
+    expect(container.querySelector('[data-acp-history-diagnostic]')).toBeNull();
+    expect(container.textContent).not.toContain('Stale damaged page');
+    expect(container.textContent).toContain(loadingLabel);
+    await scrollUp();
+    expect(olderCursors()).toEqual([11, 10]);
+
+    await act(async () => resolveOlder(older));
+    expect(container.textContent).not.toContain(loadingLabel);
+    expect(container.textContent).toContain('Repaired older history');
+    expect(container.textContent).toContain('Repaired head');
   } finally {
     await unmount(root);
   }

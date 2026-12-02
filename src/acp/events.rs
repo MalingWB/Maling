@@ -1877,7 +1877,7 @@ fn read_timeline_items_for_storage(path: &Utf8Path, mode: TimelineRead) -> Resul
     };
     match mode {
         TimelineRead::Verified => {
-            super::timeline::visit_verified_timeline_records_unlocked(path, merge)?
+            super::timeline::visit_verified_timeline_records_unlocked(path, merge)?;
         }
         TimelineRead::Display => {
             let Ok(file) = std::fs::File::open(path.as_std_path()) else {

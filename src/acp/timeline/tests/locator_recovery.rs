@@ -1005,6 +1005,97 @@ fn compaction_repairs_a_locator_before_replacing_the_history() {
     );
 }
 
+fn store_with_corrupt_superseded_record(path: &camino::Utf8Path) -> (TimelineStore, Vec<u8>, u64) {
+    let mut store = store_with_prompt_revisions(path);
+    store
+        .upsert(201, &event("other", 201, &"x".repeat(8192)))
+        .unwrap();
+    store.force_checkpoint().unwrap();
+    let index = checkpoint(path);
+    let mut bytes = std::fs::read(path).unwrap();
+    let corrupt_offset = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    bytes[corrupt_offset] = b'?';
+    std::fs::write(path, &bytes).unwrap();
+    let covered_offset = index["coveredOffset"].as_u64().unwrap();
+    assert_eq!(covered_offset, bytes.len() as u64);
+    assert_eq!(
+        super::super::timeline_prefix_fingerprint(path, covered_offset).unwrap(),
+        index["coveredPrefixFingerprint"].as_u64().unwrap()
+    );
+    store.policy.max_size_bytes = 0;
+    (store, bytes, corrupt_offset as u64)
+}
+
+#[test]
+fn compaction_preserves_a_corrupt_superseded_record_and_its_checkpoint() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let (mut store, bytes, corrupt_offset) = store_with_corrupt_superseded_record(&path);
+    let index_path = timeline_index_path(&path);
+    let index_bytes = std::fs::read(&index_path).unwrap();
+    let error = store.compact_if_needed().unwrap_err();
+    let diagnostic = error
+        .downcast_ref::<super::super::TimelineRecordCorruption>()
+        .unwrap();
+    assert_eq!((diagnostic.offset, diagnostic.count), (corrupt_offset, 1));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read(index_path).unwrap(), index_bytes);
+}
+
+#[test]
+fn compaction_preserves_the_append_outcome_when_journal_validation_refuses_to_rewrite() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let (mut store, original, _) = store_with_corrupt_superseded_record(&path);
+    let generation = store.generation();
+    let index_path = timeline_index_path(&path);
+    let index_bytes = std::fs::read(&index_path).unwrap();
+
+    let next = event("next", 202, "next");
+    assert_eq!(
+        store.upsert(202, &next).unwrap(),
+        TimelineUpsertOutcome::Appended
+    );
+    assert_eq!(
+        store.durable_watermark_for_item_id("next"),
+        Some((generation, 202))
+    );
+    assert!(store.take_last_compaction_elapsed().is_none());
+    let bytes = std::fs::read(&path).unwrap();
+    let appended: AcpTimelinePatch =
+        serde_json::from_slice(bytes.strip_prefix(&original[..]).unwrap()).unwrap();
+    assert_eq!(
+        (appended.item_id.as_str(), appended.revision),
+        (next.id.as_str(), 202)
+    );
+    assert_eq!(std::fs::read(index_path).unwrap(), index_bytes);
+}
+
+#[test]
+fn compaction_preserves_an_interrupted_tail_but_accepts_a_complete_unterminated_row() {
+    let dir = tempdir().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+    let mut store = store_with_prompt_revisions(&path);
+    let row = serde_json::to_vec(&json!({"item": event("last", 201, "tail")})).unwrap();
+    let split = row.len() / 2;
+    append_bytes(&path, &row[..split]);
+    let interrupted = std::fs::read(&path).unwrap();
+    let index_path = timeline_index_path(&path);
+    let index_bytes = std::fs::read(&index_path).unwrap();
+    store.policy.max_size_bytes = 0;
+
+    assert!(!store.compact_if_needed().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), interrupted);
+    assert_eq!(std::fs::read(index_path).unwrap(), index_bytes);
+
+    append_bytes(&path, &row[split..]);
+    assert!(store.compact_if_needed().unwrap());
+    assert_eq!(
+        store.read_item("last").unwrap().unwrap().content.as_deref(),
+        Some("tail")
+    );
+}
+
 #[test]
 fn invalid_canonical_record_leaves_the_history_and_checkpoint_intact() {
     let dir = tempdir().unwrap();

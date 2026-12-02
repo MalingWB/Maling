@@ -8,12 +8,13 @@ pub struct TimelineRecordCorruption {
     pub count: usize,
 }
 
-/// Visits canonical records in journal order for consumers that require an
-/// unbroken history. A missing journal represents an empty branch.
+/// Visits canonical records in journal order and returns the verified byte
+/// boundary. A missing journal represents an empty branch. An interrupted
+/// final record is outside the verified boundary.
 pub(crate) fn visit_verified_timeline_records_unlocked(
     path: &Utf8Path,
     mut visit: impl FnMut(u64, AcpUiEvent, bool),
-) -> Result<()> {
+) -> Result<u64> {
     let mut reader = match JournalReader::open(path, 0) {
         Ok(reader) => reader,
         Err(error)
@@ -21,14 +22,14 @@ pub(crate) fn visit_verified_timeline_records_unlocked(
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
         {
-            return Ok(());
+            return Ok(0);
         }
         Err(error) => return Err(error),
     };
     while let Some(record) = reader.next_record()? {
         visit(record.revision, record.item, record.is_patch);
     }
-    Ok(())
+    Ok(reader.offset)
 }
 
 /// Older checkpoints may have included an unterminated fragment in their

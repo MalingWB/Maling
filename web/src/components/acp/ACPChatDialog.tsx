@@ -184,7 +184,8 @@ import { composerQuoteFailureMessage } from "@/lib/composer-quote-i18n";
 import { composerWorkspaceFileRefFromEntry, openWorkspaceFileReference } from "@/lib/workspace-file-reference";
 import type { ConversationPromptInput, ProfileVm } from "@/types";
 import { readAgentMessageQuote } from "@/lib/agent-message-selection";
-import { AcpConversationComposer } from "@/components/conversation/AcpConversationComposer";
+import { AcpConversationComposer, AcpStopButton } from "@/components/conversation/AcpConversationComposer";
+import { useReadOnlyExperience } from "@/components/ReadOnlyExperience";
 import { ComposerDraftBox, type CapturedComposerDraft } from "@/components/conversation/ComposerDraftBox";
 import { useDirectBackgroundActive } from "@/lib/acp-background-control";
 import { SelectionQuoteButton } from "@/components/conversation/SelectionQuoteButton";
@@ -1931,13 +1932,6 @@ export function ACPChatDialog(
   const liveEventFlushTimerRef = useRef<number | null>(null);
   const liveUpdatesDeferredUntilRef = useRef(0);
   const pendingLiveEventsSinceRef = useRef<number | null>(null);
-  const discardDamagedReplayAfterRepair = useCallback((previous: AcpSessionVm | null | undefined, next: AcpSessionVm | null) => {
-    if (previous?.eventPage.diagnostic && next && !next.eventPage.diagnostic) {
-      discardDamagedConversationReplay(attemptWorkspaceLocator, previous);
-      pendingLiveEventsRef.current.clear();
-      pendingLiveEventsSinceRef.current = null;
-    }
-  }, [attemptWorkspaceLocator]);
   const liveUpdatesPausedRef = useRef(false);
   const liveBeforeReadyLogCountRef = useRef(0);
   const liveAnimationReadyRef = useRef(false);
@@ -2015,6 +2009,35 @@ export function ACPChatDialog(
     returnToLatestPendingRef.current = next;
     setReturnToLatestPending(next);
   }, []);
+  const resetTimelinePagination = useCallback(() => {
+    paginationRequestOwnerRef.current = null;
+    paginationDirectionRef.current = null;
+    paginationCursorGenerationStaleRef.current = false;
+    paginationAnchorRef.current = null;
+    preservingScrollRef.current = false;
+    pendingLatestLayoutCommitRef.current = null;
+    setLoadingOlder(false);
+    commitReturnToLatestPending(false);
+  }, [commitReturnToLatestPending]);
+  const resetCanonicalHeadHandoff = useCallback(() => {
+    clearCanonicalHeadRecoveryRetry();
+    canonicalHeadHandoffEpochRef.current += 1;
+    canonicalHeadHandoffInFlightRef.current = false;
+    canonicalHeadHandoffTrailingIntentRef.current = null;
+    canonicalHeadRecoveryPendingRef.current = false;
+    canonicalHeadRecoveryAutoHandoffRef.current = false;
+  }, [clearCanonicalHeadRecoveryRetry]);
+  const discardDamagedReplayAfterRepair = useCallback((previous: AcpSessionVm | null | undefined, next: AcpSessionVm | null) => {
+    if (previous?.eventPage.diagnostic && next && !next.eventPage.diagnostic) {
+      discardDamagedConversationReplay(attemptWorkspaceLocator, previous);
+      pendingLiveEventsRef.current.clear();
+      pendingLiveEventsSinceRef.current = null;
+      // Revoke commit and cleanup ownership before installing the repaired page.
+      // The old IPC call may still resolve after a new request has started.
+      resetTimelinePagination();
+      resetCanonicalHeadHandoff();
+    }
+  }, [attemptWorkspaceLocator, resetCanonicalHeadHandoff, resetTimelinePagination]);
   const handleReturnToLatestButtonRef = useCallback((
     node: HTMLButtonElement | null,
   ) => {
@@ -2089,12 +2112,7 @@ export function ACPChatDialog(
       paginationCursorGenerationStaleRef.current = false;
     }
     if (scopeChanged) {
-      clearCanonicalHeadRecoveryRetry();
-      canonicalHeadHandoffEpochRef.current += 1;
-      canonicalHeadRecoveryPendingRef.current = false;
-      canonicalHeadHandoffInFlightRef.current = false;
-      canonicalHeadHandoffTrailingIntentRef.current = null;
-      canonicalHeadRecoveryAutoHandoffRef.current = false;
+      resetCanonicalHeadHandoff();
     }
     const ownedNext = { ...next, eventWindowKey: ownerKey };
     loadedEventWindowRef.current = ownedNext;
@@ -2105,7 +2123,7 @@ export function ACPChatDialog(
     );
     setLoadedEventWindow(ownedNext);
     return true;
-  }, [clearCanonicalHeadRecoveryRetry, effectiveLoadedEventBufferLimit]);
+  }, [effectiveLoadedEventBufferLimit, resetCanonicalHeadHandoff]);
 
   const updateOptimisticEvents = useCallback((
     updater: (current: AcpUiEventVm[]) => AcpUiEventVm[],
@@ -2337,7 +2355,6 @@ export function ACPChatDialog(
       )
     );
     const integrityChanged = acpHistoryIntegrityChanged(previousCanonicalSession, session);
-    discardDamagedReplayAfterRepair(previousCanonicalSession, session);
     const preserveVisibleTimeline = !integrityChanged && !pendingInteractionNeedsVisibleConvergence
       && !identityChanged
       && hasExplicitHistoricalTimelineIntent()
@@ -2345,23 +2362,10 @@ export function ACPChatDialog(
         loadedEventWindowRef.current,
         session,
       ) !== "different-session");
-    setCurrentSession((previous) => {
-      if (!identityChanged && !session && previous) {
-        latestSessionRef.current = previous;
-        return previous;
-      }
-      const reconciled = admitAcpSessionProjection(
-        identityChanged ? restoreAcpSession(eventWindowKey) : previous,
-        session,
-      );
-      const next = settlePendingAcpInteractionsForLifecycle(
-        reconciled,
-        lifecycleProjectionRef.current,
-      );
-      latestSessionRef.current = next;
-      if (next) storeAcpSession(eventWindowKey, next);
-      return next;
-    });
+    const next = settlePendingAcpInteractionsForLifecycle(session, lifecycleProjectionRef.current);
+    latestSessionRef.current = next;
+    if (next) storeAcpSession(eventWindowKey, next);
+    setCurrentSession(next);
     if ((!sessionSeed || hasOlderAcpTimelineProjection(previousCanonicalSession, sessionSeed)) && identityChanged) {
       const restored = restoreAcpLoadedEventWindow(
         eventWindowKey,
@@ -2437,7 +2441,7 @@ export function ACPChatDialog(
       ),
       events: limited,
     });
-  }, [commitHasNewerEvents, commitLoadedEventWindow, discardDamagedReplayAfterRepair, effectiveLoadedEventBufferLimit, eventWindowKey, hasExplicitHistoricalTimelineIntent, resumePendingCanonicalHeadRecoveryForSnapshot, session, settleOptimisticPromptAdmissions]);
+  }, [commitHasNewerEvents, commitLoadedEventWindow, effectiveLoadedEventBufferLimit, eventWindowKey, hasExplicitHistoricalTimelineIntent, resumePendingCanonicalHeadRecoveryForSnapshot, session, settleOptimisticPromptAdmissions]);
 
   useEffect(() => {
     const identityChanged = sessionResetIdentityRef.current !== eventWindowKey;
@@ -2457,22 +2461,15 @@ export function ACPChatDialog(
     const storedPromptEvent = latestSendingOptimisticEvent(
       storedOptimisticEvents,
     );
-    setCurrentSession((previous) => {
-      if (!identityChanged && !session && previous) {
-        latestSessionRef.current = previous;
-        return previous;
-      }
-      const next = settlePendingAcpInteractionsForLifecycle(
-        admitAcpSessionProjection(
-          identityChanged ? null : previous,
-          cachedSession,
-        ),
-        lifecycleProjectionRef.current,
-      );
-      latestSessionRef.current = next;
-      if (next) storeAcpSession(eventWindowKey, next);
-      return next;
-    });
+    const next = settlePendingAcpInteractionsForLifecycle(
+      admitAcpSessionProjection(identityChanged ? null : latestSessionRef.current, cachedSession),
+      lifecycleProjectionRef.current,
+    );
+    // Publish the snapshot here. React can re-run an earlier state updater
+    // after an IPC response, so the updater must not write the canonical ref.
+    latestSessionRef.current = next;
+    if (next) storeAcpSession(eventWindowKey, next);
+    setCurrentSession(next);
     setInitialSessionQueryState(
       canRestoreSessionReadiness()
         ? "success"
@@ -2496,19 +2493,13 @@ export function ACPChatDialog(
     setActiveTurnStartedAt(null);
     setRawPage(null);
     setRawQuery({ page: 0, pageSize: 100, order: "desc" });
-    setLoadingOlder(false);
-    commitReturnToLatestPending(false);
+    resetTimelinePagination();
     setHasOlderEvents(
       storedBranchViewState?.hasOlder ?? cachedSession?.eventPage.hasOlder ?? false,
     );
     commitHasNewerEvents(
       storedBranchViewState?.hasNewer ?? cachedSession?.eventPage.hasNewer ?? false,
     );
-    paginationRequestSeqRef.current += 1;
-    paginationRequestOwnerRef.current = null;
-    paginationDirectionRef.current = null;
-    preservingScrollRef.current = false;
-    paginationAnchorRef.current = null;
     liveUpdatesDeferredUntilRef.current = 0;
     pendingLiveEventsSinceRef.current = null;
     const restoredViewportAtBottom = storedBranchViewState?.atBottom ?? true;
@@ -2523,14 +2514,13 @@ export function ACPChatDialog(
     liveBeforeReadyLogCountRef.current = 0;
     liveAnimationReadyRef.current = false;
     liveStreamingTargetRef.current = null;
-    pendingLatestLayoutCommitRef.current = null;
     setStreamingMarkdownItemKey(null);
     setCanvasMode("chat");
     if (restoredViewportAtBottom && storedBranchViewState?.hasNewer
       && storedLoadedEventWindow.sessionId != null) {
       requestCanonicalHeadRecoveryRef.current?.(true);
     }
-  }, [canRestoreSessionReadiness, commitHasNewerEvents, commitLoadedEventWindow, commitReturnToLatestPending, commitShowReturnToLatest, effectiveLoadedEventBufferLimit, eventWindowKey, sessionKey]);
+  }, [canRestoreSessionReadiness, commitHasNewerEvents, commitLoadedEventWindow, commitShowReturnToLatest, effectiveLoadedEventBufferLimit, eventWindowKey, resetTimelinePagination, sessionKey]);
 
   useEffect(() => {
     if (branchId !== 'root') return;
@@ -2697,6 +2687,7 @@ export function ACPChatDialog(
     () => mergeOptimisticSession(visibleSession, optimisticEvents),
     [visibleSession, optimisticEvents],
   );
+  const experienceReadOnly = useReadOnlyExperience();
   const historyDamaged = Boolean(effective?.eventPage.diagnostic);
   const readOnly = panelReadOnly || Boolean(effective?.readOnly) || historyDamaged;
   const agentCommands = useAgentCommands(
@@ -3127,7 +3118,8 @@ export function ACPChatDialog(
           : !readOnly || showDisabledComposer
             ? "composer"
             : null;
-  const canStopSession = composerState.canStop || backgroundActive;
+  const canStopSession = !panelReadOnly && !experienceReadOnly && branchId === "root"
+    && (historyDamaged || !effective?.readOnly) && (composerState.canStop || backgroundActive);
   const sendButtonBusy = sending || waitingForOptimisticPrompt;
   const lastEvent = effectiveEvents.at(-1);
 
@@ -5541,8 +5533,8 @@ export function ACPChatDialog(
       await new Promise((resolve) => window.setTimeout(resolve, delay));
       catchUpPageCount += 1;
       await refreshCanonicalHead(recoveryDeadlineAt);
-      if (candidateSession.eventPage.diagnostic) return applySessionUpdate(candidateSession, "damaged-head");
       if (!ownsPaginationWindowRequest(requestToken)) return false;
+      if (candidateSession.eventPage.diagnostic) return applySessionUpdate(candidateSession, "damaged-head");
     }
     if (!acpTimelineWatermarkCoversSequenceLoss(
       canonicalWatermark,
@@ -7464,6 +7456,15 @@ export function ACPChatDialog(
                 onClear={clearQueuedPrompts}
                 onStorageRetry={retryQueuedPromptStorage}
               />
+            ) : null}
+            {historyDamaged && canStopSession ? (
+              <div className="flex justify-end">
+                <AcpStopButton
+                  onStop={stopSession}
+                  stopInProgress={stopInProgress}
+                  stopCommandInFlight={stopCommandInFlight || backgroundCancelPending}
+                />
+              </div>
             ) : null}
             {historyDamaged || (readOnly && !showDisabledComposer) ? null : composerState.externalKind && !showDisabledComposer ? (
               <AcpExternalComposerState
