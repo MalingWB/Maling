@@ -794,9 +794,9 @@ export const desktopApi: RuntimeApi = {
       input: { projectId, taskId, eventId },
     });
   },
-  markConversationTaskUnread(projectId, taskId) {
+  markConversationTaskUnread(projectId, taskId, taskUuid) {
     return invokeCommand<ConversationTerminalResultVm>('mark_conversation_task_unread', {
-      input: { projectId, taskId },
+      input: { projectId, taskId, taskUuid },
     });
   },
   async subscribeScheduledNotifications(listener) {

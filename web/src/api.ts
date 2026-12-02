@@ -900,8 +900,8 @@ export function acknowledgeConversationTerminalResult(projectId: string, taskId:
   return getRuntimeApi().acknowledgeConversationTerminalResult(projectId, taskId, eventId);
 }
 
-export function markConversationTaskUnread(projectId: string, taskId: string) {
-  return getRuntimeApi().markConversationTaskUnread(projectId, taskId);
+export function markConversationTaskUnread(projectId: string, taskId: string, taskUuid: string) {
+  return getRuntimeApi().markConversationTaskUnread(projectId, taskId, taskUuid);
 }
 
 export function setAcpSessionConfigOption(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, optionId: string, optionValue: string | null, outerNodeId?: string | null, outerAttemptId?: string | null) {

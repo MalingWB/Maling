@@ -90,7 +90,7 @@ interface ConversationSidebarProps {
   onNewConversation: () => void;
   onSearch: () => void;
   onSetResident?: (projectId: string, taskId: string, resident: boolean) => Promise<void>;
-  onMarkUnread?: (projectId: string, taskId: string, taskUuid?: string | null) => Promise<void>;
+  onMarkUnread?: (projectId: string, taskId: string, taskUuid: string) => Promise<void>;
   onPinTask: (projectId: string, taskId: string) => void;
   onUnpinTask: (projectId: string, taskId: string) => void;
   onRenameTask: (projectId: string, taskId: string, taskUuid: string | null | undefined, title: string) => void;
@@ -436,7 +436,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     pin: (task) => onPinTask(task.projectId, task.taskId),
     unpin: (task) => onUnpinTask(task.projectId, task.taskId),
     setResident: async (task, resident) => { await onSetResident?.(task.projectId, task.taskId, resident); },
-    markUnread: async (task) => { await onMarkUnread?.(task.projectId, task.taskId, task.taskUuid); },
+    markUnread: async (projectId, taskId, taskUuid) => { await onMarkUnread?.(projectId, taskId, taskUuid); },
     rename: (task, title) => onRenameTask(task.projectId, task.taskId, task.taskUuid, title),
     remove: (task) => task.taskUuid ? onDeleteTask(task.projectId, task.taskId, task.taskUuid) : undefined,
     pauseRun: (task, runId) => onPauseRun?.(task.projectId, task.taskId, runId),
@@ -1059,7 +1059,7 @@ interface TaskRowCommands {
   pin: (task: ConversationTaskRowVm) => void;
   unpin: (task: ConversationTaskRowVm) => void;
   setResident: (task: ConversationTaskRowVm, resident: boolean) => Promise<void>;
-  markUnread: (task: ConversationTaskRowVm) => Promise<void>;
+  markUnread: (projectId: string, taskId: string, taskUuid: string) => Promise<void>;
   rename: (task: ConversationTaskRowVm, title: string) => void;
   remove: (task: ConversationTaskRowVm) => void | Promise<void>;
   pauseRun: (task: ConversationTaskRowVm, runId: string) => void | Promise<void>;
@@ -1100,7 +1100,10 @@ const TaskRow = memo(function TaskRow({
   const onPin = scope === 'pinned' ? undefined : () => commands.pin(task);
   const onUnpin = () => commands.unpin(task);
   const onSetResident = residencyEditable ? (resident: boolean) => commands.setResident(task, resident) : undefined;
-  const onMarkUnread = markUnreadEditable ? () => commands.markUnread(task) : undefined;
+  const taskUuid = task.taskUuid;
+  const onMarkUnread = markUnreadEditable && taskUuid?.trim()
+    ? () => commands.markUnread(task.projectId, task.taskId, taskUuid)
+    : undefined;
   const onRename = (title: string) => commands.rename(task, title);
   const onDelete = () => commands.remove(task);
   const onPauseRun = (runId: string) => commands.pauseRun(task, runId);

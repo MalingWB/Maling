@@ -678,36 +678,55 @@ pub fn acknowledge_conversation_terminal_result(
 pub struct MarkConversationTaskUnreadInput {
     project_id: String,
     task_id: String,
+    task_uuid: String,
 }
 
 /// Explicit "mark unread": clears the acknowledgement token of the latest
 /// Direct terminal result so the existing unread projection (sidebar dot,
 /// notifications) reports it again.
 #[tauri::command]
-pub fn mark_conversation_task_unread(
-    state: State<'_, DesktopState>,
+pub async fn mark_conversation_task_unread<R: tauri::Runtime>(
+    handle: AppHandle<R>,
     input: MarkConversationTaskUnreadInput,
 ) -> CommandResult<ConversationTerminalResultVm> {
-    let MarkConversationTaskUnreadInput { project_id, task_id } = input;
-    let app = resolve_command_app(&state, Some(&project_id))?;
-    let not_found = || {
-        CommandErrorVm::new(
-            "task.not-found",
-            serde_json::json!({ "projectId": &project_id, "taskId": &task_id }),
-        )
-    };
-    app.task_show(&task_id).map_err(|_| not_found())?;
-    let _write_guard = state
-        .conversation_attention_write_guard()
-        .map_err(command_error)?;
-    mark_terminal_result_unread(&app, &task_id)
-        .map_err(command_error)?
-        .ok_or_else(|| {
-            CommandErrorVm::new(
-                "conversation.unread-unavailable",
-                serde_json::json!({ "projectId": &project_id, "taskId": &task_id }),
-            )
-        })
+    use tauri::Manager;
+    spawn_blocking_command(move || {
+        let MarkConversationTaskUnreadInput {
+            project_id,
+            task_id,
+            task_uuid,
+        } = input;
+        let state = handle.state::<DesktopState>();
+        let app = resolve_command_app(&state, Some(&project_id))?;
+        if app.paths.project_id != project_id {
+            return Err(CommandErrorVm::new(
+                "workspace.not-found",
+                serde_json::json!({ "projectId": project_id }),
+            ));
+        }
+        // Match deletion's lock order: task generation, then attention-file write.
+        let (_instance, _) = app
+            .lock_task_instance(&task_id, &task_uuid)
+            .map_err(command_error)?
+            .ok_or_else(|| {
+                CommandErrorVm::new(
+                    "task.not-found",
+                    serde_json::json!({ "projectId": &project_id, "taskId": &task_id }),
+                )
+            })?;
+        let _write_guard = state
+            .conversation_attention_write_guard()
+            .map_err(command_error)?;
+        mark_terminal_result_unread(&app, &task_id)
+            .map_err(command_error)?
+            .ok_or_else(|| {
+                CommandErrorVm::new(
+                    "conversation.unread-unavailable",
+                    serde_json::json!({ "projectId": &project_id, "taskId": &task_id }),
+                )
+            })
+    })
+    .await
 }
 
 #[tauri::command]

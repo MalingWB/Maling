@@ -33,11 +33,14 @@ const browserConversationRuns = new Map<string, ConversationRunVm>();
 const browserConversationTasks = new Map<string, ConversationTaskRowVm>();
 /// Latest terminal result per task; kept after acknowledgement so the preview
 /// can exercise the explicit "mark unread" path.
-const browserConversationTerminalResults = new Map<string, ConversationTerminalResultVm>();
+const browserConversationTerminalResults = new Map<string, { taskUuid: string; result: ConversationTerminalResultVm }>();
 const browserMockDirectTaskId = 'mock-direct-mark-unread';
-browserConversationTasks.set(browserMockDirectTaskId, {
+const browserMockDirectTaskUuid = '227d41e5-681b-4cb9-8ef8-182652bf73e2';
+const browserMockDirectTaskKey = previewConversationKey('default', browserMockDirectTaskId);
+browserConversationTasks.set(browserMockDirectTaskKey, {
   projectId: 'default',
   taskId: browserMockDirectTaskId,
+  taskUuid: browserMockDirectTaskUuid,
   title: '未读标记预览',
   autoTitle: true,
   runMode: 'direct',
@@ -59,11 +62,14 @@ browserConversationTasks.set(browserMockDirectTaskId, {
   pinned: false,
   pinnedOrder: null,
 });
-browserConversationTerminalResults.set(browserMockDirectTaskId, {
-  eventId: 'mock-direct-turn-finished',
-  runId: 'mock-direct-run',
-  kind: 'completed',
-  occurredAt: '2026-05-02T16:09:00Z',
+browserConversationTerminalResults.set(browserMockDirectTaskKey, {
+  taskUuid: browserMockDirectTaskUuid,
+  result: {
+    eventId: 'mock-direct-turn-finished',
+    runId: 'mock-direct-run',
+    kind: 'completed',
+    occurredAt: '2026-05-02T16:09:00Z',
+  },
 });
 const browserConversationRunModes = new Map<string, ConversationRunModeVm>();
 const browserScheduledTasks: ScheduledTaskVm[] = [];
@@ -3491,17 +3497,18 @@ export const browserApi: RuntimeApi = {
     }
     return Promise.resolve({ acknowledged: false, unreadTerminalResult: current });
   },
-  markConversationTaskUnread(projectId, taskId) {
-    const task = browserConversationTasks.get(taskId);
-    if (!task || task.projectId !== projectId) {
+  markConversationTaskUnread(projectId, taskId, taskUuid) {
+    const key = previewConversationKey(projectId, taskId);
+    const task = browserConversationTasks.get(key);
+    if (!taskUuid || !task || task.taskUuid !== taskUuid) {
       return Promise.reject({ code: 'task.not-found', params: { projectId, taskId } });
     }
-    const latest = browserConversationTerminalResults.get(taskId);
-    if (!latest) {
+    const latest = browserConversationTerminalResults.get(key);
+    if (!latest || latest.taskUuid !== taskUuid) {
       return Promise.reject({ code: 'conversation.unread-unavailable', params: { projectId, taskId } });
     }
-    browserConversationTasks.set(taskId, { ...task, unreadTerminalResult: { ...latest } });
-    return Promise.resolve({ ...latest });
+    browserConversationTasks.set(key, { ...task, unreadTerminalResult: { ...latest.result } });
+    return Promise.resolve({ ...latest.result });
   },
   listScheduledTasks(projectId) {
     return Promise.resolve(browserScheduledTasks

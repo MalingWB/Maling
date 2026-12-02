@@ -78,7 +78,7 @@ interface WorkspaceShellProps {
   onSearch: () => void;
   onPauseRun?: (projectId: string, taskId: string, runId: string) => void | Promise<void>;
   onSetResident?: (projectId: string, taskId: string, resident: boolean) => Promise<void>;
-  onMarkUnread?: (projectId: string, taskId: string, taskUuid?: string | null) => Promise<void>;
+  onMarkUnread?: (projectId: string, taskId: string, taskUuid: string) => Promise<void>;
   onPinTask: (projectId: string, taskId: string) => void;
   onUnpinTask: (projectId: string, taskId: string) => void;
   onRenameTask: (projectId: string, taskId: string, taskUuid: string | null | undefined, title: string) => void;

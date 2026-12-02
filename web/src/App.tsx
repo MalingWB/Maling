@@ -539,6 +539,7 @@ export function App() {
   const conversationRunStateRefreshRef = useRef<Parameters<typeof subscribeConversationRunStateUpdates>[0] | null>(null);
   const conversationAcpSessionRefreshRef = useRef<Parameters<typeof subscribeConversationEvents>[0] | null>(null);
   const conversationTerminalAcknowledgementsInFlightRef = useRef(new Set<string>());
+  const conversationUnreadMarksInFlightRef = useRef(new Map<string, { pending: number; issued: number; succeeded: number }>());
   const conversationUnreadSuppressionsRef = useRef(new Map<string, ConversationUnreadSuppression>());
   const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
   const [conversationRunModesByWorkspace, setConversationRunModesByWorkspace] = useState<ConversationRunModesByWorkspace>({});
@@ -995,24 +996,30 @@ export function App() {
     catch (err) { setError(displayAppError(t, err)); }
   }, [applyConversationTask, t]);
 
-  const handleConversationMarkUnread = useCallback(async (projectId: string, taskId: string, taskUuid?: string | null) => {
+  const handleConversationMarkUnread = useCallback(async (projectId: string, taskId: string, taskUuid: string) => {
+    // Only a newer successful mark supersedes an earlier reply: a later click on a stale row may fail.
+    const key = conversationUnreadSuppressionKey(projectId, taskId);
+    const inFlight = conversationUnreadMarksInFlightRef.current;
+    const group = inFlight.get(key) ?? { pending: 0, issued: 0, succeeded: 0 };
+    inFlight.set(key, group);
+    const requestId = ++group.issued;
+    group.pending++;
     setError(null);
     try {
-      const unread = await markConversationTaskUnread(projectId, taskId);
-      // Register the suppression before projecting the row: the acknowledgement
-      // effect must not immediately undo the mark while this conversation is
-      // open, foreground and scrolled to the bottom.
-      conversationUnreadSuppressionsRef.current.set(
-        conversationUnreadSuppressionKey(projectId, taskId),
-        { taskUuid, eventId: unread.eventId },
-      );
+      const unread = await markConversationTaskUnread(projectId, taskId, taskUuid);
+      if (requestId < group.succeeded) return;
+      group.succeeded = requestId;
+      // Install before projecting the row so automatic acknowledgement cannot undo this mark.
+      conversationUnreadSuppressionsRef.current.set(key, { taskUuid, eventId: unread.eventId });
       setConversationSidebar((current) => {
         const next = applyConversationSidebarTaskUnread(current, projectId, taskId, unread, taskUuid);
         conversationSidebarRef.current = next;
         return next;
       });
     } catch (err) {
-      setError(displayAppError(t, err));
+      if (requestId > group.succeeded) setError(displayAppError(t, err));
+    } finally {
+      if (--group.pending === 0) inFlight.delete(key);
     }
   }, [t]);
 
