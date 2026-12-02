@@ -270,6 +270,21 @@ describe('ConversationRunPage workspace renderer lifecycle', () => {
     },
   );
 
+  it('opens a distinct preview for a replacement task instance, never for a number alone', async () => {
+    const open = async (taskUuid?: string) => {
+      const run = { ...(runSnapshot(1) as ConversationRunVm), origin: 'forge' as const, taskUuid };
+      await act(async () => root.render(<ConversationRunPage run={run} taskTitle="Forge" appConfig={{} as never}
+        agentRegistry={null} onRerun={vi.fn()} onEditWorkflow={vi.fn()} onSelectSession={vi.fn()}
+        followMode="manual" initialSessionTreeExpansion={{}} onSessionTreeExpansionChange={vi.fn()} />));
+    };
+    await open('original');
+    await open('replacement');
+    await open();
+    const previews = workspace.openResource.mock.calls.map(([item]) => item).filter(item => item.kind === 'forge-preview');
+    expect(previews.map(item => item.taskUuid)).toEqual(['original', 'replacement']);
+    expect(previews[0].key).not.toBe(previews[1].key);
+  });
+
   it('keeps the registered workflow renderer identity across live run updates', async () => {
     const props = {
       taskTitle: 'Task',
@@ -294,7 +309,7 @@ describe('ConversationRunPage workspace renderer lifecycle', () => {
     const initialRegistrations = [...workspace.registerResourceRenderer.mock.calls];
     expect(initialRegistrations.map(([kind]) => kind)).toEqual([
       'workflow-view', 'workflow-edit', 'auto-config', 'system-prompt',
-      'hidden-prompt-section', 'compaction-summary', 'raw-frames',
+      'hidden-prompt-section', 'compaction-summary', 'raw-frames', 'forge-preview',
     ]);
     const initialDisposers = workspace.registerResourceRenderer.mock.results.map((result) => result.value);
     await act(async () => {

@@ -13,6 +13,7 @@ mod channel;
 mod commands;
 mod commands_conversation;
 mod commands_file_references;
+mod commands_forge;
 mod conversation_attention;
 mod conversation_workspace;
 mod desktop_lifecycle;
@@ -66,8 +67,8 @@ use commands::{
     get_task_detail, get_task_list, get_turn_file_change_set, get_update_status, get_workflow,
     get_workflow_templates, import_desktop_wallpaper, import_profiles_from_files,
     import_profiles_from_folder, initialize_git_repository, list_conversation_directory,
-    list_github_issues, list_github_pull_requests, list_mcp_servers, list_mcp_tools,
-    list_project_skills, list_skills, mark_settings_advanced_update_seen,
+    list_github_issues, list_github_pull_requests, list_global_skills, list_mcp_servers,
+    list_mcp_tools, list_project_skills, list_skills, mark_settings_advanced_update_seen,
     mark_settings_update_seen, open_conversation_directory_path_in_file_manager,
     open_in_file_manager, pause_run, preflight_github_pull_request,
     read_conversation_directory_file, read_skill, record_activity, recover_conversation_runtime,
@@ -98,17 +99,17 @@ use commands_conversation::{
     get_conversation_recent_task_page, get_conversation_run, get_conversation_run_mode,
     get_conversation_run_summary_page, get_conversation_sidebar_bootstrap,
     get_conversation_task_page, get_conversation_task_summary, get_conversation_workspaces,
-    get_scheduled_runtime_settings, get_scheduled_task, get_scheduled_task_diagnostics,
-    list_scheduled_execution_history, list_scheduled_tasks, materialize_conversation_attachments,
-    pin_conversation, preflight_conversation_execution_plan_save,
-    recover_conversation_execution_plan_operation, remove_conversation_workspace,
-    reorder_pinned_conversations, rerun_conversation_task, run_scheduled_task_now,
-    save_conversation_execution_plan, save_conversation_preference, save_conversation_run_mode,
-    save_desktop_ui_mode, save_last_conversation_workspace, save_scheduled_runtime_settings,
-    search_conversation_tasks, set_conversation_resident, set_scheduled_task_enabled,
-    show_conversation_attachment, show_conversation_message_attachment, stat_attachment_files,
-    sync_conversation_workspace, unpin_conversation, update_scheduled_task, update_task_metadata,
-    validate_conversation_create,
+    get_generation_history_page, get_scheduled_runtime_settings, get_scheduled_task,
+    get_scheduled_task_diagnostics, list_scheduled_execution_history, list_scheduled_tasks,
+    materialize_conversation_attachments, pin_conversation,
+    preflight_conversation_execution_plan_save, recover_conversation_execution_plan_operation,
+    remove_conversation_workspace, reorder_pinned_conversations, rerun_conversation_task,
+    run_scheduled_task_now, save_conversation_execution_plan, save_conversation_preference,
+    save_conversation_run_mode, save_desktop_ui_mode, save_last_conversation_workspace,
+    save_scheduled_runtime_settings, search_conversation_tasks, set_conversation_resident,
+    set_scheduled_task_enabled, show_conversation_attachment, show_conversation_message_attachment,
+    stat_attachment_files, sync_conversation_workspace, unpin_conversation, update_scheduled_task,
+    update_task_metadata, validate_conversation_create,
 };
 use gold_band::observability::{init_tracing, touch_log_file_best_effort};
 use gold_band::storage::sqlite::init_search_index;
@@ -350,6 +351,7 @@ fn run() -> anyhow::Result<()> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(DesktopState::new(context))
+        .manage(commands_conversation::ConversationTaskTrash::default())
         .manage(desktop_lifecycle::DesktopLifecycleCoordinator::default())
         .manage(notifications::PendingInterventionNavigations::default())
         .manage(git_state_monitor::GitStateMonitorRuntime::default())
@@ -551,6 +553,20 @@ fn run() -> anyhow::Result<()> {
             remote_image_trust::trust_remote_image_hosts,
             remote_image_trust::revoke_remote_image_host,
             get_task_list,
+            commands_forge::forge_create_session,
+            commands_forge::forge_items_digest,
+            commands_forge::forge_source_digest,
+            commands_forge::list_installed_plugins,
+            commands_forge::select_workbuddy_source,
+            commands_forge::forget_workbuddy_source,
+            commands_forge::import_plugin_asset,
+            commands_forge::forge_get_spec,
+            commands_forge::forge_save_spec,
+            commands_forge::forge_compile,
+            commands_forge::forge_from_workflow,
+            commands_forge::forge_start_trial,
+            commands::forge_launch_trial,
+            commands_forge::forge_set_stage_failure,
             get_profiles,
             get_profile,
             create_profile,
@@ -712,6 +728,7 @@ fn run() -> anyhow::Result<()> {
             save_desktop_ui_mode,
             get_conversation_sidebar_bootstrap,
             get_conversation_task_page,
+            get_generation_history_page,
             get_conversation_task_summary,
             get_conversation_pinned_task_page,
             get_conversation_recent_task_page,
@@ -826,6 +843,7 @@ fn run() -> anyhow::Result<()> {
             check_mcp_server_health,
             list_mcp_tools,
             list_skills,
+            list_global_skills,
             list_project_skills,
             read_skill,
             write_skill,

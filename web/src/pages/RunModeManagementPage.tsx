@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, Bot, ChevronDown, CircleHelp, Folders, Plus, Route, Trash2 } from 'lucide-react';
-import type { AgentRegistryVm, AutoTemplate, ConversationAutoConfigVm, ConversationRunModeVm, ConversationWorkspaceVm, DynamicAgentRefDsl, DynamicControlDsl, ExecutionPlanSaveResultVm, WorkflowDsl, WorkflowModelBindings, WorkflowRepairTarget, WorkflowTemplate, WorkflowTemplateStore } from '../types';
+import { AlertTriangle, Bot, ChevronDown, CircleHelp, Hammer, Plus, Route, Trash2 } from 'lucide-react';
+import type { AgentRegistryVm, AutoTemplate, AutoTemplateStore, ConversationAutoConfigVm, DynamicAgentRefDsl, DynamicControlDsl, ExecutionPlanSaveResultVm, RunModeManagementTab, WorkflowDsl, WorkflowModelBindings, WorkflowRepairTarget, WorkflowTemplate, WorkflowTemplateStore } from '../types';
 import { deleteAutoTemplate as deleteAutoTemplateApi, deleteWorkflowTemplate, getAutoTemplates, replaceAutoTemplates, saveAutoTemplate, saveWorkflowTemplate, updateAutoTemplate, updateWorkflowTemplate } from '@/api';
 import { Page, PageHeader } from '@/components/PageScaffold';
 import {
@@ -13,7 +13,7 @@ import {
   updateAcpConfigOptionOverride,
 } from '@/components/acp/AcpModelThoughtSelects';
 import { AcpSingleConfigMenu } from '@/components/acp/AcpSingleConfigMenu';
-import { WorkflowEditor, validateWorkflowForSave } from '@/components/WorkflowEditor';
+import { WorkflowEditor, activeWorkflowEditorDefinition, normalizeWorkflowSchemas, validateWorkflowForSave, type WorkflowEditorSessionDraft } from '@/components/WorkflowEditor';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -25,8 +25,9 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { displayAppError } from '@/i18n';
+import type { ProjectRunModeDefault } from '@/lib/conversation-run-mode-config';
 import { pruneMissingAutoConfigReferences, pruneMissingAutoAllowedProfileIds, pruneMissingAutoAllowedWorkflowIds, selectableAgentOptions, selectableWorkflowOptions, validateAutoConfig } from '@/lib/run-mode-validation';
-import { createBlankWorkflowDraft, hasWorkflowBindingDraftChanges, hasWorkflowDraftChanges, restoreBuiltInWorkflowDefinition, shouldShowDefaultWorkflowSaveAsNotice, workflowTemplateDisplayName } from '@/lib/workflow-template';
+import { createBlankWorkflowDraft, hasWorkflowBindingDraftChanges, hasWorkflowDraftChanges, restoreBuiltInWorkflowDefinition, shouldShowDefaultWorkflowSaveAsNotice, workflowTemplateDisplayName, workflowTemplateSourceTag } from '@/lib/workflow-template';
 import { cn } from '@/lib/utils';
 import { AgentIdentityLabel } from '@/components/AgentIdentityLabel';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
@@ -34,24 +35,30 @@ import { RunContextExecutionPlanController, type RunExecutionPlanDraft } from '@
 import { useWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
 
 interface RunModeManagementPageProps {
-  projectId: string;
-  workspaceName: string;
-  workspaces: ConversationWorkspaceVm[];
-  runMode: ConversationRunModeVm;
   agentRegistry: AgentRegistryVm | null;
   workflowTemplates: WorkflowTemplateStore | null;
   repairTarget?: WorkflowRepairTarget | null;
-  onProjectChange: (projectId: string) => void;
-  onSave: (mode: ConversationRunModeVm) => void | Promise<void>;
+  /** 从外部请求在编辑器里打开某个模板（工作流预览的「查看工作流」）；同一个请求只处理一次。 */
+  openTemplateId?: string;
+  /**
+   * 显式「设为此项目默认模式」：共享编辑器只发出当前页签的最小数据
+   * （AUTO 校验后的配置 / 工作流已保存模板 id），目标项目的选择、与
+   * 目标项目既有模式的合并和持久化都由外层 wrapper 拥有。缺省（无项目
+   * 可写）时按钮禁用。
+   */
+  onRequestProjectDefault?: (patch: ProjectRunModeDefault, label: string) => void | Promise<void>;
   onWorkflowTemplatesChange?: (store: WorkflowTemplateStore) => void;
+  /** Run context: the form feeds the execution-plan save bar only. */
   runContext?: { projectId: string; taskId: string; taskUuid: string; runId: string } | null;
   /** Run context only: a committed execution-plan save so the owner can refresh project-level run mode. */
   onExecutionPlanSaved?: (saved: ExecutionPlanSaveResultVm) => void;
+  /** 对话式修改（方案 §5.9）：以既有模板发起 Forge 修改会话;缺省隐藏入口。 */
+  onForgeTemplate?: (templateId: string, templateName: string, saveAsCopy: boolean) => void;
   /** Right-workspace tab: same form, without the standalone management page chrome. */
   embedded?: boolean;
+  initialTab?: RunModeManagementTab;
+  onViewedTabChange?: (tab: RunModeManagementTab) => void;
 }
-
-type RunModeManagementTab = 'auto' | 'workflow';
 
 export function createBlankWorkflowTemplateEditorState() {
   const workflow = createBlankWorkflowDraft();
@@ -149,52 +156,6 @@ export function TemplateActionRow({
   );
 }
 
-export function RunModeProjectSelector({
-  projectId,
-  workspaceName,
-  workspaces,
-  label,
-  onProjectChange,
-}: {
-  projectId: string;
-  workspaceName: string;
-  workspaces: ConversationWorkspaceVm[];
-  label: string;
-  onProjectChange: (projectId: string) => void;
-}) {
-  const selectedWorkspace = workspaces.find((workspace) => workspace.projectId === projectId) ?? null;
-  const selectedLabel = selectedWorkspace?.name ?? workspaceName;
-
-  return (
-    <div data-testid="run-mode-project-selector" className="flex min-w-0 flex-wrap items-center gap-2">
-      <span className="text-xs font-medium text-muted-foreground">{label}</span>
-      {workspaces.length > 1 ? (
-        <Select value={projectId} onValueChange={onProjectChange}>
-          <SelectTrigger className="h-9 min-w-[220px] max-w-[320px] gap-2">
-            <Folders className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate">{selectedLabel}</span>
-          </SelectTrigger>
-          <SelectContent align="end">
-            {workspaces.map((workspace) => (
-              <SelectItem key={workspace.projectId} value={workspace.projectId}>
-                <span className="block min-w-0">
-                  <span className="block truncate">{workspace.name}</span>
-                  <span className="mt-0.5 block truncate text-ui-caption text-muted-foreground">{workspace.workspacePath}</span>
-                </span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      ) : (
-        <div className="flex h-9 min-w-[220px] max-w-[320px] items-center gap-2 rounded-md border border-input bg-background px-3 text-sm">
-          <Folders className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="truncate">{selectedLabel}</span>
-        </div>
-      )}
-    </div>
-  );
-}
-
 const AUTO_TEMPLATE_STORAGE_KEY = 'gold-band-auto-mode-templates';
 
 const DEFAULT_DYNAMIC_CONTROL: DynamicControlDsl = {
@@ -229,8 +190,63 @@ export function createBlankAutoTemplateEditorState(): ConversationAutoConfigVm {
   };
 }
 
-export function autoSaveTarget(activeTemplateId: string | null | undefined): 'template' | 'run-mode' {
-  return activeTemplateId ? 'template' : 'run-mode';
+/**
+ * Browsing is view-only: tab switches, template browsing and template library
+ * writes never persist a project default. The explicit apply emits a minimal
+ * patch for the viewed tab; the wrapper merges it with the target project's
+ * existing mode (preserving the other side and the target's globalGoal).
+ */
+export function projectDefaultApplyPayload(
+  viewedTab: RunModeManagementTab,
+  autoConfig: ConversationAutoConfigVm | null,
+  workflowTemplateId: string | null,
+): ProjectRunModeDefault {
+  if (viewedTab === 'auto') {
+    // Session-level globalGoal belongs to the run's execution plan, never to
+    // the shared editor's apply payload.
+    const { globalGoal: _globalGoal, ...templateConfig } = autoConfig ?? {};
+    return { mode: 'auto', autoConfig: templateConfig as ConversationAutoConfigVm };
+  }
+  return { mode: 'workflow', workflowTemplateId: workflowTemplateId ?? '' };
+}
+
+export function workflowTemplateForApply(
+  templates: readonly WorkflowTemplate[],
+  templateId: string | null | undefined,
+): WorkflowTemplate | null {
+  if (!templateId) return null;
+  return templates.find((template) => template.id === templateId) ?? null;
+}
+
+export function ApplyProjectDefaultBar({
+  summaryText,
+  applyLabel,
+  pendingLabel,
+  disabled,
+  pending,
+  onApply,
+}: {
+  summaryText?: ReactNode;
+  applyLabel: string;
+  pendingLabel: string;
+  disabled: boolean;
+  pending: boolean;
+  onApply: () => void;
+}) {
+  return (
+    <div data-apply-project-default-bar="true" className="flex flex-wrap items-center gap-2">
+      {summaryText ? <span data-project-default-summary="true" className="text-xs text-muted-foreground">{summaryText}</span> : null}
+      <Button
+        type="button"
+        size="sm"
+        data-apply-project-default="true"
+        disabled={disabled || pending}
+        onClick={onApply}
+      >
+        {pending ? pendingLabel : applyLabel}
+      </Button>
+    </div>
+  );
 }
 
 export function autoNoticeAutoDismiss(tone: 'success' | 'error' | 'warning'): boolean {
@@ -251,63 +267,110 @@ export function isNoAutoTemplateSelected(activeTemplateId: string | null | undef
   return !activeTemplateId && !isDraft;
 }
 
+/**
+ * Dirty-state snapshots for the unsaved-changes guard. Comparisons run only in
+ * user event handlers (transition points), never per render, so no full DSL
+ * stringify lands on the render path. AUTO draft fields are captured once at
+ * load/apply time; the workflow side reuses the existing draft-change helpers.
+ */
+export type AutoDraftSnapshot = {
+  agentStrategy: 'fixed' | 'dynamic';
+  agent: string;
+  bootstrapAgent: string;
+  bootstrapModel: string;
+  permissionMode: string;
+  autoAccept: boolean;
+  bootstrapConfigOptions: Record<string, string>;
+  bootstrapModelBoundOverrides: Record<string, Record<string, string>>;
+  acceptanceModel: string;
+  acceptanceConfigOptions: Record<string, string>;
+  acceptanceModelBoundOverrides: Record<string, Record<string, string>>;
+  model: string;
+  configOptions: Record<string, string>;
+  modelBoundOverrides: Record<string, Record<string, string>>;
+  availableAgents: DynamicAgentRefDsl[];
+  routingPrompt: string;
+  allowedWorkflowIds: string[];
+  allowedProfiles: string[];
+  control: DynamicControlDsl;
+  activeTemplateId: string;
+  templateName: string;
+  isAutoTemplateDraft: boolean;
+};
+
+function jsonStable(value: unknown): string {
+  // Stable enough for guard comparisons: field order is fixed by construction.
+  try {
+    return JSON.stringify(value ?? null) ?? 'null';
+  } catch {
+    return 'unserializable';
+  }
+}
+
+export function autoDraftSnapshotIsDirty(baseline: AutoDraftSnapshot | null, current: AutoDraftSnapshot): boolean {
+  if (!baseline) return false;
+  const keys = Object.keys(baseline) as Array<keyof AutoDraftSnapshot>;
+  return keys.some((key) => jsonStable(baseline[key]) !== jsonStable(current[key]));
+}
+
 export function RunModeManagementPage({
-  projectId,
-  workspaceName,
-  workspaces,
-  runMode,
   agentRegistry,
   workflowTemplates,
   repairTarget = null,
-  onProjectChange,
-  onSave,
+  openTemplateId,
+  onRequestProjectDefault,
   onWorkflowTemplatesChange,
   runContext = null,
   onExecutionPlanSaved,
+  onForgeTemplate,
   embedded = false,
+  initialTab,
+  onViewedTabChange,
 }: RunModeManagementPageProps) {
   const readOnly = useReadOnlyExperience();
   const { t } = useTranslation();
-  // With a Run context the form only feeds the execution-plan save bar; project-level
-  // run-mode persistence stays with the explicit Next Run save so CAS baselines hold.
-  const persistProjectRunMode = useCallback(
-    (mode: ConversationRunModeVm) => (runContext ? undefined : onSave(mode)),
-    [onSave, runContext],
-  );
-  const [mode, setMode] = useState<RunModeManagementTab>(runMode.mode === 'auto' ? 'auto' : 'workflow');
-  const [agentStrategy, setAgentStrategy] = useState<'fixed' | 'dynamic'>(runMode.autoConfig?.agentStrategy ?? 'fixed');
-  const [agent, setAgent] = useState(runMode.autoConfig?.agentType ?? '');
-  const [bootstrapAgent, setBootstrapAgent] = useState(runMode.autoConfig?.bootstrapAgentType ?? runMode.autoConfig?.agentType ?? '');
-  const [bootstrapModel, setBootstrapModel] = useState(runMode.autoConfig?.bootstrapModelId ?? '');
-  const [permissionMode, setPermissionMode] = useState(runMode.autoConfig?.permissionMode ?? '');
-  const [autoAccept, setAutoAccept] = useState(Boolean(runMode.autoConfig?.autoAccept));
-  const [bootstrapConfigOptions, setBootstrapConfigOptions] = useState<Record<string, string>>(runMode.autoConfig?.bootstrapConfigOptions ?? {});
-  const [bootstrapModelBoundOverrides, setBootstrapModelBoundOverrides] = useState<Record<string, Record<string, string>>>(runMode.autoConfig?.bootstrapModelBoundOverrides ?? {});
-  const [acceptanceModel, setAcceptanceModel] = useState(runMode.autoConfig?.acceptanceModelId ?? '');
-  const [acceptanceConfigOptions, setAcceptanceConfigOptions] = useState<Record<string, string>>(runMode.autoConfig?.acceptanceConfigOptions ?? {});
-  const [acceptanceModelBoundOverrides, setAcceptanceModelBoundOverrides] = useState<Record<string, Record<string, string>>>(runMode.autoConfig?.acceptanceModelBoundOverrides ?? {});
-  const [model, setModel] = useState(runMode.autoConfig?.modelId ?? '');
-  const [configOptions, setConfigOptions] = useState<Record<string, string>>(runMode.autoConfig?.configOptions ?? {});
-  const [modelBoundOverrides, setModelBoundOverrides] = useState<Record<string, Record<string, string>>>(runMode.autoConfig?.modelBoundOverrides ?? {});
-  const [availableAgents, setAvailableAgents] = useState<DynamicAgentRefDsl[]>(runMode.autoConfig?.availableAgents ?? []);
-  const [routingPrompt, setRoutingPrompt] = useState(runMode.autoConfig?.routingPrompt ?? '');
-  const [allowedWorkflowIds, setAllowedWorkflowIds] = useState((runMode.autoConfig?.allowedWorkflows ?? []).map((item) => item.workflowId));
-  const [allowedProfiles, setAllowedProfiles] = useState(runMode.autoConfig?.allowedProfiles ?? []);
-  const [control, setControl] = useState<DynamicControlDsl>({ ...DEFAULT_DYNAMIC_CONTROL, ...(runMode.autoConfig?.control ?? {}) });
-  const [workflowTemplateId, setWorkflowTemplateId] = useState(runMode.workflowTemplateId ?? workflowTemplates?.lastUsedTemplateId ?? workflowTemplates?.templates[0]?.id ?? '');
+  // The viewed tab starts from the caller's intent (route / deep link); the
+  // shared editor is project-independent, so the saved project mode is no
+  // longer an input for it.
+  const [mode, setMode] = useState<RunModeManagementTab>(initialTab ?? 'workflow');
+  useEffect(() => { onViewedTabChange?.(mode); }, [mode, onViewedTabChange]);
+  const [agentStrategy, setAgentStrategy] = useState<'fixed' | 'dynamic'>('fixed');
+  const [agent, setAgent] = useState('');
+  const [bootstrapAgent, setBootstrapAgent] = useState('');
+  const [bootstrapModel, setBootstrapModel] = useState('');
+  const [permissionMode, setPermissionMode] = useState('');
+  const [autoAccept, setAutoAccept] = useState(false);
+  const [bootstrapConfigOptions, setBootstrapConfigOptions] = useState<Record<string, string>>({});
+  const [bootstrapModelBoundOverrides, setBootstrapModelBoundOverrides] = useState<Record<string, Record<string, string>>>({});
+  const [acceptanceModel, setAcceptanceModel] = useState('');
+  const [acceptanceConfigOptions, setAcceptanceConfigOptions] = useState<Record<string, string>>({});
+  const [acceptanceModelBoundOverrides, setAcceptanceModelBoundOverrides] = useState<Record<string, Record<string, string>>>({});
+  const [model, setModel] = useState('');
+  const [configOptions, setConfigOptions] = useState<Record<string, string>>({});
+  const [modelBoundOverrides, setModelBoundOverrides] = useState<Record<string, Record<string, string>>>({});
+  const [availableAgents, setAvailableAgents] = useState<DynamicAgentRefDsl[]>([]);
+  const [routingPrompt, setRoutingPrompt] = useState('');
+  const [allowedWorkflowIds, setAllowedWorkflowIds] = useState<string[]>([]);
+  const [allowedProfiles, setAllowedProfiles] = useState<string[]>([]);
+  const [control, setControl] = useState<DynamicControlDsl>({ ...DEFAULT_DYNAMIC_CONTROL });
   const profileCatalog = useWorkflowProfileCatalog();
   const profiles = profileCatalog.profiles;
-  const [templates, setTemplates] = useState<AutoTemplate[]>([]);
-  const [templateName, setTemplateName] = useState(runMode.autoConfig?.activeTemplateName ?? '');
-  const [activeTemplateId, setActiveTemplateId] = useState(runMode.autoConfig?.activeTemplateId ?? '');
+  const [autoTemplateLibrary, setTemplates] = useState<AutoTemplate[] | null>(null);
+  const templates = autoTemplateLibrary ?? [];
+  const [templateName, setTemplateName] = useState('');
+  const [activeTemplateId, setActiveTemplateId] = useState('');
   const [isAutoTemplateDraft, setIsAutoTemplateDraft] = useState(false);
   const [autoNotice, setAutoNotice] = useState<{ tone: 'success' | 'error' | 'warning'; message: string } | null>(null);
   const [autoSaving, setAutoSaving] = useState(false);
   const [autoTemplatePickerOpen, setAutoTemplatePickerOpen] = useState(false);
-  const autoNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>( null);
+  // Run context only: session fields (globalGoal) belong to the run's
+  // execution plan and round-trip through the controller-applied draft.
+  const runSessionConfigRef = useRef<ConversationAutoConfigVm | null>(null);
 
   // Workflow template editor state
   const [wfEditTemplateId, setWfEditTemplateId] = useState<string | null>(null);
+  const workflowEditorSession = useRef<WorkflowEditorSessionDraft | null>(null);
   const [wfEditWorkflow, setWfEditWorkflow] = useState<WorkflowDsl | null>(null);
   const [wfEditModelBindings, setWfEditModelBindings] = useState<WorkflowModelBindings>({ definitionRevision: '', bindingRevision: 0, bindings: [] });
   const [wfTemplatePickerOpen, setWfTemplatePickerOpen] = useState(false);
@@ -319,10 +382,88 @@ export function RunModeManagementPage({
   const [wfError, setWfError] = useState<string | null>(null);
   const [wfTemplateStore, setWfTemplateStore] = useState<WorkflowTemplateStore | null>(workflowTemplates);
   const wfEditorInitialized = useRef(false);
-  const previousProjectIdRef = useRef(projectId);
   const prunedAutoConfigRef = useRef<string | null>(null);
   const prunedAutoTemplateRef = useRef<string | null>(null);
-  const handledRepairTargetRef = useRef<string | null>(null);
+  const handledRepairTargetRef = useRef<WorkflowRepairTarget | null>(null);
+  // Unsaved-changes guard: the AUTO baseline is captured only at transitions
+  // (load / apply template / save / discard), so edits never stringify per render.
+  const autoDraftBaselineRef = useRef<AutoDraftSnapshot | null>(null);
+  const [pendingDiscard, setPendingDiscard] = useState<{ intent: () => void } | null>(null);
+
+  const captureAutoDraftSnapshot = (): AutoDraftSnapshot => ({
+    agentStrategy,
+    agent,
+    bootstrapAgent,
+    bootstrapModel,
+    permissionMode,
+    autoAccept,
+    bootstrapConfigOptions,
+    bootstrapModelBoundOverrides,
+    acceptanceModel,
+    acceptanceConfigOptions,
+    acceptanceModelBoundOverrides,
+    model,
+    configOptions,
+    modelBoundOverrides,
+    availableAgents,
+    routingPrompt,
+    allowedWorkflowIds,
+    allowedProfiles,
+    control,
+    activeTemplateId,
+    templateName,
+    isAutoTemplateDraft,
+  });
+
+  // Dirty checks run in event handlers only (transition points), never on the
+  // render path. The workflow side reuses the existing draft-change helpers
+  // plus the live editor session: raw uncommitted JSON text counts as edits.
+  const autoDraftDirty = () => autoDraftSnapshotIsDirty(autoDraftBaselineRef.current, captureAutoDraftSnapshot());
+  const wfDraftDirty = () => {
+    if (!wfEditTemplateId && wfEditWorkflow) return true; // a blank unsaved draft
+    if (wfSaveName.trim().length > 0) return true; // an unsaved save-as name
+    const template = effectiveWorkflowTemplates?.templates.find((tpl) => tpl.id === wfEditTemplateId) ?? null;
+    if (hasWorkflowDraftChanges(wfEditWorkflow, template?.workflow)) return true;
+    if (hasWorkflowBindingDraftChanges(wfEditModelBindings, template?.modelBindings)) return true;
+    // The editor session also holds uncommitted JSON text not yet published
+    // through the debounced onChange (e.g. mid-edit in the JSON tab).
+    const session = workflowEditorSession.current;
+    if (session && wfEditWorkflow && session.workflow !== wfEditWorkflow
+      && hasWorkflowDraftChanges(session.workflow, normalizeWorkflowSchemas(wfEditWorkflow))) return true;
+    if (session && session.tab === 'json' && session.jsonDraft !== JSON.stringify(session.workflow, null, 2)) return true;
+    return false;
+  };
+
+  // Guards a transition that would replace current unsaved edits. Nothing dirty
+  // (or the user confirms) lets the intent run; otherwise the discard dialog
+  // defers it until an explicit decision.
+  const guardTransition = (intent: () => void, scope: 'tab' | 'page' = 'tab') => {
+    const guardMode = mode;
+    if (scope === 'page' ? autoDraftDirty() || wfDraftDirty() : guardMode === 'auto' ? autoDraftDirty() : wfDraftDirty()) {
+      setPendingDiscard({ intent });
+      return;
+    }
+    intent();
+  };
+
+  const confirmPendingDiscard = () => {
+    const intent = pendingDiscard?.intent;
+    setPendingDiscard(null);
+    if (!intent) return;
+    intent();
+  };
+
+  const cancelPendingDiscard = () => {
+    setPendingDiscard(null);
+  };
+
+  // Recapture: after a reset point (load / apply / discard) the baseline ref is
+  // null; the first render that lands snapshots the then-current clean state.
+  useEffect(() => {
+    if (autoDraftBaselineRef.current === null) {
+      autoDraftBaselineRef.current = captureAutoDraftSnapshot();
+    }
+  });
 
   useEffect(() => {
     setWfTemplateStore(workflowTemplates);
@@ -339,85 +480,6 @@ export function RunModeManagementPage({
   const bootstrapModels = selectedBootstrapAgent?.supportedModels ?? [];
   const availableAgentMap = useMemo(() => new Map(availableAgents.map((item) => [item.provider, item])), [availableAgents]);
   const acceptanceModels = bootstrapModels;
-
-  useEffect(() => {
-    if (!repairTarget) return;
-    const repairKey = `${repairTarget.workflowTemplateId}:${repairTarget.nodeId}`;
-    if (handledRepairTargetRef.current === repairKey) return;
-    const template = workflowTemplateList.find((item) => item.id === repairTarget.workflowTemplateId);
-    if (!template || !template.workflow.nodes.some((node) => node.id === repairTarget.nodeId)) return;
-    handledRepairTargetRef.current = repairKey;
-    setMode('workflow');
-    setWorkflowTemplateId(template.id);
-    setWfEditTemplateId(template.id);
-    setWfEditWorkflow(template.workflow);
-    setWfEditModelBindings(template.modelBindings);
-    setWfSaveName('');
-    setWfNotice(null);
-    setWfError(null);
-  }, [repairTarget, workflowTemplateList]);
-
-  useEffect(() => {
-    // A run-context form is owned by the execution plan. The embedded page passes
-    // an empty run mode, and resetting from it drops the saved template.
-    if (runContext) return;
-    const projectChanged = previousProjectIdRef.current !== projectId;
-    previousProjectIdRef.current = projectId;
-
-    setMode(runMode.mode === 'auto' ? 'auto' : 'workflow');
-    const config = runMode.autoConfig ?? null;
-    setAgentStrategy(config?.agentStrategy ?? 'fixed');
-    setAgent(config?.agentType ?? '');
-    setBootstrapAgent(config?.bootstrapAgentType ?? config?.agentType ?? '');
-    setBootstrapModel(config?.bootstrapModelId ?? '');
-    setPermissionMode(config?.permissionMode ?? '');
-    setAutoAccept(Boolean(config?.autoAccept));
-    setBootstrapConfigOptions(config?.bootstrapConfigOptions ?? {});
-    setBootstrapModelBoundOverrides(config?.bootstrapModelBoundOverrides ?? {});
-    setAcceptanceModel(config?.acceptanceModelId ?? '');
-    setAcceptanceConfigOptions(config?.acceptanceConfigOptions ?? {});
-    setAcceptanceModelBoundOverrides(config?.acceptanceModelBoundOverrides ?? {});
-    setModel(config?.modelId ?? '');
-    setConfigOptions(config?.configOptions ?? {});
-    setModelBoundOverrides(config?.modelBoundOverrides ?? {});
-    setAvailableAgents(config?.availableAgents ?? []);
-    setRoutingPrompt(config?.routingPrompt ?? '');
-    setAllowedWorkflowIds((config?.allowedWorkflows ?? []).map((item) => item.workflowId));
-    setAllowedProfiles(config?.allowedProfiles ?? []);
-    setControl({ ...DEFAULT_DYNAMIC_CONTROL, ...(config?.control ?? {}) });
-    setActiveTemplateId(config?.activeTemplateId ?? '');
-    setTemplateName(config?.activeTemplateName ?? '');
-    setIsAutoTemplateDraft(false);
-
-    const nextWorkflowTemplateId = runMode.workflowTemplateId
-      ?? effectiveWorkflowTemplates?.lastUsedTemplateId
-      ?? workflowTemplateList[0]?.id
-      ?? '';
-    setWorkflowTemplateId(nextWorkflowTemplateId);
-    if (runMode.mode === 'workflow') {
-      const selectedTemplate = nextWorkflowTemplateId
-        ? effectiveWorkflowTemplates?.templates.find((template) => template.id === nextWorkflowTemplateId) ?? null
-        : null;
-      setWfEditTemplateId(selectedTemplate?.id ?? null);
-      setWfEditWorkflow(selectedTemplate?.workflow ?? null);
-      setWfEditModelBindings(selectedTemplate?.modelBindings ?? { definitionRevision: '', bindingRevision: 0, bindings: [] });
-      setWfSaveName('');
-      setWfLastUsedHintDismissed(selectedTemplate?.id === effectiveWorkflowTemplates?.lastUsedTemplateId);
-      wfEditorInitialized.current = Boolean(selectedTemplate);
-    } else {
-      wfEditorInitialized.current = false;
-    }
-
-    if (projectChanged) {
-      setAutoNotice(null);
-      setWfNotice(null);
-      setWfError(null);
-    }
-
-  // A template-store refresh must not reset the editor to the stale run-mode
-  // selection. The run-mode scope is the owner of the initial selection; the
-  // store only supplies the template data for that selection.
-  }, [projectId, runContext, runMode]);
 
   function showAutoNotice(notice: { tone: 'success' | 'error' | 'warning'; message: string }) {
     if (autoNoticeTimerRef.current) {
@@ -442,7 +504,7 @@ export function RunModeManagementPage({
   }, []);
 
   useEffect(() => {
-    const config = runMode.autoConfig;
+    const config = runSessionConfigRef.current;
     if (!config || profileCatalog.status !== 'ready' || !effectiveWorkflowTemplates) return;
 
     const currentWorkflowIds = (config.allowedWorkflows ?? []).map((item) => item.workflowId);
@@ -455,18 +517,15 @@ export function RunModeManagementPage({
       return;
     }
 
-    const pruneKey = `${projectId}:${currentWorkflowIds.join('\u0000')}:${currentProfileIds.join('\u0000')}`;
+    const pruneKey = `${currentWorkflowIds.join('\u0000')}:${currentProfileIds.join('\u0000')}`;
     if (prunedAutoConfigRef.current === pruneKey) return;
     prunedAutoConfigRef.current = pruneKey;
 
-    const nextConfig = {
-      ...config,
-      allowedWorkflows: prunedWorkflows.workflowIds.map((workflowId) => ({ workflowId })),
-      allowedProfiles: prunedProfiles.profileIds,
-    };
+    // Browsing is view-only: dead references are pruned from the local form so
+    // the explicit apply validates a usable config, but viewing must not write
+    // any shared template.
     setAllowedWorkflowIds(prunedWorkflows.workflowIds);
     setAllowedProfiles(prunedProfiles.profileIds);
-    void Promise.resolve(persistProjectRunMode({ ...runMode, autoConfig: nextConfig }));
     showAutoNotice({
       tone: 'warning',
       message: t('runMode.invalidAutoReferencesRemoved', {
@@ -474,12 +533,12 @@ export function RunModeManagementPage({
         profiles: prunedProfiles.removedProfileIds.length,
       }),
     });
-  }, [effectiveWorkflowTemplates, persistProjectRunMode, profileCatalog.status, profiles, projectId, runMode, t]);
+  }, [effectiveWorkflowTemplates, profileCatalog.status, profiles, t]);
 
   useEffect(() => {
-    const activeTemplateId = runMode.autoConfig?.activeTemplateId?.trim();
-    if (profileCatalog.status !== 'ready' || !effectiveWorkflowTemplates || !activeTemplateId) return;
-    const activeTemplate = templates.find((template) => template.id === activeTemplateId);
+    const currentActiveTemplateId = activeTemplateId.trim();
+    if (profileCatalog.status !== 'ready' || !effectiveWorkflowTemplates || !currentActiveTemplateId) return;
+    const activeTemplate = templates.find((template) => template.id === currentActiveTemplateId);
     if (!activeTemplate) return;
 
     const normalized = pruneMissingAutoConfigReferences(activeTemplate.config, effectiveWorkflowTemplates, profiles);
@@ -492,58 +551,50 @@ export function RunModeManagementPage({
     if (prunedAutoTemplateRef.current === pruneKey) return;
     prunedAutoTemplateRef.current = pruneKey;
 
-    let cancelled = false;
-    if (readOnly) return;
-    void updateAutoTemplate(activeTemplate.id, activeTemplate.name, normalized.config)
-      .then((store) => {
-        if (cancelled) return;
-        setTemplates(store.templates);
-        showAutoNotice({
-          tone: 'warning',
-          message: t('runMode.invalidAutoTemplateReferencesRemoved', {
-            workflows: normalized.removedWorkflowIds.length,
-            profiles: normalized.removedProfileIds.length,
-          }),
-        });
-      })
-      .catch((error) => {
-        if (!cancelled) showAutoNotice({ tone: 'error', message: displayAppError(t, error) });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [effectiveWorkflowTemplates, profileCatalog.status, profiles, runMode.autoConfig?.activeTemplateId, t, templates]);
+    // Same view-only rule for the loaded AUTO template: the warning explains
+    // what can no longer resolve; the shared template is never silently
+    // rewritten just because the user viewed it.
+    showAutoNotice({
+      tone: 'warning',
+      message: t('runMode.invalidAutoTemplateReferencesRemoved', {
+        workflows: normalized.removedWorkflowIds.length,
+        profiles: normalized.removedProfileIds.length,
+      }),
+    });
+  }, [effectiveWorkflowTemplates, profileCatalog.status, profiles, activeTemplateId, templates]);
 
+  // AUTO template catalog: user-level library for the shared editor. It is
+  // loaded lazily on the first AUTO view (never inside a run context, whose
+  // form is owned by the execution plan) and never re-fetched across tab
+  // switches afterwards.
+  const autoTemplateRequest = useRef<Promise<AutoTemplateStore> | null>(null);
   useEffect(() => {
-    let cancelled = false;
-    getAutoTemplates()
-      .then(async (store) => {
-        const legacyTemplates = readOnly ? [] : loadLegacyAutoTemplates();
-        if (store.templates.length === 0 && legacyTemplates.length > 0) {
-          const migrated = await replaceAutoTemplates(legacyTemplates);
-          clearLegacyAutoTemplates();
-          return migrated;
-        }
-        return store;
-      })
-      .then((store) => {
-        if (!cancelled) setTemplates(store.templates);
-      })
-      .catch((error) => {
-        if (!cancelled) setAutoNotice({ tone: 'error', message: displayAppError(t, error) });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [t]);
-
-  useEffect(() => {
-    if (workflowTemplateId || workflowTemplateList.length === 0) return;
-    setWorkflowTemplateId(effectiveWorkflowTemplates?.lastUsedTemplateId ?? workflowTemplateList[0]?.id ?? '');
-  }, [workflowTemplateId, workflowTemplateList, effectiveWorkflowTemplates?.lastUsedTemplateId]);
+    if (runContext || mode !== 'auto' || autoTemplateLibrary !== null) return;
+    let current = true;
+    // Reattach to the same first read if the tab was hidden before it settled.
+    const request = autoTemplateRequest.current ??= getAutoTemplates().then(async (store) => {
+      const legacyTemplates = readOnly ? [] : loadLegacyAutoTemplates();
+      if (store.templates.length || !legacyTemplates.length) return store;
+      const migrated = await replaceAutoTemplates(legacyTemplates);
+      clearLegacyAutoTemplates();
+      return migrated;
+    });
+    request.then((store) => {
+      if (current) setTemplates(store.templates);
+    }, (error) => {
+      if (current) {
+        autoTemplateRequest.current = null;
+        setAutoNotice({ tone: 'error', message: displayAppError(t, error) });
+      }
+    });
+    return () => { current = false; };
+  }, [mode, autoTemplateLibrary, readOnly, runContext, t]);
 
   const sessionFields = (): Pick<ConversationAutoConfigVm, 'globalGoal'> => ({
-    globalGoal: runMode.autoConfig?.globalGoal || undefined,
+    // Run context: the run's execution plan owns the session-level goal; it is
+    // preserved from the draft the controller last applied. The shared editor
+    // never carries a project globalGoal in its emitted payload.
+    globalGoal: runSessionConfigRef.current?.globalGoal || undefined,
   });
 
   const buildAutoConfig = (templatePatch: Partial<ConversationAutoConfigVm> = {}, includeSessionFields = true): ConversationAutoConfigVm => {
@@ -590,32 +641,11 @@ export function RunModeManagementPage({
     };
   };
 
-  const persistRunModeSelection = (nextMode: RunModeManagementTab, autoConfig?: ConversationAutoConfigVm, templateId = wfEditTemplateId ?? workflowTemplateId) => {
-    const updated: ConversationRunModeVm = {
-      ...runMode,
-      mode: nextMode,
-      workflowTemplateId: templateId || undefined,
-      autoConfig: autoConfig ?? buildAutoConfig(),
-    };
-    void Promise.resolve(persistProjectRunMode(updated));
-  };
-
-  const changeMode = (nextMode: RunModeManagementTab) => {
-    setMode(nextMode);
-    if (nextMode === 'auto') {
-      const config = buildAutoConfig();
-      const issues = validateAutoConfig(config, agentRegistry, effectiveWorkflowTemplates, t);
-      if (issues.length > 0) {
-        showAutoNotice({ tone: 'error', message: issues.join('\n') });
-        return;
-      }
-      persistRunModeSelection('auto', config);
-      return;
-    }
-    persistRunModeSelection('workflow');
-  };
+  // Tab navigation only changes the view. Both drafts stay attached to the page.
+  const changeMode = (nextMode: RunModeManagementTab) => setMode(nextMode);
 
   const applyAutoConfig = (config: ConversationAutoConfigVm) => {
+    runSessionConfigRef.current = config;
     setAgentStrategy(config.agentStrategy ?? 'fixed');
     setAgent(config.agentType ?? '');
     setBootstrapAgent(config.bootstrapAgentType ?? config.agentType ?? '');
@@ -646,26 +676,29 @@ export function RunModeManagementPage({
     }
     setAutoNotice(null);
     if (templateId === '__none__') {
-      const config = buildAutoConfig({ activeTemplateId: undefined, activeTemplateName: undefined });
-      setActiveTemplateId('');
-      setTemplateName('');
-      setIsAutoTemplateDraft(false);
-      setAutoTemplatePickerOpen(false);
-      persistRunModeSelection('auto', config);
+      guardTransition(() => {
+        setActiveTemplateId('');
+        setTemplateName('');
+        setIsAutoTemplateDraft(false);
+        autoDraftBaselineRef.current = null;
+        setAutoTemplatePickerOpen(false);
+      });
       return;
     }
     const template = templates.find((item) => item.id === templateId);
     if (!template) return;
-    const config = {
-      ...template.config,
-      activeTemplateId: template.id,
-      activeTemplateName: template.name,
-      ...sessionFields(),
-    };
-    applyAutoConfig(config);
-    setIsAutoTemplateDraft(false);
-    setAutoTemplatePickerOpen(false);
-    persistRunModeSelection('auto', config);
+    guardTransition(() => {
+      const config = {
+        ...template.config,
+        activeTemplateId: template.id,
+        activeTemplateName: template.name,
+        ...sessionFields(),
+      };
+      applyAutoConfig(config);
+      setIsAutoTemplateDraft(false);
+      autoDraftBaselineRef.current = null;
+      setAutoTemplatePickerOpen(false);
+    });
   };
 
   const deleteAutoTemplate = async (templateId: string) => {
@@ -673,75 +706,86 @@ export function RunModeManagementPage({
     const nextStore = await deleteAutoTemplateApi(templateId);
     setTemplates(nextStore.templates);
     if (activeTemplateId === templateId) {
-      const config = buildAutoConfig({ activeTemplateId: undefined, activeTemplateName: undefined });
+      // Deleting the bound template only unbinds the form; the drafts stay as
+      // the user's current editing state.
       setActiveTemplateId('');
       setTemplateName('');
       setIsAutoTemplateDraft(false);
-      persistRunModeSelection('auto', config);
     }
     showAutoNotice({ tone: 'success', message: t('runMode.autoTemplateDeleted') });
   };
 
   const startAutoTemplate = () => {
-    applyAutoConfig(createBlankAutoTemplateEditorState());
-    setIsAutoTemplateDraft(true);
-    setAutoTemplatePickerOpen(false);
-    setAutoNotice(null);
+    guardTransition(() => {
+      applyAutoConfig(createBlankAutoTemplateEditorState());
+      setIsAutoTemplateDraft(true);
+      autoDraftBaselineRef.current = null;
+      setAutoTemplatePickerOpen(false);
+      setAutoNotice(null);
+    });
   };
 
-  // Workflow template editor helpers
-  const initWfEditor = () => {
-    const preselectedId = workflowTemplateId || effectiveWorkflowTemplates?.lastUsedTemplateId;
-    const initialTemplate = preselectedId
-      ? effectiveWorkflowTemplates?.templates.find((t) => t.id === preselectedId) ?? effectiveWorkflowTemplates?.templates[0] ?? null
-      : effectiveWorkflowTemplates?.templates[0] ?? null;
-    const initialWorkflow = initialTemplate?.workflow ?? null;
-    setWfEditTemplateId(initialTemplate?.id ?? null);
-    setWfEditWorkflow(initialWorkflow);
-    setWfEditModelBindings(initialTemplate?.modelBindings ?? { definitionRevision: '', bindingRevision: 0, bindings: [] });
+  const lastUsedTemplateId = effectiveWorkflowTemplates?.lastUsedTemplateId;
+  const bindWorkflowTemplate = useCallback((template: WorkflowTemplate) => {
+    workflowEditorSession.current = null;
+    setWfEditTemplateId(template.id);
+    setWfEditWorkflow(template.workflow);
+    setWfEditModelBindings(template.modelBindings);
     setWfSaveName('');
-    setWfLastUsedHintDismissed(initialTemplate?.id === effectiveWorkflowTemplates?.lastUsedTemplateId);
+    setWfLastUsedHintDismissed(template.id === lastUsedTemplateId);
     setWfNotice(null);
     setWfError(null);
-  };
+  }, [lastUsedTemplateId]);
 
-  // Initialize editor on first render when templates are available
+  const handledOpenRequestRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!wfEditorInitialized.current && workflowTemplateList.length > 0 && mode === 'workflow') {
+    // Resolve one selection per entry: a repair locator outranks a generic
+    // template link, and both outrank the library's last-used default.
+    const previousRepair = handledRepairTargetRef.current;
+    const repair = repairTarget && (previousRepair?.workflowTemplateId !== repairTarget.workflowTemplateId
+      || previousRepair.nodeId !== repairTarget.nodeId)
+      ? workflowTemplateList.find(item => item.id === repairTarget.workflowTemplateId
+        && item.workflow.nodes.some(node => node.id === repairTarget.nodeId)) : null;
+    const open = openTemplateId && handledOpenRequestRef.current !== openTemplateId
+      ? workflowTemplateList.find(item => item.id === openTemplateId) : null;
+    if (repair || open) {
+      if (repair) handledRepairTargetRef.current = repairTarget;
+      handledOpenRequestRef.current = openTemplateId ?? null;
       wfEditorInitialized.current = true;
-      initWfEditor();
+      setMode('workflow');
+      bindWorkflowTemplate((repair ?? open)!);
+    } else if (!wfEditorInitialized.current && mode === 'workflow' && workflowTemplateList.length) {
+      wfEditorInitialized.current = true;
+      bindWorkflowTemplate(workflowTemplateList.find(item => item.id === lastUsedTemplateId) ?? workflowTemplateList[0]);
     }
-  }, [workflowTemplateList, mode]);
+  }, [repairTarget, openTemplateId, workflowTemplateList, mode, lastUsedTemplateId, bindWorkflowTemplate]);
 
   const selectWfTemplate = (templateId: string) => {
-    const found = effectiveWorkflowTemplates?.templates.find((t) => t.id === templateId);
-    if (!found) return;
-    setWorkflowTemplateId(found.id);
-    setWfEditTemplateId(found.id);
-    setWfEditWorkflow(found.workflow);
-    setWfEditModelBindings(found.modelBindings);
-    setWfSaveName('');
-    setWfLastUsedHintDismissed(found.id === effectiveWorkflowTemplates?.lastUsedTemplateId);
-    setWfNotice(null);
-    setWfError(null);
-    persistRunModeSelection('workflow', undefined, found.id);
+    const found = workflowTemplateList.find(template => template.id === templateId);
+    if (found) guardTransition(() => bindWorkflowTemplate(found));
   };
 
   const startWfBlank = () => {
-    const draft = createBlankWorkflowTemplateEditorState();
-    setWfEditTemplateId(draft.templateId);
-    setWfEditWorkflow(draft.workflow);
-    setWfEditModelBindings({ definitionRevision: '', bindingRevision: 0, bindings: [] });
-    setWfSaveName(draft.saveName);
-    setWfTemplatePickerOpen(false);
-    setWfNotice(null);
-    setWfError(null);
+    guardTransition(() => {
+      const draft = createBlankWorkflowTemplateEditorState();
+      setWfEditTemplateId(draft.templateId);
+      setWfEditWorkflow(draft.workflow);
+      setWfEditModelBindings({ definitionRevision: '', bindingRevision: 0, bindings: [] });
+      setWfSaveName(draft.saveName);
+      setWfTemplatePickerOpen(false);
+      setWfNotice(null);
+      setWfError(null);
+    });
   };
 
   const selectedWfTemplate = effectiveWorkflowTemplates?.templates.find((t) => t.id === wfEditTemplateId) ?? null;
   const wfTemplateLabel = selectedWfTemplate ? workflowTemplateDisplayName(selectedWfTemplate, t) : (wfEditWorkflow ? t('taskList.create.unsavedWorkflowTemplate') : t('taskList.create.workflowTemplatePlaceholder'));
   const wfDefinitionChanged = hasWorkflowDraftChanges(wfEditWorkflow, selectedWfTemplate?.workflow);
   const wfBindingsChanged = hasWorkflowBindingDraftChanges(wfEditModelBindings, selectedWfTemplate?.modelBindings);
+  // Applying uses the saved template, not the unsaved editor draft. While the
+  // draft has unsaved edits the apply stays disabled so a half-edited (possibly
+  // unusable) workflow is never silently made a project default.
+  const wfApplyDraftDirty = wfDefinitionChanged || wfBindingsChanged || !wfEditTemplateId || Boolean(wfSaveName.trim());
   const canUpdateWfTemplate = Boolean(wfEditTemplateId) && (!selectedWfTemplate?.isBuiltIn || !wfDefinitionChanged);
   const wfSaveCurrentDisabled = !canUpdateWfTemplate || (!wfDefinitionChanged && !wfBindingsChanged);
   const showDefaultWorkflowSaveAsNotice = shouldShowDefaultWorkflowSaveAsNotice(
@@ -759,8 +803,13 @@ export function RunModeManagementPage({
   };
 
   const validateWfForTemplate = (workflow: WorkflowDsl, validateTemplateDuplicateId = true, validateModelBindings = false): WorkflowDsl | null => {
+    // The template toolbar is outside the editor. Its debounced onChange only publishes
+    // valid definitions, not necessarily the JSON the user is about to submit.
+    const snapshot = workflowEditorSession.current;
+    const submitted = snapshot ? activeWorkflowEditorDefinition(snapshot) : workflow;
+    if (!submitted) { setWfError(t('workflowEditor.outputSchemaInvalid')); return null; }
     const supportedAgents = agents.filter((agent) => agent.diagnostic?.available === true);
-    const validation = validateWorkflowForSave(workflow, profileCatalog, supportedAgents, t, effectiveWorkflowTemplates ?? null, wfEditTemplateId, selectedWfTemplate ? workflowTemplateDisplayName(selectedWfTemplate, t) : null, validateTemplateDuplicateId, wfEditModelBindings, validateModelBindings);
+    const validation = validateWorkflowForSave(submitted, profileCatalog, supportedAgents, t, effectiveWorkflowTemplates ?? null, wfEditTemplateId, selectedWfTemplate ? workflowTemplateDisplayName(selectedWfTemplate, t) : null, validateTemplateDuplicateId, wfEditModelBindings, validateModelBindings);
     if (!validation.valid) {
       setWfError(validation.issues.map((issue) => issue.message).join('\n'));
       return null;
@@ -792,11 +841,11 @@ export function RunModeManagementPage({
       if (!selected) {
         throw new Error('Saved workflow template was not returned by the template store.');
       }
-      setWorkflowTemplateId(selected.id);
       setWfEditTemplateId(selected.id);
       setWfEditWorkflow(selected.workflow);
       setWfEditModelBindings(selected.modelBindings);
-      persistRunModeSelection('workflow', undefined, selected.id);
+      // Saving a shared template updates the user-level library only; it must
+      // not switch the project default mode.
       applyWorkflowTemplateStore(nextStore);
       setWfSaveName('');
       setWfNotice(t('taskList.create.workflowTemplateSaved'));
@@ -883,17 +932,14 @@ export function RunModeManagementPage({
     try {
       const nextStore = await saveAutoTemplate(name, templateConfig);
       const savedTemplate = nextStore.templates.find((item) => item.name === name) ?? nextStore.templates.at(-1);
-      const config = {
-        ...templateConfig,
-        activeTemplateId: savedTemplate?.id,
-        activeTemplateName: savedTemplate?.name ?? name,
-        ...sessionFields(),
-      };
       setTemplates(nextStore.templates);
       setActiveTemplateId(savedTemplate?.id ?? '');
       setTemplateName(savedTemplate?.name ?? name);
       setIsAutoTemplateDraft(false);
-      await Promise.resolve(persistProjectRunMode({ mode: 'auto', autoConfig: config }));
+      // Saved state is clean: recapture the guard baseline after the flush.
+      autoDraftBaselineRef.current = null;
+      // Template library write only: saving a shared AUTO template never
+      // switches the project default mode.
       showAutoNotice({ tone: 'success', message: t('runMode.autoTemplateSaved') });
     } catch (error) {
       showAutoNotice({ tone: 'error', message: displayAppError(t, error) });
@@ -904,24 +950,10 @@ export function RunModeManagementPage({
 
   const saveCurrentTemplate = async () => {
     if (readOnly) return;
-    const target = autoSaveTarget(activeTemplateId);
-    if (target === 'run-mode') {
-      const config = buildAutoConfig({ activeTemplateId: undefined, activeTemplateName: undefined });
-      const issues = validateAutoConfig(config, agentRegistry, effectiveWorkflowTemplates, t);
-      if (issues.length > 0) {
-        showAutoNotice({ tone: 'error', message: issues.join('\n') });
-        return;
-      }
-      setAutoSaving(true);
-      try {
-        await Promise.resolve(persistProjectRunMode({ mode: 'auto', autoConfig: config }));
-        setActiveTemplateId('');
-        showAutoNotice({ tone: 'success', message: t('runMode.saved') });
-      } finally {
-        setAutoSaving(false);
-      }
-      return;
-    }
+    // Without a bound template there is nothing to update: “保存修改” updates
+    // the user-level template library only. Persisting the AUTO parameters as
+    // the project default is the explicit apply action's job.
+    if (!activeTemplateId) return;
 
     const name = templateName.trim() || templates.find((item) => item.id === activeTemplateId)?.name || t('runMode.autoTemplateFallbackName');
     if (templates.some((item) => item.id !== activeTemplateId && item.name.trim() === name)) {
@@ -937,15 +969,69 @@ export function RunModeManagementPage({
     setAutoSaving(true);
     try {
       const nextStore = await updateAutoTemplate(activeTemplateId, name, templateConfig);
-      const config = { ...templateConfig, ...sessionFields() };
       setTemplates(nextStore.templates);
       setTemplateName(name);
-      await Promise.resolve(persistProjectRunMode({ mode: 'auto', autoConfig: config }));
+      // Saved state is clean: recapture the guard baseline after the flush.
+      autoDraftBaselineRef.current = null;
       showAutoNotice({ tone: 'success', message: t('runMode.autoTemplateSaved') });
     } catch (error) {
       showAutoNotice({ tone: 'error', message: displayAppError(t, error) });
     } finally {
       setAutoSaving(false);
+    }
+  };
+
+  const applyProjectDefault = async () => {
+    if (readOnly || runContext || !onRequestProjectDefault) return;
+    if (mode === 'auto') {
+      const label = t('runMode.autoSection');
+      const config = buildAutoConfig();
+      const issues = validateAutoConfig(config, agentRegistry, effectiveWorkflowTemplates, t);
+      if (issues.length > 0) {
+        showAutoNotice({ tone: 'error', message: issues.join('\n') });
+        return;
+      }
+      setAutoNotice(null);
+      setAutoSaving(true);
+      try {
+        // The request is a save REQUEST, not a completed save: emitting it
+        // (or having its dialog cancelled) must never mark the draft clean.
+        await Promise.resolve(onRequestProjectDefault(projectDefaultApplyPayload('auto', config, null), label));
+      } catch (error) {
+        showAutoNotice({ tone: 'error', message: displayAppError(t, error) });
+      } finally {
+        setAutoSaving(false);
+      }
+      return;
+    }
+    // The toolbar cannot subscribe to every JSON keystroke: recheck the live
+    // editor snapshot on click before handing a saved template to the dialog.
+    if (wfDraftDirty()) {
+      setWfError(t('taskList.create.workflowDirty'));
+      return;
+    }
+    // The apply target is the template the editor is bound to, not the
+    // browsing selection: deleting an unrelated template must not change what
+    // this action applies.
+    const template = workflowTemplateForApply(workflowTemplateList, wfEditTemplateId);
+    if (!template) {
+      setWfError(t('taskList.create.noWorkflowTemplate'));
+      return;
+    }
+    setWfSaving(true);
+    try {
+      await Promise.resolve(
+        onRequestProjectDefault(
+          projectDefaultApplyPayload('workflow', null, template.id),
+          workflowTemplateDisplayName(template, t),
+        ),
+      );
+      setWfError(null);
+    } catch (error) {
+      setWfNotice(null);
+      setWfError(displayAppError(t, error));
+    } finally {
+      setWfSaving(false);
     }
   };
 
@@ -996,12 +1082,15 @@ export function RunModeManagementPage({
                 workflowLabel={t('runMode.workflowSection')}
                 autoLabel={t('runMode.autoSection')}
               />
-              <RunModeProjectSelector
-                projectId={projectId}
-                workspaceName={workspaceName}
-                workspaces={workspaces}
-                label={t('runMode.project')}
-                onProjectChange={onProjectChange}
+              <ApplyProjectDefaultBar
+                applyLabel={t('runMode.applyProjectDefault')}
+                pendingLabel={t('runMode.saving')}
+                disabled={readOnly
+                  || !onRequestProjectDefault
+                  || profileCatalog.status !== 'ready'
+                  || (mode === 'workflow' && wfApplyDraftDirty)}
+                pending={mode === 'auto' ? autoSaving : wfSaving}
+                onApply={() => { void applyProjectDefault(); }}
               />
             </>
           )}
@@ -1087,7 +1176,7 @@ export function RunModeManagementPage({
                   </Popover>
                 )}
                 saving={autoSaving}
-                showSaveCurrent={!isAutoTemplateDraft}
+                showSaveCurrent={!isAutoTemplateDraft && Boolean(activeTemplateId)}
                 saveCurrentLabel={t('runMode.saveChanges')}
                 savingLabel={t('runMode.saving')}
                 saveCurrentDisabled={profileCatalog.status !== 'ready'}
@@ -1456,15 +1545,35 @@ export function RunModeManagementPage({
                       {workflowTemplateList.map((tpl) => {
                         const selected = tpl.id === wfEditTemplateId;
                         const isDefault = tpl.isBuiltIn;
+                        const sourceTag = workflowTemplateSourceTag(tpl);
                         return (
                           <div key={tpl.id} className={cn('flex items-center gap-1 rounded-sm p-1', selected && 'bg-accent text-accent-foreground')}>
                             <button
                               type="button"
-                              className="min-w-0 flex-1 truncate px-1 py-1 text-left text-xs"
+                              className="flex min-w-0 flex-1 items-center gap-1.5 truncate px-1 py-1 text-left text-xs"
                               onClick={() => { selectWfTemplate(tpl.id); setWfTemplatePickerOpen(false); }}
                             >
-                              {workflowTemplateDisplayName(tpl, t)}
+                              <span className="min-w-0 truncate">{workflowTemplateDisplayName(tpl, t)}</span>
+                              {sourceTag ? (
+                                <span className={cn('inline-flex shrink-0 items-center rounded border px-1 py-px text-[0.65rem] font-normal leading-4', sourceTag.className)}>
+                                  {t(`workflow.sourceTag.${sourceTag.source}`)}
+                                </span>
+                              ) : null}
                             </button>
+                            {!readOnly && onForgeTemplate ? (
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                className="size-6 shrink-0"
+                                aria-label={t('runMode.forgeModifyTemplate', { name: workflowTemplateDisplayName(tpl, t) })}
+                                onClick={() => {
+                                  setWfTemplatePickerOpen(false);
+                                  guardTransition(() => onForgeTemplate(tpl.id, workflowTemplateDisplayName(tpl, t), isDefault), 'page');
+                                }}
+                              >
+                                <Hammer className="size-3" />
+                              </Button>
+                            ) : null}
                             <Button
                               variant="ghost"
                               size="icon-xs"
@@ -1521,6 +1630,8 @@ export function RunModeManagementPage({
                   <WorkflowEditor
                     className="h-full min-h-0"
                     value={wfEditWorkflow}
+                    initialSessionDraft={workflowEditorSession.current ?? undefined}
+                    sessionSnapshotRef={workflowEditorSession}
                     modelBindings={wfEditModelBindings}
                     agentRegistry={agentRegistry}
                     profileCatalog={profileCatalog}
@@ -1565,6 +1676,20 @@ export function RunModeManagementPage({
             <AlertDialogAction disabled={wfSaving} onClick={() => { void deleteWfTemplate(); }}>
               {t('taskList.create.deleteWorkflowTemplateAction')}
             </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Unsaved-changes guard: confirm before a transition discards edits */}
+      <AlertDialog open={Boolean(pendingDiscard)} onOpenChange={(open) => { if (!open) cancelPendingDiscard(); }}>
+        <AlertDialogContent data-discard-draft-dialog="true">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('runMode.discardDraftTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('runMode.discardDraftDescription')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-discard-action="cancel" onClick={cancelPendingDiscard}>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction data-discard-action="confirm" disabled={wfSaving || autoSaving} onClick={confirmPendingDiscard}>{t('common.discard')}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

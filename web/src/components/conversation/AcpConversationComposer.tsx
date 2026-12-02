@@ -137,6 +137,31 @@ export function AcpConversationComposer(props: AcpConversationComposerProps) {
     configBar={null} supersededSession={null} />;
 }
 
+export function AcpStopButton({ onStop, stopInProgress, stopCommandInFlight }: Pick<
+  AcpConversationComposerProps, 'onStop' | 'stopInProgress' | 'stopCommandInFlight'
+>) {
+  const { t } = useTranslation();
+  return (
+    <PromptInputAction tooltip={t('acp.stopHint')}>
+      <Button
+        type="button"
+        className={ACP_SESSION_COMPOSER_LAYOUT.actionButtonClassName}
+        size="sm"
+        variant="secondary"
+        disabled={stopCommandInFlight}
+        onClick={() => { void onStop(); }}
+      >
+        {stopInProgress ? (
+          <Loader2 className="size-3.5 animate-spin" style={{ willChange: 'transform' }} />
+        ) : (
+          <CircleStop className="size-3.5" />
+        )}
+        {stopInProgress ? t('acp.stopping') : t('acp.stop')}
+      </Button>
+    </PromptInputAction>
+  );
+}
+
 function AcpConversationComposerContent({
   historyLocator,
   prompt,
@@ -217,6 +242,7 @@ function AcpConversationComposerContent({
   const inputScrollRef = useRef<HTMLDivElement | null>(null);
   const resize = useComposerResize({
     getBaseHeight: () => inputScrollRef.current?.getBoundingClientRect().height ?? 0,
+    scope: 'session',
   });
   const submit = () => {
     if (effectiveCanSubmit) onSubmit(history.commitHistory() ?? undefined);
@@ -380,22 +406,11 @@ function AcpConversationComposerContent({
             </div>
             <PromptInputActions className={ACP_SESSION_COMPOSER_LAYOUT.trailingActionsClassName}>
               {canStop ? (
-                <PromptInputAction tooltip={t('acp.stopHint')}>
-                  <Button
-                    className={ACP_SESSION_COMPOSER_LAYOUT.actionButtonClassName}
-                    size="sm"
-                    variant="secondary"
-                    disabled={stopCommandInFlight}
-                    onClick={() => { void onStop(); }}
-                  >
-                    {stopInProgress ? (
-                      <Loader2 className="size-3.5 animate-spin" style={{ willChange: 'transform' }} />
-                    ) : (
-                      <CircleStop className="size-3.5" />
-                    )}
-                    {stopInProgress ? t('acp.stopping') : t('acp.stop')}
-                  </Button>
-                </PromptInputAction>
+                <AcpStopButton
+                  onStop={onStop}
+                  stopInProgress={stopInProgress}
+                  stopCommandInFlight={stopCommandInFlight}
+                />
               ) : null}
               {showRuntimeContinue ? (
                 <PromptInputAction tooltip={runtimeContinueBusyMessage ?? runtimeContinueHint}>

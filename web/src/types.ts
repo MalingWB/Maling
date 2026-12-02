@@ -1524,7 +1524,14 @@ export interface WorkflowControlDsl {
   max_rounds?: number | null;
 }
 
-export type WorkflowNodeDsl = WorkflowWorkerNodeDsl | WorkflowAiDynamicNodeDsl;
+export type WorkflowNodeDsl = WorkflowWorkerNodeDsl | WorkflowAiDynamicNodeDsl | WorkflowParallelGroupNodeDsl;
+
+export interface WorkflowParallelGroupNodeDsl {
+  type: 'parallel-group';
+  id: string;
+  branches: { id: string; stages: string[] }[];
+  maxParallel: number;
+}
 
 export interface WorkflowWorkerNodeDsl {
   type: 'worker';
@@ -1641,6 +1648,8 @@ export interface WorkflowTemplate {
   id: string;
   name: string;
   isBuiltIn: boolean;
+  /// 模板来源(forged/imported/manual;缺省为旧数据)——列表来源颜色 tag 用。
+  source?: 'forged' | 'imported' | 'manual' | null;
   optionalEntryStage?: {
     nodeId: string;
     labelKey: string;
@@ -1908,6 +1917,8 @@ export interface GraphNodeVm {
   continueFromNodeId?: string | null;
   dynamicSummary?: DynamicSummaryVm | null;
   dynamicGroupId?: string | null;
+  /// 节点的补充说明（紧凑卡片第二行）；缺省显示 `节点 id · 类型`。
+  detail?: string | null;
 }
 
 export interface GraphAttemptVm {
@@ -2088,6 +2099,7 @@ export interface AcpSessionQueryInput {
 }
 
 export interface AcpEventPageVm {
+  diagnostic?: { code: 'acp.timeline-record-corrupt'; offset: number; count: number };
   generation?: number;
   coveredRevision?: number;
   newestRevision?: number | null;
@@ -2615,6 +2627,8 @@ export type RoundSelection = RoundSelectionContext & (
 
 export type DesktopUiMode = 'conversation' | 'workbench';
 
+export type RunModeManagementTab = 'auto' | 'workflow';
+
 export type ConversationPage =
   | { kind: 'browser' }
   | { kind: 'conversation-home' }
@@ -2632,7 +2646,8 @@ export type ConversationPage =
       outerNodeId?: string;
       outerAttemptId?: string;
     }
-  | { kind: 'run-mode-management'; projectId?: string; taskId?: string; taskUuid?: string; runId?: string }
+  | { kind: 'forge-history' }
+  | { kind: 'run-mode-management'; initialTab?: RunModeManagementTab; templateId?: string; projectId?: string; taskId?: string; taskUuid?: string; runId?: string }
   | { kind: 'remote-tasks' }
   | { kind: 'agents' }
   | { kind: 'contexts' }
@@ -2846,6 +2861,7 @@ export interface ConversationTaskRowVm {
   projectId: string;
   taskId: string;
   taskUuid?: string | null;
+  origin?: 'forge' | 'forge-trial' | null;
   title: string;
   autoTitle: boolean;
   runMode: 'direct' | 'auto' | 'workflow';
@@ -2984,6 +3000,14 @@ export interface ConversationPinnedTaskPageVm {
 /** Cross-workspace recent row: the shared task row plus the owning workspace name. */
 export interface ConversationRecentTaskRowVm extends ConversationTaskRowVm {
   workspaceName: string;
+}
+
+export interface GenerationHistoryQuery {
+  projectId?: string;
+  origin?: NonNullable<ConversationTaskRowVm['origin']>;
+  query?: string;
+  cursor?: string;
+  limit?: number;
 }
 
 export interface ConversationRecentTaskPageVm {
@@ -3314,6 +3338,8 @@ export interface ConversationRunVm {
   taskUuid?: string | null;
   runId: string;
   runMode: 'direct' | 'auto' | 'workflow';
+  /// 任务来源（'forge' | 'forge-trial' | ''）——Forge 会话隐藏铸造入口（G3）。
+  origin?: string;
   workflowTemplateId?: string | null;
   directConfig?: ConversationDirectConfigVm | null;
   agentIdentity?: ConversationAgentIdentityVm | null;
@@ -3371,6 +3397,159 @@ export interface RuntimeErrorInfoVm {
 export interface ConversationCreateResultVm {
   task: ConversationTaskRowVm;
   run: ConversationRunVm;
+}
+
+/// 工作流铸造入口 A 的源会话摘要（composer 预填用）。
+export interface ForgeSourceDigestVm {
+  title: string;
+  markdown: string;
+}
+
+/// Backend-owned material locator. Labels, paths and document bodies are not write inputs.
+export type ForgeSourceItemVm = { assetId: string } & (
+  | { catalog: 'profile'; source: 'built-in' | 'global' }
+  | { catalog: 'skill' | 'plugin'; source: 'built-in' | 'global' | 'project' }
+);
+
+/// 素材的结构化摘要（composer 预填；文案由前端按界面语言拼装）。
+export interface ForgeSourceSummaryVm {
+  name: string;
+  source: 'built-in' | 'global' | 'project';
+  kind: 'role' | 'skill' | 'command' | 'agent';
+  origin?: string | null;
+  description: string;
+}
+
+/// 阶段失败后的去向。`new-round` 回到流程起点，`{ 'new-round': stage }` 从指定阶段
+/// 开始下一轮；`goto` 跳回指定阶段，`continueSession` 表示沿用它上一次的会话。
+export type ForgeOnFailureVm =
+  | 'retry'
+  | 'manual-check'
+  | 'end'
+  | 'new-round'
+  | { 'new-round': string }
+  | { goto: string; continueSession?: boolean };
+
+export interface ForgeQuestionVm {
+  question: string;
+  /// 待澄清项的推荐答案：用户可以直接采用，不必自己组织语言。
+  recommendation?: string | null;
+}
+
+/// Forge Spec（后端 serde camelCase 投影;role 的 custom 变体为对象）。
+export interface ForgeStageVm {
+  /// stage 的稳定身份：修改既有 stage 时按它对齐，也是编译后的节点 id。
+  id?: string;
+  role: string | { custom: { profileName: string } };
+  goal: string | Record<'input' | 'output' | 'boundary' | 'acceptance', string> | { original: string | null };
+  /// custom 角色的完整职责正文(与 goal 分离;对话反哺的可编辑面)。
+  roleDefinition?: string | null;
+  /// 已铸造角色的 profile id(系统回填;重编译按 id 原地更新)。
+  profileId?: string | null;
+  artifact?: string | null;
+  outputKind: 'json' | 'markdown' | 'none';
+  schemaHint?: unknown;
+  successCondition?: string | null;
+  onFailure: ForgeOnFailureVm;
+  manualCheck: boolean;
+}
+
+export interface ForgeParallelGroupVm {
+  id: string;
+  branches: Array<{ id: string; stages: string[] }>;
+  maxParallel: number;
+  onFailure: ForgeOnFailureVm;
+}
+
+export interface ForgeWorkflowVm {
+  parallelGroups?: ForgeParallelGroupVm[];
+  id?: string;
+  name: string;
+  stages: ForgeStageVm[];
+}
+
+export interface ForgeSpecVm {
+  revision?: number;
+  specVersion: string;
+  name?: string | null;
+  intent: string;
+  /// 后端 skip_serializing_if 空时不序列化,前端按可选契约兜底。
+  sourceSkills?: string[];
+  workflows?: ForgeWorkflowVm[];
+  /// 后端统一序列化为对象；字符串形态只在旧存档里出现。
+  openQuestions?: Array<string | ForgeQuestionVm>;
+}
+
+/// Spec 校验错误的结构化投影：前端按 `code` 本地化，`context` 是错误的字段明细。
+export interface ForgeErrorVm {
+  code: string;
+  context: Record<string, unknown>;
+}
+
+/// `forge_compile` 的结果：落库成功，或 Spec 可修正（未落库任何模板）。
+export interface ForgeTrialInfo {
+  templateId: string;
+  revision: string;
+  group: { branches: number; cap: number } | null;
+}
+
+export type ForgeCompileOutcomeVm =
+  | {
+    status: 'saved';
+    trial: ForgeTrialInfo | null;
+    spec?: ForgeSpecVm | null;
+    /// 与 Spec.workflows 下标对齐的模板 id。
+    templateIds: string[];
+    createdCount: number;
+    updatedCount: number;
+    templates: WorkflowTemplateStore;
+  }
+  | {
+    status: 'repairable';
+    errors: ForgeErrorVm[];
+    /// 交回铸造对话的修正提示词：首行是用户可见的进行态提示，其余在隐藏区段内。
+    repairPrompt: string;
+  };
+
+export interface PluginImportBlockerVm {
+  code: 'unsupported-directory' | 'unsupported-file' | 'hidden-entry' | 'special-entry'
+    | 'depth-limit' | 'file-size-limit' | 'bundle-size-limit' | 'file-count-limit' | 'inspection-incomplete';
+  /** Displayable path relative to the Skill root; omitted when it cannot be disclosed. */
+  path?: string;
+  /** Bytes for size limits; levels or files for depth and count limits. */
+  limit?: number;
+}
+
+/// 已安装的 plugin 及其可铸造素材（入口 C）。
+export interface InstalledPluginAssetVm {
+  importable: boolean;
+  importBlocker?: PluginImportBlockerVm;
+  kind: 'skill' | 'command' | 'agent';
+  name: string;
+  description: string;
+  assetId: string;
+}
+
+export interface InstalledPluginVm {
+  providerId: string;
+  provenance: 'host-inventory' | 'manual-directory' | 'desktop-bundled' | 'desktop-registry';
+  canForget?: boolean;
+  unavailable?: boolean;
+  name: string;
+  displayName: string;
+  description: string;
+  version: string;
+  pluginId: string;
+  /// 只有项目 `.claude/skills/` 下的 plugin 属于项目，其余均为用户级。
+  source: 'global' | 'project';
+  assets: InstalledPluginAssetVm[];
+}
+
+export interface ForgeSessionCreatedVm {
+  taskUuid: string;
+  projectId: string;
+  taskId: string;
+  title?: string | null;
 }
 
 export interface ConversationQueuedPromptDraftVm {
@@ -3479,6 +3658,18 @@ export interface ConversationAutoConfigVm {
   activeTemplateName?: string | null;
 }
 
+export interface ForgeSourceSessionVm {
+  taskUuid?: string | null;
+  runId: string;
+  roundId: string;
+  nodeId: string;
+  attemptId: string;
+  outerNodeId?: string | null;
+  outerAttemptId?: string | null;
+  branchId: string;
+  after?: { eventId: string; eventSeq: number };
+}
+
 export interface ConversationCreateInput {
   projectId: string;
   content: string;
@@ -3493,6 +3684,15 @@ export interface ConversationCreateInput {
   role?: UserPromptRole | null;
   workspaceFiles?: PromptWorkspaceFileRef[];
   quotes?: UserPromptQuote[];
+  /// 工作流铸造（入口 A）：源会话 task id。后端固定 workflow-forge 角色、
+  /// 注入源会话隐藏材料并标记 origin=Forge。
+  forgeSourceTaskId?: string;
+  /// 入口 A 的可见分支及可选消息截断点。
+  forgeSourceSession?: ForgeSourceSessionVm;
+  /// 工作流铸造（入口 B/C）：素材清单（与入口 A 互斥）。
+  forgeSourceItems?: ForgeSourceItemVm[];
+  /// 对话式修改（方案 §5.9）：既有模板 id,反投影为 Spec 初始基线。
+  forgeSourceTemplateId?: string;
 }
 
 export type ConversationWorkLocation = 'main' | 'worktree';
@@ -3524,6 +3724,7 @@ export interface WorkflowRepairTarget {
 }
 
 export interface ConversationSearchResultVm {
+  origin?: ConversationTaskRowVm['origin'];
   projectId: string;
   taskUuid?: string | null;
   workspacePath: string;
@@ -3577,6 +3778,9 @@ export interface ToolInfo {
 }
 
 export interface SkillMetaVm {
+  /** Directory-format compatibility, not an installation or a sync target. */
+  workBuddyCodeModeReadable?: boolean;
+  assetId: string;
   name: string;
   description: string;
   source: 'built-in' | 'global' | 'project';

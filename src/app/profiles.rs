@@ -21,7 +21,8 @@ use crate::prompts::{
     LocalizedText, PROFILE_ACCEPT, PROFILE_CICD, PROFILE_CLEAN, PROFILE_DEV, PROFILE_DEV_TEST,
     PROFILE_GRILLME, PROFILE_INTERVIEW, PROFILE_OVERLAY_DEV_TEST_AUTO_COMMIT,
     PROFILE_OVERLAY_REQUIREMENT_IDENTITY, PROFILE_PLAN, PROFILE_REVIEW, PROFILE_TEST,
-    PROFILE_WEAPM, profile_template_validation_contexts, prompt_by_language, render,
+    PROFILE_WEAPM, PROFILE_WORKFLOW_FORGE, profile_template_validation_contexts,
+    prompt_by_language, render,
 };
 use crate::storage::{GoldBandPaths, ensure_parent_dir};
 
@@ -57,6 +58,10 @@ pub struct ProfileEntry {
     pub dynamic_template: bool,
     pub scope: ProfileScope,
     pub is_built_in: bool,
+    /// 由工作流生成（工作流铸造）落库的角色。它随工作流回收：没有任何模板、任务或
+    /// 可继续的运行再引用它时自动删除；用户手工建的角色永不自动删除。
+    #[serde(default)]
+    pub forged: bool,
     pub created_at: String,
     pub updated_at: String,
     pub path: String,
@@ -146,6 +151,7 @@ struct ParsedProfile {
     updated_at: String,
     content: String,
     dynamic_template: bool,
+    forged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +516,24 @@ const DEFAULT_PROFILE_SEEDS: &[DefaultProfileSeed] = &[
         ),
         dynamic_template: false,
     },
+    DefaultProfileSeed {
+        key: "workflow-forge",
+        required_capability: None,
+        id: "pf-builtin-workflow-forge",
+        name: LocalizedProfileText::all(
+            "生成", "產生", "Generate", "生成", "생성", "Gerar", "Generar",
+        ),
+        summary: LocalizedProfileText::all(
+            "工作流生成角色：把会话记录或 skill 组合变成带产物契约的工作流草稿，先给完整草稿，再按反馈修订。",
+            "工作流產生角色：把會話記錄或 skill 組合變成帶產物契約的工作流草稿，先給完整草稿，再依回饋修訂。",
+            "Workflow generation role: turns conversation records or skill sets into a workflow draft with artifact contracts — a complete draft first, then revised on feedback.",
+            "会話記録やスキルの組み合わせを、産物契約付きワークフローの下書きに変えるロールです。まず完全な下書きを出し、フィードバックで修正します。",
+            "대화 기록이나 스킬 조합을 산출물 계약이 있는 워크플로 초안으로 만드는 역할입니다. 먼저 완전한 초안을 제시하고 피드백으로 수정합니다.",
+            "Papel de geração de workflows: transforma registros de conversa ou conjuntos de skills em um rascunho de workflow com contratos de artefato — primeiro o rascunho completo, depois revisões com o feedback.",
+            "Rol de generación de workflows: convierte registros de conversación o conjuntos de skills en un borrador de workflow con contratos de artefacto; primero el borrador completo y luego se revisa con el feedback.",
+        ),
+        dynamic_template: false,
+    },
 ];
 
 const PROFILE_OVERLAYS: &[ProfileOverlay] = &[
@@ -570,6 +594,17 @@ pub(crate) fn show_profile(
 }
 
 pub(crate) fn create_profile(paths: &GoldBandPaths, input: ProfileInput) -> Result<ProfileEntry> {
+    let entry = prepare_profile_entry(paths, input, false)?;
+    write_profile(paths, &entry)?;
+    show_profile(paths, &entry.id, DesktopLanguage::ZhCn)
+}
+
+/// Allocate the exact identity and canonical fields without publishing the profile.
+pub(super) fn prepare_profile_entry(
+    paths: &GoldBandPaths,
+    input: ProfileInput,
+    forged: bool,
+) -> Result<ProfileEntry> {
     ensure_profile_input(&input)?;
     let now = local_timestamp();
     let mut entry = ProfileEntry {
@@ -581,13 +616,13 @@ pub(crate) fn create_profile(paths: &GoldBandPaths, input: ProfileInput) -> Resu
         dynamic_template: input.dynamic_template,
         scope: ProfileScope::User,
         is_built_in: false,
+        forged,
         created_at: now.clone(),
         updated_at: now,
         path: String::new(),
     };
     entry.path = profile_path(paths, entry.scope, &entry.name, &entry.id)?.to_string();
-    write_profile(paths, &entry)?;
-    show_profile(paths, &entry.id, DesktopLanguage::ZhCn)
+    Ok(entry)
 }
 
 pub(crate) fn import_profiles_from_folder(
@@ -1080,8 +1115,19 @@ pub(crate) fn update_profile(
     id: &str,
     input: ProfileInput,
 ) -> Result<ProfileEntry> {
+    crate::storage::configuration::with_configuration(&paths.user_gold_band_dir(), || {
+        let existing = show_profile(paths, id, DesktopLanguage::ZhCn)?;
+        update_resolved_profile(paths, &existing, input)
+    })
+}
+
+/// Caller has resolved the canonical role under the configuration writer lock.
+pub(super) fn update_resolved_profile(
+    paths: &GoldBandPaths,
+    existing: &ProfileEntry,
+    input: ProfileInput,
+) -> Result<ProfileEntry> {
     ensure_profile_input(&input)?;
-    let existing = show_profile(paths, id, DesktopLanguage::ZhCn)?;
     if existing.is_built_in {
         return Err(ProfileCommandError::ReadonlyBuiltIn.into());
     }
@@ -1089,12 +1135,17 @@ pub(crate) fn update_profile(
         id: existing.id.clone(),
         name: input.name.trim().to_string(),
         summary: input.summary.trim().to_string(),
-        summary_source: input.summary.trim().to_string(),
+        summary_source: if input.summary.trim() == existing.summary {
+            existing.summary_source.clone()
+        } else {
+            input.summary.trim().to_string()
+        },
         content: input.content,
         dynamic_template: input.dynamic_template,
         scope: ProfileScope::User,
         is_built_in: false,
-        created_at: existing.created_at,
+        forged: existing.forged,
+        created_at: existing.created_at.clone(),
         updated_at: local_timestamp(),
         path: String::new(),
     };
@@ -1112,6 +1163,12 @@ pub(crate) fn update_profile(
 }
 
 pub(crate) fn delete_profile(paths: &GoldBandPaths, id: &str) -> Result<()> {
+    crate::storage::configuration::with_configuration(&paths.user_gold_band_dir(), || {
+        delete_profile_locked(paths, id)
+    })
+}
+
+fn delete_profile_locked(paths: &GoldBandPaths, id: &str) -> Result<()> {
     let existing = show_profile(paths, id, DesktopLanguage::ZhCn)?;
     if existing.is_built_in {
         return Err(ProfileCommandError::ReadonlyBuiltIn.into());
@@ -1139,6 +1196,140 @@ pub(crate) fn find_profile_by_id(
         .find(|profile| profile.id == id))
 }
 
+/// Resolve one authoring batch with at most one pass through the user directory.
+/// Filenames are display metadata; the stored ID remains authoritative.
+pub(crate) fn find_profiles_by_ids(
+    paths: &GoldBandPaths,
+    ids: BTreeSet<&str>,
+    language: DesktopLanguage,
+) -> Result<BTreeMap<String, ProfileEntry>> {
+    let mut found: BTreeMap<_, _> = ids
+        .iter()
+        .filter_map(|id| {
+            built_in_profile_by_id(id, language).map(|entry| (entry.id.clone(), entry))
+        })
+        .collect();
+    if found.len() < ids.len() {
+        for entry in read_profile_dir(paths, ProfileScope::User)? {
+            if ids.contains(entry.id.as_str()) {
+                found.entry(entry.id.clone()).or_insert(entry);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A selection is reference material, not a ProfileEntry that can be executed or updated.
+/// No paths, dynamic flags, bindings or ownership fields cross this boundary.
+pub(super) struct ProfileMaterial {
+    pub name: String,
+    pub summary: String,
+    pub body: String,
+}
+
+const MATERIAL_PROFILE_DIRECTORY_CAP: usize = 1_024;
+
+pub(super) fn read_profile_materials(
+    paths: &GoldBandPaths,
+    scope: ProfileScope,
+    ids: &BTreeSet<&str>,
+    language: DesktopLanguage,
+    body_char_limit: usize,
+) -> Result<BTreeMap<String, ProfileMaterial>> {
+    use crate::app::forge_service::ForgeMaterialUnavailable;
+    use std::io::BufReader;
+
+    let mut found = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(found);
+    }
+    if scope == ProfileScope::BuiltIn {
+        for seed in available_default_profile_seeds().filter(|s| ids.contains(s.id)) {
+            found.insert(
+                seed.id.into(),
+                ProfileMaterial {
+                    name: seed.name.value(language).into(),
+                    summary: seed.summary.value(language).into(),
+                    body: if body_char_limit == 0 {
+                        String::new()
+                    } else {
+                        built_in_profile_content(seed.key, language)
+                            .chars()
+                            .take(body_char_limit)
+                            .collect()
+                    },
+                },
+            );
+        }
+        return Ok(found);
+    }
+    // Built-in IDs are reserved even if their channel capability is unavailable.
+    anyhow::ensure!(
+        !DEFAULT_PROFILE_SEEDS.iter().any(|s| ids.contains(s.id)),
+        ForgeMaterialUnavailable
+    );
+    let owner = paths.user_gold_band_dir();
+    let dir = paths.user_context_profiles_dir();
+    let relative = dir.strip_prefix(&owner)?;
+    anyhow::ensure!(
+        dir.canonicalize_utf8()? == owner.canonicalize_utf8()?.join(relative),
+        ForgeMaterialUnavailable
+    );
+    let owner =
+        cap_std::fs::Dir::open_ambient_dir(owner.as_std_path(), cap_std::ambient_authority())?;
+    let directory = owner.open_dir(relative.as_std_path())?;
+    let mut open = cap_std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    for (index, entry) in directory.entries()?.enumerate() {
+        // Fail closed rather than use the first of possibly duplicate stored IDs.
+        anyhow::ensure!(
+            index < MATERIAL_PROFILE_DIRECTORY_CAP,
+            ForgeMaterialUnavailable
+        );
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if Utf8Path::new(name).extension() != Some("md")
+            || !entry.file_type().is_ok_and(|ty| ty.is_file())
+        {
+            continue;
+        }
+        let Ok(file) = directory.open_with(name, &open) else {
+            continue;
+        };
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        // Keep the same open handle through the optional body read. Never reopen by name.
+        let mut reader = BufReader::with_capacity(1_024, file);
+        let Ok(Some(mut fields)) = crate::frontmatter::read_material_header(&mut reader) else {
+            continue;
+        };
+        let Some(id) = fields.remove("id") else {
+            continue;
+        };
+        let id = id.trim();
+        if !ids.contains(id) {
+            continue;
+        }
+        anyhow::ensure!(!found.contains_key(id), ForgeMaterialUnavailable);
+        found.insert(
+            id.to_owned(),
+            ProfileMaterial {
+                name: stored_profile_name(&fields),
+                summary: fields.remove("summary").unwrap_or_default().trim().into(),
+                body: crate::frontmatter::read_material_body(reader, body_char_limit)?,
+            },
+        );
+    }
+    Ok(found)
+}
+
 fn built_in_profiles(language: DesktopLanguage) -> Vec<ProfileEntry> {
     available_default_profile_seeds()
         .map(|seed| ProfileEntry {
@@ -1150,6 +1341,7 @@ fn built_in_profiles(language: DesktopLanguage) -> Vec<ProfileEntry> {
             dynamic_template: seed.dynamic_template,
             scope: ProfileScope::BuiltIn,
             is_built_in: true,
+            forged: false,
             created_at: BUILT_IN_PROFILE_TIMESTAMP.to_string(),
             updated_at: BUILT_IN_PROFILE_TIMESTAMP.to_string(),
             path: format!("builtin://profiles/{}", seed.key),
@@ -1169,6 +1361,7 @@ fn built_in_profile_by_id(id: &str, language: DesktopLanguage) -> Option<Profile
             dynamic_template: seed.dynamic_template,
             scope: ProfileScope::BuiltIn,
             is_built_in: true,
+            forged: false,
             created_at: BUILT_IN_PROFILE_TIMESTAMP.to_string(),
             updated_at: BUILT_IN_PROFILE_TIMESTAMP.to_string(),
             path: format!("builtin://profiles/{}", seed.key),
@@ -1188,6 +1381,7 @@ fn built_in_profile_content(key: &str, language: DesktopLanguage) -> String {
         "cleanup" => prompt_by_language(language, PROFILE_CLEAN),
         "interview" => prompt_by_language(language, PROFILE_INTERVIEW),
         "grill" => prompt_by_language(language, PROFILE_GRILLME),
+        "workflow-forge" => prompt_by_language(language, PROFILE_WORKFLOW_FORGE),
         _ => "",
     };
     let mut composed = content.to_string();
@@ -1235,12 +1429,21 @@ fn read_profile_dir(paths: &GoldBandPaths, scope: ProfileScope) -> Result<Vec<Pr
             dynamic_template: parsed.dynamic_template,
             scope,
             is_built_in: false,
+            forged: parsed.forged,
             created_at: parsed.created_at,
             updated_at: parsed.updated_at,
             path: path.to_string(),
         });
     }
     Ok(profiles)
+}
+
+fn stored_profile_name(fields: &BTreeMap<String, String>) -> String {
+    fields
+        .get("name")
+        .map(|name| name.trim())
+        .unwrap_or("未命名角色")
+        .to_owned()
 }
 
 fn parse_profile_file(path: &Utf8Path) -> Result<ParsedProfile> {
@@ -1259,10 +1462,7 @@ fn parse_profile_file(path: &Utf8Path) -> Result<ParsedProfile> {
     let now = local_timestamp();
     Ok(ParsedProfile {
         id,
-        name: fields
-            .get("name")
-            .map(|value| value.trim().to_string())
-            .unwrap_or_else(|| "未命名角色".to_string()),
+        name: stored_profile_name(&fields),
         summary: fields
             .get("summary")
             .map(|value| value.trim().to_string())
@@ -1285,10 +1485,13 @@ fn parse_profile_file(path: &Utf8Path) -> Result<ParsedProfile> {
         dynamic_template: fields
             .get("dynamicTemplate")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
+        forged: fields
+            .get("forged")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
     })
 }
 
-fn write_profile(paths: &GoldBandPaths, profile: &ProfileEntry) -> Result<()> {
+pub(super) fn write_profile(paths: &GoldBandPaths, profile: &ProfileEntry) -> Result<()> {
     if profile.is_built_in || profile.scope == ProfileScope::BuiltIn {
         return Err(ProfileCommandError::ReadonlyBuiltIn.into());
     }
@@ -1325,13 +1528,13 @@ fn profile_markdown(profile: &ProfileEntry) -> String {
     render_frontmatter_document(&profile_frontmatter_updates(profile), &profile.content)
 }
 
-fn profile_frontmatter_updates(profile: &ProfileEntry) -> [FrontmatterUpdate<'_>; 6] {
+fn profile_frontmatter_updates(profile: &ProfileEntry) -> Vec<FrontmatterUpdate<'_>> {
     let dynamic_template = if profile.dynamic_template {
         "true"
     } else {
         "false"
     };
-    [
+    let mut updates = vec![
         FrontmatterUpdate {
             key: "id",
             value: &profile.id,
@@ -1362,10 +1565,18 @@ fn profile_frontmatter_updates(profile: &ProfileEntry) -> [FrontmatterUpdate<'_>
             value: dynamic_template,
             source: None,
         },
-    ]
+    ];
+    if profile.forged {
+        updates.push(FrontmatterUpdate {
+            key: "forged",
+            value: "true",
+            source: None,
+        });
+    }
+    updates
 }
 
-fn ensure_profile_input(input: &ProfileInput) -> Result<()> {
+pub(super) fn ensure_profile_input(input: &ProfileInput) -> Result<()> {
     if input.name.trim().is_empty() {
         bail!("profile name cannot be empty");
     }
@@ -1767,7 +1978,7 @@ profile body
     fn channel_profile_catalog_preserves_shared_roles_and_restricts_cicd() {
         for channel in ["default", "wb", "enterprise", ""] {
             let profiles = default_profile_seeds_for_channel(channel).collect::<Vec<_>>();
-            assert_eq!(profiles.len(), if channel == "wb" { 11 } else { 9 });
+            assert_eq!(profiles.len(), if channel == "wb" { 12 } else { 10 });
             assert_eq!(
                 profiles.iter().any(|seed| seed.id == "pf-builtin-cicd"),
                 channel == "wb"
@@ -2418,6 +2629,7 @@ profile body
             dynamic_template: false,
             scope: ProfileScope::User,
             is_built_in: false,
+            forged: false,
             created_at: "2026-10-31 10:00:00".to_string(),
             updated_at: "2026-10-31 11:00:00".to_string(),
             path: String::new(),

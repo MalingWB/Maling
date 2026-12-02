@@ -7324,7 +7324,6 @@ impl<'a> AcpRuntime<'a> {
             }
             self.persist_event_inner(&decision_event, true, Some(&interaction_identity))?;
         }
-        let _ = remove_permission_signal_files(&self.paths.attempt_dir, &request_id);
         let result = acp_permission_response_result(response)?;
         let frame = json!({
             "jsonrpc": "2.0",
@@ -7332,7 +7331,9 @@ impl<'a> AcpRuntime<'a> {
             "result": result.clone(),
         });
         self.append_outbound_frame(&frame);
-        self.connection.send_response(rpc_id, result)
+        self.connection.send_response(rpc_id, result)?;
+        let _ = remove_permission_signal_files(&self.paths.attempt_dir, &request_id);
+        Ok(())
     }
 
     fn settle_unattended_permission(&self, request_id: &str) -> Result<()> {
@@ -7585,16 +7586,6 @@ impl<'a> AcpRuntime<'a> {
                     || self.background_stop_settles_interactions(background_epoch)
             },
         )?;
-        // 4. 构造 JSON-RPC response 并发送
-        let result = elicitation_response_result(&response);
-        let response_frame = json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "result": result,
-        });
-        self.append_outbound_frame(&response_frame);
-        self.connection.send_response(rpc_id, result)?;
-
         if crate::acp::timeline::read_indexed_timeline_item(
             &timeline_path,
             &format!("{elicitation_id}-response"),
@@ -7605,11 +7596,7 @@ impl<'a> AcpRuntime<'a> {
             let mut response_event = crate::acp::events::elicitation_response_event(
                 self.seq,
                 elicitation_id.clone(),
-                match response.action {
-                    crate::acp::elicitation::ElicitationAction::Accept => "accept".to_string(),
-                    crate::acp::elicitation::ElicitationAction::Decline => "decline".to_string(),
-                    crate::acp::elicitation::ElicitationAction::Cancel => "cancel".to_string(),
-                },
+                response.action.as_str().to_string(),
                 response.content.clone(),
             );
             if branch_id != ROOT_BRANCH_ID {
@@ -7619,6 +7606,14 @@ impl<'a> AcpRuntime<'a> {
             }
             self.persist_event(&response_event)?;
         }
+        let result = elicitation_response_result(&response);
+        let response_frame = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": result,
+        });
+        self.append_outbound_frame(&response_frame);
+        self.connection.send_response(rpc_id, result)?;
         let _ = remove_elicitation_signal_files(&self.paths.attempt_dir, &elicitation_id);
 
         Ok(())

@@ -124,6 +124,14 @@ pub enum ProjectManifestProvision {
 }
 
 impl GoldBandPaths {
+    /// Owner of the project-scoped storage. A child worker can execute in a
+    /// different Git worktree without moving this project or its tasks.
+    pub fn project_root(&self) -> &Utf8Path {
+        self.repo_gold_band_root
+            .parent()
+            .expect("project config directory has an owning root")
+    }
+
     pub fn storage_path_config(&self) -> StoragePathConfig {
         self.path_config
     }
@@ -997,12 +1005,22 @@ fn user_gold_band_root(repo_root: &Utf8Path, path_config: StoragePathConfig) -> 
 }
 
 fn is_under_system_temp(path: &Utf8Path) -> bool {
-    let path = normalize_workspace_path(path);
-    std::env::temp_dir()
-        .to_str()
-        .map(Utf8Path::new)
-        .map(normalize_workspace_path)
-        .is_some_and(|temp| path.starts_with(&temp))
+    // 对最近存在的祖先目录做 canonicalize：TEMP 环境变量可能是 8.3
+    // 短名形式（如 C:\Users\SHIMON~1），目标路径又常在构造时还不存在，
+    // 直接文本前缀比对会漏判，导致本应隔离在临时目录的数据写进真实
+    // 用户 home。祖先存在即可展开短名为长形态后再比对。
+    let mut nearest = path.to_path_buf();
+    while !nearest.as_std_path().exists() {
+        match nearest.parent() {
+            Some(parent) => nearest = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    let temp = std::env::temp_dir();
+    let Some(temp) = temp.to_str().map(Utf8Path::new) else {
+        return false;
+    };
+    normalize_workspace_path(&nearest).starts_with(&normalize_workspace_path(temp))
 }
 
 pub fn normalize_workspace_path(repo_root: &Utf8Path) -> String {
@@ -1285,12 +1303,22 @@ pub fn append_jsonl_lines_flushed_unlocked(path: &Utf8Path, lines: &[Vec<u8>]) -
     if lines.is_empty() {
         return Ok(());
     }
+    append_jsonl_lines_with_offset_unlocked(path, lines).map(|_| ())
+}
+
+/// The first record starts at the EOF of the append handle *after* tail repair.
+/// Callers publishing locators must hold the same file lock through index update.
+pub(crate) fn append_jsonl_lines_with_offset_unlocked(
+    path: &Utf8Path,
+    lines: &[Vec<u8>],
+) -> Result<u64> {
     ensure_parent_dir(path)?;
     repair_jsonl_tail_unlocked(path)?;
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path.as_std_path())?;
+    let offset = file.seek(SeekFrom::End(0))?;
     let encoded_bytes = lines
         .iter()
         .fold(0usize, |total, line| total.saturating_add(line.len() + 1));
@@ -1301,7 +1329,7 @@ pub fn append_jsonl_lines_flushed_unlocked(path: &Utf8Path, lines: &[Vec<u8>]) -
         writer.write_all(b"\n")?;
     }
     writer.flush()?;
-    Ok(())
+    Ok(offset)
 }
 
 fn append_jsonl_line_unlocked(path: &Utf8Path, line: &[u8]) -> Result<()> {

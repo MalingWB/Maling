@@ -14,8 +14,10 @@ use uuid::Uuid;
 
 use crate::acp::events::{
     AcpUiEvent, AgentTranscriptRelation, agent_transcript_tool_output,
-    extract_agent_transcript_relation, load_timeline_items, write_timeline_items,
+    extract_agent_transcript_relation, load_timeline_items, load_verified_timeline_items,
+    write_timeline_items,
 };
+use crate::acp::timeline::{TimelineRecordCorruption, visit_verified_timeline_records_unlocked};
 use crate::runtime::{CURRENT_ACP_STORAGE_SCHEMA_VERSION, advance_node_acp_storage_schema_version};
 #[cfg(test)]
 use crate::storage::atomic_write_file;
@@ -706,21 +708,34 @@ pub fn migrate_legacy_events_timeline(attempt_dir: &Utf8Path) -> Result<bool> {
         return Ok(false);
     }
     let legacy_path = attempt_dir.join("acp.events.jsonl");
-    let Ok(file) = std::fs::File::open(legacy_path.as_std_path()) else {
-        return Ok(false);
+    let file = match std::fs::File::open(&legacy_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
     };
 
     let mut canonical = Vec::<AcpUiEvent>::new();
     let mut keyed = HashMap::<String, usize>::new();
     let mut last_unkeyed_stream: Option<(String, String, usize)> = None;
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut offset = 0;
+    loop {
+        line.clear();
+        let length = reader.read_until(b'\n', &mut line)?;
+        if length == 0 {
+            break;
+        }
+        let row_offset = offset;
+        offset += length as u64;
+        if std::str::from_utf8(&line).is_ok_and(|text| text.trim().is_empty()) {
             continue;
         }
-        let Ok(mut event) = serde_json::from_str::<AcpUiEvent>(&line) else {
-            continue;
-        };
+        let mut event =
+            serde_json::from_slice::<AcpUiEvent>(&line).map_err(|_| TimelineRecordCorruption {
+                offset: row_offset,
+                count: 1,
+            })?;
         stamp_legacy_event_bounds(&mut event);
         let route = branch_route_for_event(&event);
         let key = legacy_event_merge_key(&event, &route.branch_id);
@@ -896,7 +911,7 @@ fn merge_legacy_raw(existing: Option<Value>, incoming: Option<Value>) -> Option<
 pub fn migrate_legacy_agent_timeline(attempt_dir: &Utf8Path) -> Result<bool> {
     migrate_legacy_events_timeline(attempt_dir)?;
     let root_path = branch_timeline_path(attempt_dir, ROOT_BRANCH_ID);
-    let mut events = load_timeline_items(&root_path)?;
+    let mut events = load_verified_timeline_items(&root_path)?;
     let mut identity_changed = false;
     for event in &mut events {
         identity_changed |= normalize_legacy_timeline_identity(event);
@@ -974,6 +989,20 @@ pub fn prepare_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<bool> {
     if current == CURRENT_ACP_STORAGE_SCHEMA_VERSION {
         return Ok(false);
     }
+    // A later migration step can touch any existing branch. Check the sources
+    // before the first rewrite or schema advancement.
+    for path in migration_timeline_paths(attempt_dir)? {
+        crate::storage::with_jsonl_file_lock(&path, || {
+            visit_verified_timeline_records_unlocked(&path, |_, _, _| {}).map(|_| ())
+        })
+        .map_err(|error| {
+            if error.is::<TimelineRecordCorruption>() {
+                error.context(CorruptMigrationJournal(path))
+            } else {
+                error
+            }
+        })?;
+    }
     let mut changed = false;
     if current < BRANCH_TIMELINE_STORAGE_SCHEMA_VERSION {
         changed |= migrate_legacy_agent_timeline(attempt_dir)?;
@@ -997,6 +1026,30 @@ pub fn prepare_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<bool> {
     Ok(changed)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("acp.timeline-record-corrupt")]
+struct CorruptMigrationJournal(Utf8PathBuf);
+
+/// History can display a damaged branch directly when that exact journal
+/// prevented migration. Failures from other inputs still block the query.
+pub fn prepare_agent_timeline_history(
+    attempt_dir: &Utf8Path,
+    timeline_path: &Utf8Path,
+) -> Result<()> {
+    match prepare_agent_timeline_storage(attempt_dir) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.is::<TimelineRecordCorruption>()
+                && error
+                    .downcast_ref::<CorruptMigrationJournal>()
+                    .is_some_and(|source| source.0 == timeline_path) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Declares the ACP-owned storage schema for an attempt that is not backed by
 /// a workflow or dynamic-node lifecycle state file.
 pub fn initialize_standalone_agent_timeline_storage(attempt_dir: &Utf8Path) -> Result<()> {
@@ -1008,7 +1061,7 @@ pub fn initialize_standalone_agent_timeline_storage(attempt_dir: &Utf8Path) -> R
             anyhow::bail!("acp.storage-schema-version-unsupported");
         }
         if current < CURRENT_ACP_STORAGE_SCHEMA_VERSION {
-            advance_node_acp_storage_schema_version(&path, CURRENT_ACP_STORAGE_SCHEMA_VERSION)?;
+            prepare_agent_timeline_storage(attempt_dir)?;
         }
         return Ok(());
     }
@@ -1072,9 +1125,7 @@ pub fn load_all_branch_events(attempt_dir: &Utf8Path) -> Result<Vec<AcpUiEvent>>
     Ok(events)
 }
 
-/// One-time repair for conversations written before Agent launch prompts and
-/// valid foreground results were materialized in the launched branch.
-fn migrate_legacy_agent_results(attempt_dir: &Utf8Path) -> Result<bool> {
+fn migration_timeline_paths(attempt_dir: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut timeline_paths = vec![branch_timeline_path(attempt_dir, ROOT_BRANCH_ID)];
     let agents_dir = attempt_dir.join("agents");
     if agents_dir.exists() {
@@ -1090,10 +1141,16 @@ fn migrate_legacy_agent_results(attempt_dir: &Utf8Path) -> Result<bool> {
         }
     }
     timeline_paths.sort();
+    Ok(timeline_paths)
+}
 
+/// One-time repair for conversations written before Agent launch prompts and
+/// valid foreground results were materialized in the launched branch.
+fn migrate_legacy_agent_results(attempt_dir: &Utf8Path) -> Result<bool> {
+    let timeline_paths = migration_timeline_paths(attempt_dir)?;
     let mut background_branches = HashSet::<String>::new();
     for path in &timeline_paths {
-        for event in load_timeline_items(path)? {
+        for event in load_verified_timeline_items(path)? {
             let route = branch_route_for_event(&event);
             if agent_launch_runs_in_background(&event)
                 && let Some(branch_id) = route.launched_agent_execution_id
@@ -1107,7 +1164,7 @@ fn migrate_legacy_agent_results(attempt_dir: &Utf8Path) -> Result<bool> {
     let mut prompts = BTreeMap::<String, AcpUiEvent>::new();
     let mut results = BTreeMap::<String, AcpUiEvent>::new();
     for path in &timeline_paths {
-        let mut events = load_timeline_items(path)?;
+        let mut events = load_verified_timeline_items(path)?;
         let original_len = events.len();
         events.retain(|event| {
             !(is_agent_result_event(event) && background_branches.contains(&event_branch_id(event)))
@@ -1146,7 +1203,7 @@ fn migrate_legacy_agent_results(attempt_dir: &Utf8Path) -> Result<bool> {
 
     for (branch_id, prompt) in prompts {
         let path = branch_timeline_path(attempt_dir, &branch_id);
-        let mut events = load_timeline_items(&path)?;
+        let mut events = load_verified_timeline_items(&path)?;
         if events.iter().any(is_agent_prompt_event) {
             continue;
         }
@@ -1158,7 +1215,7 @@ fn migrate_legacy_agent_results(attempt_dir: &Utf8Path) -> Result<bool> {
 
     for (branch_id, result) in results {
         let path = branch_timeline_path(attempt_dir, &branch_id);
-        let mut events = load_timeline_items(&path)?;
+        let mut events = load_verified_timeline_items(&path)?;
         if events
             .iter()
             .any(|event| equivalent_agent_result(event, &result))
@@ -1511,7 +1568,10 @@ pub fn indexed_agent_index(
                 "interrupted"
             } else if has_attention {
                 "waiting_permission"
-            } else if projection.is_none_or(|projection| projection.execution_event_count == 0) {
+            } else if projection
+                .and_then(|projection| projection.latest_seq)
+                .is_none()
+            {
                 "queued"
             } else {
                 "running"
@@ -2225,6 +2285,127 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_legacy_timeline_cannot_be_migrated_past_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = Utf8Path::from_path(dir.path()).unwrap();
+        write_node_storage_version(attempt, Some(0));
+        let node = attempt.join("node.json");
+        let path = branch_timeline_path(attempt, ROOT_BRANCH_ID);
+        let request = event_at(
+            "legacy",
+            2,
+            "permissionRequest",
+            None,
+            Some("pending"),
+            json!({}),
+            None,
+        );
+        crate::storage::append_jsonl(&path, &json!({"unexpected":true})).unwrap();
+        crate::storage::append_jsonl(&path, &json!({"item":request})).unwrap();
+        let journal = std::fs::read(&path).unwrap();
+        let schema = std::fs::read(&node).unwrap();
+
+        let result = prepare_agent_timeline_storage(attempt);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "acp.timeline-record-corrupt"
+        );
+        prepare_agent_timeline_history(attempt, &path).unwrap();
+        assert!(prepare_agent_timeline_history(attempt, &attempt.join("other.jsonl")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), journal);
+        assert_eq!(std::fs::read(&node).unwrap(), schema);
+        let page =
+            crate::acp::timeline::read_indexed_timeline_page(&path, None, None, None, 10).unwrap();
+        assert_eq!(page.diagnostic.unwrap().offset, 0);
+        assert!(page.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn corrupt_legacy_event_stream_cannot_seed_a_new_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = Utf8Path::from_path(dir.path()).unwrap();
+        write_node_storage_version(attempt, Some(0));
+        let node = attempt.join("node.json");
+        let legacy = attempt.join("acp.events.jsonl");
+        crate::storage::append_jsonl(&legacy, &json!({"unexpected":true})).unwrap();
+        let request = event_at(
+            "legacy",
+            2,
+            "permissionRequest",
+            None,
+            Some("pending"),
+            json!({}),
+            None,
+        );
+        crate::storage::append_jsonl(&legacy, &request).unwrap();
+        let journal = std::fs::read(&legacy).unwrap();
+        let schema = std::fs::read(&node).unwrap();
+
+        let result = prepare_agent_timeline_storage(attempt);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "acp.timeline-record-corrupt"
+        );
+        assert!(
+            prepare_agent_timeline_history(attempt, &branch_timeline_path(attempt, ROOT_BRANCH_ID))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&legacy).unwrap(), journal);
+        assert_eq!(std::fs::read(&node).unwrap(), schema);
+        assert!(!branch_timeline_path(attempt, ROOT_BRANCH_ID).exists());
+    }
+
+    #[test]
+    fn corrupt_legacy_branch_blocks_all_schema_steps_before_any_journal_changes() {
+        for version in 0..CURRENT_ACP_STORAGE_SCHEMA_VERSION {
+            let dir = tempfile::tempdir().unwrap();
+            let attempt = Utf8Path::from_path(dir.path()).unwrap();
+            write_node_storage_version(attempt, Some(version));
+            let root = branch_timeline_path(attempt, ROOT_BRANCH_ID);
+            let request = event_at(
+                "legacy",
+                2,
+                "permissionRequest",
+                None,
+                Some("pending"),
+                json!({}),
+                None,
+            );
+            crate::storage::append_jsonl(&root, &json!({"item":request})).unwrap();
+            let child =
+                branch_timeline_path(attempt, &stable_agent_execution_id("session", "launch"));
+            crate::storage::append_jsonl(&child, &json!({"unexpected":true})).unwrap();
+            let original_root = std::fs::read(&root).unwrap();
+            let node = attempt.join("node.json");
+            let original_node = std::fs::read(&node).unwrap();
+            let error = prepare_agent_timeline_history(attempt, &root).unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<TimelineRecordCorruption>()
+                    .unwrap()
+                    .offset,
+                0
+            );
+            prepare_agent_timeline_history(attempt, &child).unwrap();
+            assert_eq!(std::fs::read(root).unwrap(), original_root);
+            assert_eq!(std::fs::read(node).unwrap(), original_node);
+        }
+    }
+
+    #[test]
+    fn corrupt_legacy_standalone_attempt_cannot_declare_the_current_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = Utf8Path::from_path(dir.path()).unwrap();
+        let state = attempt.join(STANDALONE_ACP_STORAGE_STATE_FILE);
+        write_json(&state, &json!({"version":"1","acpStorageSchemaVersion":0})).unwrap();
+        let path = branch_timeline_path(attempt, ROOT_BRANCH_ID);
+        crate::storage::append_jsonl(&path, &json!({"unexpected":true})).unwrap();
+        let error = initialize_standalone_agent_timeline_storage(attempt).unwrap_err();
+        assert!(error.is::<TimelineRecordCorruption>());
+        assert_eq!(attempt_storage_schema_version(&state).unwrap(), 0);
+    }
+
+    #[test]
     fn failed_schema_step_does_not_advance_node_version() {
         let attempt = temp_attempt("failed-storage-schema-step");
         write_node_storage_version(&attempt, Some(BRANCH_TIMELINE_STORAGE_SCHEMA_VERSION));
@@ -2621,6 +2802,45 @@ mod tests {
         assert_eq!(records[0].status, "queued");
         assert_eq!(records[0].event_count, 0);
         std::fs::remove_dir_all(attempt.as_std_path()).unwrap();
+    }
+
+    #[test]
+    fn execution_after_a_corrupt_row_does_not_start_a_queued_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = Utf8Path::from_path(dir.path()).unwrap();
+        persist_partitioned(
+            attempt,
+            vec![event_at(
+                "launch",
+                1,
+                "toolCall",
+                Some("provider-child"),
+                Some("pending"),
+                json!({ "agentLaunch": true }),
+                Some(json!({ "prompt": "inspect" })),
+            )],
+        );
+        let queued = indexed_agent_index(attempt, "running").unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].status, "queued");
+        let child_path = branch_timeline_path(attempt, &queued[0].agent_execution_id);
+        crate::storage::append_jsonl(&child_path, &json!({"unexpected":true})).unwrap();
+        let mut thought = event_at(
+            "child-thought",
+            3,
+            "thoughtDelta",
+            None,
+            None,
+            json!({ "parentToolCallId": "provider-child" }),
+            None,
+        );
+        annotate_event_branch(&mut thought);
+        crate::storage::append_jsonl(&child_path, &json!({"item": thought})).unwrap();
+
+        let recovered = indexed_agent_index(attempt, "running").unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].event_count, 1);
+        assert_eq!(recovered[0].status, "queued");
     }
 
     #[test]
