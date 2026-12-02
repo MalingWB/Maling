@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::orchestrator::run_prepared_run_foreground;
 use super::{App, CreateTaskInput, DEFAULT_WORKFLOW_TEMPLATE_ID, apply_optional_entry_preference};
 use crate::config::{ConversationAutoConfig, ConversationDirectConfig, ConversationRunMode};
-use crate::dsl::{WorkflowDsl, workflow_contains_ai_dynamic};
+use crate::dsl::{WorkflowDsl, workflow_requires_branch_workspaces};
 use crate::git::{GitRepositoryService, GitSourceControlService};
 use crate::provider::{
     PromptWorkspaceFileRef, TaskPromptInput, UserPromptQuote, UserPromptRole,
@@ -137,6 +137,18 @@ pub struct CreateConversationTaskCommand {
     /// 首条 prompt 的隐式隐藏区段（远程任务上下文等）：仅首次执行（SessionMode::New）
     /// 加载并随首条 prompt 下发；续跑/追问不重放。
     pub first_prompt_hidden_sections: Option<Vec<crate::provider::PromptHiddenSection>>,
+    /// 工作流铸造（入口 A）：源会话 task id。置位时任务标记 origin=Forge、
+    /// 角色固定为 workflow-forge、源会话材料作为隐藏区段注入（G5 预算）。
+    pub forge_source_task_id: Option<String>,
+    /// 入口 A 的可见会话分支及可选消息截断点。
+    /// 与 composer 预填摘要共用同一个截断点，隐藏材料与用户看到的范围一致。
+    pub forge_source_session: Option<crate::app::forge_service::ForgeSourceSession>,
+    /// 工作流铸造（入口 B/C）：素材清单（skill、plugin command、plugin agent）。
+    /// 语义同上（素材正文作为隐藏区段注入）；与 forge_source_task_id 互斥。
+    pub forge_source_items: Option<Vec<crate::app::forge_service::ForgeSourceItem>>,
+    /// 对话式修改（方案 §5.9）：既有模板 id。反投影为 Spec 作为会话初始
+    /// 存档基线；与入口 A/B 互斥。
+    pub forge_source_template_id: Option<String>,
 }
 
 impl CreateConversationTaskCommand {
@@ -159,6 +171,10 @@ impl CreateConversationTaskCommand {
             workspace_files: Vec::new(),
             quotes: Vec::new(),
             first_prompt_hidden_sections: None,
+            forge_source_task_id: None,
+            forge_source_session: None,
+            forge_source_items: None,
+            forge_source_template_id: None,
         }
     }
 }
@@ -259,18 +275,73 @@ impl App {
             ),
             "conversation payload cannot be empty"
         );
+        // 工作流铸造（入口 A/B/C）：固定 Direct 模式、固定 workflow-forge 角色、
+        // 源材料注入首条 prompt 的隐藏区段（G5 预算内），任务标记 origin=Forge。
+        // A（源会话）、B/C（素材清单）、对话式修改（模板反投影）三者互斥。
+        // 之后每条消息的基线 Spec 由 `forge_baseline_section` 在装配 invocation 时注入。
+        let mut forge_baseline = None;
+        let mut forge_material = None;
+        let forge_origin = if let Some(source_task_id) = command.forge_source_task_id.as_deref() {
+            ensure!(
+                command.run_mode == ConversationRunMode::Direct,
+                "forge conversation requires direct run mode"
+            );
+            ensure!(
+                command.forge_source_items.is_none() && command.forge_source_template_id.is_none(),
+                "forge sources are mutually exclusive"
+            );
+            forge_material = Some(
+                self.forge_source_material(source_task_id, command.forge_source_session.as_ref())?
+                    .hidden_section,
+            );
+            Some(crate::runtime::TaskOrigin::Forge)
+        } else if let Some(items) = command.forge_source_items.as_deref() {
+            ensure!(
+                command.run_mode == ConversationRunMode::Direct,
+                "forge conversation requires direct run mode"
+            );
+            ensure!(
+                !items.is_empty() && command.forge_source_template_id.is_none(),
+                "forge source items cannot be empty"
+            );
+            forge_material = Some(self.forge_items_material(items)?);
+            Some(crate::runtime::TaskOrigin::Forge)
+        } else if let Some(template_id) = command.forge_source_template_id.as_deref() {
+            // 对话式修改（方案 §5.9）：既有模板反投影为 Spec 作为会话初始
+            // 基线（存档在建 task 后落盘），修改后重编译走原链路。
+            ensure!(
+                command.run_mode == ConversationRunMode::Direct,
+                "forge conversation requires direct run mode"
+            );
+            forge_baseline = Some(self.forge_project_source(template_id)?);
+            Some(crate::runtime::TaskOrigin::Forge)
+        } else {
+            None
+        };
+        let mut command = command.clone();
+        if forge_origin.is_some() {
+            // Only the backend owns the authoring role and its output protocol. An incoming
+            // role (even one claiming the built-in ID) is never a Forge author identity.
+            command.role = Some(self.workflow_forge_role()?);
+        }
+        if let Some(section) = forge_material {
+            command
+                .first_prompt_hidden_sections
+                .get_or_insert_with(Vec::new)
+                .push(section);
+        }
         let title = conversation_auto_title(
             &command.content,
             self.config.conversation_auto_title_max_chars,
         );
 
         let (mut workflow, mut model_bindings, effective_include_optional_entry) =
-            self.conversation_workflow(command)?;
+            self.conversation_workflow(&command)?;
         migrate_authoring_workflow(&mut workflow, &mut model_bindings, None)?;
 
         // Git is an authoritative prerequisite for Auto and every workflow that
         // directly contains AI-DYNAMIC. Check before creating either the task or run.
-        if workflow_contains_ai_dynamic(&workflow)
+        if workflow_requires_branch_workspaces(&workflow)
             || command.work_location == ConversationWorkLocation::Worktree
         {
             GitRepositoryService::default().require_worktree(&self.paths.repo_root)?;
@@ -284,12 +355,15 @@ impl App {
                 requirement_content: command.content.clone(),
                 workflow: workflow.clone(),
                 workflow_template_id: command.workflow_template_id.clone(),
+                origin: forge_origin,
             },
             workflow,
             model_bindings,
         )?;
         let task_id = summary.task.id.clone();
-        let prepared = PreparedConversationTask {
+        // 对话式修改：反投影 Spec 落为会话初始存档（首轮增量的合并基线,
+        // 携带既有 profileId 等身份,重编译不产生重复角色）。
+        let mut prepared = PreparedConversationTask {
             task_id: task_id.clone(),
             task_uuid: summary.task.uuid.clone().or_else(|| Some(task_id.clone())),
             title,
@@ -297,6 +371,12 @@ impl App {
             armed: true,
         };
 
+        if let Some((spec, source)) = forge_baseline {
+            self.seed_forge_source(&task_id, spec, source)?;
+            if let Some(projected) = self.task_show(&task_id)?.title {
+                prepared.title = projected;
+            }
+        }
         let authoring_dir = self.paths.task_dir(&task_id).join("authoring");
         fs::create_dir_all(authoring_dir.as_std_path())?;
         let created_at = chrono::Utc::now().to_rfc3339();
@@ -615,6 +695,234 @@ mod tests {
         let reloaded = App::with_config(app.paths.repo_root.clone(), RuntimeConfig::default());
         reloaded.set_conversation_resident(&task_id, false).unwrap();
         assert!(!read_json::<ConversationMetadata>(&path).unwrap().resident);
+    }
+
+    #[test]
+    fn forge_source_conversation_pins_role_origin_and_hidden_context() {
+        let (_temp, repo) = git_repo();
+        let app = App::with_config(repo, RuntimeConfig::default());
+
+        // 源会话:最小 task(title + requirement)。
+        let source_task_id = "task-001";
+        let source_dir = app.paths.task_dir(source_task_id);
+        std::fs::create_dir_all(source_dir.join("authoring").as_std_path()).unwrap();
+        crate::storage::write_json(
+            &source_dir.join("task.json"),
+            &json!({
+                "version": crate::domain::VERSION,
+                "id": source_task_id,
+                "title": "源会话",
+                "description": null,
+            }),
+        )
+        .unwrap();
+        std::fs::write(
+            source_dir
+                .join("authoring")
+                .join("requirement.md")
+                .as_std_path(),
+            "实现登录功能并补齐测试",
+        )
+        .unwrap();
+
+        let mut command = CreateConversationTaskCommand::new(
+            CONVERSATION_SOURCE_CLI,
+            "把以上会话铸造为工作流".to_string(),
+            ConversationRunMode::Direct,
+        );
+        command.direct_config = Some(super::ConversationDirectConfig {
+            agent_type: "claude-acp".to_string(),
+            model_id: None,
+            permission_mode: None,
+            auto_accept: false,
+            config_options: Default::default(),
+            model_bound_overrides: Default::default(),
+        });
+        command.forge_source_task_id = Some(source_task_id.to_string());
+
+        let prepared = app.prepare_conversation_task(&command).unwrap();
+        let (task_id, _, _) = prepared.accept();
+
+        // origin=Forge。
+        let task = app.task_show(&task_id).unwrap();
+        assert_eq!(task.origin, Some(crate::runtime::TaskOrigin::Forge));
+        // 角色固定为 workflow-forge。
+        let prompt_input: crate::provider::TaskPromptInput =
+            read_json(&app.paths.task_prompt_input_file(&task_id)).unwrap();
+        let role = prompt_input.role.expect("forge role pinned");
+        assert_eq!(role.profile_id, "pf-builtin-workflow-forge");
+        // 源会话材料进入首条 prompt 隐藏区段。
+        let sections: Vec<crate::provider::PromptHiddenSection> =
+            read_json(&app.paths.first_prompt_hidden_sections_file(&task_id)).unwrap();
+        assert!(sections.len() == 1);
+        assert!(sections[0].content.contains("实现登录功能并补齐测试"));
+
+        // 摘要入口:可见摘要短于隐藏材料且含需求。
+        let digest = app.forge_source_digest(source_task_id, None).unwrap();
+        assert_eq!(digest.title, "源会话");
+        assert!(digest.markdown.contains("实现登录功能并补齐测试"));
+
+        // 非 Direct 模式携带 forge 源被拒绝。
+        let mut auto_like = command.clone();
+        auto_like.run_mode = ConversationRunMode::Auto;
+        auto_like.auto_config = auto_command().auto_config;
+        assert!(app.prepare_conversation_task(&auto_like).is_err());
+    }
+
+    #[test]
+    fn forge_sources_conversation_injects_hidden_material() {
+        let (_temp, repo) = git_repo();
+        let app = App::with_config(repo, RuntimeConfig::default());
+
+        // 项目 skill:repo/.gold-band/skills/code-review/SKILL.md。
+        let skill_dir = app.paths.project_skills_dir().join("code-review");
+        std::fs::create_dir_all(skill_dir.as_std_path()).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: code-review\ndescription: 审查代码变更\n---\n审查正文：逐文件核对变更与风险。",
+        )
+        .unwrap();
+
+        let mut command = CreateConversationTaskCommand::new(
+            CONVERSATION_SOURCE_CLI,
+            "把这两个 skill 铸造成工作流".to_string(),
+            ConversationRunMode::Direct,
+        );
+        command.direct_config = Some(super::ConversationDirectConfig {
+            agent_type: "claude-acp".to_string(),
+            model_id: None,
+            permission_mode: None,
+            auto_accept: false,
+            config_options: Default::default(),
+            model_bound_overrides: Default::default(),
+        });
+        command.forge_source_items = Some(vec![crate::app::forge_service::ForgeSourceItem {
+            catalog: crate::app::forge_service::ForgeMaterialCatalog::Skill,
+            source: crate::config::SkillSource::Project,
+            asset_id: crate::skill::forge_skill_asset_id(&skill_dir),
+        }]);
+
+        let prepared = app.prepare_conversation_task(&command).unwrap();
+        let (task_id, _, _) = prepared.accept();
+
+        let task = app.task_show(&task_id).unwrap();
+        assert_eq!(task.origin, Some(crate::runtime::TaskOrigin::Forge));
+        // 角色固定为 workflow-forge。
+        let prompt_input: crate::provider::TaskPromptInput =
+            read_json(&app.paths.task_prompt_input_file(&task_id)).unwrap();
+        assert_eq!(
+            prompt_input.role.expect("forge role pinned").profile_id,
+            "pf-builtin-workflow-forge"
+        );
+        // skill 正文进入首条 prompt 隐藏区段。
+        let sections: Vec<crate::provider::PromptHiddenSection> =
+            read_json(&app.paths.first_prompt_hidden_sections_file(&task_id)).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!(
+            sections[0]
+                .content
+                .contains("审查正文：逐文件核对变更与风险")
+        );
+
+        // 入口 A/B 互斥。
+        let mut conflicting = command.clone();
+        conflicting.forge_source_task_id = Some("task-x".to_string());
+        assert!(app.prepare_conversation_task(&conflicting).is_err());
+
+        // 未知 skill 整单失败（不静默丢弃）。
+        let mut missing = command.clone();
+        missing.forge_source_items = Some(vec![crate::app::forge_service::ForgeSourceItem {
+            catalog: crate::app::forge_service::ForgeMaterialCatalog::Skill,
+            source: crate::config::SkillSource::Project,
+            asset_id: "fixture-unlisted".into(),
+        }]);
+        assert!(app.prepare_conversation_task(&missing).is_err());
+    }
+
+    #[test]
+    fn forge_template_source_seeds_conversation_with_projected_spec() {
+        let (_temp, repo) = git_repo();
+        let app = App::with_config(repo, RuntimeConfig::default());
+
+        // 铸造一个带 custom 角色的模板(带 profileId 身份)。
+        let mut spec = crate::app::forge_service::tests::tests_visible_sample_spec();
+        spec.workflows[0].stages[0].role = crate::forge::spec::StageRole::Custom {
+            profile_name: "联调员".to_string(),
+        };
+        let template_id = match app.forge_compile(&spec, None, 1).unwrap() {
+            crate::app::forge_service::ForgeCompileOutcome::Saved(saved) => {
+                saved.template_ids[0].clone()
+            }
+            _ => panic!("expected saved outcome"),
+        };
+
+        // 对话式修改:以该模板发起 Forge 会话。
+        let mut command = CreateConversationTaskCommand::new(
+            CONVERSATION_SOURCE_CLI,
+            "把核查阶段改为抽样核查".to_string(),
+            ConversationRunMode::Direct,
+        );
+        command.direct_config = Some(super::ConversationDirectConfig {
+            agent_type: "claude-acp".to_string(),
+            model_id: None,
+            permission_mode: None,
+            auto_accept: false,
+            config_options: Default::default(),
+            model_bound_overrides: Default::default(),
+        });
+        command.forge_source_template_id = Some(template_id.clone());
+
+        let prepared = app.prepare_conversation_task(&command).unwrap();
+        let (task_id, _, _) = prepared.accept();
+
+        let task = app.task_show(&task_id).unwrap();
+        assert_eq!(task.origin, Some(crate::runtime::TaskOrigin::Forge));
+        // 反投影 Spec 已作为初始存档:stages 还原、custom 角色带 profileId。
+        let archived = app
+            .forge_spec(&task_id)
+            .unwrap()
+            .expect("baseline spec archived");
+        assert_eq!(
+            archived.workflows[0].stages.len(),
+            spec.workflows[0].stages.len()
+        );
+        let custom_stage = &archived.workflows[0].stages[0];
+        assert!(matches!(
+            &custom_stage.role,
+            crate::forge::spec::StageRole::Custom { .. }
+        ));
+        assert!(
+            custom_stage.profile_id.is_some(),
+            "custom role id projected"
+        );
+        // stage id 即源模板的节点 id：重编译时节点按它对齐，用户配置的绑定得以保留。
+        assert_eq!(custom_stage.id.as_deref(), Some("s1"));
+
+        // 修改存量工作流的会话首轮即拿到反投影基线：角色（会话内不变的 system
+        // prompt）只承载协议，不再写死“基线为空”；基线由每条消息的隐藏区段携带。
+        let prompt_input: crate::provider::TaskPromptInput =
+            read_json(&app.paths.task_prompt_input_file(&task_id)).unwrap();
+        let role = prompt_input.role.expect("forge role pinned");
+        assert!(
+            role.content.contains("removedStageIds"),
+            "protocol appended"
+        );
+        assert!(!role.content.contains("基线为空"), "{}", role.content);
+        assert!(!role.content.contains("{{"), "unrendered template variable");
+        let baseline = crate::app::forge_service::forge_baseline_section(&app, &task_id)
+            .expect("valid archive")
+            .expect("baseline section for the first turn");
+        assert!(baseline.content.contains("<边界>不做部署"));
+        assert!(baseline.content.contains("\"id\":\"s1\""));
+
+        // 互斥:模板源 + skill 源被拒。
+        let mut conflicting = command.clone();
+        conflicting.forge_source_items = Some(vec![crate::app::forge_service::ForgeSourceItem {
+            catalog: crate::app::forge_service::ForgeMaterialCatalog::Skill,
+            source: crate::config::SkillSource::Project,
+            asset_id: "fixture-unlisted".into(),
+        }]);
+        assert!(app.prepare_conversation_task(&conflicting).is_err());
     }
 
     #[test]

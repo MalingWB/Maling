@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "変更を破棄",
     "taskOrchestration": "タスク",
     "agentManagement": "Agent 管理",
     "knowledgeBase": "ナレッジベース",
@@ -634,7 +635,8 @@
       "copyAbsolutePath": "絶対パスをコピーする",
       "copyRelativePath": "相対パスをコピーする",
       "relativeToRunDirectory": "実行ディレクトリからの相対パス",
-      "relativeToAttachmentDirectory": "添付ディレクトリからの相対パス", "relativeToSourceWorkspace": "参照元の作業ディレクトリからの相対パス",
+      "relativeToAttachmentDirectory": "添付ディレクトリからの相対パス",
+      "relativeToSourceWorkspace": "参照元の作業ディレクトリからの相対パス",
       "openWorkspaceFile": "ワークスペースファイルを開く",
       "referenceToConversation": "会話で参照",
       "removeWorkspaceReference": "ファイル参照を削除",
@@ -1063,7 +1065,6 @@
       "prompt-queue-full": "保留中のキューがいっぱいです。最大 10 個のプロンプトを保持できます。",
       "prompt-queue-item-not-found": "このキューに入れられたプロンプトはもう存在しません。",
       "prompt-queue-item-dispatching": "このプロンプトは送信中のため、現在変更できません。",
-
       "prompt-queue-item-editing": "このプロンプトは編集用に取得中のため、現在操作できません。",
       "prompt-queue-empty": "保留中のキューは空です。",
       "prompt-queue-revision-conflict": "送信待ちの順序が変更されました。リストの更新後にもう一度試してください。",
@@ -1186,6 +1187,36 @@
       "completion": {
         "repair-exhausted": "ノードの出力は {{repairAttempts}} 回修復してもプロトコルに適合しないため、ワークフローを一時停止しました。"
       }
+    },
+    "forge": {
+      "missing-goal": "ステージ「{{stage}}」に目標がありません",
+      "missing-goal-element": "ステージ「{{stage}}」の目標に「{{element}}」がありません",
+      "missing-success-condition": "ステージ「{{stage}}」の JSON 成果物に成功条件がありません",
+      "empty-stages": "ワークフロー「{{workflow}}」にステージがありません",
+      "too-many-stages": "ワークフロー「{{workflow}}」は {{count}} ステージあり、上限 {{limit}} を超えています",
+      "missing-name": "ワークフローに名前がありません",
+      "compile-failed": "ワークフロー構造が検証を通りませんでした：{{detail}}",
+      "unresolved-questions": "対話で確認が必要な質問があります",
+      "invalid-spec": "生成草稿の形式が正しくありません：{{detail}}",
+      "unknown-failure-target": "「{{stage}}」の失敗時の移動先「{{target}}」がありません",
+      "role-id-conflict": "{{stages}} で「{{role}}」の参照先が異なります",
+      "role-definition-conflict": "{{stages}} で「{{role}}」の定義が異なります",
+      "unavailable-role": "{{stage}} が参照するロール「{{role}}」は利用できません",
+      "readonly-role": "「{{stage}}」の「{{role}}」は読み取り専用です",
+      "role-revision-conflict": "下書きでロール「{{role}}」の現在のバージョンを上書きすることはできません。現在のワークフローから新しい会話を始めるか、下書きを新しいワークフローとして保存してください。",
+      "target-unavailable": "元のワークフローは削除または置換されたか、ここでは編集できなくなりました。下書きを新しいワークフローとして保存できます。",
+      "source-session-unavailable": "選択した会話のメッセージを読み取れません。元の会話を開き直して、もう一度お試しください。",
+      "stale-message": "選択したメッセージが変更されました。元の会話に戻り、開始位置のメッセージを選び直してください。",
+      "revision-conflict": "下書きが更新されました。最新の内容を確認してから保存してください。",
+      "duplicate-workflow-name": "「{{name}}」は使用中です。別の名前を選んでください。"
+    },
+    "workflow-template": {
+      "duplicate-name": "「{{name}}」は使用中です。別の名前を選んでください。"
+    },
+    "plugin": {
+      "asset-unavailable": "素材が変更されたか読み取れません。更新して再試行してください。",
+      "bundle-unreadable": "Skill を完全に取り込めません。文字コード、ファイル数とサイズを確認してください。",
+      "role-exists": "「{{name}}」は既に存在するため上書きしませんでした。"
     }
   },
   "status": {
@@ -1369,6 +1400,7 @@
   },
   "contextManagement": {
     "title": "コンテキスト管理",
+    "forgeRoleHint": "選択した役割はワークフロー生成の参考資料です。実行権限は付与されません。",
     "profileManagement": "役割",
     "profileHint": "ロールは Markdown ファイルとして保存され、ワークフロー ノードはグローバルに一意の ID によってロールを参照します。",
     "addProfile": "役割の追加",
@@ -1535,6 +1567,23 @@
         "title": "リモートから SKILL を同期",
         "updatedAtLabel": "更新: {{time}}",
         "workspace": "ワークスペース"
+      },
+      "forgeLimit": "素材は {{count}} 件まで選択できます。",
+      "forgeModeUnavailable": "プロジェクトの実行設定を読み取れませんでした。もう一度お試しください。",
+      "forgeProjectUnavailable": "利用可能なプロジェクトがありません。プロジェクトを追加するか開き直してから、もう一度お試しください。",
+      "forgeSelectionChanged": "生成の待機中に選択した素材が変わりました。このクリックは適用されていません。選択内容を確認して再度生成してください。",
+      "forgeSummaryCount": "選択中 {{count}} 件",
+      "forgeSummaryTitle": "選択した素材（{{count}}）",
+      "forgeRemoveItem": "{{name}} を削除",
+      "forgeSelect": "{{name}} を選択",
+      "forgeAnchorTitle": "紐付けプロジェクトを選択",
+      "forgeAnchorInfo": "生成セッションと試実行は選択したプロジェクトに紐付けられます。生成されるワークフローテンプレートは全プロジェクトで利用できます。",
+      "forgeAnchorConfirm": "生成を開始",
+      "plugins": {
+        "tab": "Plugin",
+        "loading": "プラグインの提供元を読み込み中…",
+        "empty": "このスコープにはプラグインも手動で選択した提供元もありません。",
+        "noAssets": "素材にできる skill・command・agent がありません"
       }
     },
     "importProfile": "役割のインポート",
@@ -1691,9 +1740,29 @@
     "resumable": "再開可能",
     "noRuns": "まだ Run はありません",
     "noRunsForFilter": "このフィルターに一致する Run はありません",
-    "openRoundA11y": "{{runId}} で {{roundId}} を開く"
+    "openRoundA11y": "{{runId}} で {{roundId}} を開く",
+    "sourceTag": {
+      "forged": "生成",
+      "imported": "取り込み",
+      "manual": "手動"
+    }
   },
   "workflowEditor": {
+    "parallel": {
+      "insert": "並列分岐を追加",
+      "fork": "並列分岐",
+      "join": "合流",
+      "cap": "同時に実行する分岐数",
+      "addStep": "ステップを追加",
+      "addBranch": "分岐を追加",
+      "afterJoin": "合流後にステップを追加",
+      "up": "{{id}} を上へ移動",
+      "down": "{{id}} を下へ移動",
+      "remove": "{{id}} を削除",
+      "invalid": "{{id}} を確認してください。同時実行数は 1～5、空でない分岐が 2 つ以上必要で、識別子は重複できません。通常のステップは最大 64 個までで、共有や手動確認はできません。",
+      "invalidEntry": "開始から分岐内のステップに直接接続することはできません。",
+      "invalidEdge": "{{from}} から {{to}} には接続できません。再試行は同じ分岐内で回数を制限してください。分岐や合流ではセッションを継続できません。"
+    },
     "title": "ワークフローエディター",
     "subtitle": "キャンバスでノードとエッジを作成し、各ノードに Agent を割り当てます。",
     "canvas": "キャンバス",
@@ -1720,7 +1789,8 @@
     "profileCatalogLoadFailed": "ロール一覧を読み込めませんでした",
     "profileCatalogRetry": "リロード",
     "selectHint": "キャンバス上のノードまたはエッジを選択して構成します。",
-    "terminalSelectionHint": "終点ノードに設定はありません。キャンバス上方の削除で取り除けます。",
+    "startSelectionHint": "開始を最初に実行するノードに接続してください。",
+    "terminalSelectionHint": "この制御ノードはセッションを開始しません。",
     "currentSelection": "現在の選択内容",
     "currentSelectionHelp": "ここでは、ノードとエッジの構成が最初に表示されます。",
     "workflowSettings": "ワークフロー設定",
@@ -1890,6 +1960,7 @@
     "validationTerminalEdgeSource": "終了ノード {{node}} を辺の起点にはできません。",
     "validationContinueTerminalTarget": "第 {{index}} 辺の continue session は終了ノードを指せません。",
     "nodeLabels": {
+      "start": "開始",
       "plan": "プラン",
       "dev": "開発",
       "review": "レビュー",
@@ -2453,11 +2524,8 @@
       "interruptConfirmDescription": "現在の返信を停止してから、この内容を送信します。",
       "interruptConfirmSkip": "今後表示しない",
       "interruptConfirmAction": "停止して送信",
-
       "itemStateEditing": "編集用に取得中",
-
       "itemStateSending": "送信中",
-
       "storageError": "送信待ちキューの読み取りに失敗しました"
     },
     "composerDrafts": {
@@ -2472,10 +2540,7 @@
       "deleteConfirmTitle": "この下書きを削除しますか？",
       "deleteConfirmDescription": "本文、引用、ロール、添付参照が一緒に削除されます。この操作は取り消せません。",
       "takeConflict": "入力欄に内容があるため、草稿は草稿ボックスに残っています。",
-
       "takeDeleteKept": "内容は入力欄に戻しました。元の下書きも下書きボックスに残っています。",
-
-
       "saveFull": "下書きボックスがいっぱいです。古い下書きを削除すると保存できます"
     },
     "sending": "送信中",
@@ -3155,7 +3220,11 @@
       "remoteNeedLocalWorkspace": "要件を実行する前に、ローカルワークスペースを追加してください",
       "removeRemoteBinding": "タスクのバインド解除",
       "remoteAttachmentHint": "リモートタスクの添付ファイル。送信時に自動でダウンロードして添付されます",
-      "remoteBindingTag": "{{source}} · {{title}}"
+      "remoteBindingTag": "{{source}} · {{title}}",
+      "forgeBindingTag": "生成 · {{title}}",
+      "removeForgeBinding": "生成のバインドを解除",
+      "forgeProjectMismatch": "生成元は別のプロジェクトに属しています。そのプロジェクトに切り替えるか、入力欄の生成タグを外してから送信してください",
+      "forgeRequiresDirect": "生成セッションは Direct モードで実行します。切り替えてから送信してください"
     },
     "branchPicker": {
       "label": "ブランチ",
@@ -3301,6 +3370,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "プロジェクトの新規チャットの既定に設定…",
+    "applyTargetTitle": "新規チャットの既定を設定",
+    "applyTargetDescription": "選択したプロジェクトの新規チャットでは、既定で「{{mode}}」を使用します。",
+    "applyTargetDialogApply": "既定に設定",
+    "applyProjectDefaultSuccess": "プロジェクトの既定モードを更新しました",
+    "forgeTargetTitle": "対話で修正するプロジェクト",
+    "forgeTargetDescription": "「{{name}}」を対話で修正するプロジェクトを選択してください。",
+    "forgeTargetDialogStart": "修正を開始",
+    "discardDraftTitle": "未保存の変更を破棄しますか？",
+    "discardDraftDescription": "切り替えると、未保存の変更が失われます。",
     "title": "実行モード管理",
     "project": "プロジェクト",
     "autoSection": "AUTO モード",
@@ -3341,7 +3420,8 @@
     "validationRoutingPromptRequired": "ルーティングプロンプトは必須です",
     "validationPositiveNumber": "{{field}} は 0 より大きい必要があります",
     "validationTemplateNameRequired": "テンプレート名は必須です",
-    "validationTemplateNameDuplicated": "テンプレート名 {{name}} は既に存在します"
+    "validationTemplateNameDuplicated": "テンプレート名 {{name}} は既に存在します",
+    "forgeModifyTemplate": "{{name}} を対話で修正"
   },
   "remote": {
     "connect": {
@@ -3554,5 +3634,208 @@
       "npm-version-mismatch": "npm のバージョン情報が一致しません。出力：{{expectedVersion}}、パッケージ：{{actualVersion}}。",
       "npm-package-mismatch": "npm と npx のインストール先が異なります。npm：{{expectedNpmRoot}}、このツール：{{actualNpmRoot}}。"
     }
+  },
+  "forge": {
+    "entry": {
+      "action": "ワークフローを生成",
+      "fromHere": "ここからワークフローを生成"
+    },
+    "prefill": {
+      "intro": "以下のソース会話からワークフローを生成します。要求を追記してから送信してください："
+    },
+    "preview": {
+      "title": "ワークフロープレビュー",
+      "open": "プレビューを開く",
+      "loading": "生成草稿を読み込み中…",
+      "empty": "対話で流れが整理されると、各ステージがここに表示されます。",
+      "openQuestions": "未確定項目",
+      "outputKind": {
+        "json": "JSON 成果物",
+        "markdown": "Markdown 成果物",
+        "none": "成果物なし"
+      },
+      "successCondition": "成功条件",
+      "onFailure": {
+        "retry": "自動リトライ",
+        "manual-check": "手動レビュー",
+        "new-round": "新ラウンド開始",
+        "end": "終了",
+        "jump": "ステージに移動",
+        "new-round-from": "指定ステージから再開",
+        "jump-detail": "「{{stage}}」に移動",
+        "jump-continue-detail": "「{{stage}}」に戻りセッションを続行",
+        "new-round-from-detail": "「{{stage}}」から次のラウンドを開始"
+      },
+      "role": {
+        "unassigned": "ロールなし",
+        "dev": "開発",
+        "test": "テスト",
+        "review": "レビュー",
+        "plan": "計画",
+        "accept": "受入"
+      },
+      "outputKindLabel": "成果物",
+      "startGroupTrial": "最初の並列グループを試行",
+      "trialChanged": "ワークフローまたは実行設定が変更されました。試行は開始していません。更新された範囲を確認してから開始してください。",
+      "groupTrialScope": "全 {{branches}} 分岐を同時に最大 {{cap}} 分岐まで試行し、合流後に停止します。",
+      "parallelFork": "並列 · {{id}}（同時に最大 {{cap}} 分岐）",
+      "parallelJoin": "合流 · {{id}}",
+      "parallelBranch": "{{group}} · 分岐 {{branch}}",
+      "onFailureLabel": "失敗時の方針",
+      "copyName": "「{{name}}」の新しい名前",
+      "saveCopy": "新しいワークフローとして保存",
+      "compile": "ワークフローとして保存",
+      "compileHint": "各ステージが対話で確認できたら、ワークフローテンプレートにコンパイルできます",
+      "compileBlocked": "質問に回答すると保存できます。",
+      "startTrial": "最初のステップを試す",
+      "startTrialHint": "テンプレートから実際のタスクを作成し、第 1 ノード完了で停止",
+      "compiledCount": "ワークフローテンプレートを {{count}} 件作成しました",
+      "bindingMissing": "利用可能なモデルバインドがまだありません。試実行前に設定でバインドしてください",
+      "element": {
+        "input": "入力",
+        "output": "成果物",
+        "boundary": "境界",
+        "acceptance": "受け入れ"
+      },
+      "compiledUpdated": "既存のワークフローテンプレートを更新しました",
+      "compiledMixed": "{{created}} 件を作成し、{{updated}} 件のワークフローテンプレートを更新しました",
+      "loadFailed": "生成草稿を読み込めませんでした",
+      "stageOrdinal": "第 {{index}} ステージ",
+      "titleSyncPending": "下書きは保存されました。会話のタイトルはまだ同期されていません。",
+      "baselineTooLarge": "下書きが大きすぎるため、変更は適用されませんでした。ワークフローを減らすか、ステップを短くしてください。",
+      "deltaUnconfirmed": "返信全体を確認できなかったため、下書きは更新されていません。会話で再試行してください。",
+      "turnFailed": "今回の生成に失敗しました。下書きは更新されていません。会話で再試行してください。",
+      "turnCancelled": "今回の生成はキャンセルされました。下書きは更新されていません。会話で続けられます。",
+      "deltaInvalid": "直前の返信の Spec 増分は形式が正しくなく、適用されませんでした。出力し直すよう伝えてください。",
+      "untitled": "無題のワークフロー",
+      "adoptRecommendation": "推奨案を採用",
+      "adoptAll": "すべて採用",
+      "adoptSent": "送信済み",
+      "adoptUnavailable": "送信できません。会話で回答してください。",
+      "recommendationLabel": "推奨案",
+      "adoptMessage": "「{{question}}」について、推奨案「{{recommendation}}」を採用します。",
+      "adoptAllMessage": "次の推奨案を採用します：{{items}}",
+      "adoptAllItem": "{{index}}. {{question}}：{{recommendation}}",
+      "savedCreated": "「{{name}}」を作成しました",
+      "savedUpdated": "「{{name}}」を更新しました",
+      "viewWorkflow": "ワークフローを表示",
+      "keepAdjusting": "調整を続ける",
+      "keepAdjustingPrompt": "このワークフローを変更したいです：",
+      "staleAfterEdit": "変更を保存すると新版を試せます。",
+      "changedBadge": "今回の変更",
+      "modifyStage": "このステージを変更",
+      "modifyStagePrompt": "ステップ {{index}}「{{name}}」を変更：",
+      "technicalDetails": "技術詳細",
+      "roleDefinition": "役割の責務",
+      "failureTargetLabel": "戻り先",
+      "restartTargetLabel": "次のラウンドの起点",
+      "failureTargetPlaceholder": "ステージを選択",
+      "continueSessionLabel": "前回のセッションを続行",
+      "conversationActiveHint": "返信完了後に変更できます。",
+      "trialSampleLabel": "試行実行のサンプル要件",
+      "trialSamplePlaceholder": "この実行で確認するサンプル要件を入力"
+    },
+    "modifyPrefill": {
+      "intro": "ワークフロー「{{name}}」（{{count}} ステージ）を読み込みました。変更内容を記述して送信するとガイド調整が始まります：",
+      "builtinIntro": "組み込みワークフロー「{{name}}」（{{count}} ステージ）のコピーを作成します。新しい名前と変更内容を入力してください。元のワークフローは変更されません。"
+    },
+    "repair": {
+      "stop": "修正を停止",
+      "errorsTitle": "未解決の問題：",
+      "inProgress": "コンパイル未通過のため自動修正中（第 {{attempt}}/{{max}} ラウンド）…",
+      "recompiling": "修正済み — 再コンパイル中…",
+      "exhausted": "{{attempt}} ラウンド自動修正しても通りませんでした。対話で残りの項目を確認してから再コンパイルしてください。",
+      "handedBack": "あなたの確認が必要な質問があります。対話で回答してからコンパイルしてください。",
+      "busy": "対話が応答中です。応答が終わってからコンパイルしてください。",
+      "unavailable": "修正リクエストを送信できませんでした。セッションが利用可能か確認して再コンパイルしてください。",
+      "turnCancelled": "自動修正が中断されました。再コンパイルできます。",
+      "unconfirmed": "今回の修正の返信全体を確認できませんでした。会話で下書きを確認し、もう一度コンパイルしてください。",
+      "turnFailed": "自動修正ラウンドの実行に失敗しました。再コンパイルできます。",
+      "noChange": "この修正ラウンドで有効な変更はありませんでした。対話で変更内容を伝えてください。",
+      "compileFailed": "再コンパイルに失敗しました。再試行できます。",
+      "aborted": "自動修正を停止しました。",
+      "invalidDelta": "モデルがこのラウンド出力した Spec 増分の形式が正しくなく、適用されませんでした。もう一度コンパイルしてください。"
+    },
+    "history": {
+      "title": "ワークフロー生成履歴",
+      "allProjects": "すべてのプロジェクト",
+      "clearFilters": "絞り込みを解除",
+      "kind": "履歴の種類",
+      "allKinds": "すべての種類",
+      "search": "タイトルまたは説明を検索",
+      "loading": "生成履歴を読み込み中…",
+      "failed": "生成履歴を読み込めませんでした。",
+      "partial": "一部の履歴を読み込めませんでした。",
+      "empty": "条件に一致する生成や試行の履歴はありません。",
+      "newest": "最新の履歴に戻る",
+      "noRun": "未実行",
+      "lastActivity": "最終更新：{{time}}"
+    },
+    "itemsPrefill": {
+      "intro": "以下の素材からワークフローを生成してください：",
+      "title": "{{count}} 件の素材からワークフローを生成",
+      "kind": {
+        "role": "役割",
+        "skill": "skill",
+        "command": "command",
+        "agent": "agent"
+      },
+      "scope": {
+        "built-in": "内蔵",
+        "global": "グローバル",
+        "project": "プロジェクト"
+      }
+    },
+    "session": {
+      "badge": "生成",
+      "projectHistory": "プロジェクトの生成履歴",
+      "searchHistory": "生成履歴を検索",
+      "trialBadge": "試行"
+    },
+    "chat": {
+      "draftUpdating": "下書きを生成中…",
+      "draftUpdated": "下書きの内容を表示"
+    }
+  },
+  "plugin": {
+    "importSkill": "Skill を取り込む",
+    "importRole": "役割として取り込む",
+    "skillConfirm": "Skill と補助ファイルを同じ範囲の Skill ライブラリへコピーします。プラグインはインストールされません。同期先 Agent は Skill 一覧で選択してください。専用ツールには元のホストが必要です。",
+    "roleConfirm": "役割の指示だけを取り込みます。プラグインの権限や設定はコピーされません。",
+    "skillImported": "取り込みました。Skill 一覧で同期先を選択できます。",
+    "forget": "提供元を解除",
+    "forgetConfirm": "追加した提供元のみを解除します。フォルダーやファイルは削除されません。",
+    "unavailable": "提供元を利用できません。フォルダーを再選択するか、提供元を解除してください。",
+    "importBlocker": {
+      "message": "定義はワークフローの生成に使えますが、この Skill は取り込めません。{{reason}}。",
+      "unsupported-directory": "パッケージに未対応のフォルダーが含まれています",
+      "unsupported-file": "パッケージに未対応の種類のファイルが含まれています",
+      "hidden-entry": "パッケージに隠し項目が含まれています",
+      "special-entry": "パッケージに未対応の特殊なファイルシステム項目が含まれています",
+      "depth-limit": "パスの階層が深すぎます",
+      "depth-limit-value": "パスの深さが上限の {{limit}} 階層を超えています",
+      "file-size-limit": "単一のファイルがサイズの上限を超えています",
+      "file-size-limit-value": "単一のファイルが {{limit}} を超えています",
+      "bundle-size-limit": "パッケージ全体のサイズが上限を超えています",
+      "bundle-size-limit-value": "パッケージ全体のサイズが {{limit}} を超えています",
+      "file-count-limit": "ファイル数が上限を超えています",
+      "file-count-limit-value": "ファイル数が上限の {{limit}} 件を超えています",
+      "inspection-incomplete": "パッケージ全体を確認できませんでした",
+      "unknown": "原因は不明です"
+    },
+    "manualEngine": "CodeBuddy エンジンを使用。選択したフォルダーはインストール済みであることを示しません。",
+    "desktopBundled": "WorkBuddy · デスクトップ版に同梱",
+    "desktopRegistry": "WorkBuddy · デスクトップ版に登録済み（有効とは限りません）",
+    "manualSource": "WorkBuddy · 手動で選択",
+    "codeBuddyCli": "CodeBuddy Code（CLI）",
+    "hostSource": "ホストの提供元",
+    "selectDirectory": "フォルダーから読み込む",
+    "replaceDirectory": "フォルダーを変更",
+    "directoryHint": "WorkBuddy のインストール先、SKILL.md を含むフォルダー、または展開済みのエキスパートパッケージを選んでください。素材の一覧に追加するだけで、プラグインはインストールされません。",
+    "assetCount": "機能 {{count}} 件",
+    "showRemaining": "残り {{count}} 件を表示",
+    "collapse": "折りたたむ",
+    "workBuddyCompatible": "WorkBuddy のコード開発モードで読み取り可能",
+    "roleImported": "役割ライブラリに追加しました。"
   }
 }

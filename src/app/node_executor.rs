@@ -66,6 +66,7 @@ fn runtime_prompt_context(
     attempt_id: &str,
 ) -> PromptRuntimeContext {
     PromptRuntimeContext {
+        project_root: app.paths.project_root().to_owned(),
         project_id: app.paths.project_id.clone(),
         task_id: task_id.to_string(),
         run_id: run_id.to_string(),
@@ -104,6 +105,9 @@ fn load_rounds_through_current(
     run_id: &str,
     current_round: &RoundState,
 ) -> Vec<RoundState> {
+    if current_round.trigger != crate::domain::RoundTrigger::NewRound {
+        return vec![current_round.clone()];
+    }
     let rounds_dir = app.paths.run_dir(task_id, run_id).join("rounds");
     let mut rounds = std::fs::read_dir(rounds_dir.as_std_path())
         .ok()
@@ -144,10 +148,27 @@ fn current_round_entry_step(round: &RoundState) -> Option<RoundTraceStep> {
     round.trace.iter().min_by_key(|step| step.sequence).cloned()
 }
 
+const WORKER_ENTRY_EDGES: &[&str] = &["retry"];
+const PARALLEL_ENTRY_EDGES: &[&str] = &["retry", "failure"];
+
 fn is_current_round_entry_attempt(
     round: &RoundState,
     current_node_id: &str,
     current_attempt_id: &str,
+) -> bool {
+    entry_lineage_through(
+        round,
+        current_node_id,
+        current_attempt_id,
+        WORKER_ENTRY_EDGES,
+    )
+}
+
+fn entry_lineage_through(
+    round: &RoundState,
+    current_node_id: &str,
+    current_attempt_id: &str,
+    retry_edges: &[&str],
 ) -> bool {
     let Some(entry) = current_round_entry_step(round) else {
         return false;
@@ -163,8 +184,8 @@ fn is_current_round_entry_attempt(
         return false;
     };
 
-    // Entry context follows an uninterrupted retry lineage. A workflow edge
-    // returning to the same node starts a different visit within this round.
+    // Only an uninterrupted sequence of accepted self-edges belongs to this entry.
+    // Returning through another stage is always a new visit.
     round
         .trace
         .iter()
@@ -175,7 +196,10 @@ fn is_current_round_entry_attempt(
             } else {
                 step.node_id == entry.node_id
                     && step.from_node_id.as_deref() == Some(entry.node_id.as_str())
-                    && step.edge_outcome.as_deref() == Some("retry")
+                    && step
+                        .edge_outcome
+                        .as_deref()
+                        .is_some_and(|edge| retry_edges.contains(&edge))
             }
         })
 }
@@ -218,6 +242,7 @@ fn scoped_predecessor_trace_refs(
     current_round: &RoundState,
     current_node_id: &str,
     current_attempt_id: &str,
+    retry_edges: &[&str],
 ) -> Vec<TraceRef> {
     let current_round_refs =
         trace_refs_before_current_attempt(current_round, current_node_id, current_attempt_id);
@@ -225,12 +250,16 @@ fn scoped_predecessor_trace_refs(
         .iter()
         .map(|trace_ref| trace_ref.step.node_id.clone())
         .collect::<HashSet<_>>();
-    let prefix_node_ids =
-        if is_current_round_entry_attempt(current_round, current_node_id, current_attempt_id) {
-            stable_prefix_node_ids(rounds, current_round)
-        } else {
-            Vec::new()
-        };
+    let prefix_node_ids = if entry_lineage_through(
+        current_round,
+        current_node_id,
+        current_attempt_id,
+        retry_edges,
+    ) {
+        stable_prefix_node_ids(rounds, current_round)
+    } else {
+        Vec::new()
+    };
     let mut scoped = Vec::new();
 
     for node_id in prefix_node_ids {
@@ -303,17 +332,28 @@ fn output_contract_reason(_worker: &WorkerNode) -> Option<String> {
 }
 
 fn artifact_preview(path: &Utf8PathBuf) -> Option<String> {
-    let content = std::fs::read_to_string(path.as_std_path()).ok()?;
-    const LIMIT: usize = 2048;
-    if content.len() > LIMIT {
-        let preview = content.chars().take(LIMIT).collect::<String>();
-        Some(format!(
-            "{}\n... preview omitted; read the file if needed",
-            preview
-        ))
-    } else {
-        Some(content)
+    use std::io::Read;
+    const PREVIEW_BYTES: usize = 2048;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take((PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() <= PREVIEW_BYTES {
+        return String::from_utf8(buf).ok();
     }
+    let prefix = &buf[..PREVIEW_BYTES];
+    let text = match std::str::from_utf8(prefix) {
+        Ok(text) => text,
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&prefix[..err.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    Some(format!(
+        "{text}\n... preview omitted; read the file if needed"
+    ))
 }
 
 fn output_artifact_for_predecessor(
@@ -330,6 +370,7 @@ fn output_artifact_for_predecessor(
             .as_ref()
             .map(|output| output.artifact.as_str()),
         NodeDsl::AiDynamic(_) => Some(AI_DYNAMIC_RESULT_ARTIFACT),
+        NodeDsl::ParallelGroup(_) => Some(crate::dsl::PARALLEL_GROUP_RESULT),
     }?;
     let path = app.paths.artifact_file(
         task_id,
@@ -352,24 +393,42 @@ fn predecessor_attachments(
     run_id: &str,
     round_id: &str,
     trace: &RoundTraceStep,
-) -> Vec<PromptAttachmentRef> {
+    cross_run: bool,
+) -> (
+    Vec<PromptAttachmentRef>,
+    Option<crate::provider::PromptPredecessorSource>,
+) {
+    // Fan-out repeats this projection per branch; excess files remain available via the directory.
+    const BRANCH_ATTACHMENT_ENTRIES: usize = 10;
     let dir =
         app.paths
             .attachments_dir(task_id, run_id, round_id, &trace.node_id, &trace.attempt_id);
-    let mut refs = std::fs::read_dir(dir.as_std_path())
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let path = Utf8PathBuf::from_path_buf(entry.path()).ok()?;
-                    let name = path.file_name()?.to_string();
-                    (path.is_file() && !name.starts_with('.')).then(|| PromptAttachmentRef { name })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mut refs = Vec::new();
+    let mut truncated = false;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for (index, entry) in entries.enumerate() {
+            if cross_run && index == BRANCH_ATTACHMENT_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with('.') && entry.file_type().is_ok_and(|t| t.is_file()) {
+                refs.push(PromptAttachmentRef { name });
+            }
+        }
+    }
     refs.sort_by(|a, b| a.name.cmp(&b.name));
-    refs
+    let source = cross_run.then(|| crate::provider::PromptPredecessorSource {
+        run_id: run_id.to_owned(),
+        attachments_dir: dir,
+        attachments_truncated: truncated,
+    });
+    (refs, source)
 }
 
 fn predecessor_context_from_trace_ref(
@@ -390,9 +449,10 @@ fn predecessor_context_from_trace_ref(
     .ok();
     let branch_reason = match node_dsl {
         NodeDsl::Worker(worker) => output_contract_reason(worker),
-        NodeDsl::AiDynamic(_) => None,
+        NodeDsl::AiDynamic(_) | NodeDsl::ParallelGroup(_) => None,
     };
     PromptPredecessorContext {
+        source: None,
         round_id: trace_ref.round_id.clone(),
         node_id: trace_ref.step.node_id.clone(),
         attempt_id: trace_ref.step.attempt_id.clone(),
@@ -417,25 +477,27 @@ fn predecessor_context_from_trace_ref(
             run_id,
             &trace_ref.round_id,
             &trace_ref.step,
-        ),
+            false,
+        )
+        .0,
     }
 }
 
-fn inherited_predecessor_context(
+fn recorded_predecessor_context(
     app: &App,
     task_id: &str,
     run_id: &str,
     trace_ref: &TraceRef,
     branch_direction: Option<String>,
-) -> Option<PromptPredecessorContext> {
+    cross_run: bool,
+) -> Result<PromptPredecessorContext> {
     let node: NodeState = read_json(&app.paths.node_file(
         task_id,
         run_id,
         &trace_ref.round_id,
         &trace_ref.step.node_id,
         &trace_ref.step.attempt_id,
-    ))
-    .ok()?;
+    ))?;
     let artifact = node
         .resolved_config
         .get("outputArtifact")
@@ -459,7 +521,16 @@ fn inherited_predecessor_context(
             path,
         }
     });
-    Some(PromptPredecessorContext {
+    let (attachments, source) = predecessor_attachments(
+        app,
+        task_id,
+        run_id,
+        &trace_ref.round_id,
+        &trace_ref.step,
+        cross_run,
+    );
+    Ok(PromptPredecessorContext {
+        source,
         round_id: trace_ref.round_id.clone(),
         node_id: node.node_id.clone(),
         attempt_id: node.attempt_id.clone(),
@@ -483,78 +554,164 @@ fn inherited_predecessor_context(
         branch_direction,
         output_artifact,
         branch_reason: None,
-        attachments: predecessor_attachments(
-            app,
-            task_id,
-            run_id,
-            &trace_ref.round_id,
-            &trace_ref.step,
-        ),
+        attachments,
     })
+}
+
+// Select exactly the same incoming edges for ordinary workers and static group boundaries.
+fn predecessor_edges(
+    rounds: &[RoundState],
+    round: &RoundState,
+    node: &str,
+    attempt: &str,
+    retry_edges: &[&str],
+) -> Vec<(TraceRef, Option<String>)> {
+    let traces = scoped_predecessor_trace_refs(rounds, round, node, attempt, retry_edges);
+    let current = round
+        .trace
+        .iter()
+        .find(|s| s.node_id == node && s.attempt_id == attempt);
+    let mut traces = traces.into_iter().peekable();
+    let mut edges = Vec::new();
+    while let Some(trace) = traces.next() {
+        let direction = traces
+            .peek()
+            .and_then(|next| next.step.edge_outcome.clone())
+            .or_else(|| {
+                current
+                    .filter(|s| {
+                        trace.round_id == round.id
+                            && s.from_node_id.as_deref() == Some(&trace.step.node_id)
+                    })
+                    .and_then(|s| s.edge_outcome.clone())
+            });
+        edges.push((trace, direction));
+    }
+    edges
 }
 
 fn build_predecessor_contexts(
     app: &App,
     task_id: &str,
-    run_id: &str,
+    run: &crate::runtime::RunState,
     current_round: &RoundState,
     current_node_id: &str,
     current_attempt_id: &str,
     workflow: &ValidatedWorkflow,
 ) -> Vec<PromptPredecessorContext> {
+    let run_id = run.id.as_str();
     let rounds = load_rounds_through_current(app, task_id, run_id, current_round);
-    let run = app.run_status(task_id, run_id).ok();
-    let traces =
-        scoped_predecessor_trace_refs(&rounds, current_round, current_node_id, current_attempt_id);
-
-    traces
-        .iter()
-        .enumerate()
-        .filter_map(|(index, trace_ref)| {
-            let next = traces.get(index + 1);
-            let branch_direction = next
-                .and_then(|next| next.step.edge_outcome.clone())
-                .or_else(|| {
-                    if trace_ref.round_id == current_round.id {
-                        current_round
-                            .trace
-                            .iter()
-                            .find(|step| {
-                                step.node_id == current_node_id
-                                    && step.attempt_id == current_attempt_id
-                                    && step.from_node_id.as_deref()
-                                        == Some(trace_ref.step.node_id.as_str())
-                            })
-                            .and_then(|step| step.edge_outcome.clone())
-                    } else {
-                        None
-                    }
-                });
-            if run.as_ref().is_some_and(|run| {
-                rounds
-                    .iter()
-                    .find(|round| round.id == trace_ref.round_id)
-                    .is_some_and(|round| run.is_inherited_step(round, &trace_ref.step))
-            }) {
-                return inherited_predecessor_context(
-                    app,
-                    task_id,
-                    run_id,
-                    trace_ref,
-                    branch_direction,
-                );
-            }
-            let node_dsl = workflow.get_node(&trace_ref.step.node_id)?;
-            Some(predecessor_context_from_trace_ref(
+    predecessor_edges(
+        &rounds,
+        current_round,
+        current_node_id,
+        current_attempt_id,
+        WORKER_ENTRY_EDGES,
+    )
+    .into_iter()
+    .filter_map(|(trace_ref, branch_direction)| {
+        let trace_ref = &trace_ref;
+        if rounds
+            .iter()
+            .find(|round| round.id == trace_ref.round_id)
+            .is_some_and(|round| run.is_inherited_step(round, &trace_ref.step))
+        {
+            return recorded_predecessor_context(
                 app,
                 task_id,
                 run_id,
                 trace_ref,
-                node_dsl,
                 branch_direction,
-            ))
-        })
-        .collect()
+                false,
+            )
+            .ok();
+        }
+        let node_dsl = workflow.get_node(&trace_ref.step.node_id)?;
+        Some(predecessor_context_from_trace_ref(
+            app,
+            task_id,
+            run_id,
+            trace_ref,
+            node_dsl,
+            branch_direction,
+        ))
+    })
+    .collect()
+}
+
+/// The owning group attempt is an immutable boundary in its parent's append-only trace.
+/// No graph scan, task authoring lookup, or latest-attempt lookup participates in recovery.
+fn branch_entry_inputs(
+    app: &App,
+    task_id: &str,
+    owner: &crate::runtime::BranchWorkspaceOwner,
+) -> Result<(
+    Vec<PromptPredecessorContext>,
+    Option<PromptPredecessorContext>,
+)> {
+    let round: RoundState = read_json(&app.paths.round_file(
+        task_id,
+        &owner.run_id,
+        &owner.round_id,
+    ))?;
+    ensure!(
+        round.run_id == owner.run_id
+            && round.id == owner.round_id
+            && round
+                .trace
+                .iter()
+                .any(|s| s.node_id == owner.group_id && s.attempt_id == owner.group_attempt_id),
+        "missing owning parallel group attempt"
+    );
+    let new_round_entry = round.trigger == crate::domain::RoundTrigger::NewRound
+        && entry_lineage_through(
+            &round,
+            &owner.group_id,
+            &owner.group_attempt_id,
+            PARALLEL_ENTRY_EDGES,
+        );
+    // A new-round entry needs its stable prefix and the immediately preceding round's
+    // feedback. Do not use the ordinary reader's best-effort directory scan: a missing
+    // round would silently substitute older feedback. Other group visits need no history.
+    let mut rounds = Vec::new();
+    if new_round_entry {
+        ensure!(round.index > 1, "parallel.invalid-new-round-entry");
+        for index in 1..round.index {
+            let id = super::ids::round_id_for_index(index);
+            let prior: RoundState = read_json(&app.paths.round_file(task_id, &owner.run_id, &id))?;
+            crate::runtime::validate_round_state(&prior)?;
+            ensure!(
+                prior.id == id
+                    && prior.index == index
+                    && prior.run_id == owner.run_id
+                    && prior.status == RunStatus::Completed
+                    && !prior.trace.is_empty(),
+                "parallel.invalid-predecessor-round"
+            );
+            rounds.push(prior);
+        }
+    }
+    let project = |trace: &TraceRef, direction| {
+        recorded_predecessor_context(app, task_id, &owner.run_id, trace, direction, true)
+    };
+    let inputs = predecessor_edges(
+        &rounds,
+        &round,
+        &owner.group_id,
+        &owner.group_attempt_id,
+        PARALLEL_ENTRY_EDGES,
+    )
+    .into_iter()
+    .map(|(trace, direction)| project(&trace, direction))
+    .collect::<Result<_>>()?;
+    let trigger = if new_round_entry {
+        new_round_trigger_trace_ref(&rounds, &round)
+            .map(|trace| project(&trace, Some("$new-round".into())))
+            .transpose()?
+    } else {
+        None
+    };
+    Ok((inputs, trigger))
 }
 
 pub(super) fn build_new_round_trigger_context(
@@ -577,13 +734,15 @@ pub(super) fn build_new_round_trigger_context(
             .find(|round| round.id == trigger.round_id)
             .is_some_and(|round| run.is_inherited_step(round, &trigger.step))
     }) {
-        return inherited_predecessor_context(
+        return recorded_predecessor_context(
             app,
             task_id,
             run_id,
             &trigger,
             Some("$new-round".to_string()),
-        );
+            false,
+        )
+        .ok();
     }
     let node_dsl = workflow.get_node(&trigger.step.node_id)?;
     Some(predecessor_context_from_trace_ref(
@@ -646,8 +805,8 @@ pub(crate) fn build_worker_invocation(
             worker.config_options.clone(),
             worker.provider.clone(),
         ),
-        NodeDsl::AiDynamic(_) => {
-            bail!("ai-dynamic nodes must be executed by the dynamic orchestrator")
+        NodeDsl::AiDynamic(_) | NodeDsl::ParallelGroup(_) => {
+            bail!("graph nodes must be executed by the orchestrator")
         }
     };
     let profile_entry = profile
@@ -672,6 +831,9 @@ pub(crate) fn build_worker_invocation(
     let mut task_instruction = task_instruction;
     let mut profile_content = profile_content;
     let mut extra_hidden_sections = first_prompt_hidden_sections(app, task_id, session_mode);
+    // Forge 铸造会话（RawAgent worker 节点）：当前基线 Spec 随**每条**消息注入。角色是会话内
+    // 不变的 system prompt，只承载协议规则；逐轮变化的基线属 user prompt 区，不内联进角色。
+    extra_hidden_sections.extend(super::forge_service::forge_baseline_section(app, task_id)?);
     // M5-cg 产出侧门禁：completion-output 块的产出资格在装配时按节点身份判定（sink > 标记
     // 声明 > 禁止），判定数据 = 模型所见的同一份 goal / 角色正文 + 手头的工作流结构，零反查
     // （喂给模型的正文含标记 ⇔ 判定为 Staged）。经桌面壳解析器渲染按节点协议变体注入，仅
@@ -733,10 +895,34 @@ pub(crate) fn build_worker_invocation(
         permission_mode_override,
         capabilities,
     );
-    let predecessors =
-        build_predecessor_contexts(app, task_id, run_id, round, node_id, attempt_id, workflow);
-    let new_round_trigger =
-        build_new_round_trigger_context(app, task_id, run_id, round, node_id, attempt_id, workflow);
+    // Validate child-to-graph ownership before following its cross-run input locator.
+    let run = app.run_status(task_id, run_id)?;
+    let workspace_dir =
+        super::orchestrator::workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())?;
+    let local =
+        build_predecessor_contexts(app, task_id, &run, round, node_id, attempt_id, workflow);
+    let owner = run
+        .worktree
+        .as_ref()
+        .and_then(|ws| ws.graph_owner.as_ref())
+        .filter(|_| {
+            // An authored branch retry is a failure self-edge, while a runtime retry
+            // is tagged retry. Both still execute the same branch entry assignment.
+            round.trigger == crate::domain::RoundTrigger::Initial
+                && entry_lineage_through(round, node_id, attempt_id, PARALLEL_ENTRY_EDGES)
+        });
+    let (predecessors, new_round_trigger) = if let Some(owner) = owner {
+        let (mut parent, trigger) = branch_entry_inputs(app, task_id, owner)?;
+        parent.extend(local);
+        (parent, trigger)
+    } else {
+        (
+            local,
+            build_new_round_trigger_context(
+                app, task_id, run_id, round, node_id, attempt_id, workflow,
+            ),
+        )
+    };
     let (task_input_attachment_paths, task_prompt_input, user_input_attachment_paths) =
         match session_mode {
             SessionMode::New => (
@@ -780,7 +966,6 @@ pub(crate) fn build_worker_invocation(
         "worker invocation built"
     );
 
-    let workspace_dir = super::orchestrator::run_workspace_dir(app, task_id, run_id)?;
     let workspace_file_roots = if !task_prompt_input.workspace_files.is_empty()
         || prompt_display
             .as_ref()
@@ -1232,17 +1417,7 @@ fn matches_simple_schema(value: &serde_json::Value, schema: &serde_json::Value) 
 }
 
 fn matches_simple_type(value: &serde_json::Value, type_name: &str) -> bool {
-    match type_name.trim().to_ascii_lowercase().as_str() {
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "boolean" => value.is_boolean(),
-        "bool" => value.is_boolean(),
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "null" => value.is_null(),
-        _ => true,
-    }
+    crate::dsl::simple_type_check(type_name).is_none_or(|check| check(value))
 }
 
 pub(crate) fn finalize_ai_attempt(
@@ -1823,19 +1998,64 @@ mod tests {
         );
         let rounds = vec![round1, round2.clone()];
 
-        let dev_predecessors =
-            scoped_predecessor_trace_refs(&rounds, &round2, "dev", "attempt-001");
+        let dev_predecessors = scoped_predecessor_trace_refs(
+            &rounds,
+            &round2,
+            "dev",
+            "attempt-001",
+            WORKER_ENTRY_EDGES,
+        );
         assert_eq!(dev_predecessors.len(), 1);
         assert_eq!(dev_predecessors[0].round_id, "round-001");
         assert_eq!(dev_predecessors[0].step.node_id, "plan");
 
-        let accept_predecessors =
-            scoped_predecessor_trace_refs(&rounds, &round2, "accept", "attempt-001");
+        let accept_predecessors = scoped_predecessor_trace_refs(
+            &rounds,
+            &round2,
+            "accept",
+            "attempt-001",
+            WORKER_ENTRY_EDGES,
+        );
         let locators = accept_predecessors
             .iter()
             .map(|trace_ref| format!("{}/{}", trace_ref.round_id, trace_ref.step.node_id))
             .collect::<Vec<_>>();
         assert_eq!(locators, vec!["round-002/dev"]);
+    }
+
+    #[test]
+    fn group_input_boundary_stops_at_the_owning_attempt_not_the_latest_visit() {
+        let mut later_plan = trace_step(3, "plan", Some("group"));
+        later_plan.attempt_id = "attempt-002".into();
+        let mut later_group = trace_step(4, "group", Some("plan"));
+        later_group.attempt_id = "attempt-002".into();
+        let round = traced_round(
+            "round-001",
+            1,
+            crate::domain::RoundTrigger::Initial,
+            vec![
+                trace_step(1, "plan", None),
+                trace_step(2, "group", Some("plan")),
+                later_plan,
+                later_group,
+            ],
+        );
+        let anchored = predecessor_edges(
+            std::slice::from_ref(&round),
+            &round,
+            "group",
+            "attempt-001",
+            PARALLEL_ENTRY_EDGES,
+        );
+        assert_eq!(anchored.len(), 1);
+        assert_eq!(
+            (
+                &*anchored[0].0.step.node_id,
+                &*anchored[0].0.step.attempt_id,
+                anchored[0].1.as_deref()
+            ),
+            ("plan", "attempt-001", Some("success"))
+        );
     }
 
     #[test]
@@ -1877,7 +2097,13 @@ mod tests {
         );
         let rounds = vec![previous, current.clone()];
         for attempt in ["attempt-001", "attempt-002", "attempt-003"] {
-            let contexts = scoped_predecessor_trace_refs(&rounds, &current, "dev", attempt);
+            let contexts = scoped_predecessor_trace_refs(
+                &rounds,
+                &current,
+                "dev",
+                attempt,
+                WORKER_ENTRY_EDGES,
+            );
             assert_eq!(contexts[0].round_id, "round-001", "{attempt}");
             assert_eq!(contexts[0].step.node_id, "plan", "{attempt}");
         }
@@ -1887,7 +2113,8 @@ mod tests {
             ("dev", "attempt-005"),
             ("dev", "missing-attempt"),
         ] {
-            let contexts = scoped_predecessor_trace_refs(&rounds, &current, node, attempt);
+            let contexts =
+                scoped_predecessor_trace_refs(&rounds, &current, node, attempt, WORKER_ENTRY_EDGES);
             assert!(
                 contexts
                     .iter()
@@ -1904,8 +2131,13 @@ mod tests {
                 .unwrap();
             step.edge_outcome = Some(outcome.to_string());
             step.from_node_id = Some(from.to_string());
-            let contexts =
-                scoped_predecessor_trace_refs(&rounds, &same_node_edge, "dev", "attempt-002");
+            let contexts = scoped_predecessor_trace_refs(
+                &rounds,
+                &same_node_edge,
+                "dev",
+                "attempt-002",
+                WORKER_ENTRY_EDGES,
+            );
             assert!(
                 contexts
                     .iter()
@@ -2218,7 +2450,7 @@ mod tests {
         let NodeDsl::Worker(worker) = &mut workflow.raw.nodes[0] else {
             panic!("expected worker node");
         };
-        worker.goal = Some("参考 $upstream.completion-output 继续执行".to_string());
+        worker.goal = Some("参考 $upstream.completion-output 继续执行".into());
         workflow
             .nodes_by_id
             .insert("dev".to_string(), workflow.raw.nodes[0].clone());
@@ -2268,7 +2500,7 @@ mod tests {
         let NodeDsl::Worker(worker) = &mut workflow.raw.nodes[0] else {
             panic!("expected worker node");
         };
-        worker.goal = Some("等待 $upstream.completion-output 注入".to_string());
+        worker.goal = Some("等待 $upstream.completion-output 注入".into());
         workflow
             .nodes_by_id
             .insert("dev".to_string(), workflow.raw.nodes[0].clone());
@@ -2473,6 +2705,325 @@ mod tests {
         // fail-open：文件损坏 → 空区段，不阻断执行。
         std::fs::write(sections_file.as_std_path(), "not json").unwrap();
         assert!(load_first_prompt_hidden_sections(&app, task_id).is_empty());
+    }
+
+    #[test]
+    fn forge_sessions_carry_the_baseline_spec_on_every_turn() {
+        use crate::app::forge_service::{CreateForgeTaskInput, FORGE_BASELINE_SECTION_TITLE};
+        use crate::forge::spec::{
+            ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind,
+            StageRole,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_root =
+            Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).expect("utf8 temp path");
+        let app = App::with_config(repo_root, crate::config::RuntimeConfig::default());
+        let baseline = ForgeSpec {
+            revision: 0,
+            spec_version: SPEC_VERSION.to_string(),
+            name: Some("接口开发".to_string()),
+            intent: "从会话到工作流".to_string(),
+            source_skills: vec![],
+            workflows: vec![ForgeWorkflow {
+                id: String::new(),
+                parallel_groups: vec![],
+                name: "接口开发".to_string(),
+                stages: vec![ForgeStage {
+                    id: Some("s1".to_string()),
+                    role: StageRole::Dev,
+                    role_definition: None,
+                    profile_id: None,
+                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过 schema"
+                        .into(),
+                    artifact: Some("result".to_string()),
+                    output_kind: StageOutputKind::Json,
+                    schema_hint: None,
+                    success_condition: Some("$.ok == true".to_string()),
+                    on_failure: OnFailure::Retry,
+                    manual_check: false,
+                }],
+            }],
+            open_questions: vec![],
+        };
+        let forge_task = |initial_spec: Option<ForgeSpec>, title: &str| {
+            app.create_forge_task(CreateForgeTaskInput {
+                title: Some(title.to_string()),
+                requirement_content: "把这个流程铸造成工作流".to_string(),
+                agent_type: "claude-acp".to_string(),
+                workflow: None,
+                initial_spec,
+            })
+            .expect("forge task")
+            .task
+            .id
+        };
+        let with_baseline = forge_task(Some(baseline), "有基线的铸造会话");
+        let without_baseline = forge_task(None, "尚无基线的铸造会话");
+        // 普通任务：与铸造会话同构，只是不带 Forge 来源标记。
+        let mut ordinary_state = app.task_show(&with_baseline).expect("forge task state");
+        ordinary_state.id = "task-ordinary".to_string();
+        ordinary_state.origin = None;
+        crate::storage::write_json(&app.paths.task_file(&ordinary_state.id), &ordinary_state)
+            .unwrap();
+        let ordinary = ordinary_state.id;
+        for task_id in [&with_baseline, &without_baseline, &ordinary] {
+            let run = run_state_for(task_id);
+            std::fs::create_dir_all(app.paths.task_dir(task_id).as_std_path()).unwrap();
+            crate::storage::write_json(&app.paths.run_file(task_id, "run-001"), &run).unwrap();
+        }
+
+        let baseline_sections = |task_id: &str, mode: SessionMode| {
+            build_worker_invocation(
+                &app,
+                task_id,
+                "run-001",
+                &attachment_test_round(),
+                "attempt-001",
+                &attachment_test_workflow(),
+                "dev",
+                mode,
+                mode_session(mode),
+                Some("继续".to_string()),
+                None,
+                None,
+                PromptVisibility::Visible,
+                if mode == SessionMode::New {
+                    UserPromptRenderMode::RequirementTask
+                } else {
+                    UserPromptRenderMode::UserMessage
+                },
+                Vec::new(),
+                None,
+                None,
+            )
+            .expect("invocation should build")
+            .extra_hidden_sections
+            .into_iter()
+            .filter(|section| section.title == FORGE_BASELINE_SECTION_TITLE)
+            .collect::<Vec<_>>()
+        };
+
+        // 有存档的铸造会话：首条消息与追问都带基线（修改存量工作流的会话首轮就要看到它）。
+        for mode in [SessionMode::New, SessionMode::Continue] {
+            let sections = baseline_sections(&with_baseline, mode);
+            assert_eq!(sections.len(), 1, "baseline missing on {mode:?}");
+            let content = &sections[0].content;
+            assert!(content.contains("当前基线 Spec"), "{content}");
+            assert!(content.contains("\"id\":\"s1\""), "{content}");
+            assert!(content.contains("<边界>不做部署"), "{content}");
+        }
+        // 尚无存档、非 Forge 任务：不注入。
+        for (task_id, mode) in [
+            (&without_baseline, SessionMode::New),
+            (&without_baseline, SessionMode::Continue),
+            (&ordinary, SessionMode::New),
+            (&ordinary, SessionMode::Continue),
+        ] {
+            assert!(
+                baseline_sections(task_id, mode).is_empty(),
+                "unexpected baseline for {task_id} on {mode:?}"
+            );
+        }
+    }
+
+    /// 为一次已启动的 attempt 落齐运行态文件（run / 工作流快照 / round / node），
+    /// 供直接走 `prepare_acp_prompt_for_attempt` 的测试使用。
+    fn seed_started_attempt(app: &App, task_id: &str) {
+        let workflow = attachment_test_workflow();
+        std::fs::create_dir_all(app.paths.task_dir(task_id).as_std_path()).unwrap();
+        crate::storage::write_json(
+            &app.paths.run_file(task_id, "run-001"),
+            &run_state_for(task_id),
+        )
+        .unwrap();
+        crate::storage::write_json(
+            &app.paths.workflow_snapshot_file(task_id, "run-001"),
+            &workflow.raw,
+        )
+        .unwrap();
+        crate::storage::write_json(
+            &app.paths.round_file(task_id, "run-001", "round-001"),
+            &attachment_test_round(),
+        )
+        .unwrap();
+        crate::storage::write_json(
+            &app.paths
+                .node_file(task_id, "run-001", "round-001", "dev", "attempt-001"),
+            &NodeState {
+                version: VERSION.to_string(),
+                acp_storage_schema_version: crate::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION,
+                node_id: "dev".to_string(),
+                node_type: crate::domain::NodeType::Worker,
+                run_id: "run-001".to_string(),
+                round_id: "round-001".to_string(),
+                attempt_id: "attempt-001".to_string(),
+                status: RunStatus::Running,
+                outcome: None,
+                started_at: "2026-07-01T00:00:00Z".to_string(),
+                finished_at: None,
+                manual_check_pending: false,
+                runtime_execution_id: None,
+                resolved_config: std::collections::BTreeMap::from([(
+                    "provider".to_string(),
+                    serde_json::json!("claude-acp"),
+                )]),
+                uuid: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn forge_follow_up_prompts_carry_the_baseline_through_the_direct_entry() {
+        use crate::app::forge_service::CreateForgeTaskInput;
+        use crate::forge::spec::{
+            ForgeSpec, ForgeStage, ForgeWorkflow, OnFailure, SPEC_VERSION, StageOutputKind,
+            StageRole,
+        };
+
+        // 真机回归：Direct 会话的追问不走首次执行的装配路径，而是
+        // `prepare_acp_prompt_for_attempt`——它在装配后会清空任务级隐藏区段，基线 Spec
+        // 曾因此只在首条消息上送达，模型在修正轮里看不到「当前基线 Spec」。
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_root =
+            Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).expect("utf8 temp path");
+        let app = App::with_config(repo_root, crate::config::RuntimeConfig::default());
+        let baseline = ForgeSpec {
+            revision: 0,
+            spec_version: SPEC_VERSION.to_string(),
+            name: Some("接口开发".to_string()),
+            intent: "从会话到工作流".to_string(),
+            source_skills: vec![],
+            workflows: vec![ForgeWorkflow {
+                id: String::new(),
+                parallel_groups: vec![],
+                name: "接口开发".to_string(),
+                stages: vec![ForgeStage {
+                    id: Some("s1".to_string()),
+                    role: StageRole::Dev,
+                    role_definition: None,
+                    profile_id: None,
+                    goal: "<输入>会话上下文\n<产出>结构化产物\n<边界>不做部署\n<验收>产物过 schema"
+                        .into(),
+                    artifact: Some("result".to_string()),
+                    output_kind: StageOutputKind::Json,
+                    schema_hint: None,
+                    success_condition: Some("$.ok == true".to_string()),
+                    on_failure: OnFailure::Retry,
+                    manual_check: false,
+                }],
+            }],
+            open_questions: vec![],
+        };
+        let forge_task = |initial_spec: Option<ForgeSpec>, title: &str| {
+            app.create_forge_task(CreateForgeTaskInput {
+                title: Some(title.to_string()),
+                requirement_content: "把这个流程铸造成工作流".to_string(),
+                agent_type: "claude-acp".to_string(),
+                workflow: None,
+                initial_spec,
+            })
+            .expect("forge task")
+            .task
+            .id
+        };
+        let with_baseline = forge_task(Some(baseline), "有基线的铸造会话");
+        let without_baseline = forge_task(None, "尚无基线的铸造会话");
+        let mut ordinary_state = app.task_show(&with_baseline).expect("forge task state");
+        ordinary_state.id = "task-ordinary".to_string();
+        ordinary_state.origin = None;
+        crate::storage::write_json(&app.paths.task_file(&ordinary_state.id), &ordinary_state)
+            .unwrap();
+        for task_id in [&with_baseline, &without_baseline, &ordinary_state.id] {
+            seed_started_attempt(&app, task_id);
+        }
+
+        let follow_up = |task_id: &str| {
+            app.prepare_acp_prompt_for_attempt(
+                task_id,
+                "run-001",
+                "round-001",
+                "dev",
+                "attempt-001",
+                "把第一阶段的边界改一下".to_string(),
+                None,
+                None,
+            )
+            .expect("follow-up prompt should build")
+            .prompt
+            .user_prompt
+        };
+
+        let prompt = follow_up(&with_baseline);
+        assert!(prompt.contains("把第一阶段的边界改一下"));
+        // 基线在追问里以隐藏区段送达：引导语 + 当前存档（含 stage id 与目标）。
+        assert!(prompt.contains("当前基线 Spec"), "{prompt}");
+        assert!(prompt.contains("\"id\":\"s1\""), "{prompt}");
+        assert!(prompt.contains("<边界>不做部署"), "{prompt}");
+        // 尚无存档的铸造会话、普通会话：不注入。
+        assert!(!follow_up(&without_baseline).contains("当前基线 Spec"));
+        assert!(!follow_up(&ordinary_state.id).contains("当前基线 Spec"));
+
+        // A legacy oversized draft is still readable, but no follow-up may reach the
+        // model with a missing or truncated baseline. An ordinary task never uses it.
+        let archive = crate::forge::archive::spec_archive_path(&app.paths.task_dir(&with_baseline));
+        let mut large: serde_json::Value = crate::storage::read_json(&archive).unwrap();
+        large["intent"] = "x".repeat(128 * 1024).into();
+        crate::storage::write_json(&archive, &large).unwrap();
+        assert!(app.forge_spec(&with_baseline).unwrap().is_some());
+        let result = app.prepare_acp_prompt_for_attempt(
+            &with_baseline,
+            "run-001",
+            "round-001",
+            "dev",
+            "attempt-001",
+            "go".into(),
+            None,
+            None,
+        );
+        assert_eq!(
+            result
+                .err()
+                .unwrap()
+                .downcast_ref::<crate::forge::ForgeError>()
+                .unwrap()
+                .code(),
+            "forge/baseline-too-large"
+        );
+        let unrelated =
+            crate::forge::archive::spec_archive_path(&app.paths.task_dir(&ordinary_state.id));
+        crate::storage::write_json(&unrelated, &large).unwrap();
+        assert!(!follow_up(&ordinary_state.id).contains("当前基线 Spec"));
+    }
+
+    fn mode_session(mode: SessionMode) -> Option<serde_json::Value> {
+        (mode == SessionMode::Continue)
+            .then(|| serde_json::json!({ "acpSessionId": "session-001" }))
+    }
+
+    fn run_state_for(task_id: &str) -> crate::runtime::RunState {
+        crate::runtime::RunState {
+            version: VERSION.to_string(),
+            id: "run-001".to_string(),
+            task_id: task_id.to_string(),
+            task_uuid: None,
+            status: RunStatus::Running,
+            outcome: None,
+            started_at: "2026-07-01T00:00:00Z".to_string(),
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+            workflow_snapshot: "workflow.snapshot.json".to_string(),
+            current_round: Some("round-001".to_string()),
+            current_node: Some("dev".to_string()),
+            current_attempt: Some("attempt-001".to_string()),
+            new_rounds_opened: 0,
+            pause_reason: None,
+            uuid: None,
+            rerun: None,
+            last_executed_node: None,
+            worktree: None,
+            execution: Default::default(),
+        }
     }
 
     /// 桩协议解析器：恒返回指定身份区段（记录调用，验证注入路径与加载策略）。

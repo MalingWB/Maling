@@ -1,4 +1,5 @@
 import { AlarmClock, Eye, RotateCcw, Settings2, Workflow, ChevronDown } from 'lucide-react';
+import { ForgeConversationAction } from './ForgeConversationAction';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ConversationRunVm, ConversationSessionLeafVm } from '../../types';
@@ -16,6 +17,11 @@ interface ConversationRunHeaderProps {
   onEditWorkflow: () => void;
   onViewWorkflow: () => void;
   onConfigureAuto?: () => void;
+  /// 铸造为工作流（入口 A）：携带本会话上下文预填 composer（仅 Direct 会话；
+  /// Forge 会话隐藏入口，G3）。
+  onForgeWorkflow?: () => void;
+  /// 打开铸造预览 Tab（仅 Forge 会话;入口 A 按钮在 Forge 会话内切换为预览入口）。
+  onOpenForgePreview?: () => void;
   readOnly?: boolean;
   onSessionSwitcherOpenChange: (open: boolean) => void;
   sessionSwitcherOpen: boolean;
@@ -33,6 +39,8 @@ export function ConversationRunHeader({
   onEditWorkflow,
   onViewWorkflow,
   onConfigureAuto,
+  onForgeWorkflow,
+  onOpenForgePreview,
   readOnly = false,
   onSessionSwitcherOpenChange,
   sessionSwitcherOpen,
@@ -105,6 +113,9 @@ export function ConversationRunHeader({
 
         {/* Actions */}
         <div className="flex shrink-0 items-center gap-1">
+          {isDirect && !run.origin && onForgeWorkflow && <ForgeConversationAction disabled={readOnly} onClick={onForgeWorkflow} />}
+          {run.origin === 'forge' && onOpenForgePreview && <ForgeConversationAction preview onClick={onOpenForgePreview} />}
+
           {canViewWorkflow ? (
             <Tooltip>
               <TooltipTrigger asChild>

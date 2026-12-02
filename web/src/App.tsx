@@ -1,3 +1,4 @@
+import type { ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
 import { listen } from '@tauri-apps/api/event';
 import { applyAgentDiagnosticUpdate, applyAgentModelConfigUpdate, AGENT_MODEL_CONFIG_UPDATED_EVENT, type AgentModelConfigUpdate } from '@/lib/agent-diagnostic-update';
 import { setChannelAppName } from '@/lib/channel-app-name';
@@ -11,6 +12,9 @@ import {
   createScheduledTask,
   createTask,
   deleteConversationTask,
+  forgeSourceDigest,
+  forgeItemsDigest,
+  forgeFromWorkflow,
   getAgentRegistry,
   getConversationRun,
   getConversationRunMode,
@@ -151,11 +155,15 @@ import {
   type ConversationComposerDraftBoundaryHandle,
 } from '@/components/conversation/ConversationComposerDraftBoundary';
 import { ConversationRunPage } from './pages/ConversationRunPage';
+import { usePresentedTaskHeader } from './hooks/use-presented-task-header';
+import { ForgeHistoryPage } from './pages/ForgeHistoryPage';
+import { fileContentStore } from './components/workspace/files/file-content-store';
 import { ConversationSearchDialog } from './components/conversation/ConversationSearchDialog';
 import {
   prioritizeConversationSidebarWorkspace,
   type ConversationSidebarWorkspaceRevealRequest,
 } from './components/conversation/ConversationSidebar';
+import { ProjectRunModeManagement } from './pages/ProjectRunModeManagement';
 import { RunModeManagementPage } from './pages/RunModeManagementPage';
 import { RemoteTaskManagementPage } from './pages/RemoteTaskManagementPage';
 import { ScheduledTaskManagementPage } from './pages/ScheduledTaskManagementPage';
@@ -209,6 +217,7 @@ import {
   sentAttachmentPreviewAliasKey,
 } from '@/components/workspace/right-workspace-context';
 import { conversationPageForSearchResult } from '@/lib/conversation-search';
+import { forgeItemsPrefillMarkdown } from '@/lib/forge-items';
 import {
   beginConversationSessionSelection,
   canonicalizeConversationPageIdentity,
@@ -219,6 +228,7 @@ import {
   conversationWorkLocation as presentedSessionWorkLocation,
   conversationTerminalResultAcknowledgementTarget,
   conversationUnreadSuppressionKey,
+  type ConversationUnreadSuppression,
   findConversationLeafForPage,
   isConversationUnreadSuppressed,
   isConversationRunNavigationLoading,
@@ -249,6 +259,7 @@ import {
   applyConversationRunSummaryPage,
   applyConversationSidebarBootstrap as mergeConversationSidebarBootstrap,
   applyConversationTaskPage,
+  applyConversationTaskTitle,
   beginConversationPinnedTaskLoad,
   beginConversationRunHistoryLoad,
   beginConversationSidebarBootstrap,
@@ -281,6 +292,7 @@ import type {
   ConversationTaskActivityVm,
   ConversationTaskRowVm,
   ConversationPage,
+  ConversationCreateInput,
   ConversationRunModeVm,
   ConversationWorkLocation,
   ConversationRunVm,
@@ -318,6 +330,7 @@ import type {
   WallpaperFitPreference,
   WallpaperPreferencesVm,
   GitCapabilityVm,
+  ForgeSourceItemVm,
 } from './types';
 
 export function workflowRepairTargetFromMissingItems(
@@ -526,7 +539,7 @@ export function App() {
   const conversationRunStateRefreshRef = useRef<Parameters<typeof subscribeConversationRunStateUpdates>[0] | null>(null);
   const conversationAcpSessionRefreshRef = useRef<Parameters<typeof subscribeConversationEvents>[0] | null>(null);
   const conversationTerminalAcknowledgementsInFlightRef = useRef(new Set<string>());
-  const conversationUnreadSuppressionsRef = useRef(new Map<string, string>());
+  const conversationUnreadSuppressionsRef = useRef(new Map<string, ConversationUnreadSuppression>());
   const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
   const [conversationRunModesByWorkspace, setConversationRunModesByWorkspace] = useState<ConversationRunModesByWorkspace>({});
   const conversationRunModesRef = useRef<ConversationRunModesByWorkspace>({});
@@ -545,6 +558,7 @@ export function App() {
     return conversationRunFlights.run(key, () => getConversationRun(...args), true);
   }, [conversationRunFlights]);
   const [conversationRun, setConversationRun] = useState<ConversationRunVm | null>(null);
+  const { header: presentedTaskHeader, observe: observePresentedTask } = usePresentedTaskHeader(conversationRun, conversationSidebar, conversationSidebarFlights);
   const [conversationReadViewport, setConversationReadViewport] = useState<{ key: string; atBottom: boolean } | null>(null);
   const [notificationForeground, setNotificationForeground] = useState(() => !document.hidden && document.hasFocus());
   const conversationReadKey = conversationRun
@@ -739,41 +753,6 @@ export function App() {
       : current);
   }, []);
 
-  const revealConversationSidebarTask = useCallback(async (target: Pick<ConversationTaskRowVm, 'projectId' | 'taskId' | 'taskUuid'>) => {
-    const requestId = ++workspaceRevealRequestIdRef.current;
-    const found = findConversationTask(conversationSidebarRef.current, target.projectId, target.taskId);
-    const existing = found && (!target.taskUuid || found.taskUuid === target.taskUuid) ? found : null;
-    const request = { ...target, requestId };
-    setWorkspaceRevealRequest(existing ? request : { ...request, status: 'loading' });
-    try {
-      const task = existing ?? await conversationSidebarFlights.run(
-        `summary:${target.projectId}:${target.taskUuid ?? target.taskId}`,
-        () => getConversationTaskSummary(target.projectId, target.taskId, target.taskUuid),
-      );
-      if (workspaceRevealRequestIdRef.current !== requestId) return;
-      setConversationSidebar((current) => {
-        if (workspaceRevealRequestIdRef.current !== requestId) return current;
-        const next = locateConversationSidebarTask(current, task);
-        conversationSidebarRef.current = next;
-        return next;
-      });
-      setWorkspaceRevealRequest((current) => current?.requestId === requestId
-        ? { ...current, taskUuid: task.taskUuid, status: undefined }
-        : current);
-    } catch {
-      if (workspaceRevealRequestIdRef.current !== requestId) return;
-      setWorkspaceRevealRequest((current) => current?.requestId === requestId ? { ...current, status: 'error' } : current);
-    }
-  }, [conversationSidebarFlights]);
-
-  const retryConversationSidebarReveal = useCallback(() => {
-    if (workspaceRevealRequest?.taskId) void revealConversationSidebarTask({
-      projectId: workspaceRevealRequest.projectId,
-      taskId: workspaceRevealRequest.taskId,
-      taskUuid: workspaceRevealRequest.taskUuid,
-    });
-  }, [workspaceRevealRequest, revealConversationSidebarTask]);
-
   const applyConversationSidebarBootstrap = useCallback((bootstrap: ConversationSidebarBootstrapVm, projectId?: string | null) => {
     // The workspace identity set changed: every in-flight page load (workspace,
     // pinned, recent) paginates a voided premise and must no-op, and the
@@ -804,6 +783,7 @@ export function App() {
         const page = await getConversationTaskPage(projectId, cursor, CONVERSATION_TASK_PAGE_SIZE);
         if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return page;
         setConversationSidebar((current) => {
+          if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return current;
           const next = applyConversationTaskPage(current, page, append);
           conversationSidebarRef.current = next;
           return next;
@@ -812,6 +792,7 @@ export function App() {
       } catch (error) {
         if (!conversationSidebarFlights.isCurrent(flightKey, generation)) throw error;
         setConversationSidebar((current) => {
+          if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return current;
           const next = failConversationWorkspaceTaskLoad(current, projectId);
           conversationSidebarRef.current = next;
           return next;
@@ -958,13 +939,55 @@ export function App() {
     loadConversationWorkspaceTasks,
   ]);
 
+  const revealConversationSidebarTask = useCallback(async (target: Pick<ConversationTaskRowVm, 'projectId' | 'taskId' | 'taskUuid'>, manageOnly = false) => {
+    const requestId = ++workspaceRevealRequestIdRef.current;
+    const found = findConversationTask(conversationSidebarRef.current, target.projectId, target.taskId);
+    const existing = found && (!target.taskUuid || found.taskUuid === target.taskUuid) ? found : null;
+    const request = { ...target, requestId, manageOnly };
+    setWorkspaceRevealRequest(existing ? request : { ...request, status: 'loading' });
+    try {
+      // Workbench search can enter conversation mode before its workspace bootstrap.
+      if (!conversationSidebarRef.current.workspaces.some(ws => ws.projectId === target.projectId)) {
+        const bootstrap = await loadConversationSidebarBootstrap();
+        if (workspaceRevealRequestIdRef.current !== requestId) return;
+        if (!bootstrap.workspaces.some(ws => ws.projectId === target.projectId)) throw new Error('workspace.not-found');
+      }
+      const task = existing ?? await conversationSidebarFlights.run(
+        `summary:${target.projectId}:${target.taskUuid ?? target.taskId}`,
+        () => getConversationTaskSummary(target.projectId, target.taskId, target.taskUuid),
+      );
+      if (workspaceRevealRequestIdRef.current !== requestId) return;
+      setConversationSidebar((current) => {
+        if (workspaceRevealRequestIdRef.current !== requestId) return current;
+        const next = locateConversationSidebarTask(current, task);
+        conversationSidebarRef.current = next;
+        return next;
+      });
+      setWorkspaceRevealRequest((current) => current?.requestId === requestId
+        ? { ...current, taskUuid: task.taskUuid, status: undefined }
+        : current);
+    } catch {
+      if (workspaceRevealRequestIdRef.current !== requestId) return;
+      setWorkspaceRevealRequest((current) => current?.requestId === requestId ? { ...current, status: 'error' } : current);
+    }
+  }, [conversationSidebarFlights, loadConversationSidebarBootstrap]);
+
+  const retryConversationSidebarReveal = useCallback(() => {
+    if (workspaceRevealRequest?.taskId) void revealConversationSidebarTask({
+      projectId: workspaceRevealRequest.projectId,
+      taskId: workspaceRevealRequest.taskId,
+      taskUuid: workspaceRevealRequest.taskUuid,
+    }, workspaceRevealRequest.manageOnly);
+  }, [workspaceRevealRequest, revealConversationSidebarTask]);
+
   const applyConversationTask = useCallback((task: ConversationTaskRowVm) => {
+    observePresentedTask(task);
     setConversationSidebar((current) => {
       const next = applyConversationTaskSnapshot(current, task);
       conversationSidebarRef.current = next;
       return next;
     });
-  }, []);
+  }, [observePresentedTask]);
 
   const handleConversationSetResident = useCallback(async (projectId: string, taskId: string, resident: boolean) => {
     setError(null);
@@ -972,7 +995,7 @@ export function App() {
     catch (err) { setError(displayAppError(t, err)); }
   }, [applyConversationTask, t]);
 
-  const handleConversationMarkUnread = useCallback(async (projectId: string, taskId: string) => {
+  const handleConversationMarkUnread = useCallback(async (projectId: string, taskId: string, taskUuid?: string | null) => {
     setError(null);
     try {
       const unread = await markConversationTaskUnread(projectId, taskId);
@@ -981,10 +1004,10 @@ export function App() {
       // open, foreground and scrolled to the bottom.
       conversationUnreadSuppressionsRef.current.set(
         conversationUnreadSuppressionKey(projectId, taskId),
-        unread.eventId,
+        { taskUuid, eventId: unread.eventId },
       );
       setConversationSidebar((current) => {
-        const next = applyConversationSidebarTaskUnread(current, projectId, taskId, unread);
+        const next = applyConversationSidebarTaskUnread(current, projectId, taskId, unread, taskUuid);
         conversationSidebarRef.current = next;
         return next;
       });
@@ -1117,6 +1140,61 @@ export function App() {
     composerDraftRef.current?.changeWorkspace(projectId);
     setDraftConversationWorkspaceId(projectId);
   }, []);
+  // Roles, Skills and Plugin assets are materials, never execution authority. Only an
+  // explicit Direct configuration from the anchor project may take the automatic run path.
+  const forgeItemsPending = useRef(false);
+  const forgeSourcePendingNavigation = useRef<number | null>(null);
+  async function handleForgeItems(items: ForgeSourceItemVm[], anchorProjectId: string) {
+    if (forgeItemsPending.current) return false;
+    const navigation = conversationNavigationRequestRef.current;
+    const sourcePath = window.location.pathname;
+    const stillAtSource = () => sourcePath === window.location.pathname && navigation === conversationNavigationRequestRef.current;
+    forgeItemsPending.current = true;
+    setBusy(true);
+    try {
+      const [summary, mode] = await Promise.all([forgeItemsDigest(anchorProjectId, items), loadConversationRunMode(anchorProjectId)]);
+      if (!stillAtSource()) return false;
+      if (!mode) { setError(t('contextManagement.skills.forgeModeUnavailable')); return false; }
+      const content = `${t('forge.itemsPrefill.intro')}
+
+${forgeItemsPrefillMarkdown(t, summary)}`;
+      // Without an explicit Direct agent selection, let the person choose one rather than spending a different provider's quota.
+      if (!mode.directConfig?.agentType) {
+        const draft = composerDraftRef.current;
+        if (!draft) return false;
+        if (draft.occupied) { setError(t('acp.promptQueue.editDraftOccupied')); return false; }
+        selectDraftConversationWorkspace(anchorProjectId);
+        draft.prefillForge(content, { sourceItems: items, sourceProjectId: anchorProjectId, title: t('forge.itemsPrefill.title', { count: items.length }) });
+        onSelectConversation({ kind: 'conversation-home' });
+        return true;
+      }
+      const error = await submitConversationInput({ projectId: anchorProjectId, runMode: 'direct', directConfig: mode.directConfig,
+        content, forgeSourceItems: items, workLocation: 'main' }, null, [], true);
+      if (error !== null) { setError(error); return false; }
+      return true;
+    } catch (err) { if (stillAtSource()) setError(displayAppError(t, err)); return false; }
+    finally { forgeItemsPending.current = false; setBusy(false); }
+  }
+  /// 对话式修改(方案 §5.9):既有模板反投影 → 预填修改引导,发送时后端以
+  /// 反投影 Spec 作为会话初始存档基线(带既有角色身份,重编译不重复)。
+  const handleForgeTemplate = useCallback(async (templateId: string, templateName: string, saveAsCopy: boolean, anchorProjectId: string, isCurrent: () => boolean) => {
+    const spec = await forgeFromWorkflow(templateId);
+    const stageCount = (spec.workflows ?? []).reduce((sum, wf) => sum + (wf.stages?.length ?? 0), 0);
+    if (!isCurrent()) return;
+    const draft = composerDraftRef.current;
+    if (!draft || draft.occupied) throw new Error(t('acp.promptQueue.editDraftOccupied'));
+    selectDraftConversationWorkspace(anchorProjectId);
+    draft.prefillForge(
+      t(saveAsCopy ? 'forge.modifyPrefill.builtinIntro' : 'forge.modifyPrefill.intro', { name: templateName, count: stageCount }),
+      {
+        sourceTemplateId: templateId,
+        sourceProjectId: anchorProjectId,
+        title: templateName,
+      },
+    );
+    onSelectConversation({ kind: 'conversation-home' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectDraftConversationWorkspace]);
   const [error, setError] = useState<string | null>(null);
   const [gitRequirement, setGitRequirement] = useState<GitRequirementState | null>(null);
 
@@ -1183,16 +1261,11 @@ export function App() {
     return conversationRunModePersistence.waitFor(projectId)
       .then(() => getConversationRunMode(projectId))
       .then((mode) => {
+        if (requestId !== conversationRunModeRequestRef.current.get(projectId)) return undefined;
         const nextMode = conversationRunModeOrDefault(mode);
-        if (requestId === conversationRunModeRequestRef.current.get(projectId)) {
-          const nextModes = setConversationRunModeForWorkspace(
-            conversationRunModesRef.current,
-            projectId,
-            nextMode,
-          );
-          conversationRunModesRef.current = nextModes;
-          setConversationRunModesByWorkspace(nextModes);
-        }
+        const nextModes = setConversationRunModeForWorkspace(conversationRunModesRef.current, projectId, nextMode);
+        conversationRunModesRef.current = nextModes;
+        setConversationRunModesByWorkspace(nextModes);
         return nextMode;
       })
       .catch(() => undefined);
@@ -1424,7 +1497,7 @@ export function App() {
     void subscribeConversationRunStateUpdates((event) => {
       if (!active) return;
       const currentSidebar = conversationSidebarRef.current;
-      const task = findConversationTask(currentSidebar, event.projectId, event.taskId);
+      const task = findConversationTask(currentSidebar, event.projectId, event.taskId, event.taskUuid);
       if (!event.taskUuid) return;
       const activeProjectId = activeWorkspaceIdRef.current
         ?? currentSidebar.lastActiveWorkspaceId
@@ -1439,13 +1512,13 @@ export function App() {
       } else if (refreshTarget?.kind === 'task-runs') {
         void loadConversationRunHistory(refreshTarget.task, null, true).catch(() => {});
       }
-      if (!task || task.taskUuid !== event.taskUuid) return;
+      conversationRunStateRefreshRef.current?.(event);
+      if (!task) return;
       setConversationSidebar((current) => {
         const next = applyConversationSidebarRunStateUpdate(current, event);
         if (next !== current) conversationSidebarRef.current = next;
         return next;
       });
-      conversationRunStateRefreshRef.current?.(event);
     }).then((unlisten) => {
       if (active) dispose = unlisten;
       else unlisten();
@@ -1510,6 +1583,7 @@ export function App() {
           acknowledgementTarget.taskId,
           acknowledgementTarget.eventId,
           acknowledgement.unreadTerminalResult,
+          acknowledgementTarget.taskUuid,
         );
         if (next !== current) conversationSidebarRef.current = next;
         return next;
@@ -1635,9 +1709,9 @@ export function App() {
   }, [loadProfiles]);
 
   useEffect(() => {
-    if (!conversationShellReady || !defaultProjectId) return;
+    if (!conversationShellReady || !draftWorkspace?.projectId || conversationPage.kind === 'run-mode-management') return;
     void loadConversationRunMode(defaultProjectId);
-  }, [conversationShellReady, defaultProjectId, loadConversationRunMode]);
+  }, [conversationShellReady, draftWorkspace?.projectId, defaultProjectId, conversationPage.kind === 'run-mode-management', loadConversationRunMode]);
 
   // Load conversation run when navigating to a run page
   useEffect(() => {
@@ -1854,7 +1928,7 @@ export function App() {
       const currentRun = conversationRunRef.current;
       const isCurrentRun = event.runId === runId;
       const isSuccessorRun = currentRun?.rerunSuccessorRunId === event.runId;
-      if (event.projectId !== projectId || event.taskUuid !== taskUuid || (!isCurrentRun && !isSuccessorRun)) return;
+      if (event.projectId !== projectId || event.taskId !== taskId || event.taskUuid !== taskUuid || (!isCurrentRun && !isSuccessorRun)) return;
       if (!isCurrentRun) {
         // Retryability of a sealed source depends on its active successor. Reload
         // the source without adopting the successor's session locator.
@@ -2225,19 +2299,22 @@ export function App() {
     }
   };
 
-  const updateConversationRunMode = (mode: ConversationRunModeVm, projectId = defaultProjectId) => {
+  const updateConversationRunMode = (mode: ConversationRunModeVm, projectId = defaultProjectId, confirmSave = false) => {
     const requestVersion = (conversationRunModeRequestRef.current.get(projectId) ?? 0) + 1;
     conversationRunModeRequestRef.current.set(projectId, requestVersion);
     const currentMode = conversationRunModeForWorkspace(conversationRunModesRef.current, projectId);
     const nextMode = mergeConversationRunMode(currentMode, mode);
-    const nextModes = setConversationRunModeForWorkspace(
-      conversationRunModesRef.current,
-      projectId,
-      nextMode,
-    );
-    conversationRunModesRef.current = nextModes;
-    setConversationRunModesByWorkspace(nextModes);
-    return conversationRunModePersistence.enqueue(projectId, nextMode).catch(() => {});
+    const publishMode = () => {
+      if (conversationRunModeRequestRef.current.get(projectId) !== requestVersion) return;
+      const nextModes = setConversationRunModeForWorkspace(conversationRunModesRef.current, projectId, nextMode);
+      conversationRunModesRef.current = nextModes;
+      setConversationRunModesByWorkspace(nextModes);
+    };
+    const write = conversationRunModePersistence.enqueue(projectId, nextMode);
+    // Explicit management writes are only reflected after persistence succeeds.
+    if (confirmSave) return write.then(publishMode);
+    publishMode();
+    return write.catch(() => {});
   };
 
   const onStopRun = (taskId: string, runId: string) => {
@@ -2717,6 +2794,78 @@ export function App() {
     if (target) onSelectConversation(target);
   };
 
+  async function renameTask(projectId: string, taskId: string, taskUuid: string | null | undefined, title: string) {
+    const updated = await updateTaskMetadata(projectId, taskId, taskUuid, title);
+    observePresentedTask(updated);
+    setConversationSidebar(current => {
+      const next = applyConversationTaskTitle(current, updated);
+      conversationSidebarRef.current = next;
+      return next;
+    });
+    return updated;
+  }
+
+  function renameTaskFromConversation(projectId: string, taskId: string, taskUuid: string | null | undefined, title: string) {
+    setError(null);
+    void renameTask(projectId, taskId, taskUuid, title).catch(err => setError(displayAppError(t, err)));
+  }
+
+  async function deleteTask(projectId: string, taskId: string, taskUuid: string) {
+    if (!await fileContentStore.flushAll(projectId)) throw new Error(t('common.windowCloseSaveFailedTitle'));
+    cancelConversationSidebarReveal();
+    const deletionTarget = { projectId, taskId, taskUuid };
+    invalidateConversationSidebarLoad(`workspace:${projectId}`);
+    invalidateConversationSidebarLoad(`runs:${projectId}:${taskUuid ?? taskId}`);
+    invalidateConversationSidebarLoad('pinned');
+    invalidateConversationSidebarLoad('recent');
+    invalidateConversationSidebarLoad('bootstrap');
+    if (conversationPageTargetsTask(conversationPageRef.current, deletionTarget)) {
+      conversationNavigationRequestRef.current += 1;
+    }
+    setError(null);
+    return deleteConversationTask(projectId, taskId, taskUuid)
+      .then((sidebarBootstrap) => {
+        // The local task number can already belong to a replacement when this reply arrives.
+        const key = conversationUnreadSuppressionKey(projectId, taskId);
+        if (conversationUnreadSuppressionsRef.current.get(key)?.taskUuid === taskUuid) {
+          conversationUnreadSuppressionsRef.current.delete(key);
+        }
+        conversationWorkspaceStore.deleteConversation(projectId, taskId, taskUuid);
+        if (taskUuid) {
+          conversationRunCache.deleteTask({ projectId, taskId, taskUuid });
+        }
+        setConversationSidebar((current) => {
+          const next = removeConversationSidebarTask(current, projectId, taskId, taskUuid);
+          conversationSidebarRef.current = next;
+          return next;
+        });
+        applyConversationSidebarBootstrap(sidebarBootstrap);
+        if (conversationPageTargetsTask(conversationPageRef.current, deletionTarget)) {
+          conversationNavigationRequestRef.current += 1;
+          conversationRunRef.current = null;
+          conversationSelectedSessionKeyRef.current = null;
+          conversationSessionFollowRef.current = {
+            runKey: null,
+            mode: 'auto',
+            selectedSessionKey: null,
+            version: conversationSessionFollowRef.current.version + 1,
+          };
+          setConversationRun(null);
+          const homePage: ConversationPage = { kind: 'conversation-home' };
+          conversationPageRef.current = homePage;
+          setConversationPage(homePage);
+          pushRoute(primaryModule, taskPage, homePage);
+        }
+      })
+      .catch((err) => {
+        const currentPage = conversationPageRef.current;
+        if (conversationPageTargetsTask(currentPage, deletionTarget)) {
+          setConversationPage({ ...currentPage });
+        }
+        throw new Error(displayAppError(t, err));
+      });
+  }
+
   const content = uiMode === 'conversation'
     ? renderConversationContent()
     : shouldRenderWorkspacePicker(uiMode, workspacePickerOpen)
@@ -2800,11 +2949,7 @@ export function App() {
     },
     onConversationSearch: () => setConversationSearchOpen(true),
     onConversationRetrySidebar: () => { void loadConversationSidebarBootstrap().catch(() => {}); },
-    onConversationRequestWorkspaceTasks: (projectId, cursor) => {
-      // The failure state itself is already contained in the sidebar page
-      // status, and manual sidebar buttons swallow the rejection.
-      return loadConversationWorkspaceTasks(projectId, cursor);
-    },
+    onConversationRequestWorkspaceTasks: loadConversationWorkspaceTasks,
     onConversationRequestPinnedTasks: (cursor) => {
       void loadConversationPinnedTasks(cursor).catch(() => undefined);
     },
@@ -2835,62 +2980,8 @@ export function App() {
       void loadConversationRunHistory(task, cursor).catch(() => {});
     },
     onConversationPauseRun: onConversationPauseRun,
-    onConversationRenameTask: (projectId, taskId, title) => {
-      setError(null);
-      updateTaskMetadata(projectId, taskId, title)
-        .then(applyConversationTask)
-        .catch((err) => setError(displayAppError(t, err)));
-    },
-    onConversationDeleteTask: (projectId, taskId, taskUuid) => {
-      cancelConversationSidebarReveal();
-      conversationUnreadSuppressionsRef.current.delete(conversationUnreadSuppressionKey(projectId, taskId));
-      const deletionTarget = { projectId, taskId, taskUuid };
-      invalidateConversationSidebarLoad(`workspace:${projectId}`);
-      invalidateConversationSidebarLoad(`runs:${projectId}:${taskUuid ?? taskId}`);
-      invalidateConversationSidebarLoad('pinned');
-      invalidateConversationSidebarLoad('recent');
-      invalidateConversationSidebarLoad('bootstrap');
-      if (conversationPageTargetsTask(conversationPageRef.current, deletionTarget)) {
-        conversationNavigationRequestRef.current += 1;
-      }
-      setError(null);
-      deleteConversationTask(projectId, taskId)
-        .then((sidebarBootstrap) => {
-          conversationWorkspaceStore.deleteConversation(projectId, taskId);
-          if (taskUuid) {
-            conversationRunCache.deleteTask({ projectId, taskId, taskUuid });
-          }
-          setConversationSidebar((current) => {
-            const next = removeConversationSidebarTask(current, projectId, taskId);
-            conversationSidebarRef.current = next;
-            return next;
-          });
-          applyConversationSidebarBootstrap(sidebarBootstrap);
-          if (conversationPageTargetsTask(conversationPageRef.current, deletionTarget)) {
-            conversationNavigationRequestRef.current += 1;
-            conversationRunRef.current = null;
-            conversationSelectedSessionKeyRef.current = null;
-            conversationSessionFollowRef.current = {
-              runKey: null,
-              mode: 'auto',
-              selectedSessionKey: null,
-              version: conversationSessionFollowRef.current.version + 1,
-            };
-            setConversationRun(null);
-            const homePage: ConversationPage = { kind: 'conversation-home' };
-            conversationPageRef.current = homePage;
-            setConversationPage(homePage);
-            pushRoute(primaryModule, taskPage, homePage);
-          }
-        })
-        .catch((err) => {
-          const currentPage = conversationPageRef.current;
-          if (conversationPageTargetsTask(currentPage, deletionTarget)) {
-            setConversationPage({ ...currentPage });
-          }
-          setError(displayAppError(t, err));
-        });
-    },
+    onConversationRenameTask: renameTaskFromConversation,
+    onConversationDeleteTask: deleteTask,
     onConversationSetResident: handleConversationSetResident,
     onConversationMarkUnread: handleConversationMarkUnread,
     onConversationPinTask: (projectId, taskId) => {
@@ -3056,10 +3147,9 @@ export function App() {
         onOpenChange={setConversationSearchOpen}
         onSelectResult={(result) => {
           const page = conversationPageForSearchResult(result);
-          if (page) {
-            onSelectConversation(page);
-            if (page.kind === 'conversation-run') void revealConversationSidebarTask(page);
-          }
+          if (page) onSelectConversation(page);
+          else if (uiMode !== 'conversation') onSelectConversation({ kind: 'conversation-home' });
+          void revealConversationSidebarTask({ projectId: result.projectId, taskId: result.taskId, taskUuid: result.taskUuid }, !page);
         }}
       />
     </Shell>
@@ -3068,6 +3158,108 @@ export function App() {
     </AvatarPreferencesProvider>
     </WorkflowGraphDirectionProvider>
   );
+
+  async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
+    const nextMode: ConversationRunModeVm = input.runMode === 'direct'
+      ? {
+        mode: 'direct',
+        directConfig: input.directConfig ?? conversationRunMode.directConfig,
+        directPreferences: input.directConfig
+          ? {
+            ...conversationRunMode.directPreferences,
+            [input.directConfig.agentType]: input.directConfig,
+          }
+          : conversationRunMode.directPreferences,
+      }
+      : input.runMode === 'auto'
+        ? { mode: 'auto', autoConfig: input.autoConfig ?? conversationRunMode.autoConfig }
+        : {
+          mode: 'workflow',
+          workflowTemplateId: input.workflowTemplateId ?? conversationRunMode.workflowTemplateId,
+          optionalEntryPreferences: conversationRunMode.optionalEntryPreferences,
+        };
+    setBusy(true);
+    if (!assetEntry) void updateConversationRunMode(nextMode, input.projectId);
+    try {
+      const validation = await validateConversationCreate(input);
+      if (!validation.valid) {
+        setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems));
+        return validation.missingItems.map((m) => t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
+      }
+      // draft 带远程绑定 = 远程任务「点击执行」后的发送：复用本地建会话链 + 叠加远程来源簿记；
+      // 否则普通本地新建会话。二者返回同一 ConversationCreateResultVm（task+run），后续导航/侧栏刷新完全复用。
+      setWorkflowRepairTarget(null);
+      const { task, run } = remote
+        ? await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId)
+        : await createConversationRun(input);
+      applyConversationTask(task);
+      const conversationScope = createConversationWorkspaceScope({
+        projectId: run.projectId,
+        taskId: run.taskId,
+        taskUuid: run.taskUuid,
+        runId: run.runId,
+      });
+      if (!assetEntry) conversationWorkspaceStore.promoteDraft(
+        createDraftConversationWorkspaceScope(input.projectId),
+        conversationScope,
+      );
+      for (const attachment of sentAttachments ?? []) {
+        conversationWorkspaceStore.aliasDraftAttachmentPreview(
+          conversationScope.key,
+          attachment.id,
+          sentAttachmentPreviewAliasKey({
+            assetKind: 'input-attachment',
+            locator: {
+              projectId: run.projectId,
+              taskId: run.taskId,
+              taskUuid: run.taskUuid,
+              runId: run.runId,
+              roundId: '',
+              nodeId: '',
+              attemptId: '',
+              branchId: '',
+            },
+            name: attachment.name,
+          }),
+        );
+      }
+      rememberConversationWorkspace(run.projectId);
+      updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
+      applyConversationRunSnapshot(run, 'create');
+      if (!assetEntry) resetConversationComposerDraft(composerDraftRef.current);
+      setConversationPage({
+        kind: 'conversation-run',
+        projectId: run.projectId,
+        taskId: run.taskId,
+        taskUuid: run.taskUuid,
+        runId: run.runId,
+      });
+      pushRoute('task-orchestration', taskListPage, {
+        kind: 'conversation-run',
+        projectId: run.projectId,
+        taskId: run.taskId,
+        taskUuid: run.taskUuid,
+        runId: run.runId,
+      });
+      return null;
+    } catch (err) {
+      const gitRequirementDetailsValue = gitRequirementDetails(err);
+      if (gitRequirementDetailsValue) {
+        setGitRequirement({
+          ...gitRequirementDetailsValue,
+          runKind: input.workLocation === 'worktree'
+            ? 'worktree'
+            : input.runMode === 'auto' ? 'auto' : 'workflow',
+          projectId: input.projectId,
+        });
+        return displayAppError(t, err);
+      }
+      return displayAppError(t, err);
+    } finally {
+      setBusy(false);
+    }
+
+  }
 
   function renderConversationContent() {
     const conversationPage = presentedConversationPage;
@@ -3087,11 +3279,21 @@ export function App() {
         />
       );
     }
+    if (conversationPage.kind === 'forge-history') {
+      return <ForgeHistoryPage
+        workspaces={conversationSidebar.workspaces}
+        onOpen={row => {
+          if (row.taskUuid && row.latestRun) onSelectConversation({ kind: 'conversation-run', projectId: row.projectId, taskId: row.taskId, taskUuid: row.taskUuid, runId: row.latestRun.runId });
+        }}
+        onRename={(row, title) => renameTask(row.projectId, row.taskId, row.taskUuid, title)}
+        onDelete={row => row.taskUuid ? deleteTask(row.projectId, row.taskId, row.taskUuid) : Promise.reject({ code: 'conversation.task-not-found', params: { taskId: row.taskId } })}
+      />;
+    }
     if (conversationPage.kind === 'agents') {
       return <AgentManagementPage vm={agentRegistry} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />;
     }
     if (conversationPage.kind === 'contexts') {
-      return <ContextManagementPage agentRegistry={agentRegistry} onAgentRegistryChange={setAgentRegistry} />;
+      return <ContextManagementPage agentRegistry={agentRegistry} onAgentRegistryChange={setAgentRegistry} onForgeItems={handleForgeItems} />;
     }
     if (conversationPage.kind === 'settings') {
       return (
@@ -3146,106 +3348,7 @@ export function App() {
           workLocation={conversationWorkLocation}
           onRunModeChange={updateConversationRunMode}
           onLoadProfiles={loadProfiles}
-          onSubmit={async (input, remote, sentAttachments) => {
-            const nextMode: ConversationRunModeVm = input.runMode === 'direct'
-              ? {
-                mode: 'direct',
-                directConfig: input.directConfig ?? conversationRunMode.directConfig,
-                directPreferences: input.directConfig
-                  ? {
-                    ...conversationRunMode.directPreferences,
-                    [input.directConfig.agentType]: input.directConfig,
-                  }
-                  : conversationRunMode.directPreferences,
-              }
-              : input.runMode === 'auto'
-                ? { mode: 'auto', autoConfig: input.autoConfig ?? conversationRunMode.autoConfig }
-                : {
-                  mode: 'workflow',
-                  workflowTemplateId: input.workflowTemplateId ?? conversationRunMode.workflowTemplateId,
-                  optionalEntryPreferences: conversationRunMode.optionalEntryPreferences,
-                };
-            setBusy(true);
-            void updateConversationRunMode(nextMode, input.projectId);
-            try {
-              const validation = await validateConversationCreate(input);
-              if (!validation.valid) {
-                setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems));
-                return validation.missingItems.map((m) => t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
-              }
-              // draft 带远程绑定 = 远程任务「点击执行」后的发送：复用本地建会话链 + 叠加远程来源簿记；
-              // 否则普通本地新建会话。二者返回同一 ConversationCreateResultVm（task+run），后续导航/侧栏刷新完全复用。
-              setWorkflowRepairTarget(null);
-              const { task, run } = remote
-                ? await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId)
-                : await createConversationRun(input);
-              applyConversationTask(task);
-              const conversationScope = createConversationWorkspaceScope({
-                projectId: run.projectId,
-                taskId: run.taskId,
-                taskUuid: run.taskUuid,
-                runId: run.runId,
-              });
-              conversationWorkspaceStore.promoteDraft(
-                createDraftConversationWorkspaceScope(input.projectId),
-                conversationScope,
-              );
-              for (const attachment of sentAttachments ?? []) {
-                conversationWorkspaceStore.aliasDraftAttachmentPreview(
-                  conversationScope.key,
-                  attachment.id,
-                  sentAttachmentPreviewAliasKey({
-                    assetKind: 'input-attachment',
-                    locator: {
-                      projectId: run.projectId,
-                      taskId: run.taskId,
-                      taskUuid: run.taskUuid,
-                      runId: run.runId,
-                      roundId: '',
-                      nodeId: '',
-                      attemptId: '',
-                      branchId: '',
-                    },
-                    name: attachment.name,
-                  }),
-                );
-              }
-              rememberConversationWorkspace(run.projectId);
-              updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
-              applyConversationRunSnapshot(run, 'create');
-              resetConversationComposerDraft(composerDraftRef.current);
-              setConversationPage({
-                kind: 'conversation-run',
-                projectId: run.projectId,
-                taskId: run.taskId,
-                taskUuid: run.taskUuid,
-                runId: run.runId,
-              });
-              pushRoute('task-orchestration', taskListPage, {
-                kind: 'conversation-run',
-                projectId: run.projectId,
-                taskId: run.taskId,
-                taskUuid: run.taskUuid,
-                runId: run.runId,
-              });
-              return null;
-            } catch (err) {
-              const gitRequirementDetailsValue = gitRequirementDetails(err);
-              if (gitRequirementDetailsValue) {
-                setGitRequirement({
-                  ...gitRequirementDetailsValue,
-                  runKind: input.workLocation === 'worktree'
-                    ? 'worktree'
-                    : input.runMode === 'auto' ? 'auto' : 'workflow',
-                  projectId: input.projectId,
-                });
-                return displayAppError(t, err);
-              }
-              return displayAppError(t, err);
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onSubmit={submitConversationInput}
           onCreateScheduledTask={async (input) => {
             await createScheduledTask(input);
           }}
@@ -3255,7 +3358,7 @@ export function App() {
             scheduledTaskCreatedNotice.dismiss();
             onSelectConversation({ kind: 'scheduled-tasks' });
           }}
-          onOpenRunModeSettings={() => setConversationPage({ kind: 'run-mode-management' })}
+          onOpenRunModeSettings={(initialTab) => setConversationPage({ kind: 'run-mode-management', initialTab })}
           onWorkflowRepairTargetChange={setWorkflowRepairTarget}
           onScheduledModeExit={conversationPage.kind === 'scheduled-task-create'
             ? () => onSelectConversation({ kind: 'conversation-home' })
@@ -3309,31 +3412,17 @@ export function App() {
       return <ScheduledTaskDetailPage projectId={conversationPage.projectId} scheduledTaskId={conversationPage.scheduledTaskId} taskId={conversationPage.taskId} runId={conversationPage.runId} occurrenceId={conversationPage.occurrenceId} onBack={() => onSelectConversation({ kind: 'scheduled-tasks' })} onOpenOccurrence={onSelectConversation} />;
     }
     if (conversationPage.kind === 'run-mode-management') {
-      return (
-        <RunModeManagementPage
-          projectId={defaultProjectId}
-          workspaceName={defaultWorkspaceName}
-          workspaces={conversationSidebar.workspaces}
-          runMode={conversationRunMode}
-          agentRegistry={agentRegistry}
-          workflowTemplates={conversationWorkflowTemplates}
-          repairTarget={workflowRepairTarget}
-          onProjectChange={(projectId) => {
-            selectDraftConversationWorkspace(projectId);
-            void loadConversationRunMode(projectId);
-          }}
-          onSave={(mode) => updateConversationRunMode(mode, defaultProjectId)}
+      if (conversationPage.projectId && conversationPage.taskId && conversationPage.runId) return (
+        <RunModeManagementPage initialTab="auto" agentRegistry={agentRegistry} workflowTemplates={conversationWorkflowTemplates}
           onWorkflowTemplatesChange={setConversationWorkflowTemplates}
-          runContext={conversationPage.projectId && conversationPage.taskId && conversationPage.runId ? {
-            projectId: conversationPage.projectId,
-            taskId: conversationPage.taskId,
-            taskUuid: conversationPage.taskUuid || conversationPage.taskId,
-            runId: conversationPage.runId,
-          } : null}
-          onExecutionPlanSaved={() => {
-            if (conversationPage.projectId) void loadConversationRunMode(conversationPage.projectId);
-          }}
-        />
+          runContext={{ projectId: conversationPage.projectId, taskId: conversationPage.taskId, taskUuid: conversationPage.taskUuid || conversationPage.taskId, runId: conversationPage.runId }} />
+      );
+      return (
+        <ProjectRunModeManagement homeProjectId={defaultProjectId} workspaces={conversationSidebar.workspaces}
+          initialTab={conversationPage.initialTab} load={loadConversationRunMode}
+          save={(patch, id) => updateConversationRunMode(patch, id, true)} agentRegistry={agentRegistry}
+          workflowTemplates={conversationWorkflowTemplates} repairTarget={workflowRepairTarget} openTemplateId={conversationPage.templateId}
+          onWorkflowTemplatesChange={setConversationWorkflowTemplates} forge={handleForgeTemplate} />
       );
     }
     if (conversationPage.kind === 'remote-tasks') {
@@ -3358,11 +3447,7 @@ export function App() {
           <BrandLoadingState label={t('conversation.runtime.loadingSession')} />
         );
       }
-      const sidebarTask = findConversationTask(
-        conversationSidebar,
-        conversationPage.projectId,
-        conversationPage.taskId,
-      );
+      const sidebarTask = presentedTaskHeader;
       const taskTitle = sidebarTask?.title ?? conversationPage.taskId;
       const runWorkspaceName = conversationSidebar.workspaces.find(
         (workspace) => workspace.projectId === conversationRun.projectId,
@@ -3415,6 +3500,49 @@ export function App() {
               .catch((err) => setError(displayAppError(t, err)));
           }}
           onEditWorkflow={() => {}}
+          onForgeWorkflow={async (sourceSession) => {
+            const sourceRun = conversationRun;
+            const navigation = conversationNavigationRequestRef.current;
+            if (!sourceRun || !composerDraftRef.current || forgeSourcePendingNavigation.current === navigation) return;
+            if (composerDraftRef.current.occupied) {
+              setError(t('acp.promptQueue.editDraftOccupied'));
+              return;
+            }
+            const sourcePath = window.location.pathname;
+            const stillAtSource = () => window.location.pathname === sourcePath && shouldCommitConversationNavigation(
+              navigation, conversationNavigationRequestRef.current, conversationPageRef.current, sourceRun,
+            );
+            forgeSourcePendingNavigation.current = navigation;
+            try {
+              const digest = await forgeSourceDigest(sourceRun.projectId, sourceRun.taskId, sourceSession);
+              if (!stillAtSource() || !composerDraftRef.current) return;
+              if (composerDraftRef.current.occupied) {
+                setError(t('acp.promptQueue.editDraftOccupied'));
+                return;
+              }
+              selectDraftConversationWorkspace(sourceRun.projectId);
+              composerDraftRef.current.prefillForge(
+                `${t('forge.prefill.intro')}\n\n${digest.markdown || digest.title}`,
+                {
+                  sourceTaskId: sourceRun.taskId,
+                  // 截断点随绑定一起走：隐藏材料与用户看到的预填摘要范围一致。
+                  sourceSession,
+                  sourceProjectId: sourceRun.projectId,
+                  title: digest.title || taskTitle,
+                },
+              );
+              onSelectConversation({ kind: 'conversation-home' });
+            } catch (err) {
+              if (stillAtSource()) setError(displayAppError(t, err));
+            } finally {
+              if (forgeSourcePendingNavigation.current === navigation) forgeSourcePendingNavigation.current = null;
+            }
+          }}
+          onViewForgeWorkflow={(templateId) => onSelectConversation({ kind: 'run-mode-management', templateId })}
+          onForgeTrialSessionStarted={(locator) => {
+            rememberConversationWorkspace(locator.projectId);
+            onSelectConversation({ kind: 'conversation-run', ...locator });
+          }}
           workflowTemplates={conversationWorkflowTemplates}
           onWorkflowTemplatesChange={setConversationWorkflowTemplates}
           onNodeRetry={handleConversationNodeRetry}
@@ -3465,12 +3593,7 @@ export function App() {
             });
           }}
           onAutoFollowChange={handleConversationAutoFollowChange}
-          onTitleChange={(title) => {
-            setError(null);
-            updateTaskMetadata(conversationPage.projectId, conversationPage.taskId, title)
-              .then(applyConversationTask)
-              .catch((err) => setError(displayAppError(t, err)));
-          }}
+          onTitleChange={(title) => renameTaskFromConversation(conversationPage.projectId, conversationPage.taskId, conversationRun.taskUuid, title)}
         />
       );
     }
@@ -3496,7 +3619,7 @@ export function App() {
           scheduledTaskCreatedNotice.dismiss();
           onSelectConversation({ kind: 'scheduled-tasks' });
         }}
-        onOpenRunModeSettings={() => setConversationPage({ kind: 'run-mode-management' })}
+        onOpenRunModeSettings={(initialTab) => setConversationPage({ kind: 'run-mode-management', initialTab })}
         onWorkspaceChange={(projectId) => {
           selectDraftConversationWorkspace(projectId);
           void loadConversationRunMode(projectId);
@@ -3538,7 +3661,7 @@ export function App() {
             roundId,
           })}
           onRefresh={() => void refresh('manual')}
-          onStartRun={(taskId) => runAction(() => startRun(taskId))}
+          onStartRun={(taskId) => runAction(() => startRun(undefined, taskId))}
           onStopRun={onStopRun}
           onSaveWorkflow={onSaveTaskWorkflow}
           onOpenProfileManagement={openProfileManagement}

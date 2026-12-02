@@ -110,7 +110,7 @@ describe('Direct mark-unread context menu', () => {
         'conversation.sidebar.markUnread',
       ]);
       await act(async () => items[1]!.click());
-      expect(onMarkUnread).toHaveBeenCalledWith('workspace-a', 'direct-task');
+      expect(onMarkUnread).toHaveBeenCalledWith('workspace-a', 'direct-task', 'uuid-direct');
       expect(onSetResident).not.toHaveBeenCalled();
     } finally {
       await act(async () => root.unmount());

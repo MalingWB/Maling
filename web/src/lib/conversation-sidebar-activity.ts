@@ -23,7 +23,8 @@ export function conversationSidebarRunStateRefreshTarget(
   if (!event.taskUuid) return null;
   const task = findConversationTask(sidebar, event.projectId, event.taskId);
   if (!task) {
-    const pageStatus = sidebar.workspaceTaskPages?.[event.projectId]?.status;
+    const page = sidebar.workspaceTaskPages?.[event.projectId];
+    const pageStatus = page?.status;
     const workspaceLoaded = pageStatus != null && pageStatus !== 'not-loaded';
     return event.projectId === activeProjectId || workspaceLoaded
       ? { kind: 'workspace-tasks', projectId: event.projectId }
@@ -59,6 +60,12 @@ export function conversationTaskActivityFromLifecycle(
         : lifecycle.runtime.phase ?? lifecycle.composer.processingKind,
     stopping: lifecycle.acp.stopping,
   };
+}
+
+/** A prompt turn of this session is still running (sent, not settled yet). Retained background work does not count. */
+export function conversationTurnInFlight(lifecycle: ConversationAttemptLifecycleVm | null | undefined): boolean {
+  if (!lifecycle) return false;
+  return lifecycle.acp.liveTurnActivity !== 'idle' || lifecycle.acp.stopping || lifecycle.runtime.active;
 }
 
 /** A task is active while its prompt turn runs or its retained background is busy. */
@@ -242,8 +249,10 @@ function applyConversationSidebarTaskTerminalResult(
   taskId: string,
   update: (current: ConversationTerminalResultVm | null) => ConversationTerminalResultVm | null,
   taskActivityAt?: string | null,
+  taskUuid?: string | null,
 ): ConversationSidebarVm {
   return projectConversationSidebarTask(sidebar, projectId, taskId, taskActivityAt, (task) => {
+    if (taskUuid && task.taskUuid !== taskUuid) return task;
     const current = task.unreadTerminalResult ?? null;
     const next = update(current);
     return sameTerminalResult(current, next) ? task : { ...task, unreadTerminalResult: next };
@@ -269,12 +278,15 @@ export function applyConversationSidebarTaskUnread(
   projectId: string,
   taskId: string,
   unreadTerminalResult: ConversationTerminalResultVm,
+  taskUuid?: string | null,
 ): ConversationSidebarVm {
   return applyConversationSidebarTaskTerminalResult(
     sidebar,
     projectId,
     taskId,
     () => unreadTerminalResult,
+    undefined,
+    taskUuid,
   );
 }
 
@@ -284,11 +296,12 @@ export function applyConversationSidebarTerminalResultAcknowledgement(
   taskId: string,
   requestedEventId: string,
   unreadTerminalResult: ConversationTerminalResultVm | null | undefined,
+  taskUuid?: string | null,
 ): ConversationSidebarVm {
   return applyConversationSidebarTaskTerminalResult(sidebar, projectId, taskId, (current) => {
     if (current?.eventId !== requestedEventId) return current;
     return unreadTerminalResult ?? null;
-  });
+  }, undefined, taskUuid);
 }
 
 export function applyConversationSidebarRunLifecycle(

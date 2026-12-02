@@ -1,3 +1,4 @@
+pub mod claude_plugin;
 pub mod symlink;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -43,6 +44,38 @@ pub struct SkillContent {
     pub meta: SkillMeta,
     pub description_source: String,
     pub body: String,
+}
+
+/// Only the fields consumed by Forge; not an editable Skill document.
+pub(crate) struct ListedSkillMaterial {
+    pub name: String,
+    pub description: String,
+    pub agent_source: String,
+    pub body: String,
+}
+
+impl ListedSkillMaterial {
+    fn read(
+        path: &Utf8Path,
+        default_name: &str,
+        agent_source: &str,
+        body_char_limit: usize,
+    ) -> Result<Self> {
+        let mut reader = std::io::BufReader::with_capacity(1024, fs::File::open(path)?);
+        let mut fields = crate::frontmatter::read_material_header(&mut reader)?.unwrap_or_default();
+        Ok(Self {
+            name: fields
+                .remove("name")
+                .map_or_else(|| default_name.to_owned(), |name| name.trim().to_owned()),
+            description: fields
+                .remove("description")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            agent_source: agent_source.to_owned(),
+            body: crate::frontmatter::read_material_body(reader, body_char_limit)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,92 +190,135 @@ impl SkillManager {
     }
 
     pub fn list(&self) -> Result<SkillListResult> {
-        let mut global = scan_skills_dir(
-            &GoldBandPaths::global_skills_dir(),
-            SkillSource::Global,
-            ".gold-band",
-        );
-        let mut project = scan_skills_dir(
-            &self.paths.project_skills_dir(),
-            SkillSource::Project,
-            ".gold-band",
-        );
+        Ok(SkillListResult {
+            global: Self::list_global(&self.agents_config),
+            project: self.list_by_workspace(self.paths.repo_root.as_str())?,
+        })
+    }
 
-        let agent_dirs = configured_agent_skill_read_dirs(&self.agents_config);
-        debug!(
-            agents_count = self.agents_config.len(),
-            found_agent_dirs = agent_dirs.len(),
-            "scanning global agent skills dirs"
-        );
-        for agent_dir in &agent_dirs {
-            let agent_skills = scan_skills_dir(
-                &agent_dir.skills_dir,
-                SkillSource::Global,
-                agent_dir.dir_name.as_str(),
-            );
-            debug!(
-                agent_source = agent_dir.dir_name.as_str(),
-                found = agent_skills.len(),
-                "scanned global agent skills dir"
-            );
-            global.extend(agent_skills);
-        }
-
-        let project_agent_dirs = configured_agent_skill_read_dirs_at_root(
-            self.paths.repo_root.as_std_path(),
-            &self.agents_config,
-            SkillSource::Project,
-        );
-        for agent_dir in &project_agent_dirs {
-            let agent_skills = scan_skills_dir(
-                &agent_dir.skills_dir,
-                SkillSource::Project,
-                agent_dir.dir_name.as_str(),
-            );
-            project.extend(agent_skills);
-        }
-
-        populate_synced_agent_types(&mut global, &self.agents_config, SkillSource::Global, None);
-        populate_synced_agent_types(
-            &mut project,
-            &self.agents_config,
-            SkillSource::Project,
-            Some(self.paths.repo_root.as_str()),
-        );
-
-        global.sort_by(skill_sort_key);
-        project.sort_by(skill_sort_key);
-        Ok(SkillListResult { global, project })
+    /// Only global roots; never consult the current workspace to build this projection.
+    pub fn list_global(agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>) -> Vec<SkillMeta> {
+        dirs::home_dir().map_or_else(Vec::new, |home| {
+            Self::inventory(agents, &home, SkillSource::Global)
+        })
     }
 
     pub fn list_by_workspace(&self, workspace_path: &str) -> Result<Vec<SkillMeta>> {
-        let workspace_root = Utf8PathBuf::from(workspace_path);
-        let mut skills = scan_skills_dir(
-            &Self::workspace_skills_dir(workspace_path),
-            SkillSource::Project,
-            ".gold-band",
-        );
-        let agent_dirs = configured_agent_skill_read_dirs_at_root(
-            workspace_root.as_std_path(),
+        Ok(Self::inventory(
             &self.agents_config,
+            Path::new(workspace_path),
             SkillSource::Project,
+        ))
+    }
+
+    fn inventory(
+        agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+        base: &Path,
+        source: SkillSource,
+    ) -> Vec<SkillMeta> {
+        let policies: Vec<_> = agents
+            .values()
+            .map(|cfg| cfg.skill_directory_policy())
+            .collect();
+        let names = std::iter::once(GOLD_BAND_DIR_NAME).chain(
+            policies
+                .iter()
+                .filter_map(|policy| policy.for_source(source))
+                .flat_map(|scope| scope.read_dir_names.iter().map(String::as_str)),
         );
-        for agent_dir in &agent_dirs {
-            let agent_skills = scan_skills_dir(
-                &agent_dir.skills_dir,
-                SkillSource::Project,
-                agent_dir.dir_name.as_str(),
-            );
-            skills.extend(agent_skills);
+        let mut seen = BTreeSet::new();
+        let mut skills = Vec::new();
+        for name in names {
+            let Some(root) = inventory_skill_root(base, name, source) else {
+                continue;
+            };
+            if seen.insert(root) {
+                // Keep display paths and the Forge ID projection on their original locators.
+                skills.extend(scan_skills_dir(
+                    &resolve_agent_skills_dir(base, name),
+                    source,
+                    name,
+                ));
+            }
         }
         populate_synced_agent_types(
             &mut skills,
-            &self.agents_config,
-            SkillSource::Project,
-            Some(workspace_path),
+            &resolve_skill_dirs_at_root(agents, source, base, None, false),
         );
         skills.sort_by(skill_sort_key);
-        Ok(skills)
+        skills
+    }
+
+    /// Resolve only inventory entries in the selected scope; an input ID is never a path.
+    pub(crate) fn read_listed_forge_skills(
+        &self,
+        source: SkillSource,
+        ids: &BTreeSet<&str>,
+        body_char_limit: usize,
+    ) -> BTreeMap<String, ListedSkillMaterial> {
+        let mut found = BTreeMap::new();
+        if ids.is_empty() {
+            return found;
+        }
+        let (base, mut dirs) = match source {
+            SkillSource::Project => (
+                self.paths.project_skills_dir(),
+                configured_agent_skill_read_dirs_at_root(
+                    self.paths.repo_root.as_std_path(),
+                    &self.agents_config,
+                    source,
+                ),
+            ),
+            SkillSource::Global => (
+                GoldBandPaths::global_skills_dir(),
+                configured_agent_skill_read_dirs(&self.agents_config),
+            ),
+            SkillSource::BuiltIn => return found,
+        };
+        dirs.push(AgentSkillReadDir {
+            dir_name: ".gold-band".into(),
+            skills_dir: base,
+        });
+        for dir in dirs {
+            let Ok(root) = dir.skills_dir.canonicalize_utf8() else {
+                continue;
+            };
+            if source == SkillSource::Project
+                && !self
+                    .paths
+                    .repo_root
+                    .canonicalize_utf8()
+                    .is_ok_and(|p| root.starts_with(p))
+            {
+                continue;
+            }
+            let root_key = crate::storage::normalize_workspace_path(&root);
+            let Ok(entries) = root.read_dir_utf8() else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                    continue;
+                }
+                let path = entry.path();
+                let id = skill_id_in_root(&root_key, entry.file_name());
+                if !ids.contains(id.as_str()) {
+                    continue;
+                }
+                let Some(file) = listed_skill_document(&root, path) else {
+                    continue;
+                };
+                if let Ok(content) = ListedSkillMaterial::read(
+                    &file,
+                    entry.file_name(),
+                    &dir.dir_name,
+                    body_char_limit,
+                ) {
+                    found.insert(id, content);
+                }
+            }
+        }
+        found
     }
 
     pub fn read(&self, name: &str, source: SkillSource) -> Result<SkillContent> {
@@ -1007,19 +1083,62 @@ fn skills_dir_for_source(source: SkillSource, paths: &GoldBandPaths) -> Result<U
     }
 }
 
+/// Stable selector for the exact listed instance, independent of the frontmatter name.
+pub fn forge_skill_asset_id(dir: &Utf8Path) -> String {
+    let root = dir
+        .parent()
+        .map(crate::storage::normalize_workspace_path)
+        .unwrap_or_default();
+    skill_id_in_root(&root, dir.file_name().unwrap_or_default())
+}
+
+fn skill_id_in_root(root: &str, name: &str) -> String {
+    let name = if cfg!(windows) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    };
+    blake3::hash(format!("skill\0{root}\0{name}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn listed_skill_document(root: &Utf8Path, dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    let dir = dir.canonicalize_utf8().ok()?;
+    let file = dir.join(SKILL_FILE_NAME).canonicalize_utf8().ok()?;
+    (dir.parent() == Some(root) && file.parent() == Some(dir.as_path()) && file.is_file())
+        .then_some(file)
+}
+
 pub(crate) fn scan_skills_dir(
     dir: &Utf8PathBuf,
     source: SkillSource,
     agent_source: &str,
 ) -> Vec<SkillMeta> {
     let mut skills = Vec::new();
-    visit_skills_dir(
-        dir,
-        source,
-        agent_source,
-        || false,
-        |meta| skills.push(meta),
-    );
+    let code_mode = source == SkillSource::Project && agent_source == ".codebuddy";
+    let Ok(entries) = dir.read_dir_utf8() else {
+        return skills;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) || path.as_std_path().read_link().is_ok()
+        {
+            continue;
+        }
+        let file = path.join(SKILL_FILE_NAME);
+        if let Ok(mut meta) = read_inventory_meta(
+            file.as_std_path(),
+            entry.file_name(),
+            source,
+            path.as_str(),
+            agent_source,
+            code_mode,
+        ) {
+            meta.work_buddy_code_mode_readable = code_mode;
+            skills.push(meta);
+        }
+    }
     skills.sort_by(skill_sort_key);
     skills
 }
@@ -1092,6 +1211,7 @@ pub fn parse_skill_md_public(
                 source,
                 directory_path: dir_path.to_string(),
                 agent_source: agent_source.to_string(),
+                work_buddy_code_mode_readable: false,
                 load_warnings: vec![],
                 synced_agent_types: Vec::new(),
             },
@@ -1107,36 +1227,100 @@ fn parse_skill_md(
     dir_path: &str,
     agent_source: &str,
 ) -> Result<(SkillMeta, String)> {
-    let mut load_warnings = Vec::new();
     let document = parse_optional_frontmatter_document(raw)?;
-
-    let mut parsed_name = default_name.to_string();
-    let mut description = String::new();
-
-    if let Some(value) = document.fields.get("name") {
-        parsed_name = value.trim().to_string();
-    }
-    if let Some(value) = document.fields.get("description") {
-        description = value.trim().to_string();
-        if description.len() > MAX_SKILL_DESCRIPTION_LEN {
-            load_warnings.push(format!(
-                "description exceeds {MAX_SKILL_DESCRIPTION_LEN} bytes"
-            ));
-        }
-    }
-
     Ok((
-        SkillMeta {
-            name: parsed_name,
-            description,
+        skill_meta(
+            &document.fields,
+            default_name,
             source,
-            directory_path: dir_path.to_string(),
-            agent_source: agent_source.to_string(),
-            load_warnings,
-            synced_agent_types: Vec::new(),
-        },
-        document.body.trim_start().to_string(),
+            dir_path,
+            agent_source,
+        ),
+        document.body.trim_start().to_owned(),
     ))
+}
+
+/// The catalog never decodes Skill bodies or follows a linked SKILL.md. Code Mode keeps
+/// its separate whole-file eligibility check using stat alone.
+pub(crate) fn read_inventory_meta(
+    file: &Path,
+    default_name: &str,
+    source: SkillSource,
+    dir_path: &str,
+    agent_source: &str,
+    code_mode: bool,
+) -> Result<SkillMeta> {
+    let metadata = file.symlink_metadata()?;
+    anyhow::ensure!(
+        metadata.is_file() && (!code_mode || metadata.len() <= SKILL_BUNDLE_MAX_FILE_BYTES),
+        "invalid inventory document"
+    );
+    let fields = crate::frontmatter::read_inventory_header(fs::File::open(file)?)?;
+    Ok(skill_meta(
+        &fields,
+        default_name,
+        source,
+        dir_path,
+        agent_source,
+    ))
+}
+
+fn skill_meta(
+    fields: &BTreeMap<String, String>,
+    default_name: &str,
+    source: SkillSource,
+    dir_path: &str,
+    agent_source: &str,
+) -> SkillMeta {
+    let description = fields.get("description").map_or("", |v| v.trim());
+    let mut load_warnings = Vec::new();
+    if description.len() > MAX_SKILL_DESCRIPTION_LEN {
+        load_warnings.push(format!(
+            "description exceeds {MAX_SKILL_DESCRIPTION_LEN} bytes"
+        ));
+    }
+    SkillMeta {
+        name: fields
+            .get("name")
+            .map_or(default_name, |v| v.trim())
+            .to_owned(),
+        description: description.to_owned(),
+        source,
+        directory_path: dir_path.to_owned(),
+        agent_source: agent_source.to_owned(),
+        work_buddy_code_mode_readable: false,
+        load_warnings,
+        synced_agent_types: Vec::new(),
+    }
+}
+
+/// A relative policy names a real skills root under its scope; aliases and traversal do not
+/// authorize another root. Absolute global agent directories may live outside home; project
+/// roots must stay inside the workspace. A skills-root link isn't itself a directory grant.
+pub(crate) fn inventory_skill_root(
+    base: &Path,
+    agent_dir: &str,
+    source: SkillSource,
+) -> Option<PathBuf> {
+    let configured = Path::new(agent_dir);
+    let base = base.canonicalize().ok()?;
+    let expected = if configured.is_absolute() {
+        let agent = configured.canonicalize().ok()?;
+        if source == SkillSource::Project && !agent.starts_with(&base) {
+            return None;
+        }
+        agent.join(SKILLS_DIR_NAME)
+    } else {
+        if !configured
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        base.join(configured).join(SKILLS_DIR_NAME)
+    };
+    let actual = expected.canonicalize().ok()?;
+    (actual == expected && actual.is_dir()).then_some(actual)
 }
 
 fn skill_description_source(raw: &str) -> Option<String> {
@@ -1352,13 +1536,7 @@ fn merge_skill_edit_content(
     Ok(requested_content.to_string())
 }
 
-fn populate_synced_agent_types(
-    skills: &mut [SkillMeta],
-    agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
-    source: SkillSource,
-    workspace_path: Option<&str>,
-) {
-    let agent_dirs = resolve_skill_dirs(agents, source, workspace_path, None, false);
+fn populate_synced_agent_types(skills: &mut [SkillMeta], agent_dirs: &[AgentSkillDir]) {
     if agent_dirs.is_empty() {
         return;
     }
@@ -1395,6 +1573,16 @@ fn resolve_skill_dirs(
     let Some(root) = root else {
         return Vec::new();
     };
+    resolve_skill_dirs_at_root(agents, source, &root, sync_targets, include_missing)
+}
+
+fn resolve_skill_dirs_at_root(
+    agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+    source: SkillSource,
+    root: &Path,
+    sync_targets: Option<&[String]>,
+    include_missing: bool,
+) -> Vec<AgentSkillDir> {
     let mut dirs = Vec::new();
     for (agent_id, config) in agents {
         if sync_targets
@@ -1408,7 +1596,7 @@ fn resolve_skill_dirs(
             continue;
         };
         for dir_name in &scope_policy.write_dir_names {
-            let skills_dir = resolve_agent_skills_dir(&root, &dir_name);
+            let skills_dir = resolve_agent_skills_dir(root, dir_name);
             if include_missing
                 || (skills_dir.as_std_path().exists() && skills_dir.as_std_path().is_dir())
             {
@@ -1549,6 +1737,74 @@ body",
             HashMap::from([("local-key".into(), valid.to_str().unwrap().to_owned())])
         );
         assert!(owned_skill_dirs(root, || true).is_empty());
+    }
+
+    #[test]
+    fn workspace_skills_label_only_independent_codebuddy_definitions_as_code_mode_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        tmp_skill_dir(temp.path().join(".codebuddy/skills").as_path(), "probe");
+        tmp_skill_dir(temp.path().join(".gold-band/skills").as_path(), "probe");
+        let agents = BTreeMap::from([(
+            agent_id("codebuddy-code"),
+            catalog_agent_default_config("codebuddy-code").unwrap(),
+        )]);
+        let rows = SkillManager::new(GoldBandPaths::new(root.clone()), agents)
+            .list_by_workspace(root.as_str())
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(
+                row.work_buddy_code_mode_readable,
+                row.agent_source == ".codebuddy"
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_header_scopes_use_distinct_managed_primary_and_compatible_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let agents = BTreeMap::from([(
+            agent_id("pi-acp"),
+            catalog_agent_default_config("pi-acp").unwrap(),
+        )]);
+        for (base, tag) in [(home.path(), "global"), (project.path(), "project")] {
+            for (dir, label) in [
+                (".pi/agent", "global-primary"),
+                (".pi", "project-primary"),
+                (GOLD_BAND_DIR_NAME, "managed"),
+                (".agents", "shared"),
+            ] {
+                tmp_skill_dir(
+                    &base.join(dir).join(SKILLS_DIR_NAME),
+                    &format!("{tag}-{label}"),
+                );
+            }
+        }
+        for (base, scope, expected) in [
+            (
+                home.path(),
+                SkillSource::Global,
+                ["global-global-primary", "global-managed", "global-shared"],
+            ),
+            (
+                project.path(),
+                SkillSource::Project,
+                [
+                    "project-managed",
+                    "project-project-primary",
+                    "project-shared",
+                ],
+            ),
+        ] {
+            let rows = SkillManager::inventory(&agents, base, scope);
+            assert_eq!(
+                rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(rows.iter().all(|row| row.source == scope));
+        }
     }
 
     #[test]

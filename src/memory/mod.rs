@@ -442,7 +442,7 @@ pub fn bind_invocation_mcp(req: &mut crate::provider::WorkerInvocation) -> anyho
     else {
         return Ok(false);
     };
-    let paths = GoldBandPaths::new(req.adapter_workspace_dir.clone());
+    let paths = GoldBandPaths::new(req.runtime_context.project_root.clone());
     MemoryService::new(
         paths.clone(),
         &req.runtime_context.project_id,
