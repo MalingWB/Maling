@@ -220,7 +220,7 @@ pub fn resolve_cache(config: &AcpAdapterConfig, cwd: &Path) -> Result<PathBuf> {
         if arg == "--" || !arg.starts_with('-') {
             break;
         }
-        if matches!(arg.as_str(), "-y" | "--yes") {
+        if is_npx_install_only_flag(arg) {
             continue;
         }
         if ["--cache=", "--userconfig=", "--globalconfig="]
@@ -316,8 +316,12 @@ struct NpxSpec {
     version: semver::Version,
 }
 
-/// Accepts only `npx [-y|--yes]... <name>@<exact semver> [args]`: other launcher options or
-/// version ranges could make npx resolve something other than what is cached.
+/// These flags only affect preparation of a missing package.
+fn is_npx_install_only_flag(arg: &str) -> bool {
+    matches!(arg, "-y" | "--yes" | "--ignore-scripts")
+}
+
+/// Only skip npx when the flags preserve package selection and the version is exact.
 fn exact_npx_spec<'a>(command: &str, args: &'a [String]) -> Option<(NpxSpec, &'a [String])> {
     let file = Path::new(command)
         .file_name()?
@@ -326,7 +330,7 @@ fn exact_npx_spec<'a>(command: &str, args: &'a [String]) -> Option<(NpxSpec, &'a
     if !matches!(file.as_str(), "npx" | "npx.cmd" | "npx.exe") {
         return None;
     }
-    let start = args.iter().position(|a| a != "-y" && a != "--yes")?;
+    let start = args.iter().position(|arg| !is_npx_install_only_flag(arg))?;
     let raw = &args[start];
     if raw.starts_with('-') {
         return None;
@@ -501,6 +505,10 @@ mod tests {
         assert_eq!(spec.name, "@scope/fixture-acp");
         assert_eq!(spec.version, semver::Version::new(1, 2, 3));
         assert_eq!(rest, ["--acp"]);
+        let launch = args(&["-y", "--ignore-scripts", SPEC, "--acp"]);
+        let (without_scripts, rest) = exact_npx_spec("npx", &launch).unwrap();
+        assert_eq!(without_scripts, spec);
+        assert_eq!(rest, ["--acp"]);
         assert_eq!(
             exact_npx_spec("npx", &args(&["unscoped@0.1.0"]))
                 .unwrap()
@@ -514,6 +522,7 @@ mod tests {
             ("npx", &["-y", "@scope/fixture-acp@latest"]),
             ("npx", &["-y", "@scope/fixture-acp"]),
             ("npx", &["--registry", "https://example.invalid", SPEC]),
+            ("npx", &["--ignore-scripts=false", SPEC]),
             ("npx", &["-y"]),
             ("npm", &["exec", "-y", SPEC]),
             ("node", &[SPEC]),
@@ -653,7 +662,7 @@ mod tests {
         .unwrap();
         let config = AcpAdapterConfig {
             command: temp.path().join("npx.cmd").to_string_lossy().into_owned(),
-            args: args(&["-y", SPEC, "--acp"]),
+            args: args(&["-y", "--ignore-scripts", SPEC, "--acp"]),
             display_name: "fixture".into(),
             env: [(
                 "npm_config_cache".into(),

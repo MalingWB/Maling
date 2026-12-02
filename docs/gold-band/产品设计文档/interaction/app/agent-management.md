@@ -73,6 +73,7 @@ Agent Cards
 - 已配置过的 Agent ID 不可重复新增
 - Catalog 模板提供稳定 ID、名称、版本、图标、推荐命令、参数、主 Agent 目录、兼容 Agent 目录、来源 provenance 和平台约束。Catalog 是候选模板，不把 resume/load/image/MCP 等运行能力写成实例事实；能力仍来自当前 Doctor 与正式 ACP 会话
 - 内置 Agent 以稳定 Catalog ID 识别，`command/args` 不作为用户字段持久化，读取和运行时始终从当前客户端 Catalog 注入；升级客户端后既有内置实例也跟随新的启动配置和构建期版本 pin。display name、icon、env、目录、executable location 与既有能力观测继续保留，不被 Catalog 静默覆盖。自定义 Agent 的 `command/args` 继续由用户维护
+- ZCode 的只读启动模板为 `npx -y --ignore-scripts zcode-acp-server@0.84.1`。已安装桥接器时优先运行本机 `zcode-acp-server`，启动参数为空。内网可预装桥接器或提前准备该固定版本的 npx 缓存。两种入口都使用员工电脑上已配置的 ZCode CLI。
 - 新增时预填 Catalog 的推荐命令、参数和 display name；内置 Agent 的命令和参数保持只读，用户只能通过 `executablePath` 调整本机程序位置，不能借此拼接或替换参数。npx 类 Agent 使用 Catalog package，Cursor、Goose、OpenCode、Kimi 和 Amp 默认调用 PATH 中已安装的可执行文件。Pi 使用 Catalog 的 `npx -y pi-acp@<version>` 适配器，同时要求用户自行安装并配置可由 PATH 发现的 Pi coding agent
 - Gold Band 不下载、解压、托管或安装 Agent 二进制；非 npx Agent 的安装和 PATH 配置由用户负责，保存后 doctor 负责验证当前配置是否可运行
 - 自定义 Agent 复用同一编辑 Sheet；用户填写 Agent ID、icon、命令、参数、环境和 Skills 目录。Agent ID 是持久化与 workflow `provider` 引用使用的稳定唯一标识，创建后不可修改

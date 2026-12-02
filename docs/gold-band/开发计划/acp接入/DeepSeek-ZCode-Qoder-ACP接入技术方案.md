@@ -16,7 +16,7 @@
 | --- | --- | --- | --- | --- |
 | DeepSeek Harness | `deepseek-harness` | DeepSeek 官方 CLI / ACP profile | `dsh --profile acp` | 第一阶段候选；必须补真实工具调用、停止、恢复和 Skill 验收 |
 | Qoder | `qoder` | 官方 ACP Registry | `npx -y @qoder-ai/qodercli@1.1.86 --acp`，本机优先 `qodercli --acp` | 第一阶段候选；Registry fallback 与本机 CLI 两条路径必须分别验收 |
-| ZCode（智谱） | `zcode-acp` | 社区桥接器 `zcode-acp-server` | `zcode-acp-server` | 仅架构可行；真实 ZCode 后端握手与会话能力验收前阻断发布 |
+| ZCode（智谱） | `zcode-acp` | 社区桥接器 `zcode-acp-server` | `npx -y --ignore-scripts zcode-acp-server@0.84.1`，本机优先 `zcode-acp-server` | Windows x64 真实后端已通过第二阶段验收，见 §4.3 |
 
 当前发布 Catalog 为 11 项。实施分两阶段：
 
@@ -161,7 +161,9 @@ qodercli --acp
 
 2026-11-11 的旧证据只支持“架构可行，尚未达到发布准入”：当时没有安装真实 ZCode，固定 0.82.3 桥接器 120 秒内没有返回 `initialize`。2026-11-12 安装官方桌面端 3.17.2 与内置 CLI 0.17.1，并将桥接器升级到 0.84.1 后，真实 GLM 后端已通过 initialize、new、真实工具、stop、list、load/history、显式 resume、fork、进程清理与三层 Skill 验收（见《ZCode-验收记录-2026-11-12.md》）；0.84.1 在 Windows 上自动发现 CLI 与 sqlite-capable Node，不要求手工 `ZCODE_BIN`/`ZCODE_NODE`。close/delete 未声明，清理契约映射为“关闭 stdin 后进程自然退出”。其余平台矩阵未测试。ZCode 已按第二阶段准入加入正式 Catalog，来源保持 `local-supplement/community-adapter` 并固定 `0.84.1`。
 
-第二阶段发现只认已经安装的 native `zcode-acp-server`；桥接器再通过 `ZCODE_BIN`、PATH 或自身支持的安装位置寻找 ZCode。Gold Band 不自动下载社区桥接器，也不为 ZCode 添加专属桌面目录扫描。
+内置模板采用固定版本的 npx 命令。首次引导仅探测本机桥接器或已准备的固定版本 npx 包。显式新增或使用 ZCode 时，运行时优先调用本机 `zcode-acp-server`，其次复用已验证的包缓存，缺包时由 npx 从配置的镜像准备。该版本发布包已包含 ACP 入口，`--ignore-scripts` 放在包名前，避免首次准备时执行依赖 Unix shell 的安装脚本。桥接器通过 `ZCODE_BIN`、PATH 或其支持的安装位置寻找独立的 ZCode CLI。
+
+复用 Catalog、PATH 发现和 npx 缓存校验即可表达这三种情况。变更限于单个模板和安装选项解析，不增加首屏网络访问、目录扫描或运行状态。
 
 桥接器实际 Skill 扫描路径为：
 
@@ -224,9 +226,9 @@ snapshot、Catalog 和图标由单一发布函数管理同一事务；恢复判�
 | 字段 | DeepSeek Harness（第一阶段） | Qoder（第一阶段） | ZCode（第二阶段门槛通过后） |
 | --- | --- | --- | --- |
 | id | `deepseek-harness` | `qoder` | `zcode-acp` |
-| command / args | `dsh` / `--profile acp` | `npx` / `-y @qoder-ai/qodercli@1.1.86 --acp` | `zcode-acp-server` / 无 |
-| localLaunch | 无 | `qodercli --acp` | 无 |
-| installedCommand | 无 | `qodercli` | 无 |
+| command / args | `dsh` / `--profile acp` | `npx` / `-y @qoder-ai/qodercli@1.1.86 --acp` | `npx` / `-y --ignore-scripts zcode-acp-server@0.84.1` |
+| localLaunch | 无 | `qodercli --acp` | `zcode-acp-server`（无参数） |
+| installedCommand | 无 | `qodercli` | `zcode-acp-server` |
 | primaryAgentDir | `.dsh` | `.qoder` | `.zcode` |
 | projectPrimaryAgentDir | `null`（回退 `.dsh`） | `null`（回退 `.qoder`） | `.agents` |
 | compatibleAgentDirs | `.agents` | `.agents` | `.agents` |
@@ -376,6 +378,11 @@ DeepSeek 的 `reasoning_effort` 若以 `category=thought_level` 返回，复用�
 8. ZCode 项目写入定位到 `.agents/skills`，不得写 `.zcode/skills`；`.agents` 在项目策略中去重、在全局策略中仍保留，Agent 管理保存往返后语义不变。
 9. DeepSeek fixture 覆盖 thought、tool lifecycle、config、usage/context、resume-without-load 和无 command update。
 10. Qoder fixture 覆盖 list/load/history；真实验收分别覆盖本机 PATH 命令与固定 npx launcher。
+11. ZCode 已配置实例升级后读取当前 npx 模板并保留环境变量。本机桥接器接收空参数；缓存启动只消费固定包和入口，`--ignore-scripts` 由包启动器处理。
+
+2026-12-01 在 Windows x64 使用 Node 22.22.3、社区 CLI `0.17.1-2` 和桥接器 `0.84.1` 复验。空 npx 缓存首次安装后返回 `0.84.1`；npm 离线模式下，固定 npx 包和全局预装桥接器均完成 `initialize`、`session/new`、`session/set_config_option` 及 `session/prompt`。两次回复均来自本机测试网关。
+
+同机改用桌面版 `3.17.2` 自带 CLI，在独立测试账号目录及相同的模拟网关配置下，两种启动方式均通过 `session/new`，但在设置模型触发后端 `session/create` 时返回 `zcode create failed: timeout`。桥接器对这一步设有 15 秒时限。此前使用真实账号的桌面版验收记录见 §4.3。[桥接器创建会话的实现](https://github.com/william0wang/zcode-acp/blob/v0.84.1/src/handlers/session.ts)
 11. 所有错误返回 `{ code, params }`，前端按七语言 key 处理，不依赖英文 description 或 stderr 文本。
 12. 两个运行实例使用同 provider/workspace/config 时只 initialize 一次；第二个实例收到 AuthRequired 后仍能选择共享的 env 方法，authenticate 一次并重试成功。缺少 env 时返回完整方法 ID/缺失变量名，不发送认证或重试；并发初始化者也取得相同认证方法。
 

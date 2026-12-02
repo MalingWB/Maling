@@ -6,6 +6,8 @@ marketing/site/media/personalize/** -text
 # Demo dataset hashes cover exact bytes; EOL conversion would fail integrity checks.
 marketing/demo/data/** -text
 # Keep generated text assets stable on Windows machines with core.autocrlf=true.
+# The embedded Agent catalog records the SHA-256 of this file's bytes.
+resources/acp-registry-local.json text eol=lf
 # Embedded prompt literals must have identical bytes across checkout platforms.
 src/prompts/**/*.md text eol=lf
 src/prompts/**/*.json text eol=lf
