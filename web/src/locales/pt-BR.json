@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "Descartar alterações",
     "taskOrchestration": "Tarefas",
     "agentManagement": "Agents",
     "knowledgeBase": "Base de conhecimento",
@@ -634,7 +635,8 @@
       "copyAbsolutePath": "Copiar caminho absoluto",
       "copyRelativePath": "Copiar caminho relativo",
       "relativeToRunDirectory": "Relativo ao diretório de execução",
-      "relativeToAttachmentDirectory": "Relativo ao diretório de anexos", "relativeToSourceWorkspace": "Relativo ao diretório de trabalho de origem",
+      "relativeToAttachmentDirectory": "Relativo ao diretório de anexos",
+      "relativeToSourceWorkspace": "Relativo ao diretório de trabalho de origem",
       "openWorkspaceFile": "Abrir arquivo do espaço de trabalho",
       "referenceToConversation": "Referenciar na conversa",
       "removeWorkspaceReference": "Remover referência ao arquivo",
@@ -1062,7 +1064,6 @@
       "prompt-queue-full": "A fila pendente está cheia. Ela pode guardar até 10 itens.",
       "prompt-queue-item-not-found": "Este conteúdo na fila não existe mais.",
       "prompt-queue-item-dispatching": "Este conteúdo está sendo enviado e não pode ser alterado agora.",
-
       "prompt-queue-item-editing": "Este prompt está sendo restaurado para edição e não pode ser alterado agora.",
       "prompt-queue-empty": "A fila pendente está vazia.",
       "prompt-queue-revision-conflict": "A ordem pendente mudou. Tente novamente após a lista atualizar.",
@@ -1183,6 +1184,36 @@
     },
     "remote": {
       "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro."
+    },
+    "forge": {
+      "missing-goal": "A etapa \"{{stage}}\" ainda não tem objetivo",
+      "missing-goal-element": "O objetivo da etapa \"{{stage}}\" não tem: {{element}}",
+      "missing-success-condition": "A saída JSON da etapa \"{{stage}}\" ainda não tem condição de sucesso",
+      "empty-stages": "O workflow \"{{workflow}}\" ainda não tem etapas",
+      "too-many-stages": "O workflow \"{{workflow}}\" tem {{count}} etapas, acima do limite de {{limit}}",
+      "missing-name": "O workflow ainda não tem nome",
+      "compile-failed": "A estrutura do workflow não passou na validação: {{detail}}",
+      "unresolved-questions": "Ainda há perguntas a confirmar na conversa",
+      "invalid-spec": "O rascunho de geração está malformado: {{detail}}",
+      "unknown-failure-target": "Destino de falha «{{target}}» inexistente em «{{stage}}»",
+      "role-id-conflict": "As etapas {{stages}} referenciam papéis diferentes para «{{role}}»",
+      "role-definition-conflict": "As etapas {{stages}} definem «{{role}}» de formas diferentes",
+      "unavailable-role": "O papel «{{role}}» usado em {{stage}} não está mais disponível",
+      "readonly-role": "O papel «{{role}}» da etapa «{{stage}}» é somente leitura",
+      "role-revision-conflict": "O rascunho não pode sobrescrever a versão atual do papel «{{role}}». Inicie uma nova conversa a partir do fluxo atual ou salve o rascunho como um novo fluxo.",
+      "target-unavailable": "O fluxo original foi excluído, substituído ou não pode mais ser editado aqui. Você pode salvar o rascunho como um novo fluxo.",
+      "source-session-unavailable": "Não foi possível ler as mensagens da conversa selecionada. Reabra a conversa de origem e tente novamente.",
+      "stale-message": "A mensagem selecionada foi alterada. Volte à conversa de origem e selecione novamente a mensagem inicial.",
+      "revision-conflict": "O rascunho mudou. Confira a versão atual antes de salvar.",
+      "duplicate-workflow-name": "Já existe um workflow chamado «{{name}}». Escolha outro nome."
+    },
+    "workflow-template": {
+      "duplicate-name": "Já existe um workflow chamado «{{name}}». Escolha outro nome."
+    },
+    "plugin": {
+      "asset-unavailable": "O material mudou ou não pode ser lido. Atualize e tente novamente.",
+      "bundle-unreadable": "Não foi possível importar a Skill completa. Confira a codificação, a quantidade e o tamanho dos arquivos.",
+      "role-exists": "O papel «{{name}}» já existe e não foi sobrescrito."
     }
   },
   "status": {
@@ -1366,6 +1397,7 @@
   },
   "contextManagement": {
     "title": "Gerenciamento de contexto",
+    "forgeRoleHint": "Os papéis selecionados servem de referência para gerar o fluxo de trabalho. A seleção não concede permissão de execução.",
     "profileManagement": "Papel",
     "profileHint": "Papéis são armazenados como arquivos Markdown e nós de fluxo de trabalho os referenciam por ID globalmente único.",
     "addProfile": "Adicionar papel",
@@ -1521,6 +1553,23 @@
         "selectedCount": "{{selected}} / {{total}} selecionados",
         "title": "Sincronizar SKILLs do remoto",
         "workspace": "Workspace"
+      },
+      "forgeLimit": "Selecione até {{count}} materiais.",
+      "forgeModeUnavailable": "Não foi possível ler as configurações de execução do projeto. Tente novamente.",
+      "forgeProjectUnavailable": "Nenhum projeto disponível. Adicione ou reabra um projeto e tente novamente.",
+      "forgeSelectionChanged": "Os materiais selecionados mudaram durante a geração. Este clique não foi aplicado. Revise a seleção e gere novamente.",
+      "forgeSummaryCount": "{{count}} selecionados",
+      "forgeSummaryTitle": "Materiais selecionados ({{count}})",
+      "forgeRemoveItem": "Remover {{name}}",
+      "forgeSelect": "Selecionar {{name}}",
+      "forgeAnchorTitle": "Escolha o projeto âncora",
+      "forgeAnchorInfo": "A sessão de geração e o teste se anexam ao projeto escolhido; os templates gerados ficam disponíveis para todos os projetos.",
+      "forgeAnchorConfirm": "Começar a geraçãor",
+      "plugins": {
+        "tab": "Plugin",
+        "loading": "Carregando fontes de plugins…",
+        "empty": "Nenhum plugin ou fonte manual neste escopo.",
+        "noAssets": "Nenhuma skill, command ou agent para usar como material"
       }
     },
     "importProfile": "Importar papéis",
@@ -1677,9 +1726,29 @@
     "resumable": "Retomável",
     "noRuns": "Ainda não há Run",
     "noRunsForFilter": "Nenhum Run corresponde a este filtro",
-    "openRoundA11y": "Abrir {{roundId}} em {{runId}}"
+    "openRoundA11y": "Abrir {{roundId}} em {{runId}}",
+    "sourceTag": {
+      "forged": "Geraçãodo",
+      "imported": "Importado",
+      "manual": "Manual"
+    }
   },
   "workflowEditor": {
+    "parallel": {
+      "insert": "Adicionar ramificações paralelas",
+      "fork": "Bifurcação paralela",
+      "join": "Junção",
+      "cap": "Ramificações simultâneas",
+      "addStep": "Adicionar etapa",
+      "addBranch": "Adicionar ramificação",
+      "afterJoin": "Adicionar etapa após a junção",
+      "up": "Mover {{id}} para cima",
+      "down": "Mover {{id}} para baixo",
+      "remove": "Remover {{id}}",
+      "invalid": "Verifique {{id}}: escolha de 1 a 5 ramificações simultâneas e defina pelo menos duas ramificações não vazias com identificadores únicos. Cada grupo aceita até 64 etapas comuns, sem compartilhamento nem revisão manual.",
+      "invalidEntry": "O início não pode apontar diretamente para uma etapa interna da ramificação.",
+      "invalidEdge": "Não é possível conectar {{from}} a {{to}}. As novas tentativas devem ser limitadas à mesma ramificação; a bifurcação e a junção não podem continuar uma sessão."
+    },
     "title": "Editor de fluxo de trabalho",
     "subtitle": "Crie nós e arestas na tela, depois vincule cada nó a um Agent.",
     "canvas": "Tela",
@@ -1706,7 +1775,8 @@
     "profileCatalogLoadFailed": "Falha ao carregar catálogo de papel",
     "profileCatalogRetry": "Recarregar",
     "selectHint": "Selecione um nó ou aresta na tela para configurá-lo.",
-    "terminalSelectionHint": "Nós finais não precisam de configuração e podem ser removidos com a ação de excluir acima do canvas.",
+    "startSelectionHint": "Conecte o início ao primeiro nó a executar.",
+    "terminalSelectionHint": "Este nó de controle não inicia uma sessão.",
     "currentSelection": "Seleção atual",
     "currentSelectionHelp": "A configuração de nó e aresta aparece aqui primeiro.",
     "workflowSettings": "Configurações do fluxo de trabalho",
@@ -1876,6 +1946,7 @@
     "validationTerminalEdgeSource": "O nó final {{node}} não pode ser origem de uma aresta.",
     "validationContinueTerminalTarget": "O continue session da aresta {{index}} não pode apontar para um nó final.",
     "nodeLabels": {
+      "start": "Início",
       "plan": "Plano",
       "dev": "Desenvolvimento",
       "review": "Revisar",
@@ -2439,11 +2510,8 @@
       "interruptConfirmDescription": "A resposta atual será interrompida antes do envio desta mensagem.",
       "interruptConfirmSkip": "Não perguntar novamente",
       "interruptConfirmAction": "Interromper e enviar",
-
       "itemStateEditing": "Restaurando para edição",
-
       "itemStateSending": "Enviando",
-
       "storageError": "Não foi possível ler a fila de envio"
     },
     "composerDrafts": {
@@ -2458,10 +2526,7 @@
       "deleteConfirmTitle": "Excluir este rascunho?",
       "deleteConfirmDescription": "O texto, as citações, o papel e as referências de anexos serão removidos. Não será possível desfazer.",
       "takeConflict": "O campo de entrada contém conteúdo. O rascunho permanece na caixa de rascunhos.",
-
       "takeDeleteKept": "O conteúdo foi restaurado para o campo de entrada; o rascunho original continua salvo.",
-
-
       "saveFull": "A caixa de rascunhos está cheia; exclua um rascunho antigo para salvar mais"
     },
     "sending": "Enviando",
@@ -2900,7 +2965,7 @@
       }
     },
     "wallpaper": {
-    "deleteRecent": "Excluir este papel de parede",
+      "deleteRecent": "Excluir este papel de parede",
       "title": "Papel de parede",
       "chooseTitle": "Papel de parede da área de trabalho",
       "description": "Um papel de parede personalizado substitui o do tema e se adapta ao tamanho do cliente.",
@@ -3151,7 +3216,11 @@
       "remoteNeedLocalWorkspace": "Adicione um espaço de trabalho local antes de executar um requisito",
       "removeRemoteBinding": "Desvincular tarefa",
       "remoteAttachmentHint": "Anexo da tarefa remota; baixado e anexado automaticamente no envio",
-      "remoteBindingTag": "{{source}} · {{title}}"
+      "remoteBindingTag": "{{source}} · {{title}}",
+      "forgeBindingTag": "Geração · {{title}}",
+      "removeForgeBinding": "Desvincular geração",
+      "forgeProjectMismatch": "A origem da geração pertence a outro projeto — volte para ele ou remova a marca de geração no campo de entrada antes de enviar",
+      "forgeRequiresDirect": "Sessões de geração usam o modo Direct — alterne para ele antes de enviar"
     },
     "branchPicker": {
       "label": "Branch",
@@ -3297,6 +3366,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "Definir como padrão para novas conversas de um projeto…",
+    "applyTargetTitle": "Definir o padrão para novas conversas",
+    "applyTargetDescription": "Novas conversas no projeto selecionado usarão “{{mode}}” por padrão.",
+    "applyTargetDialogApply": "Definir como padrão",
+    "applyProjectDefaultSuccess": "Modo padrão do projeto atualizado",
+    "forgeTargetTitle": "Projeto da modificação conversacional",
+    "forgeTargetDescription": "Escolha o projeto onde “{{name}}” será modificado conversando.",
+    "forgeTargetDialogStart": "Iniciar modificação",
+    "discardDraftTitle": "Descartar alterações não salvas?",
+    "discardDraftDescription": "Ao mudar de seleção, você perderá as alterações não salvas.",
     "title": "Gerenciamento de modo de execução",
     "project": "Projeto",
     "autoSection": "Modo AUTO",
@@ -3337,7 +3416,8 @@
     "validationRoutingPromptRequired": "Prompt de roteamento é obrigatório",
     "validationPositiveNumber": "{{field}} deve ser maior que 0",
     "validationTemplateNameRequired": "Nome do template é obrigatório",
-    "validationTemplateNameDuplicated": "Nome do template {{name}} já existe"
+    "validationTemplateNameDuplicated": "Nome do template {{name}} já existe",
+    "forgeModifyTemplate": "Modificar {{name}} conversando"
   },
   "remote": {
     "connect": {
@@ -3539,5 +3619,208 @@
       "npm-version-mismatch": "As informações de versão de npm diferem. Saída: {{expectedVersion}}; pacote: {{actualVersion}}.",
       "npm-package-mismatch": "npm e npx pertencem a instalações diferentes. npm: {{expectedNpmRoot}}; esta ferramenta: {{actualNpmRoot}}."
     }
+  },
+  "forge": {
+    "entry": {
+      "action": "Gerar workflow",
+      "fromHere": "Gerar workflow a partir daqui"
+    },
+    "prefill": {
+      "intro": "Gere um workflow a partir da conversa de origem abaixo — acrescente requisitos e envie:"
+    },
+    "preview": {
+      "title": "Prévia do workflow",
+      "open": "Abrir prévia do workflow",
+      "loading": "Carregando rascunho da geração…",
+      "empty": "Conforme a conversa define o processo, cada etapa aparece aqui.",
+      "openQuestions": "Perguntas abertas",
+      "outputKind": {
+        "json": "Artefato JSON",
+        "markdown": "Artefato Markdown",
+        "none": "Sem artefato"
+      },
+      "successCondition": "Condição de sucesso",
+      "onFailure": {
+        "retry": "Repetir",
+        "manual-check": "Revisão manual",
+        "new-round": "Nova rodada",
+        "end": "Encerrar",
+        "jump": "Ir para etapa",
+        "new-round-from": "Reiniciar da etapa",
+        "jump-detail": "Ir para «{{stage}}»",
+        "jump-continue-detail": "Voltar a «{{stage}}» e continuar a sessão",
+        "new-round-from-detail": "Iniciar nova rodada em «{{stage}}»"
+      },
+      "role": {
+        "unassigned": "Sem papel",
+        "dev": "Desenvolvimento",
+        "test": "Testes",
+        "review": "Revisão",
+        "plan": "Planejamento",
+        "accept": "Aceitação"
+      },
+      "outputKindLabel": "Saída",
+      "startGroupTrial": "Testar o primeiro grupo paralelo",
+      "trialChanged": "O fluxo de trabalho ou suas vinculações de execução mudaram. O teste não foi iniciado. Confira o escopo atualizado antes de iniciar.",
+      "groupTrialScope": "Executa todos os {{branches}} ramos, até {{cap}} por vez, e para na junção.",
+      "parallelFork": "Paralelo · {{id}} (até {{cap}} por vez)",
+      "parallelJoin": "Junção · {{id}}",
+      "parallelBranch": "{{group}} · ramo {{branch}}",
+      "onFailureLabel": "Em falha",
+      "copyName": "Novo nome para “{{name}}”",
+      "saveCopy": "Salvar como novo fluxo",
+      "compile": "Salvar como workflow",
+      "compileHint": "Depois que todas as etapas forem confirmadas na conversa, é possível compilar em um template de workflow",
+      "compileBlocked": "Responda às perguntas antes de salvar.",
+      "startTrial": "Testar a primeira etapa",
+      "startTrialHint": "Cria uma tarefa real a partir do template e para após o primeiro estágio",
+      "compiledCount": "{{count}} templates de workflow criados",
+      "bindingMissing": "Nenhuma vinculação de modelo disponível — configure uma em Ajustes antes dos testes",
+      "element": {
+        "input": "Entrada",
+        "output": "Saída",
+        "boundary": "Limite",
+        "acceptance": "Aceitação"
+      },
+      "compiledUpdated": "O template de workflow existente foi atualizado",
+      "compiledMixed": "{{created}} templates de workflow criados e {{updated}} atualizados",
+      "loadFailed": "Não foi possível carregar o rascunho de geração",
+      "stageOrdinal": "Etapa {{index}}",
+      "titleSyncPending": "Rascunho salvo. O título da conversa ainda não foi sincronizado.",
+      "baselineTooLarge": "O rascunho é muito grande. A alteração não foi aplicada. Use menos fluxos de trabalho ou etapas mais curtas.",
+      "deltaUnconfirmed": "Não foi possível confirmar a resposta completa. O rascunho não mudou. Tente novamente na conversa.",
+      "turnFailed": "A geração falhou nesta rodada. O rascunho não mudou. Tente novamente na conversa.",
+      "turnCancelled": "Esta rodada foi cancelada. O rascunho não mudou. Você pode continuar na conversa.",
+      "deltaInvalid": "O incremento do Spec na última resposta está malformado e não foi aplicado. Peça ao agente para gerar de novo.",
+      "untitled": "Workflow sem nome",
+      "adoptRecommendation": "Usar recomendação",
+      "adoptAll": "Usar todas",
+      "adoptSent": "Enviado",
+      "adoptUnavailable": "Não foi possível enviar. Responda na conversa.",
+      "recommendationLabel": "Recomendação",
+      "adoptMessage": "Para «{{question}}», use a recomendação: {{recommendation}}",
+      "adoptAllMessage": "Use estas recomendações: {{items}}",
+      "adoptAllItem": "{{index}}. {{question}}: {{recommendation}}",
+      "savedCreated": "«{{name}}» criado",
+      "savedUpdated": "«{{name}}» atualizado",
+      "viewWorkflow": "Ver workflow",
+      "keepAdjusting": "Continuar editando",
+      "keepAdjustingPrompt": "Quero ajustar este workflow:",
+      "staleAfterEdit": "Salve as alterações para testar a nova versão.",
+      "changedBadge": "Alterado nesta rodada",
+      "modifyStage": "Editar esta etapa",
+      "modifyStagePrompt": "Alterar a etapa {{index}}, «{{name}}»:",
+      "technicalDetails": "Detalhes técnicos",
+      "roleDefinition": "Responsabilidades",
+      "failureTargetLabel": "Voltar à etapa",
+      "restartTargetLabel": "Iniciar rodada em",
+      "failureTargetPlaceholder": "Selecionar etapa",
+      "continueSessionLabel": "Continuar sessão anterior",
+      "conversationActiveHint": "Edite após a resposta atual.",
+      "trialSampleLabel": "Requisito de exemplo do teste",
+      "trialSamplePlaceholder": "Informe o requisito de exemplo desta execução"
+    },
+    "modifyPrefill": {
+      "intro": "Workflow \"{{name}}\" carregado ({{count}} estágios). Descreva as mudanças desejadas e envie para iniciar o ajuste guiado:",
+      "builtinIntro": "Crie uma cópia do workflow integrado «{{name}}» ({{count}} etapas). Informe um novo nome e as alterações desejadas. O original não será alterado:"
+    },
+    "repair": {
+      "stop": "Parar correção",
+      "errorsTitle": "Estes problemas continuam abertos:",
+      "inProgress": "A compilação falhou — corrigindo automaticamente (rodada {{attempt}}/{{max}})…",
+      "recompiling": "Correção aplicada — recompilando…",
+      "exhausted": "Ainda falha após {{attempt}} rodadas de correção — confirme os pontos restantes na conversa e compile de novo.",
+      "handedBack": "Algumas perguntas precisam da sua resposta — responda na conversa e depois compile.",
+      "busy": "A conversa ainda está respondendo — compile quando a resposta terminar.",
+      "unavailable": "A solicitação de correção não foi enviada — verifique se a sessão está disponível e compile de novo.",
+      "turnCancelled": "A correção foi interrompida — você pode compilar de novo.",
+      "unconfirmed": "Não foi possível confirmar a resposta completa desta correção. Confira o rascunho na conversa e compile novamente.",
+      "turnFailed": "A rodada de correção falhou ao executar — você pode compilar de novo.",
+      "noChange": "Esta rodada de correção não produziu uma alteração utilizável — diga na conversa o que deve mudar.",
+      "compileFailed": "A recompilação falhou — você pode tentar de novo.",
+      "aborted": "Correção automática interrompida.",
+      "invalidDelta": "O incremento do Spec que o modelo gerou nesta rodada está malformado e não foi aplicado. Compile de novo para tentar outra vez."
+    },
+    "history": {
+      "title": "Histórico de geração de fluxos de trabalho",
+      "allProjects": "Todos os projetos",
+      "clearFilters": "Limpar filtros",
+      "kind": "Tipo de registro",
+      "allKinds": "Todos os tipos",
+      "search": "Pesquisar títulos ou descrições",
+      "loading": "Carregando histórico de geração…",
+      "failed": "Não foi possível carregar o histórico de geração.",
+      "partial": "Não foi possível ler alguns registros.",
+      "empty": "Nenhuma geração ou execução de teste corresponde aos filtros.",
+      "newest": "Voltar aos mais recentes",
+      "noRun": "Ainda não executado",
+      "lastActivity": "Última atividade: {{time}}"
+    },
+    "itemsPrefill": {
+      "intro": "Gere um workflow com estes materiais:",
+      "title": "Gerar workflow a partir de {{count}} itens",
+      "kind": {
+        "role": "papel",
+        "skill": "skill",
+        "command": "command",
+        "agent": "agent"
+      },
+      "scope": {
+        "built-in": "Integrado",
+        "global": "Global",
+        "project": "Projeto"
+      }
+    },
+    "session": {
+      "badge": "Geração",
+      "projectHistory": "Histórico de geração do projeto",
+      "searchHistory": "Pesquisar no histórico de geração",
+      "trialBadge": "Teste"
+    },
+    "chat": {
+      "draftUpdating": "Gerando rascunho…",
+      "draftUpdated": "Ver conteúdo do rascunho"
+    }
+  },
+  "plugin": {
+    "importSkill": "Importar Skill",
+    "importRole": "Importar como papel",
+    "skillConfirm": "Copia a Skill e seus arquivos para a biblioteca de Skill no mesmo escopo, sem instalar o plugin. Escolha os Agents de destino na lista de Skill. Ferramentas exclusivas exigem o host original.",
+    "roleConfirm": "Cria um papel apenas com as instruções. Permissões e configurações do plugin não são copiadas.",
+    "skillImported": "Importada. Escolha os destinos na lista de Skill.",
+    "forget": "Remover fonte",
+    "forgetConfirm": "Remove esta fonte adicional sem excluir a pasta ou os arquivos.",
+    "unavailable": "Fonte indisponível. Selecione a pasta novamente ou remova a fonte.",
+    "importBlocker": {
+      "message": "Você pode usar a definição para gerar um fluxo de trabalho, mas não é possível importar esta Skill: {{reason}}.",
+      "unsupported-directory": "o pacote contém uma pasta não permitida",
+      "unsupported-file": "o pacote contém um tipo de arquivo não aceito",
+      "hidden-entry": "o pacote contém um item oculto",
+      "special-entry": "o pacote contém um item especial do sistema de arquivos que não é aceito",
+      "depth-limit": "um caminho ultrapassa a profundidade permitida",
+      "depth-limit-value": "um caminho ultrapassa a profundidade máxima de {{limit}}",
+      "file-size-limit": "um arquivo excede o tamanho máximo",
+      "file-size-limit-value": "um arquivo excede {{limit}}",
+      "bundle-size-limit": "o pacote excede o tamanho total permitido",
+      "bundle-size-limit-value": "o tamanho total do pacote excede {{limit}}",
+      "file-count-limit": "o pacote contém arquivos demais",
+      "file-count-limit-value": "o número de arquivos excede o limite de {{limit}}",
+      "inspection-incomplete": "não foi possível verificar todo o pacote",
+      "unknown": "o motivo é desconhecido"
+    },
+    "manualEngine": "Usa o mecanismo do CodeBuddy. A pasta selecionada não indica instalação.",
+    "desktopBundled": "WorkBuddy · Incluído no aplicativo desktop",
+    "desktopRegistry": "WorkBuddy · Registrado no aplicativo desktop (não necessariamente ativado)",
+    "manualSource": "WorkBuddy · Fonte manual",
+    "codeBuddyCli": "CodeBuddy Code (CLI)",
+    "hostSource": "Fonte do aplicativo",
+    "selectDirectory": "Importar de uma pasta",
+    "replaceDirectory": "Trocar pasta",
+    "directoryHint": "Escolha a pasta de instalação do WorkBuddy, uma pasta com SKILL.md ou um pacote de especialistas descompactado. Os recursos são listados sem instalar o plugin.",
+    "assetCount": "Recursos: {{count}}",
+    "showRemaining": "Mostrar mais {{count}}",
+    "collapse": "Mostrar menos",
+    "workBuddyCompatible": "Compatível com o modo de desenvolvimento de código do WorkBuddy",
+    "roleImported": "Adicionado à biblioteca de papéis."
   }
 }

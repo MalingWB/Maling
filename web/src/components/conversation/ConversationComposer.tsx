@@ -4,7 +4,7 @@ import { displayAppError } from '@/i18n';
 import { useComposerResize } from '@/hooks/use-composer-resize';
 import { ComposerResizeHandle } from '@/components/conversation/ComposerResizeHandle';
 import { Send, Paperclip, Workflow, Route, Bot, Folders, Plus, ChevronDown, Settings2, AlarmClock, X, Laptop, GitFork, Check, Loader2 } from 'lucide-react';
-import type { AgentRegistryVm, ConversationAutoConfigVm, ConversationCreateInput, ConversationDirectConfigVm, ConversationRunModeVm, ConversationWorkLocation, ConversationWorkspaceVm, ProfileVm, WorkflowRepairTarget, WorkflowTemplateStore } from '../../types';
+import type { AgentRegistryVm, ConversationAutoConfigVm, ConversationCreateInput, ConversationDirectConfigVm, ConversationRunModeVm, ConversationWorkLocation, ConversationWorkspaceVm, ProfileVm, RunModeManagementTab, WorkflowRepairTarget, WorkflowTemplateStore } from '../../types';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -88,7 +88,7 @@ interface ConversationComposerProps {
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
   onOpenScheduledTasks: () => void;
-  onOpenRunModeSettings: () => void;
+  onOpenRunModeSettings: (tab: RunModeManagementTab) => void;
   onWorkflowRepairTargetChange?: (target: WorkflowRepairTarget | null) => void;
   onWorkspaceChange: (projectId: string) => void;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;
@@ -450,7 +450,7 @@ export function ConversationComposer({
   projectId,
   workspaceName,
   workspaces,
-  runMode,
+  runMode: workspaceRunMode,
   agentRegistry,
   workflowTemplates,
   profiles,
@@ -475,6 +475,10 @@ export function ConversationComposer({
   const measuredComposerRef = useWebviewMeasuredContainer<HTMLDivElement>('conversation-composer');
   const { t } = useTranslation();
   const composerDraft = useConversationComposerDraft();
+  // Generation is a Direct draft, not a change to the workspace's preferred run mode.
+  const forgeDraft = composerDraft.draft.forge !== null;
+  const runMode = useMemo(() => forgeDraft && workspaceRunMode.mode !== 'direct'
+    ? { ...workspaceRunMode, mode: 'direct' as const } : workspaceRunMode, [forgeDraft, workspaceRunMode]);
   const readOnly = useReadOnlyExperience();
   const content = composerDraft.draft.content;
   const setContent = composerDraft.setContent;
@@ -566,6 +570,7 @@ export function ConversationComposer({
   const isAuto = runMode.mode === 'auto';
   const isDirect = runMode.mode === 'direct';
   const showRunModeManagement = canOpenRunModeManagement(runMode.mode);
+  const openRunModeSettings = () => onOpenRunModeSettings(isAuto ? 'auto' : 'workflow');
   const autoStrategy = runMode.autoConfig?.agentStrategy ?? 'fixed';
   const isDynamicAuto = autoStrategy === 'dynamic';
   // After a remote task is prefilled via "click to run", the draft carries a remote binding.
@@ -806,16 +811,19 @@ export function ConversationComposer({
   // legal combination — see ComposerLeadingAdornment). The shared slot measures its total width
   // for the first-line text indent; wrapped lines return to the left edge (standard CSS
   // text-indent behavior, which only affects the first line).
-  const committedInputLayout = useLeadingAdornmentTextIndent(Boolean(committedSlashCommand) || remoteBinding !== null);
+  const committedInputLayout = useLeadingAdornmentTextIndent(
+    Boolean(committedSlashCommand) || remoteBinding !== null || composerDraft.draft.forge !== null,
+  );
 
   const inputScrollRef = useRef<HTMLDivElement | null>(null);
   const resize = useComposerResize({
     getBaseHeight: () => inputScrollRef.current?.getBoundingClientRect().height ?? 0,
+    scope: 'home',
   });
 
   useEffect(() => {
     const fallbackAgent = runMode.directConfig?.agentType
-      || agents[0]?.agentType
+      || (!forgeDraft && agents[0]?.agentType)
       || '';
     const directConfig = fallbackAgent ? directConfigForAgent(runMode, fallbackAgent) : undefined;
     setSelectedDirectAgent(fallbackAgent);
@@ -832,7 +840,7 @@ export function ConversationComposer({
     setSelectedModelBoundOverrides(runMode.autoConfig?.modelBoundOverrides ?? {});
     setGlobalGoal(runMode.autoConfig?.globalGoal ?? '');
     setWorkflowTemplateId(runMode.workflowTemplateId ?? workflowTemplates?.lastUsedTemplateId ?? templates[0]?.id ?? '');
-  }, [runMode, workflowTemplates, agents]);
+  }, [runMode, workflowTemplates, agents, forgeDraft]);
 
   const updateDirectConfig = (config: ConversationDirectConfigVm) => {
     onRunModeChange({
@@ -905,6 +913,8 @@ export function ConversationComposer({
   const handleSubmit = async () => {
     if (!canSubmit) return;
     const role = committedRoleSnapshot(committedSlashCommand);
+    const forgeBinding = composerDraft.draft.forge;
+    const forgeProjectMismatch = forgeBinding !== null && forgeBinding.sourceProjectId !== projectId;
     const trimmed = slashSendableText(content, committedSlashCommand).trim();
     const inputBase: ConversationCreateInput = {
       projectId,
@@ -953,21 +963,47 @@ export function ConversationComposer({
       ...(role ? { role } : {}),
       workspaceFiles: workspaceFiles.map(({ source }) => source),
       quotes,
+      // Forge binding: a forge session must live in the project that owns its source (the source
+      // session and project-scoped material are only addressable there). A draft that still carries
+      // the forge tag after switching workspace is blocked with a message, never sent as a plain
+      // conversation.
+      ...(forgeBinding && !forgeProjectMismatch
+        ? {
+            ...(forgeBinding.sourceTaskId
+              ? { forgeSourceTaskId: forgeBinding.sourceTaskId }
+              : {}),
+            ...(forgeBinding.sourceSession
+              ? { forgeSourceSession: forgeBinding.sourceSession }
+              : {}),
+            ...(forgeBinding.sourceItems && forgeBinding.sourceItems.length > 0
+              ? { forgeSourceItems: forgeBinding.sourceItems }
+              : {}),
+            ...(forgeBinding.sourceTemplateId
+              ? { forgeSourceTemplateId: forgeBinding.sourceTemplateId }
+              : {}),
+          }
+        : {}),
     };
     setSubmittingAttachments(true);
     try {
-      const localIssues = isDirect
-        ? validateDirectConfig(inputBase.directConfig, agentRegistry, t)
-        : isAuto
-          ? validateAutoConfig(inputBase.autoConfig, agentRegistry, workflowTemplates, t)
-          : await validateWorkflowTemplateForConversationStartWithFreshProfiles(
-          inputBase.workflowTemplateId,
-          agentRegistry,
-          profiles,
-          onLoadProfiles,
-          workflowTemplates,
-          t,
-        );
+      const localIssues = [
+        ...(forgeProjectMismatch ? [t('conversation.composer.forgeProjectMismatch')] : []),
+        // A forge session is a conversational session: the backend only accepts Direct mode, so
+        // report it here instead of waiting for the command to fail.
+        ...(forgeBinding && runMode.mode !== 'direct' ? [t('conversation.composer.forgeRequiresDirect')] : []),
+        ...(isDirect
+          ? validateDirectConfig(inputBase.directConfig, agentRegistry, t)
+          : isAuto
+            ? validateAutoConfig(inputBase.autoConfig, agentRegistry, workflowTemplates, t)
+            : await validateWorkflowTemplateForConversationStartWithFreshProfiles(
+              inputBase.workflowTemplateId,
+              agentRegistry,
+              profiles,
+              onLoadProfiles,
+              workflowTemplates,
+              t,
+            )),
+      ];
       if (localIssues.length > 0) {
         if (!isDirect && !isAuto) {
           onWorkflowRepairTargetChange?.(workflowRepairTargetForTemplate(
@@ -1077,22 +1113,30 @@ export function ConversationComposer({
     composerDraft.clearRemote();
   }, [composerDraft]);
 
+  // Drop the forge binding (claim-at-send, same as the remote binding): body text is kept and the
+  // draft degrades to a normal local conversation.
+  const handleUnbindForge = useCallback(() => {
+    if (!composerDraft.draft.forge) return;
+    composerDraft.clearForge();
+  }, [composerDraft]);
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (slashCommands.onKeyDown(e as React.KeyboardEvent<HTMLTextAreaElement>)) return;
     // The remote binding chip is a leading adornment at the very front of the body; the Backspace
     // removal rule lives in shouldBackspaceClearRemoteBinding: the chip is deleted only when the
     // cursor sits at the very start with no selection (mimicking deleting the first token); all
     // other cases delete a character normally. When a slash command is committed, the slash
-    // controller takes over.
+    // controller takes over. Forge chip follows the same rule.
     if (shouldBackspaceClearRemoteBinding({
       key: e.key,
-      remoteActive,
+      remoteActive: remoteActive || composerDraft.draft.forge !== null,
       hasCommittedSlashCommand: Boolean(committedSlashCommand),
       selectionStart: composerTextareaRef.current?.selectionStart ?? -1,
       selectionEnd: composerTextareaRef.current?.selectionEnd ?? -1,
     })) {
       e.preventDefault();
-      handleUnbindRemoteTask();
+      if (remoteActive) handleUnbindRemoteTask();
+      else handleUnbindForge();
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1192,9 +1236,11 @@ export function ConversationComposer({
               <ComposerLeadingAdornment
                 committedSlashCommand={committedSlashCommand}
                 remoteBinding={remoteBinding}
+                forgeBinding={composerDraft.draft.forge}
                 slashAgentIconKey={slashAgentIconKey}
                 adornmentRef={committedInputLayout.adornmentRef}
                 onUnbindRemoteTask={handleUnbindRemoteTask}
+                onUnbindForge={handleUnbindForge}
               />
               <PromptInputTextarea
                 ref={composerTextareaRef}
@@ -1397,7 +1443,7 @@ export function ConversationComposer({
           }}>
             <TabsList className={CONVERSATION_HOME_COMPOSER_LAYOUT.optionTabsListClassName}>
               {CONVERSATION_RUN_MODE_ORDER.map((mode) => (
-                <TabsTrigger value={mode} className="px-3 text-xs" key={mode}>
+                <TabsTrigger value={mode} disabled={forgeDraft && mode !== 'direct'} className="px-3 text-xs" key={mode}>
                   {t(`conversation.home.${mode}`)}
                 </TabsTrigger>
               ))}
@@ -1405,7 +1451,7 @@ export function ConversationComposer({
           </Tabs>
 
           {showRunModeManagement ? (
-            <Button variant="ghost" size="sm" className="ml-auto h-7 gap-1 text-xs" onClick={onOpenRunModeSettings}>
+            <Button variant="ghost" size="sm" className="ml-auto h-7 gap-1 text-xs" onClick={openRunModeSettings}>
               <Workflow className="size-3" />
               {t('conversation.home.configureNow')}
             </Button>
@@ -1525,7 +1571,7 @@ export function ConversationComposer({
                     }}
                   />
                 ) : null}
-                <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={onOpenRunModeSettings}>
+                <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={openRunModeSettings}>
                   <Workflow className="size-3" />
                   {t('conversation.home.configureAuto')}
                 </Button>
@@ -1567,7 +1613,7 @@ export function ConversationComposer({
                 />
               </label>
             ) : null}
-            <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={onOpenRunModeSettings}>
+            <Button variant="ghost" size="sm" className="h-7 gap-1 text-xs" onClick={openRunModeSettings}>
               <Workflow className="size-3" />
               {t('conversation.home.configureWorkflow')}
             </Button>
@@ -1577,7 +1623,7 @@ export function ConversationComposer({
           <div className="flex items-start gap-3 whitespace-pre-wrap rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">
             <span className="min-w-0 flex-1">{runModeError}</span>
             {showRunModeManagement ? (
-              <Button variant="outline" size="sm" className="h-7 shrink-0 border-destructive/30 bg-background/40 px-2 text-xs text-destructive hover:text-destructive" onClick={onOpenRunModeSettings}>
+              <Button variant="outline" size="sm" className="h-7 shrink-0 border-destructive/30 bg-background/40 px-2 text-xs text-destructive hover:text-destructive" onClick={openRunModeSettings}>
                 <Workflow className="mr-1 size-3" />
                 {t('conversation.runtime.repairAction')}
               </Button>
