@@ -838,6 +838,7 @@ fn run() -> anyhow::Result<()> {
             check_skill_name_conflict,
             feedback::submit_feedback,
             feedback::preview_feedback_session_archive,
+            feedback::list_feedback_session_candidates,
             #[cfg(all(debug_assertions, target_os = "windows"))]
             webview_heap_diagnostics::get_webview_heap_diagnostic,
         ])

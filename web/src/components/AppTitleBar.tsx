@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BarChart3, Copy, MessageSquareWarning, Minus, NotebookText, PanelLeft, PanelRight, Square, X } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
-import type { DesktopPlatform } from '../types';
+import type { DesktopPlatform, FeedbackSessionCandidate } from '../types';
 import { isTauriRuntime } from '../api/shared';
 import { resolveWindowControlsPolicy } from '../lib/window-controls';
 import { Button } from '@/components/ui/button';
@@ -17,6 +17,7 @@ interface AppTitleBarProps {
   updateAction?: React.ReactNode;
   appName: string;
   feedbackEnabled?: boolean;
+  feedbackCurrentSession?: FeedbackSessionCandidate | null;
   platform?: DesktopPlatform | null;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
@@ -38,6 +39,7 @@ export function AppTitleBar({
   updateAction,
   appName,
   feedbackEnabled = false,
+  feedbackCurrentSession,
   platform,
   sidebarCollapsed,
   onToggleSidebar,
@@ -51,6 +53,7 @@ export function AppTitleBar({
   const [windowState, setWindowState] = useState({ maximized: false, fullscreen: false });
   const isMaximized = windowState.maximized;
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackSession, setFeedbackSession] = useState<FeedbackSessionCandidate | null>(null);
   const [helpMenuOpen, setHelpMenuOpen] = useState(false);
   const helpNavigationPendingRef = useRef(false);
   const hasHelpMenu = feedbackEnabled || Boolean(onOpenPersonalAnalytics) || Boolean(onOpenReleaseNotes);
@@ -198,7 +201,10 @@ export function AppTitleBar({
                   </DropdownMenuItem>
                 ) : null}
                 {feedbackEnabled ? (
-                <DropdownMenuItem onSelect={() => openFromHelpMenu(() => setFeedbackOpen(true))} className="gap-2">
+                <DropdownMenuItem onSelect={() => {
+                  setFeedbackSession(feedbackCurrentSession ?? null);
+                  openFromHelpMenu(() => setFeedbackOpen(true));
+                }} className="gap-2">
                   <MessageSquareWarning className="size-4" />
                   {t('common.userFeedback')}
                 </DropdownMenuItem>
@@ -283,7 +289,7 @@ export function AppTitleBar({
         </div>
       ) : null}
     </header>
-      <FeedbackDialog open={feedbackOpen} onOpenChange={setFeedbackOpen} />
+      <FeedbackDialog open={feedbackOpen} currentSession={feedbackSession} onOpenChange={setFeedbackOpen} />
     </>
   );
 }

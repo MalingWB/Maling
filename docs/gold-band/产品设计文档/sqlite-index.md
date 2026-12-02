@@ -120,7 +120,7 @@ task 索引刷新属于 task 文件生命周期；ACP session/prompt 写入仍�
 
 若检测到 `sessions` / `session_prompts` 会话搜索索引 schema 版本落后，则启动时直接重建这组派生表与 FTS/trigger，再从文件系统回填；`tasks` 索引与源文件数据不受影响。
 
-当前版本不主动修复历史 `tasks` 索引缺口。升级后新建或更新元数据的 task 会进入索引；既有未索引 task 只有在后续明确执行全量重建方案时才补齐。
+反馈选择器使用同一份 `tasks` 索引。升级时现有后台维护线程先核对任务级缺行，按任务逐项补齐，成功后在 `index_maintenance` 记录完成。注册工作空间时在同一维护表标记该项目，再由后台核对对应任务根目录。完成后清除标记，重启后继续未完成的项目。补齐只读取缺行任务的资料并使用冲突时跳过的插入，保留并发生命周期已写入的投影。候选在回填期间仍返回已索引条目，并按请求的项目范围返回部分可用状态。
 
 schema v2 会把已有 `tasks` 表从 `task_id` 主键迁移为 `task_path` 主键，并原样保留数据库中已经存在的行；迁移不扫描文件系统、不补齐历史缺口。删除 task 时也按 `task_path` 清理对应 task/session/prompt 索引，不能按 workspace 内可能重复的 `task_id` 批量删除。
 
@@ -131,6 +131,8 @@ schema v4 首次把 `sessions.session_id` 与 `session_prompts.session_id` 改�
 schema v5 删除该临时 `adapter_id`：搜索索引只保存检索和路由结果实际需要的 session identity，不复制启动命令或 provider identity。provider 的既有权威持久化边界仍是 `worker-ref.json.provider`。升级时破坏式重建 session/prompt 派生表并从文件回填，保留 `tasks` 表；缺少真实 session ID 的旧 attempt 保持 `NULL`。
 
 ## 搜索接口
+
+反馈候选走活动时间／任务序号的全局或工作空间索引，以及任务 ID 索引。长词只对已有 FTS5 的标题列匹配，一到两个字符的短词按活动顺序分批匹配轻量字段，每次读取上限为 8 批，每批 256 个索引候选。游标记到已检查位置，因此空页也可以继续查询。
 
 ### `search_tasks`
 

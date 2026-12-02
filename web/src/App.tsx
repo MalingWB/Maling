@@ -3043,6 +3043,16 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       conversationWorkspaceStore={conversationWorkspaceStore}
       appName={appInfo.appName}
       feedbackEnabled={appInfo.feedbackEnabled}
+      feedbackCurrentSession={appInfo.feedbackEnabled && presentedConversationPage.kind === 'conversation-run'
+        && conversationPageMatchesRun(presentedConversationPage, conversationRun)
+        ? {
+            projectId: presentedConversationPage.projectId,
+            taskId: presentedConversationPage.taskId,
+            taskUuid: conversationRun?.taskUuid,
+            title: presentedTaskHeader?.title ?? presentedConversationPage.taskId,
+            workspaceName: conversationSidebar.workspaces.find(workspace => workspace.projectId === conversationRun?.projectId)?.name ?? '',
+          }
+        : null}
       platform={bootstrap?.platform}
       windowFrameStyle={bootstrap?.windowChrome.frameStyle}
       appConfig={appConfig}

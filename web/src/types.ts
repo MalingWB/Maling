@@ -3796,9 +3796,31 @@ export interface SkillContentVm {
 
 // -- Feedback --
 export interface FeedbackScreenshotInput { name: string; mime: string; size: number; dataBase64: string; }
-export interface FeedbackInput { description: string; projectId?: string | null; taskId?: string | null; screenshots: FeedbackScreenshotInput[]; includeLogs: boolean; }
+export interface FeedbackInput { description: string; projectId?: string | null; taskId?: string | null; taskUuid?: string | null; screenshots: FeedbackScreenshotInput[]; includeLogs: boolean; }
 export interface FeedbackResult { success: boolean; }
+export interface FeedbackSessionCandidate {
+  projectId: string;
+  taskId: string;
+  taskUuid?: string | null;
+  title: string;
+  workspaceName: string;
+  lastActivityAt?: string | null;
+}
+export interface FeedbackSessionQuery {
+  query?: string;
+  projectId?: string;
+  cursor?: string;
+  limit?: number;
+}
+export interface FeedbackSessionPage {
+  items: FeedbackSessionCandidate[];
+  workspaces: { projectId: string; name: string }[];
+  nextCursor: string | null;
+  indexStatus: 'ready' | 'partial';
+  errors: { code: string; params: Record<string, unknown> }[];
+}
 export interface FeedbackArchivePreview {
+  taskUuid?: string | null;
   uncompressedBytes: number;
   fileCount: number;
   withinLimits: boolean;

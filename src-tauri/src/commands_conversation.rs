@@ -2043,6 +2043,22 @@ fn conversation_workspace_add_error(
     None
 }
 
+fn start_feedback_index_repair(paths: &GoldBandPaths) {
+    let Some(index) = gold_band::storage::sqlite::search_index().cloned() else {
+        return;
+    };
+    let project_id = paths.project_id.clone();
+    let projects = paths.projects_dir();
+    if let Err(error) = index.mark_feedback_project_pending(&project_id) {
+        tracing::warn!(%error, %project_id, "sqlite feedback project repair could not be recorded");
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = index.repair_feedback_project(&projects, &project_id) {
+            tracing::warn!(%error, %project_id, "sqlite feedback project repair did not complete");
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn add_conversation_workspace(
     state: State<'_, DesktopState>,
@@ -2072,6 +2088,7 @@ pub async fn add_conversation_workspace(
         }
 
         provision_project_manifest_for_desktop(&selected_paths).map_err(command_error)?;
+        start_feedback_index_repair(&selected_paths);
 
         // 入库经 with_state 原子 RMW（StateConfig 唯一读改写入口）：事务内权威重校验，
         // 防并发添加竞态产生重复条目；与远程来源后台写入并发互不覆盖。
@@ -2176,6 +2193,7 @@ pub async fn sync_conversation_workspace(
         };
         if needs_provision {
             provision_project_manifest_for_desktop(&selected_paths).map_err(command_error)?;
+            start_feedback_index_repair(&selected_paths);
         }
 
         // 入库经 with_state 原子 RMW（StateConfig 唯一读改写入口）：事务内权威重判定，

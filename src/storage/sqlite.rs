@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -131,6 +132,27 @@ const LEGACY_TASK_PROJECTION_REPAIR: &str = "legacy-task-uuid-and-forge-title";
 const GENERATION_ORIGINS_SQL: &str = "origin IN ('forge','forge-trial')";
 const GENERATION_TIME_SQL: &str = "coalesce(CAST(round((julianday(updated_at)-2440587.5)*86400000) AS INTEGER), -9223372036854775808)";
 const GENERATION_SEQUENCE_SQL: &str = "CAST(substr(task_id,6) AS INTEGER)";
+const FEEDBACK_TASK_BACKFILL: &str = "feedback-task-summaries-v1";
+const FEEDBACK_PENDING_PROJECT: &str = "feedback-task-project:";
+const FEEDBACK_ACTIVITY_SQL: &str = "CASE
+    WHEN updated_at = '1970-01-01T00:00:00Z' THEN -9223372036854775808
+    WHEN rtrim(trim(updated_at),'Z') <> ''
+      AND rtrim(trim(updated_at),'Z') NOT GLOB '*[^0-9.]*'
+      THEN CAST(CAST(rtrim(trim(updated_at),'Z') AS REAL) * 1000 AS INTEGER)
+    ELSE coalesce(CAST(round((julianday(updated_at)-2440587.5)*86400000) AS INTEGER), -9223372036854775808)
+END";
+const FEEDBACK_TASK_PAGE_CAP: usize = 50;
+const FEEDBACK_SHORT_SCAN_BATCH: usize = 256;
+const FEEDBACK_SHORT_SCAN_BATCHES: usize = 8;
+
+fn feedback_root_expression() -> &'static str {
+    if cfg!(windows) {
+        "replace(substr(task_path,1,length(task_path)-length(task_id)-1),char(92),'/') COLLATE NOCASE"
+    } else {
+        generation_root_expression()
+    }
+}
+
 fn generation_root_expression() -> &'static str {
     if cfg!(windows) {
         "substr(task_path,1,length(task_path)-length(task_id)-1) COLLATE NOCASE"
@@ -156,6 +178,29 @@ pub struct GenerationHistoryCandidate {
     pub origin: String,
     pub title: String,
     pub description: String,
+}
+
+pub struct FeedbackTaskCandidate {
+    pub key: GenerationHistoryCursor,
+    pub task_uuid: Option<String>,
+    pub title: String,
+    pub last_activity_at: Option<String>,
+}
+
+pub struct FeedbackTaskPage {
+    pub items: Vec<FeedbackTaskCandidate>,
+    pub next: Option<GenerationHistoryCursor>,
+}
+
+enum FeedbackTaskFilter<'a> {
+    Recent,
+    TaskId(&'a str),
+    Title(&'a str),
+}
+
+fn is_numbered_task_id(id: &str) -> bool {
+    id.strip_prefix("task-")
+        .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Best-effort SQLite search index for cross-session prompt/timeline retrieval.
@@ -387,6 +432,12 @@ impl SearchIndex {
         // Cross-root browsing seeks by time/sequence before the project tie-break.
         // The root-first partial index above remains the seek path for a selected project.
         conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS tasks_generation_global_page ON tasks ({GENERATION_TIME_SQL} DESC, {GENERATION_SEQUENCE_SQL} DESC) WHERE {GENERATION_ORIGINS_SQL}"))?;
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS tasks_feedback_recent ON tasks ({FEEDBACK_ACTIVITY_SQL} DESC, {GENERATION_SEQUENCE_SQL} DESC);
+             CREATE INDEX IF NOT EXISTS tasks_feedback_root ON tasks ({}, {FEEDBACK_ACTIVITY_SQL} DESC, {GENERATION_SEQUENCE_SQL} DESC, task_id DESC);
+             CREATE INDEX IF NOT EXISTS tasks_feedback_id ON tasks (task_id);",
+            feedback_root_expression(),
+        ))?;
         if task_schema_migrated || rebuild_task_fts {
             conn.execute("INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild')", [])?;
         }
@@ -414,6 +465,9 @@ impl SearchIndex {
         let index = Arc::clone(self);
         let projects = projects_dir.to_owned();
         std::thread::spawn(move || {
+            if let Err(error) = index.repair_feedback_task_summaries(&projects) {
+                warn!(%error, "sqlite feedback task repair did not complete");
+            }
             if empty {
                 index.backfill_from_disk(&projects);
             } else if index.needs_task_activity_backfill() {
@@ -423,6 +477,132 @@ impl SearchIndex {
                 warn!(%error, "sqlite generation history repair did not complete");
             }
         })
+    }
+
+    pub fn feedback_tasks_ready(&self, project_ids: &[&str]) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().expect("search index lock poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_maintenance WHERE name=?1 AND after_path IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM index_maintenance
+                    WHERE name IN (SELECT ?2 || value FROM json_each(?3)))",
+            params![
+                FEEDBACK_TASK_BACKFILL,
+                FEEDBACK_PENDING_PROJECT,
+                serde_json::json!(project_ids).to_string()
+            ],
+            |row| row.get(0),
+        )
+    }
+
+    fn repair_feedback_task_summaries(&self, projects: &Utf8Path) -> anyhow::Result<()> {
+        let needs_backfill = !self.feedback_tasks_ready(&[])?;
+        let mut project_ids = {
+            let conn = self.conn.lock().expect("search index lock poisoned");
+            let mut stmt =
+                conn.prepare("SELECT after_path FROM index_maintenance WHERE name GLOB ?1")?;
+            stmt.query_map([format!("{FEEDBACK_PENDING_PROJECT}*")], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<BTreeSet<_>, _>>()?
+        };
+        if needs_backfill {
+            let entries = match std::fs::read_dir(projects.as_std_path()) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries.into_iter().flatten() {
+                let entry = entry?;
+                if entry.file_type()?.is_dir()
+                    && let Ok(id) = entry.file_name().into_string()
+                {
+                    project_ids.insert(id);
+                }
+            }
+        }
+        let mut failure = None;
+        for id in project_ids {
+            if let Err(error) = self.repair_feedback_project(projects, &id) {
+                warn!(%error, project_id = %id, "sqlite feedback project repair failed");
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if needs_backfill {
+            let conn = self.conn.lock().expect("search index lock poisoned");
+            conn.execute(
+                "INSERT OR REPLACE INTO index_maintenance (name, after_path) VALUES (?1, NULL)",
+                [FEEDBACK_TASK_BACKFILL],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn mark_feedback_project_pending(&self, project_id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("search index lock poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO index_maintenance (name, after_path) VALUES (?1, ?2)",
+            params![
+                format!("{FEEDBACK_PENDING_PROJECT}{project_id}"),
+                project_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn repair_feedback_project(
+        &self,
+        projects: &Utf8Path,
+        project_id: &str,
+    ) -> anyhow::Result<()> {
+        let project = Utf8Path::new(project_id);
+        anyhow::ensure!(
+            project.file_name() == Some(project_id),
+            "invalid feedback project ID"
+        );
+        self.repair_feedback_task_root(&projects.join(project).join("tasks"))?;
+        let conn = self.conn.lock().expect("search index lock poisoned");
+        conn.execute(
+            "DELETE FROM index_maintenance WHERE name=?1",
+            [format!("{FEEDBACK_PENDING_PROJECT}{project_id}")],
+        )?;
+        Ok(())
+    }
+
+    /// Called from maintenance and when a workspace is registered. Existing rows are
+    /// owned by the normal task lifecycle and are never overwritten by maintenance.
+    fn repair_feedback_task_root(&self, tasks: &Utf8Path) -> anyhow::Result<()> {
+        let entries = match std::fs::read_dir(tasks.as_std_path()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(path) = to_utf8(entry.path()) else {
+                continue;
+            };
+            let Some(id) = path.file_name().filter(|id| is_numbered_task_id(id)) else {
+                continue;
+            };
+            let exists: bool = {
+                let conn = self.conn.lock().expect("search index lock poisoned");
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_path=?1)",
+                    [path.as_str()],
+                    |row| row.get(0),
+                )?
+            };
+            if !exists && path.join("task.json").is_file() {
+                self.write_task_index(&path, id, None, true)?;
+            }
+        }
+        Ok(())
     }
 
     /// One cursor for the upgrade, not a second copy of history. NULL means complete.
@@ -1153,8 +1333,21 @@ impl SearchIndex {
         task_id: &str,
         activity_at: Option<&str>,
     ) -> Result<(), rusqlite::Error> {
+        self.write_task_index(task_dir, task_id, activity_at, false)
+    }
+
+    fn write_task_index(
+        &self,
+        task_dir: &Utf8Path,
+        task_id: &str,
+        activity_at: Option<&str>,
+        missing_only: bool,
+    ) -> Result<(), rusqlite::Error> {
         let task_path = task_dir.to_string();
         let task: Option<TaskState> = read_json(&task_dir.join("task.json")).ok();
+        if missing_only && task.as_ref().is_none_or(|task| task.id != task_id) {
+            return Ok(());
+        }
         let activity_metadata = read_task_activity_metadata(task_dir);
         let requirement_text = std::fs::read_to_string(
             task_dir
@@ -1208,17 +1401,22 @@ impl SearchIndex {
             .filter(|value| !value.is_empty());
         let updated_at = latest_task_activity(existing_activity_at, incoming_activity_at)
             .unwrap_or(UNTRACKED_TASK_ACTIVITY_AT);
-        conn.execute(
-            "INSERT INTO tasks (task_id, task_path, title, description, requirement_text, origin, created_at, updated_at, task_uuid)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(task_path) DO UPDATE SET
+        let conflict = if missing_only {
+            "DO NOTHING"
+        } else {
+            "DO UPDATE SET
                 task_id=excluded.task_id,
                 task_uuid=excluded.task_uuid,
                 title=excluded.title,
                 description=excluded.description,
                 requirement_text=excluded.requirement_text,
                 origin=excluded.origin,
-                updated_at=excluded.updated_at",
+                updated_at=excluded.updated_at"
+        };
+        conn.execute(
+            &format!("INSERT INTO tasks (task_id, task_path, title, description, requirement_text, origin, created_at, updated_at, task_uuid)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(task_path) {conflict}"),
             params![
                 task_id,
                 task_path,
@@ -1264,6 +1462,179 @@ impl SearchIndex {
             })
         })?;
         rows.collect()
+    }
+
+    /// Feedback only projects the task header. No session, run or requirement content is read.
+    pub fn feedback_task_candidates(
+        &self,
+        roots: &std::collections::BTreeMap<String, String>,
+        query: &str,
+        before: Option<&GenerationHistoryCursor>,
+        limit: usize,
+    ) -> Result<FeedbackTaskPage, rusqlite::Error> {
+        if roots.is_empty() {
+            return Ok(FeedbackTaskPage {
+                items: Vec::new(),
+                next: None,
+            });
+        }
+        let root_rows: serde_json::Map<_, _> = roots
+            .iter()
+            .map(|(project_id, root)| {
+                let root = if cfg!(windows) {
+                    root.replace('\\', "/")
+                } else {
+                    root.clone()
+                };
+                (project_id.clone(), root.into())
+            })
+            .collect();
+        let roots_json = serde_json::Value::Object(root_rows).to_string();
+        let limit = limit.clamp(1, FEEDBACK_TASK_PAGE_CAP);
+        let query = normalize_for_search(query);
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let title_filter;
+        let filter = if query.is_empty() {
+            Some(FeedbackTaskFilter::Recent)
+        } else if is_numbered_task_id(&query) {
+            Some(FeedbackTaskFilter::TaskId(&query))
+        } else if terms.iter().all(|term| term.chars().count() >= 3) {
+            title_filter = format!("title : ({})", compile_literal_fts_query(&terms));
+            Some(FeedbackTaskFilter::Title(&title_filter))
+        } else {
+            None
+        };
+        if let Some(filter) = filter {
+            let mut items = self.read_feedback_task_candidates(
+                &roots_json,
+                roots.len(),
+                filter,
+                before,
+                limit + 1,
+            )?;
+            let next = (items.len() > limit).then(|| items[limit - 1].key.clone());
+            items.truncate(limit);
+            return Ok(FeedbackTaskPage { items, next });
+        }
+
+        // FTS5's trigram tokenizer has no postings for one- or two-character terms.
+        // Scan at most this request's budget, releasing the SQLite lock after each chunk.
+        let mut items = Vec::with_capacity(limit);
+        let mut last_inspected = before.cloned();
+        for _ in 0..FEEDBACK_SHORT_SCAN_BATCHES {
+            let rows = self.read_feedback_task_candidates(
+                &roots_json,
+                roots.len(),
+                FeedbackTaskFilter::Recent,
+                last_inspected.as_ref(),
+                FEEDBACK_SHORT_SCAN_BATCH + 1,
+            )?;
+            let has_more = rows.len() > FEEDBACK_SHORT_SCAN_BATCH;
+            let mut rows = rows.into_iter().take(FEEDBACK_SHORT_SCAN_BATCH).peekable();
+            while let Some(row) = rows.next() {
+                last_inspected = Some(row.key.clone());
+                let title = normalize_for_search(&row.title);
+                if terms
+                    .iter()
+                    .all(|term| title.contains(term) || row.key.task_id.contains(term))
+                {
+                    items.push(row);
+                    if items.len() == limit {
+                        let next = (has_more || rows.peek().is_some())
+                            .then_some(last_inspected)
+                            .flatten();
+                        return Ok(FeedbackTaskPage { items, next });
+                    }
+                }
+            }
+            if !has_more {
+                return Ok(FeedbackTaskPage { items, next: None });
+            }
+        }
+        Ok(FeedbackTaskPage {
+            items,
+            next: last_inspected,
+        })
+    }
+
+    fn read_feedback_task_candidates(
+        &self,
+        roots_json: &str,
+        root_count: usize,
+        filter: FeedbackTaskFilter<'_>,
+        before: Option<&GenerationHistoryCursor>,
+        limit: usize,
+    ) -> Result<Vec<FeedbackTaskCandidate>, rusqlite::Error> {
+        let root = feedback_root_expression();
+        let separator_path = if cfg!(windows) {
+            "replace(task_path,char(92),'/')"
+        } else {
+            "task_path"
+        };
+        let (from, search, text) = match filter {
+            FeedbackTaskFilter::Recent if root_count == 1 => (
+                "roots CROSS JOIN tasks t INDEXED BY tasks_feedback_root",
+                "",
+                None,
+            ),
+            FeedbackTaskFilter::Recent => (
+                "tasks t INDEXED BY tasks_feedback_recent CROSS JOIN roots",
+                "",
+                None,
+            ),
+            FeedbackTaskFilter::TaskId(id) => ("tasks t JOIN roots", "AND task_id = ?2", Some(id)),
+            FeedbackTaskFilter::Title(fts) => (
+                "tasks t JOIN roots",
+                "AND t.rowid IN (SELECT rowid FROM tasks_fts WHERE tasks_fts MATCH ?2)",
+                Some(fts),
+            ),
+        };
+        let seek = if before.is_some() {
+            format!("AND {FEEDBACK_ACTIVITY_SQL} <= ?3
+                AND ({FEEDBACK_ACTIVITY_SQL},{GENERATION_SEQUENCE_SQL},project_id,task_id) < (?3,?4,?5,?6)")
+        } else {
+            String::new()
+        };
+        let tie = if root_count == 1 {
+            ""
+        } else {
+            "project_id DESC,"
+        };
+        let sql = format!("WITH roots(project_id,root) AS MATERIALIZED (SELECT key,value FROM json_each(?1))
+            SELECT project_id, task_id, {FEEDBACK_ACTIVITY_SQL}, {GENERATION_SEQUENCE_SQL}, title, task_uuid
+            FROM {from} ON {root} = roots.root
+            WHERE task_id GLOB 'task-[0-9]*' AND substr(task_id,6) NOT GLOB '*[^0-9]*'
+                AND substr({separator_path},-length(task_id)-1) = '/' || task_id {search} {seek}
+            ORDER BY {FEEDBACK_ACTIVITY_SQL} DESC,{GENERATION_SEQUENCE_SQL} DESC,{tie}task_id DESC LIMIT ?7");
+        let conn = self.conn.lock().expect("search index lock poisoned");
+        let mut stmt = conn.prepare_cached(&sql)?;
+        stmt.query_map(
+            params![
+                roots_json,
+                text,
+                before.map(|key| key.activity_millis),
+                before.map(|key| key.sequence),
+                before.map(|key| &key.project_id),
+                before.map(|key| &key.task_id),
+                limit as i64,
+            ],
+            |row| {
+                let millis = row.get::<_, i64>(2)?;
+                Ok(FeedbackTaskCandidate {
+                    key: GenerationHistoryCursor {
+                        project_id: row.get(0)?,
+                        task_id: row.get(1)?,
+                        activity_millis: millis,
+                        sequence: row.get(3)?,
+                    },
+                    title: row.get(4)?,
+                    task_uuid: row.get(5)?,
+                    last_activity_at: chrono::DateTime::from_timestamp_millis(millis)
+                        .map(|time| time.to_rfc3339()),
+                })
+            },
+        )?
+        .collect()
     }
 
     /// Keyset over the registered task roots, not over all tasks in the user's home.
@@ -1908,6 +2279,7 @@ pub struct TaskActivityIndexEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::write_json;
     use tempfile::tempdir;
 
     #[test]
@@ -2390,6 +2762,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn feedback_pages_registered_workspaces_and_searches_without_runs() {
+        let dir = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let index = SearchIndex::open(&root.join("search.db")).unwrap();
+        let roots: std::collections::BTreeMap<_, _> = ["a", "b"]
+            .into_iter()
+            .map(|key| (key.to_string(), root.join(key).join("tasks").to_string()))
+            .collect();
+        {
+            let conn = index.conn.lock().unwrap();
+            for (project, count, activity) in [
+                ("a", 30, "2026-11-01T09:00:00Z"),
+                ("b", 1, "2026-12-02T01:00:00Z"),
+                ("removed", 4, "2026-12-03T01:00:00Z"),
+            ] {
+                for seq in 1..=count {
+                    let task_id = format!("task-{seq:03}");
+                    let path = root.join(project).join("tasks").join(&task_id);
+                    let title = if project == "a" && seq == 25 {
+                        "找回历史任务"
+                    } else {
+                        "同名"
+                    };
+                    conn.execute(
+                        "INSERT INTO tasks(task_id,task_path,title,updated_at) VALUES(?1,?2,?3,?4)",
+                        params![task_id, path.as_str(), title, activity],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let page = index
+            .feedback_task_candidates(&roots, "", None, 20)
+            .unwrap();
+        assert_eq!(page.items[0].key.project_id, "b");
+        assert_eq!(page.items[0].key.task_id, "task-001");
+        assert!(
+            page.items
+                .iter()
+                .skip(1)
+                .all(|item| item.key.project_id == "a")
+        );
+        let next = index
+            .feedback_task_candidates(&roots, "", page.next.as_ref(), 20)
+            .unwrap();
+        assert_eq!(next.items.len(), 11);
+        assert_eq!(next.items.last().unwrap().key.task_id, "task-001");
+        assert_eq!(next.items.last().unwrap().key.project_id, "a");
+        assert!(next.next.is_none());
+
+        for query in ["历史", "历史任务", "task-025"] {
+            let matches = index
+                .feedback_task_candidates(&roots, query, None, 20)
+                .unwrap();
+            assert_eq!(matches.items.len(), 1, "{query}");
+            assert_eq!(matches.items[0].key.task_id, "task-025");
+        }
+        let filtered_roots = std::collections::BTreeMap::from([("a".into(), roots["a"].clone())]);
+        let first = index
+            .feedback_task_candidates(&filtered_roots, "同名", None, 2)
+            .unwrap();
+        let second = index
+            .feedback_task_candidates(&filtered_roots, "同名", first.next.as_ref(), 2)
+            .unwrap();
+        assert_eq!(second.items[0].key.task_id, "task-028");
+    }
+
+    #[test]
+    fn short_feedback_search_has_a_cursor_after_an_empty_scan_budget() {
+        let dir = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let index = SearchIndex::open(&root.join("search.db")).unwrap();
+        let tasks = root.join("tasks");
+        let roots = std::collections::BTreeMap::from([("a".into(), tasks.to_string())]);
+        {
+            let mut conn = index.conn.lock().unwrap();
+            let transaction = conn.transaction().unwrap();
+            for seq in 1..=FEEDBACK_SHORT_SCAN_BATCH * FEEDBACK_SHORT_SCAN_BATCHES + 1 {
+                let task_id = format!("task-{seq:03}");
+                let title = if seq == 1 { "旧例" } else { "常规会话" };
+                transaction.execute(
+                    "INSERT INTO tasks(task_id,task_path,title,updated_at) VALUES(?1,?2,?3,'1Z')",
+                    params![task_id, tasks.join(&task_id).as_str(), title],
+                ).unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+        let page = index
+            .feedback_task_candidates(&roots, "旧例", None, 20)
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.next.is_some());
+        let next = index
+            .feedback_task_candidates(&roots, "旧例", page.next.as_ref(), 20)
+            .unwrap();
+        assert_eq!(next.items[0].key.task_id, "task-001");
+        assert!(next.next.is_none());
+    }
+
+    #[test]
+    fn feedback_backfill_resumes_registered_projects_and_preserves_other_scopes() {
+        let dir = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let projects = root.join("projects");
+        let db = root.join("search.db");
+        {
+            let index = SearchIndex::open(&db).unwrap();
+            index.repair_feedback_task_summaries(&projects).unwrap();
+            let task = projects.join("new-project/tasks/task-001");
+            std::fs::create_dir_all(&task).unwrap();
+            write_json(&task.join("task.json"), &serde_json::json!({
+                "version": crate::domain::VERSION, "id": "task-001", "title": "Restored session",
+            })).unwrap();
+            index.mark_feedback_project_pending("new-project").unwrap();
+            assert!(
+                !index
+                    .feedback_tasks_ready(&["new-project", "available"])
+                    .unwrap()
+            );
+            assert!(index.feedback_tasks_ready(&["available"]).unwrap());
+        }
+        let index = SearchIndex::open(&db).unwrap();
+        assert!(!index.feedback_tasks_ready(&["new-project"]).unwrap());
+        index.repair_feedback_task_summaries(&projects).unwrap();
+        let roots = std::collections::BTreeMap::from([(
+            "new-project".into(),
+            projects.join("new-project/tasks").to_string(),
+        )]);
+        let page = index
+            .feedback_task_candidates(&roots, "Restored", None, 20)
+            .unwrap();
+        assert_eq!(page.items[0].key.task_id, "task-001");
+        assert!(index.feedback_tasks_ready(&["new-project"]).unwrap());
     }
 
     #[test]
