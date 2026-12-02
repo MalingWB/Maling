@@ -5,6 +5,16 @@ export const DEFAULT_WORKFLOW_TEMPLATE_ID = 'default';
 export const CONVERSATION_RUN_MODE_ORDER: ConversationRunModeVm['mode'][] = ['direct', 'workflow', 'auto'];
 export type ConversationRunModesByWorkspace = Record<string, ConversationRunModeVm>;
 
+/**
+ * Explicit apply payload emitted by the shared run-mode editor for the viewed
+ * tab. The form only describes its own side; target-project merge (the other
+ * mode, Direct config and globalGoal) belongs to the wrapper that owns the
+ * selected project.
+ */
+export type ProjectRunModeDefault =
+  | { mode: 'auto'; autoConfig: ConversationAutoConfigVm }
+  | { mode: 'workflow'; workflowTemplateId: string };
+
 export function canOpenRunModeManagement(mode: ConversationRunModeVm['mode']): boolean {
   return mode !== 'direct';
 }
@@ -177,6 +187,16 @@ export function mergeConversationRunMode(
       : patch.directPreferences,
     autoConfig: patch.autoConfig === undefined ? current.autoConfig : patch.autoConfig,
   };
+}
+
+export function mergeProjectRunModeDefault(
+  current: ConversationRunModeVm,
+  selection: ProjectRunModeDefault,
+): ConversationRunModeVm {
+  // The goal comes from the target project's composer, never the shared template.
+  return mergeConversationRunMode(current, selection.mode === 'auto'
+    ? { mode: 'auto', autoConfig: { ...selection.autoConfig, globalGoal: current.autoConfig?.globalGoal } }
+    : { mode: 'workflow', workflowTemplateId: selection.workflowTemplateId });
 }
 
 export function shouldShowOptionalEntryToggle(

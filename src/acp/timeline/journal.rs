@@ -35,12 +35,20 @@ pub(crate) fn visit_verified_timeline_records_unlocked(
 /// Older checkpoints may have included an unterminated fragment in their
 /// fingerprint. Validate only that last record, even if a newer revision
 /// elsewhere in the journal means it has no current locator.
-pub(super) fn prefix_ends_with_record(path: &Utf8Path, end: u64) -> Result<bool> {
+pub(super) fn prefix_ends_with_record(
+    path: &Utf8Path,
+    end: u64,
+    bytes_left: &mut u64,
+) -> Result<bool> {
     let mut file = File::open(path)?;
     let mut start = end;
     let mut block = [0; 4096];
     while start != 0 {
-        let len = start.min(block.len() as u64) as usize;
+        let len = start.min(block.len() as u64).min(*bytes_left) as usize;
+        if len == 0 {
+            return Ok(false);
+        }
+        *bytes_left -= len as u64;
         start -= len as u64;
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut block[..len])?;
@@ -48,6 +56,9 @@ pub(super) fn prefix_ends_with_record(path: &Utf8Path, end: u64) -> Result<bool>
             start += newline as u64 + 1;
             break;
         }
+    }
+    if !take_read_bytes(bytes_left, end - start) {
+        return Ok(false);
     }
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();

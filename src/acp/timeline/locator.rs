@@ -25,6 +25,18 @@ impl From<&TimelineItemLocator> for RecordLocation {
     }
 }
 
+impl TimelineItemLocator {
+    /// A replayed revision may also read its original body and timing record.
+    pub(super) fn read_bytes(&self) -> u64 {
+        let Some(placement) = &self.replay_placement else {
+            return self.line_length;
+        };
+        self.line_length
+            .saturating_add(placement.source.map_or(0, |source| source.length))
+            .saturating_add(placement.timing_source.map_or(0, |source| source.length))
+    }
+}
+
 /// Some historical patches carry a new start for an existing item. Keep the
 /// canonical placement next to its physical locator, without copying its body.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -7,6 +7,7 @@ import {
   directConfigForAgent,
   includeOptionalEntryForSubmit,
   mergeConversationRunMode,
+  mergeProjectRunModeDefault,
   normalizeConversationAutoConfigForSubmit,
   normalizeConversationDirectConfigForSubmit,
   normalizeOptionalRunModeText,
@@ -87,6 +88,21 @@ describe('conversation run mode config text fields', () => {
         modelId: 'sonnet',
       },
     });
+  });
+
+  it('applies a shared AUTO configuration without importing a session goal or stale agent fields', () => {
+    const direct = { agentType: 'codex-acp' };
+    const target = {
+      mode: 'workflow' as const,
+      workflowTemplateId: 'review', optionalEntryPreferences: { review: true },
+      directConfig: direct, directPreferences: { 'codex-acp': direct },
+      autoConfig: { agentType: 'old-agent', modelId: 'old-model', globalGoal: 'target goal' },
+    };
+    const patch = { mode: 'auto' as const, autoConfig: { agentType: 'new-agent', globalGoal: 'other goal' } };
+    expect(mergeProjectRunModeDefault(target, patch)).toEqual({
+      ...target, mode: 'auto', autoConfig: { agentType: 'new-agent', globalGoal: 'target goal' },
+    });
+    expect(mergeProjectRunModeDefault({ mode: 'direct' }, patch).autoConfig?.globalGoal).toBeUndefined();
   });
 
   it('preserves the AUTO thought-level override at the submit boundary', () => {

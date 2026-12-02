@@ -1,3 +1,4 @@
+import { createAcpPromptId } from "@/lib/acp-event-normalization";
 import { AcpActivityImageStrip, AcpImageStrip, useAcpToolImageReadiness } from './AcpImageStrip';
 import { MessageAttachmentPreviewButton } from './MessageAttachmentPreviewButton';
 export { MessageAttachmentPreviewButton } from './MessageAttachmentPreviewButton';
@@ -10,10 +11,12 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useImperativeHandle,
   useMemo,
   useReducer,
   useRef,
   useState,
+  type Ref,
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -28,6 +31,7 @@ import {
   Copy,
   Eye,
   FileText,
+  Hammer,
   ListTodo,
   Loader2,
   Search,
@@ -40,6 +44,7 @@ import { BrandLoadingState } from "@/components/BrandLoadingState";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ResidentPinToggle, type ResidentPinToggleProps } from "@/components/conversation/ResidentPin";
+import { ForgeConversationAction } from '@/components/conversation/ForgeConversationAction';
 import {
   Collapsible,
   CollapsibleContent,
@@ -83,6 +88,7 @@ import {
 } from "@/components/conversation/ConversationViewport";
 import { InterventionLayer } from "@/components/conversation/InterventionLayer";
 import { MulticaUpstreamPullIntervention } from "@/components/conversation/MulticaUpstreamPullCard";
+import { MarkdownJsonFenceCollapsedContext } from "./forge-markdown-context";
 import { Markdown } from "@/components/prompt-kit/markdown";
 import { MarkdownLocalImageProvider } from '@/components/prompt-kit/markdown-local-images';
 import { compactionSummaryEventId, hasCompactionSummary } from '@/lib/acp-compaction-summary';
@@ -379,6 +385,14 @@ export interface AcpDirectSessionHeaderProps {
   onTitleChange?: (title: string) => void;
   /** Absent while the conversation's residency is unknown or not editable. */
   resident?: ResidentPinToggleProps;
+  /** 工作流铸造会话:打开铸造预览 Tab(方案 §5.2,Forge 会话常驻入口)。 */
+  forgePreview?: {
+    onOpen: () => void;
+  };
+  /** 普通直接会话:铸造为工作流入口 A(方案 §5,G3:Forge 会话不显示)。 */
+  forgeWorkflow?: {
+    onOpen: (session?: import('@/types').ForgeSourceSessionVm) => void;
+  };
 }
 
 export type AcpInitialSessionQueryState = "loading" | "success" | "error";
@@ -404,7 +418,18 @@ interface PendingPromptDraft {
   draft: AcpComposerDraft;
 }
 
+/** 程序化提交的结果：已接受；会话回复中（未排队，调用方稍后再试）；未能发出。 */
+export type AcpPromptSubmitResult = "accepted" | "busy" | "unavailable" | "unconfirmed";
+
+/** 页面级入口向对话程序化提交一条消息（铸造预览的自动修正轮）。 */
+export interface AcpChatDialogHandle {
+  submitPrompt: (submission: ConversationPromptInput, promptId?: string) => Promise<AcpPromptSubmitResult>;
+  /** 把一段文字带进输入框并聚焦，不发送：输入框已有内容时另起一行接在后面。 */
+  prefillPrompt: (text: string) => void;
+}
+
 interface ACPChatDialogProps {
+  ref?: Ref<AcpChatDialogHandle>;
   session?: AcpSessionVm | null;
   agentRegistry?: AgentRegistryVm | null;
   sessionEstablished?: boolean;
@@ -450,6 +475,9 @@ interface ACPChatDialogProps {
   worktreePath?: string | null;
   showBranchControl?: boolean;
   managedWorktreeBranch?: string | null;
+  /** Direct 会话入口 A 变体(§5.1):消息操作区"从此处铸造",入参为该消息
+   *  时间戳(后端据此截断其后上下文)。 */
+  onForgeFromHere?: (session: import('@/types').ForgeSourceSessionVm) => void;
 }
 
 type AcpCanvasMode = "chat" | "raw";
@@ -1495,6 +1523,8 @@ export function ACPChatDialog(
     showBranchControl = false,
     managedWorktreeBranch,
     roleSelectionEnabled = false,
+    onForgeFromHere,
+    ref,
   }: ACPChatDialogProps,
 ) {
   const { t } = useTranslation();
@@ -1585,6 +1615,9 @@ export function ACPChatDialog(
   });
   const sessionIdentity = eventWindowKey;
   const composerDraft = useAcpComposerDraft(eventWindowKey);
+  // 对话栏的命令式入口在挂载时固定，经 ref 读到当前的输入框控制器。
+  const composerDraftRef = useRef(composerDraft);
+  composerDraftRef.current = composerDraft;
   const setComposerWorkspaceFiles = composerDraft.setWorkspaceFiles;
   const workspaceFiles = composerDraft.draft.workspaceFiles;
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -6016,6 +6049,13 @@ export function ACPChatDialog(
   // away from the top is indistinguishable from the jump landing, and in both
   // cases continuing to poll would fight the user.
   const handleTurnRailJump = (seq: number) => {
+    // A jump while the viewport is following the live head would be undone by
+    // the chat container's follow recovery (it re-pins to the bottom on the
+    // next frame), and the older-page pagination trigger requires manual
+    // viewport intent. Release the follow lock and mark the intent first —
+    // the same transition a user wheel-up performs.
+    chatContainerContextRef.current?.stopScroll();
+    viewportManualIntentRef.current = true;
     const findAnchor = () => timelineRef.current.find(
       (item): item is (typeof timelineRef.current)[number] & { seq: number } =>
         'seq' in item && typeof item.seq === 'number' && item.seq >= seq,
@@ -6087,6 +6127,7 @@ export function ACPChatDialog(
     submission: ConversationPromptInput,
     draftSnapshot?: AcpComposerDraft,
     target: "conversation" | "runtime-continue" = "conversation",
+    requestedPromptId?: string,
   ) => {
     const { displayText: draftContent, quotes: submittedQuotes, role: submittedRole } = submission;
     if (!composerState.canSubmitContent || composerState.stopInProgress) return false;
@@ -6161,7 +6202,7 @@ export function ACPChatDialog(
     );
     const optimisticEvent = optimisticUserEvent(
       draftContent,
-      undefined,
+      requestedPromptId,
       submittedQuotes,
       latestCanonicalTimelinePosition(loadedEventWindowRef.current.events),
       optimisticAttachments,
@@ -6215,6 +6256,7 @@ export function ACPChatDialog(
       optimisticEvent.timestamp,
     );
     let submissionAccepted = false;
+    let confirmedId: string | null = null;
     try {
       const resumeOffer = localLifecycle?.runtimeResume?.offer;
       if (target === "runtime-continue" && !resumeOffer) throw new Error("runtime.continue-not-available");
@@ -6254,6 +6296,7 @@ export function ACPChatDialog(
         emitLifecycleSnapshot(result.lifecycle, result.session ?? null);
       }
       const authoritativeAdmission = acceptedPromptAdmission();
+      confirmedId = result.turnId ?? promptIdFromEvent(authoritativeAdmission);
       if (target === "runtime-continue" && result.kind === "runtime-continue-started") {
         submissionAccepted = true;
         setActiveTurnStartedAt(optimisticEvent.timestamp);
@@ -6297,14 +6340,14 @@ export function ACPChatDialog(
       if (admittedBeforeRecovery) {
         submissionAccepted = true;
         setActiveTurnStartedAt(admittedBeforeRecovery.timestamp);
-        return true;
+        return requestedPromptId && promptIdFromEvent(admittedBeforeRecovery) !== requestedPromptId ? "unconfirmed" : true;
       }
       await refreshSessionAfterConfigUnavailable(error);
       const admittedAfterRecovery = acceptedPromptAdmission();
       if (admittedAfterRecovery) {
         submissionAccepted = true;
         setActiveTurnStartedAt(admittedAfterRecovery.timestamp);
-        return true;
+        return requestedPromptId && promptIdFromEvent(admittedAfterRecovery) !== requestedPromptId ? "unconfirmed" : true;
       }
       const message = displayAppError(t, error);
       if (target === "runtime-continue") {
@@ -6341,8 +6384,29 @@ export function ACPChatDialog(
       setSending(false);
       setPromptCommandPending(false);
     }
+    if (submissionAccepted && requestedPromptId && confirmedId !== requestedPromptId) return "unconfirmed";
     return submissionAccepted;
   };
+
+  // 程序化提交只走直接提交：会话回复中不排队（调用方按返回值决定稍后再试还是停止），
+  // 也不经过 composer 草稿——消息正文由调用方给全。
+  const externalSubmitRef = useRef({ composerState, submitPrompt });
+  externalSubmitRef.current = { composerState, submitPrompt };
+  useImperativeHandle(ref, () => ({
+    submitPrompt: async (submission, promptId) => {
+      const latest = externalSubmitRef.current;
+      if (latest.composerState.submitTarget === "queue-prompt") return "busy";
+      if (latest.composerState.stopInProgress || latest.composerState.submitTarget !== "acp-prompt") {
+        return "unavailable";
+      }
+      const accepted = await latest.submitPrompt(submission, undefined, "conversation", promptId);
+      return accepted === "unconfirmed" ? accepted : accepted ? "accepted" : "unavailable";
+    },
+    prefillPrompt: (text) => {
+      composerDraftRef.current.setContent((current) => current.trim() ? `${current}\n${text}` : text);
+      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    },
+  }), []);
 
   const applyQueueLifecycle = (lifecycle?: ConversationAttemptLifecycleVm | null) => {
     if (!lifecycle) return;
@@ -7157,6 +7221,7 @@ export function ACPChatDialog(
     );
 
   return (
+    <MarkdownJsonFenceCollapsedContext.Provider value={Boolean(directSessionHeader?.forgePreview)}>
     <MarkdownLocalImageProvider scopeKey={eventWindowKey} root={markdownImageRoot}>
     <TurnFileCardPreviewLimitContext.Provider value={turnFileCardPreviewLimit}>
     <TurnAttachmentCardPreviewLimitContext.Provider value={turnAttachmentCardPreviewLimit}>
@@ -7296,6 +7361,7 @@ export function ACPChatDialog(
                           streamingMarkdownItemKey={liveOutputActive ? streamingMarkdownItemKey : null}
                           messageAttachmentLocator={messageAttachmentLocator}
                           onMessageAttachmentClick={handleOpenMessageAttachment}
+                          onForgeFromHere={onForgeFromHere}
                         />
                       </div>
                     ))}
@@ -7575,6 +7641,7 @@ export function ACPChatDialog(
     </TurnAttachmentCardPreviewLimitContext.Provider>
     </TurnFileCardPreviewLimitContext.Provider>
     </MarkdownLocalImageProvider>
+    </MarkdownJsonFenceCollapsedContext.Provider>
   );
 }
 
@@ -8123,6 +8190,7 @@ export function ACPSessionHeader({
   onToggleRaw: () => void;
   onOpenSystemPrompt: () => void;
 }) {
+  const forgeSourceSession = useContext(AcpBranchLocatorContext) ?? undefined;
   const { t } = useTranslation();
   const [sessionIdTooltip, dispatchSessionIdTooltip] = useReducer(
     reduceAcpSessionIdTooltipState,
@@ -8255,6 +8323,8 @@ export function ACPSessionHeader({
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {directSessionHeader?.resident ? <ResidentPinToggle {...directSessionHeader.resident} /> : null}
+          {directSessionHeader?.forgePreview && <ForgeConversationAction preview onClick={directSessionHeader.forgePreview.onOpen} />}
+          {directSessionHeader?.forgeWorkflow && <ForgeConversationAction onClick={() => directSessionHeader.forgeWorkflow?.onOpen(forgeSourceSession)} />}
           {showSystemPromptAction ? (
             <Button
               size="sm"
@@ -8656,12 +8726,14 @@ const ACPTimelineItemRenderer = memo(function ACPTimelineItemRenderer({
   streamingMarkdownItemKey,
   messageAttachmentLocator,
   onMessageAttachmentClick,
+  onForgeFromHere,
   nested = false,
 }: {
   event: AcpTimelineItem;
   streamingMarkdownItemKey?: string | null;
   messageAttachmentLocator?: MessageAttachmentLocator;
   onMessageAttachmentClick?: (att: MessageAttachmentPreview) => void;
+  onForgeFromHere?: (session: import('@/types').ForgeSourceSessionVm) => void;
   nested?: boolean;
 }) {
   const branchLocator = useContext(AcpBranchLocatorContext);
@@ -8709,7 +8781,7 @@ const ACPTimelineItemRenderer = memo(function ACPTimelineItemRenderer({
       />
     );
   if (event.kind === "textDelta" || event.kind === "userTextDelta")
-    return <MessageBubble event={event} streamingMarkdownItemKey={streamingMarkdownItemKey} messageAttachmentLocator={messageAttachmentLocator} onMessageAttachmentClick={onMessageAttachmentClick} nested={nested} />;
+    return <MessageBubble event={event} streamingMarkdownItemKey={streamingMarkdownItemKey} messageAttachmentLocator={messageAttachmentLocator} onMessageAttachmentClick={onMessageAttachmentClick} onForgeFromHere={onForgeFromHere} nested={nested} />;
   if (event.kind === "thoughtDelta")
     return <ThoughtBlock event={event} streamingMarkdownItemKey={streamingMarkdownItemKey} nested={nested} />;
   if (event.kind === "toolCall" || event.kind === "toolCallUpdate")
@@ -9703,10 +9775,12 @@ const MessageBubble = memo(function MessageBubble({
   streamingMarkdownItemKey,
   messageAttachmentLocator,
   onMessageAttachmentClick,
+  onForgeFromHere,
   nested = false,
 }: {
   event: AcpTimelineEvent;
   streamingMarkdownItemKey?: string | null;
+  onForgeFromHere?: (session: import('@/types').ForgeSourceSessionVm) => void;
   messageAttachmentLocator?: MessageAttachmentLocator;
   onMessageAttachmentClick?: (att: MessageAttachmentPreview) => void;
   nested?: boolean;
@@ -9846,7 +9920,11 @@ const MessageBubble = memo(function MessageBubble({
           </MessageContent>
         ) : null}
         {quotableAgentMessage ? (
-          <AgentMessageCopyAction markdown={messageText} timestamp={event.timestamp} />
+          <AgentMessageCopyAction
+            markdown={messageText}
+            timestamp={event.timestamp}
+            onForgeFromHere={onForgeFromHere && branchLocator && !event.optimistic && !streamingDraft ? () => onForgeFromHere({ ...branchLocator, after: { eventId: event.id, eventSeq: event.endedSeq ?? event.seq } }) : undefined}
+          />
         ) : null}
         {runtimeControlParts.display ? (
           <RuntimeControlOutputCard
@@ -9932,9 +10010,11 @@ const MessageBubble = memo(function MessageBubble({
 const AgentMessageCopyAction = memo(function AgentMessageCopyAction({
   markdown,
   timestamp,
+  onForgeFromHere,
 }: {
   markdown: string;
   timestamp?: string | null;
+  onForgeFromHere?: () => void;
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
@@ -9979,6 +10059,21 @@ const AgentMessageCopyAction = memo(function AgentMessageCopyAction({
           )}
         </Button>
       </MessageAction>
+      {onForgeFromHere ? (
+        <MessageAction tooltip={t("forge.entry.fromHere")} side="bottom">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-5 text-muted-foreground hover:bg-muted/45 hover:text-foreground"
+            aria-label={t("forge.entry.fromHere")}
+            data-agent-message-forge="true"
+            onClick={onForgeFromHere}
+          >
+            <Hammer className="size-3" aria-hidden="true" />
+          </Button>
+        </MessageAction>
+      ) : null}
       <span
         className="whitespace-nowrap px-1 text-ui-micro leading-5 tabular-nums text-muted-foreground/70"
         data-agent-message-detailed-time="true"
@@ -13084,9 +13179,6 @@ type MessageAttachmentLocator = {
   outerAttemptId?: string | null;
 };
 
-export function createAcpPromptId() {
-  return `acp-prompt-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
 
 export function optimisticUserEvent(
   content: string,

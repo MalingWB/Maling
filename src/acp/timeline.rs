@@ -379,6 +379,13 @@ struct VerifiedTimelinePrefix {
 }
 
 impl TimelineMaterializedIndex {
+    fn is_reclassified_turn(&self, locator: &TimelineItemLocator) -> bool {
+        locator
+            .history_turn
+            .as_ref()
+            .is_some_and(|member| member.in_stale_turn(&self.reclassified_turns))
+    }
+
     /// Page queries, pending lookups and Agent status share the same read projection.
     /// Keep the checkpoint's pending maps intact so a later prompt revision can
     /// make an old provider turn visible again.
@@ -1345,8 +1352,9 @@ fn index_from_checkpoint_unlocked(
     if fingerprint != index.covered_prefix_fingerprint {
         return rebuild(index.generation.saturating_add(1), None);
     }
+    let mut prefix_bytes = u64::MAX;
     if last_byte.is_some_and(|b| b != b'\n')
-        && !journal::prefix_ends_with_record(path, index.covered_offset)?
+        && !journal::prefix_ends_with_record(path, index.covered_offset, &mut prefix_bytes)?
     {
         return rebuild(index.generation, Some(index.reclassified_turns));
     }
@@ -1357,6 +1365,7 @@ fn index_from_checkpoint_unlocked(
         len,
         Some(policy.tail_replay_limit),
         intent,
+        None,
     ) {
         Err(error) if error.is::<locator::InvalidLocator>() => {
             return rebuild(index.generation, Some(index.reclassified_turns));
@@ -1395,7 +1404,7 @@ fn rebuild_index_unlocked(
     intent: JournalRead,
     previous: Option<HashSet<ProviderHistoryTurnKey>>,
 ) -> Result<TimelineMaterializedIndex> {
-    scan_index_records(path, &mut index, journal_len(path)?, None, intent)?;
+    scan_index_records(path, &mut index, journal_len(path)?, None, intent, None)?;
     if index.verified_prefix.is_none() {
         rebuild_runtime_projection(&mut index);
     }
@@ -1409,6 +1418,7 @@ fn scan_index_records(
     len: u64,
     tail_limit: Option<usize>,
     intent: JournalRead,
+    mut prior_bytes: Option<&mut u64>,
 ) -> Result<usize> {
     if len == index.covered_offset {
         index.observed_length = len;
@@ -1454,7 +1464,14 @@ fn scan_index_records(
         {
             let prior = match last_fragment.take() {
                 Some((offset, item)) if offset == previous.offset => item,
-                _ => prior_reader.read_locator(&record.item.id, previous)?,
+                _ => {
+                    if let Some(left) = prior_bytes.as_deref_mut()
+                        && !take_read_bytes(left, previous.read_bytes())
+                    {
+                        return Ok(FULL_REBUILD_RESULT_MARKER);
+                    }
+                    prior_reader.read_locator(&record.item.id, previous)?
+                }
             };
             let (item, placement) = locator::ReplayPlacement::merge(
                 previous.into(),
@@ -2336,10 +2353,7 @@ fn rebuild_semantic_blocks(index: &mut TimelineMaterializedIndex) {
     for (item_id, locator) in ordered {
         if locator.hidden_from_chat
             || !locator.session_timeline_event
-            || locator
-                .history_turn
-                .as_ref()
-                .is_some_and(|member| member.in_stale_turn(&index.reclassified_turns))
+            || index.is_reclassified_turn(locator)
         {
             continue;
         }
@@ -2495,6 +2509,248 @@ fn load_indexed_timeline_items_for_storage_unlocked(
 }
 
 pub mod composer_history;
+
+pub(crate) enum VisibleExchange {
+    Window {
+        events: Vec<AcpUiEvent>,
+        truncated: bool,
+    },
+    StaleMessage,
+    Unavailable,
+}
+
+const EXCHANGE_READ_BYTES: u64 = 512 * 1024;
+const EXCHANGE_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
+
+fn take_read_bytes(left: &mut u64, bytes: u64) -> bool {
+    let Some(remaining) = left.checked_sub(bytes) else {
+        return false;
+    };
+    *left = remaining;
+    true
+}
+
+/// Forge reads may replay in memory, but must not publish a checkpoint or scan
+/// an unbounded journal. A stale locator gets one retry within the same budgets.
+fn with_bounded_exchange_index<T>(
+    path: &Utf8Path,
+    intent: JournalRead,
+    mut read: impl FnMut(Option<&TimelineMaterializedIndex>, &mut u64) -> Result<T>,
+) -> Result<T> {
+    with_jsonl_file_lock(path, || {
+        let checkpoint = timeline_index_path(path);
+        let len = std::fs::metadata(path)?.len();
+        let current = match checkpoint.metadata() {
+            Ok(meta) if meta.len() <= EXCHANGE_CHECKPOINT_BYTES => {
+                read_timeline_checkpoint(&checkpoint)?
+            }
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut replay_bytes = EXCHANGE_READ_BYTES;
+        let mut body_bytes = EXCHANGE_READ_BYTES;
+        let mut read_from = |mut index: TimelineMaterializedIndex, replay_bytes: &mut u64| {
+            if !take_read_bytes(replay_bytes, len - index.covered_offset) {
+                return read(None, &mut body_bytes);
+            }
+            let replayed =
+                scan_index_records(path, &mut index, len, None, intent, Some(replay_bytes))?;
+            if replayed == FULL_REBUILD_RESULT_MARKER
+                || (intent == JournalRead::RequireComplete && index.covered_offset < len)
+            {
+                return read(None, &mut body_bytes);
+            }
+            if replayed > 0 {
+                rebuild_semantic_blocks(&mut index);
+            }
+            read(Some(&index), &mut body_bytes)
+        };
+        if let Some(index) = current
+            && index.format_version == TIMELINE_INDEX_FORMAT_VERSION
+            && index.covered_offset <= len
+            && len - index.covered_offset <= replay_bytes
+        {
+            let (fingerprint, last_byte) = timeline_prefix_sample(path, index.covered_offset)?;
+            if fingerprint == index.covered_prefix_fingerprint
+                && (last_byte.is_none_or(|b| b == b'\n')
+                    || journal::prefix_ends_with_record(
+                        path,
+                        index.covered_offset,
+                        &mut replay_bytes,
+                    )?)
+            {
+                match read_from(index, &mut replay_bytes) {
+                    Err(error) if error.is::<locator::InvalidLocator>() => {}
+                    result => return result,
+                }
+            }
+        }
+        read_from(TimelineMaterializedIndex::default(), &mut replay_bytes)
+    })
+}
+
+/// A terminal may arrive after a newer prompt. Only return a *complete* reply owned by
+/// the latest root prompt, using one locked, bounded index snapshot. Never parse a suffix.
+pub(crate) fn finished_prompt_reply(path: &Utf8Path, prompt_id: &str) -> Result<Option<String>> {
+    with_bounded_exchange_index(path, JournalRead::RequireComplete, |index, bytes_left| {
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let root = super::branches::ROOT_BRANCH_ID;
+        let Some((anchor_id, anchor)) = index
+            .item_locators
+            .iter()
+            .filter(|(_, loc)| {
+                loc.branch_id == root && loc.gold_band_prompt && loc.kind == "userTextDelta"
+            })
+            .max_by_key(|(_, loc)| loc.started_seq)
+        else {
+            return Ok(None);
+        };
+        if anchor.prompt_id.as_deref() != Some(prompt_id)
+            || !take_read_bytes(bytes_left, anchor.read_bytes())
+        {
+            return Ok(None);
+        }
+        let mut reader = RecordReader::new(path, index.generation);
+        let event = reader.read_locator(anchor_id, anchor)?;
+        if event.seq != anchor.seq || timeline_prompt_id(&event).as_deref() != Some(prompt_id) {
+            return Ok(None);
+        }
+        let mut reply = Vec::new();
+        for (id, loc) in &index.item_locators {
+            if loc.branch_id != root
+                || loc.kind != "textDelta"
+                || loc.ended_seq <= anchor.started_seq
+                || index.is_reclassified_turn(loc)
+            {
+                continue;
+            }
+            if loc.started_seq <= anchor.started_seq
+                || !take_read_bytes(bytes_left, loc.read_bytes())
+            {
+                return Ok(None);
+            }
+            reply.push((id, loc));
+        }
+        reply.sort_unstable_by_key(|(_, loc)| (loc.started_seq, loc.seq));
+        let mut text = String::new();
+        for (id, loc) in reply {
+            let event = reader.read_locator(id, loc)?;
+            if event.seq != loc.seq
+                || event.kind != "textDelta"
+                || super::branches::event_branch_id(&event) != root
+            {
+                return Ok(None);
+            }
+            if let Some(chunk) = event.content {
+                text.push_str(&chunk);
+            }
+        }
+        Ok(Some(text))
+    })
+}
+
+/// Read only settled message bodies from a bounded window of the selected visual branch.
+/// Tool/activity payloads are never opened. The cursor is checked against the same index
+/// snapshot used to select messages, not a timestamp or another branch's sequence.
+pub(crate) fn visible_exchange_window(
+    path: &Utf8Path,
+    branch: &str,
+    after: Option<(&str, u64)>,
+) -> Result<VisibleExchange> {
+    const BLOCK_LIMIT: usize = 64;
+    with_bounded_exchange_index(path, JournalRead::ReadableHistory, |index, bytes_left| {
+        let Some(index) = index else {
+            return Ok(if after.is_none() {
+                VisibleExchange::Window {
+                    events: Vec::new(),
+                    truncated: true,
+                }
+            } else {
+                VisibleExchange::Unavailable
+            });
+        };
+        let after_position = if let Some((id, seq)) = after {
+            let Some(loc) = index.item_locators.get(id).filter(|loc| {
+                loc.ended_seq == seq
+                    && loc.branch_id == branch
+                    && !loc.hidden_from_chat
+                    && loc.kind == "textDelta"
+                    && !index.is_reclassified_turn(loc)
+            }) else {
+                return Ok(VisibleExchange::StaleMessage);
+            };
+            Some(loc.started_seq)
+        } else {
+            None
+        };
+        let mut reader = RecordReader::new(path, index.generation);
+        let mut events = Vec::new();
+        let mut clipped = index.covered_offset < index.observed_length;
+        for (i, block) in index.semantic_blocks.iter().rev().enumerate() {
+            if after_position.is_some_and(|pos| block.oldest_seq <= pos) {
+                break;
+            }
+            if i == BLOCK_LIMIT {
+                clipped = true;
+                break;
+            }
+            if block.activity {
+                continue;
+            }
+            for id in block.item_ids.iter().rev() {
+                let Some(loc) = index.item_locators.get(id) else {
+                    continue;
+                };
+                if loc.hidden_from_chat
+                    || loc.branch_id != branch
+                    || loc.retry_prompt
+                    || !matches!(loc.kind.as_str(), "textDelta" | "userTextDelta")
+                    || matches!(
+                        loc.status.as_deref(),
+                        Some(
+                            "streaming"
+                                | "running"
+                                | "in-progress"
+                                | "in_progress"
+                                | "pending"
+                                | "failed"
+                                | "cancelled"
+                        )
+                    )
+                {
+                    continue;
+                }
+                if !take_read_bytes(bytes_left, loc.read_bytes()) {
+                    clipped = true;
+                    continue;
+                }
+                let event = reader.read_locator(id, loc)?;
+                ensure!(
+                    event.kind == loc.kind && event.seq == loc.seq,
+                    "forge/stale-message"
+                );
+                if super::branches::event_branch_id(&event) == branch
+                    && !event
+                        .raw
+                        .as_ref()
+                        .and_then(|raw| raw.get("hiddenFromChat"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    events.push(event);
+                }
+            }
+        }
+        events.reverse();
+        Ok(VisibleExchange::Window {
+            events,
+            truncated: clipped,
+        })
+    })
+}
 
 pub fn read_indexed_timeline_page(
     path: &Utf8Path,

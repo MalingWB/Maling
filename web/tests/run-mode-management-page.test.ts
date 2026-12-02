@@ -5,8 +5,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { WorkflowDsl } from '@/types';
 import { ReadOnlyExperience } from '@/components/ReadOnlyExperience';
-import { autoNoticeAutoDismiss, autoNoticeDismissDelay, autoSaveTarget, createBlankAutoTemplateEditorState, createBlankWorkflowTemplateEditorState, findSavedWorkflowTemplate, isNoAutoTemplateSelected, RunModeManagementPage, RunModeProjectSelector, RunModeTabsToolbar, templatePickerSavedListClass, TemplateActionRow } from '@/pages/RunModeManagementPage';
+import { autoNoticeAutoDismiss, autoNoticeDismissDelay, createBlankAutoTemplateEditorState, createBlankWorkflowTemplateEditorState, findSavedWorkflowTemplate, isNoAutoTemplateSelected, RunModeManagementPage, RunModeTabsToolbar, templatePickerSavedListClass, TemplateActionRow } from '@/pages/RunModeManagementPage';
 import { pruneMissingAutoAllowedProfileIds, pruneMissingAutoAllowedWorkflowIds, pruneMissingAutoConfigReferences } from '@/lib/run-mode-validation';
+import { workflowTemplateDisplayName } from '@/lib/workflow-template';
+import { ProjectRunModeDefault } from '@/lib/conversation-run-mode-config';
 
 const pageSource = readFileSync(fileURLToPath(new URL('../src/pages/RunModeManagementPage.tsx', import.meta.url)), 'utf8');
 
@@ -24,14 +26,8 @@ describe('RunModeTabsToolbar', () => {
   it('renders a title-only page header, without a mode description or duplicate back action', () => {
     const html = renderToStaticMarkup(
       React.createElement(RunModeManagementPage, {
-        projectId: 'project-a',
-        workspaceName: 'Project A',
-        workspaces: [{ projectId: 'project-a', name: 'Project A', workspacePath: 'D:/a' }],
-        runMode: { mode: 'auto', workflowTemplateId: null, autoConfig: null },
         agentRegistry: null,
         workflowTemplates: null,
-        onProjectChange: () => undefined,
-        onSave: () => undefined,
       }),
     );
     const header = html.match(/<header[\s\S]*?<\/header>/)?.[0] ?? '';
@@ -45,15 +41,10 @@ describe('RunModeTabsToolbar', () => {
     const runContext = { projectId: 'project-a', taskId: 'task-a', taskUuid: 'uuid-a', runId: 'run-a' };
     const html = renderToStaticMarkup(
       React.createElement(RunModeManagementPage, {
-        projectId: 'project-a',
-        workspaceName: 'Project A',
-        workspaces: [{ projectId: 'project-a', name: 'Project A', workspacePath: 'D:/a' }],
-        runMode: { mode: 'auto', workflowTemplateId: null, autoConfig: { agentType: 'claude-acp' } },
+        runContext,
         agentRegistry: null,
         workflowTemplates: null,
-        onProjectChange: () => undefined,
-        onSave: () => undefined,
-        runContext,
+        initialTab: 'auto',
       }),
     );
 
@@ -61,18 +52,36 @@ describe('RunModeTabsToolbar', () => {
     expect(html).not.toContain('data-auto-template-library');
     expect(html).not.toContain('data-testid="run-mode-tabs-toolbar"');
     expect(html).not.toContain('data-testid="run-mode-project-selector"');
+    expect(html).not.toContain('data-apply-project-default');
   });
 
-  it('routes every implicit project run-mode write through the run-context guard', () => {
-    // Inside a run context the Next Run save bar is the only project-level write path,
-    // so no code path may call onSave directly.
-    expect(pageSource).toContain("(mode: ConversationRunModeVm) => (runContext ? undefined : onSave(mode))");
-    expect(pageSource.match(/\bonSave\(/g)).toHaveLength(1);
-    expect(pageSource).toContain('data-auto-template-library="true"');
-    expect(pageSource).toContain('{runContext ? null : <section');
+  it('renders the project-independent editor without any project run-mode wiring', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(RunModeManagementPage, {
+        agentRegistry: null,
+        workflowTemplates: null,
+      }),
+    );
+
+    // The standalone editor owns tabs + apply emit only; project selection,
+    // project run-mode reads and saves belong to the wrapper.
+    expect(html).toContain('data-testid="run-mode-tabs-toolbar"');
+    expect(html).toContain('data-apply-project-default="true"');
+    expect(html).not.toContain('data-testid="run-mode-project-selector"');
+    expect(html).not.toContain('data-project-default-summary');
   });
 
-  it('renders only mode tabs because mode changes are applied immediately', () => {
+  it('keeps the page free of project persistence and project identity props', () => {
+    // The page emits an apply request; it never persists a project run mode
+    // itself and knows no project identity.
+    expect(pageSource).not.toMatch(/^  projectId[?:]/m); // runContext legitimately carries a project id
+    expect(pageSource).not.toContain('workspaceName');
+    expect(pageSource).not.toContain('onProjectChange');
+    expect(pageSource).toContain('onRequestProjectDefault');
+    expect(pageSource).toContain('ProjectRunModeDefault');
+  });
+
+  it('renders mode tabs as navigation without a save action', () => {
     const html = renderToStaticMarkup(
       React.createElement(RunModeTabsToolbar, {
         mode: 'auto',
@@ -137,31 +146,6 @@ describe('RunModeTabsToolbar', () => {
     };
 
     expect(findSavedWorkflowTemplate(templates, '新增工作流')?.id).toBe('new-template');
-  });
-
-  it('renders the current project as the selected run mode scope', () => {
-    const html = renderToStaticMarkup(
-      React.createElement(RunModeProjectSelector, {
-        projectId: 'project-b',
-        workspaceName: 'Project B',
-        label: '项目',
-        workspaces: [
-          { projectId: 'project-a', name: 'Project A', workspacePath: 'D:/a' },
-          { projectId: 'project-b', name: 'Project B', workspacePath: 'D:/b' },
-        ],
-        onProjectChange: () => undefined,
-      }),
-    );
-
-    expect(html).toContain('data-testid="run-mode-project-selector"');
-    expect(html).toContain('项目');
-    expect(html).toContain('Project B');
-  });
-
-  it('saves AUTO changes to run mode when no template is selected', () => {
-    expect(autoSaveTarget('')).toBe('run-mode');
-    expect(autoSaveTarget(null)).toBe('run-mode');
-    expect(autoSaveTarget('auto-template-1')).toBe('template');
   });
 
   it('does not select “no template” while a new AUTO template draft is active', () => {
@@ -266,5 +250,24 @@ describe('RunModeTabsToolbar', () => {
     expect(html.indexOf('保存修改')).toBeLessThan(html.indexOf('模板名称'));
     expect(html.indexOf('模板名称')).toBeLessThan(html.indexOf('另存模板'));
     expect(html.match(/data-variant="default"/g)?.length).toBe(2);
+  });
+
+  it('describes the explicit apply payload as tab-scoped only', () => {
+    // Compile-time shape: the apply payload is a discriminated union carrying
+    // only the viewed tab's data; no project identity or run-mode carryover.
+    const workflowPatch: ProjectRunModeDefault = { mode: 'workflow', workflowTemplateId: 'default' };
+    const autoPatch: ProjectRunModeDefault = {
+      mode: 'auto',
+      autoConfig: createBlankAutoTemplateEditorState(),
+    };
+    const patchOf = (patch: ProjectRunModeDefault) => (patch.mode === 'workflow' ? patch.workflowTemplateId : patch.autoConfig.agentType);
+    expect(patchOf(workflowPatch)).toBe('default');
+    expect(patchOf(autoPatch)).toBe('');
+  });
+
+  it('shows built-in template display names for the picker', () => {
+    const t = (key: string) => key;
+    expect(workflowTemplateDisplayName({ id: 'default', name: 'x', isBuiltIn: true, createdAt: '', updatedAt: '' } as never, t))
+      .toBe('taskList.create.defaultFullWorkflow');
   });
 });
