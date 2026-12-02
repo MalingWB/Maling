@@ -1373,7 +1373,6 @@ pub(crate) async fn execute_permission_intervention(
             None,
             None,
         )
-        .map_err(command_error)?
     } else {
         acp_session_vm(
             app,
@@ -1385,8 +1384,11 @@ pub(crate) async fn execute_permission_intervention(
             None,
             None,
         )
-        .map_err(command_error)?
     };
+    let session = session.unwrap_or_else(|error| {
+        warn!(%task_id, %run_id, %attempt_id, %error, "accepted ACP permission response could not refresh the session");
+        None
+    });
     emit_acp_session_update(
         &app_handle,
         app,

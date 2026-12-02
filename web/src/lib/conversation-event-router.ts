@@ -320,7 +320,7 @@ function createConversationBranchReplayBuffer(
 function resetConversationBranchReplayOwner(
   key: string,
   buffer: ConversationBranchReplayBuffer,
-  sessionId: string,
+  sessionId: string | null,
 ) {
   clearRetainedEvents(buffer);
   buffer.sessionId = sessionId;
@@ -333,6 +333,20 @@ function resetConversationBranchReplayOwner(
   buffer.lossWatermarkSeq = 0;
   buffer.lossWatermarkRouterGeneration = 0;
   branchSnapshots.set(key, EMPTY_BRANCH_SNAPSHOT);
+}
+
+// Repair replaces the damaged history. Events buffered against that history
+// must not become actionable again, including after a same-generation repair.
+export function discardDamagedConversationReplay(
+  locator: ConversationAttemptLocator,
+  damaged: AcpSessionVm,
+) {
+  const key = conversationBranchStoreKey(locator, damaged.branchId || 'root');
+  const buffer = branchReplayBuffers.get(key);
+  if (!buffer || buffer.sessionId !== normalizeConversationSessionId(damaged.sessionId)) return;
+  const generation = buffer.generation + 1;
+  resetConversationBranchReplayOwner(key, buffer, buffer.sessionId);
+  buffer.generation = generation;
 }
 
 function reconcileConversationReplaySessionOwner(

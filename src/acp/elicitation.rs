@@ -12,11 +12,12 @@ use crate::{
         interaction::{
             AcpInteractionSettlement, AcpPromptInteractionIdentity, AcpPromptInteractionKind,
             PendingAcpPromptInteractionState, bind_pending_prompt_interaction_timeline_identity,
-            write_pending_prompt_interaction,
+            commit_prompt_interaction_response, write_pending_prompt_interaction,
         },
         timeline::{
             TimelineIndexedItem, TimelineItemIdentity, append_elicitation_response_item,
-            read_indexed_pending_elicitation, read_indexed_timeline_item,
+            elicitation_response_item, read_indexed_pending_elicitation,
+            read_indexed_timeline_item,
         },
     },
     storage::{ensure_parent_dir, read_json, with_file_lock, write_json},
@@ -38,7 +39,17 @@ pub enum ElicitationAction {
     Cancel,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ElicitationAction {
+    pub(super) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingElicitationPayload {
     pub jsonrpc_id: Value,
@@ -79,8 +90,12 @@ pub fn write_pending_elicitation(
     attempt_dir: &Utf8Path,
     state: &PendingElicitationState,
 ) -> Result<()> {
-    let path = pending_elicitation_file(attempt_dir, &state.identity.interaction_id);
-    write_pending_prompt_interaction(&path, state)
+    let id = &state.identity.interaction_id;
+    write_pending_prompt_interaction(
+        &pending_elicitation_file(attempt_dir, id),
+        &elicitation_response_file(attempt_dir, id),
+        state,
+    )
 }
 
 pub fn pending_elicitation_state(
@@ -148,35 +163,53 @@ pub fn write_elicitation_response_if_pending(
 ) -> Result<bool> {
     let pending_path = pending_elicitation_file(attempt_dir, elicitation_id);
     let response_path = elicitation_response_file(attempt_dir, elicitation_id);
-    let applied = with_file_lock(&response_path, || {
-        if !pending_path.exists() || response_path.exists() {
-            return Ok(false);
-        }
-        ensure_parent_dir(&response_path)?;
-        write_json(
-            &response_path,
-            &ElicitationResponseState {
-                elicitation_id: elicitation_id.to_string(),
-                action: action.clone(),
-                content: content.clone(),
-                decided_at,
-            },
-        )?;
-        Ok(true)
-    })?;
-    if !applied {
+    if !pending_path.exists() || response_path.exists() {
         return Ok(false);
     }
-    // Timeline is a projection of the durable Runtime hand-off. Updating it
-    // outside the response reservation keeps the first-writer critical section
-    // small and makes a crash recoverable from the response file.
-    upsert_elicitation_response_event(attempt_dir, elicitation_id, &action, content)?;
-    Ok(true)
+    let pending: PendingElicitationState = match read_json(&pending_path) {
+        Ok(pending) => pending,
+        Err(_) if !pending_path.exists() => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let timeline = match &pending.timeline_identity {
+        Some(identity) => {
+            crate::acp::branches::prepare_agent_timeline_storage(attempt_dir)?;
+            Some(identity.clone())
+        }
+        None => resolve_elicitation_identity(attempt_dir, &pending)?.map(|(identity, _)| identity),
+    };
+    let response = ElicitationResponseState {
+        elicitation_id: elicitation_id.to_string(),
+        action,
+        content,
+        decided_at,
+    };
+    commit_prompt_interaction_response(
+        attempt_dir,
+        &pending_path,
+        &response_path,
+        &pending,
+        timeline.as_ref(),
+        &response,
+        |event, revision| {
+            elicitation_response_item(
+                event,
+                revision,
+                elicitation_id,
+                response.action.as_str(),
+                response.content.clone(),
+                &response.decided_at,
+            )
+        },
+    )
 }
 
 pub fn remove_elicitation_signal_files(attempt_dir: &Utf8Path, elicitation_id: &str) -> Result<()> {
-    remove_file_if_exists(&pending_elicitation_file(attempt_dir, elicitation_id))?;
-    remove_file_if_exists(&elicitation_response_file(attempt_dir, elicitation_id))
+    let response_path = elicitation_response_file(attempt_dir, elicitation_id);
+    with_file_lock(&response_path, || {
+        remove_file_if_exists(&pending_elicitation_file(attempt_dir, elicitation_id))?;
+        remove_file_if_exists(&response_path)
+    })
 }
 
 // ── Runtime 侧轮询等待响应 ──
@@ -260,7 +293,7 @@ pub fn cancel_pending_elicitation_requests(
             }
             continue;
         }
-        write_elicitation_response(
+        write_elicitation_response_if_pending(
             attempt_dir,
             elicitation_id,
             ElicitationAction::Cancel,
@@ -288,17 +321,12 @@ pub fn upsert_elicitation_response_event(
     };
     let timeline_path =
         crate::acp::branches::branch_timeline_path(attempt_dir, &identity.branch_id);
-    let action_value = match action {
-        ElicitationAction::Accept => "accept",
-        ElicitationAction::Decline => "decline",
-        ElicitationAction::Cancel => "cancel",
-    };
     let _ = append_elicitation_response_item(
         &timeline_path,
         &identity.item_id,
         Some(indexed.revision),
         elicitation_id,
-        action_value,
+        action.as_str(),
         content,
         current_timestamp(),
     )?;
@@ -469,6 +497,100 @@ mod tests {
             "_meta": { "requestSource": "test" }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn response_admission_rejects_corrupt_journal_before_signal() {
+        let (_dir, attempt_dir) = dummy_attempt_dir();
+        let elicitation_id = "elicitation-with-damaged-journal";
+        let request = test_elicitation_request("Question");
+        write_pending_elicitation(
+            &attempt_dir,
+            &pending_elicitation_state(
+                elicitation_id,
+                "turn-1",
+                "prompt-1",
+                serde_json::json!(1),
+                request.clone(),
+                "1Z".into(),
+            ),
+        )
+        .unwrap();
+        let event = elicitation_request_event(1, elicitation_id.to_string(), &request);
+        let timeline = attempt_dir.join("acp.timeline.jsonl");
+        write_timeline_items(&timeline, std::slice::from_ref(&event)).unwrap();
+        bind_pending_elicitation_timeline_identity(
+            &attempt_dir,
+            elicitation_id,
+            TimelineItemIdentity {
+                branch_id: "root".into(),
+                item_id: event.id,
+                revision: 1,
+            },
+        )
+        .unwrap();
+        crate::storage::append_jsonl(&timeline, &serde_json::json!({"unexpected":true})).unwrap();
+        let before = fs::read(&timeline).unwrap();
+
+        let error = write_elicitation_response_if_pending(
+            &attempt_dir,
+            elicitation_id,
+            ElicitationAction::Accept,
+            Some(serde_json::json!({})),
+            "2Z".into(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "acp.timeline-record-corrupt");
+        assert!(!elicitation_response_file(&attempt_dir, elicitation_id).exists());
+        assert!(pending_elicitation_file(&attempt_dir, elicitation_id).exists());
+        assert_eq!(fs::read(&timeline).unwrap(), before);
+
+        fs::remove_file(&timeline).unwrap();
+        assert!(
+            !write_elicitation_response_if_pending(
+                &attempt_dir,
+                elicitation_id,
+                ElicitationAction::Accept,
+                Some(serde_json::json!({})),
+                "3Z".into(),
+            )
+            .unwrap()
+        );
+        assert!(!elicitation_response_file(&attempt_dir, elicitation_id).exists());
+    }
+
+    #[test]
+    fn reused_interaction_id_does_not_inherit_response_signal() {
+        let (_dir, attempt_dir) = dummy_attempt_dir();
+        let id = "1";
+        for turn_id in ["first-turn", "second-turn"] {
+            write_pending_elicitation(
+                &attempt_dir,
+                &pending_elicitation_state(
+                    id,
+                    turn_id,
+                    turn_id,
+                    serde_json::json!(1),
+                    test_elicitation_request("Question"),
+                    "1Z".into(),
+                ),
+            )
+            .unwrap();
+            assert!(!elicitation_response_file(&attempt_dir, id).exists());
+            assert!(
+                write_elicitation_response_if_pending(
+                    &attempt_dir,
+                    id,
+                    ElicitationAction::Accept,
+                    Some(serde_json::json!({"turn":turn_id})),
+                    "2Z".into(),
+                )
+                .unwrap()
+            );
+            let answer = wait_for_elicitation_response(&attempt_dir, id, Duration::ZERO).unwrap();
+            assert_eq!(answer.content, Some(serde_json::json!({"turn":turn_id})));
+        }
     }
 
     #[test]

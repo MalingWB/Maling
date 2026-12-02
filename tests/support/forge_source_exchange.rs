@@ -9,6 +9,7 @@ use gold_band::{
 };
 use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 
 // Equal wall-clock times deliberately force cutoff logic to use message identity/sequence.
 fn row(seq: u64, kind: &str, content: &str, raw: Value) -> String {
@@ -19,16 +20,9 @@ fn row(seq: u64, kind: &str, content: &str, raw: Value) -> String {
         + "\n"
 }
 
-#[test]
-fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
-    let (app, temp) = fixture();
-    let mut ordinary = direct_command();
-    ordinary.content = "Implement sign-in".into();
-    let (source, _, _) = app.prepare_conversation_task(&ordinary).unwrap().accept();
-    let task = app.task_show(&source).unwrap();
-    assert!(task.origin.is_none());
-    let mut session = ForgeSourceSession {
-        task_uuid: task.uuid,
+fn root_session(task_uuid: Option<String>) -> ForgeSourceSession {
+    ForgeSourceSession {
+        task_uuid,
         run_id: "run-1".into(),
         round_id: "round-1".into(),
         node_id: "node-1".into(),
@@ -37,13 +31,71 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
         outer_node_id: None,
         outer_attempt_id: None,
         after: None,
-    };
+    }
+}
+
+#[test]
+fn forge_source_reads_verified_messages_with_a_stale_index_and_a_damaged_tail() {
+    let (app, _temp) = fixture();
+    let (source, _, _) = app
+        .prepare_conversation_task(&direct_command())
+        .unwrap()
+        .accept();
+    let session = root_session(app.task_show(&source).unwrap().uuid);
+    let dir = app
+        .paths
+        .attempt_dir(&source, "run-1", "round-1", "node-1", "attempt-1");
+    fs::create_dir_all(&dir).unwrap();
+    let path = branches::branch_timeline_path(&dir, "root");
+    fs::write(
+        &path,
+        row(1, "textDelta", "Verified before damage", Value::Null),
+    )
+    .unwrap();
+    gold_band::acp::timeline::read_indexed_timeline_page(&path, None, None, None, 1).unwrap();
+    let checkpoint = path.with_extension("index.json");
+    let mut index: Value = read_json(&checkpoint).unwrap();
+    index["itemLocators"]["message-1"]["revision"] = json!(77);
+    let stale_index = index.to_string();
+    fs::write(&checkpoint, &stale_index).unwrap();
+    let tail = String::from("{}\n") + &row(2, "textDelta", "Verified after damage", Value::Null);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(tail.as_bytes())
+        .unwrap();
+
+    let digest = app.forge_source_digest(&source, Some(&session)).unwrap();
+    let material = app.forge_source_material(&source, Some(&session)).unwrap();
+    assert_eq!(digest.markdown, material.hidden_section.content);
+    for text in [
+        "Verified before damage",
+        "Verified after damage",
+        "truncated",
+    ] {
+        assert!(digest.markdown.contains(text), "{:?}", digest.markdown);
+    }
+    assert_eq!(fs::read_to_string(checkpoint).unwrap(), stale_index);
+}
+
+#[test]
+fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
+    let (app, temp) = fixture();
+    let mut ordinary = direct_command();
+    ordinary.content = "Implement sign-in".into();
+    let (source, _, _) = app.prepare_conversation_task(&ordinary).unwrap().accept();
+    let task = app.task_show(&source).unwrap();
+    assert!(task.origin.is_none());
+    let mut session = root_session(task.uuid);
     let dir = app
         .paths
         .attempt_dir(&source, "run-1", "round-1", "node-1", "attempt-1");
     fs::create_dir_all(&dir).unwrap();
     let file = branches::branch_timeline_path(&dir, "root");
     let user = json!({"source":"goldBandPrompt"});
+    let history =
+        json!({"source":"providerHistory", "historyProvider":"test", "historyTurnIndex":0});
     let transcript = [
         row(1, "userTextDelta", "First question", user.clone()),
         row(2, "thoughtDelta", "private reasoning", Value::Null),
@@ -61,6 +113,8 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
             "private repair",
             json!({"source":"goldBandPrompt", "hiddenFromChat":true}),
         ),
+        row(7, "userTextDelta", "First question", history.clone()),
+        row(8, "textDelta", "Superseded proposal", history),
     ]
     .concat();
     fs::write(&file, &transcript).unwrap();
@@ -109,7 +163,12 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
     for text in [&preview.markdown, &material.hidden_section.content] {
         assert!(text.find("First question").unwrap() < text.find("Two-step proposal").unwrap());
         assert!(text.find("Two-step proposal").unwrap() < text.find("Confirmed!").unwrap());
-        for unrelated in ["private", "Sibling proposal", "Foreign proposal"] {
+        for unrelated in [
+            "private",
+            "Sibling proposal",
+            "Foreign proposal",
+            "Superseded proposal",
+        ] {
             assert!(!text.contains(unrelated));
         }
     }
@@ -148,10 +207,20 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
             .to_string(),
         "forge/stale-message"
     );
+    session.after = Some(ForgeSourceMessage {
+        event_id: "message-8".into(),
+        event_seq: 8,
+    });
+    assert_eq!(
+        app.forge_source_digest(&source, Some(&session))
+            .unwrap_err()
+            .to_string(),
+        "forge/stale-message"
+    );
     session.after = None;
     fs::write(
         &file,
-        transcript + &row(7, "textDelta", &"大".repeat(20_000), Value::Null),
+        transcript + &row(9, "textDelta", &"大".repeat(20_000), Value::Null),
     )
     .unwrap();
     let bounded = app

@@ -2094,6 +2094,7 @@ export interface AcpSessionQueryInput {
 }
 
 export interface AcpEventPageVm {
+  diagnostic?: { code: 'acp.timeline-record-corrupt'; offset: number; count: number };
   generation?: number;
   coveredRevision?: number;
   newestRevision?: number | null;

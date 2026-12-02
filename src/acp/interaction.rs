@@ -4,8 +4,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
-    acp::{events::AcpUiEvent, timeline::TimelineItemIdentity},
-    storage::{read_json, write_json},
+    acp::{
+        branches::{ROOT_BRANCH_ID, branch_timeline_path, validate_conversation_branch_id},
+        events::AcpUiEvent,
+        timeline::{TimelineItemIdentity, commit_interaction_response},
+    },
+    storage::{read_json, with_file_lock, write_json},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +109,35 @@ impl AcpPromptInteractionIdentity {
             session_id,
         }
     }
+
+    pub(super) fn matches_timeline_event(&self, event: &AcpUiEvent) -> bool {
+        if event.kind != self.kind.event_kind() {
+            return false;
+        }
+        let raw = event.raw.as_ref();
+        let interaction_id = match self.kind {
+            AcpPromptInteractionKind::Permission => raw
+                .and_then(|raw| raw.get("requestId"))
+                .and_then(Value::as_str),
+            AcpPromptInteractionKind::Elicitation => Some(event.id.as_str()),
+        };
+        if interaction_id.is_some_and(|id| id != self.interaction_id) {
+            return false;
+        }
+        let meta = raw.and_then(|raw| raw.pointer("/_meta/goldBandConversation"));
+        [
+            ("interactionId", Some(self.interaction_id.as_str())),
+            ("turnId", self.turn_id.as_deref()),
+            ("promptEventId", self.prompt_event_id.as_deref()),
+            ("sessionId", self.session_id.as_deref()),
+        ]
+        .into_iter()
+        .all(|(key, expected)| {
+            meta.and_then(|meta| meta.get(key))
+                .and_then(Value::as_str)
+                .is_none_or(|actual| Some(actual) == expected)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,9 +152,19 @@ pub struct PendingAcpPromptInteractionState<T> {
 
 pub fn write_pending_prompt_interaction<T: Serialize>(
     path: &Utf8Path,
+    response_path: &Utf8Path,
     state: &PendingAcpPromptInteractionState<T>,
 ) -> Result<()> {
-    write_json(path, state)
+    with_file_lock(response_path, || {
+        // A provider can reuse a wire request ID when it issues a new request.
+        // Any response still present belongs to the previous occurrence.
+        match std::fs::remove_file(response_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        write_json(path, state)
+    })
 }
 
 pub fn bind_pending_prompt_interaction_timeline_identity<T>(
@@ -134,6 +177,57 @@ where
     let mut pending: PendingAcpPromptInteractionState<T> = read_json(path)?;
     pending.timeline_identity = Some(identity);
     write_json(path, &pending)
+}
+
+pub(super) fn commit_prompt_interaction_response<T, R>(
+    attempt_dir: &Utf8Path,
+    pending_path: &Utf8Path,
+    response_path: &Utf8Path,
+    pending: &PendingAcpPromptInteractionState<T>,
+    timeline: Option<&TimelineItemIdentity>,
+    response: &R,
+    project: impl Fn(AcpUiEvent, u64) -> AcpUiEvent,
+) -> Result<bool>
+where
+    T: DeserializeOwned + PartialEq,
+    R: Serialize,
+{
+    let branch_id = timeline.map_or(ROOT_BRANCH_ID, |item| item.branch_id.as_str());
+    validate_conversation_branch_id(branch_id)?;
+    let path = branch_timeline_path(attempt_dir, branch_id);
+    let reserve = || {
+        with_file_lock(response_path, || {
+            if response_path.exists() {
+                return Ok(false);
+            }
+            let current: PendingAcpPromptInteractionState<T> = match read_json(pending_path) {
+                Ok(current) => current,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            if current.identity != pending.identity
+                || current.created_at != pending.created_at
+                || current.payload != pending.payload
+                || current.timeline_identity.as_ref().is_some_and(|current| {
+                    timeline.is_none_or(|admitted| {
+                        admitted.branch_id != current.branch_id
+                            || admitted.item_id != current.item_id
+                    })
+                })
+            {
+                return Ok(false);
+            }
+            write_json(response_path, response)?;
+            Ok(true)
+        })
+    };
+    commit_interaction_response(&path, &pending.identity, timeline, reserve, project)
 }
 
 pub fn annotate_prompt_interaction_identity(

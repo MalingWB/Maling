@@ -2222,6 +2222,7 @@ mod tests {
     use crate::{
         acp::{
             elicitation::{bind_pending_elicitation_timeline_identity, write_pending_elicitation},
+            events::{elicitation_request_event, permission_request_event, write_timeline_items},
             permission::{bind_pending_permission_timeline_identity, write_pending_permission},
             timeline::TimelineItemIdentity,
         },
@@ -2494,15 +2495,22 @@ mod tests {
     fn permission_timeline_binding_does_not_invalidate_im_snapshot() {
         let fixture = permission_fixture(false);
         let service = InterventionCommandService::new(&fixture.app);
+        let attempt_dir = service.attempt_dir(&fixture.locator);
+        let event = permission_request_event(78, "permission-001".into(), json!({}));
+        write_timeline_items(
+            &attempt_dir.join("acp.timeline.jsonl"),
+            std::slice::from_ref(&event),
+        )
+        .unwrap();
         let snapshot = service
             .inspect(fixture.locator.clone(), permission_request())
             .unwrap();
         bind_pending_permission_timeline_identity(
-            &service.attempt_dir(&fixture.locator),
+            &attempt_dir,
             "permission-001",
             TimelineItemIdentity {
                 branch_id: "root".into(),
-                item_id: "permission-0".into(),
+                item_id: event.id,
                 revision: 78,
             },
         )
@@ -3162,6 +3170,15 @@ mod tests {
         let fixture = permission_fixture(false);
         write_choice_elicitation(&fixture, &["MySQL", "PostgreSQL"]);
         let service = InterventionCommandService::new(&fixture.app);
+        let attempt_dir = service.attempt_dir(&fixture.locator);
+        let pending: PendingElicitationState =
+            read_json(&pending_elicitation_file(&attempt_dir, "elicit-001")).unwrap();
+        let event = elicitation_request_event(79, "elicit-001".into(), &pending.payload.request);
+        write_timeline_items(
+            &attempt_dir.join("acp.timeline.jsonl"),
+            std::slice::from_ref(&event),
+        )
+        .unwrap();
         let request = InterventionRequestIdentity::Elicitation {
             elicitation_id: "elicit-001".into(),
         };
@@ -3169,7 +3186,7 @@ mod tests {
             .inspect(fixture.locator.clone(), request.clone())
             .unwrap();
         bind_pending_elicitation_timeline_identity(
-            &service.attempt_dir(&fixture.locator),
+            &attempt_dir,
             "elicit-001",
             TimelineItemIdentity {
                 branch_id: "root".into(),
