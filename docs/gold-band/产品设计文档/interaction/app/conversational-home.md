@@ -288,3 +288,7 @@
 - Direct 侧边栏 task 行使用 Agent icon 代替 run 成功/暂停/失败状态点；当前 turn 活跃时由 task 级 activity 驱动 icon 低强度呼吸，相对时间来自 `lastActivityAt`。工作流和 AUTO 继续使用 run 状态点。
 - Direct task 行点击后直接进入最近会话，不渲染 `run-00x` 子列表；底层 run 仅作为内部执行与存储结构。
 - Direct 的置顶区、workspace 区和搜索结果使用同一 Agent identity VM，不允许前端组件自行从 metadata 重复推断。
+
+## 快速对话中的 Direct 默认模型
+
+每份普通 Direct 新草稿从引导保存的 Agent、模型和思考配置开始。返回同一未发送草稿时恢复本次手动选择，发送成功后下一份草稿重新取全局默认。工作空间偏好提供同一 Agent 的执行权限，并在用户主动切换 Agent 时提供该 Agent 的模型选择。默认模型失效时在 composer 内引导重选。

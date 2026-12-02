@@ -175,6 +175,7 @@ export function mergeConversationRunMode(
 ): ConversationRunModeVm {
   return {
     mode: patch.mode,
+    ...(current.directDraftDefault ? { directDraftDefault: current.directDraftDefault } : {}),
     workflowTemplateId: patch.workflowTemplateId === undefined
       ? current.workflowTemplateId
       : patch.workflowTemplateId,
@@ -187,6 +188,22 @@ export function mergeConversationRunMode(
       : patch.directPreferences,
     autoConfig: patch.autoConfig === undefined ? current.autoConfig : patch.autoConfig,
   };
+}
+
+export function directConfigForDraft(
+  mode: ConversationRunModeVm,
+  override: ConversationDirectConfigVm | undefined,
+  firstAgent: string | undefined,
+  useOnboardingDefault: boolean,
+): ConversationDirectConfigVm | undefined {
+  if (override) return override;
+  const profile = useOnboardingDefault || !mode.directConfig ? mode.directDraftDefault : undefined;
+  if (profile) {
+    const preference = directConfigForAgent(mode, profile.agentType);
+    return { ...profile, permissionMode: preference.permissionMode, autoAccept: preference.autoAccept };
+  }
+  const agentType = mode.directConfig?.agentType || firstAgent;
+  return agentType ? directConfigForAgent(mode, agentType) : undefined;
 }
 
 export function mergeProjectRunModeDefault(

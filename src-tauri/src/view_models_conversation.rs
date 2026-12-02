@@ -902,6 +902,7 @@ pub struct ConversationRunModeVm {
     pub optional_entry_preferences: HashMap<String, bool>,
     pub direct_config: Option<ConversationDirectConfigVm>,
     pub direct_preferences: HashMap<String, ConversationDirectConfigVm>,
+    pub direct_draft_default: Option<ConversationDirectConfigVm>,
     pub auto_config: Option<ConversationAutoConfigVm>,
 }
 

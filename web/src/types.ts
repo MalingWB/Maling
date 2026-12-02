@@ -3602,6 +3602,7 @@ export interface ConversationRunModeVm {
   optionalEntryPreferences?: Record<string, boolean>;
   directConfig?: ConversationDirectConfigVm | null;
   directPreferences?: Record<string, ConversationDirectConfigVm>;
+  readonly directDraftDefault?: ConversationDirectConfigVm | null;
   autoConfig?: ConversationAutoConfigVm | null;
 }
 
