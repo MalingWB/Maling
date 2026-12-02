@@ -728,6 +728,7 @@ fn terminate_child(master: &dyn MasterPty, child: &mut dyn portable_pty::Child) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn channel_sink() -> (TerminalEventSink, std::sync::mpsc::Receiver<TerminalEvent>) {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -750,25 +751,50 @@ mod tests {
 
     fn session_output_contains(
         rx: &std::sync::mpsc::Receiver<TerminalEvent>,
+        target_id: &str,
         needle: &str,
     ) -> bool {
         let mut acc = String::new();
-        let deadline = std::time::Duration::from_secs(10);
-        while let Ok(event) = rx.recv_timeout(deadline) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(event) = rx.recv_timeout(remaining) else {
+                break;
+            };
             match event {
-                TerminalEvent::Output { base64, .. } => {
+                TerminalEvent::Output {
+                    session_id, base64, ..
+                } if session_id == target_id => {
                     let bytes = STANDARD.decode(&base64).unwrap();
                     acc.push_str(&String::from_utf8_lossy(&bytes));
                     if acc.contains(needle) {
                         return true;
                     }
                 }
-                TerminalEvent::Exited { .. } => return acc.contains(needle),
-                TerminalEvent::AuthPrompt { .. } => {}
-                TerminalEvent::Failed { .. } => return acc.contains(needle),
+                TerminalEvent::Exited { session_id, .. }
+                | TerminalEvent::Failed { session_id, .. }
+                    if session_id == target_id =>
+                {
+                    break;
+                }
+                _ => {}
             }
         }
-        acc.contains(needle)
+        false
+    }
+
+    fn open_test_shell(
+        manager: &TerminalSessionManager,
+        rx: &std::sync::mpsc::Receiver<TerminalEvent>,
+    ) -> TerminalSessionView {
+        let view = manager.open_local(None).unwrap();
+        if cfg!(windows) {
+            // ConPTY inherits the cursor position. Answer its startup query as xterm does.
+            assert!(session_output_contains(rx, &view.session_id, "\x1b[6n"));
+            manager
+                .write(&view.session_id, &STANDARD.encode(b"\x1b[1;1R"))
+                .unwrap();
+        }
+        view
     }
 
     /// T08 regression: the serialized status spellings are the frontend IPC
@@ -809,21 +835,25 @@ mod tests {
     #[test]
     fn open_local_spawns_shell_and_streams_echo_output() {
         let (sink, rx) = channel_sink();
-        let mut manager = manager(sink);
+        let manager = manager(sink);
 
-        let view = manager.open_local(None).unwrap();
+        let view = open_test_shell(&manager, &rx);
         assert_eq!(view.kind, TerminalSessionKind::Local);
         assert_eq!(view.status, TerminalSessionStatus::Connected);
         assert_eq!(manager.len(), 1);
 
-        let echo = "printf 'HELLO_TERMINAL\\n'\r";
+        let echo = if cfg!(windows) {
+            "echo %TERM%\r"
+        } else {
+            "echo $TERM\r"
+        };
         manager
             .write(&view.session_id, &STANDARD.encode(echo.as_bytes()))
             .unwrap();
 
-        let ok = session_output_contains(&rx, "HELLO_TERMINAL");
+        let ok = session_output_contains(&rx, &view.session_id, "xterm-256color");
         manager.close(&view.session_id).unwrap();
-        assert!(ok, "expected pty output to echo the prompt marker");
+        assert!(ok, "expected the shell to print its TERM value");
 
         assert_eq!(manager.len(), 0);
     }
@@ -844,12 +874,12 @@ mod tests {
 
     #[test]
     fn session_limit_is_enforced() {
-        let (sink, _rx) = channel_sink();
-        let mut manager = manager(sink);
+        let (sink, rx) = channel_sink();
+        let manager = manager(sink);
 
         let mut opened = Vec::new();
         for _ in 0..MAX_TERMINAL_SESSIONS {
-            opened.push(manager.open_local(None).unwrap().session_id);
+            opened.push(open_test_shell(&manager, &rx).session_id);
         }
         let error = manager.open_local(None).unwrap_err();
         assert!(
@@ -860,7 +890,7 @@ mod tests {
 
         // Closing one frees a slot.
         manager.close(&opened[0]).unwrap();
-        assert!(manager.open_local(None).is_ok());
+        open_test_shell(&manager, &rx);
     }
 
     #[test]
@@ -923,9 +953,9 @@ mod tests {
     /// methods — so this test pins the concurrency at the manager layer.
     #[test]
     fn close_teardown_does_not_block_concurrent_list() {
-        let (sink, _rx) = channel_sink();
+        let (sink, rx) = channel_sink();
         let manager = Arc::new(manager(sink));
-        let view = manager.open_local(None).unwrap();
+        let view = open_test_shell(&manager, &rx);
         let session_id = view.session_id.clone();
 
         // Take the session out of the map the way `close` does, then run the

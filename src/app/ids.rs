@@ -63,6 +63,10 @@ pub(crate) fn reserve_next_run_dir(runs_dir: &Utf8Path) -> Result<(String, Utf8P
     }
 }
 
+pub(crate) fn round_id_for_index(index: u32) -> String {
+    format!("round-{index:03}")
+}
+
 pub(crate) fn generate_uuid() -> String {
     Uuid::new_v4().simple().to_string()
 }

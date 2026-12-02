@@ -8,8 +8,10 @@ import {
   ACPChatDialog,
   createAcpEventWindowCacheKey,
   hasHydratedAcpSessionContent,
+  type AcpChatDialogHandle,
   type AcpInitialSessionQueryState,
   type AcpLifecycleSnapshot,
+  type AcpPromptSubmitResult,
   type AcpRuntimeComposerContext,
 } from '@/components/acp/ACPChatDialog';
 import { BrandLoadingState } from '@/components/BrandLoadingState';
@@ -18,12 +20,13 @@ import { ConversationConnectionRefsRow } from '@/components/conversation/Convers
 import { ConversationSessionSwitcher } from '@/components/conversation/ConversationSessionSwitcher';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
 import { confirmCloseConversationRunWorkspaceResource, ConversationRunWorkspaceResourcePanel } from '@/components/workspace/ConversationRunWorkspaceResourcePanel';
-import { conversationRunWorkspaceResourceKey, useRightWorkspace, type ConversationDirectoryWorkspaceEntry, type RightWorkspaceResource } from '@/components/workspace/right-workspace-context';
+import { conversationRunWorkspaceResourceKey, useRightWorkspace, type ConversationDirectoryWorkspaceEntry, type ConversationRunLocator, type RightWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import { canViewConversationRuntimeWorkflow, conversationSessionLeafForGraphNode } from '@/lib/conversation-runtime-workflow';
 import { conversationPageForSession } from '@/lib/conversation-navigation';
 import type { ConversationSessionLocator } from '@/lib/conversation-navigation';
 import { submitManualCheck } from '@/api';
 import { conversationSessionKeyFromParts, findConversationLeafByKey } from '@/lib/conversation-run-snapshot';
+import { conversationTurnInFlight } from '@/lib/conversation-sidebar-activity';
 import { UNRESOLVED_WORK_LOCATION, worktreeBranchOfLocation, worktreePathOfLocation } from '@/lib/workspace-root';
 import { acpRuntimeErrorBannerCopy, acpRuntimeErrorBannerTitle } from '@/lib/acp-runtime-error';
 import { shouldTreatAcpRuntimeErrorAsFallback } from '@/lib/acp-runtime-composer-state';
@@ -86,6 +89,13 @@ interface ConversationRunPageProps {
   agentRegistry: AgentRegistryVm | null;
   onRerun: () => void;
   onEditWorkflow: () => void;
+  /// 铸造为工作流（入口 A）：携带本会话上下文预填 composer。带时间戳为
+  /// 右键消息"从此处铸造"变体（截断其后上下文,§5.1）。
+  onForgeWorkflow?: (session?: import('@/types').ForgeSourceSessionVm) => void;
+  /// 试运行启动成功且原预览仍有效时导航到该运行。
+  onForgeTrialSessionStarted?: (locator: ConversationRunLocator) => void;
+  /// 打开已保存的工作流查看（预览完成态的「查看工作流」）。
+  onViewForgeWorkflow?: (templateId: string) => void;
   workflowTemplates?: WorkflowTemplateStore | null;
   onWorkflowTemplatesChange?: (store: WorkflowTemplateStore) => void;
   onExecutionPlanSaved?: (saved: ExecutionPlanSaveResultVm) => void | Promise<void>;
@@ -114,6 +124,9 @@ export function ConversationRunPage({
   agentRegistry,
   onRerun,
   onEditWorkflow,
+  onForgeWorkflow,
+  onForgeTrialSessionStarted,
+  onViewForgeWorkflow,
   workflowTemplates = null,
   onWorkflowTemplatesChange,
   onExecutionPlanSaved,
@@ -260,6 +273,23 @@ export function ConversationRunPage({
     });
   }, [t, workflowLocator, workspace.openResource, workspace.scopeKey]);
 
+  // 铸造预览(方案 §5.2):Forge 会话的 Spec 只读摘要 Tab,task 级 key
+  // (Spec 不随 run 变化),重开从存档全量重建。
+  const previewKey = run.taskUuid?.trim() ? `forge-preview:${run.projectId}:${run.taskId}:${run.taskUuid}` : null;
+  const handleViewForgePreview = useCallback(() => {
+    if (!workspace.scopeKey || !previewKey || !run.taskUuid) return;
+    workspace.openResource({
+      kind: 'forge-preview',
+      key: previewKey,
+      taskUuid: run.taskUuid,
+      scopeKey: workspace.scopeKey,
+      title: t('forge.preview.title'),
+      attention: false,
+      projectId: run.projectId,
+      taskId: run.taskId,
+    });
+  }, [previewKey, run.projectId, run.taskId, run.taskUuid, t, workspace.openResource, workspace.scopeKey]);
+
   const handleWorkflowNodeOpenSession = useCallback((graphNode: GraphNodeVm) => {
     const leaf = conversationSessionLeafForGraphNode(run.sessionTree, graphNode);
     if (!leaf) return;
@@ -269,6 +299,17 @@ export function ConversationRunPage({
     onAutoFollowChange?.(false);
     onSelectSession(leaf);
   }, [run.sessionTree, onAutoFollowChange, onSelectSession]);
+
+  // 铸造会话首次进入时自动打开预览 Tab(方案 §5.2:会话创建→右栏自动打开);
+  // 用户关闭后不强制重开——头部 hammer 常驻可随时再开。
+  const forgePreviewAutoOpenedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (run.origin !== 'forge' || !workspace.scopeKey || !previewKey) return;
+    const taskKey = previewKey;
+    if (forgePreviewAutoOpenedForRef.current === taskKey) return;
+    forgePreviewAutoOpenedForRef.current = taskKey;
+    handleViewForgePreview();
+  }, [handleViewForgePreview, previewKey, run.origin, workspace.scopeKey]);
 
   // The workspace renderer is a registry entry, not a projection of the live
   // run. Keeping its identity stable prevents RightWorkspaceProvider from
@@ -280,6 +321,8 @@ export function ConversationRunPage({
   const onExecutionPlanSavedRef = useRef(onExecutionPlanSaved);
   const workflowTemplatesRef = useRef(workflowTemplates);
   const onWorkflowTemplatesChangeRef = useRef(onWorkflowTemplatesChange);
+  const onForgeTrialSessionStartedRef = useRef(onForgeTrialSessionStarted);
+  const onViewForgeWorkflowRef = useRef(onViewForgeWorkflow);
   const handleWorkflowNodeOpenSessionRef = useRef(handleWorkflowNodeOpenSession);
   const onNodeRetryRef = useRef(onNodeRetry);
   const previousWorkflowGraphRef = useRef(run.workflowGraph);
@@ -288,6 +331,8 @@ export function ConversationRunPage({
   onExecutionPlanSavedRef.current = onExecutionPlanSaved;
   workflowTemplatesRef.current = workflowTemplates;
   onWorkflowTemplatesChangeRef.current = onWorkflowTemplatesChange;
+  onForgeTrialSessionStartedRef.current = onForgeTrialSessionStarted;
+  onViewForgeWorkflowRef.current = onViewForgeWorkflow;
   handleWorkflowNodeOpenSessionRef.current = handleWorkflowNodeOpenSession;
   onNodeRetryRef.current = onNodeRetry;
   useEffect(() => {
@@ -317,6 +362,31 @@ export function ConversationRunPage({
     await onNodeRetryRef.current?.(node);
   }, []);
 
+  const onForgeTrialSessionStartedStable = useCallback((locator: ConversationRunLocator) => {
+    onForgeTrialSessionStartedRef.current?.(locator);
+  }, []);
+  const onWorkflowTemplatesChangeStable = useCallback((store: WorkflowTemplateStore) => {
+    onWorkflowTemplatesChangeRef.current?.(store);
+  }, []);
+  // 预览里的消息（自动修正、采用推荐）经对话栏自身的提交链路发出：乐观更新、生命周期投影
+  // 与用户手动发送完全一致，预览 Tab 不另造一条提交路径。
+  const chatDialogRef = useRef<AcpChatDialogHandle | null>(null);
+  const submitForgePrompt = useCallback(
+    (prompt: string, promptId?: string): Promise<AcpPromptSubmitResult> => (
+      chatDialogRef.current?.submitPrompt({ displayText: prompt, quotes: [] }, promptId)
+      ?? Promise.resolve<AcpPromptSubmitResult>('unavailable')
+    ),
+    [],
+  );
+  const prefillForgePrompt = useCallback((text: string) => {
+    chatDialogRef.current?.prefillPrompt(text);
+  }, []);
+  const onViewForgeWorkflowStable = useCallback((templateId: string) => {
+    onViewForgeWorkflowRef.current?.(templateId);
+  }, []);
+  const forgeConversationActive = run.origin === 'forge'
+    && conversationTurnInFlight(findSelectedLeaf(runRef.current)?.lifecycle);
+
   const renderWorkspaceResource = useCallback((resource: RightWorkspaceResource) => {
     if (
       resource.kind !== 'workflow-view' &&
@@ -325,7 +395,8 @@ export function ConversationRunPage({
       resource.kind !== 'system-prompt' &&
       resource.kind !== 'hidden-prompt-section' &&
       resource.kind !== 'compaction-summary' &&
-      resource.kind !== 'raw-frames'
+      resource.kind !== 'raw-frames' &&
+      resource.kind !== 'forge-preview'
     ) return null;
     return (
       <ConversationRunWorkspaceResourcePanel
@@ -334,13 +405,18 @@ export function ConversationRunPage({
         run={runRef.current}
         agentRegistry={agentRegistryRef.current}
         workflowTemplates={workflowTemplatesRef.current}
-        onWorkflowTemplatesChange={(store) => onWorkflowTemplatesChangeRef.current?.(store)}
+        onWorkflowTemplatesChange={onWorkflowTemplatesChangeStable}
+        onForgeTrialSessionStarted={onForgeTrialSessionStartedStable}
+        onForgePrompt={submitForgePrompt}
+        onForgePrefillPrompt={prefillForgePrompt}
+        onViewForgeWorkflow={onViewForgeWorkflowRef.current ? onViewForgeWorkflowStable : undefined}
+        forgeConversationActive={forgeConversationActive}
         onExecutionPlanSaved={onExecutionPlanSavedStable}
         onNodeOpenSession={onNodeOpenSessionStable}
         onNodeRetry={onNodeRetryStable}
       />
     );
-  }, [onExecutionPlanSavedStable, onNodeOpenSessionStable, onNodeRetryStable]);
+  }, [forgeConversationActive, onExecutionPlanSavedStable, onNodeOpenSessionStable, onNodeRetryStable, onForgeTrialSessionStartedStable, onWorkflowTemplatesChangeStable, onViewForgeWorkflowStable, prefillForgePrompt, submitForgePrompt]);
 
   useEffect(() => {
     const unregister = [
@@ -351,6 +427,7 @@ export function ConversationRunPage({
       workspace.registerResourceRenderer('hidden-prompt-section', renderWorkspaceResource),
       workspace.registerResourceRenderer('compaction-summary', renderWorkspaceResource),
       workspace.registerResourceRenderer('raw-frames', renderWorkspaceResource),
+      workspace.registerResourceRenderer('forge-preview', renderWorkspaceResource),
     ];
     return () => unregister.forEach((dispose) => dispose());
   }, [renderWorkspaceResource, workspace.registerResourceRenderer]);
@@ -626,6 +703,8 @@ export function ConversationRunPage({
             canEditWorkflow={!readOnly && run.runMode === 'workflow'}
             onRerun={handleRerun}
             onEditWorkflow={handleEditWorkflow}
+            onForgeWorkflow={onForgeWorkflow ? () => onForgeWorkflow() : undefined}
+            onOpenForgePreview={run.origin === 'forge' && previewKey ? handleViewForgePreview : undefined}
             onConfigureAuto={readOnly ? undefined : handleConfigureAuto}
             readOnly={readOnly}
             onViewWorkflow={handleViewWorkflow}
@@ -715,6 +794,7 @@ export function ConversationRunPage({
         ) : selectedLeaf ? (
           <ACPChatDialog
             key={selectedContentIdentity}
+            ref={chatDialogRef}
             readOnly={sessionReadOnly}
             showDisabledComposer={readOnly && !run.sealed}
             agentRegistry={agentRegistry}
@@ -752,7 +832,10 @@ export function ConversationRunPage({
               title: taskTitle,
               onTitleChange,
               resident: readOnly ? undefined : resident,
+              forgePreview: run.origin === 'forge' && previewKey ? { onOpen: handleViewForgePreview } : undefined,
+              forgeWorkflow: !run.origin && onForgeWorkflow ? { onOpen: onForgeWorkflow } : undefined,
             } : undefined}
+            onForgeFromHere={!run.origin && !readOnly && onForgeWorkflow ? onForgeWorkflow : undefined}
             usageCompact
             cacheNamespace={run.taskUuid ?? `${run.projectId}:${run.taskId}`}
           />

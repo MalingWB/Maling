@@ -82,8 +82,38 @@ export class BrowserSessionStore {
   private noticeRevision = 0;
   private readonly loadStartRevision = new Map<string, number>();
 
+  private targetInputPaused = false;
+
+  pauseTargetInput() {
+    this.targetInputPaused = true;
+  }
+
+  /** Links sent from other surfaces are accepted only by the hydrated owner. */
+  openTarget(url: string) {
+    return this.targetInputPaused ? null : this.openUrl(url);
+  }
+
   snapshot() {
     return this.state;
+  }
+
+  restoreHandoff(state: BrowserSessionState, liveLocations: Record<string, string | null>) {
+    this.targetInputPaused = false;
+    for (const timer of this.loadStallTimers.values()) clearTimeout(timer);
+    this.loadStallTimers.clear();
+    this.loadStartRevision.clear();
+    this.eventRevision = 0;
+    this.noticeRevision = 0;
+    this.state = cloneState(state);
+    this.state.pages = this.state.pages.map((page) => ({
+      ...page,
+      live: Object.hasOwn(liveLocations, page.pageId),
+      url: liveLocations[page.pageId] ?? page.url,
+    }));
+    for (const page of this.state.pages) {
+      if (page.loading) this.scheduleLoadStallRecovery(page.pageId);
+    }
+    this.emit();
   }
 
   subscribe(listener: BrowserSessionListener) {
@@ -372,6 +402,7 @@ export class BrowserSessionStore {
   }
 
   resetForTests() {
+    this.targetInputPaused = false;
     for (const timer of this.loadStallTimers.values()) clearTimeout(timer);
     this.loadStallTimers.clear();
     this.loadStartRevision.clear();

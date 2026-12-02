@@ -12,6 +12,7 @@ const MONOCHROME_AGENT_ICONS = new Set([
   'codebuddy-code',
   'codex',
   'cursor',
+  'deepseek-harness',
   'gemini',
   'goose',
   'kimi',
@@ -62,7 +63,7 @@ export function agentIconClass(
   const normalizedIconKey = iconKey.trim();
   return cn(
     'object-contain',
-    MONOCHROME_AGENT_ICONS.has(normalizedIconKey) && 'dark:invert',
+    MONOCHROME_AGENT_ICONS.has(normalizedIconKey) && 'brightness-0 dark:invert',
     options?.compensateWhitespace !== false && AGENT_ICON_SCALE_CLASS[normalizedIconKey],
     className,
   );

@@ -1,5 +1,9 @@
-import { AlarmClock, Bot, Braces, Check, ChevronDown, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, PencilLine, Plus, Settings2, Terminal, TriangleAlert, Workflow, X } from 'lucide-react';
+import { AlarmClock, Bot, Braces, Check, ChevronDown, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PencilLine, Plus, Settings2, Terminal, TriangleAlert, Workflow, X } from 'lucide-react';
 import { memo, type ReactNode, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ExternalLink, LoaderCircle } from 'lucide-react';
+import { isTauriRuntime } from '@/api/shared';
+import { isPanelResource, useWorkspaceWindow } from '@/lib/workspace-detached';
+import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { ErrorBoundary, type FallbackProps } from 'react-error-boundary';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
@@ -21,6 +25,7 @@ export const RightWorkspaceDock = memo(function RightWorkspaceDock({
   const { t } = useTranslation();
   const { tabs, activeTabKey, activateTab, closeTab, renderResource } = useRightWorkspace();
   const active = tabs.find((tab) => tab.key === activeTabKey) ?? null;
+  const panelWindow = useWorkspaceWindow(active);
   const tabStripRef = useRef<HTMLDivElement>(null);
   const overflowMenuRef = useRef<HTMLButtonElement>(null);
   const resizeFrameRef = useRef<number | null>(null);
@@ -77,6 +82,14 @@ export const RightWorkspaceDock = memo(function RightWorkspaceDock({
             />
           ))}
         </div>
+        {isTauriRuntime() && isPanelResource(active) && (
+          <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon" className="size-8 shrink-0"
+            aria-label={t(panelWindow.detached ? 'workspace.windows.focus' : 'workspace.windows.open')}
+            disabled={panelWindow.busy}
+            onClick={() => void (panelWindow.detached ? panelWindow.focus() : panelWindow.open())}>
+            {panelWindow.busy ? <LoaderCircle className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
+          </Button></TooltipTrigger><TooltipContent>{t(panelWindow.detached ? 'workspace.windows.focus' : 'workspace.windows.open')}</TooltipContent></Tooltip>
+        )}
         {tabsOverflowing ? (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -122,7 +135,14 @@ export const RightWorkspaceDock = memo(function RightWorkspaceDock({
               eventWindowPageCount={acpChatEventWindowPageCount}
             />
           ) : null}
-          {active && active.kind !== 'agent-transcript' ? renderResource(active) : null}
+          {panelWindow.error ? <p role="alert" className="px-3 text-xs text-destructive">{t('workspace.windows.failed')}</p> : null}
+          {active && active.kind !== 'agent-transcript' ? (
+            panelWindow.detached
+              ? <div className="flex flex-1 items-center justify-center"><Button variant="outline" size="sm" disabled={panelWindow.busy} onClick={() => void panelWindow.focus()}>
+                  {t(panelWindow.busy ? 'workspace.windows.busy' : 'workspace.windows.focus')}
+                </Button></div>
+              : <div className="flex min-h-0 flex-1 flex-col" inert={panelWindow.busy}>{renderResource(active)}</div>
+          ) : null}
           {!active ? (
             <div className="flex min-h-0 flex-1 flex-col p-3" data-right-workspace-empty="true">
               <WorkspaceEntryOptions presentation="empty" />
@@ -355,6 +375,8 @@ function workspaceTabIcon(tab: RightWorkspaceResource) {
         ? <FileCode2 className="size-3.5 shrink-0" />
         : tab.kind === 'scheduled-task-config'
           ? <AlarmClock className="size-3.5 shrink-0" />
+          : tab.kind === 'forge-preview'
+            ? <Hammer className="size-3.5 shrink-0" />
           : tab.kind === 'raw-frames'
           ? <Braces className="size-3.5 shrink-0" />
           : tab.kind === 'source-control'

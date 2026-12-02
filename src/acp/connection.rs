@@ -14,7 +14,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
-use crate::acp::adapter::{ResolvedAcpAdapter, spawn_adapter};
+use crate::acp::adapter::{ResolvedAcpAdapter, spawn_adapter_for_provider};
 use crate::acp::elicitation::cancel_pending_elicitation_requests;
 use crate::acp::events::{
     AcpLatestTurnStatus, append_raw_frame, current_timestamp, persist_session_terminal,
@@ -1020,6 +1020,7 @@ pub struct AdapterConnection {
     state: Mutex<AdapterConnectionState>,
     exit_status_logged: AtomicBool,
     stderr_noise_counts: Mutex<BTreeMap<&'static str, u64>>,
+    model_provider_warnings: Mutex<Vec<crate::config::DiagnosticError>>,
     stderr_failures: Mutex<StderrFailureLog>,
     stderr_failures_changed: Condvar,
 }
@@ -1293,7 +1294,8 @@ impl AdapterConnection {
         use_local_claude: bool,
         require_local_claude_executable: bool,
     ) -> Result<Arc<Self>> {
-        let (adapter, mut child) = spawn_adapter(
+        let (adapter, mut child) = spawn_adapter_for_provider(
+            provider_id,
             config,
             cwd.as_std_path(),
             use_local_claude,
@@ -1342,6 +1344,7 @@ impl AdapterConnection {
             state: Mutex::new(AdapterConnectionState::Open),
             exit_status_logged: AtomicBool::new(false),
             stderr_noise_counts: Mutex::new(BTreeMap::new()),
+            model_provider_warnings: Mutex::default(),
             stderr_failures: Mutex::new(StderrFailureLog::default()),
             stderr_failures_changed: Condvar::new(),
         });
@@ -1425,6 +1428,13 @@ impl AdapterConnection {
             .map_err(|_| anyhow!("ACP adapter child lock poisoned"))?
             .try_wait()
             .map_err(Into::into)
+    }
+
+    pub fn model_provider_warnings(&self) -> Vec<crate::config::DiagnosticError> {
+        self.model_provider_warnings
+            .lock()
+            .map(|warnings| warnings.clone())
+            .unwrap_or_default()
     }
 
     pub fn wait_for_failure_stderr(&self, timeout: Duration) -> String {
@@ -2213,6 +2223,18 @@ fn append_failure_stderr_text(target: &mut String, line: &str) {
 }
 
 fn log_stderr_line(connection: &AdapterConnection, line: StderrLine) {
+    if connection.provider_id == super::dsh::AGENT
+        && let Some(warning) = super::dsh::warning(line.text.trim())
+    {
+        warn!(agent = %connection.provider_id, code = %warning.code, params = %warning.params, "DSH model configuration");
+        if let Ok(mut warnings) = connection.model_provider_warnings.lock()
+            && warnings.len() < 64
+            && !warnings.contains(&warning)
+        {
+            warnings.push(warning);
+        }
+        return;
+    }
     match classify_adapter_stderr(&line.text) {
         AdapterStderrKind::Noise(kind) => {
             if let Ok(mut counts) = connection.stderr_noise_counts.lock() {

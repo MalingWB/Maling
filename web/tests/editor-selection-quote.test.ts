@@ -44,10 +44,8 @@ function lineText(view: EditorView, line: number) {
   return element!.firstChild ?? element!;
 }
 
-/** An editor selection in a diff view, shown by a DOM selection over its content as the editor would. */
-function selectDiff(view: EditorView, anchor: number, head: number, userEvent?: string) {
-  view.dispatch({ selection: { anchor, head }, userEvent });
-  select(view.contentDOM, 0, view.contentDOM, view.contentDOM.childNodes.length);
+function deletedText(view: EditorView, index: number) {
+  return document.createTreeWalker(view.contentDOM.querySelectorAll('.cm-deletedLine')[index]!, NodeFilter.SHOW_TEXT).nextNode()!;
 }
 
 function select(startNode: Node, startOffset: number, endNode: Node, endOffset: number) {
@@ -78,28 +76,30 @@ describe('editor selection quote readers', () => {
 
   it('quotes a removed block selected on its own as a removal-only hunk', () => {
     const view = mount('x1\nx2\nx5', 'x1\nx2\nx3\nx4\nx5');
-    selectDiff(view, 5, 6);
+    select(deletedText(view, 0), 1, deletedText(view, 1), 1);
 
     expect(readUnifiedDiffSelection(view)?.value.text).toBe('@@ -3,2 +2,0 @@\n-x3\n-x4');
   });
 
   it('quotes the whole change when a pointer selection touches part of a modified chunk', () => {
     const view = mount('{\n  "a": 1,\n  "b": 2\n}', '{\n  "a": 1\n}');
-    selectDiff(view, 4, 6, 'select.pointer');
+    const start = view.domAtPos(4);
+    const end = view.domAtPos(6);
+    select(start.node, start.offset, end.node, end.offset);
 
     expect(readUnifiedDiffSelection(view)?.value.text).toBe('@@ -2 +2,2 @@\n-  "a": 1\n+  "a": 1,\n+  "b": 2');
   });
 
   it('keeps a removed block the selection runs across', () => {
     const view = mount('x1\nx2\nx5', 'x1\nx2\nx3\nx4\nx5');
-    selectDiff(view, 3, 6);
+    select(lineText(view, 2), 0, deletedText(view, 1), 1);
 
     expect(readUnifiedDiffSelection(view)?.value.text).toBe('@@ -2,3 +2 @@\n x2\n-x3\n-x4');
   });
 
   it('leaves out a removed block below a selection that ends at a line end', () => {
     const view = mount('x1\nx2\nx5', 'x1\nx2\nx3\nx4\nx5');
-    selectDiff(view, 3, 5);
+    select(lineText(view, 2), 0, lineText(view, 2), 2);
 
     expect(readUnifiedDiffSelection(view)?.value.text).toBe('@@ -2 +2 @@\n x2');
   });

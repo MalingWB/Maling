@@ -1423,6 +1423,8 @@ mod tests {
                     title: None,
                     description: None,
                     uuid: run.task_uuid.clone(),
+                    forge_naming: None,
+                    origin: None,
                 },
             )
             .unwrap();
@@ -1538,6 +1540,8 @@ mod tests {
                 title: None,
                 description: None,
                 uuid: run.task_uuid.clone(),
+                forge_naming: None,
+                origin: None,
             },
         )
         .unwrap();

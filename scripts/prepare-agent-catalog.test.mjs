@@ -28,6 +28,15 @@ function officialPolicy(extra = {}) {
   };
 }
 
+test('names the CodeBuddy CLI integration independently of WorkBuddy Desktop', () => {
+  const { agents } = buildAgentCatalog(registryFixture(), 'fixed', officialPolicy());
+  const cli = agents.find(({ id }) => id === 'codebuddy-code');
+  assert.equal(cli.label, 'CodeBuddy Code');
+  assert.equal(cli.localLaunch.command, 'codebuddy');
+  assert.deepEqual(cli.compatibleAgentDirs, []);
+  assert.equal(agents.some(({ id }) => id === 'workbuddy'), false);
+});
+
 test('local pins override both executable version and metadata without changing registry', () => {
   const registry = registryFixture();
   const before = structuredClone(registry);
@@ -200,9 +209,12 @@ test('filters the official registry to the curated catalog without GLM', () => {
   );
 });
 
-test('checked-in first-stage expansion pins Qoder and curates DeepSeek locally', async () => {
+test('checked-in catalog pins Qoder and defines the local DeepSeek and ZCode launches', async () => {
   const policy = JSON.parse(await readFile(new URL('../configs/agent-catalog-policy.json', import.meta.url), 'utf8'));
   const localRaw = await readFile(new URL('../resources/acp-registry-local.json', import.meta.url), 'utf8');
+  const bundled = JSON.parse(await readFile(new URL('../resources/agent-catalog.json', import.meta.url), 'utf8'));
+  const localDigest = createHash('sha256').update(localRaw).digest('hex');
+  assert.equal(bundled.source.localSupplement.sha256, localDigest);
   const registry = JSON.parse(await readFile(new URL('../resources/acp-registry.snapshot.json', import.meta.url), 'utf8'));
   const qoderRegistry = registry.agents.find((entry) => entry.id === 'qoder');
   const registryQoderVersion = String(qoderRegistry.version);
@@ -213,7 +225,7 @@ test('checked-in first-stage expansion pins Qoder and curates DeepSeek locally',
     'fixed',
     policy,
     JSON.parse(localRaw),
-    createHash('sha256').update(localRaw).digest('hex'),
+    localDigest,
   );
 
   const qoder = catalog.agents.find((agent) => agent.id === 'qoder');
@@ -253,10 +265,10 @@ test('checked-in first-stage expansion pins Qoder and curates DeepSeek locally',
     validatedVersion: '0.84.1',
   });
   assert.equal(zcode.version, '0.84.1');
-  assert.equal(zcode.command, 'zcode-acp-server');
-  assert.deepEqual(zcode.args, []);
-  assert.equal(zcode.localLaunch, null);
-  assert.equal(zcode.installedCommand, null);
+  assert.equal(zcode.command, 'npx');
+  assert.deepEqual(zcode.args, ['-y', '--ignore-scripts', `zcode-acp-server@${zcode.provenance.validatedVersion}`]);
+  assert.deepEqual(zcode.localLaunch, { command: 'zcode-acp-server', args: [] });
+  assert.equal(zcode.installedCommand, 'zcode-acp-server');
   assert.equal(zcode.primaryAgentDir, '.zcode');
   assert.equal(zcode.projectPrimaryAgentDir, '.agents');
   assert.deepEqual(zcode.compatibleAgentDirs, ['.agents']);

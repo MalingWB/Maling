@@ -2,11 +2,7 @@
 
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
-}));
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@/api', () => ({
   completeMainWindowClose: vi.fn(),
   resolveAppExit: vi.fn(),
@@ -14,9 +10,16 @@ vi.mock('@/api', () => ({
 }));
 vi.mock('@/api/shared', () => ({ isTauriRuntime: () => false }));
 
-import { WindowCloseSaveFailureDialog } from '@/components/WindowCloseCoordinator';
+import { WindowCloseSaveFailureDialog, WorkspaceWindowCloseProgress } from '@/components/WindowCloseCoordinator';
+import { loadI18nLanguage } from '@/i18n';
+
+beforeEach(async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  await loadI18nLanguage('zh-CN');
+});
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   document.body.innerHTML = '';
 });
 
@@ -39,11 +42,11 @@ describe('window close save failure dialog', () => {
     });
 
     const buttons = [...document.body.querySelectorAll('button')];
-    expect(document.body.textContent).toContain('common.windowCloseSaveFailedTitle');
+    expect(document.body.textContent).toContain('部分文件无法保存');
     expect(buttons.map((button) => button.textContent)).toEqual([
-      'common.retrySave',
-      'common.cancelClose',
-      'common.discardChangesAndExit',
+      '重试保存',
+      '取消关闭',
+      '放弃修改并退出',
     ]);
 
     for (const [index, decision] of ['retry', 'cancel', 'discard'].entries()) {
@@ -53,4 +56,16 @@ describe('window close save failure dialog', () => {
 
     await act(async () => root.unmount());
   });
+});
+
+it('shows the localized file-saving status while closing', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<WorkspaceWindowCloseProgress />));
+    expect(document.querySelector('[role="status"]')?.textContent).toBe('保存中');
+  } finally {
+    await act(async () => root.unmount());
+  }
 });

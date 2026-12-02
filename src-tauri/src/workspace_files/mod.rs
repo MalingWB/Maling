@@ -14,6 +14,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::commands::{CommandResult, spawn_blocking_command};
+use crate::detached_window::WorkspaceWindows;
 use crate::state::DesktopState;
 
 pub use models::*;
@@ -41,10 +42,11 @@ pub(crate) fn revision_for_preview(path: &Path) -> CommandResult<FileRevisionVm>
     service::revision_for_path(path)
 }
 
+pub(crate) use paths::path_is_within;
 use paths::{
-    canonicalize_file, locator_for_path, parse_file_link_from, path_is_within,
-    resolve_workspace_directory, resolve_workspace_entry_path, resolve_workspace_relative_path,
-    resolve_workspace_root, workspace_watch_root,
+    canonicalize_file, locator_for_path, parse_file_link_from, resolve_workspace_directory,
+    resolve_workspace_entry_path, resolve_workspace_relative_path, resolve_workspace_root,
+    workspace_watch_root,
 };
 
 #[tauri::command]
@@ -500,6 +502,7 @@ pub async fn create_workspace_entry(
 pub async fn rename_workspace_entry(
     state: State<'_, DesktopState>,
     runtime: State<'_, WorkspaceFileRuntime>,
+    windows: State<'_, WorkspaceWindows>,
     input: RenameWorkspaceEntryInput,
 ) -> CommandResult<WorkspaceDirectoryEntryVm> {
     let root = resolve_workspace_root(
@@ -509,8 +512,13 @@ pub async fn rename_workspace_entry(
         input.workspace_path.as_deref(),
     )
     .await?;
-    let source = resolve_workspace_entry_path(&root, &input.relative_path)?;
-    spawn_blocking_command(move || mutations::rename_entry(&root, &source, &input.new_name)).await
+    let windows = windows.inner().clone();
+    spawn_blocking_command(move || {
+        let source = resolve_workspace_entry_path(&root, &input.relative_path)?;
+        let _reservation = windows.reserve_file_rename(&source)?;
+        mutations::rename_entry(&root, &source, &input.new_name)
+    })
+    .await
 }
 
 /// Move a workspace entry to the system trash. The returned receipt backs a

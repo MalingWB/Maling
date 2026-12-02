@@ -126,6 +126,17 @@ async function renderAgents(vm: AgentRegistryVm) {
   return container;
 }
 
+it('shows a conflicting provider on a healthy Agent after diagnostics', async () => {
+  const vm = unhealthyRegistry();
+  vm.agents[0].diagnostic = {
+    status: 'healthy', available: true, checkedAt: '2026-12-01T00:00:00Z',
+    warnings: [{ code: 'dsh.provider-conflict', params: { provider: 'conflicting-route' } }],
+  };
+  const container = await renderAgents(vm);
+  expect(container.textContent).toContain(i18n.t('errors.dsh.provider-conflict', { provider: 'conflicting-route' }));
+  expect(container.textContent).not.toContain('errors.dsh.');
+});
+
 describe('Agent registry help', () => {
   it('opens ACP Registry in the in-app browser from a visible hyperlink after clicking help', async () => {
     expect(agentManagementSource).not.toContain('@tauri-apps/plugin-opener');

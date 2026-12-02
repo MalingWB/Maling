@@ -5,6 +5,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationRunVm, ExecutionPlanSaveCommandVm, ExecutionPlanViewVm, WorkflowDsl, WorkflowEditorSessionDraft, WorkflowModelBindings, WorkflowVm } from '@/types';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { clearExecutionPlanDraftCache, writeExecutionPlanDraft } from '@/lib/execution-plan-draft-cache';
 import { createExecutionPlanSession, selectExecutionPlanSide, withActiveExecutionPlanDraft, type ExecutionPlanSession } from '@/lib/execution-plan-editor';
 
@@ -14,6 +15,9 @@ const api = vi.hoisted(() => ({
   getAgentRegistry: vi.fn(),
   getProfiles: vi.fn(),
   getWorkflow: vi.fn(),
+  getAutoTemplates: vi.fn(),
+  getConversationRunMode: vi.fn(),
+  saveConversationRunMode: vi.fn(),
   getConversationExecutionPlan: vi.fn(),
   preflightConversationExecutionPlanSave: vi.fn(),
   saveConversationExecutionPlan: vi.fn(),
@@ -236,6 +240,30 @@ describe('workflow execution plan editor sides', () => {
       );
     });
   }
+
+  it('saves an existing AUTO run with its own goal and without consulting project defaults', async () => {
+    const locator = { projectId: 'project-1', taskId: 'task-1', taskUuid: 'uuid-1', runId: 'run-1' };
+    const config = { agentType: 'claude-acp', agentStrategy: 'fixed', globalGoal: 'Goal from the execution plan' };
+    api.getConversationExecutionPlan.mockResolvedValue({ ...plan, runMode: 'auto', diverged: false, currentAutoConfig: config, nextAutoConfig: config });
+    api.getAutoTemplates.mockResolvedValue({ version: '0.1', templates: [] });
+    await act(async () => root.render(
+      <TooltipProvider>
+        <ConversationRunWorkspaceResourcePanel
+          resource={{ kind: 'auto-config', key: 'auto-config:run-1', scopeKey: 'conversation:project-1:task-1:run-1', title: 'AUTO', attention: false, locator }}
+          run={{ ...locator, workflowValid: true } as ConversationRunVm}
+          agentRegistry={{ agents: [], catalog: [] }}
+          workflowTemplates={{ version: '0.1', templates: [] }}
+        />
+      </TooltipProvider>,
+    ));
+    const save = [...container.querySelectorAll('button')].find((button) => button.textContent === 'executionPlan.save');
+    expect(save).toBeTruthy();
+    await act(async () => save!.click());
+    expect(api.preflightConversationExecutionPlanSave.mock.calls[0]?.[0]).toMatchObject({ ...locator, autoConfig: { globalGoal: config.globalGoal } });
+    expect(api.getConversationRunMode).not.toHaveBeenCalled();
+    expect(api.saveConversationRunMode).not.toHaveBeenCalled();
+    expect(api.getAutoTemplates).not.toHaveBeenCalled();
+  });
 
   it('keeps an unpublished edit on the side being left', async () => {
     writeExecutionPlanDraft(

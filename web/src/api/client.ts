@@ -17,6 +17,14 @@ import type {
   ConversationAutoConfigVm,
   ConversationCreateResultVm,
   ConversationCreateInput,
+  InstalledPluginVm,
+  ForgeCompileOutcomeVm,
+  ForgeSessionCreatedVm,
+  ForgeOnFailureVm,
+  ForgeSourceDigestVm,
+  ForgeSourceItemVm,
+  ForgeSourceSummaryVm,
+  ForgeSpecVm,
   ConversationRunModeVm,
   ConversationRunVm,
   ConversationRunSummaryPageVm,
@@ -32,6 +40,7 @@ import type {
   InterventionNavigateEventVm,
   NotificationAttentionInput,
   ResolveAppExitInput,
+  UpdateAppExitPreparationInput,
   PinRef,
   CreateTaskInput,
   DesktopLanguage,
@@ -41,6 +50,7 @@ import type {
   PersonalAnalyticsOperationVm,
   AppearancePreference,
   LocalClaudeStatusVm,
+  MainWindowCloseOutcome,
   LogPageVm,
   LogQueryInput,
   ManagedAgentInput,
@@ -204,6 +214,24 @@ export type AcpSessionUpdatedEventVm = AcpSessionUpdatedEventBaseVm & (
       timelineRevision?: number | null;
     }
 );
+
+/** 铸造会话一轮结束、Spec 增量提取完成后的通知（预览 Tab 与自动修正回路的驱动信号）。 */
+export interface ForgeTurnSettledEventVm {
+  taskUuid: string;
+  promptId: string | null;
+  projectId: string;
+  taskId: string;
+  runId: string;
+  roundId: string;
+  nodeId: string;
+  attemptId: string;
+  /** 这一轮的终局。 */
+  outcome: 'completed' | 'cancelled' | 'failed';
+  /** 本轮回复是否带来了可解析的 Spec 增量（存档已在本事件之前更新）。 */
+  specUpdated: boolean;
+  /** 回复里有增量但无法应用（如 JSON 不合法）。普通对话轮没有增量，不带错误。 */
+  error?: { code: string; detail: string } | null;
+}
 
 export interface ConversationRunStateUpdatedEventVm {
   eventKind: 'node-started' | 'run-paused' | 'run-completed' | 'run-recovered';
@@ -458,7 +486,8 @@ export interface RuntimeApi {
   getGitHubIssue(projectId: string, workspacePath: string | null | undefined, host: string, repository: string, number: number): Promise<GitHubIssueDetailVm>;
   checkLocalClaude(): Promise<LocalClaudeStatusVm>;
   getAppBootstrap(): Promise<AppBootstrapVm>;
-  completeMainWindowClose(): Promise<void>;
+  completeMainWindowClose(): Promise<MainWindowCloseOutcome>;
+  updateAppExitPreparation(input: UpdateAppExitPreparationInput): Promise<void>;
   resolveAppExit(input: ResolveAppExitInput): Promise<void>;
   getSystemFonts(): Promise<string[]>;
   getAgentRegistry(): Promise<AgentRegistryVm>;
@@ -526,7 +555,7 @@ export interface RuntimeApi {
   closeTerminalSession(sessionId: string): Promise<void>;
   getRunDetail(taskId: string, runId: string): Promise<RunDetailVm>;
   getRoundDetail(taskId: string, runId: string, roundId: string, selection?: RoundSelection): Promise<RoundDetailVm>;
-  startRun(taskId: string): Promise<RunSummaryVm>;
+  startRun(projectId: string | undefined, taskId: string): Promise<RunSummaryVm>;
   continueRun(projectId: string | null | undefined, taskId: string, runId: string, resumeOffer: import('../types').RuntimeResumeOfferVm): Promise<RunSummaryVm>;
   continueConversationRuntime(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, resumeOffer: import('../types').RuntimeResumeOfferVm, outerNodeId?: string | null, outerAttemptId?: string | null, input?: import('../types').ConversationPromptInput, promptId?: string | null, attachmentPaths?: string[]): Promise<ConversationPromptSubmitVm>;
   recoverConversationRuntime(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, resumeOffer: import('../types').RuntimeResumeOfferVm): Promise<ConversationPromptSubmitVm>;
@@ -549,6 +578,7 @@ export interface RuntimeApi {
   renewAcpSessionLease?(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, outerNodeId?: string | null, outerAttemptId?: string | null): Promise<number>;
   subscribeAcpSessionUpdates?(listener: (event: AcpSessionUpdatedEventVm) => void): Promise<() => void>;
   subscribeConversationRunStateUpdates?(listener: (event: ConversationRunStateUpdatedEventVm) => void): Promise<() => void>;
+  subscribeForgeTurnSettled?(listener: (event: ForgeTurnSettledEventVm) => void): Promise<() => void>;
   subscribeConversationTerminalResultUpdates?(listener: (event: ConversationTerminalResultUpdatedEventVm) => void): Promise<() => void>;
   subscribeScheduledTaskUpdates?(listener: (event: ScheduledTaskUpdatedEventVm) => void): Promise<() => void>;
   subscribeScheduledOccurrenceUpdates?(listener: (event: ScheduledOccurrenceUpdatedEventVm) => void): Promise<() => void>;
@@ -574,6 +604,7 @@ export interface RuntimeApi {
   // 干预通知：OS Toast「查看详情」点击后后端转发导航事件，前端订阅做 deep-link。
   subscribeInterventionNavigate?(listener: (event: InterventionNavigateEventVm) => void): Promise<() => void>;
   subscribeAppExitRequested?(listener: (event: AppExitRequestVm) => void): Promise<() => void>;
+  subscribeAppExitCancelled?(listener: (event: AppExitRequestVm) => void): Promise<() => void>;
   takePendingInterventionNavigations(): Promise<InterventionNavigateEventVm[]>;
   submitConversationPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, input: import('../types').ConversationPromptInput, promptId?: string | null, fallback?: AcpSessionVm | null, outerNodeId?: string | null, outerAttemptId?: string | null, attachmentPaths?: string[]): Promise<ConversationPromptSubmitVm>;
   reorderConversationQueuedPrompts(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, expectedRevision: number, orderedItemIds: string[], outerNodeId?: string | null, outerAttemptId?: string | null): Promise<ConversationPromptQueueMutationVm>;
@@ -672,6 +703,7 @@ export interface RuntimeApi {
   trustRemoteImageHosts(hosts: string[]): Promise<RemoteImageTrustVm>;
   revokeRemoteImageHost(host: string): Promise<RemoteImageTrustVm>;
   getConversationSidebarBootstrap(): Promise<ConversationSidebarBootstrapVm>;
+  getGenerationHistoryPage(input: import('../types').GenerationHistoryQuery): Promise<ConversationRecentTaskPageVm>;
   getConversationTaskPage(projectId: string, cursor?: string | null, limit?: number): Promise<ConversationTaskPageVm>;
   getConversationTaskSummary(projectId: string, taskId: string, taskUuid?: string | null): Promise<ConversationTaskRowVm>;
   getConversationPinnedTaskPage(cursor?: string | null, limit?: number): Promise<ConversationPinnedTaskPageVm>;
@@ -694,9 +726,24 @@ export interface RuntimeApi {
   unbindConversationConnection(projectId: string, taskId: string, runId: string, connectionId: string): Promise<boolean>;
   validateConversationCreate(input: ConversationCreateInput): Promise<ConversationValidationResultVm>;
   createConversationRun(input: ConversationCreateInput): Promise<ConversationCreateResultVm>;
+  forgeSourceDigest(projectId: string, taskId: string, session?: import('../types').ForgeSourceSessionVm): Promise<ForgeSourceDigestVm>;
+  forgeItemsDigest(projectId: string, items: ForgeSourceItemVm[]): Promise<ForgeSourceSummaryVm[]>;
+  forgeGetSpec(projectId: string, taskId: string, taskUuid: string): Promise<ForgeSpecVm | null>;
+  forgeSaveSpec(projectId: string, taskId: string, spec: ForgeSpecVm, taskUuid: string): Promise<ForgeSpecVm>;
+  /** repairAttempt：若未通过校验，将要发出的修正轮次（只影响修正提示词里的轮次编号）。 */
+  forgeCompile(projectId: string, spec: ForgeSpecVm, task?: { taskId: string; taskUuid: string } | null, repairAttempt?: number, copy?: { workflowId: string; name: string }): Promise<ForgeCompileOutcomeVm>;
+  importPluginAsset(input: { projectId: string | null; assetId: string }): Promise<void>;
+  forgetWorkBuddySource(projectId: string | null, pluginId: string): Promise<boolean>;
+  selectWorkBuddySource(projectId: string | null): Promise<InstalledPluginVm | null>;
+  listInstalledPlugins(projectId?: string | null): Promise<InstalledPluginVm[]>;
+  forgeFromWorkflow(templateId: string): Promise<ForgeSpecVm>;
+  forgeLaunchTrial(projectId: string, taskId: string, taskUuid: string): Promise<RunSummaryVm>;
+  forgeStartTrial(projectId: string, templateId: string, revision: string, intent: string): Promise<ForgeSessionCreatedVm>;
+  /** 在预览里直接改某个阶段的失败策略；返回合并后的 Spec，目标无效时以 `forge/unknown-failure-target` 拒绝。 */
+  forgeSetStageFailure(projectId: string, taskId: string, stageId: string, onFailure: ForgeOnFailureVm, taskUuid: string, expected: { revision: number; onFailure: ForgeOnFailureVm; manualCheck: boolean }): Promise<ForgeSpecVm>;
   rerunConversationTask(projectId: string, taskId: string): Promise<ConversationRunVm>;
-  updateTaskMetadata(projectId: string, taskId: string, title: string, description?: string | null): Promise<ConversationTaskRowVm>;
-  deleteConversationTask(projectId: string, taskId: string): Promise<ConversationSidebarBootstrapVm>;
+  updateTaskMetadata(projectId: string, taskId: string, taskUuid: string, title: string, description?: string | null): Promise<ConversationTaskRowVm>;
+  deleteConversationTask(projectId: string, taskId: string, taskUuid: string): Promise<ConversationSidebarBootstrapVm>;
   pinConversation(projectId: string, taskId: string): Promise<ConversationSidebarBootstrapVm>;
   setConversationResident(projectId: string, taskId: string, resident: boolean): Promise<ConversationTaskRowVm>;
   unpinConversation(projectId: string, taskId: string): Promise<ConversationSidebarBootstrapVm>;
@@ -791,6 +838,7 @@ export interface RuntimeApi {
   toggleMcpServer(id: string, enabled: boolean): Promise<McpServerVm[]>;
   checkMcpServerHealth(id: string): Promise<import('../types').McpServerHealthResult>;
   listMcpTools(id: string): Promise<import('../types').ToolInfo[]>;
+  listGlobalSkills(): Promise<import('../types').SkillMetaVm[]>;
   listSkills(): Promise<SkillListVm>;
   listProjectSkills(workspacePath: string): Promise<import('../types').SkillMetaVm[]>;
   readSkill(name: string, source: string, workspacePath?: string | null, directoryPath?: string | null): Promise<SkillContentVm>;

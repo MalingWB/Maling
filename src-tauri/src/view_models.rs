@@ -228,6 +228,10 @@ pub struct AcpModeVm {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,6 +251,10 @@ pub struct AcpSelectConfigValueVm {
     pub value: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -282,11 +290,13 @@ pub struct McpServerVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillMetaVm {
+    pub asset_id: String,
     pub name: String,
     pub description: String,
     pub source: String,
     pub directory_path: String,
     pub agent_source: String,
+    pub work_buddy_code_mode_readable: bool,
     pub load_warnings: Vec<String>,
     pub synced_agent_types: Vec<String>,
 }
@@ -312,6 +322,8 @@ pub struct ManagedAgentDiagnosticVm {
     pub status: String,
     pub available: bool,
     pub error: Option<DiagnosticError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<DiagnosticError>,
     pub checked_at: String,
 }
 
@@ -958,6 +970,8 @@ fn trace_acp_session_query(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpEventPageVm {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<gold_band::acp::timeline::TimelineRecordCorruption>,
     pub generation: u64,
     pub covered_revision: u64,
     pub newest_revision: Option<u64>,
@@ -1558,6 +1572,8 @@ fn acp_select_config_option_vms(
                     name: value.name.unwrap_or_else(|| value.value.clone()),
                     value: value.value,
                     description: value.description,
+                    group_id: value.group_id,
+                    group_name: value.group_name,
                 })
                 .collect(),
         })
@@ -1620,6 +1636,15 @@ pub(crate) fn managed_agent_vm(
                 .to_string(),
                 available,
                 error: diagnostic.error.clone(),
+                warnings: diagnostic
+                    .capabilities
+                    .as_ref()
+                    .filter(|_| available)
+                    .and_then(|value| {
+                        value.get(gold_band::acp::session_config::MODEL_PROVIDER_WARNINGS_KEY)
+                    })
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default(),
                 checked_at: diagnostic.checked_at.clone(),
             }
         }),
@@ -1630,6 +1655,8 @@ pub(crate) fn managed_agent_vm(
                     id: mode.id.clone(),
                     name: mode.name.unwrap_or_else(|| mode.id.clone()),
                     description: mode.description.clone(),
+                    group_id: mode.group_id,
+                    group_name: mode.group_name,
                 })
                 .collect::<Vec<_>>();
             (!modes.is_empty()).then_some(modes)
@@ -1641,6 +1668,8 @@ pub(crate) fn managed_agent_vm(
                     id: model.id.clone(),
                     name: model.name.unwrap_or_else(|| model.id.clone()),
                     description: model.description.clone(),
+                    group_id: model.group_id,
+                    group_name: model.group_name,
                 })
                 .collect::<Vec<_>>();
             (!models.is_empty()).then_some(models)
@@ -1681,6 +1710,7 @@ pub fn task_list_vm(app: &App) -> Result<TaskListVm> {
     let mut invalid = 0usize;
 
     for summary in summaries {
+        // 生成会话和试运行任务与其他任务是同一条记录，同样列出；生成会话的标题是工作流名。
         let row = task_row_vm(app, &summary)?;
         match row.display_status.as_str() {
             "running" => running += 1,
@@ -1871,11 +1901,7 @@ fn task_row_vm(app: &App, summary: &TaskSummary) -> Result<TaskRowVm> {
     let (artifact_count, attachment_count) = count_task_outputs(app, &summary.task.id)?;
     Ok(TaskRowVm {
         id: summary.task.id.clone(),
-        title: summary
-            .task
-            .title
-            .clone()
-            .unwrap_or_else(|| summary.task.id.clone()),
+        title: crate::view_models_conversation::conversation_task_title(&summary.task),
         description: summary.task.description.clone(),
         requirement,
         requirement_preview,
@@ -2258,8 +2284,11 @@ fn canonical_round_trace(
     canonical_trace_for_round(run, &[round.clone(), current_round], round)
 }
 
+#[path = "view_models_parallel.rs"]
+mod parallel_graph;
+
 pub fn workflow_graph_vm(app: &App, workflow: &WorkflowDsl) -> GraphVm {
-    GraphVm {
+    let mut graph = GraphVm {
         nodes: workflow
             .nodes
             .iter()
@@ -2304,7 +2333,9 @@ pub fn workflow_graph_vm(app: &App, workflow: &WorkflowDsl) -> GraphVm {
             })
             .collect(),
         groups: Vec::new(),
-    }
+    };
+    parallel_graph::add_structure(&mut graph, workflow);
+    graph
 }
 
 fn sealed_source_allows_new_handoff(app: &App, task_id: &str, run: &RunState) -> bool {
@@ -2329,7 +2360,47 @@ fn round_graph_vm(
     control_failure: Option<&ControlFailureVm>,
     workflow_mode: bool,
 ) -> Result<GraphVm> {
-    let node_labels = workflow_node_labels(app, task_id, &run.id);
+    let workflow = app
+        .current_run_workflow(task_id, &run.id)
+        .or_else(|_| app.task_workflow(task_id))
+        .ok();
+    let labels = workflow
+        .iter()
+        .flat_map(|w| w.nodes.iter())
+        .map(|n| (n.id().to_string(), node_label(n)))
+        .collect();
+    let observed = observed_round_graph_vm(
+        app,
+        task_id,
+        run,
+        round,
+        nodes,
+        &labels,
+        control_failure,
+        workflow_mode,
+    )?;
+    if let Some(workflow) = workflow.filter(|w| {
+        w.nodes
+            .iter()
+            .any(|n| matches!(n, NodeDsl::ParallelGroup(_)))
+    }) {
+        return Ok(parallel_graph::round_projection(
+            app, task_id, run, round, &workflow, observed,
+        ));
+    }
+    Ok(observed)
+}
+
+fn observed_round_graph_vm(
+    app: &App,
+    task_id: &str,
+    run: &RunState,
+    round: &RoundState,
+    nodes: &[NodeState],
+    node_labels: &HashMap<String, String>,
+    control_failure: Option<&ControlFailureVm>,
+    workflow_mode: bool,
+) -> Result<GraphVm> {
     let sealed_source_allows_new_handoff = sealed_source_allows_new_handoff(app, task_id, run);
     if !round.trace.is_empty() {
         return round_trace_graph_vm(
@@ -3929,7 +4000,9 @@ pub fn dynamic_acp_session_vm(
         .and_then(|query| query.branch_id.clone())
         .unwrap_or_else(|| gold_band::acp::branches::ROOT_BRANCH_ID.to_string());
     gold_band::acp::branches::validate_conversation_branch_id(&branch_id)?;
-    gold_band::acp::branches::prepare_agent_timeline_storage(&attempt_dir)?;
+    let branch_timeline_path =
+        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
+    gold_band::acp::branches::prepare_agent_timeline_history(&attempt_dir, &branch_timeline_path)?;
     let agent_index = if gold_band::acp::timeline::timeline_has_agent_launches(&timeline_path)? {
         gold_band::acp::branches::indexed_agent_index(&attempt_dir, &root_status)?
     } else {
@@ -3938,8 +4011,6 @@ pub fn dynamic_acp_session_vm(
     let branch_record = conversation_branch_record(&agent_index, &branch_id);
     let status = conversation_branch_status(&root_status, &branch_id, branch_record);
     let active_status = is_acp_session_active_status(&status);
-    let branch_timeline_path =
-        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
     let mut event_scan = scan_acp_timeline(
         &branch_timeline_path,
         query,
@@ -4024,7 +4095,8 @@ pub fn dynamic_acp_session_vm(
     let result = AcpSessionVm {
         branch_id: branch_id.clone(),
         parent_branch_id,
-        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID,
+        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
+            || event_scan.event_page.diagnostic.is_some(),
         branch_execution: branch_record.map(agent_execution_vm),
         session_id: continue_ref
             .and_then(|value| value.get("acpSessionId").or_else(|| value.get("sessionId")))
@@ -4302,7 +4374,9 @@ pub fn acp_session_vm(
     );
     let default_event_limit = app.config.acp_chat_event_page_size;
     gold_band::acp::branches::validate_conversation_branch_id(&branch_id)?;
-    gold_band::acp::branches::prepare_agent_timeline_storage(&attempt_dir)?;
+    let branch_timeline_path =
+        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
+    gold_band::acp::branches::prepare_agent_timeline_history(&attempt_dir, &branch_timeline_path)?;
     let agent_index = if gold_band::acp::timeline::timeline_has_agent_launches(&timeline_path)? {
         gold_band::acp::branches::indexed_agent_index(&attempt_dir, &root_status)?
     } else {
@@ -4316,8 +4390,6 @@ pub fn acp_session_vm(
     let branch_record = conversation_branch_record(&agent_index, &branch_id);
     let status = conversation_branch_status(&root_status, &branch_id, branch_record);
     let active_status = is_acp_session_active_status(&status);
-    let branch_timeline_path =
-        gold_band::acp::branches::branch_timeline_path(&attempt_dir, &branch_id);
     let mut event_scan = scan_acp_timeline(
         &branch_timeline_path,
         query,
@@ -4445,7 +4517,8 @@ pub fn acp_session_vm(
     let result = AcpSessionVm {
         branch_id: branch_id.clone(),
         parent_branch_id,
-        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID,
+        read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
+            || event_scan.event_page.diagnostic.is_some(),
         branch_execution: branch_record.map(agent_execution_vm),
         session_id,
         title: session
@@ -4867,6 +4940,7 @@ fn indexed_timeline_page_to_scan(
     Ok(AcpEventScan {
         events,
         event_page: AcpEventPageVm {
+            diagnostic: indexed.diagnostic,
             generation: indexed.generation,
             covered_revision: indexed.covered_revision,
             newest_revision: indexed.newest_revision,
@@ -5529,6 +5603,7 @@ fn paginate_timeline(
             .rposition(|block| block.newest_seq == selected.newest_seq)
     });
     let event_page = AcpEventPageVm {
+        diagnostic: None,
         generation: 0,
         covered_revision: newest_seq.unwrap_or_default(),
         newest_revision: newest_seq,
@@ -7444,15 +7519,11 @@ fn config_option_display_name(
     value: &str,
 ) -> Option<String> {
     find_config_option(config_options, option_id)
-        .and_then(|option| option.get("options"))
-        .and_then(|options| options.as_array())
-        .and_then(|options| {
-            options
-                .iter()
-                .find(|option| option.get("value").and_then(|item| item.as_str()) == Some(value))
+        .and_then(|option| {
+            gold_band::acp::session_config::select_choices(option)
+                .find(|choice| choice.value == value)
         })
-        .and_then(|option| option.get("name"))
-        .and_then(|name| name.as_str())
+        .and_then(|choice| choice.name)
         .map(str::to_string)
 }
 
@@ -8146,23 +8217,10 @@ fn count_round_outputs(
     Ok((artifacts, attachments))
 }
 
-fn workflow_node_labels(app: &App, task_id: &str, run_id: &str) -> HashMap<String, String> {
-    app.current_run_workflow(task_id, run_id)
-        .or_else(|_| app.task_workflow(task_id))
-        .map(|workflow| {
-            workflow
-                .nodes
-                .iter()
-                .map(|node| (node.id().to_string(), node_label(node)))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn node_label(node: &NodeDsl) -> String {
     match node {
         NodeDsl::Worker(node) => node.goal.clone().unwrap_or_else(|| node.id.clone()),
-        NodeDsl::AiDynamic(node) => node.id.clone(),
+        NodeDsl::AiDynamic(_) | NodeDsl::ParallelGroup(_) => node.id().to_string(),
     }
 }
 
@@ -8300,11 +8358,15 @@ pub fn skill_content_vm(content: &gold_band::skill::SkillContent) -> SkillConten
 
 pub fn skill_meta_vm(meta: &gold_band::config::SkillMeta) -> SkillMetaVm {
     SkillMetaVm {
+        asset_id: gold_band::skill::forge_skill_asset_id(camino::Utf8Path::new(
+            &meta.directory_path,
+        )),
         name: meta.name.clone(),
         description: meta.description.clone(),
         source: skill_source_str(meta.source),
         directory_path: meta.directory_path.clone(),
         agent_source: meta.agent_source.clone(),
+        work_buddy_code_mode_readable: meta.work_buddy_code_mode_readable,
         load_warnings: meta.load_warnings.clone(),
         synced_agent_types: meta.synced_agent_types.clone(),
     }
@@ -8472,6 +8534,28 @@ mod tests {
 
         assert_eq!(projected.status, "stale");
         assert!(!projected.available);
+    }
+
+    #[test]
+    fn healthy_agent_diagnostic_exposes_model_provider_warnings() {
+        let id: ManagedAgentId = "deepseek-harness".parse().unwrap();
+        let config = ManagedAgentConfig::from_catalog(
+            gold_band::agent_catalog::builtin_agent(id.as_str()).unwrap(),
+        );
+        let diagnostic = gold_band::config::ProviderDiagnosticSnapshot {
+            available: true,
+            checked_at: "2026-12-01T00:00:00Z".to_string(),
+            error: None,
+            config_fingerprint: Some(config.diagnostic_fingerprint().unwrap()),
+            capabilities: Some(serde_json::json!({
+                "modelProviderWarnings": [{"code":"dsh.provider-conflict","params":{"provider":"example"}}]
+            })),
+        };
+        let projected = managed_agent_vm(&id, &config, Some(&diagnostic))
+            .diagnostic
+            .unwrap();
+        assert!(projected.available);
+        assert_eq!(projected.warnings[0].params["provider"], "example");
     }
 
     #[test]
@@ -10183,6 +10267,21 @@ mod tests {
     }
 
     #[test]
+    fn acp_session_config_reads_the_saved_grouped_model_name_and_opaque_id() {
+        let picker: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/acp-grouped-models.json"))
+                .unwrap();
+        let saved = json!({"configOptions": [picker]});
+        let config = acp_session_config_vm(&saved).unwrap();
+        assert_eq!(
+            config.current_model_id.as_deref(),
+            Some(r#"["official","shared"]"#)
+        );
+        assert_eq!(config.current_model_name.as_deref(), Some("Shared"));
+        assert_eq!(config.config_options.as_ref(), saved.get("configOptions"));
+    }
+
+    #[test]
     fn acp_session_config_preserves_options_without_current_values() {
         let config = acp_session_config_vm(&json!({
             "configOptions": [
@@ -11505,6 +11604,7 @@ mod tests {
         let outer_path = Utf8PathBuf::from("C:/GoldBand/worktrees/outer");
         let child_path = Utf8PathBuf::from("D:/repo/.gold-band/worktrees/child");
         let run_worktree = gold_band::runtime::RunWorktreeState {
+            graph_owner: None,
             path: outer_path.clone(),
             branch: "gb-conversation-outer".to_string(),
             fork_commit: "abc123".to_string(),
@@ -11788,6 +11888,118 @@ mod tests {
         assert_eq!(session.turn_error.as_ref(), Some(&error));
         assert!(session.events.is_empty());
         assert_eq!(session.event_page.total, 0);
+    }
+
+    #[test]
+    fn acp_session_vm_returns_verified_history_with_a_record_diagnostic() {
+        let dir = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap());
+        let node = app.paths.node_file("t", "r", "round", "agent", "attempt");
+        let schema = gold_band::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION;
+        write_json(&node, &json!({ "acpStorageSchemaVersion": schema })).unwrap();
+        let path = write_timeline_file(
+            &node.parent().unwrap().to_owned(),
+            "acp.timeline.jsonl",
+            &event_sequence(1, 1000),
+        );
+        let session = json!({
+            "sessionId": "s1",
+            "availability": "established",
+            "latestTurnStatus": "completed"
+        });
+        let read = || {
+            acp_session_vm(
+                &app,
+                "t",
+                "r",
+                "round",
+                "agent",
+                "attempt",
+                None,
+                Some(session.clone()),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let healthy = read();
+        assert!(healthy.event_page.diagnostic.is_none());
+        assert!(!healthy.read_only);
+        let offset = path.metadata().unwrap().len();
+        gold_band::storage::append_jsonl(&path, &json!({"unexpected":"not a timeline event"}))
+            .unwrap();
+        let recovered = read();
+        assert_eq!(recovered.events[0].content.as_deref(), Some("message 0"));
+        assert_eq!(recovered.event_page.total, 1);
+        assert!(recovered.read_only);
+        assert_eq!(
+            serde_json::to_value(recovered.event_page).unwrap()["diagnostic"],
+            json!({"code":"acp.timeline-record-corrupt", "offset":offset, "count":1})
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(offset)
+            .unwrap();
+        assert!(!read().read_only);
+
+        // An old attempt visits storage migration before opening the same history.
+        write_json(&node, &json!({ "acpStorageSchemaVersion": 0 })).unwrap();
+        gold_band::storage::append_jsonl(&path, &json!({"unexpected": true})).unwrap();
+        let mut legacy_request = event_sequence(2, 1000).pop().unwrap();
+        legacy_request.kind = "permissionRequest".into();
+        legacy_request.status = Some("pending".into());
+        gold_band::storage::append_jsonl(&path, &json!({"item": legacy_request})).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let legacy = read();
+        assert!(legacy.event_page.diagnostic.is_some());
+        assert!(legacy.read_only);
+        assert!(legacy.pending_interactions.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            read_json::<Value>(&node).unwrap()["acpStorageSchemaVersion"],
+            0
+        );
+    }
+
+    #[test]
+    fn dynamic_acp_session_vm_marks_a_damaged_root_read_only() {
+        let dir = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap());
+        let attempt = app.paths.dynamic_node_attempt_dir(
+            "t",
+            "r",
+            "round",
+            "outer",
+            "outer-attempt",
+            "agent",
+            "attempt",
+        );
+        fs::create_dir_all(&attempt).unwrap();
+        let node =
+            app.paths
+                .dynamic_node_file("t", "r", "round", "outer", "outer-attempt", "agent");
+        let schema = gold_band::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION;
+        write_json(&node, &json!({ "acpStorageSchemaVersion": schema })).unwrap();
+        let path = write_timeline_file(&attempt, "acp.timeline.jsonl", &event_sequence(1, 1000));
+        gold_band::storage::append_jsonl(&path, &json!({"unexpected": true})).unwrap();
+        let vm = dynamic_acp_session_vm(
+            &app,
+            "t",
+            "r",
+            "round",
+            "outer",
+            "outer-attempt",
+            "agent",
+            "attempt",
+            None,
+            Some(json!({"sessionId":"s1", "availability":"established"})),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(vm.events[0].content.as_deref(), Some("message 0"));
+        assert!(vm.event_page.diagnostic.is_some());
+        assert!(vm.read_only);
     }
 
     #[test]

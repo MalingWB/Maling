@@ -1,11 +1,11 @@
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "../ui/context-menu";
-import { Pin, PinOff, MessageSquare, Search, Bot, Library, Route, AlarmClock, Globe, Plug, Settings, BookOpen, ChevronDown, Ellipsis, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { History, Pin, PinOff, MessageSquare, Search, Bot, Library, Route, AlarmClock, Globe, Plug, Settings, BookOpen, ChevronDown, Ellipsis, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
 import type { ConversationPage, ConversationSidebarVm, ConversationTaskRowVm, ConversationWorkspaceVm } from '../../types';
 import { saveConversationPreference } from '../../api';
-import { CONVERSATION_TASK_PAGE_SIZE } from '@/lib/conversation-sidebar-loading';
+import { CONVERSATION_SIDEBAR_TASK_WINDOW, CONVERSATION_TASK_PAGE_SIZE } from '@/lib/conversation-sidebar-loading';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
@@ -23,7 +23,12 @@ import { AcpProcessingSpinner } from '@/components/acp/AcpProcessingSpinner';
 import { ResidentPin } from '@/components/conversation/ResidentPin';
 import { useFeatureAvailability } from '@/lib/feature-availability';
 
+import { ConversationTaskDeleteDialog } from './ConversationTaskDeleteDialog';
+import { ConversationOriginBadge } from './ConversationOriginBadge';
+
 export const conversationSidebarActivityIconClass = 'animate-pulse';
+
+const workspaceHeaderActionsClass = 'pointer-events-none flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100';
 
 // Manual retry/load-more buttons already render the section's error state, so
 // manual requests swallow rejections instead of surfacing unhandled ones.
@@ -41,9 +46,11 @@ export function conversationSidebarTerminalResultDotClass(
 }
 
 export type ConversationSidebarNavigationKey =
+  | 'browser'
   | 'quick-chat'
   | 'agents'
   | 'contexts'
+  | 'forge-history'
   | 'run-mode-management'
   | 'scheduled-tasks'
   | 'connections-terminal'
@@ -54,8 +61,10 @@ export function conversationSidebarNavigationKey(page: ConversationPage): Conver
     case 'conversation-home':
     case 'scheduled-task-create':
       return 'quick-chat';
+    case 'browser':
     case 'agents':
     case 'contexts':
+    case 'forge-history':
     case 'run-mode-management':
     case 'scheduled-tasks':
     case 'connections-terminal':
@@ -71,7 +80,8 @@ export function conversationSidebarNavigationKey(page: ConversationPage): Conver
 }
 
 export function isConversationSidebarMoreNavigationActive(page: ConversationPage): boolean {
-  return page.kind === 'remote-tasks'
+  return page.kind === 'browser'
+    || page.kind === 'remote-tasks'
     || page.kind === 'scheduled-tasks'
     || page.kind === 'scheduled-task-detail';
 }
@@ -90,8 +100,8 @@ interface ConversationSidebarProps {
   onSetResident?: (projectId: string, taskId: string, resident: boolean) => Promise<void>;
   onPinTask: (projectId: string, taskId: string) => void;
   onUnpinTask: (projectId: string, taskId: string) => void;
-  onRenameTask: (projectId: string, taskId: string, title: string) => void;
-  onDeleteTask: (projectId: string, taskId: string, taskUuid?: string | null) => void;
+  onRenameTask: (projectId: string, taskId: string, taskUuid: string | null | undefined, title: string) => void;
+  onDeleteTask: (projectId: string, taskId: string, taskUuid: string) => void | Promise<void>;
   onPauseRun?: (projectId: string, taskId: string, runId: string) => void | Promise<void>;
   onNewConversationInWorkspace?: (projectId: string) => void;
   onAddWorkspace?: () => void;
@@ -140,6 +150,9 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const readOnly = useReadOnlyExperience();
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
+  const workspaceMemoryAction = readOnly ? undefined : onOpenProjectMemory;
+  const workspaceNewConversationAction = readOnly ? undefined : onNewConversationInWorkspace;
+  const hasWorkspaceActions = Boolean(workspaceMemoryAction || workspaceNewConversationAction || onRemoveWorkspace);
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<ConversationSidebarExpandedTaskKeys>({ pinned: null, workspace: null, recent: null });
   const [activeRunListScope, setActiveRunListScope] = useState<ConversationSidebarRunListScope>('workspace');
@@ -238,8 +251,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     const request = workspaceRevealRequest;
     const viewport = conversationViewportRef.current;
     if (!request?.taskId || !viewport || pendingTaskRevealRef.current !== request.requestId
-      || workspacesCollapsed || !expandedWorkspaces[request.projectId] || active.kind !== 'conversation-run'
-      || active.projectId !== request.projectId || active.taskId !== request.taskId) return;
+      || workspacesCollapsed || !expandedWorkspaces[request.projectId]
+      || (!request.manageOnly && (active.kind !== 'conversation-run' || active.projectId !== request.projectId || active.taskId !== request.taskId))) return;
     const row = [...viewport.querySelectorAll<HTMLElement>('[data-conversation-task-row="workspace"]')]
       .find((element) => element.dataset.projectId === request.projectId && element.dataset.taskId === request.taskId
         && (!request.taskUuid || !element.dataset.taskUuid || element.dataset.taskUuid === request.taskUuid));
@@ -250,6 +263,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     const visibleTop = bounds.top + (header?.getBoundingClientRect().height ?? 0);
     if (rowBounds.top < visibleTop) viewport.scrollTop += rowBounds.top - visibleTop;
     else if (rowBounds.bottom > bounds.bottom) viewport.scrollTop += rowBounds.bottom - bounds.bottom;
+    if (request.manageOnly) row.focus({ preventScroll: true });
     pendingTaskRevealRef.current = null;
     onRevealHandled?.(request.requestId);
     // workspacesCollapsed is a dependency because the reveal first expands the
@@ -432,8 +446,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     pin: (task) => onPinTask(task.projectId, task.taskId),
     unpin: (task) => onUnpinTask(task.projectId, task.taskId),
     setResident: async (task, resident) => { await onSetResident?.(task.projectId, task.taskId, resident); },
-    rename: (task, title) => onRenameTask(task.projectId, task.taskId, title),
-    remove: (task) => onDeleteTask(task.projectId, task.taskId, task.taskUuid),
+    rename: (task, title) => onRenameTask(task.projectId, task.taskId, task.taskUuid, title),
+    remove: (task) => task.taskUuid ? onDeleteTask(task.projectId, task.taskId, task.taskUuid) : undefined,
     pauseRun: (task, runId) => onPauseRun?.(task.projectId, task.taskId, runId),
   });
 
@@ -467,7 +481,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
           {!readOnly && <SidebarButton
             icon={<Search className="size-4" />}
             label={t('conversation.sidebar.search')}
-            onClick={onSearch}
+            onClick={() => onSearch()}
           />}
         </div>
 
@@ -505,6 +519,13 @@ export const ConversationSidebar = memo(function ConversationSidebar({
               onClick={() => onSelect({ kind: 'connections-terminal' })}
             />
           ) : null}
+          <SidebarButton
+            compact
+            active={activeNavigationKey === 'forge-history'}
+            icon={<History className="size-3.5" />}
+            label={t('forge.history.title')}
+            onClick={() => onSelect({ kind: 'forge-history' })}
+          />
           <Collapsible open={moreNavigationOpen} onOpenChange={setMoreNavigationOpen}>
             <CollapsibleTrigger asChild>
               <Button
@@ -526,6 +547,13 @@ export const ConversationSidebar = memo(function ConversationSidebar({
               data-conversation-sidebar-more-content
               className="flex flex-col gap-0.5 overflow-hidden pt-0.5 data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down"
             >
+              <SidebarButton
+                compact
+                active={activeNavigationKey === 'browser'}
+                icon={<Globe className="size-3.5" />}
+                label={t('workspace.browser.title')}
+                onClick={() => onSelect({ kind: 'browser' })}
+              />
               {showRemoteTaskManagement ? (
                 <SidebarButton
                   compact
@@ -660,17 +688,17 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                     type="button"
                     data-conversation-sidebar-heading="workspaces"
                     aria-expanded={!workspacesCollapsed}
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left hover:text-sidebar-accent-foreground group-hover:pr-18"
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left hover:text-sidebar-accent-foreground"
                     onClick={toggleWorkspacesCollapsed}
                   >
                     <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', workspacesCollapsed && '-rotate-90')} />
-                    <span className="truncate">{t('conversation.sidebar.workspaces')}</span>
+                    <span className="min-w-0 truncate">{t('conversation.sidebar.workspaces')}</span>
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="right">{t('conversation.sidebar.workspaces')}</TooltipContent>
               </Tooltip>
               {!readOnly && onAddWorkspace ? (
-                <span className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                <span className={workspaceHeaderActionsClass}>
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -707,56 +735,75 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                 data-conversation-workspace-group={ws.projectId}
                 className="mb-2"
               >
-                <div data-conversation-workspace-header className="group sticky top-7 z-[1] flex w-full items-center gap-1.5 rounded-lg bg-sidebar py-1 pl-5 pr-1 hover:bg-sidebar-accent">
+                <div data-conversation-workspace-header className="group sticky top-7 z-[1] flex w-full items-center gap-1.5 rounded-lg bg-sidebar py-1 pl-5 pr-2 hover:bg-sidebar-accent">
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <button
                         type="button"
                         data-conversation-workspace-id={ws.projectId}
                         aria-expanded={Boolean(expandedWorkspaces[ws.projectId])}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium leading-5 text-sidebar-foreground/80 hover:text-sidebar-accent-foreground group-hover:pr-18"
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium leading-5 text-sidebar-foreground/80 hover:text-sidebar-accent-foreground"
                         onClick={() => toggleWorkspace(ws.projectId)}
                       >
                         <ChevronDown className={cn('size-3 shrink-0 transition-transform', !expandedWorkspaces[ws.projectId] && '-rotate-90')} />
-                        <span className="truncate">{ws.name}</span>
+                        <span className="min-w-0 truncate">{ws.name}</span>
                       </button>
                     </TooltipTrigger>
                     <TooltipContent side="right" className="max-w-[min(36rem,calc(100vw-2rem))] break-all">
                       {ws.workspacePath}
                     </TooltipContent>
                   </Tooltip>
-                  <span className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                    {!readOnly && onOpenProjectMemory ? (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-<Button variant="ghost" size="icon" className="size-5 shrink-0" aria-label={t('memory.title')} onClick={(event) => { event.stopPropagation(); onOpenProjectMemory({ projectId: ws.projectId, name: ws.name }); }}>
-                            <BookOpen className="size-3" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>{t('memory.title')}</TooltipContent>
-                      </Tooltip>
-                    ) : null}
-                    {!readOnly && onNewConversationInWorkspace ? (
-                      <Button variant="ghost" size="icon" className="size-5 active:scale-90 transition-transform" onClick={(e) => { e.stopPropagation(); onNewConversationInWorkspace(ws.projectId); }}>
-                        <Plus className="size-3.5" />
-                      </Button>
-                    ) : null}
-                    {onRemoveWorkspace ? (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="size-5 text-muted-foreground transition-transform hover:text-destructive active:scale-90"
-                        aria-label={t('conversation.sidebar.removeWorkspaceNamed', { name: ws.name })}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setWorkspaceRemovalPending(false);
-                          setWorkspaceToRemove(ws);
-                        }}
-                      >
-                        <Trash2 className="size-3" />
-                      </Button>
-                    ) : null}
-                  </span>
+                  {hasWorkspaceActions ? (
+                    <span className={workspaceHeaderActionsClass}>
+                      {workspaceMemoryAction ? (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="size-5 shrink-0"
+                              aria-label={t('memory.title')}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                workspaceMemoryAction({ projectId: ws.projectId, name: ws.name });
+                              }}
+                            >
+                              <BookOpen className="size-3" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>{t('memory.title')}</TooltipContent>
+                        </Tooltip>
+                      ) : null}
+                      {workspaceNewConversationAction ? (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-5 active:scale-90 transition-transform"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            workspaceNewConversationAction(ws.projectId);
+                          }}
+                        >
+                          <Plus className="size-3.5" />
+                        </Button>
+                      ) : null}
+                      {onRemoveWorkspace ? (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-5 text-muted-foreground transition-transform hover:text-destructive active:scale-90"
+                          aria-label={t('conversation.sidebar.removeWorkspaceNamed', { name: ws.name })}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setWorkspaceRemovalPending(false);
+                            setWorkspaceToRemove(ws);
+                          }}
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      ) : null}
+                    </span>
+                  ) : null}
                 </div>
                 {expandedWorkspaces[ws.projectId] ? (
                   <div className="space-y-0.5">
@@ -805,7 +852,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                     ) : null}
                     {vm.workspaceTaskPages[ws.projectId]?.status === 'ready'
                       && !vm.workspaceTaskPages[ws.projectId]?.nextCursor
-                      && (vm.tasksByWorkspace[ws.projectId] ?? []).length >= CONVERSATION_TASK_PAGE_SIZE ? (
+                      && (vm.tasksByWorkspace[ws.projectId] ?? []).length >= CONVERSATION_TASK_PAGE_SIZE
+                      && (vm.tasksByWorkspace[ws.projectId] ?? []).length < CONVERSATION_SIDEBAR_TASK_WINDOW ? (
                       <div className="pl-7 pr-3 py-1 text-xs text-muted-foreground/70">{t('conversation.sidebar.allConversationsShown')}</div>
                     ) : null}
                   </div>
@@ -1053,7 +1101,7 @@ interface TaskRowCommands {
   unpin: (task: ConversationTaskRowVm) => void;
   setResident: (task: ConversationTaskRowVm, resident: boolean) => Promise<void>;
   rename: (task: ConversationTaskRowVm, title: string) => void;
-  remove: (task: ConversationTaskRowVm) => void;
+  remove: (task: ConversationTaskRowVm) => void | Promise<void>;
   pauseRun: (task: ConversationTaskRowVm, runId: string) => void | Promise<void>;
 }
 
@@ -1155,17 +1203,11 @@ const TaskRow = memo(function TaskRow({
     setDeleteOpen(true);
   };
 
-  const confirmDelete = () => {
-    setDeleteOpen(false);
-    onDelete?.();
-  };
-
-  // Recent rows without a run have nowhere to navigate: render them as static
-  // rows without hover/cursor affordances or hover actions (parity with the
-  // former RecentTaskRow, commit cd214297).
+  // A runless task remains manageable but has no run to navigate to.
   const deadRecentRow = scope === 'recent' && !task.latestRun;
   const taskRow = (
     <div
+      tabIndex={-1}
       data-conversation-task-row={scope}
       data-project-id={task.projectId}
       data-task-id={task.taskId}
@@ -1234,6 +1276,7 @@ const TaskRow = memo(function TaskRow({
         ) : (
           <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-sm">
             {task.scheduledTaskId ? <AlarmClock className="size-3 shrink-0 text-foreground" aria-label={t('scheduled.conversationMarker')} /> : null}
+            {task.origin && <ConversationOriginBadge origin={task.origin} />}
             <span className="truncate">{task.title}</span>
             {residencyPending ? <Loader2 className="size-3 shrink-0 animate-spin" aria-label={t("common.loading")} /> : null}
             {task.runMode === "direct" && task.resident ? <Tooltip><TooltipTrigger asChild><span className="inline-flex shrink-0" aria-label={t("conversation.sidebar.resident")}><ResidentPin /></span></TooltipTrigger><TooltipContent>{t("conversation.sidebar.resident")}</TooltipContent></Tooltip> : null}
@@ -1249,7 +1292,6 @@ const TaskRow = memo(function TaskRow({
           </span>
         ) : null}
       </div>
-      {deadRecentRow ? null : (
       <span data-demo-task-actions={readOnly || undefined} className="hidden shrink-0 items-center gap-1 group-hover:flex group-focus-within:flex">
         {(
           <Tooltip>
@@ -1290,7 +1332,7 @@ const TaskRow = memo(function TaskRow({
           <Tooltip>
             <TooltipTrigger asChild>
               <span className="inline-flex">
-                <Button disabled={readOnly} aria-label={t('common.delete')} variant="ghost" size="icon" className="size-5 shrink-0 text-muted-foreground hover:text-destructive" onClick={openDeleteDialog}>
+                <Button disabled={readOnly || !task.taskUuid} aria-label={t('common.delete')} variant="ghost" size="icon" className="size-5 shrink-0 text-muted-foreground hover:text-destructive" onClick={openDeleteDialog}>
                   <Trash2 className="size-3" />
                 </Button>
               </span>
@@ -1299,7 +1341,6 @@ const TaskRow = memo(function TaskRow({
           </Tooltip>
         )}
       </span>
-      )}
     </div>
   );
 
@@ -1382,22 +1423,7 @@ const TaskRow = memo(function TaskRow({
         </div>
       ) : null}
     </div>
-    <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{t('conversation.sidebar.deleteConfirmTitle')}</AlertDialogTitle>
-          <AlertDialogDescription>
-            {t('conversation.sidebar.deleteConfirmDescription', { title: task.title })}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>{t('common.close')}</AlertDialogCancel>
-          <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={confirmDelete}>
-            {t('conversation.sidebar.deleteConfirmAction')}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    {deleteOpen && <ConversationTaskDeleteDialog title={task.title} onConfirm={onDelete} onClose={() => setDeleteOpen(false)} />}
     </>
   );
 });
@@ -1425,6 +1451,7 @@ function SidebarButton({
           : 'h-6.5 justify-start gap-2.5 rounded-lg px-2.5 text-sm text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
         active && 'bg-sidebar-accent text-sidebar-accent-foreground',
       )}
+      aria-current={active ? 'page' : undefined}
       onClick={onClick}
     >
       {/* The span keeps svgs out of direct-child position so the Button base's
@@ -1457,6 +1484,8 @@ export interface ConversationSidebarWorkspaceRevealRequest {
   taskUuid?: string | null;
   status?: 'loading' | 'error';
   scrollHandled?: boolean;
+  /** No run to open: reveal and focus the task itself for management. */
+  manageOnly?: boolean;
 }
 
 export function reconcileConversationSidebarExpandedWorkspaces(

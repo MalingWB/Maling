@@ -5,6 +5,7 @@ pub mod commands;
 pub mod composer_drafts;
 pub mod connection;
 pub mod control;
+mod dsh;
 pub mod elicitation;
 pub mod events;
 pub mod history;

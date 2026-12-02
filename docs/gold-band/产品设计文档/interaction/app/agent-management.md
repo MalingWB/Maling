@@ -52,7 +52,7 @@ Agent Cards
 ## 4. 新增 Agent
 新增按钮使用带搜索框的 shadcn/ui `Command + Popover` 选择器，列表来自构建期打包且适用于当前 OS／CPU 的精选 ACP Agent Catalog。当前发布条目为：
 - Claude：`claude-acp`
-- WorkBuddy：`codebuddy-code`
+- CodeBuddy Code（CLI）：`codebuddy-code`。本机通过 `codebuddy --acp` 启动；WorkBuddy 桌面客户端不是该执行项或第二个同步目标。
 - Codex：`codex-acp`
 - Pi：`pi-acp`
 - DeepSeek Harness：`deepseek-harness`
@@ -73,6 +73,7 @@ Agent Cards
 - 已配置过的 Agent ID 不可重复新增
 - Catalog 模板提供稳定 ID、名称、版本、图标、推荐命令、参数、主 Agent 目录、兼容 Agent 目录、来源 provenance 和平台约束。Catalog 是候选模板，不把 resume/load/image/MCP 等运行能力写成实例事实；能力仍来自当前 Doctor 与正式 ACP 会话
 - 内置 Agent 以稳定 Catalog ID 识别，`command/args` 不作为用户字段持久化，读取和运行时始终从当前客户端 Catalog 注入；升级客户端后既有内置实例也跟随新的启动配置和构建期版本 pin。display name、icon、env、目录、executable location 与既有能力观测继续保留，不被 Catalog 静默覆盖。自定义 Agent 的 `command/args` 继续由用户维护
+- ZCode 的只读启动模板为 `npx -y --ignore-scripts zcode-acp-server@0.84.1`。已安装桥接器时优先运行本机 `zcode-acp-server`，启动参数为空。内网可预装桥接器或提前准备该固定版本的 npx 缓存。两种入口都使用员工电脑上已配置的 ZCode CLI。
 - 新增时预填 Catalog 的推荐命令、参数和 display name；内置 Agent 的命令和参数保持只读，用户只能通过 `executablePath` 调整本机程序位置，不能借此拼接或替换参数。npx 类 Agent 使用 Catalog package，Cursor、Goose、OpenCode、Kimi 和 Amp 默认调用 PATH 中已安装的可执行文件。Pi 使用 Catalog 的 `npx -y pi-acp@<version>` 适配器，同时要求用户自行安装并配置可由 PATH 发现的 Pi coding agent
 - Gold Band 不下载、解压、托管或安装 Agent 二进制；非 npx Agent 的安装和 PATH 配置由用户负责，保存后 doctor 负责验证当前配置是否可运行
 - 自定义 Agent 复用同一编辑 Sheet；用户填写 Agent ID、icon、命令、参数、环境和 Skills 目录。Agent ID 是持久化与 workflow `provider` 引用使用的稳定唯一标识，创建后不可修改
@@ -98,7 +99,7 @@ Agent Cards
 - command
 - args
 - env（按 `KEY=VALUE` 随 Agent 配置保存到本机 settings，不是临时环境或系统密钥库；界面必须明确本机持久化语义。登录类凭据优先引导供应商登录流程，例如 Qoder 使用 `qoder login`；用户显式填入 token 时不得写入日志、诊断摘要或遥测）
-- icon（内置 key、HTTPS/data URI 或应用内绝对资源路径；也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，导入后以 data URI 随实例配置持久化，不依赖原文件路径；新建自定义 Agent 与空值使用 Gold Band Logo，已有明确保存为 `agent` 的实例继续使用通用 Bot 图标；内置单色 Agent 图标在深色主题下统一反色以保证对比度，品牌彩色、自定义和 Gold Band Logo 保持原色）
+- icon（内置 key、HTTPS/data URI 或应用内绝对资源路径；也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，导入后以 data URI 随实例配置持久化，不依赖原文件路径；新建自定义 Agent 与空值使用 Gold Band Logo，已有明确保存为 `agent` 的实例继续使用通用 Bot 图标；DeepSeek Harness 等内置单色 Agent 图标在浅色主题显示为黑色，在深色主题显示为白色，品牌彩色、自定义和 Gold Band Logo 保持原色）
 - 图标字段的 key、URL 与 data URI 属于持久化实现，不在编辑 Sheet 中暴露文本输入；界面只提供当前图标预览、系统文件选择器和恢复默认 Logo 操作。既有实例中的 URL、data URI、内置 key 与旧 `agent` 值继续正常渲染
 - “选择图片”和“恢复默认图标”是一次性命令而不是可选模式，统一使用透明 `ghost` 样式；只有当前 hover 或键盘 `focus-visible` 的命令显示交互反馈，不得让两个操作同时呈现为已选中
 - 图标操作区包含多个交互控件，必须使用 `fieldset + legend` 分组，不得复用包裹单个输入框的整行 `<label>`；每个按钮的命中范围只限自身矩形，禁止整行转发到“选择图片”
@@ -182,7 +183,7 @@ Agent Cards
 - 诊断失败对客展示结构化错误码，不把内部 `Display` 直接作为原因。常见码为 `acp.adapter-exited`、`acp.adapter-start-failed`、`acp.doctor-timeout`、`acp.session-request-failed`。诊断 snapshot 为 `error { code, params, raw }`；ACP JSON-RPC 失败时保留 `raw`（如 `{ message: "Authentication required" }`）。Agent 管理横幅、工作流 / 会话 / 运行模式选择器都展示同一条 compact 原因：优先 raw 首行（ACP `message` / 有界 stderr 首行 / `osError`，上限 120 字），没有 raw 时才回退本地化主句。问号 Popover 展示完整 raw。选择器不得展开完整 stderr，也不得把 `acp.session-request-failed` 显示成没有具体原因的「请重试」。故障 stderr 不写入默认 INFO，也不为 npx 增加特判
 - doctor 与正式 ACP 连接共用 adapter stderr 字节流诊断：Windows 本地代码页或任意非法 UTF-8 输出不得中止 stderr 消费，详细日志必须保留 lossy 可读文本与有界原始字节前缀，并携带具体 Agent id、adapter command 和可获得的进程退出状态。常规日志不得直接展开 stderr 正文。对客诊断结果不依赖“记录详细日志”开关即可拿到已分类的有界故障 stderr；详细日志仍按原规则保留完整诊断字节。稳定噪声（`npm warn Unknown user config`、adapter `[session/query]`）即使详细日志也不逐行写入，只在连接关闭时保留有界摘要；`npm error` / `ENOSPC` 等故障行仍进入详细日志。doctor standalone 连接的关闭因果链与退出状态默认不写 `INFO`。
 - 周期 Agent doctor、命令目录刷新、adapter stderr 行与非 UTF-8 摘要属于高频且可自动复现的诊断过程，只写 `DEBUG`，默认 `INFO` 的 `runtime.log` 不重复记录每分钟诊断结果。doctor 返回 unavailable 是可展示的业务诊断结果，不升级为 `WARN`；只有调度锁、持久化、线程启动、命令目录刷新或传输读取等基础设施实际失败才写 `WARN`，并携带稳定 Agent id。手动诊断的 UI 结果继续来自 canonical diagnostic snapshot，不能依赖日志级别。
-- 当前发布版固定参考 Claude、WorkBuddy、Codex、Pi、DeepSeek Harness、ZCode、Qoder、Kimi Code、Cursor、Gemini、Goose、Qwen Code、OpenCode、Amp 十四类精选 Agent，同时允许任意合法自定义 ACP Agent；WorkBuddy 复用 `codebuddy-code` 稳定 ID 与图标；Qoder 在 Windows aarch64 不进入新增入口；ZCode 来源标识为社区适配，全局目录 `.zcode`、项目目录 `.agents`
+- 当前目录固定参考 Claude、CodeBuddy Code、Codex、Pi、DeepSeek Harness、ZCode、Qoder、Kimi Code、Cursor、Gemini、Goose、Qwen Code、OpenCode、Amp 十四类精选 Agent，同时允许任意合法自定义 ACP Agent；CodeBuddy Code CLI 保留 `codebuddy-code` 的稳定 ID、启动配置与图标，WorkBuddy 仅作为有归属证据的素材来源显示；Qoder 在 Windows aarch64 不进入新增入口；ZCode 来源标识为社区适配，全局目录 `.zcode`、项目目录 `.agents`
 - 单个 Agent 每轮诊断从取得执行资格起共享 3 分钟截止时间，覆盖 adapter 启动后的初始化、会话创建、命令发现和诊断会话清理；周期失败重试沿用同一截止时间，预算耗尽后不再启动重试。超时以 `acp.doctor-timeout` 和当前阶段记录原因，回收进程树并保留有界失败日志；进程回收复用既有平台机制，Unix 的 2 秒终止宽限不计入协议等待预算。正常业务会话的请求期限不随 Doctor 改变
 - 所有诊断入口和命令目录刷新按稳定 Agent ID 互斥，不再持有跨 Agent 的全局运行锁；同一 Agent 在全局与 workspace 命令目录刷新之间仍不能重叠，因为它们共享该 Agent 的 doctor 目录。全应用最多同时运行 4 个诊断 adapter，批量诊断最多使用 4 个 worker；等待同一 Agent 的请求不提前占用 adapter 名额，运行集合随 guard 释放删除，不持久化
 - 周期诊断每完成一项并可靠写入后，立即发布该 Agent 的 registry 投影，不等待其他 Agent 完成；前端按配置及诊断时间局部合并，不重读全局 registry。只有命令目录内容变化并成功落盘后才发布含 Agent ID、project ID 的 commands 更新事件；同一挂载范围合并请求，批次结束不再全局广播。落盘失败不得提前推进内存目录，否则相同内容的重试会被错误跳过。手动诊断与目录扫描使用 blocking 执行器；保存提交、配置版本校验和按版本合并沿用既有机制。批次末尾清理失效诊断进入短时提交锁。性能预算和验收见 [0.15.1 性能修复](performance-0.15.1.md)。

@@ -34,6 +34,8 @@ export const ACP_AUTO_ACCEPT_GROUP_LABEL_CLASS =
 export type AcpSingleConfigMenuOption = {
   id: string;
   name: string;
+  groupId?: string | null;
+  groupName?: string | null;
   description?: string | null;
   available?: boolean;
 };
@@ -65,6 +67,63 @@ export function resolveAcpSingleConfigMenuValue(value: string) {
   return value === UNSPECIFIED_ACP_CONFIG_VALUE ? null : value;
 }
 
+type AcpConfigRadioItemProps = Omit<AcpSingleConfigMenuOption, 'id'> & {
+  value: string;
+  groupLabel?: string | null;
+  startsGroup?: boolean;
+  onSelect?: (event: Event) => void;
+};
+
+export function acpConfigGroupKey(option?: Pick<AcpSingleConfigMenuOption, 'groupId' | 'groupName'>) {
+  return option?.groupId ?? option?.groupName ?? null;
+}
+
+/** Provider names are presentation, so several distinct groups may share a label. */
+export function acpConfigGroupLabels(options: readonly Pick<AcpSingleConfigMenuOption, 'groupId' | 'groupName'>[]) {
+  const firstGroupByName = new Map<string, string>();
+  const ambiguousNames = new Set<string>();
+  for (const { groupId, groupName } of options) {
+    if (!groupId || !groupName) continue;
+    const firstGroup = firstGroupByName.get(groupName);
+    if (!firstGroup) firstGroupByName.set(groupName, groupId);
+    else if (firstGroup !== groupId) ambiguousNames.add(groupName);
+  }
+  return (option: Pick<AcpSingleConfigMenuOption, 'groupId' | 'groupName'>) => {
+    const { groupId, groupName } = option;
+    return groupId && groupName && ambiguousNames.has(groupName)
+      ? groupName + ' (' + groupId + ')'
+      : groupName ?? groupId;
+  };
+}
+
+export function AcpConfigRadioItem({
+  value, name, groupLabel, startsGroup, description, available, onSelect,
+}: AcpConfigRadioItemProps) {
+  return (
+    <>
+      {groupLabel && startsGroup && (
+        <DropdownMenuLabel className="break-words">{groupLabel}</DropdownMenuLabel>
+      )}
+      <DropdownMenuRadioItem
+        value={value}
+        disabled={available === false}
+        onSelect={onSelect}
+        aria-label={groupLabel ? groupLabel + ' / ' + name : undefined}
+        className="items-start py-2"
+      >
+        <span className="block min-w-0">
+          <span className="block truncate font-medium">{name}</span>
+          {description && (
+            <span className="mt-0.5 block whitespace-normal break-words text-ui-caption leading-4 text-muted-foreground">
+              {description}
+            </span>
+          )}
+        </span>
+      </DropdownMenuRadioItem>
+    </>
+  );
+}
+
 export function AcpSingleConfigMenu({
   label,
   value,
@@ -87,9 +146,14 @@ export function AcpSingleConfigMenu({
   open,
   onOpenChange,
 }: Props) {
+  const groupLabelFor = acpConfigGroupLabels(options);
   const selectedOption = options.find((option) => option.id === value);
+  const selectedGroupLabel = selectedOption && groupLabelFor(selectedOption);
+  const displayName = valueLabel ?? selectedOption?.name;
   const selectedLabel = formatAcpCompositeSelection(
-    valueLabel ?? selectedOption?.name,
+    selectedGroupLabel && displayName && selectedGroupLabel !== selectedOption?.groupName
+      ? selectedGroupLabel + ' / ' + displayName
+      : displayName,
     onAutoAcceptChange && autoAccept ? (autoAcceptLabel ?? i18n.t('acp.autoAccept')) : null,
     unspecifiedLabel,
   );
@@ -148,22 +212,16 @@ export function AcpSingleConfigMenu({
               {unspecifiedLabel}
             </DropdownMenuRadioItem>
           ) : null}
-          {options.map((option) => (
-            <DropdownMenuRadioItem
+          {options.map((option, index) => (
+            <AcpConfigRadioItem
               key={option.id}
               value={option.id}
-              disabled={option.available === false}
-              className="items-start py-2"
-            >
-              <span className="block min-w-0">
-                <span className="block truncate font-medium">{option.name}</span>
-                {option.description ? (
-                  <span className="mt-0.5 block whitespace-normal break-words text-ui-caption leading-4 text-muted-foreground">
-                    {option.description}
-                  </span>
-                ) : null}
-              </span>
-            </DropdownMenuRadioItem>
+              name={option.name}
+              description={option.description}
+              available={option.available}
+              groupLabel={groupLabelFor(option)}
+              startsGroup={acpConfigGroupKey(option) !== acpConfigGroupKey(options[index - 1])}
+            />
           ))}
         </DropdownMenuRadioGroup>
         {onAutoAcceptChange ? (

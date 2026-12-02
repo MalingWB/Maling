@@ -16,6 +16,8 @@ export type AcpSessionConfigCategory = string;
 export type AcpSessionConfigOption = {
   id: string;
   name: string;
+  groupId?: string | null;
+  groupName?: string | null;
   description?: string | null;
   available?: boolean;
 };
@@ -293,6 +295,8 @@ function projectAcpSessionConfigCatalog(
       availableModels: providerCatalog.models.map((model) => ({
         modelId: model.id,
         name: model.name,
+        groupId: model.groupId,
+        groupName: model.groupName,
         description: model.description,
       })),
     },
@@ -300,6 +304,8 @@ function projectAcpSessionConfigCatalog(
       availableModes: providerCatalog.modes.map((mode) => ({
         id: mode.id,
         name: mode.name,
+        groupId: mode.groupId,
+        groupName: mode.groupName,
         description: mode.description,
       })),
     },
@@ -441,6 +447,8 @@ function mergeDoctorAndSessionConfigOptions(
       options: values.map((value) => ({
         value: value.id,
         name: value.name,
+        groupId: value.groupId,
+        groupName: value.groupName,
         description: value.description,
       })),
     }];
@@ -505,6 +513,8 @@ function selectConfigOptionsFromUnknown(
       options: values.map((item) => ({
         value: item.id,
         name: item.name,
+        groupId: item.groupId,
+        groupName: item.groupName,
         description: item.description,
       })),
     }];
@@ -577,7 +587,7 @@ function createAcpSessionConfigSignature(
 }
 
 function signatureOption(option: AcpSessionConfigOption) {
-  return [option.id, option.name, option.description ?? null, option.available ?? true];
+  return [option.id, option.name, option.description ?? null, option.available ?? true, option.groupId ?? null, option.groupName ?? null];
 }
 
 function withUnavailableCurrentOption(
@@ -629,18 +639,34 @@ function normalizeConfigOptionList(
   if (!Array.isArray(list)) return [];
   const ids = new Set<string>();
   const options: AcpSessionConfigOption[] = [];
-  for (const item of list) {
+  function append(item: unknown, parent?: { id: string; name: string }) {
     const option = rawObject(item);
-    if (!option) continue;
+    if (!option) return;
     const id =
       (category === "model" ? stringValue(option.modelId) : null) ??
       stringValue(option.id) ??
       stringValue(option.value);
-    if (!id || ids.has(id)) continue;
+    if (!id?.trim() || ids.has(id)) return;
     ids.add(id);
     const name = stringValue(option.name)?.trim() || id;
     const description = stringValue(option.description)?.trim() || null;
-    options.push({ id, name, description });
+    const groupId = parent?.id ?? stringValue(option.groupId);
+    const groupName = parent?.name ?? stringValue(option.groupName) ?? groupId;
+    options.push({
+      id, name, description,
+      ...(groupId ? { groupId } : {}),
+      ...(groupName ? { groupName } : {}),
+    });
+  }
+  for (const item of list) {
+    const row = rawObject(item);
+    const groupId = stringValue(row?.group);
+    if (groupId) {
+      const groupName = stringValue(row?.name)?.trim() || groupId;
+      for (const choice of arrayValue(row?.options) ?? []) append(choice, { id: groupId, name: groupName });
+    } else {
+      append(item);
+    }
   }
   return options;
 }

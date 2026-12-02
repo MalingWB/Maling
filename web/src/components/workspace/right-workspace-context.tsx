@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
 import { BoundedLruCache } from '@/lib/bounded-lru-cache';
 import { mermaidSourceDigest } from '@/lib/mermaid-diagram';
 import { revokeAttachmentPreviewUrls, type AttachmentItem } from '@/lib/attachment-service';
@@ -190,6 +191,18 @@ export type ScheduledTaskConfigWorkspaceResource = RightWorkspaceResourceBase & 
   kind: 'scheduled-task-config';
 };
 
+/**
+ * 工作流铸造预览（方案 §5.2）：Forge 会话的 Spec 只读摘要（第一阶段视图；
+ * 第三阶段同 Tab 原位切换为流程图/编辑器预览）。Task 级定位——Spec 是会话
+ * 状态，不随 run 变化；重开时从 Spec 存档全量重建。
+ */
+export type ForgePreviewWorkspaceResource = RightWorkspaceResourceBase & {
+  kind: 'forge-preview';
+  taskUuid: string;
+  projectId: string;
+  taskId: string;
+};
+
 export type BrowserWorkspaceResource = RightWorkspaceResourceBase & {
   kind: 'browser';
 };
@@ -228,6 +241,7 @@ export type RightWorkspaceResource =
   | CompactionSummaryWorkspaceResource
   | RawFramesWorkspaceResource
   | ScheduledTaskConfigWorkspaceResource
+  | ForgePreviewWorkspaceResource
   | BrowserWorkspaceResource
   | TerminalWorkspaceResource;
 
@@ -294,7 +308,7 @@ export type RightWorkspaceResourceCloseResolver = (
 ) => boolean | Promise<boolean>;
 
 export type RightWorkspaceAction =
-  | { type: 'open'; resource: RightWorkspaceResource }
+  | { type: 'open'; resource: RightWorkspaceResource; standaloneFile?: boolean }
   | { type: 'synchronize'; resource: RightWorkspaceResource }
   | { type: 'activate'; key: string }
   | { type: 'close'; key: string };
@@ -340,6 +354,17 @@ function createInitialRightWorkspacePresentation(): RightWorkspacePresentationSt
 }
 
 export class ConversationWorkspaceStore {
+  private readonly windowListeners = new Set<(scopeKey: string) => void>();
+
+  onWindowRestore(listener: (scopeKey: string) => void) {
+    this.windowListeners.add(listener);
+    return () => { this.windowListeners.delete(listener); };
+  }
+
+  publishWindowRestore(scopeKey: string) {
+    this.windowListeners.forEach((listener) => listener(scopeKey));
+  }
+
   private readonly entries = new BoundedLruCache<string, StoredConversationWorkspace>(CONVERSATION_WORKSPACE_LRU_LIMIT);
   private width = RIGHT_WORKSPACE_DEFAULT_WIDTH;
   private widthInitialized = false;
@@ -445,8 +470,35 @@ export class ConversationWorkspaceStore {
     this.entries.delete(draft.key);
   }
 
-  deleteConversation(projectId: string, taskId: string) {
-    this.discardWhere((stored) => stored.scope.kind === 'conversation' && stored.scope.projectId === projectId && stored.scope.taskId === taskId);
+  /**
+   * 同一会话的 scope 键变化时，把工作区整体带到新 scope。典型场景是 deep link 进入会话页：
+   * task uuid 先未知（占位键）、后由运行数据补齐（真实键）。这是身份细化而不是切换
+   * 会话，已打开的页签与展开状态不能跟着旧键消失。只对 project / task / run 都相同的
+   * 两个会话 scope 生效，方向不限；目标 scope 已有内容时不覆盖。返回是否发生了迁移。
+   */
+  carryOver(previous: ConversationWorkspaceScope, next: ConversationWorkspaceScope) {
+    if (previous.kind !== 'conversation' || next.kind !== 'conversation' || previous.key === next.key) return false;
+    if (
+      previous.projectId !== next.projectId
+      || previous.taskId !== next.taskId
+      || previous.runId !== next.runId
+    ) return false;
+    const source = this.entries.peek(previous.key);
+    if (!source || this.entries.peek(next.key)) return false;
+    this.put(next.key, {
+      scope: next,
+      state: {
+        tabs: source.state.tabs.map((resource) => rebindWorkspaceResourceScope(resource, next.key)),
+        activeTabKey: source.state.activeTabKey,
+      },
+      presentation: { ...source.presentation },
+    });
+    this.entries.delete(previous.key);
+    return true;
+  }
+
+  deleteConversation(projectId: string, taskId: string, taskUuid: string) {
+    this.discardWhere((stored) => stored.scope.kind === 'conversation' && stored.scope.projectId === projectId && stored.scope.taskId === taskId && stored.scope.taskUuid === taskUuid);
   }
 
   deleteProject(projectId: string) {
@@ -512,7 +564,7 @@ export function rightWorkspaceReducer(state: RightWorkspaceSessionState, action:
       const existingFileBrowser = fileProjectId
         ? state.tabs.find((tab): tab is FileBrowserWorkspaceResource => tab.kind === 'file-browser' && tab.projectId === fileProjectId)
         : null;
-      const resource = action.resource.kind === 'file'
+      const resource = action.resource.kind === 'file' && !action.standaloneFile
         ? {
           kind: 'file-browser' as const,
           key: fileBrowserWorkspaceResourceKey(action.resource.projectId),
@@ -596,6 +648,14 @@ function promoteDraftWorkspaceResource(
   return { ...resource, scopeKey };
 }
 
+/// 把页签归到新的 scope 键下（资源自身的键不变，所以组件实例与交互状态得以保留）。
+function rebindWorkspaceResourceScope(resource: RightWorkspaceResource, scopeKey: string): RightWorkspaceResource {
+  if (resource.kind === 'file-browser' && resource.selectedFile) {
+    return { ...resource, scopeKey, selectedFile: { ...resource.selectedFile, scopeKey } };
+  }
+  return { ...resource, scopeKey };
+}
+
 const DEFAULT_SCOPE = createDraftConversationWorkspaceScope('default');
 
 export function RightWorkspaceProvider({
@@ -603,6 +663,7 @@ export function RightWorkspaceProvider({
   scope = DEFAULT_SCOPE,
   store,
   workLocation = null,
+  interceptOpen,
   children,
 }: {
   initialWidth?: number;
@@ -610,6 +671,7 @@ export function RightWorkspaceProvider({
   store?: ConversationWorkspaceStore;
   /** Work location of the presented session; `null` uses the project root. */
   workLocation?: SessionWorkLocationVm | null;
+  interceptOpen?: (resource: RightWorkspaceResource) => Promise<boolean>;
   children: ReactNode;
 }) {
   const workspaceFileReferenceBridge = useWorkspaceFileReferenceBridgeState();
@@ -624,9 +686,26 @@ export function RightWorkspaceProvider({
   const sessionRootIdentity = `${sessionRoot.kind}:${sessionRoot.kind === 'unavailable' ? sessionRoot.reason : ''}:${normalizeWorkspacePath(sessionRoot.workspacePath) ?? ''}`;
   const [conversationDirectoryEntry, setConversationDirectoryEntryState] = useState<ConversationDirectoryWorkspaceEntry | null>(null);
   const [revision, render] = useReducer((currentRevision) => currentRevision + 1, 0);
+  useEffect(() => effectiveStore.onWindowRestore((key) => {
+    if (scopeRef.current?.key === key) render();
+  }), [effectiveStore]);
   const rendererRegistryRef = useRef(new Map<RightWorkspaceResourceKind, RightWorkspaceResourceRenderer>());
   const closeResolverRegistryRef = useRef(new Map<RightWorkspaceResourceKind, RightWorkspaceResourceCloseResolver>());
   const previousScopeRef = useRef<ConversationWorkspaceScope | null>(scope);
+  // 供离开处理识别“上一次渲染所在的 scope”（渲染阶段的迁移判断另用 previousScopeRef）。
+  const lastRenderedScopeRef = useRef<ConversationWorkspaceScope | null>(scope);
+  // 同一会话的 scope 身份细化（deep link 进入后 task uuid 由占位变为已知等）：在本次
+  // 渲染读取状态之前就把工作区带到新 scope。放在 effect 里会晚一帧——那一帧新 scope 下
+  // 没有页签，已打开的 Tab 会被卸载重建。迁移是幂等的，重复渲染无副作用。
+  if (
+    scope
+    && previousScopeRef.current
+    && previousScopeRef.current !== scope
+    && previousScopeRef.current.key !== scope.key
+  ) {
+    effectiveStore.carryOver(previousScopeRef.current, scope);
+  }
+  previousScopeRef.current = scope;
   const [rendererRevision, renderRenderer] = useReducer((currentRevision) => currentRevision + 1, 0);
   const peekProjectedState = useCallback((targetScope: ConversationWorkspaceScope) => (
     projectWorkspaceTabRoots(
@@ -647,9 +726,11 @@ export function RightWorkspaceProvider({
     if (scope) effectiveStore.touch(scope);
   }, [effectiveStore, scope]);
 
+  // 真正切换到别的会话时才走离开处理；同一会话的身份细化已在渲染阶段把工作区带走，
+  // 此时新旧 scope 键下的状态一致，离开处理不会触发（旧键已无内容）。
   useEffect(() => {
-    const previous = previousScopeRef.current;
-    previousScopeRef.current = scope;
+    const previous = lastRenderedScopeRef.current;
+    lastRenderedScopeRef.current = scope;
     if (!previous || previous.key === scope?.key) return;
     const previousState = effectiveStore.peek(previous);
     const active = previousState.tabs.find((tab) => tab.key === previousState.activeTabKey);
@@ -675,6 +756,8 @@ export function RightWorkspaceProvider({
     return next;
   }, [effectiveStore, peekProjectedState]);
   const openResource = useCallback(async (resource: RightWorkspaceResource) => {
+    if (interceptOpen && await interceptOpen(resource)) return;
+    if (workspaceWindowOwner(resource) && await focusWorkspaceWindow(resource)) return;
     const currentScope = scopeRef.current;
     if (!currentScope) return;
     const current = peekProjectedState(currentScope);
@@ -682,10 +765,12 @@ export function RightWorkspaceProvider({
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
     }
-    if (!commit({ type: 'open', resource })) return;
+    const fileTree = resource.kind === 'file' && current.tabs.find((tab) => tab.kind === 'file-browser' && tab.projectId === resource.projectId);
+    const standaloneFile = Boolean(resource.kind === 'file' && (current.tabs.some((tab) => tab.key === resource.key) || (fileTree && workspaceWindowOwner(fileTree))));
+    if (!commit({ type: 'open', resource, standaloneFile })) return;
     effectiveStore.openWorkspace(currentScope, { explicit: true });
     render();
-  }, [commit, effectiveStore, peekProjectedState]);
+  }, [commit, effectiveStore, interceptOpen, peekProjectedState]);
   const getResource = useCallback((key: string) => {
     const currentScope = scopeRef.current;
     if (!currentScope) return null;
@@ -709,6 +794,8 @@ export function RightWorkspaceProvider({
   const activateTab = useCallback(async (key: string) => {
     if (!scope) return;
     const current = peekProjectedState(scope);
+    const target = current.tabs.find((tab) => tab.key === key);
+    if (target && workspaceWindowOwner(target) && await focusWorkspaceWindow(target)) return;
     if (current.activeTabKey && current.activeTabKey !== key) {
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
@@ -932,9 +1019,7 @@ export function conversationDirectoryWorkspaceDataKey(locator: ConversationDirec
 }
 
 export function fileWorkspaceResourceKey(projectId: string, canonicalPath: string) {
-  const normalizedPath = canonicalPath.replaceAll('\\', '/');
-  const platformPath = /^[a-z]:\//iu.test(normalizedPath) ? normalizedPath.toLocaleLowerCase() : normalizedPath;
-  return `file:${projectId}:${platformPath}`;
+  return `file:${projectId}:${normalizeWorkspacePath(canonicalPath) ?? ''}`;
 }
 
 export function acpAttemptWorkspaceResourceKey(kind: 'system-prompt' | 'raw-frames', locator: AcpAttemptWorkspaceLocator) {

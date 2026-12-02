@@ -1356,44 +1356,43 @@ mod tests {
         }
     }
 
-    /// Makes the user context directory read-only so `write_json` fails on the
-    /// atomic temp-file creation inside that directory. Restores permissions on
-    /// drop so the `TempDir` can still be cleaned up.
+    #[cfg(unix)]
     struct ReadOnlyContextDir {
         dir: Utf8PathBuf,
-        restored: bool,
+        original: std::fs::Permissions,
     }
 
-    impl ReadOnlyContextDir {
-        #[cfg(unix)]
-        fn arm(path: &camino::Utf8Path) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                path.as_std_path(),
-                std::fs::Permissions::from_mode(0o500),
-            )
-            .expect("set read-only context dir");
-            Self {
-                dir: path.to_path_buf(),
-                restored: false,
-            }
-        }
-    }
-
+    #[cfg(unix)]
     impl Drop for ReadOnlyContextDir {
         fn drop(&mut self) {
-            if !self.restored {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        self.dir.as_std_path(),
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                }
-                self.restored = true;
-            }
+            let _ = std::fs::set_permissions(&self.dir, self.original.clone());
         }
+    }
+
+    #[cfg(unix)]
+    fn block_config_replacement(path: &camino::Utf8Path) -> ReadOnlyContextDir {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = path.parent().expect("connection config directory");
+        let original = std::fs::metadata(dir).unwrap().permissions();
+        let read_only = std::fs::Permissions::from_mode(original.mode() & !0o222);
+        std::fs::set_permissions(dir, read_only).unwrap();
+        ReadOnlyContextDir {
+            dir: dir.to_owned(),
+            original,
+        }
+    }
+
+    #[cfg(windows)]
+    fn block_config_replacement(path: &camino::Utf8Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // Share reads so the command can load the config, but deny atomic replacement.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .unwrap()
     }
 
     /// Building an app whose home dir matches `connection_app` but with an
@@ -1419,10 +1418,6 @@ mod tests {
         (App::with_credential_store(app, credential_store), temp)
     }
 
-    fn context_dir(temp: &TempDir) -> Utf8PathBuf {
-        Utf8PathBuf::from_path_buf(temp.path().join("home/.gold-band/context")).unwrap()
-    }
-
     /// Regression: a failed config-file save during update must leave the
     /// previously persisted connection + credential combination intact. The
     /// old implementation mutated the credential store first and then wrote the
@@ -1431,10 +1426,10 @@ mod tests {
     #[test]
     fn update_with_failing_config_save_keeps_previous_connection_and_credential() {
         let failing = FailingWriteCredentialStore::armed();
-        let (app, temp) = connection_app_with_credential_store(failing.clone());
+        let (app, _temp) = connection_app_with_credential_store(failing.clone());
         // Creation must succeed (its secret write goes through the wrapper), so
         // disarm the injected credential failure before creating; only the
-        // config-save failure (read-only context dir) is armed for the update.
+        // config-save failure is armed for the update.
         failing
             .fail_writes
             .store(false, Ordering::SeqCst);
@@ -1456,12 +1451,12 @@ mod tests {
             .store(false, Ordering::SeqCst);
         let mut new_secret_input = input("svc", "10.0.0.8");
         new_secret_input.secret = Some("rotated".to_string());
-        let _guard = ReadOnlyContextDir::arm(&context_dir(&temp));
+        let guard = block_config_replacement(&app.paths.server_connections_file());
 
         let error = app
             .update_server_connection(&connection.id, new_secret_input)
             .unwrap_err();
-        drop(_guard);
+        drop(guard);
         assert!(
             !error.to_string().is_empty(),
             "the update failure must surface to the caller"
@@ -1488,7 +1483,7 @@ mod tests {
     #[test]
     fn update_clear_secret_with_failing_config_save_keeps_old_credential() {
         let failing = FailingWriteCredentialStore::armed();
-        let (app, temp) = connection_app_with_credential_store(failing.clone());
+        let (app, _temp) = connection_app_with_credential_store(failing.clone());
         // Disarm before creating so the initial secret write succeeds (see the
         // sibling test above); the failure mode under test is the config save.
         failing
@@ -1501,11 +1496,11 @@ mod tests {
         let mut clear_input = input("svc-clear", "10.0.0.11");
         clear_input.secret = None;
         clear_input.clear_secret = true;
-        let _guard = ReadOnlyContextDir::arm(&context_dir(&temp));
+        let guard = block_config_replacement(&app.paths.server_connections_file());
 
         assert!(app.update_server_connection(&connection.id, clear_input).is_err());
 
-        drop(_guard);
+        drop(guard);
         assert_eq!(
             app.get_server_connection(&connection.id).unwrap().host,
             "10.0.0.11",
@@ -1523,15 +1518,15 @@ mod tests {
     /// the connection stayed on disk.
     #[test]
     fn delete_with_failing_config_save_keeps_connection_and_credential() {
-        let (app, temp) = connection_app();
+        let (app, _temp) = connection_app();
         let connection = app
             .create_server_connection(input("svc-del", "10.0.0.12"))
             .unwrap();
         assert!(app.credential_store.has_secret(&connection.id).unwrap());
 
-        let _guard = ReadOnlyContextDir::arm(&context_dir(&temp));
+        let guard = block_config_replacement(&app.paths.server_connections_file());
         assert!(app.delete_server_connection(&connection.id).is_err());
-        drop(_guard);
+        drop(guard);
 
         let list = app.server_connections().unwrap();
         assert!(

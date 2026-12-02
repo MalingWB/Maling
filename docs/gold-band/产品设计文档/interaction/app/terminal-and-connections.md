@@ -209,7 +209,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 ## 独立窗口实现细节（2026-09-03）
 
-- 新增后端命令：`open_detached_window(kind, session_id?)` / `close_detached_window(label)` / `list_detached_windows()`（`src-tauri/src/detached_window.rs`）。窗口标签形态 `detached-<kind>[-<sessionId>]`，`WebviewWindowBuilder` 运行时创建，加载 `index.html?window=<kind>[&session=<id>]`。`DetachedWindowRegistry` 跟踪已开窗口；`spawn_cleanup` 关闭所有 detached 窗口；`emit_to("main", gold-band://detached-window-closed)` 通知主窗口重新吸附。
+- 新增后端命令：`open_detached_window(kind, session_id?)` / `close_detached_window(label)` / `list_detached_windows()`（`src-tauri/src/detached_window/terminal.rs`）。窗口标签形态 `detached-<kind>[-<sessionId>]`，`WebviewWindowBuilder` 运行时创建，加载 `index.html?window=<kind>[&session=<id>]`。`DetachedWindowRegistry` 跟踪已开窗口；`spawn_cleanup` 关闭所有 detached 窗口；`emit_to("main", gold-band://detached-window-closed)` 通知主窗口重新吸附。
 - capability：新增 `src-tauri/capabilities/detached.json`，`"windows": ["detached-*"]`（glob 匹配），含 `core:default` + 窗口创建/关闭权限。主窗口的 `default.json` 仍限 `["main"]`，互不影响。
 - 前端隔离入口：`web/src/main.tsx` 依据 `window.location.search`（`parse_detached_route`）分流：detached 则渲染 `<DetachedApp>`（Terminal 或 Connections 的独立 UI，不含完整 Shell/`WindowCloseCoordinator`）。会话/事件均复用全局后端状态与 `app.emit` 广播，无需额外同步。
 - 交互：终端会话标签栏每个标签新增「在新窗口打开」（ExternalLink 图标）；连接管理页标题栏「在新窗口打开」。拖出后该会话从主窗口面板过滤隐藏（`detachedIds`），detached 窗口关闭（事件）后重新吸附出现。detached 窗口内提供「收回到主窗口」（`close_detached_window`，会话不结束）与原生关闭（=结束会话）。

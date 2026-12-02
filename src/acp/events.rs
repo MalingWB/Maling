@@ -1389,10 +1389,7 @@ pub(crate) fn read_attempt_session_metadata(path: &Utf8Path) -> Option<AcpSessio
 }
 
 fn config_option_current_value(config_options: Option<&Value>, option_id: &str) -> Option<String> {
-    config_options?
-        .as_array()?
-        .iter()
-        .find(|option| option.get("id").and_then(|value| value.as_str()) == Some(option_id))
+    find_config_option(config_options, option_id)
         .and_then(|option| option.get("currentValue"))
         .and_then(|value| value.as_str())
         .map(str::to_string)
@@ -1404,17 +1401,10 @@ fn config_option_display_name(
     value: &str,
 ) -> Option<String> {
     find_config_option(config_options, option_id)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
-        .and_then(|options| {
-            options
-                .iter()
-                .find(|option| option.get("value").and_then(Value::as_str) == Some(value))
+        .and_then(|option| {
+            super::session_config::select_choices(option).find(|choice| choice.value == value)
         })
-        .and_then(|option| option.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(|choice| choice.name)
         .map(str::to_string)
 }
 
@@ -1435,13 +1425,10 @@ fn model_display_name(models: Option<&Value>, model_id: &str) -> Option<String> 
 }
 
 fn default_model_display_name(config_options: Option<&Value>) -> Option<String> {
-    let description = find_config_option(config_options, "model")?
-        .get("options")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|option| option.get("value").and_then(Value::as_str) == Some("default"))?
-        .get("description")
-        .and_then(Value::as_str)?;
+    let option = find_config_option(config_options, "model")?;
+    let description = super::session_config::select_choices(option)
+        .find(|choice| choice.value == "default")?
+        .description?;
     parse_current_model_from_description(description)
 }
 
@@ -1813,6 +1800,13 @@ pub fn load_timeline_items(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
     with_jsonl_file_lock(path, || load_timeline_items_unlocked(path))
 }
 
+pub(crate) fn load_verified_timeline_items(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
+    with_jsonl_file_lock(path, || {
+        let items = read_timeline_items_for_storage(path, TimelineRead::Verified)?;
+        hydrate_timeline_items(path, items)
+    })
+}
+
 pub fn annotate_runtime_control_output(
     path: &Utf8Path,
     item_id: &str,
@@ -1824,7 +1818,10 @@ pub fn annotate_runtime_control_output(
 }
 
 pub(crate) fn load_timeline_items_unlocked(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
-    let mut items = load_timeline_items_for_storage_unlocked(path)?;
+    hydrate_timeline_items(path, load_timeline_items_for_storage_unlocked(path)?)
+}
+
+fn hydrate_timeline_items(path: &Utf8Path, mut items: Vec<AcpUiEvent>) -> Result<Vec<AcpUiEvent>> {
     for item in &mut items {
         if let Some(raw) = item.raw.as_mut() {
             crate::acp::timeline::hydrate_timeline_value(path, raw)?;
@@ -1842,44 +1839,43 @@ pub fn load_timeline_items_without_hydration(path: &Utf8Path) -> Result<Vec<AcpU
 }
 
 pub(crate) fn load_timeline_items_for_storage_unlocked(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
-    let Ok(file) = std::fs::File::open(path.as_std_path()) else {
-        return Ok(Vec::new());
-    };
+    read_timeline_items_for_storage(path, TimelineRead::Display)
+}
+
+enum TimelineRead {
+    Display,
+    Verified,
+}
+
+fn read_timeline_items_for_storage(path: &Utf8Path, mode: TimelineRead) -> Result<Vec<AcpUiEvent>> {
     let mut latest_by_item = HashMap::<String, (u64, AcpUiEvent)>::new();
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(patch) = serde_json::from_str::<AcpTimelinePatch>(&line) {
-            if patch.patch_type != "timelinePatch" || patch.op != "upsert" {
-                continue;
+    let mut merge = |revision, item: AcpUiEvent, patch| {
+        let rank = if patch { revision } else { 0 };
+        match latest_by_item.entry(item.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) if rank >= entry.get().0 => {
+                let merged = merge_timeline_item_revision(&entry.get().1, item);
+                entry.insert((rank, merged));
             }
-            let should_replace = latest_by_item
-                .get(&patch.item_id)
-                .map(|(revision, _)| patch.revision >= *revision)
-                .unwrap_or(true);
-            if should_replace {
-                let item = latest_by_item
-                    .get(&patch.item_id)
-                    .map(|(_, existing)| merge_timeline_item_revision(existing, patch.item.clone()))
-                    .unwrap_or(patch.item);
-                latest_by_item.insert(patch.item_id, (patch.revision, item));
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((rank, item));
             }
-            continue;
+            _ => {}
         }
-        if let Ok(entry) = serde_json::from_str::<AcpTimelineItem>(&line) {
-            let item_id = entry.item.id.clone();
-            let should_replace = latest_by_item
-                .get(&item_id)
-                .map(|(revision, _)| *revision == 0)
-                .unwrap_or(true);
-            if should_replace {
-                let item = latest_by_item
-                    .get(&item_id)
-                    .map(|(_, existing)| merge_timeline_item_revision(existing, entry.item.clone()))
-                    .unwrap_or(entry.item);
-                latest_by_item.insert(item_id, (0, item));
+    };
+    match mode {
+        TimelineRead::Verified => {
+            super::timeline::visit_verified_timeline_records_unlocked(path, merge)?;
+        }
+        TimelineRead::Display => {
+            let Ok(file) = std::fs::File::open(path.as_std_path()) else {
+                return Ok(Vec::new());
+            };
+            for line in BufReader::new(file).lines() {
+                if let Some((revision, item, patch)) =
+                    super::timeline::parse_timeline_record(&line?)
+                {
+                    merge(revision, item, patch);
+                }
             }
         }
     }
@@ -1893,18 +1889,37 @@ pub(crate) fn load_timeline_items_for_storage_unlocked(path: &Utf8Path) -> Resul
 
 pub(crate) fn normalize_timeline_items_for_storage(items: &mut Vec<AcpUiEvent>) {
     items.retain(|item| !is_provider_user_echo_event(item));
-    items.sort_by_key(|item| (item.started_seq.unwrap_or(item.seq), item.seq));
-    remove_reclassified_local_provider_history(items);
+    items.sort_by(|a, b| {
+        (a.started_seq.unwrap_or(a.seq), a.seq, &a.id).cmp(&(
+            b.started_seq.unwrap_or(b.seq),
+            b.seq,
+            &b.id,
+        ))
+    });
+    let history: Vec<_> = items
+        .iter()
+        .filter_map(HistoryTurnMember::from_event)
+        .collect();
+    let stale = stale_provider_turns(history.iter());
+    if !stale.is_empty() {
+        items
+            .retain(|item| provider_history_turn_key(item).is_none_or(|key| !stale.contains(&key)));
+    }
+}
+
+pub(super) fn retains_previous_timeline_payload(
+    existing: &AcpUiEvent,
+    incoming: &AcpUiEvent,
+) -> bool {
+    existing.kind == "scheduledTrigger"
+        || (is_provider_history_event(incoming) && !is_provider_history_event(existing))
 }
 
 pub(crate) fn merge_timeline_item_revision(
     existing: &AcpUiEvent,
     mut incoming: AcpUiEvent,
 ) -> AcpUiEvent {
-    if existing.kind == "scheduledTrigger" {
-        return existing.clone();
-    }
-    if is_provider_history_event(&incoming) && !is_provider_history_event(existing) {
+    if retains_previous_timeline_payload(existing, &incoming) {
         return existing.clone();
     }
     let existing_start = existing.started_seq.unwrap_or(existing.seq);
@@ -1938,73 +1953,114 @@ fn raw_equal_ignoring_history_placement(
     existing: Option<&Value>,
     incoming: Option<&Value>,
 ) -> bool {
-    fn without_placement(raw: Option<&Value>) -> Option<Value> {
-        raw.map(|raw| {
-            let mut raw = raw.clone();
-            if let Some(object) = raw.as_object_mut() {
-                object.remove("historyPlacement");
-            }
-            raw
-        })
+    if let (Some(Value::Object(left)), Some(Value::Object(right))) = (existing, incoming) {
+        let field = "historyPlacement";
+        return left.len() - usize::from(left.contains_key(field))
+            == right.len() - usize::from(right.contains_key(field))
+            && left
+                .iter()
+                .all(|(key, value)| key == field || right.get(key) == Some(value));
     }
-
-    without_placement(existing) == without_placement(incoming)
+    existing == incoming
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ProviderHistoryTurnKey {
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProviderHistoryTurnKey {
     session_id: Option<String>,
     provider: String,
     turn_index: u64,
 }
 
-fn remove_reclassified_local_provider_history(items: &mut Vec<AcpUiEvent>) {
-    let mut local_prompts = HashMap::<Option<String>, Vec<String>>::new();
-    for item in items.iter().filter(|item| is_gold_band_prompt_event(item)) {
-        let Some(content) = item.content.as_deref() else {
-            continue;
-        };
-        local_prompts
-            .entry(item.session_id.clone())
-            .or_default()
-            .push(normalize_history_prompt(content));
+/// Only legacy user messages match by normalized prompt. Other provider rows
+/// carry their turn identity so visibility applies to the entire turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub(super) enum HistoryTurnMember {
+    Local {
+        session_id: Option<String>,
+        prompt: String,
+    },
+    Provider {
+        turn: ProviderHistoryTurnKey,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        legacy_prompt: Option<String>,
+    },
+}
+
+impl HistoryTurnMember {
+    pub(super) fn is_legacy_prompt(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider {
+                legacy_prompt: Some(_),
+                ..
+            }
+        )
     }
 
-    let mut cursors = HashMap::<(Option<String>, String), usize>::new();
-    let mut stale_turns = HashSet::<ProviderHistoryTurnKey>::new();
-    for item in items.iter().filter(|item| {
-        item.kind == "userTextDelta"
-            && is_provider_history_event(item)
-            && !has_provider_history_placement(item.raw.as_ref())
-    }) {
-        let Some(turn) = provider_history_turn_key(item) else {
-            continue;
-        };
-        let Some(content) = item.content.as_deref() else {
-            continue;
-        };
-        let Some(anchors) = local_prompts.get(&turn.session_id) else {
-            continue;
-        };
-        let cursor_key = (turn.session_id.clone(), turn.provider.clone());
-        let cursor = cursors.entry(cursor_key).or_default();
-        let normalized = normalize_history_prompt(content);
-        let Some(relative_index) = anchors[*cursor..]
-            .iter()
-            .position(|anchor| anchor == &normalized)
-        else {
-            continue;
-        };
-        *cursor = cursor.saturating_add(relative_index).saturating_add(1);
-        stale_turns.insert(turn);
+    pub(super) fn can_match_prompt(&self) -> bool {
+        matches!(self, Self::Local { .. }) || self.is_legacy_prompt()
     }
 
-    if stale_turns.is_empty() {
-        return;
+    pub(super) fn from_event(item: &AcpUiEvent) -> Option<Self> {
+        let digest = |content: &str| {
+            blake3::hash(normalize_history_prompt(content).as_bytes())
+                .to_hex()
+                .to_string()
+        };
+        if is_gold_band_prompt_event(item) && !is_provider_user_echo_event(item) {
+            return Some(Self::Local {
+                session_id: item.session_id.clone(),
+                prompt: digest(item.content.as_deref()?),
+            });
+        }
+        let turn = provider_history_turn_key(item)?;
+        let legacy_prompt =
+            if item.kind == "userTextDelta" && !has_provider_history_placement(item.raw.as_ref()) {
+                item.content.as_deref().map(digest)
+            } else {
+                None
+            };
+        Some(Self::Provider {
+            turn,
+            legacy_prompt,
+        })
     }
-    items.retain(|item| {
-        provider_history_turn_key(item).is_none_or(|turn| !stale_turns.contains(&turn))
-    });
+
+    pub(super) fn in_stale_turn(&self, stale: &HashSet<ProviderHistoryTurnKey>) -> bool {
+        matches!(self, Self::Provider { turn, .. } if stale.contains(turn))
+    }
+}
+
+pub(super) fn stale_provider_turns<'a>(
+    ordered: impl Iterator<Item = &'a HistoryTurnMember> + Clone,
+) -> HashSet<ProviderHistoryTurnKey> {
+    let mut anchors = HashMap::<_, Vec<usize>>::new();
+    for (index, member) in ordered.clone().enumerate() {
+        if let HistoryTurnMember::Local { session_id, prompt } = member {
+            anchors.entry((session_id, prompt)).or_default().push(index);
+        }
+    }
+    let mut cursors = HashMap::new();
+    let mut stale = HashSet::new();
+    for member in ordered {
+        if let HistoryTurnMember::Provider {
+            turn,
+            legacy_prompt: Some(prompt),
+        } = member
+            && let Some(matches) = anchors.get(&(&turn.session_id, prompt))
+        {
+            let cursor = cursors
+                .entry((&turn.session_id, &turn.provider))
+                .or_default();
+            if let Some(index) = matches.get(matches.partition_point(|index| index < cursor)) {
+                *cursor = index + 1;
+                stale.insert(turn.clone());
+            }
+        }
+    }
+    stale
 }
 
 fn has_provider_history_placement(raw: Option<&Value>) -> bool {
@@ -2132,27 +2188,10 @@ fn latest_timeline_source_seq_unlocked(path: &Utf8Path) -> Result<u64> {
     let mut latest = 0;
     for line in BufReader::new(file).lines() {
         let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(patch) = serde_json::from_str::<AcpTimelinePatch>(&line) {
-            latest = latest.max(patch.revision).max(
-                patch
-                    .item
-                    .ended_seq
-                    .or(patch.item.started_seq)
-                    .unwrap_or(patch.item.seq),
-            );
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<AcpTimelineItem>(&line) {
-            latest = latest.max(
-                entry
-                    .item
-                    .ended_seq
-                    .or(entry.item.started_seq)
-                    .unwrap_or(entry.item.seq),
-            );
+        if let Some((revision, item, _)) = super::timeline::parse_timeline_record(&line) {
+            latest = latest
+                .max(revision)
+                .max(item.ended_seq.or(item.started_seq).unwrap_or(item.seq));
         }
     }
     Ok(latest)
@@ -2307,7 +2346,7 @@ fn session_metadata_lock(path: &Utf8Path) -> &Mutex<()> {
     &SESSION_METADATA_LOCKS[(hasher.finish() as usize) % SESSION_METADATA_LOCK_STRIPES]
 }
 
-fn lifecycle_header_from_value(value: &Value) -> AcpLifecycleHeader {
+pub(crate) fn lifecycle_header_from_value(value: &Value) -> AcpLifecycleHeader {
     let persisted_availability = value
         .get("availability")
         .cloned()
@@ -2884,6 +2923,7 @@ fn merge_session_lifecycle(current: Option<&Value>, incoming: &mut Value) {
         .is_some_and(|session_id| !session_id.trim().is_empty());
     for key in [
         "modelOverride",
+        crate::acp::session_config::ACP_MODEL_SELECTION_REVISION_KEY,
         "permissionModeOverride",
         "autoAccept",
         "configOptionOverrides",
@@ -7924,6 +7964,31 @@ mod tests {
         assert_eq!(
             super::read_attempt_session_model(&session_path).as_deref(),
             Some("override-model")
+        );
+    }
+
+    #[test]
+    fn read_attempt_session_model_uses_grouped_selector_category_and_leaf_name() {
+        let dir = TempDir::new().unwrap();
+        let session_path = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("acp.session.json");
+        let picker: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/acp-grouped-models.json"))
+                .unwrap();
+        let metadata = serde_json::json!({
+            "adapterId":"t", "adapterDisplayName":"T", "cwd":".", "status":"ok",
+            "restored":false, "capabilities":{}, "createdAt":"", "updatedAt":"",
+            "configOptions":[picker],
+        });
+        std::fs::write(&session_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        assert_eq!(
+            super::read_attempt_session_model(&session_path).as_deref(),
+            Some(r#"["official","shared"]"#)
+        );
+        assert_eq!(
+            super::read_attempt_session_model_name(&session_path).as_deref(),
+            Some("Shared")
         );
     }
 

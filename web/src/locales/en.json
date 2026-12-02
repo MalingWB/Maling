@@ -279,6 +279,7 @@
     }
   },
   "common": {
+    "discard": "Discard changes",
     "taskOrchestration": "Task orchestration",
     "agentManagement": "Agents",
     "knowledgeBase": "Knowledge Base",
@@ -582,6 +583,13 @@
     "currentWorkspaceLocked": "Current workspace is in use"
   },
   "workspace": {
+    "windows": {
+      "open": "Open in separate window",
+      "focus": "Focus separate window",
+      "return": "Return to main window",
+      "busy": "Moving view…",
+      "failed": "Couldn’t move the view. Try again."
+    },
     "rightWorkspace": "Right workspace",
     "openWorkspace": "Expand right workspace",
     "closeWorkspace": "Collapse right workspace",
@@ -731,6 +739,7 @@
           "trash-failed": "Could not move the item to the trash. Try again.",
           "restore-unavailable": "Can’t undo: the item is no longer in the trash.",
           "unsaved-changes": "Unsaved changes could not be saved, so the rename was canceled.",
+          "open-in-detached-window": "Return or close the separate window with the affected file, then try again.",
           "system-open-failed": "The system app could not open this file.",
           "workspace-unavailable": "The session's worktree is unavailable. It may have been reclaimed or deleted.",
           "workspace-outside-project": "This folder is not a Git worktree of the current project."
@@ -778,6 +787,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "The desktop and Web configurations for {{provider}} conflict. Update them in DSH and run diagnostics again to use this provider.",
+      "provider-invalid": "Skipped {{provider}} because its configuration in {{profile}} is invalid.",
+      "profile-unreadable": "Could not read the DSH model configuration for {{profile}}."
+    },
     "provider": {
       "auth-required": "This Agent requires authentication before it can continue.",
       "auth-required-missing-env": "This Agent requires authentication. Configure these environment variables first: {{env}}.",
@@ -824,6 +838,9 @@
     "SCHEDULED_COORDINATOR_UNAVAILABLE": "The scheduled task service is unavailable. Try again.",
     "SCHEDULED_NOT_FOUND": "The scheduled run to resume no longer exists. Refresh and try again.",
     "SCHEDULED_STORAGE_FAILED": "The scheduled run state could not be updated. Try again.",
+    "source-control": {
+      "commit-draft-conflict": "Both windows edited the commit draft and still have their versions. Make the subject and body match in both windows, then try again."
+    },
     "git": {
       "version-unsupported": "Git {{installedVersion}} is too old. Git {{minimumVersion}} or later is required.",
       "version-unavailable": "The installed Git version could not be identified. Repair or reinstall Git and try again.",
@@ -1201,6 +1218,36 @@
     "credential": {
       "store-failed": "Failed to save the credential to the system keychain: {{reason}}.",
       "missing": "No saved credential for this connection. You'll be prompted live when connecting, and nothing is persisted."
+    },
+    "forge": {
+      "missing-goal": "Stage \"{{stage}}\" has no goal yet",
+      "missing-goal-element": "The goal of stage \"{{stage}}\" is missing: {{element}}",
+      "missing-success-condition": "The JSON output of stage \"{{stage}}\" has no success condition yet",
+      "empty-stages": "Workflow \"{{workflow}}\" has no stages yet",
+      "too-many-stages": "Workflow \"{{workflow}}\" has {{count}} stages, above the limit of {{limit}}",
+      "missing-name": "The workflow has no name yet",
+      "compile-failed": "The workflow structure did not pass validation: {{detail}}",
+      "unresolved-questions": "Some questions still need confirmation in the conversation",
+      "invalid-spec": "The workflow draft is malformed: {{detail}}",
+      "unknown-failure-target": "Stage “{{stage}}” has no failure target named “{{target}}”",
+      "role-id-conflict": "Stages {{stages}} reference different roles for “{{role}}”",
+      "role-definition-conflict": "Stages {{stages}} define “{{role}}” differently",
+      "unavailable-role": "The role “{{role}}” referenced by {{stage}} is no longer available",
+      "readonly-role": "Stage “{{stage}}” uses read-only role “{{role}}”",
+      "role-revision-conflict": "The draft cannot safely update the current version of “{{role}}”. Start a new conversation from the current workflow or save the draft as a new workflow.",
+      "target-unavailable": "The original workflow was deleted, replaced, or can no longer be edited here. You can save the draft as a new workflow.",
+      "source-session-unavailable": "The messages in this conversation could not be read. Reopen the source conversation and try again.",
+      "stale-message": "The selected message has changed. Return to the source conversation and select the starting message again.",
+      "revision-conflict": "The draft has changed. Review the latest version before saving.",
+      "duplicate-workflow-name": "A workflow named “{{name}}” already exists. Choose another name."
+    },
+    "workflow-template": {
+      "duplicate-name": "A workflow named “{{name}}” already exists. Choose another name."
+    },
+    "plugin": {
+      "asset-unavailable": "This material changed or cannot be read. Refresh and retry.",
+      "bundle-unreadable": "Cannot import the complete Skill. Check file encoding, count and sizes.",
+      "role-exists": "Role “{{name}}” already exists and was not overwritten."
     }
   },
   "status": {
@@ -1384,6 +1431,7 @@
   },
   "contextManagement": {
     "title": "Context Management",
+    "forgeRoleHint": "Selected roles are reference material for the workflow. Selecting a role does not grant it permission to run.",
     "profileManagement": "Role",
     "profileHint": "Roles are stored as Markdown files and workflow nodes reference them by globally unique ID.",
     "addProfile": "Add Role",
@@ -1539,6 +1587,23 @@
           "multica.remote-error": "Server error",
           "multica.not-connected": "Remote source not connected"
         }
+      },
+      "forgeLimit": "Select up to {{count}} materials.",
+      "forgeModeUnavailable": "Could not read the project’s run settings. Try again.",
+      "forgeProjectUnavailable": "No project is available. Add or reopen a project, then try again.",
+      "forgeSelectionChanged": "The selected materials changed while generating. This click was not applied. Review the selection and generate again.",
+      "forgeSummaryCount": "{{count}} selected",
+      "forgeSummaryTitle": "Selected materials ({{count}})",
+      "forgeRemoveItem": "Remove {{name}}",
+      "forgeSelect": "Select {{name}}",
+      "forgeAnchorTitle": "Choose the anchor project",
+      "forgeAnchorInfo": "The generation session and its trial run attach to the chosen project; the generated workflow templates are available to every project.",
+      "forgeAnchorConfirm": "Generate workflow",
+      "plugins": {
+        "tab": "Plugin",
+        "loading": "Loading plugin sources…",
+        "empty": "No plugins or manual sources in this scope.",
+        "noAssets": "No skills, commands, or agents to use as material"
       }
     },
     "importProfile": "Import Roles",
@@ -1695,9 +1760,29 @@
     "resumable": "Resumable",
     "noRuns": "No runs yet",
     "noRunsForFilter": "No runs match this filter",
-    "openRoundA11y": "Open {{roundId}} in {{runId}}"
+    "openRoundA11y": "Open {{roundId}} in {{runId}}",
+    "sourceTag": {
+      "forged": "Generated",
+      "imported": "Imported",
+      "manual": "Manual"
+    }
   },
   "workflowEditor": {
+    "parallel": {
+      "insert": "Add parallel branches",
+      "fork": "Parallel fork",
+      "join": "Join",
+      "cap": "Concurrent branches",
+      "addStep": "Add step",
+      "addBranch": "Add branch",
+      "afterJoin": "Add step after join",
+      "up": "Move {{id}} up",
+      "down": "Move {{id}} down",
+      "remove": "Remove {{id}}",
+      "invalid": "Check {{id}}: choose concurrency 1–5 and at least two nonempty branches with unique IDs. A group supports up to 64 ordinary steps; steps cannot be shared or require manual review.",
+      "invalidEntry": "Start cannot point directly into a branch.",
+      "invalidEdge": "Cannot connect {{from}} to {{to}}. Branch retries must be bounded and local; a fork or join cannot continue a session."
+    },
     "title": "Workflow Editor",
     "subtitle": "Create nodes and edges on the canvas, then bind each node to an agent.",
     "canvas": "Canvas",
@@ -1724,7 +1809,8 @@
     "profileCatalogLoadFailed": "Role catalog failed to load",
     "profileCatalogRetry": "Reload",
     "selectHint": "Select a node or edge on the canvas to configure it.",
-    "terminalSelectionHint": "End nodes need no configuration and can be removed with the delete action above the canvas.",
+    "startSelectionHint": "Connect Start to the first node to run.",
+    "terminalSelectionHint": "This control does not start a session.",
     "currentSelection": "Current Selection",
     "currentSelectionHelp": "Node and edge configuration appears here first.",
     "workflowSettings": "Workflow Settings",
@@ -1894,6 +1980,7 @@
     "validationTerminalEdgeSource": "End node {{node}} cannot be an edge source.",
     "validationContinueTerminalTarget": "Edge {{index}} continue session cannot target an end node.",
     "nodeLabels": {
+      "start": "Start",
       "plan": "Plan",
       "dev": "Development",
       "review": "Review",
@@ -1984,6 +2071,11 @@
     "noAttachments": "No attachments"
   },
   "turnFiles": {
+    "viewChanges": "View changes",
+    "openCurrentFile": "Open current file",
+    "copySelection": "Copy selection",
+    "copySelectedOriginal": "Copy selected text verbatim",
+    "copySelectionFailed": "Couldn’t copy the selection.",
     "title": "Recorded changes · {{count}} files",
     "incompleteTitle": "Recorded changes incomplete",
     "recordedOnly": "Only tool-recorded changes. Line counts for a file edited several times add up each edit; not the final Git diff.",
@@ -2314,6 +2406,7 @@
     "fetchingModelConfig": "Fetching…",
     "retryModelConfig": "Retry",
     "composerHistoryError": "Could not load input history. Clear the input to retry.",
+    "damagedHistory": "This session is read-only because its history is damaged. The first unreadable record starts at byte {{offset}} ({{count}} in total).",
     "restored": "Restored",
     "sessionSuperseded": "This session was continued by <attempt>{{target}}</attempt>. Continue in that attempt.",
     "noSessionId": "No session id",
@@ -3183,7 +3276,11 @@
       "remoteNeedLocalWorkspace": "Add a local workspace before running a requirement",
       "remoteBindingTag": "{{source}} · {{title}}",
       "removeRemoteBinding": "Unbind task",
-      "remoteAttachmentHint": "Remote task attachment; downloaded and attached automatically on send"
+      "remoteAttachmentHint": "Remote task attachment; downloaded and attached automatically on send",
+      "forgeBindingTag": "Generate · {{title}}",
+      "removeForgeBinding": "Remove workflow source",
+      "forgeProjectMismatch": "The workflow source belongs to another project — switch back to it, or remove the source tag in the composer before sending",
+      "forgeRequiresDirect": "Generation sessions use Direct mode — switch to it before sending"
     },
     "branchPicker": {
       "label": "Branch",
@@ -3329,6 +3426,16 @@
     }
   },
   "runMode": {
+    "applyProjectDefault": "Set as a project’s default for new chats…",
+    "applyTargetTitle": "Set the default for new chats",
+    "applyTargetDescription": "New chats in the selected project will use “{{mode}}” by default.",
+    "applyTargetDialogApply": "Set as default",
+    "applyProjectDefaultSuccess": "Project default updated",
+    "forgeTargetTitle": "Project for the conversational modification",
+    "forgeTargetDescription": "Choose the project where “{{name}}” is modified conversationally.",
+    "forgeTargetDialogStart": "Start modification",
+    "discardDraftTitle": "Discard unsaved changes?",
+    "discardDraftDescription": "Switching will discard your unsaved changes.",
     "title": "Run Mode Management",
     "project": "Project",
     "autoSection": "AUTO Mode",
@@ -3369,7 +3476,8 @@
     "validationRoutingPromptRequired": "Routing prompt is required",
     "validationPositiveNumber": "{{field}} must be greater than 0",
     "validationTemplateNameRequired": "Template name is required",
-    "validationTemplateNameDuplicated": "Template name {{name}} already exists"
+    "validationTemplateNameDuplicated": "Template name {{name}} already exists",
+    "forgeModifyTemplate": "Modify {{name}} conversationally"
   },
   "remote": {
     "taskManagement": {
@@ -3702,5 +3810,208 @@
       "localStartFailed": "Failed to start the local terminal. Please retry.",
       "invalidCwd": "Invalid working directory"
     }
+  },
+  "forge": {
+    "entry": {
+      "action": "Generate workflow",
+      "fromHere": "Generate workflow from here"
+    },
+    "prefill": {
+      "intro": "Generate a workflow from the source conversation below — add any requirements, then send:"
+    },
+    "preview": {
+      "title": "Workflow preview",
+      "open": "Open workflow preview",
+      "loading": "Loading workflow draft…",
+      "empty": "As the conversation outlines the process, each stage shows up here.",
+      "openQuestions": "Open questions",
+      "outputKind": {
+        "json": "JSON artifact",
+        "markdown": "Markdown artifact",
+        "none": "No artifact"
+      },
+      "successCondition": "Success condition",
+      "onFailure": {
+        "retry": "Retry",
+        "manual-check": "Manual review",
+        "new-round": "New round",
+        "end": "Terminate",
+        "jump": "Go to stage",
+        "new-round-from": "Restart from stage",
+        "jump-detail": "Go to “{{stage}}”",
+        "jump-continue-detail": "Return to “{{stage}}” and continue its session",
+        "new-round-from-detail": "Start next round at “{{stage}}”"
+      },
+      "role": {
+        "unassigned": "No role",
+        "dev": "Development",
+        "test": "Testing",
+        "review": "Review",
+        "plan": "Planning",
+        "accept": "Acceptance"
+      },
+      "outputKindLabel": "Output",
+      "startGroupTrial": "Try the first parallel group",
+      "trialChanged": "The workflow or its execution bindings changed. No trial started. Review the updated scope before starting again.",
+      "groupTrialScope": "Runs all {{branches}} branches, up to {{cap}} at once, then stops at the join.",
+      "parallelFork": "Fork · {{id}} (up to {{cap}} at once)",
+      "parallelJoin": "Join · {{id}}",
+      "parallelBranch": "{{group}} · branch {{branch}}",
+      "onFailureLabel": "On failure",
+      "copyName": "New name for “{{name}}”",
+      "saveCopy": "Save as new workflow",
+      "compile": "Save as workflow",
+      "compileHint": "Once every stage is confirmed in the conversation, it can be compiled into a workflow template",
+      "compileBlocked": "Answer the open questions before saving.",
+      "startTrial": "Try the first step",
+      "startTrialHint": "Creates a real task from the template and stops after the first node",
+      "compiledCount": "Created {{count}} workflow templates",
+      "bindingMissing": "No model binding available yet — configure one in Settings before trial runs",
+      "element": {
+        "input": "Input",
+        "output": "Output",
+        "boundary": "Boundary",
+        "acceptance": "Acceptance"
+      },
+      "compiledUpdated": "Updated the existing workflow template",
+      "compiledMixed": "Created {{created}} and updated {{updated}} workflow templates",
+      "loadFailed": "Could not load the workflow draft",
+      "stageOrdinal": "Stage {{index}}",
+      "titleSyncPending": "Draft saved. The conversation title has not synced yet.",
+      "baselineTooLarge": "The draft is too large. This change was not applied. Use fewer workflows or shorter steps.",
+      "deltaUnconfirmed": "The full reply could not be confirmed. The draft was not changed. Try again in the conversation.",
+      "turnFailed": "Generation failed this turn. The draft was not changed. Try again in the conversation.",
+      "turnCancelled": "This turn was cancelled. The draft was not changed. You can continue in the conversation.",
+      "deltaInvalid": "The Spec delta in the last reply is malformed and was not applied. Ask the agent to output it again.",
+      "untitled": "Untitled workflow",
+      "adoptRecommendation": "Use recommendation",
+      "adoptAll": "Use all recommendations",
+      "adoptSent": "Sent",
+      "adoptUnavailable": "Could not send. Reply in the conversation.",
+      "recommendationLabel": "Recommendation",
+      "adoptMessage": "For “{{question}}”, use this recommendation: {{recommendation}}",
+      "adoptAllMessage": "Use the following recommendations: {{items}}",
+      "adoptAllItem": "{{index}}. {{question}}: {{recommendation}}",
+      "savedCreated": "Created “{{name}}”",
+      "savedUpdated": "Updated “{{name}}”",
+      "viewWorkflow": "View workflow",
+      "keepAdjusting": "Keep editing",
+      "keepAdjustingPrompt": "I’d like to change this workflow:",
+      "staleAfterEdit": "Save your changes to try the new version.",
+      "changedBadge": "Changed this turn",
+      "modifyStage": "Edit this stage",
+      "modifyStagePrompt": "Change step {{index}}, “{{name}}”:",
+      "technicalDetails": "Technical details",
+      "roleDefinition": "Role responsibilities",
+      "failureTargetLabel": "Return to stage",
+      "restartTargetLabel": "Start next round at",
+      "failureTargetPlaceholder": "Select a stage",
+      "continueSessionLabel": "Continue previous session",
+      "conversationActiveHint": "Edit after the current reply finishes.",
+      "trialSampleLabel": "Trial sample requirement",
+      "trialSamplePlaceholder": "Enter the sample requirement for this run"
+    },
+    "modifyPrefill": {
+      "intro": "Workflow \"{{name}}\" loaded ({{count}} stages). Describe the changes you want, then send to start the guided adjustment:",
+      "builtinIntro": "Create a copy of the built-in workflow “{{name}}” ({{count}} stages). Enter a new name and the changes you want. The original stays unchanged:"
+    },
+    "repair": {
+      "stop": "Stop repair",
+      "errorsTitle": "These issues are still open:",
+      "inProgress": "Compile failed — repairing automatically (round {{attempt}}/{{max}})…",
+      "recompiling": "Repair applied — recompiling…",
+      "exhausted": "Still failing after {{attempt}} repair rounds — confirm the remaining points in the conversation, then compile again.",
+      "handedBack": "Some questions need your answer — reply in the conversation, then compile.",
+      "busy": "The conversation is still replying — compile once the reply ends.",
+      "unavailable": "The repair request was not sent — check that the session is available, then compile again.",
+      "turnCancelled": "The repair was interrupted — you can compile again.",
+      "unconfirmed": "The full reply for this repair could not be confirmed. Check the draft in the conversation, then compile again.",
+      "turnFailed": "The repair round failed to run — you can compile again.",
+      "noChange": "This repair round produced no usable change — say in the conversation what should change.",
+      "compileFailed": "Recompiling failed — you can retry.",
+      "aborted": "Automatic repair stopped.",
+      "invalidDelta": "The Spec delta the model produced this round is malformed and was not applied. Compile again to retry."
+    },
+    "history": {
+      "title": "Workflow generation history",
+      "allProjects": "All projects",
+      "clearFilters": "Clear filters",
+      "kind": "Record type",
+      "allKinds": "All types",
+      "search": "Search titles or descriptions",
+      "loading": "Loading generation history…",
+      "failed": "Could not load generation history.",
+      "partial": "Some records could not be read.",
+      "empty": "No generations or trial runs match.",
+      "newest": "Back to latest",
+      "noRun": "Not run yet",
+      "lastActivity": "Last activity: {{time}}"
+    },
+    "itemsPrefill": {
+      "intro": "Generate a workflow from these items:",
+      "title": "Generate workflow from {{count}} items",
+      "kind": {
+        "role": "role",
+        "skill": "skill",
+        "command": "command",
+        "agent": "agent"
+      },
+      "scope": {
+        "built-in": "Built-in",
+        "global": "Global",
+        "project": "Project"
+      }
+    },
+    "session": {
+      "badge": "Generation",
+      "projectHistory": "Project generation history",
+      "searchHistory": "Search generation history",
+      "trialBadge": "Trial"
+    },
+    "chat": {
+      "draftUpdating": "Generating draft…",
+      "draftUpdated": "View draft contents"
+    }
+  },
+  "plugin": {
+    "importSkill": "Import Skill",
+    "importRole": "Import as role",
+    "skillConfirm": "Copy the Skill and its support files to the Skill library in the same scope, without installing the plugin. Select target Agents in the Skill list. Plugin-specific tools still require the original host.",
+    "roleConfirm": "Create a user role from the role instructions only. Plugin permissions and configuration are not copied.",
+    "skillImported": "Imported. Choose sync targets in the Skill list.",
+    "forget": "Forget source",
+    "forgetConfirm": "Remove this supplemental source without deleting its folder or files.",
+    "unavailable": "Source unavailable. Select the directory again or forget this source.",
+    "importBlocker": {
+      "message": "You can use the definition to generate a workflow, but you can’t import this Skill: {{reason}}.",
+      "unsupported-directory": "the bundle contains an unsupported folder",
+      "unsupported-file": "the bundle contains an unsupported file type",
+      "hidden-entry": "the bundle contains a hidden entry",
+      "special-entry": "the bundle contains an unsupported special filesystem entry",
+      "depth-limit": "a path exceeds the depth limit",
+      "depth-limit-value": "a path exceeds the depth limit of {{limit}}",
+      "file-size-limit": "a file exceeds the size limit",
+      "file-size-limit-value": "a file exceeds {{limit}}",
+      "bundle-size-limit": "the bundle exceeds the total size limit",
+      "bundle-size-limit-value": "the bundle exceeds {{limit}} in total",
+      "file-count-limit": "the bundle contains too many files",
+      "file-count-limit-value": "the file count exceeds {{limit}}",
+      "inspection-incomplete": "the bundle could not be fully checked",
+      "unknown": "the reason is unknown"
+    },
+    "manualEngine": "Uses the CodeBuddy engine. A selected directory does not indicate installation.",
+    "desktopBundled": "WorkBuddy · Bundled with desktop app",
+    "desktopRegistry": "WorkBuddy · Registered with desktop app (not necessarily enabled)",
+    "manualSource": "WorkBuddy · Manual source",
+    "codeBuddyCli": "CodeBuddy Code (CLI)",
+    "hostSource": "Host source",
+    "selectDirectory": "Import from folder",
+    "replaceDirectory": "Change folder",
+    "directoryHint": "Choose the WorkBuddy installation folder, a folder with SKILL.md, or an unpacked expert package. This lists its assets; it does not install the plugin.",
+    "assetCount": "Features: {{count}}",
+    "showRemaining": "Show {{count}} more",
+    "collapse": "Show less",
+    "workBuddyCompatible": "Readable in WorkBuddy code development mode",
+    "roleImported": "Added to your role library."
   }
 }

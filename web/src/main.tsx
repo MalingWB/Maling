@@ -1,5 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { isWorkspaceWindowShell } from '@/lib/workspace-detached';
 import { OnboardingGate } from './onboarding/OnboardingGate';
 import { AppProviders } from '@/components/AppProviders';
 import { DetachedApp } from '@/components/terminal/DetachedApp';
@@ -21,25 +22,25 @@ window.addEventListener('pagehide', () => {
   disposeAcpComposerDrafts();
 });
 
-// A pop-out "detached" webview window (created by `open_detached_window`)
-// renders an isolated tree instead of the full app shell.
 const detachedRoute = parseDetachedRoute();
-
-createRoot(document.getElementById('root') as HTMLElement, {
+const appRoot = createRoot(document.getElementById('root') as HTMLElement, {
   onUncaughtError(error, errorInfo) {
     uiErrorDiagnostics?.report('react-uncaught', error, {
       componentStack: errorInfo.componentStack || null,
     });
     if (!shouldLogUiError(error)) console.error(error);
   },
-}).render(
-  <React.StrictMode>
-    {detachedRoute.isDetached && detachedRoute.kind ? (
-      <AppProviders>
-        <DetachedApp kind={detachedRoute.kind} sessionId={detachedRoute.sessionId} />
-      </AppProviders>
-    ) : (
-      <AppProviders><OnboardingGate /></AppProviders>
-    )}
-  </React.StrictMode>,
-);
+});
+if (isWorkspaceWindowShell()) {
+  void import('@/components/workspace/DetachedWorkspaceApp').then(({ DetachedWorkspaceApp }) => {
+    appRoot.render(<AppProviders><DetachedWorkspaceApp /></AppProviders>);
+  });
+} else if (detachedRoute.isDetached && detachedRoute.kind) {
+  appRoot.render(
+    <React.StrictMode>
+      <AppProviders><DetachedApp kind={detachedRoute.kind} sessionId={detachedRoute.sessionId} /></AppProviders>
+    </React.StrictMode>,
+  );
+} else {
+  appRoot.render(<React.StrictMode><AppProviders><OnboardingGate /></AppProviders></React.StrictMode>);
+}

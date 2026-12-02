@@ -38,10 +38,10 @@ export function readEditorLineSelection(view: EditorView): QuotableSelection<Edi
   };
 }
 
-/** The selection inside a unified merge view as a diff fragment; the editor selection is the source of truth. */
+/** The selection inside a unified merge view as a diff fragment; removed widgets are mapped to their source hunk. */
 export function readUnifiedDiffSelection(view: EditorView): QuotableSelection<DiffQuoteFragment> | null {
   const range = contentSelectionRange(view);
   if (!range) return null;
-  const fragment = diffSelectionFragment(view.state);
+  const fragment = diffSelectionFragment(view, range);
   return fragment ? { value: fragment, rect: range.getBoundingClientRect() } : null;
 }

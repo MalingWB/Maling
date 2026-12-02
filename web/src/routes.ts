@@ -19,10 +19,18 @@ export function routeFromPath(pathname: string): AppRoute {
 
   // ── Conversation paths ──
   if (segments[0] === 'chat') {
+    if (segments[1] === 'browser') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'browser' } };
     if (segments[1] === 'personal-analytics') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'personal-analytics' } };
     if (segments[1] === 'agents') return { uiMode: 'conversation', module: 'agent-management', taskPage: taskListPage, conversationPage: { kind: 'agents' } };
     if (segments[1] === 'contexts') return { uiMode: 'conversation', module: 'knowledge-base', taskPage: taskListPage, conversationPage: { kind: 'contexts' } };
-    if (segments[1] === 'run-modes') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'run-mode-management' } };
+    if (segments[1] === 'forge-history') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'forge-history' } };
+    if (segments[1] === 'run-modes') {
+      const tab = segments[2];
+      const conversationPage: ConversationPage = { kind: 'run-mode-management' };
+      if (tab === 'templates' && segments[3]) conversationPage.templateId = segments[3];
+      else if (tab === 'auto' || tab === 'workflow') conversationPage.initialTab = tab;
+      return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage };
+    }
     if (segments[1] === 'remote-tasks') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'remote-tasks' } };
     if (segments[1] === 'connections') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'connections-terminal' } };
     if (segments[1] === 'scheduled-tasks') {
@@ -92,15 +100,18 @@ export function routeFromPath(pathname: string): AppRoute {
 export function pathFromRoute(module: PrimaryModule, taskPage: TaskPage, conversationPage?: ConversationPage) {
   // ── Conversation paths ──
   if (conversationPage) {
+    if (conversationPage.kind === 'browser') return '/chat/browser';
     if (conversationPage.kind === 'personal-analytics') return '/chat/personal-analytics';
     if (conversationPage.kind === 'agents') return '/chat/agents';
     if (conversationPage.kind === 'contexts') return '/chat/contexts';
+    if (conversationPage.kind === 'forge-history') return '/chat/forge-history';
     if (conversationPage.kind === 'run-mode-management') {
       if (conversationPage.projectId && conversationPage.taskId && conversationPage.runId) {
         const base = `/chat/projects/${encodeURIComponent(conversationPage.projectId)}/tasks/${encodeURIComponent(conversationPage.taskId)}/runs/${encodeURIComponent(conversationPage.runId)}/mode`;
         return conversationPage.taskUuid ? `${base}/${encodeURIComponent(conversationPage.taskUuid)}` : base;
       }
-      return '/chat/run-modes';
+      if (conversationPage.templateId) return `/chat/run-modes/templates/${encodeURIComponent(conversationPage.templateId)}`;
+      return conversationPage.initialTab ? `/chat/run-modes/${conversationPage.initialTab}` : '/chat/run-modes';
     }
     if (conversationPage.kind === 'remote-tasks') return '/chat/remote-tasks';
     if (conversationPage.kind === 'connections-terminal') return '/chat/connections';

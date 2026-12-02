@@ -10,6 +10,7 @@ import { AvatarPreferencesProvider } from '@/components/avatar/AvatarPreferences
 import { applyAppearance, applyPersonalization } from '@/theme';
 import { i18nLanguage } from '@/i18n';
 import { loadDemoLanguage } from './i18n';
+import { mergeConversationRunMode } from '@/lib/conversation-run-mode-config';
 import type { AppBootstrapVm, ConversationPage, ConversationRunVm, ConversationRunModeVm, PreferencesVm } from '@/types';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Languages, AlertCircle, RotateCw } from 'lucide-react';
@@ -28,7 +29,7 @@ const ContextManagementPage = lazy(() => import('@/pages/ContextManagementPage')
 const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const AgentManagementPage = lazy(() => import('@/pages/AgentManagementPage').then((m) => ({ default: m.AgentManagementPage })));
 const ConversationHomePage = lazy(() => import('@/pages/ConversationHomePage').then((m) => ({ default: m.ConversationHomePage })));
-const RunModeManagementPage = lazy(() => import('@/pages/RunModeManagementPage').then((m) => ({ default: m.RunModeManagementPage })));
+const ProjectRunModeManagement = lazy(() => import('@/pages/ProjectRunModeManagement').then((m) => ({ default: m.ProjectRunModeManagement })));
 const RemoteTaskManagementPage = lazy(() => import('@/pages/RemoteTaskManagementPage').then((m) => ({ default: m.RemoteTaskManagementPage })));
 const ScheduledTaskManagementPage = lazy(() => import('@/pages/ScheduledTaskManagementPage').then((m) => ({ default: m.ScheduledTaskManagementPage })));
 const ScheduledTaskDetailPage = lazy(() => import('@/pages/ScheduledTaskDetailPage').then((m) => ({ default: m.ScheduledTaskDetailPage })));
@@ -51,7 +52,7 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const clientRef = useRef<HTMLDivElement>(null);
-  const [runMode, setRunMode] = useState<ConversationRunModeVm>(() => demoRunModeFromHash(location.hash));
+  const [runMode, setRunMode] = useState<ConversationRunModeVm>(() => demoRunModeFromHash(page.kind === 'conversation-home' ? location.hash : ''));
   const [store] = useState(() => new ConversationWorkspaceStore());
   const [historyState, setHistoryState] = useState<{ status: 'loading' | 'error' } | { status: 'ready'; data: DemoDataset }>({ status: 'loading' });
   const [historyRequest, setHistoryRequest] = useState(0);
@@ -74,12 +75,13 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
   }, [preferences.language, layoutPreferences, history]);
   useEffect(() => {
     const changed = () => {
-      setPage(pageFromHash());
+      const next = pageFromHash();
+      setPage(next);
       setHash(location.hash);
       const params = demoLinkParameters(location.hash);
       const mode = params.get('mode');
       const template = params.get('template');
-      if (mode === 'auto' || mode === 'workflow' || mode === 'direct' || template) {
+      if (next.kind === 'conversation-home' && (mode === 'auto' || mode === 'workflow' || mode === 'direct' || template)) {
         setRunMode(demoRunModeFromHash(location.hash));
       }
       publishEmbeddedDemoHash(location.hash);
@@ -142,12 +144,13 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
             onLoadProfiles={async () => (await browserApi.getProfiles()).profiles} onSubmit={unusedAction}
             onCreateScheduledTask={unusedAction}
             onOpenAgentManagement={() => navigate({ kind: 'agents' })} onOpenScheduledTasks={() => navigate({ kind: 'scheduled-tasks' })}
-            onOpenRunModeSettings={() => navigate({ kind: 'run-mode-management' })}
+            onOpenRunModeSettings={(tab) => { location.hash = `run-mode-management?mode=${tab}`; }}
             onWorkspaceChange={noop} onWorkLocationChange={noop} />
-          : page.kind === 'run-mode-management' ? <RunModeManagementPage key={preferences.language}
-            projectId={DEMO_PROJECT_ID} workspaceName="MALING" workspaces={demoWorkspaces}
-            runMode={runMode} agentRegistry={demoAgentRegistry} workflowTemplates={demoWorkflowTemplates}
-            onProjectChange={noop} onSave={setRunMode} />
+          : page.kind === 'run-mode-management' ? <ProjectRunModeManagement key={preferences.language}
+            homeProjectId={DEMO_PROJECT_ID} workspaces={demoWorkspaces}
+            initialTab={linkParameters.get('mode') === 'auto' ? 'auto' : 'workflow'} openTemplateId={linkParameters.get('template') ?? undefined}
+            agentRegistry={demoAgentRegistry} workflowTemplates={demoWorkflowTemplates}
+            load={async () => runMode} save={async (patch) => setRunMode((current) => mergeConversationRunMode(current, patch))} />
           : page.kind === 'settings' ? <SettingsPage
             preferences={preferences} appInfo={bootstrap.appInfo} updaterSettings={bootstrap.updaterSettings}
             updateStatus={bootstrap.updateStatus} showAdvancedUpdateDot={false} showUpdatesSectionDot={false}

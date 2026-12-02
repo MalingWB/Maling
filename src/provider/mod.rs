@@ -298,6 +298,10 @@ pub struct AcpModeOption {
     pub id: String,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(rename = "groupId", skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(rename = "groupName", skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -306,6 +310,10 @@ pub struct AcpSelectConfigValue {
     pub value: String,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -480,6 +488,8 @@ pub struct ScheduledTaskContextInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptRuntimeContext {
+    /// Runtime-owned project location, independent of the adapter working directory.
+    pub project_root: Utf8PathBuf,
     pub project_id: String,
     pub task_id: String,
     pub run_id: String,
@@ -558,6 +568,9 @@ pub const CONNECTION_TOOLS_MISSING_MARKER: &str = "[gold-band:connection-tools-m
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptPredecessorContext {
+    /// Absent for a predecessor in the invocation's own run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PromptPredecessorSource>,
     pub round_id: String,
     pub node_id: String,
     pub attempt_id: String,
@@ -580,6 +593,13 @@ pub struct PromptArtifactRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptAttachmentRef {
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptPredecessorSource {
+    pub run_id: String,
+    pub attachments_dir: Utf8PathBuf,
+    pub attachments_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1405,35 +1425,24 @@ pub trait ProviderAdapter: Send + Sync {
     fn build_continue_command(&self, worker_ref: &SessionRef) -> Result<Option<String>>;
 }
 
-fn option_str(option: &Value, key: &str) -> Option<String> {
-    option
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+fn select_mode_options(option: &Value) -> Vec<AcpModeOption> {
+    crate::acp::session_config::select_choices(option)
+        .map(|choice| AcpModeOption {
+            id: choice.value.to_owned(),
+            name: choice.name.map(str::to_owned),
+            description: choice.description.map(str::to_owned),
+            group_id: choice.group_id.map(str::to_owned),
+            group_name: choice.group_name.map(str::to_owned),
+        })
+        .collect()
 }
 
 pub fn supported_modes_from_capabilities(capabilities: Option<&Value>) -> Vec<AcpModeOption> {
-    if let Some(options) = capabilities
+    if let Some(option) = capabilities
         .and_then(find_mode_config_option)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
+        .filter(|option| option["options"].is_array())
     {
-        return options
-            .iter()
-            .filter_map(|option| {
-                let id = option.get("value").and_then(Value::as_str)?.trim();
-                if id.is_empty() {
-                    return None;
-                }
-                Some(AcpModeOption {
-                    id: id.to_string(),
-                    name: option_str(option, "name"),
-                    description: option_str(option, "description"),
-                })
-            })
-            .collect();
+        return select_mode_options(option);
     }
 
     capabilities
@@ -1456,6 +1465,8 @@ pub fn supported_modes_from_capabilities(capabilities: Option<&Value>) -> Vec<Ac
                     .filter(|value| !value.is_empty())
                     .map(str::to_string),
                 description: None,
+                group_id: None,
+                group_name: None,
             })
         })
         .collect()
@@ -1466,37 +1477,10 @@ pub fn supported_modes_from_capabilities(capabilities: Option<&Value>) -> Vec<Ac
 /// which carries permission-mode values, and not `modes.availableModes` which also
 /// carries permission modes).
 pub fn supported_models_from_capabilities(capabilities: Option<&Value>) -> Vec<AcpModeOption> {
-    if let Some(options) = capabilities
+    capabilities
         .and_then(find_model_config_option)
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
-    {
-        return options
-            .iter()
-            .filter_map(|option| {
-                let id = option.get("value").and_then(Value::as_str)?.trim();
-                if id.is_empty() {
-                    return None;
-                }
-                Some(AcpModeOption {
-                    id: id.to_string(),
-                    name: option
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
-                    description: option
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
-                })
-            })
-            .collect();
-    }
-    Vec::new()
+        .map(select_mode_options)
+        .unwrap_or_default()
 }
 
 /// Agent 对 MCP 远程传输的支持情况（stdio 由 ACP 规范保证必支持，不在此列）。
@@ -1628,21 +1612,13 @@ pub fn select_config_options_from_capabilities(
             if id.is_empty() || option.get("type").and_then(Value::as_str) != Some("select") {
                 return None;
             }
-            let values = option
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|value| {
-                    let raw_value = value.get("value").and_then(Value::as_str)?.trim();
-                    if raw_value.is_empty() {
-                        return None;
-                    }
-                    Some(AcpSelectConfigValue {
-                        value: raw_value.to_string(),
-                        name: optional_trimmed_string(value.get("name")),
-                        description: optional_trimmed_string(value.get("description")),
-                    })
+            let values = crate::acp::session_config::select_choices(option)
+                .map(|choice| AcpSelectConfigValue {
+                    value: choice.value.to_owned(),
+                    name: choice.name.map(str::to_owned),
+                    description: choice.description.map(str::to_owned),
+                    group_id: choice.group_id.map(str::to_owned),
+                    group_name: choice.group_name.map(str::to_owned),
                 })
                 .collect::<Vec<_>>();
             (!values.is_empty()).then(|| AcpSelectConfigOption {
@@ -3097,10 +3073,29 @@ fn runtime_invocation_reason(req: &WorkerInvocation) -> Option<String> {
 }
 
 fn predecessor_ref(predecessor: &PromptPredecessorContext) -> String {
-    format!(
+    let attempt = format!(
         "{}/{}/{}",
         predecessor.round_id, predecessor.node_id, predecessor.attempt_id
-    )
+    );
+    match &predecessor.source {
+        Some(source) => format!("{}/{attempt}", source.run_id),
+        None => attempt,
+    }
+}
+
+fn predecessor_attachment_paths(p: &PromptPredecessorContext) -> impl Iterator<Item = String> + '_ {
+    p.attachments
+        .iter()
+        .map(|file| match &p.source {
+            Some(source) => source.attachments_dir.join(&file.name).into_string(),
+            None => format!("attachments/{}", file.name),
+        })
+        .chain(
+            p.source
+                .iter()
+                .filter(|source| source.attachments_truncated)
+                .map(|source| source.attachments_dir.to_string()),
+        )
 }
 
 fn runtime_predecessor_context(
@@ -3146,7 +3141,12 @@ fn predecessor_chain_text(
             .get(index + 1)
             .map(|next| next.round_id.as_str())
             .unwrap_or(ctx.round_id.as_str());
-        if predecessor.round_id != next_round {
+        let next_source = predecessors
+            .get(index + 1)
+            .and_then(|next| next.source.as_ref());
+        let same_run =
+            predecessor.source.as_ref().map(|s| &s.run_id) == next_source.map(|s| &s.run_id);
+        if same_run && predecessor.round_id != next_round {
             chain.push_str("-$new-round-> ");
         } else if let Some(direction) = predecessor.branch_direction.as_deref() {
             chain.push_str(&format!("-{direction}-> "));
@@ -3238,14 +3238,8 @@ pub(crate) fn render_new_round_trigger_reason_line(
     trigger: &PromptPredecessorContext,
     language: crate::config::DesktopLanguage,
 ) -> String {
-    let files = (!trigger.attachments.is_empty()).then(|| {
-        trigger
-            .attachments
-            .iter()
-            .map(|attachment| format!("attachments/{}", attachment.name))
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
+    let files = predecessor_attachment_paths(trigger).collect::<Vec<_>>();
+    let files = (!files.is_empty()).then(|| files.join(", "));
     match language {
         crate::config::DesktopLanguage::ZhCn => {
             let mut parts = vec![format!(
@@ -3299,14 +3293,9 @@ pub(crate) fn render_new_round_trigger_reason_line(
 fn predecessor_attachment_lines(predecessors: &[PromptPredecessorContext]) -> String {
     let mut seen = IndexMap::<String, Vec<String>>::new();
     for p in predecessors {
-        if p.attachments.is_empty() {
-            continue;
-        }
-        let entry = seen
-            .entry(format!("{}/{}/{}", p.round_id, p.node_id, p.attempt_id))
-            .or_insert_with(Vec::new);
-        for a in &p.attachments {
-            entry.push(format!("attachments/{}", a.name));
+        let mut paths = predecessor_attachment_paths(p).peekable();
+        if paths.peek().is_some() {
+            seen.entry(predecessor_ref(p)).or_default().extend(paths);
         }
     }
     seen.iter()
@@ -3599,6 +3588,7 @@ mod tests {
 
     fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
         let runtime_context = PromptRuntimeContext {
+            project_root: Utf8PathBuf::from("/repo"),
             project_id: "project-001".to_string(),
             task_id: "task-001".to_string(),
             run_id: "run-001".to_string(),
@@ -5707,6 +5697,49 @@ mod tests {
     }
 
     #[test]
+    fn grouped_model_catalog_exposes_both_routes_in_diagnostics_and_select_options() {
+        use agent_client_protocol_schema::v1::SessionConfigSelectOptions;
+
+        let selector: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/acp-grouped-models.json"))
+                .unwrap();
+        assert!(matches!(
+            serde_json::from_value(selector["options"].clone()).unwrap(),
+            SessionConfigSelectOptions::Grouped(_)
+        ));
+        let caps = serde_json::json!({"configOptions": [selector]});
+        let ids = [r#"["official","shared"]"#, r#"["proxy","shared"]"#];
+        let models = supported_models_from_capabilities(Some(&caps));
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ids
+        );
+        let selects = select_config_options_from_capabilities(Some(&caps));
+        let values = &selects[0].options;
+        assert_eq!(
+            values.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(values[1].description.as_deref(), Some("Proxy route"));
+        assert_eq!(
+            serde_json::to_value(&models[1]).unwrap()["groupId"],
+            "proxy"
+        );
+        assert_eq!(
+            serde_json::to_value(&values[1]).unwrap()["groupId"],
+            "proxy"
+        );
+        assert_eq!(
+            serde_json::to_value(&models[1]).unwrap()["groupName"],
+            "Company proxy"
+        );
+        assert_eq!(
+            serde_json::to_value(&values[1]).unwrap()["groupName"],
+            "Company proxy"
+        );
+    }
+
+    #[test]
     fn extracts_generic_thought_level_select_option_without_hardcoded_id() {
         let capabilities = serde_json::json!({
             "configOptions": [{
@@ -5732,6 +5765,7 @@ mod tests {
     #[test]
     fn render_prompt_bundle_does_not_add_builtin_output_contracts() {
         let runtime_context = PromptRuntimeContext {
+            project_root: Utf8PathBuf::from("/repo"),
             project_id: "project-001".to_string(),
             task_id: "task-001".to_string(),
             run_id: "run-001".to_string(),
