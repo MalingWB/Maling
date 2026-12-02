@@ -999,7 +999,7 @@ async fn reconcile_startup_orphans<R: Runtime>(app: &AppHandle<R>, client: &Mult
 }
 
 /// 在飞 active_run 的 remote_task_id 集合（取消检测遍历用）。
-fn active_run_remote_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
+pub(super) fn active_run_remote_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
     app.try_state::<SharedMulticaState>()
         .and_then(|shared| {
             shared
@@ -1024,30 +1024,38 @@ fn orphan_remote_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
 async fn spawn_invalidate<R: Runtime>(app: &AppHandle<R>, remote: &str) {
     // 执行记录终态：remote 已被取消/删除 → 先落 error 行（立即入缓冲），排空放后台。
     // 本函数在 3s 心跳 tick 上被 await，不能为了最多 5s 的排空阻塞取消检测循环。
-    if let Some(run) = active_run_for(app, remote) {
+    let owned = active_run_for(app, remote);
+    if let Some(run) = &owned {
         crate::multica::transcript::report_error(
+            run.transcript_delivery,
             app,
+            &run.local_project_id,
             &run.local_task_id,
             &run.local_run_id,
             "remote task cancelled or not found; local run invalidated",
         );
-        let transcript_app = app.clone();
-        let local_task_id = run.local_task_id.clone();
-        let local_run_id = run.local_run_id.clone();
+    }
+    let teardown = app.clone();
+    let remote = remote.to_owned();
+    let _ =
+        tauri::async_runtime::spawn_blocking(move || invalidate_remote_task(&teardown, &remote))
+            .await;
+    if let Some(run) = owned {
+        // Stop the local attempt before closing transcript admission; an asynchronous journal
+        // boundary arriving later is reconciled on the same owning reporter/baseline.
+        let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             crate::multica::transcript::finish_run(
-                &transcript_app,
-                &local_task_id,
-                &local_run_id,
+                run.transcript_delivery,
+                &handle,
+                &run.local_project_id,
+                &run.local_task_id,
+                &run.local_run_id,
                 crate::multica::transcript::DRAIN_TIMEOUT,
             )
             .await;
         });
     }
-    let app = app.clone();
-    let remote = remote.to_string();
-    let _ =
-        tauri::async_runtime::spawn_blocking(move || invalidate_remote_task(&app, &remote)).await;
 }
 
 /// 取在飞 run 的本地映射（取消检测的终态上报用）。

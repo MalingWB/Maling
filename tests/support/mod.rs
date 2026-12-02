@@ -70,7 +70,7 @@ impl ProviderAdapter for PromptAcceptingProvider {
         runtime_phase_update: Option<ProviderRuntimePhaseUpdate<'_>>,
     ) -> anyhow::Result<ProviderRunResult> {
         if let Some(callback) = prompt_accepted {
-            callback(req.resume_prompt_id.as_deref().unwrap_or("test-prompt"))?;
+            callback(req.resume_prompt_id.as_deref().unwrap_or("test-prompt"), None)?;
         }
         self.inner.run_worker_with_runtime_callbacks(
             req,

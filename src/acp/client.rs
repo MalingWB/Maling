@@ -41,6 +41,7 @@ struct AcpPromptTurnIdentity {
     prompt_event_id: String,
     usage_transaction_id: String,
     usage_transaction_seq: u64,
+    local_only: bool,
     started_at: String,
     /// The durable user event for this logical prompt. Completed user events
     /// deliberately leave `timeline_items`, so terminal settlement must not
@@ -503,7 +504,7 @@ use crate::acp::timeline::{
 };
 use crate::acp::usage::{
     AcpAttemptTokenTotals, AcpAttemptUsageRecovery, AcpPromptTokenUsage, AcpStreamUsageSample,
-    append_prompt_completed, append_prompt_started, prompt_usage_transaction_id,
+    append_prompt_completed_scoped, append_prompt_started_scoped, prompt_usage_transaction_id,
     repair_attempt_usage,
 };
 use crate::config::{
@@ -2035,6 +2036,7 @@ fn acp_prompt_rpc_failure(error: &Value) -> anyhow::Error {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpRuntimePolicy {
+    pub local_only_transcript: bool,
     pub foreground_lease_ttl: Duration,
     pub foreground_lease_renew_interval: Duration,
     pub prompt_terminal_route_timeout: Duration,
@@ -2054,6 +2056,7 @@ pub struct AcpRuntimePolicy {
 impl Default for AcpRuntimePolicy {
     fn default() -> Self {
         Self {
+            local_only_transcript: false,
             foreground_lease_ttl: Duration::from_secs(90),
             foreground_lease_renew_interval: Duration::from_secs(30),
             prompt_terminal_route_timeout: Duration::from_millis(
@@ -2077,6 +2080,7 @@ impl Default for AcpRuntimePolicy {
 impl From<&RuntimeConfig> for AcpRuntimePolicy {
     fn from(config: &RuntimeConfig) -> Self {
         Self {
+            local_only_transcript: false,
             foreground_lease_ttl: Duration::from_secs(config.acp_session_foreground_lease_ttl_secs),
             foreground_lease_renew_interval: Duration::from_secs(
                 config.acp_session_foreground_lease_renew_interval_secs,
@@ -3332,7 +3336,7 @@ pub fn run_prompt(
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
     mcp_servers: &[Value],
     session_update: Option<&dyn Fn() -> Result<()>>,
-    prompt_accepted: Option<&dyn Fn(&str) -> Result<()>>,
+    prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
 ) -> Result<AcpPromptRun> {
     let mut lifecycle_terminal_guard = AcpLifecycleTerminalGuard::new(
@@ -3399,7 +3403,7 @@ fn run_prompt_inner(
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
     mcp_servers: &[Value],
     session_update: Option<&dyn Fn() -> Result<()>>,
-    prompt_accepted: Option<&dyn Fn(&str) -> Result<()>>,
+    prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
 ) -> Result<AcpPromptRun> {
     let run_prompt_started_at = Instant::now();
@@ -3558,10 +3562,19 @@ fn run_prompt_inner(
             .insert(runtime.paths.attempt_dir.to_string(), entry);
     }
     runtime.write_worker_ref(provider_id, &workspace_dir, session_mode, restored, None)?;
-    let prompt_turn = runtime.record_user_prompt_event(provider_id, prompt, restored)?;
+    let prompt_turn = runtime.record_user_prompt_event(
+        provider_id,
+        prompt,
+        restored,
+        runtime_policy.local_only_transcript,
+    )?;
     commit_runtime_control_prompt(&runtime.paths.attempt_dir, prompt)?;
     runtime.control.mark_accepted();
-    publish_prompt_accepted(prompt_accepted, &prompt_turn.id)?;
+    publish_prompt_accepted(
+        prompt_accepted,
+        &prompt_turn.id,
+        prompt_turn.usage_transaction_seq,
+    )?;
     runtime.write_session("running", restored, None, capabilities.clone(), None)?;
     if acp_session_title_refresh_enabled {
         runtime.refresh_session_title_and_persist(
@@ -3809,11 +3822,12 @@ fn run_prompt_inner(
 }
 
 fn publish_prompt_accepted(
-    prompt_accepted: Option<&dyn Fn(&str) -> Result<()>>,
+    prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     prompt_id: &str,
+    operation_seq: u64,
 ) -> Result<()> {
     if let Some(prompt_accepted) = prompt_accepted {
-        prompt_accepted(prompt_id)?;
+        prompt_accepted(prompt_id, Some(operation_seq))?;
     }
     Ok(())
 }
@@ -6078,6 +6092,7 @@ impl<'a> AcpRuntime<'a> {
         provider_id: &str,
         prompt: &PromptBundle,
         restored: bool,
+        local_only: bool,
     ) -> Result<AcpPromptTurnIdentity> {
         let session_id = self
             .session_id
@@ -6190,13 +6205,14 @@ impl<'a> AcpRuntime<'a> {
         self.record_pending_config_rollbacks(hidden_from_chat)?;
         let usage_transaction_id =
             prompt_usage_transaction_id(&prompt_event_id, retry_attempt, operation_seq);
-        append_prompt_started(
+        append_prompt_started_scoped(
             &self.paths.prompt_usage,
             &usage_transaction_id,
             operation_seq,
             &operation_timestamp,
             Some(provider_id),
             self.model_override.as_deref(),
+            local_only,
         )?;
         let turn_id = prompt_id;
         let identity = AcpPromptTurnIdentity {
@@ -6204,6 +6220,7 @@ impl<'a> AcpRuntime<'a> {
             prompt_event_id: user_event.id.clone(),
             usage_transaction_id,
             usage_transaction_seq: operation_seq,
+            local_only,
             started_at: user_event.timestamp.clone(),
             event: user_event,
         };
@@ -6268,7 +6285,7 @@ impl<'a> AcpRuntime<'a> {
             );
             return Ok(());
         };
-        append_prompt_completed(
+        append_prompt_completed_scoped(
             &self.paths.prompt_usage,
             &prompt_turn.usage_transaction_id,
             prompt_turn.usage_transaction_seq,
@@ -6277,6 +6294,7 @@ impl<'a> AcpRuntime<'a> {
             &usage,
             Some(provider_id),
             self.model_override.as_deref(),
+            prompt_turn.local_only,
         )?;
         self.usage.record_prompt_usage(usage);
         Ok(())
@@ -6693,7 +6711,7 @@ impl<'a> AcpRuntime<'a> {
                             .as_ref()
                             .filter(|_| settlement_authoritative)
                         {
-                            append_prompt_completed(
+                            append_prompt_completed_scoped(
                                 &self.paths.prompt_usage,
                                 &prompt_turn.usage_transaction_id,
                                 prompt_turn.usage_transaction_seq,
@@ -6702,6 +6720,7 @@ impl<'a> AcpRuntime<'a> {
                                 prompt_usage,
                                 Some(provider_id),
                                 self.model_override.as_deref(),
+                                prompt_turn.local_only,
                             )?;
                             self.usage.record_prompt_usage(prompt_usage.clone());
                         }
@@ -11175,6 +11194,7 @@ mod tests {
             prompt_event_id: "prompt".into(),
             usage_transaction_id: "usage".into(),
             usage_transaction_seq: 1,
+            local_only: false,
             started_at: "1Z".into(),
             event: crate::acp::events::normalize_session_update(
                 1,
@@ -11946,9 +11966,12 @@ mod tests {
 
     #[test]
     fn canonical_prompt_accepted_error_is_not_downgraded_to_best_effort() {
-        let callback = |_prompt_id: &str| anyhow::bail!("canonical transition failed");
+        let callback = |_prompt_id: &str, op| {
+            assert_eq!(op, Some(9));
+            anyhow::bail!("canonical transition failed")
+        };
 
-        let error = super::publish_prompt_accepted(Some(&callback), "turn-1").unwrap_err();
+        let error = super::publish_prompt_accepted(Some(&callback), "turn-1", 9).unwrap_err();
 
         assert!(error.to_string().contains("canonical transition failed"));
     }
@@ -12889,6 +12912,7 @@ mod tests {
             prompt_event_id: "prompt".into(),
             usage_transaction_id: "usage".into(),
             usage_transaction_seq: 1,
+            local_only: false,
             started_at: "1Z".into(),
             event: crate::acp::events::normalize_session_update(
                 1,
@@ -12950,6 +12974,7 @@ mod tests {
             prompt_event_id: "prompt".into(),
             usage_transaction_id: "usage".into(),
             usage_transaction_seq: 1,
+            local_only: false,
             started_at: "1Z".into(),
             event: crate::acp::events::normalize_session_update(
                 1,

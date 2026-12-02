@@ -193,7 +193,8 @@ impl Projector {
     /// （批次原子，一失败整批丢）；剩下的留在缓冲里由下一拍继续发。
     pub(crate) fn drain(&mut self, next_seq: &mut u64) -> Vec<TranscriptMessage> {
         let mut batch: Vec<TranscriptMessage> = Vec::new();
-        let mut bytes = 0usize;
+        // Count the exact UTF-8 JSON body, including the envelope, commas and final seq.
+        let mut bytes = br#"{"messages":[]}"#.len();
         while batch.len() < MAX_BATCH_MESSAGES {
             let Some(front) = self.outbox.front() else {
                 break;
@@ -208,14 +209,21 @@ impl Projector {
                     .unwrap_or_else(|| json!({}));
                 message.input = Some(normalize_tool_input(&input));
             }
+            message.seq = *next_seq;
             let size = serde_json::to_vec(&message)
                 .map(|body| body.len())
-                .unwrap_or(0);
-            if !batch.is_empty() && bytes.saturating_add(size) > MAX_BATCH_BYTES {
-                break;
+                .unwrap_or(MAX_BATCH_BYTES)
+                + usize::from(!batch.is_empty());
+            if bytes.saturating_add(size) > MAX_BATCH_BYTES {
+                if !batch.is_empty() {
+                    break;
+                }
+                // A single oversized row must neither violate the wire cap nor block later rows.
+                self.outbox.pop_front();
+                self.dropped_messages += 1;
+                continue;
             }
             self.outbox.pop_front();
-            message.seq = *next_seq;
             *next_seq = next_seq.saturating_add(1);
             bytes = bytes.saturating_add(size);
             batch.push(message);

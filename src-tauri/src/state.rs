@@ -80,14 +80,14 @@ fn project_manifest_io_error(error: &anyhow::Error) -> Option<&std::io::Error> {
 }
 
 impl DesktopContext {
-    pub fn from_current_dir() -> Result<Self> {
+    pub fn from_current_dir() -> Result<(Self, StateConfig)> {
         let cwd = std::env::current_dir().context("failed to read current directory")?;
         let cwd = Utf8PathBuf::from_path_buf(cwd)
             .map_err(|_| anyhow::anyhow!("working directory is not valid UTF-8"))?;
         Self::from_workspace(resolve_initial_workspace(&cwd))
     }
 
-    pub fn from_workspace(repo_root: Utf8PathBuf) -> Result<Self> {
+    fn from_workspace(repo_root: Utf8PathBuf) -> Result<(Self, StateConfig)> {
         let resolved_repo_root = find_workspace_root(&repo_root);
         let needs_workspace = resolved_repo_root.is_none();
         let repo_root = resolved_repo_root.unwrap_or(repo_root);
@@ -110,12 +110,7 @@ impl DesktopContext {
         if needs_workspace {
             recent_workspaces.retain(|w| w != repo_root.as_str());
         }
-        Ok(Self {
-            repo_root,
-            config,
-            recent_workspaces,
-            needs_workspace,
-        })
+        Ok((Self { repo_root, config, recent_workspaces, needs_workspace }, state))
     }
 
     pub fn app(&self) -> App {

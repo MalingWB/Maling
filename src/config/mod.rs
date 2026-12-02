@@ -1625,6 +1625,9 @@ pub struct StateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_transcript_continuity:
         Option<std::collections::HashMap<String, RemoteTranscriptContinuity>>,
+    /// Non-secret origin of this account-scoped transcript watermark index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_transcript_origin: Option<RemoteTranscriptOrigin>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4486,7 +4489,11 @@ mod tests {
             remote_transcript_continuity: Some(std::collections::HashMap::from([(
                 "remote-1".to_string(),
                 RemoteTranscriptContinuity {
+                    owner: None,
                     last_seq: 42,
+                    usage_cursors: Default::default(),
+                    usage_scope: Default::default(),
+                    usage_pending: Default::default(),
                     usage_rows: vec![RemoteTranscriptUsageRow {
                         provider: "anthropic".to_string(),
                         model: "claude-sonnet-5-5".to_string(),
@@ -4512,6 +4519,9 @@ mod tests {
         assert_eq!(entry.usage_rows.len(), 1);
         assert_eq!(entry.usage_rows[0].provider, "anthropic");
         assert_eq!(entry.usage_rows[0].input_tokens, 300);
+        assert_eq!(entry.usage_scope, super::RemoteUsageScope::Fresh);
+        let legacy: RemoteTranscriptContinuity = serde_json::from_str(r#"{"lastSeq":42}"#).unwrap();
+        assert_eq!(legacy.usage_scope, super::RemoteUsageScope::Unattributed);
 
         // 空水位不序列化；旧 state.json（无该键）反序列化回落 None。
         let empty = StateConfig::default();
@@ -4675,11 +4685,54 @@ pub struct RemoteCompletedTask {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteTranscriptContinuity {
+    /// Claim-time local identity, independent of the separately published completed row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RemoteTranscriptOwner>,
     /// 该任务已分配的最后一个 seq（追问 run 从 `last_seq + 1` 继续；服务端允许空洞、不允许重叠）。
     pub last_seq: u64,
     /// 终态排空时已上报的累计用量行（追问 run 的用量种子）。空 = 该任务无用量记录。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_rows: Vec<RemoteTranscriptUsageRow>,
+    /// Byte/sequence checkpoints for this local run. Its remote task's totals can
+    /// also contain prior runs; their locators must not be imported into this run.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub usage_cursors: std::collections::HashMap<String, crate::acp::usage::AcpUsageJournalCursor>,
+    /// Whether an unknown journal can be read from its beginning. On older
+    /// snapshots a missing ownership policy is not proof of a fresh run.
+    #[serde(default = "RemoteUsageScope::unknown")]
+    pub usage_scope: RemoteUsageScope,
+    /// Admitted boundaries not consumed before close, relative to the proven owner's run.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub usage_pending: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteUsageScope {
+    #[default]
+    Fresh,
+    Reused,
+    Unattributed,
+}
+impl RemoteUsageScope {
+    fn unknown() -> Self {
+        Self::Unattributed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTranscriptOrigin {
+    pub server: String,
+    pub account: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTranscriptOwner {
+    pub project_id: String,
+    pub task_id: String,
+    pub run_id: String,
 }
 
 /// 续报水位中的用量行（transcript `UsageRow` 的持久化形状：`cost_usd_ticks` 恒 0 无需保存）。

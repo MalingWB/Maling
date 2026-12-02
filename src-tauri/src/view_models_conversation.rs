@@ -5080,13 +5080,19 @@ pub fn create_conversation_run_vm(
     app: &App,
     input: &ConversationCreateInputVm,
 ) -> anyhow::Result<ConversationCreateResultVm> {
-    let created = app.create_conversation_run(
-        &conversation_create_command(input)?,
-        gold_band::app::ConversationRunLaunch::Background,
-    )?;
-    let task_id = created.task_id;
-    let task_uuid = created.task_uuid;
-    let run = created.run;
+    create_conversation_run_vm_with_launch(app, input, |task_id, run| {
+        app.launch_prepared_run_background(task_id, run.accept())
+    })
+}
+
+pub(crate) fn create_conversation_run_vm_with_launch(
+    app: &App,
+    input: &ConversationCreateInputVm,
+    launch: impl FnOnce(&str, gold_band::app::PreparedRun) -> anyhow::Result<RunState>,
+) -> anyhow::Result<ConversationCreateResultVm> {
+    let (task, run) = app.prepare_conversation_run(&conversation_create_command(input)?)?;
+    let run = launch(task.task_id(), run)?;
+    let (task_id, task_uuid, _) = task.accept();
     if let Some(run_mode) = conversation_run_mode_from_label(&input.run_mode) {
         emit_conversation_run_started(app, &input.project_id, &task_id, &run.id, run_mode);
     }

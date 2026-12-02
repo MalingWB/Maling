@@ -10,26 +10,27 @@
 //! - [`projector`]: `AcpUiEvent` → 消息 的纯投影（文本快照差量、工具 use/result 配对、
 //!   用户消息回声过滤与初始输入去重）
 //! - [`tool_input`]: 工具输入归一化（multica 三种约定形状 + Codex `apply_patch` 解析）
-//! - [`reporter`]: 注册表、500ms 批 flush、seq 分配、终态排空、用量累计
+//! - [`reporter`]: 500ms 批 flush、seq 分配、终态排空、用量累计
 //!
 //! 设计约束（见《Multica接入方案》执行记录章节）：
-//! - 只在 multica 远程任务执行期间上报；本地会话零开销（一次注册表查找即返回）。
+//! - 只上报已领取或归属可证的追问，普通本地事件只查有界内存索引。
 //! - 观测点在 live emitter 的 IPC 压缩之前，因此工具输入/输出取得到完整 `raw`。
 //! - 失败即丢、不重试；seq 作用域 = 服务端 task_id，claim 的新 task 从 1 开始。
-//! - 同一任务终态后的追问 run 接续上一 run 的 seq 水位与用量累计（M5-de）：内存快路径
-//!   （registry）+ `StateConfig.remote_transcript_continuity` 跨重启恢复；追问 reporter 由
-//!   observe 首查未命中时懒挂载。
+//! - 追问复用同一 run/attempt；启动时先从已读 state 装入归属可证的续报水位，
+//!   首条匹配的事件挂载 reporter。不为普通本地事件扫描文件或缓存未确定的归属。
 //! - 终态（完成/失败/取消）先上报 error 行，再排空，最后才写 multica 终态。
 //! - 初始输入在 reporter 构造期占住 outbox 最前部（→ seq=1）；中途插话走同一观测点、
 //!   同一批队列，与 agent 事件混批、同频率 flush——没有独立的用户输入通道。
 
 pub(crate) mod model;
 mod projector;
+mod registry;
 mod reporter;
 mod tool_input;
 
 pub(crate) use model::{DRAIN_TIMEOUT, TranscriptMessage, UsageRow};
-pub use reporter::TranscriptRegistry;
+pub use registry::TranscriptRegistry;
 pub(crate) use reporter::{
-    accumulate_usage, finish_followup_run, finish_run, observe, report_error, start_run,
+    StartupTranscripts, UsageClaim, accumulate_usage, admit_run, finish_run, launch_with_admission,
+    native_prompt_started, observe, report_error, resume_usage_boundary, safe_component,
 };

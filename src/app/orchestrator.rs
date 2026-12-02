@@ -5437,6 +5437,7 @@ fn emit_node_completed_lifecycle_event(
         .to_string();
     let snapshot = completed_node_snapshot(round, node, Some(attempt_dir.clone()));
     app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+        project_id: app.paths.project_id.clone(),
         task_id: task_id.to_string(),
         task_uuid: run.task_uuid.clone(),
         run_id: run.id.clone(),
@@ -7015,8 +7016,10 @@ fn dynamic_output_contract_for_node(
         .map(|emission_mode| dynamic_output_contract(ctx, graph, node, emission_mode))
 }
 
+pub(super) const DYNAMIC_NODE_ATTEMPT_ID: &str = "attempt-001";
+
 pub(crate) fn dynamic_attempt_id(_node: &DynamicNodeState) -> String {
-    "attempt-001".to_string()
+    DYNAMIC_NODE_ATTEMPT_ID.to_owned()
 }
 
 fn dynamic_proposal_file_path(ctx: &DynamicExecutionContext<'_>, proposal_id: &str) -> Utf8PathBuf {
@@ -9886,6 +9889,7 @@ fn emit_dynamic_worker_completed(
     };
 
     app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+        project_id: app.paths.project_id.clone(),
         task_id: ctx.task_id.to_string(),
         task_uuid: ctx.task_uuid.map(|s| s.to_string()),
         run_id: ctx.run_id.to_string(),
@@ -10261,7 +10265,7 @@ fn execute_dynamic_worker(
         let live_update = ctx.app.acp_live_update_for(live_update_context.clone());
         let session_update = ctx.app.acp_session_update_for(live_update_context.clone());
         let prompt_accepted = ctx.app.acp_prompt_accepted_for(live_update_context);
-        let runtime_prompt_accepted = |prompt_id: &str| {
+        let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
             transition_dynamic_leaf_runtime_phase(
                 ctx,
                 &node.id,
@@ -10270,7 +10274,7 @@ fn execute_dynamic_worker(
                 RuntimeExecutionPhase::RunningNode,
             )?;
             if let Some(callback) = prompt_accepted.as_ref() {
-                callback(prompt_id)?;
+                callback(prompt_id, native_operation_seq)?;
             }
             Ok(())
         };
@@ -10947,7 +10951,7 @@ fn execute_dynamic_agent_stage(
         .runtime_execution_id
         .clone()
         .ok_or_else(|| anyhow!("dynamic node `{}` has no active execution", node.id))?;
-    let runtime_prompt_accepted = |prompt_id: &str| {
+    let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
         transition_dynamic_leaf_runtime_phase(
             ctx,
             &node.id,
@@ -10956,7 +10960,7 @@ fn execute_dynamic_agent_stage(
             RuntimeExecutionPhase::RunningNode,
         )?;
         if let Some(callback) = prompt_accepted.as_ref() {
-            callback(prompt_id)?;
+            callback(prompt_id, native_operation_seq)?;
         }
         Ok(())
     };
@@ -17942,7 +17946,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(prompt_accepted) = prompt_accepted {
-                prompt_accepted("dispatch-plan-prompt")?;
+                prompt_accepted("dispatch-plan-prompt", None)?;
             }
             self.run_worker(req)
         }
@@ -19897,7 +19901,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(callback) = prompt_accepted {
-                callback("successor-panic-test")?;
+                callback("successor-panic-test", None)?;
             }
             self.run_worker(req)
         }
@@ -19955,7 +19959,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(callback) = prompt_accepted {
-                callback("retry-admission-test")?;
+                callback("retry-admission-test", None)?;
             }
             self.run_worker(req)
         }

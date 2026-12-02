@@ -296,7 +296,9 @@ fn run() -> anyhow::Result<()> {
     if gold_band::memory::mcp::requested() {
         return tokio::runtime::Runtime::new()?.block_on(gold_band::memory::mcp::run());
     }
-    let context = DesktopContext::from_current_dir()?;
+    let (context, startup_state) = DesktopContext::from_current_dir()?;
+    let transcripts = multica::transcript::StartupTranscripts::new(&context.config, &startup_state);
+    drop(startup_state);
     let wallpaper_runtime = wallpaper::WallpaperProtocolRuntime::new(
         GoldBandPaths::new(context.repo_root.clone()).user_gold_band_dir(),
     );
@@ -416,7 +418,9 @@ fn run() -> anyhow::Result<()> {
                 });
             },
         )
-        .setup(|app| {
+        .setup(move |app| {
+            // Install proven owners before any ACP emitter or lifecycle subscriber is registered.
+            transcripts.install(app.handle(), 0);
             app.manage(onboarding::SetupController::default());
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {

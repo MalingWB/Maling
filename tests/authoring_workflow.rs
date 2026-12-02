@@ -79,7 +79,7 @@ impl ProviderAdapter for SuccessProvider {
         prompt_accepted: Option<gold_band::provider::AcpPromptAccepted<'_>>,
     ) -> anyhow::Result<ProviderRunResult> {
         if let Some(callback) = prompt_accepted {
-            callback(req.resume_prompt_id.as_deref().unwrap_or("test-prompt"))?;
+            callback(req.resume_prompt_id.as_deref().unwrap_or("test-prompt"), None)?;
         }
         self.run_worker(req)
     }

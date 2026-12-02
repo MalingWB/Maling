@@ -94,6 +94,8 @@ pub struct UpstreamPullPendingRow {
 /// 同形，bridge 据此反向归属：本地 lifecycle 事件 → remote task）。
 #[derive(Debug, Clone)]
 pub struct ActiveRemoteRun {
+    /// Launch admission for out-of-band cancellation/settlement, never persisted.
+    pub transcript_delivery: gold_band::app::observability::TranscriptDelivery,
     /// 该任务所属 multica workspace（complete/fail 路径不需，但失败回显/重跑需）。
     pub workspace_id: String,
     /// 该任务执行时选定的本地工作区 project_id（绑定模型下沉到任务级：工作区不再绑本地
@@ -322,12 +324,17 @@ impl MulticaRuntimeState {
     /// 返回 `(remote_task_id, run 克隆)`（锁内 clone 以便释放锁后再做 async HTTP）。
     pub fn find_active_run_by_local(
         &self,
+        project_id: &str,
         local_task_id: &str,
         local_run_id: &str,
     ) -> Option<(String, ActiveRemoteRun)> {
         self.active_runs
             .iter()
-            .find(|(_, r)| r.local_task_id == local_task_id && r.local_run_id == local_run_id)
+            .find(|(_, r)| {
+                r.local_project_id == project_id
+                    && r.local_task_id == local_task_id
+                    && r.local_run_id == local_run_id
+            })
             .map(|(rid, r)| (rid.clone(), r.clone()))
     }
 
@@ -507,6 +514,7 @@ mod tests {
 
     fn sample_run(local: &str) -> ActiveRemoteRun {
         ActiveRemoteRun {
+            transcript_delivery: Default::default(),
             workspace_id: "ws-1".into(),
             local_project_id: format!("proj-{local}"),
             local_task_id: format!("task-{local}"),
@@ -605,16 +613,25 @@ mod tests {
         let mut state = MulticaRuntimeState::default();
         state.register_active_run("remote-9", sample_run("9"));
         // 命中：local_task_id + local_run_id 双键匹配。
-        let found = state.find_active_run_by_local("task-9", "run-9");
+        assert!(
+            state
+                .find_active_run_by_local("proj-other", "task-9", "run-9")
+                .is_none()
+        );
+        let found = state.find_active_run_by_local("proj-9", "task-9", "run-9");
         assert_eq!(found.as_ref().map(|(r, _)| r.as_str()), Some("remote-9"));
         // 串台防护：仅 task_id 匹配但 run_id 不同 → 不命中（多 workspace/多 run 不串台）。
         assert!(
             state
-                .find_active_run_by_local("task-9", "run-other")
+                .find_active_run_by_local("proj-9", "task-9", "run-other")
                 .is_none()
         );
         // 完全不命中。
-        assert!(state.find_active_run_by_local("task-x", "run-x").is_none());
+        assert!(
+            state
+                .find_active_run_by_local("proj-9", "task-x", "run-x")
+                .is_none()
+        );
     }
 
     #[test]
@@ -943,5 +960,4 @@ mod tests {
         slot.cancel_current();
         assert!(fresh.is_cancelled());
     }
-
 }

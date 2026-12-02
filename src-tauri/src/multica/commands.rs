@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use camino::Utf8PathBuf;
 use gold_band::app::{App, is_run_continuable};
+use gold_band::app::observability::TranscriptDelivery;
 use gold_band::config::RemoteTaskConversation;
 use gold_band::domain::{PauseReason, RunStatus};
 use gold_band::frontmatter::parse_optional_frontmatter_document;
@@ -29,21 +30,20 @@ use crate::multica::config::{MulticaSettingsVm, get_pat, multica_base_url, multi
 use crate::multica::error::MulticaError;
 use crate::multica::local_skills::{assemble_pulled_skill_md, multica_skill_dir_name};
 use crate::multica::skill_pull::{
-    MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillPullCancel, SkillPullBusy, SkillPullEvent,
+    MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillPullCancel, SkillPullBusy,
+    SkillPullEvent,
 };
-use crate::multica::state::{
-    ActiveRemoteRun, SharedMulticaState, UpstreamPullDecision,
-};
+use crate::multica::state::{ActiveRemoteRun, SharedMulticaState, UpstreamPullDecision};
 use crate::multica::vm::{
-    AttachmentFailure, MulticaSkillDetailVm,
-    MulticaSkillListItemVm, MulticaUpstreamPullPendingVm,
+    AttachmentFailure, MulticaSkillDetailVm, MulticaSkillListItemVm, MulticaUpstreamPullPendingVm,
     RemoteIssueBoardVm, RemoteTaskVm, remote_task_hidden_section,
 };
 use crate::remote::remote_task_source;
 use crate::state::DesktopState;
 use crate::view_models_conversation::{
     ConversationCreateInputVm, ConversationCreateResultVm, conversation_run_vm,
-    conversation_task_row_vm, create_conversation_run_vm, validate_conversation_create_vm,
+    conversation_task_row_vm, create_conversation_run_vm_with_launch,
+    validate_conversation_create_vm,
 };
 
 /// multica resume 判定前等待启动恢复管线的超时（P2）：正常管线为秒级；超时按 best-effort 继续
@@ -341,7 +341,7 @@ fn classify_resume(
     home_app: &App,
     remote_task_id: &str,
     parent_task_id: Option<&str>,
-) -> ResumeDecision {
+) -> (ResumeDecision, bool, Option<String>) {
     let map = home_app
         .load_state()
         .ok()
@@ -369,7 +369,7 @@ fn classify_resume(
         .as_ref()
         .and_then(|c| c.session_id.as_deref())
         .is_some_and(|s| !s.trim().is_empty());
-    let run = conv.as_ref().and_then(|conv| {
+    let validated = conv.as_ref().and_then(|conv| {
         let work_dir = conv.work_dir.as_deref()?.trim();
         if work_dir.is_empty() {
             return None;
@@ -379,9 +379,11 @@ fn classify_resume(
         workspace_app
             .run_status(&conv.local_task_id, &conv.local_run_id)
             .ok()
+            .map(|run| (workspace_app.paths.project_id, run))
     });
-    let continuable = run.as_ref().is_some_and(is_run_continuable);
-    let decision = classify_resume_from(conv.as_ref(), run.as_ref());
+    let run = validated.as_ref().map(|(_, run)| run);
+    let continuable = run.is_some_and(is_run_continuable);
+    let decision = classify_resume_from(conv.as_ref(), run);
     info!(
         task = remote_task_id,
         parent = parent_task_id,
@@ -392,7 +394,58 @@ fn classify_resume(
         decision = ?decision,
         "multica classify_resume decision"
     );
-    decision
+    (
+        decision,
+        resolved_via == "parent",
+        validated.map(|(project, _)| project),
+    )
+}
+
+pub(crate) fn claim_producer(app: &App, admitted: bool) -> App {
+    let producer = app.clone_for_background();
+    if admitted {
+        producer
+    } else {
+        producer.with_lifecycle_bus(app.lifecycle_bus.local_only_producer())
+    }
+}
+
+/// Bind callbacks after admission: their background clones must inherit the producer policy.
+fn remote_producer_callbacks(app: App, handle: &AppHandle) -> App {
+    let project = Some(app.paths.project_id.clone());
+    let live = acp_live_update_emitter_for_app(&app, handle.clone(), project.clone());
+    let accepted = crate::commands::remote_usage_lifecycle_callback(
+        handle.clone(),
+        app.paths.clone(),
+        app.lifecycle_bus.transcript_delivery(),
+    );
+    let session = acp_session_update_emitter(handle.clone(), app.clone_for_background(), project);
+    app.with_acp_live_update(live)
+        .with_prompt_turn_lifecycle(accepted)
+        .with_acp_session_update(session)
+}
+
+/// The validation root, selected project and actual producer must all name one project.
+/// Never read an initial requirement or journal solely because task/run labels match.
+pub(crate) fn resume_transcript_source<'a>(
+    checkpoint: Option<&str>,
+    selected: &str,
+    producer: &'a gold_band::storage::GoldBandPaths,
+    task: &str,
+    run: &str,
+) -> Option<(&'a str, Option<String>)> {
+    if checkpoint != Some(selected)
+        || producer.project_id != selected
+        || ![selected, task, run]
+            .into_iter()
+            .all(crate::multica::transcript::safe_component)
+    {
+        return None;
+    }
+    Some((
+        &producer.project_id,
+        std::fs::read_to_string(producer.requirement_file(task)).ok(),
+    ))
 }
 
 /// 纯逻辑（可单测）：把续跑索引从父任务迁移到子任务（断点续跑方案 §3.3，返回新 map 不原地改）。
@@ -769,7 +822,11 @@ pub async fn start_remote_conversation_run(
     remote_task_id: String,
     workspace_id: String,
 ) -> CommandResult<ConversationCreateResultVm> {
-    let context = state.context().map_err(command_error)?;
+    let (session, context) = {
+        let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+        let binding = sync.binding().map_err(|e| command_error(e.into()))?;
+        (*binding, state.context().map_err(command_error)?)
+    };
     if !multica_settings(&context.config).connected {
         return Err(command_error(MulticaError::NotConfigured.into()));
     }
@@ -822,22 +879,7 @@ pub async fn start_remote_conversation_run(
     // 区段现含「完成输出协议 + 附件软失败清单」两块，后者依赖下方附件中转下载结果；续跑不发首条
     // prompt、不消费该字段。DPMS 溯源块、上游交付说明块与需求正文都在可见预填侧
     // （`get_remote_task_requirement` → `detail_prefill`），不重复进区段。
-    // 先算 emitter（借 workspace_app）再 move——避免在 with_acp_live_update 表达式内同时借与 move。
-    let live_update = acp_live_update_emitter_for_app(
-        &workspace_app,
-        app_handle.clone(),
-        Some(resolved_project_id.clone()),
-    );
-    let app = workspace_app
-        .with_acp_live_update(live_update)
-        .with_acp_session_update(acp_session_update_emitter(
-            app_handle.clone(),
-            state
-                .app()
-                .map_err(command_error)?
-                .with_repo_root(Utf8PathBuf::from(&workspace_path), context.config.clone()),
-            Some(resolved_project_id.clone()),
-        ));
+    let app = workspace_app;
 
     // ④ 复用本地链路校验（与本地「+」同一校验：模型/agent 可用性等）。
     let validation = validate_conversation_create_vm(&app, &input).map_err(command_error)?;
@@ -876,10 +918,14 @@ pub async fn start_remote_conversation_run(
             "multica resume: startup recovery gate not open (proceed best-effort)"
         );
     }
-    if let ResumeDecision::Resume {
-        local_task_id,
-        local_run_id,
-    } = classify_resume(&context.app(), &remote_task_id, parent_task_id.as_deref())
+    if let (
+        ResumeDecision::Resume {
+            local_task_id,
+            local_run_id,
+        },
+        from_parent,
+        checkpoint_project,
+    ) = classify_resume(&context.app(), &remote_task_id, parent_task_id.as_deref())
     {
         let prior_task_id = local_task_id;
         let prior_run_id = local_run_id;
@@ -900,62 +946,97 @@ pub async fn start_remote_conversation_run(
         // M5-da：初始输入 = 被续任务的需求原话（requirement 文件，创建时逐字写入）。
         // resume 产生新 task_id（transcript 从 1 开始），把驱动续跑的原需求作为 seq=1 上报。
         // 读文件失败（旧版本任务/文件缺失）→ None：无初始行，不影响后续上报。
-        let resume_initial_input = std::fs::read_to_string(
-            context
-                .app()
-                .paths
-                .requirement_file(&prior_task_id)
-                .as_std_path(),
-        )
-        .ok();
+        let transcript_app = app_handle.clone();
         // clone_for_background 保留全部字段（含 ACP emitter）→ 续跑事件仍流向前端；原 `app` 留给 Fresh 兜底。
         let resume_app = app.clone_for_background();
-        let join = tauri::async_runtime::spawn_blocking(
-            move || -> anyhow::Result<ConversationCreateResultVm> {
-                // 纯续跑：prompt=None，接着被中断的编排往下跑（不新增一轮用户消息、不换模型/模式）。
-                resume_app.run_continue_background(&prior_task_id, &prior_run_id, None, None)?;
-                // 续跑成功 → 迁移续跑索引到子任务（断点续跑方案 §3.3）：子任务 T' 续的是父 T 的本地
-                // run/session，索引原挂 T 名下；迁到 T' 后后续再次重试（T'→T''）仍能链式反查。
-                if let Some(parent) = resume_parent_task_id.as_deref() {
-                    if parent != resume_remote_task_id.as_str() {
-                        migrate_resume_index(
-                            &resume_home_app,
-                            &resume_remote_task_id,
-                            parent,
-                            &prior_task_id,
-                            &prior_run_id,
-                        );
-                    }
-                }
-                // 从既有 run 还原 VM（导航到既有会话，非新建）+ 任务的 canonical 行投影，
-                // 对齐 create_conversation_run_vm 的 {task, run} 返回契约。
-                let run = conversation_run_vm(
-                    &resume_app,
-                    &resume_project_id,
+        let join = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<_> {
+            // 纯续跑：prompt=None，接着被中断的编排往下跑（不新增一轮用户消息、不换模型/模式）。
+            let admission = resume_transcript_source(
+                checkpoint_project.as_deref(),
+                &resume_project_id,
+                &resume_app.paths,
+                &prior_task_id,
+                &prior_run_id,
+            )
+            .and_then(|(project, initial)| {
+                let scope = if from_parent {
+                    crate::multica::transcript::UsageClaim::Reused(
+                        crate::multica::transcript::resume_usage_boundary(
+                            &resume_app.paths.run_dir(&prior_task_id, &prior_run_id),
+                            resume_app.resume_usage_attempt_dirs(&prior_task_id, &prior_run_id),
+                        ),
+                    )
+                } else if resume_parent_task_id
+                    .as_deref()
+                    .is_some_and(|p| p != resume_remote_task_id)
+                {
+                    crate::multica::transcript::UsageClaim::Reused(None)
+                } else {
+                    crate::multica::transcript::UsageClaim::Fresh
+                };
+                crate::multica::transcript::admit_run(
+                    &transcript_app,
+                    session,
+                    project,
+                    &resume_remote_task_id,
                     &prior_task_id,
                     &prior_run_id,
-                    None,
-                )?;
-                let task = conversation_task_row_vm(
-                    &resume_app,
-                    &resume_project_id,
-                    &prior_task_id,
-                    false,
-                    None,
-                )?;
-                Ok(ConversationCreateResultVm { task, run })
-            },
-        )
+                    initial.as_deref(),
+                    scope,
+                )
+            });
+            let resume_app = remote_producer_callbacks(
+                claim_producer(&resume_app, admission.is_some()),
+                &transcript_app,
+            );
+            crate::multica::transcript::launch_with_admission(admission, || {
+                resume_app.run_continue_background(&prior_task_id, &prior_run_id, None, None)
+            })?;
+            // 续跑成功 → 迁移续跑索引到子任务（断点续跑方案 §3.3）：子任务 T' 续的是父 T 的本地
+            // run/session，索引原挂 T 名下；迁到 T' 后后续再次重试（T'→T''）仍能链式反查。
+            if let Some(parent) = resume_parent_task_id.as_deref() {
+                if parent != resume_remote_task_id.as_str() {
+                    migrate_resume_index(
+                        &resume_home_app,
+                        &resume_remote_task_id,
+                        parent,
+                        &prior_task_id,
+                        &prior_run_id,
+                    );
+                }
+            }
+            // 从既有 run 还原 VM（导航到既有会话，非新建）+ 任务的 canonical 行投影，
+            // 对齐 create_conversation_run_vm 的 {task, run} 返回契约。
+            let run = conversation_run_vm(
+                &resume_app,
+                &resume_project_id,
+                &prior_task_id,
+                &prior_run_id,
+                None,
+            )?;
+            let task = conversation_task_row_vm(
+                &resume_app,
+                &resume_project_id,
+                &prior_task_id,
+                false,
+                None,
+            )?;
+            Ok((
+                ConversationCreateResultVm { task, run },
+                resume_app.lifecycle_bus.transcript_delivery(),
+            ))
+        })
         .await
         .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
 
         match join {
-            Ok(vm) => {
+            Ok((vm, transcript_delivery)) => {
                 // 登记 active_run（既有 local ids，先于 NodeCompleted/RunCompleted 归属反查）。
                 if let Ok(mut guard) = shared.lock() {
                     guard.register_active_run(
                         &remote_task_id,
                         ActiveRemoteRun {
+                            transcript_delivery,
                             workspace_id: workspace_id.clone(),
                             local_project_id: resolved_project_id.clone(),
                             local_task_id: register_task_id.clone(),
@@ -978,15 +1059,6 @@ pub async fn start_remote_conversation_run(
                         },
                     );
                 }
-                // 执行记录上报：run 已在执行，这里起开始观测（seq 从 1 开始，作用域 = 本次 task_id）。
-                // 初始输入 = 被续任务的需求原话，作为 seq=1 第一条 user 消息（M5-da）。
-                crate::multica::transcript::start_run(
-                    &app_handle,
-                    &remote_task_id,
-                    &register_task_id,
-                    &register_run_id,
-                    resume_initial_input.as_deref(),
-                );
                 // M5-cn 可观测性：claim 快照即定版的 DPMS 回写条件落日志——「为何没回写」
                 // 无需再靠日志往返反推（内网实例：dpms_required=false 导致回写休眠）。
                 info!(
@@ -1016,7 +1088,9 @@ pub async fn start_remote_conversation_run(
                     // multica 硬要求 usage 在 complete/fail 之前送达（失败/取消任务也要有账），
                     // 与 complete/fail/取消路径的「执行记录完整 → 任务终态」顺序一致。
                     crate::multica::transcript::finish_run(
+                        transcript_delivery,
                         &app_handle,
+                        &resolved_project_id,
                         &register_task_id,
                         &register_run_id,
                         crate::multica::transcript::DRAIN_TIMEOUT,
@@ -1122,14 +1196,33 @@ pub async fn start_remote_conversation_run(
 
     // ⑤ 复用 create_conversation_run_vm（建工作流 + 建任务 + 写 conversation.json + 启动 run）+ 叠加簿记。
     let result = tauri::async_runtime::spawn_blocking(
-        move || -> anyhow::Result<ConversationCreateResultVm> {
-            let created = create_conversation_run_vm(&app, &input)?;
+        move || -> anyhow::Result<_> {
+            let mut transcript_delivery = TranscriptDelivery::LocalOnly;
+            let created =
+                create_conversation_run_vm_with_launch(&app, &input, |task_id, prepared| {
+                    let admission = crate::multica::transcript::admit_run(
+                        &transcript_app,
+                        session,
+                        &local_project,
+                        &remote,
+                        task_id,
+                        &prepared.run().id,
+                        Some(&input.content),
+                        crate::multica::transcript::UsageClaim::Fresh,
+                    );
+                    let producer = remote_producer_callbacks(claim_producer(&app, admission.is_some()), &transcript_app);
+                    transcript_delivery = producer.lifecycle_bus.transcript_delivery();
+                    crate::multica::transcript::launch_with_admission(admission, || {
+                        producer.launch_prepared_run_background(task_id, prepared.accept())
+                    })
+                })?;
             let run = &created.run;
             // 登记 active_run（真实 run.id，先于 NodeCompleted/RunCompleted 归属反查）。
             if let Ok(mut guard) = shared_clone.lock() {
                 guard.register_active_run(
                     &remote,
                     ActiveRemoteRun {
+                        transcript_delivery,
                         workspace_id: ws_id,
                         local_project_id: local_project.clone(),
                         local_task_id: run.task_id.clone(),
@@ -1149,16 +1242,6 @@ pub async fn start_remote_conversation_run(
                 );
                 // 建成 run + 登记 active_run（claim-at-send 无 lease 需释放）。
             }
-            // 执行记录上报：run 已启动，立即开始观测（seq 从 1 开始，作用域 = 本次 task_id）。
-            // 初始输入 = composer 提交的需求原话（input.content，非组装后 prompt），作为
-            // seq=1 第一条 user 消息（M5-da）。
-            crate::multica::transcript::start_run(
-                &transcript_app,
-                &remote,
-                &run.task_id,
-                &run.run_id,
-                Some(input.content.as_str()),
-            );
             // M5-cn 可观测性：同续跑路径——claim 快照的 DPMS 回写条件落日志。
             info!(
                 task = %remote,
@@ -1191,7 +1274,7 @@ pub async fn start_remote_conversation_run(
                 state.remote_task_conversations = Some(conversations);
                 (true, ())
             })?;
-            Ok(created)
+            Ok((created, transcript_delivery))
         },
     )
     .await
@@ -1211,7 +1294,7 @@ pub async fn start_remote_conversation_run(
     }
 
     match result {
-        Ok(created) => {
+        Ok((created, transcript_delivery)) => {
             // 本地 run 已登记 → 通知 server dispatched→running。
             // composer 流总是 fresh（与本地「+」一致；断点续跑由 server 重派 + bridge 兜底，不在此分支）。
             if let Err(start_err) = client.start_task(&remote_task_id, false).await {
@@ -1233,7 +1316,9 @@ pub async fn start_remote_conversation_run(
                 // multica 硬要求 usage 在 complete/fail 之前送达（失败/取消任务也要有账），
                 // 与 complete/fail/取消路径的「执行记录完整 → 任务终态」顺序一致。
                 crate::multica::transcript::finish_run(
+                    transcript_delivery,
                     &app_handle,
+                    &resolved_project_id,
                     &created.run.task_id,
                     &created.run.run_id,
                     crate::multica::transcript::DRAIN_TIMEOUT,
@@ -1294,8 +1379,13 @@ pub fn remove_remote_completed_task(
     let removed = context
         .app()
         .with_state(|state_cfg| {
-            let removed =
-                crate::multica::bridge::remove_completed_task_entry(state_cfg, &remote_task_id);
+            let removed = crate::multica::bridge::remove_completed_task_entry(
+                state_cfg,
+                &remote_task_id,
+                app_handle
+                    .try_state::<crate::multica::transcript::TranscriptRegistry>()
+                    .as_deref(),
+            );
             (removed, removed)
         })
         .map_err(command_error)?;
@@ -1438,7 +1528,13 @@ pub async fn rerun_remote_task(
     // 先落盘后广播（状态规则 §5）：源终态历史行真删除；with_state 原子 RMW，未删到（本就不在
     // 历史，如他端执行的任务）不落盘。删除失败仅降级为 warn——不把已成事实的 rerun 报成失败。
     let retired = match context.app().with_state(|state_cfg| {
-        let removed = crate::multica::bridge::remove_completed_task_entry(state_cfg, &task_id);
+        let removed = crate::multica::bridge::remove_completed_task_entry(
+            state_cfg,
+            &task_id,
+            app_handle
+                .try_state::<crate::multica::transcript::TranscriptRegistry>()
+                .as_deref(),
+        );
         (removed, removed)
     }) {
         Ok(removed) => removed,
@@ -1982,6 +2078,58 @@ fn disambiguate_attachment_filename(name: &str, used: &mut HashSet<String>) -> S
 mod tests {
     use super::*;
     use crate::multica::client::IssueAttachment;
+
+    #[test]
+    fn resume_initial_text_requires_the_producing_checkpoint_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(temp.path()).unwrap();
+        let paths = |name: &str| {
+            let mut paths = gold_band::storage::GoldBandPaths::new(root.join(name));
+            paths.runtime_root = root.join(name).join("runtime");
+            let file = paths.requirement_file("same-task");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, name).unwrap();
+            paths
+        };
+        let home = paths("home");
+        let checkpoint = paths("checkpoint");
+        let selected = paths("selected");
+        for producer in [&home, &selected] {
+            assert!(
+                resume_transcript_source(
+                    Some(&checkpoint.project_id),
+                    &producer.project_id,
+                    producer,
+                    "same-task",
+                    "run"
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(
+            resume_transcript_source(
+                Some(&checkpoint.project_id),
+                &checkpoint.project_id,
+                &checkpoint,
+                "same-task",
+                "run"
+            )
+            .unwrap()
+            .1
+            .as_deref(),
+            Some("checkpoint")
+        );
+        assert!(
+            resume_transcript_source(
+                Some(&checkpoint.project_id),
+                &checkpoint.project_id,
+                &checkpoint,
+                "../same-task",
+                "run"
+            )
+            .is_none()
+        );
+    }
 
     // ---- 改动三：断点续跑判定（classify_resume_from 纯逻辑固化）----
     use gold_band::domain::{PauseReason, RunStatus};
@@ -2693,7 +2841,10 @@ mod tests {
         // 有效 frontmatter（含至少一个字段）→ 剥离后返回正文（仅吃掉闭合围栏后的首个换行，
         // 作者写的空行保留；Markdown 渲染会忽略前导空白，无需二次规整）。
         let with_fm = "---\nname: demo\n---\n\n# 正文标题\n\n正文段落。";
-        assert_eq!(remote_skill_preview_body(with_fm), "\n# 正文标题\n\n正文段落。");
+        assert_eq!(
+            remote_skill_preview_body(with_fm),
+            "\n# 正文标题\n\n正文段落。"
+        );
         // 开头的水平分割线（`---` 后直接空行/正文，零字段）不是 frontmatter → 原样返回。
         let hr = "---\n\n这是一段以水平分割线开头的正文。";
         assert_eq!(remote_skill_preview_body(hr), hr);

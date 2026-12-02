@@ -1215,6 +1215,7 @@ pub enum RuntimeLifecycleEvent {
     /// control decision; this event is for metrics/sidebar projection, not a
     /// selected-run refresh boundary.
     NodeCompleted {
+        project_id: String,
         // ── IDs (display + UUID) ──
         task_id: String,
         task_uuid: Option<String>,
@@ -1461,6 +1462,7 @@ pub struct AcpLiveEventContext {
 pub enum AcpPromptLifecycleEvent {
     Accepted {
         prompt_id: String,
+        native_operation_seq: Option<u64>,
     },
     Finished {
         prompt_id: Option<String>,
@@ -2062,12 +2064,13 @@ impl App {
     pub fn acp_prompt_accepted_for<'a>(
         &'a self,
         context: AcpLiveEventContext,
-    ) -> Option<impl Fn(&str) -> Result<()> + 'a> {
+    ) -> Option<impl Fn(&str, Option<u64>) -> Result<()> + 'a> {
         let prompt_turn_lifecycle = self.prompt_turn_lifecycle.as_ref()?.clone();
-        Some(move |prompt_id: &str| {
+        Some(move |prompt_id: &str, native_operation_seq| {
             prompt_turn_lifecycle(
                 context.clone(),
                 AcpPromptLifecycleEvent::Accepted {
+                    native_operation_seq,
                     prompt_id: prompt_id.to_string(),
                 },
             )
@@ -4643,8 +4646,12 @@ impl App {
             self.config.acp_session_title_refresh_enabled,
             self.config.acp_raw_max_size_bytes,
             self.config.acp_raw_target_size_bytes,
-            acp_client::AcpRuntimePolicy::from(&self.config)
-                .with_external_session_sync_enabled(config.external_session_sync_enabled),
+            acp_client::AcpRuntimePolicy {
+                local_only_transcript: self.lifecycle_bus.transcript_delivery()
+                    == observability::TranscriptDelivery::LocalOnly,
+                ..acp_client::AcpRuntimePolicy::from(&self.config)
+                    .with_external_session_sync_enabled(config.external_session_sync_enabled)
+            },
         )?))
     }
 
@@ -6388,6 +6395,47 @@ impl App {
         )
     }
 
+    /// Attempts that a continuation can reuse (including the last terminal-event
+    /// fallback). Resolve the current graph only; never enumerate historical runs.
+    pub fn resume_usage_attempt_dirs(&self, task: &str, run_id: &str) -> Result<Vec<Utf8PathBuf>> {
+        let run = self.run_status(task, run_id)?;
+        let loc = run
+            .current_execution_locator()
+            .context("missing current attempt locator")?;
+        let (r, n, a) = (&loc.round_id, &loc.node_id, &loc.attempt_id);
+        let mut dirs = vec![self.paths.attempt_dir(task, run_id, r, n, a)];
+        if let Some(last) = run.last_executed_node.and_then(|node| node.attempt_dir) {
+            dirs.push(last.into());
+        }
+        let owner: NodeState = read_json(&self.paths.node_file(task, run_id, r, n, a))?;
+        if owner.node_type == crate::domain::NodeType::AiDynamic {
+            // Accounting needs only graph membership. Do not migrate the graph,
+            // hydrate proposals/workspaces or open every leaf's node.json.
+            #[derive(serde::Deserialize)]
+            struct Member {
+                id: String,
+            }
+            #[derive(serde::Deserialize)]
+            struct Membership {
+                nodes: Vec<Member>,
+            }
+            let graph: Membership =
+                read_json(&self.paths.dynamic_graph_file(task, run_id, r, n, a))?;
+            dirs.extend(graph.nodes.iter().map(|leaf| {
+                self.paths.dynamic_node_attempt_dir(
+                    task,
+                    run_id,
+                    r,
+                    n,
+                    a,
+                    &leaf.id,
+                    orchestrator::DYNAMIC_NODE_ATTEMPT_ID,
+                )
+            }));
+        }
+        Ok(dirs)
+    }
+
     pub fn run_continue_background(
         &self,
         task_id: &str,
@@ -7661,6 +7709,41 @@ mod tests {
             assert_eq!(std::fs::read(&node_path).unwrap(), before_node);
             assert_eq!(admission.committed_revision(), None);
         }
+    }
+
+    #[test]
+    fn resume_usage_attempt_dirs_resolves_only_members_of_current_graph() {
+        let temp = tempdir().unwrap();
+        let app = dynamic_pause_test_app(&temp);
+        write_dynamic_pause_fixture(
+            &app,
+            vec![
+                dynamic_pause_node("leaf-a", DynamicNodeStatus::Running),
+                dynamic_pause_node("leaf-b", DynamicNodeStatus::Paused),
+            ],
+        );
+        let (t, r, round, node, a) = (
+            "task-001",
+            "run-001",
+            "round-001",
+            "ai-dynamic",
+            "attempt-001",
+        );
+        let unrelated = app
+            .paths
+            .dynamic_node_attempt_dir(t, r, round, node, a, "not-in-graph", a);
+        std::fs::create_dir_all(&unrelated).unwrap();
+        let dirs = app.resume_usage_attempt_dirs(t, r).unwrap();
+        assert!(dirs.contains(&app.paths.attempt_dir(t, r, round, node, a)));
+        for id in ["leaf-a", "leaf-b"] {
+            assert!(
+                dirs.contains(
+                    &app.paths
+                        .dynamic_node_attempt_dir(t, r, round, node, a, id, a)
+                )
+            );
+        }
+        assert!(!dirs.contains(&unrelated));
     }
 
     #[test]
@@ -9730,6 +9813,7 @@ mod tests {
         }));
         let execution_id = uuid::Uuid::new_v4().to_string();
         app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+        project_id: app.paths.project_id.clone(),
             task_id: "task-001".into(),
             task_uuid: Some(uuid::Uuid::new_v4().to_string()),
             run_id: "run-001".into(),
@@ -10280,7 +10364,7 @@ mod tests {
             outer_attempt_id: None,
         };
 
-        app.acp_prompt_accepted_for(context.clone()).unwrap()("turn-queued-001").unwrap();
+        app.acp_prompt_accepted_for(context.clone()).unwrap()("turn-queued-001", Some(11)).unwrap();
         app.notify_prompt_turn_finished(
             context,
             Some("turn-queued-001".to_string()),
@@ -10294,6 +10378,7 @@ mod tests {
         assert_eq!(
             calls[0].1,
             AcpPromptLifecycleEvent::Accepted {
+                native_operation_seq: Some(11),
                 prompt_id: "turn-queued-001".to_string(),
             }
         );

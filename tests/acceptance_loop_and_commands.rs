@@ -88,7 +88,7 @@ impl ProviderAdapter for LoopingProvider {
         prompt_accepted: Option<AcpPromptAccepted<'_>>,
     ) -> anyhow::Result<ProviderRunResult> {
         if let Some(callback) = prompt_accepted {
-            callback(req.resume_prompt_id.as_deref().unwrap_or("test-prompt"))?;
+            callback(req.resume_prompt_id.as_deref().unwrap_or("test-prompt"), None)?;
         }
         self.run_worker(req)
     }

@@ -2103,7 +2103,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gold_band::dsl::WorkflowDsl;
     use serde_json::json;
@@ -2919,7 +2919,7 @@ mod tests {
 
     /// 裸 TCP mock（`metrics/heartbeat.rs` 同款先例）：按序逐连接返回固定 (status, body)，
     /// `Connection: close` 强制每请求新连接；记录收到的请求原文（headers + body）供断言。
-    fn mock_http_responses(
+    pub(crate) fn mock_http_responses(
         responses: Vec<(u16, &'static str)>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
@@ -2991,7 +2991,7 @@ mod tests {
     }
 
     /// 测试用 client：`no_proxy` 防 Windows 系统代理劫持 127.0.0.1（metrics 测试同款处理）。
-    fn test_client(base_url: String) -> MulticaClient {
+    pub(crate) fn test_client(base_url: String) -> MulticaClient {
         let mut client = MulticaClient::new(base_url, Some("pat-test".into())).unwrap();
         client.http = Client::builder()
             .no_proxy()

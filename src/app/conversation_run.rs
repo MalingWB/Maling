@@ -379,14 +379,12 @@ impl App {
         Ok(prepared)
     }
 
-    /// Creates a conversation task, prepares its run in the requested work
-    /// location and launches it. The task is rolled back if the run cannot be
-    /// prepared.
-    pub fn create_conversation_run(
+    /// Prepare both durable identities without starting a writer. Dropping the guards
+    /// before acceptance rolls back their respective resources.
+    pub fn prepare_conversation_run(
         &self,
         command: &CreateConversationTaskCommand,
-        launch: ConversationRunLaunch,
-    ) -> Result<CreatedConversationRun> {
+    ) -> Result<(PreparedConversationTask, super::PreparedRun)> {
         let fork_point = if command.work_location == ConversationWorkLocation::Worktree {
             Some(
                 GitSourceControlService::default().resolve_branch_fork_point(
@@ -413,6 +411,16 @@ impl App {
             }
             (None, None) => self.prepare_run(&task_id, None)?,
         };
+        Ok((prepared_task, prepared_run))
+    }
+
+    pub fn create_conversation_run(
+        &self,
+        command: &CreateConversationTaskCommand,
+        launch: ConversationRunLaunch,
+    ) -> Result<CreatedConversationRun> {
+        let (prepared_task, prepared_run) = self.prepare_conversation_run(command)?;
+        let task_id = prepared_task.task_id().to_string();
         let accepted_run = prepared_run.accept();
         let (run, (task_id, task_uuid, title)) = match launch {
             ConversationRunLaunch::Background => {

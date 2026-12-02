@@ -330,10 +330,14 @@ impl AttemptLocator {
     }
 
     fn attempt_dir(&self, app: &gold_band::app::App) -> Utf8PathBuf {
+        self.attempt_dir_at(&app.paths)
+    }
+
+    fn attempt_dir_at(&self, paths: &gold_band::storage::GoldBandPaths) -> Utf8PathBuf {
         if let (Some(outer_node_id), Some(outer_attempt_id)) =
             (self.outer_node_id(), self.outer_attempt_id())
         {
-            app.paths.dynamic_node_attempt_dir(
+            paths.dynamic_node_attempt_dir(
                 &self.task_id,
                 &self.run_id,
                 &self.round_id,
@@ -343,7 +347,7 @@ impl AttemptLocator {
                 &self.attempt_id,
             )
         } else {
-            app.paths.attempt_dir(
+            paths.attempt_dir(
                 &self.task_id,
                 &self.run_id,
                 &self.round_id,
@@ -975,8 +979,10 @@ pub(crate) fn register_lifecycle_subscribers(app: &App, app_handle: &AppHandle) 
         "desktop.conversation-run-state",
         create_conversation_run_state_subscriber(app_handle.clone()),
     );
-    app.lifecycle_bus.subscribe_named(
+    app_handle.state::<crate::multica::transcript::TranscriptRegistry>().subscribe_boundaries(&app.lifecycle_bus);
+    app.lifecycle_bus.subscribe_named_scoped(
         "desktop.multica",
+        gold_band::app::observability::SubscriberMode::Async,
         crate::multica::bridge::create_multica_subscriber(app_handle.clone()),
     );
     app.lifecycle_bus.subscribe_named(
@@ -1667,6 +1673,60 @@ pub(crate) fn configure_conversation_runtime_callbacks(
     )
 }
 
+pub(crate) fn remote_usage_lifecycle_callback<R: tauri::Runtime>(
+    handle: AppHandle<R>,
+    paths: gold_band::storage::GoldBandPaths,
+    delivery: gold_band::app::observability::TranscriptDelivery,
+) -> Arc<
+    dyn Fn(gold_band::app::AcpLiveEventContext, AcpPromptLifecycleEvent) -> anyhow::Result<()>
+        + Send
+        + Sync,
+> {
+    Arc::new(move |context, event| {
+        if delivery == gold_band::app::observability::TranscriptDelivery::LocalOnly {
+            return Ok(());
+        }
+        observe_native_acceptance(&handle, &paths, &AttemptLocator::from(context), &event);
+        Ok(())
+    })
+}
+
+fn observe_native_acceptance<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
+    paths: &gold_band::storage::GoldBandPaths,
+    locator: &AttemptLocator,
+    event: &AcpPromptLifecycleEvent,
+) {
+    if let AcpPromptLifecycleEvent::Accepted {
+        native_operation_seq: Some(seq),
+        ..
+    } = event
+    {
+        crate::multica::transcript::native_prompt_started(
+            handle,
+            &paths.project_id,
+            &locator.task_id,
+            &locator.run_id,
+            || locator.attempt_dir_at(paths),
+            *seq,
+        );
+    }
+}
+
+impl From<gold_band::app::AcpLiveEventContext> for AttemptLocator {
+    fn from(context: gold_band::app::AcpLiveEventContext) -> Self {
+        Self::new(
+            context.task_id,
+            context.run_id,
+            context.round_id,
+            context.node_id,
+            context.attempt_id,
+            context.outer_node_id,
+            context.outer_attempt_id,
+        )
+    }
+}
+
 fn prompt_turn_lifecycle_callback(
     app_handle: AppHandle,
     app: App,
@@ -1678,15 +1738,8 @@ fn prompt_turn_lifecycle_callback(
 > {
     Arc::new(move |context, event| {
         let terminal = matches!(&event, AcpPromptLifecycleEvent::Finished { .. });
-        let locator = AttemptLocator::new(
-            context.task_id,
-            context.run_id,
-            context.round_id,
-            context.node_id,
-            context.attempt_id,
-            context.outer_node_id,
-            context.outer_attempt_id,
-        );
+        let locator = AttemptLocator::from(context);
+        observe_native_acceptance(&app_handle, &app.paths, &locator, &event);
         let result = process_prompt_turn_lifecycle(
             &app,
             locator.clone(),
@@ -1802,7 +1855,7 @@ fn process_prompt_turn_lifecycle(
     mut schedule_finished: impl FnMut(AttemptLocator, AcpTurnOutcome, Option<DeferredTurnCompletion>),
 ) -> anyhow::Result<()> {
     match event {
-        AcpPromptLifecycleEvent::Accepted { prompt_id } => {
+        AcpPromptLifecycleEvent::Accepted { prompt_id, .. } => {
             complete_accepted_prompt(&locator.attempt_dir(app), &prompt_id)?;
             if conversation_run_mode(app, &locator.task_id)
                 == Some(gold_band::config::ConversationRunMode::Direct)
@@ -5811,6 +5864,31 @@ pub async fn connect_multica(
     };
     connect_cancel.clear_if_same(cancel_id);
     let (pat, user, mut schedule) = login_result.map_err(|e| command_error(e.into()))?;
+    let registry = app_handle.state::<crate::multica::transcript::TranscriptRegistry>();
+    let next_session = login_session + 1;
+    let (mut context, completed, fence) = {
+        let _binding = sync.current_binding(login_session).map_err(|e| command_error(e.into()))?;
+        // Reserve transcript admission before releasing the old credentials. Producers can
+        // still see only login_session; the registry will only admit next_session.
+        let context = state.context().map_err(command_error)?;
+        let (fence, completed) = registry.begin_login(next_session);
+        (context, completed, fence)
+    };
+    let app = context.app();
+    let same_identity = context.config.desktop_multica_pat.is_some()
+        && matches!((context.config.desktop_multica_account.as_ref().and_then(|a| a.email.as_deref()), user.email.as_deref()),
+            (Some(old), Some(new)) if !old.trim().is_empty() && old == new);
+    context.config.desktop_multica_pat = Some(pat.clone());
+    context.config.desktop_multica_account = Some(MulticaAccountRef { name: user.name.clone(), email: user.email.clone() });
+    let stage = crate::multica::transcript::StartupTranscripts::stager(&app_handle, next_session, &context);
+    app.with_state(|cfg| {
+        if fence.is_cancelled() { return (false, ()); }
+        let (dirty, image) = crate::multica::transcript::StartupTranscripts::reauthenticate(&context.config, cfg, same_identity, &completed);
+        // Stage inside the same transaction as history retirement; no row can be resurrected
+        // between this snapshot and publication. The staged link cannot emit before commit.
+        stage(image, Some(&fence));
+        (dirty, ())
+    }).map_err(command_error)?;
     let session = {
         let mut binding = sync
             .current_binding(login_session)
@@ -5823,18 +5901,14 @@ pub async fn connect_multica(
         // 换号即统一作废账号作用域状态（Settings 绑定 + State 两索引）+ register 缓存；
         // daemon_id 保留（本机持久），PAT/账号身份紧接着由新登录覆写。任一 email 缺失视为未切换
         // （同账号重连主流派保留绑定；脏绑定由 register 404 自愈）。
-        if multica_account_changed(
-            existing.desktop_multica_account.as_ref(),
-            user.email.as_deref(),
-        ) {
+        let account_changed = multica_account_changed(
+            existing.desktop_multica_account.as_ref(), user.email.as_deref(),
+        );
+        if fence.is_cancelled() { return Err(command_error(MulticaError::ConnectCancelled.into())); }
+        if account_changed {
+            // Existing account transition: clear the shared claim/history indices with settings.
+            app.with_state(|cfg| { clear_multica_state_indices(cfg); (true, ()) }).map_err(command_error)?;
             clear_multica_workspace_bindings(&mut existing);
-            // 账号切换清索引经 with_state 原子 RMW（StateConfig 唯一读改写入口，防并发 lost-update）。
-            if let Err(error) = app.with_state(|state_cfg| {
-                clear_multica_state_indices(state_cfg);
-                (true, ())
-            }) {
-                warn!(%error, "multica connect: state rmw after account-switch clear failed");
-            }
             if let Ok(mut guard) = shared.lock() {
                 guard.clear_runtime_ids();
             }
@@ -5848,10 +5922,11 @@ pub async fn connect_multica(
             email: user.email,
         });
         app.save_settings(&existing).map_err(command_error)?;
-        *binding += 1;
         state
             .update_settings_config(&existing)
             .map_err(command_error)?;
+        if account_changed { registry.reset(next_session); } else { registry.publish_login(next_session); }
+        *binding = next_session;
         // 重连清除失效态（M5-dg）：上轮 PAT 401 观察挂起的 `auth_invalidated` 随新 PAT 落盘解除；
         // 续期调度重置为首 tick 立即探测一次（no-op 即 200，兼作新凭据的活性确认）。
         if let Ok(mut guard) = shared.lock() {
@@ -5888,6 +5963,10 @@ pub fn disconnect_multica(
     let context = state.context().map_err(command_error)?;
     let app = context.app();
     let mut existing = app.load_settings().map_err(command_error)?;
+    *binding += 1;
+    app_handle
+        .state::<crate::multica::transcript::TranscriptRegistry>()
+        .reset(*binding);
     clear_multica_session(&mut existing);
     // State 侧三索引同属账号作用域：随登录态一并作废。best-effort 落盘经 with_state 原子 RMW
     // （StateConfig 唯一读改写入口）；state 读不出时不阻断断开（该次未清的索引下次启动自愈）。
@@ -5898,7 +5977,6 @@ pub fn disconnect_multica(
         warn!(%error, "multica disconnect: state rmw failed");
     }
     app.save_settings(&existing).map_err(command_error)?;
-    *binding += 1;
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
@@ -5958,6 +6036,12 @@ pub fn save_multica_connection_address(
     apply_multica_connection_address(&mut existing, base_url.as_deref(), app_url.as_deref())
         .map_err(|e| command_error(e.into()))?;
     let after = multica_base_url_for_settings(&context.config, &existing);
+    if before != after {
+        *binding += 1;
+        app_handle
+            .state::<crate::multica::transcript::TranscriptRegistry>()
+            .reset(*binding);
+    }
     if before != after && get_pat(&context.config).is_some() {
         // server 作用域作废：旧 server 签发的 PAT / 发现的绑定与索引 / 注册的 runtime_id
         // 对新 server 全部无效（与 connect 换号作废、disconnect 断开作废同一套原语）。
@@ -5974,9 +6058,6 @@ pub fn save_multica_connection_address(
         }
     }
     app.save_settings(&existing).map_err(command_error)?;
-    if before != after {
-        *binding += 1;
-    }
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
@@ -5985,6 +6066,27 @@ pub fn save_multica_connection_address(
     crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
     let updated_context = state.context().map_err(command_error)?;
     Ok(multica_settings(&updated_context.config))
+}
+
+pub(crate) fn transcript_live_observer<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
+    producer: Option<&App>,
+    project: Option<&str>,
+    bus: Option<&gold_band::app::observability::RuntimeLifecycleBus>,
+) -> impl Fn(&gold_band::app::AcpLiveEventContext, &AcpUiEvent) + Send + Sync + 'static + use<R> {
+    let owner = producer
+        .map(|app| app.paths.project_id.as_str())
+        .or(project)
+        .map(str::to_owned);
+    let delivery = bus
+        .map(|b| b.transcript_delivery())
+        .unwrap_or(gold_band::app::observability::TranscriptDelivery::LocalOnly);
+    let handle = handle.clone();
+    move |context, event| {
+        if let Some(owner) = owner.as_deref() {
+            crate::multica::transcript::observe(delivery, &handle, owner, context, event);
+        }
+    }
 }
 
 pub(crate) fn acp_live_update_emitter(
@@ -6001,6 +6103,12 @@ pub(crate) fn acp_live_update_emitter(
         + Send
         + Sync,
 > {
+    let observe = transcript_live_observer(
+        &app_handle,
+        notification_app.as_ref(),
+        project_id.as_deref(),
+        lifecycle_bus.as_ref(),
+    );
     let last_background_message = std::sync::Mutex::new(None::<(Option<String>, String)>);
     Arc::new(move |context, mut event, timeline_position| {
         if event.kind == "textDelta"
@@ -6073,7 +6181,7 @@ pub(crate) fn acp_live_update_emitter(
         }
         // multica 执行记录上报：必须在 IPC 压缩前观测（压缩会剥掉 rawInput/rawOutput）。
         // 非 multica 在飞任务 / 非上报事件类型在这里一次注册表查找即返回。
-        crate::multica::transcript::observe(&app_handle, &context, &event);
+        observe(&context, &event);
         compact_live_conversation_event(&mut event);
         emit_acp_event_update(
             &app_handle,
@@ -16046,6 +16154,7 @@ mod tests {
             &app,
             locator.clone(),
             AcpPromptLifecycleEvent::Accepted {
+                native_operation_seq: None,
                 prompt_id: "turn-001".to_string(),
             },
             |_, _, _| panic!("accepted must not schedule completion"),
@@ -16275,6 +16384,7 @@ mod tests {
                 &app,
                 locator.clone(),
                 AcpPromptLifecycleEvent::Accepted {
+                    native_operation_seq: None,
                     prompt_id: item.prompt_id.clone(),
                 },
                 |_, _, _| panic!("accepted must not schedule the next prompt"),
@@ -16858,6 +16968,7 @@ mod tests {
             &app,
             locator,
             AcpPromptLifecycleEvent::Accepted {
+                native_operation_seq: None,
                 prompt_id: queued.prompt_id.clone(),
             },
             |_, _, _| panic!("failed acceptance must not schedule the next prompt"),

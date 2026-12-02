@@ -621,6 +621,7 @@ mod tests {
     /// 测试夹具：最小可用 `ActiveRemoteRun`（claim 快照字段缺省）。
     fn fixture_active_run(_remote_task_id: &str) -> ActiveRemoteRun {
         ActiveRemoteRun {
+            transcript_delivery: Default::default(),
             workspace_id: "ws-1".into(),
             local_project_id: "proj-1".into(),
             local_task_id: "task-1".into(),
@@ -1868,6 +1869,7 @@ mod tests {
     fn from_active_run_marks_running_and_carries_local_link() {
         // 改动七：在飞任务（active_runs）→ running 行，带本地 run 链接供整行点击直达进行中的会话。
         let run = ActiveRemoteRun {
+            transcript_delivery: Default::default(),
             workspace_id: "ws-1".into(),
             local_project_id: "proj-1".into(),
             local_task_id: "task-9".into(),
@@ -1955,6 +1957,7 @@ mod tests {
 
         // active 行：claim 快照三条件（要求 + 未预链接 + 本 run 未成功回传）。
         let mut run = ActiveRemoteRun {
+            transcript_delivery: Default::default(),
             workspace_id: "ws-1".into(),
             local_project_id: "proj-1".into(),
             local_task_id: "task-9".into(),

@@ -1,6 +1,6 @@
 //! 单个远程任务的执行记录上报器：有界缓冲 + 500ms 批 flush + seq 分配 + 终态排空 + 用量上报。
 //!
-//! 生命周期与 `(local_task_id, local_run_id)` 绑定（= 一个 remote task 的一次执行）。服务端
+//! 生命周期与连接代次及 `(project_id, local_task_id, local_run_id)` 绑定（= 一个 remote task 的一次执行）。服务端
 //! 侧 seq 作用域是 `task_id`，claim 产生的每个新 task（含 retry/rerun 子任务）从 1 开始；
 //! **同一任务终态后的追问 run 例外**（M5-de）：服务端 task_id 不变，追问必须接续上一 run
 //! 的 seq 水位（内存快路径 + `StateConfig.remote_transcript_continuity` 跨重启恢复），
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use camino::Utf8Path;
-use gold_band::acp::usage::read_prompt_usage_segments;
+use gold_band::acp::usage::{AcpUsageJournalCursor, read_prompt_usage_delta};
 use gold_band::config::{
     RemoteCompletedTask, RemoteTranscriptContinuity, RemoteTranscriptUsageRow, StateConfig,
 };
@@ -25,232 +25,118 @@ use tracing::warn;
 use crate::multica::client::MulticaClient;
 use crate::multica::error::MulticaError;
 
-use super::model::{DRAIN_TIMEOUT, FLUSH_INTERVAL, UsageRow};
+#[cfg(test)]
+use super::model::DRAIN_TIMEOUT;
+use super::model::{FLUSH_INTERVAL, UsageRow};
 use super::projector::Projector;
 
-/// 取当前连接对应的 client。进程内连接信息可能被用户重配，所以每次发送时重新读取。
+/// 只返回注册时捕获的 client；换连接时显式取消 reporter，绝不读取新账号的凭据。
 pub(crate) type ClientProvider = Arc<dyn Fn() -> Option<MulticaClient> + Send + Sync>;
 
 /// 终态任务的追问续报基线（finish_run 排空后捕获，追问 run 懒挂载时消费）。
 ///
 /// `last_seq` = 该任务已分配的最后一个 seq；`usage_seed` = 已上报的累计用量行（追问 run
 /// 在其之上继续累计——服务端整体替换语义要求每次上报都是任务级累计总量）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct FinishedContinuation {
     pub(crate) remote_task_id: String,
     pub(crate) last_seq: u64,
     pub(crate) usage_seed: Vec<UsageRow>,
+    pub(crate) usage_scope: RemoteUsageScope,
+    pub(crate) usage_pending: BTreeSet<String>,
+    pub(crate) usage_cursors: HashMap<String, AcpUsageJournalCursor>,
 }
 
-/// 在飞远程任务的上报器注册表（Tauri managed state）。
-///
-/// 两层 map 用 `&str` 直接查找，避免每条 live 事件都为主键分配字符串。
-#[derive(Default)]
-pub struct TranscriptRegistry {
-    runs: Mutex<HashMap<String, HashMap<String, Arc<Reporter>>>>,
-    /// 终态任务的续报基线（键 = local_task_id）：finish_run 写入（进程内权威），
-    /// 追问 run 首个上报事件时同步读取挂载（避免异步挂载丢失追问首拍用户回声）。
-    finished: Mutex<HashMap<String, FinishedContinuation>>,
-    /// 已判定「无续报资格」的本地任务（非 multica / completed 历史无水位）：
-    /// 短路后续事件，避免每条 live 事件都触发一次解析。
-    foreign: Mutex<HashSet<String>>,
-    /// 正在异步解析归属的任务：解析窗口内的重复事件直接放弃（每任务至多 spawn 一次）。
-    resolving: Mutex<HashSet<String>>,
+use super::registry::{HISTORY_LIMIT, Link, RunKey, TranscriptRegistry};
+use gold_band::app::observability::TranscriptDelivery;
+use gold_band::config::{RemoteTranscriptOrigin, RemoteUsageScope};
+
+pub(crate) enum UsageClaim {
+    Fresh,
+    Reused(Option<HashMap<String, AcpUsageJournalCursor>>),
 }
-
-impl TranscriptRegistry {
-    fn insert(&self, local_task_id: &str, local_run_id: &str, reporter: Arc<Reporter>) {
-        let mut runs = self.lock();
-        if let Some(previous) = runs
-            .entry(local_task_id.to_string())
-            .or_default()
-            .insert(local_run_id.to_string(), reporter)
-        {
-            // 同一 run 重复注册（极端竞态）：旧 worker 立即收尾，避免两路写同一 task 的 seq。
-            previous.request_finish();
-        }
-    }
-
-    /// 原子「同 remote 排他 + 注册」：已存在同 remote 的在飞 reporter 时拒绝（返回 false），
-    /// 否则注册并接管 `(local_task_id, local_run_id)`。两路 reporter 并发写同一 remote 的
-    /// seq 空间会在服务端产生交错行——宁可少报一路。
-    fn insert_exclusive(
-        &self,
-        local_task_id: &str,
-        local_run_id: &str,
-        remote_task_id: &str,
-        reporter: Arc<Reporter>,
-    ) -> bool {
-        let mut runs = self.lock();
-        let same_remote_active = runs
-            .values()
-            .any(|by_run| by_run.values().any(|r| r.remote_task_id == remote_task_id));
-        if same_remote_active {
-            return false;
-        }
-        if let Some(previous) = runs
-            .entry(local_task_id.to_string())
-            .or_default()
-            .insert(local_run_id.to_string(), reporter)
-        {
-            previous.request_finish();
-        }
-        true
-    }
-
-    fn find(&self, local_task_id: &str, local_run_id: &str) -> Option<Arc<Reporter>> {
-        self.lock()
-            .get(local_task_id)
-            .and_then(|runs| runs.get(local_run_id))
-            .cloned()
-    }
-
-    fn remove(&self, local_task_id: &str, local_run_id: &str) -> Option<Arc<Reporter>> {
-        let mut runs = self.lock();
-        let removed = runs
-            .get_mut(local_task_id)
-            .and_then(|by_run| by_run.remove(local_run_id));
-        if runs.get(local_task_id).is_some_and(HashMap::is_empty) {
-            runs.remove(local_task_id);
-        }
-        removed
-    }
-
-    /// finish_run 写入续报基线（进程内权威，覆盖旧值——后收尾的 run 水位必然更新）。
-    /// 同时清掉 foreign 标记：终态排空竞态窗口内该任务可能已被异步解析误标。
-    fn record_finished(&self, local_task_id: &str, continuation: FinishedContinuation) {
-        self.finished
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(local_task_id.to_string(), continuation);
-        self.mark_resolved(local_task_id, FollowupResolution::Finished);
-    }
-
-    /// 异步解析结果写入：仅在无更新基线时生效（finish_run 的进程内值更新，不会被旧盘值覆盖）。
-    fn record_finished_if_absent(&self, local_task_id: &str, continuation: FinishedContinuation) {
-        let mut finished = self
-            .finished
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        finished
-            .entry(local_task_id.to_string())
-            .or_insert(continuation);
-        drop(finished);
-        self.mark_resolved(local_task_id, FollowupResolution::Finished);
-    }
-
-    fn is_known_foreign(&self, local_task_id: &str) -> bool {
-        self.foreign
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(local_task_id)
-    }
-
-    /// 认领一次解析权（返回 false = 已有在飞解析，本事件放弃）。
-    fn begin_resolution(&self, local_task_id: &str) -> bool {
-        self.resolving
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(local_task_id.to_string())
-    }
-
-    /// 解析收尾：清在飞标记并落地结论（Finished = 有基线，Foreign = 无续报资格）。
-    fn mark_resolved(&self, local_task_id: &str, outcome: FollowupResolution) {
-        self.resolving
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(local_task_id);
-        let mut foreign = self
-            .foreign
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match outcome {
-            FollowupResolution::Finished => {
-                foreign.remove(local_task_id);
-            }
-            FollowupResolution::Foreign => {
-                foreign.insert(local_task_id.to_string());
-            }
-        }
-    }
-
-    /// 懒挂载追问 run 的 reporter（内存基线命中路径；纯内存操作，可在 live 事件热路径同步执行）。
-    fn attach_followup(
-        &self,
-        local_task_id: &str,
-        local_run_id: &str,
-        client: ClientProvider,
-    ) -> Option<Arc<Reporter>> {
-        let continuation = {
-            let finished = self
-                .finished
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            finished.get(local_task_id).cloned()?
-        };
-        let reporter = Arc::new(Reporter::new(
-            continuation.remote_task_id.clone(),
-            client,
-            // 追问的用户原话走 live userTextDelta 回声事件投影（originalUserText 过滤器放行），
-            // 不在此预置 seq=1 初始输入。
-            None,
-            Some(&continuation),
-        ));
-        if !self.insert_exclusive(
-            local_task_id,
-            local_run_id,
-            &continuation.remote_task_id,
-            reporter.clone(),
-        ) {
-            return None;
-        }
-        tauri::async_runtime::spawn(run_worker(reporter.clone()));
-        Some(reporter)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, Arc<Reporter>>>> {
-        self.runs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-/// 归属解析结论：有续报基线 / 无续报资格（非 multica 任务、旧版本收尾无水位）。
-enum FollowupResolution {
-    Finished,
-    Foreign,
-}
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Reporter {
-    remote_task_id: String,
+    pub(super) remote_task_id: String,
+    pub(super) followup: bool,
     client: ClientProvider,
+    run_root: camino::Utf8PathBuf,
     state: Mutex<ReporterState>,
-    notify: Notify,
+    pub(super) notify: Notify,
+    pub(super) cancel: CancellationToken,
+    pub(super) closing: CancellationToken,
+    pub(super) done: CancellationToken,
 }
 
-struct ReporterState {
-    project: Projector,
+pub(super) struct ReporterState {
+    pub(super) project: Projector,
     next_seq: u64,
     usage: UsageAccumulator,
     /// 待刷新用量的 attempt 目录（节点/turn 边界登记，由 worker 统一做文件读取）。
-    usage_pending: BTreeSet<String>,
+    pub(super) usage_pending: BTreeSet<String>,
+    usage_inflight: BTreeSet<String>,
     usage_dirty: bool,
     /// 收到终态信号：做完最后一次 flush + 用量上报后退出。
-    closing: bool,
+    pub(super) closing: bool,
     /// 服务端已不认识该任务（404）：停止一切上报。
-    stopped: bool,
+    pub(super) stopped: bool,
+    pub(super) settled: bool,
     done: Option<oneshot::Sender<()>>,
+    pub(super) deadline: Option<tokio::time::Instant>,
+}
+
+impl ReporterState {
+    pub(super) fn install_native_fence(&mut self, key: String, cursor: AcpUsageJournalCursor) {
+        if self.usage.scope == RemoteUsageScope::Reused {
+            self.usage.cursors.entry(key).or_insert(cursor);
+        }
+    }
+}
+
+fn valid_locator(key: &str) -> bool {
+    key.split('/').all(safe_component)
+}
+fn attempt_key(root: &Utf8Path, dir: &Utf8Path) -> Option<String> {
+    let path = dir.strip_prefix(root).ok()?;
+    let key = path.iter().collect::<Vec<_>>().join("/");
+    valid_locator(&key).then_some(key)
 }
 
 impl Reporter {
+    #[cfg(test)]
     fn new(
         remote_task_id: String,
         client: ClientProvider,
         initial_user_text: Option<&str>,
         continuation: Option<&FinishedContinuation>,
     ) -> Self {
-        Self {
+        Self::with_run_root(
             remote_task_id,
+            client,
+            initial_user_text,
+            continuation,
+            camino::Utf8PathBuf::from_path_buf(std::env::temp_dir()).unwrap(),
+        )
+    }
+
+    pub(super) fn with_run_root(
+        remote_task_id: String,
+        client: ClientProvider,
+        initial_user_text: Option<&str>,
+        continuation: Option<&FinishedContinuation>,
+        run_root: camino::Utf8PathBuf,
+    ) -> Self {
+        let usage_pending = continuation
+            .into_iter()
+            .flat_map(|c| c.usage_pending.iter())
+            .filter(|k| valid_locator(k))
+            .map(|k| run_root.join(k).to_string())
+            .collect();
+        Self {
+            run_root,
+            remote_task_id,
+            followup: continuation.is_some(),
             client,
             state: Mutex::new(ReporterState {
                 // 初始需求原话在构造期即占据 outbox 最前部 → 首批 drain 分到 seq=1，
@@ -260,198 +146,351 @@ impl Reporter {
                 // 接续上一 run 水位（服务端 task_id 不变，重叠 seq 会产生交错/重复行）。
                 next_seq: continuation.map_or(1, |c| c.last_seq.saturating_add(1)),
                 // 用量种子 = 已上报的任务级累计（服务端按三元组整体替换，追问必须报累计总量）。
-                usage: UsageAccumulator::seeded(
-                    continuation.map(|c| c.usage_seed.as_slice()).unwrap_or(&[]),
-                ),
-                usage_pending: BTreeSet::new(),
+                usage: UsageAccumulator::seeded(continuation),
+                usage_pending,
+                usage_inflight: Default::default(),
                 usage_dirty: false,
                 closing: false,
                 stopped: false,
+                settled: false,
                 done: None,
+                deadline: None,
             }),
             notify: Notify::new(),
+            cancel: Default::default(),
+            closing: Default::default(),
+            done: Default::default(),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, ReporterState> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, ReporterState> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(super) fn capture_native_start(
+        &self,
+        dir: impl FnOnce() -> camino::Utf8PathBuf,
+        seq: u64,
+    ) -> Option<(String, AcpUsageJournalCursor)> {
+        {
+            let s = self.lock();
+            if s.stopped || s.usage.scope != RemoteUsageScope::Reused {
+                return None;
+            }
+        }
+        let dir = dir();
+        let key = attempt_key(&self.run_root, &dir)?;
+        if self.lock().usage.cursors.contains_key(&key) {
+            return None;
+        }
+        // Acceptance is synchronous: this operation cannot complete while we capture EOF.
+        Some((key, AcpUsageJournalCursor::at_native_start(&dir, seq)))
+    }
+
     /// 读取待刷新的 attempt 用量日志（worker 独占，不在 lifecycle 热路径上）。
     ///
-    /// 每个 attempt 在每次边界只登记一次，因此这里是「每边界一次小文件读取」，不是轮询式重读。
-    /// jsonl 是同步 I/O，放 blocking 线程池执行，不占住 async worker 线程。
+    /// The single worker consumes only newly committed bytes. File I/O stays
+    /// outside the state lock; cursor and task totals are published together.
     async fn refresh_usage(self: &Arc<Self>, attempt_dirs: &[String]) {
         let dirs = attempt_dirs.to_vec();
-        let read = tauri::async_runtime::handle()
-            .inner()
-            .spawn_blocking(move || {
-                let mut accumulated = Vec::with_capacity(dirs.len());
-                for dir in &dirs {
-                    let segments = read_prompt_usage_segments(Utf8Path::new(dir));
-                    if !segments.is_empty() {
-                        accumulated.push((dir.clone(), segments));
+        let reporter = self.clone();
+        let read = tauri::async_runtime::handle().inner().spawn_blocking(move || {
+            for physical in dirs {
+                let dir = Utf8Path::new(&physical);
+                let previous = {
+                    let mut state = reporter.lock();
+                    if state.settled || state.stopped { return; }
+                    let Some(key) = attempt_key(&reporter.run_root, dir).filter(|_| state.usage.scope != RemoteUsageScope::Unattributed) else {
+                        state.usage_inflight.remove(&physical);
+                        continue;
+                    };
+                    let previous = state.usage.cursors.get(&key).cloned();
+                    if previous.is_none() && state.usage.scope == RemoteUsageScope::Reused {
+                        state.usage_inflight.remove(&physical);
+                        continue;
                     }
+                    (key, previous)
+                };
+                let (key, cursor) = previous;
+                let result = read_prompt_usage_delta(dir, cursor.as_ref()).map(|progress| progress.map(|(cursor,segments)| {
+                    let mut delta = UsageAccumulator::default();
+                    delta.merge(segments);
+                    (cursor,delta.rows())
+                }));
+                let mut state = reporter.lock();
+                if state.settled || state.stopped { return; }
+                match result {
+                    Ok(progress) => {
+                        if let Some((cursor, rows)) = progress {
+                            state.usage_dirty |= !rows.is_empty();
+                            state.usage.apply_seed(&rows);
+                            state.usage.cursors.insert(key, cursor);
+                        }
+                        state.usage_inflight.remove(&physical);
+                    }
+                    Err(error) => warn!(task = %reporter.remote_task_id, %error, "multica usage journal unavailable"),
                 }
-                accumulated
-            });
-        let accumulated = match read.await {
-            Ok(accumulated) => accumulated,
-            Err(error) => {
-                warn!(task = %self.remote_task_id, %error, "multica usage refresh failed");
-                Vec::new()
             }
-        };
-        if accumulated.is_empty() {
-            return;
-        }
-        let mut state = self.lock();
-        // closing 也要合并：终态那一拍要带上最后一个边界的用量。
-        if state.stopped {
-            return;
-        }
-        let mut merged = false;
-        for (dir, segments) in accumulated {
-            merged |= state.usage.merge(&dir, segments);
-        }
-        if merged {
-            state.usage_dirty = true;
+        });
+        if let Err(error) = read.await {
+            warn!(task = %self.remote_task_id, %error, "multica usage refresh failed");
         }
     }
 
-    fn request_finish(&self) {
-        {
-            let mut state = self.lock();
-            if state.closing {
-                return;
-            }
-            state.closing = true;
+    pub(super) fn close(&self, timeout: Duration) {
+        let mut s = self.lock();
+        if s.closing {
+            return;
         }
+        s.closing = true;
+        s.deadline = Some(tokio::time::Instant::now() + timeout);
+        drop(s);
+        self.closing.cancel();
         self.notify.notify_one();
+    }
+    #[cfg(test)]
+    fn request_finish(&self) {
+        self.close(DRAIN_TIMEOUT);
     }
 }
 
-/// 构造连接 client 提供器（start_run 与追问懒挂载共用；每次发送时重读连接配置）。
-fn client_provider(app: &AppHandle) -> ClientProvider {
-    let provider_app = app.clone();
-    Arc::new(move || {
-        let context = crate::multica::bridge::desktop_context(&provider_app)?;
-        crate::multica::bridge::multica_client(&context)
+fn origin(config: &gold_band::config::RuntimeConfig) -> Option<RemoteTranscriptOrigin> {
+    let server = crate::multica::config::multica_base_url(config)?;
+    let url = url::Url::parse(&server).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let account = config
+        .desktop_multica_account
+        .as_ref()?
+        .email
+        .as_deref()?
+        .trim()
+        .to_ascii_lowercase();
+    (!account.is_empty()).then_some(RemoteTranscriptOrigin { server, account })
+}
+
+/// Snapshot credentials under the claim/restore generation; never resolve against
+/// whichever account happens to be selected at send time.
+fn link<R: Runtime>(
+    app: &AppHandle<R>,
+    generation: u64,
+    context: &crate::state::DesktopContext,
+) -> Option<Link> {
+    app.state::<TranscriptRegistry>().connection(generation)?;
+    let client = crate::multica::bridge::multica_client(context)?;
+    let app = app.clone();
+    let origin = origin(&context.config);
+    let projects = gold_band::storage::GoldBandPaths::new(context.repo_root.clone()).projects_dir();
+    Some(Link {
+        run_root: Arc::new(move |key| {
+            projects
+                .join(&key.0)
+                .join("tasks")
+                .join(&key.1)
+                .join("runs")
+                .join(&key.2)
+        }),
+        client: Arc::new(move || Some(client.clone())),
+        persist: Arc::new(move |fence, key, seed| {
+            let Some(origin) = origin.as_ref() else {
+                return;
+            };
+            persist_continuation(&app, fence, origin, key, seed);
+        }),
     })
 }
 
-/// 注册一个新的上报器并启动 flush worker。
-///
-/// `initial_user_text`：任务初始需求原话（用户的话，非组装后 prompt），作为 seq=1 的
-/// 第一条 `user` 消息上报。fresh 传 composer 提交文本；resume 传被续任务 requirement 文件。
-pub(crate) fn start_run(
-    app: &AppHandle,
-    remote_task_id: &str,
-    local_task_id: &str,
-    local_run_id: &str,
-    initial_user_text: Option<&str>,
-) {
-    let Some(registry) = app.try_state::<TranscriptRegistry>() else {
-        return;
-    };
-    let reporter = Arc::new(Reporter::new(
-        remote_task_id.to_string(),
-        client_provider(app),
-        initial_user_text,
-        None,
-    ));
-    registry.insert(local_task_id, local_run_id, reporter.clone());
-    tauri::async_runtime::spawn(run_worker(reporter));
+/// Snapshot only the known attempts and only their journal ends, before starting the
+/// child writer. Unavailable scope suppresses usage, not messages or local execution.
+#[cfg(test)]
+fn resume_with_usage_boundary<T>(
+    root: &Utf8Path,
+    attempts: anyhow::Result<Vec<camino::Utf8PathBuf>>,
+    launch: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<(T, Option<HashMap<String, AcpUsageJournalCursor>>)> {
+    let cursors = resume_usage_boundary(root, attempts);
+    Ok((launch()?, cursors))
+}
+pub(crate) fn resume_usage_boundary(
+    root: &Utf8Path,
+    attempts: anyhow::Result<Vec<camino::Utf8PathBuf>>,
+) -> Option<HashMap<String, AcpUsageJournalCursor>> {
+    attempts.ok().and_then(|dirs| {
+        let mut cursors = HashMap::new();
+        for dir in dirs {
+            cursors
+                .entry(attempt_key(root, &dir)?)
+                .or_insert_with(|| AcpUsageJournalCursor::before_owner_change(&dir));
+        }
+        Some(cursors)
+    })
 }
 
-/// 观测一个 live 事件（root 分支）。非 multica 任务 / 非上报类型直接返回。
-pub(crate) fn observe(
-    app: &AppHandle,
+pub(crate) fn launch_with_admission<T>(
+    admission: Option<super::registry::ClaimAdmission>,
+    launch: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let result = launch()?;
+    if let Some(guard) = admission {
+        guard.commit();
+    }
+    Ok(result)
+}
+
+pub(crate) fn admit_run<R: Runtime>(
+    app: &AppHandle<R>,
+    session: u64,
+    project: &str,
+    remote: &str,
+    task: &str,
+    run: &str,
+    initial: Option<&str>,
+    claim: UsageClaim,
+) -> Option<super::registry::ClaimAdmission> {
+    let sync = app.state::<crate::multica::loop_::WorkspaceSync>();
+    let context = {
+        let _binding = sync.current_binding(session).ok()?;
+        crate::multica::bridge::desktop_context(app)?
+    };
+    let link = link(app, session, &context)?;
+    app.state::<TranscriptRegistry>().admit_claim(
+        session,
+        RunKey::new(project, task, run),
+        remote,
+        link,
+        initial,
+        claim,
+    )
+}
+
+pub(crate) fn native_prompt_started<R: Runtime>(
+    app: &AppHandle<R>,
+    project: &str,
+    task: &str,
+    run: &str,
+    dir: impl FnOnce() -> camino::Utf8PathBuf,
+    seq: u64,
+) {
+    app.state::<TranscriptRegistry>()
+        .native_started(&RunKey::new(project, task, run), dir, seq);
+}
+
+pub(crate) fn observe<R: Runtime>(
+    delivery: TranscriptDelivery,
+    app: &AppHandle<R>,
+    project: &str,
     context: &gold_band::app::AcpLiveEventContext,
     event: &gold_band::acp::events::AcpUiEvent,
 ) {
-    if !is_reported_event(event) {
+    if delivery == TranscriptDelivery::LocalOnly {
         return;
     }
-    // 子 agent 分支不属于本次执行的对外时间线（Gold Band 自己也是折叠展示）；
-    // 先于 registry 查做过滤，子分支的高频流式事件不必抢注册表锁。
-    if gold_band::acp::branches::event_branch_id(event) != gold_band::acp::branches::ROOT_BRANCH_ID
+    if !is_reported_event(event)
+        || gold_band::acp::branches::event_branch_id(event)
+            != gold_band::acp::branches::ROOT_BRANCH_ID
     {
         return;
     }
-    let Some(registry) = app.try_state::<TranscriptRegistry>() else {
-        return;
-    };
-    let Some(reporter) = registry.find(&context.task_id, &context.run_id) else {
-        // M5-de：终态后追问 run 懒挂载。首查未命中先试内存基线（本进程内收尾过该任务的
-        // run），命中即同步挂载并投影本事件——追问的 userTextDelta 回声是该 run 的第一条
-        // 上报事件，异步挂载会丢掉追问首拍。未命中再一次性异步解析（跨重启恢复）。
-        let Some(reporter) =
-            attach_followup_if_owned(app, &registry, &context.task_id, &context.run_id)
-        else {
-            return;
-        };
-        reporter.lock().project.observe(event);
-        return;
-    };
-    reporter.lock().project.observe(event);
+    app.state::<TranscriptRegistry>().observe_for(
+        project,
+        &context.task_id,
+        &context.run_id,
+        event,
+    );
 }
 
-/// 终态后追问 run 的懒挂载入口：内存基线 → 同步挂载；未命中 → 一次性异步解析归属。
-///
-/// 热路径成本：非 multica 任务在 registry 首查未命中后，至多多一次 `finished`/`foreign`
-/// 集合查找（无磁盘 IO）；解析（含 state.json 读）只在每任务首个未命中事件发生一次。
-fn attach_followup_if_owned(
-    app: &AppHandle,
-    registry: &TranscriptRegistry,
-    local_task_id: &str,
-    local_run_id: &str,
-) -> Option<Arc<Reporter>> {
-    if let Some(reporter) =
-        registry.attach_followup(local_task_id, local_run_id, client_provider(app))
-    {
-        return Some(reporter);
-    }
-    if registry.is_known_foreign(local_task_id) {
-        return None;
-    }
-    spawn_baseline_resolution(app, local_task_id);
-    None
+/// Taken from the state already read by desktop bootstrap (or by explicit login), before
+/// ACP events are admitted. No candidate buffer, filesystem lookup or negative cache.
+pub(crate) struct StartupTranscripts {
+    origin: Option<RemoteTranscriptOrigin>,
+    baselines: Vec<(RunKey, FinishedContinuation)>,
 }
-
-/// 跨重启的归属解析（spawn 内执行，每任务至多一次）：completed 历史反查 + 持久水位读取。
-///
-/// 解析窗口内到达的事件放弃（仅影响重启后首个追问的首拍）；结论落地后，后续事件走
-/// `attach_followup`（命中基线）或 `foreign` 短路。
-fn spawn_baseline_resolution(app: &AppHandle, local_task_id: &str) {
-    let Some(registry) = app.try_state::<TranscriptRegistry>() else {
-        return;
-    };
-    if !registry.begin_resolution(local_task_id) {
-        return;
+impl StartupTranscripts {
+    pub(crate) fn new(config: &gold_band::config::RuntimeConfig, state: &StateConfig) -> Self {
+        let origin = origin(config);
+        let baselines = origin
+            .as_ref()
+            .map(|o| restore_baselines(state, o))
+            .unwrap_or_default();
+        Self { origin, baselines }
     }
-    let app = app.clone();
-    let local_task_id = local_task_id.to_string();
-    tauri::async_runtime::spawn(async move {
-        let Some(registry) = app.try_state::<TranscriptRegistry>() else {
-            return;
+    pub(crate) fn reauthenticate(
+        config: &gold_band::config::RuntimeConfig,
+        state: &mut StateConfig,
+        same_identity: bool,
+        completed: &HashMap<String, RemoteTranscriptContinuity>,
+    ) -> (bool, Self) {
+        let dirty = if !same_identity {
+            let origin = state.remote_transcript_origin.take();
+            let continuity = state.remote_transcript_continuity.take();
+            origin.is_some() || continuity.is_some()
+        } else if let Some(map) = state.remote_transcript_continuity.as_mut() {
+            // Disk may lag a failed write even for the exact same owner and remote ID.
+            let previous = map.len();
+            map.retain(|remote, disk| completed.get(remote) == Some(disk));
+            previous != map.len()
+        } else {
+            false
         };
-        // 桌面上下文不可用（极端：managed state 缺失）按非 multica 处理，与 observe 的
-        // fail-open 一致；state 读取失败同样短路（避免每事件重复 spawn 打磁盘）。
-        let baseline = crate::multica::bridge::desktop_context(&app)
-            .and_then(|context| context.app().load_state().ok())
-            .and_then(|state| resolve_followup_baseline(&state, &local_task_id));
-        match baseline {
-            Some(continuation) => {
-                registry.record_finished_if_absent(&local_task_id, continuation);
+        (dirty, Self::new(config, state))
+    }
+
+    pub(crate) fn stager<R: Runtime>(
+        app: &AppHandle<R>,
+        generation: u64,
+        ctx: &crate::state::DesktopContext,
+    ) -> impl FnOnce(Self, Option<&CancellationToken>) + use<R> {
+        let registry = app.state::<TranscriptRegistry>().inner().clone();
+        let expected = origin(&ctx.config);
+        let link = link(app, generation, ctx);
+        move |image, fence| {
+            if expected == image.origin {
+                registry.restore_fenced(generation, image.baselines, link, fence);
             }
-            None => registry.mark_resolved(&local_task_id, FollowupResolution::Foreign),
         }
-    });
+    }
+    pub(crate) fn install<R: Runtime>(self, app: &AppHandle<R>, generation: u64) {
+        if !self.baselines.is_empty()
+            && let Some(ctx) = crate::multica::bridge::desktop_context(app)
+        {
+            Self::stager(app, generation, &ctx)(self, None);
+        }
+    }
 }
 
+pub(crate) fn safe_component(id: &str) -> bool {
+    !id.is_empty()
+        && !id.ends_with(['.', ' '])
+        && !id.contains(['/', '\\', ':'])
+        && !id.chars().any(char::is_control)
+}
+
+fn restore_baselines(
+    state: &StateConfig,
+    origin: &RemoteTranscriptOrigin,
+) -> Vec<(RunKey, FinishedContinuation)> {
+    if state.remote_transcript_origin.as_ref() != Some(origin) {
+        return Vec::new();
+    }
+    let mut newest = HashSet::new();
+    state
+        .remote_completed_tasks
+        .iter()
+        .take(HISTORY_LIMIT)
+        .filter_map(|c| {
+            if !newest.insert((&c.local_project_id, &c.local_task_id)) {
+                return None;
+            }
+            Some((
+                RunKey::new(&c.local_project_id, &c.local_task_id, &c.local_run_id),
+                resolve_followup_baseline(state, c)?,
+            ))
+        })
+        .collect()
+}
 /// 纯函数：从 StateConfig 解析追问续报基线。
 ///
 /// 只认该 local task 的**最新** completed 条目（历史最新在前；旧 remote 已被 rerun 顶替，
@@ -459,19 +498,29 @@ fn spawn_baseline_resolution(app: &AppHandle, local_task_id: &str) {
 /// 盲目续报会与服务端既有行交错，宁可不报（与升级前行为一致）。
 fn resolve_followup_baseline(
     state: &StateConfig,
-    local_task_id: &str,
+    newest: &RemoteCompletedTask,
 ) -> Option<FinishedContinuation> {
-    let newest = state
-        .remote_completed_tasks
-        .iter()
-        .find(|c| c.local_task_id == local_task_id)?;
     let continuity = state
         .remote_transcript_continuity
         .as_ref()?
         .get(&newest.remote_task_id)?;
+    let owner = continuity.owner.as_ref()?;
+    // These IDs are used as directory components when replaying pending local usage.
+    if ![&owner.project_id, &owner.task_id, &owner.run_id]
+        .into_iter()
+        .all(|id| safe_component(id))
+        || owner.project_id != newest.local_project_id
+        || owner.task_id != newest.local_task_id
+        || owner.run_id != newest.local_run_id
+    {
+        return None;
+    }
     Some(FinishedContinuation {
         remote_task_id: newest.remote_task_id.clone(),
         last_seq: continuity.last_seq,
+        usage_scope: continuity.usage_scope,
+        usage_pending: continuity.usage_pending.clone(),
+        usage_cursors: continuity.usage_cursors.clone(),
         usage_seed: continuity
             .usage_rows
             .iter()
@@ -489,24 +538,16 @@ fn resolve_followup_baseline(
     })
 }
 
-/// 纯函数：写入持久水位并清理已淘汰任务的旧条目。
-///
-/// 当前写入的键无条件保留（首 run 排空先于 finalize 落历史，此刻它还不在 completed 列表）；
-/// 其余键以 completed 历史为准——历史有界（最新在前截断），水位随之有界。
-fn apply_continuation_write(
-    state: &mut StateConfig,
-    remote_task_id: &str,
-    last_seq: u64,
-    usage_rows: &[UsageRow],
-) {
-    let map = state
-        .remote_transcript_continuity
-        .get_or_insert_with(HashMap::new);
-    map.insert(
-        remote_task_id.to_string(),
+impl FinishedContinuation {
+    pub(super) fn durable(&self, key: &RunKey) -> RemoteTranscriptContinuity {
         RemoteTranscriptContinuity {
-            last_seq,
-            usage_rows: usage_rows
+            owner: Some(key.owner()),
+            last_seq: self.last_seq,
+            usage_scope: self.usage_scope,
+            usage_pending: self.usage_pending.clone(),
+            usage_cursors: self.usage_cursors.clone(),
+            usage_rows: self
+                .usage_seed
                 .iter()
                 .map(|row| RemoteTranscriptUsageRow {
                     provider: row.provider.clone(),
@@ -517,14 +558,34 @@ fn apply_continuation_write(
                     cache_write_tokens: row.cache_write_tokens,
                 })
                 .collect(),
-        },
-    );
-    let in_history: HashSet<&str> = state
-        .remote_completed_tasks
+        }
+    }
+}
+
+fn apply_continuation_write(state: &mut StateConfig, key: &RunKey, seed: &FinishedContinuation) {
+    state
+        .remote_transcript_continuity
+        .get_or_insert_with(HashMap::new)
+        .insert(seed.remote_task_id.clone(), seed.durable(key));
+}
+
+/// Protect first-run closes until the same state transaction publishes their completed history.
+/// The live set comes from current runtime claim owners, not orphanable disk checkpoints.
+fn prune_continuity(state: &mut StateConfig, current: &str, live: &[String]) {
+    let Some(map) = state.remote_transcript_continuity.as_mut() else {
+        return;
+    };
+    let keep: HashSet<_> = live
         .iter()
-        .map(|c: &RemoteCompletedTask| c.remote_task_id.as_str())
+        .map(String::as_str)
+        .chain(
+            state
+                .remote_completed_tasks
+                .iter()
+                .map(|c| c.remote_task_id.as_str()),
+        )
         .collect();
-    map.retain(|key, _| key == remote_task_id || in_history.contains(key.as_str()));
+    map.retain(|key, _| key == current || keep.contains(key.as_str()));
 }
 
 fn is_reported_event(event: &gold_band::acp::events::AcpUiEvent) -> bool {
@@ -535,129 +596,81 @@ fn is_reported_event(event: &gold_band::acp::events::AcpUiEvent) -> bool {
     }
 }
 
-/// 上报一条运行期错误（失败/取消）。只在 error 行进缓冲后立即唤醒 worker，不等 500ms 节拍。
 pub(crate) fn report_error<R: Runtime>(
+    delivery: TranscriptDelivery,
     app: &AppHandle<R>,
-    local_task_id: &str,
-    local_run_id: &str,
+    project: &str,
+    task: &str,
+    run: &str,
     message: &str,
 ) {
-    let Some(registry) = app.try_state::<TranscriptRegistry>() else {
+    if delivery == TranscriptDelivery::LocalOnly {
         return;
-    };
-    let Some(reporter) = registry.find(local_task_id, local_run_id) else {
-        return;
-    };
-    {
-        let mut state = reporter.lock();
-        if state.closing {
-            return;
-        }
-        state.project.push_error(message);
     }
-    reporter.notify.notify_one();
+    if let Some(reg) = app.try_state::<TranscriptRegistry>() {
+        reg.error(&RunKey::new(project, task, run), message);
+    }
 }
-
-/// 节点/turn 边界到达：登记该 attempt 的用量待刷新。
-///
-/// **不做文件读取**——lifecycle 订阅器回调在热路径上，这里只做一次内存登记；jsonl 由 worker
-/// 在下一个 500ms 节拍统一读取并累计（同一 attempt 的重复登记被集合去重）。
-/// 幂等：同一 `(attempt_dir, turn_seq)` 只累计一次；上报的是**累计总量**（服务端按
-/// `(task_id, provider, model)` 整体替换，不是累加）。
 pub(crate) fn accumulate_usage<R: Runtime>(
+    delivery: TranscriptDelivery,
     app: &AppHandle<R>,
-    local_task_id: &str,
-    local_run_id: &str,
-    attempt_dir: &str,
+    project: &str,
+    task: &str,
+    run: &str,
+    dir: &str,
 ) {
-    let Some(registry) = app.try_state::<TranscriptRegistry>() else {
-        return;
-    };
-    let Some(reporter) = registry.find(local_task_id, local_run_id) else {
-        return;
-    };
-    let mut state = reporter.lock();
-    if state.closing {
+    if delivery == TranscriptDelivery::LocalOnly {
         return;
     }
-    state.usage_pending.insert(attempt_dir.to_string());
+    if let Some(reg) = app.try_state::<TranscriptRegistry>() {
+        reg.usage(&RunKey::new(project, task, run), dir);
+    }
 }
-
-/// 终态排空：把剩余消息与最终用量送出去，最多等 `timeout`。
-///
-/// 幂等：同 run 重复调用第二次拿不到 reporter，直接返回。
-///
-/// M5-de：排空后捕获续报基线（seq 高水位 + 累计用量），登记进程内快路径并持久化——
-/// 同一任务终态后的追问 run 依赖它续接 seq 与用量（服务端 task_id 不变、用量整体替换）。
 pub(crate) async fn finish_run<R: Runtime>(
+    delivery: TranscriptDelivery,
     app: &AppHandle<R>,
-    local_task_id: &str,
-    local_run_id: &str,
+    project: &str,
+    task: &str,
+    run: &str,
     timeout: Duration,
 ) {
-    let Some(registry) = app.try_state::<TranscriptRegistry>() else {
+    if delivery == TranscriptDelivery::LocalOnly {
         return;
-    };
-    let Some(reporter) = registry.remove(local_task_id, local_run_id) else {
-        return;
-    };
-    let (done_tx, done_rx) = oneshot::channel();
+    }
+    if let Some(done) = app
+        .try_state::<TranscriptRegistry>()
+        .and_then(|r| r.close(&RunKey::new(project, task, run), timeout))
     {
-        let mut state = reporter.lock();
-        if state.closing {
-            return;
-        }
-        state.done = Some(done_tx);
-        state.closing = true;
+        let _ = tokio::time::timeout(timeout, done.cancelled()).await;
     }
-    reporter.notify.notify_one();
-    if tokio::time::timeout(timeout, done_rx).await.is_err() {
-        warn!(
-            task = %reporter.remote_task_id,
-            "multica transcript drain timed out; remaining messages dropped"
-        );
-    }
-    // 水位登记对排空超时同样生效：next_seq-1 是已分配 seq 的安全上界（协议允许空洞，
-    // 不允许重叠）；crash 场景见模块文档遗留说明。
-    let continuation = capture_continuation(&reporter);
-    registry.record_finished(local_task_id, continuation.clone());
-    persist_continuation(app, &continuation);
-    let dropped = reporter.lock().project.dropped_messages();
-    if dropped > 0 {
-        // 背压上限生效（服务端写入跟不上或任务产出行数过大）——只记录，不重发。
-        warn!(task = %reporter.remote_task_id, dropped, "multica transcript dropped messages");
-    }
-}
-
-/// 无在飞映射的追问 turn 边界收尾（M5-de 修复点）。
-///
-/// Direct 后续追问 / Workflow-AUTO 节点完成后的手动追问在**同一 attempt 内**收尾、不产生
-/// 新的 `RunCompleted`（事件定义见 `RuntimeLifecycleEvent::AcpTurnFinished`），常规终态路径
-/// （`complete_with_issue_done` / `handle_run_failed`）只认 run 边界——追问 reporter 的排空、
-/// 尾部工具行兜底拍与续报水位登记只能挂 turn 边界，否则追问后重启会用首 run 的过期水位
-/// attach，服务端 seq 与累计用量整体回退。bridge 订阅器在 `AcpTurnFinished` 无在飞映射时
-/// 调用；活跃任务的中段 turn 不走此入口（由 RunCompleted 统一收尾）。
-pub(crate) async fn finish_followup_run<R: Runtime>(
-    app: &AppHandle<R>,
-    local_task_id: &str,
-    local_run_id: &str,
-) {
-    finish_run(app, local_task_id, local_run_id, DRAIN_TIMEOUT).await;
 }
 
 /// 捕获续报基线（纯读取）：`last_seq` = 已分配的最后一个 seq（`next_seq - 1`），
 /// 用量 = 该任务截至当前的累计行。
-fn capture_continuation(reporter: &Reporter) -> FinishedContinuation {
+pub(super) fn capture_continuation(reporter: &Reporter) -> FinishedContinuation {
     let state = reporter.lock();
     FinishedContinuation {
         remote_task_id: reporter.remote_task_id.clone(),
         last_seq: state.next_seq.saturating_sub(1),
         usage_seed: state.usage.rows(),
+        usage_scope: state.usage.scope,
+        usage_pending: state
+            .usage_pending
+            .union(&state.usage_inflight)
+            .filter_map(|dir| attempt_key(&reporter.run_root, Utf8Path::new(dir)))
+            .collect(),
+        usage_cursors: state.usage.cursors.clone(),
     }
 }
 
 /// 持久化续报基线（with_state 原子 RMW；失败仅 warn——内存快路径仍然生效，降级为本会话内续报）。
-fn persist_continuation<R: Runtime>(app: &AppHandle<R>, continuation: &FinishedContinuation) {
+fn persist_continuation<R: Runtime>(
+    app: &AppHandle<R>,
+    connection: &CancellationToken,
+    origin: &RemoteTranscriptOrigin,
+    key: &RunKey,
+    continuation: &FinishedContinuation,
+) {
     let Some(context) = app
         .try_state::<crate::state::DesktopState>()
         .and_then(|desktop| desktop.context().ok())
@@ -665,13 +678,10 @@ fn persist_continuation<R: Runtime>(app: &AppHandle<R>, continuation: &FinishedC
         return;
     };
     if let Err(error) = context.app().with_state(|state| {
-        apply_continuation_write(
-            state,
-            &continuation.remote_task_id,
-            continuation.last_seq,
-            &continuation.usage_seed,
-        );
-        (true, ())
+        let dirty = write_if_connected(state, connection, origin, key, continuation, || {
+            crate::multica::loop_::active_run_remote_ids(app)
+        });
+        (dirty, ())
     }) {
         warn!(
             task = %continuation.remote_task_id,
@@ -681,7 +691,29 @@ fn persist_continuation<R: Runtime>(app: &AppHandle<R>, continuation: &FinishedC
     }
 }
 
-async fn run_worker(reporter: Arc<Reporter>) {
+/// Called inside state.json's serialized RMW. A boundary cancels before taking that
+/// same RMW: accepted writes precede the clear; delayed writes cannot resurrect it.
+fn write_if_connected(
+    state: &mut StateConfig,
+    connection: &CancellationToken,
+    origin: &RemoteTranscriptOrigin,
+    key: &RunKey,
+    seed: &FinishedContinuation,
+    live: impl FnOnce() -> Vec<String>,
+) -> bool {
+    if connection.is_cancelled() {
+        return false;
+    }
+    if state.remote_transcript_origin.as_ref() != Some(origin) {
+        state.remote_transcript_continuity = None;
+        state.remote_transcript_origin = Some(origin.clone());
+    }
+    apply_continuation_write(state, key, seed);
+    prune_continuity(state, &seed.remote_task_id, &live());
+    true
+}
+
+pub(super) async fn run_worker(reporter: Arc<Reporter>) {
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -702,7 +734,9 @@ async fn run_worker(reporter: Arc<Reporter>) {
             }
             let batch = state.project.drain(&mut state.next_seq);
             let pending_usage: Vec<String> = state.usage_pending.iter().cloned().collect();
-            state.usage_pending.clear();
+            state
+                .usage_inflight
+                .extend(std::mem::take(&mut state.usage_pending));
             (batch, pending_usage, state.closing, state.stopped)
         };
 
@@ -745,8 +779,15 @@ async fn run_worker(reporter: Arc<Reporter>) {
         if !stopped {
             report_usage_if_dirty(&reporter).await;
         }
+        if reporter.lock().stopped {
+            return;
+        }
 
         if closing {
+            if !batch.is_empty() && !reporter.lock().stopped {
+                reporter.notify.notify_one();
+                continue;
+            }
             report_usage(&reporter).await;
             let done = reporter.lock().done.take();
             if let Some(done) = done {
@@ -786,6 +827,9 @@ async fn report_usage(reporter: &Reporter) {
         .post_task_usage(&reporter.remote_task_id, &rows)
         .await
     {
+        if matches!(error, MulticaError::TaskNotFound) {
+            reporter.lock().stopped = true;
+        }
         warn!(task = %reporter.remote_task_id, %error, "multica usage report dropped");
     }
 }
@@ -793,16 +837,30 @@ async fn report_usage(reporter: &Reporter) {
 /// token 用量累计器：按 `(provider, model)` 汇总，按 `(attempt_dir, turn_seq)` 去重。
 #[derive(Default)]
 struct UsageAccumulator {
-    seen: HashSet<(String, u64)>,
+    cursors: HashMap<String, AcpUsageJournalCursor>,
+    scope: RemoteUsageScope,
     totals: BTreeMap<(String, String), TokenSums>,
 }
 
 impl UsageAccumulator {
     /// 以历史累计行为种子构造（追问 run，M5-de）：服务端按 `(task_id, provider, model)`
     /// 整体替换，追问 run 的新增用量必须在旧累计之上继续加，否则历史用量被覆盖丢失。
-    fn seeded(seed: &[UsageRow]) -> Self {
+    fn seeded(continuation: Option<&FinishedContinuation>) -> Self {
         let mut accumulator = Self::default();
-        accumulator.apply_seed(seed);
+        if let Some(c) = continuation {
+            let portable = c.usage_cursors.keys().all(|key| valid_locator(key));
+            if portable {
+                accumulator.cursors.clone_from(&c.usage_cursors);
+            }
+            // Totals belong to the remote task. An explicitly fresh local run may
+            // inherit them without inheriting any old local journal locators.
+            accumulator.scope = if portable {
+                c.usage_scope
+            } else {
+                RemoteUsageScope::Unattributed
+            };
+            accumulator.apply_seed(&c.usage_seed);
+        }
         accumulator
     }
 
@@ -810,10 +868,12 @@ impl UsageAccumulator {
         for row in seed {
             let key = (row.provider.clone(), row.model.clone());
             let totals = self.totals.entry(key).or_default();
-            totals.input += row.input_tokens;
-            totals.output += row.output_tokens;
-            totals.cache_read += row.cache_read_tokens;
-            totals.cache_write += row.cache_write_tokens;
+            totals.add(
+                row.input_tokens,
+                row.output_tokens,
+                row.cache_read_tokens,
+                row.cache_write_tokens,
+            );
         }
     }
 }
@@ -826,21 +886,20 @@ struct TokenSums {
     cache_write: u64,
 }
 
+impl TokenSums {
+    fn add(&mut self, input: u64, output: u64, cache_read: u64, cache_write: u64) {
+        self.input = self.input.saturating_add(input);
+        self.output = self.output.saturating_add(output);
+        self.cache_read = self.cache_read.saturating_add(cache_read);
+        self.cache_write = self.cache_write.saturating_add(cache_write);
+    }
+}
+
 impl UsageAccumulator {
     /// 返回是否有新片段被累计。
-    fn merge(
-        &mut self,
-        attempt_dir: &str,
-        segments: Vec<gold_band::acp::usage::AcpPromptUsageSegment>,
-    ) -> bool {
+    fn merge(&mut self, segments: Vec<gold_band::acp::usage::AcpPromptUsageSegment>) -> bool {
         let mut merged = false;
         for segment in segments {
-            if !self
-                .seen
-                .insert((attempt_dir.to_string(), segment.turn_seq))
-            {
-                continue;
-            }
             // provider 归一化为 trim+小写：服务端按 (task_id, provider, model) UPSERT 且自动小写
             // provider，若本端按原始大小写分桶，"Anthropic"/"anthropic" 会在服务端落到同一行
             // 先后覆盖 → 少算 token。聚合键必须与服务端归一化一致；model 服务端不归一化，保持原样。
@@ -853,10 +912,12 @@ impl UsageAccumulator {
                 segment.model.unwrap_or_default(),
             );
             let totals = self.totals.entry(key).or_default();
-            totals.input += segment.usage.input_tokens.unwrap_or(0);
-            totals.output += segment.usage.output_tokens.unwrap_or(0);
-            totals.cache_read += segment.usage.cached_read_tokens.unwrap_or(0);
-            totals.cache_write += segment.usage.cached_write_tokens.unwrap_or(0);
+            totals.add(
+                segment.usage.input_tokens.unwrap_or(0),
+                segment.usage.output_tokens.unwrap_or(0),
+                segment.usage.cached_read_tokens.unwrap_or(0),
+                segment.usage.cached_write_tokens.unwrap_or(0),
+            );
             merged = true;
         }
         merged
@@ -866,7 +927,10 @@ impl UsageAccumulator {
         self.totals
             .iter()
             .filter(|(_, totals)| {
-                totals.input + totals.output + totals.cache_read + totals.cache_write > 0
+                totals.input > 0
+                    || totals.output > 0
+                    || totals.cache_read > 0
+                    || totals.cache_write > 0
             })
             .map(|((provider, model), totals)| UsageRow {
                 provider: provider.clone(),
@@ -895,6 +959,819 @@ mod tests {
         ))
     }
 
+    fn key() -> RunKey {
+        RunKey::new("proj-1", "task", "run-1")
+    }
+    fn test_origin() -> RemoteTranscriptOrigin {
+        RemoteTranscriptOrigin {
+            server: "https://one.test".into(),
+            account: "one@test".into(),
+        }
+    }
+    fn test_link() -> Link {
+        Link {
+            run_root: Arc::new(|_| {
+                camino::Utf8PathBuf::from_path_buf(std::env::temp_dir()).unwrap()
+            }),
+            client: Arc::new(|| None),
+            persist: Arc::new(|_, _, _| {}),
+        }
+    }
+    fn turn_finished() -> gold_band::app::RuntimeLifecycleEvent {
+        use gold_band::app::{AcpTurnBatchProgress, AcpTurnOutcome, RuntimeLifecycleEvent};
+        RuntimeLifecycleEvent::AcpTurnFinished {
+            event_id: "event".into(),
+            occurred_at: String::new(),
+            scheduled_occurrence_id: None,
+            project_id: key().0,
+            task_id: key().1,
+            run_id: key().2,
+            task_uuid: None,
+            round_id: "r".into(),
+            node_id: "n".into(),
+            attempt_id: "a".into(),
+            outer_node_id: None,
+            outer_attempt_id: None,
+            turn_id: "turn".into(),
+            agent_label: String::new(),
+            outcome: AcpTurnOutcome::Completed,
+            batch_progress: AcpTurnBatchProgress::terminal(1),
+            task_title: None,
+            attempt_dir: None,
+        }
+    }
+    fn node_completed(dir: &Utf8Path) -> gold_band::app::RuntimeLifecycleEvent {
+        gold_band::app::RuntimeLifecycleEvent::NodeCompleted {
+            project_id: key().0,
+            task_id: key().1,
+            run_id: key().2,
+            task_uuid: None,
+            run_uuid: None,
+            round_id: "r".into(),
+            round_uuid: None,
+            round_index: None,
+            node_id: "n".into(),
+            node_uuid: None,
+            attempt_id: "a".into(),
+            repo_root: String::new(),
+            seq: None,
+            node_name: String::new(),
+            agent_type: None,
+            resolved_model: None,
+            started_at: String::new(),
+            finished_at: None,
+            outcome: "SUCCESS".into(),
+            attempt_dir: dir.to_string(),
+            suppress_sentinel: false,
+            metrics_unit_kind: None,
+            child_run_id: None,
+        }
+    }
+    fn text(content: &str) -> gold_band::acp::events::AcpUiEvent {
+        let mut e = gold_band::acp::events::normalize_session_update(
+            1,
+            None,
+            &serde_json::json!({"sessionUpdate":"user_message_chunk"}),
+        );
+        e.kind = "userTextDelta".into();
+        e.content = Some(content.to_owned());
+        e.raw = Some(serde_json::json!({"source":"goldBandPrompt","originalUserText":true}));
+        e
+    }
+    fn persisted(
+        state: &StateConfig,
+        project: &str,
+        task: &str,
+        run: &str,
+    ) -> Option<FinishedContinuation> {
+        restore_baselines(state, &test_origin())
+            .into_iter()
+            .find(|(k, _)| k == &RunKey::new(project, task, run))
+            .map(|(_, s)| s)
+    }
+    #[test]
+    fn live_route_rejects_foreign_project_with_identical_labels() {
+        let reg = TranscriptRegistry::default();
+        reg.restore(0, vec![], None);
+        reg.register(0, key(), "remote", test_link(), None);
+        assert!(reg.active(&key()).is_some());
+        for foreign in [
+            RunKey::new("proj-2", "task", "run-1"),
+            RunKey::new("proj-1", "task", "run-2"),
+        ] {
+            reg.observe(foreign.clone(), &text("foreign"));
+            assert!(reg.active(&foreign).is_none());
+            assert!(reg.close(&foreign, DRAIN_TIMEOUT).is_none());
+        }
+        reg.reset(1);
+    }
+    #[test]
+    fn restart_lookup_requires_both_owning_project_and_completed_run() {
+        let mut state = StateConfig::default();
+        state
+            .remote_completed_tasks
+            .push(completed_entry("remote", "task"));
+        state.remote_transcript_continuity =
+            Some(HashMap::from([("remote".into(), Default::default())]));
+        assert!(
+            persisted(&state, "proj-1", "task", "run-1").is_none(),
+            "unproven legacy origin"
+        );
+        state.remote_transcript_origin = Some(test_origin());
+        assert!(
+            persisted(&state, "proj-1", "task", "run-1").is_none(),
+            "no claim locator"
+        );
+        let watermark = state
+            .remote_transcript_continuity
+            .as_mut()
+            .unwrap()
+            .get_mut("remote")
+            .unwrap();
+        watermark.owner = Some(RunKey::new("prior-project", "task", "run-1").owner());
+        assert!(
+            persisted(&state, "proj-1", "task", "run-1").is_none(),
+            "reused remote ID must not join an unrelated completed row"
+        );
+        state
+            .remote_transcript_continuity
+            .as_mut()
+            .unwrap()
+            .get_mut("remote")
+            .unwrap()
+            .owner = Some(key().owner());
+        assert!(persisted(&state, "proj-1", "task", "run-1").is_some());
+        assert!(persisted(&state, "proj-2", "task", "run-1").is_none());
+        assert!(persisted(&state, "proj-1", "task", "run-2").is_none());
+        for origin in [
+            RemoteTranscriptOrigin {
+                account: "other".into(),
+                ..test_origin()
+            },
+            RemoteTranscriptOrigin {
+                server: "https://other.test".into(),
+                ..test_origin()
+            },
+        ] {
+            assert!(restore_baselines(&state, &origin).is_empty());
+        }
+    }
+    #[test]
+    fn matching_but_nonlocal_owner_components_cannot_restore_journals() {
+        for id in ["", ".", "..", "a/b", "a\\b", "C:run"] {
+            let mut state = StateConfig::default();
+            let mut row = completed_entry("remote", "task");
+            row.local_run_id = id.into();
+            state.remote_transcript_origin = Some(test_origin());
+            state.remote_transcript_continuity = Some(HashMap::from([(
+                "remote".into(),
+                RemoteTranscriptContinuity {
+                    owner: Some(RunKey::new("proj-1", "task", id).owner()),
+                    ..Default::default()
+                },
+            )]));
+            state.remote_completed_tasks.push(row);
+            assert!(
+                restore_baselines(&state, &test_origin()).is_empty(),
+                "invalid run {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disconnect_clears_durable_transcript_scope() {
+        let mut state = StateConfig::default();
+        state.remote_transcript_continuity =
+            Some(HashMap::from([("remote".into(), Default::default())]));
+        crate::multica::config::clear_multica_state_indices(&mut state);
+        assert!(
+            state.remote_transcript_continuity.is_none(),
+            "old connection left resumable watermark"
+        );
+    }
+    #[test]
+    fn same_account_reconnect_fences_delayed_watermark_write() {
+        let reg = TranscriptRegistry::default();
+        let origin = test_origin();
+        let mut state = StateConfig::default();
+        let old = reg.connection(0).unwrap();
+        let accepted = cont("remote", 8, vec![]);
+        assert!(write_if_connected(
+            &mut state,
+            &old,
+            &origin,
+            &key(),
+            &accepted,
+            Vec::new
+        ));
+        reg.reset(1);
+        crate::multica::config::clear_multica_state_indices(&mut state);
+        reg.reset(2); // Same server AND account. Origin comparison alone cannot fence this write.
+        let current = reg.connection(2).unwrap();
+        let fresh = cont("remote", 2, vec![]);
+        assert!(write_if_connected(
+            &mut state,
+            &current,
+            &origin,
+            &key(),
+            &fresh,
+            Vec::new
+        ));
+        assert!(!write_if_connected(
+            &mut state,
+            &old,
+            &origin,
+            &key(),
+            &accepted,
+            || panic!("stale writer touched runtime state")
+        ));
+        assert_eq!(
+            state.remote_transcript_continuity.unwrap()["remote"].last_seq,
+            2
+        );
+    }
+
+    #[test]
+    fn same_account_reauth_restores_only_exact_completed_mirror() {
+        let config = gold_band::config::RuntimeConfig {
+            desktop_multica_base_url: Some(test_origin().server),
+            desktop_multica_account: Some(gold_band::config::MulticaAccountRef {
+                name: None,
+                email: Some(test_origin().account),
+            }),
+            ..Default::default()
+        };
+        for (disk_seq, disk_tokens, expected) in [(7, 10, false), (8, 9, false), (8, 10, true)] {
+            let registry = TranscriptRegistry::default();
+            let seed = cont("remote", 8, vec![seed_row("p", "m", 10)]);
+            registry.restore(0, vec![(key(), seed)], Some(test_link()));
+            let (_, mirror) = registry.begin_login(1);
+            let mut cfg = StateConfig::default();
+            cfg.remote_transcript_origin = origin(&config);
+            cfg.remote_completed_tasks
+                .push(completed_entry("remote", "task"));
+            let disk = cont("remote", disk_seq, vec![seed_row("p", "m", disk_tokens)]);
+            cfg.remote_transcript_continuity =
+                Some(HashMap::from([("remote".into(), disk.durable(&key()))]));
+            let (dirty, restored) =
+                StartupTranscripts::reauthenticate(&config, &mut cfg, true, &mirror);
+            assert_eq!(dirty, !expected);
+            assert_eq!(restored.baselines.len(), usize::from(expected));
+            assert_eq!(
+                cfg.remote_transcript_continuity
+                    .unwrap()
+                    .contains_key("remote"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn retirement_during_staged_login_and_history_rollover_cannot_reactivate_owner() {
+        use crate::multica::bridge::{
+            MAX_MULTICA_COMPLETED_HISTORY, record_completed_task, remove_completed_task_entry,
+        };
+        let registry = TranscriptRegistry::default();
+        let seed = cont("remote", 4, vec![]);
+        let (fence, _) = registry.begin_login(1);
+        registry.restore_fenced(
+            1,
+            vec![(key(), seed.clone())],
+            Some(test_link()),
+            Some(&fence),
+        );
+        registry.observe(key(), &text("before commit"));
+        assert!(registry.active(&key()).is_none());
+        let mut state = StateConfig::default();
+        state
+            .remote_completed_tasks
+            .push(completed_entry("remote", "task"));
+        assert!(remove_completed_task_entry(
+            &mut state,
+            "remote",
+            Some(&registry)
+        ));
+        registry.publish_login(1);
+        registry.observe(key(), &text("retired"));
+        assert!(registry.active(&key()).is_none());
+        registry.restore(1, vec![(key(), seed.clone())], Some(test_link()));
+        state
+            .remote_completed_tasks
+            .push(completed_entry("remote", "task"));
+        state.remote_transcript_continuity =
+            Some(HashMap::from([("remote".into(), seed.durable(&key()))]));
+        for i in 0..MAX_MULTICA_COMPLETED_HISTORY {
+            record_completed_task(
+                &mut state,
+                completed_entry(&format!("r-{i}"), "other"),
+                Some(&registry),
+            );
+        }
+        assert_eq!(
+            state.remote_completed_tasks.len(),
+            MAX_MULTICA_COMPLETED_HISTORY
+        );
+        assert!(
+            !state
+                .remote_transcript_continuity
+                .unwrap()
+                .contains_key("remote")
+        );
+        registry.observe(key(), &text("evicted"));
+        assert!(registry.active(&key()).is_none());
+        let (revoked, _) = registry.begin_login(2);
+        registry.reset(2); // A simultaneous disconnect advanced the still-visible generation to 2.
+        registry.restore_fenced(2, vec![(key(), seed)], Some(test_link()), Some(&revoked));
+        assert!(registry.baseline(&key()).is_none());
+    }
+    #[tokio::test]
+    async fn retirements_revoke_only_the_actual_completed_owner_and_fence_dispatched_write() {
+        use crate::multica::bridge::{
+            apply_observed_rerun_retirements, remove_completed_task_entry,
+        };
+        let registry = TranscriptRegistry::default();
+        let state = Arc::new(Mutex::new(StateConfig::default()));
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let started = Mutex::new(Some(started));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let state_for_write = state.clone();
+        let link = Link {
+            persist: Arc::new(move |fence, key, seed| {
+                started.lock().unwrap().take().unwrap().send(()).unwrap();
+                if gate
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .is_err()
+                {
+                    return;
+                }
+                assert!(!write_if_connected(
+                    &mut state_for_write.lock().unwrap(),
+                    fence,
+                    &test_origin(),
+                    key,
+                    seed,
+                    Vec::new
+                ));
+            }),
+            ..test_link()
+        };
+        let seed = cont("remote", 8, vec![]);
+        registry.restore(0, vec![(key(), seed.clone())], Some(link));
+        {
+            let mut cfg = state.lock().unwrap();
+            cfg.remote_transcript_continuity =
+                Some(HashMap::from([("remote".into(), seed.durable(&key()))]));
+            cfg.remote_completed_tasks
+                .push(completed_entry("remote", "different-owner"));
+            assert_eq!(
+                apply_observed_rerun_retirements(
+                    &mut cfg,
+                    &["unknown".to_owned()].into(),
+                    Some(&registry)
+                ),
+                0
+            );
+            assert!(remove_completed_task_entry(
+                &mut cfg,
+                "remote",
+                Some(&registry)
+            ));
+            assert!(registry.baseline(&key()).is_some());
+            assert!(
+                cfg.remote_transcript_continuity
+                    .as_ref()
+                    .unwrap()
+                    .contains_key("remote")
+            );
+            cfg.remote_completed_tasks
+                .push(completed_entry("remote", "task"));
+        }
+        registry.observe(key(), &text("followup"));
+        let worker = registry.active(&key()).unwrap();
+        registry.close_turn(&key());
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        registry.observe(key(), &text("pending"));
+        assert_eq!(
+            apply_observed_rerun_retirements(
+                &mut state.lock().unwrap(),
+                &["remote".to_owned()].into(),
+                Some(&registry)
+            ),
+            1
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), worker.done.cancelled())
+            .await
+            .unwrap();
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .remote_transcript_continuity
+                .as_ref()
+                .unwrap()
+                .contains_key("remote")
+        );
+        registry.observe(key(), &text("retired"));
+        assert!(registry.active(&key()).is_none() && registry.baseline(&key()).is_none());
+    }
+
+    #[tokio::test]
+    async fn close_drains_more_than_one_row_and_byte_limited_batch() {
+        use crate::multica::client::tests::{mock_http_responses, test_client};
+        for (size, batches) in [(2, 3), (2000, 4)] {
+            let (url, requests) = mock_http_responses(vec![(200, "{}"); batches]);
+            let client = test_client(url);
+            let reporter = Arc::new(Reporter::new(
+                "task".into(),
+                Arc::new(move || Some(client.clone())),
+                None,
+                None,
+            ));
+            for _ in 0..450 {
+                reporter.lock().project.push_error(&"x".repeat(size));
+            }
+            reporter.request_finish();
+            run_worker(reporter.clone()).await;
+            assert_eq!(reporter.lock().next_seq, 451);
+            let mut seqs = vec![];
+            for request in requests.join().unwrap() {
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                assert!(body.len() <= super::super::model::MAX_BATCH_BYTES);
+                let json: serde_json::Value = serde_json::from_str(body).unwrap();
+                let batch = json["messages"].as_array().unwrap();
+                assert!(batch.len() <= 200);
+                seqs.extend(batch.iter().map(|m| m["seq"].as_u64().unwrap()));
+            }
+            assert_eq!(seqs, (1..=450).collect::<Vec<_>>());
+        }
+    }
+    #[tokio::test]
+    async fn transient_batch_failure_drops_only_that_batch() {
+        use crate::multica::client::tests::{mock_http_responses, test_client};
+        let (url, requests) = mock_http_responses(vec![(500, "{}"), (200, "{}")]);
+        let client = test_client(url);
+        let reporter = Arc::new(Reporter::new(
+            "remote".into(),
+            Arc::new(move || Some(client.clone())),
+            None,
+            None,
+        ));
+        for _ in 0..201 {
+            reporter.lock().project.push_error("item");
+        }
+        reporter.request_finish();
+        run_worker(reporter.clone()).await;
+        let req = requests.join().unwrap();
+        assert_eq!(req.len(), 2);
+        assert!(!reporter.lock().stopped);
+        let second: serde_json::Value =
+            serde_json::from_str(req[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(second["messages"][0]["seq"], 201);
+    }
+
+    #[tokio::test]
+    async fn close_deadline_hands_off_after_allocated_but_unacknowledged_seq() {
+        use crate::multica::client::tests::test_client;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = test_client(format!("http://{}", listener.local_addr().unwrap()));
+        let registry = TranscriptRegistry::default();
+        let mut link = test_link();
+        link.client = Arc::new(move || Some(client.clone()));
+        registry.register(0, key(), "remote", link, Some("first"));
+        let (mut hung, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = hung.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("/remote/messages"));
+        let done = registry.close(&key(), Duration::from_millis(100)).unwrap();
+        registry.observe(key(), &text("next"));
+        registry.close_turn(&key());
+        tokio::time::timeout(Duration::from_secs(2), done.cancelled())
+            .await
+            .unwrap();
+        let (mut next, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = next.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(6).any(|s| s == b"\"next\"") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains(r#""seq":2"#));
+        next.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        drop(hung);
+    }
+    #[tokio::test]
+    async fn producer_launch_rolls_back_without_sending_then_routes_first_event_in_remote_seq_space()
+     {
+        use crate::multica::client::tests::mock_http_responses;
+        use crate::state::{DesktopContext, DesktopState};
+        for (remote, expected) in [("same-remote", 8), ("retry-child", 1)] {
+            let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+            let temp = tempfile::tempdir().unwrap();
+            let app = tauri::test::mock_app();
+            let registry = TranscriptRegistry::default();
+            app.manage(registry.clone());
+            app.manage(crate::multica::loop_::WorkspaceSync::default());
+            app.manage(DesktopState::new(DesktopContext {
+                config: gold_band::config::RuntimeConfig {
+                    desktop_multica_base_url: Some(url),
+                    desktop_multica_pat: Some("mock".into()),
+                    ..Default::default()
+                },
+                repo_root: Utf8Path::from_path(temp.path()).unwrap().to_owned(),
+                recent_workspaces: vec![],
+                needs_workspace: false,
+            }));
+            registry.restore(
+                0,
+                vec![(key(), cont("same-remote", 7, vec![]))],
+                Some(test_link()),
+            );
+            let k = RunKey::new("proj-1", "new-task", "new-run");
+            let event = gold_band::app::AcpLiveEventContext {
+                task_id: k.1.clone(),
+                run_id: k.2.clone(),
+                task_uuid: None,
+                round_id: "r".into(),
+                node_id: "n".into(),
+                attempt_id: "a".into(),
+                outer_node_id: None,
+                outer_attempt_id: None,
+            };
+            let prepare = || {
+                admit_run(
+                    app.handle(),
+                    0,
+                    &k.0,
+                    remote,
+                    &k.1,
+                    &k.2,
+                    None,
+                    UsageClaim::Fresh,
+                )
+            };
+            let failed: anyhow::Result<()> = launch_with_admission(prepare(), || {
+                observe(TranscriptDelivery::Routed, app.handle(), &k.0, &event, &text("aborted"));
+                anyhow::bail!("launch rejected")
+            });
+            assert!(failed.is_err() && registry.active(&k).is_none());
+            assert_eq!(registry.baseline(&key()).unwrap().last_seq, 7);
+            launch_with_admission(prepare(), || {
+                // Simulates a writer that synchronously emits before returning a VM/launch result.
+                observe(TranscriptDelivery::Routed, app.handle(), &k.0, &event, &text("first accepted"));
+                assert_eq!(
+                    capture_continuation(&registry.active(&k).unwrap()).last_seq,
+                    expected - 1
+                );
+                Ok(())
+            })
+            .unwrap();
+            let raw = tokio::task::spawn_blocking(move || requests.join().unwrap())
+                .await
+                .unwrap();
+            registry.reset(1);
+            let body: serde_json::Value =
+                serde_json::from_str(raw[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["messages"][0]["seq"], expected);
+            assert_eq!(body["messages"][0]["content"], "first accepted");
+            assert!(!raw[0].contains("aborted"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_resume_cannot_borrow_active_or_ready_producer() {
+        use crate::multica::client::tests::mock_http_responses;
+        use crate::multica::commands::{claim_producer, resume_transcript_source};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for active in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = Utf8Path::from_path(temp.path()).unwrap().to_owned();
+            let mut local = gold_band::app::App::with_config(root.clone(), Default::default());
+            local.paths.project_id = key().0;
+            let app = tauri::test::mock_app();
+            let reg = TranscriptRegistry::default();
+            app.manage(reg.clone());
+            reg.subscribe_boundaries(&local.lifecycle_bus);
+            let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+            let writes = Arc::new(AtomicUsize::new(0));
+            let recorded = writes.clone();
+            let mut link = test_link();
+            link.client = Arc::new(move || MulticaClient::new(url.clone(), None).ok());
+            link.persist = Arc::new(move |_, _, _| {
+                recorded.fetch_add(1, Ordering::SeqCst);
+            });
+            if active {
+                reg.register(0, key(), "remote-B", link, None);
+            } else {
+                reg.restore(0, vec![(key(), cont("remote-B", 7, vec![]))], Some(link));
+            }
+            let proof = resume_transcript_source(
+                Some("project-A"),
+                &key().0,
+                &local.paths,
+                &key().1,
+                &key().2,
+            );
+            assert!(proof.is_none());
+            let denied = claim_producer(&local, proof.is_some());
+            assert_eq!(denied.paths.project_id, local.paths.project_id);
+            let event = gold_band::app::AcpLiveEventContext {
+                task_id: key().1,
+                run_id: key().2,
+                task_uuid: None,
+                round_id: "r".into(),
+                node_id: "n".into(),
+                attempt_id: "a".into(),
+                outer_node_id: None,
+                outer_attempt_id: None,
+            };
+            let live = |producer: &gold_band::app::App| {
+                crate::commands::transcript_live_observer(
+                    app.handle(),
+                    Some(producer),
+                    None,
+                    Some(&producer.lifecycle_bus),
+                )
+            };
+            live(&denied)(&event, &text("foreign"));
+            let delivery = denied.lifecycle_bus.transcript_delivery();
+            let accepted = crate::commands::remote_usage_lifecycle_callback(
+                app.handle().clone(),
+                denied.paths.clone(),
+                delivery,
+            );
+            accepted(
+                event.clone(),
+                gold_band::app::AcpPromptLifecycleEvent::Accepted {
+                    prompt_id: "foreign".into(),
+                    native_operation_seq: Some(11),
+                },
+            )
+            .unwrap();
+            denied.emit_lifecycle_event(node_completed(&root));
+            denied.emit_lifecycle_event(turn_finished());
+            report_error(
+                delivery,
+                app.handle(),
+                &key().0,
+                &key().1,
+                &key().2,
+                "foreign failure",
+            );
+            accumulate_usage(
+                delivery,
+                app.handle(),
+                &key().0,
+                &key().1,
+                &key().2,
+                root.as_str(),
+            );
+            finish_run(
+                delivery,
+                app.handle(),
+                &key().0,
+                &key().1,
+                &key().2,
+                DRAIN_TIMEOUT,
+            )
+            .await;
+            assert_eq!(
+                reg.active(&key()).is_some(),
+                active,
+                "mismatched producer mounted B's ready reporter"
+            );
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            live(&local)(&event, &text("legitimate"));
+            reg.close(&key(), DRAIN_TIMEOUT).unwrap().cancelled().await;
+            let raw = requests.join().unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(raw[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(body["messages"][0]["content"], "legitimate");
+            assert_eq!(body["messages"][0]["seq"], if active { 1 } else { 8 });
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_restore_routes_first_owned_event_after_foreign_event_flood() {
+        use crate::multica::client::tests::mock_http_responses;
+        use crate::state::{DesktopContext, DesktopState};
+        let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+        let temp = tempfile::tempdir().unwrap();
+        let config = gold_band::config::RuntimeConfig {
+            desktop_multica_base_url: Some(url),
+            desktop_multica_pat: Some("mock".into()),
+            desktop_multica_account: Some(gold_band::config::MulticaAccountRef {
+                name: None,
+                email: Some("one@test".into()),
+            }),
+            ..Default::default()
+        };
+        let mut state = StateConfig::default();
+        state.remote_transcript_origin = origin(&config);
+        state
+            .remote_completed_tasks
+            .push(completed_entry("remote", "task"));
+        state.remote_transcript_continuity = Some(HashMap::from([(
+            "remote".into(),
+            RemoteTranscriptContinuity {
+                owner: Some(key().owner()),
+                last_seq: 8,
+                ..Default::default()
+            },
+        )]));
+        let startup = StartupTranscripts::new(&config, &state);
+        drop(state);
+        let app = tauri::test::mock_app();
+        let reg = TranscriptRegistry::default();
+        app.manage(reg.clone());
+        app.manage(DesktopState::new(DesktopContext {
+            config,
+            repo_root: Utf8Path::from_path(temp.path()).unwrap().to_owned(),
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        }));
+        startup.install(app.handle(), 0);
+        let other = RunKey::new("proj-2", "task", "run-1");
+        for n in 0..(HISTORY_LIMIT + 1) {
+            reg.observe(
+                RunKey::new(&format!("foreign-{n}"), "task", "run-1"),
+                &text("never"),
+            );
+        }
+        reg.observe(key(), &text("first"));
+        let raw = tokio::task::spawn_blocking(move || requests.join().unwrap())
+            .await
+            .unwrap();
+        reg.reset(1); // Cancel rather than persisting a test watermark to global state.
+        assert!(raw[0].contains(r#""seq":9,"type":"user","content":"first""#));
+        assert!(!raw[0].contains("never"));
+        assert!(reg.active(&other).is_none());
+    }
+    #[tokio::test]
+    async fn closing_reporter_keeps_its_seq_space_until_handoff() {
+        let reg = TranscriptRegistry::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let link = Link {
+            run_root: Arc::new(|_| {
+                camino::Utf8PathBuf::from_path_buf(std::env::temp_dir()).unwrap()
+            }),
+            client: Arc::new(|| None),
+            persist: Arc::new(move |_, _, seed| {
+                tx.send(seed.last_seq).unwrap();
+                if seed.last_seq == 5 {
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            }),
+        };
+        reg.restore(0, vec![(key(), cont("remote", 4, vec![]))], Some(link));
+        reg.observe(key(), &text("first"));
+        let old = reg.active(&key()).unwrap();
+        let bus = gold_band::app::observability::RuntimeLifecycleBus::new();
+        reg.subscribe_boundaries(&bus);
+        bus.emit(turn_finished());
+        assert!(
+            old.lock().closing,
+            "turn A must close before the producer starts B"
+        );
+        reg.observe(key(), &text("next"));
+        bus.emit(turn_finished());
+        assert_eq!(rx.recv().await, Some(5));
+        let old = old.done.clone();
+        assert!(!old.is_cancelled());
+        release.send(()).unwrap();
+        assert_eq!(rx.recv().await, Some(6));
+        old.cancelled().await;
+    }
+
     fn seed_row(provider: &str, model: &str, input: u64) -> UsageRow {
         UsageRow {
             provider: provider.to_string(),
@@ -911,7 +1788,14 @@ mod tests {
         FinishedContinuation {
             remote_task_id: remote.to_string(),
             last_seq,
+            usage_scope: if seed.is_empty() {
+                RemoteUsageScope::Fresh
+            } else {
+                RemoteUsageScope::Unattributed
+            },
             usage_seed: seed,
+            usage_pending: Default::default(),
+            usage_cursors: HashMap::new(),
         }
     }
 
@@ -950,26 +1834,603 @@ mod tests {
     }
 
     #[test]
-    fn registry_scopes_runs_by_local_task_and_run() {
-        let registry = TranscriptRegistry::default();
-        let reporter = reporter();
-        registry.insert("task-a", "run-1", reporter.clone());
-        assert!(registry.find("task-a", "run-1").is_some());
-        assert!(registry.find("task-a", "run-2").is_none());
-        assert!(registry.find("task-b", "run-1").is_none());
-        assert!(registry.remove("task-a", "run-1").is_some());
-        assert!(registry.find("task-a", "run-1").is_none());
-        assert!(registry.lock().is_empty());
-    }
-
-    #[test]
     fn finish_is_idempotent_for_missing_run() {
+        let reg = TranscriptRegistry::default();
+        assert!(reg.close(&key(), DRAIN_TIMEOUT).is_none());
+    }
+
+    fn write_usage_turn(dir: &Utf8Path, seq: u64, input: u64) {
+        write_usage_group(dir, seq, input, "anthropic", "claude-sonnet-5-5");
+    }
+    fn write_usage_group(dir: &Utf8Path, seq: u64, input: u64, provider: &str, model: &str) {
+        let mut segment = usage_segment(seq, input);
+        segment.provider = Some(provider.into());
+        segment.model = Some(model.into());
+        segment.usage.output_tokens = Some(input * 2);
+        segment.usage.cached_read_tokens = Some(input * 3);
+        segment.usage.cached_write_tokens = Some(input * 4);
+        gold_band::acp::usage::append_prompt_completed(
+            &dir.join("acp.prompt-usage.jsonl"),
+            &segment.turn_id,
+            seq,
+            "1Z",
+            None,
+            &segment.usage,
+            segment.provider.as_deref(),
+            segment.model.as_deref(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreadable_usage_stays_in_watermark_without_spawning_another_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap().to_owned();
+        let locator = "rounds/r/nodes/n/attempt-1";
+        let dir = root.join(locator);
+        // A directory in place of the journal fails both open/read variants on Windows/Unix.
+        std::fs::create_dir_all(dir.join("acp.prompt-usage.jsonl")).unwrap();
         let registry = TranscriptRegistry::default();
-        assert!(registry.remove("task-a", "run-1").is_none());
+        let link = Link {
+            run_root: Arc::new(move |_| root.clone()),
+            ..test_link()
+        };
+        registry.register(0, key(), "remote", link, None);
+        registry.usage(&key(), dir.as_str());
+        let done = registry.close(&key(), DRAIN_TIMEOUT).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), done.cancelled())
+            .await
+            .unwrap();
+        // done is signalled *after* settling. There is no active successor or timer;
+        // a future genuine event, not the unreadable entry, can activate one.
+        assert!(registry.active(&key()).is_none());
+        assert_eq!(
+            registry.baseline(&key()).unwrap().usage_pending,
+            BTreeSet::from([locator.to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_claim_accepts_late_usage_even_without_a_new_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap().to_owned();
+        let dir = root.join("rounds/r/nodes/n/attempt-1");
+        write_usage_turn(&dir, 1, 42);
+        let reg = TranscriptRegistry::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let link = Link {
+            run_root: Arc::new(move |_| root.clone()),
+            client: Arc::new(|| None),
+            persist: Arc::new(move |_, _, seed| {
+                let total = seed.usage_seed.first().map_or(0, |r| r.input_tokens);
+                tx.send(total).unwrap();
+                if total == 0 {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                }
+            }),
+        };
+        reg.register(0, key(), "remote", link, None);
+        reg.close(&key(), DRAIN_TIMEOUT);
+        assert_eq!(rx.recv().await, Some(0));
+        let bus = gold_band::app::observability::RuntimeLifecycleBus::new();
+        reg.subscribe_boundaries(&bus);
+        bus.emit(node_completed(&dir)); // No SharedMulticaState or active remote claim remains.
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("late usage boundary lost"),
+            Some(42)
+        );
+    }
+
+    #[tokio::test]
+    async fn same_attempt_followup_reports_task_total_not_replayed_segments() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let dirs = [dir.to_string()];
+        let first = reporter();
+        write_usage_turn(dir, 1, 100);
+        first.refresh_usage(&dirs).await;
+        let baseline = capture_continuation(&first);
+        assert_eq!(baseline.usage_seed[0].input_tokens, 100);
+        let next = Arc::new(Reporter::new(
+            "task-1".into(),
+            Arc::new(|| None),
+            None,
+            Some(&baseline),
+        ));
+        write_usage_turn(dir, 2, 20);
+        next.refresh_usage(&dirs).await;
+        assert_eq!(capture_continuation(&next).usage_seed[0].input_tokens, 120);
+    }
+
+    #[tokio::test]
+    async fn usage_audit_relocated_attempt_is_not_a_new_charge() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let old = root.join("old");
+        let new = root.join("new");
+        let locator = "rounds/r/nodes/n/attempt-1";
+        let a = old.join(locator);
+        let b = new.join(locator);
+        let first = Arc::new(Reporter::with_run_root(
+            "task-1".into(),
+            Arc::new(|| None),
+            None,
+            None,
+            old.clone(),
+        ));
+        write_usage_turn(&a, 1, 100);
+        first.refresh_usage(&[a.to_string()]).await;
+        let seed = capture_continuation(&first);
+        std::fs::rename(&old, &new).unwrap();
+        assert!(seed.usage_cursors.contains_key(locator));
+        let next = Arc::new(Reporter::with_run_root(
+            "task-1".into(),
+            Arc::new(|| None),
+            None,
+            Some(&seed),
+            new.clone(),
+        ));
+        write_usage_turn(&b, 2, 20);
+        next.refresh_usage(&[b.to_string()]).await;
+        assert_eq!(capture_continuation(&next).usage_seed[0].input_tokens, 120);
     }
 
     #[test]
-    fn usage_accumulates_and_dedupes_by_attempt_turn() {
+    fn usage_locators_exclude_nonportable_windows_aliases() {
+        for invalid in [
+            "../A", ".. /A", "node./A", "node /A", "C:/A", "a\\b", "a//b", "/A", "a/\tb",
+        ] {
+            assert!(!valid_locator(invalid), "{invalid:?}");
+        }
+        assert!(valid_locator("rounds/一/nodes/alpha.v2/attempt-001"));
+    }
+
+    #[tokio::test]
+    async fn usage_audit_retry_child_excludes_parent_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = Utf8Path::from_path(temp.path()).unwrap();
+        let mut paths = gold_band::storage::GoldBandPaths::new(local);
+        paths.runtime_root = local.into();
+        paths.project_id = key().0;
+        let run_root = paths.run_dir(&key().1, &key().2);
+        let root = run_root.as_path();
+        let dir = paths.attempt_dir(&key().1, &key().2, "r", "C", "a");
+        let missing = root.join("missing");
+        let bad = root.join("unreadable");
+        let fresh =
+            paths.dynamic_node_attempt_dir(&key().1, &key().2, "r", "outer", "a", "leaf", "a");
+        let omitted = paths.attempt_dir(&key().1, &key().2, "r", "A", "a");
+        write_usage_turn(&omitted, 1, 100);
+        std::fs::create_dir_all(bad.join("acp.prompt-usage.jsonl")).unwrap();
+        write_usage_turn(&dir, 1, 100);
+        let parent = reporter();
+        parent.refresh_usage(&[dir.to_string()]).await;
+        let (_, boundary) = resume_with_usage_boundary(
+            root,
+            Ok(vec![dir.clone(), missing.clone(), bad.clone()]),
+            || {
+                write_usage_turn(&dir, 2, 20);
+                write_usage_turn(&missing, 1, 900);
+                std::fs::remove_dir(bad.join("acp.prompt-usage.jsonl")).unwrap();
+                write_usage_turn(&bad, 1, 800);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let reg = TranscriptRegistry::default();
+        let mut link = test_link();
+        let run_root = root.to_owned();
+        link.run_root = Arc::new(move |_| run_root.clone());
+        reg.register_with_cursors(
+            0,
+            key(),
+            "child",
+            link.clone(),
+            None,
+            UsageClaim::Reused(boundary),
+        );
+        let child = reg.active(&key()).unwrap();
+        child
+            .refresh_usage(&[dir.to_string(), missing.to_string(), bad.to_string()])
+            .await;
+        let p = capture_continuation(&parent);
+        let c = capture_continuation(&child);
+        assert_eq!(
+            (p.usage_seed[0].input_tokens, p.usage_seed[0].output_tokens),
+            (100, 200)
+        );
+        assert_eq!(
+            (c.usage_seed[0].input_tokens, c.usage_seed[0].output_tokens),
+            (20, 40)
+        );
+        let restored = Arc::new(Reporter::with_run_root(
+            "child".into(),
+            Arc::new(|| None),
+            None,
+            Some(&serialized_seed(&c)),
+            root.into(),
+        ));
+        write_usage_turn(&omitted, 2, 20);
+        restored.refresh_usage(&[omitted.to_string()]).await;
+        assert_eq!(
+            capture_continuation(&restored).usage_seed[0].input_tokens,
+            20,
+            "an unseen historical A must not rebill 100 + 20 after restart"
+        );
+        reg.reset(1);
+        reg.restore(1, vec![(key(), serialized_seed(&c))], Some(link));
+        // A later native acceptance is a positive boundary even for old A. The
+        // missing acceptance above remains uncharged; only the proven suffix counts.
+        let app = tauri::test::mock_app();
+        app.manage(reg.clone());
+        let accepted =
+            crate::commands::remote_usage_lifecycle_callback(app.handle().clone(), paths, TranscriptDelivery::Routed);
+        for (attempt, seq, tokens, node, nested) in
+            [(&omitted, 3, 20, "A", false), (&fresh, 1, 7, "leaf", true)]
+        {
+            gold_band::acp::usage::append_prompt_started(
+                &attempt.join("acp.prompt-usage.jsonl"),
+                &format!("turn-{seq}"),
+                seq,
+                "1Z",
+                Some("anthropic"),
+                None,
+            )
+            .unwrap();
+            accepted(
+                gold_band::app::AcpLiveEventContext {
+                    task_id: key().1,
+                    task_uuid: None,
+                    run_id: key().2,
+                    round_id: "r".into(),
+                    node_id: node.into(),
+                    attempt_id: "a".into(),
+                    outer_node_id: nested.then(|| "outer".into()),
+                    outer_attempt_id: nested.then(|| "a".into()),
+                },
+                gold_band::app::AcpPromptLifecycleEvent::Accepted {
+                    prompt_id: "logical-user-turn".into(),
+                    native_operation_seq: Some(seq),
+                },
+            )
+            .unwrap();
+            write_usage_turn(attempt, seq, tokens);
+        }
+        let resumed = reg.active(&key()).unwrap();
+        resumed
+            .refresh_usage(&[omitted.to_string(), fresh.to_string()])
+            .await;
+        assert_eq!(
+            capture_continuation(&resumed).usage_seed[0].input_tokens,
+            47
+        );
+        reg.reset(2);
+    }
+
+    #[tokio::test]
+    async fn usage_same_remote_fresh_local_run_resumes_totals_without_old_cursors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap().to_owned();
+        let dir = root.join("attempt");
+        let reg = TranscriptRegistry::default();
+        let link = Link {
+            run_root: Arc::new({
+                let root = root.clone();
+                move |_| root.clone()
+            }),
+            ..test_link()
+        };
+        let prior = cont(
+            "same",
+            8,
+            vec![seed_row("anthropic", "claude-sonnet-5-5", 100)],
+        );
+        reg.restore(0, vec![(key(), prior)], Some(link.clone()));
+        let next = RunKey::new("proj", "task", "new-run");
+        reg.register_with_cursors(0, next.clone(), "same", link, None, UsageClaim::Fresh);
+        let seed = serialized_seed(&capture_continuation(&reg.active(&next).unwrap()));
+        assert!(seed.usage_cursors.is_empty());
+        assert_eq!(seed.usage_scope, RemoteUsageScope::Fresh);
+        let restarted = Arc::new(Reporter::with_run_root(
+            "same".into(),
+            Arc::new(|| None),
+            None,
+            Some(&seed),
+            root,
+        ));
+        write_usage_turn(&dir, 1, 20);
+        restarted.refresh_usage(&[dir.to_string()]).await;
+        assert_eq!(
+            capture_continuation(&restarted).usage_seed[0].input_tokens,
+            120
+        );
+        reg.reset(1);
+    }
+
+    #[tokio::test]
+    async fn usage_native_start_crossing_settlement_is_never_transferred_to_another_owner() {
+        for replace in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = Utf8Path::from_path(temp.path()).unwrap().to_owned();
+            let dir = root.join("omitted");
+            write_usage_turn(&dir, 1, 100);
+            gold_band::acp::usage::append_prompt_started(
+                &dir.join("acp.prompt-usage.jsonl"),
+                "turn-2",
+                2,
+                "1Z",
+                None,
+                None,
+            )
+            .unwrap();
+            let reg = TranscriptRegistry::default();
+            let link = Link {
+                run_root: Arc::new(move |_| root.clone()),
+                ..test_link()
+            };
+            reg.register_with_cursors(
+                0,
+                key(),
+                "child",
+                link.clone(),
+                None,
+                UsageClaim::Reused(Some(Default::default())),
+            );
+            let (entered, wait) = oneshot::channel();
+            let (release, go) = std::sync::mpsc::channel();
+            let observer = reg.clone();
+            let reading = std::thread::spawn(move || {
+                observer.native_started(
+                    &key(),
+                    || {
+                        entered.send(()).unwrap();
+                        go.recv_timeout(Duration::from_secs(5)).unwrap();
+                        dir
+                    },
+                    2,
+                )
+            });
+            wait.await.unwrap();
+            reg.close(&key(), DRAIN_TIMEOUT).unwrap().cancelled().await;
+            if replace {
+                reg.register_with_cursors(
+                    0,
+                    key(),
+                    "other",
+                    link,
+                    None,
+                    UsageClaim::Reused(Some(Default::default())),
+                );
+            }
+            release.send(()).unwrap();
+            reading.join().unwrap();
+            if replace {
+                assert!(
+                    capture_continuation(&reg.active(&key()).unwrap())
+                        .usage_cursors
+                        .is_empty()
+                );
+            } else {
+                assert!(
+                    reg.baseline(&key())
+                        .unwrap()
+                        .usage_cursors
+                        .contains_key("omitted")
+                );
+            }
+            reg.reset(1);
+        }
+    }
+
+    fn serialized_seed(seed: &FinishedContinuation) -> FinishedContinuation {
+        let mut state = StateConfig::default();
+        state
+            .remote_completed_tasks
+            .push(completed_entry(&seed.remote_task_id, "local-1"));
+        assert!(write_if_connected(
+            &mut state,
+            &CancellationToken::new(),
+            &test_origin(),
+            &RunKey::new("proj-1", "local-1", "run-1"),
+            seed,
+            Vec::new
+        ));
+        let state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        persisted(&state, "proj-1", "local-1", "run-1").unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_unknown_claim_scope_remains_frozen_on_restart_without_blocking_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let dir = root.join("attempt");
+        let (ran, boundary) =
+            resume_with_usage_boundary(root, Err(anyhow::anyhow!("unavailable locator")), || {
+                Ok(true)
+            })
+            .unwrap();
+        assert!(ran && boundary.is_none());
+        let reg = TranscriptRegistry::default();
+        reg.register_with_cursors(
+            0,
+            key(),
+            "child",
+            test_link(),
+            None,
+            UsageClaim::Reused(boundary),
+        );
+        let seed = serialized_seed(&capture_continuation(&reg.active(&key()).unwrap()));
+        let restored = Arc::new(Reporter::with_run_root(
+            "child".into(),
+            Arc::new(|| None),
+            None,
+            Some(&seed),
+            root.into(),
+        ));
+        write_usage_turn(&dir, 1, 100);
+        restored.refresh_usage(&[dir.to_string()]).await;
+        assert!(capture_continuation(&restored).usage_seed.is_empty());
+        reg.reset(1);
+    }
+
+    #[tokio::test]
+    async fn usage_timeout_retains_all_uncommitted_dirs_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        let reporter = Arc::new(Reporter::with_run_root(
+            "child".into(),
+            Arc::new(|| None),
+            None,
+            None,
+            root.into(),
+        ));
+        write_usage_turn(&a, 1, 100);
+        reporter.refresh_usage(&[a.to_string()]).await;
+        write_usage_turn(&a, 2, 20);
+        write_usage_turn(&b, 1, 7);
+        let path = a.join("acp.prompt-usage.jsonl");
+        let (hold, held) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            gold_band::storage::with_jsonl_file_lock(&path, || {
+                hold.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .unwrap()
+        });
+        held.await.unwrap();
+        reporter
+            .lock()
+            .usage_pending
+            .extend([a.to_string(), b.to_string()]);
+        let worker = tokio::spawn(run_worker(reporter.clone()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reporter.lock().usage_inflight.len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        reporter.lock().settled = true;
+        worker.abort();
+        let seed = serialized_seed(&capture_continuation(&reporter));
+        assert_eq!(seed.usage_pending, BTreeSet::from(["a".into(), "b".into()]));
+        assert_eq!(seed.usage_seed[0].input_tokens, 100);
+        release.send(()).unwrap();
+        locker.join().unwrap();
+        let restored = Arc::new(Reporter::with_run_root(
+            "child".into(),
+            Arc::new(|| None),
+            None,
+            Some(&seed),
+            root.into(),
+        ));
+        restored.request_finish();
+        run_worker(restored.clone()).await;
+        let done = capture_continuation(&restored);
+        assert!(done.usage_pending.is_empty());
+        assert_eq!(done.usage_seed[0].input_tokens, 127);
+        assert_eq!(
+            capture_continuation(&reporter).usage_seed[0].input_tokens,
+            100
+        );
+        assert!(attempt_key(root, &a.join("..").join("b")).is_none());
+    }
+
+    #[tokio::test]
+    async fn usage_restart_posts_cumulative_rows_and_counts_distinct_attempts() {
+        use crate::multica::client::tests::{mock_http_responses, test_client};
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let a = root.join("attempt-a");
+        let b = root.join("attempt-b");
+        let first = reporter();
+        write_usage_turn(&a, 1, 100);
+        first.refresh_usage(&[a.to_string()]).await;
+        let baseline = capture_continuation(&first);
+        let mut state = StateConfig::default();
+        state.remote_transcript_origin = Some(test_origin());
+        state
+            .remote_completed_tasks
+            .push(completed_entry("task-1", "local-1"));
+        apply_continuation_write(
+            &mut state,
+            &RunKey::new("proj-1", "local-1", "run-1"),
+            &baseline,
+        );
+        let encoded = serde_json::to_vec(&state).unwrap();
+        let restored: StateConfig = serde_json::from_slice(&encoded).unwrap();
+        let seed = persisted(&restored, "proj-1", "local-1", "run-1").unwrap();
+        let (url, requests) = mock_http_responses(vec![(200, "{}")]);
+        let client = test_client(url);
+        let next = Arc::new(Reporter::new(
+            "task-1".into(),
+            Arc::new(move || Some(client.clone())),
+            None,
+            Some(&seed),
+        ));
+        write_usage_turn(&a, 2, 20);
+        write_usage_turn(&b, 1, 7);
+        write_usage_group(&b, 2, 11, " Other ", "m2");
+        write_usage_group(&a, 3, 5, "anthropic", "m3");
+        for _ in 0..2 {
+            next.refresh_usage(&[a.to_string(), b.to_string()]).await;
+        }
+        report_usage(&next).await;
+        let wire = requests.join().unwrap();
+        assert!(wire[0].starts_with("POST /api/daemon/tasks/task-1/usage"));
+        let body: serde_json::Value =
+            serde_json::from_str(wire[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let expected = [("anthropic","claude-sonnet-5-5",127),("anthropic","m3",5),("other","m2",11)].map(|(p,m,n)|serde_json::json!({"provider":p,"model":m,"input_tokens":n,"output_tokens":2*n,"cache_read_tokens":3*n,"cache_write_tokens":4*n,"cost_usd_ticks":0}));
+        assert_eq!(body, serde_json::json!({"usage":expected}));
+    }
+
+    #[tokio::test]
+    async fn usage_preserves_unattributed_seed_and_does_not_invent_absent_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let dirs = [dir.to_string()];
+        let fresh = reporter();
+        fresh.refresh_usage(&dirs).await;
+        gold_band::acp::usage::append_prompt_started(
+            &dir.join("acp.prompt-usage.jsonl"),
+            "turn",
+            1,
+            "0Z",
+            None,
+            None,
+        )
+        .unwrap();
+        fresh.refresh_usage(&dirs).await;
+        assert!(capture_continuation(&fresh).usage_seed.is_empty());
+        let seed = cont(
+            "task-1",
+            8,
+            vec![seed_row("anthropic", "claude-sonnet-5-5", 100)],
+        );
+        let legacy = Arc::new(Reporter::new(
+            "task-1".into(),
+            Arc::new(|| None),
+            None,
+            Some(&seed),
+        ));
+        write_usage_turn(dir, 1, 100);
+        write_usage_turn(dir, 2, 20);
+        legacy.refresh_usage(&dirs).await;
+        let finished = capture_continuation(&legacy);
+        assert_eq!(finished.usage_seed[0].input_tokens, 100);
+        assert!(finished.usage_cursors.is_empty());
+    }
+
+    #[test]
+    fn usage_accumulates_distinct_prompt_segments() {
         let mut accumulator = UsageAccumulator::default();
         let segment =
             |turn_seq: u64, input: u64, output: u64| gold_band::acp::usage::AcpPromptUsageSegment {
@@ -986,9 +2447,7 @@ mod tests {
                     total_tokens: None,
                 },
             };
-        assert!(accumulator.merge("attempt-1", vec![segment(1, 10, 5)]));
-        assert!(!accumulator.merge("attempt-1", vec![segment(1, 10, 5)]));
-        assert!(accumulator.merge("attempt-1", vec![segment(2, 20, 7)]));
+        accumulator.merge(vec![segment(1, 10, 5), segment(2, 20, 7)]);
         let rows = accumulator.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].provider, "anthropic");
@@ -1016,8 +2475,8 @@ mod tests {
                 },
             }
         };
-        accumulator.merge("attempt-1", vec![segment("a", "m1", 1)]);
-        accumulator.merge("attempt-2", vec![segment("b", "m2", 2)]);
+        accumulator.merge(vec![segment("a", "m1", 1)]);
+        accumulator.merge(vec![segment("b", "m2", 2)]);
         let rows = accumulator.rows();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].provider, "a");
@@ -1045,9 +2504,9 @@ mod tests {
                 },
             }
         };
-        accumulator.merge("attempt-1", vec![segment(1, "Anthropic ", 10)]);
-        accumulator.merge("attempt-2", vec![segment(2, "ANTHROPIC", 20)]);
-        accumulator.merge("attempt-3", vec![segment(3, "anthropic", 30)]);
+        accumulator.merge(vec![segment(1, "Anthropic ", 10)]);
+        accumulator.merge(vec![segment(2, "ANTHROPIC", 20)]);
+        accumulator.merge(vec![segment(3, "anthropic", 30)]);
         let rows = accumulator.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].provider, "anthropic");
@@ -1072,7 +2531,7 @@ mod tests {
                 total_tokens: None,
             },
         };
-        assert!(accumulator.merge("attempt-1", vec![segment]));
+        assert!(accumulator.merge(vec![segment]));
         let rows = accumulator.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].provider, "");
@@ -1152,29 +2611,27 @@ mod tests {
     #[test]
     fn followup_run_attaches_with_seq_and_usage_continuity() {
         let registry = TranscriptRegistry::default();
-        registry.record_finished(
-            "local-1",
-            cont(
-                "remote-1",
-                3,
-                vec![seed_row("anthropic", "claude-sonnet-5-5", 30)],
-            ),
+        registry.restore(
+            0,
+            vec![(
+                key(),
+                cont(
+                    "remote-1",
+                    3,
+                    vec![seed_row("anthropic", "claude-sonnet-5-5", 30)],
+                ),
+            )],
+            Some(test_link()),
         );
-        let reporter = registry
-            .attach_followup("local-1", "run-2", Arc::new(|| None))
-            .expect("终态后追问 run 必须挂载 reporter（M5-de）");
-        assert_eq!(reporter.lock().next_seq, 4, "seq 接续水位 3 → 从 4 继续");
+        registry.observe(key(), &text("first"));
+        let reporter = registry.active(&key()).unwrap();
         let rows = reporter.lock().usage.rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].input_tokens, 30, "用量带历史种子");
-        // 追问新增用量累加在种子之上（服务端整体替换 → 必须报任务级累计总量）。
-        reporter
-            .lock()
-            .usage
-            .merge("attempt-2", vec![usage_segment(1, 10)]);
-        let rows = reporter.lock().usage.rows();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].input_tokens, 40, "30 种子 + 10 新增 = 累计 40");
+        // This historical seed has no journal attribution. Only proven new-format
+        // checkpoints resume accounting (covered by the wire-level restart test).
+        assert_eq!(reporter.lock().usage.scope, RemoteUsageScope::Unattributed);
+        registry.reset(1);
     }
 
     /// M5-de 修复回归：无在飞映射的追问 turn 边界（`AcpTurnFinished`）必须收尾 reporter
@@ -1184,91 +2641,56 @@ mod tests {
     #[tokio::test]
     async fn followup_turn_boundary_finalizes_reporter_and_watermark() {
         let app = tauri::test::mock_app();
-        app.manage(TranscriptRegistry::default());
-        let registry = app.state::<TranscriptRegistry>();
-        // 首 run 收尾登记的基线（seq 水位 2）。
-        registry.record_finished("local-1", cont("remote-1", 2, vec![]));
-        // 追问首事件懒挂载（同一 local run 复用键，与生产追问路径一致）+ 一条追问回复。
-        let reporter = registry
-            .attach_followup("local-1", "run-1", Arc::new(|| None))
-            .expect("终态后追问必须挂载 reporter");
-        {
-            let mut guard = reporter.lock();
-            guard.project.observe(&gold_band::acp::events::AcpUiEvent {
-                id: "e-1".to_string(),
-                seq: 1,
-                timestamp: "2026-11-18T00:00:00Z".to_string(),
-                kind: "textDelta".to_string(),
-                session_id: None,
-                content: Some("追问后的回复".to_string()),
-                title: None,
-                tool_call_id: None,
-                status: None,
-                started_seq: None,
-                ended_seq: None,
-                started_at: None,
-                ended_at: None,
-                timing: None,
-                raw: None,
-            });
-        }
-        // AcpTurnFinished 边界（无在飞映射）。
-        finish_followup_run(app.handle(), "local-1", "run-1").await;
-        assert!(
-            registry.find("local-1", "run-1").is_none(),
-            "追问 turn 收尾后 reporter 必须移除（M5-de 修复）"
+        let reg = TranscriptRegistry::default();
+        app.manage(reg.clone());
+        reg.restore(
+            0,
+            vec![(key(), cont("remote", 2, vec![]))],
+            Some(test_link()),
         );
-        let finished = registry
-            .finished
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let continuation = finished
-            .get("local-1")
-            .expect("收尾必须登记续报基线（重启恢复的事实源）");
-        assert_eq!(
-            continuation.last_seq, 3,
-            "水位必须推进到追问消息之后（seq 3 已分配），否则重启续报回退"
-        );
+        reg.observe(key(), &text("reply"));
+        let old = reg.active(&key()).unwrap();
+        let bus = gold_band::app::observability::RuntimeLifecycleBus::new();
+        reg.subscribe_boundaries(&bus);
+        bus.emit(turn_finished());
+        old.done.cancelled().await;
+        assert!(reg.active(&key()).is_none());
+        assert_eq!(reg.baseline(&key()).unwrap().last_seq, 3);
     }
-
-    /// 同 remote 已有在飞 reporter 时拒绝挂载（两路并发写同一 seq 空间 → 服务端交错行）。
     #[test]
     fn followup_attach_refuses_while_same_remote_reporter_active() {
-        let registry = TranscriptRegistry::default();
-        registry.record_finished("local-1", cont("remote-1", 2, vec![]));
-        let active = Arc::new(Reporter::new(
-            "remote-1".to_string(),
-            Arc::new(|| None),
-            None,
-            None,
-        ));
-        registry.insert("local-other", "run-9", active);
-        assert!(
-            registry
-                .attach_followup("local-1", "run-2", Arc::new(|| None))
-                .is_none(),
-            "同 remote 在飞时不得挂载第二路"
+        let reg = TranscriptRegistry::default();
+        let other = RunKey::new("other", "other", "run");
+        reg.register(0, other.clone(), "remote", test_link(), None);
+        reg.restore(
+            0,
+            vec![(key(), cont("remote", 2, vec![]))],
+            Some(test_link()),
         );
-        assert!(
-            registry.find("local-1", "run-2").is_none(),
-            "拒绝挂载即不得注册"
-        );
+        reg.observe(key(), &text("never"));
+        assert!(reg.active(&key()).is_none());
+        reg.reset(1);
     }
-
-    /// finish 登记清除 foreign 误标：终态排空竞态窗口内被异步解析标过的任务仍可续报。
     #[test]
-    fn record_finished_clears_foreign_marker() {
-        let registry = TranscriptRegistry::default();
-        registry.mark_resolved("local-1", FollowupResolution::Foreign);
-        registry.record_finished("local-1", cont("remote-1", 5, vec![]));
-        assert!(
-            registry
-                .attach_followup("local-1", "run-2", Arc::new(|| None))
-                .is_some(),
-            "水位登记后 foreign 标记不得遮蔽挂载"
+    fn switching_connection_rejects_stale_registration_and_resolution() {
+        let reg = TranscriptRegistry::default();
+        let gen_id = 0;
+        reg.register(0, key(), "remote", test_link(), None);
+        let old = reg.active(&key()).unwrap();
+        reg.reset(1);
+        assert!(old.cancel.is_cancelled());
+        reg.register(0, key(), "remote", test_link(), None);
+        reg.restore(
+            gen_id,
+            vec![(key(), cont("remote", 10, vec![]))],
+            Some(test_link()),
         );
+        assert!(reg.active(&key()).is_none());
+        assert!(reg.baseline(&key()).is_none());
+        reg.observe(key(), &text("late"));
+        assert!(reg.active(&key()).is_none());
+        reg.restore(1, vec![], None);
     }
-
     /// 水位捕获：排空后 next_seq-1 = 已分配 seq 高水位（超时路径同一捕获逻辑，空洞允许）。
     #[test]
     fn continuation_capture_reports_allocated_seq_watermark() {
@@ -1291,6 +2713,7 @@ mod tests {
     #[test]
     fn resolve_followup_baseline_reads_newest_completed_with_watermark() {
         let mut state = StateConfig::default();
+        state.remote_transcript_origin = Some(test_origin());
         state.remote_completed_tasks = vec![
             completed_entry("remote-2", "local-9"),
             completed_entry("remote-1", "local-9"),
@@ -1298,19 +2721,27 @@ mod tests {
         state.remote_transcript_continuity = Some(HashMap::from([(
             "remote-1".to_string(),
             RemoteTranscriptContinuity {
+                owner: Some(RunKey::new("proj-1", "local-9", "run-1").owner()),
                 last_seq: 7,
                 usage_rows: vec![],
+                usage_scope: Default::default(),
+                usage_pending: Default::default(),
+                usage_cursors: Default::default(),
             },
         )]));
         assert!(
-            resolve_followup_baseline(&state, "local-9").is_none(),
+            persisted(&state, "proj-1", "local-9", "run-1").is_none(),
             "最新条目无水位 → 不续报（不得回退旧 remote）"
         );
         let continuity = state.remote_transcript_continuity.as_mut().unwrap();
         continuity.insert(
             "remote-2".to_string(),
             RemoteTranscriptContinuity {
+                owner: Some(RunKey::new("proj-1", "local-9", "run-1").owner()),
                 last_seq: 9,
+                usage_scope: Default::default(),
+                usage_pending: Default::default(),
+                usage_cursors: Default::default(),
                 usage_rows: vec![RemoteTranscriptUsageRow {
                     provider: "anthropic".to_string(),
                     model: "claude-sonnet-5-5".to_string(),
@@ -1322,15 +2753,42 @@ mod tests {
             },
         );
         let baseline =
-            resolve_followup_baseline(&state, "local-9").expect("最新条目有水位 → 可续报");
+            persisted(&state, "proj-1", "local-9", "run-1").expect("最新条目有水位 → 可续报");
         assert_eq!(baseline.remote_task_id, "remote-2");
         assert_eq!(baseline.last_seq, 9);
         assert_eq!(baseline.usage_seed[0].input_tokens, 25);
         assert_eq!(baseline.usage_seed[0].cost_usd_ticks, 0);
         assert!(
-            resolve_followup_baseline(&state, "local-x").is_none(),
+            persisted(&state, "proj-1", "local-x", "run-1").is_none(),
             "非 multica 任务 → None"
         );
+    }
+
+    #[test]
+    fn simultaneous_closes_keep_both_watermarks_until_history_publication() {
+        let mut state = StateConfig::default();
+        state.remote_transcript_origin = Some(test_origin());
+        for id in ["a", "b"] {
+            apply_continuation_write(
+                &mut state,
+                &RunKey::new(
+                    "proj-1",
+                    if id == "a" { "first" } else { "second" },
+                    "run-1",
+                ),
+                &cont(id, 3, vec![]),
+            );
+            prune_continuity(&mut state, id, &["a".into(), "b".into()]);
+        }
+        state.remote_completed_tasks = vec![
+            completed_entry("a", "first"),
+            completed_entry("b", "second"),
+        ];
+        assert!(
+            persisted(&state, "proj-1", "first", "run-1").is_some(),
+            "first completion lost while second closed"
+        );
+        assert!(persisted(&state, "proj-1", "second", "run-1").is_some());
     }
 
     /// 持久化写入：当前键无条件保留（首 run 排空先于 finalize 落历史），
@@ -1343,24 +2801,36 @@ mod tests {
             (
                 "remote-keep".to_string(),
                 RemoteTranscriptContinuity {
+                    owner: Some(RunKey::new("proj-1", "local-9", "run-1").owner()),
                     last_seq: 2,
                     usage_rows: vec![],
+                    usage_scope: Default::default(),
+                    usage_pending: Default::default(),
+                    usage_cursors: Default::default(),
                 },
             ),
             (
                 "remote-old".to_string(),
                 RemoteTranscriptContinuity {
+                    owner: Some(RunKey::new("proj-1", "local-9", "run-1").owner()),
                     last_seq: 1,
                     usage_rows: vec![],
+                    usage_scope: Default::default(),
+                    usage_pending: Default::default(),
+                    usage_cursors: Default::default(),
                 },
             ),
         ]));
         apply_continuation_write(
             &mut state,
-            "remote-cur",
-            5,
-            &[seed_row("anthropic", "claude-sonnet-5-5", 10)],
+            &key(),
+            &cont(
+                "remote-cur",
+                5,
+                vec![seed_row("anthropic", "claude-sonnet-5-5", 10)],
+            ),
         );
+        prune_continuity(&mut state, "remote-cur", &[]);
         let map = state.remote_transcript_continuity.as_ref().unwrap();
         let current = map.get("remote-cur").unwrap();
         assert_eq!(current.last_seq, 5);

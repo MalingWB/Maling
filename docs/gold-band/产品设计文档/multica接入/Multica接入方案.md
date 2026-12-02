@@ -505,8 +505,12 @@ start_multica_conversation_run(...)   # Req D：会话级续跑并入 classify_r
 **何时上报**
 
 - 只在 multica 远程任务执行期间。观测点 = ACP live emitter（`acp_live_update_emitter`）在 IPC 压缩**之前**——压缩会剥掉 `rawInput/rawOutput`，之后就拿不到工具输入/输出。
-- 一次 remote task 的一次执行 = 一个 reporter，键 `(local_task_id, local_run_id)`：resume 分支在 `register_active_run` 后注册，fresh 分支在 `create_conversation_run_vm` 返回后注册；终态/启动失败时摘除。
-- **终态后追问续报（M5-de）**：任务终态（completion-output 已交付）后用户在同一会话继续对话，multica 回放此前会静默缺这段。追问 turn 复用同一 `local_run_id`/attempt（Direct 追问与节点后手动追问都在同一 attempt 内收尾、**不产生新的 `RunCompleted`**，见 `AcpTurnFinished` 事件定义），服务端 task_id 不变、`messages` 端点也不做任务状态门控——首 run `finish_run` 已摘除 reporter，因此追问的事件由 `observe` 首查注册表未命中时**懒挂载**：先查进程内水位登记（`TranscriptRegistry.finished`，finish_run 排空后写入），命中即同步挂载（追问的用户回声是该 run 第一条上报事件，异步挂载会丢首拍）；未命中再每任务至多一次异步解析（completed 历史反查 + 持久水位读取，覆盖跨重启场景），解析窗口内的少数事件放弃。追问 turn 的收尾（排空 + 水位登记）挂在 bridge `AcpTurnFinished` 无在飞映射分支——每 turn 边界执行，失败/取消 turn 同样收尾（用户停止追问的落点在此）；活跃任务的中段 turn 不经此路径，由 RunCompleted 统一收尾。`RunCompleted` 无在飞映射分支仅为 rerun 等无映射 run 的幂等兜底（Failure/Killed 先补 `error` 行再排空）。追问挂载前提是存在水位：旧版本收尾的任务（无持久水位）不续报——seq 基线未知，盲目续报会与服务端既有行交错，宁缺毋乱。
+- 领取时绑定连接与本地三元组（project_id、local_task_id、local_run_id）。事件使用产生它的项目身份，不随桌面当前工作区变化；即使另一个项目的 task/run 标签完全相同，也不投递。reporter 只持有原连接的 client，不在发送时查询当前账号。新建和续跑都在启动本地执行前登记：即使执行器立即发出第一条消息也能接收；启动失败不分配 seq、不发送。续跑只从与检查点和已选项目都一致的执行目录取原始需求及用量；归属不同时，本次执行仍在已选工作区运行，但消息、用量和收尾都不能借用该工作区已有的 reporter。同一 attempt 内，此次 RPC 的用量保留在本地账本，不计入以后合法追问的远端累计；合法追问仍沿用原序号。
+- **终态后追问**：Direct 或节点后的手动追问会复用同一个 run/attempt。启动时从已读取的 state 快照恢复至多 50 条「最近完成」候选：连接的规范化 API 地址和账号邮箱都匹配、项目/任务的最新记录指向同一 run 且有已分配 seq 水位，才允许续报。注册事件源前即装入索引；第一条用户回声与后续事件走同一个投影器，不需要等异步反查。旧水位没有可证的来源、账号身份缺失或 run 不符时均不发送；不凭血缘猜测归属，不持久化凭据。
+- 每个水位单独记录领取时的项目/task/run。即使服务端任务 ID 相同，若水位归属与完成记录不符，也不恢复。并发完成时，仍在收尾的领取记录和已发布的完成记录共同保护各自水位；历史滚动淘汰、手动移除、重新排队或观察到 rerun 替代旧行时，同时撤销对应追问及水位；未命中本地历史的观察不撤销其他任务。
+- 显式断开、切换账号或有效服务器地址会取消该连接的 reporter 和未发投影，不影响本地 run。旧 reporter 迟到的写入不能覆盖同账号重新登录后的水位。同账号重新认证只接续已收尾且磁盘记录与内存完全一致的 turn（含 seq、用量和游标）；上次水位落盘失败时不从旧值重发。同连接内刷新 workspace/member 不切换 reporter。普通 HTTP 失败仍只丢当批，不视为切换连接。
+- 已归属的 attempt 在取消后才产生用量边界时，即使没有下一条消息也会结算。截止时未读完的 journal 只保存 run 内相对位置，交给下次有归属的事件；持续不可读不会触发后台循环。
+- 首次执行由远程任务终态路径关闭；追问每次在 AcpTurnFinished 同步标记边界（包括取消和排队后续 turn）。关闭期间下一 turn 可继续投影，但只有旧 worker 停止分配 seq、冻结水位后才接手；无需将事件另存磁盘。
 - 子 agent 分支（`event_branch_id != root`）不上报（与 Gold Band 本地折叠展示一致）。
 
 **上报哪些**
@@ -524,22 +528,24 @@ start_multica_conversation_run(...)   # Req D：会话级续跑并入 classify_r
 - 500ms 批 flush（最多 200 条 / 256KB）→ `POST /api/daemon/tasks/{id}/messages`，body `{messages:[{seq,type,tool?,content?,input?,output?}]}`（None 字段省略）。
 - `seq` 由客户端从 1 自增，顺序 = 事件顺序；**作用域 = 服务端 task_id**。claim 产生的每个新 task（含 retry/rerun 子任务）从 1 开始；**同一任务终态后的追问 run 接续上一 run 的水位**（服务端 task_id 不变，seq 重叠会产生交错/重复行）：finish_run 排空后捕获 `last_seq = next_seq-1`（排空超时同样捕获——已分配 seq 的安全上界，协议允许空洞、不允许重叠）与累计用量行，写进程内快路径 + `StateConfig.remote_transcript_continuity`（键 = remote_task_id，随「最近完成」历史淘汰清理，历史有界 → 水位有界）。遗留边界：追问 run 进行中进程崩溃会丢该 run 已分配的增量水位（下次追问从旧水位起，可能与已落库行重叠），与「批次失败即丢」同类，接受不复杂化。
 - 失败即丢、**不重试**（批次原子；服务端表上 seq 无唯一约束，重发同 seq 会产生重复行）。404（任务已删除/无权）→ 本 run 停止上报。
-- 终态前排空（waitForDrain，5s 上限；取消路径 3s）：完成 / 失败 / 取消 / 启动失败四条路径都先落 `error`（失败类）并排空，再写 multica 终态，保证「执行记录完整 → 任务终态」的观察顺序。取消检测（remote 已被取消/404）走后台排空，不阻塞 3s 心跳 tick。
+- 终态前连续取批排空（5s 上限，每个 JSON 请求体仍限 200 条 / 256 KiB）。健康连接发完全部已接纳的行；超时取消在途工作，以已分配的最大 seq 交接，允许空洞、不重复分配：完成 / 失败 / 取消 / 启动失败四条路径都先落 `error`（失败类）并排空，再写 multica 终态，保证「执行记录完整 → 任务终态」的观察顺序。取消检测（remote 已被取消/404）走后台排空，不阻塞 3s 心跳 tick。
 - 用量：**专用端点** `POST /api/daemon/tasks/{id}/usage`，body `{usage:[7 字段]}`（token 不得塞进 messages 请求——服务端只认 messages 字段，塞了会被忽略、进不了 task_usage 展示链路）。节点成功边界与每个 turn 收尾只做一次内存登记（lifecycle 回调是热路径），由 worker 在 blocking 线程池读取该 attempt 的 `acp.prompt-usage.jsonl`（同步 I/O 不占 async worker 线程），按 `(attempt_dir, turn_seq)` 去重、按 `(provider, model)` 汇总。
   - **用量来源双通道（通用字段识别，不按 agent 分支）**：① **结算通道**——`session/prompt` 响应自带 `usage`（`inputTokens/outputTokens/cachedReadTokens/cachedWriteTokens/totalTokens`），一 turn 写一条 `PromptCompleted`，是权威值；② **流式通道**——适配器在 `session/update` 里逐次模型调用推送的用量，从顶层或 `_meta` 下一层的 `usage`/`rawUsage`/`modelUsage`/`tokenUsage` 中识别（字段名覆盖 snake_case 与 camelCase，含 `prompt_tokens`/`completion_tokens` 别名与 `*_details.cached_tokens` 嵌套缓存明细；含缓存的 inclusive input 会先减出缓存）。结算通道缺失或**全零**（= 适配器未上报）时，将本 turn 的流式样本按稳定样本 id（`messageId/callId/responseId/...`，含 `_meta` 命名空间键）去重后求和，写成**同一条** `PromptCompleted`——下游聚合与上报无需感知来源差异。两通道都没有可用用量 → 诊断 `acp.usage.source-missing`（adapter 名 + 样本接受/无 id/溢出计数），作为排查 token 来源的唯一入口。`used/size`（上下文仪表）、`cost`（非 USD 面额）与估算类字段（如 `usageByCategory`）不作为 token 来源。
   - **每次上报从任务开始的累计总量**（服务端按 `(task_id, provider, model)` UPSERT 替换，重复上报是覆盖不是累加）；一个任务用了多个模型就报多条 entries。终态后追问 run 的累计器以已上报行**为种子**构造（M5-de）：追问新增用量在种子之上累加，整体替换语义下不带种子会把首 run 的历史用量覆盖清零。
   - **终态必报一次**：complete/fail/取消/启动失败回滚（release 或 fail）**之前**都先排空上报，与「执行记录完整 → 任务终态」顺序一致——该端点独立于 complete/fail 存在，失败/取消的任务也要有账。中途在每个节点/turn 边界随 dirty 上报（协议称中途可选、无实时消费方；边界触发天然有界，不额外节流）。
   - `provider` 上报前 trim + 小写归一化（服务端自动小写并按 `(task_id, provider, model)` 替换，本端聚合键必须先归一化，否则大小写漂移会被拆成多条 entry、服务端同 key 后写胜 → 少算 token）；provider 缺失/空串由服务端从任务 runtime 回填。
   - `cost_usd_ticks` 单位 1e-10 USD，本端无权威成本 → 恒 0（服务端存 NULL 后按费率估算），不传估算值。
+- **续跑归属不明时只在本地执行（仅试验线的上报边界）**：若断点与实际执行项目不一致，本次调用不向任何远程任务发送消息、用量或续报进度，也不唤醒实际项目中已有的上报器。本地用量仍照常记录；后来合法任务读取同一日志时不能补报这些本地用量。此边界不改变普通断点续跑选择或执行哪个项目。
+- **追问的任务累计用量（仅试验线）**：向服务端发送更新后的累计值，而非重复相加的历史片段。同一 attempt 以 run 内相对位置识别，只加入上次读取后完整写入的新记录；不同 attempt 即使轮次编号相同也分别计算。retry 子任务沿用父会话时，在启动前记录已知 attempt 的日志末端，只计归属切换后的增量；无法确定边界时不上报不确定的用量，不影响消息和本地执行。日志暂不可读不清空已知总数，上游没有用量则不造数。旧任务只有正数总量而无读取进度时保留原值，不猜测后续增量；这不替代消息续报的归属校验。
 - 进度（progress）：**不做**。multica 侧核对——该接口仅 WS 广播、不持久化、Web 端无消费方。
 
 **性能与有界性**
 
-- 每任务每 500ms 至多一个 HTTP（空闲批跳过），观测点是纯内存投影（类型分流 → 子分支过滤 → 注册表查找，子 agent 分支的高频流式事件不进注册表锁），无 I/O、无全量扫描；用量文件读取只在边界登记后由 worker 在 blocking 线程池执行，每个边界一次小文件读取。追问懒挂载不破坏该约束：非 multica 任务在注册表未命中后至多多一次 `finished`/`foreign` 集合查找（无磁盘 IO），归属解析（含 state.json 读）每任务至多 spawn 一次；追问挂载后走正常注册表查找路径。
+- 正常消息每 500ms 取一批，空闲不发；终态排空不等待下一个节拍。观测只做类型/分支过滤与内存索引查找。启动复用已有 state 读取，不新读历史或 transcript；未命中不创建 worker、负缓存或候选队列。关闭交接仅为已有归属的 reporter 暂存一个有界投影。
 - 有界：未发缓冲 512 条（溢出丢最旧文本行，工具行优先保留）、工具/文本流跟踪表 2048/64（超限淘汰最旧）；单批 200 条 / 256KB；流式用量样本每 turn 上限 4096 个（按稳定 id 去重，正常模型调用次数远低于此，超限计数丢弃）。内存不随任务产出行数无界增长。
-- 非 multica 本地会话零开销：一次类型判断 + 注册表查找即返回。流式用量识别只在前台 prompt turn 内对 session/update 帧做固定几处 JSON 字段读取，不扫描文本内容、不做正则。
+- 普通本地会话匹配不到已知归属即返回，不发送网络请求。流式用量识别只在前台 prompt turn 内对 session/update 帧做固定几处 JSON 字段读取，不扫描文本内容、不做正则。
 
-**验收**：`GET /api/daemon/tasks/{taskId}/messages?since=N` 拉增量与本地 timeline 比对——seq 连续无重复、文本段落齐全、`tool_use`/`tool_result` 成对、输入形状命中 multica 渲染；**seq=1 是 `user` 类型且内容 = 用户需求原话（非组装 prompt），中途插话按因果顺序插在流中间、内容逐字原样**；usage 累计值与本地 token 统计一致；选择任一 ACP agent（含只发占位工具帧或不在 prompt 响应里带 usage 的适配器）执行后，工具行命令非空、usage 行非零（双通道任一命中即可）。内网已按此方法跑通基本流程（2026-11-13，未见阻塞）；Codex `apply_patch` 解析仍待真实样本校准。
+**验收**：`GET /api/daemon/tasks/{taskId}/messages?since=N` 拉增量与本地 timeline 比对——seq 连续无重复、文本段落齐全、`tool_use`/`tool_result` 成对、输入形状命中 multica 渲染；**seq=1 是 `user` 类型且内容 = 用户需求原话（非组装 prompt），中途插话按因果顺序插在流中间、内容逐字原样**；usage 累计值与本地 token 统计一致；选择任一 ACP agent（含只发占位工具帧或不在 prompt 响应里带 usage 的适配器）执行后，工具行命令非空；上游双通道任一返回实际用量时，usage 行应与该用量一致。两者均不提供用量时，不要求非零。内网已按此方法跑通基本流程（2026-11-13，未见阻塞）；Codex `apply_patch` 解析仍待真实样本校准。
 
 ---
 

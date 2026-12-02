@@ -969,7 +969,7 @@ pub(crate) fn execute_ai_node(
     let live_update = app.acp_live_update_for(live_update_context.clone());
     let session_update = app.acp_session_update_for(live_update_context.clone());
     let prompt_accepted = app.acp_prompt_accepted_for(live_update_context);
-    let runtime_prompt_accepted = |prompt_id: &str| {
+    let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
         app.transition_runtime_execution_phase(
             task_id,
             run_id,
@@ -979,7 +979,7 @@ pub(crate) fn execute_ai_node(
             crate::runtime::RuntimeExecutionPhase::RunningNode,
         )?;
         if let Some(callback) = prompt_accepted.as_ref() {
-            callback(prompt_id)?;
+            callback(prompt_id, native_operation_seq)?;
         }
         Ok(())
     };

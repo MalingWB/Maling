@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 use anyhow::Result;
 use camino::Utf8Path;
@@ -332,6 +332,8 @@ pub(crate) enum AcpPromptUsageJournalEntry {
         latest_prompt: AcpPromptTokenUsage,
     },
     PromptStarted {
+        #[serde(default, skip_serializing_if = "is_false")]
+        local_only: bool,
         turn_id: String,
         turn_seq: u64,
         timestamp: String,
@@ -341,6 +343,8 @@ pub(crate) enum AcpPromptUsageJournalEntry {
         model: Option<String>,
     },
     PromptCompleted {
+        #[serde(default, skip_serializing_if = "is_false")]
+        local_only: bool,
         turn_id: String,
         turn_seq: u64,
         timestamp: String,
@@ -366,6 +370,7 @@ pub struct AcpAttemptUsageRecovery {
 
 #[derive(Debug, Clone)]
 struct PromptTurnStart {
+    local_only: bool,
     turn_id: String,
     turn_seq: u64,
     timestamp: String,
@@ -426,9 +431,30 @@ pub fn append_prompt_started(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> Result<()> {
+    append_prompt_started_scoped(
+        journal_path,
+        turn_id,
+        turn_seq,
+        timestamp,
+        provider,
+        model,
+        false,
+    )
+}
+
+pub(crate) fn append_prompt_started_scoped(
+    journal_path: &Utf8Path,
+    turn_id: &str,
+    turn_seq: u64,
+    timestamp: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    local_only: bool,
+) -> Result<()> {
     append_jsonl_durable(
         journal_path,
         &AcpPromptUsageJournalEntry::PromptStarted {
+            local_only,
             turn_id: turn_id.to_string(),
             turn_seq,
             timestamp: timestamp.to_string(),
@@ -448,6 +474,30 @@ pub fn append_prompt_completed(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> Result<bool> {
+    append_prompt_completed_scoped(
+        journal_path,
+        turn_id,
+        turn_seq,
+        timestamp,
+        request_id,
+        usage,
+        provider,
+        model,
+        false,
+    )
+}
+
+pub(crate) fn append_prompt_completed_scoped(
+    journal_path: &Utf8Path,
+    turn_id: &str,
+    turn_seq: u64,
+    timestamp: &str,
+    request_id: Option<Value>,
+    usage: &AcpPromptTokenUsage,
+    provider: Option<&str>,
+    model: Option<&str>,
+    local_only: bool,
+) -> Result<bool> {
     append_prompt_completed_inner(
         journal_path,
         turn_id,
@@ -457,6 +507,7 @@ pub fn append_prompt_completed(
         usage,
         provider.map(str::to_string),
         model.map(str::to_string),
+        local_only,
         false,
     )
 }
@@ -470,6 +521,9 @@ pub fn repair_attempt_usage(
 ) -> Result<AcpAttemptUsageRecovery> {
     let baseline = ensure_attempt_baseline(snapshot_path, journal_path)?;
     let mut starts = prompt_starts_from_journal(journal_path)?;
+    // Raw repair associates by time, not RPC identity. In a mixed attempt it is
+    // still valid local accounting, but cannot establish a remote recipient.
+    let mixed_export = starts.iter().any(|start| start.local_only);
     let known_start_ids = starts
         .iter()
         .map(|start| start.turn_id.clone())
@@ -485,6 +539,7 @@ pub fn repair_attempt_usage(
             continue;
         }
         starts.push(PromptTurnStart {
+            local_only: true, // no journal start to attest the producer
             turn_id: indexed.prompt_id,
             turn_seq: indexed.seq,
             timestamp: indexed.timestamp,
@@ -527,6 +582,7 @@ pub fn repair_attempt_usage(
                 usage,
                 start.provider.clone(),
                 start.model.clone(),
+                mixed_export || start.local_only,
                 true,
             )? {
                 recovered_turns = recovered_turns.saturating_add(1);
@@ -719,6 +775,7 @@ fn append_prompt_completed_inner(
     usage: &AcpPromptTokenUsage,
     provider: Option<String>,
     model: Option<String>,
+    local_only: bool,
     recovered_from_raw: bool,
 ) -> Result<bool> {
     with_jsonl_file_lock(journal_path, || {
@@ -732,6 +789,7 @@ fn append_prompt_completed_inner(
             return Ok(false);
         }
         let entry = AcpPromptUsageJournalEntry::PromptCompleted {
+            local_only,
             turn_id: turn_id.to_string(),
             turn_seq,
             timestamp: timestamp.to_string(),
@@ -757,6 +815,7 @@ fn prompt_starts_from_journal(path: &Utf8Path) -> Result<Vec<PromptTurnStart>> {
     let mut starts = HashMap::<String, PromptTurnStart>::new();
     for entry in read_journal(path)? {
         if let AcpPromptUsageJournalEntry::PromptStarted {
+            local_only,
             turn_id,
             turn_seq,
             timestamp,
@@ -765,6 +824,7 @@ fn prompt_starts_from_journal(path: &Utf8Path) -> Result<Vec<PromptTurnStart>> {
         } = entry
         {
             starts.entry(turn_id.clone()).or_insert(PromptTurnStart {
+                local_only,
                 turn_id,
                 turn_seq,
                 timestamp,
@@ -776,19 +836,300 @@ fn prompt_starts_from_journal(path: &Utf8Path) -> Result<Vec<PromptTurnStart>> {
     Ok(starts.into_values().collect())
 }
 
-pub fn read_prompt_usage_segments(attempt_dir: &Utf8Path) -> Vec<AcpPromptUsageSegment> {
+/// Incremental accounting for one append-only attempt journal. `offset` always
+/// ends at a newline. The anchor also detects an in-place truncate/regrow that
+/// the file's creation timestamp alone would miss.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpUsageJournalCursor {
+    offset: u64,
+    created: Option<std::time::SystemTime>,
+    anchor: String,
+    highest_seq: Option<u64>,
+    /// Only used after discontinuity: replay cannot prove whether a lower seq
+    /// was previously counted. A normal append may contain a late raw repair.
+    replay_floor: Option<u64>,
+    #[serde(default, skip_serializing_if = "JournalOwnership::is_open")]
+    ownership: JournalOwnership,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum JournalOwnership {
+    #[default]
+    Open,
+    /// Prior owner's EOF is known; inspect the prefix only if the journal grows.
+    ParentPrefix,
+    /// Raw repair can discover a parent RPC whose start was never journaled.
+    AwaitingChildRpc,
+    /// An unrecognized attempt was admitted at a native start. Never reopen its prefix.
+    NativeSuffix,
+    Frozen,
+}
+
+impl JournalOwnership {
+    fn is_open(&self) -> bool {
+        *self == Self::Open
+    }
+}
+
+/// Fence the previous owner's RPCs *before* a retry starts. Include starts:
+/// a parent completion recovered after the claim is still the parent's work.
+/// A missing/unreadable/torn parent journal cannot establish attribution; do
+/// not subsequently treat its reappearance as a newly created child attempt.
+impl AcpUsageJournalCursor {
+    pub fn before_owner_change(attempt_dir: &Utf8Path) -> Self {
+        let path = attempt_dir.join("acp.prompt-usage.jsonl");
+        with_jsonl_file_lock(&path, || {
+            let mut file = std::fs::File::open(&path)?;
+            let metadata = file.metadata()?;
+            let offset = metadata.len();
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset - 1))?;
+                let mut end = [0];
+                file.read_exact(&mut end)?;
+                anyhow::ensure!(end[0] == b'\n', "incomplete ownership boundary");
+            }
+            Ok(Self {
+                offset,
+                created: metadata.created().ok(),
+                anchor: journal_anchor(&mut file, offset)?,
+                ownership: JournalOwnership::ParentPrefix,
+                ..Default::default()
+            })
+        })
+        .unwrap_or_else(|_| Self::unknown_owner())
+    }
+
+    /// Called synchronously after the native start was appended and before sending
+    /// its RPC. Earlier bytes and any later repairs for lower operations are foreign.
+    pub fn at_native_start(attempt_dir: &Utf8Path, operation_seq: u64) -> Self {
+        let mut cursor = Self::before_owner_change(attempt_dir);
+        if cursor.ownership == JournalOwnership::Frozen {
+            return cursor;
+        }
+        cursor.ownership = JournalOwnership::NativeSuffix;
+        cursor.replay_floor = operation_seq.checked_sub(1);
+        cursor.highest_seq = cursor.replay_floor;
+        cursor
+    }
+
+    fn unknown_owner() -> Self {
+        Self {
+            ownership: JournalOwnership::Frozen,
+            ..Default::default()
+        }
+    }
+}
+
+/// Scan a known parent prefix once, only when this attempt is actually reused.
+fn parent_sequence_floor(file: &mut std::fs::File, offset: u64) -> Result<Option<u64>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::new(file.take(offset));
+    let mut highest: Option<u64> = None;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        match serde_json::from_slice::<AcpPromptUsageJournalEntry>(&line)? {
+            AcpPromptUsageJournalEntry::PromptStarted { turn_seq, .. }
+            | AcpPromptUsageJournalEntry::PromptCompleted { turn_seq, .. } => {
+                highest = Some(highest.map_or(turn_seq, |s| s.max(turn_seq)))
+            }
+            AcpPromptUsageJournalEntry::AttemptBaseline { .. } => {}
+        }
+    }
+    Ok(highest)
+}
+
+const USAGE_JOURNAL_ANCHOR_BYTES: usize = 256;
+
+#[cfg(test)]
+thread_local! { static DELTA_RECORDS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn journal_anchor(file: &mut std::fs::File, offset: u64) -> Result<String> {
+    let size = offset.min(USAGE_JOURNAL_ANCHOR_BYTES as u64) as usize;
+    file.seek(SeekFrom::Start(offset - size as u64))?;
+    let mut bytes = [0; USAGE_JOURNAL_ANCHOR_BYTES];
+    file.read_exact(&mut bytes[..size])?;
+    Ok(blake3::hash(&bytes[..size]).to_hex().to_string())
+}
+
+/// Project only completed, newly appended RPCs, without loading starts, elapsed
+/// times or sorting journal history. Return progress and its segments together:
+/// the caller must apply both or neither. Missing files have no new evidence.
+pub fn read_prompt_usage_delta(
+    attempt_dir: &Utf8Path,
+    previous: Option<&AcpUsageJournalCursor>,
+) -> Result<Option<(AcpUsageJournalCursor, Vec<AcpPromptUsageSegment>)>> {
     let path = attempt_dir.join("acp.prompt-usage.jsonl");
-    let Ok(entries) = read_journal(&path) else {
-        return Vec::new();
+    if previous.is_some_and(|p| p.ownership == JournalOwnership::Frozen) {
+        return Ok(None);
+    }
+    let delta = with_jsonl_file_lock(&path, || {
+        let mut file = match std::fs::File::open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let metadata = file.metadata()?;
+        let created = metadata.created().ok();
+        let mut cursor = previous.cloned().unwrap_or_default();
+        let same_prefix = cursor.offset <= metadata.len()
+            && cursor.created == created
+            && (cursor.offset == 0 || journal_anchor(&mut file, cursor.offset)? == cursor.anchor);
+        if !cursor.ownership.is_open() && !same_prefix {
+            return Ok(Some((AcpUsageJournalCursor::unknown_owner(), Vec::new())));
+        }
+        if cursor.ownership == JournalOwnership::ParentPrefix {
+            if metadata.len() == cursor.offset {
+                return Ok(None);
+            }
+            let Ok(floor) = parent_sequence_floor(&mut file, cursor.offset) else {
+                return Ok(Some((AcpUsageJournalCursor::unknown_owner(), Vec::new())));
+            };
+            cursor.highest_seq = floor;
+            cursor.replay_floor = floor;
+            cursor.ownership = JournalOwnership::AwaitingChildRpc;
+        }
+        if !same_prefix {
+            cursor.offset = 0;
+            cursor.replay_floor = cursor.highest_seq;
+        }
+        cursor.created = created;
+        file.seek(SeekFrom::Start(cursor.offset))?;
+        let mut reader = BufReader::new(file);
+        let mut by_seq = HashMap::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let size = reader.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                break; // a partial tail is not an accepted record
+            }
+            #[cfg(test)]
+            DELTA_RECORDS_VISITED.with(|n| n.set(n.get() + 1));
+            cursor.offset += size as u64;
+            let Ok(entry) = serde_json::from_slice::<AcpPromptUsageJournalEntry>(&line) else {
+                continue;
+            };
+            if matches!(
+                entry,
+                AcpPromptUsageJournalEntry::PromptStarted {
+                    local_only: true,
+                    ..
+                } | AcpPromptUsageJournalEntry::PromptCompleted {
+                    local_only: true,
+                    ..
+                }
+            ) {
+                continue; // consume the bytes, never open an owner boundary or export this RPC
+            }
+            if cursor.ownership == JournalOwnership::AwaitingChildRpc {
+                let first = match &entry {
+                    AcpPromptUsageJournalEntry::PromptStarted { turn_seq, .. }
+                    | AcpPromptUsageJournalEntry::PromptCompleted {
+                        turn_seq,
+                        recovered_from_raw: false,
+                        ..
+                    } => *turn_seq,
+                    _ => continue,
+                };
+                if cursor.replay_floor.is_some_and(|floor| first <= floor) {
+                    continue;
+                }
+                cursor.ownership = JournalOwnership::Open;
+                cursor.replay_floor = first.checked_sub(1);
+                cursor.highest_seq = cursor.highest_seq.max(cursor.replay_floor);
+            }
+            if let Some((recovered, segment)) = completion_segment(entry, None)
+                && cursor
+                    .replay_floor
+                    .is_none_or(|floor| segment.turn_seq > floor)
+            {
+                cursor.highest_seq = Some(cursor.highest_seq.unwrap_or(0).max(segment.turn_seq));
+                keep_one_completion_per_rpc(&mut by_seq, segment.turn_seq, recovered, segment);
+            }
+        }
+        if same_prefix && previous == Some(&cursor) || previous.is_none() && cursor.offset == 0 {
+            return Ok(None);
+        }
+        cursor.anchor = journal_anchor(&mut reader.into_inner(), cursor.offset)?;
+        Ok(Some((
+            cursor,
+            by_seq.into_values().map(|(_, s)| s).collect::<Vec<_>>(),
+        )))
+    })?;
+    Ok(delta.map(|(cursor, mut segments)| {
+        resolve_segment_models(attempt_dir, &mut segments);
+        (cursor, segments)
+    }))
+}
+
+fn completion_segment(
+    entry: AcpPromptUsageJournalEntry,
+    starts: Option<&HashMap<String, String>>,
+) -> Option<(bool, AcpPromptUsageSegment)> {
+    let AcpPromptUsageJournalEntry::PromptCompleted {
+        turn_id,
+        turn_seq,
+        timestamp,
+        provider,
+        model,
+        usage,
+        recovered_from_raw,
+        ..
+    } = entry
+    else {
+        return None;
     };
-    let model_metadata =
+    let elapsed_ms = starts
+        .and_then(|s| s.get(&turn_id))
+        .and_then(|t| elapsed_ms_between(t, &timestamp));
+    Some((
+        recovered_from_raw,
+        AcpPromptUsageSegment {
+            turn_id,
+            turn_seq,
+            elapsed_ms,
+            provider,
+            model,
+            usage,
+        },
+    ))
+}
+
+fn resolve_segment_models(attempt_dir: &Utf8Path, segments: &mut [AcpPromptUsageSegment]) {
+    if !segments.iter().any(|s| s.model.is_some()) {
+        return;
+    }
+    let metadata =
         crate::acp::events::read_attempt_session_metadata(&attempt_dir.join("acp.snapshot.json"))
             .or_else(|| {
                 crate::acp::events::read_attempt_session_metadata(
                     &attempt_dir.join("acp.session.json"),
                 )
             });
-    let mut starts = std::collections::HashMap::new();
+    if let Some(metadata) = metadata {
+        for segment in segments {
+            if let Some(name) = segment
+                .model
+                .as_deref()
+                .and_then(|id| crate::acp::events::metrics_model_display_name(&metadata, id))
+            {
+                segment.model = Some(name);
+            }
+        }
+    }
+}
+
+pub fn read_prompt_usage_segments(attempt_dir: &Utf8Path) -> Vec<AcpPromptUsageSegment> {
+    let path = attempt_dir.join("acp.prompt-usage.jsonl");
+    let Ok(entries) = read_journal(&path) else {
+        return Vec::new();
+    };
+    let mut starts = HashMap::new();
     let mut by_seq = HashMap::new();
     for entry in entries {
         match entry {
@@ -797,43 +1138,18 @@ pub fn read_prompt_usage_segments(attempt_dir: &Utf8Path) -> Vec<AcpPromptUsageS
             } => {
                 starts.insert(turn_id, timestamp);
             }
-            AcpPromptUsageJournalEntry::PromptCompleted {
-                turn_id,
-                turn_seq,
-                provider,
-                model,
-                usage,
-                timestamp,
-                recovered_from_raw,
-                ..
-            } => {
-                let elapsed_ms = starts
-                    .get(&turn_id)
-                    .and_then(|started_at| elapsed_ms_between(started_at, &timestamp));
-                let segment = AcpPromptUsageSegment {
-                    turn_id,
-                    turn_seq,
-                    elapsed_ms,
-                    provider,
-                    model: model_metadata
-                        .as_ref()
-                        .and_then(|metadata| {
-                            model.as_deref().and_then(|model| {
-                                crate::acp::events::metrics_model_display_name(metadata, model)
-                            })
-                        })
-                        .or(model),
-                    usage,
-                };
-                keep_one_completion_per_rpc(&mut by_seq, turn_seq, recovered_from_raw, segment);
+            entry => {
+                if let Some((recovered, segment)) = completion_segment(entry, Some(&starts)) {
+                    keep_one_completion_per_rpc(&mut by_seq, segment.turn_seq, recovered, segment);
+                }
             }
-            _ => {}
         }
     }
     let mut segments = by_seq
         .into_values()
         .map(|(_, segment)| segment)
         .collect::<Vec<_>>();
+    resolve_segment_models(attempt_dir, &mut segments);
     segments.sort_by_key(|segment| segment.turn_seq);
     segments
 }
@@ -1179,6 +1495,283 @@ mod tests {
         );
         assert_eq!(elapsed_ms_between("100Z", "110Z"), Some(10_000));
         assert_eq!(elapsed_ms_between("110Z", "100Z"), None);
+    }
+
+    fn completion_line(seq: u64, input: u64) -> String {
+        let entry = AcpPromptUsageJournalEntry::PromptCompleted {
+            local_only: false,
+            turn_id: format!("turn-{seq}"),
+            turn_seq: seq,
+            timestamp: "1Z".into(),
+            request_id: None,
+            provider: None,
+            model: None,
+            recovered_from_raw: false,
+            usage: AcpPromptTokenUsage {
+                input_tokens: Some(input),
+                ..Default::default()
+            },
+        };
+        serde_json::to_string(&entry).unwrap() + "\n"
+    }
+
+    #[test]
+    fn mismatched_resume_same_attempt_keeps_local_usage_but_exports_only_owned_operations() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let paths = AcpAttemptPaths::from_attempt_dir(dir.to_owned());
+        let path = &paths.prompt_usage;
+        for (seq, tokens, local_only) in [(1, 3, false), (2, 100, true), (3, 5, false)] {
+            let turn = format!("rpc-{seq}");
+            append_prompt_started_scoped(path, &turn, seq, "1Z", None, None, local_only).unwrap();
+            append_prompt_completed_scoped(
+                path,
+                &turn,
+                seq,
+                "2Z",
+                None,
+                &AcpPromptTokenUsage {
+                    input_tokens: Some(tokens),
+                    ..Default::default()
+                },
+                None,
+                None,
+                local_only,
+            )
+            .unwrap();
+        }
+        let local = read_prompt_usage_segments(dir);
+        assert_eq!(
+            local
+                .iter()
+                .filter_map(|s| s.usage.input_tokens)
+                .sum::<u64>(),
+            108
+        );
+        let (cursor, remote) = read_prompt_usage_delta(dir, None).unwrap().unwrap();
+        assert_eq!(
+            remote
+                .iter()
+                .filter_map(|s| s.usage.input_tokens)
+                .sum::<u64>(),
+            8
+        );
+        // Raw repair has no native RPC identity. The local ledger can keep its estimate,
+        // but neither a cold replay nor a restored cursor may export it from a mixed attempt.
+        write_timeline_items(&paths.timeline, &[]).unwrap();
+        append_prompt_started(path, "rpc-4", 4, "100Z", None, None).unwrap();
+        append_jsonl(
+            &paths.raw,
+            &raw_frame(
+                "100Z",
+                "outbound",
+                json!({"jsonrpc":"2.0","id":4,"method":"session/prompt"}),
+            ),
+        )
+        .unwrap();
+        append_jsonl(
+            &paths.raw,
+            &raw_frame(
+                "110Z",
+                "inbound",
+                json!({"jsonrpc":"2.0","id":4,"result":{"usage":{"inputTokens":50}}}),
+            ),
+        )
+        .unwrap();
+        let local =
+            repair_attempt_usage(&paths.snapshot, &paths.timeline, &paths.raw, path, true).unwrap();
+        assert_eq!(local.totals.input_tokens, Some(158));
+        assert!(
+            read_prompt_usage_delta(dir, Some(&cursor))
+                .unwrap()
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        assert_eq!(
+            read_prompt_usage_delta(dir, None).unwrap().unwrap().1.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn incremental_usage_growth_reads_only_appends_and_waits_for_complete_tail() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let path = dir.join("acp.prompt-usage.jsonl");
+        let history: String = (1..=4096).map(|seq| completion_line(seq, 1)).collect();
+        std::fs::write(&path, &history).unwrap();
+        let (cursor, cold) = read_prompt_usage_delta(dir, None).unwrap().unwrap();
+        assert_eq!(cold.len(), 4096);
+        assert_eq!(cursor.offset, history.len() as u64);
+        DELTA_RECORDS_VISITED.set(0);
+        assert!(
+            read_prompt_usage_delta(dir, Some(&cursor))
+                .unwrap()
+                .is_none()
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let late_repair = completion_line(0, 20);
+        // Even a valid JSON object is not committed without its newline.
+        file.write_all(late_repair.trim_end().as_bytes()).unwrap();
+        assert!(
+            read_prompt_usage_delta(dir, Some(&cursor))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(DELTA_RECORDS_VISITED.get(), 0);
+        file.write_all(b"\n").unwrap();
+        let (next, segments) = read_prompt_usage_delta(dir, Some(&cursor))
+            .unwrap()
+            .unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].usage.input_tokens, Some(20));
+        assert_eq!(next.offset - cursor.offset, late_repair.len() as u64);
+        assert_eq!(
+            DELTA_RECORDS_VISITED.get(),
+            1,
+            "history must not be parsed or sorted again"
+        );
+        eprintln!(
+            "journal history={} bytes/4096 records; append={} bytes/1 record",
+            history.len(),
+            late_repair.len()
+        );
+    }
+
+    #[test]
+    fn incremental_usage_distinguishes_missing_replaced_and_truncated_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let path = dir.join("acp.prompt-usage.jsonl");
+        std::fs::write(&path, completion_line(1, 100)).unwrap();
+        let (first, _) = read_prompt_usage_delta(dir, None).unwrap().unwrap();
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        assert!(
+            read_prompt_usage_delta(dir, Some(&first))
+                .unwrap()
+                .is_none()
+        );
+        // Replacement is longer than the original and old seq 1 has been edited.
+        std::fs::write(&path, completion_line(1, 999) + &completion_line(2, 20)).unwrap();
+        let (second, delta) = read_prompt_usage_delta(dir, Some(&first)).unwrap().unwrap();
+        assert_eq!(delta.iter().map(|s| s.turn_seq).collect::<Vec<_>>(), [2]);
+        std::fs::write(&path, completion_line(1, 777)).unwrap();
+        let (truncated, delta) = read_prompt_usage_delta(dir, Some(&second))
+            .unwrap()
+            .unwrap();
+        assert!(delta.is_empty());
+        std::fs::write(
+            &path,
+            completion_line(1, 777) + &completion_line(2, 20) + &completion_line(3, 30),
+        )
+        .unwrap();
+        let (_, delta) = read_prompt_usage_delta(dir, Some(&truncated))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.iter().map(|s| s.turn_seq).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn retry_boundary_excludes_late_raw_parent_rpcs_missing_from_journal() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let path = dir.join("acp.prompt-usage.jsonl");
+        std::fs::write(&path, completion_line(1, 100)).unwrap();
+        let fence = AcpUsageJournalCursor::before_owner_change(dir);
+        let recovered = |seq| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&completion_line(seq, 900)).unwrap();
+            v["recovered_from_raw"] = true.into();
+            format!("{v}\n")
+        };
+        let append = |line: String| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(line.as_bytes())
+                .unwrap()
+        };
+        append(recovered(4));
+        let (mid, segments) = read_prompt_usage_delta(dir, Some(&fence)).unwrap().unwrap();
+        assert!(segments.is_empty());
+        append(completion_line(10, 20) + &recovered(6) + &recovered(11));
+        let (_, segments) = read_prompt_usage_delta(dir, Some(&mid)).unwrap().unwrap();
+        assert_eq!(
+            segments
+                .iter()
+                .map(|s| s.turn_seq)
+                .collect::<std::collections::BTreeSet<_>>(),
+            [10, 11].into()
+        );
+    }
+
+    #[test]
+    fn native_usage_start_admits_only_its_suffix_even_after_restore() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let path = dir.join("acp.prompt-usage.jsonl");
+        std::fs::write(&path, completion_line(1, 100)).unwrap();
+        append_prompt_started(&path, "rpc-10", 10, "1Z", None, None).unwrap();
+        let fence = AcpUsageJournalCursor::at_native_start(dir, 10);
+        let fence = serde_json::from_value(serde_json::to_value(fence).unwrap()).unwrap();
+        let mut repair: serde_json::Value = serde_json::from_str(&completion_line(8, 800)).unwrap();
+        repair["recovered_from_raw"] = true.into();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(format!("{repair}\n{}", completion_line(10, 20)).as_bytes())
+            .unwrap();
+        let (cursor, segments) = read_prompt_usage_delta(dir, Some(&fence)).unwrap().unwrap();
+        assert_eq!(
+            segments.iter().map(|s| s.turn_seq).collect::<Vec<_>>(),
+            [10]
+        );
+        std::fs::write(&path, completion_line(100, 900)).unwrap();
+        let (frozen, segments) = read_prompt_usage_delta(dir, Some(&cursor))
+            .unwrap()
+            .unwrap();
+        assert!(segments.is_empty());
+        assert!(
+            read_prompt_usage_delta(dir, Some(&frozen))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replacement_floor_survives_later_low_sequence_repairs() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let path = dir.join("acp.prompt-usage.jsonl");
+        std::fs::write(&path, completion_line(2, 20) + &completion_line(8, 80)).unwrap();
+        let (before, _) = read_prompt_usage_delta(dir, None).unwrap().unwrap();
+        std::fs::write(&path, completion_line(9, 9)).unwrap();
+        let (after, seen) = read_prompt_usage_delta(dir, Some(&before))
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen[0].turn_seq, 9);
+        // 2 was charged; 3 was not. Neither can be proven from the new file alone.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(
+                (completion_line(2, 20) + &completion_line(3, 30) + &completion_line(10, 10))
+                    .as_bytes(),
+            )
+            .unwrap();
+        let (_, seen) = read_prompt_usage_delta(dir, Some(&after)).unwrap().unwrap();
+        assert_eq!(seen.iter().map(|s| s.turn_seq).collect::<Vec<_>>(), [10]);
     }
 
     #[test]
@@ -1695,6 +2288,7 @@ mod tests {
         append_jsonl(
             &paths.prompt_usage,
             &AcpPromptUsageJournalEntry::PromptCompleted {
+                local_only: false,
                 turn_id: "initial-direct-turn".into(),
                 turn_seq: 3,
                 timestamp: "110Z".into(),
@@ -1726,5 +2320,16 @@ mod tests {
         let segments = read_prompt_usage_segments(&attempt_dir);
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].turn_id, "gold-band-user-prompt-3:attempt-0:3");
+        let (cursor, delta) = read_prompt_usage_delta(&attempt_dir, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].turn_id, segments[0].turn_id);
+        assert_eq!(delta[0].usage, segments[0].usage);
+        assert!(
+            read_prompt_usage_delta(&attempt_dir, Some(&cursor))
+                .unwrap()
+                .is_none()
+        );
     }
 }
