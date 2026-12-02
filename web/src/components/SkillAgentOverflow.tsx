@@ -217,7 +217,7 @@ function AgentSyncImage({ agent, isSynced }: { agent: SkillAgentDisplayMeta; isS
       <img
         src={agentIconSrc(agent.iconKey)}
         alt={agent.label}
-        className={agentIconClass(agent.iconKey, cn('relative z-0 size-3.5 transition-opacity', !isSynced && 'grayscale opacity-35'))}
+        className={agentIconClass(agent.iconKey, cn('relative z-0 size-3.5 transition-opacity', !isSynced && 'opacity-35'))}
       />
     </span>
   );

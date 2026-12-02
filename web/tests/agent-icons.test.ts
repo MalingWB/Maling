@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AGENT_ICON_ACCEPT, DEFAULT_AGENT_ICON_KEY, MAX_AGENT_ICON_BYTES, agentIconClass, agentIconSrc, readAgentIconFile } from '../src/lib/agent-icons';
@@ -20,12 +21,15 @@ describe('agent icon helpers', () => {
     expect(agentIconClass('claude', 'size-4', { compensateWhitespace: true })).not.toContain('scale-');
   });
 
-  it('inverts bundled monochrome icons only in dark mode', () => {
-    expect(agentIconClass('claude', 'size-4')).toContain('dark:invert');
-    expect(agentIconClass(' amp-acp ', 'size-4')).toContain('dark:invert');
-    expect(agentIconClass('pi-acp', 'size-4')).toContain('dark:invert');
-    expect(agentIconClass('agent', 'size-4')).not.toContain('dark:invert');
-    expect(agentIconClass('https://example.com/icon.svg', 'size-4')).not.toContain('dark:invert');
+  it('ships one colored SVG per catalog key and preserves its colors across themes', () => {
+    const catalog = JSON.parse(readFileSync(new URL('../../resources/agent-catalog.json', import.meta.url), 'utf8'));
+    for (const { iconKey } of catalog.agents) {
+      const svg = readFileSync(new URL(`../public/agent-icons/${iconKey}.svg`, import.meta.url), 'utf8');
+      const paints = [...svg.matchAll(/(?:fill|stroke|stop-color)="\#([a-f0-9]{6})"/gi)];
+      expect(paints.some(([, color]) => new Set(color.match(/../g)).size > 1), iconKey).toBe(true);
+      expect(agentIconClass(iconKey, 'size-4')).not.toMatch(/invert|grayscale/);
+    }
+    expect(agentIconClass('https://example.com/icon.svg', 'size-4')).not.toMatch(/invert|grayscale/);
   });
 
   it('routes the Gold Band icon to the app logo', () => {
