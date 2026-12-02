@@ -3640,7 +3640,8 @@
       "title": "최근 연결",
       "empty": "최근 연결 없음",
       "reconnect": "다시 연결",
-      "notReconnectable": "연결이 삭제됨"
+      "notReconnectable": "연결이 삭제됨",
+      "reconnectOpened": "새 세션이 열렸습니다"
     },
     "reference": {
       "groupLabel": "연결 참조",

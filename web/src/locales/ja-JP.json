@@ -3640,7 +3640,8 @@
       "title": "最近の接続",
       "empty": "最近の接続はありません",
       "reconnect": "再接続",
-      "notReconnectable": "接続は削除済みです"
+      "notReconnectable": "接続は削除済みです",
+      "reconnectOpened": "新しいセッションを開きました"
     },
     "reference": {
       "groupLabel": "接続参照",

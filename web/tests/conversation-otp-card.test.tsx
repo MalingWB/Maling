@@ -102,4 +102,72 @@ describe('ConversationOtpCard', () => {
     act(() => root.unmount());
     container.remove();
   });
+
+  // C-10（评审 round 1）：同一会话进入新一轮（提示数量/内容变化）时，输入槽
+  // 必须重建——旧实现没有任何同步，answers 仍是上一轮长度，提交时后端数量
+  // 校验必然失败，且多出的输入框为空、缺的答案无法表达。
+  it('rebuilds the answer slots when the prompt round changes (C-10)', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onDismiss = vi.fn();
+    const { root, container } = mountCard(request, { onSubmit, onDismiss });
+    const single = container.querySelector<HTMLInputElement>('input[type="password"]')!;
+    typeAnswer(single, 'first-round');
+
+    // 同一会话的第二轮：两个提示（用户名 + 口令）。
+    act(() => {
+      root.render(
+        <ConversationOtpCard
+          request={{
+            ...request,
+            message: 'round 2',
+            prompts: [
+              { text: 'User:', echo: true },
+              { text: 'OTP:', echo: false },
+            ],
+          }}
+          onSubmit={onSubmit}
+          onDismiss={onDismiss}
+        />,
+      );
+    });
+
+    const inputs = Array.from(container.querySelectorAll<HTMLInputElement>('input'));
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0].value).toBe('');
+    expect(inputs[1].value).toBe('');
+    typeAnswer(inputs[0], 'ops');
+    typeAnswer(inputs[1], '123456');
+
+    const submit = container.querySelectorAll('button')[0] as HTMLButtonElement;
+    await act(async () => {
+      submit.click();
+    });
+    expect(onSubmit).toHaveBeenCalledWith('sess-otp', ['ops', '123456']);
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  // C-10：reconcile 可能用内容相同的**新数组**（引用变化）驱动重渲染——
+  // 那不算新一轮，绝不能清空用户正在输入的答案。
+  it('keeps typed answers when an identical prompt array is re-delivered (C-10)', () => {
+    const onSubmit = vi.fn();
+    const onDismiss = vi.fn();
+    const { root, container } = mountCard(request, { onSubmit, onDismiss });
+    const input = container.querySelector<HTMLInputElement>('input[type="password"]')!;
+    typeAnswer(input, 'keep-me');
+
+    act(() => {
+      root.render(
+        <ConversationOtpCard
+          request={{ ...request, prompts: [{ text: '', echo: false }] }}
+          onSubmit={onSubmit}
+          onDismiss={onDismiss}
+        />,
+      );
+    });
+
+    expect(container.querySelector<HTMLInputElement>('input[type="password"]')!.value).toBe('keep-me');
+    act(() => root.unmount());
+    container.remove();
+  });
 });

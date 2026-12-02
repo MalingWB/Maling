@@ -3640,7 +3640,8 @@
       "title": "最近连接",
       "empty": "暂无最近连接",
       "reconnect": "重连",
-      "notReconnectable": "连接已删除"
+      "notReconnectable": "连接已删除",
+      "reconnectOpened": "已打开新会话"
     },
     "reference": {
       "groupLabel": "连接参考",

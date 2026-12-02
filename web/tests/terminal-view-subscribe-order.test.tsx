@@ -29,10 +29,13 @@ const h = vi.hoisted(() => {
   // requires 'subscribe' to be initiated before 'history'.
   const calls: string[] = [];
   const history: Record<string, { base64: string; base: number; end: number; trimmed: boolean }> = {};
+  // C-12: hold the history snapshot so the pending-live buffer can grow past
+  // its cap and the drop/gap behavior becomes observable.
+  const hold = { history: false, release: null as (() => void) | null };
   const emit = (event: Record<string, unknown>) => {
     for (const listener of Array.from(listeners)) listener(event);
   };
-  return { terms, listeners, calls, history, emit };
+  return { terms, listeners, calls, history, hold, emit };
 });
 
 vi.mock('@xterm/xterm', () => ({
@@ -74,9 +77,13 @@ vi.mock('@/api', () => ({
   resizeTerminal: () => Promise.resolve(),
   getTerminalHistory: (sessionId: string) => {
     h.calls.push('history');
-    return Promise.resolve(
-      h.history[sessionId] ?? { base64: '', base: 0, end: 0, trimmed: false },
-    );
+    const snapshot = h.history[sessionId] ?? { base64: '', base: 0, end: 0, trimmed: false };
+    if (h.hold.history) {
+      return new Promise<typeof snapshot>((resolve) => {
+        h.hold.release = () => resolve(snapshot);
+      });
+    }
+    return Promise.resolve(snapshot);
   },
 }));
 
@@ -125,5 +132,51 @@ describe('TerminalView subscribes before reading history (fix 09)', () => {
 
     await act(async () => root.unmount());
     delete h.history['sess-gap'];
+  });
+
+  // C-12（评审 round 1）：快照在途期间的实时输出缓冲必须有上限。IPC 卡顿 /
+  // 后端繁忙时，高产会话（日志 tail、`yes`）会在窗口内无限堆积。超过上限
+  // 丢弃最旧的块，并在 join 时显式提示缺口（不静默假装连续）。
+  it('bounds the pending live buffer and surfaces the gap when it overflows (C-12)', async () => {
+    h.history['sess-bound'] = { base64: btoa('SNAP'), base: 0, end: 4, trimmed: false };
+    h.hold.history = true;
+    h.hold.release = null;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root: Root = createRoot(host);
+    await act(async () => root.render(<TerminalView sessionId="sess-bound" />));
+    const term = h.terms[0];
+    expect(term).toBeDefined();
+
+    // 600 chunks > the 512-chunk cap, all emitted while the snapshot hangs.
+    await act(async () => {
+      for (let index = 0; index < 600; index += 1) {
+        h.emit({
+          event: 'output',
+          sessionId: 'sess-bound',
+          base64: btoa(`#${index}`),
+          endOffset: 4 + index + 1,
+        });
+      }
+    });
+
+    await act(async () => {
+      h.hold.release?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const joined = term.writes.join('');
+    expect(joined).toContain('SNAP');
+    expect(joined).toContain('output gap while loading history');
+    // The newest chunk still lands (only the oldest overflow is dropped).
+    expect(joined).toContain('#599');
+
+    await act(async () => root.unmount());
+    h.hold.history = false;
+    h.hold.release = null;
+    delete h.history['sess-bound'];
   });
 });

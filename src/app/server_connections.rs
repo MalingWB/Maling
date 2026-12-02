@@ -595,6 +595,18 @@ impl App {
         input: ServerConnectionInput,
     ) -> Result<ServerConnection> {
         validate_connection_input(&input)?;
+        // 【P3-10】Serialized load-modify-save: the id is derived from the
+        // current store (`next_server_connection_id`), so two concurrent
+        // creates could otherwise pick the same `conn-N` and the second save
+        // would silently overwrite the first. Same file lock as bind/unbind.
+        let path = self.paths.server_connections_file();
+        crate::storage::with_file_lock(&path, || self.create_server_connection_locked(input))
+    }
+
+    fn create_server_connection_locked(
+        &self,
+        input: ServerConnectionInput,
+    ) -> Result<ServerConnection> {
         let mut store = self.load_server_connection_store()?;
         let name = normalized_name(&input.name);
         if store
@@ -648,6 +660,21 @@ impl App {
         input: ServerConnectionInput,
     ) -> Result<ServerConnection> {
         validate_connection_input(&input)?;
+        // 【P3-10】The whole load-modify-save runs under the store's file lock,
+        // including the keyring call: two concurrent updates of the SAME
+        // connection previously raced read→write, so the later writer won and
+        // the final config could pair with a credential written by the other
+        // request (config from A, secret from B). Serializing the section keeps
+        // config and credential from the same request.
+        let path = self.paths.server_connections_file();
+        crate::storage::with_file_lock(&path, || self.update_server_connection_locked(id, input))
+    }
+
+    fn update_server_connection_locked(
+        &self,
+        id: &str,
+        input: ServerConnectionInput,
+    ) -> Result<ServerConnection> {
         let mut store = self.load_server_connection_store()?;
         let index = store
             .connections
@@ -716,23 +743,48 @@ impl App {
         if id.trim().is_empty() {
             return Err(ServerConnectionCommandError::NotFound.into());
         }
-        let mut store = self.load_server_connection_store()?;
-        ensure_jump_not_referenced(&store, id)?;
-        let original_len = store.connections.len();
-        store.connections.retain(|connection| connection.id != id);
-        if store.connections.len() == original_len {
-            return Err(ServerConnectionCommandError::NotFound.into());
+        // 【P3-10】Config removal (load-modify-save) under the store's file
+        // lock, so it cannot interleave with a concurrent create/update. The
+        // keyring call deliberately runs AFTER the lock is released: it can be
+        // slow (OS credential daemon) and must not lengthen the critical
+        // section; id monotonicity means no concurrent writer can recreate the
+        // same id in between.
+        let path = self.paths.server_connections_file();
+        let store = crate::storage::with_file_lock(&path, || {
+            let mut store = self.load_server_connection_store()?;
+            ensure_jump_not_referenced(&store, id)?;
+            let original_len = store.connections.len();
+            store.connections.retain(|connection| connection.id != id);
+            if store.connections.len() == original_len {
+                return Err(ServerConnectionCommandError::NotFound.into());
+            }
+            // Write-order transactionality (see `update_server_connection`):
+            // remove the connection from the config file first; the credential
+            // is only deleted once the save succeeded. A failed save keeps both
+            // the connection and its credential — deleting the keyring entry
+            // first would permanently lose it while the connection stayed on
+            // disk.
+            self.save_server_connection_store(&store)?;
+            Ok(store)
+        })?;
+        // 【P3-6】The config removal is authoritative: the connection is gone.
+        // A keyring delete failure leaves an ORPHAN secret (nothing references
+        // it, ids are monotonic and never reused, so it can never be served to
+        // another connection) — best-effort cleanup with a diagnosable warning,
+        // NOT an error return. Returning Err here was the review finding: the
+        // caller believed the delete failed, retried, and got NotFound with no
+        // way to learn that the connection was already removed and only the
+        // keyring entry had leaked. Enumerating the keyring to sweep orphans is
+        // not portable (no enumeration API on all backends), so the warning is
+        // the supported diagnostic path.
+        if let Err(error) = self.credential_store.delete_secret(id) {
+            tracing::warn!(
+                target: "gold_band::app::server_connections",
+                connection_id = id,
+                error = %error,
+                "server connection removed from config but its keyring credential could not be deleted; the orphan entry is unreachable (connection ids are never reused)"
+            );
         }
-        // Write-order transactionality (see `update_server_connection`): remove
-        // the connection from the config file first; the credential is only
-        // deleted once the save succeeded. A failed save keeps both the
-        // connection and its credential — deleting the keyring entry first
-        // would permanently lose it while the connection stayed on disk.
-        self.save_server_connection_store(&store)?;
-        // The connection is now gone from the config; if the keyring delete
-        // fails the leftover secret is an orphan (harmless: nothing references
-        // it), so surface the error but the removal itself stands.
-        self.credential_store.delete_secret(id)?;
         Ok(store)
     }
 
@@ -1480,5 +1532,148 @@ mod tests {
         // Delete removes the connection and its credential.
         app.delete_server_connection(&connection.id).unwrap();
         assert!(!app.credential_store.has_secret(&connection.id).unwrap());
+    }
+
+    /// 【P3-6】Regression: when the config save succeeds but the keyring delete
+    /// fails, the delete is a PARTIAL SUCCESS — the connection is gone (the
+    /// authoritative outcome) and the leftover secret is a diagnosable orphan,
+    /// NOT an error return. The old behavior returned Err, the caller retried,
+    /// and the retry hit NotFound with no way to learn the connection had
+    /// already been removed.
+    #[test]
+    fn delete_with_failing_credential_cleanup_removes_connection_and_reports_partial_success() {
+        let failing = FailingWriteCredentialStore::armed();
+        let (app, _temp) = connection_app_with_credential_store(failing.clone());
+        // Creation must succeed: disarm the injected failure first.
+        failing
+            .fail_writes
+            .store(false, Ordering::SeqCst);
+        let connection = app
+            .create_server_connection(input("svc-orphan", "10.0.0.14"))
+            .unwrap();
+        assert!(app.credential_store.has_secret(&connection.id).unwrap());
+
+        // Arm only the keyring delete path.
+        failing.fail_writes.store(true, Ordering::SeqCst);
+        let store = app
+            .delete_server_connection(&connection.id)
+            .expect("the connection removal itself is authoritative and succeeds");
+        assert!(
+            store
+                .connections
+                .iter()
+                .all(|item| item.id != connection.id),
+            "the connection is gone from the config"
+        );
+        assert!(
+            app.credential_store.has_secret(&connection.id).unwrap(),
+            "the leftover keyring entry is the documented orphan"
+        );
+
+        // A retry is a deterministic NotFound (not a silent success, not a
+        // crash) — the caller can tell the removal already happened.
+        let retry = app.delete_server_connection(&connection.id).unwrap_err();
+        assert!(
+            retry.to_string().contains("connection.not-found"),
+            "retry reports not-found instead of repeating the credential failure: {retry}"
+        );
+    }
+
+    /// 【P3-10】Regression: concurrent creates must not derive the same `conn-N`
+    /// id from a stale snapshot (the second save would silently overwrite the
+    /// first connection, losing it). The store's load-modify-save now runs
+    /// under the same file lock as bind/unbind.
+    #[test]
+    fn concurrent_creates_do_not_collide_on_the_same_id() {
+        let (app, _temp) = connection_app();
+        let app = Arc::new(app);
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let app = Arc::clone(&app);
+                std::thread::spawn(move || {
+                    app.create_server_connection(input(&format!("svc-{index}"), "10.0.0.20"))
+                })
+            })
+            .collect();
+        let created: Vec<ServerConnection> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("create thread").expect("create"))
+            .collect();
+
+        let mut ids: Vec<&str> = created.iter().map(|item| item.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 8, "every concurrent create got a unique id");
+
+        let stored = app.server_connections().unwrap();
+        assert_eq!(
+            stored.len(),
+            8,
+            "no concurrent create was lost to a stale-snapshot overwrite"
+        );
+        for item in &created {
+            assert!(
+                stored.iter().any(|entry| entry.connection.id == item.id),
+                "created connection `{}` survived",
+                item.id
+            );
+        }
+    }
+
+    /// 【P3-10】Regression: concurrent updates of DIFFERENT connections must not
+    /// lose each other. The old load-modify-save read a whole-store snapshot,
+    /// mutated one record and wrote the snapshot back — so writer A's save
+    /// (which still carried B's old record) could erase writer B's change, and
+    /// vice versa. The store's load-modify-save now runs under the file lock.
+    #[test]
+    fn concurrent_updates_of_different_connections_do_not_lose_each_other() {
+        let (app, _temp) = connection_app();
+        let app = Arc::new(app);
+        let first = app
+            .create_server_connection(input("svc-a", "10.0.0.31"))
+            .unwrap();
+        let second = app
+            .create_server_connection(input("svc-b", "10.0.0.32"))
+            .unwrap();
+
+        let first_writer = {
+            let app = Arc::clone(&app);
+            let id = first.id.clone();
+            std::thread::spawn(move || {
+                let mut next = input("svc-a", "10.0.0.41");
+                next.port = 22;
+                app.update_server_connection(&id, next)
+            })
+        };
+        let second_writer = {
+            let app = Arc::clone(&app);
+            let id = second.id.clone();
+            std::thread::spawn(move || {
+                let mut next = input("svc-b", "10.0.0.42");
+                next.port = 22;
+                app.update_server_connection(&id, next)
+            })
+        };
+        first_writer.join().unwrap().unwrap();
+        second_writer.join().unwrap().unwrap();
+
+        let stored = app.server_connections().unwrap();
+        let host_of = |id: &str| {
+            stored
+                .iter()
+                .find(|entry| entry.connection.id == id)
+                .map(|entry| entry.connection.host.clone())
+                .expect("connection still exists")
+        };
+        assert_eq!(
+            host_of(&first.id),
+            "10.0.0.41",
+            "writer A's change survives writer B's save"
+        );
+        assert_eq!(
+            host_of(&second.id),
+            "10.0.0.42",
+            "writer B's change survives writer A's save"
+        );
     }
 }

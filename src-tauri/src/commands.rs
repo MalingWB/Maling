@@ -3913,9 +3913,11 @@ pub async fn open_remote_terminal(
     ensure_remote_connections_enabled()?;
     // Resolve the connection + its credential (from the OS keyring) into a
     // request, then open non-blocking. Credentials never cross IPC as plaintext.
-    // Recent-connection metadata (review item 15) is captured before `request`
-    // is moved into the worker thread; `env` lives on the connection entity,
-    // not on the SSH request.
+    //
+    // F5（评审 round 1）：最近连接元组现在全部取自**同一次** `get_server_connection`
+    // 读盘快照。此前 host/username 取自 `request`（resolve 内部另一次读盘）、env
+    // 取自 `connection`——两次读盘之间连接被修改时四元组会跨版本（TOCTOU）。用
+    // 用户看到并确认的连接快照记录，语义上也更准确。
     let (request, recent) = {
         let app = state.app().map_err(command_error)?;
         let connection = app
@@ -3925,9 +3927,9 @@ pub async fn open_remote_terminal(
             .resolve_ssh_request(&connection_id)
             .map_err(command_error)?;
         let recent = (
-            request.connection_id.clone(),
-            request.host.clone(),
-            request.username.clone(),
+            connection.id.clone(),
+            connection.host.clone(),
+            connection.username.clone(),
             connection.env,
         );
         (request, recent)
@@ -3938,9 +3940,12 @@ pub async fn open_remote_terminal(
         manager.open_remote(request).map_err(command_error)
     })
     .await?;
-    // The session is established: record it in the recent-connection history.
+    // F5：`open_remote` 是非阻塞的——返回时状态通常仍是 Connecting，连接失败
+    // （auth 超时 / 主机不可达）也会走到这里，所以记录的是「会话已受理」而非
+    // 「已建立」。这与 MCP 路径（settle 后仅 Connected/AwaitingAuth 才记录）语义
+    // 不同，是手动入口的既有行为（review item 15：记录尝试而非成功）。
     // Best-effort only — a history write failure must not fail an
-    // already-established session.
+    // already-accepted session.
     {
         let app = state.app().map_err(command_error)?;
         let _ = app.record_recent_connection(Some(&recent.0), &recent.1, &recent.2, recent.3);

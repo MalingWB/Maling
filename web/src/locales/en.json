@@ -3640,7 +3640,8 @@
       "title": "Recent connections",
       "empty": "No recent connections",
       "reconnect": "Reconnect",
-      "notReconnectable": "Connection deleted"
+      "notReconnectable": "Connection deleted",
+      "reconnectOpened": "New session opened"
     },
     "reference": {
       "groupLabel": "Connection references",

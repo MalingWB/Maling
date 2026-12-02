@@ -309,17 +309,25 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
 
   // 修复15前端：最近连接一键重连——用后端给的 connectionRef 打开同一连接的
   // 新终端会话。提交中的条目显示 spinner 并禁用，防止重复点击开出多个会话。
+  // C-8（评审 round 1）：单飞是**全局**的（一个在途重连阻塞其他条目），所以
+  // 所有重连按钮都应在在途期间禁用——旧实现只禁用被点的条目，其他条目可点
+  // 但函数静默 return，用户没有反馈。成功也补一条可见提示（此前只清错误）。
   const [reconnectingRef, setReconnectingRef] = useState<string | null>(null);
   // C-3（评审 round 2）：重连失败此前写入 dialogError，而该错误位只在
   // ConnectionDialog 打开时才渲染——重连从不打开弹窗，错误就永久不可见。
   // 改用独立的页面级错误位：出现在最近连接区块，可手动关闭。
   const [reconnectError, setReconnectError] = useState<string | null>(null);
+  const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
   const reconnectRecent = async (entry: RecentConnectionVm) => {
     if (!entry.connectionRef || reconnectingRef) return;
     setReconnectingRef(entry.connectionRef);
+    setReconnectError(null);
+    setReconnectNotice(null);
     try {
       await openRemoteTerminal(entry.connectionRef);
-      setReconnectError(null);
+      // C-8：成功必须有可见反馈——重连不切换页面（会话在终端面板里），
+      // 没有提示时用户无法判断点击是否生效。
+      setReconnectNotice(t('connections.recent.reconnectOpened'));
     } catch (error) {
       setReconnectError(actionErrorMessage(t, error));
     } finally {
@@ -464,6 +472,15 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
               </button>
             </div>
           ) : null}
+          {/* C-8：重连成功的可见反馈（页面不切换，没有提示用户无法判断点击生效）。 */}
+          {reconnectNotice ? (
+            <div data-testid="reconnect-notice" className="mt-3 flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-400">
+              <span className="min-w-0 flex-1">{reconnectNotice}</span>
+              <button type="button" onClick={() => setReconnectNotice(null)} aria-label={t('connections.dialog.dismissError')} className="shrink-0 rounded p-0.5 hover:bg-emerald-500/10">
+                <X className="size-3.5" />
+              </button>
+            </div>
+          ) : null}
           {recent.length === 0 ? (
             <p className="py-6 text-center text-sm text-muted-foreground">{t('connections.recent.empty')}</p>
           ) : (
@@ -486,7 +503,10 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
                         variant="ghost"
                         size="sm"
                         className="h-6 gap-1 px-2 text-xs"
-                        disabled={reconnectingRef === entry.connectionRef}
+                        // C-8：单飞是全局的——任何重连在途时所有条目都禁用，
+                        // 与 `reconnectRecent` 的早退保持同一语义。
+                        disabled={reconnectingRef !== null}
+                        data-testid="reconnect-button"
                         onClick={() => void reconnectRecent(entry)}
                       >
                         {reconnectingRef === entry.connectionRef ? <RefreshCw className="size-3 animate-spin" /> : null}

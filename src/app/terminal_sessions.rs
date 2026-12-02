@@ -133,8 +133,11 @@ pub enum TerminalEvent {
     AuthPrompt {
         session_id: String,
         message: String,
-        /// 该轮服务端要求的全部提示，按服务端顺序。空轮（纯说明）不产生本事件，
-        /// 后端直接空答回应。
+        /// 该轮服务端要求的全部提示，按服务端顺序。零提示轮（纯说明的
+        /// InfoRequest）同样产生本事件（`prompts: []`）——由前端立即回空数组放行
+        /// （RFC 4256 信息请求无需用户输入）。后端**不**自答：事件是唯一通知
+        /// 通道，订阅者（终端面板 / App 壳层）负责回空数组。F4：此前注释声称
+        /// 「空轮不产生本事件、后端直接空答」，与实现相反。
         prompts: Vec<AuthPromptField>,
         /// 发起会话的对话 run（见 [`TerminalSessionView::origin`]）。事件携带它，
         /// 会话视图无需先查列表即可直接路由口令输入。
@@ -401,8 +404,24 @@ impl TerminalSessionManager {
             status: TerminalSessionStatus::Connected,
             slot_held: true,
         };
-        if let Ok(mut local) = self.local.lock() {
-            local.insert(session_id.clone(), entry);
+        // F6（评审 round 1）：内层 map 中毒时 insert 无法完成。此前 `if let Ok`
+        // 静默跳过，随后仍 forget guard 并返回 Ok(view)——名额泄漏 + 返回一个
+        // map 中根本不存在的 session_id（前端拿到假会话）。现在走显式回滚：
+        // 标记 slot_held=false 让 teardown 不再释放名额（名额由未 forget 的
+        // SlotGuard 在早退时释放），teardown 杀掉已 spawn 的 child，返回结构化错误。
+        match self.local.lock() {
+            Ok(mut local) => {
+                local.insert(session_id.clone(), entry);
+            }
+            Err(_) => {
+                let mut entry = entry;
+                entry.slot_held = false;
+                Self::teardown_local_entry(&mut entry, &self.session_count);
+                return Err(TerminalSessionCommandError::Io {
+                    reason: "session state poisoned".into(),
+                }
+                .into());
+            }
         }
         // The session now owns the slot: entry removal (explicit close or the
         // reader's natural-exit cleanup) releases it, not this guard.
@@ -421,85 +440,78 @@ impl TerminalSessionManager {
     }
 
     /// Writes base64-encoded input bytes to the session's pty (keys / paste).
-    /// Forwards user input to the session's pty. `&self`: the state lives in
-    /// interior-mutable fields, so callers (command wrappers) may drop the
-    /// outer manager lock before invoking this (F2: no cross-session stall).
+    /// `&self`: the state lives in interior-mutable fields, so callers
+    /// (command wrappers) may drop the outer manager lock before invoking
+    /// this (no cross-session stall).
+    ///
+    /// F6（评审 round 1）：单次加锁。此前的 probe-then-relock 有两个缺陷——
+    /// probe 用 `.ok()` 吞掉中毒，中毒时静默转发 remote 得到 SessionNotFound
+    /// 而非 `Io { poisoned }`（错误码语义漂移）；且 probe 与 relock 之间条目
+    /// 可能被 reader 清理摘除，二次 `get_mut` 只能返回 SessionNotFound。
     pub fn write(&self, session_id: &str, base64: &str) -> Result<()> {
-        // The write itself happens under the local-map guard but is a small
-        // buffered write to the pty master; the slow paths (child teardown)
-        // live in `close` / the reader cleanup and never hold this guard.
-        let local_hit = self
+        // The write itself is a small buffered write to the pty master; the
+        // slow paths (child teardown) live in `close` / the reader cleanup and
+        // never hold this guard.
+        let mut local = self
             .local
             .lock()
-            .ok()
-            .and_then(|mut local| local.get_mut(session_id).map(|_| ()));
-        if local_hit.is_some() {
-            let mut local = self
-                .local
-                .lock()
-                .map_err(|_| TerminalSessionCommandError::Io {
-                    reason: "session state poisoned".into(),
-                })?;
-            let entry = local
-                .get_mut(session_id)
-                .ok_or_else(|| TerminalSessionCommandError::SessionNotFound)?;
-            let bytes = STANDARD
-                .decode(base64)
-                .map_err(|error| TerminalSessionCommandError::Io {
-                    reason: format!("invalid base64 input: {error}"),
-                })?;
-            entry
-                .writer
-                .write_all(&bytes)
-                .map_err(|error| TerminalSessionCommandError::Io {
-                    reason: format!("write failed: {error}"),
-                })?;
-            entry
-                .writer
-                .flush()
-                .map_err(|error| TerminalSessionCommandError::Io {
-                    reason: format!("flush failed: {error}"),
-                })?;
-            return Ok(());
-        }
-        // Not a local session: forward to the SSH manager.
-        self.remote.write(session_id, base64)
+            .map_err(|_| TerminalSessionCommandError::Io {
+                reason: "session state poisoned".into(),
+            })?;
+        let Some(entry) = local.get_mut(session_id) else {
+            // Not a local session: forward to the SSH manager (guard dropped
+            // first — the remote path takes its own lock).
+            drop(local);
+            return self.remote.write(session_id, base64);
+        };
+        let bytes = STANDARD
+            .decode(base64)
+            .map_err(|error| TerminalSessionCommandError::Io {
+                reason: format!("invalid base64 input: {error}"),
+            })?;
+        entry
+            .writer
+            .write_all(&bytes)
+            .map_err(|error| TerminalSessionCommandError::Io {
+                reason: format!("write failed: {error}"),
+            })?;
+        entry
+            .writer
+            .flush()
+            .map_err(|error| TerminalSessionCommandError::Io {
+                reason: format!("flush failed: {error}"),
+            })?;
+        Ok(())
     }
 
     /// Synchronizes the pty window size with the frontend terminal view.
+    /// F6：单次加锁（同 `write`，去掉 probe-then-relock）。
     pub fn resize(&self, session_id: &str, rows: u16, cols: u16) -> Result<()> {
-        let local_hit = self
+        let local = self
             .local
             .lock()
-            .ok()
-            .and_then(|local| local.get(session_id).map(|_| ()));
-        if local_hit.is_some() {
-            let local = self
-                .local
-                .lock()
-                .map_err(|_| TerminalSessionCommandError::Io {
-                    reason: "session state poisoned".into(),
-                })?;
-            let entry = local
-                .get(session_id)
-                .ok_or_else(|| TerminalSessionCommandError::SessionNotFound)?;
-            entry
-                .master
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|error| TerminalSessionCommandError::Io {
-                    reason: format!("resize failed: {error}"),
-                })?;
-            return Ok(());
-        }
-        // SshSessionManager::resize takes `(cols, rows)` (ssh window-change
-        // order); swapping these sends the remote a mirrored pty and breaks
-        // fullscreen apps. Local PTY resize above takes `(rows, cols)`.
-        self.remote.resize(session_id, cols, rows)
+            .map_err(|_| TerminalSessionCommandError::Io {
+                reason: "session state poisoned".into(),
+            })?;
+        let Some(entry) = local.get(session_id) else {
+            drop(local);
+            // SshSessionManager::resize takes `(cols, rows)` (ssh window-change
+            // order); swapping these sends the remote a mirrored pty and breaks
+            // fullscreen apps. Local PTY resize below takes `(rows, cols)`.
+            return self.remote.resize(session_id, cols, rows);
+        };
+        entry
+            .master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| TerminalSessionCommandError::Io {
+                reason: format!("resize failed: {error}"),
+            })?;
+        Ok(())
     }
 
     /// Closes a session: removes the entry under the inner local-map lock and
@@ -942,5 +954,68 @@ mod tests {
                 .any(|v| v.session_id == session_id),
             "the closed session disappears from list()"
         );
+    }
+
+    /// F6（评审 round 1）：内层 map 中毒时 open_local 必须回滚名额并返回结构化
+    /// 错误。此前 `if let Ok(mut local)` 静默跳过 insert，仍 `mem::forget` guard
+    /// 并返回 `Ok(view)`——名额永久泄漏，且前端拿到一个 map 中根本不存在的
+    /// session_id（后续 write/close 全部 session-not-found）。
+    #[test]
+    fn open_local_poisoned_map_rolls_back_the_slot_and_errors() {
+        let (sink, _rx) = channel_sink();
+        let manager = manager(sink);
+
+        // Poison the local map: panic while holding its guard.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.local.lock().unwrap();
+            panic!("poison the local session map");
+        }));
+        assert!(poisoned.is_err(), "the poisoning panic must propagate");
+
+        let before = manager.session_count.load(Ordering::SeqCst);
+        let error = manager.open_local(None).unwrap_err();
+        let code = error
+            .downcast_ref::<TerminalSessionCommandError>()
+            .map(|error| error.code())
+            .unwrap_or("unstructured");
+        assert_eq!(
+            code, "terminal.io",
+            "a poisoned map is an explicit io error, not a silently-returned phantom session"
+        );
+        assert_eq!(
+            manager.session_count.load(Ordering::SeqCst),
+            before,
+            "the reserved slot is rolled back on the poisoned path"
+        );
+    }
+
+    /// F6：write/resize 的单次加锁在中毒时报告 `terminal.io`，而不是静默吞掉
+    /// 中毒转发 remote 后得到误导性的 session-not-found（错误码语义漂移）。
+    #[test]
+    fn write_and_resize_report_poisoned_state_instead_of_session_not_found() {
+        let (sink, _rx) = channel_sink();
+        let manager = manager(sink);
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.local.lock().unwrap();
+            panic!("poison the local session map");
+        }));
+        assert!(poisoned.is_err());
+
+        for error in [
+            manager
+                .write("sess-any", &STANDARD.encode(b"x"))
+                .unwrap_err(),
+            manager.resize("sess-any", 24, 80).unwrap_err(),
+        ] {
+            let code = error
+                .downcast_ref::<TerminalSessionCommandError>()
+                .map(|error| error.code())
+                .unwrap_or("unstructured");
+            assert_eq!(
+                code, "terminal.io",
+                "poisoned state must surface as io, not session-not-found"
+            );
+        }
     }
 }

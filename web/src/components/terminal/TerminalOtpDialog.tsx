@@ -43,12 +43,20 @@ export function TerminalOtpDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // sessionId 变化（新弹窗）时重置输入。
+  // C-9（评审 round 1）：重置条件必须是提示的**内容指纹**，不是 `otp.prompts`
+  // 引用。reconcile / 事件重放会用内容相同的重建数组驱动重渲染，引用一变
+  // 旧实现就清空用户已输入的答案——用户在输入过程中被打断。
+  const promptSignature = prompts
+    .map((prompt) => `${prompt.echo ? '1' : '0'}|${prompt.text}`)
+    .join('\u0001');
+
+  // sessionId 变化（新弹窗）或提示内容真正变化（新一轮）时重置输入。
   useEffect(() => {
     setAnswers(prompts.map(() => ''));
     setError(null);
-    // prompts 引用随事件更新；按内容长度重置即可。
-  }, [otp.sessionId, otp.message, otp.prompts]);
+    // prompts 由 promptSignature 完整表达（数量/文本/echo），引用变化不算新轮次。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [otp.sessionId, promptSignature]);
 
   const setAnswer = (index: number, value: string) => {
     setAnswers((current) => {

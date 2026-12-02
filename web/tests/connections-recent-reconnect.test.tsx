@@ -14,8 +14,19 @@ const h = vi.hoisted(() => {
     recent: Array<Record<string, unknown>>;
     openRemoteCalls: string[];
     openRemoteRejects: boolean;
+    /** C-8：挂起 openRemoteTerminal，用于观察在途期间按钮的全局禁用。 */
+    openRemoteHold: boolean;
+    releaseOpenRemote: (() => void) | null;
     detachedCalls: string[];
-  } = { connections: [], recent: [], openRemoteCalls: [], openRemoteRejects: false, detachedCalls: [] };
+  } = {
+    connections: [],
+    recent: [],
+    openRemoteCalls: [],
+    openRemoteRejects: false,
+    openRemoteHold: false,
+    releaseOpenRemote: null,
+    detachedCalls: [],
+  };
   return { state };
 });
 
@@ -29,6 +40,11 @@ vi.mock('@/api', () => ({
     h.state.openRemoteCalls.push(connectionId);
     if (h.state.openRemoteRejects) {
       return Promise.reject({ code: 'terminal.session-limit', params: {} });
+    }
+    if (h.state.openRemoteHold) {
+      return new Promise<void>((resolve) => {
+        h.state.releaseOpenRemote = resolve;
+      });
     }
     return Promise.resolve({ sessionId: 'sess-new', kind: 'remote', status: 'Connecting', cwd: null, label: 'web-01' });
   },
@@ -59,6 +75,8 @@ beforeEach(() => {
   h.state.recent = [];
   h.state.openRemoteCalls = [];
   h.state.openRemoteRejects = false;
+  h.state.openRemoteHold = false;
+  h.state.releaseOpenRemote = null;
   h.state.detachedCalls = [];
 });
 
@@ -192,5 +210,56 @@ describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
     await act(async () => { control.click(); });
     await act(async () => { await Promise.resolve(); });
     expect(host.querySelector('[data-testid="reconnect-error"]')).toBeNull();
+  });
+
+  // C-8（评审 round 1）：重连是全局单飞——一个条目在途时其他条目也必须禁用
+  // （旧实现只禁用被点的条目，其他条目可点但函数静默 return，用户无反馈）；
+  // 成功必须有页面级可见提示（页面不切换，否则用户无法判断点击是否生效）。
+  it('disables every reconnect button while one is in flight and shows a success notice (C-8)', async () => {
+    h.state.recent = [
+      {
+        connectionRef: 'conn-a',
+        host: '10.0.0.5',
+        username: 'ops',
+        env: 'test',
+        lastConnectedAt: '2026-11-30T10:00:00Z',
+        reconnectable: true,
+      },
+      {
+        connectionRef: 'conn-b',
+        host: '10.0.0.6',
+        username: 'ops',
+        env: 'test',
+        lastConnectedAt: '2026-11-30T09:00:00Z',
+        reconnectable: true,
+      },
+    ];
+    h.state.openRemoteHold = true;
+    await render();
+
+    const buttons = () =>
+      Array.from(host.querySelectorAll<HTMLButtonElement>('[data-testid="reconnect-button"]'));
+    expect(buttons()).toHaveLength(2);
+    expect(buttons().every((button) => !button.disabled)).toBe(true);
+
+    await act(async () => { buttons()[0].click(); });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(h.state.openRemoteCalls).toEqual(['conn-a']);
+    expect(
+      buttons().every((button) => button.disabled),
+      'every reconnect button is disabled while one is in flight',
+    ).toBe(true);
+
+    // 第二个条目在途期间点击不再发出第二个 open 调用（全局单飞）。
+    await act(async () => { buttons()[1].click(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(h.state.openRemoteCalls).toEqual(['conn-a']);
+
+    // 完成：成功提示可见，按钮恢复可用。
+    await act(async () => { h.state.releaseOpenRemote?.(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(host.querySelector('[data-testid="reconnect-notice"]')).not.toBeNull();
+    expect(buttons().every((button) => !button.disabled)).toBe(true);
   });
 });

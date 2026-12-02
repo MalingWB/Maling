@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { KeyRound } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -32,6 +32,22 @@ export function ConversationOtpCard({
   const [answers, setAnswers] = useState<string[]>(() => prompts.map(() => ''));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // C-10（评审 round 1）：answers 必须随提示数量/内容变化重置，与
+  // TerminalOtpDialog 保持一致。此前没有任何同步——同一张卡片被 reconcile
+  // 更新成新一轮（提示数量变化）时，answers 仍是上一轮的长度，提交时后端
+  // 数量校验失败，且多出的输入框为空、少掉的答案无法表达。
+  // 用内容指纹而非引用：reconcile 重建相同内容的数组不应清空用户输入。
+  const promptSignature = prompts
+    .map((prompt) => `${prompt.echo ? '1' : '0'}|${prompt.text}`)
+    .join('\u0001');
+
+  useEffect(() => {
+    setAnswers(prompts.map(() => ''));
+    setError(null);
+    // prompts 由 promptSignature 完整表达。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request.sessionId, promptSignature]);
 
   const setAnswer = (index: number, value: string) => {
     setAnswers((current) => {

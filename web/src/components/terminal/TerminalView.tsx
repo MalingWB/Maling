@@ -93,6 +93,13 @@ export function TerminalView({
     let joined = false; // snapshot request settled (success or failure)
     let writtenTo = 0; // absolute cursor through everything written so far
     let pendingLive: Array<{ base64: string; end: number }> = [];
+    // C-12（评审 round 1）：快照在途期间的实时输出缓冲必须有上限。后端快照
+    // 通常毫秒级返回，但 IPC 卡顿 / 后端繁忙时可拉长；长期运行的高产会话
+    // （如 `yes`、日志 tail）会在窗口内无限堆积 base64 字符串。超限时丢弃
+    // 最旧的块（保留最新），并在 join 时若确有丢弃就显式提示缺口——不静默
+    // 假装连续。上限按条数计（每块 ≤ READ_BUF_SIZE 量级），512 条≈数 MiB。
+    const MAX_PENDING_LIVE_CHUNKS = 512;
+    let pendingLiveDropped = false;
 
     // FIX 10: the pty byte stream is split at arbitrary byte boundaries, so a
     // multi-byte UTF-8 character (CJK, emoji) can straddle a chunk boundary.
@@ -109,6 +116,12 @@ export function TerminalView({
     };
 
     const drainPendingLive = () => {
+      // C-12: a dropped prefix means the buffered stream is no longer
+      // contiguous with the snapshot — say so instead of silently skipping.
+      if (pendingLiveDropped) {
+        term.write('\x1b[90m[output gap while loading history]\x1b[0m\r\n');
+        pendingLiveDropped = false;
+      }
       // Flush buffered live chunks in arrival order, skipping the part the
       // snapshot already replayed.
       for (const pending of pendingLive) {
@@ -142,7 +155,13 @@ export function TerminalView({
         if (!joined) {
           // Snapshot still in flight: buffer with its absolute cursor, flush
           // after the join (same-cursor duplicates are dropped there).
+          // C-12: bounded — drop the oldest chunk past the cap and remember
+          // that a gap exists (surfaced in `drainPendingLive`).
           pendingLive.push({ base64, end: endOffset });
+          while (pendingLive.length > MAX_PENDING_LIVE_CHUNKS) {
+            pendingLive.shift();
+            pendingLiveDropped = true;
+          }
           return;
         }
         // `writtenTo` is where this view has actually written up to; a chunk
