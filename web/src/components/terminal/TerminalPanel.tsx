@@ -423,7 +423,11 @@ export function TerminalPanel(
                   <Terminal className="size-3" />
                   <span className="max-w-36 truncate">{sessionLabel(t, session, index)}</span>
                   {session.kind === 'remote' && session.status !== 'Connected' ? (
-                    <span className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400">
+                    <span
+                      className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400"
+                      data-testid="terminal-tab-status"
+                      data-status={session.status}
+                    >
                       {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
                     </span>
                   ) : null}
@@ -558,10 +562,12 @@ export function TerminalPanel(
             ))}
             <div className="flex items-center justify-end gap-2">
               {/* C-4：提交飞行中禁用按钮——ref 互斥时代此处不禁用，重复点击
-                  全部静默 no-op；现在状态可见且与互斥一致。 */}
+                  全部静默 no-op；现在状态可见且与互斥一致。R3F-3：data-testid
+                  结构化锚点，测试不再依赖 i18n key 回显文本。 */}
               <Button
                 size="sm"
                 className="h-8"
+                data-testid="terminal-auth-submit"
                 disabled={(scopedAuth.prompts.length > 0 && scopedAuth.answers.some((answer) => !answer.trim())) || isAuthSubmitting(effectiveActiveSessionId)}
                 onClick={() => void submitAuth(effectiveActiveSessionId)}
               >
@@ -572,8 +578,11 @@ export function TerminalPanel(
         ) : showFallbackAuth && effectiveActiveSessionId ? (
           // C-1：作用域提示缺失（面板重挂载 / 错过事件）但会话确实在等待口令。
           // 单条通用提示行让用户重新获得输入入口；prompt 文案缺失无法逐条渲染，
-          // 就提交单条答案——堡垒机 OTP 是单提示场景，多提示轮次由后端
-          // RFC 4256 数量校验拒绝后可重试。
+          // 就提交单条答案——堡垒机 OTP 是单提示场景。R3F-2（评审 round 3）：
+          // 多提示轮次若经此行提交，后端数量校验（answers.len() != prompt_count）
+          // 会直接 AuthFailed 终结整个 connect flow（会话收到 failed 事件删除，
+          // auth_tx 一次性消费不可重试）——不是"拒绝后可重试"。此行只适合
+          // 单提示场景；多提示请重开会话。
           <div data-terminal-auth-prompt data-terminal-auth-fallback className="flex shrink-0 flex-col gap-2 border-b border-border/60 px-3 py-2">
             <div className="flex items-center gap-2">
               <span className="min-w-0 truncate text-xs font-medium text-foreground">
@@ -601,6 +610,7 @@ export function TerminalPanel(
               <Button
                 size="sm"
                 className="h-8"
+                data-testid="terminal-auth-fallback-submit"
                 disabled={!fallbackAuthAnswer.trim() || isAuthSubmitting(effectiveActiveSessionId)}
                 onClick={() => void submitFallbackAuth()}
               >

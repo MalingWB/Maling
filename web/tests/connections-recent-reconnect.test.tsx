@@ -155,11 +155,12 @@ describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
     await act(async () => { control.click(); });
     await act(async () => { await Promise.resolve(); });
 
-    // 没有任何弹窗打开（DOM 里不存在 dialog role），错误条依然在页面上可见
+    // 没有任何弹窗打开（DOM 里不存在 dialog role），错误条依然在页面上可见。
+    // R3F-3：data-testid 结构化锚点——不再依赖 i18n key 回显（key 会随 i18n
+    // 接线修复渲染成真实文案，文本匹配即碎）。
     expect(host.querySelector('[role="dialog"]')).toBeNull();
-    const errorText = Array.from(host.querySelectorAll('span'))
-      .find((el) => el.textContent?.includes('errors.terminal.session-limit'));
-    expect(errorText).toBeDefined();
+    const errorBanner = host.querySelector('[data-testid="reconnect-error"]');
+    expect(errorBanner).not.toBeNull();
 
     // 手动关闭后消失
     const dismiss = Array.from(host.querySelectorAll('button'))
@@ -167,8 +168,7 @@ describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
     expect(dismiss).toBeDefined();
     await act(async () => { dismiss!.click(); });
     await act(async () => { await Promise.resolve(); });
-    expect(Array.from(host.querySelectorAll('span'))
-      .find((el) => el.textContent?.includes('errors.terminal.session-limit'))).toBeUndefined();
+    expect(host.querySelector('[data-testid="reconnect-error"]')).toBeNull();
   });
 
   it('clears the reconnect error banner after a subsequent successful reconnect (C-3)', async () => {
@@ -185,14 +185,12 @@ describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
     const control = reconnectControl(recentRows()[0]) as HTMLElement;
     await act(async () => { control.click(); });
     await act(async () => { await Promise.resolve(); });
-    expect(Array.from(host.querySelectorAll('span'))
-      .find((el) => el.textContent?.includes('errors.terminal.session-limit'))).toBeDefined();
+    expect(host.querySelector('[data-testid="reconnect-error"]')).not.toBeNull();
 
     // 第二次重连成功：错误位被清掉
     h.state.openRemoteRejects = false;
     await act(async () => { control.click(); });
     await act(async () => { await Promise.resolve(); });
-    expect(Array.from(host.querySelectorAll('span'))
-      .find((el) => el.textContent?.includes('errors.terminal.session-limit'))).toBeUndefined();
+    expect(host.querySelector('[data-testid="reconnect-error"]')).toBeNull();
   });
 });

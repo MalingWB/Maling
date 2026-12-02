@@ -218,12 +218,13 @@ fn open_detached_window_inner(
                         // event, which removes the tab on the frontend and
                         // releases the session slot (T09 keeps that consistent).
                         // Clone the Arc into the inner closure: the outer hook
-                        // is an `Fn` and may run for many events.
+                        // is an `Fn` and may run for many events. R3-1: the
+                        // state is a bare `Arc<TerminalSessionManager>` — the
+                        // manager is interior-mutable, so closing here needs no
+                        // outer lock (and none exists anymore).
                         let close_terminal_state = std::sync::Arc::clone(&close_terminal_state);
                         std::thread::spawn(move || {
-                            if let Ok(mut guard) = close_terminal_state.lock() {
-                                let _ = guard.close(&session_id);
-                            }
+                            let _ = close_terminal_state.close(&session_id);
                         });
                     }
                 }

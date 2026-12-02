@@ -1187,6 +1187,9 @@
         "repair-exhausted": "Node output still breaks the protocol after {{repairAttempts}} repair attempts. The workflow is paused."
       }
     },
+    "terminal": {
+      "session-limit": "Terminal session limit reached ({{max}}); close some sessions first."
+    },
     "connection": {
       "not-found": "Connection not found.",
       "name-conflict": "A connection with this name already exists. Try a different name.",

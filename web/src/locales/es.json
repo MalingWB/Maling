@@ -1187,6 +1187,9 @@
         "repair-exhausted": "La salida del nodo sigue sin cumplir el protocolo tras {{repairAttempts}} intentos de corrección. El flujo de trabajo está en pausa."
       }
     },
+    "terminal": {
+      "session-limit": "Se alcanzó el límite de sesiones de terminal ({{max}}); cierra algunas sesiones primero."
+    },
     "connection": {
       "not-found": "Conexión no encontrada.",
       "name-conflict": "Ya existe una conexión con este nombre. Prueba con otro nombre.",

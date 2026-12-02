@@ -585,10 +585,10 @@ mod tests {
             camino::Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap(),
             crate::config::RuntimeConfig::default(),
         );
-        let manager = Arc::new(std::sync::Mutex::new(TerminalSessionManager::new(
+        let manager = Arc::new(TerminalSessionManager::new(
             Arc::new(|_| {}),
             temp.path().join("known_hosts"),
-        )));
+        ));
         let history = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let factory = Arc::new(ConnectionMcpRuntimeFactory::new(
             ConnectionMcpEndpoint::new(0),
@@ -854,11 +854,9 @@ mod tests {
             crate::config::RuntimeConfig::default(),
             path_config,
         );
-        let manager = Arc::new(std::sync::Mutex::new(
-            crate::app::TerminalSessionManager::new(
-                Arc::new(|_| {}),
-                temp.path().join("known_hosts"),
-            ),
+        let manager = Arc::new(crate::app::TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            temp.path().join("known_hosts"),
         ));
         let history = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let resolver_paths = app.paths.clone();
@@ -1019,11 +1017,9 @@ mod tests {
         };
         crate::storage::write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
 
-        let manager = Arc::new(std::sync::Mutex::new(
-            crate::app::TerminalSessionManager::new(
-                Arc::new(|_| {}),
-                temp.path().join("known_hosts"),
-            ),
+        let manager = Arc::new(crate::app::TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            temp.path().join("known_hosts"),
         ));
         let history = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let resolver_paths = app.paths.clone();
@@ -1188,10 +1184,10 @@ mod tests {
         };
         crate::storage::write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
 
-        let manager = Arc::new(std::sync::Mutex::new(TerminalSessionManager::new(
+        let manager = Arc::new(TerminalSessionManager::new(
             Arc::new(|_| {}),
             temp.path().join("known_hosts"),
-        )));
+        ));
         let history = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let resolver_paths = app.paths.clone();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

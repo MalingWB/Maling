@@ -1187,6 +1187,9 @@
         "repair-exhausted": "节点输出经 {{repairAttempts}} 次修复仍不符合协议，工作流已暂停。"
       }
     },
+    "terminal": {
+      "session-limit": "终端会话数已达上限（{{max}} 个），请先关闭部分会话。"
+    },
     "connection": {
       "not-found": "未找到该连接。",
       "name-conflict": "已存在同名连接，请更换名称。",
@@ -3673,14 +3676,14 @@
     "authPending": "有会话正在等待动态口令 — 请在下方输入以继续",
     "otpDialogTitle": "需要输入动态口令",
     "otpDialogTitleNamed": "{{name}} 需要输入动态口令",
-  "otpSubmitFailed": "口令提交失败，请重试",
-  "quoteToConversation": "引用到对话",
-  "contextMenu": {
-    "copy": "复制",
-    "paste": "粘贴",
-    "pasteDenied": "无法读取剪贴板",
-    "selectAll": "全选"
-  },
+    "otpSubmitFailed": "口令提交失败，请重试",
+    "quoteToConversation": "引用到对话",
+    "contextMenu": {
+      "copy": "复制",
+      "paste": "粘贴",
+      "pasteDenied": "无法读取剪贴板",
+      "selectAll": "全选"
+    },
     "failed": {
       "sessionNotFound": "会话不存在或已关闭",
       "sessionLimit": "已达会话上限，请先关闭标签",

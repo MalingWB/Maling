@@ -1187,6 +1187,9 @@
     "remote": {
       "source-not-configured": "작업 소스가 구성되어 있지 않습니다. 먼저 연결해 주세요."
     },
+    "terminal": {
+      "session-limit": "터미널 세션 수가 상한({{max}})에 도달했습니다. 먼저 일부 세션을 닫아 주세요."
+    },
     "connection": {
       "not-found": "해당 연결을 찾을 수 없습니다.",
       "name-conflict": "같은 이름의 연결이 이미 있습니다. 다른 이름을 사용하세요.",

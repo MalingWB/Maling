@@ -440,8 +440,9 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     await act(async () => { tabA.click(); });
     await flush();
     typeInto(inputsInPromptRow()[0], 'answer-a');
-    const submitA = Array.from(host.querySelectorAll('[data-terminal-auth-prompt] button'))
-      .find((b) => !b.disabled) as HTMLButtonElement;
+    // R3F-3：结构化锚点替代复合选择器（后者返回 Element，`.disabled` 触发
+    // TS2339，且按钮禁用态属于契约的一部分，用 data-testid 定位更稳）。
+    const submitA = host.querySelector('[data-testid="terminal-auth-submit"]') as HTMLButtonElement;
     await act(async () => { submitA.click(); });
     await flush();
     expect(h.state.authCalls).toEqual([{ sessionId: 'sess-a', answers: ['answer-a'] }]);
@@ -451,8 +452,7 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     await act(async () => { tabB.click(); });
     await flush();
     typeInto(inputsInPromptRow()[0], 'answer-b');
-    const submitB = Array.from(host.querySelectorAll('[data-terminal-auth-prompt] button'))
-      .find((b) => !b.disabled) as HTMLButtonElement;
+    const submitB = host.querySelector('[data-testid="terminal-auth-submit"]') as HTMLButtonElement;
     await act(async () => { submitB.click(); });
     await flush();
     expect(h.state.authCalls).toEqual([
@@ -495,11 +495,14 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     await act(async () => { submit.click(); });
     await flush();
 
-    // 在途：输入框与按钮都禁用（可见反馈，旧实现缺失）。
+    // 在途：输入框与按钮都禁用（可见反馈，旧实现缺失）。R3F-3：data-testid
+    // 结构化锚点——不再依赖 i18n key 回显（i18n 接线修复后 key 会渲染成真实
+    // 文案，文本匹配即碎）。
     const rowInFlight = host.querySelector('[data-terminal-auth-prompt]')!;
     const inputInFlight = rowInFlight.querySelector('input') as HTMLInputElement;
-    const buttonInFlight = Array.from(rowInFlight.querySelectorAll('button'))
-      .find((button) => button.textContent?.includes('terminal.authPromptSubmit')) as HTMLButtonElement;
+    const buttonInFlight = rowInFlight.querySelector(
+      '[data-testid="terminal-auth-submit"]',
+    ) as HTMLButtonElement;
     expect(inputInFlight.disabled).toBe(true);
     expect(buttonInFlight.disabled).toBe(true);
 
@@ -507,5 +510,80 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     await act(async () => { resolveSubmit?.(); });
     await flush();
     expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+  });
+
+  // R3F-4（评审 round 3）：兜底行提交被后端拒绝时，输入必须原样保留以支持重试
+  // （submitFallbackAuth 的 catch 刻意不清 fallbackAuthAnswer）。提交按钮也要
+  // 从在途禁用恢复可用——否则用户被永久卡在无法重试的状态。
+  it('keeps the fallback answer and re-enables submit when the answer is rejected (R3F-4)', async () => {
+    h.setProvideTerminalAuthImpl(() => Promise.reject({ code: 'terminal.ssh-auth-failed', params: {} }));
+    await render();
+    await flush();
+    h.setSessionList([
+      { sessionId: 'sess-retry', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-retry' },
+    ]);
+    await act(async () => {
+      h.emit({ event: 'output', sessionId: 'sess-retry' });
+    });
+    await flush();
+
+    const row = host.querySelector('[data-terminal-auth-prompt][data-terminal-auth-fallback]');
+    expect(row).not.toBeNull();
+    const input = row!.querySelector('input') as HTMLInputElement;
+    typeInto(input, 'bad-otp');
+    const submit = row!.querySelector('[data-testid="terminal-auth-fallback-submit"]') as HTMLButtonElement;
+    expect(submit.disabled).toBe(false);
+    await act(async () => { submit.click(); });
+    await flush();
+
+    // 拒绝后：兜底行仍在、输入保留、按钮恢复可用（catch 分支不吞输入）。
+    const rowAfter = host.querySelector('[data-terminal-auth-prompt][data-terminal-auth-fallback]');
+    expect(rowAfter).not.toBeNull();
+    expect((rowAfter!.querySelector('input') as HTMLInputElement).value).toBe('bad-otp');
+    const submitAfter = rowAfter!.querySelector('[data-testid="terminal-auth-fallback-submit"]') as HTMLButtonElement;
+    expect(submitAfter.disabled).toBe(false);
+  });
+
+  // R3F-4（评审 round 3）：submitAuth 成功后乐观置 Connected（避免兜底行顶上来），
+  // 但服务器可能在 InfoRequest 轮次再发 authPrompt。第二轮提示到达时状态机必须
+  // 把会话翻回 AwaitingAuth 并重建提示行——否则 tab 状态与实际等待状态脱节。
+  it('flips an optimistically Connected session back to AwaitingAuth on the next authPrompt (R3F-4)', async () => {
+    await render();
+    await flush();
+    h.setSessionList([
+      { sessionId: 'sess-round2', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-round2' },
+    ]);
+    await act(async () => {
+      h.emit({
+        event: 'authPrompt', sessionId: 'sess-round2', name: 'conn-round2', instructions: '',
+        prompts: [{ text: 'OTP:', echo: false }],
+      });
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="terminal-tab-status"]')?.getAttribute('data-status')).toBe('AwaitingAuth');
+
+    typeInto(inputsInPromptRow()[0], 'first-otp');
+    const submit = host.querySelector('[data-testid="terminal-auth-submit"]') as HTMLButtonElement;
+    await act(async () => { submit.click(); });
+    await flush();
+    // 乐观 Connected：提示行消失、兜底行不出现（C-1 幽灵输入框回归点）、
+    // tab 不再显示等待状态。
+    expect(host.querySelector('[data-terminal-auth-prompt]')).toBeNull();
+    expect(host.querySelector('[data-testid="terminal-tab-status"]')).toBeNull();
+
+    // 第二轮提示（服务器 RFC 4256 InfoRequest）：状态翻回 AwaitingAuth，
+    // 提示行按新负载重建，且不叠加兜底行（避免双输入入口）。
+    await act(async () => {
+      h.emit({
+        event: 'authPrompt', sessionId: 'sess-round2', name: 'conn-round2', instructions: 'round 2',
+        prompts: [{ text: 'Second OTP:', echo: false }],
+      });
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="terminal-tab-status"]')?.getAttribute('data-status')).toBe('AwaitingAuth');
+    const row = host.querySelector('[data-terminal-auth-prompt]');
+    expect(row).not.toBeNull();
+    expect(row?.textContent).toContain('Second OTP:');
+    expect(host.querySelector('[data-terminal-auth-fallback]')).toBeNull();
   });
 });

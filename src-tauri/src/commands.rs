@@ -3574,10 +3574,10 @@ pub fn terminal_session_state_for(
         };
         let _ = event_handle.emit(event_name, event);
     });
-    TerminalSessionState(Arc::new(Mutex::new(TerminalSessionManager::new(
+    TerminalSessionState(Arc::new(TerminalSessionManager::new(
         sink,
         known_hosts_path,
-    ))))
+    )))
 }
 
 /// Starts the connection MCP tools server (连接→对话 阶段4): binds a localhost
@@ -3786,11 +3786,11 @@ pub fn get_terminal_history(
     })
 }
 
-fn terminal_lock_poisoned(
-    _: std::sync::PoisonError<std::sync::MutexGuard<'_, TerminalSessionManager>>,
-) -> CommandErrorVm {
-    CommandErrorVm::new("app.state-lock-poisoned", serde_json::json!({}))
-}
+/// R3-1: removed with the outer `TerminalSessionState` lock. The manager's
+/// inner locks handle poisoning gracefully at their own call sites (best-effort
+/// reads default to empty, mutation paths surface a structured
+/// `session state poisoned` error), and `TerminalSessionState` itself no longer
+/// has a lock to poison.
 
 /// Remote server-connections + remote SSH are an intranet-only capability. The
 /// local terminal is available in every channel; these commands are used only by
@@ -3831,8 +3831,11 @@ pub async fn list_terminal_sessions(
 ) -> CommandResult<Vec<TerminalSessionView>> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        let guard = manager.lock().map_err(terminal_lock_poisoned)?;
-        Ok(guard.list())
+        // R3-1: no outer manager lock — the manager is interior-mutable and
+        // every method takes `&self`, so concurrent commands never serialize
+        // behind each other. The slow paths (ConPTY teardown in `close`) run
+        // lock-free by construction.
+        Ok(manager.list())
     })
     .await
 }
@@ -3844,14 +3847,9 @@ pub async fn open_local_terminal(
 ) -> CommandResult<TerminalSessionView> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        // The manager is interior-mutable (`&self` methods); holding the outer
-        // guard only for the duration of the call keeps F2's no-cross-session-
-        // stall contract uniform across commands.
-        let result = {
-            let guard = manager.lock().map_err(terminal_lock_poisoned)?;
-            guard.open_local(cwd)
-        };
-        result.map_err(command_error)
+        // R3-1: no outer manager lock — the manager is interior-mutable
+        // (`&self` methods), so opens run concurrently with other commands.
+        manager.open_local(cwd).map_err(command_error)
     })
     .await
 }
@@ -3864,11 +3862,8 @@ pub async fn write_terminal_input(
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        let result = {
-            let guard = manager.lock().map_err(terminal_lock_poisoned)?;
-            guard.write(&session_id, &base64)
-        };
-        result.map_err(command_error)
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager.write(&session_id, &base64).map_err(command_error)
     })
     .await
 }
@@ -3882,8 +3877,10 @@ pub async fn resize_terminal(
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        let guard = manager.lock().map_err(terminal_lock_poisoned)?;
-        guard.resize(&session_id, rows, cols).map_err(command_error)
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager
+            .resize(&session_id, rows, cols)
+            .map_err(command_error)
     })
     .await
 }
@@ -3895,16 +3892,14 @@ pub async fn close_terminal_session(
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        // F2 (review round 2): the manager is interior-mutable, so the outer
-        // guard is dropped BEFORE `close` runs — on Windows the ConPTY
-        // teardown inside `close` can block for seconds, and holding the
-        // outer lock across it would stall every other terminal command
-        // (open/write/resize/list/close) for the whole freeze.
-        let result = {
-            let guard = manager.lock().map_err(terminal_lock_poisoned)?;
-            guard.close(&session_id)
-        };
-        result.map_err(command_error)
+        // R3-1 (review round 3): the previous "drop the guard BEFORE `close`
+        // runs" comment was wrong — Rust evaluates the block (including
+        // `close`, whose ConPTY teardown can freeze for seconds on Windows)
+        // while the guard was still alive; only `map_err` ran after the drop.
+        // The real fix is structural: `TerminalSessionState` now holds a bare
+        // `Arc<TerminalSessionManager>` (interior-mutable, `&self` methods),
+        // so there is no outer lock to hold across the teardown at all.
+        manager.close(&session_id).map_err(command_error)
     })
     .await
 }
@@ -3939,8 +3934,8 @@ pub async fn open_remote_terminal(
     };
     let manager = Arc::clone(&terminal_state.0);
     let view = spawn_blocking_command(move || {
-        let guard = manager.lock().map_err(terminal_lock_poisoned)?;
-        guard.open_remote(request).map_err(command_error)
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager.open_remote(request).map_err(command_error)
     })
     .await?;
     // The session is established: record it in the recent-connection history.
@@ -3961,8 +3956,8 @@ pub async fn provide_terminal_auth(
 ) -> CommandResult<()> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
-        let guard = manager.lock().map_err(terminal_lock_poisoned)?;
-        guard
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager
             .provide_auth(&session_id, answers)
             .map_err(command_error)
     })
@@ -19247,8 +19242,9 @@ mod tests {
         };
         write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
 
-        let terminal_state = TerminalSessionState(Arc::new(Mutex::new(
-            TerminalSessionManager::new(Arc::new(|_| {}), temp.path().join("known_hosts")),
+        let terminal_state = TerminalSessionState(Arc::new(TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            temp.path().join("known_hosts"),
         )));
         let history_state =
             TerminalHistoryStore(Arc::new(Mutex::new(std::collections::HashMap::new())));

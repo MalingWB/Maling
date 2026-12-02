@@ -1187,6 +1187,9 @@
     "remote": {
       "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro."
     },
+    "terminal": {
+      "session-limit": "Limite de sessões de terminal atingido ({{max}}); feche algumas sessões primeiro."
+    },
     "connection": {
       "not-found": "Conexão não encontrada.",
       "name-conflict": "Já existe uma conexão com este nome. Tente outro nome.",

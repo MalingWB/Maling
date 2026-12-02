@@ -336,7 +336,18 @@ pub(crate) fn for_each_diagnostic_agent(
 /// command calls, so it lives here rather than on the ephemeral `App`. The
 /// event sink is wired to `app.emit` at setup time, when the `AppHandle` is
 /// available.
-pub struct TerminalSessionState(pub Arc<Mutex<TerminalSessionManager>>);
+///
+/// R3-1 (review round 3): this is a bare `Arc` — the manager's whole state is
+/// interior-mutable (`local: Arc<Mutex<..>>`, `session_count: Arc<AtomicUsize>`,
+/// `remote: Arc<SshSessionManager>`) and every public method takes `&self`, so
+/// an outer `Mutex` added nothing but serialization. Worse, `close` runs the
+/// slow ConPTY teardown (seconds-long freeze on Windows) while the caller still
+/// holds the outer guard, stalling every other terminal command for the whole
+/// teardown. An earlier "drop the guard before `close` runs" comment relied on
+/// a wrong reading of Rust block evaluation order (the guard drops at the END
+/// of the block, so `close` ran under the lock) — removing the outer lock is
+/// the actual fix, not a lock-scope dance.
+pub struct TerminalSessionState(pub Arc<TerminalSessionManager>);
 
 /// Bounded per-session output buffer accumulated by the terminal event sink.
 ///

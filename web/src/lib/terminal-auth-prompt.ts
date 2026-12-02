@@ -12,7 +12,7 @@
  * - message 缺失时 instructions/message 相互兜底，保证桥与面板总有可用文案。
  */
 
-import type { TerminalAuthPromptVm } from '@/types';
+import type { ConnectionRunLocatorVm, TerminalAuthPromptVm } from '@/types';
 
 export interface NormalizedAuthPromptEvent {
   /** 连接名（标题展示），旧负载没有；缺失时调用方回退会话标签。 */
@@ -21,7 +21,8 @@ export interface NormalizedAuthPromptEvent {
   instructions: string;
   /** 与后端当轮提示一一对应；合法 0 提示（RFC 4256 信息请求）保持为空数组。 */
   prompts: TerminalAuthPromptVm[];
-  origin: NormalizedAuthPromptEvent['origin'];
+  /** 发起会话的对话 run 定位（R3F-1：此前自引用循环类型导致 tsc TS2502）。 */
+  origin: ConnectionRunLocatorVm | null;
 }
 
 interface AuthPromptEventShape {
@@ -84,6 +85,6 @@ export function normalizeAuthPromptEvent(event: unknown): NormalizedAuthPromptEv
     name: typeof shape.name === 'string' && shape.name.length > 0 ? shape.name : null,
     instructions,
     prompts,
-    origin: (shape.origin ?? null) as NormalizedAuthPromptEvent['origin'],
+    origin: (shape.origin ?? null) as ConnectionRunLocatorVm | null,
   };
 }

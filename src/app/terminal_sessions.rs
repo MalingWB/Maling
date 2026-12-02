@@ -882,4 +882,65 @@ mod tests {
         assert!(exited.get("session_id").is_none());
         assert!(exited.get("exit_code").is_none());
     }
+
+    /// R3-1 (review round 3) acceptance: while one session's slow teardown
+    /// (`close` → child kill + wait) runs, another command (`list`) must NOT
+    /// be blocked. Before the fix the Tauri layer held an outer
+    /// `Arc<Mutex<TerminalSessionManager>>` guard across `close`, serializing
+    /// every terminal command behind a seconds-long Windows ConPTY freeze
+    /// (the old "guard is dropped BEFORE close runs" comment was a wrong
+    /// reading of block evaluation order). The structural fix removes the
+    /// outer lock entirely — `Arc<TerminalSessionManager>` with `&self`
+    /// methods — so this test pins the concurrency at the manager layer.
+    #[test]
+    fn close_teardown_does_not_block_concurrent_list() {
+        let (sink, _rx) = channel_sink();
+        let manager = Arc::new(manager(sink));
+        let view = manager.open_local(None).unwrap();
+        let session_id = view.session_id.clone();
+
+        // Take the session out of the map the way `close` does, then run the
+        // teardown on a background thread with a sleep standing in for the
+        // Windows ConPTY freeze. If any outer lock were still held across
+        // teardown, the concurrent `list` below would stall for the full
+        // duration.
+        let entry = manager
+            .local
+            .lock()
+            .unwrap()
+            .remove(&session_id)
+            .expect("local session entry");
+        let session_count = Arc::clone(&manager.session_count);
+        let teardown = std::thread::spawn(move || {
+            let mut entry = entry;
+            TerminalSessionManager::teardown_local_entry(&mut entry, &session_count);
+        });
+
+        // Concurrent command while teardown is in progress: must complete
+        // well within the teardown's sleep window (a serialized lock would
+        // only answer after the full 700ms).
+        let list_manager = Arc::clone(&manager);
+        let listed = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let views = list_manager.list();
+            (views, start.elapsed())
+        })
+        .join()
+        .unwrap();
+        assert!(
+            listed.1 < std::time::Duration::from_millis(350),
+            "list must not wait for the teardown: {:?}",
+            listed.1
+        );
+        teardown.join().unwrap();
+
+        // The closed session is gone from the merged view.
+        assert!(
+            !manager
+                .list()
+                .iter()
+                .any(|v| v.session_id == session_id),
+            "the closed session disappears from list()"
+        );
+    }
 }

@@ -453,9 +453,11 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
           <div className="flex items-center justify-between border-b border-border/60 pb-2">
             <h2 className="text-sm font-medium text-foreground">{t('connections.recent.title')}</h2>
           </div>
-          {/* C-3：重连失败用页面级错误位展示（弹窗未必打开），手动关闭。 */}
+          {/* C-3：重连失败用页面级错误位展示（弹窗未必打开），手动关闭。
+              R3F-3（评审 round 3）：data-testid 结构化锚点——测试不再依赖
+              i18n key 回显文本（接线修复后即碎）。 */}
           {reconnectError ? (
-            <div className="mt-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+            <div data-testid="reconnect-error" className="mt-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
               <span className="min-w-0 flex-1">{reconnectError}</span>
               <button type="button" onClick={() => setReconnectError(null)} aria-label={t('connections.dialog.dismissError')} className="shrink-0 rounded p-0.5 hover:bg-destructive/10">
                 <X className="size-3.5" />
