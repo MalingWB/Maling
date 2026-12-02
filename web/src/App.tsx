@@ -3,7 +3,9 @@ import { listen } from '@tauri-apps/api/event';
 import { applyAgentDiagnosticUpdate, applyAgentModelConfigUpdate, AGENT_MODEL_CONFIG_UPDATED_EVENT, type AgentModelConfigUpdate } from '@/lib/agent-diagnostic-update';
 import { setChannelAppName } from '@/lib/channel-app-name';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
+import { browserResource, OPEN_BROWSER_PAGE_EVENT } from '@/components/workspace/browser/browser-surface';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import {
   checkUpdateManual,
   startUpdateInstall,
@@ -77,6 +79,7 @@ import {
   updateNotificationAttention,
   recordActivity,
 } from './api';
+import { useWorkspaceWindowMain } from './lib/workspace-window-main';
 import { isTauriRuntime } from './api/shared';
 import {
   AGENT_REGISTRY_UPDATED_EVENT,
@@ -365,6 +368,8 @@ function findScheduledLinkedLeaf(
   }
   return null;
 }
+
+const BrowserPage = lazy(() => import('@/components/workspace/browser/BrowserPage'));
 
 const defaultPreferences: PreferencesVm = { appearance: { schemaVersion: 2, themeId: 'builtin.gold-band', colorScheme: 'system', visualQualityByTheme: {} }, personalization: defaultPersonalizationPreference, language: 'zh-cn', useLocalClaude: false, verboseLogging: false, browser: { schemaVersion: 1, searchEngine: 'baidu', openLocalLinksInBrowser: true, openWebLinksInBrowser: true }, avatars: createDefaultAvatarPreferences(), wallpapers: createDefaultWallpaperPreferences() };
 const defaultUpdaterSettings: UpdaterSettingsVm = {
@@ -2671,7 +2676,29 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => window.removeEventListener('gold-band:scheduled-trigger-open', openTrigger);
   }, []);
 
-  function onSelectConversation(page: ConversationPage) {
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      void import('@/components/workspace/browser/browser-target-relay').then(({ receiveBrowserTargets }) => receiveBrowserTargets())
+        .catch((error) => setError(displayAppError(t, error)));
+    }
+    const openBrowser = () => onSelectConversation({ kind: 'browser' });
+    window.addEventListener(OPEN_BROWSER_PAGE_EVENT, openBrowser);
+    return () => window.removeEventListener(OPEN_BROWSER_PAGE_EVENT, openBrowser);
+  }, [primaryModule, taskPage]);
+
+  function onSelectConversation(page: ConversationPage, restoreWindow = false) {
+    if (page.kind === 'browser' && !restoreWindow) {
+      const browser = browserResource(t('workspace.browser.title'));
+      if (workspaceWindowOwner(browser)) {
+        const origin = conversationPageRef.current;
+        void focusWorkspaceWindow(browser)
+          .then((focused) => {
+            if (!focused && conversationPageRef.current === origin) onSelectConversation(page, true);
+          })
+          .catch((error) => setError(displayAppError(t, error)));
+        return;
+      }
+    }
     cancelConversationSidebarReveal(page.kind === 'conversation-run' ? page : undefined);
     setWorkspacePickerOpen(false);
     setUiMode('conversation');
@@ -2745,6 +2772,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     pushRoute(primaryModule, taskPage, page);
   }
 
+  useWorkspaceWindowMain(conversationWorkspaceStore, (page, environment) => {
+    if (environment.scope?.kind === 'draft') selectDraftConversationWorkspace(environment.scope.projectId);
+    onSelectConversation(page, true);
+  });
   scheduledTriggerOpenRef.current = (payload) => {
     const target = scheduledTriggerTarget(payload);
     if (target) onSelectConversation(target);
@@ -3212,6 +3243,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
 
   function renderConversationContent() {
     const conversationPage = presentedConversationPage;
+    if (conversationPage.kind === 'browser') {
+      return <Suspense fallback={null}><BrowserPage searchEngine={preferences.browser.searchEngine} /></Suspense>;
+    }
     if (conversationPage.kind === 'personal-analytics') {
       return (
         <PersonalAnalyticsPage

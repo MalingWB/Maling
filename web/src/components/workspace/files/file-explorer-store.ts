@@ -73,6 +73,10 @@ export interface FileExplorerSnapshot {
   pendingPath: string | null;
 }
 
+export type FileExplorerWindowView = Pick<FileExplorerSnapshot, 'treeScrollTop' | 'treeWidth' | 'displayMode' | 'searchQuery'> & {
+  expanded: string[];
+};
+
 interface RootRuntime {
   snapshot: FileExplorerSnapshot;
   operations: FileTreeOperation[];
@@ -394,7 +398,7 @@ export class FileExplorerStore {
     }, [parentRelativePath(entry.relativePath)]);
   }
 
-  /** Invert the most recent operation. A failed undo is dropped, like a failed redo target in editors. */
+  /** Invert the most recent operation. Keep it when an open editor temporarily blocks the inverse. */
   async undo(root: WorkspaceRootRef): Promise<FileTreeOperationResult> {
     const runtime = this.runtime(root);
     const operation = runtime.operations.at(-1);
@@ -409,7 +413,16 @@ export class FileExplorerStore {
         }, [parentRelativePath(operation.entry.relativePath)]);
       case 'rename':
         return this.runOperation(runtime, operation.to.relativePath, async () => {
-          const entry = await this.renameWithContent(root, operation.to, operation.from.name);
+          let entry: WorkspaceDirectoryEntryVm;
+          try {
+            entry = await this.renameWithContent(root, operation.to, operation.from.name);
+          } catch (reason) {
+            const failure = failedOperation(reason, 'workspace-file.write-failed');
+            if (failure.status === 'failed' && failure.errorCode === 'workspace-file.open-in-detached-window') {
+              this.pushOperation(runtime, operation);
+            }
+            return failure;
+          }
           return { status: 'done', entry };
         }, [parentRelativePath(operation.to.relativePath)]);
       case 'delete':
@@ -476,6 +489,22 @@ export class FileExplorerStore {
   }
 
   snapshot = (root: WorkspaceRootRef) => this.runtime(root, false).snapshot;
+
+  captureWindowView(root: WorkspaceRootRef): FileExplorerWindowView {
+    const snapshot = this.snapshot(root);
+    if (snapshot.pendingPath !== null || snapshot.draft) throw { code: 'workspace-window.busy' };
+    const { expanded, treeScrollTop, treeWidth, displayMode, searchQuery } = snapshot;
+    return { expanded: [...expanded], treeScrollTop, treeWidth, displayMode, searchQuery };
+  }
+
+  restoreWindowView(root: WorkspaceRootRef, view: FileExplorerWindowView, selectedPath?: string | null) {
+    const runtime = this.runtime(root);
+    const { expanded, searchQuery, ...layout } = view;
+    runtime.revealedSelectionPath = selectedPath ? normalizePath(selectedPath) : null;
+    this.setSnapshot(runtime, { ...runtime.snapshot, ...layout, expanded: new Set(expanded) });
+    this.setSearchQuery(root, searchQuery);
+    // Activation's normal reconcile loads only the root and previously expanded directories.
+  }
 
   setTreeScrollTop(root: WorkspaceRootRef, treeScrollTop: number) {
     const runtime = this.runtime(root);

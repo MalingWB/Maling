@@ -583,6 +583,13 @@
     "currentWorkspaceLocked": "Current workspace is in use"
   },
   "workspace": {
+    "windows": {
+      "open": "Open in separate window",
+      "focus": "Focus separate window",
+      "return": "Return to main window",
+      "busy": "Moving view…",
+      "failed": "Couldn’t move the view. Try again."
+    },
     "rightWorkspace": "Right workspace",
     "openWorkspace": "Expand right workspace",
     "closeWorkspace": "Collapse right workspace",
@@ -732,6 +739,7 @@
           "trash-failed": "Could not move the item to the trash. Try again.",
           "restore-unavailable": "Can’t undo: the item is no longer in the trash.",
           "unsaved-changes": "Unsaved changes could not be saved, so the rename was canceled.",
+          "open-in-detached-window": "Return or close the separate window with the affected file, then try again.",
           "system-open-failed": "The system app could not open this file.",
           "workspace-unavailable": "The session's worktree is unavailable. It may have been reclaimed or deleted.",
           "workspace-outside-project": "This folder is not a Git worktree of the current project."
@@ -777,6 +785,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "The desktop and Web configurations for {{provider}} conflict. Update them in DSH and run diagnostics again to use this provider.",
+      "provider-invalid": "Skipped {{provider}} because its configuration in {{profile}} is invalid.",
+      "profile-unreadable": "Could not read the DSH model configuration for {{profile}}."
+    },
     "provider": {
       "auth-required": "This Agent requires authentication before it can continue.",
       "auth-required-missing-env": "This Agent requires authentication. Configure these environment variables first: {{env}}.",
@@ -823,6 +836,9 @@
     "SCHEDULED_COORDINATOR_UNAVAILABLE": "The scheduled task service is unavailable. Try again.",
     "SCHEDULED_NOT_FOUND": "The scheduled run to resume no longer exists. Refresh and try again.",
     "SCHEDULED_STORAGE_FAILED": "The scheduled run state could not be updated. Try again.",
+    "source-control": {
+      "commit-draft-conflict": "Both windows edited the commit draft and still have their versions. Make the subject and body match in both windows, then try again."
+    },
     "git": {
       "version-unsupported": "Git {{installedVersion}} is too old. Git {{minimumVersion}} or later is required.",
       "version-unavailable": "The installed Git version could not be identified. Repair or reinstall Git and try again.",
@@ -2037,6 +2053,11 @@
     "noAttachments": "No attachments"
   },
   "turnFiles": {
+    "viewChanges": "View changes",
+    "openCurrentFile": "Open current file",
+    "copySelection": "Copy selection",
+    "copySelectedOriginal": "Copy selected text verbatim",
+    "copySelectionFailed": "Couldn’t copy the selection.",
     "title": "Recorded changes · {{count}} files",
     "incompleteTitle": "Recorded changes incomplete",
     "recordedOnly": "Only tool-recorded changes. Line counts for a file edited several times add up each edit; not the final Git diff.",

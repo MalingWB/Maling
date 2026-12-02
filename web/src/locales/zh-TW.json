@@ -583,6 +583,13 @@
     "currentWorkspaceLocked": "目前工作區正在使用"
   },
   "workspace": {
+    "windows": {
+      "open": "在獨立視窗開啟",
+      "focus": "切換到獨立視窗",
+      "return": "收回主視窗",
+      "busy": "正在切換視窗…",
+      "failed": "無法切換視窗，請重試。"
+    },
     "rightWorkspace": "右側工作區",
     "openWorkspace": "展開右側工作區",
     "closeWorkspace": "收起右側工作區",
@@ -732,6 +739,7 @@
           "trash-failed": "無法移至資源回收筒，請重試。",
           "restore-unavailable": "無法復原：該項目已不在資源回收筒中。",
           "unsaved-changes": "未儲存的修改寫入失敗，已取消重新命名。",
+          "open-in-detached-window": "請先收回或關閉開啟相關檔案的獨立視窗，再重試。",
           "system-open-failed": "系統應用程式無法開啟此檔案。",
           "workspace-unavailable": "工作階段的工作樹無法使用，可能已被收回或刪除。",
           "workspace-outside-project": "該目錄不屬於目前專案的 Git 工作樹。"
@@ -777,6 +785,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "桌面版與 Web 版的供應商 {{provider}} 設定衝突，已略過。請在 DSH 統一設定後重新診斷。",
+      "provider-invalid": "已略過 {{profile}} 中設定無效的供應商 {{provider}}。",
+      "profile-unreadable": "無法讀取 DSH 的 {{profile}} 模型設定。"
+    },
     "provider": {
       "auth-required": "此 Agent 需要完成驗證後才能繼續。",
       "auth-required-missing-env": "此 Agent 需要驗證。請先設定環境變數：{{env}}。",
@@ -823,6 +836,9 @@
     "SCHEDULED_COORDINATOR_UNAVAILABLE": "排程任務執行服務暫不可用，請重試。",
     "SCHEDULED_NOT_FOUND": "待還原的排程任務執行已不存在，請重新整理後重試。",
     "SCHEDULED_STORAGE_FAILED": "無法更新排程任務執行狀態，請重試。",
+    "source-control": {
+      "commit-draft-conflict": "兩個視窗都修改了提交草稿，內容已保留。請在兩個視窗中整理成相同的標題和內文，再收回視窗。"
+    },
     "git": {
       "version-unsupported": "目前 Git 版本 {{installedVersion}} 過低，需要 Git {{minimumVersion}} 或更高版本。",
       "version-unavailable": "無法識別目前 Git 版本，請修復或重新安裝 Git 後重試。",
@@ -2037,6 +2053,11 @@
     "noAttachments": "沒有附件"
   },
   "turnFiles": {
+    "viewChanges": "檢視變更",
+    "openCurrentFile": "開啟目前檔案",
+    "copySelection": "複製選取範圍",
+    "copySelectedOriginal": "複製選取的原文",
+    "copySelectionFailed": "無法複製選取範圍。",
     "title": "已記錄變更 · {{count}} 個檔案",
     "incompleteTitle": "變更記錄不完整",
     "recordedOnly": "僅含工具已記錄的修改；同一檔案多次編輯的行數按次累加，不代表最終 Git diff。",

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu';
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from '@/components/ui/context-menu';
+import { openWorkspaceFileReference } from '@/lib/workspace-file-reference';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { displayAppError } from '@/i18n';
@@ -15,10 +16,25 @@ type TargetState = { kind: 'idle' | 'loading' } | { kind: 'ready'; value: RightW
 
 export function RightWorkspaceFileMenu({ tab, children }: { tab: RightWorkspaceResource; children: ReactElement }) {
   const source = rightWorkspaceFileSource(tab);
-  return source ? <FileMenu key={fileReferenceIdentity(source)} tabKey={tab.key} source={source}>{children}</FileMenu> : children;
+  const commands = useRightWorkspaceCommands();
+  if (!source) return children;
+  const identity = fileReferenceIdentity(source);
+  const isCurrent = () => {
+    const tabNow = commands.getResource(tab.key);
+    const sourceNow = tabNow && rightWorkspaceFileSource(tabNow);
+    return !!sourceNow && fileReferenceIdentity(sourceNow) === identity;
+  };
+  return <WorkspaceSourceFileMenu key={identity} menuKey={tab.key} source={source} isCurrent={isCurrent}>{children}</WorkspaceSourceFileMenu>;
 }
 
-function FileMenu({ tabKey, source, children }: { tabKey: string; source: PromptWorkspaceFileRef; children: ReactElement }) {
+export function WorkspaceSourceFileMenu({ menuKey, source, children, isCurrent, historyItems, onOpenChange }: {
+  menuKey: string;
+  source: PromptWorkspaceFileRef;
+  children: ReactElement;
+  isCurrent?: () => boolean;
+  historyItems?: ReactNode;
+  onOpenChange?: (open: boolean) => void;
+}) {
   const { t } = useTranslation();
   const readOnly = useReadOnlyExperience();
   const commands = useRightWorkspaceCommands();
@@ -34,13 +50,9 @@ function FileMenu({ tabKey, source, children }: { tabKey: string; source: Prompt
   const currentKey = useRef(sourceKey);
   currentKey.current = sourceKey;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; request.current++; }; }, []);
-  const stillCurrent = () => {
-    const current = commands.getResource(tabKey);
-    const currentSource = current && rightWorkspaceFileSource(current);
-    return mounted.current && currentKey.current === sourceKey && currentSource !== null
-      && fileReferenceIdentity(currentSource) === sourceKey;
-  };
+  const stillCurrent = () => mounted.current && currentKey.current === sourceKey && (isCurrent?.() ?? true);
   const openChanged = (open: boolean) => {
+    onOpenChange?.(open);
     const revision = ++request.current;
     if (!open) return;
     setFailure(null);
@@ -51,21 +63,27 @@ function FileMenu({ tabKey, source, children }: { tabKey: string; source: Prompt
       if (revision === request.current && stillCurrent()) setState({ kind: 'error', message: displayAppError(t, error) });
     });
   };
-  const run = (reference: boolean) => {
+  const run = (action: 'reference' | 'reveal' | 'open') => {
     if (pendingAction.current || !stillCurrent()) return;
-    const addReference = reference ? composer?.captureFileReferenceTarget() : null;
-    if (reference && !addReference) return;
+    const addReference = action === 'reference' ? composer?.captureFileReferenceTarget() : null;
+    if (action === 'reference' && !addReference) return;
     pendingAction.current = true;
     setBusy(true);
     void (async () => {
-      if (!reference) { await revealRightWorkspaceFile(source); return; }
-      const target = await resolveRightWorkspaceFileTarget(source);
-      if (!stillCurrent()) return;
-      if (target.availability.kind !== 'available') throw target.availability;
-      const result = addReference!({ id: sourceKey, source, projectId: target.projectId,
-        relativePath: target.relativePath ?? target.name, name: target.name, byteLength: target.byteLength,
-        mimeType: target.mimeType, ...(target.absolutePath ? { canonicalPath: target.absolutePath } : {}) }, { isDocked });
-      if (result.kind === 'unavailable') return;
+      if (action === 'reveal') { await revealRightWorkspaceFile(source); return; }
+      if (action === 'open') {
+        if (!target || !commands.scopeKey) return;
+        await openWorkspaceFileReference({
+          source, projectId: target.projectId, relativePath: target.relativePath ?? target.name, name: target.name,
+        }, commands.scopeKey, resource => stillCurrent() && commands.openResource(resource), commands.currentFileRoot());
+        return;
+      }
+      const current = await resolveRightWorkspaceFileTarget(source);
+      if (!stillCurrent() || !addReference) return;
+      if (current.availability.kind !== 'available') throw current.availability;
+      addReference({ id: sourceKey, source, projectId: current.projectId,
+        relativePath: current.relativePath ?? current.name, name: current.name, byteLength: current.byteLength,
+        mimeType: current.mimeType, ...(current.absolutePath ? { canonicalPath: current.absolutePath } : {}) }, { isDocked });
     })().catch(error => { if (stillCurrent()) setFailure(displayAppError(t, error)); })
       .finally(() => { pendingAction.current = false; if (mounted.current) setBusy(false); });
   };
@@ -74,7 +92,13 @@ function FileMenu({ tabKey, source, children }: { tabKey: string; source: Prompt
   return <Popover open={failure !== null || busy} onOpenChange={open => { if (!open) setFailure(null); }}>
     <ContextMenu onOpenChange={openChanged}>
       <PopoverAnchor asChild><ContextMenuTrigger asChild>{children}</ContextMenuTrigger></PopoverAnchor>
-      <ContextMenuContent className="min-w-48" data-right-workspace-file-menu={tabKey}>
+      <ContextMenuContent className="min-w-48" data-right-workspace-file-menu={menuKey}>
+        {historyItems}
+        {historyItems && <ContextMenuItem className="h-8 px-2 py-1 text-xs"
+          disabled={busy || !commands.scopeKey || target?.availability.kind !== 'available'}
+          onSelect={event => { event.stopPropagation(); run('open'); }}>
+          {t('turnFiles.openCurrentFile')}
+        </ContextMenuItem>}
         <WorkspaceFileActionItems absolutePath={target?.absolutePath ?? null} relativePath={target?.relativePath ?? null}
           relativeBaseLabel={target ? t(target.relativeBase === 'attempt'
             ? 'workspace.filesPanel.relativeToRunDirectory'
@@ -82,8 +106,8 @@ function FileMenu({ tabKey, source, children }: { tabKey: string; source: Prompt
               ? 'workspace.filesPanel.relativeToAttachmentDirectory'
               : 'workspace.filesPanel.relativeToSourceWorkspace') : undefined}
           onCopyFailed={() => { if (stillCurrent()) setFailure(t('workspace.filesPanel.pathCopyFailed')); }}
-          reveal={{ disabled: readOnly || busy || target?.availability.kind !== 'available', run: () => run(false) }}
-          reference={{ disabled: readOnly || busy || !composer?.available || target?.availability.kind !== 'available', run: () => run(true) }} />
+          reveal={{ disabled: readOnly || busy || target?.availability.kind !== 'available', run: () => run('reveal') }}
+          reference={{ disabled: readOnly || busy || !composer?.available || target?.availability.kind !== 'available', run: () => run('reference') }} />
         {state.kind === 'loading' || state.kind === 'error' || unavailable ? <p role="status" className="max-w-64 px-2 py-1 text-xs text-muted-foreground">
           {state.kind === 'loading' ? t('workspace.filesPanel.loadingFile') : state.kind === 'error' ? state.message : unavailable}
         </p> : null}

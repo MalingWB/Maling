@@ -152,6 +152,22 @@ pub fn resolve_adapter(config: &AcpAdapterConfig) -> Result<ResolvedAcpAdapter> 
 
 pub fn spawn_adapter(
     config: &AcpAdapterConfig,
+    cwd: &Path,
+    use_local_claude: bool,
+    require_local_claude_executable: bool,
+) -> Result<(ResolvedAcpAdapter, ManagedProcessGroup)> {
+    spawn_adapter_for_provider(
+        "",
+        config,
+        cwd,
+        use_local_claude,
+        require_local_claude_executable,
+    )
+}
+
+pub(super) fn spawn_adapter_for_provider(
+    provider_id: &str,
+    config: &AcpAdapterConfig,
     cwd: &std::path::Path,
     use_local_claude: bool,
     require_local_claude_executable: bool,
@@ -172,12 +188,14 @@ pub fn spawn_adapter(
             command
         }
         None => {
-            let mut command = background_command(resolve_command_with_path(
-                &executable,
-                resolved_env.get("PATH").map(String::as_str),
-            ));
-            command.args(&adapter.args);
-            command
+            let path = resolved_env.get("PATH").map(String::as_str);
+            let resolved = resolve_command_with_path(&executable, path);
+            super::dsh::launch(provider_id, Path::new(&resolved), &adapter.args, path)
+                .unwrap_or_else(|| {
+                    let mut command = background_command(resolved);
+                    command.args(&adapter.args);
+                    command
+                })
         }
     };
     command

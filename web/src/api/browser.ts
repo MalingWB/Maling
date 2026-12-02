@@ -1968,6 +1968,9 @@ export const browserApi: RuntimeApi = {
     });
   },
   completeMainWindowClose() {
+    return Promise.resolve('window-closed');
+  },
+  updateAppExitPreparation() {
     return Promise.resolve();
   },
   resolveAppExit() {

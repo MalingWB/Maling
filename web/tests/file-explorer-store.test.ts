@@ -54,6 +54,24 @@ afterEach(() => vi.useRealTimers());
 describe('FileExplorerStore file roots', () => {
   const worktree = root('project-1', 'D:/repo/.wt/a');
 
+  it('hands off only expanded paths, search and presentation and restores them against the destination root', async () => {
+    const origin = createStore();
+    await origin.loadRoot(worktree);
+    await origin.toggleDirectory(worktree, 'src', true);
+    origin.setSearchQuery(worktree, 'main');
+    origin.setTreeScrollTop(worktree, 120);
+    origin.setTreeWidth(worktree, 280);
+    origin.setDisplayMode(worktree, 'tree');
+    const view = origin.captureWindowView(worktree);
+    expect(view).toEqual({ expanded: ['src', 'src/nested'], searchQuery: 'main', treeScrollTop: 120, treeWidth: 280, displayMode: 'tree' });
+    const destination = createStore();
+    destination.restoreWindowView(worktree, structuredClone(view), 'D:/repo/src/nested/main.rs');
+    expect(destination.snapshot(worktree).roots).toEqual([]);
+    await destination.loadRoot(worktree);
+    expect(destination.snapshot(worktree).expanded).toEqual(new Set(view.expanded));
+    expect(destination.takeSelectionReveal(worktree, 'D:/repo/src/nested/main.rs')).toBe(false);
+  });
+
   it('keeps the project root and a session worktree as separate trees', async () => {
     const store = createStore();
     await store.loadRoot(root('project-1'));

@@ -649,12 +649,16 @@ export interface ManagedAgentVm {
 export interface AcpModeVm {
   id: string;
   name: string;
+  groupId?: string | null;
+  groupName?: string | null;
   description?: string | null;
 }
 
 export interface AcpSelectConfigValueVm {
   value: string;
   name: string;
+  groupId?: string | null;
+  groupName?: string | null;
   description?: string | null;
 }
 
@@ -704,6 +708,7 @@ export interface ManagedAgentDiagnosticVm {
   status: string;
   available: boolean;
   error?: AppErrorVm | null;
+  warnings?: AppErrorVm[];
   checkedAt: string;
 }
 
@@ -2625,6 +2630,7 @@ export type DesktopUiMode = 'conversation' | 'workbench';
 export type RunModeManagementTab = 'auto' | 'workflow';
 
 export type ConversationPage =
+  | { kind: 'browser' }
   | { kind: 'conversation-home' }
   | { kind: 'personal-analytics' }
   | { kind: 'scheduled-task-create' }
@@ -3086,10 +3092,17 @@ export interface AppExitRequestVm {
 }
 
 export type AppExitDecision = 'proceed' | 'cancel';
+export type MainWindowCloseOutcome = 'window-closed' | 'app-exiting';
 
 export interface ResolveAppExitInput {
   requestId: string;
   decision: AppExitDecision;
+}
+
+export interface UpdateAppExitPreparationInput {
+  requestId: string;
+  closeId: string;
+  phase: 'saving' | 'awaiting-decision';
 }
 
 export type ConversationQueuedPromptState = 'queued' | 'editing' | 'dispatching';

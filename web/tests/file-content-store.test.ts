@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
 vi.mock('@/api', () => api);
 
 import { FileContentStore } from '@/components/workspace/files/file-content-store';
+import { prepareWorkspaceFileHandoff, acceptWorkspaceFileHandoff } from '@/components/workspace/files/file-handoff';
 import { FALLBACK_WORKSPACE_FILES } from '@/components/workspace/workspace-layout';
 import type { FileWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import type { ExternalFileAccessGrantVm, FileRevisionVm, TextFileSnapshotVm, WorkspaceFileChangedEventVm } from '@/types';
@@ -113,6 +114,50 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe('FileContentStore autosave contract', () => {
+  it('hands off a saved file using its locator and reading position without transferring document text', async () => {
+    const source = createStore();
+    const destination = createStore();
+    await source.load(resource);
+    source.updateText(resource.key, 'updated document');
+    const selection = { ranges: [{ anchor: 2, head: 5 }], main: 0 };
+    source.persistEditorState(resource.key, { doc: 'updated document', selection }, undefined, null, 28);
+    api.writeFileResource.mockResolvedValueOnce(revision('saved'));
+    const handoff = await prepareWorkspaceFileHandoff(resource, source);
+    expect(api.writeFileResource).toHaveBeenCalledWith(expect.objectContaining({ expectedRevision: revision('disk-1') }));
+    expect(JSON.stringify(handoff)).not.toContain('updated document');
+    api.readFileResource.mockResolvedValueOnce(snapshot('updated document', revision('saved')));
+    await acceptWorkspaceFileHandoff(handoff, destination);
+    expect(destination.editorState(resource.key)).toEqual({ doc: 'updated document', selection });
+    expect(destination.editorScrollTop(resource.key)).toBe(28);
+    api.readFileResource.mockResolvedValueOnce(snapshot('x', revision('newer')));
+    await acceptWorkspaceFileHandoff(handoff, destination);
+    expect(destination.editorState(resource.key)).toBeNull();
+  });
+
+  it('keeps the original draft and refuses handoff on a revision conflict', async () => {
+    const source = createStore();
+    await source.load(resource);
+    source.updateText(resource.key, 'local draft');
+    api.writeFileResource.mockRejectedValueOnce({ code: 'workspace-file.changed-on-disk' });
+    await expect(prepareWorkspaceFileHandoff(resource, source)).rejects.toMatchObject({ code: 'workspace-file.changed-on-disk' });
+    expect(source.snapshot(resource.key).snapshot).toMatchObject({ content: 'local draft' });
+    expect(source.snapshot(resource.key).saveState.kind).toBe('conflict');
+  });
+
+  it('preserves a conflicting draft in the receiving window before reloading the file', async () => {
+    const source = createStore();
+    const destination = createStore();
+    await source.load(resource);
+    await destination.load(resource);
+    const handoff = await prepareWorkspaceFileHandoff(resource, source);
+    destination.updateText(resource.key, 'pending at destination');
+    api.writeFileResource.mockRejectedValueOnce({ code: 'workspace-file.changed-on-disk' });
+    const reads = api.readFileResource.mock.calls.length;
+    await expect(acceptWorkspaceFileHandoff(handoff, destination)).rejects.toMatchObject({ code: 'workspace-file.changed-on-disk' });
+    expect(api.readFileResource).toHaveBeenCalledTimes(reads);
+    expect(destination.snapshot(resource.key).snapshot).toMatchObject({ content: 'pending at destination' });
+  });
+
   it('keeps image transforms per file without publishing content updates and releases them on close', async () => {
     const store = createStore();
     const other = { ...resource, key: 'file:project-1:D:/repo/other.txt', locator: { ...resource.locator, canonicalPath: 'D:/repo/other.txt' } };

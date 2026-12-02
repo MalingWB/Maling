@@ -583,6 +583,13 @@
     "currentWorkspaceLocked": "当前工作空间正在使用"
   },
   "workspace": {
+    "windows": {
+      "open": "在独立窗口打开",
+      "focus": "切换到独立窗口",
+      "return": "收回主窗口",
+      "busy": "正在切换窗口…",
+      "failed": "窗口切换失败，请重试。"
+    },
     "rightWorkspace": "右侧工作区",
     "openWorkspace": "展开右侧工作区",
     "closeWorkspace": "收起右侧工作区",
@@ -732,6 +739,7 @@
           "trash-failed": "无法移到回收站，请重试。",
           "restore-unavailable": "无法撤销：该项目已不在回收站中。",
           "unsaved-changes": "未保存的修改写入失败，已取消重命名。",
+          "open-in-detached-window": "请先收回或关闭打开相关文件的独立窗口，再重试。",
           "system-open-failed": "系统应用无法打开此文件。",
           "workspace-unavailable": "会话工作树不可用，可能已被收回或删除。",
           "workspace-outside-project": "该目录不属于当前项目的 Git 工作树。"
@@ -777,6 +785,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "桌面端与 Web 端的代理商 {{provider}} 配置冲突，已跳过。请在 DSH 中统一配置后重新诊断。",
+      "provider-invalid": "已跳过 {{profile}} 中配置无效的代理商 {{provider}}。",
+      "profile-unreadable": "无法读取 DSH 的 {{profile}} 模型配置。"
+    },
     "provider": {
       "auth-required": "此 Agent 需要完成认证后才能继续。",
       "auth-required-missing-env": "此 Agent 需要认证。请先配置环境变量：{{env}}。",
@@ -823,6 +836,9 @@
     "SCHEDULED_COORDINATOR_UNAVAILABLE": "定时任务运行服务暂不可用，请重试。",
     "SCHEDULED_NOT_FOUND": "待恢复的定时任务执行已不存在，请刷新后重试。",
     "SCHEDULED_STORAGE_FAILED": "无法更新定时任务执行状态，请重试。",
+    "source-control": {
+      "commit-draft-conflict": "两个窗口都有修改过的提交草稿，内容已保留。请在两个窗口中整理成相同的标题和正文，再收回窗口。"
+    },
     "git": {
       "version-unsupported": "当前 Git 版本 {{installedVersion}} 过低，需要 Git {{minimumVersion}} 或更高版本。",
       "version-unavailable": "无法识别当前 Git 版本，请修复或重新安装 Git 后重试。",
@@ -2037,6 +2053,11 @@
     "noAttachments": "暂无附件"
   },
   "turnFiles": {
+    "viewChanges": "查看变更",
+    "openCurrentFile": "打开当前文件",
+    "copySelection": "复制选区",
+    "copySelectedOriginal": "复制所选原文",
+    "copySelectionFailed": "复制选区失败。",
     "title": "已记录变更 · {{count}} 个文件",
     "incompleteTitle": "变更记录不完整",
     "recordedOnly": "仅含工具已记录的修改；同一文件多次编辑的行数按次累加，不代表最终 Git diff。",

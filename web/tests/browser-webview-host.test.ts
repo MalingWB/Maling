@@ -114,6 +114,69 @@ describe('browser webview host lifecycle', () => {
     document.body.replaceChildren();
   });
 
+  it('drains already submitted navigation and freezes later targets until the receiver restores', async () => {
+    const page = liveNativePage();
+    const submitted = browserWebviewHost.commitNavigation(page.pageId, 'https://example.com/submitted');
+    const capturing = browserWebviewHost.prepareHandoff();
+    expect(browserSessionStore.openTarget('https://example.com/elsewhere')).toBeNull();
+    await browserWebviewHost.commitNavigation(page.pageId, 'https://example.com/too-late');
+    const snapshot = await capturing;
+    await submitted;
+    expect(api.browserNavigate).toHaveBeenCalledTimes(1);
+    expect(snapshot.pages[0].url).toBe('https://example.com/submitted');
+    expect(snapshot.activePageId).toBe(page.pageId);
+    browserSessionStore.restoreHandoff(snapshot, { [page.pageId]: 'https://example.com/after-redirect' });
+    browserWebviewHost.receiveHandoff();
+    browserSessionStore.openTarget('https://example.com/elsewhere');
+    expect(browserSessionStore.activePage()?.url).toBe('https://example.com/elsewhere');
+    expect(browserSessionStore.page(page.pageId)?.url).toBe('https://example.com/after-redirect');
+  });
+
+  it('keeps the latest native history and load state delivered before the claim reply', async () => {
+    const page = liveNativePage();
+    const snapshot = await browserWebviewHost.prepareHandoff();
+    await browserWebviewHost.restoreHandoff(snapshot, async () => {
+      const url = 'https://example.com/previous';
+      browserWebviewHost.handleNativeEvent({ kind: 'url', pageId: page.pageId, url });
+      browserWebviewHost.handleNativeEvent({ kind: 'load-finish', pageId: page.pageId, url });
+      return { [page.pageId]: page.url };
+    });
+    expect(browserSessionStore.activePage()).toMatchObject({
+      pageId: page.pageId, url: 'https://example.com/previous', live: true, loading: false,
+    });
+  });
+
+  it('ignores a native claim reply that arrives after the browser return is cancelled', async () => {
+    const page = liveNativePage();
+    const snapshot = await browserWebviewHost.prepareHandoff();
+    const cancellation = new AbortController();
+
+    await expect(browserWebviewHost.restoreHandoff(snapshot, async () => {
+      cancellation.abort();
+      return { [page.pageId]: 'https://example.com/expired' };
+    }, cancellation.signal)).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(browserSessionStore.page(page.pageId)?.url).toBe(page.url);
+    expect(browserSessionStore.openTarget('https://example.com/next')).toBeNull();
+  });
+
+  it('ignores late cleanup from the old window and reuses the native page after transfer', async () => {
+    const page = liveNativePage();
+    await browserWebviewHost.ensurePage(page, bounds, true);
+    const snapshot = await browserWebviewHost.prepareHandoff();
+    await browserWebviewHost.suppress();
+    await browserWebviewHost.discardAll();
+    await browserWebviewHost.ensurePage(page, bounds, true);
+    expect(api.browserHideAll).toHaveBeenCalledTimes(1);
+    expect(api.browserDiscardAll).not.toHaveBeenCalled();
+    browserSessionStore.restoreHandoff(snapshot, { [page.pageId]: page.url });
+    browserWebviewHost.receiveHandoff();
+    await browserWebviewHost.ensurePage(page, rightPaneBounds, true);
+    expect(api.browserCreatePage).not.toHaveBeenCalled();
+    expect(api.browserNavigate).not.toHaveBeenCalled();
+    expect(api.browserShowPage).toHaveBeenCalledTimes(2);
+  });
+
   it('opens an internal page when the native webview reports a new-window url', () => {
     const page = livePage('https://www.google.com/search?q=github');
     browserWebviewHost.handleNativeEvent({

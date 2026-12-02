@@ -37,6 +37,12 @@ describe('right workspace file resources', () => {
       .toBe(fileWorkspaceResourceKey('project-1', 'd:/repo/src/CLIENT.rs'));
   });
 
+  it('maps verbatim drive paths and both spellings of a UNC path onto one Windows editor', () => {
+    expect(fileWorkspaceResourceKey('project-1', '//?/D:/Repo/file.ts')).toBe(fileWorkspaceResourceKey('project-1', 'd:/repo/FILE.TS'));
+    expect(fileWorkspaceResourceKey('project-1', '//?/UNC/Server/Repo/file.ts')).toBe(fileWorkspaceResourceKey('project-1', '//server/repo/FILE.TS'));
+    expect(fileWorkspaceResourceKey('project-1', '/src/FILE.TS')).not.toBe(fileWorkspaceResourceKey('project-1', '/src/file.ts'));
+  });
+
   it('keeps file navigation inside one Files tab and updates the target revision', () => {
     const first = rightWorkspaceReducer(createInitialRightWorkspaceState(), { type: 'open', resource: fileResource(2727, 1) });
     const second = rightWorkspaceReducer(first, { type: 'open', resource: fileResource(3302, 2) });
