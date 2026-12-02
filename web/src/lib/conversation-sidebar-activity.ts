@@ -278,7 +278,7 @@ export function applyConversationSidebarTaskUnread(
   projectId: string,
   taskId: string,
   unreadTerminalResult: ConversationTerminalResultVm,
-  taskUuid?: string | null,
+  taskUuid: string,
 ): ConversationSidebarVm {
   return applyConversationSidebarTaskTerminalResult(
     sidebar,

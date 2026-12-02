@@ -131,6 +131,17 @@ describe('Direct mark-unread context menu', () => {
     }
   });
 
+  it.each([null, undefined, '', '   '])('does not offer mark unread without a task UUID (%s)', async taskUuid => {
+    const container = document.createElement('div'); document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(
+        <ConversationSidebar {...callbacks} onSetResident={vi.fn()} onMarkUnread={vi.fn()} vm={sidebarVm({ ...directTask, taskUuid })} active={{ kind: 'conversation-home' }} />,
+      ));
+      expect(menuLabels(await openMenu(container))).toEqual(['conversation.sidebar.keepResident']);
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('hides the mark item when the backend does not project a restorable terminal result', async () => {
     const container = document.createElement('div'); document.body.append(container);
     const root = createRoot(container);

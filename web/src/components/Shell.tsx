@@ -41,7 +41,7 @@ export interface ShellProps {
   onConversationRenameTask: (projectId: string, taskId: string, taskUuid: string | null | undefined, title: string) => void;
   onConversationDeleteTask: (projectId: string, taskId: string, taskUuid: string) => void | Promise<void>;
   onConversationSetResident?: (projectId: string, taskId: string, resident: boolean) => Promise<void>;
-  onConversationMarkUnread?: (projectId: string, taskId: string, taskUuid?: string | null) => Promise<void>;
+  onConversationMarkUnread?: (projectId: string, taskId: string, taskUuid: string) => Promise<void>;
   onConversationPinTask: (projectId: string, taskId: string) => void;
   onConversationUnpinTask: (projectId: string, taskId: string) => void;
   onConversationNewInWorkspace: (projectId: string) => void;

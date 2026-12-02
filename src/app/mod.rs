@@ -4923,6 +4923,28 @@ impl App {
         Ok(task)
     }
 
+    /// Pin the canonical task generation against deletion and numeric ID reuse.
+    /// Keep the returned guard through the operation that consumes this identity.
+    pub fn lock_task_instance(
+        &self,
+        task_id: &str,
+        expected_uuid: &str,
+    ) -> Result<Option<(impl Drop + use<>, Utf8PathBuf)>> {
+        use crate::execution_plan as plan;
+        if expected_uuid.is_empty()
+            || Utf8Path::new(task_id).file_name() != Some(task_id)
+            || task_id.contains(['/', '\\', ':'])
+        {
+            return Ok(None);
+        }
+        let key = plan::authoring_lock_key(&self.paths.project_id, task_id);
+        let guard = plan::acquire_plan_write_wait(&key)?;
+        let Ok((dir, task)) = self.checked_task_locator(task_id) else {
+            return Ok(None);
+        };
+        Ok((task.uuid.as_deref() == Some(expected_uuid)).then_some((guard, dir)))
+    }
+
     /// Numeric IDs can be reused. Validate generation and run admission under the same
     /// task lock used by authoring mutations; retain admission through trash and cleanup.
     pub fn with_task_deletion_guard<T>(
@@ -4932,20 +4954,9 @@ impl App {
         mutate: impl FnOnce(&Utf8Path) -> T,
     ) -> Result<T> {
         use crate::execution_plan as plan;
-        if expected_uuid.is_empty()
-            || Utf8Path::new(task_id).file_name() != Some(task_id)
-            || task_id.contains(['/', '\\', ':'])
-        {
-            return Err(TaskDeletionError::NotFound.into());
-        }
-        let key = plan::authoring_lock_key(&self.paths.project_id, task_id);
-        let _task_guard = plan::acquire_plan_write_wait(&key)?;
-        let (dir, task) = self
-            .checked_task_locator(task_id)
-            .map_err(|_| TaskDeletionError::NotFound)?;
-        if expected_uuid.is_empty() || task.uuid.as_deref() != Some(expected_uuid) {
-            return Err(TaskDeletionError::NotFound.into());
-        }
+        let (_task_guard, dir) = self
+            .lock_task_instance(task_id, expected_uuid)?
+            .ok_or(TaskDeletionError::NotFound)?;
         let runs_dir = dir.join("runs");
         let mut run_guards = Vec::new();
         match fs::symlink_metadata(&runs_dir) {

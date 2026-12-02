@@ -2201,6 +2201,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "camino",
+ "cap-primitives",
  "cap-std",
  "chrono",
  "chrono-tz",
@@ -2253,6 +2254,7 @@ dependencies = [
  "uuid",
  "uzers",
  "walkdir",
+ "winapi-util",
  "windows 0.61.3",
  "winreg",
 ]

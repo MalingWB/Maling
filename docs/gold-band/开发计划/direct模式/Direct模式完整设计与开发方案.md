@@ -1596,6 +1596,7 @@ P3：折叠箭头恢复为 `open && 'rotate-180'`（与任务列表一致）；�
 状态：已实现并完成定向回归与浏览器验证。
 
 - 需求：用户查看 Direct 会话后可能稍后继续对话，需要主动恢复未读提醒，避免遗忘。设计复用既有终局未查看模型，不引入新的提醒类型。
+- 实例身份验收：旧行 A 与后建行 B 的项目和任务编号相同、UUID 不同。用 A 的 UUID 标为未读必须失败，B 的已读记录保持不变；用 B 的 UUID 则能恢复 B 的最新未读提醒。没有 UUID 的行不能发起命令。
 - 数据与接口：`conversation_attention` 新增 `mark_terminal_result_unread`，只清除最新终局结果的 `seenTerminalEventId`；task 不存在或没有最新结果时返回特定结果，由命令层映射为 `task.not-found` / `conversation.unread-unavailable`。attention 投影扩展为 `ConversationTaskAttention { unreadTerminalResult, hasTerminalResult }`，一次文件读取同时服务未读圆点与菜单可用性。
 - 行投影：`ConversationTaskRowVm.canMarkUnread` 仅在 Direct、存在 Agent identity 且存在最新终局结果时为真；前端仍只在当前未读为空时显示菜单项，因此“已读且可恢复”和“当前已未读”互斥。
 - 前端状态：标为未读成功后用既有 `applyConversationSidebarTaskTerminalResult` 投影到 pinned/workspace/recent 三个列表，不重建行、不改变排序与活动时间。新增内存抑制表（`conversationUnreadSuppressionKey`）阻止会话保持打开时的自动已读立刻清掉显式标记；用户重新进入会话、收到更新的终局结果或删除 task 时清除，确认响应按事件匹配丢弃迟到结果。

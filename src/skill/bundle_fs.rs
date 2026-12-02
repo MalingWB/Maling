@@ -1,0 +1,288 @@
+//! Shared directory locks and recoverable, capability-relative bundle transactions.
+use crate::config::SKILL_FILE_NAME;
+use anyhow::{Context, Result, ensure};
+use camino::Utf8Path;
+use cap_std::fs::{Dir, OpenOptions};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::{
+    fs,
+    io::{self, ErrorKind, Write},
+    path::Path,
+    time::Instant,
+};
+
+static LOCKS: [RwLock<()>; 32] = [const { RwLock::new(()) }; 32];
+fn stripe(key: &str) -> usize {
+    let mut h = DefaultHasher::new();
+    key.to_uppercase().hash(&mut h);
+    h.finish() as usize % LOCKS.len()
+}
+pub(super) fn bundle_lock(key: &str) -> &'static RwLock<()> {
+    &LOCKS[stripe(key)]
+}
+pub(super) fn write_keys(first: &str, second: Option<&str>) -> Vec<RwLockWriteGuard<'static, ()>> {
+    let mut ids = vec![stripe(first)];
+    if let Some(second) = second {
+        ids.push(stripe(second));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().map(|i| LOCKS[i].write()).collect()
+}
+pub(super) fn check_deadline(d: Option<Instant>) -> Result<()> {
+    ensure!(
+        d.is_none_or(|d| Instant::now() < d),
+        "skill write deadline expired"
+    );
+    Ok(())
+}
+pub(super) fn write_before(key: &str, d: Option<Instant>) -> Result<RwLockWriteGuard<'static, ()>> {
+    check_deadline(d)?;
+    let lock = bundle_lock(key);
+    match d {
+        Some(d) => lock
+            .try_write_until(d)
+            .context("skill write deadline expired"),
+        None => Ok(lock.write()),
+    }
+}
+pub(super) fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    optional(fs::symlink_metadata(path))
+}
+pub(super) fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+pub(super) fn plain_dir(base: &Dir, name: &Path) -> io::Result<Dir> {
+    let file = cap_primitives::fs::open_dir_nofollow(&base.try_clone()?.into_std_file(), name)?;
+    let m = file.metadata()?;
+    if !m.is_dir() || is_link(&m) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "not a plain directory",
+        ));
+    }
+    Ok(Dir::from_std_file(file))
+}
+fn child(base: &Dir, name: &str, create: bool) -> io::Result<Option<Dir>> {
+    if create {
+        match base.create_dir(name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    optional(plain_dir(base, name.as_ref()))
+}
+const OWNER: &[u8] = b"Gold Band owned skill transactions v1\n";
+const OWNER_FILE: &str = "owner-v1";
+pub(super) const OLD: &str = "previous";
+pub(super) const NEXT: &str = "next";
+pub(super) const REMOVED: &str = "removed";
+static INIT: Mutex<()> = Mutex::new(());
+
+/// Only the user's home (or the project root for the legacy project scope) is ambient. Keep
+/// `.gold-band` and `skills` bound for the whole operation, including both renames and cleanup.
+pub(super) struct Library {
+    pub skills: Dir,
+    app: Dir,
+    space_name: String,
+}
+impl Library {
+    pub fn open(root: &Utf8Path, create: bool) -> Result<Option<Self>> {
+        ensure!(root.is_absolute(), "missing absolute skill library");
+        let app = root.parent().context("missing application directory")?;
+        let base = app.parent().context("missing trusted skill home")?;
+        let Some(home) = optional(Dir::open_ambient_dir(base, cap_std::ambient_authority()))?
+        else {
+            return Ok(None);
+        };
+        let Some(app) = child(
+            &home,
+            app.file_name().context("invalid application directory")?,
+            create,
+        )?
+        else {
+            return Ok(None);
+        };
+        let name = root.file_name().context("invalid skill library")?;
+        let Some(skills) = child(&app, name, create)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            skills,
+            app,
+            space_name: format!(".{name}-gold-band-transactions-v1"),
+        }))
+    }
+    pub fn space(&self, create: bool) -> Result<Option<Dir>> {
+        let _init = INIT.lock();
+        let fresh = if create {
+            match self.app.create_dir(&self.space_name) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            false
+        };
+        let Some(space) = optional(plain_dir(&self.app, self.space_name.as_ref()))? else {
+            return Ok(None);
+        };
+        if fresh {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            space.open_with(OWNER_FILE, &opts)?.write_all(OWNER)?;
+        }
+        // Never adopt an existing unknown directory just because its name matches ours.
+        let marker = space.symlink_metadata(OWNER_FILE)?;
+        ensure!(
+            marker.is_file() && marker.len() == OWNER.len() as u64,
+            "unknown skill transaction space"
+        );
+        let bytes = super::runtime::read_bytes(&space, OWNER_FILE.as_ref(), OWNER.len())?;
+        ensure!(bytes == OWNER, "unknown skill transaction space");
+        // Metadata and arbitrary user keys live in disjoint namespaces.
+        Ok(child(&space, "items", create)?)
+    }
+    pub fn transaction(&self, key: &str, create: bool) -> Result<Option<Dir>> {
+        let Some(space) = self.space(create)? else {
+            return Ok(None);
+        };
+        Ok(child(&space, key, create)?)
+    }
+    pub fn exists(&self, key: &str) -> Result<bool> {
+        Ok(optional(self.skills.symlink_metadata(key))?.is_some())
+    }
+    pub fn exact_key(&self, key: &str) -> Result<()> {
+        let folded = key.to_uppercase();
+        for entry in self.skills.entries()? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string() {
+                ensure!(
+                    name == key || name.to_uppercase() != folded,
+                    "ambiguous skill key: {key}"
+                );
+            }
+        }
+        Ok(())
+    }
+    /// A missing target plus a previous copy is the interrupted gap between the renames. Reads
+    /// and skips only restore that sole copy: they do not depend on post-commit garbage collection.
+    pub fn recover(&self, key: &str) -> Result<bool> {
+        if self.exists(key)? {
+            return Ok(false);
+        }
+        if let Some(tx) = self.transaction(key, false)?
+            && optional(tx.symlink_metadata(OLD))?.is_some()
+        {
+            drop(plain_dir(&tx, OLD.as_ref())?);
+            tx.rename(OLD, &self.skills, key)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub fn forget_empty(&self, key: &str) {
+        if let Ok(Some(space)) = self.space(false) {
+            let _ = space.remove_dir(key);
+        }
+    }
+    pub fn replace<'a>(
+        &self,
+        key: &str,
+        content: &'a str,
+        files: impl Iterator<Item = (&'a str, &'a [u8])>,
+        overwrite: bool,
+        deadline: Option<Instant>,
+        after_swap: impl FnOnce() -> Result<()>,
+        after_rollback: impl FnOnce(),
+    ) -> Result<()> {
+        let tx = self
+            .transaction(key, true)?
+            .context("missing skill transaction")?;
+        ensure!(
+            optional(tx.symlink_metadata(REMOVED))?.is_none(),
+            "pending skill uninstall"
+        );
+        for name in [NEXT, OLD] {
+            if optional(tx.symlink_metadata(name))?.is_some() {
+                purge_dir(&tx, name)?;
+            }
+        }
+        tx.create_dir(NEXT)?;
+        let result = (|| -> Result<()> {
+            {
+                let staged = plain_dir(&tx, NEXT.as_ref())?;
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                for (path, bytes) in
+                    files.chain(std::iter::once((SKILL_FILE_NAME, content.as_bytes())))
+                {
+                    let path = Path::new(path);
+                    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        staged.create_dir_all(p)?;
+                    }
+                    staged.open_with(path, &opts)?.write_all(bytes)?;
+                }
+            }
+            check_deadline(deadline)?;
+            if overwrite {
+                self.skills.rename(key, &tx, OLD)?;
+            }
+            if let Err(e) = tx.rename(NEXT, &self.skills, key) {
+                if overwrite {
+                    tx.rename(OLD, &self.skills, key)
+                        .context("restore previous skill")?;
+                }
+                return Err(e.into());
+            }
+            if let Err(e) = after_swap() {
+                self.skills.rename(key, &tx, NEXT)?;
+                if overwrite {
+                    tx.rename(OLD, &self.skills, key)?;
+                }
+                after_rollback();
+                return Err(e);
+            }
+            if overwrite {
+                let _ = purge_dir(&tx, OLD);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = purge_dir(&tx, NEXT);
+        }
+        drop(tx);
+        self.forget_empty(key);
+        result
+    }
+}
+/// Call only after recovery, before making the authoritative key disappear. A leftover rollback
+/// copy would otherwise be indistinguishable from an interrupted install on the next read.
+pub(super) fn discard_previous(tx: &Dir) -> Result<()> {
+    if optional(tx.symlink_metadata(OLD))?.is_some() {
+        purge_dir(tx, OLD)?;
+    }
+    Ok(())
+}
+
+pub(super) fn purge_dir(parent: &Dir, name: &str) -> Result<()> {
+    drop(plain_dir(parent, name.as_ref())?);
+    parent.remove_dir_all(name)?;
+    Ok(())
+}

@@ -1,6 +1,6 @@
-//! multica runtime-assets 工单（角色/工作流共享通道 B）处理层。
+//! multica runtime-assets 工单（role / workflow / skill）处理层。
 //!
-//! 四种工单 × 两类资产（角色设计 `.claude/design/multica-role-management/` §4；工作流设计
+//! 四种工单（角色设计 `.claude/design/multica-role-management/` §4；工作流设计
 //! `.claude/design/multica-workflow-management/码灵对接说明(1).md` §4；multica 网页「共享」组
 //! 的上传面板/安装/卸载入口遥控本机干活，码灵**纯被动**——主动行为仅心跳认领：既有的 3s
 //! 定时 tick + 工单完成上报后的补发排空链（M5-cx，对齐 multica daemon handlePendingWorkHint）：
@@ -19,8 +19,11 @@
 //! 上报幂等）。**不认识的 asset_type 一律 failed 上报**（multica 安装端点对任何 owner 调用方
 //! 开放，旧版 daemon 误当 role 处理不是纯理论——工作流对接说明 §6 防御项）。
 
+pub(crate) mod runtime_skill;
+
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use gold_band::app::{
     MulticaRoleExchange, MulticaWorkflowExchange, ProfileEntry, WorkflowTemplate,
@@ -38,6 +41,7 @@ use crate::multica::client::{
 use crate::multica::local_skills::home_app;
 
 /// 工单的资产类型常量（multica ADR-0008 runtime kinds）。
+const ASSET_TYPE_SKILL: &str = "skill";
 const ASSET_TYPE_ROLE: &str = "role";
 const ASSET_TYPE_WORKFLOW: &str = "workflow";
 
@@ -46,6 +50,45 @@ const ASSET_TYPE_WORKFLOW: &str = "workflow";
 /// 仅链内节流：与定时 tick 或并行排空链之间**不做全局协调**——心跳幂等、server 认领原子、
 /// 补发总量受 pending 队列长度有界，串严格间隔需跨任务共享状态，收益不成比例，不做。
 const DRAIN_REHEARTBEAT_THROTTLE_SECS: u64 = 1;
+
+const WORK_EXPIRED: &str = "runtime asset work deadline exceeded";
+
+/// One monotonic budget for the running request, not a new timeout per retry or phase.
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimeAssetLease {
+    work_until: Instant,
+    report_until: Instant,
+}
+
+impl RuntimeAssetLease {
+    pub(super) fn from_heartbeat() -> Self {
+        let start = Instant::now();
+        Self {
+            work_until: start + Duration::from_secs(50),
+            report_until: start + Duration::from_secs(60),
+        }
+    }
+
+    async fn read<T>(&self, read: impl Future<Output = T>) -> Option<T> {
+        if Instant::now() >= self.work_until {
+            return None;
+        }
+        let output = tokio::time::timeout_at(self.work_until.into(), read)
+            .await
+            .ok()?;
+        (Instant::now() < self.work_until).then_some(output)
+    }
+
+    async fn report(&self, id: &str, report: impl Future<Output = ()>) {
+        if Instant::now() >= self.report_until
+            || tokio::time::timeout_at(self.report_until.into(), report)
+                .await
+                .is_err()
+        {
+            tracing::warn!(request_id = id, "runtime asset result deadline exceeded");
+        }
+    }
+}
 
 /// 被动安装落地事件：push-install 成功落库后 emit，前端按 `assetType` 只重拉对应列表
 /// （工作流模板 / 角色）——运行中的前端列表只在会话壳就绪时加载一次，multica 网页的成功
@@ -126,6 +169,8 @@ fn emit_runtime_asset_uninstalled<R: Runtime>(
 pub(crate) enum RuntimeAssetsWorkOrder {
     /// 盘点：按详情 asset_type 枚举摘要。
     List,
+    /// Skill requests have their own strict wire discriminator and blocking codec.
+    Skill,
     /// 提取角色：`item_id` 空 + payload `{asset_key}`；按 key 回读完整角色。
     Export { asset_key: String },
     /// 推送安装角色：`item_id` 非空 + payload 即角色正文。
@@ -151,17 +196,20 @@ pub(crate) fn classify_runtime_assets_request(
 ) -> Result<RuntimeAssetsWorkOrder, String> {
     match detail.action.as_str() {
         "list" => Ok(RuntimeAssetsWorkOrder::List),
+        "install" | "export" | "uninstall" if detail.asset_type == ASSET_TYPE_SKILL => {
+            Ok(RuntimeAssetsWorkOrder::Skill)
+        }
         // 2026-11-13 协议 §2：详情 action 枚举显式含 "export"（心跳 ack 侧仍把 export 别名回
         // install 以兼容已部署客户端）；两值同臂处理，export/push-install 仍按 item_id 区分。
         "install" | "export" => {
             let payload = detail
                 .payload
-                .clone()
+                .as_deref()
                 .ok_or_else(|| "runtime-assets request missing payload".to_string())?;
             let export = detail.item_id.trim().is_empty();
             match detail.asset_type.as_str() {
-                "" | ASSET_TYPE_ROLE => classify_role_install(payload, export),
-                ASSET_TYPE_WORKFLOW => classify_workflow_install(payload, export),
+                "" | ASSET_TYPE_ROLE => classify_role_install(payload.get(), export),
+                ASSET_TYPE_WORKFLOW => classify_workflow_install(payload.get(), export),
                 other => Err(format!("unsupported runtime-assets asset type: {other}")),
             }
         }
@@ -169,11 +217,12 @@ pub(crate) fn classify_runtime_assets_request(
             // 与 export 同形 payload `{asset_key}`（要卸载的资产 key，与 list 清单上报的
             // key/type 同源）；asset_type 分派语义与 install 一致（空 = 旧版 role 容忍、
             // 未知 → failed 防御）。
-            let payload: RuntimeAssetsExportPayload = serde_json::from_value(
+            let payload: RuntimeAssetsExportPayload = serde_json::from_str(
                 detail
                     .payload
-                    .clone()
-                    .ok_or_else(|| "runtime-assets request missing payload".to_string())?,
+                    .as_deref()
+                    .ok_or_else(|| "runtime-assets request missing payload".to_string())?
+                    .get(),
             )
             .map_err(|error| format!("uninstall payload invalid: {error}"))?;
             if payload.asset_key.trim().is_empty() {
@@ -194,12 +243,9 @@ pub(crate) fn classify_runtime_assets_request(
 }
 
 /// 角色形态 install 工单（export：`{asset_key}`；push-install：角色交换文档）。
-fn classify_role_install(
-    payload: serde_json::Value,
-    export: bool,
-) -> Result<RuntimeAssetsWorkOrder, String> {
+fn classify_role_install(payload: &str, export: bool) -> Result<RuntimeAssetsWorkOrder, String> {
     if export {
-        let payload: RuntimeAssetsExportPayload = serde_json::from_value(payload)
+        let payload: RuntimeAssetsExportPayload = serde_json::from_str(payload)
             .map_err(|error| format!("export payload invalid: {error}"))?;
         if payload.asset_key.trim().is_empty() {
             return Err("export payload asset_key empty".to_string());
@@ -208,7 +254,7 @@ fn classify_role_install(
             asset_key: payload.asset_key,
         })
     } else {
-        let exchange: MulticaRoleExchange = serde_json::from_value(payload)
+        let exchange: MulticaRoleExchange = serde_json::from_str(payload)
             .map_err(|error| format!("install payload invalid: {error}"))?;
         Ok(RuntimeAssetsWorkOrder::PushInstall { exchange })
     }
@@ -216,11 +262,11 @@ fn classify_role_install(
 
 /// 工作流形态 install 工单（export：`{asset_key}`；push-install：模板 envelope）。
 fn classify_workflow_install(
-    payload: serde_json::Value,
+    payload: &str,
     export: bool,
 ) -> Result<RuntimeAssetsWorkOrder, String> {
     if export {
-        let payload: RuntimeAssetsExportPayload = serde_json::from_value(payload)
+        let payload: RuntimeAssetsExportPayload = serde_json::from_str(payload)
             .map_err(|error| format!("workflow export payload invalid: {error}"))?;
         if payload.asset_key.trim().is_empty() {
             return Err("workflow export payload asset_key empty".to_string());
@@ -229,7 +275,7 @@ fn classify_workflow_install(
             asset_key: payload.asset_key,
         })
     } else {
-        let exchange: MulticaWorkflowExchange = serde_json::from_value(payload)
+        let exchange: MulticaWorkflowExchange = serde_json::from_str(payload)
             .map_err(|error| format!("workflow install payload invalid: {error}"))?;
         Ok(RuntimeAssetsWorkOrder::PushInstallWorkflow { exchange })
     }
@@ -248,7 +294,7 @@ pub(crate) fn asset_summaries(profiles: &[ProfileEntry]) -> Vec<RuntimeAssetSumm
             name: profile.name.clone(),
             description: profile.summary.clone(),
             is_builtin: profile.is_built_in,
-            updated_at: rfc3339_from_local_timestamp(&profile.updated_at),
+            updated_at: Some(rfc3339_from_local_timestamp(&profile.updated_at)),
         })
         .collect()
 }
@@ -266,7 +312,7 @@ pub(crate) fn workflow_asset_summaries(templates: &[WorkflowTemplate]) -> Vec<Ru
             name: template.name.clone(),
             description: String::new(),
             is_builtin: template.is_built_in,
-            updated_at: rfc3339_from_epoch_timestamp(&template.updated_at),
+            updated_at: Some(rfc3339_from_epoch_timestamp(&template.updated_at)),
         })
         .collect()
 }
@@ -341,37 +387,115 @@ pub(crate) async fn handle_runtime_assets_request<R: Runtime>(
     workspace_id: String,
     runtime_id: String,
     request_id: String,
+    action_hint: String,
+    lease: RuntimeAssetLease,
     session: u64,
 ) {
-    let detail = match client
-        .get_runtime_assets_request(&runtime_id, &request_id)
+    if !process_claimed_asset(&app, &client, &runtime_id, request_id, &action_hint, lease).await {
+        return;
+    }
+    tokio::time::sleep(Duration::from_secs(DRAIN_REHEARTBEAT_THROTTLE_SECS)).await;
+    crate::multica::loop_::heartbeat_once(&app, &client, &workspace_id, &runtime_id, session).await;
+}
+
+/// A failed transport/404 drops the missing claim; delivered work and work timeouts use the
+/// result endpoint. Returns whether to continue draining the queue.
+async fn process_claimed_asset<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &MulticaClient,
+    runtime_id: &str,
+    request_id: String,
+    action_hint: &str,
+    lease: RuntimeAssetLease,
+) -> bool {
+    let delivered = match lease
+        .read(client.get_runtime_assets_request(runtime_id, &request_id))
         .await
     {
-        Ok(detail) => detail,
-        Err(error) => {
+        Some(Ok(detail)) => detail,
+        None => Err(WORK_EXPIRED.to_owned()),
+        Some(Err(error)) => {
             tracing::warn!(
                 runtime_id = %runtime_id,
                 request_id = %request_id,
                 %error,
                 "multica runtime-assets request detail failed (dropping work order)"
             );
-            return;
+            return false;
         }
     };
+    match delivered {
+        Ok(detail) => {
+            fulfill_runtime_assets_request(app, client, runtime_id, request_id, detail, lease).await
+        }
+        // Only an unreadable detail requires the heartbeat hint to choose the result endpoint.
+        Err(error) if action_hint == "list" => {
+            lease
+                .report(
+                    &request_id,
+                    report_list(client, runtime_id, &request_id, failed_list_report(error)),
+                )
+                .await
+        }
+        Err(error) => {
+            lease
+                .report(
+                    &request_id,
+                    report_install(
+                        client,
+                        runtime_id,
+                        &request_id,
+                        failed_install_report(error),
+                    ),
+                )
+                .await
+        }
+    }
+    true
+}
+
+async fn fulfill_runtime_assets_request<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &MulticaClient,
+    runtime_id: &str,
+    request_id: String,
+    detail: RuntimeAssetsRequest,
+    lease: RuntimeAssetLease,
+) {
+    // Some server versions omit status. The heartbeat granted the claim, but an explicit
+    // non-running status revokes it. Never mutate or overwrite an already terminal result.
+    if detail.asset_type == ASSET_TYPE_SKILL
+        && detail.status.as_deref().is_some_and(|s| s != "running")
+    {
+        tracing::warn!(request_id, status=?detail.status, "ignoring stale runtime Skill work order");
+        return;
+    }
     let work = classify_runtime_assets_request(&detail);
     // match 臂移入一份克隆（app/client/runtime_id 尾部补发还要用原值；request_id 尾部不用、
     // 直接移出），保持分发臂单行，避免每臂 ×4 的内联克隆样板。
-    let (arm_app, arm_client, arm_runtime_id) = (app.clone(), client.clone(), runtime_id.clone());
+    let (arm_app, arm_client, arm_runtime_id) =
+        (app.clone(), client.clone(), runtime_id.to_owned());
     match work {
         Ok(RuntimeAssetsWorkOrder::List) => {
-            handle_list(
-                arm_app,
-                arm_client,
-                arm_runtime_id,
-                request_id,
-                detail.asset_type,
-            )
-            .await
+            let scope = list_scope(&detail.asset_type);
+            let read = collect_list(&arm_app, scope);
+            if scope.want_skill {
+                let report = lease
+                    .read(read)
+                    .await
+                    .unwrap_or_else(|| failed_list_report(WORK_EXPIRED.to_owned()));
+                lease
+                    .report(
+                        &request_id,
+                        report_list(client, runtime_id, &request_id, report),
+                    )
+                    .await;
+            } else {
+                report_list(client, runtime_id, &request_id, read.await).await;
+            }
+        }
+        Ok(RuntimeAssetsWorkOrder::Skill) => {
+            runtime_skill::handle(app, client, runtime_id, &request_id, detail, lease).await
         }
         Ok(RuntimeAssetsWorkOrder::Export { asset_key }) => {
             handle_export(arm_app, arm_client, arm_runtime_id, request_id, asset_key).await
@@ -396,18 +520,19 @@ pub(crate) async fn handle_runtime_assets_request<R: Runtime>(
         Err(error) => {
             // 结构性失败（payload 非法/action/asset_type 未知）：failed 上报终态化，网页端
             // 可见原因。classify 只对 install 形态工单可能失败，上报走 install 端点。
-            report_install(
+            let report = report_install(
                 &arm_client,
                 &arm_runtime_id,
                 &request_id,
                 failed_install_report(error),
-            )
-            .await;
+            );
+            if detail.asset_type == ASSET_TYPE_SKILL {
+                lease.report(&request_id, report).await
+            } else {
+                report.await
+            }
         }
     }
-    // 上报完成 → 节流补发心跳认领下一个工单（M5-cx 改动 2，注释见函数 doc）。
-    tokio::time::sleep(Duration::from_secs(DRAIN_REHEARTBEAT_THROTTLE_SECS)).await;
-    crate::multica::loop_::heartbeat_once(&app, &client, &workspace_id, &runtime_id, session).await;
 }
 
 /// list 工单的资产类型 → 盘点范围（纯函数，可单测）。
@@ -420,6 +545,7 @@ pub(crate) async fn handle_runtime_assets_request<R: Runtime>(
 ///   不再下发该类型）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ListScope {
+    want_skill: bool,
     want_role: bool,
     want_workflow: bool,
     supported: bool,
@@ -428,21 +554,31 @@ struct ListScope {
 fn list_scope(asset_type: &str) -> ListScope {
     match asset_type {
         "" | "all" => ListScope {
+            want_skill: false,
             want_role: true,
             want_workflow: true,
             supported: true,
         },
         ASSET_TYPE_ROLE => ListScope {
+            want_skill: false,
             want_role: true,
             want_workflow: false,
             supported: true,
         },
         ASSET_TYPE_WORKFLOW => ListScope {
+            want_skill: false,
             want_role: false,
             want_workflow: true,
             supported: true,
         },
+        ASSET_TYPE_SKILL => ListScope {
+            want_skill: true,
+            want_role: false,
+            want_workflow: false,
+            supported: true,
+        },
         _ => ListScope {
+            want_skill: false,
             want_role: false,
             want_workflow: false,
             supported: false,
@@ -451,15 +587,8 @@ fn list_scope(asset_type: &str) -> ListScope {
 }
 
 /// list 工单：按详情 `asset_type` 枚举本地资产 → 摘要上报（正文不上传）。
-async fn handle_list<R: Runtime>(
-    app: AppHandle<R>,
-    client: MulticaClient,
-    runtime_id: String,
-    request_id: String,
-    asset_type: String,
-) {
-    let scope = list_scope(&asset_type);
-    let report = match home_app(&app) {
+async fn collect_list<R: Runtime>(app: &AppHandle<R>, scope: ListScope) -> RuntimeAssetsListReport {
+    match home_app(app) {
         None => failed_list_report("app state unavailable".to_string()),
         Some(app) => {
             // 目录/store 扫描是阻塞 FS（角色十级文件 <10ms、模板单 JSON 文件），放
@@ -468,6 +597,9 @@ async fn handle_list<R: Runtime>(
             let want_workflow = scope.want_workflow;
             let scan = tauri::async_runtime::spawn_blocking(move || {
                 let mut assets = Vec::new();
+                if scope.want_skill {
+                    assets.extend(runtime_skill::summaries(&app.skill_manager())?);
+                }
                 if want_role {
                     let list = app
                         .profiles()
@@ -494,9 +626,17 @@ async fn handle_list<R: Runtime>(
                 Err(error) => failed_list_report(format!("asset scan task failed: {error}")),
             }
         }
-    };
+    }
+}
+
+async fn report_list(
+    client: &MulticaClient,
+    runtime_id: &str,
+    request_id: &str,
+    report: RuntimeAssetsListReport,
+) {
     if let Err(error) = client
-        .report_runtime_assets_list_result(&runtime_id, &request_id, &report)
+        .report_runtime_assets_list_result(runtime_id, request_id, &report)
         .await
     {
         tracing::warn!(
@@ -933,7 +1073,9 @@ mod tests {
             action: action.into(),
             asset_type: asset_type.into(),
             item_id: item_id.into(),
-            payload: Some(payload),
+            slug: None,
+            status: None,
+            payload: Some(serde_json::value::to_raw_value(&payload).unwrap()),
         }
     }
 
@@ -1221,8 +1363,14 @@ mod tests {
         assert!(!summaries[0].is_builtin);
         assert!(summaries[1].is_builtin);
         // RFC3339：T 分隔 + 时区偏移（断言不绑定本机时区）。
-        assert!(summaries[0].updated_at.starts_with("2026-10-31T00:00:00"));
-        assert_eq!(summaries[0].updated_at.len(), 25);
+        assert!(
+            summaries[0]
+                .updated_at
+                .as_ref()
+                .unwrap()
+                .starts_with("2026-10-31T00:00:00")
+        );
+        assert_eq!(summaries[0].updated_at.as_ref().unwrap().len(), 25);
     }
 
     #[test]
@@ -1279,7 +1427,10 @@ mod tests {
         assert_eq!(summaries[0].description, "");
         assert!(!summaries[0].is_builtin);
         assert!(summaries[1].is_builtin);
-        assert_eq!(summaries[0].updated_at, "2026-09-21T14:13:20Z");
+        assert_eq!(
+            summaries[0].updated_at.as_deref(),
+            Some("2026-09-21T14:13:20Z")
+        );
     }
 
     fn sample_workflow_dsl() -> gold_band::dsl::WorkflowDsl {

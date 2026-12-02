@@ -43,6 +43,12 @@ function button(key: string, within: ParentNode = document) {
 }
 const fixedNavigation = () => document.querySelector('[data-conversation-sidebar-region="fixed-navigation"]')!;
 const click = (button: HTMLElement) => act(async () => button.click());
+async function markUnread(row: HTMLElement) {
+  await act(async () => { row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === i18n.t('conversation.sidebar.markUnread'));
+  expect(item).toBeDefined();
+  await click(item!);
+}
 
 it('opens global history from the left even when no workspace exists, without preloading the history', async () => {
   const dispose = await mount(false);
@@ -116,8 +122,8 @@ it.each(['rejected', 'replaced'] as const)('keeps an explicitly unread run when 
     vi.spyOn(browserApi, 'markConversationTaskUnread').mockResolvedValue({ eventId: 'completed-event', runId: 'run-001', kind: 'completed', occurredAt: current.lastActivityAt });
     await click(row('recent'));
     expect(document.querySelector('[data-run-page]')).not.toBeNull();
-    await act(async () => { row('recent').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
-    await click([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === i18n.t('conversation.sidebar.markUnread'))!);
+    await markUnread(row('recent'));
+    expect(browserApi.markConversationTaskUnread).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, current.taskUuid);
     expect(row('recent').querySelector('[data-conversation-terminal-result="completed"]')).not.toBeNull();
     await click(row('pinned').querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('common.delete')}"]`)!);
     await click(button('conversation.sidebar.deleteConfirmAction', document.querySelector('[role="alertdialog"]')!));
@@ -125,6 +131,91 @@ it.each(['rejected', 'replaced'] as const)('keeps an explicitly unread run when 
     expect(Boolean(document.querySelector('[role="alertdialog"] [role="alert"]'))).toBe(outcome === 'rejected');
     expect(ack).not.toHaveBeenCalled();
     expect(row('recent').querySelector('[data-conversation-terminal-result="completed"]')).not.toBeNull();
+  } finally { await dispose(); }
+});
+
+it.each(['succeeds', 'fails', 'fails after the replacement was reopened'] as const)('does not disturb the replacement when the old instance mark %s', async outcome => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  const fixture = forgeHistoryFixture();
+  const recent = await fixture.getConversationRecentTaskPage();
+  const current = { ...recent.tasks[0]!, canMarkUnread: true, agentIdentity: { agentType: 'codex', displayName: 'Codex', iconKey: 'codex' } };
+  const previous = { ...current, taskUuid: 'previous-instance' };
+  const dispose = await mount(true, { ...fixture,
+    getConversationPinnedTaskPage: async () => ({ ...recent, tasks: [previous] }),
+    getConversationRecentTaskPage: async () => ({ ...recent, tasks: [current] }),
+  });
+  try {
+    const row = (scope: string) => document.querySelector<HTMLElement>(`[data-conversation-task-row="${scope}"][data-project-id="atlas"]`)!;
+    const result = { eventId: 'current-event', runId: 'run-001', kind: 'completed' as const, occurredAt: current.lastActivityAt! };
+    let finishPrevious!: () => void;
+    const api = vi.spyOn(browserApi, 'markConversationTaskUnread')
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishPrevious = () => outcome === 'succeeds'
+          ? resolve({ ...result, eventId: 'previous-event' })
+          : reject({ code: 'task.not-found', params: { projectId: previous.projectId, taskId: previous.taskId } });
+      }))
+      .mockResolvedValueOnce(result);
+    const ack = vi.spyOn(browserApi, 'acknowledgeConversationTerminalResult').mockResolvedValue({ acknowledged: true, unreadTerminalResult: null });
+    await click(row('recent'));
+    expect(document.querySelector('[data-run-page]')).not.toBeNull();
+    await markUnread(row('pinned'));
+    await markUnread(row('recent'));
+    expect(row('recent').querySelector('[data-conversation-terminal-result="completed"]')).not.toBeNull();
+    const reopened = outcome === 'fails after the replacement was reopened';
+    if (reopened) {
+      await click(button('forge.history.title', fixedNavigation()));
+      await click(row('recent'));
+      expect(ack).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, result.eventId);
+      expect(row('recent').querySelector('[data-conversation-terminal-result]')).toBeNull();
+    }
+    await act(async () => finishPrevious());
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(ack).toHaveBeenCalledTimes(reopened ? 1 : 0);
+    expect(Boolean(row('recent').querySelector('[data-conversation-terminal-result="completed"]'))).toBe(!reopened);
+    expect(api.mock.calls).toEqual([['atlas', previous.taskId, previous.taskUuid], ['atlas', current.taskId, current.taskUuid]]);
+  } finally { await dispose(); }
+});
+
+it('applies the current instance success even when a later click on the stale copy was rejected', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  const fixture = forgeHistoryFixture();
+  const recent = await fixture.getConversationRecentTaskPage();
+  const current = { ...recent.tasks[0]!, canMarkUnread: true, agentIdentity: { agentType: 'codex', displayName: 'Codex', iconKey: 'codex' } };
+  const previous = { ...current, taskUuid: 'previous-instance' };
+  const dispose = await mount(true, { ...fixture,
+    getConversationPinnedTaskPage: async () => ({ ...recent, tasks: [previous] }),
+    getConversationRecentTaskPage: async () => ({ ...recent, tasks: [current] }),
+  });
+  try {
+    const row = (scope: string) => document.querySelector<HTMLElement>(`[data-conversation-task-row="${scope}"][data-project-id="atlas"]`)!;
+    let finishCurrent!: () => void;
+    const api = vi.spyOn(browserApi, 'markConversationTaskUnread')
+      .mockImplementationOnce(() => new Promise(resolve => { finishCurrent = () => resolve({ eventId: 'current-event', runId: 'run-001', kind: 'completed', occurredAt: current.lastActivityAt! }); }))
+      .mockRejectedValueOnce({ code: 'task.not-found', params: { taskId: previous.taskId } });
+    const ack = vi.spyOn(browserApi, 'acknowledgeConversationTerminalResult').mockResolvedValue({ acknowledged: true, unreadTerminalResult: null });
+    await click(row('recent'));
+    await markUnread(row('recent'));
+    await markUnread(row('pinned'));
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    await act(async () => finishCurrent());
+    expect(row('recent').querySelector('[data-conversation-terminal-result="completed"]')).not.toBeNull();
+    expect(row('pinned').querySelector('[data-conversation-terminal-result]')).toBeNull();
+    expect(ack).not.toHaveBeenCalled();
+    expect(api.mock.calls).toEqual([['atlas', current.taskId, current.taskUuid], ['atlas', previous.taskId, previous.taskUuid]]);
+  } finally { await dispose(); }
+});
+
+it('surfaces an unsuperseded mark failure without projecting unread', async () => {
+  const fixture = forgeHistoryFixture();
+  const recent = await fixture.getConversationRecentTaskPage();
+  const current = { ...recent.tasks[0]!, canMarkUnread: true, agentIdentity: { agentType: 'codex', displayName: 'Codex', iconKey: 'codex' } };
+  const dispose = await mount(true, { ...fixture, getConversationRecentTaskPage: async () => ({ ...recent, tasks: [current] }) });
+  try {
+    vi.spyOn(browserApi, 'markConversationTaskUnread').mockRejectedValue({ code: 'task.not-found', params: { taskId: current.taskId } });
+    const row = document.querySelector<HTMLElement>('[data-conversation-task-row="recent"][data-project-id="atlas"]')!;
+    await markUnread(row);
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(i18n.t('common.operationFailed'));
+    expect(row.querySelector('[data-conversation-terminal-result]')).toBeNull();
   } finally { await dispose(); }
 });
 

@@ -687,9 +687,7 @@ pub enum SkillFilesResponse {
 
 /// `GET /api/daemon/runtimes/{rid}/assets/request/{requestId}` —— 工单详情（权威 action 来源）。
 ///
-/// 只建模消费字段（id/slug/version 等信息性字段不承载；serde 未知字段容忍即忽略）。
-/// `payload` 形态随工单变化（export 是 `{asset_key}`、push-install 是资产正文），故承载为
-/// `Value` 由处理侧按工单解析（`runtime_assets::classify_runtime_assets_request`）。
+/// 分类后才解码 payload：避免把尚未校验数量的 Skill 附件展开成 JSON 对象树。
 #[derive(Debug, Deserialize)]
 pub struct RuntimeAssetsRequest {
     /// `list` | `install` | `uninstall`（详情权威值；ack 里的 action 只是建议）。wire 上
@@ -703,8 +701,14 @@ pub struct RuntimeAssetsRequest {
     /// 空 = export（本机提取），非空（market item uuid）= push-install（推送安装）。
     #[serde(default)]
     pub item_id: String,
+    /// Market Skill 的本地目录 key（不从 payload.name 推断）。
     #[serde(default)]
-    pub payload: Option<serde_json::Value>,
+    pub slug: Option<String>,
+    /// Present on lifecycle-aware servers. A terminal/stale detail cannot authorize a Skill write.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub payload: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// export 工单详情 payload（`{"asset_key":"pf-my-role"}`；两类资产同形，key 空间各归各）。
@@ -733,7 +737,8 @@ pub struct RuntimeAssetSummary {
     pub name: String,
     pub description: String,
     pub is_builtin: bool,
-    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// export 工单回传的交付物 payload：角色交换文档或工作流模板 envelope（两类资产同端点，
@@ -743,6 +748,7 @@ pub struct RuntimeAssetSummary {
 pub enum RuntimeAssetPayload {
     Role(gold_band::app::MulticaRoleExchange),
     Workflow(gold_band::app::MulticaWorkflowExchange),
+    Skill(super::runtime_assets::runtime_skill::WireSkillBundle),
 }
 
 /// export / push-install / uninstall 工单上报 body（`POST .../assets/install/{requestId}/result`
@@ -767,6 +773,13 @@ pub struct RuntimeAssetsInstallReport {
 pub enum RuntimeAssetsReportResult {
     Install(RuntimeAssetsInstallResult),
     Uninstall(RuntimeAssetsUninstallResult),
+    SkillInstall {
+        installed_key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        installed_display_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outcome: Option<&'static str>,
+    },
 }
 
 /// push-install completed 的结果。
@@ -806,11 +819,17 @@ pub struct RuntimeAssetsUninstallResult {
 fn shared_http() -> &'static Client {
     static HTTP: OnceLock<Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        let builder = Client::builder();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-client-capabilities",
+            reqwest::header::HeaderValue::from_static("runtime-assets-skill-v1"),
+        );
+        let builder = Client::builder().default_headers(headers);
         // Loopback HTTP tests must not inherit the Windows desktop proxy.
         #[cfg(test)]
         let builder = builder.no_proxy();
-        builder.timeout(Duration::from_secs(30))
+        builder
+            .timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client build with default settings must not fail")
     })
@@ -1184,13 +1203,41 @@ impl MulticaClient {
         &self,
         runtime_id: &str,
         request_id: &str,
-    ) -> Result<RuntimeAssetsRequest, MulticaError> {
+    ) -> Result<Result<RuntimeAssetsRequest, String>, MulticaError> {
+        // HTTP/transport failures retain the normal retry lifecycle. A malformed or oversized
+        // *delivered* order instead needs one failed result, never another download.
         self.with_network_retry("get_runtime_assets_request", || async {
             let path = format!("/api/daemon/runtimes/{runtime_id}/assets/request/{request_id}");
-            let resp = self.send(Method::GET, &path, None, None).await?;
-            resp.json::<RuntimeAssetsRequest>()
+            let mut resp = self.send(Method::GET, &path, None, None).await?;
+            // Allow JSON escaping (up to six bytes per content byte), plus envelope metadata.
+            const WIRE_LIMIT: usize =
+                6 * gold_band::skill::RUNTIME_SKILL_MAX_BUNDLE_BYTES + 1024 * 1024;
+            let oversized = || Err("runtime-assets detail exceeds wire limit".to_owned());
+            if resp.content_length().is_some_and(|n| n > WIRE_LIMIT as u64) {
+                return Ok(oversized());
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
                 .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
+                .map_err(|e| MulticaError::NetworkFailed(format!("read {path} failed: {e}")))?
+            {
+                if chunk.len() > WIRE_LIMIT - bytes.len() {
+                    return Ok(oversized());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(tokio::task::spawn_blocking(move || {
+                serde_json::from_slice(&bytes).map_err(|e| {
+                    format!(
+                        "invalid runtime-assets detail at {}:{}",
+                        e.line(),
+                        e.column()
+                    )
+                })
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("runtime-assets detail decode failed: {e}"))))
         })
         .await
     }
@@ -3385,6 +3432,155 @@ pub(crate) mod tests {
         assert!(legacy.pending_runtime_assets.is_none());
     }
 
+    #[tokio::test]
+    async fn runtime_skill_default_transport_negotiates_and_uses_only_asset_endpoints() {
+        let (base, server) = mock_http_responses(vec![
+            (200, r#"{"runtimes":[{"id":"r1"}]}"#),
+            (
+                200,
+                r#"{"status":"ok","pending_runtime_assets":{"id":"i1","action":"install"}}"#,
+            ),
+            (
+                200,
+                r#"{"action":"install","asset_type":"skill","slug":"market-key","item_id":"i","payload":{"name":"Display"}}"#,
+            ),
+            (200, "{}"),
+            (200, "{}"),
+        ]);
+        // Use the real shared HTTP pool, not test_client's replacement builder.
+        let client = MulticaClient::new(base, Some("daemon-token".into())).unwrap();
+        let register = RegisterRequest {
+            workspace_id: "ws".into(),
+            daemon_id: "d".into(),
+            device_name: "desktop".into(),
+            cli_version: "test".into(),
+            runtimes: vec![],
+        };
+        let rid = client
+            .register(&register)
+            .await
+            .unwrap()
+            .runtimes
+            .remove(0)
+            .id;
+        let ack = client.heartbeat(&rid).await.unwrap();
+        assert!(ack.pending_local_skills.is_none() && ack.pending_local_skill_imports.is_none());
+        let pending = ack.pending_runtime_assets.unwrap();
+        let detail = client
+            .get_runtime_assets_request(&rid, &pending.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.slug.as_deref(), Some("market-key"));
+        assert_eq!(detail.asset_type, "skill");
+        client
+            .report_runtime_assets_install_result(
+                &rid,
+                &pending.id,
+                &RuntimeAssetsInstallReport {
+                    status: "failed",
+                    payload: None,
+                    result: None,
+                    error: Some("missing content".into()),
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .report_runtime_assets_list_result(
+                &rid,
+                "l1",
+                &RuntimeAssetsListReport {
+                    status: "completed",
+                    supported: true,
+                    assets: vec![RuntimeAssetSummary {
+                        key: "k".into(),
+                        r#type: "skill",
+                        name: "Display".into(),
+                        description: "d".into(),
+                        is_builtin: false,
+                        updated_at: None,
+                    }],
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+        let calls = server.join().unwrap();
+        for call in &calls {
+            let headers = call.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+            assert_eq!(
+                headers
+                    .lines()
+                    .find_map(|s| s.strip_prefix("x-client-capabilities: ")),
+                Some("runtime-assets-skill-v1")
+            );
+            assert!(headers.contains("authorization: bearer daemon-token"));
+        }
+        for (i, path) in [
+            "POST /api/daemon/register ",
+            "POST /api/daemon/heartbeat ",
+            "GET /api/daemon/runtimes/r1/assets/request/i1 ",
+            "POST /api/daemon/runtimes/r1/assets/install/i1/result ",
+            "POST /api/daemon/runtimes/r1/assets/l1/result ",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(calls[i].starts_with(path));
+        }
+        let body = |i: usize| {
+            serde_json::from_str::<serde_json::Value>(calls[i].split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        assert_eq!(
+            body(1),
+            json!({"runtime_id":"r1","supports_batch_import":true})
+        );
+        assert_eq!(body(3)["status"], "failed");
+        assert_eq!(
+            body(4)["assets"][0],
+            json!({"key":"k","name":"Display","description":"d","type":"skill","is_builtin":false})
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_skill_rejects_oversized_http_detail_before_downloading_or_retrying() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = [0_u8; 4096];
+            assert!(stream.read(&mut headers).await.unwrap() > 0);
+            // No body follows. Attempting to download this would be a network failure.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2000000000\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let client = MulticaClient::new(url, None).unwrap();
+        let rejection = client
+            .get_runtime_assets_request("r", "i")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(rejection.contains("exceeds wire limit"));
+        server.await.unwrap();
+        let (base, server) = mock_http_responses(vec![(200, "{bad")]);
+        let client = MulticaClient::new(base, None).unwrap();
+        assert!(
+            client
+                .get_runtime_assets_request("r", "bad")
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
     #[test]
     fn runtime_assets_request_detail_parses_three_work_order_shapes() {
         // list：无 item_id/payload 语义；id/slug/version 等信息性字段被忽略。
@@ -3436,7 +3632,7 @@ pub(crate) mod tests {
                 name: "我的角色".into(),
                 description: "一句话".into(),
                 is_builtin: false,
-                updated_at: "2026-10-31T10:00:00Z".into(),
+                updated_at: Some("2026-10-31T10:00:00Z".into()),
             }],
             error: None,
         };

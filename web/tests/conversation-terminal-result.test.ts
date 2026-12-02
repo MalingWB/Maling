@@ -92,7 +92,7 @@ describe('Direct unread terminal result', () => {
     };
     const result = terminalResult('event-001', 'failed');
 
-    const next = applyConversationSidebarTaskUnread(current, 'project-001', 'task-001', result);
+    const next = applyConversationSidebarTaskUnread(current, 'project-001', 'task-001', result, 'task-uuid-001');
 
     expect(next.pinnedTasks[0]?.unreadTerminalResult).toEqual(result);
     expect(next.tasksByWorkspace['project-001']?.map((row) => row.taskId)).toEqual(['task-002', 'task-001']);

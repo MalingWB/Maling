@@ -77,6 +77,13 @@ describe('desktopApi', () => {
     expect(openerMocks.openUrl).toHaveBeenCalledWith('https://github.com/diodeme/Gold-Band/stargazers');
   });
 
+  it('reads global Skills without invoking the aggregate or project scan', async () => {
+    const snapshot: Awaited<ReturnType<typeof desktopApi.listGlobalSkills>> = [];
+    vi.mocked(invokeCommand).mockResolvedValueOnce(snapshot);
+    expect(await desktopApi.listGlobalSkills()).toBe(snapshot);
+    expect(invokeCommand).toHaveBeenCalledExactlyOnceWith('list_global_skills');
+  });
+
   it('forwards deleteProfile directly to the Tauri command path', async () => {
     await desktopApi.deleteProfile('pf-missing', true);
 
@@ -364,12 +371,13 @@ describe('desktopApi', () => {
   });
 
   it('marks a Direct conversation unread through a scoped command input', async () => {
-    await desktopApi.markConversationTaskUnread('project-1', 'task-1');
+    await desktopApi.markConversationTaskUnread('project-1', 'task-1', 'uuid-1');
 
     expect(invokeCommand).toHaveBeenCalledWith('mark_conversation_task_unread', {
       input: {
         projectId: 'project-1',
         taskId: 'task-1',
+        taskUuid: 'uuid-1',
       },
     });
   });

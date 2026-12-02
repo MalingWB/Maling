@@ -1,5 +1,13 @@
+mod bundle_fs;
 pub mod claude_plugin;
+mod runtime;
 pub mod symlink;
+
+use bundle_fs::{Library, bundle_lock, write_keys};
+pub use runtime::{
+    RUNTIME_SKILL_MAX_BUNDLE_BYTES, RUNTIME_SKILL_MAX_FILE_BYTES, RUNTIME_SKILL_MAX_FILES,
+    RuntimeSkillBundle, RuntimeSkillFile, RuntimeSkillSummary,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -7,7 +15,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
-use tracing::debug;
 
 use crate::config::{
     GOLD_BAND_DIR_NAME, MAX_SKILL_DESCRIPTION_LEN, ManagedAgentConfig, ManagedAgentId,
@@ -169,6 +176,7 @@ pub const SKILL_BUNDLE_MAX_DEPTH: usize = 4;
 
 pub struct SkillManager {
     paths: GoldBandPaths,
+    owned_global_root: Utf8PathBuf,
     agents_config: BTreeMap<ManagedAgentId, ManagedAgentConfig>,
 }
 
@@ -179,6 +187,7 @@ impl SkillManager {
     ) -> Self {
         Self {
             paths,
+            owned_global_root: GoldBandPaths::global_skills_dir(),
             agents_config,
         }
     }
@@ -191,16 +200,25 @@ impl SkillManager {
 
     pub fn list(&self) -> Result<SkillListResult> {
         Ok(SkillListResult {
-            global: Self::list_global(&self.agents_config),
+            global: Self::list_global(&self.owned_global_root, &self.agents_config),
             project: self.list_by_workspace(self.paths.repo_root.as_str())?,
         })
     }
 
     /// Only global roots; never consult the current workspace to build this projection.
-    pub fn list_global(agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>) -> Vec<SkillMeta> {
-        dirs::home_dir().map_or_else(Vec::new, |home| {
-            Self::inventory(agents, &home, SkillSource::Global)
-        })
+    pub fn list_global(
+        owned_global_root: &Utf8Path,
+        agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+    ) -> Vec<SkillMeta> {
+        // The owned library lives at <home>/.gold-band/skills. Without an absolute
+        // home, scanning relative agent directories would accidentally read the workspace.
+        owned_global_root
+            .parent()
+            .and_then(Utf8Path::parent)
+            .filter(|home| home.is_absolute())
+            .map_or_else(Vec::new, |home| {
+                Self::inventory(agents, home.as_std_path(), SkillSource::Global)
+            })
     }
 
     pub fn list_by_workspace(&self, workspace_path: &str) -> Result<Vec<SkillMeta>> {
@@ -367,6 +385,8 @@ impl SkillManager {
     pub fn write(&self, name: &str, source: SkillSource, content: &str) -> Result<SkillMeta> {
         let dir = skills_dir_for_source(source, &self.paths)?;
         let skill_dir = dir.join(name);
+        let _write = bundle_lock(skill_dir.file_name().unwrap_or(name)).write();
+        self.prepare_local(&skill_dir)?;
         if skill_dir.exists() {
             return Err(SkillCommandError::AlreadyExists {
                 skill_name: name.to_string(),
@@ -389,6 +409,8 @@ impl SkillManager {
     ) -> Result<SkillMeta> {
         let dir = Self::workspace_skills_dir(workspace_path);
         let skill_dir = dir.join(name);
+        let _write = bundle_lock(skill_dir.file_name().unwrap_or(name)).write();
+        self.prepare_local(&skill_dir)?;
         if skill_dir.exists() {
             return Err(SkillCommandError::AlreadyExists {
                 skill_name: name.to_string(),
@@ -416,6 +438,8 @@ impl SkillManager {
         source: SkillSource,
         content: &str,
     ) -> Result<SkillMeta> {
+        let _write = bundle_lock(skill_dir.file_name().unwrap_or(name)).write();
+        self.prepare_local(skill_dir)?;
         fs::create_dir_all(skill_dir.as_std_path())?;
         let skill_path = skill_dir.join(SKILL_FILE_NAME);
         fs::write(skill_path.as_std_path(), content)?;
@@ -441,6 +465,12 @@ impl SkillManager {
             old_name,
             current_directory_path,
         )?;
+        let current_key = current_directory_path.and_then(skill_dir_name_from_str);
+        let _write = write_keys(target_dir.file_name().unwrap_or(name), current_key);
+        self.prepare_local(&target_dir)?;
+        if let Some(path) = current_directory_path {
+            self.prepare_local(Utf8Path::new(path))?;
+        }
         self.ensure_save_target_available(name, &target_dir, current_directory_path)?;
 
         let skill_dir_name = skill_dir_name_from_str(target_dir.as_str())
@@ -489,7 +519,8 @@ impl SkillManager {
 
         if is_rename {
             if let Some(ref current_dir) = current_dir {
-                self.cleanup_skill_instance_links(
+                self.prepare_local_removal(current_dir)?;
+                self.cleanup_skill_instance_links_unlocked(
                     name,
                     current_dir.as_str(),
                     source,
@@ -525,7 +556,7 @@ impl SkillManager {
             return Err(error.into());
         }
 
-        if let Err(error) = self.reconcile_skill_instance_links(
+        if let Err(error) = self.reconcile_skill_instance_links_unlocked(
             name,
             target_dir.as_str(),
             source,
@@ -563,9 +594,7 @@ impl SkillManager {
     ///
     /// 原子性：staged 目录与目标目录同父（同卷 rename），先写支撑文件、**最后写 SKILL.md**
     /// ——SKILL.md 写入前崩溃的残留对扫描器不可见；swap 任一步失败回滚到写前状态。
-    /// 崩溃兜底：写入开始时清扫本 skill 的 staging/backup 残留（任意 pid、名字精确匹配，
-    /// backup 先恢复后删除，见 [`remove_stale_bundle_staging`]）；提交后的 backup 清理失败时
-    /// 先删其 SKILL.md 使残留对扫描器不可见。
+    /// 事务空间位于库外，凭归属标记识别；中断后的唯一旧副本按 key 恢复。
     pub fn write_bundle_instance(
         &self,
         name: &str,
@@ -580,10 +609,22 @@ impl SkillManager {
 
         let target_dir =
             self.save_target_dir(name, source, workspace_path, None, current_directory_path)?;
-        self.ensure_save_target_available(name, &target_dir, current_directory_path)?;
-
         let skill_dir_name = skill_dir_name_from_str(target_dir.as_str())
             .ok_or_else(|| anyhow::anyhow!("invalid skill directory: {}", target_dir.as_str()))?;
+        let _write = bundle_lock(skill_dir_name).write();
+        let parent = target_dir
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid skill directory"))?;
+        runtime::validate_key(skill_dir_name)?;
+        let lib =
+            Library::open(parent, true)?.ok_or_else(|| anyhow::anyhow!("missing skill library"))?;
+        if parent == self.owned_global_root {
+            self.finish_removal(&lib, skill_dir_name)?;
+        }
+        let recovered = lib.recover(skill_dir_name)?;
+        if !recovered {
+            self.ensure_save_target_available(name, &target_dir, current_directory_path)?;
+        }
         let sync_conflicts = self.check_dir_name_conflict(
             skill_dir_name,
             source,
@@ -609,66 +650,32 @@ impl SkillManager {
             .as_ref()
             .map(|dir| self.synced_agent_types_for_directory(dir.as_str(), source, workspace_path));
 
-        // staged / backup 固定名含 pid；写入前清扫本 skill 的崩溃残留（任意 pid，名字精确
-        // 匹配）。backup 残留 recovery-first：唯一副本恢复回 target 时，本次写入按覆盖
-        // 语义走 swap——恢复出的目录正是本次更新要替换的旧内容（即便调用方因崩溃后
-        // target 缺失而按新建分类进入）。
-        let parent = target_dir
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("invalid skill directory: {}", target_dir.as_str()))?;
-        let recovered_backup = remove_stale_bundle_staging(parent, skill_dir_name);
-        let staging = parent.join(format!(".mstaging-{skill_dir_name}-{}", std::process::id()));
-        let backup = parent.join(format!(".mbackup-{skill_dir_name}-{}", std::process::id()));
-
-        if let Err(error) = write_staged_bundle(&staging, content, support_files) {
-            let _ = fs::remove_dir_all(staging.as_std_path());
-            return Err(error);
-        }
-
-        let is_overwrite = current_dir.is_some() || recovered_backup;
-        if is_overwrite {
-            if let Err(error) = fs::rename(target_dir.as_std_path(), backup.as_std_path()) {
-                let _ = fs::remove_dir_all(staging.as_std_path());
-                return Err(error.into());
-            }
-        }
-        if let Err(error) = fs::rename(staging.as_std_path(), target_dir.as_std_path()) {
-            let _ = fs::remove_dir_all(staging.as_std_path());
-            if is_overwrite {
-                let _ = fs::rename(backup.as_std_path(), target_dir.as_std_path());
-            }
-            return Err(error.into());
-        }
-
-        if let Err(error) = self.reconcile_skill_instance_links(
-            name,
-            target_dir.as_str(),
-            source,
-            workspace_path,
-            sync_targets,
-        ) {
-            // swap 回滚：内容未提交成功，恢复旧目录并还原链接（与 write_instance 同语义）。
-            let _ = fs::rename(target_dir.as_std_path(), staging.as_std_path());
-            if is_overwrite {
-                let _ = fs::rename(backup.as_std_path(), target_dir.as_std_path());
-            }
-            let _ = fs::remove_dir_all(staging.as_std_path());
-            self.restore_skill_links(
-                target_dir.as_str(),
-                source,
-                workspace_path,
-                previous_sync_targets.as_deref(),
-            );
-            return Err(error);
-        }
-
-        // 提交点已过：先删 backup 内 SKILL.md（残留对扫描器不可见），再尽力整体清除。
-        if is_overwrite {
-            let _ = fs::remove_file(backup.join(SKILL_FILE_NAME).as_std_path());
-            if let Err(error) = fs::remove_dir_all(backup.as_std_path()) {
-                debug!("skill bundle backup cleanup failed: {error}");
-            }
-        }
+        lib.replace(
+            skill_dir_name,
+            content,
+            support_files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_bytes())),
+            current_dir.is_some() || recovered,
+            None,
+            || {
+                self.reconcile_skill_instance_links_unlocked(
+                    name,
+                    target_dir.as_str(),
+                    source,
+                    workspace_path,
+                    sync_targets,
+                )
+            },
+            || {
+                self.restore_skill_links(
+                    target_dir.as_str(),
+                    source,
+                    workspace_path,
+                    previous_sync_targets.as_deref(),
+                )
+            },
+        )?;
 
         Ok(SkillWriteResult {
             directory_path: target_dir,
@@ -678,6 +685,8 @@ impl SkillManager {
     pub fn delete(&self, name: &str, source: SkillSource) -> Result<()> {
         let dir = skills_dir_for_source(source, &self.paths)?;
         let skill_dir = dir.join(name);
+        let _write = bundle_lock(skill_dir.file_name().unwrap_or(name)).write();
+        self.prepare_local_removal(&skill_dir)?;
         if !skill_dir.exists() {
             bail!("SKILL `{name}` not found");
         }
@@ -686,6 +695,8 @@ impl SkillManager {
     }
 
     pub fn delete_at_path(&self, skill_dir: &Utf8PathBuf) -> Result<()> {
+        let _write = bundle_lock(skill_dir.file_name().unwrap_or("")).write();
+        self.prepare_local_removal(skill_dir)?;
         if !skill_dir.exists() {
             bail!("SKILL dir not found: {:?}", skill_dir);
         }
@@ -788,6 +799,26 @@ impl SkillManager {
         workspace_path: Option<&str>,
         sync_targets: Option<&[String]>,
     ) -> Result<()> {
+        let dir = Utf8Path::new(source_directory_path);
+        let _write = bundle_lock(dir.file_name().unwrap_or("")).write();
+        self.prepare_local(dir)?;
+        self.sync_skill_instance_unlocked(
+            _skill_name,
+            source_directory_path,
+            source,
+            workspace_path,
+            sync_targets,
+        )
+    }
+
+    fn sync_skill_instance_unlocked(
+        &self,
+        _skill_name: &str,
+        source_directory_path: &str,
+        source: SkillSource,
+        workspace_path: Option<&str>,
+        sync_targets: Option<&[String]>,
+    ) -> Result<()> {
         let skill_dir_name = skill_dir_name_from_str(source_directory_path)
             .ok_or_else(|| anyhow::anyhow!("invalid skill directory: {source_directory_path}"))?;
         let conflicts = self.check_name_conflict(
@@ -841,6 +872,26 @@ impl SkillManager {
         workspace_path: Option<&str>,
         sync_targets: Option<&[String]>,
     ) -> Result<()> {
+        let dir = Utf8Path::new(source_directory_path);
+        let _write = bundle_lock(dir.file_name().unwrap_or("")).write();
+        self.prepare_local(dir)?;
+        self.reconcile_skill_instance_links_unlocked(
+            skill_name,
+            source_directory_path,
+            source,
+            workspace_path,
+            sync_targets,
+        )
+    }
+
+    fn reconcile_skill_instance_links_unlocked(
+        &self,
+        skill_name: &str,
+        source_directory_path: &str,
+        source: SkillSource,
+        workspace_path: Option<&str>,
+        sync_targets: Option<&[String]>,
+    ) -> Result<()> {
         let conflicts = self.check_name_conflict(
             skill_name,
             source,
@@ -856,14 +907,14 @@ impl SkillManager {
             .into());
         }
 
-        self.cleanup_skill_instance_links(
+        self.cleanup_skill_instance_links_unlocked(
             skill_name,
             source_directory_path,
             source,
             workspace_path,
             None,
         );
-        self.sync_skill_instance(
+        self.sync_skill_instance_unlocked(
             skill_name,
             source_directory_path,
             source,
@@ -873,6 +924,28 @@ impl SkillManager {
     }
 
     pub fn cleanup_skill_instance_links(
+        &self,
+        _skill_name: &str,
+        source_directory_path: &str,
+        source: SkillSource,
+        workspace_path: Option<&str>,
+        sync_targets: Option<&[String]>,
+    ) {
+        let dir = Utf8Path::new(source_directory_path);
+        let _write = bundle_lock(dir.file_name().unwrap_or("")).write();
+        if self.prepare_local_removal(dir).is_err() {
+            return;
+        }
+        self.cleanup_skill_instance_links_unlocked(
+            _skill_name,
+            source_directory_path,
+            source,
+            workspace_path,
+            sync_targets,
+        )
+    }
+
+    fn cleanup_skill_instance_links_unlocked(
         &self,
         _skill_name: &str,
         source_directory_path: &str,
@@ -891,6 +964,32 @@ impl SkillManager {
                 Path::new(source_directory_path),
             );
         }
+    }
+
+    // Called only with the directory key's write lock held. A crash from an earlier runtime
+    // swap/removal must converge before another local writer reuses the same identity.
+    fn prepare_local(&self, dir: &Utf8Path) -> Result<()> {
+        self.prepare_local_transition(dir, false)
+    }
+
+    fn prepare_local_removal(&self, dir: &Utf8Path) -> Result<()> {
+        self.prepare_local_transition(dir, true)
+    }
+
+    fn prepare_local_transition(&self, dir: &Utf8Path, removing_key: bool) -> Result<()> {
+        if dir.parent() == Some(self.owned_global_root.as_path())
+            && let Some(key) = dir.file_name()
+            && let Some(lib) = Library::open(&self.owned_global_root, false)?
+        {
+            self.finish_removal(&lib, key)?;
+            lib.recover(key)?;
+            if removing_key && let Some(tx) = lib.transaction(key, false)? {
+                bundle_fs::discard_previous(&tx)?;
+                drop(tx);
+                lib.forget_empty(key);
+            }
+        }
+        Ok(())
     }
 
     fn save_target_dir(
@@ -919,6 +1018,9 @@ impl SkillManager {
             }
         }
 
+        if source == SkillSource::Global {
+            return Ok(self.owned_global_root.join(name));
+        }
         Ok(skills_dir_for_source(source, &self.paths)?.join(name))
     }
 
@@ -1017,7 +1119,7 @@ impl SkillManager {
         sync_targets: Option<&[String]>,
     ) {
         if let Some(targets) = sync_targets {
-            let _ = self.sync_skill_instance(
+            let _ = self.sync_skill_instance_unlocked(
                 skill_dir_name_from_str(source_directory_path).unwrap_or_default(),
                 source_directory_path,
                 source,
@@ -1037,7 +1139,7 @@ impl SkillManager {
         workspace_path: Option<&str>,
         previous_sync_targets: Option<&[String]>,
     ) {
-        self.cleanup_skill_instance_links(
+        self.cleanup_skill_instance_links_unlocked(
             skill_dir_name_from_str(target_dir.as_str()).unwrap_or_default(),
             target_dir.as_str(),
             source,
@@ -1406,96 +1508,6 @@ fn validate_support_file_path(rel_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// 本 skill 的 staging/backup 崩溃残留清扫（**名字精确匹配、不限 pid**）：进程在 swap 完成
-/// 前崩溃后重启，pid 已变，pid 隔离的清扫永远够不到残留。残留分两类处理：
-/// - staging：从不是唯一副本，直接删除（含 SKILL.md 的形态对 [`scan_skills_dir`] 可见）。
-/// - backup：**recovery-first**——在 swap 提交前它是旧内容的唯一副本（target 已改名过去），
-///   目标目录缺失（崩溃点在两次 rename 之间）→ 改名回 target，把状态还原为「崩溃前」，
-///   由调用方按覆盖语义完成本次写入；目标目录存在（swap 已提交）→ 陈旧残留，删除（先删
-///   SKILL.md 使其对扫描器不可见，再整体删除）。
-///
-/// 多份 backup 残留时（极小概率）恢复首个、其余按已提交残留删除。单实例 app + 拉取弹窗
-/// UI 串行化保证不存在并发写同一 skill 的在飞 staging 被误删。
-///
-/// 返回是否发生了「backup 恢复回 target」——此时调用方必须按覆盖语义走 swap（即便调用方
-/// 按新建分类进入：恢复出的目录就是本次更新要替换的旧内容）。
-fn remove_stale_bundle_staging(parent: &Utf8Path, skill_dir_name: &str) -> bool {
-    let Ok(entries) = fs::read_dir(parent.as_std_path()) else {
-        return false;
-    };
-    let mut recovered = false;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        match parse_stale_bundle_entry(&name, skill_dir_name) {
-            // staging 残留：从不是唯一副本，直接删。
-            Some(false) => {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-            Some(true) => {
-                let target = parent.join(skill_dir_name);
-                if target.is_dir() {
-                    // swap 已提交：backup 是陈旧残留。先删 SKILL.md（对扫描器不可见）再整体删。
-                    let _ = fs::remove_file(entry.path().join(SKILL_FILE_NAME));
-                    let _ = fs::remove_dir_all(entry.path());
-                } else if !recovered {
-                    // 崩溃点在两次 rename 之间：唯一副本改名回 target（还原崩溃前状态）。
-                    if let Err(error) = fs::rename(entry.path(), target.as_std_path()) {
-                        debug!("skill bundle backup recovery failed: {error}");
-                    } else {
-                        recovered = true;
-                    }
-                } else {
-                    // 已恢复过一份：其余按陈旧残留删除。
-                    let _ = fs::remove_file(entry.path().join(SKILL_FILE_NAME));
-                    let _ = fs::remove_dir_all(entry.path());
-                }
-            }
-            None => {}
-        }
-    }
-    recovered
-}
-
-/// 解析崩溃残留名：`.mstaging-{skill_dir_name}-{pid}` / `.mbackup-{skill_dir_name}-{pid}`
-/// （pid 为纯数字，格式见 [`write_bundle_instance`]）。返回是否为 backup；不匹配——含名字
-/// 相近的其他 skill，如 `my-skill` 清扫时不匹配 `my-skill-v2-777`——返回 `None`。
-fn parse_stale_bundle_entry(name: &str, skill_dir_name: &str) -> Option<bool> {
-    let (is_backup, rest) = if let Some(rest) = name.strip_prefix(".mbackup-") {
-        (true, rest)
-    } else {
-        (false, name.strip_prefix(".mstaging-")?)
-    };
-    // 目录名与 pid 以最后一个 `-` 分界（目录名自身可含 `-`）；pid 必须非空纯数字。
-    let (head, pid) = rest.rsplit_once('-')?;
-    if head != skill_dir_name || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(is_backup)
-}
-
-/// staged 目录写入：先写支撑文件（按需建父目录），**最后写 SKILL.md**——SKILL.md 写入前
-/// 崩溃的残留对 [`scan_skills_dir`] 不可见；写入后、swap 完成前的崩溃残留（毫秒级窗口）
-/// 由下次写入的前缀清扫清除（[`remove_stale_bundle_staging`]）。
-fn write_staged_bundle(
-    staging: &Utf8PathBuf,
-    content: &str,
-    support_files: &[(String, String)],
-) -> Result<()> {
-    // staging 目录自身必须先建：支撑文件为空（单文件 skill）时无任何 create_dir_all 触发点。
-    fs::create_dir_all(staging.as_std_path())?;
-    for (rel_path, file_content) in support_files {
-        let dest = staging.join(rel_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent.as_std_path())?;
-        }
-        fs::write(dest.as_std_path(), file_content)?;
-    }
-    fs::write(staging.join(SKILL_FILE_NAME).as_std_path(), content)?;
-    Ok(())
-}
-
 fn merge_skill_edit_content(
     old_content: Option<&str>,
     requested_content: &str,
@@ -1858,6 +1870,68 @@ body",
                 .map(|directory| directory.dir_name.as_str())
                 .collect::<Vec<_>>(),
             vec![".pi", ".agents"]
+        );
+    }
+
+    #[test]
+    fn list_global_skills_reads_owned_and_configured_agent_entries_without_project_io() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let owned = root.join("home/.gold-band/skills");
+        let agent = root.join("home/agent");
+        let workspace = root.join("workspace");
+        tmp_skill_dir(owned.as_std_path(), "z-owned");
+        tmp_skill_dir(agent.join(SKILLS_DIR_NAME).as_std_path(), "a-agent");
+        let mut config = claude_acp_config();
+        config.primary_agent_dir = Some(agent.to_string());
+        config.project_primary_agent_dir = Some(".project-agent".into());
+        config.compatible_agent_dirs.clear();
+        let agents = BTreeMap::from([(agent_id("claude-acp"), config)]);
+
+        // An old access time also detects a full scan followed by discarding project results
+        // on filesystems that track reads. Neither project root is passed to the global API.
+        let project_manifests = [".gold-band", ".project-agent"].map(|dir| {
+            let skills = workspace.join(dir).join(SKILLS_DIR_NAME);
+            let path = tmp_skill_dir(skills.as_std_path(), "project-only").join(SKILL_FILE_NAME);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let times = fs::FileTimes::new().set_accessed(std::time::SystemTime::UNIX_EPOCH);
+            file.set_times(times).unwrap();
+            drop(file);
+            let accessed = fs::metadata(&path).unwrap().accessed().unwrap();
+            (path, accessed)
+        });
+
+        let skills = SkillManager::list_global(&owned, &agents);
+        assert_eq!(
+            skills
+                .iter()
+                .map(|entry| (
+                    entry.name.as_str(),
+                    entry.agent_source.as_str(),
+                    entry.source
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("a-agent", agent.as_str(), SkillSource::Global),
+                ("z-owned", ".gold-band", SkillSource::Global),
+            ]
+        );
+        for (path, accessed) in project_manifests {
+            assert_eq!(fs::metadata(path).unwrap().accessed().unwrap(), accessed);
+        }
+
+        let mut manager = SkillManager::new(GoldBandPaths::new(workspace), agents);
+        manager.owned_global_root = owned;
+        let full = manager.list().unwrap();
+        assert_eq!(
+            serde_json::to_value(full.global).unwrap(),
+            serde_json::to_value(skills).unwrap()
+        );
+        assert_eq!(full.project.len(), 2);
+        assert!(
+            full.project
+                .iter()
+                .all(|entry| entry.name == "project-only")
         );
     }
 
@@ -2491,112 +2565,33 @@ compatibility: claude-code-only
     }
 
     #[test]
-    fn bundle_write_sweeps_crash_leftovers_across_pids() {
-        // 崩溃残留兜底：其他 pid 的 staging/backup 残留（含 SKILL.md 的形态对扫描器可见）
-        // 由同 skill 下次写入的前缀清扫清除——pid 隔离的清扫在重启后永远够不到；
-        // 前缀按 skill 目录名隔离，其他 skill 的残留不受影响。
-        let (tmp, manager, repo_root) = bundle_test_manager("sweep");
-        let skills_root = repo_root.join(".gold-band").join("skills");
-        let foreign_staging = skills_root.join(".mstaging-demo-skill-4242");
-        let foreign_backup = skills_root.join(".mbackup-demo-skill-777");
-        let other_skill_staging = skills_root.join(".mstaging-other-skill-4242");
-        for dir in [&foreign_staging, &foreign_backup, &other_skill_staging] {
-            fs::create_dir_all(dir.as_std_path()).unwrap();
-            // 模拟「SKILL.md 已写完、swap 未完成」的崩溃形态。
-            fs::write(
-                dir.join("SKILL.md").as_std_path(),
-                "---\nname: stale\n---\nbody",
-            )
-            .unwrap();
+    fn bundle_write_does_not_claim_old_pid_named_user_skills() {
+        let (tmp, manager, repo) = bundle_test_manager("foreign");
+        let root = repo.join(".gold-band/skills");
+        for name in [".mbackup-demo-42", ".mstaging-demo-42"] {
+            tmp_skill_dir(root.as_std_path(), name);
         }
-
         manager
             .write_bundle_instance(
-                "demo-skill",
+                "demo",
                 SkillSource::Project,
-                "---\nname: demo-skill\ndescription: d\n---\n\nBody",
+                "---
+name: demo
+---
+body",
                 &[],
-                Some(repo_root.as_str()),
+                Some(repo.as_str()),
                 None,
-                None,
+                Some(&[]),
             )
             .unwrap();
-
-        assert!(!foreign_staging.exists());
-        assert!(!foreign_backup.exists());
-        assert!(other_skill_staging.exists());
-        // 清扫发生在写入前，正常落盘不受残留影响。
-        assert!(skills_root.join("demo-skill").join("SKILL.md").is_file());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn sweep_recovers_sole_backup_when_target_missing() {
-        // 崩溃点在「target→backup 之后、提交之前」：backup 是旧内容的**唯一副本**（target
-        // 已改名过去），清扫必须先恢复（改名回 target）而非删除——否则本次更新再失败，
-        // 旧内容永久丢失。
-        let tmp = tempfile::tempdir().unwrap();
-        let parent = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
-        let backup = parent.join(".mbackup-my-skill-4242");
-        fs::create_dir_all(backup.as_std_path()).unwrap();
-        fs::write(
-            backup.join("SKILL.md").as_std_path(),
-            "---\nname: my-skill\n---\nsole copy",
-        )
-        .unwrap();
-
-        remove_stale_bundle_staging(&parent, "my-skill");
-
-        assert!(!backup.exists(), "backup residue must be consumed");
+        assert!(root.join(".mbackup-demo-42/SKILL.md").exists());
+        assert!(root.join(".mstaging-demo-42/SKILL.md").exists());
         assert_eq!(
-            fs::read_to_string(parent.join("my-skill").join("SKILL.md").as_std_path()).unwrap(),
-            "---\nname: my-skill\n---\nsole copy",
-            "sole backup must be recovered into the target dir, not deleted"
+            scan_skills_dir(&root, SkillSource::Project, ".gold-band").len(),
+            3
         );
-    }
-
-    #[test]
-    fn sweep_matches_exact_skill_dir_name_only() {
-        // 名字精确匹配：清扫 my-skill 不得触碰 my-skill-v2 的残留——前缀匹配会把名字
-        // 相近 skill 的唯一备份一并误删；自己的 staging 残留照常删除。
-        let tmp = tempfile::tempdir().unwrap();
-        let parent = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
-        for name in [
-            ".mbackup-my-skill-v2-777",
-            ".mstaging-my-skill-v2-777",
-            ".mstaging-my-skill-555",
-        ] {
-            let dir = parent.join(name);
-            fs::create_dir_all(dir.as_std_path()).unwrap();
-            fs::write(dir.join("SKILL.md").as_std_path(), "x").unwrap();
-        }
-        // my-skill 自身目标在位（backup 只可能是已提交的陈旧残留 → 删除语义）。
-        fs::create_dir_all(parent.join("my-skill").as_std_path()).unwrap();
-        fs::write(
-            parent.join("my-skill").join("SKILL.md").as_std_path(),
-            "cur",
-        )
-        .unwrap();
-
-        remove_stale_bundle_staging(&parent, "my-skill");
-
-        assert!(
-            parent.join(".mbackup-my-skill-v2-777").is_dir(),
-            "similarly-named skill's backup must not be touched"
-        );
-        assert!(
-            parent.join(".mstaging-my-skill-v2-777").is_dir(),
-            "similarly-named skill's staging must not be touched"
-        );
-        assert!(
-            !parent.join(".mstaging-my-skill-555").exists(),
-            "own staging residue must still be swept"
-        );
-        // 自身目标不受清扫影响。
-        assert_eq!(
-            fs::read_to_string(parent.join("my-skill").join("SKILL.md").as_std_path()).unwrap(),
-            "cur"
-        );
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
