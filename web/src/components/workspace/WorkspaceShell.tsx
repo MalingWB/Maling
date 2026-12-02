@@ -34,8 +34,10 @@ import { BrowserNativeLifecycle, notifyBrowserLayoutFrame, resolveBrowserResourc
 import { revokeAttachmentPreviewUrls } from '@/lib/attachment-service';
 import { fileContentStore } from './files/file-content-store';
 import { fileExplorerStore } from './files/file-explorer-store';
+import { isWorkLocationUnavailable, worktreePathOfLocation } from '@/lib/workspace-root';
 import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { WorkspaceFileReferencePresentationProvider } from './workspace-file-reference-bridge';
+import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen';
 import {
   conversationPageHasDraftWorkspaceScope,
   reduceWorkspaceAutoCollapse,
@@ -102,6 +104,7 @@ interface WorkspaceShellProps {
   onRevealHandled?: (requestId: number) => void;
   conversationTaskUuid?: string | null;
   workLocation?: SessionWorkLocationVm | null;
+  repoRoot?: string | null;
   conversationWorkspaceStore: ConversationWorkspaceStore;
   children: React.ReactNode;
 }
@@ -165,6 +168,7 @@ const LazyDraftAttachmentWorkspacePanel = lazy(() => import('./files/DraftAttach
 const LazyConversationDirectoryWorkspacePanel = lazy(() => import('./ConversationDirectoryWorkspacePanel').then((module) => ({ default: module.ConversationDirectoryWorkspacePanel })));
 const LazySourceControlWorkspacePanel = lazy(() => import('./source-control/SourceControlWorkspacePanel').then((module) => ({ default: module.SourceControlWorkspacePanel })));
 const LazyBrowserWorkspacePanel = lazy(() => import('./browser/BrowserWorkspacePanel').then((module) => ({ default: module.BrowserWorkspacePanel })));
+const LazyTerminalPanel = lazy(() => import('../terminal/TerminalPanel').then((module) => ({ default: module.TerminalPanel })));
 const workspaceLayoutDiagnosticsEnabled = isWorkspaceLayoutDiagnosticsEnabled();
 
 function FileWorkspaceIntegration({
@@ -283,6 +287,13 @@ export function WorkspaceShell(props: WorkspaceShellProps) {
         runId: activeConversation.runId,
       });
     }
+    // FIX 16: the connections management page hosts the shared terminal panel
+    // in the right dock. With no scope at all, `openTerminalResource` bailed at
+    // its `!scopeKey` guard — the title bar terminal button rendered but never
+    // responded. A stable draft scope gives that page its own dock state.
+    if (props.active.kind === 'connections-terminal') {
+      return createDraftConversationWorkspaceScope('connections-terminal');
+    }
     return null;
   }, [
     activeConversation?.projectId,
@@ -301,6 +312,7 @@ export function WorkspaceShell(props: WorkspaceShellProps) {
         store={props.conversationWorkspaceStore}
       >
         <WorkspaceFileLinkProvider browserPreferences={props.browserPreferences}>
+          <TerminalAuthAutoOpen />
           <WorkspaceShellLayout {...props} />
         </WorkspaceFileLinkProvider>
       </RightWorkspaceProvider>
@@ -348,6 +360,8 @@ function WorkspaceShellLayout({
   workspaceRevealRequest,
   onRetryReveal,
   onRevealHandled,
+  workLocation,
+  repoRoot: repoRootProp,
   children,
 }: WorkspaceShellProps) {
   const { t } = useTranslation();
@@ -374,6 +388,47 @@ function WorkspaceShellLayout({
   const diagnosticContextRef = useRef<Record<string, unknown>>({});
   const handledOpenRevisionRef = useRef(workspace.openRevision);
   const handledWorkspaceScopeRef = useRef(workspace.scopeKey);
+  // Concrete project root for a local terminal: the session worktree path when
+  // the session works in one, else the global repo root (Q10/A1 fallback). The
+  // terminal tab is a self-contained dock resource that owns the shared session
+  // model.
+  const repoRoot = repoRootProp ?? null;
+  // 修复06：worktree 已释放/未解析时不可回退主仓库根目录——unavailable 状态
+  // 一直传递到终端创建入口，用户显式选目录之前不在主仓库自动创建 shell。
+  // C-11：判定复用 workspace-root 的 helper（此前与导出的 helper 重复内联）。
+  const activeWorkspaceUnavailable = isWorkLocationUnavailable(workLocation);
+  const activeWorkspacePath = worktreePathOfLocation(workLocation) ?? repoRoot;
+  const openTerminalResource = useCallback(() => {
+    const scopeKey = workspace.scopeKey;
+    if (!scopeKey) return;
+    void workspace.openResource({
+      kind: 'terminal',
+      key: 'terminal',
+      scopeKey,
+      title: t('terminal.panelTitle'),
+      attention: false,
+    });
+  }, [workspace, t]);
+
+  useEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
+    resource.kind === 'terminal'
+      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}><LazyTerminalPanel workspaceRoot={repoRoot} activeWorkspacePath={activeWorkspacePath} activeWorkspaceUnavailable={activeWorkspaceUnavailable} /></Suspense>
+      : null
+  )), [workspace.registerResourceRenderer, repoRoot, activeWorkspacePath, activeWorkspaceUnavailable]);
+
+  // Global Cmd/Ctrl+T opens the terminal dock tab (Q6), unless focus is in a
+  // text field where the browser/terminal owns the keystroke.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 't')) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      event.preventDefault();
+      void openTerminalResource();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openTerminalResource]);
   const [compactSheetOpen, setCompactSheetOpen] = useState(false);
   const [memoryWorkspace, setMemoryWorkspace] = useState<{ projectId: string; name: string } | null>(null);
   const openProjectMemory = useCallback((workspace: { projectId: string; name: string }) => {
@@ -791,6 +846,7 @@ function WorkspaceShellLayout({
         onOpenReleaseNotes={onOpenReleaseNotes}
         rightWorkspaceOpen={rightWorkspacePresented}
         onToggleRightWorkspace={rightWorkspaceAvailable ? toggleRightWorkspace : undefined}
+        onOpenTerminal={() => void openTerminalResource()}
       />
       <ResizablePanelGroup
         elementRef={panelGroupElementRef}
