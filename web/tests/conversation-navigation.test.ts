@@ -425,8 +425,8 @@ describe('conversation navigation presentation transaction', () => {
 describe('conversation sidebar navigation wiring', () => {
   it('invalidates the active run request before deleting its task from disk', () => {
     const source = readAppSource();
-    const deletion = source.match(/onConversationDeleteTask: [\s\S]*?onConversationPinTask: /)?.[0] ?? '';
-    const deleteRequest = deletion.indexOf('deleteConversationTask(projectId, taskId)');
+    const deletion = source.match(/async function deleteTask\(projectId: string, taskId: string, taskUuid: string\) \{[\s\S]*?\n  \}/)?.[0] ?? '';
+    const deleteRequest = deletion.indexOf('deleteConversationTask(projectId, taskId, taskUuid)');
     const requestInvalidation = deletion.indexOf('conversationNavigationRequestRef.current += 1;');
 
     expect(deleteRequest).toBeGreaterThanOrEqual(0);
@@ -531,7 +531,7 @@ describe('conversation sidebar navigation wiring', () => {
 
 describe('explicit unread suppression', () => {
   it('suppresses only the exact terminal event of the exact task', () => {
-    const suppressions = new Map([[conversationUnreadSuppressionKey('project-1', 'task-1'), 'event-1']]);
+    const suppressions = new Map([[conversationUnreadSuppressionKey('project-1', 'task-1'), { eventId: 'event-1' }]]);
 
     expect(isConversationUnreadSuppressed(suppressions, {
       projectId: 'project-1',

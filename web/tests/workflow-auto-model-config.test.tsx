@@ -1,13 +1,22 @@
-import React from 'react';
+/** @vitest-environment jsdom */
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
 import { optionalWorkerConfigOptions, workerAgentSelectionPatch, WorkflowEditor, WorkflowNodeInspector, workflowEditorSupportedAgents } from '@/components/WorkflowEditor';
 import { RunModeManagementPage } from '@/pages/RunModeManagementPage';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import type { AgentRegistryVm, WorkflowDsl, WorkflowModelBindings } from '@/types';
+import type { AgentRegistryVm, ConversationAutoConfigVm, WorkflowDsl, WorkflowModelBindings } from '@/types';
 import { readyWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
+
+import { getAutoTemplates } from '@/api';
+import { pickRunModeTemplate } from './helpers/run-mode-editor';
+
+vi.mock('@/api', async original => ({ ...await original<typeof import('@/api')>(),
+  getAutoTemplates: vi.fn(), getProfiles: async () => ({ profiles: [] }),
+}));
 
 const agentRegistry = {
   agents: [{
@@ -28,6 +37,23 @@ const agentRegistry = {
 
 function renderWithTooltip(element: React.ReactElement) {
   return renderToStaticMarkup(React.createElement(TooltipProvider, null, element));
+}
+
+async function renderSavedAutoTemplate(config: ConversationAutoConfigVm) {
+  const template = { id: 'auto-model', name: 'Model preset', config, createdAt: '', updatedAt: '' };
+  vi.mocked(getAutoTemplates).mockResolvedValue({ version: '0.1', templates: [template] });
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<TooltipProvider><RunModeManagementPage initialTab="auto"
+      agentRegistry={agentRegistry} workflowTemplates={null} /></TooltipProvider>));
+    await pickRunModeTemplate(host, 'auto', template.name);
+    return host.innerHTML;
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
 }
 
 function renderWorkflowNodeInspector(
@@ -146,26 +172,13 @@ describe('workflow and AUTO model configuration', () => {
     expect(i18n.getResource('en', 'translation', 'workflowEditor.syncDialogDescription')).toContain('current workflow only');
   });
 
-  it('replays an AUTO fixed-agent model and thought level through the same selector', () => {
-    const html = renderWithTooltip(React.createElement(RunModeManagementPage, {
-      projectId: 'project-a',
-      workspaceName: 'Project A',
-      workspaces: [{ projectId: 'project-a', name: 'Project A', workspacePath: 'D:/project-a' }],
-      runMode: {
-        mode: 'auto',
-        autoConfig: {
-          agentStrategy: 'fixed',
-          agentType: 'claude-acp',
-          modelId: 'sonnet',
-          configOptions: { reasoning_effort: 'high' },
-        },
-      },
-      agentRegistry,
-      workflowTemplates: { version: '1', templates: [] },
-      onProjectChange: () => undefined,
-      onSave: () => undefined,
-      onBack: () => undefined,
-    }));
+  it('replays an AUTO fixed-agent model and thought level through the same selector', async () => {
+    const html = await renderSavedAutoTemplate({
+      agentStrategy: 'fixed',
+      agentType: 'claude-acp',
+      modelId: 'sonnet',
+      configOptions: { reasoning_effort: 'high' },
+    });
 
     expect(html).toContain('Sonnet · High');
     expect(html).toContain('data-slot="dropdown-menu-trigger"');
@@ -225,37 +238,24 @@ describe('workflow and AUTO model configuration', () => {
     expect(html.match(/Accept Edits/g)?.length).toBe(2);
   });
 
-  it('replays every dynamic AUTO model role with its own thought-level override', () => {
-    const html = renderWithTooltip(React.createElement(RunModeManagementPage, {
-      projectId: 'project-a',
-      workspaceName: 'Project A',
-      workspaces: [{ projectId: 'project-a', name: 'Project A', workspacePath: 'D:/project-a' }],
-      runMode: {
-        mode: 'auto',
-        autoConfig: {
-          agentStrategy: 'dynamic',
-          agentType: 'claude-acp',
-          bootstrapAgentType: 'claude-acp',
-          bootstrapModelId: 'sonnet',
-          permissionMode: 'acceptEdits',
-          bootstrapConfigOptions: { reasoning_effort: 'high' },
-          acceptanceModelId: 'sonnet',
-          acceptanceConfigOptions: { reasoning_effort: 'high' },
-          availableAgents: [{
-            provider: 'claude-acp',
-            model: 'sonnet',
-            permissionMode: 'acceptEdits',
-            configOptions: { reasoning_effort: 'high' },
-          }],
-          routingPrompt: '',
-        },
-      },
-      agentRegistry,
-      workflowTemplates: { version: '1', templates: [] },
-      onProjectChange: () => undefined,
-      onSave: () => undefined,
-      onBack: () => undefined,
-    }));
+  it('replays every dynamic AUTO model role with its own thought-level override', async () => {
+    const html = await renderSavedAutoTemplate({
+      agentStrategy: 'dynamic',
+      agentType: 'claude-acp',
+      bootstrapAgentType: 'claude-acp',
+      bootstrapModelId: 'sonnet',
+      permissionMode: 'acceptEdits',
+      bootstrapConfigOptions: { reasoning_effort: 'high' },
+      acceptanceModelId: 'sonnet',
+      acceptanceConfigOptions: { reasoning_effort: 'high' },
+      availableAgents: [{
+        provider: 'claude-acp',
+        model: 'sonnet',
+        permissionMode: 'acceptEdits',
+        configOptions: { reasoning_effort: 'high' },
+      }],
+      routingPrompt: '',
+    });
 
     expect(html.match(/Sonnet · High/g)?.length).toBe(3);
     expect(html.match(/Accept Edits/g)?.length).toBe(2);

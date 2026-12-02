@@ -211,12 +211,14 @@ export function conversationUnreadSuppressionKey(projectId: string, taskId: stri
   return `${projectId}:${taskId}`;
 }
 
+export type ConversationUnreadSuppression = Pick<ConversationTaskRowVm, 'taskUuid'> & { eventId: string };
+
 export function isConversationUnreadSuppressed(
-  suppressions: ReadonlyMap<string, string>,
-  target: Pick<ConversationTaskRowVm, 'projectId' | 'taskId'> & { eventId: string },
+  suppressions: ReadonlyMap<string, ConversationUnreadSuppression>,
+  target: Pick<ConversationTaskRowVm, 'projectId' | 'taskId'> & ConversationUnreadSuppression,
 ) {
-  return suppressions.get(conversationUnreadSuppressionKey(target.projectId, target.taskId))
-    === target.eventId;
+  const suppression = suppressions.get(conversationUnreadSuppressionKey(target.projectId, target.taskId));
+  return suppression?.eventId === target.eventId && (suppression.taskUuid ?? null) === (target.taskUuid ?? null);
 }
 
 export function conversationTerminalResultAcknowledgementTarget(
@@ -230,12 +232,14 @@ export function conversationTerminalResultAcknowledgementTarget(
     || !sameConversationRunEntity(page, loadedRun)) {
     return null;
   }
-  const unread = findConversationTask(sidebar, page.projectId, page.taskId)?.unreadTerminalResult;
+  const row = findConversationTask(sidebar, page.projectId, page.taskId, loadedRun.taskUuid);
+  const unread = row?.unreadTerminalResult;
   if (!unread || unread.runId !== page.runId) return null;
   if (!visibility.foreground || (unread.eventId.startsWith('background:') && !visibility.atBottom)) return null;
   return {
     projectId: page.projectId,
     taskId: page.taskId,
+    taskUuid: row.taskUuid,
     runId: page.runId,
     eventId: unread.eventId,
   };

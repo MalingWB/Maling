@@ -173,6 +173,7 @@ describe('Direct unread terminal result', () => {
     })).toEqual({
       projectId: 'project-001',
       taskId: 'task-001',
+      taskUuid: 'task-uuid-001',
       runId: 'run-001',
       eventId: 'event-001',
     });

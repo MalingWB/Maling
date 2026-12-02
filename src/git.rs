@@ -434,13 +434,16 @@ pub struct GitCommandRunner;
 
 impl GitCommandRunner {
     pub fn run(&self, cwd: &Utf8Path, args: &[&str]) -> Result<GitCommandOutput> {
+        self.run_raw(cwd, args).map(GitCommandOutput::from)
+    }
+
+    fn run_raw(&self, cwd: &Utf8Path, args: &[&str]) -> Result<Output> {
         diagnostics::command_output(args, || {
             let mut command =
                 git_background_command().ok_or_else(|| anyhow!("Git executable was not found"))?;
             command.arg("-C").arg(cwd.as_str()).args(args);
             Ok(command)
         })
-        .map(GitCommandOutput::from)
         .with_context(|| format!("failed to execute Git in `{cwd}`"))
     }
 
@@ -455,7 +458,98 @@ pub struct GitRepositoryService {
     runner: GitCommandRunner,
 }
 
+pub(crate) struct GitCheckoutHead {
+    pub commit: String,
+    pub reference: String,
+}
+
+impl GitCheckoutHead {
+    pub(crate) fn is_ref_identity(reference: &str) -> bool {
+        reference == "HEAD"
+            || reference
+                .strip_prefix("refs/")
+                .is_some_and(|name| !name.is_empty())
+    }
+}
+
 impl GitRepositoryService {
+    /// HEAD's commit and its fully qualified symbolic ref, or the literal HEAD
+    /// for a detached checkout. Do not trim or lossily decode ref identities.
+    pub(crate) fn checkout_head(&self, cwd: &Utf8Path) -> Result<GitCheckoutHead> {
+        let output = self
+            .runner
+            .run_raw(cwd, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?;
+        ensure!(
+            output.status.success(),
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut lines = std::str::from_utf8(&output.stdout)?.lines();
+        let commit = lines.next().context("Git returned no HEAD commit")?;
+        let reference = lines.next().context("Git returned no HEAD ref identity")?;
+        ensure!(
+            GitCheckoutHead::is_ref_identity(reference) && lines.next().is_none(),
+            "invalid Git HEAD ref identity"
+        );
+        Ok(GitCheckoutHead {
+            commit: commit.into(),
+            reference: reference.into(),
+        })
+    }
+
+    /// Probe the installed binary, including vendor backports. Short help needs no
+    /// revisions, never computes a tree, and --no-pager prevents external pagers.
+    pub(crate) fn require_parallel_merge(&self, cwd: &Utf8Path) -> Result<()> {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let probe = || -> Result<()> {
+            const HELP_LIMIT: u64 = 16 * 1024;
+            let mut command = git_background_command().context("Git executable was not found")?;
+            let (reader, writer) = std::io::pipe()?;
+            command
+                .current_dir(cwd)
+                .args(["--no-pager", "merge-tree", "-h"])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(writer.try_clone()?)
+                .stderr(writer);
+            let mut child = crate::process::ManagedProcessGroup::spawn(&mut command)?;
+            drop(command);
+            let reader = std::thread::spawn(move || {
+                let mut help = Vec::new();
+                reader
+                    .take(HELP_LIMIT + 1)
+                    .read_to_end(&mut help)
+                    .map(|_| help)
+            });
+            let status = child.wait_timeout(std::time::Duration::from_secs(3));
+            drop(child); // Kill on timeout/error, close all writers before joining the reader.
+            let help = reader
+                .join()
+                .map_err(|_| anyhow!("Git help reader failed"))??;
+            let status = status?.context("Git short help timed out")?;
+            ensure!(
+                matches!(status.code(), Some(0 | 129))
+                    && help.len() as u64 <= HELP_LIMIT
+                    && help.split(|b| *b == b'\n').any(|line| line
+                        .split(|b| b.is_ascii_whitespace())
+                        .find(|word| !word.is_empty())
+                        == Some(b"--write-tree")),
+                "Git short help did not advertise merge-tree --write-tree"
+            );
+            Ok(())
+        };
+        probe().map_err(|error| {
+            runtime_error(manual_runtime_error_info(
+                RuntimeErrorDomain::Workspace,
+                "parallel.merge-unavailable",
+                format!("{error:#}"),
+                serde_json::json!({"workspace":cwd,"capability":"merge-tree --write-tree"}),
+            ))
+        })
+    }
+
     pub fn initialize(&self, cwd: &Utf8Path) -> Result<GitCapability> {
         if let Err(capability) = supported_git_version() {
             return Ok(capability);
@@ -595,10 +689,12 @@ impl GitRepositoryService {
     }
 
     pub fn is_clean(&self, cwd: &Utf8Path) -> Result<bool> {
+        // Do not refresh/write the user's index for a read-only precondition.
         // A boolean consumer does not need every path in an untracked directory.
         let output = self.runner.run(
             cwd,
             &[
+                "--no-optional-locks",
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=normal",
@@ -740,6 +836,108 @@ impl GitWorkspaceManager {
             "Git worktree validation completed"
         );
         validation_result
+    }
+
+    /// Compose in declaration order without changing a checkout. A conflict (or
+    /// Git without merge-tree --write-tree support) leaves the target untouched.
+    pub(crate) fn compose_branch_checkpoints(
+        &self,
+        cwd: &Utf8Path,
+        base: &str,
+        commits: &[String],
+    ) -> Result<String> {
+        let identity = GitSourceControlService::default().repository_identity(cwd)?;
+        GitCoordinationService.with_runtime_write(&identity.common_dir, None, "parallel-compose", || {
+            let mut result = base.to_string();
+            for commit in commits {
+                ensure!(self.runner.run(cwd, &["merge-base", "--is-ancestor", base, commit])?.success, "parallel.branch-fork-mismatch");
+                if commit == base || commit == &result { continue; }
+                if result == base { result = commit.clone(); continue; }
+                let tree = self.runner.run(cwd, &["merge-tree", "--write-tree", &result, commit])?;
+                if !tree.success {
+                    return Err(runtime_error(manual_runtime_error_info(RuntimeErrorDomain::Workspace,
+                        if tree.exit_code == Some(1) { "parallel.merge-conflict" } else { "parallel.merge-unavailable" },
+                        details(&tree), serde_json::json!({"left":result,"right":commit,"exitCode":tree.exit_code,"workspace":cwd}))));
+                }
+                let merged = self.runner.run(cwd, &["-c", &format!("user.name={CHECKPOINT_AUTHOR_NAME}"), "-c", &format!("user.email={CHECKPOINT_AUTHOR_EMAIL}"), "commit-tree", tree.stdout.trim(), "-p", &result, "-p", commit, "-m", "Gold Band parallel group integration"])?;
+                ensure!(merged.success, "parallel.commit-failed: {}", details(&merged));
+                result = merged.stdout;
+            }
+            Ok(result)
+        })
+    }
+
+    pub(crate) fn integrate_checkpoint(
+        &self,
+        cwd: &Utf8Path,
+        expected_ref: Option<&str>,
+        base: &str,
+        target: &str,
+    ) -> Result<()> {
+        let identity = GitSourceControlService::default().repository_identity(cwd)?;
+        GitCoordinationService.with_runtime_write(
+            &identity.common_dir,
+            Some(&identity.workspace_path),
+            "parallel-integrate",
+            || {
+                let checkout = self.repository.checkout_head(cwd)?;
+                let changed = || {
+                    runtime_error(manual_runtime_error_info(
+                        RuntimeErrorDomain::Workspace,
+                        "parallel.target-changed",
+                        "parallel integration target changed",
+                        serde_json::json!({
+                            "workspace":cwd, "fork":base, "head":checkout.commit, "target":target,
+                            "expectedRef":expected_ref, "actualRef":checkout.reference
+                        }),
+                    ))
+                };
+                // Refuse even on replay: another branch can contain the exact same commit.
+                if expected_ref != Some(checkout.reference.as_str()) {
+                    return Err(changed());
+                }
+                let head = &checkout.commit;
+                // Empty results have no delivery commit: validate the live checkout even
+                // when recovering an already composed target. Never modify it to make it fit.
+                if target == base {
+                    if head != base
+                        || !self.repository.is_clean(cwd)?
+                        || self.in_progress_operation(cwd)?.is_some()
+                    {
+                        return Err(changed());
+                    }
+                    return Ok(());
+                }
+                // A nonempty target in this ref's history proves delivery. Later local
+                // edits or operations must not block acknowledgement or be overwritten.
+                if head == target {
+                    return Ok(());
+                }
+                if self
+                    .runner
+                    .run(cwd, &["merge-base", "--is-ancestor", target, head])?
+                    .success
+                {
+                    return Ok(());
+                }
+                if head != base || !self.repository.is_clean(cwd)? {
+                    return Err(changed());
+                }
+                self.ensure_no_in_progress_operation(cwd)?;
+                // Ignored files are not dirty, but Git normally overwrites them when
+                // the incoming tree tracks the same path. Let Git reject just collisions.
+                let update = self.runner.run(cwd, &["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target])?;
+                if !update.success {
+                    return Err(runtime_error(manual_runtime_error_info(
+                        RuntimeErrorDomain::Workspace,
+                        "parallel.integration-blocked",
+                        details(&update),
+                        serde_json::json!({"workspace":cwd,"target":target,"exitCode":update.exit_code}),
+                    )));
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn checkpoint(
@@ -1096,6 +1294,31 @@ impl GitWorkspaceManager {
     }
 
     fn ensure_no_in_progress_operation(&self, workspace: &Utf8Path) -> Result<()> {
+        if let Some(marker) = self.in_progress_operation(workspace)? {
+            bail!("workspace has an in-progress Git operation: {marker}");
+        }
+        Ok(())
+    }
+
+    fn in_progress_operation(&self, workspace: &Utf8Path) -> Result<Option<&'static str>> {
+        // These markers are per-worktree, not in the shared common directory.
+        let git_dir = self
+            .runner
+            .run_raw(workspace, &["rev-parse", "--absolute-git-dir"])?;
+        ensure!(
+            git_dir.status.success(),
+            "could not resolve Git metadata directory"
+        );
+        let git_dir = std::str::from_utf8(&git_dir.stdout)?
+            .strip_suffix('\n')
+            .context("missing Git path terminator")?;
+        #[cfg(windows)]
+        let git_dir = git_dir.strip_suffix('\r').unwrap_or(git_dir);
+        let git_dir = Utf8Path::new(git_dir);
+        ensure!(
+            git_dir.is_absolute(),
+            "expected an absolute Git metadata directory"
+        );
         for marker in [
             "MERGE_HEAD",
             "REBASE_HEAD",
@@ -1103,20 +1326,14 @@ impl GitWorkspaceManager {
             "rebase-apply",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
+            "sequencer",
+            "BISECT_START",
         ] {
-            let marker_path = self
-                .runner
-                .capture(
-                    workspace,
-                    &["rev-parse", "--path-format=absolute", "--git-path", marker],
-                )
-                .map(Utf8PathBuf::from);
-            ensure!(
-                !marker_path.as_ref().is_some_and(|path| path.exists()),
-                "workspace has an in-progress Git operation: {marker}"
-            );
+            if git_dir.join(marker).as_std_path().try_exists()? {
+                return Ok(Some(marker));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1323,6 +1540,30 @@ mod tests {
                 .downcast_ref::<GitPreflightError>()
                 .map(|error| error.code),
             Some("run.git-head-required")
+        );
+    }
+
+    #[test]
+    fn nonempty_checkpoint_replay_accepts_target_and_its_descendant() {
+        let (_dir, root) = initialized_repository();
+        let manager = GitWorkspaceManager::default();
+        let base = manager.repository.checkout_head(&root).unwrap();
+        std::fs::write(root.join("result.txt"), "branch work").unwrap();
+        let target = manager.checkpoint(&root, "child", None).unwrap().unwrap();
+        let replay = || {
+            manager
+                .integrate_checkpoint(&root, Some(&base.reference), &base.commit, &target)
+                .unwrap();
+        };
+        std::fs::write(root.join("later.txt"), "later work").unwrap();
+        replay();
+        let later = manager.checkpoint(&root, "main", None).unwrap().unwrap();
+        std::fs::write(root.join("later.txt"), "uncommitted after delivery").unwrap();
+        replay();
+        assert_eq!(manager.repository.head(&root).unwrap(), later);
+        assert_eq!(
+            std::fs::read_to_string(root.join("later.txt")).unwrap(),
+            "uncommitted after delivery"
         );
     }
 
