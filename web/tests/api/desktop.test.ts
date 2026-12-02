@@ -77,6 +77,13 @@ describe('desktopApi', () => {
     expect(openerMocks.openUrl).toHaveBeenCalledWith('https://github.com/diodeme/Gold-Band/stargazers');
   });
 
+  it('reads global Skills without invoking the aggregate or project scan', async () => {
+    const snapshot: Awaited<ReturnType<typeof desktopApi.listGlobalSkills>> = [];
+    vi.mocked(invokeCommand).mockResolvedValueOnce(snapshot);
+    expect(await desktopApi.listGlobalSkills()).toBe(snapshot);
+    expect(invokeCommand).toHaveBeenCalledExactlyOnceWith('list_global_skills');
+  });
+
   it('forwards deleteProfile directly to the Tauri command path', async () => {
     await desktopApi.deleteProfile('pf-missing', true);
 

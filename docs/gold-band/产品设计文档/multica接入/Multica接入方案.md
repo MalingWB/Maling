@@ -18,6 +18,21 @@
 
 ---
 
+### Runtime 页签管理码灵 Skill（2026-12-02，协议 r2）
+
+Multica 的 Runtime 页签管理**本机码灵自有全局 Skill 库**，不是 workspace 副本。一个 runtime 发起的安装、覆盖或卸载对共用该本机库的 runtime 可见；不会修改 Multica workspace、共享市场、项目 Skill 或 Agent 自有目录。网页操作复用角色/工作流的 runtime-assets 工单。只有显式请求 `asset_type="skill"` 才返回 Skill，`all` 仍是角色与工作流。
+
+| 用户操作 | 本地定位与效果 |
+| --- | --- |
+| 浏览 / 查看 | 列表只含摘要，不为 `file_count` 扫附件。按列表 `key` 查看时才读取指定目录的完整 `SKILL.md` 和附件。 |
+| 市场推装 | 取工单外层 `slug` 作为目录名；新建仅写自有库，不自动分发给其他 Agent。 |
+| 网页编辑 / workspace Skill 直推 | 取 `payload.asset_key` 定位。`name` 是展示名，修改 frontmatter 不改目录。默认 `skip` 保持同 key 目录不变；`overwrite` 整包替换，失败保留旧目录，成功保留已有 Agent 同步选择。 |
+| 卸载 | 只删除指定条目及指向它的受管链接。目标缺失也成功；目录链接只删链接本身，不递归删除链接目标。 |
+
+例如目录 `pr-review` 的展示名可以是 `PR Review`；网页编辑后仍保存到 `pr-review`。Runtime bundle 支持文本和二进制附件；单文件最多 4 MiB，整包最多 8 MiB、256 个文件（含根 `SKILL.md`，按原始字节计）。超限整项失败，不静默丢附件。
+
+**原有通道并存**：码灵「从远程同步」仍按用户选择从 Multica workspace 拉取；`local-skills` 继续服务从本机导入 workspace；任务注入不读写本次工单。三者不因新增能力而改协议、限额或分发策略，也不新增常驻轮询或安装台账。
+
 ## 1. Multica 基本原理（针对本次接入）
 
 ### 1.1 三段式架构

@@ -765,6 +765,16 @@ impl DesktopState {
             .collect())
     }
 
+    pub fn configured_agents(&self) -> Result<BTreeMap<ManagedAgentId, ManagedAgentConfig>> {
+        Ok(self
+            .context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
+            .config
+            .agents
+            .clone())
+    }
+
     pub fn context(&self) -> Result<DesktopContext> {
         Ok(self
             .context

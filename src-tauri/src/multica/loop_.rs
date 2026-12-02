@@ -582,6 +582,9 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
         return;
     }
     let shared = app.try_state::<SharedMulticaState>();
+    // The server may claim before we receive the ack. Anchor the lease conservatively
+    // before sending, so a slow ack never extends the running window.
+    let asset_lease = runtime_assets::RuntimeAssetLease::from_heartbeat();
     match client.heartbeat(runtime_id).await {
         Ok(ack) => {
             // story dev/test 拆分（R8 方案 1）：ack 回传就绪变化 diff，非空即表示某 test
@@ -605,6 +608,7 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
                 workspace_id,
                 runtime_id,
                 ack.pending_runtime_assets.as_ref(),
+                asset_lease,
                 session,
             );
             dispatch_pending_skill_work(app, client, workspace_id, runtime_id, ack)
@@ -924,6 +928,7 @@ fn dispatch_pending_runtime_assets<R: Runtime>(
     workspace_id: &str,
     runtime_id: &str,
     pending: Option<&PendingRuntimeAssetsRef>,
+    lease: runtime_assets::RuntimeAssetLease,
     session: u64,
 ) {
     if let Some(pending) = pending {
@@ -933,6 +938,8 @@ fn dispatch_pending_runtime_assets<R: Runtime>(
             workspace_id.to_string(),
             runtime_id.to_string(),
             pending.id.clone(),
+            pending.action.clone(),
+            lease,
             session,
         ));
     }

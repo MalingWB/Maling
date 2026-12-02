@@ -12817,9 +12817,12 @@ pub async fn list_skills(state: State<'_, DesktopState>) -> CommandResult<SkillL
 
 #[tauri::command]
 pub async fn list_global_skills(state: State<'_, DesktopState>) -> CommandResult<Vec<SkillMetaVm>> {
-    let context = state.context().map_err(command_error)?;
+    let agents = state.configured_agents().map_err(command_error)?;
     spawn_blocking_command(move || {
-        let skills = gold_band::skill::SkillManager::list_global(&context.config.agents);
+        let skills = gold_band::skill::SkillManager::list_global(
+            &gold_band::storage::GoldBandPaths::global_skills_dir(),
+            &agents,
+        );
         Ok(skills.iter().map(skill_meta_vm).collect())
     })
     .await
