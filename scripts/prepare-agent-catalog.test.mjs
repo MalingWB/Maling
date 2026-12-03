@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -409,7 +409,6 @@ test('retries a transient registry request before publishing the catalog', async
         if (url.endsWith('/registry.json')) return registry;
         return { version: decodeURIComponent(url.split('/').pop()) };
       },
-      fetchIcon: async (url) => `<svg xmlns="https://www.w3.org/2000/svg">${url}</svg>`,
     });
 
     assert.equal(catalog.agents.length, BUILTIN_AGENT_IDS.length);
@@ -454,6 +453,12 @@ async function createGenerationRoot(policy = officialPolicy()) {
   await mkdir(join(root, 'configs'), { recursive: true });
   await writeFile(join(root, 'configs', 'agent-catalog-policy.json'), JSON.stringify(policy));
   await writeFile(join(root, 'resources', 'acp-registry-local.json'), '{"agents":[]}');
+  const iconDir = join(root, 'web', 'public', 'agent-icons');
+  await mkdir(iconDir, { recursive: true });
+  const { agents } = buildAgentCatalog(registryFixture(), undefined, policy);
+  for (const { iconKey } of agents) {
+    await writeFile(join(iconDir, `${iconKey}.svg`), `<svg xmlns="http://www.w3.org/2000/svg"><title>${iconKey}</title></svg>`);
+  }
   return root;
 }
 
@@ -464,7 +469,6 @@ function generationFetchers(registry = registryFixture()) {
       const version = decodeURIComponent(url.split('/').pop());
       return { version };
     },
-    fetchIcon: async (url) => `<svg xmlns="https://www.w3.org/2000/svg">${registry.version} ${url}</svg>`,
   };
 }
 
@@ -494,72 +498,20 @@ async function initializeGenerationRoot(policy = officialPolicy()) {
   return root;
 }
 
-test('icon download failures reuse the matching local icon and refresh the remaining catalog', async (t) => {
+test('online and offline refresh publish the same versioned Agent artwork', async () => {
   const root = await initializeGenerationRoot();
-  const warnings = t.mock.method(console, 'warn', () => {});
-  const attempts = new Map();
-  const registry = registryFixture('0.75.1');
-  const fetchers = generationFetchers(registry);
-  const failedUrl = 'https://icons.example/zcode-acp.svg';
   try {
-    const before = await officialState(root);
-    const catalog = await generateAgentCatalog({
-      repoRoot: root,
-      ...fetchers,
-      retrySleep: async () => {},
-      fetchIcon: async (url) => {
-        attempts.set(url, (attempts.get(url) ?? 0) + 1);
-        if (url === failedUrl) throw new DOMException('icon request timed out', 'TimeoutError');
-        return fetchers.fetchIcon(url);
-      },
-    });
-    const after = await officialState(root);
-    assert.equal(catalog.agents.length, BUILTIN_AGENT_IDS.length);
-    assert.equal(attempts.get(failedUrl), 3);
-    assert.equal(attempts.size, BUILTIN_AGENT_IDS.length);
-    assert.notEqual(after.snapshot, before.snapshot);
-    for (const [name, content] of after.icons) {
-      if (name === 'zcode-acp.svg') {
-        assert.equal(content, before.icons.find(([previousName]) => previousName === name)[1]);
-      } else {
-        assert.match(content, /0\.75\.1/);
-      }
-    }
-    assert.equal(warnings.mock.callCount(), 1);
-    assert.match(warnings.mock.calls[0].arguments[0], /zcode-acp.*local icon.*timed out/i);
-    assert.match(warnings.mock.calls[0].arguments[0], /web\/public\/agent-icons\/zcode-acp\.svg/);
+    const local = (await officialState(root)).icons;
+    await generateAgentCatalog({ repoRoot: root, ...generationFetchers(registryFixture('0.75.1')) });
+    assert.deepEqual((await officialState(root)).icons, local);
+    await generateAgentCatalog({ repoRoot: root, offline: true });
+    assert.deepEqual((await officialState(root)).icons, local);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test('all icon download failures preserve local icons while publishing refreshed metadata', async (t) => {
-  const root = await initializeGenerationRoot();
-  const warnings = t.mock.method(console, 'warn', () => {});
-  let attempts = 0;
-  try {
-    const before = await officialState(root);
-    await generateAgentCatalog({
-      repoRoot: root,
-      ...generationFetchers(registryFixture('0.75.1')),
-      retrySleep: async () => {},
-      fetchIcon: async () => {
-        attempts += 1;
-        throw new TypeError('icon download unavailable');
-      },
-    });
-    const after = await officialState(root);
-    assert.deepEqual(after.icons, before.icons);
-    assert.notEqual(after.snapshot, before.snapshot);
-    assert.notEqual(after.catalog, before.catalog);
-    assert.equal(attempts, BUILTIN_AGENT_IDS.length * 3);
-    assert.equal(warnings.mock.callCount(), BUILTIN_AGENT_IDS.length);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test('unavailable local icons after download failure leave published outputs unchanged', async (t) => {
+test('missing or invalid bundled artwork leaves published outputs unchanged', async (t) => {
   for (const localState of ['missing', 'invalid']) {
     await t.test(localState, async () => {
       const root = await initializeGenerationRoot();
@@ -570,23 +522,12 @@ test('unavailable local icons after download failure leave published outputs unc
         else await writeFile(iconPath, '<html>invalid local icon</html>');
         const before = await officialState(root);
         await assert.rejects(
-          () => generateAgentCatalog({
-            repoRoot: root,
-            ...fetchers,
-            retrySleep: async () => {},
-            fetchIcon: async (url) => {
-              if (url.endsWith('/zcode-acp.svg')) throw new TypeError('icon download unavailable');
-              return fetchers.fetchIcon(url);
-            },
-          }),
+          () => generateAgentCatalog({ repoRoot: root, ...fetchers }),
           (error) => {
             assert.equal(error.code, 'AGENT_CATALOG_ICON_UNAVAILABLE');
             assert.equal(error.agentId, 'zcode-acp');
             assert.equal(error.iconPath, iconPath);
-            assert.ok(error.cause instanceof AgentCatalogFetchError);
-            assert.equal(error.cause.attempts, 3);
-            assert.match(error.message, /icon download unavailable/);
-            assert.match(error.localError.message, localState === 'missing' ? /ENOENT/ : /not SVG/);
+            assert.match(error.cause.message, localState === 'missing' ? /ENOENT/ : /standalone SVG/);
             return true;
           },
         );
@@ -608,7 +549,7 @@ test('catalog publication removes only icons managed by the previous catalog', a
     const claude = previousCatalog.agents.find((agent) => agent.id === 'claude-acp');
     claude.iconKey = 'claude-legacy';
     await writeFile(catalogPath, `${JSON.stringify(previousCatalog, null, 2)}\n`);
-    await rename(join(root, 'web', 'public', 'agent-icons', 'claude.svg'), join(root, 'web', 'public', 'agent-icons', 'claude-legacy.svg'));
+    await copyFile(join(root, 'web', 'public', 'agent-icons', 'claude.svg'), join(root, 'web', 'public', 'agent-icons', 'claude-legacy.svg'));
     await generateAgentCatalog({ repoRoot: root, ...generationFetchers() });
     assert.equal((await readdir(join(root, 'web', 'public', 'agent-icons'))).includes('stale.svg'), true);
     assert.equal((await readdir(join(root, 'web', 'public', 'agent-icons'))).includes('claude-legacy.svg'), false);
@@ -622,7 +563,6 @@ test('ordinary catalog generation failures leave official outputs byte-for-byte 
   const scenarios = [
     ['registry-fetch', { fetchJson: async () => { throw new Error('offline'); } }],
     ['npm-pin-validation', { hooks: { beforeNpmPinValidation: () => { throw new Error('pin unavailable'); } } }],
-    ['icon-html-response', { fetchIcon: async () => '<!DOCTYPE html><svg xmlns="https://www.w3.org/2000/svg"></svg>' }],
     ['icon-validation', { hooks: { beforeIconValidation: () => { throw new Error('invalid icon'); } } }],
     ['catalog-validation', { hooks: { beforeCatalogValidation: () => { throw new Error('invalid catalog'); } } }],
     ['official-replace', { hooks: { beforeReplace: () => { throw new Error('replace failed'); } } }],
@@ -656,7 +596,7 @@ async function initializePublicationRoot() {
   catalog.agents.find((agent) => agent.id === 'claude-acp').iconKey = 'claude-legacy';
   await writeFile(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
   const icons = join(root, 'web', 'public', 'agent-icons');
-  await rename(join(icons, 'claude.svg'), join(icons, 'claude-legacy.svg'));
+  await copyFile(join(icons, 'claude.svg'), join(icons, 'claude-legacy.svg'));
   await writeFile(join(icons, 'unmanaged.svg'), '<svg>unmanaged</svg>');
   return root;
 }
@@ -735,7 +675,7 @@ test('a fully replaced publication confirms the complete new set without requiri
     assert.equal(JSON.parse(afterCrash.snapshot).version, '0.74.0');
     assert.equal(afterCrash.icons.some(([name]) => name === 'claude-legacy.svg'), false);
     for (const [name, content] of afterCrash.icons) {
-      assert.ok(name === 'unmanaged.svg' || content.includes('0.74.0'), name);
+      assert.equal(content, before.icons.find(([previousName]) => previousName === name)[1], name);
     }
     const journal = JSON.parse(await readFile(join(root, PUBLICATION_JOURNAL), 'utf8'));
     for (const record of journal.records) {
@@ -749,7 +689,7 @@ test('a fully replaced publication confirms the complete new set without requiri
   }
 });
 
-test('interrupted first publication restores absent files', async () => {
+test('interrupted first publication restores absent metadata files', async () => {
   const root = await createGenerationRoot();
   try {
     const before = await officialState(root);
@@ -759,7 +699,7 @@ test('interrupted first publication restores absent files', async () => {
       ...generationFetchers(),
       hooks: {
         afterReplace: () => {
-          if (++replacements === 3) throw new SimulatedPublicationCrash();
+          if (++replacements === 1) throw new SimulatedPublicationCrash();
         },
       },
     }), SimulatedPublicationCrash);
@@ -807,7 +747,7 @@ test('invalid recovery sources preserve the journal, backups and official files'
   }
 });
 
-test('missing validation evidence aborts generation before downloads or publication', async (t) => {
+test('missing validation evidence aborts generation before artwork validation or publication', async (t) => {
   for (const scenario of ['missing-official-version', 'missing-local-version', 'invalid-local-version']) {
     await t.test(scenario, async () => {
       const root = await initializeGenerationRoot();
@@ -832,13 +772,13 @@ test('missing validation evidence aborts generation before downloads or publicat
           await writeFile(join(root, 'resources', 'acp-registry-local.json'), JSON.stringify(local));
         }
         await writeFile(join(root, 'configs', 'agent-catalog-policy.json'), JSON.stringify(policy));
-        let downloads = 0;
+        let validatedIcons = 0;
         await assert.rejects(() => generateAgentCatalog({
           repoRoot: root,
           ...generationFetchers(registry),
-          fetchIcon: async () => { downloads += 1; return '<svg>unused</svg>'; },
+          hooks: { beforeIconValidation: () => { validatedIcons += 1; } },
         }), /validated version/i);
-        assert.equal(downloads, 0);
+        assert.equal(validatedIcons, 0);
         assert.deepEqual(await officialState(root), before);
         assert.equal(await recoverAgentCatalogPublication(root), false);
       } finally {

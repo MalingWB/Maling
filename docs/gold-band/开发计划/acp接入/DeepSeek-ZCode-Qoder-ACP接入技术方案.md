@@ -100,7 +100,7 @@ AgentCatalogEntry
 
 官方入口为 `dsh --profile acp`。`dsh` 是公开 launcher，ACP 是 profile，不是独立公共 bin。用户数据根目录默认 `~/.dsh`；Skill 文件系统提供方读取项目 `.dsh/skills`、项目 `.agents/skills`、用户 `~/.dsh/skills` 与用户 `~/.agents/skills`。
 
-Catalog 同步 DeepSeek 官方鲸鱼 SVG，客户端通过共用的 Agent 图标样式将鲸鱼轮廓显示为浅色主题的黑色或深色主题的白色。在线刷新图标后仍沿用同一显示规则。
+DeepSeek Harness 使用仓库内的官方蓝色鲸鱼 SVG。Catalog 在线刷新与离线生成均发布这份资源，客户端在浅色和深色主题下均保留鲸鱼的品牌蓝。
 
 码灵对内置 DSH 的标准 ACP 启动使用已安装 CLI 的原生 profile 引导、Cordis 配置和模型插件。保留 ACP、全局 patch 与正常启动环境，再在进程内按代理商 ID 接入桌面和 Web 两个原生 profile 的模型声明。解析路径使用 DSH 的 `resolveProfileDir` 和 `PROFILE_PATCH_FILENAME`。启动阶段最多额外读取两份文件，处理量随这两份定义的总大小线性增长。每次建立新连接重新读取，模型选择和发送沿用该进程的 ACP 会话。冲突、无效条目和不可读文件通过现有 Agent 诊断展示，诊断只携带代理商 ID 和来源。
 

@@ -541,6 +541,7 @@ export function App() {
   const conversationTerminalAcknowledgementsInFlightRef = useRef(new Set<string>());
   const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
   const [conversationRunModesByWorkspace, setConversationRunModesByWorkspace] = useState<ConversationRunModesByWorkspace>({});
+  const [conversationRunModeReadErrors, setConversationRunModeReadErrors] = useState<ReadonlySet<string>>(() => new Set());
   const conversationRunModesRef = useRef<ConversationRunModesByWorkspace>({});
   const conversationRunModeRequestRef = useRef(new Map<string, number>());
   const [conversationRunModePersistence] = useState(
@@ -1236,6 +1237,12 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const loadConversationRunMode = useCallback((projectId: string) => {
     const requestId = (conversationRunModeRequestRef.current.get(projectId) ?? 0) + 1;
     conversationRunModeRequestRef.current.set(projectId, requestId);
+    setConversationRunModeReadErrors(errors => {
+      if (!errors.has(projectId)) return errors;
+      const next = new Set(errors);
+      next.delete(projectId);
+      return next;
+    });
     return conversationRunModePersistence.waitFor(projectId)
       .then(() => getConversationRunMode(projectId))
       .then((mode) => {
@@ -1246,7 +1253,12 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         setConversationRunModesByWorkspace(nextModes);
         return nextMode;
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (requestId === conversationRunModeRequestRef.current.get(projectId)) {
+          setConversationRunModeReadErrors(errors => new Set(errors).add(projectId));
+        }
+        return undefined;
+      });
   }, [conversationRunModePersistence]);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
@@ -3062,6 +3074,16 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       conversationWorkspaceStore={conversationWorkspaceStore}
       appName={appInfo.appName}
       feedbackEnabled={appInfo.feedbackEnabled}
+      feedbackCurrentSession={appInfo.feedbackEnabled && presentedConversationPage.kind === 'conversation-run'
+        && conversationPageMatchesRun(presentedConversationPage, conversationRun)
+        ? {
+            projectId: presentedConversationPage.projectId,
+            taskId: presentedConversationPage.taskId,
+            taskUuid: conversationRun?.taskUuid,
+            title: presentedTaskHeader?.title ?? presentedConversationPage.taskId,
+            workspaceName: conversationSidebar.workspaces.find(workspace => workspace.projectId === conversationRun?.projectId)?.name ?? '',
+          }
+        : null}
       platform={bootstrap?.platform}
       windowFrameStyle={bootstrap?.windowChrome.frameStyle}
       appConfig={appConfig}
@@ -3141,16 +3163,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
 
   async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
     const nextMode: ConversationRunModeVm = input.runMode === 'direct'
-      ? {
-        mode: 'direct',
-        directConfig: input.directConfig ?? conversationRunMode.directConfig,
-        directPreferences: input.directConfig
-          ? {
-            ...conversationRunMode.directPreferences,
-            [input.directConfig.agentType]: input.directConfig,
-          }
-          : conversationRunMode.directPreferences,
-      }
+      ? { mode: 'direct' }
       : input.runMode === 'auto'
         ? { mode: 'auto', autoConfig: input.autoConfig ?? conversationRunMode.autoConfig }
         : {
@@ -3321,6 +3334,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           workspaceName={defaultWorkspaceName}
           workspaces={conversationSidebar.workspaces}
           runMode={conversationRunMode}
+          runModeRead={draftWorkspace && !conversationRunModesByWorkspace[defaultProjectId]
+            ? (conversationRunModeReadErrors.has(defaultProjectId) ? 'error' : 'loading') : undefined}
+          onRetryRunMode={() => { void loadConversationRunMode(defaultProjectId); }}
           agentRegistry={agentRegistry}
           workflowTemplates={conversationWorkflowTemplates}
           profiles={profiles}

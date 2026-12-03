@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { revokeAttachmentPreviewUrls, type AttachmentItem } from './attachment-service';
-import type { ForgeSourceItemVm, RemoteTaskAttachmentVm, ScheduledTaskConfig } from '@/types';
+import type { ConversationDirectConfigVm, ForgeSourceItemVm, RemoteTaskAttachmentVm, ScheduledTaskConfig } from '@/types';
 import type { ComposerQuote, ComposerWorkspaceFileRef } from './composer-context';
 
 /**
@@ -67,6 +67,8 @@ export interface ConversationComposerDraftState {
   remote: ConversationComposerRemoteBinding | null;
   /// 当前工作流铸造绑定（null = 非铸造草稿）。与远程绑定互斥。
   forge: ConversationComposerForgeBinding | null;
+  /// 本草稿在各工作空间显式选择的 Direct 配置，随草稿清理。
+  directSelectionsByProject?: ReadonlyMap<string, ConversationDirectConfigVm>;
   /// 提交意图：普通发送，或从 composer 直接创建 scheduled task。与远程绑定互斥（见 prefill / enterScheduledTask）。
   submission:
     | { kind: 'send' }
@@ -86,6 +88,7 @@ export type ConversationComposerDraftAction =
   | { type: 'setAttachments'; attachments: AttachmentItem[] }
   | { type: 'setWorkspaceFiles'; workspaceFiles: ComposerWorkspaceFileRef[] }
   | { type: 'setQuotes'; quotes: ComposerQuote[] }
+  | { type: 'selectDirect'; projectId: string; config: ConversationDirectConfigVm }
   | { type: 'changeWorkspace'; projectId: string | null }
   | { type: 'prefill'; content: string; remote: ConversationComposerRemoteBinding }
   | { type: 'clearRemote' }
@@ -111,6 +114,11 @@ export function conversationComposerDraftReducer(
         : { ...state, workspaceFiles: action.workspaceFiles };
     case 'setQuotes':
       return state.quotes === action.quotes ? state : { ...state, quotes: action.quotes };
+    case 'selectDirect':
+      return {
+        ...state,
+        directSelectionsByProject: new Map(state.directSelectionsByProject).set(action.projectId, action.config),
+      };
     case 'changeWorkspace':
       // Each reference keeps its own projectId and resolves to that workspace's
       // absolute path, so switching the composer workspace must not drop them.
@@ -156,6 +164,7 @@ export interface ConversationComposerDraftContextValue {
   ) => void;
   setWorkspaceFiles: (next: ComposerWorkspaceFileRef[] | ((prev: ComposerWorkspaceFileRef[]) => ComposerWorkspaceFileRef[])) => void;
   setQuotes: (next: ComposerQuote[] | ((prev: ComposerQuote[]) => ComposerQuote[])) => void;
+  selectDirect: (projectId: string, config: ConversationDirectConfigVm) => void;
   changeWorkspace: (projectId: string | null) => void;
   /// 远程任务点击执行后预填：写正文 + 绑定 remote，清空既有附件与工作区文件引用。仅在 draft boundary 内可用。
   prefill: (content: string, remote: ConversationComposerRemoteBinding) => void;
@@ -281,6 +290,10 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
     }));
   }, []);
 
+  const selectDirect = useCallback((projectId: string, config: ConversationDirectConfigVm) => {
+    setDraft(prev => conversationComposerDraftReducer(prev, { type: 'selectDirect', projectId, config }));
+  }, []);
+
   const prefill = useCallback(
     (content: string, remote: ConversationComposerRemoteBinding) => {
       setDraft((prev) => {
@@ -337,6 +350,7 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       setAttachments,
       setWorkspaceFiles,
       setQuotes,
+      selectDirect,
       changeWorkspace,
       prefill,
       clearRemote,
@@ -347,6 +361,6 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       exitScheduledTask,
       reset,
     }),
-    [draft, setContent, setAttachments, setWorkspaceFiles, setQuotes, changeWorkspace, prefill, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
+    [draft, setContent, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefill, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
   );
 }

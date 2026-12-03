@@ -66,7 +66,7 @@ it.each(['single', 'composite'])('selects the second provider’s same-name mode
   expect(onModel).toHaveBeenCalledWith('["proxy","shared"]');
 });
 
-it.each(['single', 'composite'])('distinguishes different providers with identical names in the %s menu', async (layout) => {
+it.each(['single', 'composite'])('switches between the provider default and identically named providers in the %s menu', async (layout) => {
   const selector = {
     ...groupedModels,
     options: groupedModels.options.map(group => ({
@@ -76,16 +76,27 @@ it.each(['single', 'composite'])('distinguishes different providers with identic
     })),
   };
   const config = createAcpSessionConfigViewModel({ configOptions: [selector] });
-  await act(async () => root.render(<TooltipProvider><AcpModelThoughtSelects
-    models={config.availableModels} modelValue={selector.currentValue} onModelChange={onModel}
-    thoughtLevel={layout === 'composite' ? THOUGHT : null}
-  /></TooltipProvider>));
-  expect(host.querySelector('[data-acp-config-value]')?.textContent).toContain('Company (official) / Shared');
+  const defaultLabel = i18n.t('conversation.home.providerDefaultModel');
+  function Picker() {
+    const [value, setValue] = React.useState<string | null>(null);
+    return <AcpModelThoughtSelects
+      models={config.availableModels} modelValue={value} unspecifiedModelLabel={defaultLabel}
+      onModelChange={next => { onModel(next); setValue(next); }}
+      thoughtLevel={layout === 'composite' ? THOUGHT : null}
+    />;
+  }
+  await act(async () => root.render(<TooltipProvider><Picker /></TooltipProvider>));
+  const triggerValue = () => host.querySelector('[data-acp-config-value]')?.textContent;
+  const modelSection = () => menu()!.querySelector<HTMLElement>('[data-slot="dropdown-menu-sub-trigger"]')!;
+  expect(triggerValue()).toBe(defaultLabel);
   await toggleMenu();
   if (layout === 'composite') {
-    const modelSection = menu()!.querySelector<HTMLElement>('[data-slot="dropdown-menu-sub-trigger"]')!;
-    await act(async () => modelSection.click());
+    expect(modelSection().textContent).toContain(defaultLabel);
+    await act(async () => modelSection().click());
   }
+  const defaultItem = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+    .find(item => item.textContent === defaultLabel)!;
+  expect(defaultItem().getAttribute('aria-checked')).toBe('true');
   const groupLabels = [...document.querySelectorAll('[data-slot="dropdown-menu-label"]')].map(label => label.textContent);
   expect(groupLabels).toEqual(['Company (official)', 'Company (proxy)']);
   const options = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
@@ -94,6 +105,12 @@ it.each(['single', 'composite'])('distinguishes different providers with identic
     .toEqual(['Company (official) / Shared', 'Company (proxy) / Shared']);
   await act(async () => options[1].click());
   expect(onModel).toHaveBeenCalledWith('["proxy","shared"]');
+  expect(triggerValue()).toBe('Company (proxy) / Shared');
+  if (layout === 'single') await toggleMenu();
+  else expect(modelSection().textContent).toContain('Company (proxy) / Shared');
+  await act(async () => defaultItem().click());
+  expect(onModel).toHaveBeenLastCalledWith(null);
+  expect(triggerValue()).toBe(defaultLabel);
 });
 
 it('lives in the dropdown instead of the toolbar and only fetches on selection', async () => {
