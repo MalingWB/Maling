@@ -5,6 +5,8 @@ import { AGENT_ICON_ACCEPT, DEFAULT_AGENT_ICON_KEY, MAX_AGENT_ICON_BYTES, agentI
 
 afterEach(() => vi.unstubAllGlobals());
 
+const monochromeFilter = /brightness-0|invert|grayscale/;
+
 describe('agent icon helpers', () => {
   it('keeps visual-weight scale on session list icons by default', () => {
     expect(agentIconClass('codex', 'size-3')).toContain('scale-125');
@@ -27,9 +29,12 @@ describe('agent icon helpers', () => {
       const svg = readFileSync(new URL(`../public/agent-icons/${iconKey}.svg`, import.meta.url), 'utf8');
       const paints = [...svg.matchAll(/(?:fill|stroke|stop-color)="\#([a-f0-9]{6})"/gi)];
       expect(paints.some(([, color]) => new Set(color.match(/../g)).size > 1), iconKey).toBe(true);
-      expect(agentIconClass(iconKey, 'size-4')).not.toMatch(/invert|grayscale/);
+      expect(agentIconClass(iconKey, 'size-4'), iconKey).not.toMatch(monochromeFilter);
     }
-    expect(agentIconClass('https://example.com/icon.svg', 'size-4')).not.toMatch(/invert|grayscale/);
+  });
+
+  it.each([DEFAULT_AGENT_ICON_KEY, 'agent', 'https://example.com/icon.svg', 'data:image/png;base64,aWNvbg=='])('preserves the original colors of %s', (iconKey) => {
+    expect(agentIconClass(iconKey, 'size-4')).not.toMatch(monochromeFilter);
   });
 
   it('routes the Gold Band icon to the app logo', () => {

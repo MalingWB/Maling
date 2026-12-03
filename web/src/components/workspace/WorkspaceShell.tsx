@@ -20,6 +20,7 @@ import {
   type WorkspaceLayoutDiagnosticStage,
 } from '@/lib/workspace-layout-diagnostics';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
+import { PanelEnvironmentContext, type PanelEnvironment } from '@/lib/workspace-detached';
 import { RightWorkspaceDock } from './RightWorkspaceDock';
 import {
   ConversationWorkspaceStore,
@@ -168,7 +169,7 @@ const LazySourceControlWorkspacePanel = lazy(() => import('./source-control/Sour
 const LazyBrowserWorkspacePanel = lazy(() => import('./browser/BrowserWorkspacePanel').then((module) => ({ default: module.BrowserWorkspacePanel })));
 const workspaceLayoutDiagnosticsEnabled = isWorkspaceLayoutDiagnosticsEnabled();
 
-function FileWorkspaceIntegration({
+export function FileWorkspaceIntegration({
   config = FALLBACK_WORKSPACE_FILES,
   layout,
   browserPreferences,
@@ -293,7 +294,16 @@ export function WorkspaceShell(props: WorkspaceShellProps) {
     props.activeWorkspaceId,
     props.conversationTaskUuid,
   ]);
+  const panelEnvironment = useMemo<PanelEnvironment>(() => ({
+    scope: rightWorkspaceScope,
+    page: props.active,
+    workLocation: props.workLocation ?? null,
+    config: props.appConfig.workspaceFiles,
+    layout: rightWorkspaceLayout.file,
+    browserPreferences: props.browserPreferences,
+  }), [props.active, rightWorkspaceScope, props.workLocation, props.appConfig.workspaceFiles, rightWorkspaceLayout.file, props.browserPreferences]);
   return (
+    <PanelEnvironmentContext.Provider value={panelEnvironment}>
     <TooltipProvider>
       <RightWorkspaceProvider
         initialWidth={initialRightWidth}
@@ -306,6 +316,7 @@ export function WorkspaceShell(props: WorkspaceShellProps) {
         </WorkspaceFileLinkProvider>
       </RightWorkspaceProvider>
     </TooltipProvider>
+    </PanelEnvironmentContext.Provider>
   );
 }
 
@@ -817,11 +828,11 @@ function WorkspaceShellLayout({
       />
       <BrowserNativeLifecycle
         scopeKey={workspace.scopeKey}
-        presented={rightWorkspacePresented}
-        autoCollapsedHidden={rightWorkspaceCompact && !compactSheetOpen}
-        available={rightWorkspaceAvailable}
-        requestedOpen={workspace.requestedOpen}
-        activeIsBrowser={activeRightResource?.kind === 'browser'}
+        presented={active.kind === 'browser' || rightWorkspacePresented}
+        autoCollapsedHidden={active.kind !== 'browser' && rightWorkspaceCompact && !compactSheetOpen}
+        available={active.kind === 'browser' || rightWorkspaceAvailable}
+        requestedOpen={active.kind === 'browser' || workspace.requestedOpen}
+        activeIsBrowser={active.kind === 'browser' || activeRightResource?.kind === 'browser'}
         hiddenReleaseSecs={appConfig.browserHiddenReleaseSecs}
       />
       {memoryWorkspace && <ProjectMemorySheet key={memoryWorkspace.projectId} {...memoryWorkspace} onClose={() => setMemoryWorkspace(null)} />}

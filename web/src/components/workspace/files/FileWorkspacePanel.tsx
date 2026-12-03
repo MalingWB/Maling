@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, FilePlus2, FileQuestion, FolderOpen, Globe, ImageIcon, LoaderCircle, Pause, Play, RefreshCw, SearchX, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, ExternalLink, FilePlus2, FileQuestion, FolderOpen, Globe, ImageIcon, LoaderCircle, Pause, Play, RefreshCw, SearchX, ShieldAlert } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { openExternalUrl, resolveWorkspaceFileLink, workspaceFilePreviewUrl } from '@/api';
 import { Button } from '@/components/ui/button';
@@ -10,6 +10,8 @@ import { useMarkdownResourceLinkHandler } from '@/components/prompt-kit/markdown
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable';
 import type { FileWorkspaceLayoutVm, WorkspaceDirectoryEntryVm, WorkspaceFileLocatorVm, WorkspaceRootRef } from '@/types';
 import { isExternalUrlHref, isLocalFileHref } from '@/lib/file-link';
+import { isTauriRuntime } from '@/api/shared';
+import { isWorkspaceWindowShell, useWorkspaceWindow } from '@/lib/workspace-detached';
 import { composerWorkspaceFileRefFromLocator } from '@/lib/workspace-file-reference';
 import { useWorkspaceFileReferenceCommands, useWorkspaceFileReferencePresentation } from '../workspace-file-reference-bridge';
 import { isBrowserDocumentPath } from '../browser/web-target';
@@ -177,7 +179,7 @@ function FixedSourceFileWorkspacePanel({ resource, selectedFile, unavailableRoot
       layout={layout}
       hasFile
       revealFileKey={selectedFile.key}
-      content={<FileContent key={selectedFile.key} resource={selectedFile} />}
+      content={<FileContent key={selectedFile.key} resource={selectedFile} embedded />}
       tree={(
         <WorkspaceRootUnavailable
           root={unavailableRoot}
@@ -256,7 +258,7 @@ function FileWorkspaceRootPanel({ resource, workspacePath, layout }: FileWorkspa
     }
   }), []);
 
-  const content = selected ? <FileContent key={selected.key} resource={selected} /> : <FileEmptyState />;
+  const content = selected ? <FileContent key={selected.key} resource={selected} embedded={resource.kind === 'file-browser'} /> : <FileEmptyState />;
   const tree = (
     <WorkspaceFileTree
       root={root}
@@ -288,7 +290,42 @@ function FileEmptyState() {
   );
 }
 
-export function FileContent({ resource }: { resource: FileWorkspaceResource }) {
+export function DetachedFileContent({ resource }: { resource: FileWorkspaceResource }) {
+  const root = useMemo(() => workspaceRootRef(resource.projectId, resource.workspacePath), [resource.projectId, resource.workspacePath]);
+  useWorkspaceFileRootWatch(root);
+  return <FileContent resource={resource} />;
+}
+
+export function FileContent({ resource, embedded = false }: { resource: FileWorkspaceResource; embedded?: boolean }) {
+  const fileWindow = useWorkspaceWindow(resource);
+  const { t } = useTranslation();
+  if (embedded && isWorkspaceWindowShell()) {
+    return <DetachedTreeFileLink resource={resource} />;
+  }
+  if (fileWindow.detached) {
+    return (
+      <div className="flex h-full items-center justify-center">
+        <Button size="sm" variant="outline" disabled={fileWindow.busy} onClick={() => void fileWindow.focus()}>
+          {fileWindow.busy ? <LoaderCircle className="size-4 animate-spin" /> : <ExternalLink className="size-4" />}
+          {t(fileWindow.busy ? 'workspace.windows.busy' : 'workspace.windows.focus')}
+        </Button>
+      </div>
+    );
+  }
+  return <div className="flex h-full min-h-0 flex-1 flex-col" inert={fileWindow.busy}><LocalFileContent resource={resource} openWindow={embedded && isTauriRuntime() && !isWorkspaceWindowShell() ? fileWindow.open : undefined} windowError={Boolean(fileWindow.error)} /></div>;
+}
+
+function DetachedTreeFileLink({ resource }: { resource: FileWorkspaceResource }) {
+  const workspace = useRightWorkspaceCommands();
+  const { t } = useTranslation();
+  return <div className="flex h-full items-center justify-center">
+    <Button variant="outline" size="sm" onClick={() => void workspace.openResource(resource)}>
+      <ExternalLink className="size-4" />{resource.title}<span className="sr-only">{t('workspace.windows.open')}</span>
+    </Button>
+  </div>;
+}
+
+function LocalFileContent({ resource, openWindow, windowError }: { resource: FileWorkspaceResource; openWindow?: () => unknown; windowError: boolean }) {
   const { t } = useTranslation();
   const workspace = useRightWorkspaceCommands();
   const entry = useFileContentEntry(resource.key);
@@ -338,6 +375,17 @@ export function FileContent({ resource }: { resource: FileWorkspaceResource }) {
         {entry.saveState.kind === 'saving' ? <span className="flex items-center gap-1 text-ui-micro text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />{t('workspace.filesPanel.saving')}</span> : null}
         {entry.saveState.kind === 'clean' && entry.status === 'ready' && entry.snapshot?.kind === 'text' ? <span className="text-ui-micro text-muted-foreground">{t('workspace.filesPanel.saved')}</span> : null}
         {locationAdjusted ? <span className="text-ui-micro text-amber-600 dark:text-amber-400">{t('workspace.filesPanel.locationAdjusted')}</span> : null}
+        {windowError ? <span role="alert" className="text-xs text-destructive">{t('workspace.windows.failed')}</span> : null}
+        {openWindow ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="icon" variant="ghost" className="size-7" onClick={() => void openWindow()} aria-label={t('workspace.windows.open')}>
+                <ExternalLink className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{t('workspace.windows.open')}</TooltipContent>
+          </Tooltip>
+        ) : null}
         {workspaceReference ? (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -512,6 +560,7 @@ function FileSnapshotContent({
           onChange={(content) => fileContentStore.updateText(resource.key, content)}
           onSave={() => void fileContentStore.flush(resource.key)}
           initialStateJson={fileContentStore.editorState(resource.key)}
+          captureFileHandoff
           initialViewportAnchor={fileContentStore.editorViewport(resource.key)}
           initialViewportScrollTop={fileContentStore.editorScrollTop(resource.key)}
           initialConsumedLocationRevision={fileContentStore.consumedLocationTarget(resource.key)}

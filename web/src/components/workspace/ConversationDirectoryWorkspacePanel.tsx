@@ -17,13 +17,13 @@ import { workspaceTreeDndManager } from './files/workspace-tree-dnd';
 import { isMarkdownDocumentPath } from './files/markdown-document';
 import { ReadonlyMarkdownWorkspaceViewer } from './files/ReadonlyMarkdownWorkspaceViewer';
 import { isBrowserDocumentPath } from './browser/web-target';
+import { conversationDirectoryView, directoryFileIdentity, rememberDirectoryView } from './conversation-directory-view';
 import { openLocalDocumentInBrowser } from './browser/open-web-target';
 
 type Node = WorkspaceDirectoryEntryVm & { id: string; children: Node[] | null; loading: boolean };
 
 interface ConversationDirectoryTreeRowContextValue {
   selectedPath: string | null;
-  onLoadDirectory: (node: Node) => void;
   onOpenFile: (entry: WorkspaceDirectoryEntryVm) => void;
   onCopyFailed: () => void;
   onOpenInFileManager: (relativePath: string) => void;
@@ -62,7 +62,6 @@ function ConversationDirectoryTreeRow({ node, style }: NodeRendererProps<Node>) 
           onClick={() => {
             if (directory) {
               node.toggle();
-              context.onLoadDirectory(node.data);
             } else {
               context.onOpenFile(node.data);
             }
@@ -140,18 +139,20 @@ function ConversationDirectoryTextPreview({
 function ConversationDirectoryTree({
   roots,
   loading,
+  expanded,
+  onToggle,
   selectedPath,
   actionFailure,
-  onLoadDirectory,
   onOpenFile,
   onCopyFailed,
   onOpenInFileManager,
 }: {
   roots: Node[];
   loading: boolean;
+  expanded: string[];
+  onToggle: (path: string) => void;
   selectedPath: string | null;
   actionFailure: 'copy' | 'file-manager' | null;
-  onLoadDirectory: (node: Node) => void;
   onOpenFile: (entry: WorkspaceDirectoryEntryVm) => void;
   onCopyFailed: () => void;
   onOpenInFileManager: (relativePath: string) => void;
@@ -160,18 +161,17 @@ function ConversationDirectoryTree({
   const { ref: treeViewportRef, height: treeHeight } = useMeasuredElementHeight(320);
   const rowContext = useMemo(() => ({
     selectedPath,
-    onLoadDirectory,
     onOpenFile,
     onCopyFailed,
     onOpenInFileManager,
-  }), [onCopyFailed, onLoadDirectory, onOpenFile, onOpenInFileManager, selectedPath]);
+  }), [onCopyFailed, onOpenFile, onOpenInFileManager, selectedPath]);
 
   return (
     <div ref={treeViewportRef} className="relative flex h-full min-h-0 flex-col bg-muted/10 p-1.5">
       {actionFailure ? <div className="pointer-events-none absolute right-2 top-2 z-20 rounded-md border border-destructive/20 bg-popover/95 px-2 py-1 text-ui-caption text-destructive shadow-sm">{t(actionFailure === 'copy' ? 'workspace.filesPanel.pathCopyFailed' : 'workspace.filesPanel.fileManagerOpenFailed')}</div> : null}
       {loading ? <div className="flex items-center gap-2 p-2 text-xs text-muted-foreground"><LoaderCircle className="size-3.5 animate-spin" />{t('workspace.filesPanel.loading')}</div> : (
         <ConversationDirectoryTreeRowContext.Provider value={rowContext}>
-          <Tree<Node> data={roots} width="100%" height={treeHeight} rowHeight={32} indent={14} idAccessor="id" childrenAccessor={(node) => node.children} openByDefault={false} dndManager={workspaceTreeDndManager} disableDrag disableDrop disableEdit>
+          <Tree<Node> data={roots} width="100%" height={treeHeight} rowHeight={32} indent={14} idAccessor="id" childrenAccessor={(node) => node.kind === 'directory' ? node.children ?? [] : null} initialOpenState={Object.fromEntries(expanded.map(path => [path, true]))} onToggle={onToggle} openByDefault={false} dndManager={workspaceTreeDndManager} disableDrag disableDrop disableEdit>
             {ConversationDirectoryTreeRow}
           </Tree>
         </ConversationDirectoryTreeRowContext.Provider>
@@ -190,6 +190,17 @@ export function ConversationDirectoryWorkspacePanel({ resource, layout }: { reso
   const actionFailureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileReadGenerationRef = useRef(0);
   const dataKey = conversationDirectoryWorkspaceDataKey(resource.locator);
+  const [expanded, setExpanded] = useState(() => conversationDirectoryView(dataKey).expanded);
+  const requests = useRef(new Set<string>());
+  const currentAttempt = useRef(dataKey);
+  currentAttempt.current = dataKey;
+  const onToggle = useCallback((path: string) => {
+    const view = conversationDirectoryView(dataKey);
+    requests.current.delete(path);
+    const next = view.expanded.includes(path) ? view.expanded.filter(item => item !== path) : [...view.expanded, path];
+    rememberDirectoryView(dataKey, { ...view, expanded: next });
+    setExpanded(next);
+  }, [dataKey]);
   const showActionFailure = useCallback((failure: 'copy' | 'file-manager') => {
     if (actionFailureTimerRef.current) clearTimeout(actionFailureTimerRef.current);
     setActionFailure(failure);
@@ -204,6 +215,7 @@ export function ConversationDirectoryWorkspacePanel({ resource, layout }: { reso
     resource.locator.roundId,
     resource.locator.runId,
     resource.locator.taskId,
+    resource.locator.taskUuid,
   ]);
   useEffect(() => () => { if (actionFailureTimerRef.current) clearTimeout(actionFailureTimerRef.current); }, []);
   useEffect(() => {
@@ -211,8 +223,19 @@ export function ConversationDirectoryWorkspacePanel({ resource, layout }: { reso
     fileReadGenerationRef.current += 1;
     setRoots([]);
     setLoading(true);
-    setSelected(null);
+    const view = conversationDirectoryView(dataKey);
+    setExpanded(view.expanded);
+    setSelected(view.selected);
     setSnapshot(null);
+    const generation = fileReadGenerationRef.current;
+    if (view.selected) void readConversationDirectoryFile(input(view.selected.relativePath)).then(next => {
+      if (!cancelled && generation === fileReadGenerationRef.current) setSnapshot(next);
+    }).catch(() => {
+      if (cancelled || generation !== fileReadGenerationRef.current) return;
+      rememberDirectoryView(dataKey, { ...conversationDirectoryView(dataKey), selected: null });
+      setSelected(null);
+    });
+    requests.current.clear();
     void listConversationDirectory(input())
       .then((entries) => { if (!cancelled) setRoots(toNodes(entries)); })
       .catch(() => { if (!cancelled) setRoots([]); })
@@ -220,28 +243,52 @@ export function ConversationDirectoryWorkspacePanel({ resource, layout }: { reso
     return () => { cancelled = true; };
   }, [dataKey, input]);
   const load = useCallback(async (node: Node) => {
-    if (node.kind !== 'directory' || node.loading || node.children !== null) return;
+    if (node.kind !== 'directory' || node.loading || node.children !== null || requests.current.has(node.id)) return;
+    requests.current.add(node.id);
     setRoots((current) => update(current, node.id, (value) => ({ ...value, loading: true })));
     try {
       const entries = await listConversationDirectory(input(node.relativePath));
+      if (currentAttempt.current !== dataKey) return;
       setRoots((current) => update(current, node.id, (value) => ({ ...value, children: toNodes(entries), loading: false })));
-    } catch { setRoots((current) => update(current, node.id, (value) => ({ ...value, loading: false }))); }
-  }, [input]);
+      requests.current.delete(node.id);
+    } catch {
+      if (currentAttempt.current !== dataKey) return;
+      // Leave the failed path in requests until the user toggles it and retries.
+      setRoots((current) => update(current, node.id, (value) => ({ ...value, loading: false })));
+    }
+  }, [dataKey, input]);
+  useEffect(() => {
+    const paths = new Set(expanded);
+    function loadExpanded(nodes: Node[]) {
+      for (const node of nodes) {
+        if (node.kind !== 'directory' || !paths.has(node.id)) continue;
+        if (node.children) loadExpanded(node.children);
+        else void load(node);
+      }
+    }
+    loadExpanded(roots);
+  }, [expanded, load, roots]);
   const openInManager = useCallback((relativePath: string) => void openConversationDirectoryPathInFileManager(input(relativePath)).catch(() => showActionFailure('file-manager')), [input, showActionFailure]);
   const openFile = useCallback((entry: WorkspaceDirectoryEntryVm) => {
     const generation = ++fileReadGenerationRef.current;
-    setSelected(entry);
+    const file = directoryFileIdentity(entry);
+    rememberDirectoryView(dataKey, { ...conversationDirectoryView(dataKey), selected: file });
+    setSelected(file);
     setSnapshot(null);
     void readConversationDirectoryFile(input(entry.relativePath)).then((nextSnapshot) => {
       if (fileReadGenerationRef.current === generation) setSnapshot(nextSnapshot);
+    }).catch(() => {
+      if (fileReadGenerationRef.current !== generation) return;
+      rememberDirectoryView(dataKey, { ...conversationDirectoryView(dataKey), selected: null });
+      setSelected(null);
     });
-  }, [input]);
+  }, [dataKey, input]);
   const onCopyFailed = useCallback(() => showActionFailure('copy'), [showActionFailure]);
   const content = !selected ? <div className="flex h-full items-center justify-center text-xs text-muted-foreground">{t('workspace.filesPanel.chooseFromTree')}</div>
     : !snapshot ? <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground"><LoaderCircle className="size-3.5 animate-spin" />{t('workspace.filesPanel.loadingFile')}</div>
       : snapshot.kind === 'text' ? <ConversationDirectoryTextPreview resource={resource} selected={selected} snapshot={snapshot} />
         : snapshot.kind === 'image' ? <div className="flex h-full items-center justify-center overflow-auto p-4"><img src={workspaceFilePreviewUrl(snapshot.previewGrant.token)} alt={snapshot.name} className="max-h-full max-w-full object-contain" /></div>
           : <div className="flex h-full items-center justify-center text-xs text-muted-foreground">{t('workspace.filesPanel.unsupportedTitle')}</div>;
-  const tree = <ConversationDirectoryTree roots={roots} loading={loading} selectedPath={selected?.canonicalPath ?? null} actionFailure={actionFailure} onLoadDirectory={load} onOpenFile={openFile} onCopyFailed={onCopyFailed} onOpenInFileManager={openInManager} />;
+  const tree = <ConversationDirectoryTree roots={roots} loading={loading} expanded={expanded} onToggle={onToggle} selectedPath={selected?.canonicalPath ?? null} actionFailure={actionFailure} onOpenFile={openFile} onCopyFailed={onCopyFailed} onOpenInFileManager={openInManager} />;
   return <FileWorkspaceSplitLayout layout={layout} hasFile={Boolean(selected)} revealFileKey={selected?.canonicalPath ?? null} content={content} tree={tree} treeWidth={null} onTreeWidthChange={() => undefined} />;
 }

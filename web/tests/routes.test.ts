@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { pathFromRoute, routeFromPath, taskListPage } from '../src/routes';
 
 describe('desktop entry routing', () => {
+  it('round-trips the browser independently of a conversation or project', () => {
+    const page = routeFromPath('/chat/browser').conversationPage;
+    expect(page).toEqual({ kind: 'browser' });
+    expect(pathFromRoute('task-orchestration', taskListPage, page)).toBe('/chat/browser');
+  });
+
   it('uses the conversation home as the default root entry', () => {
     expect(routeFromPath('/')).toMatchObject({
       uiMode: 'conversation',

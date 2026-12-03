@@ -10204,7 +10204,7 @@ pub fn save_desktop_preferences(
 }
 
 /// Applies an interface zoom percent to every app-owned webview: the main
-/// window and the address-suggestion overlay. The zoom is a pure display
+/// window, detached workspace windows and the address-suggestion overlay. The zoom is a pure display
 /// projection of the persisted preference; failures only log and never fail
 /// the surrounding preference command.
 pub(crate) fn apply_interface_zoom_to_app_webviews(app_handle: &AppHandle, percent: u16) {
@@ -10212,6 +10212,13 @@ pub(crate) fn apply_interface_zoom_to_app_webviews(app_handle: &AppHandle, perce
     if let Some(window) = app_handle.get_webview_window("main") {
         if let Err(error) = window.set_zoom(factor) {
             warn!(%error, percent, "failed to apply interface zoom to main window");
+        }
+    }
+    for (label, webview) in app_handle.webviews() {
+        if label.starts_with(crate::detached_window::WORKSPACE_WINDOW_PREFIX) {
+            if let Err(error) = webview.set_zoom(factor) {
+                warn!(%error, percent, label, "failed to apply interface zoom to workspace window");
+            }
         }
     }
     crate::browser::apply_interface_zoom_to_address_suggestions(app_handle, percent);

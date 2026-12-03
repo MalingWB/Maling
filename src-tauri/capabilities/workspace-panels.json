@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "workspace-panels",
+  "description": "Trusted local workspace panel WebViews. Embedded web pages do not match this label.",
+  "webviews": [
+    "workspace-panel-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-destroy",
+    "dialog:default",
+    "opener:default"
+  ]
+}

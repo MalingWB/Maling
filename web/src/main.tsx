@@ -1,5 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import { isWorkspaceWindowShell } from '@/lib/workspace-detached';
 import { OnboardingGate } from './onboarding/OnboardingGate';
 import { AppProviders } from '@/components/AppProviders';
 import './i18n';
@@ -19,15 +20,18 @@ window.addEventListener('pagehide', () => {
   disposeAcpComposerDrafts();
 });
 
-createRoot(document.getElementById('root') as HTMLElement, {
+const appRoot = createRoot(document.getElementById('root') as HTMLElement, {
   onUncaughtError(error, errorInfo) {
     uiErrorDiagnostics?.report('react-uncaught', error, {
       componentStack: errorInfo.componentStack || null,
     });
     if (!shouldLogUiError(error)) console.error(error);
   },
-}).render(
-  <React.StrictMode>
-    <AppProviders><OnboardingGate /></AppProviders>
-  </React.StrictMode>,
-);
+});
+if (isWorkspaceWindowShell()) {
+  void import('@/components/workspace/DetachedWorkspaceApp').then(({ DetachedWorkspaceApp }) => {
+    appRoot.render(<AppProviders><DetachedWorkspaceApp /></AppProviders>);
+  });
+} else {
+  appRoot.render(<React.StrictMode><AppProviders><OnboardingGate /></AppProviders></React.StrictMode>);
+}

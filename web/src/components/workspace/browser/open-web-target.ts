@@ -2,7 +2,8 @@ import { browserResolveLocalHtml, openExternalUrl } from '@/api';
 import type { BrowserResolveLocalHtmlInput } from '@/api/client';
 import type { RightWorkspaceCommands } from '../right-workspace-context';
 import type { BrowserPreferences, WorkspaceRootRef } from '@/types';
-import { browserWorkspaceResourceKey } from '../right-workspace-context';
+import { focusWorkspaceWindow, workspaceWindowOwner, workspaceWindowOwns, isWorkspaceWindowShell } from '@/lib/workspace-detached';
+import { browserResource, OPEN_BROWSER_PAGE_EVENT } from './browser-surface';
 import { browserSessionStore } from './browser-session-store';
 import {
   classifyWebTarget,
@@ -48,9 +49,6 @@ export async function openWebTarget(
   }
   if (kind === 'local-file') {
     return { status: 'error', error: { code: 'browser.navigation.invalid', params: {} } };
-  }
-  if (!context.scopeKey) {
-    return { status: 'error', error: { code: 'workspace-file.project-not-found', params: {} } };
   }
   if (kind === 'local-html') {
     return openResolvedLocalDocument({ kind: 'href', href }, context);
@@ -98,10 +96,24 @@ async function openResolvedLocalDocument(
   return openBrowserPage(url, context.scopeKey, context);
 }
 
-async function openBrowserPage(url: string, scopeKey: string, context: OpenWebTargetContext): Promise<OpenWebTargetResult> {
+async function openBrowserPage(url: string, scopeKey: string | null, context: OpenWebTargetContext): Promise<OpenWebTargetResult> {
+  const resource = browserResource(context.browserTitle, scopeKey ?? undefined);
   let pageId: string;
   try {
-    pageId = browserSessionStore.openUrl(url);
+    const owner = workspaceWindowOwner(resource);
+    const local = !owner && (!isWorkspaceWindowShell() || workspaceWindowOwns(resource));
+    const opened = local ? browserSessionStore.openTarget(url) : null;
+    if (opened !== null) {
+      pageId = opened;
+    } else {
+      const { sendBrowserTarget } = await import('./browser-target-relay');
+      const result = await sendBrowserTarget(resource, url);
+      pageId = result.pageId;
+      if (result.label !== 'main') {
+        await focusWorkspaceWindow(resource);
+        return { status: 'opened', kind: 'browser', pageId };
+      }
+    }
   } catch (reason) {
     const value = reason as { code?: unknown; params?: unknown };
     return {
@@ -112,13 +124,7 @@ async function openBrowserPage(url: string, scopeKey: string, context: OpenWebTa
       },
     };
   }
-  await context.openResource({
-    kind: 'browser',
-    key: browserWorkspaceResourceKey(),
-    scopeKey,
-    title: context.browserTitle,
-    description: null,
-    attention: false,
-  });
+  if (scopeKey) await context.openResource(resource);
+  else window.dispatchEvent(new Event(OPEN_BROWSER_PAGE_EVENT));
   return { status: 'opened', kind: 'browser', pageId };
 }

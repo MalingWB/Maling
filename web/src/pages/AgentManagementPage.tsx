@@ -717,6 +717,13 @@ function AgentCard({ agent, diagnosing, onEdit, onDelete, onDoctor, onRegistryCh
           {diagnostic?.status === 'unhealthy' ? <RegistryHelp diagnostic={diagnostic} /> : null}
         </div>
       </div>
+      {diagnostic?.warnings?.length ? (
+        <ul className="space-y-1 break-words text-xs text-muted-foreground">
+          {diagnostic.warnings.map(warning => (
+            <li key={JSON.stringify([warning.code, warning.params])}>{t(`errors.${warning.code}`, warning.params ?? {})}</li>
+          ))}
+        </ul>
+      ) : null}
       <div className="grid grid-cols-2 gap-2 text-sm text-muted-foreground">
         {buildAgentCardSummary(agent, t).map((item) => (
           <Info key={item.key} label={item.label} value={item.value} mono={item.mono} />

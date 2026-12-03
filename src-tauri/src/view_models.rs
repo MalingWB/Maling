@@ -225,6 +225,10 @@ pub struct AcpModeVm {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,6 +248,10 @@ pub struct AcpSelectConfigValueVm {
     pub value: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,6 +319,8 @@ pub struct ManagedAgentDiagnosticVm {
     pub status: String,
     pub available: bool,
     pub error: Option<DiagnosticError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<DiagnosticError>,
     pub checked_at: String,
 }
 
@@ -1558,6 +1568,8 @@ fn acp_select_config_option_vms(
                     name: value.name.unwrap_or_else(|| value.value.clone()),
                     value: value.value,
                     description: value.description,
+                    group_id: value.group_id,
+                    group_name: value.group_name,
                 })
                 .collect(),
         })
@@ -1620,6 +1632,15 @@ pub(crate) fn managed_agent_vm(
                 .to_string(),
                 available,
                 error: diagnostic.error.clone(),
+                warnings: diagnostic
+                    .capabilities
+                    .as_ref()
+                    .filter(|_| available)
+                    .and_then(|value| {
+                        value.get(gold_band::acp::session_config::MODEL_PROVIDER_WARNINGS_KEY)
+                    })
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default(),
                 checked_at: diagnostic.checked_at.clone(),
             }
         }),
@@ -1630,6 +1651,8 @@ pub(crate) fn managed_agent_vm(
                     id: mode.id.clone(),
                     name: mode.name.unwrap_or_else(|| mode.id.clone()),
                     description: mode.description.clone(),
+                    group_id: mode.group_id,
+                    group_name: mode.group_name,
                 })
                 .collect::<Vec<_>>();
             (!modes.is_empty()).then_some(modes)
@@ -1641,6 +1664,8 @@ pub(crate) fn managed_agent_vm(
                     id: model.id.clone(),
                     name: model.name.unwrap_or_else(|| model.id.clone()),
                     description: model.description.clone(),
+                    group_id: model.group_id,
+                    group_name: model.group_name,
                 })
                 .collect::<Vec<_>>();
             (!models.is_empty()).then_some(models)
@@ -7490,15 +7515,11 @@ fn config_option_display_name(
     value: &str,
 ) -> Option<String> {
     find_config_option(config_options, option_id)
-        .and_then(|option| option.get("options"))
-        .and_then(|options| options.as_array())
-        .and_then(|options| {
-            options
-                .iter()
-                .find(|option| option.get("value").and_then(|item| item.as_str()) == Some(value))
+        .and_then(|option| {
+            gold_band::acp::session_config::select_choices(option)
+                .find(|choice| choice.value == value)
         })
-        .and_then(|option| option.get("name"))
-        .and_then(|name| name.as_str())
+        .and_then(|choice| choice.name)
         .map(str::to_string)
 }
 
@@ -8508,6 +8529,28 @@ mod tests {
 
         assert_eq!(projected.status, "stale");
         assert!(!projected.available);
+    }
+
+    #[test]
+    fn healthy_agent_diagnostic_exposes_model_provider_warnings() {
+        let id: ManagedAgentId = "deepseek-harness".parse().unwrap();
+        let config = ManagedAgentConfig::from_catalog(
+            gold_band::agent_catalog::builtin_agent(id.as_str()).unwrap(),
+        );
+        let diagnostic = gold_band::config::ProviderDiagnosticSnapshot {
+            available: true,
+            checked_at: "2026-12-01T00:00:00Z".to_string(),
+            error: None,
+            config_fingerprint: Some(config.diagnostic_fingerprint().unwrap()),
+            capabilities: Some(serde_json::json!({
+                "modelProviderWarnings": [{"code":"dsh.provider-conflict","params":{"provider":"example"}}]
+            })),
+        };
+        let projected = managed_agent_vm(&id, &config, Some(&diagnostic))
+            .diagnostic
+            .unwrap();
+        assert!(projected.available);
+        assert_eq!(projected.warnings[0].params["provider"], "example");
     }
 
     #[test]
@@ -10214,6 +10257,21 @@ mod tests {
 
         assert_eq!(resolved.session_elapsed_seconds, 37);
         assert!(resolved.paused);
+    }
+
+    #[test]
+    fn acp_session_config_reads_the_saved_grouped_model_name_and_opaque_id() {
+        let picker: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/acp-grouped-models.json"))
+                .unwrap();
+        let saved = json!({"configOptions": [picker]});
+        let config = acp_session_config_vm(&saved).unwrap();
+        assert_eq!(
+            config.current_model_id.as_deref(),
+            Some(r#"["official","shared"]"#)
+        );
+        assert_eq!(config.current_model_name.as_deref(), Some("Shared"));
+        assert_eq!(config.config_options.as_ref(), saved.get("configOptions"));
     }
 
     #[test]

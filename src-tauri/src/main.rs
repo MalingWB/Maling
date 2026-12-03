@@ -17,6 +17,7 @@ mod commands_forge;
 mod conversation_attention;
 mod conversation_workspace;
 mod desktop_lifecycle;
+mod detached_window;
 mod feedback;
 mod git_state_monitor;
 mod i18n;
@@ -358,6 +359,7 @@ fn run() -> anyhow::Result<()> {
         .manage(personal_analytics::PersonalAnalyticsInsightRuntime::default())
         .manage(WorkspaceFileRuntime::default())
         .manage(WorkspaceFileWatchRuntime::default())
+        .manage(detached_window::WorkspaceWindows::default())
         .manage(browser::BrowserHost::default())
         .manage(browser_history::BrowserHistoryHost::default())
         .manage(browser_bookmarks::BrowserBookmarkHost::default())
@@ -524,6 +526,7 @@ fn run() -> anyhow::Result<()> {
             im_runtime::reconnect_im_channel,
             im_runtime::delete_im_channel,
             desktop_lifecycle::complete_main_window_close,
+            desktop_lifecycle::update_app_exit_preparation,
             desktop_lifecycle::resolve_app_exit,
             notifications::take_pending_intervention_navigations,
             copy_image_to_clipboard,
@@ -793,6 +796,18 @@ fn run() -> anyhow::Result<()> {
             workspace_files::release_external_file_access,
             workspace_files::start_workspace_file_watch,
             workspace_files::stop_workspace_file_watch,
+            detached_window::workspace_window_open_resource,
+            detached_window::workspace_window_owners,
+            detached_window::workspace_window_begin_close,
+            detached_window::workspace_window_end_close,
+            detached_window::workspace_window_open,
+            detached_window::workspace_window_load,
+            detached_window::workspace_window_ready,
+            detached_window::workspace_window_focus,
+            detached_window::workspace_window_return,
+            detached_window::workspace_window_claim_return,
+            detached_window::workspace_window_ack_return,
+            browser::browser_claim_host,
             browser::browser_create_page,
             browser::browser_resolve_local_html,
             browser::browser_open_in_system_browser,

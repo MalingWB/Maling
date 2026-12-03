@@ -20,6 +20,7 @@ import { MARKDOWN_ALERT_TYPES, markdownAlertTitleKey, type MarkdownAlertType } f
 import { useRemoteImageTrust } from '@/lib/remote-image-trust-store';
 import type { FileTargetLocationVm } from '@/types';
 import type { MarkdownEditorMode, MarkdownImageState } from './file-content-store';
+import { registerFileHandoffReader } from './file-handoff';
 import {
   loadMarkdownLanguageExtension,
   loadMarkdownPreviewExtensions,
@@ -57,6 +58,7 @@ interface WorkspaceFileEditorProps {
   onChange: (value: string) => void;
   onSave: () => void;
   initialStateJson: unknown | null;
+  captureFileHandoff?: boolean;
   initialViewportAnchor?: EditorViewportAnchor | null;
   initialViewportScrollTop?: number;
   initialConsumedLocationRevision?: number;
@@ -275,6 +277,7 @@ export function WorkspaceFileEditor({
   onChange,
   onSave,
   initialStateJson,
+  captureFileHandoff = false,
   initialViewportAnchor = null,
   initialViewportScrollTop = 0,
   initialConsumedLocationRevision = 0,
@@ -346,6 +349,14 @@ export function WorkspaceFileEditor({
   const [markdownLanguageRevision, setMarkdownLanguageRevision] = useState(0);
   const [markdownPreviewProfile, setMarkdownPreviewProfile] = useState<MarkdownPreviewProfile | null>(null);
   const [activeEditorView, setActiveEditorView] = useState<EditorView | null>(null);
+  useEffect(() => {
+    if (!captureFileHandoff || !activeEditorView) return;
+    return registerFileHandoffReader(documentKey, () => ({
+      selection: activeEditorView.state.selection.toJSON(),
+      viewport: captureEditorViewportAnchor(activeEditorView),
+      scrollTop: activeEditorView.scrollDOM.scrollTop,
+    }));
+  }, [activeEditorView, captureFileHandoff, documentKey]);
   const [modeTransitionPending, setModeTransitionPending] = useState(false);
   const [previewExtensionsFailed, setPreviewExtensionsFailed] = useState(false);
   const [previewLoadAttempt, setPreviewLoadAttempt] = useState(0);

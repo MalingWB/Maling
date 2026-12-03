@@ -681,6 +681,7 @@ fn setup_fresh_install_discovers_local_agents_without_saved_instances_or_npx_cac
         ("codebuddy-code", "codebuddy", vec!["--acp"]),
         ("qwen-code", "qwen", vec!["--acp", "--experimental-skills"]),
         ("pi-acp", "pi-acp", vec![]),
+        ("zcode-acp", "zcode-acp-server", vec![]),
     ] {
         let executable = local_program(temp.path(), command);
         let mut candidate = batch

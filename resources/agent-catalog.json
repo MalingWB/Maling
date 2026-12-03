@@ -4,12 +4,12 @@
     "officialRegistry": {
       "url": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
       "registryVersion": "1.0.0",
-      "fetchedAt": "2026-11-27T17:22:01.826Z"
+      "fetchedAt": "2026-12-02T12:55:17.948Z"
     },
     "localSupplement": {
       "path": "resources/acp-registry-local.json",
-      "sha256": "a6ee69655e357d2867a7c38b1433e9abb0c196f5cae5608e03903a297603c757",
-      "fetchedAt": "2026-11-27T17:22:01.826Z"
+      "sha256": "d70b263121be8c4e3d68e080bb947b5b100bc0b477c1c85ac3e3a831a7beb55a",
+      "fetchedAt": "2026-12-02T12:55:17.948Z"
     }
   },
   "agents": [
@@ -193,10 +193,17 @@
       "website": "https://zcode.z.ai",
       "iconKey": "zcode-acp",
       "iconUrl": "https://raw.githubusercontent.com/william0wang/zcode-acp/main/registry/zcode-acp/icon.svg",
-      "command": "zcode-acp-server",
-      "args": [],
-      "localLaunch": null,
-      "installedCommand": null,
+      "command": "npx",
+      "args": [
+        "-y",
+        "--ignore-scripts",
+        "zcode-acp-server@0.84.1"
+      ],
+      "localLaunch": {
+        "command": "zcode-acp-server",
+        "args": []
+      },
+      "installedCommand": "zcode-acp-server",
       "env": {},
       "primaryAgentDir": ".zcode",
       "projectPrimaryAgentDir": ".agents",

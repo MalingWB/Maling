@@ -16,7 +16,7 @@
 | --- | --- | --- | --- | --- |
 | DeepSeek Harness | `deepseek-harness` | DeepSeek 官方 CLI / ACP profile | `dsh --profile acp` | 第一阶段候选；必须补真实工具调用、停止、恢复和 Skill 验收 |
 | Qoder | `qoder` | 官方 ACP Registry | `npx -y @qoder-ai/qodercli@1.1.86 --acp`，本机优先 `qodercli --acp` | 第一阶段候选；Registry fallback 与本机 CLI 两条路径必须分别验收 |
-| ZCode（智谱） | `zcode-acp` | 社区桥接器 `zcode-acp-server` | `zcode-acp-server` | 仅架构可行；真实 ZCode 后端握手与会话能力验收前阻断发布 |
+| ZCode（智谱） | `zcode-acp` | 社区桥接器 `zcode-acp-server` | `npx -y --ignore-scripts zcode-acp-server@0.84.1`，本机优先 `zcode-acp-server` | Windows x64 真实后端已通过第二阶段验收，见 §4.3 |
 
 当前发布 Catalog 为 11 项。实施分两阶段：
 
@@ -100,6 +100,10 @@ AgentCatalogEntry
 
 官方入口为 `dsh --profile acp`。`dsh` 是公开 launcher，ACP 是 profile，不是独立公共 bin。用户数据根目录默认 `~/.dsh`；Skill 文件系统提供方读取项目 `.dsh/skills`、项目 `.agents/skills`、用户 `~/.dsh/skills` 与用户 `~/.agents/skills`。
 
+DeepSeek Harness 使用仓库内的官方蓝色鲸鱼 SVG。Catalog 在线刷新与离线生成均发布这份资源，客户端在浅色和深色主题下均保留鲸鱼的品牌蓝。
+
+码灵对内置 DSH 的标准 ACP 启动使用已安装 CLI 的原生 profile 引导、Cordis 配置和模型插件。保留 ACP、全局 patch 与正常启动环境，再在进程内按代理商 ID 接入桌面和 Web 两个原生 profile 的模型声明。解析路径使用 DSH 的 `resolveProfileDir` 和 `PROFILE_PATCH_FILENAME`。启动阶段最多额外读取两份文件，处理量随这两份定义的总大小线性增长。每次建立新连接重新读取，模型选择和发送沿用该进程的 ACP 会话。冲突、无效条目和不可读文件通过现有 Agent 诊断展示，诊断只携带代理商 ID 和来源。
+
 当前验证基线为 `@deepseek-ai/dsh@0.2.1-rc.2`，Node `v22.22.3`。已完成的最小握手证据：
 
 - `initialize` 成功，`agentInfo.name = deepseek-harness-acp`。
@@ -107,6 +111,8 @@ AgentCatalogEntry
 - `mcpCapabilities.http = true`。
 - `sessionCapabilities` 声明 close/list/resume，未声明 `loadSession`。
 - `session/new` 返回模型和 `reasoning_effort` 配置目录，携带 stdio MCP server 也可建立。
+
+安装上述版本的 DSH 后，可运行 `cargo test -p gold-band --test acp_dsh_model_profiles -- --ignored` 复验模型路由。用例使用临时 `DSH_HOME`，在同一 ACP 会话中依次选择 ACP、桌面端和 Web 端的三个同名模型，核对本地网关实际收到的请求路径。它还校验配置文件内容保持原样，以及配置冲突、删除和损坏后的可用模型与诊断。
 
 旧版 `@deepseek-ai/dsh-acp` 的 automation-only 说明不能作为 0.2.1-rc.2 的完整能力依据。当前适配器已经包含 committed thought、通用 tool lifecycle、config update、usage/context update 的事件映射；但握手或源码存在映射不等于 Gold Band 已完成真实显示验收。因此发布前必须执行至少一个真实工具调用回合，确认 thought、tool start/update/completion、usage/context 和最终正文均能进入现有通用事件模型，不能只测文本回复。
 
@@ -155,7 +161,9 @@ qodercli --acp
 
 2026-11-11 的旧证据只支持“架构可行，尚未达到发布准入”：当时没有安装真实 ZCode，固定 0.82.3 桥接器 120 秒内没有返回 `initialize`。2026-11-12 安装官方桌面端 3.17.2 与内置 CLI 0.17.1，并将桥接器升级到 0.84.1 后，真实 GLM 后端已通过 initialize、new、真实工具、stop、list、load/history、显式 resume、fork、进程清理与三层 Skill 验收（见《ZCode-验收记录-2026-11-12.md》）；0.84.1 在 Windows 上自动发现 CLI 与 sqlite-capable Node，不要求手工 `ZCODE_BIN`/`ZCODE_NODE`。close/delete 未声明，清理契约映射为“关闭 stdin 后进程自然退出”。其余平台矩阵未测试。ZCode 已按第二阶段准入加入正式 Catalog，来源保持 `local-supplement/community-adapter` 并固定 `0.84.1`。
 
-第二阶段发现只认已经安装的 native `zcode-acp-server`；桥接器再通过 `ZCODE_BIN`、PATH 或自身支持的安装位置寻找 ZCode。Gold Band 不自动下载社区桥接器，也不为 ZCode 添加专属桌面目录扫描。
+内置模板采用固定版本的 npx 命令。首次引导仅探测本机桥接器或已准备的固定版本 npx 包。显式新增或使用 ZCode 时，运行时优先调用本机 `zcode-acp-server`，其次复用已验证的包缓存，缺包时由 npx 从配置的镜像准备。该版本发布包已包含 ACP 入口，`--ignore-scripts` 放在包名前，避免首次准备时执行依赖 Unix shell 的安装脚本。桥接器通过 `ZCODE_BIN`、PATH 或其支持的安装位置寻找独立的 ZCode CLI。
+
+复用 Catalog、PATH 发现和 npx 缓存校验即可表达这三种情况。变更限于单个模板和安装选项解析，不增加首屏网络访问、目录扫描或运行状态。
 
 桥接器实际 Skill 扫描路径为：
 
@@ -218,9 +226,9 @@ snapshot、Catalog 和图标由单一发布函数管理同一事务；恢复判�
 | 字段 | DeepSeek Harness（第一阶段） | Qoder（第一阶段） | ZCode（第二阶段门槛通过后） |
 | --- | --- | --- | --- |
 | id | `deepseek-harness` | `qoder` | `zcode-acp` |
-| command / args | `dsh` / `--profile acp` | `npx` / `-y @qoder-ai/qodercli@1.1.86 --acp` | `zcode-acp-server` / 无 |
-| localLaunch | 无 | `qodercli --acp` | 无 |
-| installedCommand | 无 | `qodercli` | 无 |
+| command / args | `dsh` / `--profile acp` | `npx` / `-y @qoder-ai/qodercli@1.1.86 --acp` | `npx` / `-y --ignore-scripts zcode-acp-server@0.84.1` |
+| localLaunch | 无 | `qodercli --acp` | `zcode-acp-server`（无参数） |
+| installedCommand | 无 | `qodercli` | `zcode-acp-server` |
 | primaryAgentDir | `.dsh` | `.qoder` | `.zcode` |
 | projectPrimaryAgentDir | `null`（回退 `.dsh`） | `null`（回退 `.qoder`） | `.agents` |
 | compatibleAgentDirs | `.agents` | `.agents` | `.agents` |
@@ -243,6 +251,10 @@ snapshot、Catalog 和图标由单一发布函数管理同一事务；恢复判�
 - `mcpCapabilities` 只控制声明的 MCP 能力；不得因 Agent 品牌推断远程 MCP。
 - `sessionCapabilities.resume` 与顶层 `loadSession` 决定恢复策略。
 - `configOptions` 继续承载模型、`thought_level` 与其他配置。
+- 分组目录验收覆盖诊断、工作流模型绑定、已有会话和实时更新。固定样例让两个代理商发布同名模型，中间插入一个空组。两条有效路由都应可选，空组不产生选项。代理商显示名也相同时，单层和组合菜单分别以协议组 ID 区分可见分组、选中项和读屏名称。切换与按需探测必须发送对应的原始 `value` 并核对回复。
+- 发送前的模型切换收到不同的 `currentValue` 时，原子保存会话观察结果。只有当前 turn 仍拥有运行权且模型选择修订未变时，才把被拒绝的 override 改为 Agent 确认的模型，并恢复对应的 model-bound 配置。测试覆盖拒绝后不发送 prompt、恢复按模型记忆的配置，以及 RPC 期间重选同一值后仍保留新选择。
+- 2026-12-01 在 Windows 用 `dsh@0.2.1-rc.2` 的 ACP profile 验证。测试配置初始返回 3 个官方模型和 20 个自定义模型。切换至自定义模型后，Agent 回传的官方组选项变为 2 个。验收按当次响应比对选项与 `currentValue`。Direct 菜单重新打开后应勾选同一代理商的模型。
+- 2026-12-01 的跨 profile 回归中，原启动入口只列出 ACP 测试代理商。修复后，本机桌面端 `google-cpa` 的 9 个模型与 ACP 的 `sub2api` 的 20 个模型在同一会话列出，两组各选一个模型后均收到对应 `currentValue`。另用本地 HTTP 网关验证 ACP、桌面与 Web 三条路由，三次发送均命中所选代理商并以 `end_turn` 结束。本机真实代理商验收到列举与切换为止。
 - permission / elicitation、tool、thought、usage/context 继续进入通用 ACP 事件模型。
 - `AdapterInitializationData` 将 `capabilities` 与 `auth_methods` 作为同一连接初始化结果，由现有 `ConnectionInitialization` single-flight 管理。`initialize_once` 首次调用者、并发等待者与后续复用者均取得完整数据，运行实例统一从返回值设置认证方法，初始化回调不单独写入首个实例。
 - 连接身份仍为 provider/workspace 与现有配置签名；认证方法随连接 generation 更新，不持久化到账户或 Agent 实例配置。复用既有 AuthRequired 一次认证、一次 `session/new` 重试边界，已配置 env 方法可自动认证，terminal 与缺失 env 返回 `provider.auth-required`。
@@ -366,6 +378,11 @@ DeepSeek 的 `reasoning_effort` 若以 `category=thought_level` 返回，复用�
 8. ZCode 项目写入定位到 `.agents/skills`，不得写 `.zcode/skills`；`.agents` 在项目策略中去重、在全局策略中仍保留，Agent 管理保存往返后语义不变。
 9. DeepSeek fixture 覆盖 thought、tool lifecycle、config、usage/context、resume-without-load 和无 command update。
 10. Qoder fixture 覆盖 list/load/history；真实验收分别覆盖本机 PATH 命令与固定 npx launcher。
+11. ZCode 已配置实例升级后读取当前 npx 模板并保留环境变量。本机桥接器接收空参数；缓存启动只消费固定包和入口，`--ignore-scripts` 由包启动器处理。
+
+2026-12-01 在 Windows x64 使用 Node 22.22.3、社区 CLI `0.17.1-2` 和桥接器 `0.84.1` 复验。空 npx 缓存首次安装后返回 `0.84.1`；npm 离线模式下，固定 npx 包和全局预装桥接器均完成 `initialize`、`session/new`、`session/set_config_option` 及 `session/prompt`。两次回复均来自本机测试网关。
+
+同机改用桌面版 `3.17.2` 自带 CLI，在独立测试账号目录及相同的模拟网关配置下，两种启动方式均通过 `session/new`，但在设置模型触发后端 `session/create` 时返回 `zcode create failed: timeout`。桥接器对这一步设有 15 秒时限。此前使用真实账号的桌面版验收记录见 §4.3。[桥接器创建会话的实现](https://github.com/william0wang/zcode-acp/blob/v0.84.1/src/handlers/session.ts)
 11. 所有错误返回 `{ code, params }`，前端按七语言 key 处理，不依赖英文 description 或 stderr 文本。
 12. 两个运行实例使用同 provider/workspace/config 时只 initialize 一次；第二个实例收到 AuthRequired 后仍能选择共享的 env 方法，authenticate 一次并重试成功。缺少 env 时返回完整方法 ID/缺失变量名，不发送认证或重试；并发初始化者也取得相同认证方法。
 
