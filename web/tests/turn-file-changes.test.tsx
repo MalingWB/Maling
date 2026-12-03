@@ -44,13 +44,17 @@ const turnFileDiffPreviewSource = readFileSync(
   'utf8',
 );
 
-const { getFileComparisonMock, getTurnFileChangeSetMock } = vi.hoisted(() => ({
+const { getFileComparisonMock, getTurnFileChangeSetMock, resolveFileMock, resolveLinkMock } = vi.hoisted(() => ({
+  resolveLinkMock: vi.fn(),
+  resolveFileMock: vi.fn(),
   getFileComparisonMock: vi.fn(),
   getTurnFileChangeSetMock: vi.fn(),
 }));
 
 vi.mock('@/api', () => ({
   getFileComparison: getFileComparisonMock,
+  resolveRightWorkspaceFileTarget: resolveFileMock,
+  resolveWorkspaceFileLink: resolveLinkMock,
   getTurnFileChangeSet: getTurnFileChangeSetMock,
 }));
 
@@ -171,6 +175,8 @@ async function renderCard(container: HTMLElement, event = pointerEvent()) {
 }
 
 beforeEach(() => {
+  resolveFileMock.mockReset();
+  resolveLinkMock.mockReset();
   clearTurnFileChangeSetCacheForTests();
   clearTurnFileComparisonCacheForTests();
   getFileComparisonMock.mockReset();
@@ -185,6 +191,70 @@ afterEach(() => {
 });
 
 describe('turn file changes card', () => {
+  it('resolves only the selected file when opening a menu on a full 256-record turn', async () => {
+    const set = changeSet();
+    const template = set.changes[1]!;
+    set.changes = Array.from({ length: 256 }, (_, index) => ({
+      ...template, id: `edit-${index}`, logicalPath: `src/file-${index}.ts`,
+    }));
+    set.summary = { fileCount: 256, addedFiles: 0, modifiedFiles: 256, deletedFiles: 0, addedLines: 512, deletedLines: 256 };
+    getTurnFileChangeSetMock.mockResolvedValue(set);
+    resolveFileMock.mockResolvedValue({
+      projectId: locator.projectId, name: 'file-1.ts', relativePath: 'src/file-1.ts', availability: { kind: 'available' },
+    });
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = await renderCard(container);
+    try {
+      const rows = container.querySelectorAll<HTMLElement>('[role="listitem"]');
+      expect(rows).toHaveLength(3);
+      expect(resolveFileMock).not.toHaveBeenCalled();
+      await act(async () => rows[1]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })));
+      expect(resolveFileMock).toHaveBeenCalledTimes(1);
+      expect(resolveFileMock.mock.calls[0]?.[0]).toMatchObject({ locator, changeSetId: set.id, changeId: 'edit-1' });
+      expect(getFileComparisonMock).not.toHaveBeenCalled();
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it('opens the current file against the worktree recorded for the clicked change', async () => {
+    resolveFileMock.mockResolvedValue({
+      projectId: locator.projectId, name: 'existing.ts', relativePath: 'src/existing.ts',
+      absolutePath: 'D:/source-tree/src/existing.ts', workspacePath: 'D:/source-tree', availability: { kind: 'available' },
+    });
+    resolveLinkMock.mockResolvedValue({ locator: {
+      projectId: locator.projectId, relativePath: 'src/existing.ts', canonicalPath: 'D:/source-tree/src/existing.ts', scope: 'workspace',
+    } });
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = await renderCard(container);
+    try {
+      const row = container.querySelectorAll<HTMLElement>('[role="listitem"]')[1]!;
+      await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })));
+      await act(async () => document.querySelectorAll<HTMLElement>('[role="menuitem"]')[1]!.click());
+      expect(resolveLinkMock).toHaveBeenCalledWith({ projectId: locator.projectId, workspacePath: 'D:/source-tree' }, 'D:/source-tree/src/existing.ts');
+      expect(container.querySelector('output')?.dataset.activeKind).toBe('file-browser');
+      expect(getFileComparisonMock).not.toHaveBeenCalled();
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it('opens a deleted record in the right sidebar while current-file actions remain unavailable', async () => {
+    resolveFileMock.mockResolvedValue({
+      availability: { kind: 'unavailable', code: 'conversation.workspace-file-not-found', params: {} },
+      name: 'deleted.ts', relativePath: 'src/deleted.ts', absolutePath: null,
+    });
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = await renderCard(container);
+    try {
+      const row = container.querySelectorAll<HTMLElement>('[role="listitem"]')[2]!;
+      await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })));
+      expect(resolveFileMock).toHaveBeenCalledExactlyOnceWith({ kind: 'turn-file', locator, changeSetId: 'change-set-1', changeId: 'deleted-1' });
+      expect(getFileComparisonMock).not.toHaveBeenCalled();
+      const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+      expect(items[0]?.hasAttribute('data-disabled')).toBe(false);
+      expect(items[1]?.hasAttribute('data-disabled')).toBe(true);
+      await act(async () => items[0]!.click());
+      expect(container.querySelector('output')?.dataset.activeKey).toContain('change-set-1:deleted-1');
+      expect(container.querySelector('output')?.dataset.activeKind).toBe('file-diff');
+    } finally { await act(async () => root.unmount()); }
+  });
   it('keeps the recorded-change explanation in a focusable header tooltip', async () => {
     const container = document.createElement('div');
     document.body.append(container);

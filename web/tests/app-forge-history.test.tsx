@@ -8,7 +8,7 @@ import { AppProviders } from '@/components/AppProviders';
 import { fileContentStore } from '@/components/workspace/files/file-content-store';
 import i18n from '@/i18n';
 import { mockErrorBlockedConversationRun } from '@/mockData';
-import type { ConversationRunVm } from '@/types';
+import type { ConversationRunVm, ConversationTerminalResultVm } from '@/types';
 import { forgeHistoryFixture } from './helpers/forge-history-fixture';
 
 // Keep the real App/Shell/WorkspaceShell/sidebar/history page. Only unrelated heavy destinations and notifications are replaced.
@@ -202,6 +202,93 @@ it('applies the current instance success even when a later click on the stale co
     expect(row('pinned').querySelector('[data-conversation-terminal-result]')).toBeNull();
     expect(ack).not.toHaveBeenCalled();
     expect(api.mock.calls).toEqual([['atlas', current.taskId, current.taskUuid], ['atlas', previous.taskId, previous.taskUuid]]);
+  } finally { await dispose(); }
+});
+
+it.each(['background', 'older mark', 'matching mark', 'rejected mark'] as const)('reconciles a terminal event delivered before the mark reply: %s', async scenario => {
+  const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(scenario !== 'background');
+  const fixture = forgeHistoryFixture();
+  const recent = await fixture.getConversationRecentTaskPage();
+  const current = { ...recent.tasks[0]!, canMarkUnread: true, agentIdentity: { agentType: 'codex', displayName: 'Codex', iconKey: 'codex' } };
+  const subscribe = vi.spyOn(browserApi, 'subscribeConversationTerminalResultUpdates');
+  const ack = vi.spyOn(browserApi, 'acknowledgeConversationTerminalResult').mockResolvedValue({ acknowledged: true, unreadTerminalResult: null });
+  let finishMark!: (result: ConversationTerminalResultVm) => void;
+  let rejectMark!: () => void;
+  const mark = vi.spyOn(browserApi, 'markConversationTaskUnread').mockImplementation(() => new Promise((resolve, reject) => {
+    finishMark = resolve;
+    rejectMark = () => reject(new Error('mark rejected'));
+  }));
+  const dispose = await mount(true, { ...fixture, getConversationRecentTaskPage: async () => ({ ...recent, tasks: [current] }) });
+  try {
+    const row = () => document.querySelector<HTMLElement>('[data-conversation-task-row="recent"][data-project-id="atlas"]')!;
+    const badge = () => row().querySelector('[data-conversation-terminal-result]')?.getAttribute('data-conversation-terminal-result') ?? null;
+    const failed = { eventId: 'new-failure', kind: 'failed' as const, runId: 'run-001', occurredAt: '2026-11-26T08:16:00Z' };
+    await click(row());
+    await markUnread(row());
+    expect(mark).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, current.taskUuid);
+    await act(async () => subscribe.mock.lastCall![0]({ projectId: 'atlas', taskId: current.taskId, unreadTerminalResult: failed }));
+    expect(ack).not.toHaveBeenCalled(); // The pending mark may already have committed this exact event.
+    expect(badge()).toBe('failed');
+    await act(async () => scenario === 'rejected mark' ? rejectMark() : finishMark(scenario === 'matching mark' ? failed : {
+      eventId: 'old-completion', kind: 'completed', runId: failed.runId, occurredAt: current.lastActivityAt!,
+    }));
+    expect(badge()).toBe(scenario === 'background' || scenario === 'matching mark' ? 'failed' : null);
+    if (scenario === 'matching mark') {
+      // Redelivery of the explicitly marked episode is not a new result.
+      await act(async () => subscribe.mock.lastCall![0]({ projectId: 'atlas', taskId: current.taskId, unreadTerminalResult: failed }));
+    }
+    focus.mockReturnValue(true);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    if (scenario === 'matching mark') {
+      expect(ack).not.toHaveBeenCalled();
+      expect(badge()).toBe('failed');
+    } else {
+      expect(ack).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, failed.eventId);
+      expect(badge()).toBeNull();
+    }
+  } finally { await dispose(); }
+});
+
+it('honors an explicit entry after issuing a mark but before receiving its reply', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  const fixture = forgeHistoryFixture();
+  const recent = await fixture.getConversationRecentTaskPage();
+  const current = { ...recent.tasks[0]!, canMarkUnread: true, agentIdentity: { agentType: 'codex', displayName: 'Codex', iconKey: 'codex' } };
+  const result = { eventId: 'marked-before-entry', kind: 'completed' as const, runId: 'run-001', occurredAt: current.lastActivityAt! };
+  const ack = vi.spyOn(browserApi, 'acknowledgeConversationTerminalResult').mockResolvedValue({ acknowledged: true, unreadTerminalResult: null });
+  let finishMark!: () => void;
+  vi.spyOn(browserApi, 'markConversationTaskUnread').mockImplementation(() => new Promise(resolve => { finishMark = () => resolve(result); }));
+  const dispose = await mount(true, { ...fixture, getConversationRecentTaskPage: async () => ({ ...recent, tasks: [current] }) });
+  try {
+    const row = () => document.querySelector<HTMLElement>('[data-conversation-task-row="recent"][data-project-id="atlas"]')!;
+    await markUnread(row());
+    await click(row());
+    expect(document.querySelector('[data-run-page]')).not.toBeNull();
+    await act(async () => finishMark());
+    expect(ack).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, result.eventId);
+    expect(row().querySelector('[data-conversation-terminal-result]')).toBeNull();
+  } finally { await dispose(); }
+});
+
+it('can mark the first live terminal result unread after it is acknowledged without reloading rows', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  const fixture = forgeHistoryFixture();
+  const recent = await fixture.getConversationRecentTaskPage();
+  const current = { ...recent.tasks[0]!, canMarkUnread: false, agentIdentity: { agentType: 'codex', displayName: 'Codex', iconKey: 'codex' } };
+  const result = { eventId: 'first-result', kind: 'failed' as const, runId: 'run-001', occurredAt: current.lastActivityAt! };
+  const subscribe = vi.spyOn(browserApi, 'subscribeConversationTerminalResultUpdates');
+  const ack = vi.spyOn(browserApi, 'acknowledgeConversationTerminalResult').mockResolvedValue({ acknowledged: true, unreadTerminalResult: null });
+  const mark = vi.spyOn(browserApi, 'markConversationTaskUnread').mockResolvedValue(result);
+  const dispose = await mount(true, { ...fixture, getConversationRecentTaskPage: async () => ({ ...recent, tasks: [current] }) });
+  try {
+    const row = () => document.querySelector<HTMLElement>('[data-conversation-task-row="recent"][data-project-id="atlas"]')!;
+    await click(row());
+    await act(async () => subscribe.mock.lastCall![0]({ projectId: 'atlas', taskId: current.taskId, unreadTerminalResult: result }));
+    expect(ack).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, result.eventId);
+    expect(row().querySelector('[data-conversation-terminal-result]')).toBeNull();
+    await markUnread(row());
+    expect(mark).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, current.taskUuid);
+    expect(row().querySelector('[data-conversation-terminal-result="failed"]')).not.toBeNull();
   } finally { await dispose(); }
 });
 

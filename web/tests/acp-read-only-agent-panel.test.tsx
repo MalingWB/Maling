@@ -142,6 +142,26 @@ afterEach(() => {
 });
 
 describe('read-only Agent conversation boundary', () => {
+  it('links only Agent identities in the trusted projection when the parent history is damaged', async () => {
+    const parent = session('root');
+    parent.eventPage.diagnostic = { code: 'acp.timeline-record-corrupt', offset: 400, count: 1 };
+    parent.timelineProjection = { agents: [session('agent-1').branchExecution!], todoEntries: [] };
+    parent.events = ['agent-1', 'agent-2', 'agent-1'].map((agent, index) => ({
+      id: `launch-${index}`, seq: index + 1, timestamp: '1Z', kind: 'toolCall', title: agent,
+      toolCallId: `launch-${index}`, status: 'completed', raw: {
+        attemptId: index === 2 ? 'another-attempt' : parent.attemptId,
+        _meta: { goldBandConversation: { branchId: 'root', launchedAgentExecutionId: agent, toolName: 'Agent' } },
+      },
+    }));
+    const { container, root } = await renderDialog(parent, true);
+    try {
+      expect(container.querySelectorAll('[data-agent-link-branch-id="agent-1"]')).toHaveLength(1);
+      expect(container.querySelector('[data-agent-link-branch-id="agent-2"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('identifies the rendered Forge source branch and the exact settled message for from-here', async () => {
     const selected = session('agent-fake');
     selected.events = [{ id: 'answer', seq: 4, endedSeq: 8, timestamp: 'same-time', kind: 'textDelta', content: 'Visible proposal', status: 'completed' }];

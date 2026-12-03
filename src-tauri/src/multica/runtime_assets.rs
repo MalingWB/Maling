@@ -370,6 +370,14 @@ fn rfc3339_from_epoch_timestamp(timestamp: &str) -> String {
         .unwrap_or_else(|| timestamp.to_string())
 }
 
+/// Identity of the heartbeat that claimed this work, not a fresh snapshot at dispatch time.
+#[derive(Clone)]
+struct RuntimeAssetBinding {
+    workspace_id: String,
+    runtime_id: String,
+    session: u64,
+}
+
 /// 工单入口：拉详情（权威 action）→ 分类 → 分发各工单处理 → 上报后补发心跳排空。
 ///
 /// 详情拉取失败（404 = server 内存态请求已消失/重启、网络失败重试后仍败）直接放弃该工单
@@ -391,11 +399,23 @@ pub(crate) async fn handle_runtime_assets_request<R: Runtime>(
     lease: RuntimeAssetLease,
     session: u64,
 ) {
-    if !process_claimed_asset(&app, &client, &runtime_id, request_id, &action_hint, lease).await {
+    let binding = RuntimeAssetBinding {
+        workspace_id,
+        runtime_id,
+        session,
+    };
+    if !process_claimed_asset(&app, &client, &binding, request_id, &action_hint, lease).await {
         return;
     }
     tokio::time::sleep(Duration::from_secs(DRAIN_REHEARTBEAT_THROTTLE_SECS)).await;
-    crate::multica::loop_::heartbeat_once(&app, &client, &workspace_id, &runtime_id, session).await;
+    crate::multica::loop_::heartbeat_once(
+        &app,
+        &client,
+        &binding.workspace_id,
+        &binding.runtime_id,
+        session,
+    )
+    .await;
 }
 
 /// A failed transport/404 drops the missing claim; delivered work and work timeouts use the
@@ -403,11 +423,12 @@ pub(crate) async fn handle_runtime_assets_request<R: Runtime>(
 async fn process_claimed_asset<R: Runtime>(
     app: &AppHandle<R>,
     client: &MulticaClient,
-    runtime_id: &str,
+    binding: &RuntimeAssetBinding,
     request_id: String,
     action_hint: &str,
     lease: RuntimeAssetLease,
 ) -> bool {
+    let runtime_id = binding.runtime_id.as_str();
     let delivered = match lease
         .read(client.get_runtime_assets_request(runtime_id, &request_id))
         .await
@@ -426,7 +447,7 @@ async fn process_claimed_asset<R: Runtime>(
     };
     match delivered {
         Ok(detail) => {
-            fulfill_runtime_assets_request(app, client, runtime_id, request_id, detail, lease).await
+            fulfill_runtime_assets_request(app, client, binding, request_id, detail, lease).await
         }
         // Only an unreadable detail requires the heartbeat hint to choose the result endpoint.
         Err(error) if action_hint == "list" => {
@@ -457,11 +478,12 @@ async fn process_claimed_asset<R: Runtime>(
 async fn fulfill_runtime_assets_request<R: Runtime>(
     app: &AppHandle<R>,
     client: &MulticaClient,
-    runtime_id: &str,
+    binding: &RuntimeAssetBinding,
     request_id: String,
     detail: RuntimeAssetsRequest,
     lease: RuntimeAssetLease,
 ) {
+    let runtime_id = binding.runtime_id.as_str();
     // Some server versions omit status. The heartbeat granted the claim, but an explicit
     // non-running status revokes it. Never mutate or overwrite an already terminal result.
     if detail.asset_type == ASSET_TYPE_SKILL
@@ -495,7 +517,7 @@ async fn fulfill_runtime_assets_request<R: Runtime>(
             }
         }
         Ok(RuntimeAssetsWorkOrder::Skill) => {
-            runtime_skill::handle(app, client, runtime_id, &request_id, detail, lease).await
+            runtime_skill::handle(app, client, binding, &request_id, detail, lease).await
         }
         Ok(RuntimeAssetsWorkOrder::Export { asset_key }) => {
             handle_export(arm_app, arm_client, arm_runtime_id, request_id, asset_key).await

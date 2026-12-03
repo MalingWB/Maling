@@ -3594,6 +3594,29 @@ mod tests {
     }
 
     #[test]
+    fn saved_zcode_instance_uses_the_current_bridge_template() {
+        let settings: SettingsConfig = serde_json::from_value(serde_json::json!({
+            "agents": {
+                "zcode-acp": {
+                    "adapter": {
+                        "command": "zcode-acp-server",
+                        "args": [],
+                        "displayName": "ZCode Intranet",
+                        "env": { "ZCODE_BIN": "company/zcode.cjs" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let runtime = RuntimeConfig::default().apply_settings(&settings);
+        let adapter = &runtime.agents[&ManagedAgentId::from_str("zcode-acp").unwrap()].adapter;
+        assert_eq!(adapter.command, "npx");
+        assert_eq!(adapter.args, builtin_agent("zcode-acp").unwrap().args);
+        assert_eq!(adapter.display_name, "ZCode Intranet");
+        assert_eq!(adapter.env["ZCODE_BIN"], "company/zcode.cjs");
+    }
+
+    #[test]
     fn settings_v1_restores_catalog_codex_launch() {
         let (settings, migrated) =
             SettingsConfig::from_json_value_with_migration(serde_json::json!({

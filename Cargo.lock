@@ -2230,6 +2230,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rmcp",
  "rusqlite",
+ "rustix",
  "schemars 0.8.22",
  "semver",
  "serde",
@@ -2256,7 +2257,9 @@ dependencies = [
  "walkdir",
  "winapi-util",
  "windows 0.61.3",
+ "windows-sys 0.59.0",
  "winreg",
+ "winx",
 ]
 
 [[package]]

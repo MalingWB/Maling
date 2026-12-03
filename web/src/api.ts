@@ -21,6 +21,10 @@ export function completeMainWindowClose() {
   return getRuntimeApi().completeMainWindowClose();
 }
 
+export function updateAppExitPreparation(input: Parameters<RuntimeApi['updateAppExitPreparation']>[0]) {
+  return getRuntimeApi().updateAppExitPreparation(input);
+}
+
 export function resolveAppExit(input: Parameters<ReturnType<typeof getRuntimeApi>['resolveAppExit']>[0]) {
   return getRuntimeApi().resolveAppExit(input);
 }
@@ -577,6 +581,10 @@ export function subscribeAppExitRequested(listener: Parameters<NonNullable<Runti
   return getRuntimeApi().subscribeAppExitRequested?.(listener) ?? Promise.resolve(() => {});
 }
 
+export function subscribeAppExitCancelled(listener: Parameters<NonNullable<RuntimeApi['subscribeAppExitCancelled']>>[0]) {
+  return getRuntimeApi().subscribeAppExitCancelled?.(listener) ?? Promise.resolve(() => {});
+}
+
 export function submitConversationPrompt(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, input: import('./types').ConversationPromptInput, promptId?: string | null, fallback?: Parameters<ReturnType<typeof getRuntimeApi>['submitConversationPrompt']>[8], outerNodeId?: string | null, outerAttemptId?: string | null, attachmentPaths?: string[]) {
   return getRuntimeApi().submitConversationPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, input, promptId, fallback, outerNodeId, outerAttemptId, attachmentPaths);
 }
@@ -819,6 +827,10 @@ export function startRemoteConversationRun(
 
 export function removeRemoteCompletedTask(remoteTaskId: string) {
   return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId);
+}
+
+export function removeRemoteCompletedIssueTasks(workspaceId: string, issueId: string, remoteTaskIds: string[]) {
+  return getRuntimeApi().removeRemoteCompletedIssueTasks(workspaceId, issueId, remoteTaskIds);
 }
 
 export function rerunRemoteTask(taskId: string) {

@@ -289,10 +289,61 @@ fn install_result(
     )
 }
 
-fn execute(
+/// Binding writers (including same-generation membership, 404 and auth invalidation)
+/// serialize on WorkspaceSync. The returned guard pins all three facts through the rename.
+fn write_authority<'a, R: Runtime>(
+    app: &'a AppHandle<R>,
+    claim: &super::RuntimeAssetBinding,
+    until: std::time::Instant,
+) -> Result<std::sync::MutexGuard<'a, u64>> {
+    use crate::multica::{loop_::WorkspaceSync, state::SharedMulticaState};
+    let stale = || anyhow!("runtime Skill claim no longer authorized");
+    use std::sync::TryLockError;
+    let sync = app.try_state::<WorkspaceSync>().ok_or_else(stale)?.inner();
+    let try_authorize = || -> Result<Option<_>> {
+        let binding = match sync.try_binding() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(stale()),
+        };
+        ensure!(*binding == claim.session, stale());
+        let desktop = app.try_state::<DesktopState>().ok_or_else(stale)?;
+        let Some(member) = desktop.try_multica_workspace_member(&claim.workspace_id)? else {
+            return Ok(None);
+        };
+        ensure!(member, stale());
+        let shared = app.try_state::<SharedMulticaState>().ok_or_else(stale)?;
+        let state = match shared.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(stale()),
+        };
+        ensure!(
+            !state.auth_invalidated
+                && state.runtime_id(&claim.workspace_id) == Some(claim.runtime_id.as_str()),
+            stale()
+        );
+        Ok(Some(binding))
+    };
+    // This runs on a blocking worker. Never wait for a competing lock while holding another.
+    loop {
+        ensure!(std::time::Instant::now() < until, WORK_EXPIRED);
+        if let Some(binding) = try_authorize()? {
+            return Ok(binding);
+        }
+        std::thread::sleep(
+            until
+                .saturating_duration_since(std::time::Instant::now())
+                .min(std::time::Duration::from_millis(10)),
+        );
+    }
+}
+
+fn execute<G>(
     manager: &SkillManager,
     order: Order,
     until: std::time::Instant,
+    authorize: impl Fn() -> Result<G>,
 ) -> Result<(RuntimeAssetsInstallReport, Option<Change>)> {
     ensure!(std::time::Instant::now() < until, WORK_EXPIRED);
     let (payload, result, change) = match order {
@@ -313,12 +364,13 @@ fn execute(
                 .fields
                 .remove("name")
                 .ok_or_else(|| anyhow!("missing SKILL.md frontmatter name"))?;
-            let changed = manager.runtime_skill_install_before(&key, &bundle, overwrite, until)?;
+            let changed =
+                manager.runtime_skill_install_before(&key, &bundle, overwrite, until, authorize)?;
             let (result, change) = install_result(key, display.trim(), changed);
             (None, Some(result), change)
         }
         Order::Uninstall(key) => {
-            let changed = manager.runtime_skill_uninstall_before(&key, until)?;
+            let changed = manager.runtime_skill_uninstall_before(&key, until, authorize)?;
             return Ok((
                 completed_uninstall_report(&key),
                 changed.then_some(Change::Uninstalled(key)),
@@ -404,7 +456,7 @@ async fn run_mutation_before<T: Send + 'static>(
 pub(super) async fn handle<R: Runtime>(
     app: &AppHandle<R>,
     client: &MulticaClient,
-    runtime_id: &str,
+    binding: &super::RuntimeAssetBinding,
     request_id: &str,
     detail: RuntimeAssetsRequest,
     lease: RuntimeAssetLease,
@@ -419,7 +471,13 @@ pub(super) async fn handle<R: Runtime>(
             .ok_or_else(|| anyhow!(WORK_EXPIRED))?;
         let order = parsed?;
         let read_only = matches!(&order, Order::Export(_));
-        let run = move || execute(&home.skill_manager(), order, lease.work_until);
+        let worker_app = app.clone();
+        let claim = binding.clone();
+        let run = move || {
+            execute(&home.skill_manager(), order, lease.work_until, || {
+                write_authority(&worker_app, &claim, lease.work_until)
+            })
+        };
         if read_only {
             let read = async move { tokio::task::spawn_blocking(run).await? };
             lease
@@ -452,7 +510,7 @@ pub(super) async fn handle<R: Runtime>(
     lease
         .report(
             request_id,
-            report_install(client, runtime_id, request_id, report),
+            report_install(client, &binding.runtime_id, request_id, report),
         )
         .await;
 }

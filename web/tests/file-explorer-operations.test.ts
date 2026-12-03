@@ -167,6 +167,24 @@ describe('file tree operations and undo', () => {
     expect(store.canUndo(PROJECT)).toBe(false);
   });
 
+  it('preserves an undo blocked by a detached editor so it can be retried', async () => {
+    const store = await readyStore();
+    const [from] = store.snapshot(PROJECT).roots;
+    const to = entry('source', 'directory');
+    api.renameWorkspaceEntry.mockResolvedValueOnce(to)
+      .mockRejectedValueOnce({ code: 'workspace-file.open-in-detached-window', params: {} })
+      .mockResolvedValueOnce(from);
+    await store.renameEntry(PROJECT, from!, 'source');
+
+    expect(await store.undo(PROJECT)).toMatchObject({
+      status: 'failed', errorCode: 'workspace-file.open-in-detached-window',
+    });
+    expect(store.snapshot(PROJECT).pendingPath).toBeNull();
+    expect(store.canUndo(PROJECT)).toBe(true);
+    expect(await store.undo(PROJECT)).toEqual({ status: 'done', entry: from });
+    expect(store.canUndo(PROJECT)).toBe(false);
+  });
+
   it('deletes to the trash, forgets expanded descendants, and undo restores by receipt', async () => {
     const store = await readyStore();
     await store.toggleDirectory(PROJECT, 'src', true);

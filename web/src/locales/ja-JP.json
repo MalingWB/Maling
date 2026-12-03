@@ -583,6 +583,13 @@
     "currentWorkspaceLocked": "現在のワークスペースは使用中です"
   },
   "workspace": {
+    "windows": {
+      "open": "別ウィンドウで開く",
+      "focus": "別ウィンドウに切り替える",
+      "return": "メインウィンドウに戻す",
+      "busy": "ウィンドウを切り替えています…",
+      "failed": "ウィンドウを切り替えられませんでした。もう一度お試しください。"
+    },
     "rightWorkspace": "右側のワークスペース",
     "openWorkspace": "右側のワークスペースを展開します",
     "closeWorkspace": "右側のワークスペースを折りたたむ",
@@ -732,6 +739,7 @@
           "trash-failed": "ゴミ箱に移動できませんでした。もう一度やり直してください。",
           "restore-unavailable": "元に戻せません：項目はすでにゴミ箱にありません。",
           "unsaved-changes": "未保存の変更を保存できなかったため、名前の変更を取り消しました。",
+          "open-in-detached-window": "対象ファイルの別ウィンドウをメインウィンドウに戻すか閉じてから、もう一度お試しください。",
           "system-open-failed": "システムアプリでこのファイルを開けませんでした。",
           "workspace-unavailable": "セッションの worktree を利用できません。回収または削除された可能性があります。",
           "workspace-outside-project": "このフォルダーは現在のプロジェクトの Git worktree ではありません。"
@@ -777,6 +785,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "デスクトップ版と Web 版で {{provider}} の設定が異なるため、除外しました。DSH で設定をそろえてから再診断してください。",
+      "provider-invalid": "{{profile}} の {{provider}} は設定が無効なため除外しました。",
+      "profile-unreadable": "DSH の {{profile}} のモデル設定を読み取れませんでした。"
+    },
     "provider": {
       "auth-required": "この Agent を続行するには認証が必要です。",
       "auth-required-missing-env": "この Agent には認証が必要です。先に次の環境変数を設定してください：{{env}}。",
@@ -823,6 +836,9 @@
     "SCHEDULED_COORDINATOR_UNAVAILABLE": "定期タスク サービスは利用できません。もう一度やり直してください。",
     "SCHEDULED_NOT_FOUND": "再開待ちの定期タスク実行はもう存在しません。更新してからもう一度試してください。",
     "SCHEDULED_STORAGE_FAILED": "定期タスクの実行状態を更新できません。もう一度試してください。",
+    "source-control": {
+      "commit-draft-conflict": "両方のウィンドウでコミットの下書きが編集されました。どちらの内容も各ウィンドウに残っています。件名と本文を両方で同じ内容にしてから、もう一度お試しください。"
+    },
     "git": {
       "version-unsupported": "Git {{installedVersion}} は古すぎます。 Git {{minimumVersion}} 以降が必要です。",
       "version-unavailable": "インストールされている Git のバージョンを特定できませんでした。 Git を修復または再インストールして、もう一度試してください。",
@@ -2051,6 +2067,11 @@
     "noAttachments": "添付ファイルなし"
   },
   "turnFiles": {
+    "viewChanges": "変更を表示",
+    "openCurrentFile": "現在のファイルを開く",
+    "copySelection": "選択範囲をコピー",
+    "copySelectedOriginal": "選択した原文をコピー",
+    "copySelectionFailed": "選択範囲をコピーできませんでした。",
     "title": "記録された変更 · {{count}} ファイル",
     "incompleteTitle": "変更記録が不完全です",
     "recordedOnly": "ツールが記録した変更のみ。複数回編集したファイルの行数は各編集の合計で、最終的な Git diff ではありません。",
@@ -2381,6 +2402,7 @@
     "fetchingModelConfig": "取得中…",
     "retryModelConfig": "再試行",
     "composerHistoryError": "入力履歴を読み込めませんでした。入力をクリアして再試行してください。",
+    "damagedHistory": "履歴が破損しているため、このセッションは読み取り専用です。破損した記録は {{count}} 件あり、最初の記録はログの先頭から {{offset}} バイトの位置にあります。",
     "restored": "復元されました",
     "sessionSuperseded": "このセッションは <attempt>{{target}}</attempt> に引き継がれました。その attempt で続行してください。",
     "noSessionId": "session id なし",

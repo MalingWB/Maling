@@ -56,7 +56,19 @@ Gold Band 的 ACP 会话同时服务两类读取路径：
 - 同一窗口按稳定 item identity latest-wins，再按 branch 分组。每个 branch 的一批 distinct identity 只获取一次 Timeline 文件锁、打开一次 append 文件、执行一次缓冲写与 flush，并且最多 checkpoint/compact 一次。
 - 批量 upsert 返回结果和 durable watermark 必须与输入 identity 对齐；批内重复 identity 是调用契约错误，不能产生顺序不确定的双写。
 - 更新已有 item 时复用同一个 Timeline reader，通过 index locator seek 读取 canonical item；不得为同批每个 identity 重复打开文件。
-- 当前 Timeline index V13 保证 locator 指向完整 canonical item，并包含 metrics follow-up prompt 投影。旧 index 首次打开时通过有界读取入口触发一次历史 replay 重建；之后压缩直接读取最终 locator，不再扫描全部 patch，压缩复杂度由历史 revision 数降为最终 canonical item 数。
+- 批量提交和单条状态更新均使用 JSONL 追加返回的实际字节位置。追加前，完整但缺换行的尾记录补换行，未写完的尾记录截断。索引根据修整后的起点和每条已编码记录的字节数定位。
+- 读取正文时在同一文件锁内核对记录边界、item ID 和 revision。若位置失效，先复查当前 checkpoint。位置仍失效、索引缺失或无法解码时，从同一 Timeline 的原始 JSONL 重建索引并原子发布，随后重读一次。重建保留日志字节和各条 patch 自带的 revision。索引恢复沿用已知 generation。冷启动且缺少可用索引时按初始 generation 建立索引。历史压缩由既有压缩策略单独触发。
+- 全量重建、尾部重放和单条读取缓存共用记录边界。完整末条即使缺换行也可读。文件尾仍可补全的 JSON 暂不计入 `coveredOffset`，`observedLength` 记录实际长度。补写后从该条开头重放。声明为 patch 的行必须带有受支持的操作、有效的整数 revision 和与正文一致的 item ID。只有旧式条目可以从正文推导 revision。
+- 历史分页和分支摘要可读取损坏行两侧仍能验证的完整记录。分页通过 `eventPage.diagnostic` 返回 `acp.timeline-record-corrupt`、首个损坏行的零基字节偏移 `offset` 和损坏行数 `count`。界面同时展示可读历史和局部提示，坏行不占分页名额。连续水位停在首个坏行之前。写入、运行态恢复和策略压缩要求日志完整；局部读取保留原始日志及先前的 checkpoint。
+- 权限、elicitation、可用命令、Agent 启动及分支运行状态只由第一条损坏记录前的连续日志确定。权限点查也从这段日志读取请求的正文和修订号。同一 ID 在损坏行之后出现新修订时，历史可以展示该修订，操作接口仍按损坏前的状态回答。
+- 普通节点和动态节点的会话分页发现损坏时，桌面接口返回 `readOnly: true`。聊天页保留正文与损坏位置，关闭依赖日志写入的输入和交互，并只使用可信 Agent 索引提供分支导航。用户有控制权限且仍在运行的根会话保留停止操作，由既有控制面按前台回合或后台活动路由。
+- 完整会话查询确认修复时，按该会话原有能力恢复操作，同时撤销旧窗口所有在途分页的提交资格。即使 session ID 和 generation 相同，旧分页也不能恢复损坏诊断、覆盖已修复窗口，或清理新请求的加载状态。
+- 旧存储格式的会话在打开时可能触发迁移。迁移遇到损坏记录时须保留原日志及当前 schema 版本。请求的分支日志自身受损时，历史页可以继续按上述规则读取。运行态恢复也要求其读取的 Timeline 完整。
+- 同一 Timeline 的读缓存随索引修复失效。常驻写入者发布 checkpoint 前确认磁盘上的索引仍是自己加载的版本，防止再次写回旧位置。
+- 重建、尾部重放和单条读取缓存对同一 ID 的每个有效新修订应用写入端的合并规则。最新原始行提供 revision；需要保留本地正文或原计时时，locator 另存来源位置。分页、单条读取和策略压缩据此取得同一份正文，即使两个修订的开始位置相同。
+- 完整历史和分页共用旧版供应商回合的识别规则。索引只保存匹配所需的会话、供应商、回合和规范化提问摘要。在分配分页名额前按顺序匹配本地提问，匹配成功则隐藏整个旧回合。带显式放置标记的外部提问保留。重建索引保留原行。后续提问修订使先前可见的回合隐藏，或使仍在日志里的旧回合重新可见时，分页 generation 更新。已打开的会话据此使旧游标失效，重新读取当前页。
+- V14 首次从原始日志重建旧索引并递增 generation，使旧分页游标失效。有效索引继续按位置读取，正常尾部只增量重放，超过 256 行才触发全量重建。日志存在坏行时，后续历史查询会重新验证未被有效 checkpoint 覆盖的记录。
+- 压缩替换日志前，在同一日志锁内顺序校验原始日志的所有完整记录，包括 checkpoint 已覆盖的旧修订，然后按最终 locator 读取正文和计时。坏行保留原始日志与 checkpoint，并报告首个坏行的字节偏移。仍可补全的尾片段推迟压缩。追加成功后触发的压缩单独记录其结果，已完成的追加仍按成功返回。
 - ratio 压缩必须同时满足 patch 数超过 `uniqueItems × 4` 且至少达到 4,096；8 MiB 文件大小上限独立生效。这样避免小日志每 5 次更新就全量重写，同时仍保证文件增长有界。
 
 ## Raw 持久化 group commit 契约
@@ -100,7 +112,7 @@ Gold Band 的 ACP 会话同时服务两类读取路径：
 - 实时流式会话中，首个 Gold Band 用户消息、系统提示词入口和模型/权限配置在 session-ready 快照到达后立即可见。
 - 停止会话前后，同一消息内容一致。
 - 强刷后从磁盘恢复的会话内容与实时可见内容一致。
-- 10,000 条历史 revision 的旧 Timeline index 首次读取只执行一次 V13 全量重建；随后的相同查询命中 checkpoint，`processedTailRecords=0`。测试记录首次重建耗时，不以不稳定的固定毫秒阈值代替趋势基线。
+- 10,000 条历史 revision 的旧 Timeline index 首次读取只执行一次全量重建；随后的相同查询命中 checkpoint，`processedTailRecords=0`。测试记录首次重建耗时，不以不稳定的固定毫秒阈值代替趋势基线。
 - 2,000 个同一工具身份的非终态 terminal delta 突发不能产生 2,000 次 Timeline/IPC 提交；最终工具投影必须完整收敛，工具终态仍立即可见。
 - 持续 session-update backlog 下，runtime 必须在每个有界 drain 批次之间观察 prompt response 与取消，不能因数据面繁忙触发伪 terminal-route timeout。
 - response watermark 之后即使仍有 backlog，成功响应收敛也不会为了清空整个队列而无限延迟。
@@ -111,7 +123,7 @@ Gold Band 的 ACP 会话同时服务两类读取路径：
 ## 性能与过度设计评审
 
 - streaming pending map、批量准备区和写缓冲只随当前 75ms 窗口内的 distinct identity/编码字节增长，不随会话历史 frame 数增长；Timeline 文件继续受 ratio 与 8 MiB 双边界约束。
-- 普通批量提交时间复杂度为 O(batch identities)，当前 V13 压缩为 O(canonical items)，不再对全部历史 patch 做全量扫描；文件锁只覆盖同一 Timeline 的索引校验、append 或原子压缩事务。V9 的历史 A/B 数字仅用于证明 group commit 优化，不表示当前格式版本。
+- 普通批量提交时间复杂度为 O(batch identities)。压缩候选增加一次原始日志顺序校验，时间随日志总字节数增长，额外缓冲随最大单条记录增长；正文仍按最终条目定位。文件锁覆盖同一 Timeline 的索引校验、append 或压缩事务。V9 的历史 A/B 数字仅用于证明 group commit 优化，不表示当前格式版本。
 - 方案复用现有 JSONL、materialized index、文件锁、原子写和标准库 `BufWriter`，没有新增线程、数据库、持久队列、缓存层或依赖。现有 canonical identity/revision/generation 已足够表达不变量，因此没有复制状态模型。
 - Raw batch 编码暂存为 O(min(128 frames, about 4 MiB) + one atomic oversized frame)，文件操作由逐帧 O(frames) 降为 O(batches)；session sequence 仍是唯一水位，显式 acknowledgement 只修正既有水位转换，不增加持久字段或平行 identity。
 

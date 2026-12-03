@@ -1599,7 +1599,8 @@ P3：折叠箭头恢复为 `open && 'rotate-180'`（与任务列表一致）；�
 - 实例身份验收：旧行 A 与后建行 B 的项目和任务编号相同、UUID 不同。用 A 的 UUID 标为未读必须失败，B 的已读记录保持不变；用 B 的 UUID 则能恢复 B 的最新未读提醒。没有 UUID 的行不能发起命令。
 - 数据与接口：`conversation_attention` 新增 `mark_terminal_result_unread`，只清除最新终局结果的 `seenTerminalEventId`；task 不存在或没有最新结果时返回特定结果，由命令层映射为 `task.not-found` / `conversation.unread-unavailable`。attention 投影扩展为 `ConversationTaskAttention { unreadTerminalResult, hasTerminalResult }`，一次文件读取同时服务未读圆点与菜单可用性。
 - 行投影：`ConversationTaskRowVm.canMarkUnread` 仅在 Direct、存在 Agent identity 且存在最新终局结果时为真；前端仍只在当前未读为空时显示菜单项，因此“已读且可恢复”和“当前已未读”互斥。
-- 前端状态：标为未读成功后用既有 `applyConversationSidebarTaskTerminalResult` 投影到 pinned/workspace/recent 三个列表，不重建行、不改变排序与活动时间。新增内存抑制表（`conversationUnreadSuppressionKey`）阻止会话保持打开时的自动已读立刻清掉显式标记；用户重新进入会话、收到更新的终局结果或删除 task 时清除，确认响应按事件匹配丢弃迟到结果。
+- 同一实例的时序验收：发起标记 A 后收到更新的终局事件 B，再返回 A。无论 B 仍未读还是已自动确认，都保留 B 的当前状态，不投影 A、不恢复 A 的自动已读抑制。另验两种阅读意图：标记在途时用户主动打开本会话，最终为已读；若会话始终聚焦，同事件的自动 ACK 等标记结果，成功则保留显式未读，失败才按常规条件确认。
+- 前端状态：仅对仍有效的标为未读成功回包，用既有 `applyConversationSidebarTaskTerminalResult` 投影到 pinned/workspace/recent 三个列表，不重建行、不改变排序与活动时间。新增内存抑制表（`conversationUnreadSuppressionKey`）阻止会话保持打开时的自动已读立刻清掉显式标记；用户重新进入会话、收到更新的终局结果或删除 task 时清除，确认响应按事件匹配丢弃迟到结果。
 - 前端入口：`ConversationSidebar` 该行右键菜单只对 Direct 行生效，常驻项在前、标为未读项在后；只读体验或请求在途时禁用并显示加载态。Shell/WorkspaceShell/App 新增 `onConversationMarkUnread` 透传，browser mock 增加一条 Direct 预览会话与对应 mock 命令用于无后端预览验证。
 - 验收：`conversation_attention` 10 项、`direct_task_row_exposes_mark_unread_only_with_a_restorable_terminal_result` 1 项通过；`web/tests/api/desktop.test.ts`、`conversation-terminal-result.test.ts`、`conversation-navigation.test.ts`、`conversation-sidebar-mark-unread.test.tsx`、`conversation-sidebar-residency.test.tsx` 共 70 项通过；`npx tsc -p web/tsconfig.build.json --noEmit` 通过；浏览器预览验证右键菜单两项、点击后圆点恢复。
 - 过度设计评审：未新增持久字段、通知类型或状态机；抑制表是单个有界 transient UI 竞态护栏。未复用名称反查或旁路状态，`canMarkUnread` 由后端投影而非前端推断。

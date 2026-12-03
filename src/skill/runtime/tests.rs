@@ -359,6 +359,81 @@ fn runtime_skill_legacy_pull_and_export_serialize_across_manager_instances() {
 }
 
 #[test]
+fn pr53_skill_install_revoked_after_staging_preserves_old_bundle() {
+    let temp = tempdir().unwrap();
+    let m = manager(&temp);
+    let old = bundle("Old");
+    m.runtime_skill_install("key", &old, false).unwrap();
+    let lib = Library::open(&m.owned_global_root, false).unwrap().unwrap();
+    let until = Instant::now() + std::time::Duration::from_secs(30);
+    let result = m.runtime_skill_install_before("key", &bundle("Incoming"), true, until, || {
+        if let Some(tx) = lib.transaction("key", false)?
+            && tx.try_exists(format!(
+                "{}/{SKILL_FILE_NAME}",
+                super::super::bundle_fs::NEXT
+            ))?
+        {
+            anyhow::bail!("revoked after staging");
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "revoked after staging");
+    assert_eq!(m.runtime_skill_export("key").unwrap(), old);
+}
+
+#[test]
+fn pr53_link_only_uninstall_rechecks_the_bound_leaf_at_commit() {
+    let temp = tempdir().unwrap();
+    let m = manager(&temp);
+    let key = "orphan";
+    let source = m.owned_global_root.join(key);
+    fs::create_dir_all(&source).unwrap();
+    let link = temp.path().join("claude-acp/skills").join(key);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink::create_link(source.as_std_path(), &link);
+    fs::remove_dir(&source).unwrap();
+    let other = temp.path().join("foreign");
+    fs::create_dir(&other).unwrap();
+    let checked = std::cell::Cell::new(false);
+    let changed = m
+        .runtime_skill_uninstall_before(
+            key,
+            Instant::now() + std::time::Duration::from_secs(30),
+            || {
+                if checked.replace(true) {
+                    // Replace the candidate after path discovery but before the authorization guard returns.
+                    symlink::unlink(&link, &fs::symlink_metadata(&link)?)?;
+                    symlink::create_link(&other, &link);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(
+        fs::canonicalize(link).unwrap(),
+        fs::canonicalize(other).unwrap()
+    );
+}
+
+#[test]
+fn pr53_skill_uninstall_revoked_at_commit_preserves_bundle() {
+    let temp = tempdir().unwrap();
+    let m = manager(&temp);
+    let old = bundle("Old");
+    m.runtime_skill_install("key", &old, false).unwrap();
+    let until = Instant::now() + std::time::Duration::from_secs(30);
+    let lib = Library::open(&m.owned_global_root, false).unwrap().unwrap();
+    let result = m.runtime_skill_uninstall_before("key", until, || {
+        // The order is still valid at preflight. Revoke only after the detach transaction exists.
+        ensure!(lib.transaction("key", false)?.is_none(), "revoked");
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "revoked");
+    assert_eq!(m.runtime_skill_export("key").unwrap(), old);
+}
+
+#[test]
 fn runtime_skill_deadlines_fail_before_commit_and_lock_wait_is_bounded() {
     let temp = tempdir().unwrap();
     let m = manager(&temp);
@@ -367,12 +442,12 @@ fn runtime_skill_deadlines_fail_before_commit_and_lock_wait_is_bounded() {
     let guard = bundle_lock("key").write();
     let deadline = Instant::now() + std::time::Duration::from_millis(20);
     assert!(
-        m.runtime_skill_install_before("key", &bundle("Late"), true, deadline)
+        m.runtime_skill_install_before("key", &bundle("Late"), true, deadline, || Ok(()))
             .is_err()
     );
     drop(guard);
     assert!(
-        m.runtime_skill_uninstall_before("key", Instant::now())
+        m.runtime_skill_uninstall_before("key", Instant::now(), || Ok(()))
             .is_err()
     );
     assert_eq!(m.runtime_skill_export("key").unwrap(), old);
@@ -599,6 +674,7 @@ fn runtime_skill_bound_library_does_not_follow_retargeted_directory() {
         std::iter::empty(),
         false,
         None,
+        || Ok(()),
         || Ok(()),
         || {},
     )

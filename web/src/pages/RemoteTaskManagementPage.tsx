@@ -26,6 +26,7 @@ import {
   getRemoteIssueBoard,
   getRemoteTaskRequirement,
   openExternalUrl,
+  removeRemoteCompletedIssueTasks,
   removeRemoteCompletedTask,
   requestMulticaWorkspaceSync,
   rerunRemoteTask,
@@ -124,6 +125,35 @@ function authorizedBoards(boards: RemoteIssueBoardVm['boardsByWorkspace'], ident
   return Object.fromEntries(Object.entries(boards).filter(([id]) => identity.connected && allowed.has(id)));
 }
 
+interface CompletedIssueRemoval {
+  bindingGeneration: number;
+  workspaceId: string;
+  issueId: string;
+  taskIds: ReadonlySet<string>;
+}
+
+// A whole card can disappear locally only if all of its current rows were deleted.
+// With partial overlap, keep the card visible until Rust rebuilds its title, kind,
+// badges and ordering from the surviving tasks and authoritative issue metadata.
+function reconcileCompletedRemoval(board: RemoteIssueBoardVm, removal: CompletedIssueRemoval) {
+  const workspace = board.boardsByWorkspace[removal.workspaceId];
+  const card = workspace?.issues.find(c => c.issueId === removal.issueId);
+  if (board.bindingGeneration !== removal.bindingGeneration || !card) return { board, partial: false };
+  const matched = card.tasks.filter(task => removal.taskIds.has(task.id)
+    && (task.status === 'completed' || task.status === 'failed')).length;
+  if (matched !== card.tasks.length || !matched) return { board, partial: matched > 0 };
+  return { board: { ...board, boardsByWorkspace: { ...board.boardsByWorkspace,
+    [removal.workspaceId]: { ...workspace, issues: workspace.issues.filter(c => c !== card) },
+  } }, partial: false };
+}
+
+interface BoardFlight {
+  pending: boolean;
+  promise: Promise<void>;
+  // Only confirmations that arrived while this particular read was in flight.
+  completedRemovals?: CompletedIssueRemoval[];
+}
+
 interface RemoteTaskManagementPageProps {
   /// 直达指定远程/本地 run 的会话页（复用本地侧栏 onSelectRun 同路径）。
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
@@ -172,8 +202,8 @@ export function RemoteTaskManagementPage({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-  // 「移出列表」的视图隐藏层，按 workspace 分桶（issue id / direct task id）：全终态卡移出时
-  // 已真删除本地历史（见 handleRemoveCard）——此集合只为删除到下一次 fetch 之间提供即时移除；
+  // 按 workspace 分桶的视图隐藏层（含 active 的 issue 卡 / direct task 行）。全终态 issue
+  // 卡不记入此层：仅与已删除 task IDs 对齐，不能隐藏后续出现在同一 issue 下的新行。
   // 含 active 卡与 pending/running 行每次从服务端/内存重建，视图过滤即全部语义。「刷新即恢复」
   // 按空间生效：仅本轮出新鲜板的空间清空其隐藏集——保留旧快照的空间数据未更新，被移出的卡
   // 不从旧快照复活（否则读作「移出不生效」）。瞬时 UI 状态，不持久化（ui-interaction §7）。
@@ -183,7 +213,7 @@ export function RemoteTaskManagementPage({
   // only the current selection generation can publish data, errors or loading state.
   const desired = useRef<string | null>(null);
   const selectionGeneration = useRef(0);
-  const flights = useRef(new Map<string | null, { pending: boolean; promise: Promise<void> }>());
+  const flights = useRef(new Map<string | null, BoardFlight>());
   const vmRef = useRef<RemoteIssueBoardVm | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const binding = useRef<number | null>(null);
@@ -209,7 +239,7 @@ export function RemoteTaskManagementPage({
     const order = ++readSequence.current;
     const current = () => mountRef.current && generation === selectionGeneration.current;
     setRefreshing(true);
-    const flight = { pending: false, promise: Promise.resolve() };
+    const flight: BoardFlight = { pending: false, promise: Promise.resolve() };
     flights.current.set(id, flight);
     flight.promise = getRemoteIssueBoard(id).then(response => {
       const next = { ...response };
@@ -236,6 +266,11 @@ export function RemoteTaskManagementPage({
       const active = selectBoardWorkspace(next, id);
       const previous = vmRef.current;
       const merged = mergeBoardSnapshot(previous, next);
+      for (const removal of flight.completedRemovals ?? []) {
+        const result = reconcileCompletedRemoval(merged.board, removal);
+        merged.board = result.board;
+        if (result.partial) flight.pending = true;
+      }
       vmRef.current = merged.board;
       setVm(merged.board);
       setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
@@ -498,8 +533,7 @@ export function RemoteTaskManagementPage({
   }
 
   // issue 卡「移出列表」，按卡内构成分派（设计 §7.2 移出语义）：
-  // - 全终态卡：删除该 issue 下全部本地终态历史（真删除，刷新不复活）——逐条调
-  //   removeRemoteCompletedTask（幂等：他端完成的终态行本地无历史时不报错）。
+  // - 全终态卡：单次提交点击时这张卡的历史；切换 workspace 只丢弃迟到的 UI 回包。
   // - 含 active task 卡（含 active+终态混合卡）：仅当前视图隐藏（刷新恢复）——本地终态
   //   历史保留（回看/徽标不丢），卡随 active 行每次从服务端/内存重建，视图过滤即全部语义。
   async function handleRemoveCard(card: RemoteIssueVm) {
@@ -512,11 +546,23 @@ export function RemoteTaskManagementPage({
     setBusyKey(card.issueId);
     setError(null);
     try {
-      for (const task of card.tasks) {
-        if (!current()) return;
-        await removeRemoteCompletedTask(task.id);
+      const taskIds = card.tasks.map(task => task.id);
+      await removeRemoteCompletedIssueTasks(effectiveWorkspaceId, card.issueId, taskIds);
+      const board = vmRef.current;
+      if (!current() || !board) return;
+      const removal = { bindingGeneration: board.bindingGeneration, workspaceId: effectiveWorkspaceId,
+        issueId: card.issueId, taskIds: new Set(taskIds) };
+      const result = reconcileCompletedRemoval(board, removal);
+      if (result.board !== board) {
+        vmRef.current = result.board;
+        setVm(result.board);
       }
-      if (current()) markRemovedFromView(effectiveWorkspaceId, card.issueId);
+      const flight = flights.current.get(effectiveWorkspaceId);
+      if (flight) {
+        (flight.completedRemovals ??= []).push(removal);
+      } else if (result.partial) {
+        void refreshBoard();
+      }
     } catch (err) {
       if (current()) setError(displayAppError(t, err));
     } finally {

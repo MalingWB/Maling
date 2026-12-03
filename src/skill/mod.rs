@@ -658,6 +658,7 @@ impl SkillManager {
                 .map(|(path, text)| (path.as_str(), text.as_bytes())),
             current_dir.is_some() || recovered,
             None,
+            || Ok(()),
             || {
                 self.reconcile_skill_instance_links_unlocked(
                     name,

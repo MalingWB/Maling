@@ -5,6 +5,14 @@ fn request(action: &str, item: &str, slug: Option<&str>, payload: Value) -> Runt
     serde_json::from_str(&json!({"action":action,"asset_type":"skill", "item_id":item,"slug":slug,"payload":payload}).to_string()).unwrap()
 }
 
+fn binding() -> super::super::RuntimeAssetBinding {
+    super::super::RuntimeAssetBinding {
+        workspace_id: "ws".into(),
+        runtime_id: "r".into(),
+        session: 0,
+    }
+}
+
 fn bundle() -> Value {
     json!({"name":"Display Name","description":"summary","content":"---\nname: Display Name\ndescription: summary\n---\nbody", "files":[{"path":"a.txt","content":"abc"},{"path":"b.bin","content_base64":"AP8="}]})
 }
@@ -228,10 +236,11 @@ async fn runtime_skill_late_detail_uses_reserved_report_budget_and_stops_waiting
         // Return the live sockets; keep both responses incomplete until processing ends.
         (detail, report)
     };
+    let claim = binding();
     let process = super::super::process_claimed_asset(
         app.handle(),
         &client,
-        "r",
+        &claim,
         "late".into(),
         "install",
         lease,
@@ -265,7 +274,7 @@ async fn runtime_skill_non_running_detail_never_writes_or_overwrites_terminal_re
         super::super::fulfill_runtime_assets_request(
             app.handle(),
             &client,
-            "r",
+            &binding(),
             "terminal".into(),
             detail,
             RuntimeAssetLease {
@@ -282,6 +291,161 @@ async fn runtime_skill_non_running_detail_never_writes_or_overwrites_terminal_re
     }
 }
 
+#[tokio::test]
+async fn runtime_skill_rejects_revoked_claims_from_the_work_order_entrypoint() {
+    use crate::multica::{loop_::WorkspaceSync, shared_state};
+    use crate::state::DesktopContext;
+    use gold_band::config::{RemoteWorkspaceRef, RuntimeConfig};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    for reason in [
+        "generation",
+        "member",
+        "runtime",
+        "invalidated",
+        "disconnected",
+    ] {
+        let app = tauri::test::mock_app();
+        let root = tempfile::tempdir().unwrap();
+        let claim = binding();
+        let mut settings = gold_band::config::SettingsConfig {
+            desktop_multica_pat: Some("test".into()),
+            desktop_multica_workspaces: Some(vec![RemoteWorkspaceRef {
+                id: claim.workspace_id.clone(),
+                name: "Workspace".into(),
+                slug: "ws".into(),
+                provider: "provider".into(),
+            }]),
+            ..Default::default()
+        };
+        let config = RuntimeConfig::default().apply_settings(&settings);
+        app.manage(DesktopState::new(DesktopContext {
+            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().into()).unwrap(),
+            config,
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        }));
+        let sync = WorkspaceSync::default();
+        let shared = shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "r");
+        app.manage(sync);
+        app.manage(shared.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            MulticaClient::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let server = async {
+            let (mut detail, _) = listener.accept().await.unwrap();
+            // Each claim is valid when the worker requests details. Revoke it before replying.
+            drop(
+                write_authority(
+                    app.handle(),
+                    &claim,
+                    RuntimeAssetLease::from_heartbeat().work_until,
+                )
+                .unwrap(),
+            );
+            {
+                let sync = app.state::<WorkspaceSync>();
+                let mut generation = sync.binding().unwrap();
+                match reason {
+                    "generation" => *generation += 1,
+                    "member" | "disconnected" => {
+                        if reason == "member" {
+                            settings.desktop_multica_workspaces = Some(vec![]);
+                        } else {
+                            settings.desktop_multica_pat = None;
+                        }
+                        app.state::<DesktopState>()
+                            .update_settings_config(&settings)
+                            .unwrap();
+                    }
+                    "runtime" => shared.lock().unwrap().set_runtime_id("ws", "replacement"),
+                    "invalidated" => shared.lock().unwrap().auth_invalidated = true,
+                    _ => unreachable!(),
+                }
+            }
+            let body = json!({"action":"uninstall", "asset_type":"skill", "status":"running", "payload":{"asset_key":format!("absent-{}", uuid::Uuid::new_v4())}}).to_string();
+            detail
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let (report, _) = listener.accept().await.unwrap();
+            let mut report = BufReader::new(report);
+            let mut line = String::new();
+            report.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /api/daemon/runtimes/r/assets/install/revoked/result "));
+            let mut len = None;
+            loop {
+                line.clear();
+                assert!(report.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; len.unwrap()];
+            report.read_exact(&mut body).await.unwrap();
+            report
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result["status"], "failed", "{reason}: {result}");
+            assert_eq!(
+                result["error"], "runtime Skill claim no longer authorized",
+                "{reason}"
+            );
+        };
+        let work = super::super::process_claimed_asset(
+            app.handle(),
+            &client,
+            &claim,
+            "revoked".into(),
+            "uninstall",
+            RuntimeAssetLease::from_heartbeat(),
+        );
+        let (drain, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(work, server)
+        })
+        .await
+        .unwrap();
+        assert!(drain);
+    }
+}
+
+#[test]
+fn runtime_skill_authorization_contention_respects_work_deadline() {
+    use crate::multica::loop_::WorkspaceSync;
+    use std::time::{Duration, Instant};
+    let app = tauri::test::mock_app();
+    app.manage(WorkspaceSync::default());
+    let sync = app.state::<WorkspaceSync>();
+    let held = sync.binding().unwrap();
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = app.handle();
+        scope.spawn(move || {
+            let result =
+                write_authority(app, &binding(), Instant::now() + Duration::from_millis(30));
+            tx.send(result.err().unwrap().to_string()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(held); // allow the old unbounded waiter to exit even on a red test
+        assert_eq!(result.unwrap(), WORK_EXPIRED);
+    });
+}
+
 #[test]
 fn runtime_skill_expired_mutation_is_refused_before_accessing_the_library() {
     let manager = SkillManager::new(
@@ -292,6 +456,7 @@ fn runtime_skill_expired_mutation_is_refused_before_accessing_the_library() {
         &manager,
         Order::Uninstall(String::new()),
         std::time::Instant::now(),
+        || Ok(()),
     )
     .err()
     .unwrap();

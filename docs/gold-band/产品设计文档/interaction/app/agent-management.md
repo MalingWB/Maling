@@ -73,6 +73,7 @@ Agent Cards
 - 已配置过的 Agent ID 不可重复新增
 - Catalog 模板提供稳定 ID、名称、版本、图标、推荐命令、参数、主 Agent 目录、兼容 Agent 目录、来源 provenance 和平台约束。Catalog 是候选模板，不把 resume/load/image/MCP 等运行能力写成实例事实；能力仍来自当前 Doctor 与正式 ACP 会话
 - 内置 Agent 以稳定 Catalog ID 识别，`command/args` 不作为用户字段持久化，读取和运行时始终从当前客户端 Catalog 注入；升级客户端后既有内置实例也跟随新的启动配置和构建期版本 pin。display name、icon、env、目录、executable location 与既有能力观测继续保留，不被 Catalog 静默覆盖。自定义 Agent 的 `command/args` 继续由用户维护
+- ZCode 的只读启动模板为 `npx -y --ignore-scripts zcode-acp-server@0.84.1`。已安装桥接器时优先运行本机 `zcode-acp-server`，启动参数为空。内网可预装桥接器或提前准备该固定版本的 npx 缓存。两种入口都使用员工电脑上已配置的 ZCode CLI。
 - 新增时预填 Catalog 的推荐命令、参数和 display name；内置 Agent 的命令和参数保持只读，用户只能通过 `executablePath` 调整本机程序位置，不能借此拼接或替换参数。npx 类 Agent 使用 Catalog package，Cursor、Goose、OpenCode、Kimi 和 Amp 默认调用 PATH 中已安装的可执行文件。Pi 使用 Catalog 的 `npx -y pi-acp@<version>` 适配器，同时要求用户自行安装并配置可由 PATH 发现的 Pi coding agent
 - Gold Band 不下载、解压、托管或安装 Agent 二进制；非 npx Agent 的安装和 PATH 配置由用户负责，保存后 doctor 负责验证当前配置是否可运行
 - 自定义 Agent 复用同一编辑 Sheet；用户填写 Agent ID、icon、命令、参数、环境和 Skills 目录。Agent ID 是持久化与 workflow `provider` 引用使用的稳定唯一标识，创建后不可修改
@@ -98,7 +99,7 @@ Agent Cards
 - command
 - args
 - env（按 `KEY=VALUE` 随 Agent 配置保存到本机 settings，不是临时环境或系统密钥库；界面必须明确本机持久化语义。登录类凭据优先引导供应商登录流程，例如 Qoder 使用 `qoder login`；用户显式填入 token 时不得写入日志、诊断摘要或遥测）
-- icon（内置 key、HTTPS/data URI 或应用内绝对资源路径；也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，导入后以 data URI 随实例配置持久化，不依赖原文件路径；新建自定义 Agent 与空值使用 Gold Band Logo，已有明确保存为 `agent` 的实例继续使用通用 Bot 图标；内置单色 Agent 图标在深色主题下统一反色以保证对比度，品牌彩色、自定义和 Gold Band Logo 保持原色）
+- icon（内置 key、HTTPS/data URI 或应用内绝对资源路径；也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，导入后以 data URI 随实例配置持久化，不依赖原文件路径；新建自定义 Agent 与空值使用 Gold Band Logo，已有明确保存为 `agent` 的实例继续使用通用 Bot 图标；DeepSeek Harness 等内置单色 Agent 图标在浅色主题显示为黑色，在深色主题显示为白色，品牌彩色、自定义和 Gold Band Logo 保持原色）
 - 图标字段的 key、URL 与 data URI 属于持久化实现，不在编辑 Sheet 中暴露文本输入；界面只提供当前图标预览、系统文件选择器和恢复默认 Logo 操作。既有实例中的 URL、data URI、内置 key 与旧 `agent` 值继续正常渲染
 - “选择图片”和“恢复默认图标”是一次性命令而不是可选模式，统一使用透明 `ghost` 样式；只有当前 hover 或键盘 `focus-visible` 的命令显示交互反馈，不得让两个操作同时呈现为已选中
 - 图标操作区包含多个交互控件，必须使用 `fieldset + legend` 分组，不得复用包裹单个输入框的整行 `<label>`；每个按钮的命中范围只限自身矩形，禁止整行转发到“选择图片”

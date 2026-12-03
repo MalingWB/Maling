@@ -2008,6 +2008,9 @@ export const browserApi: RuntimeApi = {
     });
   },
   completeMainWindowClose() {
+    return Promise.resolve('window-closed');
+  },
+  updateAppExitPreparation() {
     return Promise.resolve();
   },
   resolveAppExit() {
@@ -3325,6 +3328,9 @@ export const browserApi: RuntimeApi = {
     return this.createConversationRun(input);
   },
   removeRemoteCompletedTask(_remoteTaskId: string) {
+    return Promise.resolve();
+  },
+  removeRemoteCompletedIssueTasks(_workspaceId, _issueId, _remoteTaskIds) {
     return Promise.resolve();
   },
   rerunRemoteTask(_taskId: string) {

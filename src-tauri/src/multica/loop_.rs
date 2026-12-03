@@ -10,8 +10,8 @@
 //!   清理已退出；connect 后即时执行，常驻心跳每 30 分钟周期执行（失败 5 分钟退避重试）。
 //!   绑定列表 ≡ multica 成员资格列表，本地无手动添加/移除入口。
 //! - **常驻 3s 心跳 + 自愈注册 + 取消检测**：与 multica 建立连接后始终保持心跳（不再仅在任务执行时）；
-//!   每 tick 先镜像调度到期则成员 diff，再自愈注册（已连接但 runtime_ids 缺失的已绑定 workspace ->
-//!   重注册，根因修复 Bug 1），再对 `(workspace_id, runtime_id)` 发心跳（runtime 行失效 404 ->
+//!   成员 diff 和已绑定 workspace 的缺失 runtime 补注册共用后台单飞，不阻塞每 tick 对
+//!   已有 `(workspace_id, runtime_id)` 发心跳（runtime 行失效 404 ->
 //!   清缓存触发下 tick 自愈重注册），再对在飞 active_run 做取消检测--remote failed/cancelled/404
 //!   -> 作废本地 run（接入方案 C5）。
 //!
@@ -84,6 +84,11 @@ impl WorkspaceSync {
             .map_err(|_| MulticaError::RuntimeOffline)
     }
 
+    /// Deadline-bound filesystem workers may not block the reporting budget on a binding writer.
+    pub(crate) fn try_binding(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, u64>> {
+        self.binding.try_lock()
+    }
+
     pub(crate) fn current_binding(
         &self,
         session: u64,
@@ -100,6 +105,9 @@ impl WorkspaceSync {
 pub(crate) struct WorkspaceSyncSchedule {
     next_periodic: Option<Instant>,
     demand_not_before: Option<Instant>,
+    // A successful server snapshot superseded local bindings, but projecting it failed.
+    // Keep ready runtimes alive; do not authorize registration from that stale projection.
+    projection_pending: bool,
 }
 
 impl WorkspaceSyncSchedule {
@@ -213,14 +221,14 @@ pub(crate) async fn register_all_bound_workspaces<R: Runtime>(
         return;
     };
     // 成员资格镜像先行：绑定列表 ≡ 成员资格列表，连上立即对齐（幂等，无差异零写入）。
-    *schedule = WorkspaceSyncSchedule::default();
+    schedule.next_periodic = None;
+    schedule.demand_not_before = None;
     schedule.begin_if_due(&sync, Instant::now());
-    let ok = sync_workspace_memberships(app, &client, &sync, session, |rows| {
-        apply_workspace_memberships(app, rows)
-    })
-    .await;
-    schedule.finished(Instant::now(), ok);
-    if sync.current_binding(session).is_err() || is_auth_invalidated(app) {
+    mirror_workspace_bindings(app, &client, &sync, session, schedule).await;
+    if schedule.projection_pending
+        || sync.current_binding(session).is_err()
+        || is_auth_invalidated(app)
+    {
         return;
     }
     let Some(shared) = app.try_state::<SharedMulticaState>() else {
@@ -260,11 +268,11 @@ pub(crate) async fn register_all_bound_workspaces<R: Runtime>(
 ///
 /// PAT 无效 / 未配置 / 无 workspace -> 静默跳过（首启绝不自动弹登录，等用户在远程任务列表
 /// 点【连接 Multica】触发，开发设计 4.1）。
-pub fn start_multica_loop<R: Runtime>(app: AppHandle<R>) {
+pub fn start_multica_loop<R: Runtime>(app: AppHandle<R>) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         run_startup_registration(&app).await;
         run_heartbeat_loop(app).await;
-    });
+    })
 }
 
 /// 启动一次性注册：verify_pat -> 全量 register -> recover-orphans（开发设计 4.1 / 4.2）。
@@ -351,43 +359,43 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
 /// 与 multica 建立连接后即持续维持在线（不再仅任务执行期间）。每 tick 顺序：
 /// 0. PAT 续期（M5-dg）：到点调 `POST /api/tokens/current/renew`；401 → 置 `auth_invalidated`
 ///    并**跳过本 tick 全部 server 调用**（失效态下心跳/自愈只会刷 401，等重连清除）；
-/// 0.5 成员资格镜像：到点 diff server 成员列表与本地绑定（30 分钟周期 / 失败 5 分钟退避；
-///    首 tick 立即执行一次，覆盖「停机期间在 multica 网页加入/退出」的启动对齐）；
-/// 1. 自愈注册：已连接但 runtime_ids 缺失的已绑定 workspace -> 重注册（根因修复 Bug 1）；
+/// 1. 后台维护：成员镜像（30 分钟周期 / 失败 5 分钟退避）后串行注册缺失的 workspace；
+///    与 connect 共用单飞；即便整个批次跨越多个 tick，也不阻塞已注册 runtime。
 /// 2. 心跳：遍历 `(workspace_id, runtime_id)`，runtime 行失效 404 -> 清缓存触发自愈重注册；
 /// 3. 取消检测：在飞 active_run 的 remote 若已 terminal（failed/cancelled/404）-> 作废本地 run（C5）。
 async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
     let sync = app.state::<WorkspaceSync>();
+    // At most one owned task, no queued ticks. Dropping the parent aborts its child.
+    let mut maintenance = tokio::task::JoinSet::new();
+    let mut maintenance_session = None;
     loop {
         // tick 耗时埋点：量化退化网络下单 tick 耗时，观测是否威胁常驻心跳的 runtime 在线判定（S2 验证依据）。
         let tick_start = Instant::now();
-        let session = sync.binding().ok().map(|g| *g);
-        if let (Some(session), Some(client)) = (session, build_client(&app)) {
+        let connection = sync
+            .binding()
+            .ok()
+            .and_then(|binding| build_client(&app).map(|client| (*binding, client)));
+        if let Some(Err(error)) = maintenance.try_join_next() {
+            if !error.is_cancelled() {
+                tracing::warn!(%error, "multica workspace maintenance task failed");
+            }
+        }
+        if !maintenance.is_empty()
+            && (maintenance_session != connection.as_ref().map(|(session, _)| *session)
+                || is_auth_invalidated(&app))
+        {
+            maintenance.abort_all(); // release the old flight without waiting out its HTTP deadline
+        }
+        if let Some((session, client)) = connection {
             // ⓪ PAT 续期 + 失效门控（M5-dg）：90d 滚动顺延；401 观察转重登录态并停摆 server 调用。
             let stage = Instant::now();
             run_pat_renewal(&app, &client, session).await;
             trace_stage("pat_renew", stage);
 
             if !is_auth_invalidated(&app) {
-                // ⓪.5 成员资格镜像：到期则 diff server 成员列表与本地绑定（强镜像，自动增删）。
-                //     失效门控内执行——PAT 失效时 list_workspaces 只会刷 401。
-                let stage = Instant::now();
-                // Connect reserves this permit *before* publishing its PAT. A half-open
-                // bootstrap owns both mirroring and registration; the tick never queues behind it.
-                if let Ok(mut schedule) = sync.flight.try_lock() {
-                    if sync.current_binding(session).is_ok() && schedule.begin_if_due(&sync, stage)
-                    {
-                        let ok =
-                            sync_workspace_memberships(&app, &client, &sync, session, |rows| {
-                                apply_workspace_memberships(&app, rows)
-                            })
-                            .await;
-                        schedule.finished(Instant::now(), ok);
-                    }
-                    trace_stage("workspace_sync", stage);
-                    let stage = Instant::now();
-                    self_heal_registration(&app, &client, &sync, session).await;
-                    trace_stage("self_heal", stage);
+                if maintenance.is_empty() {
+                    maintenance_session = Some(session);
+                    maintenance.spawn(maintain_workspaces(app.clone(), client.clone(), session));
                 }
 
                 // ② 心跳：遍历 (workspace_id, runtime_id)。runtime 行失效 404 -> 清缓存，下 tick 自愈重注册。
@@ -428,6 +436,35 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
         }
         tokio::time::sleep(Duration::from_secs(MULTICA_HEARTBEAT_INTERVAL_SECS)).await;
     }
+}
+
+async fn maintain_workspaces<R: Runtime>(app: AppHandle<R>, client: MulticaClient, session: u64) {
+    let sync = app.state::<WorkspaceSync>();
+    // Connect reserves this permit before publishing credentials. Never enqueue a tick
+    // behind its bootstrap; a focus hint stays pending in WorkspaceSync until consumed.
+    let Ok(mut schedule) = sync.flight.try_lock() else {
+        return;
+    };
+    let stage = Instant::now();
+    let due = {
+        let Ok(_binding) = sync.current_binding(session) else {
+            return;
+        };
+        if is_auth_invalidated(&app) {
+            return;
+        }
+        schedule.begin_if_due(&sync, stage)
+    };
+    if due {
+        mirror_workspace_bindings(&app, &client, &sync, session, &mut schedule).await;
+    }
+    trace_stage("workspace_sync", stage);
+    if schedule.projection_pending {
+        return;
+    }
+    let stage = Instant::now();
+    self_heal_registration(&app, &client, &sync, session).await;
+    trace_stage("self_heal", stage);
 }
 
 /// 成员资格自动镜像（强镜像）：server 成员列表为权威事实源，diff 本地绑定列表自动增删。
@@ -473,10 +510,46 @@ async fn sync_workspace_memberships<R: Runtime>(
     apply(server)
 }
 
+async fn mirror_workspace_bindings<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &MulticaClient,
+    sync: &WorkspaceSync,
+    session: u64,
+    schedule: &mut WorkspaceSyncSchedule,
+) {
+    let ok = sync_workspace_memberships(app, client, sync, session, |rows| {
+        // Only a current, successful list can replace the projection status. A failed
+        // fetch cannot undo a known revocation, including during reconnect/backoff.
+        let applied = apply_workspace_memberships(app, rows, schedule.projection_pending);
+        schedule.projection_pending = !applied;
+        applied
+    })
+    .await;
+    if let Ok(_binding) = sync.current_binding(session) {
+        schedule.finished(Instant::now(), ok);
+    }
+}
+
 fn apply_workspace_memberships<R: Runtime>(
     app: &AppHandle<R>,
     server: Vec<crate::multica::client::WorkspaceInfo>,
+    projection_pending: bool,
 ) -> bool {
+    // The caller holds the current binding. Revoke against the authoritative list,
+    // not the (possibly unreadable or already updated) settings projection.
+    let server_ids: std::collections::HashSet<&str> =
+        server.iter().map(|w| w.id.as_str()).collect();
+    let Some(shared) = app.try_state::<SharedMulticaState>() else {
+        return false;
+    };
+    {
+        let Ok(mut guard) = shared.lock() else {
+            return false;
+        };
+        guard
+            .runtime_ids
+            .retain(|id, _| server_ids.contains(id.as_str()));
+    }
     let Some(desktop) = app.try_state::<DesktopState>() else {
         return false;
     };
@@ -490,15 +563,9 @@ fn apply_workspace_memberships<R: Runtime>(
         .desktop_multica_workspaces
         .get_or_insert_with(Vec::new);
 
-    // 已退出：先收集 id 再清理（retain 后无法回溯）。
-    let server_ids: std::collections::HashSet<&str> =
-        server.iter().map(|w| w.id.as_str()).collect();
-    let removed: Vec<String> = current
-        .iter()
-        .filter(|w| !server_ids.contains(w.id.as_str()))
-        .map(|w| w.id.clone())
-        .collect();
+    let previous_count = current.len();
     current.retain(|w| server_ids.contains(w.id.as_str()));
+    let removed = previous_count - current.len();
 
     // 新加入 / name 变更：upsert 对齐 server。
     let mut added = 0usize;
@@ -519,11 +586,10 @@ fn apply_workspace_memberships<R: Runtime>(
             added += 1;
         }
     }
-    let changed = added > 0 || renamed > 0 || !removed.is_empty();
-    if !changed {
+    let changed = added > 0 || renamed > 0 || removed > 0;
+    if !changed && !projection_pending {
         return true;
     }
-
     let total = current.len();
     // active 指针维护：指向被清理项 → 回退首个保留项；无指针且已有绑定 → 设首个（对齐旧 add 语义）。
     // 这是 `current`（settings 可变借用）的最后使用点——此后落盘/镜像 config 以整体借用访问 settings。
@@ -531,11 +597,10 @@ fn apply_workspace_memberships<R: Runtime>(
         .desktop_multica_active_workspace_id
         .as_deref()
         .is_some_and(|active| !current.iter().any(|w| w.id == active));
-    if active_dangling || settings.desktop_multica_active_workspace_id.is_none() {
+    if changed && (active_dangling || settings.desktop_multica_active_workspace_id.is_none()) {
         settings.desktop_multica_active_workspace_id = current.first().map(|w| w.id.clone());
     }
-
-    if let Err(error) = context.app().save_settings(&settings) {
+    if changed && let Err(error) = context.app().save_settings(&settings) {
         tracing::warn!(%error, "multica workspace sync: save settings failed (will retry)");
         return false;
     }
@@ -543,19 +608,11 @@ fn apply_workspace_memberships<R: Runtime>(
         tracing::warn!(%error, "multica workspace sync: apply runtime config failed");
         return false;
     }
-    // 清理项 runtime_id 缓存：防心跳对已退出 workspace 持续 404 自愈循环（误删自愈）。
-    if let Some(shared) = app.try_state::<SharedMulticaState>() {
-        if let Ok(mut guard) = shared.lock() {
-            for id in &removed {
-                guard.clear_runtime_id(id);
-            }
-        }
-    }
 
     tracing::info!(
         added,
         renamed,
-        removed = removed.len(),
+        removed,
         total,
         "multica workspace sync mirrored membership changes"
     );
@@ -629,7 +686,9 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
                     return;
                 };
                 if let Some(shared) = shared.as_ref() {
-                    if let Ok(mut guard) = shared.lock() {
+                    if let Ok(mut guard) = shared.lock()
+                        && guard.runtime_id(workspace_id) == Some(runtime_id)
+                    {
                         guard.clear_runtime_id(workspace_id);
                     }
                 }
@@ -772,20 +831,22 @@ async fn self_heal_registration<R: Runtime>(
     sync: &WorkspaceSync,
     session: u64,
 ) {
-    if is_auth_invalidated(app) {
-        return;
-    }
     let Some((workspaces, daemon_id, shared)) = resolve_self_heal_inputs(app) else {
         return;
     };
     for workspace in &workspaces {
         // 仅注册缺失 runtime_id 的 workspace（已注册的不重复 register，避免无谓 HTTP）。
-        let already = shared
-            .lock()
-            .map(|g| g.runtime_id(&workspace.id).is_some())
-            .unwrap_or(false);
-        if already {
-            continue;
+        {
+            let Ok(_binding) = sync.current_binding(session) else {
+                return;
+            };
+            let Ok(guard) = shared.lock() else { return };
+            if guard.auth_invalidated {
+                return;
+            }
+            if guard.runtime_id(&workspace.id).is_some() {
+                continue;
+            }
         }
         match register_workspace(client, workspace, &daemon_id, &shared, false, sync, session).await
         {
@@ -1199,12 +1260,20 @@ mod tests {
         body: &str,
         before_reply: impl FnOnce(),
     ) -> (String, Vec<u8>) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let (stream, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(8), listener.accept())
+        let (line, request_body, stream) =
+            tokio::time::timeout(std::time::Duration::from_secs(8), read_request(listener))
                 .await
-                .expect("loopback server did not receive request")
-                .unwrap();
+                .expect("loopback server did not receive request");
+        before_reply();
+        send_response(stream, status, body).await;
+        (line, request_body)
+    }
+
+    async fn read_request(
+        listener: &tokio::net::TcpListener,
+    ) -> (String, Vec<u8>, tokio::net::TcpStream) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
         let mut line = String::new();
         stream.read_line(&mut line).await.unwrap();
@@ -1223,18 +1292,17 @@ mod tests {
         }
         let mut request_body = vec![0; length];
         stream.read_exact(&mut request_body).await.unwrap();
-        before_reply();
+        (line, request_body, stream.into_inner())
+    }
+
+    async fn send_response(mut stream: tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
-        stream
-            .get_mut()
-            .write_all(response.as_bytes())
-            .await
-            .unwrap();
-        (line, request_body)
+        stream.write_all(response.as_bytes()).await.unwrap();
     }
 
     async fn loopback_client() -> (tokio::net::TcpListener, super::MulticaClient) {
@@ -1245,6 +1313,270 @@ mod tests {
         )
         .unwrap();
         (listener, client)
+    }
+
+    // Exercise the public launcher, not a mock of the scheduler. Keep the actual HTTP
+    // request open: a serialized loop will exhaust its client deadline and start the
+    // next missing registration instead of keeping the existing runtime alive.
+    async fn heartbeat_while_maintenance_is_held(held_path: &str) {
+        use crate::state::{DesktopContext, DesktopState};
+        use std::time::{Duration, Instant};
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(super::WorkspaceSync::default());
+        let shared = crate::multica::shared_state();
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.set_runtime_id("ready", "runtime-ready");
+            guard.pat_renew_not_before = Some(Instant::now() + Duration::from_secs(3600));
+        }
+        app.manage(shared);
+        let (listener, _) = loopback_client().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut config = gold_band::config::RuntimeConfig::default();
+        config.desktop_multica_enabled = true;
+        config.desktop_multica_base_url =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.desktop_multica_pat = Some("test".into());
+        config.desktop_multica_daemon_id = Some("daemon".into());
+        config.desktop_multica_workspaces = ["ready", "missing-1", "missing-2"]
+            .map(|id| super::RemoteWorkspaceRef {
+                id: id.into(),
+                name: id.into(),
+                slug: id.into(),
+                provider: "provider".into(),
+            })
+            .into();
+        app.manage(DesktopState::new(DesktopContext {
+            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
+            config,
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        }));
+        let heartbeat = super::start_multica_loop(app.handle().clone());
+        let observe = async {
+            let mut held = None;
+            let mut heartbeats = 0;
+            let mut first_heartbeat = None;
+            while heartbeats < 2 {
+                let (line, body, stream) = read_request(&listener).await;
+                let path = line.split_whitespace().nth(1).unwrap();
+                if path == "/api/daemon/heartbeat" {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["runtime_id"],
+                        "runtime-ready"
+                    );
+                    if held.is_some() {
+                        heartbeats += 1;
+                        let now = Instant::now();
+                        if let Some(first) = first_heartbeat.replace(now) {
+                            eprintln!(
+                                "held {held_path}: heartbeat interval {:?}",
+                                now.duration_since(first)
+                            );
+                        }
+                    }
+                    send_response(stream, "200 OK", r#"{"status":"ok"}"#).await;
+                } else if held.is_some() {
+                    panic!(
+                        "while {held_path} was held only {heartbeats} heartbeats arrived before the next maintenance request: {line}"
+                    );
+                } else if path == held_path {
+                    held = Some(stream); // no response until both subsequent heartbeat ticks
+                    crate::commands::request_multica_workspace_sync(app.state());
+                } else {
+                    // Startup verify unavailable: enter the ordinary tick self-heal path.
+                    assert!(matches!(path, "/api/me" | "/api/workspaces"));
+                    send_response(stream, "503 Service Unavailable", "{}").await;
+                }
+            }
+            held.unwrap()
+        };
+        let _held_socket = tokio::time::timeout(Duration::from_secs(50), observe)
+            .await
+            .expect("loopback fixture stalled");
+        let sync = app.state::<super::WorkspaceSync>();
+        assert!(
+            sync.flight.try_lock().is_err(),
+            "maintenance lost its permit"
+        );
+        if held_path == "/api/workspaces" {
+            // Simulate disconnect while the HTTP request is still held. The old session
+            // must release the connect permit on the next tick, not after the 30s timeout.
+            *sync.binding().unwrap() += 1;
+            drop(
+                tokio::time::timeout(Duration::from_secs(7), sync.flight.lock())
+                    .await
+                    .expect("stale flight survived disconnect"),
+            );
+        }
+        heartbeat.abort();
+        let _ = heartbeat.await;
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), sync.flight.lock())
+                .await
+                .expect("maintenance outlived its heartbeat loop"),
+        );
+    }
+
+    #[tokio::test]
+    async fn multica_tick_keeps_heartbeats_during_membership_sync() {
+        heartbeat_while_maintenance_is_held("/api/workspaces").await;
+    }
+
+    #[tokio::test]
+    async fn multica_tick_keeps_heartbeats_during_serial_registration() {
+        heartbeat_while_maintenance_is_held("/api/daemon/register").await;
+    }
+
+    #[tokio::test]
+    async fn multica_tick_late_heartbeat_404_preserves_replacement_registration() {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(super::WorkspaceSync::default());
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "old");
+        app.manage(shared.clone());
+        let (listener, client) = loopback_client().await;
+        let heartbeat = super::heartbeat_once(app.handle(), &client, "ws", "old", 0);
+        let server = reply_after_request(listener, "404 Not Found", "{}", || {
+            shared.lock().unwrap().set_runtime_id("ws", "new");
+        });
+        tokio::join!(heartbeat, server);
+        assert_eq!(shared.lock().unwrap().runtime_id("ws"), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn multica_membership_revokes_before_failed_settings_io_and_recovers() {
+        use crate::state::{DesktopContext, DesktopState};
+        use tauri::Manager;
+        // Desktop settings live at a process-wide path; never corrupt a real profile.
+        const CHILD: &str = "GOLD_BAND_TEST_MEMBERSHIP_IO";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let result = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("GOLD_BAND_HOME", home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let home = camino::Utf8PathBuf::from(std::env::var("GOLD_BAND_HOME").unwrap());
+        let (listener, client) = loopback_client().await;
+        let ws = |id: &str| super::RemoteWorkspaceRef {
+            id: id.into(),
+            name: id.into(),
+            slug: id.into(),
+            provider: "provider".into(),
+        };
+        let mut settings = gold_band::config::SettingsConfig::default();
+        settings.desktop_multica_enabled = Some(true);
+        settings.desktop_multica_base_url =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        settings.desktop_multica_pat = Some("test".into());
+        settings.desktop_multica_daemon_id = Some("daemon".into());
+        settings.desktop_multica_workspaces = Some(vec![ws("keep"), ws("revoked")]);
+        let context = DesktopContext {
+            repo_root: home.clone(),
+            config: gold_band::config::RuntimeConfig::default().apply_settings(&settings),
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        };
+        let path = context.app().paths.user_settings_file();
+        assert!(path.starts_with(&home));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "invalid json").unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DesktopState::new(context));
+        app.manage(super::WorkspaceSync::default());
+        let sync = app.state::<super::WorkspaceSync>();
+        let shared = crate::multica::shared_state();
+        shared
+            .lock()
+            .unwrap()
+            .set_runtime_id("keep", "runtime-keep");
+        shared
+            .lock()
+            .unwrap()
+            .set_runtime_id("revoked", "runtime-revoked");
+        app.manage(shared.clone());
+        async fn serve(
+            action: impl Future<Output = ()>,
+            listener: &tokio::net::TcpListener,
+            before_list: impl Fn(),
+        ) -> Vec<String> {
+            tokio::pin!(action);
+            let mut registered = Vec::new();
+            loop {
+                tokio::select! {
+                    () = &mut action => return registered,
+                    (line, body, stream) = read_request(listener) => {
+                        if line.starts_with("GET /api/workspaces ") {
+                            before_list();
+                            send_response(stream, "200 OK", r#"[{"id":"keep","name":"keep"},{"id":"new","name":"new"}]"#).await;
+                        } else {
+                            assert!(line.starts_with("POST /api/daemon/register "), "{line}");
+                            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let id = body["workspace_id"].as_str().unwrap().to_owned();
+                            send_response(stream, "200 OK", &format!(r#"{{"runtimes":[{{"id":"runtime-{id}"}}]}}"#)).await;
+                            registered.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        let connect = async |session| {
+            let mut schedule = sync.flight.lock().await;
+            super::register_all_bound_workspaces(app.handle(), session, &mut schedule).await;
+        };
+        // Old generation's successful list must not revoke replacement runtime IDs.
+        assert!(
+            serve(connect(0), &listener, || *sync.binding().unwrap() += 1)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            shared.lock().unwrap().runtime_id("revoked"),
+            Some("runtime-revoked")
+        );
+        let registered = serve(connect(1), &listener, || {}).await;
+        assert_eq!(
+            shared.lock().unwrap().runtime_id("revoked"),
+            None,
+            "known revocation must survive failed settings I/O"
+        );
+        assert_eq!(
+            shared.lock().unwrap().runtime_id("keep"),
+            Some("runtime-keep")
+        );
+        assert!(
+            registered.is_empty(),
+            "connect used stale settings: {registered:?}"
+        );
+        let tick = || super::maintain_workspaces(app.handle().clone(), client.clone(), 1);
+        assert!(
+            serve(tick(), &listener, || panic!("backoff bypassed"))
+                .await
+                .is_empty()
+        );
+        // Disk already matches the server after repair; the stale in-memory projection
+        // must still be refreshed before self-healing new registrations.
+        settings.desktop_multica_workspaces = Some(vec![ws("keep"), ws("new")]);
+        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        sync.flight.lock().await.next_periodic = None;
+        assert_eq!(serve(tick(), &listener, || {}).await, ["new"]);
+        assert_eq!(shared.lock().unwrap().runtime_id("revoked"), None);
+        assert_eq!(
+            shared.lock().unwrap().runtime_id("new"),
+            Some("runtime-new")
+        );
     }
 
     #[tokio::test]

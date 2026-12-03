@@ -18,6 +18,9 @@ import {
   useAcpComposerConfigOverflowTooltip,
 } from '@/components/acp/AcpComposerConfigTrigger';
 import {
+  acpConfigGroupKey,
+  acpConfigGroupLabels,
+  AcpConfigRadioItem,
   AcpSingleConfigMenu,
   UNSPECIFIED_ACP_CONFIG_VALUE,
 } from '@/components/acp/AcpSingleConfigMenu';
@@ -189,6 +192,10 @@ function AcpModelThoughtSelectsControl({
   const keepMenuOpenRef = useRef(false);
   const triggerClass = acpComposerConfigTriggerVariants({ compact });
   const selectedModel = models.find((model) => model.id === modelValue);
+  const selectedGroupLabel = selectedModel && acpConfigGroupLabels(models)(selectedModel);
+  const selectedModelLabel = selectedModel && selectedGroupLabel && selectedGroupLabel !== selectedModel.groupName
+    ? selectedGroupLabel + ' / ' + selectedModel.name
+    : selectedModel?.name ?? modelValueLabel;
   const changeConfigOption = onConfigOptionChange ?? onThoughtChange;
   const sections = resolveCompositeSections({
     compositeSections,
@@ -252,7 +259,7 @@ function AcpModelThoughtSelectsControl({
   const unspecifiedLabel = t('conversation.home.unspecifiedModel');
   const compositeLabel = formatAcpCompositeSelectionParts(
     [
-      selectedModel?.name ?? modelValueLabel,
+      selectedModelLabel,
       ...sections.map((section) => (
         section.options.find((option) => option.value === section.value)?.name
         ?? section.valueLabel
@@ -307,13 +314,15 @@ function AcpModelThoughtSelectsControl({
           id="model"
           label={t('acp.currentModel')}
           labelClassName="w-20"
-          valueLabel={selectedModel?.name ?? modelValueLabel ?? ''}
+          valueLabel={selectedModelLabel ?? ''}
           value={modelValue || UNSPECIFIED_ACP_CONFIG_VALUE}
           onValueChange={(value) => onModelChange(value === UNSPECIFIED_ACP_CONFIG_VALUE ? null : value)}
           unspecifiedLabel={showUnspecifiedModel ? unspecifiedLabel : null}
           items={models.map((model) => ({
             value: model.id,
             name: model.name,
+            groupId: model.groupId,
+            groupName: model.groupName,
             description: model.description,
             available: model.available,
           }))}
@@ -358,6 +367,8 @@ function AcpModelThoughtSelectsControl({
 type CompositeConfigItem = {
   value: string;
   name: string;
+  groupId?: string | null;
+  groupName?: string | null;
   description?: string | null;
   available?: boolean;
 };
@@ -433,6 +444,7 @@ function CompositeConfigSection({
     onOpenChange(id, collapse ? false : !(toggles && presentation === 'inline'), 'inline');
   };
 
+  const groupLabelFor = acpConfigGroupLabels(items);
   const radioGroup = (
     <DropdownMenuRadioGroup value={value} onValueChange={onValueChange}>
       {unspecifiedLabel !== null ? (
@@ -440,13 +452,14 @@ function CompositeConfigSection({
           {unspecifiedLabel}
         </DropdownMenuRadioItem>
       ) : null}
-      {items.map((item) => (
-        <DropdownMenuRadioItem key={item.value} value={item.value} disabled={item.available === false} className="items-start py-2" onSelect={onItemSelect}>
-          <span className="block min-w-0">
-            <span className="block truncate font-medium">{item.name}</span>
-            {item.description ? <span className="mt-0.5 block whitespace-normal break-words text-ui-caption leading-4 text-muted-foreground">{item.description}</span> : null}
-          </span>
-        </DropdownMenuRadioItem>
+      {items.map((item, index) => (
+        <AcpConfigRadioItem
+          key={item.value}
+          {...item}
+          groupLabel={groupLabelFor(item)}
+          startsGroup={acpConfigGroupKey(item) !== acpConfigGroupKey(items[index - 1])}
+          onSelect={onItemSelect}
+        />
       ))}
     </DropdownMenuRadioGroup>
   );

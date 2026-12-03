@@ -153,11 +153,10 @@ pub(super) fn unlink_detached_dir_link(
 }
 /// Bind the configured Agent directory without following any intermediate link. Once bound,
 /// a redirected parent cannot make the deletion operate on another tree.
-pub(super) fn remove_managed_link(
+pub(super) fn bind_managed_link_candidate(
     agent_dir: &Path,
     key: &str,
-    owned: &Path,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<cap_std::fs::Dir>> {
     use cap_std::fs::Dir;
     use std::path::Component;
     anyhow::ensure!(agent_dir.is_absolute(), "invalid Agent skills root");
@@ -172,16 +171,27 @@ pub(super) fn remove_managed_link(
     let mut dir = Dir::open_ambient_dir(&path, cap_std::ambient_authority())?;
     for component in components {
         let Component::Normal(name) = component else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(m) = super::bundle_fs::optional(dir.symlink_metadata(name))? else {
-            return Ok(false);
+            return Ok(None);
         };
         if !m.is_dir() || cap_reparse(&m) {
-            return Ok(false);
+            return Ok(None);
         }
         dir = super::bundle_fs::plain_dir(&dir, name.as_ref())?;
     }
+    Ok(super::bundle_fs::optional(dir.symlink_metadata(key))?
+        .filter(cap_reparse)
+        .map(|_| dir))
+}
+
+pub(super) fn remove_bound_managed_link(
+    dir: &cap_std::fs::Dir,
+    agent_dir: &Path,
+    key: &str,
+    owned: &Path,
+) -> anyhow::Result<bool> {
     let Some(m) = super::bundle_fs::optional(dir.symlink_metadata(key))? else {
         return Ok(false);
     };
@@ -219,7 +229,7 @@ pub(super) fn remove_managed_link(
     if parent != expected {
         return Ok(false);
     }
-    unlink_detached_dir_link(&dir, key, &m)?;
+    unlink_detached_dir_link(dir, key, &m)?;
     Ok(true)
 }
 

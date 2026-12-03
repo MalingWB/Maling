@@ -547,6 +547,10 @@ export class FileContentStore {
     }).finally(() => this.releaseEventSubscriptionIfIdle());
   }
 
+  async finishWindowWatches() {
+    await Promise.all(this.rootWatchOperations.values());
+  }
+
   async close(resourceKey: string) {
     const entry = this.entries.get(resourceKey);
     if (!entry) {

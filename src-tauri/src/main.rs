@@ -17,6 +17,7 @@ mod commands_forge;
 mod conversation_attention;
 mod conversation_workspace;
 mod desktop_lifecycle;
+mod detached_window;
 mod feedback;
 mod git_state_monitor;
 mod i18n;
@@ -116,8 +117,9 @@ use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
     cancel_remote_skill_pull, decide_upstream_pull, get_remote_issue_board, get_remote_skill_detail,
     get_remote_task_requirement, list_remote_skills, list_upstream_pull_pendings,
-    pull_remote_skills, recover_remote_work_dir_sessions, remove_remote_completed_task,
-    rerun_remote_task, set_active_multica_workspace, start_remote_conversation_run,
+    pull_remote_skills, recover_remote_work_dir_sessions, remove_remote_completed_issue_tasks,
+    remove_remote_completed_task, rerun_remote_task, set_active_multica_workspace,
+    start_remote_conversation_run,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
 use image_actions::{copy_image_to_clipboard, save_image_as};
@@ -359,6 +361,7 @@ fn run() -> anyhow::Result<()> {
         .manage(personal_analytics::PersonalAnalyticsInsightRuntime::default())
         .manage(WorkspaceFileRuntime::default())
         .manage(WorkspaceFileWatchRuntime::default())
+        .manage(detached_window::WorkspaceWindows::default())
         .manage(browser::BrowserHost::default())
         .manage(browser_history::BrowserHistoryHost::default())
         .manage(browser_bookmarks::BrowserBookmarkHost::default())
@@ -530,6 +533,7 @@ fn run() -> anyhow::Result<()> {
             im_runtime::reconnect_im_channel,
             im_runtime::delete_im_channel,
             desktop_lifecycle::complete_main_window_close,
+            desktop_lifecycle::update_app_exit_preparation,
             desktop_lifecycle::resolve_app_exit,
             notifications::take_pending_intervention_navigations,
             copy_image_to_clipboard,
@@ -709,6 +713,7 @@ fn run() -> anyhow::Result<()> {
             decide_upstream_pull,
             list_upstream_pull_pendings,
             remove_remote_completed_task,
+            remove_remote_completed_issue_tasks,
             rerun_remote_task,
             list_remote_skills,
             get_remote_skill_detail,
@@ -798,6 +803,18 @@ fn run() -> anyhow::Result<()> {
             workspace_files::release_external_file_access,
             workspace_files::start_workspace_file_watch,
             workspace_files::stop_workspace_file_watch,
+            detached_window::workspace_window_open_resource,
+            detached_window::workspace_window_owners,
+            detached_window::workspace_window_begin_close,
+            detached_window::workspace_window_end_close,
+            detached_window::workspace_window_open,
+            detached_window::workspace_window_load,
+            detached_window::workspace_window_ready,
+            detached_window::workspace_window_focus,
+            detached_window::workspace_window_return,
+            detached_window::workspace_window_claim_return,
+            detached_window::workspace_window_ack_return,
+            browser::browser_claim_host,
             browser::browser_create_page,
             browser::browser_resolve_local_html,
             browser::browser_open_in_system_browser,

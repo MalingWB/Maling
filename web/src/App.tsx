@@ -3,7 +3,9 @@ import { listen } from '@tauri-apps/api/event';
 import { applyAgentDiagnosticUpdate, applyAgentModelConfigUpdate, AGENT_MODEL_CONFIG_UPDATED_EVENT, type AgentModelConfigUpdate } from '@/lib/agent-diagnostic-update';
 import { setChannelAppName } from '@/lib/channel-app-name';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
+import { browserResource, OPEN_BROWSER_PAGE_EVENT } from '@/components/workspace/browser/browser-surface';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import {
   checkUpdateManual,
   startUpdateInstall,
@@ -78,6 +80,7 @@ import {
   updateNotificationAttention,
   recordActivity,
 } from './api';
+import { useWorkspaceWindowMain } from './lib/workspace-window-main';
 import { isTauriRuntime } from './api/shared';
 import {
   AGENT_REGISTRY_UPDATED_EVENT,
@@ -371,6 +374,8 @@ function findScheduledLinkedLeaf(
   return null;
 }
 
+const BrowserPage = lazy(() => import('@/components/workspace/browser/BrowserPage'));
+
 const defaultPreferences: PreferencesVm = { appearance: { schemaVersion: 2, themeId: 'builtin.gold-band', colorScheme: 'system', visualQualityByTheme: {} }, personalization: defaultPersonalizationPreference, language: 'zh-cn', useLocalClaude: false, verboseLogging: false, browser: { schemaVersion: 1, searchEngine: 'baidu', openLocalLinksInBrowser: true, openWebLinksInBrowser: true }, avatars: createDefaultAvatarPreferences(), wallpapers: createDefaultWallpaperPreferences() };
 const defaultUpdaterSettings: UpdaterSettingsVm = {
   channel: 'default',
@@ -498,6 +503,8 @@ function selectedConversationLeaf(tree?: ConversationSessionTreeVm | null) {
 /** Shell callbacks App keeps identity-stable across renders. */
 type ShellCommands = Required<Pick<ShellProps, 'onSelect' | 'onSelectConversation' | 'onToggleSidebar' | 'onOpenPersonalAnalytics' | 'onOpenReleaseNotes' | 'onChooseWorkspace' | 'onConversationNew' | 'onConversationSearch' | 'onConversationRetrySidebar' | 'onConversationRequestWorkspaceTasks' | 'onConversationRequestPinnedTasks' | 'onConversationRequestRecentTasks' | 'onConversationResetWorkspaceTaskPage' | 'onConversationResetRecentTaskPage' | 'onConversationRequestTaskRuns' | 'onConversationPauseRun' | 'onConversationRenameTask' | 'onConversationDeleteTask' | 'onConversationSetResident' | 'onConversationMarkUnread' | 'onConversationPinTask' | 'onConversationUnpinTask' | 'onConversationNewInWorkspace' | 'onConversationAddWorkspace' | 'onConversationRemoveWorkspace'>>;
 
+type PendingUnreadMark = { taskUuid: string; explicitlyEntered: boolean; deferredRead: boolean };
+
 function commandErrorCode(error: unknown) {
   return typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string'
     ? (error as { code: string }).code
@@ -539,7 +546,10 @@ export function App() {
   const conversationRunStateRefreshRef = useRef<Parameters<typeof subscribeConversationRunStateUpdates>[0] | null>(null);
   const conversationAcpSessionRefreshRef = useRef<Parameters<typeof subscribeConversationEvents>[0] | null>(null);
   const conversationTerminalAcknowledgementsInFlightRef = useRef(new Set<string>());
-  const conversationUnreadMarksInFlightRef = useRef(new Map<string, { pending: number; issued: number; succeeded: number }>());
+  const [conversationReadRetry, setConversationReadRetry] = useState(0);
+  const conversationUnreadMarksInFlightRef = useRef(new Map<string, {
+    pending: Set<PendingUnreadMark>; issued: number; succeeded: number; lastTerminalEventId: string | null;
+  }>());
   const conversationUnreadSuppressionsRef = useRef(new Map<string, ConversationUnreadSuppression>());
   const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
   const [conversationRunModesByWorkspace, setConversationRunModesByWorkspace] = useState<ConversationRunModesByWorkspace>({});
@@ -1000,17 +1010,21 @@ export function App() {
     // Only a newer successful mark supersedes an earlier reply: a later click on a stale row may fail.
     const key = conversationUnreadSuppressionKey(projectId, taskId);
     const inFlight = conversationUnreadMarksInFlightRef.current;
-    const group = inFlight.get(key) ?? { pending: 0, issued: 0, succeeded: 0 };
+    const group = inFlight.get(key) ?? { pending: new Set<PendingUnreadMark>(), issued: 0, succeeded: 0, lastTerminalEventId: null };
     inFlight.set(key, group);
+    const eventAtIssue = group.lastTerminalEventId;
     const requestId = ++group.issued;
-    group.pending++;
+    const mark: PendingUnreadMark = { taskUuid, explicitlyEntered: false, deferredRead: false };
+    group.pending.add(mark);
     setError(null);
     try {
       const unread = await markConversationTaskUnread(projectId, taskId, taskUuid);
       if (requestId < group.succeeded) return;
+      // Compare event identity, not the badge (which is only the current read projection).
+      if (group.lastTerminalEventId !== eventAtIssue && group.lastTerminalEventId !== unread.eventId) return;
       group.succeeded = requestId;
       // Install before projecting the row so automatic acknowledgement cannot undo this mark.
-      conversationUnreadSuppressionsRef.current.set(key, { taskUuid, eventId: unread.eventId });
+      if (!mark.explicitlyEntered) conversationUnreadSuppressionsRef.current.set(key, { taskUuid, eventId: unread.eventId });
       setConversationSidebar((current) => {
         const next = applyConversationSidebarTaskUnread(current, projectId, taskId, unread, taskUuid);
         conversationSidebarRef.current = next;
@@ -1019,7 +1033,9 @@ export function App() {
     } catch (err) {
       if (requestId > group.succeeded) setError(displayAppError(t, err));
     } finally {
-      if (--group.pending === 0) inFlight.delete(key);
+      group.pending.delete(mark);
+      if (group.pending.size === 0) inFlight.delete(key);
+      if (mark.deferredRead) setConversationReadRetry(retry => retry + 1);
     }
   }, [t]);
 
@@ -1542,11 +1558,14 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     let dispose: (() => void) | undefined;
     void subscribeConversationTerminalResultUpdates((event) => {
       if (!active) return;
-      // A newer result supersedes the explicitly marked episode for this task;
-      // the new result follows the ordinary automatic-read rules.
-      conversationUnreadSuppressionsRef.current.delete(
-        conversationUnreadSuppressionKey(event.projectId, event.taskId),
-      );
+      const key = conversationUnreadSuppressionKey(event.projectId, event.taskId);
+      const { eventId } = event.unreadTerminalResult;
+      const pendingMarks = conversationUnreadMarksInFlightRef.current.get(key);
+      if (pendingMarks) pendingMarks.lastTerminalEventId = eventId;
+      // Only a different episode supersedes an explicit unread mark.
+      if (conversationUnreadSuppressionsRef.current.get(key)?.eventId !== eventId) {
+        conversationUnreadSuppressionsRef.current.delete(key);
+      }
       setConversationSidebar((current) => {
         const next = applyConversationSidebarTerminalResultUpdate(current, event);
         if (next !== current) conversationSidebarRef.current = next;
@@ -1572,6 +1591,17 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     );
     if (!acknowledgementTarget) return;
     if (isConversationUnreadSuppressed(conversationUnreadSuppressionsRef.current, acknowledgementTarget)) return;
+    // A pending mark can already be durable before its IPC reply identifies the event.
+    const pendingMarks = conversationUnreadMarksInFlightRef.current.get(
+      conversationUnreadSuppressionKey(acknowledgementTarget.projectId, acknowledgementTarget.taskId),
+    );
+    if (pendingMarks) {
+      for (const mark of pendingMarks.pending) {
+        if (mark.taskUuid !== acknowledgementTarget.taskUuid) continue;
+        mark.deferredRead = true;
+        return; // Re-evaluate the current view when this mark settles (success, stale reply or failure).
+      }
+    }
     const acknowledgementKey = `${acknowledgementTarget.projectId}:${acknowledgementTarget.taskId}:${acknowledgementTarget.eventId}`;
     if (conversationTerminalAcknowledgementsInFlightRef.current.has(acknowledgementKey)) return;
     conversationTerminalAcknowledgementsInFlightRef.current.add(acknowledgementKey);
@@ -1598,7 +1628,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     }).catch(() => {}).finally(() => {
       conversationTerminalAcknowledgementsInFlightRef.current.delete(acknowledgementKey);
     });
-  }, [conversationPage, conversationRun, conversationSidebar, uiMode, notificationForeground, conversationReadViewport, conversationReadKey]);
+  }, [conversationPage, conversationRun, conversationSidebar, uiMode, notificationForeground, conversationReadViewport, conversationReadKey, conversationReadRetry]);
 
   useEffect(() => {
     if (!conversationShellReady) return undefined;
@@ -2715,13 +2745,39 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => window.removeEventListener('gold-band:scheduled-trigger-open', openTrigger);
   }, []);
 
-  function onSelectConversation(page: ConversationPage) {
-    // Explicitly entering a conversation is the user's read intent, so it ends
-    // any "mark unread" suppression for that task.
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      void import('@/components/workspace/browser/browser-target-relay').then(({ receiveBrowserTargets }) => receiveBrowserTargets())
+        .catch((error) => setError(displayAppError(t, error)));
+    }
+    const openBrowser = () => onSelectConversation({ kind: 'browser' });
+    window.addEventListener(OPEN_BROWSER_PAGE_EVENT, openBrowser);
+    return () => window.removeEventListener(OPEN_BROWSER_PAGE_EVENT, openBrowser);
+  }, [primaryModule, taskPage]);
+
+  function onSelectConversation(page: ConversationPage, restoreWindow = false) {
+    if (page.kind === 'browser' && !restoreWindow) {
+      const browser = browserResource(t('workspace.browser.title'));
+      if (workspaceWindowOwner(browser)) {
+        const origin = conversationPageRef.current;
+        void focusWorkspaceWindow(browser)
+          .then((focused) => {
+            if (!focused && conversationPageRef.current === origin) onSelectConversation(page, true);
+          })
+          .catch((error) => setError(displayAppError(t, error)));
+        return;
+      }
+    }
+    // Explicitly entering a conversation ends the current mark-unread episode.
     if (page.kind === 'conversation-run') {
-      conversationUnreadSuppressionsRef.current.delete(
-        conversationUnreadSuppressionKey(page.projectId, page.taskId),
-      );
+      const key = conversationUnreadSuppressionKey(page.projectId, page.taskId);
+      if (!page.taskUuid || conversationUnreadSuppressionsRef.current.get(key)?.taskUuid === page.taskUuid) {
+        conversationUnreadSuppressionsRef.current.delete(key);
+      }
+      const group = conversationUnreadMarksInFlightRef.current.get(key);
+      if (group) for (const mark of group.pending) {
+        if (!page.taskUuid || mark.taskUuid === page.taskUuid) mark.explicitlyEntered = true;
+      }
     }
     cancelConversationSidebarReveal(page.kind === 'conversation-run' ? page : undefined);
     setWorkspacePickerOpen(false);
@@ -2796,6 +2852,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     pushRoute(primaryModule, taskPage, page);
   }
 
+  useWorkspaceWindowMain(conversationWorkspaceStore, (page, environment) => {
+    if (environment.scope?.kind === 'draft') selectDraftConversationWorkspace(environment.scope.projectId);
+    onSelectConversation(page, true);
+  });
   scheduledTriggerOpenRef.current = (payload) => {
     const target = scheduledTriggerTarget(payload);
     if (target) onSelectConversation(target);
@@ -3270,6 +3330,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
 
   function renderConversationContent() {
     const conversationPage = presentedConversationPage;
+    if (conversationPage.kind === 'browser') {
+      return <Suspense fallback={null}><BrowserPage searchEngine={preferences.browser.searchEngine} /></Suspense>;
+    }
     if (conversationPage.kind === 'personal-analytics') {
       return (
         <PersonalAnalyticsPage

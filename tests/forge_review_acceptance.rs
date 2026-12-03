@@ -469,6 +469,7 @@ fn draft_remove_split_is_atomic_and_keeps_published_templates() {
 
 #[test]
 fn forge_settlement_never_applies_an_unconfirmed_or_oversized_turn() {
+    use std::io::Write;
     let (app, _temp) = fixture();
     let task = task(&app);
     let dir = app
@@ -517,6 +518,19 @@ fn forge_settlement_never_applies_an_unconfirmed_or_oversized_turn() {
         );
         assert!(app.forge_spec(&task).unwrap().is_none());
     }
+    for damaged_tail in ["{}\n", "{\"item\":"] {
+        write(vec![prompt(1, "current"), reply(2, delta)]);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(damaged_tail.as_bytes())
+            .unwrap();
+        let terminal = settle(Some("current"));
+        assert_eq!(terminal.error.unwrap().code(), "forge/turn-unconfirmed");
+        assert!(!terminal.spec_updated);
+        assert!(app.forge_spec(&task).unwrap().is_none());
+    }
     // A usable fence in the in-budget suffix is not proof we have a complete turn.
     write(vec![
         prompt(1, "current"),
@@ -528,12 +542,43 @@ fn forge_settlement_never_applies_an_unconfirmed_or_oversized_turn() {
     assert!(!terminal.spec_updated);
     assert_eq!(terminal.error.unwrap().code(), "forge/turn-unconfirmed");
     assert!(app.forge_spec(&task).unwrap().is_none());
+    // A short provider replay still reads the original, oversized body. Cover
+    // both replaying the tail and reading the same revision from a checkpoint.
+    let mut replay = reply(2, "echo");
+    replay["item"]["endedSeq"] = json!(4);
+    replay["item"]["raw"] = json!({"source": "providerHistory"});
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap(),
+        "{replay}"
+    )
+    .unwrap();
+    for checkpointed in [false, true] {
+        if checkpointed {
+            gold_band::acp::timeline::read_indexed_timeline_page(&path, None, None, None, 1)
+                .unwrap();
+        }
+        let terminal = settle(Some("current"));
+        assert_eq!(terminal.error.unwrap().code(), "forge/turn-unconfirmed");
+        assert!(!terminal.spec_updated);
+        assert!(app.forge_spec(&task).unwrap().is_none());
+    }
     // Previously oversized history is harmless when the indexed *current* turn fits.
+    let history =
+        json!({"source":"providerHistory", "historyProvider":"test", "historyTurnIndex":0});
+    let mut old_prompt = prompt(5, "old");
+    old_prompt["item"]["raw"] = history.clone();
+    let mut old_reply = reply(6, &format!("\n{}", delta.replace("current", "replayed")));
+    old_reply["item"]["raw"] = history;
     write(vec![
         prompt(1, "old"),
         reply(2, &"x".repeat(1024 * 1024)),
         prompt(3, "current"),
         reply(4, delta),
+        old_prompt,
+        old_reply,
     ]);
     gold_band::acp::timeline::read_indexed_timeline_page(&path, None, None, None, 1).unwrap();
     for outcome in [

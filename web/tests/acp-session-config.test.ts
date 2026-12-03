@@ -7,6 +7,30 @@ import {
   mergeLiveAcpSessionConfig,
 } from "@/lib/acp-session-config";
 import type { AcpSessionConfigVm, AgentRegistryVm } from "@/types";
+import groupedModels from "../../tests/fixtures/acp-grouped-models.json";
+
+it("preserves protocol group IDs in both live and Doctor catalogs", () => {
+  const configOption = {
+    ...groupedModels,
+    options: groupedModels.options.flatMap((group) => group.options.map((option) => ({
+      ...option,
+      groupId: group.group,
+      groupName: group.name,
+    }))),
+  };
+  const live = createAcpSessionConfigViewModel({ configOptions: [groupedModels] });
+  const doctor = createAcpSessionConfigViewModel(null, {
+    observedAt: "1Z",
+    models: configOption.options.map((option) => ({
+      ...option,
+      id: option.value,
+    })),
+    modes: [],
+    configOptions: [configOption],
+  });
+  expect(live.availableModels.map((model) => model.groupId)).toEqual(["official", "proxy"]);
+  expect(doctor.availableModels).toEqual(live.availableModels);
+});
 
 function baseConfig(): AcpSessionConfigVm {
   return {
@@ -38,6 +62,21 @@ function baseConfig(): AcpSessionConfigVm {
 }
 
 describe("ACP session config view model", () => {
+  it("reprojects a grouped live catalog after a provider removes and adds a model", () => {
+    const selected = '["proxy","shared"]';
+    const snapshot = { configOptions: [groupedModels], modelOverrideId: selected };
+    const previous = createAcpSessionConfigViewModel(snapshot);
+    expect(previous.availableModels.map(item => item.id)).toEqual([groupedModels.currentValue, selected]);
+    const updated = { ...groupedModels, options: [
+      groupedModels.options[0],
+      { group: "other", name: "Other", options: [{ value: "new", name: "New" }] },
+    ] };
+    const next = createAcpSessionConfigViewModel({ ...snapshot, configOptions: [updated] });
+    expect(next.availableModels.map(item => [item.id, item.available ?? true])).toEqual([
+      [selected, false], [groupedModels.currentValue, true], ["new", true],
+    ]);
+  });
+
   const doctorCatalog = {
     observedAt: "200Z",
     models: [{ id: "gpt-new", name: "GPT New" }],

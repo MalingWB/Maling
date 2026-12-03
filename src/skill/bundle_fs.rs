@@ -3,7 +3,7 @@ use crate::config::SKILL_FILE_NAME;
 use anyhow::{Context, Result, ensure};
 use camino::Utf8Path;
 use cap_std::fs::{Dir, OpenOptions};
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{RwLock, RwLockWriteGuard};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{
     fs,
@@ -94,7 +94,52 @@ const OWNER_FILE: &str = "owner-v1";
 pub(super) const OLD: &str = "previous";
 pub(super) const NEXT: &str = "next";
 pub(super) const REMOVED: &str = "removed";
-static INIT: Mutex<()> = Mutex::new(());
+// Unlike ordinary rename, these primitives cannot replace even an empty destination directory.
+// Both names are library-generated single components under the same bound parent.
+#[cfg(windows)]
+fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    // cap-std opens this directory without FILE_SHARE_DELETE, pinning its path during MoveFileW.
+    let base = winx::file::get_file_path(&parent.try_clone()?.into_std_file())?;
+    let wide = |name: &str| {
+        base.join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let (src, dst) = (wide(stage), wide(dest));
+    // SAFETY: both nul-terminated UTF-16 buffers remain alive throughout the call.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(src.as_ptr(), dst.as_ptr()) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn publish_space(parent: &Dir, stage: &str, dest: &str) -> io::Result<()> {
+    rustix::fs::renameat_with(
+        parent,
+        stage,
+        parent,
+        dest,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    Ok(())
+}
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+)))]
+fn publish_space(_: &Dir, _: &str, _: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "atomic no-replace directory rename unavailable",
+    ))
+}
 
 /// Only the user's home (or the project root for the legacy project scope) is ambient. Keep
 /// `.gold-band` and `skills` bound for the whole operation, including both renames and cleanup.
@@ -131,24 +176,39 @@ impl Library {
         }))
     }
     pub fn space(&self, create: bool) -> Result<Option<Dir>> {
-        let _init = INIT.lock();
-        let fresh = if create {
-            match self.app.create_dir(&self.space_name) {
-                Ok(()) => true,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            false
-        };
-        let Some(space) = optional(plain_dir(&self.app, self.space_name.as_ref()))? else {
-            return Ok(None);
-        };
-        if fresh {
+        self.space_with(create, |space| {
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
-            space.open_with(OWNER_FILE, &opts)?.write_all(OWNER)?;
-        }
+            let mut marker = space.open_with(OWNER_FILE, &opts)?;
+            marker.write_all(OWNER)?;
+            marker.sync_all()
+        })
+    }
+    fn space_with(
+        &self,
+        create: bool,
+        mark: impl FnOnce(&Dir) -> io::Result<()>,
+    ) -> Result<Option<Dir>> {
+        let space = match optional(plain_dir(&self.app, self.space_name.as_ref()))? {
+            Some(existing) => existing,
+            None if !create => return Ok(None),
+            None => {
+                let name = format!(".skill-tx-init-{}", uuid::Uuid::new_v4());
+                self.app.create_dir(&name)?;
+                let stage = plain_dir(&self.app, name.as_ref())?;
+                // On failure leave the unpublished stage isolated: its pathname is not proof
+                // we own what currently occupies it. Never unlink a marker by reopening it.
+                mark(&stage)?;
+                drop(stage); // Windows pins an open directory against rename.
+                if let Err(e) = publish_space(&self.app, &name, &self.space_name) {
+                    // Another process may have won the race. Open and verify its marker below;
+                    // never initialize, replace or delete anything at the winning name.
+                    optional(plain_dir(&self.app, self.space_name.as_ref()))?.ok_or(e)?
+                } else {
+                    plain_dir(&self.app, self.space_name.as_ref())?
+                }
+            }
+        };
         // Never adopt an existing unknown directory just because its name matches ours.
         let marker = space.symlink_metadata(OWNER_FILE)?;
         ensure!(
@@ -202,13 +262,14 @@ impl Library {
             let _ = space.remove_dir(key);
         }
     }
-    pub fn replace<'a>(
+    pub fn replace<'a, G>(
         &self,
         key: &str,
         content: &'a str,
         files: impl Iterator<Item = (&'a str, &'a [u8])>,
         overwrite: bool,
         deadline: Option<Instant>,
+        authorize: impl FnOnce() -> Result<G>,
         after_swap: impl FnOnce() -> Result<()>,
         after_rollback: impl FnOnce(),
     ) -> Result<()> {
@@ -240,6 +301,9 @@ impl Library {
                     staged.open_with(path, &opts)?.write_all(bytes)?;
                 }
             }
+            // Staging and key-lock waits are outside the account lock. Keep the permit
+            // through both renames (and any rollback), not just the permission check.
+            let authority = authorize()?;
             check_deadline(deadline)?;
             if overwrite {
                 self.skills.rename(key, &tx, OLD)?;
@@ -259,6 +323,7 @@ impl Library {
                 after_rollback();
                 return Err(e);
             }
+            drop(authority);
             if overwrite {
                 let _ = purge_dir(&tx, OLD);
             }
@@ -272,6 +337,86 @@ impl Library {
         result
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr53_transaction_space_publication_never_replaces_racing_empty_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("app/skills");
+        let lib = Library::open(Utf8Path::from_path(&skills).unwrap(), true)
+            .unwrap()
+            .unwrap();
+        let result = lib.space_with(true, |dir| {
+            dir.write(OWNER_FILE, OWNER)?;
+            lib.app
+                .create_dir(&lib.space_name)
+                .expect("final name occupied before marker was ready");
+            Ok(())
+        });
+        assert!(result.is_err());
+        let unknown = plain_dir(&lib.app, lib.space_name.as_ref()).unwrap();
+        assert_eq!(unknown.entries().unwrap().count(), 0);
+        assert!(lib.space(true).is_err());
+    }
+
+    #[test]
+    fn pr53_marker_creation_conflict_never_unlinks_an_unknown_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("app/skills");
+        let lib = Library::open(Utf8Path::from_path(&skills).unwrap(), true)
+            .unwrap()
+            .unwrap();
+        let result = lib.space_with(true, |dir| {
+            dir.write(OWNER_FILE, b"unrelated marker")?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            dir.open_with(OWNER_FILE, &opts).map(|_| ())
+        });
+        assert!(result.is_err());
+        let retained = lib.app.entries().unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".skill-tx-init-")
+                && entry
+                    .open_dir()
+                    .and_then(|dir| dir.read(OWNER_FILE))
+                    .is_ok_and(|bytes| bytes == b"unrelated marker")
+        });
+        assert!(
+            retained,
+            "an unknown marker was deleted after create_new failed"
+        );
+        assert!(lib.space(true).unwrap().is_some());
+    }
+
+    #[test]
+    fn pr53_interrupted_transaction_space_marker_never_becomes_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("app/skills");
+        let lib = Library::open(Utf8Path::from_path(&skills).unwrap(), true)
+            .unwrap()
+            .unwrap();
+        let result = lib.space_with(true, |dir| {
+            dir.write(OWNER_FILE, &OWNER[..2])?;
+            Err(io::Error::other("interrupted marker write"))
+        });
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "interrupted marker write"
+        );
+        assert!(
+            optional(lib.app.symlink_metadata(&lib.space_name))
+                .unwrap()
+                .is_none(),
+            "partial marker published under final name"
+        );
+        assert!(lib.space(true).unwrap().is_some());
+    }
+}
+
 /// Call only after recovery, before making the authoritative key disappear. A leftover rollback
 /// copy would otherwise be indistinguishable from an interrupted install on the next read.
 pub(super) fn discard_previous(tx: &Dir) -> Result<()> {

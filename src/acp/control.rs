@@ -8,7 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::acp::events::{
-    current_timestamp, load_timeline_items, patch_session_runtime_control,
+    current_timestamp, load_verified_timeline_items, patch_session_runtime_control,
     read_session_metadata_value,
 };
 use crate::domain::{TurnControlMode, TurnControlTransitionCause};
@@ -225,21 +225,17 @@ fn reconstruct_cursor_from_timeline_unlocked(
     attempt_dir: &Utf8Path,
 ) -> Result<Option<AcpRuntimeControlCursor>> {
     let timeline_path = attempt_dir.join(TIMELINE_FILE);
-    let cursor = if timeline_path.exists() {
-        load_timeline_items(&timeline_path)?
-            .into_iter()
-            .rev()
-            .find_map(|event| {
-                event
-                    .raw
-                    .as_ref()
-                    .and_then(|raw| raw.get("runtimeControl"))
-                    .cloned()
-                    .and_then(|value| serde_json::from_value(value).ok())
-            })
-    } else {
-        None
-    };
+    let cursor = load_verified_timeline_items(&timeline_path)?
+        .into_iter()
+        .rev()
+        .find_map(|event| {
+            event
+                .raw
+                .as_ref()
+                .and_then(|raw| raw.get("runtimeControl"))
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+        });
     if let Some(cursor) = cursor.as_ref() {
         persist_cursor_unlocked(attempt_dir, cursor)?;
     } else {
@@ -567,6 +563,26 @@ mod tests {
                 .transition_id,
             newer_stop.transition_id
         );
+    }
+
+    #[test]
+    fn corrupt_legacy_timeline_does_not_persist_a_runtime_control_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = Utf8Path::from_path(dir.path()).unwrap();
+        let path = attempt.join(TIMELINE_FILE);
+        let cursor = AcpRuntimeControlCursor {
+            current_mode: TurnControlMode::NonRuntimeControlled,
+            transition_id: "after-gap".into(),
+            transition_cause: TurnControlTransitionCause::RuntimeInterrupted,
+            changed_at: current_timestamp(),
+        };
+        crate::storage::append_jsonl(&path, &serde_json::json!({"unexpected":true})).unwrap();
+        crate::storage::append_jsonl(&path, &serde_json::json!({"item":{
+            "id":"late-event","seq":2,"timestamp":"2Z","kind":"userPrompt","raw":{"runtimeControl":cursor}
+        }})).unwrap();
+        let error = load_runtime_control_cursor(attempt).unwrap_err();
+        assert_eq!(error.to_string(), "acp.timeline-record-corrupt");
+        assert!(!attempt.join(SNAPSHOT_FILE).exists());
     }
 
     #[test]
