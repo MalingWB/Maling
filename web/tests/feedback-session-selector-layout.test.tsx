@@ -79,6 +79,15 @@ const page = (items = [recent], cursor: string | null = null) => ({ items, works
 const picker = () => document.querySelector<HTMLButtonElement>('[data-slot="popover-trigger"]')!;
 const options = () => [...document.querySelectorAll<HTMLElement>('[data-slot="command-item"]')];
 const action = (key: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === key)!;
+const workspaceTrigger = () => document.querySelector<HTMLButtonElement>('[data-slot="select-trigger"]')!;
+const workspaceMenu = () => document.querySelector<HTMLElement>('[data-slot="select-content"]')!;
+
+async function pressEnterOn(element: HTMLElement) {
+  await act(async () => {
+    element.focus();
+    element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+}
 
 function replaceText(input: HTMLInputElement | HTMLTextAreaElement, text: string) {
   const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -149,6 +158,55 @@ describe("FeedbackDialog related session selector layout", () => {
         document.querySelector('[data-slot="command-input"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
       });
       expect(picker().textContent).toContain(longSessionTitle);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("uses Enter to change workspace and reset pagination without selecting a session", async () => {
+    runtimeApiMocks.listFeedbackSessionCandidates.mockImplementation(({ projectId }) => Promise.resolve(
+      projectId === older.projectId ? page([older]) : page([recent], "next"),
+    ));
+    const dispose = await mount();
+    try {
+      await act(async () => picker().click());
+      await vi.waitFor(() => expect(action("common.feedbackNextSessionPage")).toBeTruthy());
+      expect(document.activeElement).toBe(document.querySelector('[data-slot="command-input"]'));
+      await act(async () => action("common.feedbackNextSessionPage").click());
+      await vi.waitFor(() => expect(options()[0]?.textContent).toContain(longSessionTitle));
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "", projectId: undefined, cursor: "next" });
+
+      await pressEnterOn(workspaceTrigger());
+      const workspace = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
+        .find(option => option.textContent === older.workspaceName)!;
+      await pressEnterOn(workspace);
+
+      expect(picker().getAttribute("aria-expanded")).toBe("true");
+      expect(runtimeApiMocks.previewFeedbackSessionArchive).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(options()[0]?.textContent).toContain(older.title));
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "", projectId: older.projectId, cursor: undefined });
+      expect(options()).toHaveLength(1);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("bounds the workspace menu to the trigger and lets long workspace names wrap", async () => {
+    const longName = "WorkspaceWithAnUnbreakableName".repeat(10);
+    runtimeApiMocks.listFeedbackSessionCandidates.mockResolvedValue({
+      ...page(), workspaces: [{ ...workspaces[0], name: longName }, workspaces[1]],
+    });
+    const dispose = await mount();
+    try {
+      await act(async () => picker().click());
+      await vi.waitFor(() => expect(workspaceTrigger()).toBeTruthy());
+      await pressEnterOn(workspaceTrigger());
+
+      expect(workspaceMenu().classList).toContain("w-[var(--radix-select-trigger-width)]");
+      expect(workspaceMenu().classList).toContain("max-w-[var(--radix-select-content-available-width)]");
+      const longOption = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
+        .find(option => option.textContent === longName)!;
+      expect(longOption.classList).toContain("[overflow-wrap:anywhere]");
     } finally {
       await dispose();
     }

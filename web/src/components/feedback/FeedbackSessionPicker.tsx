@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CheckIcon, ChevronDownIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -26,6 +26,7 @@ function sessionKey(session: FeedbackSessionCandidate) {
 export function FeedbackSessionPicker({ currentSession, selection, onSelect, disabled }: SessionPickerProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
   const labelId = useId();
   const valueId = useId();
   return (
@@ -40,8 +41,13 @@ export function FeedbackSessionPicker({ currentSession, selection, onSelect, dis
           </Button>
         </PopoverTrigger>
         <PopoverContent align="start" aria-labelledby={labelId}
+          onOpenAutoFocus={event => {
+            if (!searchInput.current) return;
+            event.preventDefault();
+            searchInput.current.focus();
+          }}
           className="flex max-h-[var(--radix-popover-content-available-height)] w-[var(--radix-popover-trigger-width)] min-w-0 max-w-[var(--radix-popover-content-available-width)] flex-col p-0">
-          {open ? <FeedbackSessionOptions currentSession={currentSession} selection={selection} onSelect={session => {
+          {open ? <FeedbackSessionOptions searchInput={searchInput} currentSession={currentSession} selection={selection} onSelect={session => {
             onSelect(session);
             setOpen(false);
           }} /> : null}
@@ -51,9 +57,10 @@ export function FeedbackSessionPicker({ currentSession, selection, onSelect, dis
   );
 }
 
-function FeedbackSessionOptions({ currentSession, selection, onSelect }: Omit<SessionPickerProps, 'disabled'>) {
+function FeedbackSessionOptions({ currentSession, selection, onSelect, searchInput }: Omit<SessionPickerProps, 'disabled'> & {
+  searchInput: RefObject<HTMLInputElement | null>;
+}) {
   const { t, i18n } = useTranslation();
-  const searchInput = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState('');
   const [composing, setComposing] = useState(false);
   const [projectId, setProjectId] = useState<string>();
@@ -123,29 +130,32 @@ function FeedbackSessionOptions({ currentSession, selection, onSelect }: Omit<Se
 
   return (
     <>
+      {workspaces.length > 1 ? (
+        <div className="min-w-0 shrink-0 border-b p-2">
+          <Select value={projectId ?? ALL_WORKSPACES} onValueChange={value => {
+            setProjectId(value === ALL_WORKSPACES ? undefined : value);
+            setCursor(undefined);
+          }}>
+            <SelectTrigger aria-label={t('common.feedbackSessionWorkspace')}
+              className="w-full min-w-0 *:data-[slot=select-value]:block *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="start"
+              className="w-[var(--radix-select-trigger-width)] min-w-0 max-w-[var(--radix-select-content-available-width)]">
+              <SelectItem value={ALL_WORKSPACES}>{t('common.feedbackAllWorkspaces')}</SelectItem>
+              {workspaces.map(workspace => <SelectItem key={workspace.projectId} value={workspace.projectId}
+                className="min-w-0 whitespace-normal [overflow-wrap:anywhere] *:[span]:last:min-w-0">
+                {repeatedNames.has(workspace.name) ? `${workspace.name} (${workspace.projectId})` : workspace.name}
+              </SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
+      ) : null}
       <Command shouldFilter={false} label={t('common.feedbackSearchSessions')}
         className="min-h-0 flex-1 [&>[data-slot=command-input-wrapper]]:shrink-0">
         <CommandInput ref={searchInput} value={search} onValueChange={value => { setSearch(value); setCursor(undefined); }}
           onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
           maxLength={MAX_QUERY_LENGTH} placeholder={t('common.feedbackSearchSessions')} />
-        {workspaces.length > 1 ? (
-          <div className="min-w-0 shrink-0 border-b p-2">
-            <Select value={projectId ?? ALL_WORKSPACES} onValueChange={value => {
-              setProjectId(value === ALL_WORKSPACES ? undefined : value);
-              setCursor(undefined);
-            }}>
-              <SelectTrigger className="w-full min-w-0" aria-label={t('common.feedbackSessionWorkspace')}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_WORKSPACES}>{t('common.feedbackAllWorkspaces')}</SelectItem>
-                {workspaces.map(workspace => <SelectItem key={workspace.projectId} value={workspace.projectId}>
-                  {repeatedNames.has(workspace.name) ? `${workspace.name} (${workspace.projectId})` : workspace.name}
-                </SelectItem>)}
-              </SelectContent>
-            </Select>
-          </div>
-        ) : null}
         <CommandList className="min-h-0 max-h-72 overscroll-contain">
           <CommandGroup>
             {current ? renderSession(current, true) : null}
