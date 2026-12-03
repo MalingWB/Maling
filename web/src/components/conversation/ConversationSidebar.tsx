@@ -1,5 +1,5 @@
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "../ui/context-menu";
-import { History, Pin, PinOff, MessageSquare, MessageSquareDot, Search, Bot, Library, Route, AlarmClock, Globe, Settings, BookOpen, ChevronDown, Ellipsis, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { History, Pin, PinOff, MessageSquare, MessageSquareDot, Search, Bot, Library, Route, AlarmClock, ClipboardList, Settings, BookOpen, ChevronDown, Ellipsis, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
@@ -533,7 +533,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                 <SidebarButton
                   compact
                   active={active.kind === 'remote-tasks'}
-                  icon={<Globe className="size-3.5" />}
+                  icon={<ClipboardList className="size-3.5" />}
                   label={t('conversation.sidebar.remoteTaskManagement')}
                   onClick={() => {
                     setMoreNavigationOpen(true);
