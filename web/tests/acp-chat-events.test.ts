@@ -756,6 +756,42 @@ describe('ACP chat event handling', () => {
     ).toBe(false);
   });
 
+  it('keeps the damaged disk projection authoritative over cached, live and delta interaction records', () => {
+    const request = event({
+      kind: 'elicitationRequest', status: 'pending', content: 'Recovered question',
+      raw: { requestedSchema: { type: 'object', properties: { answer: { type: 'string' } } } },
+    });
+    const healthy = applyPendingInteractionEventsToSession(session({}), [request])!;
+    expect(healthy.pendingInteractions).toHaveLength(1);
+    const damaged = session({ eventPage: {
+      ...healthy.eventPage, diagnostic: { code: 'acp.timeline-record-corrupt', offset: 320, count: 1 },
+    } });
+    expect(reconcileAcpSessionForDisplay(healthy, damaged)?.pendingInteractions).toEqual([]);
+    expect(projectAcpSessionControlEvents(damaged, [request])?.pendingInteractions).toEqual([]);
+    expect(projectLiveAcpEventBatch(damaged, healthy, [request])?.pendingInteractions).toEqual([]);
+    expect(canInferPendingInteractionFromWindow(damaged, false, 'permission')).toBe(false);
+    expect(isAcpSessionReadyForInitialDisplay(damaged)).toBe(true);
+  });
+
+  it('admits disk damage and a verified truncation without treating the page watermark as a file version', () => {
+    const original = session({});
+    const healthy = { ...original, eventPage: { ...original.eventPage, generation: 7, coveredRevision: 50 } };
+    const damaged = { ...original, eventPage: {
+      ...healthy.eventPage, coveredRevision: 3, newestRevision: 48,
+      diagnostic: { code: 'acp.timeline-record-corrupt', offset: 300, count: 1 },
+    } };
+    const repaired = { ...original, eventPage: { ...healthy.eventPage, coveredRevision: 2 } };
+    const diagnostic = damaged.eventPage.diagnostic;
+    expect(admitAcpSessionProjection(healthy, damaged)).toBe(damaged);
+    expect(admitAcpSessionProjection(damaged, healthy)).toBe(damaged);
+    for (const generation of [6, 7, 8]) {
+      const head = { ...repaired, eventPage: { ...repaired.eventPage, generation } };
+      expect(admitAcpSessionProjection(damaged, head)).toBe(damaged);
+      expect(admitAcpSessionProjection(damaged, head, { ...diagnostic })).toBe(damaged);
+      expect(admitAcpSessionProjection(damaged, head, diagnostic)).toBe(head);
+    }
+  });
+
   it('does not infer a stale pending card while newer history pages exist', () => {
     const runningSession = session({
       status: 'running',

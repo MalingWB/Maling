@@ -5,6 +5,8 @@ import { retainAcpModelBoundOverrides, projectAuthoringConfigOverrides } from '@
 import { updateAcpConfigOptionOverride } from '@/components/acp/AcpModelThoughtSelects';
 import type { ManagedAgentVm, WorkflowDsl } from '@/types';
 import { reconcileWorkflowModelBindings } from '@/lib/workflow-model-bindings';
+import { createAcpSessionConfigViewModel } from '@/lib/acp-session-config';
+import groupedModels from '../../tests/fixtures/acp-grouped-models.json';
 
 const options = [
   { id: 'model', category: 'model', currentValue: 'observed', options: [{ value: 'observed' }, { value: 'unobserved' }] },
@@ -28,6 +30,20 @@ function validate(modelId: string, configOptions: Record<string, string>) {
 }
 
 describe('workflow model configuration discovery boundaries', () => {
+  it('preserves the selected provider through saving and reopening a workflow with same-name models', () => {
+    const { availableModels } = createAcpSessionConfigViewModel({ configOptions: [groupedModels] });
+    const harness = { ...agent, agentType: 'deepseek-harness', supportedModels: availableModels, configOptions: [] };
+    const proxy = availableModels.find(model => model.groupName === 'Company proxy')!;
+    const bindings = { definitionRevision: '', bindingRevision: 1, bindings: [{
+      executionSlotId: 'slot', agentId: harness.agentType, modelId: proxy.id, configOptions: {},
+    }] };
+    const saved = reconcileWorkflowModelBindings(bindings, [harness]);
+    const reopened = reconcileWorkflowModelBindings(JSON.parse(JSON.stringify(saved)), [harness]);
+    expect(reopened.bindings[0].modelId).toBe('["proxy","shared"]');
+    expect(validateWorkflowForSave(workflow, readyWorkflowProfileCatalog([{ id: 'developer', name: 'Developer' }]),
+      [harness], key => key, null, null, null, true, reopened).issues).toEqual([]);
+  });
+
   it('allows unobserved model settings without treating another model catalog as authoritative', () => {
     const overrides = { context: '500k', reasoning_effort: 'xhigh', fast: 'false' };
     expect(validate('unobserved', overrides).issues).toEqual([]);

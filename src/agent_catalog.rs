@@ -259,8 +259,14 @@ mod tests {
             )]
         );
         let zcode = builtin_agent("zcode-acp").unwrap();
-        assert_eq!(zcode.command, "zcode-acp-server");
-        assert!(zcode.args.is_empty());
+        assert_eq!(zcode.command, "npx");
+        assert_eq!(
+            zcode.args,
+            ["-y", "--ignore-scripts", "zcode-acp-server@0.84.1"]
+        );
+        let local = zcode.local_launch.as_ref().unwrap();
+        assert_eq!(local.command, "zcode-acp-server");
+        assert!(local.args.is_empty());
         assert_eq!(
             zcode.provenance.source_kind,
             AgentCatalogSourceKind::LocalSupplement

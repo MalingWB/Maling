@@ -4,6 +4,7 @@ import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
 import {
   ACP_SESSION_UPDATED_EVENT,
+  APP_EXIT_CANCELLED_EVENT,
   APP_EXIT_REQUESTED_EVENT,
   CONVERSATION_RUN_STATE_UPDATED_EVENT,
   CONVERSATION_TERMINAL_RESULT_UPDATED_EVENT,
@@ -27,6 +28,7 @@ import {
   WORKSPACE_FILE_CHANGED_EVENT,
 } from '../lib/app-events';
 import { invokeCommand, isTauriRuntime, toRoundSelectionInput } from './shared';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { Channel, convertFileSrc } from '@tauri-apps/api/core';
 
@@ -196,6 +198,9 @@ export const desktopApi: RuntimeApi = {
   completeMainWindowClose() {
     return invokeCommand('complete_main_window_close');
   },
+  updateAppExitPreparation(input) {
+    return invokeCommand('update_app_exit_preparation', { input });
+  },
   resolveAppExit(input: ResolveAppExitInput) {
     return invokeCommand('resolve_app_exit', { input });
   },
@@ -246,6 +251,13 @@ export const desktopApi: RuntimeApi = {
   async subscribeAppExitRequested(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
     const unlisten: UnlistenFn = await listen<AppExitRequestVm>(APP_EXIT_REQUESTED_EVENT, (event) => {
+      if (event.payload) listener(event.payload);
+    });
+    return () => unlisten();
+  },
+  async subscribeAppExitCancelled(listener) {
+    if (!isTauriRuntime()) return noopUnlisten;
+    const unlisten: UnlistenFn = await listen<AppExitRequestVm>(APP_EXIT_CANCELLED_EVENT, (event) => {
       if (event.payload) listener(event.payload);
     });
     return () => unlisten();
@@ -1150,14 +1162,14 @@ export const desktopApi: RuntimeApi = {
   },
   async subscribeBrowserPageEvents(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
-    const unlisten: UnlistenFn = await listen<import('./client').BrowserPageNativeEventVm>('gold-band://browser-page', (event) => {
+    const unlisten: UnlistenFn = await getCurrentWebview().listen<import('./client').BrowserPageNativeEventVm>('gold-band://browser-page', (event) => {
       if (event.payload) listener(event.payload);
     });
     return () => unlisten();
   },
   async subscribeBrowserAddressSuggestionActions(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
-    const unlisten: UnlistenFn = await listen<import('./client').BrowserAddressSuggestionActionVm>(BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT, (event) => {
+    const unlisten: UnlistenFn = await getCurrentWebview().listen<import('./client').BrowserAddressSuggestionActionVm>(BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT, (event) => {
       if (event.payload) listener(event.payload);
     });
     return () => unlisten();

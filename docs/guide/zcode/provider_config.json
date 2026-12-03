@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "config": {
+    "providerConfigRules": {
+      "providerRules": [{
+        "providerId": "corp-gateway",
+        "providerName": "公司网关",
+        "enabled": true,
+        "config": {
+          "group": "standard-personal",
+          "access": { "type": "api-key", "apiKey": "替换为本人网关密钥" },
+          "api": { "type": "openai-chat-completions", "baseUrl": "https://llm.company.example/v1" },
+          "personalModelIds": ["corp-model"]
+        }
+      }]
+    },
+    "modelConfigRules": {
+      "providerModelRules": [{ "providerId": "corp-gateway", "modelId": "corp-model", "config": {} }],
+      "manualProviderModelRules": []
+    },
+    "defaultModelSelection": { "providerId": "corp-gateway", "modelId": "corp-model" }
+  }
+}

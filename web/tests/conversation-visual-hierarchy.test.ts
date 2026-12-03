@@ -184,17 +184,9 @@ describe('conversation visual hierarchy contract', () => {
 
     // Workspace rows hover with the same accent as task rows; group anchors
     // stay a step lighter (see the heading contract above).
-    expect(sidebar).toContain('rounded-lg bg-sidebar py-1 pl-5 pr-1 hover:bg-sidebar-accent');
+    expect(sidebar).toContain('rounded-lg bg-sidebar py-1 pl-5 pr-2 hover:bg-sidebar-accent');
     expect(sidebar).toMatch(/<Plus className="size-3\.5" \/>/u);
     expect(sidebar).not.toContain('<Plus className="size-3" />');
-    // The hover action clusters and the "more" chevron share one right inset
-    // (right-2 = 8px inside the row; 20px from the sidebar edge measured
-    // 2026-11-07 — right-1 left the chevron 8px past the clusters). The title
-    // reserves pr-18 on hover so truncated names never underlap the cluster.
-    expect(sidebar).toContain('absolute right-2 top-1/2');
-    expect(sidebar).not.toContain('absolute right-1 top-1/2');
-    expect(sidebar).toContain('group-hover:pr-18');
-    expect(sidebar).not.toContain('group-hover:pr-17');
     // Run rows nest one level under their task row: the guide border starts at
     // the task text indent and the row stretches to full width so hover and
     // active shading match the parent row instead of floating indented.

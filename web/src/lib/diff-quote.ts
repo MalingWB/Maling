@@ -35,9 +35,9 @@ function chunkLines(a: Text, b: Text, chunk: DiffQuoteChunk): ChunkLines {
   const startB = lineAt(b, chunk.fromB);
   return {
     startA,
-    countA: chunk.toA > chunk.fromA ? lineAt(a, chunk.toA - 1) - startA + 1 : 0,
+    countA: a.length && chunk.toA > chunk.fromA ? lineAt(a, chunk.toA - 1) - startA + 1 : 0,
     startB,
-    countB: chunk.toB > chunk.fromB ? lineAt(b, chunk.toB - 1) - startB + 1 : 0,
+    countB: b.length && chunk.toB > chunk.fromB ? lineAt(b, chunk.toB - 1) - startB + 1 : 0,
   };
 }
 
@@ -112,7 +112,7 @@ export function formatWholeFileDiff(
     const first = group[0]!;
     const last = group.at(-1)!;
     const fromLine = Math.max(1, first.startB - context);
-    const toLine = Math.min(b.lines, last.startB + last.countB - 1 + context);
+    const toLine = Math.min(b.length ? b.lines : 0, last.startB + last.countB - 1 + context);
     return formatHunk(a, b, lines, group, fromLine, toLine);
   }).join('\n');
 }
@@ -135,6 +135,7 @@ export function formatDiffSelection(
   b: Text,
   chunks: readonly DiffQuoteChunk[],
   selection: DiffQuoteSelection,
+  { requireChange = false } = {},
 ): DiffQuoteFragment | null {
   const lines = chunks.map((chunk) => chunkLines(a, b, chunk));
   const deletedBlockLines = selection.deletedBlockLines ?? [];
@@ -143,7 +144,7 @@ export function formatDiffSelection(
     || (chunk.countB === 0
       ? chunk.startB > fromLine && chunk.startB <= toLine
       : chunk.startB <= toLine && chunk.startB + chunk.countB - 1 >= fromLine));
-  if (touched.length === 0 && toLine < fromLine) return null;
+  if (touched.length === 0 && (requireChange || toLine < fromLine)) return null;
   for (const chunk of touched) {
     fromLine = Math.min(fromLine, chunk.startB);
     toLine = Math.max(toLine, chunk.startB + chunk.countB - 1);

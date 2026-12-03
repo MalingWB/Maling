@@ -1,28 +1,19 @@
 /** @vitest-environment jsdom */
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { EditorView } from '@codemirror/view';
-import { BlockType, EditorView as EditorViewClass } from '@codemirror/view';
+import { EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
 import { ReadonlyUnifiedDiff } from '@/components/workspace/files/ReadonlyUnifiedDiff';
 
 let cleanup = async () => {};
 afterEach(async () => {
   await cleanup();
+  window.getSelection()?.removeAllRanges();
   vi.unstubAllGlobals();
 });
 
-/**
- * `a / -old / +new / c`: the removed block renders before line 2 (position 2). The chunk spans from
- * the end of line 1 (1) to the end of `new` (5); line 3 is `c` at 6..7.
- */
-const BEFORE = 'a\nold\nc';
-const AFTER = 'a\nnew\nc';
-const CHUNK = { from: 1, to: 5 };
-const LAST_LINE = { from: 6, to: 7 };
-
-async function mountDiff() {
+async function mountDiff(before: string, after: string) {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   const host = document.createElement('div');
@@ -32,116 +23,115 @@ async function mountDiff() {
     await act(async () => root.unmount());
     host.remove();
   };
-  let view: EditorView | null = null;
+  let view!: EditorView;
   await act(async () => root.render(
     <ReadonlyUnifiedDiff
-      comparison={{ path: 'a.txt', before: { content: BEFORE }, after: { content: AFTER } } as never}
+      comparison={{ path: 'a.txt', before: { content: before }, after: { content: after } } as never}
       ariaLabel="diff"
-      onCreateEditor={(created) => { view = created; }}
+      onCreateEditor={created => { view = created; }}
     />,
   ));
-  return view!;
+  return view;
 }
 
-/** A pointer over document position `pos`, or over the removed block. */
-type Pointer = number | 'removed';
-
-/** jsdom has no layout: y is relative to the editor document, x names its document position. */
-function pointerEvent(type: string, pointer: Pointer, detail: number, documentTop: number) {
-  return new MouseEvent(type, {
-    button: 0,
-    detail,
-    clientX: pointer === 'removed' ? 0 : pointer,
-    clientY: documentTop + (pointer === 'removed' ? 1000 : 0),
-  });
+function textAt(element: Element, offset: number): [Node, number] {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const length = node.textContent!.length;
+    if (offset <= length) return [node, offset];
+    offset -= length;
+  }
+  throw Error('Selection offset outside the rendered line');
 }
 
-function stubLayout(view: EditorView) {
-  view.posAtCoords = vi.fn(({ x }: { x: number }) => x) as never;
-  view.elementAtHeight = vi.fn((height: number) => (height >= 1000
-    ? { type: BlockType.WidgetBefore, from: 2, to: 2 }
-    : { type: BlockType.Text, from: 0, to: 1 })) as never;
-}
-
-/** The selection the editor makes for a press at `press` dragged to `over`; null leaves it to the editor default. */
-function drag(view: EditorView, press: Pointer, over: Pointer = press, detail = 1) {
-  stubLayout(view);
-  const style = view.state.facet(EditorViewClass.mouseSelectionStyle)
-    .map((makeStyle) => makeStyle(view, pointerEvent('mousedown', press, detail, view.documentTop)))
-    .find((candidate) => candidate != null);
-  if (!style) return null;
-  const { anchor, head } = style.get(pointerEvent('mousemove', over, detail, view.documentTop), false, false).main;
-  return { anchor, head };
-}
-
-/** Copy with the editor selection shown in the DOM, as the editor draws it. */
-function copy(view: EditorView) {
+function select(start: Element, from: number, end: Element, to: number) {
   const range = document.createRange();
-  range.selectNodeContents(view.contentDOM);
+  range.setStart(...textAt(start, from));
+  range.setEnd(...textAt(end, to));
   window.getSelection()!.removeAllRanges();
   window.getSelection()!.addRange(range);
+}
+
+function keyboardCopy(view: EditorView) {
   const setData = vi.fn();
   const event = new Event('copy', { bubbles: true, cancelable: true });
-  Object.defineProperty(event, 'clipboardData', { value: { setData, clearData: vi.fn() } });
-  // A read-only editor has no focus, so the event targets the scroller.
+  Object.defineProperty(event, 'clipboardData', { value: { setData } });
   view.scrollDOM.dispatchEvent(event);
   return setData;
 }
 
+async function openMenu(view: EditorView, action: 'copySelection' | 'copySelectedOriginal' = 'copySelection') {
+  await act(async () => view.contentDOM.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })));
+  return Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+    .find(item => item.textContent === `turnFiles.${action}`)!;
+}
+
+async function menuCopy(view: EditorView, action: 'copySelection' | 'copySelectedOriginal') {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: { writeText } } }));
+  const item = await openMenu(view, action);
+  expect(item.hasAttribute('data-disabled')).toBe(false);
+  window.getSelection()?.removeAllRanges();
+  await act(async () => item.click());
+  return writeText;
+}
+
 describe('read-only unified diff selection', () => {
-  it('selects the whole change for a press inside the removed block, whatever the click count', async () => {
-    const view = await mountDiff();
-
-    expect(drag(view, 'removed')).toEqual({ anchor: CHUNK.from, head: CHUNK.to });
-    expect(drag(view, 'removed', 'removed', 2)).toEqual({ anchor: CHUNK.from, head: CHUNK.to });
-    expect(drag(view, 'removed', 'removed', 3)).toEqual({ anchor: CHUNK.from, head: CHUNK.to });
+  it('lets the browser focus the pressed line and start its native character selection', async () => {
+    const view = await mountDiff('old word', 'new word');
+    const editorPress = vi.fn();
+    view.contentDOM.addEventListener('mousedown', editorPress);
+    for (const line of view.contentDOM.querySelectorAll('.cm-line, .cm-deletedLine')) {
+      const press = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+      line.dispatchEvent(press);
+      expect(line.getAttribute('tabindex')).toBe('-1');
+      expect(press.defaultPrevented).toBe(false);
+    }
+    expect(editorPress).not.toHaveBeenCalled();
   });
 
-  it.each([0, 12])('keeps the whole change when a drag leaves the removed block at document offset %s', async (offset) => {
-    const view = await mountDiff();
-    vi.spyOn(view, 'documentTop', 'get').mockReturnValue(offset);
-
-    expect(drag(view, 'removed', LAST_LINE.to)).toEqual({ anchor: CHUNK.from, head: LAST_LINE.to });
-    expect(drag(view, 'removed', 0)).toEqual({ anchor: CHUNK.to, head: 0 });
+  it.each([
+    ['unchanged code', 'old word\nkeep words', 'new word\nkeep words', '.cm-line:last-child', 'eep', 'eep'],
+    ['added code', '', 'added word', '.cm-line', 'dde', '@@ -0,0 +1 @@\n+added word'],
+    ['modified code', 'old word', 'new word', '.cm-line', 'ew ', '@@ -1 +1 @@\n-old word\n+new word'],
+    ['deleted code', 'first removed line', '', '.cm-deletedLine', 'irs', '@@ -1 +0,0 @@\n-first removed line'],
+  ])('preserves both clipboard formats for %s', async (_, before, after, selector, original, preferred) => {
+    const view = await mountDiff(before, after);
+    const line = view.contentDOM.querySelector(selector)!;
+    select(line, 1, line, 4);
+    expect(keyboardCopy(view)).toHaveBeenCalledExactlyOnceWith('text/plain', preferred);
+    expect(await menuCopy(view, 'copySelectedOriginal')).toHaveBeenCalledExactlyOnceWith(original);
+    expect(view.state.facet(EditorState.readOnly)).toBe(true);
+    expect(view.state.facet(EditorView.editable)).toBe(false);
   });
 
-  it('snaps a drag reaching the removed block or the added lines to the whole change', async () => {
-    const view = await mountDiff();
-
-    expect(drag(view, 0, 'removed')).toEqual({ anchor: 0, head: CHUNK.to });
-    expect(drag(view, LAST_LINE.to, 'removed')).toEqual({ anchor: LAST_LINE.to, head: CHUNK.from });
-    expect(drag(view, LAST_LINE.to, 3)).toEqual({ anchor: LAST_LINE.to, head: CHUNK.from });
+  it('copies the deletion hunk through both default actions even when the B document is empty', async () => {
+    const view = await mountDiff('first removed line\nsecond removed line', '');
+    const [first, second] = Array.from(view.contentDOM.querySelectorAll('.cm-deletedLine'));
+    select(first!, 6, second!, 6);
+    const expected = '@@ -1,2 +0,0 @@\n-first removed line\n-second removed line';
+    expect(keyboardCopy(view)).toHaveBeenCalledExactlyOnceWith('text/plain', expected);
+    expect(await menuCopy(view, 'copySelection')).toHaveBeenCalledExactlyOnceWith(expected);
   });
 
-  it('selects unchanged lines freely and leaves their word and line selection to the editor', async () => {
-    const view = await mountDiff();
-
-    expect(drag(view, LAST_LINE.from, LAST_LINE.to)).toEqual({ anchor: LAST_LINE.from, head: LAST_LINE.to });
-    expect(drag(view, 0, 1)).toEqual({ anchor: 0, head: 1 });
-    expect(drag(view, 0, 0, 2)).toBeNull();
+  it('retains visible line breaks when a selection crosses deleted and replacement code', async () => {
+    const view = await mountDiff('old word', 'new word');
+    select(view.contentDOM.querySelector('.cm-deletedLine')!, 4, view.contentDOM.querySelector('.cm-line')!, 3);
+    expect(keyboardCopy(view)).toHaveBeenCalledExactlyOnceWith('text/plain', '@@ -1 +1 @@\n-old word\n+new word');
+    expect(await menuCopy(view, 'copySelectedOriginal')).toHaveBeenCalledExactlyOnceWith('word\nnew');
   });
 
-  it('snaps pointer selections made outside the drag style, such as a double click on an added word', async () => {
-    const view = await mountDiff();
-
-    view.dispatch({ selection: { anchor: 2, head: 5 }, userEvent: 'select.pointer' });
-    expect(view.state.selection.main).toMatchObject({ anchor: CHUNK.from, head: CHUNK.to });
-
-    view.dispatch({ selection: { anchor: 3, head: 4 } });
-    expect(view.state.selection.main).toMatchObject({ anchor: 3, head: 4 });
-  });
-
-  it('copies a selection touching a change as the same diff fragment a quote gets', async () => {
-    const view = await mountDiff();
-    view.dispatch({ selection: { anchor: CHUNK.from, head: LAST_LINE.to } });
-
-    expect(copy(view)).toHaveBeenCalledWith('text/plain', '@@ -2,2 +2,2 @@\n-old\n+new\n c');
-  });
-
-  it('leaves copying unchanged lines to the editor', async () => {
-    const view = await mountDiff();
-    view.dispatch({ selection: { anchor: LAST_LINE.from, head: LAST_LINE.to } });
-
-    expect(copy(view)).not.toHaveBeenCalledWith('text/plain', expect.stringContaining('@@'));
+  it.each(['empty', 'outside'])('disables copy for a selection that is %s', async kind => {
+    const view = await mountDiff('old', 'new');
+    const outside = document.createElement('span');
+    if (kind === 'outside') {
+      outside.textContent = 'outside';
+      document.body.append(outside);
+      select(outside, 0, outside, 2);
+    }
+    expect(keyboardCopy(view)).not.toHaveBeenCalled();
+    expect((await openMenu(view)).hasAttribute('data-disabled')).toBe(true);
+    expect(document.querySelectorAll('[role="menuitem"][data-disabled]')).toHaveLength(2);
+    outside.remove();
   });
 });

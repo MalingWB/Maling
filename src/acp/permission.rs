@@ -11,10 +11,10 @@ use crate::{
         interaction::{
             AcpInteractionSettlement, AcpPromptInteractionIdentity, AcpPromptInteractionKind,
             PendingAcpPromptInteractionState, bind_pending_prompt_interaction_timeline_identity,
-            write_pending_prompt_interaction,
+            commit_prompt_interaction_response, write_pending_prompt_interaction,
         },
         timeline::{
-            TimelineIndexedItem, TimelineItemIdentity, TimelineSettleOutcome,
+            TimelineIndexedItem, TimelineItemIdentity, permission_response_item,
             read_indexed_pending_permission, read_indexed_permission_request_by_request_id,
             read_indexed_timeline_item, settle_permission_item,
         },
@@ -71,35 +71,15 @@ pub fn cancel_pending_permission_requests(
             continue;
         };
         let request_id = &pending.identity.interaction_id;
-        let response_path = permission_response_file(attempt_dir, request_id);
-        if response_path.exists() {
-            continue;
-        }
-        let Some((identity, indexed)) = resolve_permission_identity(
+        if write_permission_response_if_pending(
             attempt_dir,
-            request_id,
-            pending.timeline_identity.as_ref(),
-        )?
-        else {
-            continue;
-        };
-        if indexed.event.status.as_deref() != Some("pending") {
-            continue;
-        }
-        let timeline_path =
-            crate::acp::branches::branch_timeline_path(attempt_dir, &identity.branch_id);
-        if settle_permission_item(
-            &timeline_path,
-            &identity.item_id,
-            Some(indexed.revision),
             request_id,
             None,
             true,
             decided_at.clone(),
-        )? == TimelineSettleOutcome::Applied
-        {
-            write_permission_response(attempt_dir, request_id, None, true, decided_at.clone())?;
-            remove_file_if_exists(&pending_permission_file(attempt_dir, request_id))?;
+        )? {
+            let response_path = permission_response_file(attempt_dir, request_id);
+            with_file_lock(&response_path, || remove_file_if_exists(&path))?;
         }
     }
     Ok(())
@@ -136,6 +116,7 @@ pub fn write_pending_permission_with_identity(
     let path = pending_permission_file(attempt_dir, request_id);
     write_pending_prompt_interaction(
         &path,
+        &permission_response_file(attempt_dir, request_id),
         &PendingAcpPromptInteractionState {
             identity,
             payload: params,
@@ -183,51 +164,54 @@ pub fn write_permission_response_if_pending(
 ) -> Result<bool> {
     let pending_path = pending_permission_file(attempt_dir, request_id);
     let response_path = permission_response_file(attempt_dir, request_id);
-    let pending = with_file_lock(&response_path, || {
-        if !pending_path.exists() || response_path.exists() {
-            return Ok(None);
-        }
-        // The response file is the Runtime hand-off reservation. Persist it
-        // before settling the timeline so concurrent desktop/IM writers have
-        // one first-writer-wins boundary.
-        let pending: PendingPermissionState = read_json(&pending_path)?;
-        write_permission_response(
-            attempt_dir,
-            request_id,
-            option_id.clone(),
-            cancelled,
-            decided_at.clone(),
-        )?;
-        Ok(Some(pending))
-    })?;
-    let Some(pending) = pending else {
+    if !pending_path.exists() || response_path.exists() {
         return Ok(false);
-    };
-    if let Some((identity, indexed)) = resolve_permission_identity(
-        attempt_dir,
-        &pending.identity.interaction_id,
-        pending.timeline_identity.as_ref(),
-    )? {
-        if indexed.event.status.as_deref() == Some("pending") {
-            let timeline_path =
-                crate::acp::branches::branch_timeline_path(attempt_dir, &identity.branch_id);
-            let _ = settle_permission_item(
-                &timeline_path,
-                &identity.item_id,
-                Some(indexed.revision),
-                request_id,
-                option_id,
-                cancelled,
-                decided_at,
-            );
-        }
     }
-    Ok(true)
+    let pending: PendingPermissionState = match read_json(&pending_path) {
+        Ok(pending) => pending,
+        Err(_) if !pending_path.exists() => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let timeline = match &pending.timeline_identity {
+        Some(identity) => {
+            crate::acp::branches::prepare_agent_timeline_storage(attempt_dir)?;
+            Some(identity.clone())
+        }
+        None => resolve_permission_identity(attempt_dir, request_id, None)?
+            .map(|(identity, _)| identity),
+    };
+    let response = PermissionResponseState {
+        request_id: request_id.to_string(),
+        option_id,
+        cancelled,
+        decided_at,
+    };
+    commit_prompt_interaction_response(
+        attempt_dir,
+        &pending_path,
+        &response_path,
+        &pending,
+        timeline.as_ref(),
+        &response,
+        |event, revision| {
+            permission_response_item(
+                event,
+                revision,
+                request_id,
+                response.option_id.clone(),
+                cancelled,
+                &response.decided_at,
+            )
+        },
+    )
 }
 
 pub fn remove_permission_signal_files(attempt_dir: &Utf8Path, request_id: &str) -> Result<()> {
-    remove_file_if_exists(&pending_permission_file(attempt_dir, request_id))?;
-    remove_file_if_exists(&permission_response_file(attempt_dir, request_id))
+    let response_path = permission_response_file(attempt_dir, request_id);
+    with_file_lock(&response_path, || {
+        remove_file_if_exists(&pending_permission_file(attempt_dir, request_id))?;
+        remove_file_if_exists(&response_path)
+    })
 }
 
 pub fn wait_for_permission_response(
@@ -253,9 +237,7 @@ pub fn wait_for_permission_response_until_cancelled(
             });
         }
         if path.exists() {
-            let response = read_json(&path)?;
-            let _ = fs::remove_file(path.as_std_path());
-            return Ok(response);
+            return read_json(&path);
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -789,6 +771,65 @@ mod tests {
     }
 
     #[test]
+    fn response_admission_rejects_corrupt_journal_before_signal() {
+        let (_dir, attempt_dir) =
+            test_attempt_dir(crate::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION);
+        let request_id = "permission-with-damaged-journal";
+        let params = serde_json::json!({"options":[{"optionId":"allow"}]});
+        write_pending_permission(
+            &attempt_dir,
+            request_id,
+            "turn-1",
+            "prompt-1",
+            params.clone(),
+            "1Z".into(),
+        )
+        .unwrap();
+        let event = permission_request_event(1, request_id.to_string(), params);
+        let timeline = attempt_dir.join("acp.timeline.jsonl");
+        write_timeline_items(&timeline, std::slice::from_ref(&event)).unwrap();
+        bind_pending_permission_timeline_identity(
+            &attempt_dir,
+            request_id,
+            TimelineItemIdentity {
+                branch_id: "root".into(),
+                item_id: event.id,
+                revision: 1,
+            },
+        )
+        .unwrap();
+        append_jsonl(&timeline, &serde_json::json!({"unexpected":true})).unwrap();
+        let before = fs::read(&timeline).unwrap();
+
+        let error = write_permission_response_if_pending(
+            &attempt_dir,
+            request_id,
+            Some("allow".into()),
+            false,
+            "2Z".into(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "acp.timeline-record-corrupt");
+        assert!(!permission_response_file(&attempt_dir, request_id).exists());
+        assert!(pending_permission_file(&attempt_dir, request_id).exists());
+        assert_eq!(fs::read(&timeline).unwrap(), before);
+
+        fs::remove_file(&timeline).unwrap();
+        assert!(
+            !write_permission_response_if_pending(
+                &attempt_dir,
+                request_id,
+                Some("allow".into()),
+                false,
+                "3Z".into(),
+            )
+            .unwrap()
+        );
+        assert!(!permission_response_file(&attempt_dir, request_id).exists());
+    }
+
+    #[test]
     fn write_permission_response_if_pending_updates_timeline_status() {
         let (_dir, attempt_dir) =
             test_attempt_dir(crate::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION);
@@ -843,6 +884,9 @@ mod tests {
         let response: PermissionResponseState =
             read_json(&permission_response_file(&attempt_dir, request_id)).unwrap();
         assert_eq!(response.option_id.as_deref(), Some("allow"));
+        let waiter_response = wait_for_permission_response(&attempt_dir, request_id).unwrap();
+        assert_eq!(waiter_response.option_id.as_deref(), Some("allow"));
+        assert!(permission_response_file(&attempt_dir, request_id).exists());
         let items = load_timeline_items(&attempt_dir.join("acp.timeline.jsonl")).unwrap();
         let event = items
             .iter()
@@ -862,6 +906,42 @@ mod tests {
                 .and_then(|value| value.as_str()),
             Some("allow")
         );
+    }
+
+    #[test]
+    fn reused_interaction_id_does_not_inherit_response_signal() {
+        let (_dir, attempt_dir) =
+            test_attempt_dir(crate::runtime::CURRENT_ACP_STORAGE_SCHEMA_VERSION);
+        let id = "1";
+        for turn_id in ["first-turn", "second-turn"] {
+            write_pending_permission(
+                &attempt_dir,
+                id,
+                turn_id,
+                turn_id,
+                serde_json::json!({}),
+                "1Z".into(),
+            )
+            .unwrap();
+            assert!(!permission_response_file(&attempt_dir, id).exists());
+            assert!(
+                write_permission_response_if_pending(
+                    &attempt_dir,
+                    id,
+                    Some(turn_id.into()),
+                    false,
+                    "2Z".into(),
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                wait_for_permission_response(&attempt_dir, id)
+                    .unwrap()
+                    .option_id
+                    .as_deref(),
+                Some(turn_id)
+            );
+        }
     }
 
     #[test]

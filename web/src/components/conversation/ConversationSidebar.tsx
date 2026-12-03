@@ -27,6 +27,8 @@ import { ConversationOriginBadge } from './ConversationOriginBadge';
 
 export const conversationSidebarActivityIconClass = 'animate-pulse';
 
+const workspaceHeaderActionsClass = 'pointer-events-none flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100';
+
 // Manual retry/load-more buttons already render the section's error state, so
 // manual requests swallow rejections instead of surfacing unhandled ones.
 function requestSidebarPage(request: () => unknown) {
@@ -43,6 +45,7 @@ export function conversationSidebarTerminalResultDotClass(
 }
 
 export type ConversationSidebarNavigationKey =
+  | 'browser'
   | 'quick-chat'
   | 'agents'
   | 'contexts'
@@ -56,6 +59,7 @@ export function conversationSidebarNavigationKey(page: ConversationPage): Conver
     case 'conversation-home':
     case 'scheduled-task-create':
       return 'quick-chat';
+    case 'browser':
     case 'agents':
     case 'contexts':
     case 'forge-history':
@@ -73,7 +77,8 @@ export function conversationSidebarNavigationKey(page: ConversationPage): Conver
 }
 
 export function isConversationSidebarMoreNavigationActive(page: ConversationPage): boolean {
-  return page.kind === 'remote-tasks'
+  return page.kind === 'browser'
+    || page.kind === 'remote-tasks'
     || page.kind === 'scheduled-tasks'
     || page.kind === 'scheduled-task-detail';
 }
@@ -143,6 +148,9 @@ export const ConversationSidebar = memo(function ConversationSidebar({
 }: ConversationSidebarProps) {
   const readOnly = useReadOnlyExperience();
   const { t } = useTranslation();
+  const workspaceMemoryAction = readOnly ? undefined : onOpenProjectMemory;
+  const workspaceNewConversationAction = readOnly ? undefined : onNewConversationInWorkspace;
+  const hasWorkspaceActions = Boolean(workspaceMemoryAction || workspaceNewConversationAction || onRemoveWorkspace);
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<ConversationSidebarExpandedTaskKeys>({ pinned: null, workspace: null, recent: null });
   const [activeRunListScope, setActiveRunListScope] = useState<ConversationSidebarRunListScope>('workspace');
@@ -529,6 +537,13 @@ export const ConversationSidebar = memo(function ConversationSidebar({
               data-conversation-sidebar-more-content
               className="flex flex-col gap-0.5 overflow-hidden pt-0.5 data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down"
             >
+              <SidebarButton
+                compact
+                active={activeNavigationKey === 'browser'}
+                icon={<Globe className="size-3.5" />}
+                label={t('workspace.browser.title')}
+                onClick={() => onSelect({ kind: 'browser' })}
+              />
               {showRemoteTaskManagement ? (
                 <SidebarButton
                   compact
@@ -664,17 +679,17 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                     type="button"
                     data-conversation-sidebar-heading="workspaces"
                     aria-expanded={!workspacesCollapsed}
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left hover:text-sidebar-accent-foreground group-hover:pr-18"
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left hover:text-sidebar-accent-foreground"
                     onClick={toggleWorkspacesCollapsed}
                   >
                     <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', workspacesCollapsed && '-rotate-90')} />
-                    <span className="truncate">{t('conversation.sidebar.workspaces')}</span>
+                    <span className="min-w-0 truncate">{t('conversation.sidebar.workspaces')}</span>
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="right">{t('conversation.sidebar.workspaces')}</TooltipContent>
               </Tooltip>
               {!readOnly && onAddWorkspace ? (
-                <span className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                <span className={workspaceHeaderActionsClass}>
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -711,56 +726,75 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                 data-conversation-workspace-group={ws.projectId}
                 className="mb-2"
               >
-                <div data-conversation-workspace-header className="group sticky top-7 z-[1] flex w-full items-center gap-1.5 rounded-lg bg-sidebar py-1 pl-5 pr-1 hover:bg-sidebar-accent">
+                <div data-conversation-workspace-header className="group sticky top-7 z-[1] flex w-full items-center gap-1.5 rounded-lg bg-sidebar py-1 pl-5 pr-2 hover:bg-sidebar-accent">
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <button
                         type="button"
                         data-conversation-workspace-id={ws.projectId}
                         aria-expanded={Boolean(expandedWorkspaces[ws.projectId])}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium leading-5 text-sidebar-foreground/80 hover:text-sidebar-accent-foreground group-hover:pr-18"
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium leading-5 text-sidebar-foreground/80 hover:text-sidebar-accent-foreground"
                         onClick={() => toggleWorkspace(ws.projectId)}
                       >
                         <ChevronDown className={cn('size-3 shrink-0 transition-transform', !expandedWorkspaces[ws.projectId] && '-rotate-90')} />
-                        <span className="truncate">{ws.name}</span>
+                        <span className="min-w-0 truncate">{ws.name}</span>
                       </button>
                     </TooltipTrigger>
                     <TooltipContent side="right" className="max-w-[min(36rem,calc(100vw-2rem))] break-all">
                       {ws.workspacePath}
                     </TooltipContent>
                   </Tooltip>
-                  <span className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                    {!readOnly && onOpenProjectMemory ? (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-<Button variant="ghost" size="icon" className="size-5 shrink-0" aria-label={t('memory.title')} onClick={(event) => { event.stopPropagation(); onOpenProjectMemory({ projectId: ws.projectId, name: ws.name }); }}>
-                            <BookOpen className="size-3" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>{t('memory.title')}</TooltipContent>
-                      </Tooltip>
-                    ) : null}
-                    {!readOnly && onNewConversationInWorkspace ? (
-                      <Button variant="ghost" size="icon" className="size-5 active:scale-90 transition-transform" onClick={(e) => { e.stopPropagation(); onNewConversationInWorkspace(ws.projectId); }}>
-                        <Plus className="size-3.5" />
-                      </Button>
-                    ) : null}
-                    {onRemoveWorkspace ? (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="size-5 text-muted-foreground transition-transform hover:text-destructive active:scale-90"
-                        aria-label={t('conversation.sidebar.removeWorkspaceNamed', { name: ws.name })}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setWorkspaceRemovalPending(false);
-                          setWorkspaceToRemove(ws);
-                        }}
-                      >
-                        <Trash2 className="size-3" />
-                      </Button>
-                    ) : null}
-                  </span>
+                  {hasWorkspaceActions ? (
+                    <span className={workspaceHeaderActionsClass}>
+                      {workspaceMemoryAction ? (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="size-5 shrink-0"
+                              aria-label={t('memory.title')}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                workspaceMemoryAction({ projectId: ws.projectId, name: ws.name });
+                              }}
+                            >
+                              <BookOpen className="size-3" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>{t('memory.title')}</TooltipContent>
+                        </Tooltip>
+                      ) : null}
+                      {workspaceNewConversationAction ? (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-5 active:scale-90 transition-transform"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            workspaceNewConversationAction(ws.projectId);
+                          }}
+                        >
+                          <Plus className="size-3.5" />
+                        </Button>
+                      ) : null}
+                      {onRemoveWorkspace ? (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-5 text-muted-foreground transition-transform hover:text-destructive active:scale-90"
+                          aria-label={t('conversation.sidebar.removeWorkspaceNamed', { name: ws.name })}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setWorkspaceRemovalPending(false);
+                            setWorkspaceToRemove(ws);
+                          }}
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      ) : null}
+                    </span>
+                  ) : null}
                 </div>
                 {expandedWorkspaces[ws.projectId] ? (
                   <div className="space-y-0.5">

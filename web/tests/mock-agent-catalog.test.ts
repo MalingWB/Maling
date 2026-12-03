@@ -22,5 +22,13 @@ describe('mock Agent registry', () => {
         installedCli: null,
         npxFallback: null,
       });
+    expect(catalog.find((entry) => entry.agentType === 'zcode-acp')?.connectionRequirements)
+      .toEqual({
+        pathCommand: 'zcode-acp-server',
+        pathArgs: [],
+        installedCli: 'zcode-acp-server',
+        npxFallback: { command: 'npx', args: ['-y', '--ignore-scripts', 'zcode-acp-server@0.84.1'] },
+        npxRequiresPreparedPackage: true,
+      });
   });
 });

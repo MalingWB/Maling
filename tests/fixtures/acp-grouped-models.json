@@ -1,0 +1,16 @@
+{
+  "id": "model-picker",
+  "category": "model",
+  "type": "select",
+  "name": "Model",
+  "currentValue": "[\"official\",\"shared\"]",
+  "options": [
+    {"group": "official", "name": "Official", "options": [
+      {"value": "[\"official\",\"shared\"]", "name": "Shared"}
+    ]},
+    {"group": "empty", "name": "Empty provider", "options": []},
+    {"group": "proxy", "name": "Company proxy", "options": [
+      {"value": "[\"proxy\",\"shared\"]", "name": "Shared", "description": "Proxy route"}
+    ]}
+  ]
+}

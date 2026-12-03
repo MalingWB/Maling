@@ -583,6 +583,13 @@
     "currentWorkspaceLocked": "El espacio de trabajo actual está en uso"
   },
   "workspace": {
+    "windows": {
+      "open": "Abrir en una ventana independiente",
+      "focus": "Ir a la ventana independiente",
+      "return": "Volver a la ventana principal",
+      "busy": "Moviendo la vista…",
+      "failed": "No se pudo mover la vista. Vuelve a intentarlo."
+    },
     "rightWorkspace": "Área de trabajo derecha",
     "openWorkspace": "Expandir área de trabajo derecha",
     "closeWorkspace": "Contraer área de trabajo derecha",
@@ -732,6 +739,7 @@
           "trash-failed": "No se pudo mover a la papelera. Inténtalo de nuevo.",
           "restore-unavailable": "No se puede deshacer: el elemento ya no está en la papelera.",
           "unsaved-changes": "No se pudieron guardar los cambios pendientes, así que se canceló el cambio de nombre.",
+          "open-in-detached-window": "Devuelve a la ventana principal o cierra la ventana separada con el archivo afectado y vuelve a intentarlo.",
           "system-open-failed": "La aplicación del sistema no pudo abrir este archivo.",
           "workspace-unavailable": "El worktree de la sesión no está disponible. Puede que se haya recuperado o eliminado.",
           "workspace-outside-project": "Esta carpeta no es un worktree de Git del proyecto actual."
@@ -777,6 +785,11 @@
     }
   },
   "errors": {
+    "dsh": {
+      "provider-conflict": "Las configuraciones de {{provider}} en el escritorio y en la Web no coinciden. Unifícalas en DSH y vuelve a ejecutar el diagnóstico para usar este proveedor.",
+      "provider-invalid": "Se omitió {{provider}} porque su configuración en {{profile}} no es válida.",
+      "profile-unreadable": "No se pudo leer la configuración de modelos de DSH para {{profile}}."
+    },
     "provider": {
       "auth-required": "Este Agent requiere autenticación para continuar.",
       "auth-required-missing-env": "Este Agent requiere autenticación. Configura primero estas variables de entorno: {{env}}.",
@@ -823,6 +836,9 @@
     "SCHEDULED_COORDINATOR_UNAVAILABLE": "El servicio de tareas programadas no está disponible. Vuelva a intentarlo.",
     "SCHEDULED_NOT_FOUND": "La ejecución programada que se iba a reanudar ya no existe. Actualice e inténtelo de nuevo.",
     "SCHEDULED_STORAGE_FAILED": "No se pudo actualizar el estado de la ejecución programada. Vuelva a intentarlo.",
+    "source-control": {
+      "commit-draft-conflict": "El borrador del commit se editó en ambas ventanas. Se conservaron las dos versiones. Iguala el título y el cuerpo en ambas ventanas y vuelve a intentarlo."
+    },
     "git": {
       "version-unsupported": "Git {{installedVersion}} es demasiado antiguo. Se requiere Git {{minimumVersion}} o posterior.",
       "version-unavailable": "No se pudo identificar la versión instalada de Git. Repare o reinstale Git e inténtelo de nuevo.",
@@ -2051,6 +2067,11 @@
     "noAttachments": "Sin adjuntos"
   },
   "turnFiles": {
+    "viewChanges": "Ver cambios",
+    "openCurrentFile": "Abrir archivo actual",
+    "copySelection": "Copiar selección",
+    "copySelectedOriginal": "Copiar el texto seleccionado tal cual",
+    "copySelectionFailed": "No se pudo copiar la selección.",
     "title": "Cambios registrados · {{count}} archivos",
     "incompleteTitle": "Registro de cambios incompleto",
     "recordedOnly": "Solo cambios registrados por las herramientas. En archivos editados varias veces, las líneas suman cada edición; no es el Git diff final.",
@@ -2381,6 +2402,7 @@
     "fetchingModelConfig": "Obteniendo…",
     "retryModelConfig": "Reintentar",
     "composerHistoryError": "No se pudo cargar el historial de entrada. Borra la entrada para reintentar.",
+    "damagedHistory": "Esta sesión es de solo lectura porque el historial está dañado. El primer registro ilegible comienza en el byte {{offset}} ({{count}} en total).",
     "restored": "Restaurado",
     "sessionSuperseded": "Esta sesión fue continuada por <attempt>{{target}}</attempt>. Continúa en ese attempt.",
     "noSessionId": "Sin session id",
