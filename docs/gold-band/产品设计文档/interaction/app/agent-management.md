@@ -83,6 +83,8 @@ Agent Cards
 - 新增 Agent 下拉使用 cmdk 的 active 项仅支持键盘确认，不表达业务选中态；下拉刚展开时所有可选项都不显示状态，只有鼠标悬停在具体项上时才显示 hover 背景，避免把“自定义 Agent”误看成默认选中
 - Catalog 条目必须携带结构化 `sourceKind: official-registry | local-supplement`、`integrationOrigin: official | community-adapter` 和完成真实验收的 `validatedVersion`。来源标签通过七语言 key 展示；不得只在英文 description 中标注社区风险
 - 官方条目的 `validatedVersions` 映射必须逐项完整；本地补充条目只使用自身 provenance，policy 不得重复声明。`validatedVersion` 必须为非空、精确 SemVer，缺失、无效或与本地条目版本不一致时，在下载图标和发布前终止生成
+- 官方 Cursor 的候选 `version` 是上游发布日期（`YYYY.MM.DD`，必须是真实日期），原样记录，包括月、日的前导零；它不参与 `cursor-agent acp` 启动命令。其他现有条目的候选版本仍须是精确 SemVer。刷新候选版本不等于重新验收，不得改写 `validatedVersion` 或放宽 npm 包的固定版本要求。
+- 同一 worktree 先完成目录刷新，再编译和封包；构建期间不得并发刷新 Catalog。Cargo 用桌面端实际使用的 Rust 解析器校验该目录，不兼容时终止构建。异步打多个包应使用独立 worktree；发布门禁按原生平台 runner 验证。
 - Catalog 对当前平台的限制使用 `{ os: windows | macos | linux, arch: x86_64 | aarch64 }`，由后端统一过滤并在创建接口再次校验。Web 不拼接 `win32-arm64` 等平台字符串；不支持时返回 `agent.unsupported-platform`。既有实例不因新限制被删除或隐藏
 - 构建与发版脚本合并官方 Registry 与受控 local supplement。第一阶段必须完整生成 13 项，第二阶段准入后完整生成 14 项；ID 冲突、缺项、无效 provenance／平台或固定版本校验失败均终止。在线刷新逐项下载图标，下载在有界重试后仍失败时，使用 `web/public/agent-icons/<iconKey>.svg` 中该 Agent 的本地图标，并记录 Agent ID、本地路径和原始下载原因；本地图标必须通过同一 SVG 校验，不使用其他 Agent 或通用图标替代。只有下载和本地图标均不可用时才因该图标中止整批生成；下载成功但内容不合法时仍拒绝发布
 - snapshot、Catalog 和图标先在 staging 中完整生成并校验，全部成功后通过有界 recovery journal 与逐文件原子替换发布；提交前普通失败整批回滚，正式产物必须与执行前逐字节一致。进程中断后，只有全部目标存在状态与摘要均符合新版才确认整批新版，否则整批恢复旧版，包括删除本次新建文件、恢复本次删除文件；恢复所需 journal 或备份无效时停止并保留恢复证据，不能接受新旧混合结果。离线维护使用已提交 snapshot、local supplement 与图标，不访问网络

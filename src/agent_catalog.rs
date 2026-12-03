@@ -143,17 +143,35 @@ fn parse_agent_catalog(json: &str) -> Result<AgentCatalog> {
     Ok(catalog)
 }
 
+fn is_exact_calendar_date(version: &str) -> bool {
+    version.len() == 10
+        && !version.starts_with("0000")
+        && version.bytes().enumerate().all(|(i, byte)| match i {
+            4 | 7 => byte == b'.',
+            _ => byte.is_ascii_digit(),
+        })
+        && chrono::NaiveDate::parse_from_str(version, "%Y.%m.%d").is_ok()
+}
+
 fn validate_entry(entry: &AgentCatalogEntry) -> Result<()> {
-    ensure!(!entry.version.is_empty(), "Agent catalog version is empty");
+    let valid_candidate = if entry.id == "cursor"
+        && entry.provenance.source_kind == AgentCatalogSourceKind::OfficialRegistry
+    {
+        is_exact_calendar_date(&entry.version)
+    } else {
+        semver::Version::parse(&entry.version).is_ok()
+    };
     ensure!(
-        semver::Version::parse(&entry.version).is_ok(),
-        "Agent `{}` has an invalid version",
-        entry.id
+        valid_candidate,
+        "Agent `{}` has an invalid version: {:?}",
+        entry.id,
+        entry.version
     );
     ensure!(
         semver::Version::parse(&entry.provenance.validated_version).is_ok(),
-        "Agent `{}` has an invalid validated version",
-        entry.id
+        "Agent `{}` has an invalid validated version: validatedVersion={:?}",
+        entry.id,
+        entry.provenance.validated_version
     );
     ensure!(
         !entry.icon_key.is_empty()
@@ -296,6 +314,52 @@ mod tests {
                 && !entry.provenance.validated_version.is_empty()
                 && (entry.excluded_platforms.is_empty() || entry.id == "qoder")
         }));
+    }
+
+    #[test]
+    fn official_cursor_candidate_version_contract() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/cursor-candidate-versions.json"
+        ))
+        .unwrap();
+        let mut catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../resources/agent-catalog.json")).unwrap();
+        let cursor = catalog["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "cursor")
+            .unwrap()
+            .clone();
+        catalog["agents"] = serde_json::json!([cursor]);
+        for (group, accepted) in [("valid", true), ("invalid", false)] {
+            for version in cases[group].as_array().unwrap() {
+                catalog["agents"][0]["version"] = version.clone();
+                let result = parse_agent_catalog(&catalog.to_string());
+                assert_eq!(result.is_ok(), accepted, "{version}: {result:?}");
+            }
+        }
+
+        let date = "2026.12.02";
+        for (id, source, validated, field) in [
+            ("goose", "official-registry", "1.2.3", "version"),
+            ("gemini", "official-registry", "1.2.3", "version"),
+            ("cursor", "local-supplement", "1.2.3", "version"),
+            ("cursor", "official-registry", date, "validatedVersion"),
+        ] {
+            let entry = &mut catalog["agents"][0];
+            entry["id"] = id.into();
+            entry["version"] = date.into();
+            entry["provenance"]["sourceKind"] = source.into();
+            entry["provenance"]["validatedVersion"] = validated.into();
+            let err = parse_agent_catalog(&catalog.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(id) && err.contains(field) && err.contains(&format!("{date:?}")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

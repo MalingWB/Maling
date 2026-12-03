@@ -57,6 +57,8 @@ CatalogProvenance
 - `validatedVersion` 表示 Gold Band 完整执行本文真实验收的版本，不表示自动锁定用户本机版本。
 - 官方 Registry 条目的 `validatedVersion` 来自 `configs/agent-catalog-policy.json` 的显式 `validatedVersions` 映射；Registry 升级只改变候选 `version`，不得自动改写验收证据。本地补充条目在自身 provenance 中声明同一字段。
 - `validatedVersions` 必须覆盖全部正式官方条目；本地补充 ID 不得重复放入 policy。生成器复用现有 `semver` 库按 Rust 加载契约校验非空精确版本，拒绝 `latest`、范围、`v` 前缀和空白包裹；预发布与 build metadata 合法时原样保留。构建结果与 staging 发布边界均校验完整 provenance；缺失验收证据在下载和发布前失败。
+- 候选版本兼容性回归：用官方 Cursor `2026.12.02` 贯穿 Registry 生成、staging 校验和桌面目录解析，断言原值与 `cursor-agent acp` 命令不变，`validatedVersion` 不随之升级；无效日期、其他 Agent 的非 SemVer、非法 npm 固定版本及无效验收证据仍应被拒绝。
+- 发布验收：Rust 构建阶段以与桌面启动相同的解析器校验最终内置目录，失败时阻止封包。Windows WB 冒烟使用独立临时配置启动新发布程序，以主窗口可见为成功，而不是只看安装器生成或进程创建。
 - 没有完整真实验收的版本不能写入 `validatedVersion`，也不能进入发布 Catalog。ZCode 在第二阶段准入前不生成正式 Catalog 条目。
 - UI 只消费结构化 `integrationOrigin`，通过七语言 key 展示简短来源标签或帮助说明；上游 `description` 不承担信任边界或对客本地化。
 
