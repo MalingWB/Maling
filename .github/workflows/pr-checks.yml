@@ -62,6 +62,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Test Agent catalog generator
+        run: npm run test:agent-catalog
+
       - name: Check read-only Demo types
         run: npm run demo:typecheck
 
@@ -96,6 +99,9 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Test final embedded Agent catalog build gate
+        run: node --test scripts/agent-catalog-build-gate.test.mjs
 
       - name: Check disallowed methods
         run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::disallowed_methods
