@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { canOpenRunModeManagement, CONVERSATION_RUN_MODE_ORDER, directConfigForAgent, directConfigForDraft, includeOptionalEntryForSubmit, normalizeConversationAutoConfigForSubmit, normalizeConversationDirectConfigForSubmit, optionalRunModeText, setOptionalEntryPreference, shouldShowOptionalEntryToggle } from '@/lib/conversation-run-mode-config';
+import { canOpenRunModeManagement, CONVERSATION_RUN_MODE_ORDER, directConfigForAgent, includeOptionalEntryForSubmit, normalizeConversationAutoConfigForSubmit, normalizeConversationDirectConfigForSubmit, optionalRunModeText, resolveDirectDraftConfig, setOptionalEntryPreference, shouldShowOptionalEntryToggle } from '@/lib/conversation-run-mode-config';
 import { groupSelectableAgentOptions, normalizeConfigOptionOverrides, selectableAgentOptions, type SelectableAgentOption, validateAutoConfig, validateDirectConfig, validateWorkflowTemplateForConversationStartWithFreshProfiles, workflowRepairTargetForTemplate } from '@/lib/run-mode-validation';
 import { useAttachmentPicker, useWindowDragGuard } from '@/lib/attachment-service';
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
@@ -723,11 +723,11 @@ export function ConversationComposer({
     [agentOptions],
   );
   const selectedAgentObj = agents.find((a) => a.agentType === selectedAgent);
-  const directConfig = directConfigForDraft(
+  const { config: directConfig, modelFallback } = resolveDirectDraftConfig(
     runMode,
     composerDraft.draft.directSelectionsByProject?.get(projectId),
-    runModeRead || forgeDraft ? undefined : agents[0]?.agentType,
-    !forgeDraft,
+    forgeDraft ? 'forge' : 'conversation',
+    runModeRead ? undefined : agents[0]?.agentType,
   );
   const selectedDirectAgent = directConfig?.agentType ?? '';
   const selectedDirectModel = directConfig?.modelId ?? '';
@@ -754,6 +754,7 @@ export function ConversationComposer({
         <span>
           <TabsTrigger
             value={agent.agentType}
+            aria-label={agent.displayName}
             disabled={!selectable || Boolean(runModeRead)}
             className={CONVERSATION_HOME_COMPOSER_LAYOUT.agentOptionClassName}
           >
@@ -808,7 +809,7 @@ export function ConversationComposer({
     ),
     [content, slashCommands.catalogItems, slashCommands.selectedIdentity],
   );
-  const canSubmit = canSubmitBase && !(isDirect && (directIssue || !agentRegistry)) && hasUserPromptPayload(
+  const canSubmit = canSubmitBase && !(isDirect && (!agentRegistry || !selectedDirectAgent || directIssue)) && hasUserPromptPayload(
     slashSendableText(content, committedSlashCommand),
     attachments.length,
     committedRoleSnapshot(committedSlashCommand),
@@ -1275,11 +1276,12 @@ export function ConversationComposer({
               data-slot="conversation-composer-trailing-actions"
               className={isDirect ? CONVERSATION_HOME_COMPOSER_LAYOUT.configuredTrailingActionsClassName : CONVERSATION_HOME_COMPOSER_LAYOUT.simpleTrailingActionsClassName}
             >
-              {isDirect && !runModeRead && agentRegistry ? (
+              {isDirect && !runModeRead && selectedDirectAgentObj ? (
                 <>
                   <AcpModelThoughtSelects
                     models={directModels}
                     modelValue={selectedDirectModel}
+                    unspecifiedModelLabel={modelFallback === 'provider-default' ? t('conversation.home.providerDefaultModel') : undefined}
                     agentType={selectedDirectAgentObj?.agentType}
                     configOptions={selectedDirectAgentObj?.configOptions}
                     modelBoundCatalogs={selectedDirectAgentObj?.modelBoundCatalogs}

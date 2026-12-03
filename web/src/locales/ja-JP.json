@@ -3280,6 +3280,7 @@
       "selectAgent": "Agent を選択",
       "selectModel": "モデルを選択",
       "unspecifiedModel": "指定しない",
+      "providerDefaultModel": "プロバイダーの既定",
       "unspecifiedPermissionMode": "指定しない",
       "selectWorkflowTemplate": "ワークフローテンプレートの選択",
       "noAgent": "先に Agent 管理で Agent を追加してください。",

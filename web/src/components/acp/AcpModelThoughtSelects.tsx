@@ -115,6 +115,8 @@ type Props = {
   models: Array<AcpModeVm & { available?: boolean }>;
   modelValue?: string | null;
   modelValueLabel?: string | null;
+  /** Label for a caller-defined default when there is no explicit model override. */
+  unspecifiedModelLabel?: string;
   configOptions?: AcpSelectConfigOptionVm[] | null;
   modelBoundCatalogs?: Record<string, AcpSelectConfigOptionVm[]> | null;
   configOptionValues?: Record<string, string> | null;
@@ -160,6 +162,7 @@ function AcpModelThoughtSelectsControl({
   models,
   modelValue,
   modelValueLabel,
+  unspecifiedModelLabel,
   configOptions,
   modelBoundCatalogs,
   configOptionValues,
@@ -203,6 +206,9 @@ function AcpModelThoughtSelectsControl({
   });
   const thoughtLevelCount = sections.filter((section) => section.category === ACP_THOUGHT_LEVEL_CATEGORY).length;
   const selectionMode = sections.some((section) => section.options.length > 0) ? 'composite' : 'single';
+  const modelLabel = t('acp.currentModel');
+  const unspecifiedLabel = unspecifiedModelLabel ?? t('conversation.home.unspecifiedModel');
+  const canSelectModel = models.length > 0 || Boolean(unspecifiedModelLabel && modelValue && showUnspecifiedModel);
   const {
     valueRef,
     tooltipOpen,
@@ -228,13 +234,21 @@ function AcpModelThoughtSelectsControl({
   };
 
   if (selectionMode === 'single') {
-    return models.length > 0 ? (
+    if (!canSelectModel) {
+      return unspecifiedModelLabel && !modelValue ? (
+        <div className="flex min-w-0 items-center gap-2 px-2.5 text-xs text-foreground">
+          <span className={ACP_COMPOSER_CONFIG_TRIGGER_LABEL_CLASS}>{modelLabel}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]" data-acp-config-value="true">{unspecifiedModelLabel}</span>
+        </div>
+      ) : null;
+    }
+    return (
       <AcpSingleConfigMenu
-        label={t('acp.currentModel')}
+        label={modelLabel}
         value={modelValue}
         valueLabel={modelValueLabel}
         options={models}
-        unspecifiedLabel={t('conversation.home.unspecifiedModel')}
+        unspecifiedLabel={unspecifiedLabel}
         onValueChange={onModelChange}
         showUnspecified={showUnspecifiedModel}
         compact={compact}
@@ -246,10 +260,9 @@ function AcpModelThoughtSelectsControl({
         onOpenChange={setMenuOpen}
         footer={menuFooter}
       />
-    ) : null;
+    );
   }
 
-  const unspecifiedLabel = t('conversation.home.unspecifiedModel');
   const compositeLabel = formatAcpCompositeSelectionParts(
     [
       selectedModel?.name ?? modelValueLabel,
@@ -278,7 +291,7 @@ function AcpModelThoughtSelectsControl({
             onFocus={handleTooltipFocus}
             onBlur={hideTooltip}
           >
-            <span className={ACP_COMPOSER_CONFIG_TRIGGER_LABEL_CLASS}>{t('acp.currentModel')}</span>
+            <span className={ACP_COMPOSER_CONFIG_TRIGGER_LABEL_CLASS}>{modelLabel}</span>
             <span
               ref={valueRef}
               className={ACP_COMPOSER_CONFIG_TRIGGER_VALUE_CLASS}
@@ -303,24 +316,26 @@ function AcpModelThoughtSelectsControl({
         align={align}
         className="w-[min(19rem,calc(100vw-2rem))]"
       >
-        <CompositeConfigSection
-          id="model"
-          label={t('acp.currentModel')}
-          labelClassName="w-20"
-          valueLabel={selectedModel?.name ?? modelValueLabel ?? ''}
-          value={modelValue || UNSPECIFIED_ACP_CONFIG_VALUE}
-          onValueChange={(value) => onModelChange(value === UNSPECIFIED_ACP_CONFIG_VALUE ? null : value)}
-          unspecifiedLabel={showUnspecifiedModel ? unspecifiedLabel : null}
-          items={models.map((model) => ({
-            value: model.id,
-            name: model.name,
-            description: model.description,
-            available: model.available,
-          }))}
-          openSection={openSection}
-          onOpenChange={changeOpenSection}
-          onItemSelect={handleConfigOptionSelect}
-        />
+        {canSelectModel || !unspecifiedModelLabel ? (
+          <CompositeConfigSection
+            id="model"
+            label={modelLabel}
+            labelClassName="w-20"
+            valueLabel={selectedModel?.name ?? modelValueLabel ?? unspecifiedModelLabel ?? ''}
+            value={modelValue || UNSPECIFIED_ACP_CONFIG_VALUE}
+            onValueChange={(value) => onModelChange(value === UNSPECIFIED_ACP_CONFIG_VALUE ? null : value)}
+            unspecifiedLabel={showUnspecifiedModel ? unspecifiedLabel : null}
+            items={models.map((model) => ({
+              value: model.id,
+              name: model.name,
+              description: model.description,
+              available: model.available,
+            }))}
+            openSection={openSection}
+            onOpenChange={changeOpenSection}
+            onItemSelect={handleConfigOptionSelect}
+          />
+        ) : null}
 
         {sections.map((section) => {
           const selected = section.options.find((option) => option.value === section.value);

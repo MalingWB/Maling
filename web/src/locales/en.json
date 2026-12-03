@@ -3280,6 +3280,7 @@
       "selectAgent": "Select Agent",
       "selectModel": "Select model",
       "unspecifiedModel": "Unspecified",
+      "providerDefaultModel": "Provider default",
       "unspecifiedPermissionMode": "Unspecified",
       "selectWorkflowTemplate": "Select workflow template",
       "noAgent": "Add an agent in Agent Management first",

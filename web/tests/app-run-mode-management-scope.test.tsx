@@ -212,6 +212,43 @@ it('uses the onboarding model for each new Direct conversation in a configured w
   expect(create).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'atlas', runMode: 'direct', directConfig: expect.objectContaining(defaultConfig) }));
 });
 
+it.each(['selectable', 'read-only'] as const)('shows and sends the onboarding provider default (%s)', async (control) => {
+  const agentType = 'claude-acp';
+  if (control === 'read-only') {
+    const registry = await browserApi.getAgentRegistry();
+    vi.spyOn(browserApi, 'getAgentRegistry').mockResolvedValue({
+      ...registry,
+      agents: registry.agents.map(agent => agent.agentType === agentType
+        ? { ...agent, supportedModels: [], configOptions: [] }
+        : agent),
+    });
+  }
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  await mount('/chat', workspaces, { ...initialModes, atlas: {
+    mode: 'direct',
+    directConfig: { agentType, modelId: 'glm-5.2-hs', permissionMode: 'ask' },
+    directDraftDefault: { agentType, modelId: null },
+  } });
+
+  const label = '供应商默认';
+  const model = element(`${composer} [data-acp-config-value]`);
+  expect(model.textContent).toBe(label);
+  if (control === 'selectable') {
+    await openDropdown(model.closest('button')!);
+    await click(element('[data-slot="dropdown-menu-sub-trigger"]'));
+    expect(element('[role="menuitemradio"][aria-checked="true"]').textContent).toBe(label);
+  } else {
+    expect(model.closest('button')).toBeNull();
+  }
+
+  await typeDraft('Use the provider default');
+  await click(labelledButton(i18n.t('acp.send'), element(composer)));
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    projectId: 'atlas', runMode: 'direct', directConfig: expect.objectContaining({ agentType, permissionMode: 'ask' }),
+  }));
+  expect(create.mock.calls[0][0].directConfig?.modelId).toBeUndefined();
+});
+
 it('sends the model picked for the draft and restores the onboarding model for a new draft', async () => {
   const defaultConfig = { agentType: 'claude-acp', modelId: 'glm-5.2-hs' };
   const override = { agentType: defaultConfig.agentType, modelId: 'default' };

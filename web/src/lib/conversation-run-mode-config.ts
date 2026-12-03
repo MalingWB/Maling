@@ -190,20 +190,30 @@ export function mergeConversationRunMode(
   };
 }
 
-export function directConfigForDraft(
+export function resolveDirectDraftConfig(
   mode: ConversationRunModeVm,
   override: ConversationDirectConfigVm | undefined,
-  firstAgent: string | undefined,
-  useOnboardingDefault: boolean,
-): ConversationDirectConfigVm | undefined {
-  if (override) return override;
-  const profile = useOnboardingDefault || !mode.directConfig ? mode.directDraftDefault : undefined;
-  if (profile) {
-    const preference = directConfigForAgent(mode, profile.agentType);
-    return { ...profile, permissionMode: preference.permissionMode, autoAccept: preference.autoAccept };
+  draftKind: 'conversation' | 'forge',
+  firstSelectableAgent: string | undefined,
+): { config: ConversationDirectConfigVm | undefined; modelFallback: 'provider-default' | 'unspecified' } {
+  const usesDefaults = draftKind === 'conversation';
+  const profile = usesDefaults ? mode.directDraftDefault : undefined;
+  let config = override;
+  if (!config) {
+    const agentType = profile?.agentType || mode.directConfig?.agentType
+      || (usesDefaults ? firstSelectableAgent : undefined);
+    if (agentType) {
+      const preference = directConfigForAgent(mode, agentType);
+      config = profile ? { ...profile, permissionMode: preference.permissionMode, autoAccept: preference.autoAccept } : preference;
+    }
   }
-  const agentType = mode.directConfig?.agentType || firstAgent;
-  return agentType ? directConfigForAgent(mode, agentType) : undefined;
+
+  return {
+    config,
+    modelFallback: profile && !profile.modelId && profile.agentType === config?.agentType
+      ? 'provider-default'
+      : 'unspecified',
+  };
 }
 
 export function mergeProjectRunModeDefault(

@@ -3280,6 +3280,7 @@
       "selectAgent": "Agent 선택",
       "selectModel": "모델 선택",
       "unspecifiedModel": "지정 안 함",
+      "providerDefaultModel": "공급자 기본값",
       "unspecifiedPermissionMode": "지정 안 함",
       "selectWorkflowTemplate": "워크플로 템플릿 선택",
       "noAgent": "먼저 Agent 관리에서 Agent를 추가해 주세요",

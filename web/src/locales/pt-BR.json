@@ -3280,6 +3280,7 @@
       "selectAgent": "Selecionar Agent",
       "selectModel": "Selecionar modelo",
       "unspecifiedModel": "Não especificado",
+      "providerDefaultModel": "Padrão do provedor",
       "unspecifiedPermissionMode": "Não especificado",
       "selectWorkflowTemplate": "Selecionar template de fluxo de trabalho",
       "noAgent": "Adicione um Agent em Gerenciamento de Agent primeiro",

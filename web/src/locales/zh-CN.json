@@ -3280,6 +3280,7 @@
       "selectAgent": "选择 Agent",
       "selectModel": "选择模型",
       "unspecifiedModel": "不指定",
+      "providerDefaultModel": "供应商默认",
       "unspecifiedPermissionMode": "不指定",
       "selectWorkflowTemplate": "选择工作流模板",
       "noAgent": "请先在 Agent 管理中添加 Agent",

@@ -277,7 +277,7 @@
 - 快速会话模式固定按 `Direct / 工作流 / AUTO` 排列；三种模式各自保留配置，切换模式不清空正文和附件。各界面语言都保留英文 `Direct` 和 `AUTO`；`工作流` 按当前语言翻译，英文界面仍显示 `Workflow`。
 - Direct 配置区使用 Agent icon 列表。当前 Agent 展示 icon + 名称，其他 Agent 只展示 icon；可用 Agent 与不可用 Agent 分别保持其注册表内的既有顺序并连续排列，两组同时存在时使用一条低对比竖线分隔。不可用 Agent 保留诊断提示但不能选中。
 - Direct 没有任何可选 Agent 时，空状态在提示文案旁展示紧凑的“+”按钮；按钮使用现有会话导航进入 Agent 管理页，用户添加完成后可返回继续当前快速会话草稿。
-- Direct 的模型和权限模式位于 composer 右下角、发送按钮之前，不复用 AUTO 的大配置面板；两者的空选项统一显示为“不指定”，发起会话前允许在具体值与“不指定”之间切换。权限下拉同时叠加 Auto Accept 复选框，默认关闭，可与原生 mode 同时选中。
+- 在可用的 Agent 已选定后，Direct 的模型和权限模式位于 composer 右下角、发送按钮之前。发起会话前可在具体值与空选项之间切换。空选项通常显示“不指定”。普通 Direct 草稿采用引导设置的供应商默认模型时，模型控件显示“供应商默认”。Agent 仅提供默认模型且没有其他模型相关配置时，显示只读模型值。权限下拉同时提供 Auto Accept 复选框，默认关闭，可与原生 mode 同时选中。
 - composer 主体宽度随右侧内容区增长，但保留桌面端可读上限和响应式左右 gutter；底部附件/工作空间组与 Direct 模型/权限/发送组按组参与换行，选择器允许在合理最小宽度内弹性收缩。窗口变窄、侧边栏展开、系统字体或显示缩放增大时，后组应完整下移到下一行，禁止与工作空间控件重叠或溢出输入框。
 - Direct 不在运行模式管理页出现，也不展示指向该页的“去配置 / 修复”按钮；Agent、模型、权限、Auto Accept 和对应校验均在快速会话 composer 内闭环。
 - Direct 的模型、权限和 Auto Accept 记忆范围是 `workspace + agentType`；切换 Agent 时恢复该 Agent 在当前 workspace 上一次使用的模型、权限和 Auto Accept。`thought_level` / `model_config` 的已选值按 `(agent, modelId)` 记在 `modelBoundOverrides[modelId]`：离开模型时覆盖写入当时状态；第一次访问某模型从当前已选值种子；该模型已有空槽则还原为空，不得拿别的模型回填。Grok Extra High 切到 Mini 再切回 Grok 必须还原 Extra High。Mini 目录留不下的档位置空槽，不得拿 Grok 的值回填 Mini。
