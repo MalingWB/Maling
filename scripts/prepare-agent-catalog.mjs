@@ -395,16 +395,15 @@ export class AgentCatalogFetchError extends Error {
 }
 
 class AgentCatalogIconError extends Error {
-  constructor({ agentId, iconPath, downloadError, localError }) {
+  constructor({ agentId, iconPath, cause }) {
     super(
-      `Agent ${agentId} icon unavailable: ${describeError(downloadError)}; local icon ${iconPath}: ${describeError(localError)}`,
-      { cause: downloadError },
+      `Agent ${agentId} icon unavailable at ${iconPath}: ${describeError(cause)}`,
+      { cause },
     );
     this.name = 'AgentCatalogIconError';
     this.code = 'AGENT_CATALOG_ICON_UNAVAILABLE';
     this.agentId = agentId;
     this.iconPath = iconPath;
-    this.localError = localError;
   }
 }
 
@@ -412,12 +411,6 @@ async function fetchJson(url, { signal } = {}) {
   const response = await fetch(url, { headers: { accept: 'application/json' }, signal });
   if (!response.ok) throw new CatalogHttpError(url, response.status);
   return response.json();
-}
-
-async function fetchIcon(url, { signal } = {}) {
-  const response = await fetch(url, { headers: { accept: 'image/svg+xml' }, signal });
-  if (!response.ok) throw new CatalogHttpError(url, response.status);
-  return response.text();
 }
 
 async function requestWithRetry(url, stage, request, options = {}) {
@@ -508,15 +501,7 @@ export async function generateAgentCatalog(options = {}) {
     await mkdir(staging, { recursive: true });
     await writeFile(join(staging, 'snapshot.json'), raw, 'utf8');
     await writeFile(join(staging, 'agent-catalog.json'), `${JSON.stringify(catalog, null, 2)}\n`, 'utf8');
-    await stageIcons(
-      root,
-      staging,
-      catalog,
-      offline,
-      options.fetchIcon ?? fetchIcon,
-      hooks,
-      networkOptions,
-    );
+    await stageIcons(root, staging, catalog, hooks);
     await hooks.beforeCatalogValidation?.();
     const staged = await validateStagedCatalog(staging, catalog);
     await publishStagedCatalog(root, staged, hooks);
@@ -545,7 +530,7 @@ function relativeTarget(root, target) {
   return value.split(sep).join('/');
 }
 
-async function stageIcons(root, staging, catalog, offline, fetchIconImpl, hooks, networkOptions) {
+async function stageIcons(root, staging, catalog, hooks) {
   const sourceDir = join(root, 'web', 'public', 'agent-icons');
   const targetDir = join(staging, 'icons');
   await mkdir(targetDir, { recursive: true });
@@ -557,39 +542,17 @@ async function stageIcons(root, staging, catalog, offline, fetchIconImpl, hooks,
       throw new Error(`Agent ${agent.id} does not provide an HTTPS icon URL.`);
     }
     const iconPath = join(sourceDir, `${agent.iconKey}.svg`);
-    let svg;
-    let downloadError;
     try {
-      if (offline) {
-        svg = await readFile(iconPath, 'utf8');
-      } else {
-        await hooks.beforeIconDownload?.();
-        try {
-          svg = await requestWithRetry(
-            agent.iconUrl,
-            `icon for ${agent.id}`,
-            ({ signal }) => fetchIconImpl(agent.iconUrl, { signal }),
-            networkOptions,
-          );
-        } catch (error) {
-          downloadError = error;
-          svg = await readFile(iconPath, 'utf8');
-        }
-      }
+      const svg = await readFile(iconPath, 'utf8');
       await hooks.beforeIconValidation?.();
-      const trimmed = svg.trimStart();
-      const svgDocument = trimmed.startsWith('<svg')
-        || trimmed.startsWith('<?xml')
-        || trimmed.startsWith('<!DOCTYPE svg');
-      if (!svgDocument || !svg.includes('<svg')) throw new Error(`Agent ${agent.id} icon is not SVG.`);
-    } catch (localError) {
-      if (!downloadError) throw localError;
-      throw new AgentCatalogIconError({ agentId: agent.id, iconPath, downloadError, localError });
+      const document = svg.trim().replace(/^<\?xml[^?]*\?>\s*/, '');
+      if (!/^<svg(?:\s|>)[\s\S]*<\/svg>$/.test(document)) {
+        throw new Error('Expected a standalone SVG document.');
+      }
+      await writeFile(join(targetDir, `${agent.iconKey}.svg`), svg, 'utf8');
+    } catch (cause) {
+      throw new AgentCatalogIconError({ agentId: agent.id, iconPath, cause });
     }
-    if (downloadError) {
-      console.warn(`Agent ${agent.id} using local icon ${relativeTarget(root, iconPath)}: ${describeError(downloadError)}`);
-    }
-    await writeFile(join(targetDir, `${agent.iconKey}.svg`), svg, 'utf8');
   }
 }
 

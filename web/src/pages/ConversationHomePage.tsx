@@ -11,6 +11,8 @@ interface ConversationHomePageProps {
   workspaceName: string;
   workspaces: ConversationWorkspaceVm[];
   runMode: ConversationRunModeVm;
+  runModeRead?: 'loading' | 'error';
+  onRetryRunMode?: () => void;
   agentRegistry: AgentRegistryVm | null;
   workflowTemplates: WorkflowTemplateStore | null;
   profiles: ProfileVm[];
@@ -42,6 +44,8 @@ export function ConversationHomePage({
   workspaceName,
   workspaces,
   runMode,
+  runModeRead,
+  onRetryRunMode,
   agentRegistry,
   workflowTemplates,
   profiles,
@@ -79,6 +83,8 @@ export function ConversationHomePage({
           workspaceName={workspaceName}
           workspaces={workspaces}
           runMode={runMode}
+          runModeRead={runModeRead}
+          onRetryRunMode={onRetryRunMode}
           agentRegistry={agentRegistry}
           workflowTemplates={workflowTemplates}
           profiles={profiles}

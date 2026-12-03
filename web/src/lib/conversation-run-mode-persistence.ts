@@ -11,10 +11,11 @@ export class ConversationRunModePersistence {
   constructor(private readonly save: SaveConversationRunMode) {}
 
   enqueue(projectId: string, mode: ConversationRunModeVm): Promise<void> {
+    const { directDraftDefault: _default, ...settings } = mode;
     const previous = this.queues.get(projectId) ?? Promise.resolve();
     const queued = previous
       .catch(() => undefined)
-      .then(() => this.save(projectId, mode));
+      .then(() => this.save(projectId, settings));
     this.queues.set(projectId, queued);
     void queued.then(
       () => this.clearCompleted(projectId, queued),

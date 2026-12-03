@@ -83,9 +83,9 @@ Agent Cards
 - 新增 Agent 下拉使用 cmdk 的 active 项仅支持键盘确认，不表达业务选中态；下拉刚展开时所有可选项都不显示状态，只有鼠标悬停在具体项上时才显示 hover 背景，避免把“自定义 Agent”误看成默认选中
 - Catalog 条目必须携带结构化 `sourceKind: official-registry | local-supplement`、`integrationOrigin: official | community-adapter` 和完成真实验收的 `validatedVersion`。来源标签通过七语言 key 展示；不得只在英文 description 中标注社区风险
 - 官方条目的 `version` 保留 Registry 原值或构建期 npm 锁定版本。构建和客户端都接受官方 Registry 中允许补零的三段数字版本（例如 `2026.12.02`）及精确 SemVer。无效版本在生成阶段终止。`versionPins` 继续使用精确 npm 版本
-- 官方条目的 `validatedVersions` 映射必须逐项完整；本地补充条目只使用自身 provenance，policy 不得重复声明。`validatedVersion` 必须为非空、精确 SemVer，缺失、无效或与本地条目版本不一致时，在下载图标和发布前终止生成
+- 官方条目的 `validatedVersions` 映射必须逐项完整；本地补充条目只使用自身 provenance，policy 不得重复声明。`validatedVersion` 必须为非空、精确 SemVer，缺失、无效或与本地条目版本不一致时，在校验图标和发布前终止生成
 - Catalog 对当前平台的限制使用 `{ os: windows | macos | linux, arch: x86_64 | aarch64 }`，由后端统一过滤并在创建接口再次校验。Web 不拼接 `win32-arm64` 等平台字符串；不支持时返回 `agent.unsupported-platform`。既有实例不因新限制被删除或隐藏
-- 构建与发版脚本合并官方 Registry 与受控 local supplement。第一阶段必须完整生成 13 项，第二阶段准入后完整生成 14 项；ID 冲突、缺项、无效 provenance／平台或固定版本校验失败均终止。在线刷新逐项下载图标，下载在有界重试后仍失败时，使用 `web/public/agent-icons/<iconKey>.svg` 中该 Agent 的本地图标，并记录 Agent ID、本地路径和原始下载原因；本地图标必须通过同一 SVG 校验，不使用其他 Agent 或通用图标替代。只有下载和本地图标均不可用时才因该图标中止整批生成；下载成功但内容不合法时仍拒绝发布
+- 构建与发版脚本合并官方 Registry 与受控 local supplement，校验 14 项内置 Agent 的身份、平台、版本及图标。联网刷新与离线维护从 `web/public/agent-icons/<iconKey>.svg` 读取同一份经过版本管理的彩色资源。图标缺失或内容无效时终止发布，并记录 Agent ID 和本地路径。Registry 图标地址仅作为来源元数据。
 - snapshot、Catalog 和图标先在 staging 中完整生成并校验，全部成功后通过有界 recovery journal 与逐文件原子替换发布；提交前普通失败整批回滚，正式产物必须与执行前逐字节一致。进程中断后，只有全部目标存在状态与摘要均符合新版才确认整批新版，否则整批恢复旧版，包括删除本次新建文件、恢复本次删除文件；恢复所需 journal 或备份无效时停止并保留恢复证据，不能接受新旧混合结果。离线维护使用已提交 snapshot、local supplement 与图标，不访问网络
 - Kimi Code 的主 Skills 根目录为 `.kimi-code`，兼容读取通用 `.agents`；Gold Band 在这些根目录下统一追加 `skills`
 - Pi 的官方 Skills 根目录按作用域不同：全局为 `~/.pi/agent/skills`，项目为 `<project>/.pi/skills`，两端兼容读取 `.agents/skills`；Pi 模板因此默认开启主目录拆分，全局主目录为 `.pi/agent`、项目主目录为 `.pi`
@@ -100,7 +100,8 @@ Agent Cards
 - command
 - args
 - env（按 `KEY=VALUE` 随 Agent 配置保存到本机 settings，不是临时环境或系统密钥库；界面必须明确本机持久化语义。登录类凭据优先引导供应商登录流程，例如 Qoder 使用 `qoder login`；用户显式填入 token 时不得写入日志、诊断摘要或遥测）
-- icon（内置 key、HTTPS/data URI 或应用内绝对资源路径；也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，导入后以 data URI 随实例配置持久化，不依赖原文件路径；新建自定义 Agent 与空值使用 Gold Band Logo，已有明确保存为 `agent` 的实例继续使用通用 Bot 图标；DeepSeek Harness 等内置单色 Agent 图标在浅色主题显示为黑色，在深色主题显示为白色，品牌彩色、自定义和 Gold Band Logo 保持原色）
+- icon 支持内置 key、HTTPS/data URI 或应用内绝对资源路径。用户也可通过系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG。图片以 data URI 随实例配置保存，移动原文件后仍可显示。新建自定义 Agent 和空值使用 Gold Band Logo，已保存的 `agent` 使用通用 Bot 图标。
+- 内置 Agent 使用彩色标识，单色标识配彩色底座。明暗主题下，内置图标、导入图片和 Gold Band Logo 均保留原色。控件、状态点和透明度表达选中或禁用等状态。
 - 图标字段的 key、URL 与 data URI 属于持久化实现，不在编辑 Sheet 中暴露文本输入；界面只提供当前图标预览、系统文件选择器和恢复默认 Logo 操作。既有实例中的 URL、data URI、内置 key 与旧 `agent` 值继续正常渲染
 - “选择图片”和“恢复默认图标”是一次性命令而不是可选模式，统一使用透明 `ghost` 样式；只有当前 hover 或键盘 `focus-visible` 的命令显示交互反馈，不得让两个操作同时呈现为已选中
 - 图标操作区包含多个交互控件，必须使用 `fieldset + legend` 分组，不得复用包裹单个输入框的整行 `<label>`；每个按钮的命中范围只限自身矩形，禁止整行转发到“选择图片”

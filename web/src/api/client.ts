@@ -127,6 +127,8 @@ import type {
   FeedbackInput,
   FeedbackResult,
   FeedbackArchivePreview,
+  FeedbackSessionPage,
+  FeedbackSessionQuery,
   GitCapabilityVm,
   GitBranchChangeRequestVm,
   GitBranchPickerSnapshotVm,
@@ -869,7 +871,8 @@ export interface RuntimeApi {
     syncTargets?: string[] | null,
   ): Promise<string[]>;
   submitFeedback(input: FeedbackInput): Promise<FeedbackResult>;
-  previewFeedbackSessionArchive(projectId: string | null, taskId: string | null): Promise<FeedbackArchivePreview | null>;
+  listFeedbackSessionCandidates(input: FeedbackSessionQuery): Promise<FeedbackSessionPage>;
+  previewFeedbackSessionArchive(projectId: string, taskId: string, taskUuid?: string | null): Promise<FeedbackArchivePreview | null>;
 }
 
 export interface ConversationDirectoryInput {

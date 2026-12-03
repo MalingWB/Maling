@@ -1393,8 +1393,11 @@ export const desktopApi: RuntimeApi = {
   submitFeedback(input: import('../types').FeedbackInput) {
     return invokeCommand('submit_feedback', { input });
   },
-  previewFeedbackSessionArchive(projectId, taskId) {
-    return invokeCommand('preview_feedback_session_archive', { projectId, taskId });
+  listFeedbackSessionCandidates(input) {
+    return invokeCommand('list_feedback_session_candidates', { input });
+  },
+  previewFeedbackSessionArchive(projectId, taskId, taskUuid) {
+    return invokeCommand('preview_feedback_session_archive', { projectId, taskId, taskUuid });
   },
 };
 

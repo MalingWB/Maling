@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { GroupImperativeHandle, Layout, LayoutChangedMeta, PanelImperativeHandle } from 'react-resizable-panels';
-import type { AppConfigVm, ConversationPage, ConversationSidebarVm, ConversationTaskRowVm, DesktopPlatform, DesktopWindowFrameStyle, SessionWorkLocationVm } from '../../types';
+import type { AppConfigVm, ConversationPage, ConversationSidebarVm, ConversationTaskRowVm, DesktopPlatform, DesktopWindowFrameStyle, FeedbackSessionCandidate, SessionWorkLocationVm } from '../../types';
 import { ConversationSidebar, type ConversationSidebarWorkspaceRevealRequest } from '../conversation/ConversationSidebar';
 import { ProjectMemorySheet } from '../conversation/ProjectMemorySheet';
 import { saveConversationPreference } from '../../api';
@@ -65,6 +65,7 @@ interface WorkspaceShellProps {
   titleBarUpdateAction?: React.ReactNode;
   appName: string;
   feedbackEnabled?: boolean;
+  feedbackCurrentSession?: FeedbackSessionCandidate | null;
   platform?: DesktopPlatform | null;
   windowFrameStyle: DesktopWindowFrameStyle;
   appConfig: AppConfigVm;
@@ -336,6 +337,7 @@ function WorkspaceShellLayout({
   titleBarTrailingContent,
   titleBarUpdateAction,
   feedbackEnabled,
+  feedbackCurrentSession,
   platform,
   windowFrameStyle,
   appConfig,
@@ -894,6 +896,7 @@ function WorkspaceShellLayout({
         updateAction={titleBarUpdateAction}
         appName={appName}
         feedbackEnabled={feedbackEnabled}
+        feedbackCurrentSession={feedbackCurrentSession}
         platform={platform}
         sidebarCollapsed={sidebarCollapsed || autoCollapse.left}
         onToggleSidebar={toggleNavigation}

@@ -1,6 +1,6 @@
 import { Bot, Boxes, ChevronsUpDown, Command, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { AppConfigVm, BrowserPreferences, ConversationPage, ConversationSidebarVm, ConversationTaskRowVm, DesktopPlatform, DesktopUiMode, DesktopWindowFrameStyle, PrimaryModule, SessionWorkLocationVm } from '../types';
+import type { AppConfigVm, BrowserPreferences, ConversationPage, ConversationSidebarVm, ConversationTaskRowVm, DesktopPlatform, DesktopUiMode, DesktopWindowFrameStyle, FeedbackSessionCandidate, PrimaryModule, SessionWorkLocationVm } from '../types';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -20,6 +20,7 @@ export interface ShellProps {
   showRemoteTaskManagement: boolean;
   appName: string;
   feedbackEnabled?: boolean;
+  feedbackCurrentSession?: FeedbackSessionCandidate | null;
   platform?: DesktopPlatform | null;
   windowFrameStyle?: DesktopWindowFrameStyle;
   appConfig: AppConfigVm;
@@ -66,13 +67,14 @@ export interface ShellProps {
   children: React.ReactNode;
 }
 
-export function Shell({ onConversationRevealHandled: propsRevealHandled, onConversationRetryReveal: propsRetryReveal, uiMode, active, conversationPage, conversationSidebar, showRemoteTaskManagement, appName, feedbackEnabled, platform, windowFrameStyle = 'native-compositor', appConfig, browserPreferences, repoRoot, needsWorkspace, showSettingsUpdateDot = false, sidebarCollapsed, onSelect, onSelectConversation, onToggleSidebar, onOpenPersonalAnalytics, onOpenReleaseNotes, titleBarUpdateAction, onChooseWorkspace, onConversationNew, onConversationSearch, onConversationPauseRun, onConversationRenameTask, onConversationDeleteTask, onConversationSetResident, onConversationPinTask, onConversationUnpinTask, onConversationNewInWorkspace, onConversationAddWorkspace, onConversationRemoveWorkspace, onConversationRetrySidebar, onConversationRequestWorkspaceTasks, onConversationRequestPinnedTasks, onConversationRequestRecentTasks, onConversationResetWorkspaceTaskPage, onConversationResetRecentTaskPage, onConversationRequestTaskRuns, activeWorkspaceId, defaultExpandedWorkspaceId, workspaceRevealRequest, conversationTaskUuid, workLocation, conversationWorkspaceStore, children }: ShellProps) {
+export function Shell({ onConversationRevealHandled: propsRevealHandled, onConversationRetryReveal: propsRetryReveal, uiMode, active, conversationPage, conversationSidebar, showRemoteTaskManagement, appName, feedbackEnabled, feedbackCurrentSession, platform, windowFrameStyle = 'native-compositor', appConfig, browserPreferences, repoRoot, needsWorkspace, showSettingsUpdateDot = false, sidebarCollapsed, onSelect, onSelectConversation, onToggleSidebar, onOpenPersonalAnalytics, onOpenReleaseNotes, titleBarUpdateAction, onChooseWorkspace, onConversationNew, onConversationSearch, onConversationPauseRun, onConversationRenameTask, onConversationDeleteTask, onConversationSetResident, onConversationPinTask, onConversationUnpinTask, onConversationNewInWorkspace, onConversationAddWorkspace, onConversationRemoveWorkspace, onConversationRetrySidebar, onConversationRequestWorkspaceTasks, onConversationRequestPinnedTasks, onConversationRequestRecentTasks, onConversationResetWorkspaceTaskPage, onConversationResetRecentTaskPage, onConversationRequestTaskRuns, activeWorkspaceId, defaultExpandedWorkspaceId, workspaceRevealRequest, conversationTaskUuid, workLocation, conversationWorkspaceStore, children }: ShellProps) {
   useThemeWallpaperSurface();
   if (uiMode === 'conversation') {
     return (
       <WorkspaceShell
         appName={appName}
         feedbackEnabled={feedbackEnabled}
+        feedbackCurrentSession={feedbackCurrentSession}
         platform={platform}
         windowFrameStyle={windowFrameStyle}
         appConfig={appConfig}

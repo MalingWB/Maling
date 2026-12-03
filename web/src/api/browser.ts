@@ -4550,6 +4550,9 @@ export const browserApi: RuntimeApi = {
   previewFeedbackSessionArchive(): Promise<null> {
     return Promise.resolve(null);
   },
+  listFeedbackSessionCandidates() {
+    return Promise.resolve({ items: [], workspaces: [], nextCursor: null, errors: [], indexStatus: 'ready' });
+  },
 };
 
 function browserProfileId() {
