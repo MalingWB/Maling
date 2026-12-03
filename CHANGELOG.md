@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.23.0](https://github.com/MalingWB/Maling/compare/v0.22.0...v0.23.0) (2026-12-03)
+
+
+### Features
+
+* **agents:** ship color icons for built-in agents ([4be382f](https://github.com/MalingWB/Maling/commit/4be382f9318eeae457f37010d1c205d2fcea14f4))
+* **desktop:** add detached workspace panels and grouped ACP models ([01e60ad](https://github.com/MalingWB/Maling/commit/01e60ad83d3eb5b496f95ab80a85a68e3719fd0c))
+* **desktop:** honor Direct model defaults and add session search to feedback ([130ff6c](https://github.com/MalingWB/Maling/commit/130ff6c87294cf4888a6d211bb6ae0e4930733a7))
+* **feedback:** search and page through related conversations ([83b1fb0](https://github.com/MalingWB/Maling/commit/83b1fb0dd94f0591613f5743382eabfd06da5d38))
+* **forge:** forge-from-here truncation and seven-language protocol ([53c2ade](https://github.com/MalingWB/Maling/commit/53c2ade1bfe11f197a42c04db8c1c2b94eaab042))
+* **forge:** generate and run parallel workflows from mixed sources ([96c72ae](https://github.com/MalingWB/Maling/commit/96c72ae15dd8ca5b0808393b8dc4201744e55cc1))
+* **forge:** live flow-graph preview of the growing spec ([bf8540b](https://github.com/MalingWB/Maling/commit/bf8540b10af91630bd8cf068067752484b78d2e5))
+* **forge:** 支持从会话和混合素材生成、修改并运行并行工作流 ([b836854](https://github.com/MalingWB/Maling/commit/b836854e4e8f18e2f7b5e1824b898eaa45b9e7a7))
+* **website:** generate download links from the published release version ([b2614f0](https://github.com/MalingWB/Maling/commit/b2614f05cae32897f259b7990655b4f8353315ae))
+* **website:** generate installer links from the published version ([dd2d5b5](https://github.com/MalingWB/Maling/commit/dd2d5b56f0c0e22c014afdac2f002bcee0c9095e))
+* **workspace:** add detached panels and change review actions ([88abb0d](https://github.com/MalingWB/Maling/commit/88abb0d6313f9cb0eff84362044c0eba00c39b78))
+
+
+### Bug Fixes
+
+* **acp:** freeze actionable state at corrupt timeline records ([7b8e542](https://github.com/MalingWB/Maling/commit/7b8e5429d2f446aa39b2517ef4831c26fa5dc8c0))
+* **acp:** live updates carry the owning project id for runtime-launched runs ([d3efca0](https://github.com/MalingWB/Maling/commit/d3efca0d8bb4578c05522ede3128e884d074b32d))
+* **acp:** load DeepSeek Harness models from native profiles ([b9ae0ae](https://github.com/MalingWB/Maling/commit/b9ae0ae8c048ab09320b7c4d31d1d4503ec1dfc6))
+* **acp:** merge main and verify bounded Forge timeline reads ([4842d11](https://github.com/MalingWB/Maling/commit/4842d110f90ec7e237c736a5c2c37b5765610d66))
+* **acp:** preserve confirmed model selection and group identity ([3630f74](https://github.com/MalingWB/Maling/commit/3630f741e96b82ac9d835b6cff4eca60969e3cdb))
+* **acp:** preserve timeline history during index recovery ([9c4fff6](https://github.com/MalingWB/Maling/commit/9c4fff659db781383a69084b39150bbb387a2ca9))
+* **acp:** preserve timeline integrity during recovery ([c6ef75c](https://github.com/MalingWB/Maling/commit/c6ef75c236034127608662284e26544fb82fa51e))
+* **acp:** preserve verified history during timeline replay ([7af1940](https://github.com/MalingWB/Maling/commit/7af194016ecc5a477970c2c0336a0b55feff2c7b))
+* **acp:** recover stale timeline index locations ([6dd3b88](https://github.com/MalingWB/Maling/commit/6dd3b887cd66671e45d2cae0c56c5bcd53b80747))
+* **acp:** recover timeline indexes and preserve readable history ([056473f](https://github.com/MalingWB/Maling/commit/056473fc8a7ff2475ad3ad5c0dd417474e54ff48))
+* **acp:** settle late background replies before rendering ([8e7b65e](https://github.com/MalingWB/Maling/commit/8e7b65e9fe3ebbd1eebb29dc78fac8be214eacac))
+* **build:** preserve the last website bundle on build failure ([914a1d4](https://github.com/MalingWB/Maling/commit/914a1d4496bd5dbab6f4bda624c68da4755719a7))
+* **demo:** align read-only views with desktop contracts ([caa15a5](https://github.com/MalingWB/Maling/commit/caa15a51419c8989be50cb49e82485860fe88c81))
+* **desktop:** preserve Direct drafts and feedback session selection ([bb65934](https://github.com/MalingWB/Maling/commit/bb65934707e3e8f632f5e973971fbac6fee64091))
+* **desktop:** recover quit after workspace save failures ([2fb7faf](https://github.com/MalingWB/Maling/commit/2fb7faf2058a68b5cf95acdc1c18ee2081e9a115))
+* **direct:** distinguish provider defaults and require a Forge agent ([e514591](https://github.com/MalingWB/Maling/commit/e514591c5332086dab67bc4e9016ff5cc7830e7f))
+* **direct:** honor the onboarding model in new conversations ([735da91](https://github.com/MalingWB/Maling/commit/735da915acb824c993437f876411686f89144ce8))
+* **forge:** entry B reads skills by their listed directory path ([3d6d89a](https://github.com/MalingWB/Maling/commit/3d6d89a448f8d926c6f52e19b1bff106053c0f8b))
+* **forge:** forge role works only from the baseline spec ([0f5ec99](https://github.com/MalingWB/Maling/commit/0f5ec9954c6899611c4e01834789df813a22c57e))
+* **forge:** integrate main and harden workflow authoring and trials ([d6625ac](https://github.com/MalingWB/Maling/commit/d6625ac49b353ec2cd4b115a97ae78b1bdb0fc68))
+* **forge:** preserve stage identity, role edits and parallel inputs ([70a37cf](https://github.com/MalingWB/Maling/commit/70a37cfdb9cacddfe960878954425caadd1f9496))
+* **forge:** reverse projection carries the profile display name, not its id ([f9dc157](https://github.com/MalingWB/Maling/commit/f9dc157c197a91a60963115b2a8a633119438cfa))
+* **plugins:** explain why a WorkBuddy skill cannot be imported ([8d522c2](https://github.com/MalingWB/Maling/commit/8d522c24b8a08c0ee4015f6d46dea9df610f7507))
+* **run-modes:** separate shared templates from project defaults ([71e7266](https://github.com/MalingWB/Maling/commit/71e7266cf285fabde8dd6be6d2fd80a3831c84dc))
+* **sidebar:** truncate workspace names beside row actions ([822afdc](https://github.com/MalingWB/Maling/commit/822afdc074d1bb18b76893d17df7ecfc409c10ab))
+* **website:** keep replay from stealing download menu focus ([f19c69f](https://github.com/MalingWB/Maling/commit/f19c69fc23cc6e9f296033c1c933a7594a8ecaf3))
+* **workflows:** recover Forge saves and guard parallel delivery ([250a070](https://github.com/MalingWB/Maling/commit/250a0705a909ca0510a0fe53a45b188bbc90ccdd))
+* **workspace:** preserve state during detached window handoff ([098de8f](https://github.com/MalingWB/Maling/commit/098de8f559ddd040c256689c63bd1dc30d6ffc9c))
+* **zcode:** pin the bridge and document Windows setup ([fea48e6](https://github.com/MalingWB/Maling/commit/fea48e646c5440661e8773ecb4c6f0a4f01937b9))
+
 ## [0.22.0](https://github.com/MalingWB/Maling/compare/v0.21.1...v0.22.0) (2026-11-19)
 
 
