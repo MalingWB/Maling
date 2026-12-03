@@ -67,7 +67,8 @@ export interface ConversationComposerDraftState {
   remote: ConversationComposerRemoteBinding | null;
   /// 当前工作流铸造绑定（null = 非铸造草稿）。与远程绑定互斥。
   forge: ConversationComposerForgeBinding | null;
-  directSelection?: { projectId: string; config: ConversationDirectConfigVm };
+  /// 本草稿在各工作空间显式选择的 Direct 配置，随草稿清理。
+  directSelectionsByProject?: ReadonlyMap<string, ConversationDirectConfigVm>;
   /// 提交意图：普通发送，或从 composer 直接创建 scheduled task。与远程绑定互斥（见 prefill / enterScheduledTask）。
   submission:
     | { kind: 'send' }
@@ -87,7 +88,7 @@ export type ConversationComposerDraftAction =
   | { type: 'setAttachments'; attachments: AttachmentItem[] }
   | { type: 'setWorkspaceFiles'; workspaceFiles: ComposerWorkspaceFileRef[] }
   | { type: 'setQuotes'; quotes: ComposerQuote[] }
-  | { type: 'selectDirect'; selection: NonNullable<ConversationComposerDraftState['directSelection']> }
+  | { type: 'selectDirect'; projectId: string; config: ConversationDirectConfigVm }
   | { type: 'changeWorkspace'; projectId: string | null }
   | { type: 'prefill'; content: string; remote: ConversationComposerRemoteBinding }
   | { type: 'clearRemote' }
@@ -114,7 +115,10 @@ export function conversationComposerDraftReducer(
     case 'setQuotes':
       return state.quotes === action.quotes ? state : { ...state, quotes: action.quotes };
     case 'selectDirect':
-      return { ...state, directSelection: action.selection };
+      return {
+        ...state,
+        directSelectionsByProject: new Map(state.directSelectionsByProject).set(action.projectId, action.config),
+      };
     case 'changeWorkspace':
       // Each reference keeps its own projectId and resolves to that workspace's
       // absolute path, so switching the composer workspace must not drop them.
@@ -287,7 +291,7 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
   }, []);
 
   const selectDirect = useCallback((projectId: string, config: ConversationDirectConfigVm) => {
-    setDraft(prev => conversationComposerDraftReducer(prev, { type: 'selectDirect', selection: { projectId, config } }));
+    setDraft(prev => conversationComposerDraftReducer(prev, { type: 'selectDirect', projectId, config }));
   }, []);
 
   const prefill = useCallback(

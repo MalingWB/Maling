@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -132,8 +131,10 @@ const LEGACY_TASK_PROJECTION_REPAIR: &str = "legacy-task-uuid-and-forge-title";
 const GENERATION_ORIGINS_SQL: &str = "origin IN ('forge','forge-trial')";
 const GENERATION_TIME_SQL: &str = "coalesce(CAST(round((julianday(updated_at)-2440587.5)*86400000) AS INTEGER), -9223372036854775808)";
 const GENERATION_SEQUENCE_SQL: &str = "CAST(substr(task_id,6) AS INTEGER)";
-const FEEDBACK_TASK_BACKFILL: &str = "feedback-task-summaries-v1";
+// A completed v1 feedback backfill already discovered all projects.
+const FEEDBACK_PROJECT_DISCOVERY: &str = "feedback-task-summaries-v1";
 const FEEDBACK_PENDING_PROJECT: &str = "feedback-task-project:";
+const SEARCH_PENDING_ATTEMPTS: &str = "search-attempts-project:";
 const FEEDBACK_ACTIVITY_SQL: &str = "CASE
     WHEN updated_at = '1970-01-01T00:00:00Z' THEN -9223372036854775808
     WHEN rtrim(trim(updated_at),'Z') <> ''
@@ -196,6 +197,25 @@ enum FeedbackTaskFilter<'a> {
     Recent,
     TaskId(&'a str),
     Title(&'a str),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ProjectIndexRepair {
+    Tasks,
+    Attempts,
+}
+
+impl ProjectIndexRepair {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Tasks => FEEDBACK_PENDING_PROJECT,
+            Self::Attempts => SEARCH_PENDING_ATTEMPTS,
+        }
+    }
+
+    fn key(self, project_id: &str) -> String {
+        format!("{}{project_id}", self.prefix())
+    }
 }
 
 fn is_numbered_task_id(id: &str) -> bool {
@@ -465,13 +485,16 @@ impl SearchIndex {
         let index = Arc::clone(self);
         let projects = projects_dir.to_owned();
         std::thread::spawn(move || {
-            if let Err(error) = index.repair_feedback_task_summaries(&projects) {
+            if let Err(error) = index.repair_feedback_task_summaries(&projects, empty) {
                 warn!(%error, "sqlite feedback task repair did not complete");
             }
-            if empty {
-                index.backfill_from_disk(&projects);
-            } else if index.needs_task_activity_backfill() {
+            if !empty && index.needs_task_activity_backfill() {
                 index.backfill_task_activities_from_disk(&projects);
+            }
+            if let Err(error) =
+                index.repair_pending_projects(&projects, ProjectIndexRepair::Attempts)
+            {
+                warn!(%error, "sqlite attempt history repair did not complete");
             }
             if let Err(error) = index.repair_generation_history(&projects) {
                 warn!(%error, "sqlite generation history repair did not complete");
@@ -486,7 +509,7 @@ impl SearchIndex {
                 AND NOT EXISTS(SELECT 1 FROM index_maintenance
                     WHERE name IN (SELECT ?2 || value FROM json_each(?3)))",
             params![
-                FEEDBACK_TASK_BACKFILL,
+                FEEDBACK_PROJECT_DISCOVERY,
                 FEEDBACK_PENDING_PROJECT,
                 serde_json::json!(project_ids).to_string()
             ],
@@ -494,60 +517,91 @@ impl SearchIndex {
         )
     }
 
-    fn repair_feedback_task_summaries(&self, projects: &Utf8Path) -> anyhow::Result<()> {
-        let needs_backfill = !self.feedback_tasks_ready(&[])?;
-        let mut project_ids = {
-            let conn = self.conn.lock().expect("search index lock poisoned");
-            let mut stmt =
-                conn.prepare("SELECT after_path FROM index_maintenance WHERE name GLOB ?1")?;
-            stmt.query_map([format!("{FEEDBACK_PENDING_PROJECT}*")], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<Result<BTreeSet<_>, _>>()?
+    fn repair_feedback_task_summaries(
+        &self,
+        projects: &Utf8Path,
+        recover_attempts: bool,
+    ) -> anyhow::Result<()> {
+        let discovery = self.discover_projects_to_repair(projects, recover_attempts);
+        let repair = self.repair_pending_projects(projects, ProjectIndexRepair::Tasks);
+        discovery.and(repair)
+    }
+
+    fn discover_projects_to_repair(
+        &self,
+        projects: &Utf8Path,
+        recover_attempts: bool,
+    ) -> anyhow::Result<()> {
+        if !recover_attempts && self.feedback_tasks_ready(&[])? {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(projects) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
         };
-        if needs_backfill {
-            let entries = match std::fs::read_dir(projects.as_std_path()) {
-                Ok(entries) => Some(entries),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            for entry in entries.into_iter().flatten() {
-                let entry = entry?;
-                if entry.file_type()?.is_dir()
-                    && let Ok(id) = entry.file_name().into_string()
-                {
-                    project_ids.insert(id);
+        let mut project_ids = Vec::new();
+        for entry in entries.into_iter().flatten() {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Ok(id) = entry.file_name().into_string()
+            {
+                project_ids.push(id);
+            }
+        }
+
+        // Make discovery and its pending scope visible together, before any task or attempt writes.
+        let mut conn = self.conn.lock().expect("search index lock poisoned");
+        let tx = conn.transaction()?;
+        {
+            let mut pending = tx.prepare(
+                "INSERT OR IGNORE INTO index_maintenance (name, after_path) VALUES (?1, ?2)",
+            )?;
+            for id in &project_ids {
+                pending.execute(params![ProjectIndexRepair::Tasks.key(id), id])?;
+                if recover_attempts {
+                    pending.execute(params![ProjectIndexRepair::Attempts.key(id), id])?;
                 }
             }
         }
+        tx.execute(
+            "INSERT OR IGNORE INTO index_maintenance (name, after_path) VALUES (?1, NULL)",
+            [FEEDBACK_PROJECT_DISCOVERY],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn repair_pending_projects(
+        &self,
+        projects: &Utf8Path,
+        repair: ProjectIndexRepair,
+    ) -> anyhow::Result<()> {
+        let project_ids = {
+            let conn = self.conn.lock().expect("search index lock poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT after_path FROM index_maintenance WHERE name GLOB ?1 ORDER BY name",
+            )?;
+            stmt.query_map([format!("{}*", repair.prefix())], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
         let mut failure = None;
         for id in project_ids {
-            if let Err(error) = self.repair_feedback_project(projects, &id) {
-                warn!(%error, project_id = %id, "sqlite feedback project repair failed");
-                failure = Some(error);
+            if let Err(error) = self.repair_index_project(projects, &id, repair) {
+                warn!(%error, project_id = %id, ?repair, "sqlite project index repair failed");
+                failure.get_or_insert(error);
             }
         }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        if needs_backfill {
-            let conn = self.conn.lock().expect("search index lock poisoned");
-            conn.execute(
-                "INSERT OR REPLACE INTO index_maintenance (name, after_path) VALUES (?1, NULL)",
-                [FEEDBACK_TASK_BACKFILL],
-            )?;
-        }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub fn mark_feedback_project_pending(&self, project_id: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().expect("search index lock poisoned");
         conn.execute(
             "INSERT OR IGNORE INTO index_maintenance (name, after_path) VALUES (?1, ?2)",
-            params![
-                format!("{FEEDBACK_PENDING_PROJECT}{project_id}"),
-                project_id
-            ],
+            params![ProjectIndexRepair::Tasks.key(project_id), project_id],
         )?;
         Ok(())
     }
@@ -557,24 +611,38 @@ impl SearchIndex {
         projects: &Utf8Path,
         project_id: &str,
     ) -> anyhow::Result<()> {
+        self.repair_index_project(projects, project_id, ProjectIndexRepair::Tasks)
+    }
+
+    fn repair_index_project(
+        &self,
+        projects: &Utf8Path,
+        project_id: &str,
+        repair: ProjectIndexRepair,
+    ) -> anyhow::Result<()> {
         let project = Utf8Path::new(project_id);
         anyhow::ensure!(
             project.file_name() == Some(project_id),
-            "invalid feedback project ID"
+            "invalid index project ID"
         );
-        self.repair_feedback_task_root(&projects.join(project).join("tasks"))?;
+        let tasks = projects.join(project).join("tasks");
+        Self::walk_task_directories(&tasks, |task_dir, task_id| match repair {
+            ProjectIndexRepair::Tasks => self.index_missing_task(task_dir, task_id),
+            ProjectIndexRepair::Attempts => self.backfill_task_attempts(task_dir, task_id),
+        })?;
         let conn = self.conn.lock().expect("search index lock poisoned");
         conn.execute(
             "DELETE FROM index_maintenance WHERE name=?1",
-            [format!("{FEEDBACK_PENDING_PROJECT}{project_id}")],
+            [repair.key(project_id)],
         )?;
         Ok(())
     }
 
-    /// Called from maintenance and when a workspace is registered. Existing rows are
-    /// owned by the normal task lifecycle and are never overwritten by maintenance.
-    fn repair_feedback_task_root(&self, tasks: &Utf8Path) -> anyhow::Result<()> {
-        let entries = match std::fs::read_dir(tasks.as_std_path()) {
+    fn walk_task_directories(
+        tasks: &Utf8Path,
+        mut visit: impl FnMut(&Utf8Path, &str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let entries = match std::fs::read_dir(tasks) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -587,20 +655,26 @@ impl SearchIndex {
             let Some(path) = to_utf8(entry.path()) else {
                 continue;
             };
-            let Some(id) = path.file_name().filter(|id| is_numbered_task_id(id)) else {
+            let Some(id) = path.file_name() else {
                 continue;
             };
-            let exists: bool = {
-                let conn = self.conn.lock().expect("search index lock poisoned");
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_path=?1)",
-                    [path.as_str()],
-                    |row| row.get(0),
-                )?
-            };
-            if !exists && path.join("task.json").is_file() {
-                self.write_task_index(&path, id, None, true)?;
-            }
+            visit(&path, id)?;
+        }
+        Ok(())
+    }
+
+    /// The normal task lifecycle owns existing rows, including inserts that race this repair.
+    fn index_missing_task(&self, task_dir: &Utf8Path, task_id: &str) -> anyhow::Result<()> {
+        let exists: bool = {
+            let conn = self.conn.lock().expect("search index lock poisoned");
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_path=?1)",
+                [task_dir.as_str()],
+                |row| row.get(0),
+            )?
+        };
+        if !exists {
+            self.write_task_index(task_dir, task_id, None, true)?;
         }
         Ok(())
     }
@@ -883,18 +957,6 @@ impl SearchIndex {
             |row| row.get(0),
         )
         .unwrap_or(true)
-    }
-
-    /// Walk all project directories under `projects_dir`, reading
-    /// `task.json` / `requirement.md` for tasks and `acp.snapshot.json` /
-    /// `acp.timeline.jsonl` for attempts, upserting into the DB.
-    ///
-    /// This is idempotent (`ON CONFLICT` upsert) and runs on the calling
-    /// thread — call from `std::thread::spawn` to avoid blocking startup.
-    fn backfill_from_disk(&self, projects_dir: &Utf8Path) {
-        if let Err(error) = self.backfill_from_disk_strict(projects_dir) {
-            warn!(error = %error, "sqlite search index backfill did not complete");
-        }
     }
 
     fn backfill_task_activities_from_disk(&self, projects_dir: &Utf8Path) {
@@ -2864,6 +2926,172 @@ mod tests {
         assert!(next.next.is_none());
     }
 
+    fn write_history_task(tasks: &Utf8Path, task_id: &str) -> Utf8PathBuf {
+        let task = tasks.join(task_id);
+        write_json(
+            &task.join("task.json"),
+            &serde_json::json!({
+                "version": crate::domain::VERSION, "id": task_id, "title": format!("History {task_id}"),
+                "uuid": uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .unwrap();
+        std::fs::create_dir_all(task.join("authoring")).unwrap();
+        std::fs::write(
+            task.join("authoring/requirement.md"),
+            "Archived requirement",
+        )
+        .unwrap();
+        task
+    }
+
+    #[test]
+    fn feedback_upgrade_is_ready_for_healthy_projects_and_retries_the_failed_project() {
+        let dir = tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let projects = root.join("projects");
+        let healthy = projects.join("healthy").join("tasks");
+        let broken = projects.join("broken").join("tasks");
+        let db = root.join("search.db");
+        let existing = write_history_task(&healthy, "task-001");
+        write_history_task(&healthy, "task-002");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, "an unreadable task root").unwrap();
+
+        let index = Arc::new(SearchIndex::open(&db).unwrap());
+        index.index_task(&existing, "task-001").unwrap();
+        index.start_maintenance(&projects).join().unwrap();
+        let roots = std::collections::BTreeMap::from([("healthy".into(), healthy.to_string())]);
+        let page = index
+            .feedback_task_candidates(&roots, "", None, 20)
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(index.feedback_tasks_ready(&["healthy"]).unwrap());
+        assert!(!index.feedback_tasks_ready(&["healthy", "broken"]).unwrap());
+        drop(index);
+
+        std::fs::remove_file(&broken).unwrap();
+        write_history_task(&broken, "task-003");
+        let index = Arc::new(SearchIndex::open(&db).unwrap());
+        index.start_maintenance(&projects).join().unwrap();
+        assert!(index.feedback_tasks_ready(&["healthy", "broken"]).unwrap());
+        let roots = std::collections::BTreeMap::from([("broken".into(), broken.to_string())]);
+        let page = index
+            .feedback_task_candidates(&roots, "", None, 20)
+            .unwrap();
+        assert_eq!(page.items[0].key.task_id, "task-003");
+    }
+
+    #[test]
+    fn empty_index_recovery_indexes_task_search_text_once() {
+        let dir = tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let projects = root.join("projects");
+        let tasks = projects.join("workspace").join("tasks");
+        for sequence in 1..=24 {
+            write_history_task(&tasks, &format!("task-{sequence:03}"));
+        }
+        let index = Arc::new(SearchIndex::open(&root.join("search.db")).unwrap());
+        index.conn.lock().unwrap().execute_batch(
+            "CREATE TABLE task_search_writes(kind TEXT);
+             CREATE TRIGGER count_insert AFTER INSERT ON tasks BEGIN
+                 INSERT INTO task_search_writes VALUES('insert');
+             END;
+             CREATE TRIGGER count_rewrite AFTER UPDATE OF title, description, requirement_text ON tasks BEGIN
+                 INSERT INTO task_search_writes VALUES('rewrite');
+             END;",
+        ).unwrap();
+
+        index.start_maintenance(&projects).join().unwrap();
+        assert!(index.feedback_tasks_ready(&["workspace"]).unwrap());
+        assert_eq!(
+            index
+                .search_tasks("Archived requirement", 50)
+                .unwrap()
+                .len(),
+            24
+        );
+        let conn = index.conn.lock().unwrap();
+        let writes: (i64, i64) = conn
+            .query_row(
+                "SELECT count(*), count(*) FILTER (WHERE kind='rewrite') FROM task_search_writes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(writes, (24, 0), "total writes and FTS-triggering rewrites");
+    }
+
+    #[test]
+    fn empty_index_recovery_resumes_attempts_after_task_summaries_are_ready() {
+        let dir = tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let projects = root.join("projects");
+        let db = root.join("search.db");
+        let task = write_history_task(&projects.join("workspace").join("tasks"), "task-001");
+        let attempt = [
+            "runs",
+            "run-001",
+            "rounds",
+            "round-001",
+            "nodes",
+            "direct",
+            "attempt-001",
+        ]
+        .into_iter()
+        .fold(task, |path, component| path.join(component));
+        std::fs::create_dir_all(&attempt).unwrap();
+        std::fs::write(attempt.join("acp.snapshot.json"), "{}").unwrap();
+        let index = Arc::new(SearchIndex::open(&db).unwrap());
+        index
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER pause_attempt_recovery BEFORE INSERT ON sessions BEGIN
+                 SELECT RAISE(FAIL, 'interrupted session backfill');
+             END;",
+            )
+            .unwrap();
+
+        index.start_maintenance(&projects).join().unwrap();
+        assert!(index.feedback_tasks_ready(&["workspace"]).unwrap());
+        assert_eq!(
+            index
+                .search_tasks("Archived requirement", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            index
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT NOT EXISTS(SELECT 1 FROM sessions)", [], |row| row
+                    .get::<_, bool>(
+                    0
+                ),)
+                .unwrap()
+        );
+        drop(index);
+
+        let index = Arc::new(SearchIndex::open(&db).unwrap());
+        index
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER pause_attempt_recovery")
+            .unwrap();
+        index.start_maintenance(&projects).join().unwrap();
+        assert!(index.feedback_tasks_ready(&["workspace"]).unwrap());
+        let conn = index.conn.lock().unwrap();
+        let indexed: String = conn
+            .query_row("SELECT attempt_path FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed, attempt.as_str());
+    }
+
     #[test]
     fn feedback_backfill_resumes_registered_projects_and_preserves_other_scopes() {
         let dir = tempdir().unwrap();
@@ -2872,7 +3100,9 @@ mod tests {
         let db = root.join("search.db");
         {
             let index = SearchIndex::open(&db).unwrap();
-            index.repair_feedback_task_summaries(&projects).unwrap();
+            index
+                .repair_feedback_task_summaries(&projects, false)
+                .unwrap();
             let task = projects.join("new-project/tasks/task-001");
             std::fs::create_dir_all(&task).unwrap();
             write_json(&task.join("task.json"), &serde_json::json!({
@@ -2888,7 +3118,9 @@ mod tests {
         }
         let index = SearchIndex::open(&db).unwrap();
         assert!(!index.feedback_tasks_ready(&["new-project"]).unwrap());
-        index.repair_feedback_task_summaries(&projects).unwrap();
+        index
+            .repair_feedback_task_summaries(&projects, false)
+            .unwrap();
         let roots = std::collections::BTreeMap::from([(
             "new-project".into(),
             projects.join("new-project/tasks").to_string(),

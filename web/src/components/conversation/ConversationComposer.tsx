@@ -723,12 +723,11 @@ export function ConversationComposer({
     [agentOptions],
   );
   const selectedAgentObj = agents.find((a) => a.agentType === selectedAgent);
-  const directSelection = composerDraft.draft.directSelection;
   const directConfig = directConfigForDraft(
     runMode,
-    directSelection?.projectId === projectId ? directSelection.config : undefined,
+    composerDraft.draft.directSelectionsByProject?.get(projectId),
     runModeRead || forgeDraft ? undefined : agents[0]?.agentType,
-    !forgeDraft && !scheduledMode,
+    !forgeDraft,
   );
   const selectedDirectAgent = directConfig?.agentType ?? '';
   const selectedDirectModel = directConfig?.modelId ?? '';
@@ -915,6 +914,22 @@ export function ConversationComposer({
     onRunModeChange({ mode: 'auto', autoConfig: autoConfigWithSession(patch) }, projectId);
   };
 
+  const directConfigForSubmit = () => {
+    if (!isDirect || !directConfig) return undefined;
+    const configOptions = selectedDirectAgentObj
+      ? normalizeConfigOptionOverrides(selectedDirectAgentObj, selectedDirectConfigOptions, selectedDirectModel).configOptions
+      : selectedDirectConfigOptions;
+    return normalizeConversationDirectConfigForSubmit({
+      ...directConfig,
+      configOptions,
+      modelBoundOverrides: rememberAcpModelBoundOverrides(
+        selectedDirectModelBoundOverrides,
+        selectedDirectModel,
+        configOptions,
+      ),
+    });
+  };
+
   const handleSubmit = async () => {
     if (!canSubmit) return;
     const role = committedRoleSnapshot(committedSlashCommand);
@@ -927,29 +942,7 @@ export function ConversationComposer({
       runMode: runMode.mode,
       workflowTemplateId: isAuto || isDirect ? undefined : selectedWorkflowTemplateId,
       includeOptionalEntry,
-      directConfig: isDirect
-        ? (() => {
-          const configOptions = selectedDirectAgentObj
-            ? normalizeConfigOptionOverrides(
-              selectedDirectAgentObj,
-              selectedDirectConfigOptions,
-              selectedDirectModel,
-            ).configOptions
-            : selectedDirectConfigOptions;
-          return normalizeConversationDirectConfigForSubmit({
-            agentType: selectedDirectAgent,
-            modelId: selectedDirectModel || undefined,
-            permissionMode: selectedDirectPermissionMode || undefined,
-            autoAccept: selectedDirectAutoAccept || undefined,
-            configOptions,
-            modelBoundOverrides: rememberAcpModelBoundOverrides(
-              selectedDirectModelBoundOverrides,
-              selectedDirectModel,
-              configOptions,
-            ),
-          });
-        })()
-        : undefined,
+      directConfig: directConfigForSubmit(),
       autoConfig: isAuto
         ? normalizeConversationAutoConfigForSubmit(autoConfigWithSession(
           !isDynamicAuto && selectedAgentObj
@@ -1055,18 +1048,7 @@ export function ConversationComposer({
       runMode: runMode.mode,
       workflowTemplateId: isAuto || isDirect ? undefined : selectedWorkflowTemplateId,
       includeOptionalEntry,
-      directConfig: isDirect ? normalizeConversationDirectConfigForSubmit({
-        agentType: selectedDirectAgent,
-        modelId: selectedDirectModel || undefined,
-        permissionMode: selectedDirectPermissionMode || undefined,
-        autoAccept: selectedDirectAutoAccept || undefined,
-        configOptions: selectedDirectConfigOptions,
-        modelBoundOverrides: rememberAcpModelBoundOverrides(
-          selectedDirectModelBoundOverrides,
-          selectedDirectModel,
-          selectedDirectConfigOptions,
-        ),
-      }) : undefined,
+      directConfig: directConfigForSubmit(),
       autoConfig: isAuto ? normalizeConversationAutoConfigForSubmit(autoConfigWithSession()) : undefined,
       ...(role ? { role } : {}),
       workspaceFiles: workspaceFiles.map(({ source }) => source),

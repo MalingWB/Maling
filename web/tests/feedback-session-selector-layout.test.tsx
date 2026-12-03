@@ -181,6 +181,40 @@ describe("FeedbackDialog related session selector layout", () => {
     }
   });
 
+  it("lets Enter activate paging and retry without selecting the highlighted session", async () => {
+    runtimeApiMocks.listFeedbackSessionCandidates
+      .mockResolvedValueOnce(page([recent], "next"))
+      .mockResolvedValueOnce({ ...page([older]), indexStatus: "partial" })
+      .mockResolvedValueOnce(page([older]));
+    const pressEnter = async (button: HTMLButtonElement) => {
+      await act(async () => {
+        button.focus();
+        const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+        // jsdom does not perform the native button activation after an uncancelled keydown.
+        if (button.dispatchEvent(event)) button.click();
+      });
+      expect(runtimeApiMocks.previewFeedbackSessionArchive).not.toHaveBeenCalled();
+      expect(picker().getAttribute("aria-expanded")).toBe("true");
+      expect(document.activeElement).toBe(document.querySelector('[data-slot="command-input"]'));
+    };
+    const dispose = await mount();
+    try {
+      await act(async () => picker().click());
+      await vi.waitFor(() => expect(action("common.feedbackNextSessionPage")).toBeTruthy());
+      await pressEnter(action("common.feedbackNextSessionPage"));
+      await vi.waitFor(() => expect(action("common.retry")).toBeTruthy());
+      await pressEnter(action("common.retry"));
+      await vi.waitFor(() => expect(action("common.feedbackFirstSessionPage")).toBeTruthy());
+      await pressEnter(action("common.feedbackFirstSessionPage"));
+      await vi.waitFor(() => expect(options()[0]?.textContent).toContain(longSessionTitle));
+      expect(runtimeApiMocks.listFeedbackSessionCandidates.mock.calls.map(([query]) => query.cursor))
+        .toEqual([undefined, "next", "next", undefined]);
+      expect(picker().textContent).toContain("common.feedbackNoSession");
+    } finally {
+      await dispose();
+    }
+  });
+
   it("keeps the current conversation opt-in and ignores obsolete search and archive replies", async () => {
     let staleSearch!: (value: ReturnType<typeof page>) => void;
     let stalePreview!: (value: typeof archive) => void;
