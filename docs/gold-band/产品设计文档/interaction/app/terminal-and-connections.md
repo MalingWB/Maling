@@ -362,6 +362,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 - `ConnectionMcpEndpoint` 在内存中按 `projectId + taskId + runId` 保存授权。首次注入签发随机 Token，同一端点的后续回合和并发调用复用该 Token。正常续聊使用相同的 MCP URL，ACP 可继续使用已挂接的会话。
 - `initialize` 签发的 `Mcp-Session-Id` 归属于该 Run 授权。工具请求必须同时携带匹配的 Token 和会话 ID。MCP `DELETE` 注销指定会话，下一次初始化可以用同一 Token 建立新会话。任务成功删除后撤销删除时捕获的授权，任务编号复用前清理旧授权。桌面端点重建时重新签发。
+- 行内端点就绪后，尚未绑定连接的 Run 也会注册连接工具，以支持会话中途绑定。持有效 Run Token 的客户端在初始化前发起 `server/discover`，端点返回 HTTP 400，客户端可继续发送 `initialize`。工具请求和 `DELETE` 缺少必需的会话头时同样返回 400。Token 无效、与 Run 不匹配或提交的会话 ID 未获授权时返回 403。
 - ACP 发给 Adapter 的 URL 使用完整 Token。Gold Band 写入 `acp.raw.jsonl` 时移除连接 MCP URL 的 Token 参数。
 - 签发复用现有 Run 标识和随机 UUID。查询使用短时内存锁，回合构建不增加磁盘或网络 I/O。授权表随 Run 和未注销的 MCP 会话增长，任务删除或端点退出时清理。
 - 接口验收覆盖同 Run 并发复用、跨 Run 与端点隔离、会话注销、任务编号复用及真实 TCP 工具调用。使用 WorkBuddy 2.185.0 和本地 MCP 端点对同一 Run 实测三轮，三轮完成，ACP 只发送一次 `session/new`，共收到五次通过授权的 MCP 请求。

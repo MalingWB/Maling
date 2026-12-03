@@ -263,8 +263,10 @@ pub fn respond_scoped(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
         .map(|(_, value)| value.as_str());
-    if request.method == "DELETE" {
-        return if session_header.is_some_and(|id| authorizer.close_session(token, &locator, id)) {
+    if request.method == "DELETE"
+        && let Some(id) = session_header
+    {
+        return if authorizer.close_session(token, &locator, id) {
             empty_json_response(200)
         } else {
             plain(403, "unauthorized")
@@ -288,7 +290,9 @@ pub fn respond_scoped(
                     })
             });
         if !is_initialize_or_notification {
-            return plain(403, "unauthorized");
+            // The run grant is valid. A missing MCP session is a protocol
+            // error (400); clients treat 403 as a final authorization denial.
+            return plain(400, "missing Mcp-Session-Id header");
         }
     }
     let mut runtime = match factory.build_for_run(project_id, task_id, run_id) {
@@ -1068,7 +1072,11 @@ mod tests {
                 &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
             ),
         );
-        assert_eq!(resp.status, 403);
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            respond_scoped(&factory, &request("DELETE", &url_path, "")).status,
+            400
+        );
 
         // With the session header it goes through.
         let mut req = request(
@@ -1217,6 +1225,16 @@ mod tests {
             .no_proxy()
             .build()
             .expect("build http client");
+        // An auto-negotiating client probes before it has an MCP session. A
+        // 403 here terminates negotiation before it can try initialize.
+        let probe = client
+            .post(url)
+            .json(&json!({ "jsonrpc": "2.0", "id": 0, "method": "server/discover" }))
+            .send()
+            .expect("discovery probe");
+        assert_eq!(probe.status(), 400);
+        assert!(probe.headers().get("mcp-session-id").is_none());
+
         let init_resp = client
             .post(url)
             .header(
