@@ -37,6 +37,25 @@ test('names the CodeBuddy CLI integration independently of WorkBuddy Desktop', (
   assert.equal(agents.some(({ id }) => id === 'workbuddy'), false);
 });
 
+test('preserves zero-padded Registry versions and rejects malformed release versions', () => {
+  const registry = registryFixture();
+  const cursor = registry.agents.find(({ id }) => id === 'cursor');
+  cursor.version = '2026.12.02';
+  cursor.distribution = { binary: {} };
+  const catalog = buildAgentCatalog(registry, 'fixed', officialPolicy());
+  const entry = catalog.agents.find(({ id }) => id === cursor.id);
+  assert.equal(entry.version, '2026.12.02');
+  assert.equal(entry.provenance.validatedVersion, '0.73.0');
+
+  for (const version of [undefined, null, 73, '', 'latest', '2026.12', '2026.12.02.1', ' 2026.12.02 ']) {
+    cursor.version = version;
+    assert.throws(
+      () => buildAgentCatalog(registry, 'fixed', officialPolicy()),
+      /Agent cursor has an invalid catalog version/,
+    );
+  }
+});
+
 test('local pins override both executable version and metadata without changing registry', () => {
   const registry = registryFixture();
   const before = structuredClone(registry);
@@ -56,7 +75,7 @@ test('local pins override both executable version and metadata without changing 
 });
 
 test('invalid pins fail explicitly instead of silently following registry', () => {
-  for (const version of [-1, '', 'latest', '^0.72.0', '0.72', null]) {
+  for (const version of [-1, '', 'latest', '^0.72.0', '0.72', null, 'v0.72.0', '2026.12.02']) {
     assert.throws(() => buildAgentCatalog(registryFixture(), 'fixed', officialPolicy({
       versionPins: { 'claude-acp': version },
     })), /version/i);

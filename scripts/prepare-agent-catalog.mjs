@@ -160,7 +160,11 @@ export function buildAgentCatalog(
       distribution.args[1] = `${spec.name}@${pin}`;
     }
     if (override.extraArgs?.length) distribution.args.push(...override.extraArgs);
-    const version = pin ?? String(agent.version ?? '');
+    const version = pin ?? agent.version;
+    if (typeof version !== 'string'
+        || (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) && !isExactSemVer(version))) {
+      throw new Error(`Agent ${id} has an invalid catalog version.`);
+    }
     const validatedVersion = validatedVersions[id];
     return {
       id,
@@ -225,7 +229,7 @@ function validatePolicy(policy) {
   }
   for (const [id, version] of Object.entries(pins)) {
     if (!BUILTIN_AGENT_IDS.includes(id)) throw new Error(`Unknown Agent version pin: ${id}`);
-    if (typeof version !== 'string' || !version || npa.resolve('version-pin', version).type !== 'version') {
+    if (!isExactSemVer(version) || npa.resolve('version-pin', version).type !== 'version') {
       throw new Error(`Agent ${id} version pin must be an exact npm version.`);
     }
   }
@@ -301,10 +305,14 @@ function localCatalogAgent(id, agent) {
   };
 }
 
-function validateValidatedVersion(id, version) {
+function isExactSemVer(version) {
   const parsed = typeof version === 'string' ? semver.parse(version) : null;
   const canonical = parsed && `${parsed.version}${parsed.build.length ? `+${parsed.build.join('.')}` : ''}`;
-  if (!parsed || canonical !== version) {
+  return parsed !== null && canonical === version;
+}
+
+function validateValidatedVersion(id, version) {
+  if (!isExactSemVer(version)) {
     throw new Error(`Agent ${id} validated version must be an exact semantic version.`);
   }
 }

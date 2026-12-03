@@ -231,3 +231,10 @@ Agent 实例新增两个独立能力配置：
 - 测试：Desktop 覆盖 DeepSeek 直启、Claude 本机 adapter/CLI/npx fallback、WorkBuddy 已准备缓存三种 requirements；前端 DOM 覆盖 DeepSeek 新增提示、Claude 编辑时表单变化后的重新检查提示和“立即检查”抑制；七语言 catalog contract 与 TypeScript 检查纳入回归。
 
 过度设计复核：复用现有 Catalog 字段、Sheet、Doctor 和诊断快照，不新增 API、轮询、缓存或状态机。性能只增加一次 Catalog 映射和固定文本渲染，不启动新进程。
+
+## 2026-12-03 修复官方 Agent 版本导致 Windows 客户端退出
+
+- Windows WB 安装包内置的 Cursor 版本 `2026.12.02` 通过生成阶段，随后被运行时的 SemVer 校验拒绝，进程在创建窗口前退出。
+- 构建和客户端统一校验 Catalog 版本，保留官方 Registry 的原始版本格式。`validatedVersion` 与 `versionPins` 继续校验精确版本。
+- 原实现中 Rust 回归复现版本校验错误，生成器回归复现非法版本未被拒绝。修复后 Catalog 生成测试 52 项通过，Rust Catalog、配置和引导相关测试 143 项通过。使用实际 Registry 快照生成 14 条模板，从新 NSIS 包提取 EXE 并用临时用户目录启动，确认 Windows 主窗口显示首次引导。
+- 过度设计与性能复核。复用现有生成器、解析器与 SemVer 库。构建处理固定 14 项，客户端继续一次性解析内置数据，启动过程没有额外 I/O 或进程。
