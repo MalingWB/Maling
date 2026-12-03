@@ -52,6 +52,13 @@ describe('desktopApi', () => {
       projectId: 'project-a', taskId: 'task-002', spec, taskUuid: 'old-forge-generation',
     });
   });
+  it('submits the entire terminal issue card and original scope in one IPC', async () => {
+    const remoteTaskIds = ['task-1', 'task-2'];
+    await desktopApi.removeRemoteCompletedIssueTasks('ws-A', 'issue-1', remoteTaskIds);
+    expect(invokeCommand).toHaveBeenCalledExactlyOnceWith('remove_remote_completed_issue_tasks', {
+      workspaceId: 'ws-A', issueId: 'issue-1', remoteTaskIds,
+    });
+  });
   it('requires the confirmed task generation at the delete IPC boundary', async () => {
     await desktopApi.deleteConversationTask('project-a', 'task-001', 'uuid-a');
     expect(invokeCommand).toHaveBeenCalledWith('delete_conversation_task', {

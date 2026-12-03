@@ -3330,6 +3330,9 @@ export const browserApi: RuntimeApi = {
   removeRemoteCompletedTask(_remoteTaskId: string) {
     return Promise.resolve();
   },
+  removeRemoteCompletedIssueTasks(_workspaceId, _issueId, _remoteTaskIds) {
+    return Promise.resolve();
+  },
   rerunRemoteTask(_taskId: string) {
     // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。
     return Promise.reject({ code: 'remote.source-not-configured', params: {} });

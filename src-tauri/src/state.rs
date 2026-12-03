@@ -775,6 +775,29 @@ impl DesktopState {
             .clone())
     }
 
+    /// A remote Skill commit must not wait on unrelated settings I/O while pinning its binding.
+    pub(crate) fn try_multica_workspace_member(&self, workspace_id: &str) -> Result<Option<bool>> {
+        let context = match self.context.try_lock() {
+            Ok(context) => context,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(anyhow::anyhow!("desktop state lock poisoned"));
+            }
+        };
+        Ok(Some(
+            context
+                .config
+                .desktop_multica_pat
+                .as_deref()
+                .is_some_and(|pat| !pat.trim().is_empty())
+                && context
+                    .config
+                    .desktop_multica_workspaces
+                    .iter()
+                    .any(|ws| ws.id == workspace_id),
+        ))
+    }
+
     pub fn context(&self) -> Result<DesktopContext> {
         Ok(self
             .context

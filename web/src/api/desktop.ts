@@ -726,6 +726,9 @@ export const desktopApi: RuntimeApi = {
   removeRemoteCompletedTask(remoteTaskId: string) {
     return invokeCommand<void>('remove_remote_completed_task', { remoteTaskId });
   },
+  removeRemoteCompletedIssueTasks(workspaceId, issueId, remoteTaskIds) {
+    return invokeCommand<void>('remove_remote_completed_issue_tasks', { workspaceId, issueId, remoteTaskIds });
+  },
   rerunRemoteTask(taskId: string) {
     return invokeCommand<string>('rerun_remote_task', { taskId });
   },

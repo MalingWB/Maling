@@ -1400,6 +1400,26 @@ pub(crate) fn remove_completed_task_entry(state: &mut StateConfig, remote_task_i
     before != state.remote_completed_tasks.len()
 }
 
+/// Remove only the terminal history rows represented by the original issue card.
+/// As in `build_issue_board`, blank issue references belong to direct tasks.
+pub(crate) fn remove_completed_issue_tasks(
+    state: &mut StateConfig,
+    workspace_id: &str,
+    issue_id: &str,
+    remote_task_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if issue_id.is_empty() || workspace_id.is_empty() || remote_task_ids.is_empty() {
+        return false;
+    }
+    let before = state.remote_completed_tasks.len();
+    state.remote_completed_tasks.retain(|row| {
+        !(row.workspace_id == workspace_id
+            && row.issue_ref.as_deref().map(str::trim) == Some(issue_id)
+            && remote_task_ids.contains(&row.remote_task_id))
+    });
+    before != state.remote_completed_tasks.len()
+}
+
 /// #4 rerun 血缘退场排空（纯状态函数，可单测）：观察到的源任务 id ∩ 本地终态历史 → 真删除。
 ///
 /// 观察集来自读命令（[`crate::multica::commands::get_remote_issue_board`]）在 pending 行看到的
@@ -1895,6 +1915,83 @@ mod tests {
             "不存在 → 未删任何条目"
         );
         assert_eq!(state.remote_completed_tasks.len(), 1);
+    }
+
+    #[test]
+    fn remove_completed_issue_tasks_scopes_the_batch_and_is_idempotent() {
+        use tauri::Listener;
+
+        // The command opens the desktop's process-wide home. A child keeps this write
+        // isolated from the real home and from other parallel Rust tests.
+        const CHILD: &str = "GOLD_BAND_ISSUE_REMOVAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("GOLD_BAND_HOME", home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = camino::Utf8PathBuf::from(std::env::var("GOLD_BAND_HOME").unwrap());
+        let context = DesktopContext {
+            repo_root: home.clone(),
+            config: Default::default(),
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        };
+        let store = context.app();
+        assert!(store.paths.user_state_file().starts_with(&home));
+        let desktop = tauri::test::mock_app();
+        desktop.manage(DesktopState::new(context));
+        let (tx, rx) = std::sync::mpsc::channel();
+        desktop.listen(REMOTE_TASKS_UPDATED_EVENT, move |_| tx.send(()).unwrap());
+        let row = |ws: &str, issue: Option<&str>, id: &str| {
+            let mut row = completed(id, "2026-09-20T01:00:00Z");
+            row.workspace_id = ws.into();
+            row.issue_ref = issue.map(str::to_owned);
+            row
+        };
+        let keep = vec![
+            row("ws-B", Some("i"), "t1"),
+            row("ws-A", Some("other"), "t2"),
+            row("ws-A", None, "t2"),
+            row("ws-A", Some("i"), "new-since-click"),
+        ];
+        store
+            .with_state(|state| {
+                state.remote_completed_tasks = vec![
+                    row("ws-A", Some(" i "), "t1"),
+                    row("ws-A", Some("i"), "t2"),
+                ];
+                state.remote_completed_tasks.extend(keep.clone());
+                (true, ())
+            })
+            .unwrap();
+        let remove = || {
+            crate::multica::commands::remove_remote_completed_issue_tasks(
+                desktop.state(),
+                desktop.handle().clone(),
+                "ws-A".into(),
+                "i".into(),
+                ["t1", "t2", "absent"].into_iter().map(String::from).collect(),
+            )
+            .unwrap()
+        };
+
+        remove();
+        assert_eq!(store.load_state().unwrap().remote_completed_tasks, keep);
+        assert_eq!(rx.try_iter().count(), 1);
+        remove();
+        assert_eq!(store.load_state().unwrap().remote_completed_tasks, keep);
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     // ===== #4 rerun 血缘退场：观察备忘 → 心跳排空的接口层固化 =====

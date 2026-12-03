@@ -76,6 +76,17 @@ describe('Direct unread terminal result', () => {
     expect(next.tasksByWorkspace['project-001']?.[0]?.unreadTerminalResult).toEqual(result);
   });
 
+  it.each(['workflow', 'auto', 'direct without agent'] as const)('does not grant mark-unread capability for %s on a live result', mode => {
+    const current = sidebar(null);
+    const row = current.pinnedTasks[0]!;
+    current.pinnedTasks = [{ ...row, runMode: mode === 'direct without agent' ? 'direct' : mode,
+      agentIdentity: mode === 'direct without agent' ? null : row.agentIdentity, canMarkUnread: false }];
+    const next = applyConversationSidebarTerminalResultUpdate(current, {
+      projectId: row.projectId, taskId: row.taskId, unreadTerminalResult: terminalResult('event-001'),
+    });
+    expect(next.pinnedTasks[0]?.canMarkUnread).toBe(false);
+  });
+
   it('restores an explicit unread mark across pinned, workspace, and recent rows without reordering', () => {
     const other = { ...task(null), taskId: 'task-002', taskUuid: 'task-uuid-002', pinned: false, pinnedOrder: null, lastActivityAt: '2026-08-18T10:01:00Z' };
     const target = { ...task(null), pinned: false, pinnedOrder: null, lastActivityAt: '2026-08-18T10:00:00Z' };

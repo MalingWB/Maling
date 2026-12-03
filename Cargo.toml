@@ -76,6 +76,8 @@ unicode-properties = { version = "0.1", features = ["general-category"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+winx = "0.36"
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 winapi-util = "0.1" # by-handle hard-link count before exporting owned skill files
 
 [target.'cfg(not(windows))'.dependencies]
@@ -83,6 +85,7 @@ sys-locale = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 uzers = { version = "0.12", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]

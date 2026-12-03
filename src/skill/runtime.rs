@@ -334,28 +334,33 @@ impl SkillManager {
         b: &RuntimeSkillBundle,
         overwrite: bool,
     ) -> Result<bool> {
-        self.install(key, b, overwrite, None)
+        self.install(key, b, overwrite, None, || Ok(()))
     }
-    pub fn runtime_skill_install_before(
+    pub fn runtime_skill_install_before<G>(
         &self,
         key: &str,
         b: &RuntimeSkillBundle,
         overwrite: bool,
         deadline: Instant,
+        authorize: impl Fn() -> Result<G>,
     ) -> Result<bool> {
-        self.install(key, b, overwrite, Some(deadline))
+        self.install(key, b, overwrite, Some(deadline), authorize)
     }
-    fn install(
+    fn install<G>(
         &self,
         key: &str,
         b: &RuntimeSkillBundle,
         overwrite: bool,
         deadline: Option<Instant>,
+        authorize: impl Fn() -> Result<G>,
     ) -> Result<bool> {
         validate_key(key)?;
         check_deadline(deadline)?;
         b.validate()?;
         let _guard = write_before(key, deadline)?;
+        // Do not stage or run recovery for an already revoked caller. Recovery, if needed,
+        // completes an earlier committed transaction, not this incoming order.
+        drop(authorize()?);
         let lib = Library::open(&self.owned_global_root, true)?.context("missing skill library")?;
         lib.exact_key(key)?;
         self.finish_removal(&lib, key)?;
@@ -367,6 +372,8 @@ impl SkillManager {
                 SKILL_FILE_NAME.as_ref(),
             )?;
             if !overwrite {
+                let _authority = authorize()?;
+                check_deadline(deadline)?;
                 return Ok(false);
             }
         }
@@ -378,30 +385,41 @@ impl SkillManager {
                 .map(|f| (f.path.as_str(), f.bytes.as_slice())),
             exists,
             deadline,
+            authorize,
             || Ok(()),
             || {},
         )?;
         Ok(true)
     }
     pub fn runtime_skill_uninstall(&self, key: &str) -> Result<bool> {
-        self.uninstall(key, None)
+        self.uninstall(key, None, || Ok(()))
     }
-    pub fn runtime_skill_uninstall_before(&self, key: &str, deadline: Instant) -> Result<bool> {
-        self.uninstall(key, Some(deadline))
+    pub fn runtime_skill_uninstall_before<G>(
+        &self,
+        key: &str,
+        deadline: Instant,
+        authorize: impl Fn() -> Result<G>,
+    ) -> Result<bool> {
+        self.uninstall(key, Some(deadline), authorize)
     }
-    fn uninstall(&self, key: &str, deadline: Option<Instant>) -> Result<bool> {
+    fn uninstall<G>(
+        &self,
+        key: &str,
+        deadline: Option<Instant>,
+        authorize: impl Fn() -> Result<G>,
+    ) -> Result<bool> {
         validate_key(key)?;
         let _guard = write_before(key, deadline)?;
+        drop(authorize()?);
         let Some(lib) = Library::open(&self.owned_global_root, false)? else {
-            check_deadline(deadline)?;
-            return self.cleanup_runtime_links(key);
+            return self.cleanup_runtime_links(key, deadline, authorize);
         };
         lib.exact_key(key)?;
         check_deadline(deadline)?;
         let finished = self.finish_removal(&lib, key)?;
         lib.recover(key)?;
         let Some(m) = optional(lib.skills.symlink_metadata(key))? else {
-            return Ok(self.cleanup_runtime_links(key)? || finished);
+            return Ok(self.cleanup_runtime_links(key, deadline, authorize)? || finished);
         };
         if m.is_dir() && !symlink::cap_reparse(&m) {
             open_regular(
@@ -423,8 +441,11 @@ impl SkillManager {
             .transaction(key, true)?
             .context("missing skill transaction")?;
         super::bundle_fs::discard_previous(&tx)?;
-        check_deadline(deadline)?;
-        lib.skills.rename(key, &tx, REMOVED)?;
+        {
+            let _authority = authorize()?;
+            check_deadline(deadline)?;
+            lib.skills.rename(key, &tx, REMOVED)?;
+        }
         drop(tx);
         // The rename is the commit. Any failed cleanup retains the tombstone for retry, including
         // before reinstall, and a failed detach has not removed any Agent choices.
@@ -438,7 +459,7 @@ impl SkillManager {
         let Some(m) = optional(tx.symlink_metadata(REMOVED))? else {
             return Ok(false);
         };
-        self.cleanup_runtime_links(key)?;
+        self.cleanup_runtime_links(key, None, || Ok(()))?;
         if m.is_dir() && !symlink::cap_reparse(&m) {
             purge_dir(&tx, REMOVED)?;
         } else {
@@ -448,11 +469,32 @@ impl SkillManager {
         lib.forget_empty(key);
         Ok(true)
     }
-    fn cleanup_runtime_links(&self, key: &str) -> Result<bool> {
+    fn cleanup_runtime_links<G>(
+        &self,
+        key: &str,
+        deadline: Option<Instant>,
+        authorize: impl FnOnce() -> Result<G>,
+    ) -> Result<bool> {
+        let targets = self.configured_agent_dirs_for_scope(SkillSource::Global, None, None);
+        // Probe configured paths before taking the binding lock. Only candidate directories
+        // stay open; the leaf is checked again against the expected target before unlinking.
+        let mut candidates = Vec::new();
+        for agent in targets {
+            if let Some(dir) =
+                symlink::bind_managed_link_candidate(agent.skills_dir.as_std_path(), key)?
+            {
+                candidates.push((dir, agent.skills_dir));
+            }
+        }
+        // No bundle/tombstone: detaching only managed links is itself the write. Authorize
+        // the group, not each link separately, so revocation cannot cause a partial detach.
+        let _authority = authorize()?;
+        check_deadline(deadline)?;
         let mut changed = false;
-        for agent in self.configured_agent_dirs_for_scope(SkillSource::Global, None, None) {
-            changed |= symlink::remove_managed_link(
-                agent.skills_dir.as_std_path(),
+        for (dir, agent_dir) in candidates {
+            changed |= symlink::remove_bound_managed_link(
+                &dir,
+                agent_dir.as_std_path(),
                 key,
                 self.owned_global_root.as_std_path(),
             )?;

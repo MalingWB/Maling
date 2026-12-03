@@ -829,6 +829,10 @@ export function removeRemoteCompletedTask(remoteTaskId: string) {
   return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId);
 }
 
+export function removeRemoteCompletedIssueTasks(workspaceId: string, issueId: string, remoteTaskIds: string[]) {
+  return getRuntimeApi().removeRemoteCompletedIssueTasks(workspaceId, issueId, remoteTaskIds);
+}
+
 export function rerunRemoteTask(taskId: string) {
   return getRuntimeApi().rerunRemoteTask(taskId);
 }

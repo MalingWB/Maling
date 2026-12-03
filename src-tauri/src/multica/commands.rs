@@ -50,9 +50,8 @@ use crate::view_models_conversation::{
 /// 判定（不永久阻塞用户发送，不劣于无等待语义），下一轮重试自愈。
 const MULTICA_RESUME_STARTUP_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `batch-status` 单批 task_id 上限（server 侧硬上限，超出 400）——issue-bound 任务三源
-/// 合并后所选 workspace 总数有界（active 在飞小 + pending 队列小 + 终态历史 50/workspace），
-/// 当前一批即够；常量锁定分片契约，历史上限调整后仍按 server 上限分批。
+/// `batch-status` 单次请求允许的 task_id 数。终态历史上限在所有工作区间共享；
+/// 所选工作区的待处理队列不受该历史上限约束，三路合并后仍须按服务端上限分批。
 const BATCH_STATUS_MAX_IDS: usize = 500;
 
 /// 远程任务看板（issue 锚，唯一消费方是远程任务管理页）。
@@ -1243,6 +1242,31 @@ pub fn remove_remote_completed_task(
         .with_state(|state_cfg| {
             let removed =
                 crate::multica::bridge::remove_completed_task_entry(state_cfg, &remote_task_id);
+            (removed, removed)
+        })
+        .map_err(command_error)?;
+    if removed {
+        crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
+    }
+    Ok(())
+}
+
+/// Remove an all-terminal issue card as a single local history transaction.
+#[tauri::command]
+pub fn remove_remote_completed_issue_tasks<R: tauri::Runtime>(
+    state: State<'_, DesktopState>,
+    app_handle: AppHandle<R>,
+    workspace_id: String,
+    issue_id: String,
+    remote_task_ids: HashSet<String>,
+) -> CommandResult<()> {
+    let context = state.context().map_err(command_error)?;
+    let removed = context
+        .app()
+        .with_state(|state_cfg| {
+            let removed = crate::multica::bridge::remove_completed_issue_tasks(
+                state_cfg, &workspace_id, &issue_id, &remote_task_ids,
+            );
             (removed, removed)
         })
         .map_err(command_error)?;

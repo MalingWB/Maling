@@ -255,7 +255,10 @@ function applyConversationSidebarTaskTerminalResult(
     if (taskUuid && task.taskUuid !== taskUuid) return task;
     const current = task.unreadTerminalResult ?? null;
     const next = update(current);
-    return sameTerminalResult(current, next) ? task : { ...task, unreadTerminalResult: next };
+    if (sameTerminalResult(current, next)) return task;
+    // A new terminal result establishes the restore capability; acknowledging it does not revoke it.
+    const canMarkUnread = next && task.runMode === 'direct' && task.agentIdentity ? true : task.canMarkUnread;
+    return { ...task, unreadTerminalResult: next, canMarkUnread };
   });
 }
 

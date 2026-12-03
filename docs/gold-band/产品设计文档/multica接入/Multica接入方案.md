@@ -31,6 +31,8 @@ Multica 的 Runtime 页签管理**本机码灵自有全局 Skill 库**，不是 
 
 例如目录 `pr-review` 的展示名可以是 `PR Review`；网页编辑后仍保存到 `pr-review`。Runtime bundle 支持文本和二进制附件；单文件最多 4 MiB，整包最多 8 MiB、256 个文件（含根 `SKILL.md`，按原始字节计）。超限整项失败，不静默丢附件。
 
+**本地写入边界**：安装、覆盖和卸载在提交时校验认领工单的连接代际、workspace 成员资格及该 workspace 当前绑定的 runtime ID。任一失效即不提交；授权 guard 只覆盖最后的本地提交，不跨网络请求、等锁或暂存。Skill 库的事务目录在同父临时目录写完整所有权标记后，以不覆盖方式原子发布；若正式目录已存在，只使用标记有效的目录，不接管未知目录。
+
 **原有通道并存**：码灵「从远程同步」仍按用户选择从 Multica workspace 拉取；`local-skills` 继续服务从本机导入 workspace；任务注入不读写本次工单。三者不因新增能力而改协议、限额或分发策略，也不新增常驻轮询或安装台账。
 
 ## 1. Multica 基本原理（针对本次接入）
@@ -445,9 +447,9 @@ multica.session-resume-failed   // 保留在码表但 M4-d 起不 emit（resume 
 **安全边界**：localhost callback 是 Multica CLI 同款机制，回调地址由 Multica Web 白名单校验（仅 localhost / 127.0.0.1 / RFC1918 私网，见 `validateCliCallback`），不会把 token 回跳到任意公网域名；临时 server 仅监听本机环回、登录完成后立即关停。登录本身走 Multica 原生邮箱/OAuth，凭证只在浏览器与 Multica Web 之间流转，码灵只接收一次性 JWT 再换 PAT，**全程不接触用户邮箱密码**。
 
 **workspace：绑定 = 成员资格自动镜像（M5-di，强镜像）**：`multica_workspaces` 不再是用户手动挑选的子集，而是 **multica 成员资格列表的本地镜像**（绑定列表 ≡ 成员资格列表，server 成员列表为权威事实源），每条含 `{id, name, slug, provider}`（provider = register `type`，M5-dk 恢复；自动镜像新增时写默认值 `claude-acp`，无 UI 选择入口）。**本地无手动添加/移除入口**——加入/退出工作区在 multica 网页操作，客户端自动跟随。**切换 active 仍是纯 UI 视图切换，不触发 register、也不切换执行目录**（执行目录由该次任务自己的 `local_project_id` 决定）。
-- **镜像触发**：连接成功后先镜像、再对绑定全量 register。之后，需求管理页可见时（含已连接但尚无工作区的空态），或主窗口从其他应用切回时（不限页面），客户端向心跳提交成员检查需求。重复需求合并，按需检查的最短间隔为 60 秒：切回不一定立即访问服务端，也不保证 60 秒内出现新工作区。没有前台需求时仍按 30 分钟兜底，检查失败则保留原绑定、退避 5 分钟。
-- **镜像规则**（`sync_workspace_memberships`）：server 列表拉取失败 → 不触碰本地状态（权威取不到就不动），按退避重试；新加入 → 补绑定（name 取 server 值，slug=id 兜底——list 接口不含 slug，slug 不在关键路径）；已退出 → 清绑定 + 清 runtime_id 缓存（防心跳对已退出 workspace 持续 404 自愈循环）；name 变更 → 就地刷新（web 改名后 UI 不滞后到下个周期之外）；active 指针指向被清理项 → 回退首个保留项（无则清空）。有变更才落盘/镜像运行期配置/发事件刷新前端；无差异零写入零事件（幂等快速路径，覆盖周期内大多数调用）。
-- **register 时机（单一注册职责）**：镜像本身不做 register——启动/connect 时遍历镜像出的绑定列表全量 register，镜像新增的绑定由常驻自愈 tick（3s）兜底 register。
+- **镜像触发**：连接成功后先镜像、再对绑定全量 register。之后，需求管理页可见时（含已连接但尚无工作区的空态），或主窗口从其他应用切回时（不限页面），客户端向心跳提交成员检查需求。重复需求合并，按需检查的最短间隔为 60 秒：切回不一定立即访问服务端，也不保证 60 秒内出现新工作区。没有前台需求时仍按 30 分钟兜底，失败后退避 5 分钟。
+- **镜像规则**（`sync_workspace_memberships`）：server 列表拉取失败 → 不触碰本地状态（权威取不到就不动），按退避重试；新加入 → 补绑定（name 取 server 值，slug=id 兜底——list 接口不含 slug，slug 不在关键路径）；已退出 → 立即撤销该工作区的 runtime 绑定，即使本地设置保存失败也不保留其权限；保存失败后不得依据旧镜像补注册，须等重新同步成功后按最新成员列表补注册；name 变更 → 就地刷新（web 改名后 UI 不滞后到下个周期之外）；active 指针指向被清理项 → 回退首个保留项（无则清空）。有变更才落盘/镜像运行期配置/发事件刷新前端；无差异零写入零事件（幂等快速路径，覆盖周期内大多数调用）。
+- **register 时机（单一注册职责）**：镜像本身不做 register——启动/connect 时遍历镜像出的绑定列表全量 register，镜像新增的绑定由常驻自愈 tick（3s）兜底 register。运行期间，成员同步与缺失 runtime 的补注册在保活之外单飞执行；即使成员列表或注册请求未返回，已注册 runtime 的心跳和 prepare lease 续期也不等待。
 - register 幂等 ⇒ 同一 workspace 无关镜像/启动次数，runtime_id 永远稳定：
   - 该 workspace **已绑过 agent** → runtime_id 不变 → **直接复用，无需重绑**；
   - 该 workspace **首次 register**（新 runtime 行）→ 需管理员在 multica web 绑 agent。
@@ -460,7 +462,7 @@ multica.session-resume-failed   // 保留在码表但 M4-d 起不 emit（resume 
 
 - **issue 类型标记 / 类型过滤 / 未就绪提醒（M5-ba §12.40 → M5-bb §12.42 改提醒不阻断）**：适配 multica 的 story dev/test 拆分。任务卡片在状态徽标左侧增加**类型徽标**（仅 dev/test/bug 渲染，`general` 与未知值不渲染——对齐 multica 自有 views 的 `hideGeneral` 惯例，新类型不猜文案）；页脚工具条增加**类型过滤**下拉（全部/开发/测试，纯客户端过滤已加载列表，bug/general 归「全部」，过滤态是瞬时 UI 状态、不持久化）。**就绪标记正向化 + 待办就绪优先（M5-co，取代 §12.42「未就绪」负向提醒）**：对应开发任务已完成的 test 任务（`is_ready === true`）显示绿色「已就绪」徽标 + 语义 Tooltip，并在待办列内**稳定靠前排序**（可执行的任务优先被看见）；未就绪 / 非 test / 字段缺失（旧 server）不显示任何就绪徽标（无信号不标）；仍**不置灰、不阻断执行**——徽标由前端谓词 `isTaskReady` 驱动，claim 路径无拦截。另：需要创建 DPMS 需求且 story 关联尚未回传的任务显示红色「DPMS」徽标（后端三源合成 `dpmsLinkPending`，Tooltip 说明，回传成功后自动消失，M5-co）。
 - **任务名搜索（M5-cs）**：底部工具条类型过滤旁增加搜索输入框（Search 图标 + i18n 占位符「搜索任务名…」，7 语言同步）。**大小写不敏感子串匹配任务标题**，跨四列全量过滤，与类型过滤可组合（交集）、与「移出列表」视图过滤叠加；trim 后空查询 = 不过滤。纯客户端过滤已加载列表（任务量增长后不动服务端契约），搜索态是瞬时 UI 状态、不持久化；门控同类型过滤（已连接且有工作空间）。
-- **移出列表（M5-bm §12.52 → M5-bo §12.54 按行数据源分派）**：任务卡片（四列全状态，含待办与已完成）带「移出列表」按钮（Trash2）。**语义按行数据源分派（M5-bo 修正）**：**终态行**（completed/failed）的唯一数据源是本地 `remote_completed_tasks` 历史（服务端不回传终态）——移出即**真删除本地历史条目**（`remove_remote_completed_task` 命令，幂等），刷新不再「复活」，Tooltip「移出并删除本地完成记录，刷新不再显示」；删除的是列表回看索引，**不删本地会话本体**。**pending/running 行**每次刷新从服务端/内存重建——纯本页内存态视图过滤即全部语义，不调删除接口，Tooltip「仅从码灵侧列表移除，刷新后恢复」，服务端侧删除后自然消失（服务端是 active 行的唯一事实源）。均不弹确认框（ui-interaction §1 的删除确认针对破坏性删除；hint 如实说明各行语义）。
+- **移出列表**：issue 卡全为终态时，一次移出点击时卡上的本地终态记录，不删本地会话；含待办或运行中任务的卡只隐藏，刷新恢复，详见[看板设计](issue状态一一对应-码灵侧设计.md) §7.2。直接任务仍按单行处理：终态调用 `remove_remote_completed_task`，其余仅隐藏。移出不弹确认框，提示说明是删除本地记录还是仅在本页隐藏。
 - **multica 平台快捷跳转（M5-ck）**：底部工具条右侧组（账号标识与手动刷新之间）增加 `ExternalLink` ghost 图标按钮，点击经系统浏览器打开 multica 平台 Web（地址 = settings VM 的 `multicaAppUrl`，渠道编译期默认或运行期地址覆盖产生；桌面端走 tauri opener 插件）。门控继承 footer 的 `source === 'multica' && connected`——非 multica 来源、未连接不出现；`multicaAppUrl` 未配置（null）时不渲染。Tooltip 与 aria-label 同文案 `remote.taskManagement.openPlatform`「打开 {{source}} 平台」，来源名经注册表名片插值，不散写品牌名。跳转目标为平台根地址，不做 workspace/issue 深链（multica Web 路由结构无本仓可验证真源）。
 - **卡片标题悬停全文（开发设计 §12.97）**：任务卡片标题单行截断，长任务名尾部被省略导致同前缀任务难以区分——悬停**卡片主体**（标题 + 全部徽标区；可点终态行即整颗回看按钮）经 Tooltip 显示任务全名。**仅当标题真实溢出**（`scrollWidth > clientWidth`）时弹出，短标题悬停无气泡（复用 `useOverflowTooltip`，ui-interaction §9：trigger 为整颗控件、不用原生 title）；操作按钮（执行/重新执行/移出；M5-db 起取消按钮移除）在 trigger 之外，各自 Tooltip 与点击语义不变。纯前端展示，协议/后端/持久化零变化。
 
@@ -896,7 +898,7 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - **根因**：原来 register 只启动全量跑一次 + workspace 绑定时注册；`connect_multica` 不注册 → 连接后首心跳空转；心跳 404 清 runtime_id 后不自愈 → 永不长连。
   - **修复**：
     - `state.rs` `runtime_id_pairs()` 返回 `Vec<(workspace_id, runtime_id)>` 供心跳循环 workspace 上下文自愈；`clear_runtime_id(workspace_id)` 单 key 定点清除
-    - `loop_.rs` 抽取共享 helper `register_workspace(client, workspace_id, provider, daemon_id, shared)`，`run_heartbeat_loop` 在每次 tick 先调 `self_heal_registration` 尝试补注册缺失的 runtime_id，再对各 workspace 发送心跳；404 时 `clear_runtime_id` 清除 stale 条目 → 下一 tick 自愈自动补
+    - `loop_.rs` 抽取共享 helper `register_workspace(client, workspace_id, provider, daemon_id, shared)`，`run_heartbeat_loop` 调度缺失 runtime_id 的自愈注册，现有 runtime 的心跳不等待补注册完成；404 时 `clear_runtime_id` 清除 stale 条目 → 下一 tick 自愈自动补
     - `commands.rs` `connect_multica` 调 `register_all_bound_workspaces` 即时注册所有已绑定 workspace（claim 依赖 runtime_id，注册完成前不返回）
   - **验证**：`runtime_id_pairs_carries_workspace_for_self_heal` + `clear_runtime_id_singular_drops_one_keeps_rest` 单测通过。
 

@@ -142,6 +142,7 @@ const mocks = vi.hoisted(() => ({
   requestMulticaWorkspaceSync: vi.fn(),
   getRemoteTaskRequirement: vi.fn(),
   removeRemoteCompletedTask: vi.fn(),
+  removeRemoteCompletedIssueTasks: vi.fn(),
   rerunRemoteTask: vi.fn(),
   setActiveMulticaWorkspace: vi.fn(),
   openExternalUrl: vi.fn(),
@@ -155,6 +156,7 @@ vi.mock('@/api', () => ({
   requestMulticaWorkspaceSync: mocks.requestMulticaWorkspaceSync,
   getRemoteTaskRequirement: mocks.getRemoteTaskRequirement,
   removeRemoteCompletedTask: mocks.removeRemoteCompletedTask,
+  removeRemoteCompletedIssueTasks: mocks.removeRemoteCompletedIssueTasks,
   rerunRemoteTask: mocks.rerunRemoteTask,
   setActiveMulticaWorkspace: mocks.setActiveMulticaWorkspace,
   openExternalUrl: mocks.openExternalUrl,
@@ -259,7 +261,11 @@ const roots: ReturnType<typeof createRoot>[] = [];
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  vi.clearAllMocks();
+  // An intentionally unconsumed once response (or an early assertion failure) must
+  // not become the next page's mount response. Clearing call history is insufficient.
+  vi.resetAllMocks();
+  mocks.removeRemoteCompletedTask.mockResolvedValue(undefined);
+  mocks.removeRemoteCompletedIssueTasks.mockResolvedValue(undefined);
   mocks.requestMulticaWorkspaceSync.mockResolvedValue(undefined);
   getMulticaSettings.mockResolvedValue(baseSettings());
   setActiveMulticaWorkspace.mockResolvedValue(baseSettings());
@@ -1166,7 +1172,6 @@ describe('RemoteTaskManagementPage (container)', () => {
 
   // 移出 issue 卡（全终态）：删除该 issue 下全部本地终态历史（真删除），卡片消失。
   it('removes an all-terminal card by deleting every terminal task\'s local history', async () => {
-    mocks.removeRemoteCompletedTask.mockResolvedValue(undefined);
     getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
@@ -1192,12 +1197,114 @@ describe('RemoteTaskManagementPage (container)', () => {
     });
     await act(async () => { await flushAsync(); });
 
-    // 该 issue 下全部终态行逐条真删（幂等），其余卡保留。
-    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledTimes(2);
-    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledWith('rt-done-1');
-    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledWith('rt-done-2');
+    expect(mocks.removeRemoteCompletedIssueTasks.mock.calls).toEqual([
+      [ws004.id, 'i-done', ['rt-done-1', 'rt-done-2']],
+    ]);
+    expect(mocks.removeRemoteCompletedTask).not.toHaveBeenCalled();
     expect(container.querySelector('[data-testid="issue-i-done"]')).toBeNull();
     expect(container.querySelector('[data-testid="issue-i-live"]')).toBeTruthy();
+  });
+
+  it.each(['commit', 'reject'] as const)('settles the whole original card after switching workspaces (%s)', async (outcome) => {
+    vi.useFakeTimers(); // Workspace switches and deferred responses, not poll ticks, drive this timeline.
+    const targets = ['rt-1', 'rt-2'];
+    const remaining = new Set(targets);
+    let settle!: () => void;
+    const gate = new Promise<void>((resolve) => { settle = resolve; });
+    const remove = async (ids: string[]) => {
+      await gate;
+      if (outcome === 'reject') throw new Error('write failed');
+      ids.forEach(id => remaining.delete(id));
+    };
+    mocks.removeRemoteCompletedTask.mockImplementation((id: string) => remove([id]));
+    mocks.removeRemoteCompletedIssueTasks.mockImplementation((_workspace: string, _issue: string, ids: string[]) => remove(ids));
+    getRemoteTaskRequirement.mockReturnValueOnce(new Promise(() => {}));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({
+      workspaces: [ws004, ws005], lastActiveWorkspaceId: ws004.id,
+      boardsByWorkspace: {
+        [ws004.id]: boardOf([issueCard({ issueId: 'shared', tasks: targets.map(id => task({ id, status: 'completed' })) })]),
+        [ws005.id]: boardOf([issueCard({ issueId: 'shared', title: 'Other workspace', tasks: [task({ id: 'new-work', workspaceId: ws005.id })] })]),
+      },
+    }));
+    const { container } = await renderPage();
+    const click = (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    await click('[data-testid="issue-shared"] button[aria-label$="removeTask"]');
+    await click('[data-testid="ws-pick-ws-005"]');
+    expect(container.textContent).toContain('Other workspace');
+    if (outcome === 'commit') {
+      // A new visit to A may already contain a newer task on the same card. The old
+      // success must not hide that card just because its workspace and issue still match.
+      getRemoteIssueBoard.mockResolvedValueOnce(baseVm({
+        workspaces: [ws004, ws005], lastActiveWorkspaceId: ws004.id,
+        boardsByWorkspace: { [ws004.id]: boardOf([issueCard({
+          issueId: 'shared', title: 'New task on original issue', tasks: [task({ id: 'new-work' })],
+        })]) },
+      }));
+      await click('[data-testid="ws-pick-ws-004"]');
+    }
+    await click('[data-testid="issue-shared"] button[aria-label$="executeTask"]');
+    await act(async () => { settle(); await flushAsync(); });
+
+    expect([...remaining]).toEqual(outcome === 'commit' ? [] : targets);
+    expect(mocks.removeRemoteCompletedIssueTasks.mock.calls).toEqual([[ws004.id, 'shared', targets]]);
+    expect(container.textContent).toContain(outcome === 'commit' ? 'New task on original issue' : 'Other workspace');
+    expect(container.textContent).not.toContain('mock-error');
+    expect(container.querySelector('[data-hidden-busy-key="new-work"]')).not.toBeNull();
+  });
+
+  it('keeps a new queued task on the issue when terminal removal settles after a same-workspace refresh', async () => {
+    vi.useFakeTimers();
+    const old = task({ id: 'old', status: 'completed' });
+    const queued = task({ id: 'new', status: 'queued' });
+    const snapshot = (title: string, tasks: RemoteTaskVm[]) => baseVm({
+      workspaces: [ws004], lastActiveWorkspaceId: ws004.id,
+      boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ issueId: 'i', title, tasks })]) },
+    });
+    let commit!: () => void;
+    let publish!: (board: RemoteIssueBoardVm) => void;
+    mocks.removeRemoteCompletedIssueTasks.mockReturnValueOnce(new Promise<void>(resolve => { commit = resolve; }));
+    getRemoteIssueBoard
+      .mockResolvedValueOnce(snapshot('Original', [old]))
+      .mockResolvedValueOnce(snapshot('Old aggregate', [queued, old]))
+      .mockReturnValueOnce(new Promise(resolve => { publish = resolve; }));
+    const { container } = await renderPage();
+    const click = (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    const queuedAction = () => container.querySelector('[data-testid="issue-i"] button[aria-label$="executeTask"]');
+    await click('[data-testid="issue-i"] button[aria-label$="removeTask"]');
+    await click('button[aria-label="common.refresh"]');
+    expect(queuedAction()).not.toBeNull();
+    await act(async () => { commit(); });
+    expect(queuedAction()).not.toBeNull();
+    await act(async () => { publish(snapshot('Updated aggregate', [queued])); });
+    expect(queuedAction()).not.toBeNull();
+    expect(container.querySelector('[data-testid="issue-i"] button[aria-label$="rerunTask"]')).toBeNull();
+    expect(container.textContent).toContain('Updated aggregate');
+    expect(mocks.removeRemoteCompletedIssueTasks.mock.calls).toEqual([[ws004.id, 'i', ['old']]]);
+  });
+
+  it.each(['old', 'fresh', 'mixed'] as const)('reconciles a %s in-flight response without redundant reads', async snapshot => {
+    vi.useFakeTimers();
+    const old = task({ id: 'old', status: 'completed' });
+    const fresh = task({ id: 'fresh', status: 'queued' });
+    const board = (tasks: RemoteTaskVm[]) => baseVm({ workspaces: [ws004], lastActiveWorkspaceId: ws004.id,
+      boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ issueId: 'i', tasks })]) },
+    });
+    let commit!: () => void;
+    let finishRead!: (board: RemoteIssueBoardVm) => void;
+    mocks.removeRemoteCompletedIssueTasks.mockReturnValueOnce(new Promise<void>(resolve => { commit = resolve; }));
+    // Only a mixed response should consume the optional authoritative follow-up.
+    getRemoteIssueBoard.mockResolvedValueOnce(board([old]))
+      .mockReturnValueOnce(new Promise(resolve => { finishRead = resolve; }))
+      .mockResolvedValueOnce(board([fresh]));
+    const { container } = await renderPage();
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="issue-i"] button[aria-label$="removeTask"]')!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="common.refresh"]')!.click(); });
+    await act(async () => { commit(); });
+    expect(container.querySelector('[data-testid="issue-i"]')).toBeNull();
+    await act(async () => { finishRead(board(snapshot === 'old' ? [old] : snapshot === 'fresh' ? [fresh] : [fresh, old])); });
+    expect(container.querySelector('[data-testid="issue-i"] button[aria-label$="rerunTask"]')).toBeNull();
+    expect(!!container.querySelector('[data-testid="issue-i"] button[aria-label$="executeTask"]')).toBe(snapshot !== 'old');
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(snapshot === 'mixed' ? 3 : 2);
   });
 
   // 移出 issue 卡（含 active task）：纯视图过滤——不删本地历史、不调删除 API；刷新恢复。
@@ -1218,6 +1325,7 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(container.querySelector('[data-testid="issue-i-q"]')).toBeNull();
     // active 行每次从服务端/内存重建：不删本地历史、不调任何删除 API。
     expect(mocks.removeRemoteCompletedTask).not.toHaveBeenCalled();
+    expect(mocks.removeRemoteCompletedIssueTasks).not.toHaveBeenCalled();
 
     // 手动刷新 → 重新拉取成功 → 移出集合清空，卡随服务端数据回到看板（服务端真源）。
     const refreshBtn = container.querySelector('button[aria-label="common.refresh"]') as HTMLButtonElement;
@@ -1250,6 +1358,7 @@ describe('RemoteTaskManagementPage (container)', () => {
     await act(async () => { await flushAsync(); });
 
     expect(mocks.removeRemoteCompletedTask).not.toHaveBeenCalled();
+    expect(mocks.removeRemoteCompletedIssueTasks).not.toHaveBeenCalled();
     expect(container.querySelector('[data-testid="issue-i-mix"]')).toBeNull();
   });
 
@@ -1305,7 +1414,6 @@ describe('RemoteTaskManagementPage (container)', () => {
 
   // 移出直接任务（原语义）：终态行真删本地历史；无 rerun 入口。
   it('removes a terminal direct task by deleting its local history entry', async () => {
-    mocks.removeRemoteCompletedTask.mockResolvedValue(undefined);
     getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
@@ -1326,7 +1434,8 @@ describe('RemoteTaskManagementPage (container)', () => {
     });
     await act(async () => { await flushAsync(); });
 
-    expect(mocks.removeRemoteCompletedTask).toHaveBeenCalledWith('rt-d-done');
+    expect(mocks.removeRemoteCompletedTask.mock.calls).toEqual([['rt-d-done']]);
+    expect(mocks.removeRemoteCompletedIssueTasks).not.toHaveBeenCalled();
     expect(container.querySelector('[data-testid="task-rt-d-done"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-rt-d-q"]')).toBeTruthy();
   });

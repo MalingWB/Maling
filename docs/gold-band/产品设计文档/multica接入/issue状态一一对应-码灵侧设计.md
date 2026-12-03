@@ -216,7 +216,7 @@ RemoteIssueVm {
 
 **跳转目标（内网二测定版）**：卡片主体点击的会话跳转目标由 `pickLocalRunTarget` 决定——优先卡内带本地链接（project/local task/run 三元组齐全）的 running run（进行中看现场），否则最新带本地链接的终态 run（回看）。修复了码灵启动的任务进入进行中后点击无跳转、终态才可跳的缺口；远端执行（无本地链接）的卡不提供跳转。
 
-**移出语义**：卡内全终态 → 删除该 issue 下全部本地终态历史；含 active task → 仅当前视图隐藏（刷新恢复）。direct task 沿用原语义。
+**移出语义**：卡内全终态时，一次提交点击时的 workspace ID、issue ID 和卡上所有 remote task ID。后端在一次 `with_state` 中只删除同时匹配三者的本地终态历史；有变化才广播一次，重复移出不广播。不删本地会话，也不影响未列在卡上的记录。提交期间若同一 issue 出现新任务，成功回包不得按 issue ID 隐藏新卡；若当前卡同时含有已提交和新增的任务，重读权威看板，以返回结果重算卡片。含 queued/running task 的卡只在当前视图隐藏，刷新恢复，不删其中的终态历史。direct task 沿用原单任务行为。
 
 ### 7.3 `RemoteTaskManagementPage`
 
@@ -280,7 +280,7 @@ RemoteIssueVm {
 - 页面快照策略：成功整表替换并淘汰缺席；失败按 workspace 保留上一轮（不降级/不淘汰/不跳列）；冷启动失败不显示半成品。
 - 分桶：6 category 各入列；闭集外不渲染且无提示出口；空输入。
 - rerun 门控真值表（blocked / cancelled / in_progress / 有 active task）。
-- 移出：全终态 → 删历史；含 active → 仅视图隐藏。
+- 移出：全终态卡一次删除，卡外、其他 issue 或其他 workspace 的记录不变；重复操作不广播；含 active 的卡仅隐藏。
 - 卡片主 task / 可用动作映射。
 - 页面：取消入口不存在、10 秒 刷新单飞、搜索/类型过滤作用于卡片。
 - i18n parity（7 语言键齐平）。

@@ -652,6 +652,8 @@ export interface RuntimeApi {
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
   /// 仅终态行（completed/failed）有意义——pending/running 行不来自本地历史。
   removeRemoteCompletedTask(remoteTaskId: string): Promise<void>;
+  /// 一次移出原 workspace / issue 卡中列出的终态历史，未命中的条目保留。
+  removeRemoteCompletedIssueTasks(workspaceId: string, issueId: string, remoteTaskIds: string[]): Promise<void>;
   /// 重新执行终态任务：server 克隆新任务（新 id、queued、同 issue、attribution 指回源任务），
   /// 成功返回新任务 id；源任务与 issue 状态不变，新任务经列表刷新自然进板（按 id 去重）。
   rerunRemoteTask(taskId: string): Promise<string>;

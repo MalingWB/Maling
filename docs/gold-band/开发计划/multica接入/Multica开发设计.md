@@ -23,7 +23,11 @@
 | uninstall / 刷新 | 按 key 幂等卸载，清受管链接但不跟随链接删除目标。仅真实文件变更后刷新相关本机消费端；不把 skip 当成内容变更。 |
 | 共用存储边界 | 旧主动拉取和新 runtime 写入同一自有库，互斥必须跨两个入口及不同 SkillManager 实例有效，不将 HTTP 放入临界区。旧文本 1 MiB 单文件契约不随新通道放宽，新通道 4 MiB/文件、8 MiB/整包、256 文件，在解码和落盘前做有界校验。 |
 
-工单期限：Skill 使用同一次心跳认领的单调时钟预算，拉明细、等待写锁和暂存不能各自重新获得 60 秒；为结果上报预留时间。明细已终态或提交前已过期，就不再开始写入。已开始的目录交换必须提交或回滚。桌面端收到真实变更通知时，仅刷新已打开的全局 Skill 列表；迟到的读取结果不得覆盖本地保存、同步选择或删除结果。
+工单期限：Skill 使用同一次心跳认领的单调时钟预算，拉明细、等待写锁和暂存不能各自重新获得 60 秒；为结果上报预留时间。明细已终态或提交前已过期，不开始写入。安装、覆盖或卸载须先取得库写锁、完成必要暂存，再在同一授权 guard 内复核连接代际、workspace 成员资格和 runtime 绑定并提交本地变更。等待期间换号、撤销成员或更换 runtime 均不得让旧工单写入；网络请求、等锁和暂存不持有该 guard。已开始的目录交换必须提交或回滚。
+
+事务目录初始化：在同父临时目录写完所有权标记，再以不覆盖方式原子发布到正式名称。写标记中断不能占住正式名称；若发布时已有同名目录，验证其标记，只复用合法目录，未知目录保持原样。
+
+桌面端收到真实变更通知时，仅刷新已打开的全局 Skill 列表；迟到的读取结果不得覆盖本地保存、同步选择或删除结果。
 
 回归重点：目录名与展示名不同的导出→编辑→写回；市场 slug 与展示名不同；二进制往返；非法路径及超限失败不产生半包；默认跳过与重复卸载；覆盖不改变 Agent 同步选择；并发旧拉取/新推装得到一个完整版本而非混合文件集。服务端心跳下发、网页轮询到终态与真实环境徽标在内网联调验收，不以本地单测代替。
 
@@ -613,7 +617,7 @@ pub struct ActiveRemoteRun { pub local_task_uuid: String, pub local_project_id: 
 
 职责（对应接入方案 3.2.4）：
 - **启动全量 register**：遍历 `desktop_multica_workspaces` 逐个 register（幂等取回 runtime_id 缓存）。
-- **新添加 register**：用户添加 workspace 时 register 该 workspace。
+- **运行期补注册**：成员镜像新增绑定或心跳发现原 runtime 已失效时，补注册缺失 runtime。成员同步和补注册不阻塞已注册 runtime 的保活，单飞与退避规则见 §12.109。
 - **常驻 3s 心跳**（Req D 演示反馈调整由「执行期」改为「常驻」；M5-cx 由 15s 提频，multica 侧心跳优化对齐）：与 multica 建立连接后即对**全部已连接 workspace 的 runtime** 持续心跳，不再仅 claim→complete 期间。迭代源由 `collect_active_runtime_ids`（仅 `active_runs`）改为 `state.all_runtime_ids()`（读 `runtime_ids`，= 所有已连接工作空间）；`active_runtime_ids` 保留给 cancel 检测用。每 3s `POST /heartbeat`（≠ metrics 的 15min，两套并存）；runtime-assets 工单处理完成后经 `heartbeat_once` 补发排空（§12.94）。
 - **prepare-lease 续期**（Req D 新增，claim-at-click 后、start 前）：同循环遍历 `state.prepare_leases`（claim 写入 / start 移除），对每条调 `client.extend_prepare_lease(runtime_id, task_id)`（`POST /api/daemon/runtimes/{rid}/tasks/{tid}/prepare-lease`），避免用户在 composer 选模型/改需求（可能 >45s）期间被 `ReclaimStaleDispatchedTaskForRuntime` 回收、发送时 `start_task` 失败。与 multica daemon 自带的 `startTaskPrepareLeaseExtender`（每 15s）同构。
 - **recover-orphans**：启动 register 后，对每个 runtime_id 调 `POST /runtimes/{rid}/recover-orphans`（残留在飞任务无条件清为 `runtime_recovery` 失败态；multica server 对 `runtime_recovery` 等 retryable reason 自动重试 `max_attempts=2`——**本期接受该行为**，见接入方案 3.2.3）。
@@ -1116,7 +1120,7 @@ start_multica_runtime()
 | 文件 | 变更 |
 |---|---|
 | `state.rs` | `runtime_id_pairs() -> Vec<(String, String)>` 返回 workspace→runtime 映射供自愈；`clear_runtime_id(workspace_id)` 单 key 清除 |
-| `loop_.rs` | 抽取 `register_workspace(retried)` 共享 helper（构造 RegisterRequest + 按 `retried` 选 `client.register`/`register_once` + 缓存 runtime_id，见 §12.13）；`run_heartbeat_loop` 每 tick 先 `self_heal_registration`（`retried=false`，循环即重试）补注册缺失 runtime_id；心跳 404 → `clear_runtime_id` → 下一 tick 自愈 |
+| `loop_.rs` | 抽取 `register_workspace(retried)` 共享 helper（构造 RegisterRequest + 按 `retried` 选 `client.register`/`register_once` + 缓存 runtime_id，见 §12.13）；`run_heartbeat_loop` 调度 `self_heal_registration`（`retried=false`，循环即重试）补注册缺失 runtime_id，已注册 runtime 的保活不等待补注册；心跳 404 → `clear_runtime_id` → 下一 tick 自愈 |
 | `commands.rs` | `connect_multica` async 改为 await `register_all_bound_workspaces`（即时注册所有已绑定 workspace）|
 
 **测试**：`runtime_id_pairs_carries_workspace_for_self_heal` + `clear_runtime_id_singular_drops_one_keeps_rest`。
@@ -3426,7 +3430,7 @@ pub struct RemoteIssueVm {
    - 卡片 = issue：key + 标题（截断 + 溢出 tooltip）、kind、主 task 状态徽标、DPMS、就绪、rerun 血缘、任务数 `+N`、更新时间。
    - 操作：执行（卡内 queued task）/ 重新执行 / 移出列表 / 卡片主体点击回看最近本地 run；**不提供任何改 issue 状态的入口**。
    - rerun 门控：无 queued/running task 且 category ∈ `{backlog, todo, done, blocked, cancelled}`；`in_progress` 不给入口。
-   - 移出：卡内全终态 → 删除该 issue 下全部本地终态历史；含 active task → 仅当前视图隐藏。
+   - 移出：全终态卡只调用一次 `remove_remote_completed_issue_tasks(workspace_id, issue_id, remote_task_ids)`。一次 `with_state` 原子删除三者都匹配的终态记录；实际删到记录才广播一次，未命中不广播。切换工作区只丢弃迟到的 UI 回包，不中断已提交的批次。同一 issue 出现新任务时不能按 issue ID 隐藏新卡；例如移出 `{A,B}` 时看板已变为 `{B,C}`，须重读权威看板重算，保留 C。mixed 卡仅隐藏、不删历史；direct 仍走单任务入口。
    - 同步失败 → 顶部一行「状态同步暂不可用」，板面保留上一轮；闭集外卡不渲染、不提示、不计数。
    - 直接任务区：6 列下方独立分区，仅非空时展示，沿用执行 / 移出 / 回看。
    - 纯函数并单测：`bucketIssuesByCategory`、`pickPrimaryTask`、`canRerunIssueCard`、`pickLatestTerminalTask`、`canRemoveIssueCard`。
@@ -3667,7 +3671,7 @@ pub struct RemoteIssueVm {
 
 **实现（根因修复：绑定模型「手动子集」→「成员资格强镜像」；身份与执行 provider 解耦）**：
 
-1. **成员资格自动镜像**（`loop_.rs::sync_workspace_memberships`）：`list_workspaces`（server 权威事实源）diff `desktop_multica_workspaces`——新加入补绑定（name 取 server、slug=id 兜底）、已退出清绑定 + `clear_runtime_id`（防对已退出 workspace 持续 404 自愈循环）、name 变更就地刷新、active 指针指向被清理项回退首个保留项（无则清空）。拉取失败直接返回不动本地状态（权威取不到就不动），由调用方退避重试；有变更才 `save_settings` + `update_settings_config` + `emit_remote_source_settings_updated`，无差异零写入零事件（幂等快速路径）。触发：`register_all_bound_workspaces` 头部（覆盖 connect + 启动路径，镜像先行、再从 config 重读绑定做全量 register）+ 常驻心跳 stage ⓪.5（`next_workspace_sync` 30 分钟调度、失败 5 分钟退避；首个 tick 即同步，启动路径不重复做）。镜像不做 register——自愈 tick（3s）与全量 register 已兜底，单一注册职责。
+1. **成员资格自动镜像**（`loop_.rs::sync_workspace_memberships`）：`list_workspaces`（server 权威事实源）diff `desktop_multica_workspaces`——新加入补绑定（name 取 server、slug=id 兜底）、已退出清绑定 + `clear_runtime_id`（防对已退出 workspace 持续 404 自愈循环）、name 变更就地刷新、active 指针指向被清理项回退首个保留项（无则清空）。服务端列表拉取失败时保留已有运行态并退避。已取得列表但 `save_settings` 失败时，立即清除已退出工作区的 runtime 绑定；不得依据旧设置补注册，直到重新同步成功后才按最新成员列表补注册。有变更才 `save_settings` + `update_settings_config` + `emit_remote_source_settings_updated`，无差异零写入零事件（幂等快速路径）。触发：`register_all_bound_workspaces` 头部（覆盖 connect + 启动路径，镜像先行，不能用落盘失败前的旧 config 做全量 register）+ 常驻心跳 stage ⓪.5（`next_workspace_sync` 30 分钟调度、失败 5 分钟退避；首个 tick 即同步，启动路径不重复做）。镜像不做 register——自愈 tick（3s）与全量 register 已兜底，单一注册职责。
 2. **runtime 身份固定**：`client.rs` 新增 `GOLD_BAND_RUNTIME_TYPE = "gold-band"`，`register_workspace` 去掉 provider 参数改用常量；multica web 上创建/绑定的就是「码灵」智能体；SKILL 发现上报 provider 标签同步用常量（local_skills.rs 全链路去 provider 参数）。执行链路零改动——执行 provider 由 composer 发送时的模型/agent 选择决定（claim-at-send 既有机制）。
 3. **绑定瘦身**：`RemoteWorkspaceRef` 缩为 `{id, name, slug}`；删 `desktop_multica_default_provider`（SettingsConfig/RuntimeConfig/Default/apply_settings/`MulticaSettingsVm`/browser mock）。
 4. **UI/IPC 破坏式更新**（无兼容层）：删命令 `list_server_multica_workspaces`/`add_multica_workspace`/`remove_multica_workspace`（保留 `set_active_multica_workspace`）+ main.rs 注册 + 前端 api.ts/client.ts/desktop.ts/browser.ts 三方法；删 `MulticaAddWorkspaceDialog` 组件及其测试；`RemoteTaskManagementPage` workspace picker 只剩切换（去 Plus 添加行、行内 Trash2、AlertDialog 确认），空态改强镜像文案 + multica 平台跳转按钮（`multicaAppUrl` 存在时渲染）；7 语言 locale 同步（删 `addWorkspace`/`dialog.*`/`workspace.remove*`，`noWorkspacesBound` 改自动展示语义）。
@@ -3724,7 +3728,7 @@ pub struct RemoteIssueVm {
 | 数据 | 何时检查 | 边界与验收 |
 |---|---|---|
 | 需求看板 `/chat/remote-tasks` | 首次加载；已连接且有工作区时，页面可见每 10 秒读一次看板、不读设置。窗口重获焦或页面恢复可见时补读，相邻唤醒合并；手动刷新和任务更新事件继续复用现有刷新入口。 | 页面隐藏时跳过周期读取，离页停止。在没有事件和手动操作、请求快速完成时，稳定可见 60 秒应有 6 次周期读取（原为 2 次），隐藏 60 秒为 0 次。慢请求仍最多 1 次在途 + 1 次待刷。 |
-| 工作区成员资格 | 需求管理页已连接且登录有效时，在进入、恢复可见及可见的 10 秒采样点提交检查需求；本地 0 个工作区也适用（只发成员需求，不轮询空看板）。主窗口从其他应用切回时同样提交，不限当前路由。 | 前端只发意图，不直接拉成员列表或等待注册。心跳合并重复需求，按需检查最短间隔 60 秒；这是限频下限，不是切回即发请求或在 60 秒内显示新工作区的保证。无前台需求仍每 30 分钟兜底；拉取失败保留原绑定并退避 5 分钟。 |
+| 工作区成员资格 | 需求管理页已连接且登录有效时，在进入、恢复可见及可见的 10 秒采样点提交检查需求；本地 0 个工作区也适用（只发成员需求，不轮询空看板）。主窗口从其他应用切回时同样提交，不限当前路由。 | 前端只发意图，不直接拉成员列表或等待注册。成员同步与缺失 runtime 的补注册单飞执行，和已注册 runtime 的心跳、prepare lease 续期并行；慢请求未返回时，保活仍继续，后续 tick 不重复发起同一维护工作。合并重复需求，按需检查最短间隔 60 秒；这是限频下限，不是切回即发请求或在 60 秒内显示新工作区的保证。无前台需求仍每 30 分钟兜底；拉取失败保留原绑定并退避 5 分钟。 |
 
 **数据与成本**：Multica 成员列表仍是绑定关系的权威来源，沿用现有 diff、变更才落盘/通知、自愈注册和绑定 provider。本节记录提频时的历史成本（每轮读取范围已由 §12.110 缩为当前工作区）：当时每轮对每个已注册工作区取一次 pending，再将所有工作区的 issue-bound task ID 合并去重，每最多 500 个一批对账（无 ID 不请求），不加载逐卡详情。两条路径不共用定时器，不增加持久字段、成员缓存或请求队列。
 
@@ -3743,6 +3747,8 @@ pub struct RemoteIssueVm {
 | 取消批量拉取 | 初始扫描即可取消且不写文件；开始写入后只允许正在写的那一项完成。已完成项不回滚，不再开始下一项；按真实安装结果报告部分完成。先前批次的扫描或写入未退出时拒绝并发拉取、保留新批次选择供重试；迟到的取消不能影响其他批次。 |
 
 **本地验收证据（2026-12-01）**：浏览器使用真实页面、模拟 RuntimeApi。默认工作区 A 请求未决时可选 B，迟到的 A 不覆盖 B；隐藏期间从零工作区变为一个，重复变更不触发隐藏读取，恢复后读取一次；同一工作区 ID 换绑账号后，旧卡和旧响应不能进入新连接。SKILL 对话框按可控安装时序分别报告 0 项新建 / 3 项跳过与 1 项新建 / 2 项跳过。独立 Rust 批次测试验证扫描、准备、写入和批次取消的时序。这些验证不是原生桌面与内网服务的端到端测试。
+
+**看板刷新基线（2026-12-03）**：Windows 调试构建、热文件缓存、临时 HOME；用真实桌面命令和本机 HTTP 回环，每组预热 1 次、取随后 7 次中位数。绑定工作区从 1 增至 8，未选空间均无 HTTP 请求。8 个工作区、选中队列 8 条待办时，取队列 1 次、对账 16 个 ID 共 1 批，IPC JSON 为 9,230 B；551 条待办时，对账 559 个 ID 分 500 + 59 两批，IPC JSON 为 294,305 B。每个 HTTP 响应分别增加 0 / 25 ms 延迟时，上述两种规模从命令调用至 JSON 序列化的耗时分别为 4.48 / 61.35 ms、23.85 / 139.13 ms。每次成功刷新仍读一次完整 `state.json`（1 / 8 个工作区的合成文件分别为 2,698 / 16,684 B）。此口径不含 WebView 传输、渲染或真实内网延迟。
 
 **他端重跑边界**：只在有权威关联时移除旧终态记录。本机重跑成功或读取到带来源的新待办时可收敛；其他端在非当前工作区重跑，若后继在切回前已离开待办，现有状态接口不返回其血缘，旧终态可能保留。不后台扫描未选中空间，不按标题或状态猜测血缘。
 
