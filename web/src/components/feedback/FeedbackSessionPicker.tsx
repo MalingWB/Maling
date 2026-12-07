@@ -6,6 +6,7 @@ import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from '@
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { getRuntimeApi } from '@/api/client';
+import { usePortalContainer } from '@/lib/portal-container';
 import type { FeedbackSessionCandidate, FeedbackSessionPage } from '@/types';
 
 const ALL_WORKSPACES = 'all';
@@ -25,6 +26,7 @@ function sessionKey(session: FeedbackSessionCandidate) {
 
 export function FeedbackSessionPicker({ currentSession, selection, onSelect, disabled }: SessionPickerProps) {
   const { t } = useTranslation();
+  const portalContainer = usePortalContainer();
   const [open, setOpen] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const labelId = useId();
@@ -40,7 +42,7 @@ export function FeedbackSessionPicker({ currentSession, selection, onSelect, dis
             <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="start" aria-labelledby={labelId}
+        <PopoverContent container={portalContainer} align="start" aria-labelledby={labelId}
           onOpenAutoFocus={event => {
             if (!searchInput.current) return;
             event.preventDefault();

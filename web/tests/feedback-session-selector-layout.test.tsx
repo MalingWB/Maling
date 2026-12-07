@@ -2,8 +2,8 @@
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { overlayPortalHostId } from "@/lib/portal-container";
 
 const stableMocks = vi.hoisted(() => ({
   t: (key: string) => key,
@@ -11,18 +11,6 @@ const stableMocks = vi.hoisted(() => ({
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: stableMocks.t }),
-}));
-
-vi.mock("@/components/ui/dialog", () => ({
-  Dialog: ({ open, children }: { open: boolean; children: ReactNode }) =>
-    open ? <>{children}</> : null,
-  DialogContent: ({ className, children }: { className?: string; children: ReactNode }) => (
-    <div data-slot="dialog-content" className={className}>{children}</div>
-  ),
-  DialogDescription: ({ children }: { children: ReactNode }) => <p>{children}</p>,
-  DialogFooter: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  DialogHeader: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  DialogTitle: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
 }));
 
 vi.mock("@/components/shared/AttachmentComponents", () => ({
@@ -104,6 +92,8 @@ async function mount(currentSession?: typeof older) {
 
 describe("FeedbackDialog related session selector layout", () => {
   beforeEach(() => {
+    const overlayHost = document.body.appendChild(document.createElement("div"));
+    overlayHost.id = overlayPortalHostId;
     Element.prototype.scrollIntoView = () => {};
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
     runtimeApiMocks.getConversationSidebarBootstrap.mockResolvedValue({
@@ -171,10 +161,13 @@ describe("FeedbackDialog related session selector layout", () => {
     try {
       await act(async () => picker().click());
       await vi.waitFor(() => expect(action("common.feedbackNextSessionPage")).toBeTruthy());
-      expect(document.activeElement).toBe(document.querySelector('[data-slot="command-input"]'));
+      const input = document.querySelector<HTMLInputElement>('[data-slot="command-input"]')!;
+      expect(document.activeElement).toBe(input);
+      await act(async () => replaceText(input, "task"));
+      await vi.waitFor(() => expect(action("common.feedbackNextSessionPage")).toBeTruthy());
       await act(async () => action("common.feedbackNextSessionPage").click());
       await vi.waitFor(() => expect(options()[0]?.textContent).toContain(longSessionTitle));
-      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "", projectId: undefined, cursor: "next" });
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "task", projectId: undefined, cursor: "next" });
 
       await pressEnterOn(workspaceTrigger());
       const workspace = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
@@ -184,14 +177,23 @@ describe("FeedbackDialog related session selector layout", () => {
       expect(picker().getAttribute("aria-expanded")).toBe("true");
       expect(runtimeApiMocks.previewFeedbackSessionArchive).not.toHaveBeenCalled();
       await vi.waitFor(() => expect(options()[0]?.textContent).toContain(older.title));
-      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "", projectId: older.projectId, cursor: undefined });
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "task", projectId: older.projectId, cursor: undefined });
       expect(options()).toHaveLength(1);
+      expect(input.value).toBe("task");
+
+      await pressEnterOn(workspaceTrigger());
+      const allWorkspaces = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
+        .find(option => option.textContent === "common.feedbackAllWorkspaces")!;
+      await pressEnterOn(allWorkspaces);
+      await vi.waitFor(() => expect(options()[0]?.textContent).toContain(longSessionTitle));
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "task", projectId: undefined, cursor: undefined });
+      expect(runtimeApiMocks.previewFeedbackSessionArchive).not.toHaveBeenCalled();
     } finally {
       await dispose();
     }
   });
 
-  it("bounds the workspace menu to the trigger and lets long workspace names wrap", async () => {
+  it("stacks the workspace menu above the session panel and bounds it to the trigger", async () => {
     const longName = "WorkspaceWithAnUnbreakableName".repeat(10);
     runtimeApiMocks.listFeedbackSessionCandidates.mockResolvedValue({
       ...page(), workspaces: [{ ...workspaces[0], name: longName }, workspaces[1]],
@@ -202,6 +204,13 @@ describe("FeedbackDialog related session selector layout", () => {
       await vi.waitFor(() => expect(workspaceTrigger()).toBeTruthy());
       await pressEnterOn(workspaceTrigger());
 
+      const panelPositioner = document.querySelector('[data-slot="popover-content"]')!
+        .closest('[data-radix-popper-content-wrapper]')!;
+      const menuPositioner = workspaceMenu().closest('[data-radix-popper-content-wrapper]')!;
+      expect(panelPositioner.parentElement?.dataset.slot).toBe("dialog-content");
+      expect(menuPositioner.parentElement).toBe(panelPositioner.parentElement);
+      expect(panelPositioner.compareDocumentPosition(menuPositioner) & Node.DOCUMENT_POSITION_FOLLOWING)
+        .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
       expect(workspaceMenu().classList).toContain("w-[var(--radix-select-trigger-width)]");
       expect(workspaceMenu().classList).toContain("max-w-[var(--radix-select-content-available-width)]");
       const longOption = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
