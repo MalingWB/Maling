@@ -821,8 +821,9 @@ export function startRemoteConversationRun(
   input: Parameters<ReturnType<typeof getRuntimeApi>['startRemoteConversationRun']>[0],
   remoteTaskId: string,
   workspaceId: string,
+  excludedAttachmentIds: string[],
 ) {
-  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId);
+  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds);
 }
 
 export function removeRemoteCompletedTask(remoteTaskId: string) {

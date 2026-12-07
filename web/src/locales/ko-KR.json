@@ -3241,7 +3241,8 @@
     "composer": {
       "remoteNeedLocalWorkspace": "요구사항을 실행하기 전에 로컬 워크스페이스를 추가해 주세요",
       "removeRemoteBinding": "작업 바인딩 해제",
-      "remoteAttachmentHint": "원격 작업 첨부 파일이며 전송 시 자동으로 다운로드되어 첨부됩니다",
+      "excludeRemoteAttachment": "이번 실행에서 “{{name}}” 제외",
+      "restoreRemoteAttachment": "제외를 취소하고 “{{name}}” 첨부",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "생성 · {{title}}",
       "removeForgeBinding": "생성 바인딩 해제",

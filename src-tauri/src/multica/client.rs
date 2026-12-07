@@ -1442,7 +1442,10 @@ impl MulticaClient {
                 MulticaError::NetworkFailed(format!("write attachment file failed: {e}"))
             })?;
         }
-        Ok(())
+        // staging 随即读取文件长度；等待 Tokio 的最后一笔后台写入完成再交付路径。
+        file.flush().await.map_err(|e| {
+            MulticaError::NetworkFailed(format!("flush attachment file failed: {e}"))
+        })
     }
 
     /// `POST /api/daemon/runtimes/{rid}/tasks/{tid}/release` —— claim 回滚（接入方案 B4，claim-at-send 失败恢复）。
@@ -2092,6 +2095,18 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// 测试用 client：`no_proxy` 防 Windows 系统代理劫持本地 HTTP fixture。
+#[cfg(test)]
+pub(super) fn test_client(base_url: String) -> MulticaClient {
+    let mut client = MulticaClient::new(base_url, Some("pat-test".into())).unwrap();
+    client.http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    client
 }
 
 #[cfg(test)]
@@ -2980,17 +2995,6 @@ mod tests {
             requests
         });
         (format!("http://{address}"), handle)
-    }
-
-    /// 测试用 client：`no_proxy` 防 Windows 系统代理劫持 127.0.0.1（metrics 测试同款处理）。
-    fn test_client(base_url: String) -> MulticaClient {
-        let mut client = MulticaClient::new(base_url, Some("pat-test".into())).unwrap();
-        client.http = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        client
     }
 
     #[tokio::test]

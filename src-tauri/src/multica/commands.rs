@@ -767,6 +767,7 @@ pub async fn start_remote_conversation_run(
     input: ConversationCreateInputVm,
     remote_task_id: String,
     workspace_id: String,
+    excluded_attachment_ids: Vec<String>,
 ) -> CommandResult<ConversationCreateResultVm> {
     let context = state.context().map_err(command_error)?;
     if !multica_settings(&context.config).connected {
@@ -1051,7 +1052,14 @@ pub async fn start_remote_conversation_run(
                 .map(str::to_string)
         })
         .collect::<HashSet<_>>();
-    let staging = match stage_issue_attachments(&client, &task, &mut used_attachment_names).await {
+    let staging = match stage_issue_attachments(
+        &client,
+        &task,
+        &excluded_attachment_ids,
+        &mut used_attachment_names,
+    )
+    .await
+    {
         Ok(staging) => staging,
         Err(error) => {
             // claim 已成功、中转目录不可建（磁盘满/权限）→ 回滚（dispatched→queued）。
@@ -1760,28 +1768,33 @@ struct IssueAttachmentStaging {
 async fn stage_issue_attachments(
     client: &MulticaClient,
     task: &RemoteTask,
+    excluded_attachment_ids: &[String],
     used_names: &mut HashSet<String>,
 ) -> Result<IssueAttachmentStaging, MulticaError> {
-    if task.issue_attachments.is_empty() {
-        // 诊断信号（info 落运行日志）：区分「server claim 响应未携带 issue_attachments」与
-        // 「携带但下载失败」——内网排查依赖本行（bug-fix-verification 外部系统例外的替代证据）。
+    // claim 是执行清单的唯一来源；详情之后新增的附件不在排除集中，按原顺序保留。
+    let excluded: HashSet<_> = excluded_attachment_ids.iter().collect();
+    let attachments: Vec<_> = task
+        .issue_attachments
+        .iter()
+        .filter(|a| !excluded.contains(&a.id))
+        .collect();
+    if attachments.is_empty() {
         info!(
             task_id = %task.id,
-            "multica issue attachments: claim response carried none"
+            claimed = task.issue_attachments.len(),
+            "multica issue attachments: none selected for staging"
         );
         return Ok(IssueAttachmentStaging::default());
     }
-    // 令牌缺失：全部附件记软失败（不建目录——无令牌一个也下载不了）。
     let Some(token) = task.auth_token.as_deref() else {
         warn!(
             task_id = %task.id,
-            count = task.issue_attachments.len(),
+            count = attachments.len(),
             "multica issue attachments skipped: claim response carried no task token"
         );
         return Ok(IssueAttachmentStaging {
-            failures: task
-                .issue_attachments
-                .iter()
+            failures: attachments
+                .into_iter()
                 .map(|a| AttachmentFailure {
                     filename: a.display_name(),
                     reason: "task token missing".into(),
@@ -1802,7 +1815,7 @@ async fn stage_issue_attachments(
         dir: Some(dir.clone()),
         ..IssueAttachmentStaging::default()
     };
-    for attachment in &task.issue_attachments {
+    for attachment in attachments {
         // 本地名：先归一（剥路径/非法字符/保留名/限长），再对既有占用名（composer 本地附件
         // basename + 已下载件）消歧——create 侧 fs::copy 按 basename 落 authoring/inputs，同名
         // 会互相覆盖。
@@ -2673,6 +2686,107 @@ mod tests {
         assert_eq!(remote_skill_preview_body(plain), plain);
     }
 
+    /// 用实际 GET 计数；staging 返回即停止接收，无预设请求数或 sleep。
+    async fn stage_with_request_log(
+        token: Option<&str>,
+        excluded: &[&str],
+    ) -> (IssueAttachmentStaging, Vec<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = crate::multica::client::test_client(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+        let task: RemoteTask = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(), "status": "dispatched", "auth_token": token,
+            "issue_attachments": [
+                {"id":"removed", "filename":"same.pdf"},
+                {"id":"kept", "filename":"same.pdf"},
+                {"id":"new-at-claim", "filename":"new.txt"}
+            ]
+        }))
+        .unwrap();
+        let excluded: Vec<String> = excluded.iter().map(|id| id.to_string()).collect();
+        let mut names = HashSet::new();
+        let stage = stage_issue_attachments(&client, &task, &excluded, &mut names);
+        tokio::pin!(stage);
+        let mut requests = Vec::new();
+        let server = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                requests.push(lines.next_line().await.unwrap().unwrap());
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let staging = tokio::select! {
+            result = &mut stage => result.unwrap(),
+            () = server => unreachable!(),
+        };
+        (staging, requests)
+    }
+
+    #[tokio::test]
+    async fn stage_issue_attachments_excludes_only_selected_ids_from_claim() {
+        let (staging, requests) =
+            stage_with_request_log(Some("mat_x"), &["removed", "removed", "no-longer-present"])
+                .await;
+        let dir = staging.dir.unwrap();
+        for path in &staging.paths {
+            assert_eq!(std::fs::read(path).unwrap(), b"ok");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            requests,
+            [
+                "GET /api/attachments/kept/download HTTP/1.1",
+                "GET /api/attachments/new-at-claim/download HTTP/1.1"
+            ]
+        );
+        assert_eq!(
+            staging.paths,
+            [
+                dir.join("same.pdf").to_string_lossy(),
+                dir.join("new.txt").to_string_lossy()
+            ]
+        );
+        assert!(staging.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stage_issue_attachments_all_excluded_skips_io_with_or_without_token() {
+        for token in [Some("mat_x"), None] {
+            let (staging, requests) =
+                stage_with_request_log(token, &["new-at-claim", "removed", "kept"]).await;
+            if let Some(dir) = &staging.dir {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+            assert!(requests.is_empty());
+            assert!(staging.dir.is_none());
+            assert!(staging.paths.is_empty());
+            assert!(staging.failures.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_issue_attachments_excluded_ids_do_not_become_token_failures() {
+        let (staging, requests) = stage_with_request_log(None, &["removed", "new-at-claim"]).await;
+        assert!(requests.is_empty());
+        assert!(staging.dir.is_none());
+        assert_eq!(staging.failures.len(), 1);
+        assert_eq!(staging.failures[0].filename, "same.pdf");
+    }
+
     #[tokio::test]
     async fn stage_issue_attachments_empty_list_is_zero_cost_noop() {
         // 兼容性契约：无附件（绝大多数任务：issue 无附件 / 非 issue 任务 / 旧 server 缺键）→
@@ -2685,7 +2799,7 @@ mod tests {
             issue_attachments: Vec::new(),
             ..minimal_remote_task()
         };
-        let staging = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let staging = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap();
         assert!(staging.dir.is_none());
@@ -2716,7 +2830,7 @@ mod tests {
             ],
             ..minimal_remote_task()
         };
-        let staging = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let staging = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap();
         assert!(staging.dir.is_none());
@@ -2744,7 +2858,7 @@ mod tests {
             }],
             ..minimal_remote_task()
         };
-        let staging = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let staging = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap();
         assert!(staging.paths.is_empty());
@@ -2780,7 +2894,7 @@ mod tests {
         };
         let blocked = std::env::temp_dir().join("gold-band-multica-attachments-t-dir-clash");
         std::fs::write(&blocked, b"not a dir").unwrap();
-        let error = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let error = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap_err();
         assert!(matches!(error, MulticaError::AttachmentStageFailed(_)));

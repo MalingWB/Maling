@@ -2679,6 +2679,13 @@ resolved_via="parent" session_present=false run_status=Some(Paused) continuable=
 
 **验证结果**：vm 投影 1 测（display_name 回退 + content_type 透传 + pending 不透出）、camelCase 序列化锁定更新（空数组 `[]`）、draft 绑定生命周期 1 测（prefill 携带 → 编辑保留 → 解绑/进排程消失，本地附件管线不混入）、page prefill 透传断言更新、chips DOM 契约 3 测（只读无按钮、空列表整区不渲染、与本地附件同排）全绿；desktop `multica::` 179 测全绿；`tsc`（build 配置）零错误；i18n 七语言 leaf-key 对等 + parity 测试通过；web 生产构建通过。clippy 无新增告警（multica 命中均为遗留风格 lint，不在本次改动行）。内网复测关注：输入框 chips 出现（server 发字段）+ 发送后 task-inputs chips / 运行日志逐件结果。
 
+#### 12.62.1 当前契约：按草稿排除远程附件（取代上述只读 chip）
+
+- 详情附件透传 Multica 附件 `id`。用户选择「本次不附带」只改变当前远程任务草稿的排除 ID，不写回 Issue，不影响手选的本地附件。发送失败仍可沿用选择；绑定解除、草稿重置或准备另一任务不继承旧选择。
+- 远程启动 IPC 携带 `excludedAttachmentIds`。Fresh 路径从 claim 清单按 ID 排除，在文件名消歧、令牌检查、建中转目录与逐件下载之前生效。未知或已不存在的 ID 不产生请求；新增附件默认附带；排除项不进入失败清单，也不占用本地文件名。续跑不改旧输入。本地普通发送接口不变。
+- 对保留的附件，下载函数等待最后一笔异步写入完成后才返回；中转层随后检查文件长度，避免把仍在写入的文件误判为空文件。
+- 验收边界：同名不同 ID 只下载未排除项；全部排除不建目录、不请求、不报缺失；操作可撤销，不解绑远程任务；不引入预览、预下载、附件缓存或队列。
+
 ### 12.63 改动六十一：附件下载路由修正——元数据路由误用改 `/download` 子路径（M5-bu 修复，2026-10-19）
 
 **背景**：内网复测（服务端已部署 1be391b6）反馈：输入框元数据 chips 正常展示，但发送后会话里的附件打开后**不是文件内容，而是一段含 id/url/filename 的 JSON**。根因：`download_issue_attachment` 误用了元数据路由 `GET /api/attachments/{id}`——webank 基线（`file.go:622` `GetAttachmentByID`）该路由返回附件行元数据 JSON（正是用户看到的字段集），文件本体在 `GET /api/attachments/{id}/download`（`file.go:775` `DownloadAttachment`；router.go 注册为 user-scoped auth-only，从附件行自解析 workspace 并在内部做成员校验）。§12.62 预判的「待内网确认事实②」由此落定：1be391b6 未改造基线路由语义，`/download` 即正确通道。

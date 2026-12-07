@@ -3241,7 +3241,8 @@
     "composer": {
       "remoteNeedLocalWorkspace": "Añada un espacio de trabajo local antes de ejecutar un requisito",
       "removeRemoteBinding": "Desvincular tarea",
-      "remoteAttachmentHint": "Adjunto de la tarea remota; se descarga y adjunta automáticamente al enviar",
+      "excludeRemoteAttachment": "Omitir «{{name}}» en esta ejecución",
+      "restoreRemoteAttachment": "Deshacer: incluir «{{name}}» en esta ejecución",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "Generación · {{title}}",
       "removeForgeBinding": "Desvincular generación",
