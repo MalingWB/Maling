@@ -1,24 +1,32 @@
 /** @vitest-environment jsdom */
 
-import { act } from 'react';
+import { act, useEffect, useState } from 'react';
+import { ConversationComposer } from '@/components/conversation/ConversationComposer';
+import { ConversationComposerDraftBoundary } from '@/components/conversation/ConversationComposerDraftBoundary';
+import { useConversationComposerDraft } from '@/lib/conversation-composer-draft';
+import { mockAgentRegistry } from '@/mockData';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
 import { TooltipProvider } from '@/components/ui/tooltip';
 
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock('@/components/git/GitBranchSelector', () => ({ GitBranchSelector: () => null }));
+vi.mock('@/components/workspace/workspace-file-reference-bridge', () => ({
+  useWorkspaceFileReferenceBridge: () => ({ register: () => () => {} }),
+  useWorkspaceFileReferenceCommands: () => null,
+  useWorkspaceFileReferencePresentation: () => ({ isDocked: false }),
+  useComposerQuoteCommand: () => null,
+}));
 
-/**
- * 远程任务附件元数据 chips（输入框附件可见性）：
- * 只读展示（无移除按钮、无预览交互），随调用方传入的 remoteAttachments 渲染；
- * 空列表且无其他上下文时整个区域不渲染。
- */
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
 describe('composer remote attachment chips', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  afterEach(() => {
+  afterEach(async () => {
+    await act(async () => root.unmount());
     document.body.replaceChildren();
   });
 
@@ -35,26 +43,83 @@ describe('composer remote attachment chips', () => {
     });
   }
 
-  it('renders one read-only chip per remote attachment (duplicates kept)', async () => {
-    await renderArea({
-      attachments: [],
-      onRemoveAttachment: vi.fn(),
-      onPreviewAttachment: vi.fn(),
-      remoteAttachments: [
-        { filename: '多值测试样本.zip', contentType: 'application/zip' },
-        { filename: 'att-2', contentType: null },
-        { filename: '多值测试样本.zip', contentType: null },
-      ],
-    });
+  it('excludes and restores one duplicate by ID without touching the local file or losing keyboard focus', async () => {
+    const items = ['a', 'b'].map((id) => ({ id, filename: '同名.zip', contentType: null }));
+    const setExcluded = vi.fn();
+    const localRemove = vi.fn();
+    const preview = vi.fn();
+    function Area() {
+      const [excludedIds, setIds] = useState<string[]>([]);
+      return <ComposerContextArea
+        attachments={[{ id: 'b', name: '同名.zip', mime: 'application/zip', size: 4, source: 'dialog' }]}
+        onRemoveAttachment={localRemove} onPreviewAttachment={preview}
+        remoteAttachments={{ items, excludedIds, onSetExcluded: (id, excluded) => {
+          setExcluded(id, excluded);
+          setIds(excluded ? [id] : []);
+        } }}
+      />;
+    }
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(<TooltipProvider><Area /></TooltipProvider>));
+    const chips = () => container.querySelectorAll('[data-composer-remote-attachment-chip]');
+    expect(chips()).toHaveLength(2);
+    const target = chips()[1].querySelector('button')!;
+    expect(target.type).toBe('button');
+    expect(target.tabIndex).toBe(0);
+    const initialLabel = target.getAttribute('aria-label');
+    expect(initialLabel).toBeTruthy();
+    await act(async () => { target.focus(); target.click(); });
+    expect(setExcluded).toHaveBeenLastCalledWith('b', true);
+    expect(chips()).toHaveLength(1);
+    expect(container.querySelector('[data-composer-remote-attachment-excluded] button')).toBe(target);
+    expect(document.activeElement).toBe(target);
+    expect(target.getAttribute('aria-label')).not.toBe(initialLabel);
+    await act(async () => target.click());
+    expect(setExcluded).toHaveBeenLastCalledWith('b', false);
+    expect(chips()).toHaveLength(2);
+    expect(localRemove).not.toHaveBeenCalled();
+    expect(preview).not.toHaveBeenCalled();
+  });
 
-    const chips = container.querySelectorAll('[data-composer-remote-attachment-chip]');
-    expect(chips).toHaveLength(3);
-    expect(chips[0].textContent).toBe('多值测试样本.zip');
-    expect(chips[1].textContent).toBe('att-2');
-    // 只读 chips：不携带任何按钮（移除/预览交互随本地附件，不适用于远程元数据）。
-    chips.forEach((chip) => {
-      expect(chip.querySelector('button')).toBeNull();
-    });
+  it('submits the same excluded IDs on retry, and clears them only after a successful send', async () => {
+    const onSubmit = vi.fn<React.ComponentProps<typeof ConversationComposer>['onSubmit']>()
+      .mockResolvedValueOnce('temporary failure').mockResolvedValueOnce(null);
+    const seed = { source: 'multica', remoteTaskId: 'task', workspaceId: 'ws', title: 'Task', attachments: [
+      { id: 'a', filename: 'req.zip', contentType: null },
+    ] };
+    function Prefill() {
+      const { prefill } = useConversationComposerDraft();
+      useEffect(() => prefill('requirement', seed), [prefill]);
+      return null;
+    }
+    container = document.body.appendChild(document.createElement('div'));
+    root = createRoot(container);
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    try {
+      await act(async () => root.render(<TooltipProvider><ConversationComposerDraftBoundary>
+        <Prefill />
+        <ConversationComposer projectId="project" workspaceName="Project" workspaces={[{ projectId: 'project', workspacePath: 'C:/project', name: 'Project' }]}
+          runMode={{ mode: 'direct', directConfig: { agentType: mockAgentRegistry.agents[0].agentType } }}
+          agentRegistry={mockAgentRegistry} workflowTemplates={null} profiles={[]} busy={false} inlineContentMaxBytes={10000} workLocation="main"
+          onRunModeChange={vi.fn()} onLoadProfiles={async () => []} onSubmit={onSubmit} onOpenAgentManagement={vi.fn()}
+          onOpenScheduledTasks={vi.fn()} onOpenRunModeSettings={vi.fn()} onWorkspaceChange={vi.fn()} onWorkLocationChange={vi.fn()} />
+      </ConversationComposerDraftBoundary></TooltipProvider>));
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-composer-remote-attachment-chip] button')!.click());
+      const send = container.querySelector('.lucide-send')!.closest('button')!;
+      await act(async () => send.click());
+      expect(container.textContent).toContain('temporary failure');
+      expect(container.querySelector('[data-composer-remote-attachment-excluded]')).not.toBeNull();
+      await act(async () => send.click());
+      expect(onSubmit).toHaveBeenCalledTimes(2);
+      for (const [input, binding] of onSubmit.mock.calls) {
+        expect(input).not.toHaveProperty('excludedAttachmentIds');
+        expect(binding).toEqual({ ...seed, excludedAttachmentIds: ['a'] });
+      }
+      expect(container.querySelector('[data-composer-remote-attachment-excluded]')).toBeNull();
+      expect(send.disabled).toBe(true);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('renders nothing when remote attachments are empty and no other context exists', async () => {
@@ -62,7 +127,7 @@ describe('composer remote attachment chips', () => {
       attachments: [],
       onRemoveAttachment: vi.fn(),
       onPreviewAttachment: vi.fn(),
-      remoteAttachments: [],
+      remoteAttachments: { items: [], excludedIds: [], onSetExcluded: vi.fn() },
     });
 
     expect(container.querySelector('[data-composer-context-area]')).toBeNull();
@@ -79,12 +144,13 @@ describe('composer remote attachment chips', () => {
       }],
       onRemoveAttachment: vi.fn(),
       onPreviewAttachment: vi.fn(),
-      remoteAttachments: [{ filename: '需求附件.zip', contentType: 'application/zip' }],
+      remoteAttachments: { items: [{ id: 'att-1', filename: '需求附件.zip', contentType: 'application/zip' }], excludedIds: [], disabled: true, onSetExcluded: vi.fn() },
     });
 
     expect(container.querySelector('[data-composer-attachment-chip]')).not.toBeNull();
     const remote = container.querySelector('[data-composer-remote-attachment-chip]');
     expect(remote?.textContent).toBe('需求附件.zip');
+    expect(remote?.querySelector('button')?.disabled).toBe(true);
   });
 
   it('disables preview and open actions for unavailable restored references', async () => {

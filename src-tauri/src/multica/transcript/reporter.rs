@@ -1384,7 +1384,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_drains_more_than_one_row_and_byte_limited_batch() {
-        use crate::multica::client::tests::{mock_http_responses, test_client};
+        use crate::multica::client::{test_client, tests::mock_http_responses};
         for (size, batches) in [(2, 3), (2000, 4)] {
             let (url, requests) = mock_http_responses(vec![(200, "{}"); batches]);
             let client = test_client(url);
@@ -1414,7 +1414,7 @@ mod tests {
     }
     #[tokio::test]
     async fn transient_batch_failure_drops_only_that_batch() {
-        use crate::multica::client::tests::{mock_http_responses, test_client};
+        use crate::multica::client::{test_client, tests::mock_http_responses};
         let (url, requests) = mock_http_responses(vec![(500, "{}"), (200, "{}")]);
         let client = test_client(url);
         let reporter = Arc::new(Reporter::new(
@@ -1438,7 +1438,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_deadline_hands_off_after_allocated_but_unacknowledged_seq() {
-        use crate::multica::client::tests::test_client;
+        use crate::multica::client::test_client;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = test_client(format!("http://{}", listener.local_addr().unwrap()));
@@ -2346,7 +2346,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_restart_posts_cumulative_rows_and_counts_distinct_attempts() {
-        use crate::multica::client::tests::{mock_http_responses, test_client};
+        use crate::multica::client::{test_client, tests::mock_http_responses};
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(temp.path()).unwrap();
         let a = root.join("attempt-a");

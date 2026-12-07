@@ -77,11 +77,11 @@ pub struct RemoteTaskVm {
     pub dpms_link_pending: bool,
 }
 
-/// issue 需求附件元数据的展示投影（[`RemoteTaskVm::attachments`] 元素）：文件名（空/纯空白
-/// 回退附件 id，[`IssueAttachment::display_name`]）与可选 content_type。仅展示，不含下载语义。
+/// issue 需求附件的详情投影：服务端 id 用于发送时排除附件；文件名和类型仅用于展示。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteTaskAttachmentVm {
+    pub id: String,
     pub filename: String,
     pub content_type: Option<String>,
 }
@@ -176,6 +176,7 @@ impl RemoteTaskVm {
             .issue_attachments
             .iter()
             .map(|a| RemoteTaskAttachmentVm {
+                id: a.id.clone(),
                 filename: a.display_name(),
                 content_type: a.content_type.clone(),
             })
@@ -770,6 +771,10 @@ mod tests {
         .unwrap();
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         assert_eq!(vm.attachments.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&vm).unwrap()["attachments"][0]["id"],
+            "att-1"
+        );
         assert_eq!(vm.attachments[0].filename, "多值测试样本.zip");
         assert_eq!(
             vm.attachments[0].content_type.as_deref(),

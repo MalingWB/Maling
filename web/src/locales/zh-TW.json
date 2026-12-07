@@ -3241,7 +3241,8 @@
     "composer": {
       "remoteNeedLocalWorkspace": "請先新增本機工作區，再執行需求",
       "removeRemoteBinding": "解除任務綁定",
-      "remoteAttachmentHint": "遠端任務附件，發送時自動下載並附加",
+      "excludeRemoteAttachment": "這次不附加「{{name}}」",
+      "restoreRemoteAttachment": "復原並重新附加「{{name}}」",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "產生 · {{title}}",
       "removeForgeBinding": "解除產生綁定",

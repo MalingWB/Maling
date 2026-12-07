@@ -224,6 +224,18 @@ describe('desktopApi', () => {
     });
   });
 
+  it('sends exclusion IDs beside the input only for remote starts', async () => {
+    const input = { projectId: 'project-1', attachmentPaths: ['C:/local/same.zip'] } as Parameters<typeof desktopApi.createConversationRun>[0];
+    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', ['b']);
+    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', []);
+    await desktopApi.createConversationRun(input);
+    expect(vi.mocked(invokeCommand).mock.calls).toEqual([
+      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: ['b'] }],
+      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: [] }],
+      ['create_conversation_run', { input }],
+    ]);
+  });
+
   it('preserves the project-scoped runtime admission command contracts', async () => {
     const createInput = { projectId: 'project-1' } as Parameters<typeof desktopApi.createConversationRun>[0];
     const promptInput = { displayText: '继续', quotes: [] };

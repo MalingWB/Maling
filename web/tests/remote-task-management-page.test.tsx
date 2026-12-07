@@ -618,7 +618,7 @@ describe('RemoteTaskManagementPage (container)', () => {
     getRemoteTaskRequirement.mockResolvedValue({
       id: 'rt-1', issueRef: null, status: 'queued',
       workspaceId: 'ws-004', title: 'Some task', requirement: '远程任务需求正文', lastActivityAt: null,
-      attachments: [{ filename: '多值测试样本.zip', contentType: 'application/zip' }],
+      attachments: [{ id: 'att-1', filename: '多值测试样本.zip', contentType: 'application/zip' }],
     });
     const { container } = await renderPage(onSelectRun, onPrepareRemoteTask);
 
@@ -634,7 +634,7 @@ describe('RemoteTaskManagementPage (container)', () => {
       remoteTaskId: 'rt-1',
       workspaceId: 'ws-004',
       title: 'Some task',
-      attachments: [{ filename: '多值测试样本.zip', contentType: 'application/zip' }],
+      attachments: [{ id: 'att-1', filename: '多值测试样本.zip', contentType: 'application/zip' }],
     });
     expect(onPrepareRemoteTask).toHaveBeenCalledWith();
     expect(onSelectRun).not.toHaveBeenCalled();

@@ -3241,7 +3241,8 @@
     "composer": {
       "remoteNeedLocalWorkspace": "要件を実行する前に、ローカルワークスペースを追加してください",
       "removeRemoteBinding": "タスクのバインド解除",
-      "remoteAttachmentHint": "リモートタスクの添付ファイル。送信時に自動でダウンロードして添付されます",
+      "excludeRemoteAttachment": "今回は「{{name}}」を添付しない",
+      "restoreRemoteAttachment": "取り消して「{{name}}」を添付する",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "生成 · {{title}}",
       "removeForgeBinding": "生成のバインドを解除",

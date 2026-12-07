@@ -648,7 +648,7 @@ export interface RuntimeApi {
   getRemoteTaskRequirement(taskId: string, workspaceId: string): Promise<RemoteTaskVm>;
   /// 远程任务「发送」时复用本地 composer 链：claim（pending→dispatched）+ start（dispatched→running）+ 建会话
   /// + 叠加远程簿记（register_active_run）。claim 成功但 start 失败时后端自动 release（dispatched→queued）回滚。
-  startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string): Promise<ConversationCreateResultVm>;
+  startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string, excludedAttachmentIds: string[]): Promise<ConversationCreateResultVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
   /// 仅终态行（completed/failed）有意义——pending/running 行不来自本地历史。
   removeRemoteCompletedTask(remoteTaskId: string): Promise<void>;

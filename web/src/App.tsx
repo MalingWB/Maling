@@ -3257,7 +3257,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       // 否则普通本地新建会话。二者返回同一 ConversationCreateResultVm（task+run），后续导航/侧栏刷新完全复用。
       setWorkflowRepairTarget(null);
       const { task, run } = remote
-        ? await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId)
+        ? await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId, remote.excludedAttachmentIds)
         : await createConversationRun(input);
       applyConversationTask(task);
       const conversationScope = createConversationWorkspaceScope({

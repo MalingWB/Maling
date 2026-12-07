@@ -1201,7 +1201,12 @@ export function ConversationComposer({
           {!readOnly ? <ComposerResizeHandle resize={resize} /> : null}
           <ComposerContextArea
             attachments={attachments}
-            remoteAttachments={remoteBinding?.attachments}
+            remoteAttachments={remoteBinding ? {
+              items: remoteBinding.attachments,
+              excludedIds: remoteBinding.excludedAttachmentIds,
+              disabled: readOnly || busy || submittingAttachments,
+              onSetExcluded: (id, excluded) => composerDraft.setRemoteAttachmentExcluded(remoteBinding, id, excluded),
+            } : undefined}
             quotes={quotes}
             workspaceFiles={workspaceFiles}
             error={contextError}

@@ -720,8 +720,8 @@ export const desktopApi: RuntimeApi = {
   getRemoteTaskRequirement(taskId: string, workspaceId: string) {
     return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId });
   },
-  startRemoteConversationRun(input, remoteTaskId, workspaceId) {
-    return invokeCommand<ConversationCreateResultVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId });
+  startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds) {
+    return invokeCommand<ConversationCreateResultVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds });
   },
   removeRemoteCompletedTask(remoteTaskId: string) {
     return invokeCommand<void>('remove_remote_completed_task', { remoteTaskId });
