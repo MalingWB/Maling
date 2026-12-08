@@ -1988,6 +1988,7 @@ mod tests {
         shared.lock().unwrap().register_active_run(
             "local",
             crate::multica::state::ActiveRemoteRun {
+                transcript_delivery: Default::default(),
                 workspace_id: "ws-a".into(),
                 issue_id: Some("i1".into()),
                 local_project_id: "p".into(),
