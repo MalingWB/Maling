@@ -1198,6 +1198,7 @@
     },
     "remote": {
       "source-not-configured": "El origen de tareas no está configurado. Conéctese primero.",
+      "history-busy": "El historial de tareas está en uso. Intenta eliminar la tarea de nuevo.",
       "rerun-rejected": "El servidor rechazó la solicitud para volver a poner la incidencia en cola."
     },
     "dynamic": {

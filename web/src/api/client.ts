@@ -27,6 +27,7 @@ import type {
   ForgeSpecVm,
   ConversationRunModeVm,
   ConversationRunVm,
+  ConversationRunLocatorVm,
   ConversationRunSummaryPageVm,
   ConversationSearchResultVm,
   ConversationSidebarBootstrapVm,
@@ -653,7 +654,7 @@ export interface RuntimeApi {
   startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string, excludedAttachmentIds: string[], bindingGeneration: number): Promise<RemoteConversationStartVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
   /// 仅终态行（completed/failed）有意义——pending/running 行不来自本地历史。
-  removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number): Promise<void>;
+  removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string): Promise<boolean>;
   rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin?: string): Promise<void>;
   pickLocalDirectory(): Promise<string | null>;
   setActiveMulticaWorkspace(workspaceId: string): Promise<MulticaSettingsVm>;
@@ -749,7 +750,7 @@ export interface RuntimeApi {
   startWorkspaceFileWatch(root: WorkspaceRootRef): Promise<void>;
   stopWorkspaceFileWatch(root: WorkspaceRootRef): Promise<void>;
   subscribeWorkspaceFileChanges?(listener: (event: WorkspaceFileChangedEventVm) => void): Promise<() => void>;
-  subscribeRemoteTaskUpdates?(listener: (origin?: string | null) => void): Promise<() => void>;
+  subscribeRemoteTaskUpdates?(listener: (origin?: string | null, historyWorkspaceId?: string) => void): Promise<() => void>;
   subscribeRemoteSourceSettingsUpdates?(listener: () => void): Promise<() => void>;
   /// multica 上游拉取决策点（M5-ch）：pending（outcome=null，弹决策）与 settled（收口，关弹窗）
   /// 合流为同一事件流；仅桌面端实现。

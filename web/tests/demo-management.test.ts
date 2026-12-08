@@ -60,7 +60,7 @@ describe('demo management read contracts', () => {
       const forbidden = { code: 'demo.operation-unavailable' };
       await expect(api.startRemoteConversationRun({ projectId: 'default', content: queued.title, runMode: 'auto' }, queued.id, workspaceId, [], board.bindingGeneration)).rejects.toMatchObject(forbidden);
       await expect(api.rerunRemoteIssue(workspaceId, completed.issueRef!, board.bindingGeneration)).rejects.toMatchObject(forbidden);
-      await expect(api.removeRemoteCompletedTask(completed.id, workspaceId, board.bindingGeneration)).rejects.toMatchObject(forbidden);
+      await expect(api.removeRemoteCompletedTask(completed.id, workspaceId, board.bindingGeneration, { projectId: completed.projectId!, taskId: completed.localTaskId!, runId: completed.runId! }, 'demo')).rejects.toMatchObject(forbidden);
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();

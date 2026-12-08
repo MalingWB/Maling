@@ -1203,6 +1203,7 @@
     },
     "remote": {
       "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro.",
+      "history-busy": "O histórico de tarefas está em uso. Tente remover a tarefa novamente.",
       "rerun-rejected": "O servidor rejeitou a solicitação para recolocar o item na fila."
     },
     "forge": {

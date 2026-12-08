@@ -1448,12 +1448,19 @@ pub(crate) fn remove_completed_task_entry(
     state: &mut StateConfig,
     workspace_id: &str,
     remote_task_id: &str,
+    (project, task, run): (&str, &str, &str),
 ) -> bool {
+    if [project, task, run].iter().any(|id| id.trim().is_empty()) {
+        return false;
+    }
     let history = &mut state.remote_completed_tasks;
     let before = history.len();
     history.retain(|row| {
         !(row.workspace_id == workspace_id
             && row.remote_task_id == remote_task_id
+            && row.local_project_id == project
+            && row.local_task_id == task
+            && row.local_run_id == run
             && row
                 .issue_ref
                 .as_deref()
@@ -2049,9 +2056,10 @@ mod tests {
         state.remote_completed_tasks = keep.clone();
         state.remote_completed_tasks.push(row("ws-A", None, "rt-1"));
 
-        assert!(remove_completed_task_entry(&mut state, "ws-A", "rt-1"));
+        let locator = ("proj-1", "task-rt-1", "run-rt-1");
+        assert!(remove_completed_task_entry(&mut state, "ws-A", "rt-1", locator));
         assert_eq!(state.remote_completed_tasks, keep);
-        assert!(!remove_completed_task_entry(&mut state, "ws-A", "rt-1"));
+        assert!(!remove_completed_task_entry(&mut state, "ws-A", "rt-1", locator));
         assert_eq!(state.remote_completed_tasks, keep);
     }
 
@@ -2069,7 +2077,8 @@ mod tests {
         assert!(!remove_completed_task_entry(
             &mut state,
             &run.workspace_id,
-            "old-task"
+            "old-task",
+            (&run.local_project_id, &run.local_task_id, &run.local_run_id),
         ));
         assert_eq!(state.remote_completed_tasks, vec![second, first]);
     }

@@ -1198,6 +1198,7 @@
     },
     "remote": {
       "source-not-configured": "尚未設定任務來源，請先完成連接。",
+      "history-busy": "任務歷史記錄忙碌中，請稍後再移除。",
       "rerun-rejected": "伺服器已拒絕這次重新排入佇列的要求。"
     },
     "dynamic": {

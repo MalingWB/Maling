@@ -1180,6 +1180,7 @@
     },
     "remote": {
       "source-not-configured": "Task source is not configured. Connect first.",
+      "history-busy": "Task history is busy. Try removing the task again.",
       "rerun-rejected": "The server rejected the requeue request."
     },
     "multica": {

@@ -57,9 +57,14 @@ pub(crate) struct BoardAccess {
     execution_read: u64,
     board: Option<Evidence>,
     execution: Option<Evidence>,
-    denied: std::collections::HashSet<String>,
+    permissions: std::collections::HashMap<String, PermissionObservation>,
     latest_board: std::collections::HashMap<String, u64>,
     posts: std::collections::HashMap<(String, String), Option<u64>>,
+}
+/// Last conclusive permission decision, ordered by read start, not response arrival.
+struct PermissionObservation {
+    read: u64,
+    denied: bool,
 }
 struct Evidence {
     read: u64,
@@ -89,7 +94,13 @@ impl BoardAccess {
     /// A GET started before authoritative membership removal cannot restore permission.
     pub(crate) fn revoke_workspace(&mut self, generation: u64, workspace: &str) {
         self.bind(generation);
-        self.denied.insert(workspace.to_owned());
+        self.permissions.insert(
+            workspace.to_owned(),
+            PermissionObservation {
+                read: self.sequence,
+                denied: true,
+            },
+        );
         self.latest_board.remove(workspace);
         if self.selected == workspace {
             self.board = None;
@@ -118,7 +129,12 @@ impl BoardAccess {
         self.sequence
     }
     pub(crate) fn is_inaccessible(&self, generation: u64, workspace: &str) -> bool {
-        self.generation == generation && self.denied.contains(workspace)
+        self.generation == generation && self.permissions.get(workspace).is_some_and(|p| p.denied)
+    }
+    /// Revocation removes this ticket. A fresh authorized probe gets its own
+    /// ticket even if the last response denied access to this workspace.
+    pub(crate) fn board_read_current(&self, workspace: &str, read: u64) -> bool {
+        self.latest_board.get(workspace) == Some(&read)
     }
     pub(crate) fn observe_board(
         &mut self,
@@ -127,22 +143,28 @@ impl BoardAccess {
         denied: bool,
         eligible: Option<std::collections::HashSet<String>>,
     ) -> bool {
-        if self.latest_board.get(workspace) != Some(&read) {
+        let current = self.board_read_current(workspace, read);
+        // A replacement GET, a transient failure and cancellation prove nothing about
+        // permission. Only a newer conclusive observation can supersede an HTTP refusal.
+        if (denied || (current && eligible.is_some()))
+            && self
+                .permissions
+                .get(workspace)
+                .is_none_or(|p| p.read < read)
+        {
+            self.permissions
+                .insert(workspace.to_owned(), PermissionObservation { read, denied });
+            if denied && self.selected == workspace {
+                self.board = None;
+                self.invalidate_runtime(Some(workspace));
+            }
+        }
+        if !current {
             return false;
         }
         self.latest_board.remove(workspace);
-        if denied {
-            self.denied.insert(workspace.into());
-        }
         if self.selected != workspace || self.board_read != read {
             return false;
-        }
-        if eligible.is_some() {
-            self.denied.remove(workspace);
-        }
-        if denied {
-            self.execution = None;
-            self.execution_read = 0;
         }
         self.board = eligible.map(|ids| Evidence {
             read,
@@ -160,7 +182,7 @@ impl BoardAccess {
     ) -> bool {
         if self.selected != workspace
             || self.execution_read != read
-            || self.denied.contains(workspace)
+            || self.is_inaccessible(self.generation, workspace)
         {
             return false;
         }
@@ -184,7 +206,7 @@ impl BoardAccess {
         let recent = |e: &Evidence| e.observed.elapsed() <= std::time::Duration::from_secs(30);
         if self.generation != generation
             || self.selected != workspace
-            || self.denied.contains(workspace)
+            || self.is_inaccessible(self.generation, workspace)
             || !self
                 .board
                 .as_ref()

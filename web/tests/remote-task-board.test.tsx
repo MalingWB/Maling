@@ -747,6 +747,22 @@ describe('RemoteTaskBoard render', () => {
       expect(container.textContent).not.toContain('remote.taskManagement.directTasks');
     });
 
+    it('keeps terminal history visible but does not remove a run without its complete locator', async () => {
+      const rows = [
+        task({ id: 'missing-project', status: 'completed', localTaskId: 't', runId: 'r' }),
+        task({ id: 'missing-task', status: 'failed', projectId: 'p', runId: 'r' }),
+        task({ id: 'blank-run', status: 'completed', projectId: 'p', localTaskId: 't', runId: '  ' }),
+      ];
+      const { container, onRemoveDirectTask } = await renderBoard({ directTasks: rows });
+      const buttons = container.querySelectorAll<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.removeTask"]');
+      expect(buttons).toHaveLength(rows.length);
+      for (const remove of buttons) {
+        expect(remove.disabled).toBe(true);
+        await act(async () => remove.click());
+      }
+      expect(onRemoveDirectTask).not.toHaveBeenCalled();
+    });
+
     it('renders the zone with prepare/remove actions and run navigation, but no rerun', async () => {
       const onPrepare = vi.fn();
       const onRemoveDirectTask = vi.fn();
@@ -754,7 +770,7 @@ describe('RemoteTaskBoard render', () => {
       const { container } = await renderBoard({
         directTasks: [
           task({ id: 'd-run', status: 'queued', title: 'DirectRun', projectId: 'p', localTaskId: 't', runId: 'r' }),
-          task({ id: 'd-term', status: 'completed', title: 'DirectDone' }),
+          task({ id: 'd-term', status: 'completed', title: 'DirectDone', projectId: 'p', localTaskId: 't', runId: 'done' }),
         ],
         onPrepare,
         onRemoveDirectTask,

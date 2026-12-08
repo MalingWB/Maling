@@ -37,6 +37,7 @@ import {
 } from '@/api';
 import { displayAppError } from '@/i18n';
 import type {
+  ConversationRunLocatorVm,
   MulticaSettingsVm,
   RemoteIssueBoardVm,
   RemoteIssueVm,
@@ -59,8 +60,8 @@ const REMOTE_TASK_REFRESH_INTERVAL_MS = 10_000;
 // 系统可能连续发送 focus / visibilitychange；与相邻 tick 合并，第一次唤醒不等待。
 const BOARD_WAKE_COALESCE_MS = 1_000;
 
-/// 空间无移出记录时的稳定空集引用（memo deps 不因每次渲染的新 Set 失稳）。
-const EMPTY_REMOVED_IDS: ReadonlySet<string> = new Set();
+type Removal = { order: number } & ({ domain: 'execution' } | { domain: 'history'; locator: ConversationRunLocatorVm });
+const EMPTY_REMOVALS: ReadonlyMap<string, Removal> = new Map();
 
 /// 纯函数：按类型过滤 issue 卡（接口层可单测）。`all` 原样返回；dev/test 仅保留
 /// `card.kind` 匹配的卡。未知/缺失 kind 只在「全部」出现——旧 server 不发类型字段时
@@ -163,7 +164,7 @@ export function RemoteTaskManagementPage({
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
   // 直接任务可以移出视图；issue 镜像没有本地移除路径。
-  const [removedByWorkspace, setRemovedByWorkspace] = useState<Record<string, ReadonlyMap<string, { order: number; domain: RowsDomain }>>>({});
+  const [removedByWorkspace, setRemovedByWorkspace] = useState<Record<string, ReadonlyMap<string, Removal>>>({});
   const [inaccessible, setInaccessible] = useState<ReadonlySet<string>>(new Set());
   const [execution, setExecution] = useState<ExecutionView | null>(null);
   const executionScope = useRef<ExecutionRead | null>(null);
@@ -186,6 +187,8 @@ export function RemoteTaskManagementPage({
   // Settings and board commands both capture local identities before board HTTP. Order their
   // observations by request start, not completion; cards are never membership authority.
   const readSequence = useRef(0);
+  // A cached board (or its absence) is not a timestamp for workspace authorization.
+  const accessOrder = useRef(new Map<string, number>());
   const membership = useRef<{ order: number; identity: BoardIdentity } | null>(null);
   const hiddenBoardDemand = useRef<'none' | 'sample' | 'invalidate'>('none');
   const hiddenSettingsDirty = useRef(false);
@@ -198,7 +201,7 @@ export function RemoteTaskManagementPage({
     binding.current = next;
     if (!replaced) return 'same';
     ++selectionGeneration.current;
-    vmRef.current = null; membership.current = null; executionScope.current = null;
+    vmRef.current = null; membership.current = null; executionScope.current = null; accessOrder.current.clear();
     desired.current = null; cancelBoards();
     setVm(null); setSettingsVm(null); setExecution(null); setHistory(null); setSelectedWorkspaceId(null);
     setInaccessible(new Set()); setRemovedByWorkspace({}); setRetainedWorkspaceIds(new Set());
@@ -276,34 +279,55 @@ export function RemoteTaskManagementPage({
       const selected = current() && !flight.controller.signal.aborted;
       const transition = observeBinding(next.bindingGeneration);
       if (transition === 'obsolete') return;
-      if (!selected) {
-        if (transition === 'replaced') { rediscover.current(); return; }
-        const denied = next.inaccessibleWorkspaceId;
-        if (denied && !vmRef.current?.boardsByWorkspace[denied] && membership.current?.identity.workspaces.some(w => w.id === denied)) {
-          setInaccessible(prev => new Set([...prev, denied]));
+      if (next.authInvalidated) {
+        // A PAT is revoked for the whole binding, even when the request lost its display target.
+        const invalid = { ...(vmRef.current ?? next), authInvalidated: true, boardsByWorkspace: {} };
+        vmRef.current = invalid; executionScope.current = null;
+        setVm(invalid); setExecution(null); setHistory(null); setBusy(null); setRerunNotice(null);
+        setError(null); setBoardError(null); setLoading(false); setRefreshing(false);
+        return;
+      }
+      if (vmRef.current?.authInvalidated) return; // Reconnect installs a new binding generation.
+      const known = membership.current;
+      const newerMembership = known && known.order > order && known.identity.bindingGeneration === next.bindingGeneration;
+      const identity = newerMembership ? known.identity : next;
+      const active = selectBoardWorkspace(identity, id);
+      const denied = next.inaccessibleWorkspaceId;
+      if (denied && identity.connected && identity.workspaces.some(w => w.id === denied)) {
+        if (order < (accessOrder.current.get(denied) ?? 0)) return;
+        accessOrder.current.set(denied, order);
+        setInaccessible(prev => prev.has(denied) ? prev : new Set([...prev, denied]));
+        const previous = vmRef.current;
+        if (previous && (previous.boardsByWorkspace[denied] || executionScope.current?.workspaceId === denied)) {
+          const boards = { ...previous.boardsByWorkspace };
+          delete boards[denied];
+          // Also fence an already pending action before the React effects drop its execution scope.
+          vmRef.current = { ...previous, inaccessibleWorkspaceId: denied, boardsByWorkspace: boards };
+          setVm(vmRef.current);
         }
+      } else if (active && identity.connected && next.boardsByWorkspace[active]?.syncComplete) {
+        // An authorized read may also arrive after leaving A. Record its order, not its card payload.
+        if (order < (accessOrder.current.get(active) ?? 0)) return;
+        accessOrder.current.set(active, order);
+        setInaccessible(prev => {
+          if (!prev.has(active)) return prev;
+          const ids = new Set(prev); ids.delete(active); return ids;
+        });
+      }
+      if (!selected) {
+        if (transition === 'replaced') rediscover.current();
         return;
       }
       if (transition === 'replaced') { setRefreshing(false); setLoading(false); }
       setBoardError(null);
-      const known = membership.current;
-      if (known && known.order > order && known.identity.bindingGeneration === next.bindingGeneration) {
+      if (newerMembership) {
         Object.assign(next, known.identity);
         next.boardsByWorkspace = authorizedBoards(next.boardsByWorkspace, known.identity);
       } else {
         const { bindingGeneration, workspaces, lastActiveWorkspaceId, connected } = next;
         membership.current = { order, identity: { bindingGeneration, workspaces, lastActiveWorkspaceId, connected } };
       }
-      const active = selectBoardWorkspace(next, id);
-      const previous = vmRef.current;
-      const merged = mergeBoardSnapshot(previous, next, active);
-      setInaccessible(prev => {
-        // observeBinding resets denials on replacement; only this workspace's authorized full read lifts its denial.
-        const ids = new Set(prev);
-        if (next.connected && !next.authInvalidated && active && next.boardsByWorkspace[active]?.syncComplete) ids.delete(active);
-        if (next.inaccessibleWorkspaceId) ids.add(next.inaccessibleWorkspaceId);
-        return ids;
-      });
+      const merged = mergeBoardSnapshot(vmRef.current, next, active);
       vmRef.current = merged.board;
       setVm(merged.board);
       setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
@@ -317,7 +341,7 @@ export function RemoteTaskManagementPage({
         void refreshBoard();
       }
     }).catch(err => {
-      if (!current() || flight.controller.signal.aborted) return;
+      if (!current() || flight.controller.signal.aborted || vmRef.current?.authInvalidated) return;
       if (id && vmRef.current?.boardsByWorkspace[id]) {
         setRetainedWorkspaceIds(prev => new Set([...prev, id]));
       } else {
@@ -357,6 +381,7 @@ export function RemoteTaskManagementPage({
           vmRef.current = projected;
           setVm(projected);
           const allowed = new Set(identity.workspaces.map(w => w.id));
+          for (const id of accessOrder.current.keys()) if (!allowed.has(id)) accessOrder.current.delete(id);
           setRemovedByWorkspace(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => allowed.has(id))));
           setRetainedWorkspaceIds(prev => new Set([...prev].filter(id => allowed.has(id))));
         }
@@ -402,9 +427,13 @@ export function RemoteTaskManagementPage({
   }, [fetchSettings, refreshVisible]);
 
   useEffect(() => { rediscover.current = () => { void refreshConnection(); }; }, [refreshConnection]);
-  useEventDrivenRefresh(() => { void refreshVisible(); }, [notify => subscribeRemoteTaskUpdates(sender => {
+  useEventDrivenRefresh(() => { void refreshVisible(); }, [notify => subscribeRemoteTaskUpdates((sender, historyWorkspaceId) => {
     // Only the originating mount owns the guaranteed post-response reconciliation.
-    if (!sender || sender !== executionScope.current?.origin) notify();
+    const scope = executionScope.current;
+    if (sender && sender === scope?.origin) return;
+    if (historyWorkspaceId !== undefined) {
+      if (scope?.workspaceId === historyWorkspaceId) void refreshHistory();
+    } else notify();
   })]);
   useEventDrivenRefresh(() => { void refreshConnection(); }, [subscribeRemoteSourceSettingsUpdates]);
   useEffect(() => {
@@ -513,7 +542,7 @@ export function RemoteTaskManagementPage({
   const currentHistory = history && history.scope === executionScope.current && connected && !authInvalidated && !workspaceInaccessible && history.scope.workspaceId === effectiveWorkspaceId && history.scope.bindingGeneration === bindingGeneration && history.scope.selection === selection ? history : null;
   const executionStale = currentExecution?.partial !== null;
   const activeNotice = rerunNotice && rerunNotice.scope === currentExecution?.scope ? rerunNotice : null;
-  const removedIds = removedByWorkspace[effectiveWorkspaceId] ?? EMPTY_REMOVED_IDS;
+  const removedIds = removedByWorkspace[effectiveWorkspaceId] ?? EMPTY_REMOVALS;
   const taskIndex = useMemo(() => {
     const direct: RemoteTaskVm[] = [];
     const byIssue = new Map<string, RemoteTaskVm[]>();
@@ -549,7 +578,13 @@ export function RemoteTaskManagementPage({
   }, [workspaceBoard, issueKindFilter, searchQuery, taskIndex]);
   const selectedDirectTasks = useMemo(() => {
     const needle = searchQuery.trim().toLowerCase();
-    return taskIndex.direct.filter(task => !removedIds.has(task.id) && (issueKindFilter === 'all' || task.kind === issueKindFilter) && (!needle || task.title.toLowerCase().includes(needle)));
+    return taskIndex.direct.filter(task => {
+      const removal = removedIds.get(task.id);
+      if (removal?.domain === 'execution') return false;
+      if (removal && (task.status === 'completed' || task.status === 'failed') && task.projectId === removal.locator.projectId
+        && task.localTaskId === removal.locator.taskId && task.runId === removal.locator.runId) return false;
+      return (issueKindFilter === 'all' || task.kind === issueKindFilter) && (!needle || task.title.toLowerCase().includes(needle));
+    });
   }, [taskIndex, issueKindFilter, searchQuery, removedIds]);
   const activeWorkspaceName = workspaces.find((w) => w.id === effectiveWorkspaceId)?.name ?? '';
 
@@ -635,12 +670,15 @@ export function RemoteTaskManagementPage({
     if (readOnly || (terminal ? !currentHistory || currentHistory.unavailable : executionStale) || bindingGeneration === undefined) return;
     const current = actionScope();
     if (terminal) {
+      const origin = executionScope.current?.origin;
+      if (!origin || !task.projectId?.trim() || !task.localTaskId?.trim() || !task.runId?.trim()) return;
+      const locator = { projectId: task.projectId, taskId: task.localTaskId, runId: task.runId };
       const finishBusy = startBusy(task.id);
       setError(null);
       try {
-        await removeRemoteCompletedTask(task.id, effectiveWorkspaceId, bindingGeneration);
+        const removed = await removeRemoteCompletedTask(task.id, effectiveWorkspaceId, bindingGeneration, locator, origin);
         if (current()) {
-          markRemovedFromView(effectiveWorkspaceId, task.id, 'history');
+          if (removed) markRemovedFromView(effectiveWorkspaceId, task.id, { domain: 'history', locator, order: readSequence.current });
           void refreshHistory();
         }
       } catch (err) {
@@ -650,17 +688,15 @@ export function RemoteTaskManagementPage({
       }
       return;
     }
-    markRemovedFromView(effectiveWorkspaceId, task.id, 'execution');
+    markRemovedFromView(effectiveWorkspaceId, task.id, { domain: 'execution', order: readSequence.current });
   }
 
-  function markRemovedFromView(workspaceId: string, id: string, domain: 'history' | 'execution') {
+  function markRemovedFromView(workspaceId: string, id: string, removal: Removal) {
     if (!workspaceId) return;
-    const order = readSequence.current;
     setRemovedByWorkspace((prev) => {
       const current = prev[workspaceId];
-      if (current?.has(id)) return prev;
       const nextSet = new Map(current ?? []);
-      nextSet.set(id, { order, domain });
+      nextSet.set(id, removal);
       return { ...prev, [workspaceId]: nextSet };
     });
   }

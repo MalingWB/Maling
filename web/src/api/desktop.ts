@@ -274,7 +274,10 @@ export const desktopApi: RuntimeApi = {
   },
   async subscribeRemoteTaskUpdates(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
-    const unlisten: UnlistenFn = await listen<string | null>(REMOTE_TASKS_UPDATED_EVENT, event => listener(event.payload));
+    const unlisten: UnlistenFn = await listen<string | null | { origin: string; historyWorkspaceId: string }>(REMOTE_TASKS_UPDATED_EVENT, ({ payload }) => {
+      if (payload && typeof payload === 'object') listener(payload.origin, payload.historyWorkspaceId);
+      else listener(payload);
+    });
     return () => unlisten();
   },
   async subscribeUpstreamPullEvents(listener) {
@@ -745,8 +748,8 @@ export const desktopApi: RuntimeApi = {
   startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration) {
     return invokeCommand<RemoteConversationStartVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration });
   },
-  removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number) {
-    return invokeCommand<void>('remove_remote_completed_task', { remoteTaskId, workspaceId, bindingGeneration });
+  removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin) {
+    return invokeCommand<boolean>('remove_remote_completed_task', { remoteTaskId, workspaceId, bindingGeneration, locator, origin });
   },
   rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin) {
     return invokeCommand<void>('rerun_remote_issue', { workspaceId, issueId, bindingGeneration, origin });

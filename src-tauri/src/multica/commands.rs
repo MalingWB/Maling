@@ -69,7 +69,7 @@ impl tauri::Resource for BoardRead {}
 
 /// One IPC invocation owns the lease. Navigation without JS teardown cannot leak it.
 struct BoardReadLease<'a, R: tauri::Runtime> {
-    view: &'a tauri::WebviewWindow<R>,
+    view: &'a tauri::Webview<R>,
     rid: tauri::ResourceId,
     token: std::sync::Arc<BoardRead>,
 }
@@ -80,16 +80,23 @@ impl<R: tauri::Runtime> BoardReadLease<'_, R> {
             .get::<BoardRead>(self.rid)
             .is_ok_and(|entry| std::sync::Arc::ptr_eq(&entry, &self.token))
     }
-}
-impl<R: tauri::Runtime> Drop for BoardReadLease<'_, R> {
-    fn drop(&mut self) {
+
+    // The winner of this take vs. the caller's close owns the publish decision.
+    // No resource-table lock spans a state update or destruction of a full board.
+    fn take(&self) -> bool {
         let mut table = self.view.resources_table();
         if table
             .get::<BoardRead>(self.rid)
             .is_ok_and(|entry| std::sync::Arc::ptr_eq(&entry, &self.token))
         {
-            let _ = table.take::<BoardRead>(self.rid);
+            return table.take::<BoardRead>(self.rid).is_ok();
         }
+        false
+    }
+}
+impl<R: tauri::Runtime> Drop for BoardReadLease<'_, R> {
+    fn drop(&mut self) {
+        self.take();
     }
 }
 
@@ -97,7 +104,7 @@ impl<R: tauri::Runtime> Drop for BoardReadLease<'_, R> {
 /// task history, or pending endpoint participates in issue discovery.
 #[tauri::command]
 pub async fn get_remote_issue_board<R: tauri::Runtime>(
-    view: tauri::WebviewWindow<R>,
+    view: tauri::Webview<R>,
     state: State<'_, DesktopState>,
     shared: State<'_, SharedMulticaState>,
     workspace_id: Option<String>,
@@ -113,7 +120,7 @@ pub async fn get_remote_issue_board<R: tauri::Runtime>(
             token,
         };
         channel
-            .channel_on(view.as_ref().clone())
+            .channel_on(view.clone())
             .send(rid)
             .map_err(|_| command_error(MulticaError::ConnectCancelled.into()))?;
         Some(lease)
@@ -157,7 +164,11 @@ pub async fn get_remote_issue_board<R: tauri::Runtime>(
     };
     let response = client
         .issue_board(&id, || {
-            drop(sync.current_binding(result.binding_generation)?);
+            let _binding = sync.current_binding(result.binding_generation)?;
+            let guard = shared.lock().map_err(|_| MulticaError::RuntimeOffline)?;
+            if guard.auth_invalidated || !guard.board_access.board_read_current(&id, read) {
+                return Err(MulticaError::ConnectCancelled);
+            }
             if lease.as_ref().is_some_and(|lease| !lease.current()) {
                 return Err(MulticaError::ConnectCancelled);
             }
@@ -202,8 +213,17 @@ pub async fn get_remote_issue_board<R: tauri::Runtime>(
     result.last_active_workspace_id = config.desktop_multica_active_workspace_id;
     let mut guard = shared.lock().map_err(|_| lock_error())?;
     result.auth_invalidated = guard.auth_invalidated;
-    if cancelled {
+    if cancelled || (board.is_some() && lease.as_ref().is_some_and(|lease| !lease.take())) {
         guard.board_access.observe_board(&id, read, false, None);
+        // Return authoritative permission loss, never a partial board or a transient
+        // error that would keep already-revoked titles in the last-good view.
+        if result.auth_invalidated {
+            return Ok(result);
+        }
+        if guard.board_access.is_inaccessible(result.binding_generation, &id) {
+            result.inaccessible_workspace_id = Some(id);
+            return Ok(result);
+        }
         return Err(command_error(MulticaError::ConnectCancelled.into()));
     }
     if !result.auth_invalidated && result.workspaces.iter().any(|w| w.id == id) {
@@ -1496,6 +1516,13 @@ pub async fn start_remote_conversation_run(
     result
 }
 
+fn history_lock_error<T>(err: std::sync::TryLockError<T>) -> CommandErrorVm {
+    match err {
+        std::sync::TryLockError::WouldBlock => command_error(MulticaError::HistoryBusy.into()),
+        std::sync::TryLockError::Poisoned(_) => lock_error(),
+    }
+}
+
 /// 移出终态行的「最近完成」历史条目（`remote_completed_tasks`，真删除）。
 ///
 /// 终态行的唯一数据源是本地历史（服务端不回传终态），视图过滤无法阻止刷新「复活」；
@@ -1507,8 +1534,11 @@ pub async fn remove_remote_completed_task<R: tauri::Runtime>(
     remote_task_id: String,
     workspace_id: String,
     binding_generation: u64,
-) -> CommandResult<()> {
+    locator: ConversationRunLocatorVm,
+    origin: String,
+) -> CommandResult<bool> {
     let worker = app_handle.clone();
+    let event = serde_json::json!({ "origin": origin, "historyWorkspaceId": workspace_id });
     let removed = tauri::async_runtime::spawn_blocking(move || -> CommandResult<bool> {
         let desktop = worker.state::<DesktopState>();
         let app = desktop.context().map_err(command_error)?.app();
@@ -1517,9 +1547,7 @@ pub async fn remove_remote_completed_task<R: tauri::Runtime>(
         app.with_state(|state_cfg| {
             let mut remove = || -> CommandResult<bool> {
                 let sync = worker.state::<crate::multica::loop_::WorkspaceSync>();
-                let binding = sync
-                    .try_binding()
-                    .map_err(|_| command_error(MulticaError::ConnectCancelled.into()))?;
+                let binding = sync.try_binding().map_err(history_lock_error)?;
                 if *binding != binding_generation {
                     return Err(command_error(MulticaError::ConnectCancelled.into()));
                 }
@@ -1532,9 +1560,9 @@ pub async fn remove_remote_completed_task<R: tauri::Runtime>(
                             && selected_workspace(config) == Some(&workspace_id)
                     })
                     .map_err(command_error)?
-                    .ok_or_else(|| command_error(MulticaError::ConnectCancelled.into()))?;
+                    .ok_or_else(|| command_error(MulticaError::HistoryBusy.into()))?;
                 let shared = worker.state::<SharedMulticaState>();
-                let guard = shared.try_lock().map_err(|_| lock_error())?;
+                let guard = shared.try_lock().map_err(history_lock_error)?;
                 if !permitted
                     || guard.auth_invalidated
                     || guard
@@ -1547,6 +1575,7 @@ pub async fn remove_remote_completed_task<R: tauri::Runtime>(
                     state_cfg,
                     &workspace_id,
                     &remote_task_id,
+                    (&locator.project_id, &locator.task_id, &locator.run_id),
                 ))
             };
             let result = remove();
@@ -1557,9 +1586,9 @@ pub async fn remove_remote_completed_task<R: tauri::Runtime>(
     .await
     .map_err(|e| command_error(e.into()))??;
     if removed {
-        crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
+        let _ = tauri::Emitter::emit(&app_handle, crate::remote::REMOTE_TASKS_UPDATED_EVENT, event);
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// 决策字符串（前端 → 命令）与 [`UpstreamPullDecision`] 的字面量约定。

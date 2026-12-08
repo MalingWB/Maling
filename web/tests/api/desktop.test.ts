@@ -61,13 +61,14 @@ describe('desktopApi', () => {
     await desktopApi.getRemoteExecutionHistory(workspaceId);
     await desktopApi.rerunRemoteIssue(workspaceId, 'issue-1', bindingGeneration);
     await desktopApi.getRemoteTaskRequirement('t', workspaceId, bindingGeneration);
-    await desktopApi.removeRemoteCompletedTask('t', workspaceId, bindingGeneration);
+    const locator = { projectId: 'p', taskId: 't', runId: 'r' };
+    await desktopApi.removeRemoteCompletedTask('t', workspaceId, bindingGeneration, locator, 'page');
     expect(vi.mocked(invokeCommand).mock.calls).toEqual([
       ['get_remote_issue_board', { workspaceId }], ['get_remote_execution_summary', { workspaceId }],
       ['get_remote_execution_history', { workspaceId }],
       ['rerun_remote_issue', { workspaceId, issueId: 'issue-1', bindingGeneration }],
       ['get_remote_task_requirement', { taskId: 't', workspaceId, bindingGeneration }],
-      ['remove_remote_completed_task', { remoteTaskId: 't', workspaceId, bindingGeneration }],
+      ['remove_remote_completed_task', { remoteTaskId: 't', workspaceId, bindingGeneration, locator, origin: 'page' }],
     ]);
   });
   it('closes only the cancelled board lease even when its registration arrives after abort', async () => {

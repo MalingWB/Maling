@@ -718,7 +718,7 @@ pub enum RemoteConversationStartVm {
     Unknown(Option<ConversationRunLocatorVm>),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, serde::Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationRunLocatorVm {
     pub project_id: String,

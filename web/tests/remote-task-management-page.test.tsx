@@ -268,7 +268,7 @@ beforeEach(() => {
   // An intentionally unconsumed once response (or an early assertion failure) must
   // not become the next page's mount response. Clearing call history is insufficient.
   vi.resetAllMocks();
-  mocks.removeRemoteCompletedTask.mockResolvedValue(undefined);
+  mocks.removeRemoteCompletedTask.mockResolvedValue(true);
   mocks.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: true }));
   mocks.getRemoteExecutionHistory.mockImplementation(async workspaceId => ({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: true }));
   mocks.requestMulticaWorkspaceSync.mockResolvedValue(undefined);
@@ -378,6 +378,20 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(rerunRemoteIssue).toHaveBeenCalledTimes(1);
     expect(getRemoteIssueBoard).toHaveBeenCalledTimes(4); // two mounts, one fresh board per consumer
     expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(4);
+  });
+
+  it('never publishes a late IPC result from the previous mount into the newly mounted page', async () => {
+    const result = (title: string) => baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title })]) } });
+    let finishOld!: (vm: RemoteIssueBoardVm) => void;
+    getRemoteIssueBoard.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve; })).mockResolvedValue(result('Current card'));
+    await renderPage();
+    const oldSignal = getRemoteIssueBoard.mock.calls[0][1];
+    await act(async () => { roots.pop()!.unmount(); });
+    const { container } = await renderPage();
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () => { finishOld(result('Obsolete card')); await flushAsync(); });
+    expect(container.textContent).toContain('Current card');
+    expect(container.textContent).not.toContain('Obsolete card');
   });
 
   it('cancels the underlying board read on hide, switch and unmount', async () => {
@@ -1003,6 +1017,63 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(getMulticaSettings).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['workspace', 'credential'] as const)('applies late %s denial to a cached board after hiding, before any new board arrives', async kind => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const identity = { workspaces: [ws004], lastActiveWorkspaceId: ws004.id };
+    const board = baseVm({ ...identity, boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title: 'Private card' })]) } });
+    mockTasks([task({ title: 'Private direct task' })]);
+    let finish!: (vm: RemoteIssueBoardVm) => void;
+    let onWake!: (vm: RemoteIssueBoardVm) => void;
+    getRemoteIssueBoard.mockResolvedValueOnce(board).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { onWake = resolve; }));
+    const { container } = await renderPage();
+    expect(container.textContent).toContain('Private card');
+    expect(container.querySelector('[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).not.toBeNull();
+    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
+    visibility.mockReturnValue('hidden');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(getRemoteIssueBoard.mock.calls[1][1]?.aborted).toBe(true);
+    await act(async () => { finish(baseVm({ ...identity, ...(kind === 'workspace' ? { inaccessibleWorkspaceId: ws004.id } : { authInvalidated: true }) })); });
+    const message = kind === 'workspace' ? 'remote.taskManagement.workspaceInaccessible' : 'remote.taskManagement.authInvalidated.title';
+    expect(container.textContent).toContain(message);
+    expect(container.textContent).not.toContain('Private');
+    expect(container.querySelector('[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(container.textContent).toContain(message);
+    if (kind === 'credential') {
+      await act(async () => { onWake(board); }); // Same credentials cannot clear a PAT invalidation.
+      expect(container.textContent).toContain(message);
+      expect(container.textContent).not.toContain('Private');
+    }
+  });
+
+  it.each(['visible', 'switched-away'] as const)('ignores an earlier workspace denial after a newer %s authorization of the same workspace', async target => {
+    const identity = { workspaces: [ws004, ws005], lastActiveWorkspaceId: ws004.id };
+    const a = baseVm({ ...identity, boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title: 'Authorized A' })]) } });
+    const b = baseVm({ ...identity, boardsByWorkspace: { [ws005.id]: boardOf([]) } });
+    let finish!: (vm: RemoteIssueBoardVm) => void;
+    let grant!: (vm: RemoteIssueBoardVm) => void;
+    getRemoteIssueBoard.mockResolvedValueOnce(a).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(b).mockReturnValueOnce(new Promise(resolve => { grant = resolve; })).mockResolvedValueOnce(b).mockReturnValueOnce(new Promise(() => {}));
+    const { container } = await renderPage();
+    const pick = (id: string) => act(async () => { container.querySelector<HTMLButtonElement>(`[data-testid="ws-pick-${id}"]`)!.click(); });
+    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
+    await pick(ws005.id); await pick(ws004.id);
+    if (target === 'visible') {
+      await act(async () => { grant(a); });
+      expect(container.textContent).toContain('Authorized A');
+    }
+    await pick(ws005.id);
+    if (target === 'switched-away') {
+      await act(async () => { grant(a); });
+      expect(container.textContent).not.toContain('Authorized A'); // An authorization is not a card publication.
+    }
+    await act(async () => { finish(baseVm({ ...identity, inaccessibleWorkspaceId: ws004.id })); });
+    await pick(ws004.id);
+    expect(container.textContent).not.toContain('remote.taskManagement.workspaceInaccessible');
+  });
+
   it('quarantines a late 404 for A while viewing B and never exposes A on return before fresh authorization', async () => {
     const identity = { workspaces: [ws004, ws005], lastActiveWorkspaceId: ws004.id };
     const first = baseVm({ ...identity, boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title: 'Secret A' })]) } });
@@ -1512,7 +1583,7 @@ describe('RemoteTaskManagementPage (container)', () => {
 
   // 移出直接任务（原语义）：终态行真删本地历史；无 rerun 入口。
   it('never restores a removed direct task from a read that began before removal, but a new read restores a view-hidden queued task', async () => {
-    const tasks = [task({ id: 'old', status: 'completed' }), task({ id: 'queued' })];
+    const tasks = [task({ id: 'old', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' }), task({ id: 'queued' })];
     const summary = { workspaceId: ws004.id, bindingGeneration: 0, tasks, syncComplete: true };
     getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([]) } }));
     let finish!: (value: typeof summary) => void;
@@ -1537,13 +1608,13 @@ describe('RemoteTaskManagementPage (container)', () => {
     const board = baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title: 'First board' })]) } });
     let finishBoard!: (value: RemoteIssueBoardVm) => void;
     getRemoteIssueBoard.mockReturnValueOnce(new Promise(resolve => { finishBoard = resolve; })).mockResolvedValue(board);
-    const summary = { workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [task({ id: 'terminal', status: 'completed' })] };
+    const summary = { workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [task({ id: 'terminal', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' })] };
     mocks.getRemoteExecutionHistory.mockResolvedValueOnce(summary).mockResolvedValue({ ...summary, syncComplete: false });
     const { container } = await renderPage();
     const row = () => container.querySelector('[data-testid="task-terminal"]');
     expect(container.textContent).not.toContain('First board');
     await act(async () => { row()!.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.removeTask"]')!.click(); });
-    expect(mocks.removeRemoteCompletedTask.mock.calls).toEqual([['terminal', ws004.id, 0]]);
+    expect(mocks.removeRemoteCompletedTask.mock.calls).toEqual([['terminal', ws004.id, 0, { projectId: 'p', taskId: 't', runId: 'r' }, expect.any(String)]]);
     expect(row()).toBeNull();
     await act(async () => finishBoard(board));
     expect(container.textContent).toContain('First board');
@@ -1553,9 +1624,44 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(row()).toBeNull();
   });
 
+  it('reconciles a direct history deletion once per relevant mount without board or live reads', async () => {
+    const old = task({ id: 'same', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' });
+    const history = { workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [old] };
+    mocks.getRemoteExecutionHistory.mockResolvedValue(history);
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([]) } }));
+    await renderPage();
+    const { container } = await renderPage();
+    mocks.removeRemoteCompletedTask.mockImplementation(async (_id, ws, _generation, _locator, origin) => {
+      mocks.getRemoteExecutionHistory.mockResolvedValue({ ...history, tasks: [] });
+      for (const [notify] of subscribeRemoteTaskUpdates.mock.calls) notify(origin, ws);
+      await flushAsync();
+      return true;
+    });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-same"] [aria-label="conversation.sidebar.remoteTasks.removeTask"]')!.click(); await flushAsync(); });
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
+    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(2);
+    expect(mocks.getRemoteExecutionHistory).toHaveBeenCalledTimes(4);
+    expect(mocks.removeRemoteCompletedTask.mock.calls[0]).toEqual(['same', ws004.id, 0, { projectId: 'p', taskId: 't', runId: 'r' }, expect.any(String)]);
+  });
+
+  it('never hides a same-ID replacement when a delete reply races a newer history row', async () => {
+    const old = task({ id: 'same', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r', title: 'Old run' });
+    const history = { workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [old] };
+    mocks.getRemoteExecutionHistory.mockResolvedValueOnce(history).mockResolvedValueOnce({ ...history, tasks: [{ ...old, runId: 'r2', title: 'New run' }] }).mockRejectedValue(new Error('history unavailable'));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([]) } }));
+    const { container } = await renderPage();
+    let finish!: (removed: boolean) => void;
+    mocks.removeRemoteCompletedTask.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-same"] [aria-label="conversation.sidebar.remoteTasks.removeTask"]')!.click(); });
+    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
+    expect(container.textContent).toContain('New run');
+    await act(async () => { finish(true); await flushAsync(); });
+    expect(container.textContent).toContain('New run');
+  });
+
   it('removes a terminal direct task by deleting its local history entry', async () => {
     mockTasks([task({ id: 'rt-d-q', title: 'DirectQueued' })]);
-    mocks.getRemoteExecutionHistory.mockResolvedValueOnce({ workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [task({ id: 'rt-d-done', status: 'completed', title: 'DirectDone' })] });
+    mocks.getRemoteExecutionHistory.mockResolvedValueOnce({ workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [task({ id: 'rt-d-done', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r', title: 'DirectDone' })] });
     getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([]) } }));
     const { container } = await renderPage();
 
@@ -1564,7 +1670,7 @@ describe('RemoteTaskManagementPage (container)', () => {
     });
     await act(async () => { await flushAsync(); });
 
-    expect(mocks.removeRemoteCompletedTask.mock.calls).toEqual([['rt-d-done', 'ws-004', 0]]);
+    expect(mocks.removeRemoteCompletedTask.mock.calls).toEqual([['rt-d-done', 'ws-004', 0, { projectId: 'p', taskId: 't', runId: 'r' }, expect.any(String)]]);
     expect(container.querySelector('[data-testid="task-rt-d-done"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-rt-d-q"]')).toBeTruthy();
   });

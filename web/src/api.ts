@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { CreateWorkspaceEntryInput, FeishuScanMode, RemoteSkillPullEventVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, FeishuScanMode, RemoteSkillPullEventVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -834,8 +834,8 @@ export function startRemoteConversationRun(
   return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration);
 }
 
-export function removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number) {
-  return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration);
+export function removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string) {
+  return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin);
 }
 
 export function rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin?: string) {
@@ -1134,7 +1134,7 @@ export function subscribeWorkspaceFileChanges(listener: Parameters<NonNullable<R
   return getRuntimeApi().subscribeWorkspaceFileChanges?.(listener) ?? Promise.resolve(() => {});
 }
 
-export function subscribeRemoteTaskUpdates(listener: (origin?: string | null) => void) {
+export function subscribeRemoteTaskUpdates(listener: (origin?: string | null, historyWorkspaceId?: string) => void) {
   return getRuntimeApi().subscribeRemoteTaskUpdates?.(listener) ?? Promise.resolve(() => {});
 }
 

@@ -34,6 +34,8 @@ pub enum MulticaError {
     RerunRejected,
     #[error("multica task not found")]
     TaskNotFound,
+    #[error("remote history busy")]
+    HistoryBusy,
     #[error("multica runtime offline")]
     RuntimeOffline,
     /// 连接地址非法或两参数（base/app）不配套（一 Some 一 None）。
@@ -82,6 +84,7 @@ impl MulticaError {
             Self::RerunUnconfirmed => "remote.rerun-unconfirmed",
             Self::RerunRejected => "remote.rerun-rejected",
             Self::TaskNotFound => "multica.task-not-found",
+            Self::HistoryBusy => "remote.history-busy",
             Self::RuntimeOffline => "multica.runtime-offline",
             Self::InvalidAddress => "multica.invalid-address",
             Self::ConnectCancelled => "multica.connect-cancelled",

@@ -18,7 +18,7 @@
 产品口径见[现行 Issue 镜像与执行契约](../../产品设计文档/multica接入/issue状态一一对应-码灵侧设计.md)。§12.99 等带日期的看板章节是旧版实施记录：当时的测试验证的是由本机已知 task 发现 issue，不覆盖整工作区。以下是新版交付门槛，不是完成清单。
 
 1. **锁定线协议。** 工作区在 board 路径、按不可变 ID 的 keyset 分页、三类终态重跑先回内置 todo 已获书面答复，不再作为产品决策待办。fixtures 的 `{issues, total, next_cursor}` 外层及 `position` 升序、同值以 issue ID 打破平局仍是假设。内网须取得脱敏成功页、末页/空板、错误响应及同位次网页样例，核实类型、可空性与列内顺序；记录部署构建、空间大小分布与延迟。不要用 fixture 自证契约。
-2. **拆开两个读取入口。** 在 `multica/{client,commands,board,vm}.rs` 保留 `get_remote_issue_board` IPC，改为显式 workspace 的轻量分页摘要；执行摘要独立批量读 runtime pending、在飞 run 和直接任务所需的有界历史。前端管理页按绑定/workspace/issue 投影，保留列内分页与滚动。删除以 pending/历史/`batch-status` 发现卡片、按就绪优先排序、issue 本地移出等旧路径。
+2. **分开读取 board、live 与 history。** `get_remote_issue_board` 按显式 workspace 分页读 issue 镜像；`get_remote_execution_summary` 只投影当前 runtime 的 pending 和本机在飞 run，决定执行资格；`get_remote_execution_history` 单独读有界的本地终态历史用于回看。三者独立返回，前两项不等历史文件。前端管理页按绑定/workspace/issue 投影，保留列内分页与滚动。删除以 pending/历史/`batch-status` 发现卡片、按就绪优先排序、issue 本地移出等旧路径。
 3. **替换动作。** 接入 `rerun_remote_issue`，删除以终态 task/会话选目标、自动重试旧 POST、按血缘过滤/排空历史的看板逻辑；保留非看板的续跑索引、历史淘汰和上报权限水位。绑定及 workspace/task locator 随预填草稿到发送时复核。复用现有 composer、附件和 claim/start 链，不另设 issue 表、持久缓存、队列或状态机。
 
 | 验收场景 | 通过条件（待验证） |
@@ -50,6 +50,8 @@
 **迟到补写的本地接口验收：** 事件携带完整 project/task/run，唯一历史行匹配且为 completed、issue 非空，有有效交付块才发。覆盖跨项目同名 task/run、同 task 不同 run、来源缺失、重复匹配、非 completed 与空 issue 均不误发；同一旧 run 追问合法补交不因本机另有较新的执行而被一律禁止。先按完整来源判唯一，再检资格；不能先过滤失败行制造唯一匹配。换绑后从旧会话补交亦应核对请求是否仍属原服务/账号，不能拿新 PAT 误写。记录实际发送的 workspace/issue 和正文。此验收不能代替上表跨机用例。
 
 **同轮开工、显示与 I/O 验收：** 已启动后让会话详情读取失败：开工回执仍给已启动的 project/task/run locator；重试只发详情读取，claim/start 不增加。阻塞或损坏终态历史读取，独立的 live/pending 返回后，真实 queued 仍能预填并开工。混入旧历史的 DPMS 待关联标记，卡片只采用当前非终态 task 的值。重跑事件与同次提交的 `finally` 相邻触发时，统计 POST 后只执行同一轮复核；在多页读的第一页在途时使其作用域失效，返回后不再请求第二页。空闲前台连续两个 tick，只采样 board/live，历史读取次数不应比进入页面后增加。以上为验收条件，不是实测次数。
+
+**显式移出终态直接任务：** 用同一 workspace/remote task ID、不同本地 project/task/run 的历史替换已显示行，再点击旧行的移出。持久层在同次 RMW 内对完整定位作条件删除：精确命中才删，缺席或已替换不删；页面不会顺带隐藏替换行。模拟锁暂忙，保留原行与重试入口，不提示登出或换绑。实际删除时统计相关管理页的历史刷新仅一次、board/live 不刷新，其他订阅者仍收到通知。
 
 **生命周期与不确定结果（客户端验收）：**
 - 两个项目使用同号 task/run：节点、回合、run 终态的 bridge 事件只作用于唯一匹配的 project/task/run；缺项或歧义不得改写其他项目。DPMS 每次发送前（含自动重试）及响应落账前分别模拟 run 被移除/替换：前者不发，后者不记到后继；409 仅按拒绝的请求体去重，不保存候选 story ID 为成功，也不覆盖 claim 或成功回传确认的 ID。

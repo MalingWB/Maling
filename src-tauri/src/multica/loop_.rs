@@ -1611,7 +1611,9 @@ mod tests {
         }).unwrap();
         app.manage(DesktopState::new(context));
         let sync = app.state::<super::WorkspaceSync>();
-        let mut binding_writer = sync.binding().unwrap();
+        let locator = || crate::view_models_conversation::ConversationRunLocatorVm {
+            project_id: "p".into(), task_id: "t".into(), task_uuid: None, run_id: "r".into(),
+        };
         let delete = |generation| {
             let handle = app.handle().clone();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1622,20 +1624,29 @@ mod tests {
                         "same".into(),
                         "ws".into(),
                         generation,
+                        locator(),
+                        "test".into(),
                     ),
                 );
                 let _ = tx.send(result);
             });
             rx
         };
+        // The user clicked run r; another transaction finishes run r2 under the same binding/key.
+        let waiting = store.with_state(|s| {
+            let waiting = delete(0);
+            assert!(matches!(waiting.recv_timeout(std::time::Duration::from_millis(70)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            s.remote_completed_tasks[0].local_run_id = "r2".into();
+            (true, waiting)
+        }).unwrap();
+        waiting.recv_timeout(std::time::Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(store.load_state().unwrap().remote_completed_tasks.first().map(|r| r.local_run_id.as_str()), Some("r2"), "stale click cannot delete a replacement run");
+        store.with_state(|s| { s.remote_completed_tasks[0].local_run_id = "r".into(); (true, ()) }).unwrap();
+        let mut binding_writer = sync.binding().unwrap();
         let completed = delete(0).recv_timeout(std::time::Duration::from_secs(2));
         *binding_writer += 1;
         drop(binding_writer);
-        assert!(
-            completed
-                .expect("delete must fail closed rather than wait for a binding writer")
-                .is_err()
-        );
+        assert_eq!(completed.expect("delete must not wait for a binding writer").unwrap_err().code, "remote.history-busy");
         assert!(
             delete(0)
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -1678,6 +1689,8 @@ mod tests {
                 "same".into(),
                 "ws".into(),
                 2,
+                locator(),
+                "test".into(),
             ))
             .unwrap();
             assert!(
@@ -1688,6 +1701,62 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn workspace_board_ipc_extracts_main_webview_with_native_child() {
+        use crate::state::{DesktopContext, DesktopState};
+        use tauri::Manager;
+        let root = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(super::WorkspaceSync::default())
+            .manage(crate::multica::shared_state())
+            .manage(DesktopState::new(DesktopContext {
+                repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
+                config: Default::default(),
+                recent_workspaces: vec![],
+                needs_workspace: false,
+            }))
+            .invoke_handler(tauri::generate_handler![
+                crate::multica::commands::get_remote_issue_board
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        app.get_window("main")
+            .unwrap()
+            .add_child(
+                tauri::webview::WebviewBuilder::new("native-child", Default::default()),
+                tauri::PhysicalPosition::new(0, 0),
+                tauri::PhysicalSize::new(80, 60),
+            )
+            .unwrap();
+        let result = tauri::test::get_ipc_response(
+            &main,
+            tauri::webview::InvokeRequest {
+                cmd: "get_remote_issue_board".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: if cfg!(any(windows, target_os = "android")) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                body: tauri::ipc::InvokeBody::Json(
+                    serde_json::json!({ "workspaceId": null, "onRead": "__CHANNEL__:2" }),
+                ),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.into(),
+            },
+        );
+        assert_eq!(
+            result.unwrap().deserialize::<serde_json::Value>().unwrap()["connected"],
+            false
+        );
     }
 
     #[tokio::test]
@@ -1732,7 +1801,7 @@ mod tests {
         let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
         let read = |id: Option<&str>| {
             crate::multica::commands::get_remote_issue_board(
-                view.clone(),
+                view.as_ref().clone(),
                 app.state(),
                 app.state(),
                 id.map(str::to_owned),
@@ -1866,7 +1935,7 @@ mod tests {
         };
         let scoped = || {
             crate::multica::commands::get_remote_issue_board(
-                view.clone(),
+                view.as_ref().clone(),
                 app.state(),
                 app.state(),
                 Some("ws-b".into()),
@@ -1886,6 +1955,81 @@ mod tests {
             }))
         }).await.expect("closed lease must not request page two");
         assert!(cancelled.is_err());
+        // One page hides with R1 on the wire and restores into R2. A pending or
+        // failed R2 is not an authorization decision; a completed R2 is.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for newer_grant_first in [false, true] {
+                let r1 = scoped();
+                tokio::pin!(r1);
+                let (_, _, wire1) = tokio::select! {
+                    req = read_request(&listener) => req,
+                    _ = &mut r1 => panic!("R1 ended before its GET"),
+                };
+                let rid = lease_id().unwrap();
+                view.resources_table().close(rid).unwrap();
+                let r2 = scoped();
+                tokio::pin!(r2);
+                let (_, _, wire2) = tokio::select! {
+                    req = read_request(&listener) => req,
+                    _ = &mut r2 => panic!("R2 ended before its GET"),
+                };
+                let complete = r#"{"issues":[],"total":0,"next_cursor":null}"#;
+                if newer_grant_first {
+                    send_response(wire2, "200 OK", complete).await;
+                    assert!(r2.await.unwrap().boards_by_workspace["ws-b"].sync_complete);
+                    send_response(wire1, "404 Not Found", "{}").await;
+                    assert!(r1.await.unwrap().inaccessible_workspace_id.is_none());
+                } else {
+                    send_response(wire1, "404 Not Found", "{}").await;
+                    assert_eq!(
+                        r1.await.unwrap().inaccessible_workspace_id.as_deref(),
+                        Some("ws-b"),
+                        "pending R2 masked the earlier explicit refusal"
+                    );
+                    send_response(wire2, "500 Internal Server Error", "{}").await;
+                    let failed = r2.await.unwrap();
+                    assert_eq!(failed.inaccessible_workspace_id.as_deref(), Some("ws-b"));
+                    assert!(failed.boards_by_workspace.is_empty());
+                    let (recovered, _) = tokio::join!(
+                        scoped(),
+                        capture_request(&listener, "200 OK", complete, || {})
+                    );
+                    let recovered = recovered.unwrap();
+                    assert!(
+                        recovered.inaccessible_workspace_id.is_none()
+                            && recovered.boards_by_workspace["ws-b"].sync_complete
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let interrupted = read(Some("ws-b"));
+        tokio::pin!(interrupted);
+        let mut membership_pages = 0;
+        loop {
+            tokio::select! {
+                result = &mut interrupted => {
+                    let denied = result.unwrap();
+                    assert_eq!(denied.inaccessible_workspace_id.as_deref(), Some("ws-b"));
+                    assert!(denied.boards_by_workspace.is_empty());
+                    break;
+                },
+                (_, _, stream) = read_request(&listener) => {
+                    membership_pages += 1;
+                    let body = if membership_pages == 1 {
+                        app.state::<super::SharedMulticaState>().lock().unwrap().board_access.revoke_workspace(0, "ws-b");
+                        r#"{"issues":[{"issue_id":"i1","title":"first","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":2,"next_cursor":"i1"}"#
+                    } else { r#"{"issues":[],"total":2,"next_cursor":null}"# };
+                    send_response(stream, "200 OK", body).await;
+                }
+            }
+        }
+        assert_eq!(
+            membership_pages, 1,
+            "membership revocation must stop pagination"
+        );
+        // A newly started probe may recover this denied workspace.
         let (complete, _) = tokio::join!(
             scoped(),
             capture_request(
@@ -1958,7 +2102,7 @@ mod tests {
             needs_workspace: false,
         }));
         let read = crate::multica::commands::get_remote_issue_board(
-            tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap(),
+            tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap().as_ref().clone(),
             app.state(),
             app.state(),
             None,

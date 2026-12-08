@@ -542,7 +542,7 @@ function DirectTaskCard({
   const statusTone = REMOTE_STATUS_TONE[task.status] ?? REMOTE_STATUS_TONE.queued;
 
   const { projectId, localTaskId, runId } = task;
-  const clickable = !!(projectId && localTaskId && runId);
+  const clickable = !!(projectId?.trim() && localTaskId?.trim() && runId?.trim());
 
   const titleTooltip = useTitleOverflowTooltip();
   const triggerEvents = titleTooltipTriggerEvents(titleTooltip);
@@ -655,7 +655,7 @@ function DirectTaskCard({
                   size="icon"
                   variant="ghost"
                   className="size-7 hover:text-destructive"
-                  disabled={stale || readOnly || busy}
+                  disabled={stale || readOnly || busy || (terminal && !clickable)}
                   onClick={() => onRemove(task)}
                   aria-label={t('conversation.sidebar.remoteTasks.removeTask')}
                 >

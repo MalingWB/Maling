@@ -3332,8 +3332,8 @@ export const browserApi: RuntimeApi = {
     const { run: { projectId, taskId, taskUuid, runId } } = await this.createConversationRun(input);
     return { status: 'confirmed', locator: { projectId, taskId, taskUuid, runId } };
   },
-  removeRemoteCompletedTask(_remoteTaskId, _workspaceId, _bindingGeneration) {
-    return Promise.resolve();
+  removeRemoteCompletedTask() {
+    return Promise.resolve(false);
   },
   rerunRemoteIssue(_workspaceId, _issueId, _bindingGeneration) {
     // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。

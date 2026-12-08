@@ -1180,6 +1180,7 @@
     },
     "remote": {
       "source-not-configured": "尚未配置任务来源，请先完成连接。",
+      "history-busy": "任务历史正忙，请稍后再移除。",
       "rerun-rejected": "服务端已拒绝此次重新入队请求。"
     },
     "multica": {
