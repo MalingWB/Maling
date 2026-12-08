@@ -3385,7 +3385,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       setWorkflowRepairTarget(null);
       let locator: ConversationRunLocatorVm;
       if (remote) {
-        const receipt = await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId, remote.excludedAttachmentIds, remote.bindingGeneration);
+        const receipt = await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId, remote.excludedAttachmentIds, remote.bindingGeneration, remote.expectedIssueId);
         if (receipt.status === 'unknown') {
           setError({ title: t('status.warning'), message: t('conversation.composer.startUnconfirmed', { page: t('conversation.sidebar.remoteTaskManagement') }) });
         }

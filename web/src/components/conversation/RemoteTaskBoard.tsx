@@ -16,7 +16,7 @@ export const BOARD_COLUMNS = ['backlog', 'todo', 'in_progress', 'in_review', 'do
 export type BoardColumnCategory = (typeof BOARD_COLUMNS)[number];
 
 export const VISIBLE_BOARD_COLUMNS: readonly BoardColumnCategory[] = BOARD_COLUMNS.filter(
-  (category) => category !== 'backlog',
+  (category) => category !== 'backlog' && category !== 'in_review',
 );
 
 // Limit mounted cards independently of the network page size.
@@ -100,8 +100,13 @@ export function isTaskReady(task: Pick<RemoteTaskVm, 'kind' | 'readiness'>): boo
   return task.kind === 'test' && task.readiness === true;
 }
 
-export function pickExecutableTask(card: Pick<RemoteIssueCardVm, 'tasks'>): RemoteTaskVm | null {
-  if (card.tasks.some(task => task.status === 'running' || task.status === 'dispatched')) return null;
+// Fail closed on new upstream states; only known terminal rows cannot occupy an issue.
+function hasBlockingTask(card: Pick<RemoteIssueCardVm, 'tasks'>, allowQueued: boolean) {
+  return card.tasks.some(({ status }) => !(status === 'completed' || status === 'failed' || status === 'cancelled' || (allowQueued && status === 'queued')));
+}
+
+export function pickQueuedTask(card: Pick<RemoteIssueCardVm, 'tasks'>): RemoteTaskVm | null {
+  if (hasBlockingTask(card, true)) return null;
   return card.tasks.find(task => task.status === 'queued') ?? null;
 }
 
@@ -136,7 +141,7 @@ export const RERUN_ELIGIBLE_ISSUE_CATEGORIES = ['backlog', 'todo', 'done', 'bloc
 export function canRerunIssueCard(card: Pick<RemoteIssueCardVm, 'tasks' | 'statusCategory' | 'assigneeType'>): boolean {
   return card.assigneeType === 'agent'
     && (RERUN_ELIGIBLE_ISSUE_CATEGORIES as readonly string[]).includes(card.statusCategory ?? '')
-    && !card.tasks.some(task => task.status === 'queued' || task.status === 'dispatched' || task.status === 'running');
+    && !hasBlockingTask(card, card.statusCategory === 'done');
 }
 
 export function bucketIssuesByCategory(issues: RemoteIssueCardVm[]): Record<BoardColumnCategory, RemoteIssueCardVm[]> {
@@ -163,6 +168,7 @@ interface RemoteTaskBoardProps {
   issues: RemoteIssueCardVm[] | null;
   directTasks: RemoteTaskVm[];
   busyKey: string | null;
+  replacementBlocksCard?: (card: RemoteIssueCardVm) => boolean;
   issueStale: boolean;
   executionStale: boolean;
   historyStale: boolean;
@@ -178,6 +184,7 @@ export function RemoteTaskBoard({
   issues,
   directTasks,
   busyKey,
+  replacementBlocksCard,
   issueStale,
   executionStale,
   historyStale,
@@ -205,7 +212,7 @@ export function RemoteTaskBoard({
           {t('remote.taskManagement.staleBoard')}
         </p>
       )}
-      {buckets && <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+      {buckets && <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-5">
         {VISIBLE_BOARD_COLUMNS.map((category) => {
           const colCards = buckets[category];
           const visibleCount = COLUMN_PAGE_SIZE + (revealExtra[category] ?? 0);
@@ -237,7 +244,7 @@ export function RemoteTaskBoard({
                         card={card}
                         issueStale={issueStale}
                         executionStale={executionStale}
-                        busy={busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
+                        busy={replacementBlocksCard?.(card) === true || busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
                         onPrepare={onPrepare}
                         onRerun={onRerun}
                         onSelectRun={onSelectRun}
@@ -273,7 +280,7 @@ export function RemoteTaskBoard({
         })}
       </div>}
       {directTasks.length > 0 && (
-        /* 直接任务区（设计 §7.2）：6 列下方独立分区，仅非空时展示——沿用 task 卡片动作
+        /* 直接任务区（设计 §7.2）：5 列下方独立分区，仅非空时展示——沿用 task 卡片动作
            （执行 / 移出 / 回看），无 issue 关联故无 rerun。 */
         <section className="flex shrink-0 flex-col gap-2">
           {/* 与列头同款吸顶（含自带 pt，见列头注释）：滚到直接任务区时接棒固定（grid 区结束后才轮到本区，不与列头同屏碰撞）。 */}
@@ -341,12 +348,13 @@ function RemoteIssueCard({
   t: TranslationFn;
 }) {
   const readOnly = useReadOnlyExperience();
-  const executable = pickExecutableTask(card);
+  const queued = pickQueuedTask(card);
+  const executable = card.statusCategory === 'done' ? null : queued;
   // 点击跳转目标（内网初测反馈）：优先 running 带链接（看现场），否则最新终态带链接（回看）。
   const localRunTarget = pickLocalRunTarget(card);
   const canRerun = canRerunIssueCard(card);
   const issueKind = visibleIssueKind(card.kind);
-  const ready = executable !== null && isTaskReady(executable);
+  const ready = queued !== null && isTaskReady(queued);
   const assignee = card.assigneeType;
   const assigneeKey = assignee === 'agent' || assignee === 'member' || assignee === 'squad' ? assignee : assignee ? 'other' : 'unassigned';
   const builtin = BOARD_COLUMNS.find(category => category === card.status);
@@ -380,9 +388,11 @@ function RemoteIssueCard({
         </div>
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <span className="break-all text-[11px] text-muted-foreground">
-          {t(`remote.taskManagement.assignee.${assigneeKey}`)}{card.assigneeName && <> · {card.assigneeName}</>}
-        </span>
+        {assignee !== 'agent' && (
+          <span className="break-all text-[11px] text-muted-foreground">
+            {t(`remote.taskManagement.assignee.${assigneeKey}`)}{card.assigneeName && <> · {card.assigneeName}</>}
+          </span>
+        )}
         {statusLabel && (
           <Badge variant="outline" className="h-auto max-w-full whitespace-normal break-all px-1 text-[10px]">
             {statusLabel}

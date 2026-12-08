@@ -8,17 +8,19 @@ import { AppProviders } from '@/components/AppProviders';
 import { useConversationComposerDraft } from '@/lib/conversation-composer-draft';
 import i18n from '@/i18n';
 
+const selected = vi.hoisted(() => ({ issueId: 'original-issue' as string | null }));
+
 vi.mock('@/components/GraphView', () => ({ GraphView: () => null }));
 vi.mock('@/pages/RemoteTaskManagementPage', () => ({ RemoteTaskManagementPage: ({ onPrepareRemoteTask }: { onPrepareRemoteTask(): void }) => {
   const draft = useConversationComposerDraft();
   return <button data-prefill onClick={() => {
-    draft.prefill('Remote requirement', { source: 'multica', bindingGeneration: 17, remoteTaskId: 'remote', workspaceId: 'board', title: 'Remote', attachments: [] });
+    draft.prefill('Remote requirement', { source: 'multica', bindingGeneration: 17, remoteTaskId: 'remote', expectedIssueId: selected.issueId, workspaceId: 'board', title: 'Remote', attachments: [] });
     onPrepareRemoteTask();
   }}>Prepare</button>;
 } }));
 
 it('returns only the launched run locator at the remote execution boundary', async () => {
-  const result = await browserApi.startRemoteConversationRun({ projectId: 'remote-test', content: 'Launch', runMode: 'direct' }, 'remote', 'board', [], 17);
+  const result = await browserApi.startRemoteConversationRun({ projectId: 'remote-test', content: 'Launch', runMode: 'direct' }, 'remote', 'board', [], 17, 'original-issue');
   expect(result.status).toBe('confirmed');
   expect(Object.keys(result.locator!).sort()).toEqual(['projectId', 'runId', 'taskId', 'taskUuid']);
 });
@@ -56,6 +58,7 @@ it('offers a pre-attached connection only on an ordinary send draft', async () =
 }, 20_000);
 
 it.each(['confirmed', 'unknown', 'unknown-after-rebind'] as const)('consumes the remote draft without resending when the start outcome is %s', async outcome => {
+  selected.issueId = outcome === 'unknown-after-rebind' ? null : 'original-issue';
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
@@ -82,7 +85,7 @@ it.each(['confirmed', 'unknown', 'unknown-after-rebind'] as const)('consumes the
     expect(send.disabled).toBe(false);
     const sourcePath = location.pathname;
     await act(async () => send.click());
-    expect(started).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: 'default' }), 'remote', 'board', [], 17);
+    expect(started).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: 'default' }), 'remote', 'board', [], 17, selected.issueId);
     if (outcome !== 'confirmed') {
       const notice = document.querySelector('[role="alertdialog"]');
       expect(notice?.textContent).toContain(i18n.t('conversation.composer.startUnconfirmed', { page: i18n.t('conversation.sidebar.remoteTaskManagement') }));

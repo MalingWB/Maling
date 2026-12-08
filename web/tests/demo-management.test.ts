@@ -36,9 +36,9 @@ describe('demo management read contracts', () => {
     expect(review?.assigneeType).toBe('member');
     expect(tasks.some(task => task.issueRef === review?.issueId)).toBe(false);
     expect(tasks.every((item) => item.requirement === null)).toBe(true);
-    expect((await api.getRemoteTaskRequirement(tasks[0].id, tasks[0].workspaceId, board.bindingGeneration)).requirement).toBe(tasks[0].title);
-    await expect(api.getRemoteTaskRequirement(tasks[0].id, workspaceId, board.bindingGeneration + 1)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
-    await expect(api.getRemoteTaskRequirement(tasks[0].id, 'other', board.bindingGeneration)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    expect((await api.getRemoteTaskRequirement(tasks[0].id, tasks[0].workspaceId, board.bindingGeneration, tasks[0].issueRef)).requirement).toBe(tasks[0].title);
+    await expect(api.getRemoteTaskRequirement(tasks[0].id, workspaceId, board.bindingGeneration + 1, tasks[0].issueRef)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    await expect(api.getRemoteTaskRequirement(tasks[0].id, 'other', board.bindingGeneration, tasks[0].issueRef)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
   });
   it('reads fake source control and run files while rejecting arbitrary paths and writes', async () => {
     const api = createDemoApi();
@@ -58,7 +58,7 @@ describe('demo management read contracts', () => {
       const queued = tasks.find(task => task.status === 'queued')!;
       const completed = (await api.getRemoteExecutionHistory(workspaceId)).tasks.find(task => task.status === 'completed')!;
       const forbidden = { code: 'demo.operation-unavailable' };
-      await expect(api.startRemoteConversationRun({ projectId: 'default', content: queued.title, runMode: 'auto' }, queued.id, workspaceId, [], board.bindingGeneration)).rejects.toMatchObject(forbidden);
+      await expect(api.startRemoteConversationRun({ projectId: 'default', content: queued.title, runMode: 'auto' }, queued.id, workspaceId, [], board.bindingGeneration, queued.issueRef)).rejects.toMatchObject(forbidden);
       await expect(api.rerunRemoteIssue(workspaceId, completed.issueRef!, board.bindingGeneration)).rejects.toMatchObject(forbidden);
       await expect(api.removeRemoteCompletedTask(completed.id, workspaceId, board.bindingGeneration, { projectId: completed.projectId!, taskId: completed.localTaskId!, runId: completed.runId! }, 'demo')).rejects.toMatchObject(forbidden);
       expect(fetchSpy).not.toHaveBeenCalled();

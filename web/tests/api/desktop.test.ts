@@ -60,14 +60,16 @@ describe('desktopApi', () => {
     await desktopApi.getRemoteExecutionSummary(workspaceId);
     await desktopApi.getRemoteExecutionHistory(workspaceId);
     await desktopApi.rerunRemoteIssue(workspaceId, 'issue-1', bindingGeneration);
-    await desktopApi.getRemoteTaskRequirement('t', workspaceId, bindingGeneration);
+    await desktopApi.getRemoteTaskRequirement('t', workspaceId, bindingGeneration, 'original');
+    await desktopApi.getRemoteTaskRequirement('d', workspaceId, bindingGeneration, null);
     const locator = { projectId: 'p', taskId: 't', runId: 'r' };
     await desktopApi.removeRemoteCompletedTask('t', workspaceId, bindingGeneration, locator, 'page');
     expect(vi.mocked(invokeCommand).mock.calls).toEqual([
       ['get_remote_issue_board', { workspaceId }], ['get_remote_execution_summary', { workspaceId }],
       ['get_remote_execution_history', { workspaceId }],
       ['rerun_remote_issue', { workspaceId, issueId: 'issue-1', bindingGeneration }],
-      ['get_remote_task_requirement', { taskId: 't', workspaceId, bindingGeneration }],
+      ['get_remote_task_requirement', { taskId: 't', workspaceId, bindingGeneration, expectedIssueId: 'original' }],
+      ['get_remote_task_requirement', { taskId: 'd', workspaceId, bindingGeneration, expectedIssueId: null }],
       ['remove_remote_completed_task', { remoteTaskId: 't', workspaceId, bindingGeneration, locator, origin: 'page' }],
     ]);
   });
@@ -262,12 +264,12 @@ describe('desktopApi', () => {
 
   it('sends exclusion IDs beside the input only for remote starts', async () => {
     const input = { projectId: 'project-1', attachmentPaths: ['C:/local/same.zip'] } as Parameters<typeof desktopApi.createConversationRun>[0];
-    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', ['b'], 7);
-    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', [], 7);
+    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', ['b'], 7, 'original');
+    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', [], 7, null);
     await desktopApi.createConversationRun(input);
     expect(vi.mocked(invokeCommand).mock.calls).toEqual([
-      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: ['b'], bindingGeneration: 7 }],
-      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: [], bindingGeneration: 7 }],
+      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: ['b'], bindingGeneration: 7, expectedIssueId: 'original' }],
+      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: [], bindingGeneration: 7, expectedIssueId: null }],
       ['create_conversation_run', { input }],
     ]);
   });

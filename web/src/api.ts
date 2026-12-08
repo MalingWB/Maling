@@ -820,8 +820,8 @@ export function getRemoteExecutionHistory(workspaceId: string) {
   return getRuntimeApi().getRemoteExecutionHistory(workspaceId);
 }
 
-export function getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number) {
-  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration);
+export function getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null) {
+  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId);
 }
 
 export function startRemoteConversationRun(
@@ -830,8 +830,9 @@ export function startRemoteConversationRun(
   workspaceId: string,
   excludedAttachmentIds: string[],
   bindingGeneration: number,
+  expectedIssueId: string | null,
 ) {
-  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration);
+  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId);
 }
 
 export function removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string) {

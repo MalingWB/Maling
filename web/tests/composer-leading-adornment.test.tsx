@@ -22,7 +22,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const remoteBinding: ConversationComposerRemoteBinding = {
   source: 'multica',
   bindingGeneration: 17,
-  remoteTaskId: 'task-1',
+  expectedIssueId: null, remoteTaskId: 'task-1',
   workspaceId: 'ws-1',
   title: '修复登录超时',
   attachments: [],

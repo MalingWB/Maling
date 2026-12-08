@@ -184,10 +184,11 @@ describe('remote issue card title tooltip', () => {
 
   it('anchors the trigger on the whole card body (title + badges), not the inner title text or action buttons', async () => {
     const { trigger } = await renderBoard('issue', issueCard({
+      kind: 'bug',
       tasks: [task({ status: 'failed' }), task({ id: 'q', status: 'queued' })],
     }));
     expect(trigger.querySelector('[data-remote-issue-title="true"]')).toBeTruthy();
-    expect(trigger.textContent).toContain('remote.taskManagement.assignee.agent');
+    expect(trigger.textContent).toContain('remote.taskManagement.issueKind.bug');
     // 操作按钮保持独立控制，不并入标题 Tooltip 的命中区。
     const executeButton = host.querySelector(
       'button[aria-label="conversation.sidebar.remoteTasks.executeTask"]',

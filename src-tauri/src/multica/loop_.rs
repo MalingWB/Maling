@@ -1765,7 +1765,8 @@ mod tests {
                 connection_mcp_endpoint: None,
             }))
             .invoke_handler(tauri::generate_handler![
-                crate::multica::commands::get_remote_issue_board
+                crate::multica::commands::get_remote_issue_board,
+                crate::multica::commands::get_remote_task_requirement
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -1780,29 +1781,50 @@ mod tests {
                 tauri::PhysicalSize::new(80, 60),
             )
             .unwrap();
-        let result = tauri::test::get_ipc_response(
-            &main,
-            tauri::webview::InvokeRequest {
-                cmd: "get_remote_issue_board".into(),
-                callback: tauri::ipc::CallbackFn(0),
-                error: tauri::ipc::CallbackFn(1),
-                url: if cfg!(any(windows, target_os = "android")) {
-                    "http://tauri.localhost"
-                } else {
-                    "tauri://localhost"
-                }
-                .parse()
-                .unwrap(),
-                body: tauri::ipc::InvokeBody::Json(
-                    serde_json::json!({ "workspaceId": null, "onRead": "__CHANNEL__:2" }),
-                ),
-                headers: Default::default(),
-                invoke_key: tauri::test::INVOKE_KEY.into(),
-            },
+        let invoke = |cmd: &str, body| {
+            tauri::test::get_ipc_response(
+                &main,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: if cfg!(any(windows, target_os = "android")) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(body),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                },
+            )
+        };
+        let result = invoke(
+            "get_remote_issue_board",
+            serde_json::json!({ "workspaceId": null, "onRead": "__CHANNEL__:2" }),
         );
         assert_eq!(
             result.unwrap().deserialize::<serde_json::Value>().unwrap()["connected"],
             false
+        );
+        let mut args =
+            serde_json::json!({"workspaceId":"ws", "taskId":"t", "bindingGeneration":99});
+        let missing = invoke("get_remote_task_requirement", args.clone())
+            .err()
+            .unwrap();
+        assert!(
+            missing
+                .as_str()
+                .is_some_and(|s| s.contains("expectedIssueId")),
+            "{missing}"
+        );
+        args["expectedIssueId"] = serde_json::Value::Null;
+        let direct = invoke("get_remote_task_requirement", args).err().unwrap();
+        assert_eq!(
+            direct["code"],
+            crate::multica::error::MulticaError::ConnectCancelled.code()
         );
     }
 
@@ -1856,8 +1878,9 @@ mod tests {
                 None,
             )
         };
+        // A directly assigned done issue may have an obsolete queued row, but no in-flight work.
         let remote_only = async {
-            let response = r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"blocked","status":"blocked","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":1,"next_cursor":null}"#;
+            let response = r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"done","status":"custom_done","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":1,"next_cursor":null}"#;
             let (request, _) = capture_request(&listener, "200 OK", response, || {}).await;
             assert!(request.starts_with("GET /api/daemon/workspaces/ws-a/board?scope=mine&limit=200 "));
         };
@@ -1919,27 +1942,85 @@ mod tests {
             .await
             .expect("R1 evidence must not authorize a POST on R2");
         assert!(refused.is_err());
-        let (second, request) =
-            tokio::join!(summary(), capture_request(&listener, "200 OK", "[]", || {}));
+        let reject_rerun = || async {
+            tokio::select! {
+                result = rerun() => assert_eq!(result.unwrap_err().code, crate::multica::error::MulticaError::ClaimConflict.code()),
+                _ = listener.accept() => panic!("an in-flight issue must not POST rerun"),
+            }
+        };
+        for occupied in ["dispatched", "running", "unrecognized"] {
+            let rows = serde_json::json!([
+                {"id":"busy", "issue_id":"i1", "status":occupied},
+                {"id":"queued", "issue_id":"i1", "status":"queued"}
+            ])
+            .to_string();
+            let (result, _) = tokio::join!(
+                summary(),
+                capture_request(&listener, "200 OK", &rows, || {})
+            );
+            assert!(result.unwrap().sync_complete);
+            reject_rerun().await;
+        }
+        let (second, request) = tokio::join!(
+            summary(),
+            capture_request(
+                &listener,
+                "200 OK",
+                r#"[{"id":"T1","issue_id":"i1","status":"queued"}]"#,
+                || {}
+            )
+        );
         assert!(
             request
                 .0
                 .starts_with("GET /api/daemon/runtimes/runtime-a2/tasks/pending ")
         );
         assert!(second.unwrap().sync_complete);
+        let shared = app.state::<super::SharedMulticaState>();
+        let launch = (board.binding_generation, "ws-a".into(), "local".into());
+        shared
+            .lock()
+            .unwrap()
+            .launching_tasks
+            .insert(launch.clone(), Some("i1".into()));
+        reject_rerun().await;
+        shared.lock().unwrap().launching_tasks.remove(&launch);
+        shared.lock().unwrap().register_active_run(
+            "local",
+            crate::multica::state::ActiveRemoteRun {
+                workspace_id: "ws-a".into(),
+                issue_id: Some("i1".into()),
+                local_project_id: "p".into(),
+                local_task_id: "t".into(),
+                local_run_id: "r".into(),
+                title: None,
+                started_at: String::new(),
+                issue_kind: None,
+                run_mode: "direct".into(),
+                dpms_required: false,
+                claim_system_story_id: None,
+                confirmed_dpms_report: None,
+                rejected_dpms_report: None,
+            },
+        );
+        reject_rerun().await;
+        shared.lock().unwrap().drop_active_run("local");
         // The issue has no local execution history. A repeat IPC without a fresh
         // post-send observation may not enqueue a second task, even after 202.
-        let (accepted, request) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (accepted, request) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
                 rerun(),
                 capture_request(&listener, "202 Accepted", "{}", || {})
             )
         })
         .await
-        .unwrap();
-        assert!(accepted.is_ok());
+        .expect("queued-only rerun must send exactly one POST");
+        assert!(
+            accepted.is_ok(),
+            "done + queued-only must rerun: {accepted:?}"
+        );
         assert!(request.0.starts_with("POST /api/daemon/issues/i1/rerun "));
-        assert!(rerun().await.is_err());
+        reject_rerun().await;
         let unknown =
             tokio::time::timeout(std::time::Duration::from_secs(1), read(Some("unbound")))
                 .await

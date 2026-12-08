@@ -67,7 +67,7 @@ import {
   bucketIssuesByCategory,
   visibleIssueKind,
   isTaskReady,
-  pickExecutableTask,
+  pickQueuedTask,
   pickLatestTerminalTask,
   pickLocalRunTarget,
   canRerunIssueCard,
@@ -217,18 +217,20 @@ describe('remote issue kind badge and ready predicate', () => {
 
 // 卡内 task 选取规则：主 task / 可执行 / 最新带本地链接的终态。
 describe('card task pickers', () => {
-  it('pickExecutableTask returns the first queued task on a todo card and gates on running siblings', () => {
-    expect(pickExecutableTask({ tasks: [] })).toBeNull();
+  it('pickQueuedTask returns the first queued task on a todo card and gates on running siblings', () => {
+    expect(pickQueuedTask({ tasks: [] })).toBeNull();
     const running = task({ id: 'r', status: 'running' });
     const queued = task({ id: 'q', status: 'queued' });
     const queued2 = task({ id: 'q2', status: 'queued' });
     const done = task({ id: 'd', status: 'completed' });
-    expect(pickExecutableTask({ tasks: [queued, queued2] })).toBe(queued);
-    expect(pickExecutableTask({ tasks: [done, queued2] })).toBe(queued2);
+    expect(pickQueuedTask({ tasks: [queued, queued2] })).toBe(queued);
+    expect(pickQueuedTask({ tasks: [done, queued2] })).toBe(queued2);
     // 含 running 的卡不出执行入口：multica 按 issue+agent 串行派发，第二任务发送时只会
     // 撞服务端串行守卫——入口层直接不给（与注释契约一致）。
-    expect(pickExecutableTask({ tasks: [running, queued] })).toBeNull();
-    expect(pickExecutableTask({ tasks: [running] })).toBeNull();
+    expect(pickQueuedTask({ tasks: [running, queued] })).toBeNull();
+    expect(pickQueuedTask({ tasks: [task({ status: 'pending-unknown' }), queued] })).toBeNull();
+    expect(pickQueuedTask({ tasks: [task({ status: 'cancelled' }), queued] })).toBe(queued);
+    expect(pickQueuedTask({ tasks: [running] })).toBeNull();
   });
 
   it('pickLatestTerminalTask returns the first terminal task with a full local run link', () => {
@@ -346,6 +348,28 @@ describe('RemoteTaskBoard render', () => {
     expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
   });
 
+  it('uses issue rerun, never old queued prepare, for done cards only', async () => {
+    const card = issueCard({ statusCategory: 'done', tasks: [task({ id: 'old', kind: 'test', readiness: true }), task({ id: 'older' })] });
+    const { container, rerender, onPrepare, onRerun } = await renderBoard({ issues: [card] });
+    const action = (name: string) => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.' + name + '"]');
+    expect(action('executeTask')).toBeNull();
+    expect(container.textContent).toContain('remote.taskManagement.readiness.ready');
+    await act(async () => action('rerunTask')!.click());
+    expect(onRerun).toHaveBeenCalledExactlyOnceWith(card.issueId);
+    for (const guard of [{ busyKey: 'older' }, { issueStale: true }, { executionStale: true }, {}]) {
+      stableMocks.readOnly = !Object.keys(guard).length;
+      await rerender({ issues: [card], ...guard });
+      expect(action('rerunTask')?.disabled).toBe(true);
+    }
+    stableMocks.readOnly = false;
+    for (const blocker of [{ assigneeType: 'squad' }, ...['dispatched', 'running', 'pending-unknown'].map(status => ({ tasks: [...card.tasks, task({ status })] }))]) {
+      await rerender({ issues: [{ ...card, ...blocker }] });
+      expect(action('executeTask')).toBeNull();
+      expect(action('rerunTask')).toBeNull();
+    }
+    expect(onPrepare).not.toHaveBeenCalled();
+  });
+
   it('restores prepare only after a dispatched sibling ceases to block the issue', async () => {
     const queued = task({ id: 'q' });
     const card = issueCard({ statusCategory: 'blocked', tasks: [queued, task({ id: 'd', status: 'dispatched' })] });
@@ -366,13 +390,16 @@ describe('RemoteTaskBoard render', () => {
     expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
     expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
   });
-  it('renders the 6 visible column headers and hides the backlog column entirely (内网初测定版)', async () => {
-    // 数据闭集 7 类（BOARD_COLUMNS 断言见 bucketIssuesByCategory 套件）；呈现层 6 列。
+  it('renders five columns, without backlog or in_review cards', async () => {
+    // 数据闭集 7 类（BOARD_COLUMNS 断言见 bucketIssuesByCategory 套件）；呈现层 5 列。
     const { container } = await renderBoard({
       issues: BOARD_COLUMNS.map((category) =>
         issueCard({ issueId: `i-${category}`, statusCategory: category, title: `Card-${category}` })),
     });
-    expect(VISIBLE_BOARD_COLUMNS).toEqual(['todo', 'in_progress', 'in_review', 'done', 'blocked', 'cancelled']);
+    expect(VISIBLE_BOARD_COLUMNS).toEqual(['todo', 'in_progress', 'done', 'blocked', 'cancelled']);
+    expect(container.querySelector('.grid')?.classList.contains('2xl:grid-cols-5')).toBe(true);
+    expect(container.querySelectorAll('section')).toHaveLength(5);
+    expect(container.textContent).not.toContain('Card-in_review');
     for (const category of VISIBLE_BOARD_COLUMNS) {
       expect(container.textContent).toContain(`remote.taskManagement.issueStatus.${category}`);
     }
@@ -384,8 +411,8 @@ describe('RemoteTaskBoard render', () => {
 
   it('shows the empty hint for every visible column when there are no cards', async () => {
     const { container } = await renderBoard({ issues: [] });
-    // 6 列各一个空提示。
-    expect(container.textContent?.match(/remote\.taskManagement\.column\.empty/g)?.length).toBe(6);
+    // 每个可见列各一个空提示。
+    expect(container.textContent?.match(/remote\.taskManagement\.column\.empty/g)?.length).toBe(5);
   });
 
   // 列头吸顶（内网初测反馈）：标题 + 数量行 sticky 在滚动区顶部，卡片从其下方滚过时被
@@ -400,7 +427,7 @@ describe('RemoteTaskBoard render', () => {
       directTasks: [task({ id: 'd', status: 'queued' })],
     });
     const headers = Array.from(container.querySelectorAll('section > header'));
-    // 6 个可见列 + 直接任务区，全部吸顶。
+    // 5 个可见列 + 直接任务区，全部吸顶。
     expect(headers.length).toBe(VISIBLE_BOARD_COLUMNS.length + 1);
     for (const header of headers) {
       expect(header.className).toContain('sticky');
@@ -720,8 +747,10 @@ describe('RemoteTaskBoard render', () => {
   it('shows assignees and custom status without a task, but only eligible Agent cards offer rerun', async () => {
     const assignees = ['member', 'squad', null, 'unknown', 'agent'];
     const { container } = await renderBoard({ issues: assignees.map((type, i) => issueCard({ issueId: String(i), assigneeType: type, assigneeName: type && 'Name-' + i, status: 'custom-status', statusName: 'Custom status' })) });
-    for (const label of ['member', 'squad', 'unassigned', 'other', 'agent']) expect(container.textContent).toContain('remote.taskManagement.assignee.' + label);
-    expect(container.textContent).toContain('Name-4');
+    for (const label of ['member', 'squad', 'unassigned', 'other']) expect(container.textContent).toContain('remote.taskManagement.assignee.' + label);
+    expect(container.textContent).not.toContain('remote.taskManagement.assignee.agent');
+    expect(container.textContent).not.toContain('Name-4');
+    expect(container.textContent).toContain('Name-1');
     expect(container.textContent).toContain('Custom status');
     expect(container.querySelectorAll('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toHaveLength(1);
   });

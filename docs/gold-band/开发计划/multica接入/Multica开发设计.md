@@ -13,28 +13,34 @@
 
 ---
 
-## 2026-12-08 需求看板：本机 daemon 镜像与真实 task 执行（19:30 修订，内网未验证）
+## 2026-12-08 需求看板：本机 daemon 镜像与真实 task 执行（最新定案，真实内网未验证）
 
 产品口径见[现行 Issue 镜像与执行契约](../../产品设计文档/multica接入/issue状态一一对应-码灵侧设计.md)。§12.99 等带日期的看板章节是旧版实施记录：当时的测试验证的是由本机已知 task 发现 issue，不覆盖整工作区。以下是新版交付门槛，不是完成清单。
 
 1. **锁定线协议。** 工作区在 board 路径，每一页必须带 `scope=mine&limit=200`，首请求不带 cursor，续请求传上一页 `next_cursor`。`total` 也是 mine 范围；无 Agent 时空板是成功，不降级。上线前确认内网构建包含 `ba9397e0`，验证当前心跳与 board 的 Bearer 在服务端能解析为正确的 daemon（服务端口径为 `mdt_`，不能由 HTTP 200 推定）。核对两台机器在同一空间的预期卡片集合、空板及列内同位次的顺序，不用 fixture 自证内网契约。
 2. **分开读取 board、live 与 history。** `get_remote_issue_board` 按显式 workspace 分页读 issue 镜像；`get_remote_execution_summary` 只投影当前 runtime 的 pending 和本机在飞 run，决定执行资格；`get_remote_execution_history` 单独读有界的本地终态历史用于回看。三者独立返回，前两项不等历史文件。前端管理页按绑定/workspace/issue 投影，保留列内分页与滚动。删除以 pending/历史/`batch-status` 发现卡片、按就绪优先排序、issue 本地移出等旧路径。
-3. **替换动作。** 接入 `rerun_remote_issue`，删除以终态 task/会话选目标、自动重试旧 POST、按血缘过滤/排空历史的看板逻辑；保留非看板的续跑索引、历史淘汰和上报权限水位。绑定及 workspace/task locator 随预填草稿到发送时复核。复用现有 composer、附件和 claim/start 链，不另设 issue 表、持久缓存、队列或状态机。
+3. **替换动作。** 接入 `rerun_remote_issue`，删除以终态 task/会话选目标、自动重试旧 POST、按血缘过滤/排空历史的看板逻辑；保留非看板的续跑索引、历史淘汰和上报权限水位。预填和发送两个入口均复核原绑定、workspace、issue 类别与所选 task 的身份及执行资格；旧草稿不得按 issue ID 自动改绑后继 task。无 issue 的直接任务仍按自身定位校验。复用现有 composer、附件和 claim/start 链，不另设 issue 表、持久缓存、队列或状态机。
 
 | 验收场景 | 通过条件（待验证） |
 | --- | --- |
-| 完整性与失败隔离 | 测 0/1/200/201/多页、非末页短页、`total` 变化、末游标 null、重复卡/停滞游标、后页失败。只发布同代完整轮，暂态失败不拼页，完整空板才清空。按同一 daemon 比较非 backlog ID、category 和列内顺序；应含本机 Agent 直接指派及领衔 squad，应排除普通 squad 成员、同账号其他机器、成员及未指派。验证无 Agent 空板，以及远端停止、失败、取消、改派或删除后在下一完整轮收敛。 |
+| 完整性与失败隔离 | 测 0/1/200/201/多页、非末页短页、`total` 变化、末游标 null、重复卡/停滞游标、后页失败。只发布同代完整轮，暂态失败不拼页，完整空板才清空。先按同一 daemon 核对响应的 ID 范围：应含本机 Agent 直接指派及领衔 squad，应排除普通 squad 成员、同账号其他机器、成员及未指派；再按五个可见类别对账列内 ID 与顺序，不拿响应 `total` 当可见卡数。验证无 Agent 空板，以及远端停止、失败、取消、改派或删除后在下一完整轮收敛。 |
 | 身份升级 | 使用隔离配置目录。缺键、空串或纯空白应在注册前补生成 UUID 并持久化；合法历史值保持原样。验证重启复用、并发初始化、保存失败不带候选值注册。服务端已存在的合法 ID 撞车单独核对，不自动轮换身份或迁移任务。 |
 | 作用域与权限 | 同 PAT 切 A→B→A，迟到结果不能重画。A 撤权 404 隔离旧标题、指派和动作，B 仍可用；401 单独恢复鉴权。旧卡不能误发 POST；换绑后发送旧草稿，新绑定收 **0 次 claim**。授权有效时 board 单独失败仍可操作 direct；pending 单独失败仍见完整板，资格未知不可重跑。 |
-| 重跑与真实开工 | 对本机 Agent 的 dev 分别从 done/blocked/cancelled 发 issue-rerun：对照 issue/task/run ID 证明 202 → 服务端先回内置 todo 并入队 → pending 可见原始 queued → 点执行只预填 → 发送才 claim/start → in_progress 且会话实际有输出。故意延迟刷新在旧列也能开工；不要求观察到短暂 todo。test 的 `is_ready=false/true` 均只提示、不禁领、不改排序。仅 dispatched 即阻止执行和重跑，release 后见 queued 才恢复；别的 Agent 入队不自动在本机执行。 |
-| 重复操作与兼容 | 非 Agent 无入口、直调应 400；只读 demo 不发写请求。双击、重挂、202 后旧 GET 迟到、新读未决或超时均只发一次 POST；结果未知只重读。新版对 `batch-status`、旧 task-rerun、逐卡详情的看板请求均为 0。用独立测试 issue 验证旧 task-rerun 三种终态也先回 todo；旧 EXE 仍可能漏卡，按构建提交/SHA-256 而非版本号区分。 |
+| 五列与指派 | 列头依次为 `todo / in_progress / done / blocked / cancelled`。把真实 `backlog`、`in_review` 卡分别配上 queued、在飞和历史 task：均无列、无卡，不增加其他列计数或直接任务。直接指派 Agent 的卡不显示指派文案，领衔 squad 的指派文案、kind 和就绪徽标不受影响。 |
+| done 重跑与领取竞态 | 直接指派 Agent 的 done 卡，无活动 task 可重跑；只有未领取的 `queued` T1 时不提供执行 T1，只允许 issue rerun 请求替换。加入 `dispatched` 或 `running`（包括与 queued 并存）即不可替换。两端分别尝试领取 T1 与重跑，记录服务端实际裁定；若已领取，不取消或抢占 T1。202 仅记受理，重读确认 T1 是否退场及新 task T2 的 ID、归属与状态，不能凭回包开工。 |
+| 草稿与真实开工 | 预填前、发送前分别模拟 issue 转 done 或 T1 被 T2 替换；复核原 issue 与 task，不向 T1 或 T2 发 claim/start，不把草稿默换成 T2。用户须重新选择；板面不再是 done 且 T2 符合执行资格后，点执行只预填，发送才 claim/start T2。对照 issue/task/run ID、服务端状态和会话输出验实，不要求观察到短暂 todo。 |
+| 同 task 改归属 | 保持 task ID 不变，在预填前、发送前分别模拟 I1→I2、I1→无 issue、direct→有关联的 issue。三种情况均应停止，不 claim/start、不切换到另一条执行路径。此项验证同代身份匹配，不证明能跨进程识别服务端返回的陈旧结果。 |
+| 隐藏类别与已有草稿 | 用户选择 T1 后，分别在预填前和发送前将其 issue 从 todo 转入 `backlog` 或 `in_review`。卡片应从看板消失；若绑定、issue、T1 均匹配，T1 仍为 queued 且无在飞冲突，预填与发送均不因类别隐藏而被拒绝，发送只领取 T1。对照 `done`、缺失及未知类别：均不领取。 |
+| 不受影响的路径 | 界面只有 todo/done/blocked/cancelled 四个可见列可能出现重跑入口；直接指派 Agent 的空闲 backlog 在底层仍按原规则允许 rerun，看板上没有入口。todo/blocked/cancelled 有 queued 时仍执行、不替换，无活动 task 的直接 Agent 卡仍可重跑；in_progress 保留原执行条件、无重跑。无 issue 的直接任务仍可预填、发送、回看和本地移出，不走 issue rerun。test 的 `is_ready` 只影响提示，不禁领、不改排序。 |
+| 重复操作与兼容 | 非 Agent 无入口、直调应 400；只读 demo 不发写请求。双击、重挂、202 后旧 GET 迟到、新读未决或超时均只发一次 rerun POST；结果未知只重读。用独立测试 issue 验证旧 task-rerun 的 done/blocked/cancelled 也先回 todo；旧 EXE 仍可能漏卡，按构建提交/SHA-256 而非版本号区分。 |
+| 动作复核的请求预算与部署门槛 | 读板/前台 tick 对 `batch-status`、旧 task-rerun、逐卡详情均为 0 次。另测关联 issue 的预填、发送：每个入口至多一次 `POST /api/daemon/tasks/batch-status`，每次仅取原 task ID；正常完整流程共两次，直接任务为零。内网须用实际 daemon 凭证，在领取前以单元素 `task_ids` 读到唯一匹配的 `task_id/task_status/issue_id/issue_status_category`；对照改列与任务替换后的响应。端点未部署、空行、字段缺失、归属错误或读取失败都不放行，不通过扫描全板或历史兜底。 |
 | 界面与性能 | 用 Rust 回环 HTTP/IPC 用例与 Vitest 固化投影及动作，检查七语、类型及生产构建；正式 Web 直接打开 `/chat/remote-tasks`（pathname，不加 `#`），只读 demo 打开 `/#remote-tasks`；确认进入需求看板后，再验宽窄屏、明暗主题、筛选、滚动及加载更多。旧版回环基线（551 条 pending、559 个对账 ID、IPC 294,305 B）不作内网指标。测 mine 返回 0/200/201/5,000 张及内网 P95/最大规模，记录整轮延迟、HTTP 字节/次数、IPC、历史 I/O、生产渲染和多客户端负载。 |
 
 **性能预算：** N 为服务端 mine 筛选后的卡数，T 为本机执行摘要数。满页时每轮 board 请求 `max(1, ceil(N/200))` 次，另计执行摘要；关联 O(N+T)，列内排序至多 O(N log N)，内存 O(N+T)，只留上次完整板和当轮候选。每列首批 10 张 DOM；隐藏页、未选空间零板面 HTTP，同域一轮在途加至多一次补读。操作反馈 100 ms 内，典型规模整轮 P95 < 10 秒；超预算评估增量协议或支持规模，不截断名录。
 
 **本机回环验收（mine 请求，不是内网过滤验证）：** 空板、200、201、5,000 张卡分别收到 1、1、2、25 次 GET；逐页检查 `scope=mine&limit=200` 和续页 cursor。单页返回 201 行使全轮失败，不提交部分结果。回环数据不能证明线上凭据归属或真实延迟。
 
-以下两组为旧 500 条/页协议的历史基线，不是 mine 的网络实测。
+以下两组为旧 500 条/页协议的历史基线；其中六列渲染数据不是现行五列的实测，两组也都不是 mine 的内网实测。
 
 **本地前端容量实测（不含内网 HTTP、Tauri IPC、绘制）：** Windows 11 / i5-11300H / 16 GB，生产 React 19.2.5、Headless Chrome 158、1920×1080。按六列均分的合成 issue，无本机 task，三批预热后每档共 72 次挂载。0/500/501/5,000 行首批分别挂载 0/60/60/60 张卡，根下分别为 38/1,158/1,158/1,158 个元素。从关联投影到首次同步布局的 P50/P95 分别为 1.30/2.01、37.71/56.39、38.29/51.92、38.11/55.97 ms。5,000 行单独计量的关联 P95 为 1.07 ms，分桶排序 P95 为 1.77 ms。500→501 不增加初始 DOM，但会增加一次 board HTTP；这里没有测量该网络开销。此数据不用于推断真实 workspace 的规模、端到端延迟或服务端负载。
 
@@ -54,7 +60,7 @@
 
 **迟到补写的本地接口验收：** 事件携带完整 project/task/run，唯一历史行匹配且为 completed、issue 非空，有有效交付块才发。覆盖跨项目同名 task/run、同 task 不同 run、来源缺失、重复匹配、非 completed 与空 issue 均不误发；同一旧 run 追问合法补交不因本机另有较新的执行而被一律禁止。先按完整来源判唯一，再检资格；不能先过滤失败行制造唯一匹配。换绑后从旧会话补交亦应核对请求是否仍属原服务/账号，不能拿新 PAT 误写。记录实际发送的 workspace/issue 和正文。此验收不能代替上表跨机用例。
 
-**同轮开工、显示与 I/O 验收：** 已启动后让会话详情读取失败：开工回执仍给已启动的 project/task/run locator；重试只发详情读取，claim/start 不增加。阻塞或损坏终态历史读取，独立的 live/pending 返回后，真实 queued 仍能预填并开工。混入旧历史的 DPMS 待关联标记，卡片只采用当前非终态 task 的值。重跑事件与同次提交的 `finally` 相邻触发时，统计 POST 后只执行同一轮复核；在多页读的第一页在途时使其作用域失效，返回后不再请求第二页。空闲前台连续两个 tick，只采样 board/live，历史读取次数不应比进入页面后增加。以上为验收条件，不是实测次数。
+**同轮开工、显示与 I/O 验收：** 已启动后让会话详情读取失败：开工回执仍给已启动的 project/task/run locator；重试只发详情读取，claim/start 不增加。阻塞或损坏终态历史读取，在 live/pending 已返回且原目标通过动作复核时，仍可预填并发送原 queued task，不以板面是否可见作执行条件。混入旧历史的 DPMS 待关联标记，卡片只采用当前非终态 task 的值。重跑事件与同次提交的 `finally` 相邻触发时，统计 POST 后只执行同一轮复核；在多页读的第一页在途时使其作用域失效，返回后不再请求第二页。空闲前台连续两个 tick，只采样 board/live，历史读取次数不应比进入页面后增加。以上为验收条件，不是实测次数。
 
 **显式移出终态直接任务：** 用同一 workspace/remote task ID、不同本地 project/task/run 的历史替换已显示行，再点击旧行的移出。持久层在同次 RMW 内对完整定位作条件删除：精确命中才删，缺席或已替换不删；页面不会顺带隐藏替换行。模拟锁暂忙，保留原行与重试入口，不提示登出或换绑。实际删除时统计相关管理页的历史刷新仅一次、board/live 不刷新，其他订阅者仍收到通知。
 

@@ -380,6 +380,35 @@ pub struct TaskStatusResponse {
     pub status: String,
 }
 
+/// Only the four daemon facts that authorize a specific issue-bound draft. Derived
+/// struct decoding rejects repeated fields, including contradictory status categories.
+#[derive(Deserialize)]
+struct DraftTaskFacts {
+    task_id: String,
+    task_status: String,
+    issue_id: String,
+    issue_status_category: String,
+}
+
+#[derive(Deserialize)]
+struct DraftStatusRow(#[serde(deserialize_with = "draft_facts_object")] DraftTaskFacts);
+
+// Serde structs also accept positional arrays. Require an object without first collecting
+// into a JSON map (which would silently overwrite duplicate keys).
+fn draft_facts_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DraftTaskFacts, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = DraftTaskFacts;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a task status object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, fields: M) -> Result<Self::Value, M::Error> {
+            DraftTaskFacts::deserialize(serde::de::value::MapAccessDeserializer::new(fields))
+        }
+    }
+    d.deserialize_map(Object)
+}
+
 const ISSUE_BOARD_PAGE_LIMIT: usize = 200;
 
 /// Lightweight workspace board row. Issue identity and display facts are independent of tasks.
@@ -1365,6 +1394,41 @@ impl MulticaClient {
             })
         })
         .await
+    }
+
+    /// Reuse the daemon's batch-status contract for just the task named by this draft.
+    /// A confirmed category is needed even when the board is closed or its snapshot is stale.
+    pub async fn check_queued_issue_task(
+        &self,
+        task: &str,
+        issue: &str,
+    ) -> Result<(), MulticaError> {
+        const PATH: &str = "/api/daemon/tasks/batch-status";
+        let resp = single_request_http()
+            .post(self.url(PATH))
+            .headers(daemon_headers())
+            .bearer_auth(self.issue_pat()?)
+            .json(&serde_json::json!({ "task_ids": [task] }))
+            .send()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("POST {PATH} failed: {e}")))?;
+        map_status(PATH, resp.status())?;
+        let rows: Vec<DraftStatusRow> = complete_board_source(PATH, resp).await?;
+        let [DraftStatusRow(row)] = rows.as_slice() else {
+            return Err(MulticaError::ClaimConflict);
+        };
+        if row.task_id == task
+            && row.task_status == "queued"
+            && row.issue_id.trim() == issue
+            && matches!(
+                row.issue_status_category.as_str(),
+                "backlog" | "todo" | "in_progress" | "in_review" | "blocked" | "cancelled"
+            )
+        {
+            Ok(())
+        } else {
+            Err(MulticaError::ClaimConflict)
+        }
     }
 
     /// `GET /api/daemon/runtimes/{rid}/tasks/{tid}` —— 只读取单个任务详情（接入方案 B3，claim-at-send）。
@@ -3356,6 +3420,51 @@ pub(crate) mod tests {
             .expect_err("404 must surface as TaskNotFound");
         assert!(matches!(error, MulticaError::TaskNotFound), "{error:?}");
         let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn remote_draft_status_requires_a_complete_unique_fact() {
+        let fact = r#"{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"todo","extra":true}"#;
+        for (status, body, allowed) in [
+            (200, format!("[{fact}]"), true),
+            (206, format!("[{fact}]"), false),
+            (200, fact.to_owned(), false),
+            (200, format!("[{fact},{fact}]"), false),
+            (200, "[{}]".into(), false),
+            (200, format!("[{}]", fact.replace("todo", "")), false),
+            (200, format!("[{}]", fact.replace("todo", "custom")), false),
+        ] {
+            let (base, server) = mock_http_responses(vec![(status, body.clone())]);
+            let client = MulticaClient::new(base, Some("pat".into())).unwrap();
+            assert_eq!(
+                client.check_queued_issue_task("t", "i").await.is_ok(),
+                allowed,
+                "{status} {body}"
+            );
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("POST /api/daemon/tasks/batch-status HTTP/1.1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_draft_single_status_does_not_follow_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = MulticaClient::new(base.clone(), Some("test".into())).unwrap();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            socket.write_all(format!("HTTP/1.1 307 Redirect\r\nLocation: {base}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            drop(socket);
+            listener.accept().await.unwrap()
+        };
+        tokio::select! {
+            r = client.check_queued_issue_task("t", "i") => assert!(r.is_err()),
+            _ = serve => panic!("single-task status read hit redirect target"),
+        }
     }
 
     #[tokio::test]

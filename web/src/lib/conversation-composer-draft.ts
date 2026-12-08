@@ -27,6 +27,8 @@ export interface ConversationComposerRemoteBinding {
   bindingGeneration: number;
   /// 远程任务 id（start_remote_conversation_run 寻址）。
   remoteTaskId: string;
+  /// 用户选卡时的 issue 身份；直接任务显式为 null，发送时不可从最新 pending 反推。
+  expectedIssueId: string | null;
   /// 远程工作空间 id（start_remote_conversation_run 寻址）。
   workspaceId: string;
   /// 任务标题，仅用于 composer 绑定 chip 的展示（不参与发送寻址）。

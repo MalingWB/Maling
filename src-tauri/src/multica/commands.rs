@@ -193,19 +193,7 @@ pub async fn get_remote_issue_board<R: tauri::Runtime>(
             None
         }
     };
-    let eligible = board.as_ref().map(|b| {
-        b.issues
-            .iter()
-            .filter(|i| {
-                i.assignee_type.as_deref() == Some("agent")
-                    && matches!(
-                        i.status_category.as_str(),
-                        "todo" | "backlog" | "done" | "blocked" | "cancelled"
-                    )
-            })
-            .map(|i| i.issue_id.clone())
-            .collect()
-    });
+    let eligible = board.as_ref().map(crate::multica::board::rerun_limits);
     let _binding = sync
         .current_binding(result.binding_generation)
         .map_err(|e| command_error(e.into()))?;
@@ -294,13 +282,7 @@ pub async fn get_remote_execution_summary<R: tauri::Runtime>(
         .collect();
     // Active/launching runs are checked from live state when accepting a rerun;
     // only the remote pending observation needs a per-issue lookup here.
-    let occupied = complete.then(|| {
-        pending
-            .iter()
-            .filter(|t| !matches!(t.status.as_str(), "completed" | "failed" | "cancelled"))
-            .filter_map(|t| t.issue_ref.clone())
-            .collect()
-    });
+    let occupied = complete.then(|| crate::multica::board::pending_occupancy(&pending));
     let active = {
         let _binding = sync
             .current_binding(result.binding_generation)
@@ -769,6 +751,11 @@ pub fn recover_remote_work_dir_sessions(home_app: &App) {
     );
 }
 
+/// Required IPC argument: a string is an issue locator, explicit null is a direct task.
+/// The newtype (not a transparent Option) makes Tauri reject a missing argument.
+#[derive(serde::Deserialize)]
+pub struct ExpectedIssueId(Option<String>);
+
 /// Original draft locator plus the runtime registered at command entry. No board snapshot or
 /// readiness bit participates in execution; only an explicit access denial is authoritative.
 struct TaskExecutionScope<'a> {
@@ -913,6 +900,13 @@ impl<'a> TaskExecutionScope<'a> {
         }
         if let TaskRunCheck::Unoccupied(issue) | TaskRunCheck::Launching(issue) = run {
             let issue = normalized_issue_ref(issue);
+            if issue.is_some_and(|id| {
+                state
+                    .board_access
+                    .blocks_claim(self.generation, self.workspace, id, self.task)
+            }) {
+                return Err(MulticaError::ClaimConflict);
+            }
             let owns = matches!(run, TaskRunCheck::Launching(_));
             if state
                 .launching_tasks
@@ -987,12 +981,19 @@ impl<'a> TaskExecutionScope<'a> {
         })
     }
 
-    async fn queued(&self, client: &MulticaClient) -> Result<Option<String>, MulticaError> {
+    async fn queued(
+        &self,
+        client: &MulticaClient,
+        expected_issue: Option<&str>,
+    ) -> Result<Option<String>, MulticaError> {
         self.check(TaskRunCheck::Unoccupied(None))?;
         let rows = client.list_pending_tasks(&self.runtime).await;
         self.check(TaskRunCheck::Unoccupied(None))?;
         let rows = rows?;
         let issue = queued_issue(&rows, self.task)?;
+        if issue != expected_issue {
+            return Err(MulticaError::ClaimConflict);
+        }
         self.check(TaskRunCheck::Unoccupied(issue))?;
         Ok(issue.map(str::to_owned))
     }
@@ -1000,9 +1001,17 @@ impl<'a> TaskExecutionScope<'a> {
     async fn claim_queued(
         &self,
         client: &MulticaClient,
+        expected_issue: Option<&str>,
     ) -> Result<(RemoteTask, LaunchReservation<'a>), MulticaError> {
-        let issue = self.queued(client).await?;
+        let issue = self.queued(client, expected_issue).await?;
         let reservation = self.reserve(issue.as_deref())?;
+        if let Some(id) = issue.as_deref() {
+            // Hold the local launch reservation (not the state lock) across the final targeted
+            // check and claim. Cross-client races still require a server-side atomic claim guard.
+            let status = client.check_queued_issue_task(self.task, id).await;
+            self.check(TaskRunCheck::Launching(Some(id)))?;
+            status?;
+        }
         let result = client.claim_specific_task(&self.runtime, self.task).await;
         // A successful late claim belongs to the original account only. Undo it with the
         // captured client; never register it under a replacement binding.
@@ -1039,6 +1048,7 @@ pub async fn get_remote_task_requirement<R: tauri::Runtime>(
     task_id: String,
     workspace_id: String,
     binding_generation: u64,
+    expected_issue_id: ExpectedIssueId,
 ) -> CommandResult<RemoteTaskVm> {
     let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
     let (scope, context, client) = TaskExecutionScope::capture(
@@ -1051,14 +1061,22 @@ pub async fn get_remote_task_requirement<R: tauri::Runtime>(
     )
     .map_err(command_error)?;
     let read = async {
-        scope.queued(&client).await?;
+        let issue = scope
+            .queued(&client, expected_issue_id.0.as_deref())
+            .await?;
         let result = client.get_task_requirement(&scope.runtime, &task_id).await;
-        scope.check(TaskRunCheck::Unoccupied(
-            result.as_ref().ok().and_then(|t| t.issue_id.as_deref()),
-        ))?;
+        scope.check(TaskRunCheck::Unoccupied(issue.as_deref()))?;
         let task = result?;
-        if task.id != task_id || task.status != "queued" {
+        if task.id != task_id
+            || task.status != "queued"
+            || normalized_issue_ref(task.issue_id.as_deref()) != issue.as_deref()
+        {
             return Err(MulticaError::ClaimConflict);
+        }
+        if let Some(id) = issue.as_deref() {
+            let status = client.check_queued_issue_task(&task_id, id).await;
+            scope.check(TaskRunCheck::Unoccupied(Some(id)))?;
+            status?;
         }
         Ok(task)
     }
@@ -1249,6 +1267,7 @@ pub async fn start_remote_conversation_run(
     remote_task_id: String,
     workspace_id: String,
     binding_generation: u64,
+    expected_issue_id: ExpectedIssueId,
     excluded_attachment_ids: Vec<String>,
 ) -> CommandResult<RemoteConversationStartVm> {
     let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
@@ -1328,12 +1347,15 @@ pub async fn start_remote_conversation_run(
         );
     }
     let runtime_id = scope.runtime.clone();
-    let (task, reservation) = scope.claim_queued(&client).await.map_err(|e| {
-        if matches!(e, MulticaError::TokenInvalid(_)) {
-            crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
-        }
-        command_error(e.into())
-    })?;
+    let (task, reservation) = scope
+        .claim_queued(&client, expected_issue_id.0.as_deref())
+        .await
+        .map_err(|e| {
+            if matches!(e, MulticaError::TokenInvalid(_)) {
+                crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
+            }
+            command_error(e.into())
+        })?;
     let joined_error = |_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({}));
     let err = |e: MulticaError| command_error(e.into());
     let free = TaskRunCheck::Launching(task.issue_id.as_deref());
@@ -1877,7 +1899,12 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
         .lock()
         .map_err(|_| lock_error())?
         .board_access
-        .finished(binding_generation, &workspace_id, &issue_id);
+        .finished(
+            binding_generation,
+            &workspace_id,
+            &issue_id,
+            matches!(response, Ok(()) | Err(MulticaError::RerunUnconfirmed)),
+        );
     if matches!(response, Err(MulticaError::TokenInvalid(_))) {
         crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
     }
@@ -2487,10 +2514,32 @@ mod tests {
             }
             request.push_str(&line);
         }
+        let route = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/api/daemon/runtimes/rid/tasks/{path}")
+        };
         assert!(
-            request.starts_with(&format!("{method} /api/daemon/runtimes/rid/tasks/{path} ")),
+            request.starts_with(&format!("{method} {route} ")),
             "unexpected request: {request}"
         );
+        if path == "/api/daemon/tasks/batch-status" {
+            use tokio::io::AsyncReadExt;
+            let size = request
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut bytes = vec![0; size];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"task_ids":["t"]})
+            );
+        }
         assert!(
             request
                 .to_ascii_lowercase()
@@ -2508,6 +2557,17 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    fn draft_identity_mismatches() -> [(Option<&'static str>, &'static str); 3] {
+        [
+            (Some("i"), r#"[{"id":"t","status":"queued"}]"#),
+            (
+                Some("i"),
+                r#"[{"id":"t","status":"queued","issue_id":"other"}]"#,
+            ),
+            (None, r#"[{"id":"t","status":"queued","issue_id":"i"}]"#),
+        ]
     }
 
     #[tokio::test]
@@ -2538,6 +2598,64 @@ mod tests {
         let shared = crate::multica::shared_state();
         shared.lock().unwrap().set_runtime_id("ws", "rid");
         app.manage(shared);
+        for (expected, row) in draft_identity_mismatches() {
+            let mismatch = tokio::select! {
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(expected.map(str::to_owned))) => r,
+                _ = async {
+                    draft_fixture_reply(&listener, "GET", "pending", row, || {}).await;
+                    listener.accept().await.unwrap()
+                } => panic!("changed issue identity must stop before detail or status lookup"),
+            };
+            assert_eq!(
+                mismatch.unwrap_err().code,
+                MulticaError::ClaimConflict.code()
+            );
+        }
+        // A queued row and its requirement are not proof that its issue may still start.
+        for (category, allowed) in [
+            ("done", false),
+            ("backlog", true),
+            ("in_review", true),
+            ("unknown", false),
+        ] {
+            let facts = serde_json::json!([{"task_id":"t", "task_status":"queued", "issue_id":"i", "issue_status_category":category}]).to_string();
+            let serve = async {
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "pending",
+                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "t",
+                    r#"{"id":"t","status":"queued","issue_id":"i"}"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "/api/daemon/tasks/batch-status",
+                    &facts,
+                    || {},
+                )
+                .await;
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(Some("i".into()))) => r,
+                _ = serve => panic!("prefill must not claim"),
+            };
+            if allowed {
+                assert_eq!(result.unwrap().id, "t");
+            } else {
+                assert_eq!(result.unwrap_err().code, MulticaError::ClaimConflict.code());
+            }
+        }
         for rebind in [false, true] {
             let serve = async {
                 draft_fixture_reply(
@@ -2563,7 +2681,7 @@ mod tests {
                 listener.accept().await.unwrap()
             };
             let result = tokio::select! {
-                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0) => r,
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(None)) => r,
                 _ = serve => panic!("prefill attempted a third request"),
             };
             if rebind {
@@ -2574,6 +2692,120 @@ mod tests {
             } else {
                 assert_eq!(result.unwrap().id, "t");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_draft_issue_claim_rejects_done_and_replaced_exact_task() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = MulticaClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("A".into()),
+        )
+        .unwrap();
+        let sync = crate::multica::loop_::WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        let scope = TaskExecutionScope {
+            sync: &sync,
+            shared: &shared,
+            generation: 0,
+            workspace: "ws",
+            task: "t",
+            runtime: "rid".into(),
+        };
+        for (expected, row) in draft_identity_mismatches() {
+            let result = tokio::select! {
+                r = scope.claim_queued(&client, expected) => r,
+                _ = async {
+                    draft_fixture_reply(&listener, "GET", "pending", row, || {}).await;
+                    listener.accept().await.unwrap()
+                } => panic!("draft for issue i must reject missing or replaced issue before any other request"),
+            };
+            assert!(matches!(result, Err(MulticaError::ClaimConflict)));
+        }
+        const CONTRADICTORY: &str = r#"[{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"done","issue_status_category":"todo"}]"#;
+        for facts in [
+            CONTRADICTORY,
+            r#"[["t","queued","i","todo"]]"#,
+            r#"[{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"done"}]"#,
+            r#"[{"task_id":"t","task_status":"cancelled","issue_id":"i","issue_status_category":"todo"}]"#,
+            r#"[{"task_id":"T2","task_status":"queued","issue_id":"i","issue_status_category":"todo"}]"#,
+            r#"[{"task_id":"t","task_status":"queued","issue_id":"other","issue_status_category":"todo"}]"#,
+            "[]",
+        ] {
+            let serve = async {
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "pending",
+                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "/api/daemon/tasks/batch-status",
+                    facts,
+                    || {},
+                )
+                .await;
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = scope.claim_queued(&client, Some("i")) => r,
+                _ = serve => panic!("stale draft attempted claim"),
+            };
+            if facts == CONTRADICTORY || facts.starts_with("[[") {
+                assert!(matches!(result, Err(MulticaError::NetworkFailed(_))));
+            } else {
+                assert!(matches!(result, Err(MulticaError::ClaimConflict)));
+            }
+            assert!(shared.lock().unwrap().launching_tasks.is_empty());
+        }
+        let stale = tokio::select! {
+            r = scope.claim_queued(&client, Some("i")) => r,
+            _ = async {
+                draft_fixture_reply(&listener, "GET", "pending", r#"[{"id":"T2","status":"queued","issue_id":"i"}]"#, || {}).await;
+                listener.accept().await.unwrap()
+            } => panic!("a stale T1 draft must not follow the issue to T2"),
+        };
+        assert!(matches!(stale, Err(MulticaError::TaskNotFound)));
+        for category in ["backlog", "in_review", "todo"] {
+            let facts = serde_json::json!([{"task_id":"t", "task_status":"queued", "issue_id":"i", "issue_status_category":category}]).to_string();
+            let serve = async {
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "pending",
+                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "/api/daemon/tasks/batch-status",
+                    &facts,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "t/claim",
+                    r#"{"task":{"id":"t","status":"dispatched","issue_id":"i"}}"#,
+                    || {},
+                )
+                .await;
+                listener.accept().await.unwrap()
+            };
+            let claimed = tokio::select! {
+                r = scope.claim_queued(&client, Some("i")) => r,
+                _ = serve => panic!("claiming the exact task needs no other request"),
+            };
+            assert_eq!(claimed.unwrap().0.id, "t");
         }
     }
 
@@ -2609,7 +2841,7 @@ mod tests {
             },
         );
         let result = tokio::select! {
-            result = scope.claim_queued(&client) => result,
+            result = scope.claim_queued(&client, None) => result,
             _ = async { serve.await; listener.accept().await.unwrap() } => panic!("unexpected second HTTP request (claim) after rebinding"),
         };
         assert!(matches!(result, Err(MulticaError::ConnectCancelled)));
@@ -2726,7 +2958,7 @@ mod tests {
             listener.accept().await.unwrap()
         };
         let result = tokio::select! {
-            result = scope.claim_queued(&client) => result,
+            result = scope.claim_queued(&client, None) => result,
             _ = serve => panic!("ambiguous claim replayed after binding changed"),
         };
         assert!(matches!(result, Err(MulticaError::ConnectCancelled)));
