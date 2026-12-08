@@ -5,11 +5,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { FeedbackSessionPicker } from "./FeedbackSessionPicker";
 import { useAttachmentPicker, useWindowDragGuard } from "@/lib/attachment-service";
 import { AttachmentChipsList, AttachmentPreviewDialogs } from "@/components/shared/AttachmentComponents";
 import { getRuntimeApi } from "@/api/client";
-import type { FeedbackInput, FeedbackArchivePreview } from "@/types";
+import type { FeedbackInput, FeedbackArchivePreview, FeedbackSessionCandidate } from "@/types";
 
 const MAX_DESCRIPTION_CHARS = 2000;
 const MAX_SCREENSHOTS = 4;
@@ -22,66 +22,35 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-interface SessionOption {
-  value: string;
-  label: string;
-  projectId: string;
-  taskId: string;
-}
+type ArchiveCheck =
+  | { status: "loading" }
+  | { status: "ready"; preview: FeedbackArchivePreview }
+  | { status: "error"; code: string };
 
 interface FeedbackDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  currentSession?: FeedbackSessionCandidate | null;
 }
 
-export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
+export function FeedbackDialog({ open, onOpenChange, currentSession }: FeedbackDialogProps) {
   const { t } = useTranslation();
   const [description, setDescription] = useState("");
-  const [sessionValue, setSessionValue] = useState("none");
+  const [session, setSession] = useState<FeedbackSessionCandidate | null>(null);
   const [includeLogs, setIncludeLogs] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [errorKey, setErrorKey] = useState<string | null>(null);
   const [done, setDone] = useState(false);
-  const [sessionOptions, setSessionOptions] = useState<SessionOption[]>([]);
-  const [archivePreview, setArchivePreview] = useState<FeedbackArchivePreview | null>(null);
+  const [archive, setArchive] = useState<ArchiveCheck | null>(null);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const archivePreview = archive?.status === "ready" ? archive.preview : null;
+  const canAttachSession = !session || archivePreview?.withinLimits === true;
 
-  // Load one bounded summary page per workspace only when the dialog opens.
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    const api = getRuntimeApi();
-    void api.getConversationSidebarBootstrap().then(async (bootstrap) => {
-      const pages = await Promise.all(bootstrap.workspaces.map((workspace) =>
-        api.getConversationTaskPage(workspace.projectId, null, 24)
-          .catch(() => ({ projectId: workspace.projectId, tasks: [], nextCursor: null, errors: [] }))));
-      if (!active) return;
-      const workspaceByProject = new Map(
-        bootstrap.workspaces.map((w) => [w.projectId, w] as const),
-      );
-      const multiWorkspace = bootstrap.workspaces.length > 1;
-      const options: SessionOption[] = [];
-      for (const { projectId, tasks } of pages) {
-        const ws = workspaceByProject.get(projectId);
-        if (!ws) continue;
-        for (const task of tasks) {
-          const label = multiWorkspace && ws.name
-            ? `${ws.name} / ${task.title || task.taskId}`
-            : (task.title || task.taskId);
-          options.push({
-            value: `${projectId}::${task.taskId}`,
-            label,
-            projectId,
-            taskId: task.taskId,
-          });
-        }
-      }
-      setSessionOptions(options);
-    }).catch(() => {
-      // Sidebar load is best-effort; absence just hides the dropdown.
-      if (active) setSessionOptions([]);
-    });
-    return () => { active = false; };
-  }, [open]);
+  const selectSession = (next: FeedbackSessionCandidate | null) => {
+    if (session?.projectId === next?.projectId && session?.taskId === next?.taskId && session?.taskUuid === next?.taskUuid) return;
+    setSession(next);
+    setArchive(next ? { status: "loading" } : null);
+  };
 
 
   // Screenshots reuse the same proven attachment pipeline as the conversation
@@ -114,23 +83,15 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
   // When the user selects a session, preview the archive size so they know how
   // much will be uploaded before committing. This is an informed-consent affordance.
   useEffect(() => {
-    if (sessionValue === "none" || !open) {
-      setArchivePreview(null);
-      return;
-    }
-    const option = sessionOptions.find((o) => o.value === sessionValue);
-    if (!option) {
-      setArchivePreview(null);
-      return;
-    }
+    if (!open || !session) return;
     let active = true;
-    void getRuntimeApi().previewFeedbackSessionArchive(option.projectId, option.taskId).then((preview) => {
-      if (active) setArchivePreview(preview);
-    }).catch(() => {
-      if (active) setArchivePreview(null);
+    void getRuntimeApi().previewFeedbackSessionArchive(session.projectId, session.taskId, session.taskUuid).then((preview) => {
+      if (active) setArchive(preview ? { status: "ready", preview } : { status: "error", code: "feedback.session-not-found" });
+    }).catch((error: { code?: string }) => {
+      if (active) setArchive({ status: "error", code: error?.code ?? "feedback.server-error" });
     });
     return () => { active = false; };
-  }, [sessionValue, open, sessionOptions]);
+  }, [session, open, previewAttempt]);
   // Global paste for screenshots: Ctrl+V works anywhere while the dialog is
   // open, regardless of focus. This replaces the previous per-region onPaste
   // which conflicted with the click-to-pick-files affordance on the same area.
@@ -158,8 +119,8 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
 
   const reset = useCallback(() => {
     setDescription("");
-    setSessionValue("none");
-    setArchivePreview(null);
+    setSession(null);
+    setArchive(null);
     setIncludeLogs(true);
     setErrorKey(null);
     setDone(false);
@@ -184,6 +145,7 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
   }, []);
 
   const handleSubmit = useCallback(async () => {
+    if (submitting || !canAttachSession) return;
     setErrorKey(null);
     const trimmed = description.trim();
     if (!trimmed || trimmed.length > MAX_DESCRIPTION_CHARS) {
@@ -194,13 +156,11 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
     setSubmitting(true);
     try {
       const screenshots = await resolveAttachmentInputs();
-      const sessionOption = sessionValue !== "none"
-        ? sessionOptions.find((o) => o.value === sessionValue) ?? null
-        : null;
       const input: FeedbackInput = {
         description: trimmed,
-        projectId: sessionOption?.projectId ?? null,
-        taskId: sessionOption?.taskId ?? null,
+        projectId: session?.projectId ?? null,
+        taskId: session?.taskId ?? null,
+        taskUuid: archivePreview?.taskUuid ?? session?.taskUuid ?? null,
         screenshots: screenshots.map((screenshot) => ({
           ...screenshot,
           mime: screenshot.mime ?? "application/octet-stream",
@@ -216,7 +176,7 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [description, resolveAttachmentInputs, sessionValue, sessionOptions, includeLogs, onOpenChange, mapErrorCode]);
+  }, [description, resolveAttachmentInputs, session, canAttachSession, archivePreview, submitting, includeLogs, onOpenChange, mapErrorCode]);
 
   if (done) {
     return (
@@ -234,7 +194,7 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!submitting) onOpenChange(v); }}>
-      <DialogContent className="min-w-0 sm:max-w-lg">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] min-w-0 grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{t("common.feedbackTitle")}</DialogTitle>
           <DialogDescription>{t("common.feedbackSubtitle")}</DialogDescription>
@@ -242,10 +202,10 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
 
         <div
           data-attachment-dropzone="true"
-          className="flex min-w-0 flex-col gap-4"
+          className="flex min-w-0 flex-col gap-4 overflow-y-auto overscroll-contain"
           {...dropZoneHandlers}
         >
-          <div className="flex flex-col gap-1.5">
+          <div className="flex shrink-0 flex-col gap-1.5">
             <label className="text-sm font-medium text-foreground">
               {t("common.feedbackDescription")} <span className="text-destructive">*</span>
             </label>
@@ -260,26 +220,18 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
             <span className="text-xs text-muted-foreground">{description.length}/{MAX_DESCRIPTION_CHARS}</span>
           </div>
 
-          {sessionOptions.length > 0 ? (
-            <div className="flex min-w-0 flex-col gap-1.5">
-              <label className="text-sm font-medium text-foreground">{t("common.feedbackRelatedSession")}</label>
-              <Select value={sessionValue} onValueChange={setSessionValue} disabled={submitting}>
-                <SelectTrigger className="w-full min-w-0 *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:flex-1">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="w-[var(--radix-select-trigger-width)] max-w-[calc(100vw-2rem)]">
-                  <SelectItem value="none">{t("common.feedbackNoSession")}</SelectItem>
-                  {sessionOptions.map((o) => (
-                    <SelectItem
-                      key={o.value}
-                      value={o.value}
-                      className="min-w-0 whitespace-normal [overflow-wrap:anywhere] [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere]"
-                    >
-                      {o.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+          <div className="flex min-w-0 shrink-0 flex-col gap-1.5">
+              <FeedbackSessionPicker currentSession={currentSession} selection={session} onSelect={selectSession} disabled={submitting} />
+              {archive?.status === "loading" ? <span role="status" className="text-xs text-muted-foreground">{t("common.feedbackCheckingArchive")}</span> : null}
+              {archive?.status === "error" ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span role="alert" className="text-xs text-destructive">{t(mapErrorCode(archive.code))}</span>
+                  <Button size="sm" variant="ghost" onClick={() => {
+                    setArchive({ status: "loading" });
+                    setPreviewAttempt(value => value + 1);
+                  }}>{t("common.retry")}</Button>
+                </div>
+              ) : null}
               {archivePreview ? (
                 <span className={archivePreview.withinLimits ? "text-xs text-muted-foreground" : "text-xs text-destructive"}>
                   {archivePreview.withinLimits
@@ -293,10 +245,9 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
                       })}
                 </span>
               ) : null}
-            </div>
-          ) : null}
+          </div>
 
-          <div className="flex flex-col gap-1.5">
+          <div className="flex shrink-0 flex-col gap-1.5">
             <label className="text-sm font-medium text-foreground">{t("common.feedbackScreenshots")}</label>
             <input
               ref={fileInputRef}
@@ -344,7 +295,7 @@ export function FeedbackDialog({ open, onOpenChange }: FeedbackDialogProps) {
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={submitting}>
             {t("common.feedbackCancel")}
           </Button>
-          <Button onClick={handleSubmit} disabled={submitting || archivePreview?.withinLimits === false}>
+          <Button onClick={handleSubmit} disabled={submitting || !canAttachSession}>
             {submitting ? t("common.feedbackSubmitting") : t("common.feedbackSubmit")}
           </Button>
         </DialogFooter>

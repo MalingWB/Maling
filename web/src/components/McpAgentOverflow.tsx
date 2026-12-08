@@ -164,8 +164,8 @@ function McpAgentCompatibilityControl({
                     alt={agent.label}
                     className={agentIconClass(agent.iconKey, cn(
                       'relative z-0 size-3.5 transition-opacity',
-                      (status === 'unsupported' || status === 'unavailable') && 'grayscale opacity-35',
-                      status === 'unknown' && 'grayscale opacity-55',
+                      (status === 'unsupported' || status === 'unavailable') && 'opacity-35',
+                      status === 'unknown' && 'opacity-55',
                       clickable && 'cursor-pointer',
                     ))}
                   />

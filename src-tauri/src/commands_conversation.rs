@@ -1219,6 +1219,58 @@ pub async fn get_conversation_run(
     result
 }
 
+/// Binds a server connection to a conversation run. The run stores only the
+/// non-secret spec; the agent's hidden context and connection MCP tool scope read
+/// it on the next turn. Gated on `remoteConnectionsEnabled` (connections are an
+/// intranet-only capability), matching the other remote commands.
+#[tauri::command]
+pub async fn bind_conversation_connection(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    run_id: String,
+    connection_id: String,
+) -> CommandResult<gold_band::app::ConnectionSpec> {
+    crate::commands::ensure_remote_connections_enabled()?;
+    let context = state.context().map_err(command_error)?;
+    let global_app = context.app();
+    let app_state = global_app.load_state().map_err(command_error)?;
+    let (workspace_path, _resolved_project_id) =
+        runtime_workspace_entry_for_project(&app_state, &project_id).await?;
+    spawn_blocking_command(move || {
+        let workspace_app = app_for_workspace(&context, &workspace_path).map_err(command_error)?;
+        workspace_app
+            .bind_run_connection(&task_id, &run_id, &connection_id)
+            .map_err(command_error)
+    })
+    .await
+}
+
+/// Removes a connection from a conversation run's bound set. Returns whether it
+/// had been bound (idempotent from the UI's point of view).
+#[tauri::command]
+pub async fn unbind_conversation_connection(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    run_id: String,
+    connection_id: String,
+) -> CommandResult<bool> {
+    crate::commands::ensure_remote_connections_enabled()?;
+    let context = state.context().map_err(command_error)?;
+    let global_app = context.app();
+    let app_state = global_app.load_state().map_err(command_error)?;
+    let (workspace_path, _resolved_project_id) =
+        runtime_workspace_entry_for_project(&app_state, &project_id).await?;
+    spawn_blocking_command(move || {
+        let workspace_app = app_for_workspace(&context, &workspace_path).map_err(command_error)?;
+        workspace_app
+            .unbind_run_connection(&task_id, &run_id, &connection_id)
+            .map_err(command_error)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn validate_conversation_create(
     state: State<'_, DesktopState>,
@@ -1295,6 +1347,7 @@ async fn create_conversation_run_inner(
         quotes: input.quotes.clone(),
         role: input.role.clone(),
         workspace_files: input.workspace_files.clone(),
+        context_connections: Vec::new(),
     };
     validate_prompt_workspace_files(
         &app,
@@ -1776,85 +1829,61 @@ pub fn get_conversation_run_mode(
                 serde_json::json!({ "projectId": project_id }),
             )
         })?;
-    let initial = app
-        .config
-        .default_execution_profile
-        .as_ref()
-        .map(|profile| profile.initial_run_mode());
-    Ok(state
-        .conversation_run_modes
-        .get(&resolved_project_id)
-        .or(initial.as_ref())
-        .map(
-            |entry| crate::view_models_conversation::ConversationRunModeVm {
-                mode: entry.mode.as_str().to_string(),
-                workflow_template_id: entry.workflow_template_id.clone(),
-                optional_entry_preferences: entry.optional_entry_preferences.clone(),
-                direct_config: entry.direct_config.as_ref().map(|config| {
-                    crate::view_models_conversation::ConversationDirectConfigVm {
-                        agent_type: config.agent_type.clone(),
-                        model_id: config.model_id.clone(),
-                        permission_mode: config.permission_mode.clone(),
-                        auto_accept: config.auto_accept,
-                        config_options: config.config_options.clone(),
-                        model_bound_overrides: config.model_bound_overrides.clone(),
-                    }
-                }),
-                direct_preferences: entry
-                    .direct_preferences
-                    .iter()
-                    .map(|(agent_type, config)| {
-                        (
-                            agent_type.clone(),
-                            crate::view_models_conversation::ConversationDirectConfigVm {
-                                agent_type: config.agent_type.clone(),
-                                model_id: config.model_id.clone(),
-                                permission_mode: config.permission_mode.clone(),
-                                auto_accept: config.auto_accept,
-                                config_options: config.config_options.clone(),
-                                model_bound_overrides: config.model_bound_overrides.clone(),
-                            },
-                        )
-                    })
-                    .collect(),
-                auto_config: entry.auto_config.as_ref().map(|cfg| {
-                    crate::view_models_conversation::ConversationAutoConfigVm {
-                        agent_strategy: cfg.agent_strategy.clone(),
-                        agent_type: cfg.agent_type.clone(),
-                        bootstrap_agent_type: cfg.bootstrap_agent_type.clone(),
-                        bootstrap_model_id: cfg.bootstrap_model_id.clone(),
-                        bootstrap_config_options: cfg.bootstrap_config_options.clone(),
-                        bootstrap_model_bound_overrides: cfg
-                            .bootstrap_model_bound_overrides
-                            .clone(),
-                        acceptance_model_id: cfg.acceptance_model_id.clone(),
-                        acceptance_config_options: cfg.acceptance_config_options.clone(),
-                        acceptance_model_bound_overrides: cfg
-                            .acceptance_model_bound_overrides
-                            .clone(),
-                        model_id: cfg.model_id.clone(),
-                        permission_mode: cfg.permission_mode.clone(),
-                        auto_accept: cfg.auto_accept,
-                        config_options: cfg.config_options.clone(),
-                        model_bound_overrides: cfg.model_bound_overrides.clone(),
-                        available_agents: cfg.available_agents.as_ref().map(|agents| {
-                            agents
-                                .iter()
-                                .map(|agent| {
-                                    crate::view_models_conversation::ConversationDynamicAgentRefVm {
-                                        provider: agent.provider.clone(),
-                                        model: agent.model.clone(),
-                                        permission_mode: agent.permission_mode.clone(),
-                                        auto_accept: agent.auto_accept,
-                                        config_options: agent.config_options.clone(),
-                                        model_bound_overrides: agent.model_bound_overrides.clone(),
-                                    }
-                                })
-                                .collect()
-                        }),
-                        routing_prompt: cfg.routing_prompt.clone(),
-                        allowed_workflows: cfg.allowed_workflows.as_ref().map(|workflows| {
-                            workflows
+    Ok(conversation_run_mode_for_authoring(
+        state.conversation_run_modes.get(&resolved_project_id),
+        app.config.default_execution_profile.as_ref(),
+    ))
+}
+
+fn conversation_run_mode_for_authoring(
+    saved: Option<&ConversationRunModeEntry>,
+    default_profile: Option<&gold_band::onboarding::model::DefaultExecutionProfile>,
+) -> Option<crate::view_models_conversation::ConversationRunModeVm> {
+    let initial = default_profile.map(|profile| profile.initial_run_mode());
+    saved.or(initial.as_ref()).map(
+        |entry| crate::view_models_conversation::ConversationRunModeVm {
+            mode: entry.mode.as_str().to_string(),
+            workflow_template_id: entry.workflow_template_id.clone(),
+            optional_entry_preferences: entry.optional_entry_preferences.clone(),
+            direct_config: saved.and_then(|entry| entry.direct_config.clone()),
+            direct_preferences: entry.direct_preferences.clone(),
+            direct_draft_default: initial
+                .as_ref()
+                .and_then(|entry| entry.direct_config.clone()),
+            auto_config: entry.auto_config.as_ref().map(|cfg| {
+                crate::view_models_conversation::ConversationAutoConfigVm {
+                    agent_strategy: cfg.agent_strategy.clone(),
+                    agent_type: cfg.agent_type.clone(),
+                    bootstrap_agent_type: cfg.bootstrap_agent_type.clone(),
+                    bootstrap_model_id: cfg.bootstrap_model_id.clone(),
+                    bootstrap_config_options: cfg.bootstrap_config_options.clone(),
+                    bootstrap_model_bound_overrides: cfg.bootstrap_model_bound_overrides.clone(),
+                    acceptance_model_id: cfg.acceptance_model_id.clone(),
+                    acceptance_config_options: cfg.acceptance_config_options.clone(),
+                    acceptance_model_bound_overrides: cfg.acceptance_model_bound_overrides.clone(),
+                    model_id: cfg.model_id.clone(),
+                    permission_mode: cfg.permission_mode.clone(),
+                    auto_accept: cfg.auto_accept,
+                    config_options: cfg.config_options.clone(),
+                    model_bound_overrides: cfg.model_bound_overrides.clone(),
+                    available_agents: cfg.available_agents.as_ref().map(|agents| {
+                        agents
+                            .iter()
+                            .map(|agent| {
+                                crate::view_models_conversation::ConversationDynamicAgentRefVm {
+                                    provider: agent.provider.clone(),
+                                    model: agent.model.clone(),
+                                    permission_mode: agent.permission_mode.clone(),
+                                    auto_accept: agent.auto_accept,
+                                    config_options: agent.config_options.clone(),
+                                    model_bound_overrides: agent.model_bound_overrides.clone(),
+                                }
+                            })
+                            .collect()
+                    }),
+                    routing_prompt: cfg.routing_prompt.clone(),
+                    allowed_workflows: cfg.allowed_workflows.as_ref().map(|workflows| {
+                        workflows
                             .iter()
                             .map(|workflow| {
                                 crate::view_models_conversation::ConversationAllowedWorkflowRefVm {
@@ -1862,26 +1891,26 @@ pub fn get_conversation_run_mode(
                                 }
                             })
                             .collect()
-                        }),
-                        allowed_profiles: cfg.allowed_profiles.clone(),
-                        global_goal: cfg.global_goal.clone(),
-                        control: cfg.control.as_ref().map(|control| {
-                            crate::view_models_conversation::ConversationDynamicControlVm {
-                                max_dynamic_nodes: control.max_dynamic_nodes,
-                                max_fanout: control.max_fanout,
-                                max_depth: control.max_depth,
-                                max_parallel: control.max_parallel,
-                                max_group_depth: control.max_group_depth,
-                                max_workflow_invocations: control.max_workflow_invocations,
-                                allow_nested_dynamic: control.allow_nested_dynamic,
-                            }
-                        }),
-                        active_template_id: cfg.active_template_id.clone(),
-                        active_template_name: cfg.active_template_name.clone(),
-                    }
-                }),
-            },
-        ))
+                    }),
+                    allowed_profiles: cfg.allowed_profiles.clone(),
+                    global_goal: cfg.global_goal.clone(),
+                    control: cfg.control.as_ref().map(|control| {
+                        crate::view_models_conversation::ConversationDynamicControlVm {
+                            max_dynamic_nodes: control.max_dynamic_nodes,
+                            max_fanout: control.max_fanout,
+                            max_depth: control.max_depth,
+                            max_parallel: control.max_parallel,
+                            max_group_depth: control.max_group_depth,
+                            max_workflow_invocations: control.max_workflow_invocations,
+                            allow_nested_dynamic: control.allow_nested_dynamic,
+                        }
+                    }),
+                    active_template_id: cfg.active_template_id.clone(),
+                    active_template_name: cfg.active_template_name.clone(),
+                }
+            }),
+        },
+    )
 }
 
 #[tauri::command]
@@ -2124,6 +2153,22 @@ fn conversation_workspace_add_error(
     None
 }
 
+fn start_feedback_index_repair(paths: &GoldBandPaths) {
+    let Some(index) = gold_band::storage::sqlite::search_index().cloned() else {
+        return;
+    };
+    let project_id = paths.project_id.clone();
+    let projects = paths.projects_dir();
+    if let Err(error) = index.mark_feedback_project_pending(&project_id) {
+        tracing::warn!(%error, %project_id, "sqlite feedback project repair could not be recorded");
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = index.repair_feedback_project(&projects, &project_id) {
+            tracing::warn!(%error, %project_id, "sqlite feedback project repair did not complete");
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn add_conversation_workspace(
     state: State<'_, DesktopState>,
@@ -2153,6 +2198,7 @@ pub async fn add_conversation_workspace(
         }
 
         provision_project_manifest_for_desktop(&selected_paths).map_err(command_error)?;
+        start_feedback_index_repair(&selected_paths);
 
         // 入库经 with_state 原子 RMW（StateConfig 唯一读改写入口）：事务内权威重校验，
         // 防并发添加竞态产生重复条目；与远程来源后台写入并发互不覆盖。
@@ -2257,6 +2303,7 @@ pub async fn sync_conversation_workspace(
         };
         if needs_provision {
             provision_project_manifest_for_desktop(&selected_paths).map_err(command_error)?;
+            start_feedback_index_repair(&selected_paths);
         }
 
         // 入库经 with_state 原子 RMW（StateConfig 唯一读改写入口）：事务内权威重判定，
@@ -2377,12 +2424,17 @@ pub async fn delete_conversation_task(
                     if current.uuid.as_deref() != Some(task_uuid.as_str()) {
                         return Err(missing());
                     }
+                    let revoke_connection_mcp =
+                        workspace_app.connection_mcp_task_revocation(&task_id);
                     trash(task_dir.as_std_path()).map_err(|error| {
                         CommandErrorVm::new(
                             "conversation.task-delete-failed",
                             serde_json::json!({ "taskId": task_id, "message": error.to_string() }),
                         )
                     })?;
+                    if let Some(revoke) = revoke_connection_mcp {
+                        revoke();
+                    }
                 }
                 gold_band::storage::sqlite::delete_task(task_dir);
                 crate::metrics::mark_task_metrics_deleted_best_effort(
@@ -2995,6 +3047,62 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn onboarding_profile_projects_alongside_a_saved_workspace_mode() {
+        use gold_band::config::{
+            ConversationDirectConfig, ConversationRunMode, ConversationRunModeEntry,
+        };
+        use gold_band::onboarding::model::{DefaultExecutionProfile, ModelSelection};
+        let profile = DefaultExecutionProfile {
+            agent_id: "codex-acp".parse().unwrap(),
+            model_selection: ModelSelection::Explicit {
+                model_id: "onboarding-model".into(),
+            },
+            config_options: [("effort".into(), "high".into())].into(),
+            model_bound_overrides: Default::default(),
+        };
+        let mut saved = profile.initial_run_mode();
+        saved.mode = ConversationRunMode::Workflow;
+        saved.workflow_template_id = Some("my-template".into());
+        saved.direct_config = Some(ConversationDirectConfig {
+            agent_type: "codex-acp".into(),
+            model_id: Some("former-choice".into()),
+            ..saved.direct_config.unwrap()
+        });
+        let read =
+            super::conversation_run_mode_for_authoring(Some(&saved), Some(&profile)).unwrap();
+        assert_eq!(read.mode, "workflow");
+        assert_eq!(read.workflow_template_id.as_deref(), Some("my-template"));
+        assert_eq!(
+            read.direct_config.unwrap().model_id.as_deref(),
+            Some("former-choice")
+        );
+        let default = read.direct_draft_default.unwrap();
+        assert_eq!(default.model_id.as_deref(), Some("onboarding-model"));
+        assert_eq!(default.config_options["effort"], "high");
+        assert!(default.permission_mode.is_none());
+        assert!(!default.auto_accept);
+
+        let provider_default = DefaultExecutionProfile {
+            model_selection: ModelSelection::ProviderDefault,
+            ..profile
+        };
+        let fresh =
+            super::conversation_run_mode_for_authoring(None, Some(&provider_default)).unwrap();
+        assert!(fresh.direct_config.is_none());
+        assert!(fresh.direct_draft_default.unwrap().model_id.is_none());
+        let empty = ConversationRunModeEntry {
+            direct_config: None,
+            ..saved
+        };
+        assert!(
+            super::conversation_run_mode_for_authoring(Some(&empty), None)
+                .unwrap()
+                .direct_draft_default
+                .is_none()
+        );
+    }
+
+    #[test]
     fn runtime_workspace_entry_rejects_an_unavailable_workspace_before_admission() {
         let directory = tempfile::tempdir().unwrap();
         let workspace_path = directory
@@ -3376,6 +3484,7 @@ mod tests {
         write_json(
             &app.paths.run_file(task_id, run_id),
             &RunState {
+                connection_specs: Vec::new(),
                 version: VERSION.to_string(),
                 id: run_id.to_string(),
                 task_id: task_id.to_string(),

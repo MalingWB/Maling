@@ -12,14 +12,14 @@ function source(relativePath: string) {
 }
 
 describe('AgentIdentityLabel', () => {
-  it('renders the registry icon beside the agent name', () => {
+  it('renders the registry icon in its original colors beside the agent name', () => {
     const html = renderToStaticMarkup(
       React.createElement(AgentIdentityLabel, { iconKey: 'claude', name: 'Claude' }),
     );
 
-    expect(html).toContain('/agent-icons/claude.svg');
+    expect(html).toMatch(/<img [^>]*src="\/agent-icons\/claude\.svg"/);
     expect(html).toContain('Claude');
-    expect(html).toContain('dark:invert');
+    expect(html).not.toMatch(/\b(?:invert|grayscale)\b/);
     expect(html).not.toContain('alt="Claude"');
   });
 

@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { canOpenRunModeManagement, CONVERSATION_RUN_MODE_ORDER, directConfigForAgent, includeOptionalEntryForSubmit, normalizeConversationAutoConfigForSubmit, normalizeConversationDirectConfigForSubmit, optionalRunModeText, setOptionalEntryPreference, shouldShowOptionalEntryToggle } from '@/lib/conversation-run-mode-config';
+import { canOpenRunModeManagement, CONVERSATION_RUN_MODE_ORDER, directConfigForAgent, includeOptionalEntryForSubmit, normalizeConversationAutoConfigForSubmit, normalizeConversationDirectConfigForSubmit, optionalRunModeText, resolveDirectDraftConfig, setOptionalEntryPreference, shouldShowOptionalEntryToggle } from '@/lib/conversation-run-mode-config';
 import { groupSelectableAgentOptions, normalizeConfigOptionOverrides, selectableAgentOptions, type SelectableAgentOption, validateAutoConfig, validateDirectConfig, validateWorkflowTemplateForConversationStartWithFreshProfiles, workflowRepairTargetForTemplate } from '@/lib/run-mode-validation';
 import { useAttachmentPicker, useWindowDragGuard } from '@/lib/attachment-service';
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
@@ -19,6 +19,7 @@ import { useConversationComposerDraft, type ConversationComposerRemoteBinding } 
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { shouldBackspaceClearRemoteBinding } from '@/lib/conversation-composer-remote-chip';
 import { AgentIcon, AgentIdentityLabel } from '@/components/AgentIdentityLabel';
+import { ConversationHomeAttach } from '@/components/conversation/ConversationConnectionRefs';
 import { useAgentCommands } from '@/hooks/useAgentCommands';
 import { useSlashCommandController } from '@/hooks/useSlashCommandController';
 import { useMentionMenuLabels } from '@/hooks/useMentionWorkspaceFiles';
@@ -56,6 +57,7 @@ import {
   type ComposerWorkspaceFileRef,
 } from '@/lib/composer-context';
 import { composerQuoteFailureMessage } from '@/lib/composer-quote-i18n';
+import { onTerminalQuote } from '@/lib/terminal-quote-bus';
 import { GitBranchSelector } from '@/components/git/GitBranchSelector';
 import {
   createDraftAttachmentWorkspaceResource,
@@ -73,6 +75,8 @@ interface ConversationComposerProps {
   workspaceName: string;
   workspaces: ConversationWorkspaceVm[];
   runMode: ConversationRunModeVm;
+  runModeRead?: 'loading' | 'error';
+  onRetryRunMode?: () => void;
   agentRegistry: AgentRegistryVm | null;
   workflowTemplates: WorkflowTemplateStore | null;
   profiles: ProfileVm[];
@@ -93,6 +97,12 @@ interface ConversationComposerProps {
   onWorkspaceChange: (projectId: string) => void;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;
   onScheduledModeExit?: () => void;
+  /** Home-composer connection attach (pre-first-turn). Draft state lives in the
+   *  parent; the run binding happens after creation. Omit to hide the entry. */
+  connectionAttach?: {
+    selectedId: string | null;
+    onSelect: (connectionId: string | null) => void;
+  };
 }
 
 interface ConversationWorkspaceControlProps {
@@ -451,6 +461,8 @@ export function ConversationComposer({
   workspaceName,
   workspaces,
   runMode: workspaceRunMode,
+  runModeRead,
+  onRetryRunMode,
   agentRegistry,
   workflowTemplates,
   profiles,
@@ -471,6 +483,7 @@ export function ConversationComposer({
   onWorkspaceChange,
   onWorkLocationChange,
   onScheduledModeExit,
+  connectionAttach,
 }: ConversationComposerProps) {
   const measuredComposerRef = useWebviewMeasuredContainer<HTMLDivElement>('conversation-composer');
   const { t } = useTranslation();
@@ -486,12 +499,6 @@ export function ConversationComposer({
   const scheduledConfig = composerDraft.draft.submission.kind === 'scheduled-task'
     ? composerDraft.draft.submission.config
     : null;
-  const [selectedDirectAgent, setSelectedDirectAgent] = useState(runMode.directConfig?.agentType ?? '');
-  const [selectedDirectModel, setSelectedDirectModel] = useState(runMode.directConfig?.modelId ?? '');
-  const [selectedDirectPermissionMode, setSelectedDirectPermissionMode] = useState(runMode.directConfig?.permissionMode ?? '');
-  const [selectedDirectAutoAccept, setSelectedDirectAutoAccept] = useState(Boolean(runMode.directConfig?.autoAccept));
-  const [selectedDirectConfigOptions, setSelectedDirectConfigOptions] = useState<Record<string, string>>(runMode.directConfig?.configOptions ?? {});
-  const [selectedDirectModelBoundOverrides, setSelectedDirectModelBoundOverrides] = useState<Record<string, Record<string, string>>>(runMode.directConfig?.modelBoundOverrides ?? {});
   const [selectedAgent, setSelectedAgent] = useState(runMode.autoConfig?.agentType ?? '');
   const [selectedModel, setSelectedModel] = useState(runMode.autoConfig?.modelId ?? '');
   const [selectedPermissionMode, setSelectedPermissionMode] = useState(runMode.autoConfig?.permissionMode ?? '');
@@ -638,6 +645,23 @@ export function ConversationComposer({
     addWorkspaceFileRef: (reference, options) => addWorkspaceFile(reference, options.isDocked),
   }), [addQuote, addWorkspaceFile, workspaceFileReferenceBridge]);
 
+  // Terminal selection → conversation quote (connection → conversation).
+  // The conversation-home composer never goes through ACPChatDialog, and
+  // ACPChatDialog used to be the ONLY subscriber of the quote bus — quoting
+  // from a terminal while on the home page was silently dropped. Subscribe
+  // here as well so both composers receive terminal quotes. Under the
+  // read-only experience the quote still lands in the chip list (visible,
+  // removable); only sending is disabled — same as file references.
+  useEffect(() => onTerminalQuote(({ text }) => {
+    addQuote(
+      {
+        source: { kind: 'agentMessage', messageKey: `terminal:${Date.now()}` },
+        text,
+      },
+      false,
+    );
+  }), [addQuote]);
+
   const openWorkspaceFile = useCallback((file: ComposerWorkspaceFileRef) => {
     if (!rightWorkspace?.scopeKey) return;
     // A new conversation has no session worktree yet; its references live in the project root.
@@ -652,6 +676,7 @@ export function ConversationComposer({
     : t('scheduled.composer.unconfigured');
   const canSubmitBase = !readOnly
     && !busy
+    && !runModeRead
     && !submittingAttachments
     && !branchMutationPending
     && !(remoteActive && !hasLocalWorkspaces);
@@ -724,6 +749,20 @@ export function ConversationComposer({
     [agentOptions],
   );
   const selectedAgentObj = agents.find((a) => a.agentType === selectedAgent);
+  const { config: directConfig, modelFallback } = resolveDirectDraftConfig(
+    runMode,
+    composerDraft.draft.directSelectionsByProject?.get(projectId),
+    forgeDraft ? 'forge' : 'conversation',
+    runModeRead ? undefined : agents[0]?.agentType,
+  );
+  const selectedDirectAgent = directConfig?.agentType ?? '';
+  const selectedDirectModel = directConfig?.modelId ?? '';
+  const selectedDirectPermissionMode = directConfig?.permissionMode ?? '';
+  const selectedDirectAutoAccept = Boolean(directConfig?.autoAccept);
+  const selectedDirectConfigOptions = directConfig?.configOptions ?? {};
+  const selectedDirectModelBoundOverrides = directConfig?.modelBoundOverrides ?? {};
+  const directIssue = isDirect && !runModeRead && agentRegistry && selectedDirectAgent
+    ? validateDirectConfig(directConfig, agentRegistry, t)[0] : undefined;
   const selectedDirectAgentObj = agents.find((agent) => agent.agentType === selectedDirectAgent);
   const directModels = selectedDirectAgentObj?.supportedModels ?? [];
   const directPermissionModes = selectedDirectAgentObj?.supportedModes ?? [];
@@ -741,7 +780,8 @@ export function ConversationComposer({
         <span>
           <TabsTrigger
             value={agent.agentType}
-            disabled={!selectable}
+            aria-label={agent.displayName}
+            disabled={!selectable || Boolean(runModeRead)}
             className={CONVERSATION_HOME_COMPOSER_LAYOUT.agentOptionClassName}
           >
             <AgentIcon iconKey={agent.iconKey} className="size-5" />
@@ -795,7 +835,7 @@ export function ConversationComposer({
     ),
     [content, slashCommands.catalogItems, slashCommands.selectedIdentity],
   );
-  const canSubmit = canSubmitBase && hasUserPromptPayload(
+  const canSubmit = canSubmitBase && !(isDirect && (!agentRegistry || !selectedDirectAgent || directIssue)) && hasUserPromptPayload(
     slashSendableText(content, committedSlashCommand),
     attachments.length,
     committedRoleSnapshot(committedSlashCommand),
@@ -822,16 +862,6 @@ export function ConversationComposer({
   });
 
   useEffect(() => {
-    const fallbackAgent = runMode.directConfig?.agentType
-      || (!forgeDraft && agents[0]?.agentType)
-      || '';
-    const directConfig = fallbackAgent ? directConfigForAgent(runMode, fallbackAgent) : undefined;
-    setSelectedDirectAgent(fallbackAgent);
-    setSelectedDirectModel(directConfig?.modelId ?? '');
-    setSelectedDirectPermissionMode(directConfig?.permissionMode ?? '');
-    setSelectedDirectAutoAccept(Boolean(directConfig?.autoAccept));
-    setSelectedDirectConfigOptions(directConfig?.configOptions ?? {});
-    setSelectedDirectModelBoundOverrides(directConfig?.modelBoundOverrides ?? {});
     setSelectedAgent(runMode.autoConfig?.agentType ?? '');
     setSelectedModel(runMode.autoConfig?.modelId ?? '');
     setSelectedPermissionMode(runMode.autoConfig?.permissionMode ?? '');
@@ -839,29 +869,30 @@ export function ConversationComposer({
     setSelectedConfigOptions(runMode.autoConfig?.configOptions ?? {});
     setSelectedModelBoundOverrides(runMode.autoConfig?.modelBoundOverrides ?? {});
     setGlobalGoal(runMode.autoConfig?.globalGoal ?? '');
-    setWorkflowTemplateId(runMode.workflowTemplateId ?? workflowTemplates?.lastUsedTemplateId ?? templates[0]?.id ?? '');
-  }, [runMode, workflowTemplates, agents, forgeDraft]);
+    setWorkflowTemplateId(runMode.workflowTemplateId ?? workflowTemplates?.lastUsedTemplateId ?? workflowTemplates?.templates[0]?.id ?? '');
+  }, [runMode.autoConfig, runMode.workflowTemplateId, workflowTemplates]);
 
-  const updateDirectConfig = (config: ConversationDirectConfigVm) => {
+  const updateDirectConfig = (config: ConversationDirectConfigVm, preference = config) => {
+    setRunModeError(null);
+    composerDraft.selectDirect(projectId, config);
     onRunModeChange({
       mode: 'direct',
-      directConfig: config,
+      directConfig: preference,
       directPreferences: {
         ...runMode.directPreferences,
-        [config.agentType]: config,
+        [preference.agentType]: preference,
       },
     }, projectId);
   };
 
   const selectDirectAgent = (agentType: string) => {
     const remembered = directConfigForAgent(runMode, agentType);
-    setSelectedDirectAgent(agentType);
-    setSelectedDirectModel(remembered.modelId ?? '');
-    setSelectedDirectPermissionMode(remembered.permissionMode ?? '');
-    setSelectedDirectAutoAccept(Boolean(remembered.autoAccept));
-    setSelectedDirectConfigOptions(remembered.configOptions ?? {});
-    setSelectedDirectModelBoundOverrides(remembered.modelBoundOverrides ?? {});
     updateDirectConfig(remembered);
+  };
+
+  const updateDirectPermission = (patch: Pick<ConversationDirectConfigVm, 'permissionMode' | 'autoAccept'>) => {
+    if (!directConfig) return;
+    updateDirectConfig({ ...directConfig, ...patch }, { ...directConfigForAgent(runMode, directConfig.agentType), ...patch });
   };
 
   const patchedValue = <K extends keyof ConversationAutoConfigVm>(
@@ -910,6 +941,22 @@ export function ConversationComposer({
     onRunModeChange({ mode: 'auto', autoConfig: autoConfigWithSession(patch) }, projectId);
   };
 
+  const directConfigForSubmit = () => {
+    if (!isDirect || !directConfig) return undefined;
+    const configOptions = selectedDirectAgentObj
+      ? normalizeConfigOptionOverrides(selectedDirectAgentObj, selectedDirectConfigOptions, selectedDirectModel).configOptions
+      : selectedDirectConfigOptions;
+    return normalizeConversationDirectConfigForSubmit({
+      ...directConfig,
+      configOptions,
+      modelBoundOverrides: rememberAcpModelBoundOverrides(
+        selectedDirectModelBoundOverrides,
+        selectedDirectModel,
+        configOptions,
+      ),
+    });
+  };
+
   const handleSubmit = async () => {
     if (!canSubmit) return;
     const role = committedRoleSnapshot(committedSlashCommand);
@@ -922,29 +969,7 @@ export function ConversationComposer({
       runMode: runMode.mode,
       workflowTemplateId: isAuto || isDirect ? undefined : selectedWorkflowTemplateId,
       includeOptionalEntry,
-      directConfig: isDirect
-        ? (() => {
-          const configOptions = selectedDirectAgentObj
-            ? normalizeConfigOptionOverrides(
-              selectedDirectAgentObj,
-              selectedDirectConfigOptions,
-              selectedDirectModel,
-            ).configOptions
-            : selectedDirectConfigOptions;
-          return normalizeConversationDirectConfigForSubmit({
-            agentType: selectedDirectAgent,
-            modelId: selectedDirectModel || undefined,
-            permissionMode: selectedDirectPermissionMode || undefined,
-            autoAccept: selectedDirectAutoAccept || undefined,
-            configOptions,
-            modelBoundOverrides: rememberAcpModelBoundOverrides(
-              selectedDirectModelBoundOverrides,
-              selectedDirectModel,
-              configOptions,
-            ),
-          });
-        })()
-        : undefined,
+      directConfig: directConfigForSubmit(),
       autoConfig: isAuto
         ? normalizeConversationAutoConfigForSubmit(autoConfigWithSession(
           !isDynamicAuto && selectedAgentObj
@@ -1050,18 +1075,7 @@ export function ConversationComposer({
       runMode: runMode.mode,
       workflowTemplateId: isAuto || isDirect ? undefined : selectedWorkflowTemplateId,
       includeOptionalEntry,
-      directConfig: isDirect ? normalizeConversationDirectConfigForSubmit({
-        agentType: selectedDirectAgent,
-        modelId: selectedDirectModel || undefined,
-        permissionMode: selectedDirectPermissionMode || undefined,
-        autoAccept: selectedDirectAutoAccept || undefined,
-        configOptions: selectedDirectConfigOptions,
-        modelBoundOverrides: rememberAcpModelBoundOverrides(
-          selectedDirectModelBoundOverrides,
-          selectedDirectModel,
-          selectedDirectConfigOptions,
-        ),
-      }) : undefined,
+      directConfig: directConfigForSubmit(),
       autoConfig: isAuto ? normalizeConversationAutoConfigForSubmit(autoConfigWithSession()) : undefined,
       ...(role ? { role } : {}),
       workspaceFiles: workspaceFiles.map(({ source }) => source),
@@ -1288,16 +1302,24 @@ export function ConversationComposer({
               >
                 <Paperclip className="size-3.5" />
               </Button>
+              {connectionAttach && !remoteActive && !scheduledMode ? (
+                <ConversationHomeAttach
+                  selectedId={connectionAttach.selectedId}
+                  onSelect={connectionAttach.onSelect}
+                  disabled={busy}
+                />
+              ) : null}
             </div>
             <div
               data-slot="conversation-composer-trailing-actions"
               className={isDirect ? CONVERSATION_HOME_COMPOSER_LAYOUT.configuredTrailingActionsClassName : CONVERSATION_HOME_COMPOSER_LAYOUT.simpleTrailingActionsClassName}
             >
-              {isDirect ? (
+              {isDirect && !runModeRead && selectedDirectAgentObj ? (
                 <>
                   <AcpModelThoughtSelects
                     models={directModels}
                     modelValue={selectedDirectModel}
+                    unspecifiedModelLabel={modelFallback === 'provider-default' ? t('conversation.home.providerDefaultModel') : undefined}
                     agentType={selectedDirectAgentObj?.agentType}
                     configOptions={selectedDirectAgentObj?.configOptions}
                     modelBoundCatalogs={selectedDirectAgentObj?.modelBoundCatalogs}
@@ -1313,9 +1335,6 @@ export function ConversationComposer({
                         configOptions: selectedDirectAgentObj?.configOptions,
                         modelBoundCatalogs: selectedDirectAgentObj?.modelBoundCatalogs,
                       });
-                      setSelectedDirectModel(modelId);
-                      setSelectedDirectConfigOptions(switched.overrides);
-                      setSelectedDirectModelBoundOverrides(switched.remembered);
                       updateDirectConfig({
                         agentType: selectedDirectAgent,
                         modelId: modelId || undefined,
@@ -1332,8 +1351,6 @@ export function ConversationComposer({
                         selectedDirectModel,
                         next,
                       );
-                      setSelectedDirectConfigOptions(next);
-                      setSelectedDirectModelBoundOverrides(remembered);
                       updateDirectConfig({
                         agentType: selectedDirectAgent,
                         modelId: selectedDirectModel || undefined,
@@ -1353,29 +1370,8 @@ export function ConversationComposer({
                     triggerClassName={CONVERSATION_HOME_COMPOSER_LAYOUT.configTriggerClassName}
                     autoAccept={selectedDirectAutoAccept}
                     autoAcceptLabel={t('acp.autoAccept')}
-                    onAutoAcceptChange={(enabled) => {
-                      setSelectedDirectAutoAccept(enabled);
-                      updateDirectConfig({
-                        agentType: selectedDirectAgent,
-                        modelId: selectedDirectModel || undefined,
-                        permissionMode: selectedDirectPermissionMode || undefined,
-                        autoAccept: enabled || undefined,
-                        configOptions: selectedDirectConfigOptions,
-                        modelBoundOverrides: selectedDirectModelBoundOverrides,
-                      });
-                    }}
-                    onValueChange={(value) => {
-                      const permissionMode = value ?? '';
-                      setSelectedDirectPermissionMode(permissionMode);
-                      updateDirectConfig({
-                        agentType: selectedDirectAgent,
-                        modelId: selectedDirectModel || undefined,
-                        permissionMode: permissionMode || undefined,
-                        autoAccept: selectedDirectAutoAccept || undefined,
-                        configOptions: selectedDirectConfigOptions,
-                        modelBoundOverrides: selectedDirectModelBoundOverrides,
-                      });
-                    }}
+                    onAutoAcceptChange={(enabled) => updateDirectPermission({ autoAccept: enabled })}
+                    onValueChange={(value) => updateDirectPermission({ permissionMode: value ?? null })}
                   />
                 </>
               ) : null}
@@ -1433,13 +1429,7 @@ export function ConversationComposer({
           <span className="text-xs font-medium text-muted-foreground">{t('conversation.home.runMode')}</span>
           <Tabs value={runMode.mode} onValueChange={(value) => {
             if (value === 'direct') {
-              const agentType = selectedDirectAgent || agents[0]?.agentType || '';
-              if (agentType) {
-                const config = directConfigForAgent(runMode, agentType);
-                selectDirectAgent(config.agentType);
-              } else {
-                onRunModeChange({ mode: 'direct', directPreferences: runMode.directPreferences }, projectId);
-              }
+              onRunModeChange({ mode: 'direct' }, projectId);
             } else if (value === 'workflow') {
               onRunModeChange({ mode: 'workflow', workflowTemplateId: workflowTemplateId || runMode.workflowTemplateId, optionalEntryPreferences: runMode.optionalEntryPreferences }, projectId);
             } else {
@@ -1448,7 +1438,7 @@ export function ConversationComposer({
           }}>
             <TabsList className={CONVERSATION_HOME_COMPOSER_LAYOUT.optionTabsListClassName}>
               {CONVERSATION_RUN_MODE_ORDER.map((mode) => (
-                <TabsTrigger value={mode} disabled={forgeDraft && mode !== 'direct'} className="px-3 text-xs" key={mode}>
+                <TabsTrigger value={mode} disabled={Boolean(runModeRead) || (forgeDraft && mode !== 'direct')} className="px-3 text-xs" key={mode}>
                   {t(`conversation.home.${mode}`)}
                 </TabsTrigger>
               ))}
@@ -1462,6 +1452,14 @@ export function ConversationComposer({
             </Button>
           ) : null}
         </div>
+
+        {runModeRead === 'error' ? (
+          <Button size="sm" variant="outline" onClick={onRetryRunMode}>{t('common.retry')}</Button>
+        ) : runModeRead || (isDirect && !agentRegistry) ? (
+          <span role="status" className="text-xs text-muted-foreground">{t('common.loading')}</span>
+        ) : directIssue ? (
+          <p role="alert" className="text-xs text-destructive">{directIssue}</p>
+        ) : null}
 
         {isDirect ? (
           <div className={CONVERSATION_HOME_COMPOSER_LAYOUT.agentSectionClassName}>
@@ -1481,7 +1479,7 @@ export function ConversationComposer({
                 </TabsList>
               </Tabs>
             </TooltipProvider>
-            {agentOptions.length === 0 ? (
+            {agentRegistry && !runModeRead && agentOptions.length === 0 ? (
               <DirectAgentEmptyState onOpenAgentManagement={onOpenAgentManagement} />
             ) : null}
           </div>

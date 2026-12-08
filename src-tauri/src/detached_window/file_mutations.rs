@@ -185,6 +185,7 @@ mod tests {
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         };
         let core = context.app();
         let project_id = core.paths.project_id.clone();

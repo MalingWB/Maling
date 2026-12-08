@@ -1314,6 +1314,7 @@ mod tests {
             config,
             recent_workspaces: vec![],
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         }));
         let heartbeat = super::start_multica_loop(app.handle().clone());
         let observe = async {
@@ -1450,6 +1451,7 @@ mod tests {
             config: gold_band::config::RuntimeConfig::default().apply_settings(&settings),
             recent_workspaces: vec![],
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         };
         let path = context.app().paths.user_settings_file();
         assert!(path.starts_with(&home));
@@ -1601,6 +1603,7 @@ mod tests {
             config,
             recent_workspaces: vec![],
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         };
         let store = context.app();
         store.with_state(|s| {
@@ -1716,6 +1719,7 @@ mod tests {
                 config: Default::default(),
                 recent_workspaces: vec![],
                 needs_workspace: false,
+                connection_mcp_endpoint: None,
             }))
             .invoke_handler(tauri::generate_handler![
                 crate::multica::commands::get_remote_issue_board
@@ -1797,6 +1801,7 @@ mod tests {
             config,
             recent_workspaces: vec![],
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         }));
         let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
         let read = |id: Option<&str>| {
@@ -2100,6 +2105,7 @@ mod tests {
             config,
             recent_workspaces: vec![],
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         }));
         let read = crate::multica::commands::get_remote_issue_board(
             tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap().as_ref().clone(),

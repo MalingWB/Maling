@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { mergeProviders, readSources } = require('../resources/dsh-acp-profiles.cjs');
+const { configureModels, mergeProviders, readSources } = require('../resources/dsh-acp-profiles.cjs');
 
 function merge(active, desktop, web) {
   const warnings = [];
@@ -39,6 +39,42 @@ test('existing native adapters take precedence and valid additions are validated
   assert.deepEqual(merged, { one: {}, two: {} });
   assert.deepEqual(calls, [['one', 'two']]);
   assert.deepEqual(warnings, []);
+});
+
+test('the loader handle updates its active plugin with native validation and preserves raw settings', () => {
+  const path = require('node:path');
+  const active = { acp: { models: [] } };
+  const desktop = { desktop: { models: [] } };
+  const boot = {
+    PROFILE_PATCH_FILENAME: 'cordis.patch.yml',
+    resolveProfileDir: profile => profile,
+    loadOptionalPatches: (_name, file) => path.dirname(file) === 'desktop'
+      ? [{ id: 'llm-pi-ai', config: { providers: desktop } }] : [],
+    composeEntries: ([[seed], overrides]) => [{ ...seed.insert[0], ...overrides[0] }],
+  };
+  const validated = [];
+  const updates = [];
+  const raw = { providers: active, otherSetting: 'preserve' };
+  const fiber = {
+    state: 2,
+    config: raw,
+    effectiveConfig: { providers: { get: () => active } },
+    ctx: { llm: { listProviders: () => [] } },
+    resolveConfig: candidate => validated.push(candidate),
+  };
+  fiber.ctx.fiber = fiber;
+  fiber.entry = {
+    options: { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: raw },
+    fiber: { ctx: fiber.ctx },
+    update: async candidate => { updates.push(candidate); },
+  };
+  let onStatus;
+  configureModels({ on(_event, listener) { onStatus = listener; return () => {}; } }, boot, '/home');
+  onStatus({ ...fiber }); // A child can inherit the same entry.
+  assert.equal(updates.length, 0);
+  onStatus(fiber);
+  assert.deepEqual(validated, [{ providers: desktop }]);
+  assert.deepEqual(updates, [{ config: { ...raw, providers: { ...active, ...desktop } } }]);
 });
 
 test('missing or unreadable profile is independent and the next launch rereads both native paths', () => {

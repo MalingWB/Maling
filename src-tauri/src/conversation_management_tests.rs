@@ -110,6 +110,7 @@ fn public_task_management_lifecycle() {
         config: Default::default(),
         recent_workspaces: vec![],
         needs_workspace: false,
+        connection_mcp_endpoint: None,
     };
     let owner = ctx("owner");
     let peer = ctx("peer");

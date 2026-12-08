@@ -325,6 +325,7 @@ async fn runtime_skill_rejects_revoked_claims_from_the_work_order_entrypoint() {
             config,
             recent_workspaces: vec![],
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         }));
         let sync = WorkspaceSync::default();
         let shared = shared_state();

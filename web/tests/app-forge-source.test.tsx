@@ -16,9 +16,11 @@ vi.mock('@/lib/use-scheduled-notifications', () => ({ useScheduledNotifications:
 vi.setConfig({ testTimeout: 20_000 }); // The full App and ACP mount can take >5s on a low-memory desktop.
 const source = '/chat/projects/ledger/tasks/plain/runs/run-001';
 const text = 'Fixture summary';
+const onboardingOnly = { mode: 'workflow', directDraftDefault: { agentType: 'claude-acp', modelId: 'glm-5.2-hs' } } as const;
 const action = (key: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t(key)}"]`)!;
 const quick = () => document.querySelector<HTMLElement>('[data-conversation-composer="quick"]')!;
 const input = () => quick().querySelector('textarea')!;
+const send = () => [...quick().querySelectorAll('button')].find(button => button.textContent === i18n.t('acp.send'))!;
 const navigate = (path: string) => act(async () => {
   window.history.pushState({}, '', path);
   window.dispatchEvent(new PopStateEvent('popstate'));
@@ -42,7 +44,7 @@ async function mount() {
   for (const key of ['getAppBootstrap', 'getConversationWorkspaces', 'getConversationSidebarBootstrap'] as const) {
     vi.spyOn(browserApi, key).mockImplementation(fixture[key]);
   }
-  vi.spyOn(browserApi, 'getConversationRunMode').mockResolvedValue({ mode: 'workflow' });
+  vi.spyOn(browserApi, 'getConversationRunMode').mockResolvedValue(onboardingOnly);
   vi.spyOn(browserApi, 'getConversationRun').mockResolvedValue({ ...run, projectId: 'ledger', taskId: 'plain', taskUuid: 'ledger-plain-uuid', runId: 'run-001' });
   vi.spyOn(browserApi, 'getAcpSession').mockResolvedValue({ ...session, events: [
     { id: 'reply', seq: 1, timestamp: '2026-11-27T00:00:00Z', kind: 'textDelta', content: 'Fixture reply', raw: {} },
@@ -58,13 +60,14 @@ async function mount() {
   return { create, digest };
 }
 
-it.each(['draft', 'direct', 'unavailable'] as const)('hands off mixed Role/Skill/Plugin through real Context Management (%s)', async (branch) => {
+it.each(['draft', 'onboarding-only', 'direct', 'unavailable'] as const)('hands off mixed Role/Skill/Plugin through real Context Management (%s)', async (branch) => {
   const fixture = forgeMaterialFixture(branch === 'direct');
   vi.spyOn(browserApi, 'getProfiles').mockImplementation(fixture.getProfiles);
   vi.spyOn(browserApi, 'listGlobalSkills').mockImplementation(fixture.listGlobalSkills);
   vi.spyOn(browserApi, 'listInstalledPlugins').mockImplementation(fixture.listInstalledPlugins);
   const mode = vi.spyOn(browserApi, 'getConversationRunMode').mockImplementation(fixture.getConversationRunMode);
   if (branch === 'unavailable') mode.mockRejectedValue({ code: 'app.unexpected', params: {} });
+  if (branch === 'onboarding-only') mode.mockResolvedValue(onboardingOnly);
   const digest = vi.spyOn(browserApi, 'forgeItemsDigest').mockImplementation(fixture.forgeItemsDigest);
   const create = vi.spyOn(browserApi, 'createConversationRun'); // browser-only synthetic run, no Agent process
   const saveMode = vi.spyOn(browserApi, 'saveConversationRunMode');
@@ -97,7 +100,20 @@ it.each(['draft', 'direct', 'unavailable'] as const)('hands off mixed Role/Skill
     expect(input().value).toContain(i18n.t('forge.itemsPrefill.kind.role'));
     expect(input().value).not.toContain('private');
     expect(quick().querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(i18n.t('conversation.home.direct'));
+    expect(send().disabled).toBe(true);
     expect(create).not.toHaveBeenCalled();
+    if (branch === 'onboarding-only') {
+      const codex = quick().querySelector('[role="tab"][aria-label="Codex"]')!;
+      await act(async () => { codex.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); });
+      expect(codex.getAttribute('aria-selected')).toBe('true');
+      expect(send().disabled).toBe(false);
+      await act(async () => send().click());
+      expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        projectId: 'default', runMode: 'direct', directConfig: expect.objectContaining({ agentType: 'codex-acp' }),
+        forgeSourceItems: materialLocators,
+      }));
+      expect(create.mock.calls[0][0].directConfig?.modelId).toBeUndefined();
+    }
   }
 });
 
@@ -113,6 +129,9 @@ it('prefills from the selected branch in its own workspace and Direct mode, with
   expect.soft(quick().querySelector('[data-conversation-workspace-value]')?.textContent).toBe('账务中心');
   const selected = Array.from(quick().querySelectorAll('[role="tab"][aria-selected="true"]'), tab => tab.textContent);
   expect(selected).toEqual([i18n.t('conversation.home.direct')]);
+  expect(send().disabled).toBe(true);
+  await act(async () => { input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+  expect(create).not.toHaveBeenCalled();
   await act(async () => action('conversation.composer.removeForgeBinding').click());
   expect(quick().querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(i18n.t('conversation.home.workflow'));
   expect(input().value).toContain(text);

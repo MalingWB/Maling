@@ -3,6 +3,7 @@
 //! 反馈只接受业务标识与内存中的截图内容。工作区、任务目录和日志路径均由后端解析，
 //! 避免把前端传入的文件系统路径当成可信边界。
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -11,6 +12,7 @@ use std::time::Duration;
 use base64::Engine;
 use gold_band::config::{RuntimeConfig, StateConfig};
 use gold_band::storage::GoldBandPaths;
+use gold_band::storage::sqlite::{GenerationHistoryCursor, search_index};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -42,6 +44,8 @@ const MAX_SCREENSHOT_BASE64_CHARS: usize = (MAX_SCREENSHOT_BYTES * 4 / 3) + 8;
 const LOG_MIME: &str = "text/plain";
 const ARCHIVE_MIME: &str = "application/zip";
 const SCREENSHOT_MIME: &str = "image/png";
+const DEFAULT_SESSION_PAGE_SIZE: usize = 20;
+const MAX_SESSION_QUERY_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +65,8 @@ pub struct FeedbackInput {
     #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default)]
+    pub task_uuid: Option<String>,
+    #[serde(default)]
     pub screenshots: Vec<FeedbackScreenshotInput>,
     #[serde(default = "default_true")]
     pub include_logs: bool,
@@ -79,11 +85,63 @@ pub struct FeedbackResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedbackArchivePreview {
+    pub task_uuid: Option<String>,
     pub uncompressed_bytes: u64,
     pub file_count: usize,
     pub within_limits: bool,
     pub max_uncompressed_bytes: u64,
     pub max_file_count: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackSessionQuery {
+    query: Option<String>,
+    project_id: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FeedbackSessionCursor {
+    query: String,
+    project_id: Option<String>,
+    key: GenerationHistoryCursor,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackSessionCandidate {
+    project_id: String,
+    task_id: String,
+    task_uuid: Option<String>,
+    title: String,
+    workspace_name: String,
+    last_activity_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeedbackWorkspaceOption {
+    project_id: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackSessionPage {
+    items: Vec<FeedbackSessionCandidate>,
+    workspaces: Vec<FeedbackWorkspaceOption>,
+    next_cursor: Option<String>,
+    index_status: FeedbackIndexStatus,
+    errors: Vec<CommandErrorVm>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum FeedbackIndexStatus {
+    Ready,
+    Partial,
 }
 
 #[derive(Debug, Serialize)]
@@ -165,6 +223,7 @@ pub async fn submit_feedback(
         description,
         project_id,
         task_id,
+        task_uuid,
         screenshots,
         include_logs,
     } = input;
@@ -184,10 +243,11 @@ pub async fn submit_feedback(
             let task_id = task_id.to_string();
             Some(
                 spawn_blocking_command(move || {
-                    let plan = resolve_session_archive_plan(
+                    let (plan, _) = resolve_session_archive_plan(
                         &archive_context,
                         &project_id,
                         &task_id,
+                        task_uuid.as_deref(),
                         ARCHIVE_POLICY,
                     )?;
                     if !plan.within_limits {
@@ -313,10 +373,140 @@ pub async fn submit_feedback(
 }
 
 #[tauri::command]
+pub async fn list_feedback_session_candidates(
+    state: State<'_, DesktopState>,
+    input: FeedbackSessionQuery,
+) -> CommandResult<FeedbackSessionPage> {
+    ensure_feedback_enabled(current_channel_config().feedback_enabled)?;
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let app = context.app();
+        let state = app.load_state().map_err(command_error)?;
+        let index = search_index().ok_or_else(|| {
+            CommandErrorVm::new("search.index-unavailable", serde_json::json!({}))
+        })?;
+        feedback_session_page(index, &app.paths, &state, input)
+    })
+    .await
+}
+
+fn feedback_session_page(
+    index: &gold_band::storage::sqlite::SearchIndex,
+    paths: &GoldBandPaths,
+    state: &StateConfig,
+    input: FeedbackSessionQuery,
+) -> CommandResult<FeedbackSessionPage> {
+    let query = input.query.unwrap_or_default().trim().to_string();
+    if query.chars().count() > MAX_SESSION_QUERY_CHARS {
+        return Err(validation_error("session-query", "too-long"));
+    }
+    let project_id = input.project_id;
+    let invalid_cursor = || validation_error("session-query", "invalid-cursor");
+    let cursor: Option<FeedbackSessionCursor> = input
+        .cursor
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| invalid_cursor())?;
+    if cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.query != query || cursor.project_id != project_id)
+    {
+        return Err(invalid_cursor());
+    }
+
+    let projects = paths.projects_dir();
+    let mut roots = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    let mut workspaces = Vec::new();
+    let mut errors = Vec::new();
+    for workspace in &state.conversation_workspaces {
+        let id = &workspace.project_id;
+        // Use the registered, durable project ID and the user's storage root.
+        // The workspace's source directory can be offline while its archive is local.
+        if validate_task_id(id).is_err() {
+            errors.push(validation_error("session-query", "invalid-project"));
+            continue;
+        }
+        workspaces.push(FeedbackWorkspaceOption {
+            project_id: id.clone(),
+            name: workspace.name.clone(),
+        });
+        if project_id.as_ref().is_none_or(|selected| selected == id) {
+            roots.insert(id.clone(), projects.join(id).join("tasks").to_string());
+            names.insert(id.clone(), &workspace.name);
+        }
+    }
+    if project_id.is_some() && roots.is_empty() {
+        return Err(CommandErrorVm::new(
+            "workspace.not-found",
+            serde_json::json!({ "projectId": project_id }),
+        ));
+    }
+    let project_ids: Vec<_> = roots.keys().map(String::as_str).collect();
+    let index_status =
+        if roots.is_empty() || index.feedback_tasks_ready(&project_ids).unwrap_or(false) {
+            FeedbackIndexStatus::Ready
+        } else {
+            FeedbackIndexStatus::Partial
+        };
+    let page = index
+        .feedback_task_candidates(
+            &roots,
+            &query,
+            cursor.as_ref().map(|cursor| &cursor.key),
+            input.limit.unwrap_or(DEFAULT_SESSION_PAGE_SIZE),
+        )
+        .map_err(|error| {
+            tracing::warn!(%error, "feedback session search failed");
+            CommandErrorVm::new("search.query-failed", serde_json::json!({}))
+        })?;
+
+    let items = page
+        .items
+        .into_iter()
+        .map(|row| {
+            let title = if row.title.trim().is_empty() {
+                row.key.task_id.clone()
+            } else {
+                row.title
+            };
+            FeedbackSessionCandidate {
+                workspace_name: names[&row.key.project_id].to_string(),
+                project_id: row.key.project_id,
+                task_id: row.key.task_id,
+                task_uuid: row.task_uuid,
+                title,
+                last_activity_at: row.last_activity_at,
+            }
+        })
+        .collect();
+    let next_cursor = page
+        .next
+        .map(|key| {
+            serde_json::to_string(&FeedbackSessionCursor {
+                query,
+                project_id,
+                key,
+            })
+        })
+        .transpose()
+        .map_err(|_| internal_error())?;
+    Ok(FeedbackSessionPage {
+        items,
+        workspaces,
+        next_cursor,
+        index_status,
+        errors,
+    })
+}
+
+#[tauri::command]
 pub async fn preview_feedback_session_archive(
     state: State<'_, DesktopState>,
     project_id: Option<String>,
     task_id: Option<String>,
+    task_uuid: Option<String>,
 ) -> CommandResult<Option<FeedbackArchivePreview>> {
     ensure_feedback_enabled(current_channel_config().feedback_enabled)?;
     match (&project_id, &task_id) {
@@ -326,13 +516,15 @@ pub async fn preview_feedback_session_archive(
     }
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
-        let plan = resolve_session_archive_plan(
+        let (plan, task_uuid) = resolve_session_archive_plan(
             &context,
             project_id.as_deref().unwrap_or_default(),
             task_id.as_deref().unwrap_or_default(),
+            task_uuid.as_deref(),
             ARCHIVE_POLICY,
         )?;
         Ok(Some(FeedbackArchivePreview {
+            task_uuid,
             uncompressed_bytes: plan.uncompressed_bytes,
             file_count: plan.file_count,
             within_limits: plan.within_limits,
@@ -368,7 +560,7 @@ fn validate_input(input: &FeedbackInput) -> CommandResult<()> {
         return Err(validation_error("description", "too-long"));
     }
     match (&input.project_id, &input.task_id) {
-        (None, None) => {}
+        (None, None) if input.task_uuid.is_none() => {}
         (Some(project_id), Some(task_id)) => {
             if project_id.trim().is_empty() {
                 return Err(validation_error("session", "invalid-project"));
@@ -476,8 +668,9 @@ fn resolve_session_archive_plan(
     context: &DesktopContext,
     project_id: &str,
     task_id: &str,
+    expected_task_uuid: Option<&str>,
     policy: ArchivePolicy,
-) -> CommandResult<ArchivePlan> {
+) -> CommandResult<(ArchivePlan, Option<String>)> {
     validate_task_id(task_id)?;
     let global_app = context.app();
     let state = global_app.load_state().map_err(|error| {
@@ -491,7 +684,28 @@ fn resolve_session_archive_plan(
         metrics_log(&format!("[feedback] failed to open workspace app: {error}"));
         internal_error()
     })?;
-    plan_task_dir(&workspace_app.paths, task_id, policy)
+    let plan = plan_task_dir(&workspace_app.paths, task_id, policy)?;
+    let task_uuid = feedback_task_uuid(&plan.task_root, task_id, expected_task_uuid)?;
+    Ok((plan, task_uuid))
+}
+
+fn feedback_task_uuid(
+    root: &Path,
+    task_id: &str,
+    expected: Option<&str>,
+) -> CommandResult<Option<String>> {
+    let manifest = root.join("task.json");
+    let task_uuid = fs::symlink_metadata(&manifest)
+        .ok()
+        .filter(|info| info.is_file())
+        .and_then(|_| camino::Utf8Path::from_path(&manifest))
+        .and_then(|path| gold_band::storage::read_json::<gold_band::runtime::TaskState>(path).ok())
+        .filter(|task| task.id == task_id)
+        .and_then(|task| task.uuid);
+    if expected.is_some() && expected != task_uuid.as_deref() {
+        return Err(session_not_found());
+    }
+    Ok(task_uuid)
 }
 
 fn resolve_feedback_workspace(state: &StateConfig, project_id: &str) -> CommandResult<String> {
@@ -698,6 +912,7 @@ mod tests {
             description: description.to_string(),
             project_id: None,
             task_id: None,
+            task_uuid: None,
             screenshots: vec![],
             include_logs: false,
         }
@@ -738,6 +953,94 @@ mod tests {
         assert_eq!(
             ensure_feedback_enabled(false).unwrap_err().code,
             "feedback.disabled"
+        );
+    }
+
+    #[test]
+    fn feedback_picker_pages_without_runs_and_keeps_the_archive_instance_identity() {
+        use gold_band::config::ConversationWorkspaceEntry;
+        use gold_band::storage::sqlite::SearchIndex;
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = session_paths(&temp);
+        paths.user_gold_band_root =
+            camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let index = SearchIndex::open(&paths.sqlite_db_path()).unwrap();
+        let project = "feedback-project";
+        let tasks = paths.projects_dir().join(project).join("tasks");
+        let state = StateConfig {
+            conversation_workspaces: vec![ConversationWorkspaceEntry {
+                project_id: project.into(),
+                workspace_path: "offline-repo".into(),
+                name: "Workspace".into(),
+                added_at: String::new(),
+            }],
+            ..Default::default()
+        };
+        for (id, title, uuid) in [
+            ("task-001", "旧会话", "old-instance"),
+            ("task-002", "刚创建", "new-instance"),
+        ] {
+            let root = tasks.join(id);
+            fs::create_dir_all(&root).unwrap();
+            gold_band::storage::write_json(
+                &root.join("task.json"),
+                &serde_json::json!({
+                    "version": gold_band::domain::VERSION, "id": id, "title": title, "uuid": uuid,
+                }),
+            )
+            .unwrap();
+        }
+        index
+            .repair_feedback_project(&paths.projects_dir(), project)
+            .unwrap();
+        let page = feedback_session_page(
+            &index,
+            &paths,
+            &state,
+            FeedbackSessionQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.items[0].task_id, "task-002");
+        assert_eq!(page.items[0].workspace_name, "Workspace");
+        assert_eq!(page.items[0].task_uuid.as_deref(), Some("new-instance"));
+        let invalid = feedback_session_page(
+            &index,
+            &paths,
+            &state,
+            FeedbackSessionQuery {
+                query: Some("旧会话".into()),
+                cursor: page.next_cursor.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(invalid.params["reason"], "invalid-cursor");
+        let next = feedback_session_page(
+            &index,
+            &paths,
+            &state,
+            FeedbackSessionQuery {
+                cursor: page.next_cursor,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(next.items[0].task_id, "task-001");
+        let task = tasks.join("task-001");
+        assert_eq!(
+            feedback_task_uuid(task.as_std_path(), "task-001", Some("old-instance"))
+                .unwrap()
+                .as_deref(),
+            Some("old-instance")
+        );
+        assert_eq!(
+            feedback_task_uuid(task.as_std_path(), "task-001", Some("removed-instance"))
+                .unwrap_err()
+                .code,
+            "feedback.session-not-found"
         );
     }
 

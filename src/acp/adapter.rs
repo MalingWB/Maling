@@ -14,6 +14,8 @@ use crate::process::{
 };
 
 const REQUIRE_LOCAL_CLAUDE_ENV: &str = "GOLD_BAND_REQUIRE_LOCAL_CLAUDE";
+#[cfg(windows)]
+const ZCODE_BIN: &str = "ZCODE_BIN";
 const CLAUDE_CODE_META_KEY: &str = "claudeCode";
 const DISABLE_BACKGROUND_TASKS_ENV: &str = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS";
 const MONITOR_TOOL: &str = "Monitor";
@@ -206,6 +208,12 @@ pub(super) fn spawn_adapter_for_provider(
     for (key, value) in &resolved_env {
         command.env(key, value);
     }
+    #[cfg(windows)]
+    if provider_id == "zcode-acp"
+        && let Some(backend) = zcode_backend_for_env(cwd, &resolved_env)
+    {
+        command.env(ZCODE_BIN, backend);
+    }
     match local_claude_executable_for_env(use_local_claude, &resolved_env) {
         Some(claude_path) => {
             command.env("CLAUDE_CODE_EXECUTABLE", claude_path);
@@ -271,6 +279,46 @@ pub(crate) fn platform_adapter_command(command: &str) -> String {
 #[cfg(not(windows))]
 pub(crate) fn platform_adapter_command(command: &str) -> String {
     command.to_string()
+}
+
+// The ZCode bridge spawns the backend without a shell. On Windows an npm
+// launcher is a script, while the package's JS bin is a supported ZCODE_BIN.
+#[cfg(windows)]
+fn zcode_backend_for_env(cwd: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    const CLI_NAME: &str = "zcode";
+    let configured = env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(ZCODE_BIN))
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os(ZCODE_BIN));
+    let selected = Path::new(
+        configured
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(OsStr::new(CLI_NAME)),
+    );
+    if !selected
+        .file_stem()?
+        .to_str()?
+        .eq_ignore_ascii_case(CLI_NAME)
+    {
+        return None;
+    }
+    let name = selected.to_str()?;
+    let executable = if command_requires_path_lookup(name) {
+        find_executable_in_paths(name, configured_path(env).map(OsStr::new))?
+    } else {
+        cwd.join(selected)
+    };
+    match executable.extension().and_then(OsStr::to_str) {
+        Some(ext) if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com") => {
+            Some(executable)
+        }
+        Some("js" | "mjs" | "cjs") => None,
+        _ => {
+            super::npm::resolve(&executable, "zcode-community-cli", CLI_NAME).map(|bin| bin.script)
+        }
+    }
 }
 
 pub(crate) fn resolved_adapter_env(
@@ -744,6 +792,72 @@ CALL :find_dp0
         assert_ne!(
             message,
             "failed to start ACP adapter `missing-acp-command-for-test`"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zcode_bridge_receives_the_selected_npm_backend_entry() {
+        let temp = tempdir().unwrap();
+        let modules = temp.path().join("npm prefix").join("node_modules");
+        let bin = modules.join(".bin");
+        let package = modules.join("zcode-community-cli");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(package.join("dist")).unwrap();
+        let script = package.join("dist").join("zcode.cjs");
+        fs::write(&script, "// fixture").unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"zcode-community-cli","bin":{"zcode":"dist/zcode.cjs"}}"#,
+        )
+        .unwrap();
+        let shim = bin.join("zcode.cmd");
+        fs::write(&shim, r#""%dp0%\..\zcode-community-cli\dist\zcode.cjs" %*"#).unwrap();
+        let bare_shim = bin.join("zcode");
+        fs::write(
+            &bare_shim,
+            "#!/bin/sh\nnode \"$basedir/../zcode-community-cli/dist/zcode.cjs\" \"$@\"",
+        )
+        .unwrap();
+        let bridge = temp.path().join("zcode-acp-server.cmd");
+        fs::write(
+            &bridge,
+            "@echo off\r\nif /I \"%ZCODE_BIN%\"==\"%EXPECTED_BACKEND%\" exit /b 0\r\nexit /b 9\r\n",
+        )
+        .unwrap();
+        let mut config = AcpAdapterConfig {
+            command: bridge.display().to_string(),
+            args: vec![],
+            display_name: "ZCode".into(),
+            env: BTreeMap::from([("PATH".into(), bin.display().to_string())]),
+        };
+        let custom = temp.path().join("company backend.cjs");
+        let native = bin.join("zcode.exe");
+        for (configured, expected) in [
+            (String::new(), &script),
+            ("zcode".to_owned(), &script),
+            (shim.display().to_string(), &script),
+            (bare_shim.display().to_string(), &script),
+            (custom.display().to_string(), &custom),
+            (native.display().to_string(), &native),
+        ] {
+            config.env.insert("ZCODE_BIN".into(), configured.clone());
+            config
+                .env
+                .insert("EXPECTED_BACKEND".into(), expected.display().to_string());
+            let (_, mut child) =
+                super::spawn_adapter_for_provider("zcode-acp", &config, temp.path(), false, false)
+                    .unwrap();
+            assert!(
+                child.wait().unwrap().success(),
+                "backend configured as {configured}"
+            );
+        }
+        fs::write(&native, "native fixture").unwrap();
+        config.env.insert("ZCODE_BIN".into(), String::new());
+        assert_eq!(
+            super::zcode_backend_for_env(temp.path(), &config.env),
+            Some(native)
         );
     }
 

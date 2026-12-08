@@ -6,23 +6,6 @@ const AGENT_ICON_SCALE_CLASS: Record<string, string> = {
   opencode: 'scale-110',
 };
 
-const MONOCHROME_AGENT_ICONS = new Set([
-  'amp-acp',
-  'claude',
-  'codebuddy-code',
-  'codex',
-  'cursor',
-  'deepseek-harness',
-  'gemini',
-  'goose',
-  'kimi',
-  'opencode',
-  'pi-acp',
-  'qwen-code',
-  'qoder',
-  'zcode-acp',
-]);
-
 export const AGENT_ICON_ACCEPT = 'image/png,image/jpeg,image/webp,image/svg+xml';
 export const MAX_AGENT_ICON_BYTES = 1024 * 1024;
 export const DEFAULT_AGENT_ICON_KEY = 'gold-band';
@@ -63,7 +46,6 @@ export function agentIconClass(
   const normalizedIconKey = iconKey.trim();
   return cn(
     'object-contain',
-    MONOCHROME_AGENT_ICONS.has(normalizedIconKey) && 'brightness-0 dark:invert',
     options?.compensateWhitespace !== false && AGENT_ICON_SCALE_CLASS[normalizedIconKey],
     className,
   );

@@ -647,6 +647,9 @@ export interface AppInfoVm {
   appName: string;
   appKey: string;
   configDirName: string;
+  /** Remote server-connections + remote SSH are intranet-only; external/public
+   *  channels disable them (the local terminal is available everywhere). */
+  remoteConnectionsEnabled: boolean;
 }
 
 export interface AgentRegistryVm {
@@ -2697,7 +2700,132 @@ export type ConversationPage =
   | { kind: 'contexts' }
   | { kind: 'scheduled-tasks' }
   | { kind: 'scheduled-task-detail'; projectId: string; scheduledTaskId: string; taskId?: string; runId?: string; occurrenceId?: string }
+  | { kind: 'connections-terminal' }
   | { kind: 'settings' };
+
+// Connections & Terminal (managed user-level module)
+
+export type ConnectionAuthMethod = 'password' | 'publicKey';
+export type ConnectionEnvironment = 'test' | 'stage' | 'prod';
+
+/** Flat list summary: the connection entity plus the display / integrity signals
+ *  the list needs. Secrets are never present. */
+export interface ServerConnectionVm {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: ConnectionAuthMethod;
+  keyPath?: string | null;
+  jumpRef?: string | null;
+  env: ConnectionEnvironment;
+  createdAt: string;
+  updatedAt: string;
+  credentialRef: boolean;
+  jumpLabel?: string | null;
+  jumpMissing: boolean;
+}
+
+/** Write model for create / update. `secret` carries the credential to persist to
+ *  the OS store (when present); `clearSecret` removes a previously saved one. */
+export interface ServerConnectionInput {
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: ConnectionAuthMethod;
+  keyPath?: string | null;
+  jumpRef?: string | null;
+  env: ConnectionEnvironment;
+  secret?: string | null;
+  clearSecret?: boolean;
+}
+
+export interface RecentConnectionVm {
+  connectionRef?: string | null;
+  host: string;
+  username: string;
+  env: ConnectionEnvironment;
+  lastConnectedAt: string;
+  reconnectable: boolean;
+}
+
+// Terminal sessions (transient, in-memory; local in Phase B + remote in Phase C)
+
+export type TerminalSessionKind = 'local' | 'remote';
+
+/** What a pop-out detached window hosts. */
+export type DetachedWindowKind = 'terminal' | 'connections';
+
+export interface DetachedWindowVm {
+  label: string;
+}
+export type TerminalSessionStatus = 'Connecting' | 'AwaitingAuth' | 'Connected' | 'Closed';
+
+/** 发起终端会话的对话 run 定位（连接 MCP 工具路径；手动打开时缺省）。 */
+export interface ConnectionRunLocatorVm {
+  projectId: string;
+  taskId: string;
+  runId: string;
+}
+
+/** Read model of a live terminal session for the tab bar. */
+export interface TerminalSessionVm {
+  sessionId: string;
+  kind: TerminalSessionKind;
+  cwd?: string | null;
+  /** Free-form tab title override (remote sessions: `连接名 (host:port)`). */
+  label?: string | null;
+  status: TerminalSessionStatus;
+  /** 发起该会话的对话 run；口令输入据此路由回会话内输入框。 */
+  origin?: ConnectionRunLocatorVm | null;
+}
+
+/** 修复11前端：SSH keyboard-interactive 单条提示（RFC 4256）。
+ *  `echo=false` 的提示内容敏感，前端用密码样式输入框。 */
+export interface TerminalAuthPromptVm {
+  text: string;
+  echo: boolean;
+}
+
+/** Event payload pushed over the pty output / exit / auth channels. */
+export type TerminalEventVm =
+  | {
+      event: 'output';
+      sessionId: string;
+      base64: string;
+      /** T14: absolute stream cursor through this chunk (bytes ever produced). */
+      endOffset: number;
+    }
+  | { event: 'exited'; sessionId: string; exitCode: number; status: TerminalSessionStatus }
+  /** 修复11前端：多提示认证负载（RFC 4256 keyboard-interactive）。`instructions`
+   *  可为空字符串；`prompts` 按序对应提交的 answers；为 0 时前端立即发空数组。 */
+  | {
+      event: 'authPrompt';
+      sessionId: string;
+      /** 连接名（标题展示），旧负载没有；缺失时回退会话标签。 */
+      name?: string | null;
+      instructions: string;
+      prompts: TerminalAuthPromptVm[];
+      origin?: ConnectionRunLocatorVm | null;
+    }
+  | { event: 'failed'; sessionId: string; code: string; params: Record<string, unknown> };
+
+/**
+ * T14: a terminal-history snapshot with its ABSOLUTE stream cursors.
+ * `base64` spans `base..end` in the session's total output stream. The view
+ * joins its live event stream on `end`: live chunks are appended after the
+ * snapshot with no gap or duplication, and `trimmed` marks output the backend
+ * no longer retains (the snapshot is not contiguous with what the view may
+ * already have seen).
+ */
+export interface TerminalHistorySnapshotVm {
+  base64: string;
+  base: number;
+  end: number;
+  trimmed: boolean;
+}
 
 export interface ScheduledTaskVm {
   id: string;
@@ -3186,6 +3314,20 @@ export interface UserPromptRole {
   content: string;
 }
 
+/** Non-secret, agent-visible spec for a server connection attached to a
+ *  conversation. Matches the backend `ConnectionSpec` (never carries a private
+ *  key path or any credential). */
+export interface ConnectionRefVm {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: ConnectionAuthMethod;
+  env: ConnectionEnvironment;
+  jumpRef?: string | null;
+}
+
 export interface ConversationPromptInput {
   displayText: string;
   quotes: UserPromptQuote[];
@@ -3419,6 +3561,10 @@ export interface ConversationRunVm {
     inheritedTraceSequence: number;
     sourceAuthoringRevision: number;
   } | null;
+  /** Non-secret connections bound to this conversation run. Drives the
+   *  "connection reference" card; the agent's hidden context and connection MCP
+   *  tool scope read the same specs. Never carries a key path or credential. */
+  connections?: ConnectionRefVm[];
 }
 
 export interface ScheduledTaskConfig {
@@ -3667,6 +3813,7 @@ export interface ConversationRunModeVm {
   optionalEntryPreferences?: Record<string, boolean>;
   directConfig?: ConversationDirectConfigVm | null;
   directPreferences?: Record<string, ConversationDirectConfigVm>;
+  readonly directDraftDefault?: ConversationDirectConfigVm | null;
   autoConfig?: ConversationAutoConfigVm | null;
 }
 
@@ -3736,6 +3883,10 @@ export interface ConversationCreateInput {
   role?: UserPromptRole | null;
   workspaceFiles?: PromptWorkspaceFileRef[];
   quotes?: UserPromptQuote[];
+  /** Pre-attached connection (home composer): bound onto the run BEFORE its
+   *  first turn launches, so the agent's first session carries the connection
+   *  in its hidden context from turn 1. */
+  connectionId?: string | null;
   /// 工作流铸造（入口 A）：源会话 task id。后端固定 workflow-forge 角色、
   /// 注入源会话隐藏材料并标记 origin=Forge。
   forgeSourceTaskId?: string;
@@ -3860,9 +4011,31 @@ export interface SkillContentVm {
 
 // -- Feedback --
 export interface FeedbackScreenshotInput { name: string; mime: string; size: number; dataBase64: string; }
-export interface FeedbackInput { description: string; projectId?: string | null; taskId?: string | null; screenshots: FeedbackScreenshotInput[]; includeLogs: boolean; }
+export interface FeedbackInput { description: string; projectId?: string | null; taskId?: string | null; taskUuid?: string | null; screenshots: FeedbackScreenshotInput[]; includeLogs: boolean; }
 export interface FeedbackResult { success: boolean; }
+export interface FeedbackSessionCandidate {
+  projectId: string;
+  taskId: string;
+  taskUuid?: string | null;
+  title: string;
+  workspaceName: string;
+  lastActivityAt?: string | null;
+}
+export interface FeedbackSessionQuery {
+  query?: string;
+  projectId?: string;
+  cursor?: string;
+  limit?: number;
+}
+export interface FeedbackSessionPage {
+  items: FeedbackSessionCandidate[];
+  workspaces: { projectId: string; name: string }[];
+  nextCursor: string | null;
+  indexStatus: 'ready' | 'partial';
+  errors: { code: string; params: Record<string, unknown> }[];
+}
 export interface FeedbackArchivePreview {
+  taskUuid?: string | null;
   uncompressedBytes: number;
   fileCount: number;
   withinLimits: boolean;

@@ -33,7 +33,7 @@ Catalog 与实例必须分域管理：
 - 验证记录：旧配置迁移最小测试已确认修改前失败。清理磁盘后重新编译验证通过：启动配置集成测试 2 项、配置模块单测 53 项、设置加载与持久化测试 2 项、桌面 Agent 保存接口测试 5 项；前端三组共 20 项测试、TypeScript 检查及 `npm run web:build` 生产前端构建通过，内置浏览器验证内置只读与自定义可编辑。构建仅有现有未使用代码、混合导入和包体积警告；本轮未制作安装包或运行 macOS 真机验证。
 - `AgentCatalogEntry` 是构建期模板；`ManagedAgentConfig` 是用户实例
 - 新建时复制模板用户字段；内置 Agent 的命令和参数始终由当前 Catalog 提供，既有实例随客户端升级更新启动配置，其余用户字段不受影响。自定义 Agent 全部配置由用户维护。
-- 构建/发版前拉取 `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`，校验精选十一项齐全后生成 Registry 快照、Catalog JSON 和官方 SVG 图标并打包
+- 构建和发版合并官方 Registry 与本地补充条目，校验 14 个 Agent 后生成 Registry 快照和 Catalog JSON。图标源为 `web/public/agent-icons` 下版本管理的彩色 SVG，在线和离线路径共用资源及发布校验。
 - 提供显式离线脚本，允许基于已提交 Registry 快照重建 Catalog；常规发版刷新失败时必须失败退出，不发布残缺 Catalog
 - 构建期版本覆盖由 `configs/agent-catalog-policy.json` 的 `versionPins` 统一管理，例如 `"claude-acp": "<exact-version>"`；无对应项时使用 Registry 版本。在线刷新与离线生成共用覆盖逻辑，同步覆盖 Catalog 版本和 npx 包参数，不修改原始 snapshot；已有内置实例在新客户端中使用覆盖后的启动配置。仅支持 npx Registry 包的精确版本，未知 ID、非法策略和不支持的分发类型必须失败。在线生成检查固定 npm 版本存在性；离线生成不联网检查。
 - Kimi 的主/兼容 Skills 目录为 `.kimi-code` / `.agents`；Amp 为 `.agents` / `.claude`；Pi 的全局主目录为 `.pi/agent`、项目主目录为 `.pi`、两端兼容目录均为 `.agents`
@@ -41,7 +41,7 @@ Catalog 与实例必须分域管理：
 主 Skills 目录默认由全局与项目作用域共用。编辑 Sheet 在标题右侧提供带 Tooltip 的分裂图标按钮；开启后按钮呈选中态，单输入框拆为“全局主目录 / 项目主目录”，关闭后恢复共用主目录。数据层以可选项目主目录字段表达拆分状态，不维护独立布尔值。目录策略按作用域生成：全局写入全局主目录，项目写入项目主目录；两端读取时都在各自主目录后追加共用兼容目录，兼容目录始终只读。Catalog、设置实例、Tauri 输入/VM、SkillManager、原生命令扫描和同步状态必须消费同一目录策略接口，禁止在 Pi 调用点判断 Agent ID。
 
 自定义 Agent 表单需要用户配置稳定 Agent ID、display name、icon、命令、参数、环境和主/兼容 Skills 目录。界面将原“Agent 类型”准确命名为“Agent ID”，说明其创建后不可修改。编辑器显式维护 Catalog 新建、自定义新建、已有实例编辑三种来源状态，Agent ID 锁定规则不得从当前输入文本推导；自定义输入即使暂时与 `kimi` 等 Catalog ID 相同，也必须允许继续输入后缀。Agent ID 的即时规范化必须识别 IME composition 生命周期，组合期间不改写临时文本，组合结束后再过滤为小写字母、数字和连字符。system prompt 能力由 Gold Band 内部维护，不提供用户开关；自定义 Agent 固定为不支持。icon 可使用系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，并以 data URI 持久化；新建自定义 Agent 与空 icon 默认使用项目 `gold-band` Logo，已有明确保存为 `agent` 的实例不迁移。主 Skills 目录允许为空，表示该 Agent 不参与 Skills 读写与同步。
-agent需要有对应icon标识，参考 `docs\gold-band\资源\icon` 目录；应用打包实际读取 `web\public\agent-icons`，Cursor 图标也必须同步复制到该目录
+Agent 图标按 Catalog `iconKey` 从同一目录打包。Amp、Claude、CodeBuddy Code、Codex、Gemini、Kimi Code、Qoder 和 Qwen Code 取自 Lobe Icons 提交 `5034719d101444e1e5931831bdc1a858c9111f8a` 中 `packages/static-svg/icons` 的彩色 SVG，随包附 `LICENSE-lobe-icons.txt`。Kimi Code 和 Qoder 增加浅色底座，以便在深色主题的小尺寸控件上保留轮廓。Cursor、Goose、OpenCode、Pi 和 ZCode 保留既有标识轮廓并加入彩色底座。DeepSeek Harness 沿用现有官方蓝色标识。
 新增agent时，已经新增过的agent类型，不能重复新增
 agent配置需要做持久化管理；修改 Sheet 的参数和环境变量使用可换行的多行编辑区，编辑时不即时吞掉空行或换行；参数保存时按空格或换行拆分，环境变量保存时按行解析；保存成功后只清空当前 agent 的旧诊断状态，并由后端后台自动诊断该 agent 一次，保存接口不得等待本次或已经运行中的 doctor，持久化完成后前端立即关闭 Sheet 并提示“配置已保存，正在后台诊断”；自动诊断期间卡片显示诊断中并禁用重复修改、删除和诊断，完成后通过桌面事件刷新全局 Agent registry；新增、编辑或删除某个 agent 时，不允许把其他已诊断 agent 一并回退成未诊断
 
@@ -231,3 +231,10 @@ Agent 实例新增两个独立能力配置：
 - 测试：Desktop 覆盖 DeepSeek 直启、Claude 本机 adapter/CLI/npx fallback、WorkBuddy 已准备缓存三种 requirements；前端 DOM 覆盖 DeepSeek 新增提示、Claude 编辑时表单变化后的重新检查提示和“立即检查”抑制；七语言 catalog contract 与 TypeScript 检查纳入回归。
 
 过度设计复核：复用现有 Catalog 字段、Sheet、Doctor 和诊断快照，不新增 API、轮询、缓存或状态机。性能只增加一次 Catalog 映射和固定文本渲染，不启动新进程。
+
+## 2026-12-03 修复官方 Agent 版本导致 Windows 客户端退出
+
+- Windows WB 安装包内置的 Cursor 版本 `2026.12.02` 通过生成阶段，随后被运行时的 SemVer 校验拒绝，进程在创建窗口前退出。
+- 构建和客户端统一校验 Catalog 版本，保留官方 Registry 的原始版本格式。`validatedVersion` 与 `versionPins` 继续校验精确版本。
+- 原实现中 Rust 回归复现版本校验错误，生成器回归复现非法版本未被拒绝。修复后 Catalog 生成测试 52 项通过，Rust Catalog、配置和引导相关测试 143 项通过。使用实际 Registry 快照生成 14 条模板，从新 NSIS 包提取 EXE 并用临时用户目录启动，确认 Windows 主窗口显示首次引导。
+- 过度设计与性能复核。复用现有生成器、解析器与 SemVer 库。构建处理固定 14 项，客户端继续一次性解析内置数据，启动过程没有额外 I/O 或进程。

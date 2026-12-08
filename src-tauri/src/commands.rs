@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use gold_band::acp::client;
 use gold_band::acp::commands::{AcpCommandCatalog, parse_available_commands};
 use gold_band::acp::elicitation::ElicitationAction;
@@ -29,10 +31,14 @@ use gold_band::app::runtime_resume::{
 };
 use gold_band::app::{
     AcpPromptLifecycleEvent, AcpTurnBatchProgress, AcpTurnOutcome, App, AutoTemplate,
-    AutoTemplateStore, CreateTaskInput, DirectTurnLifecycleEvent, DirectTurnLifecycleTransition,
-    ImportProfileFilesInput, ImportProfilesInput, ImportProfilesResult,
+    AutoTemplateStore, BoundedTerminalHistory, ConnectionMcpEndpoint, CreateTaskInput,
+    DirectTurnLifecycleEvent, DirectTurnLifecycleTransition, ImportProfileFilesInput,
+    ImportProfilesInput, ImportProfilesResult, MAX_TERMINAL_HISTORY_BYTES,
     MetricsInterventionSourceEvent, ProfileCommandError, ProfileEntry, ProfileInput, ProfileList,
-    RuntimeInterventionKind, RuntimeLifecycleEvent, WorkflowTemplateStore,
+    RecentConnectionSummary, RuntimeInterventionKind, RuntimeLifecycleEvent, ServerConnection,
+    ServerConnectionCommandError, ServerConnectionInput, ServerConnectionSummary,
+    SshSessionCommandError, TerminalEvent, TerminalEventSink, TerminalSessionCommandError,
+    TerminalSessionManager, TerminalSessionView, WorkflowTemplateStore,
 };
 use gold_band::domain::{
     NodeOutcome, PauseReason, RunOutcome, RunStatus, SessionMode, TurnControlMode,
@@ -50,7 +56,7 @@ use std::{
     fs,
     future::Future,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -88,7 +94,7 @@ use crate::conversation_attention::{
 };
 use crate::conversation_workspace::{
     RuntimeWorkspaceAccessError, app_for_workspace, conversation_workspace_entry_for_project,
-    validate_runtime_workspace_access,
+    validate_runtime_workspace_access, workspace_entry_for_project,
 };
 use crate::i18n::Translator;
 use crate::im_runtime::InterventionResolution;
@@ -101,7 +107,8 @@ use crate::multica::{
     multica_base_url_for_settings, multica_settings,
 };
 use crate::state::{
-    DesktopState, NotificationAttentionInput, RecoveredConversationRun, UpdateBadgeSeenTarget,
+    DesktopState, NotificationAttentionInput, RecoveredConversationRun, TerminalHistoryStore,
+    TerminalSessionState, UpdateBadgeSeenTarget,
 };
 use crate::updater::{
     UpdateStatusVm, UpdaterError, UpdaterSettingsVm, check_update, install_pending_update,
@@ -137,6 +144,10 @@ use crate::wallpaper::{
 use tokio_util::sync::CancellationToken;
 
 const ACP_SESSION_EVENT: &str = "gold-band://acp-session-updated";
+const TERMINAL_OUTPUT_EVENT: &str = "gold-band://terminal-output";
+const TERMINAL_EXITED_EVENT: &str = "gold-band://terminal-exited";
+const TERMINAL_AUTH_PROMPT_EVENT: &str = "gold-band://terminal-auth-prompt";
+const TERMINAL_FAILED_EVENT: &str = "gold-band://terminal-failed";
 const AGENT_REGISTRY_UPDATED_EVENT: &str = "gold-band://agent-registry-updated";
 const AGENT_COMMANDS_UPDATED_EVENT: &str = "gold-band://agent-commands-updated";
 const CONVERSATION_RUN_STATE_EVENT: &str = "gold-band://conversation-run-state-updated";
@@ -3541,6 +3552,521 @@ pub fn delete_profile(
             }
         }
     }
+}
+
+#[tauri::command]
+pub fn list_server_connections(
+    state: State<'_, DesktopState>,
+) -> CommandResult<Vec<ServerConnectionSummary>> {
+    ensure_remote_connections_enabled()?;
+    let app = state.app().map_err(command_error)?;
+    app.server_connections().map_err(command_error)
+}
+
+#[tauri::command]
+pub fn get_server_connection(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> CommandResult<ServerConnection> {
+    ensure_remote_connections_enabled()?;
+    let app = state.app().map_err(command_error)?;
+    app.get_server_connection(&id).map_err(command_error)
+}
+
+#[tauri::command]
+pub fn create_server_connection(
+    state: State<'_, DesktopState>,
+    input: ServerConnectionInput,
+) -> CommandResult<ServerConnection> {
+    ensure_remote_connections_enabled()?;
+    let app = state.app().map_err(command_error)?;
+    app.create_server_connection(input).map_err(command_error)
+}
+
+#[tauri::command]
+pub fn update_server_connection(
+    state: State<'_, DesktopState>,
+    id: String,
+    input: ServerConnectionInput,
+) -> CommandResult<ServerConnection> {
+    ensure_remote_connections_enabled()?;
+    let app = state.app().map_err(command_error)?;
+    app.update_server_connection(&id, input)
+        .map_err(command_error)
+}
+
+#[tauri::command]
+pub fn delete_server_connection(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> CommandResult<Vec<ServerConnectionSummary>> {
+    ensure_remote_connections_enabled()?;
+    let app = state.app().map_err(command_error)?;
+    app.delete_server_connection(&id).map_err(command_error)?;
+    app.server_connections().map_err(command_error)
+}
+
+#[tauri::command]
+pub fn list_recent_connections(
+    state: State<'_, DesktopState>,
+) -> CommandResult<Vec<RecentConnectionSummary>> {
+    ensure_remote_connections_enabled()?;
+    let app = state.app().map_err(command_error)?;
+    app.recent_connections().map_err(command_error)
+}
+
+/// Builds the Tauri-managed terminal session state, wiring the manager's event
+/// sink to `app.emit` so pty output, auth prompts, failures and session exits
+/// reach the frontend. `known_hosts_path` is the module's own host-key trust
+/// file (never the user's real `~/.ssh/known_hosts`).
+pub fn terminal_session_state_for(
+    handle: &AppHandle,
+    known_hosts_path: std::path::PathBuf,
+) -> TerminalSessionState {
+    let event_handle = handle.clone();
+
+    // Backend-held per-session output buffer, shared by all windows (the main
+    // window and any detached pop-out). The sink accumulates decoded bytes so a
+    // session's history survives window detach / reattach.
+    let history = Arc::new(Mutex::new(std::collections::HashMap::<
+        String,
+        BoundedTerminalHistory,
+    >::new()));
+    handle.manage(TerminalHistoryStore(Arc::clone(&history)));
+
+    let history_for_sink = Arc::clone(&history);
+    // 08: a session that exited/failed keeps its buffered history (the agent's
+    // `read_output` must still see the final output after the session ends).
+    // Ended sessions are registered in this parallel map with a monotonic
+    // sequence and evicted oldest-first once the registry exceeds
+    // `MAX_ENDED_TERMINAL_HISTORIES`, which bounds the retained history
+    // without deleting a live session's buffer.
+    let ended_for_sink: Arc<Mutex<std::collections::HashMap<String, u64>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let ended_seq_for_sink = std::sync::atomic::AtomicU64::new(0);
+    let sink: TerminalEventSink = Arc::new(move |event| {
+        match &event {
+            TerminalEvent::Output {
+                session_id, base64, ..
+            } => {
+                if let Ok(bytes) = STANDARD.decode(base64) {
+                    append_terminal_history(&history_for_sink, session_id, &bytes);
+                }
+            }
+            // 08: keep the buffered history for ended sessions so a consumer
+            // (agent `read_output`) still sees the final output; the parallel
+            // registry bounds retention.
+            TerminalEvent::Exited { session_id, .. } | TerminalEvent::Failed { session_id, .. } => {
+                mark_terminal_history_ended(
+                    &history_for_sink,
+                    &ended_for_sink,
+                    &ended_seq_for_sink,
+                    session_id,
+                );
+            }
+            TerminalEvent::AuthPrompt { .. } => {}
+        }
+        let event_name = match &event {
+            TerminalEvent::Output { .. } => TERMINAL_OUTPUT_EVENT,
+            TerminalEvent::Exited { .. } => TERMINAL_EXITED_EVENT,
+            TerminalEvent::AuthPrompt { .. } => TERMINAL_AUTH_PROMPT_EVENT,
+            TerminalEvent::Failed { .. } => TERMINAL_FAILED_EVENT,
+        };
+        let _ = event_handle.emit(event_name, event);
+    });
+    TerminalSessionState(Arc::new(TerminalSessionManager::new(
+        sink,
+        known_hosts_path,
+    )))
+}
+
+/// Starts the connection MCP tools server (连接→对话 阶段4): binds a localhost
+/// TCP listener on an OS-assigned port and spawns the accept loop on a
+/// dedicated thread, sharing the same `TerminalSessionManager` and history
+/// buffer as the user-facing terminal UI (opened sessions are reviewable /
+/// take-over-able, per the design). The caller installs the returned endpoint
+/// in DesktopState so both the listener and invocations use the same grants.
+///
+/// The listener never accepts a connection from outside 127.0.0.1 (bound to
+/// loopback only), so this does not expose the connection tools beyond the
+/// local machine.
+pub fn spawn_connection_mcp_endpoint(
+    app_handle: &AppHandle,
+    app: gold_band::app::App,
+    terminal_state: &TerminalSessionState,
+    history_state: &TerminalHistoryStore,
+) -> std::io::Result<ConnectionMcpEndpoint> {
+    let handle_for_resolver = app_handle.clone();
+    let workspace_paths_resolver = std::sync::Arc::new(
+        move |project_id: &str| -> anyhow::Result<gold_band::storage::GoldBandPaths> {
+            let state = handle_for_resolver.state::<DesktopState>();
+            let global_app = state
+                .app()
+                .map_err(|e| anyhow::anyhow!("desktop app unavailable: {e:#}"))?;
+            let app_state = global_app
+                .load_state()
+                .map_err(|e| anyhow::anyhow!("workspace state unavailable: {e:#}"))?;
+            let (workspace_path, _) = workspace_entry_for_project(&app_state, project_id)
+                .ok_or_else(|| anyhow::anyhow!("workspace not found for project `{project_id}`"))?;
+            Ok(gold_band::storage::GoldBandPaths::new(Utf8PathBuf::from(
+                workspace_path,
+            )))
+        },
+    );
+    spawn_connection_mcp_endpoint_with_resolver(
+        app,
+        terminal_state,
+        history_state,
+        workspace_paths_resolver,
+    )
+}
+
+/// Core spawn with an explicit workspace-paths resolver (tests pass a direct
+/// one; the desktop wrapper resolves through the `DesktopState`).
+pub fn spawn_connection_mcp_endpoint_with_resolver(
+    app: gold_band::app::App,
+    terminal_state: &TerminalSessionState,
+    history_state: &TerminalHistoryStore,
+    workspace_paths_resolver: std::sync::Arc<
+        dyn Fn(&str) -> anyhow::Result<gold_band::storage::GoldBandPaths> + Send + Sync,
+    >,
+) -> std::io::Result<ConnectionMcpEndpoint> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let endpoint = ConnectionMcpEndpoint::new(port);
+    let factory = std::sync::Arc::new(gold_band::app::ConnectionMcpRuntimeFactory::new(
+        endpoint.clone(),
+        app,
+        Arc::clone(&terminal_state.0),
+        Arc::clone(&history_state.0),
+        workspace_paths_resolver,
+    ));
+    // No shutdown hook yet: the endpoint lives for the process lifetime, same
+    // as the terminal session manager it shares state with. If a clean
+    // shutdown becomes necessary (tests, hot-reload), thread this through a
+    // `DesktopLifecycleCoordinator`-owned `AtomicBool` the way other
+    // background loops do.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::spawn(move || gold_band::app::serve(listener, factory, stop));
+    // Success is logged (the failure warns are on the caller): the endpoint
+    // being up is the precondition for `mcp_servers` injection, and diagnosing
+    // "agent had no connection tools" needs this line in the runtime log.
+    tracing::info!(
+        port,
+        "connection MCP endpoint listening on 127.0.0.1 (connection tools available to agents)"
+    );
+    Ok(endpoint)
+}
+
+/// Bounds the per-session history buffer so a long-lived shell can't grow it
+/// without bound (see `gold_band::app::MAX_TERMINAL_HISTORY_BYTES`).
+
+/// T13/T14 history buffering lives in the gold-band crate
+/// (`gold_band::app::BoundedTerminalHistory`): the same bounded buffer +
+/// absolute cursor backs the desktop `get_terminal_history` snapshot and the
+/// MCP `read_output` tool cursor, so both consumers join on one source of
+/// truth.
+
+fn append_terminal_history(
+    store: &Mutex<std::collections::HashMap<String, gold_band::app::BoundedTerminalHistory>>,
+    session_id: &str,
+    bytes: &[u8],
+) {
+    if let Ok(mut map) = store.lock() {
+        map.entry(session_id.to_string()).or_default().append(bytes);
+    }
+}
+
+/// 08: how many ended sessions may keep their buffered history at once. Each
+/// buffer is already bounded to `MAX_TERMINAL_HISTORY_BYTES` (512 KiB), so
+/// this caps the worst-case retention at 32 × 512 KiB.
+const MAX_ENDED_TERMINAL_HISTORIES: usize = 32;
+
+/// 08: keeps a session's buffered history alive after `Exited`/`Failed` — the
+/// agent's `read_output` must still see the final output after the session
+/// ends (T03 dead-session reads). Instead of dropping the buffer, the session
+/// is registered in a parallel ended-map with a monotonic sequence; once the
+/// registry exceeds `MAX_ENDED_TERMINAL_HISTORIES`, the oldest ended sessions
+/// are evicted from both maps. A live session never carries an ended marker,
+/// so eviction only ever touches dead sessions. Re-registration for a session
+/// that already ended (e.g. `Failed` followed by `Exited`) is idempotent and
+/// keeps its original sequence.
+fn mark_terminal_history_ended(
+    store: &Mutex<std::collections::HashMap<String, gold_band::app::BoundedTerminalHistory>>,
+    ended: &Mutex<std::collections::HashMap<String, u64>>,
+    ended_seq: &std::sync::atomic::AtomicU64,
+    session_id: &str,
+) {
+    // Fixed lock order (store, then ended) with the only call sites being the
+    // event sink and tests — no lock-order inversion is possible.
+    let Ok(mut history) = store.lock() else {
+        return;
+    };
+    let Ok(mut ended) = ended.lock() else {
+        return;
+    };
+    if !ended.contains_key(session_id) {
+        let seq = ended_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ended.insert(session_id.to_string(), seq);
+    }
+    while ended.len() > MAX_ENDED_TERMINAL_HISTORIES {
+        let Some(oldest_id) = ended
+            .iter()
+            .min_by_key(|(_, seq)| *seq)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        ended.remove(&oldest_id);
+        history.remove(&oldest_id);
+    }
+}
+
+/// T13/T14 snapshot for a terminal history read: the retained bytes plus the
+/// absolute stream cursors they span (`base`..`end`). The frontend joins its
+/// live event stream on `end`; anything already covered by `base..end` is a
+/// duplicate and anything before `base` was trimmed (the view notes that
+/// instead of silently mis-replaying).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalHistorySnapshot {
+    pub base64: String,
+    pub base: u64,
+    pub end: u64,
+    /// True when the consumer's requested `from` cursor predates the retained
+    /// window (bytes were trimmed); the caller must not treat the replay as
+    /// contiguous with what it already saw.
+    pub trimmed: bool,
+}
+
+#[tauri::command]
+pub fn get_terminal_history(
+    state: State<'_, TerminalHistoryStore>,
+    session_id: String,
+    from: Option<u64>,
+) -> CommandResult<TerminalHistorySnapshot> {
+    let (base64, base, end, trimmed) = {
+        let store = state
+            .0
+            .lock()
+            .map_err(|_| CommandErrorVm::new("app.state-lock-poisoned", serde_json::json!({})))?;
+        match store.get(&session_id) {
+            Some(history) => {
+                // No explicit cursor (fresh mount): replay the whole retained
+                // window. An explicit cursor below `base` is a trimmed read —
+                // still replay what we have but flag it so the caller knows
+                // there is a gap. A cursor above `end` means the consumer is
+                // ahead (its live stream is ahead of the snapshot): empty.
+                let from = from.unwrap_or(0);
+                // Omitted cursor = fresh consumer from stream position 0;
+                // anything before the retained base is a gap.
+                let trimmed = from < history.base;
+                match history.slice_from(from) {
+                    Some(bytes) => {
+                        let base = history.base.max(from);
+                        let rel_start = if from > history.base {
+                            (from - history.base) as usize
+                        } else {
+                            0
+                        };
+                        let bytes = &history.buffer[rel_start.min(history.buffer.len())..];
+                        (STANDARD.encode(bytes), base, history.end(), trimmed)
+                    }
+                    None => (String::new(), from, history.end(), false),
+                }
+            }
+            None => (String::new(), 0, 0, false),
+        }
+    };
+    Ok(TerminalHistorySnapshot {
+        base64,
+        base,
+        end,
+        trimmed,
+    })
+}
+
+/// R3-1: removed with the outer `TerminalSessionState` lock. The manager's
+/// inner locks handle poisoning gracefully at their own call sites (best-effort
+/// reads default to empty, mutation paths surface a structured
+/// `session state poisoned` error), and `TerminalSessionState` itself no longer
+/// has a lock to poison.
+
+/// Remote server-connections + remote SSH are an intranet-only capability. The
+/// local terminal is available in every channel; these commands are used only by
+/// the remote-connection surface, which the external/public channel disables.
+/// Guard them at the command layer (defense in depth) so a disabled channel
+/// cannot operate remote connections even if a stale client calls them.
+pub(crate) fn ensure_remote_connections_enabled() -> CommandResult<()> {
+    if crate::channel::current_channel_config().remote_connections_enabled {
+        Ok(())
+    } else {
+        Err(CommandErrorVm::new(
+            "connection.channel-not-supported",
+            serde_json::json!({ "channel": crate::channel::current_channel_config().channel }),
+        ))
+    }
+}
+
+/// Channel gate for the connection MCP endpoint itself (T05): the tools server
+/// must not exist at all in the public channel — if it never listens, workers
+/// never get it injected (the injection checks the recorded port), so chats and
+/// dynamic tasks keep a stable session fingerprint without remote tools. The
+/// per-command `ensure_remote_connections_enabled` guards stay for defense in
+/// depth.
+pub(crate) fn connection_mcp_enabled_for_channel() -> bool {
+    // Tests run in the default (public) channel build where the compile-time
+    // flag is absent; the gate itself is exercised in the dedicated channel
+    // tests, and forcing it open here keeps the endpoint/port plumbing
+    // reachable for the desktop regression tests.
+    if cfg!(test) {
+        return true;
+    }
+    crate::channel::current_channel_config().remote_connections_enabled
+}
+
+#[tauri::command]
+pub async fn list_terminal_sessions(
+    state: State<'_, TerminalSessionState>,
+) -> CommandResult<Vec<TerminalSessionView>> {
+    let manager = Arc::clone(&state.0);
+    spawn_blocking_command(move || {
+        // R3-1: no outer manager lock — the manager is interior-mutable and
+        // every method takes `&self`, so concurrent commands never serialize
+        // behind each other. The slow paths (ConPTY teardown in `close`) run
+        // lock-free by construction.
+        Ok(manager.list())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_local_terminal(
+    state: State<'_, TerminalSessionState>,
+    cwd: Option<String>,
+) -> CommandResult<TerminalSessionView> {
+    let manager = Arc::clone(&state.0);
+    spawn_blocking_command(move || {
+        // R3-1: no outer manager lock — the manager is interior-mutable
+        // (`&self` methods), so opens run concurrently with other commands.
+        manager.open_local(cwd).map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn write_terminal_input(
+    state: State<'_, TerminalSessionState>,
+    session_id: String,
+    base64: String,
+) -> CommandResult<()> {
+    let manager = Arc::clone(&state.0);
+    spawn_blocking_command(move || {
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager.write(&session_id, &base64).map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resize_terminal(
+    state: State<'_, TerminalSessionState>,
+    session_id: String,
+    rows: u16,
+    cols: u16,
+) -> CommandResult<()> {
+    let manager = Arc::clone(&state.0);
+    spawn_blocking_command(move || {
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager
+            .resize(&session_id, rows, cols)
+            .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn close_terminal_session(
+    state: State<'_, TerminalSessionState>,
+    session_id: String,
+) -> CommandResult<()> {
+    let manager = Arc::clone(&state.0);
+    spawn_blocking_command(move || {
+        // R3-1 (review round 3): the previous "drop the guard BEFORE `close`
+        // runs" comment was wrong — Rust evaluates the block (including
+        // `close`, whose ConPTY teardown can freeze for seconds on Windows)
+        // while the guard was still alive; only `map_err` ran after the drop.
+        // The real fix is structural: `TerminalSessionState` now holds a bare
+        // `Arc<TerminalSessionManager>` (interior-mutable, `&self` methods),
+        // so there is no outer lock to hold across the teardown at all.
+        manager.close(&session_id).map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_remote_terminal(
+    state: State<'_, DesktopState>,
+    terminal_state: State<'_, TerminalSessionState>,
+    connection_id: String,
+) -> CommandResult<TerminalSessionView> {
+    ensure_remote_connections_enabled()?;
+    // Resolve the connection + its credential (from the OS keyring) into a
+    // request, then open non-blocking. Credentials never cross IPC as plaintext.
+    //
+    // F5（评审 round 1）：最近连接元组现在全部取自**同一次** `get_server_connection`
+    // 读盘快照。此前 host/username 取自 `request`（resolve 内部另一次读盘）、env
+    // 取自 `connection`——两次读盘之间连接被修改时四元组会跨版本（TOCTOU）。用
+    // 用户看到并确认的连接快照记录，语义上也更准确。
+    let (request, recent) = {
+        let app = state.app().map_err(command_error)?;
+        let connection = app
+            .get_server_connection(&connection_id)
+            .map_err(command_error)?;
+        let request = app
+            .resolve_ssh_request(&connection_id)
+            .map_err(command_error)?;
+        let recent = (
+            connection.id.clone(),
+            connection.host.clone(),
+            connection.username.clone(),
+            connection.env,
+        );
+        (request, recent)
+    };
+    let manager = Arc::clone(&terminal_state.0);
+    let view = spawn_blocking_command(move || {
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager.open_remote(request).map_err(command_error)
+    })
+    .await?;
+    // F5：`open_remote` 是非阻塞的——返回时状态通常仍是 Connecting，连接失败
+    // （auth 超时 / 主机不可达）也会走到这里，所以记录的是「会话已受理」而非
+    // 「已建立」。这与 MCP 路径（settle 后仅 Connected/AwaitingAuth 才记录）语义
+    // 不同，是手动入口的既有行为（review item 15：记录尝试而非成功）。
+    // Best-effort only — a history write failure must not fail an
+    // already-accepted session.
+    {
+        let app = state.app().map_err(command_error)?;
+        let _ = app.record_recent_connection(Some(&recent.0), &recent.1, &recent.2, recent.3);
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn provide_terminal_auth(
+    state: State<'_, TerminalSessionState>,
+    session_id: String,
+    answers: Vec<String>,
+) -> CommandResult<()> {
+    let manager = Arc::clone(&state.0);
+    spawn_blocking_command(move || {
+        // R3-1: no outer manager lock (see `list_terminal_sessions`).
+        manager
+            .provide_auth(&session_id, answers)
+            .map_err(command_error)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -9013,6 +9539,7 @@ async fn execute_admitted_acp_prompt_with_configured_app(
             quotes,
             role,
             workspace_files,
+            ..
         } = input;
         let prompt = conversation_agent_prompt_text(
             &ConversationPromptInput {
@@ -9020,6 +9547,7 @@ async fn execute_admitted_acp_prompt_with_configured_app(
                 quotes: quotes.clone(),
                 role: role.clone(),
                 workspace_files: workspace_files.clone(),
+                context_connections: Vec::new(),
             },
             app.config.desktop_language,
         );
@@ -10954,6 +11482,15 @@ pub fn command_error(error: anyhow::Error) -> CommandErrorVm {
         return CommandErrorVm::new(error.code(), error.params());
     }
     if let Some(error) = error.downcast_ref::<gold_band::app::WorkflowTemplateCommandError>() {
+        return CommandErrorVm::new(error.code(), error.params());
+    }
+    if let Some(error) = error.downcast_ref::<ServerConnectionCommandError>() {
+        return CommandErrorVm::new(error.code(), error.params());
+    }
+    if let Some(error) = error.downcast_ref::<TerminalSessionCommandError>() {
+        return CommandErrorVm::new(error.code(), error.params());
+    }
+    if let Some(error) = error.downcast_ref::<SshSessionCommandError>() {
         return CommandErrorVm::new(error.code(), error.params());
     }
     // Forge 的结构化错误（`forge/…` 码与字段明细）：预览里的直接修改被拒绝时原样交给前端本地化。
@@ -13179,7 +13716,7 @@ mod tests {
     use super::*;
     use crate::view_models_conversation::conversation_task_activity_from_prompt;
     use camino::Utf8PathBuf;
-    use gold_band::app::{WorkflowTemplate, WorkflowTemplateStore};
+    use gold_band::app::{BoundedTerminalHistory, WorkflowTemplate, WorkflowTemplateStore};
     use gold_band::config::{ConversationWorkspaceEntry, ResolvedColorScheme, RuntimeConfig};
     use gold_band::dsl::{NodeDsl, WorkerNode, WorkflowDsl};
     use gold_band::runtime::RoundState;
@@ -13328,6 +13865,7 @@ mod tests {
         )
         .unwrap();
         let run = RunState {
+            connection_specs: Vec::new(),
             version: gold_band::domain::VERSION.into(),
             id: locator.run_id.clone(),
             task_id: locator.task_id.clone(),
@@ -13412,6 +13950,7 @@ mod tests {
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         });
         let offer = app.inspect_runtime_resume(locator.clone()).unwrap().offer;
         // Missing worker_ref fails restore after admission, without launching a provider.
@@ -13508,6 +14047,7 @@ mod tests {
             adapter_display_name: "Test".to_string(),
             cwd: attempt_dir.to_string(),
             input: gold_band::provider::ConversationPromptInput {
+                context_connections: Vec::new(),
                 display_text: "test".to_string(),
                 quotes: Vec::new(),
                 role: None,
@@ -14118,6 +14658,7 @@ mod tests {
         text: &str,
     ) -> ConversationPromptInput {
         ConversationPromptInput {
+            context_connections: Vec::new(),
             display_text: "继续".to_string(),
             quotes: vec![gold_band::provider::UserPromptQuote {
                 id: "quote-1".to_string(),
@@ -14133,6 +14674,7 @@ mod tests {
     fn prompt_quote_validation_returns_structured_errors_without_loading_sources() {
         use gold_band::provider::{
             DiffQuoteOrigin, DiffQuoteScope, MAX_USER_PROMPT_DIFF_QUOTE_BYTES,
+            MAX_USER_PROMPT_QUOTE_CHARS, MAX_USER_PROMPT_QUOTE_ID_BYTES, MAX_USER_PROMPT_QUOTES,
             UserPromptQuoteSource,
         };
         let agent = UserPromptQuoteSource::AgentMessage {
@@ -14168,6 +14710,51 @@ mod tests {
         assert_eq!(
             error.params["maxBytes"],
             serde_json::json!(MAX_USER_PROMPT_DIFF_QUOTE_BYTES)
+        );
+
+        let over_limit =
+            prompt_with_quote(agent.clone(), &"字".repeat(MAX_USER_PROMPT_QUOTE_CHARS + 1));
+        assert_eq!(
+            validate_conversation_prompt_input(&over_limit, None)
+                .unwrap_err()
+                .code,
+            "conversation.prompt-quote-limit-exceeded"
+        );
+        let mut too_many = valid.clone();
+        too_many.quotes = (0..=MAX_USER_PROMPT_QUOTES)
+            .map(|index| gold_band::provider::UserPromptQuote {
+                id: format!("quote-{index}"),
+                text: "x".to_string(),
+                source: gold_band::provider::UserPromptQuoteSource::AgentMessage {
+                    message_key: format!("source-{index}"),
+                },
+            })
+            .collect();
+        assert_eq!(
+            validate_conversation_prompt_input(&too_many, None)
+                .unwrap_err()
+                .code,
+            "conversation.prompt-quote-count-exceeded"
+        );
+
+        let too_long_id = ConversationPromptInput {
+            context_connections: Vec::new(),
+            display_text: "继续".to_string(),
+            quotes: vec![gold_band::provider::UserPromptQuote {
+                id: "x".repeat(MAX_USER_PROMPT_QUOTE_ID_BYTES + 1),
+                text: "用户提供的任意引用内容".to_string(),
+                source: gold_band::provider::UserPromptQuoteSource::AgentMessage {
+                    message_key: "arbitrary-source".to_string(),
+                },
+            }],
+            role: None,
+            workspace_files: Vec::new(),
+        };
+        assert_eq!(
+            validate_conversation_prompt_input(&too_long_id, None)
+                .unwrap_err()
+                .code,
+            "conversation.prompt-quote-metadata-too-long"
         );
 
         let file = UserPromptQuoteSource::File {
@@ -14263,6 +14850,7 @@ mod tests {
         std::fs::write(&attachment, "attachment content").unwrap();
         let attachment = attachment.to_string_lossy().to_string();
         let mut input = ConversationPromptInput {
+            context_connections: Vec::new(),
             display_text: String::new(),
             quotes: Vec::new(),
             role: None,
@@ -14455,6 +15043,7 @@ mod tests {
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         };
         let workspaces = vec![
             ConversationWorkspaceEntry {
@@ -15592,6 +16181,7 @@ mod tests {
             adapter_display_name: "Test".to_string(),
             cwd: attempt_dir.to_string(),
             input: gold_band::provider::ConversationPromptInput {
+                context_connections: Vec::new(),
                 display_text: "next".to_string(),
                 quotes: Vec::new(),
                 role: None,
@@ -17347,6 +17937,7 @@ mod tests {
         )
         .unwrap();
         let run = RunState {
+            connection_specs: Vec::new(),
             version: gold_band::domain::VERSION.to_string(),
             id: locator.run_id.clone(),
             task_id: locator.task_id.clone(),
@@ -17470,6 +18061,7 @@ mod tests {
             last_executed_node: None,
             worktree: None,
             execution: Default::default(),
+            connection_specs: Vec::new(),
         };
         write_json(&app.paths.run_file(task_id, run_id), &run).unwrap();
         for (attempt_id, outcome) in [
@@ -17570,6 +18162,7 @@ mod tests {
             None,
         );
         let run = RunState {
+            connection_specs: Vec::new(),
             version: gold_band::domain::VERSION.to_string(),
             id: "run-001".to_string(),
             task_id: "task-001".to_string(),
@@ -17975,6 +18568,7 @@ mod tests {
         write_json(
             &app.paths.run_file(&locator.task_id, &locator.run_id),
             &RunState {
+                connection_specs: Vec::new(),
                 version: gold_band::domain::VERSION.to_string(),
                 id: locator.run_id.clone(),
                 task_id: locator.task_id.clone(),
@@ -18096,6 +18690,7 @@ mod tests {
             expires_at_ms: snapshot.expires_at_ms,
         };
         let state = DesktopState::new(crate::state::DesktopContext {
+            connection_mcp_endpoint: None,
             repo_root,
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
@@ -18463,6 +19058,7 @@ mod tests {
         write_json(
             &app.paths.run_file(task_id, run_id),
             &RunState {
+                connection_specs: Vec::new(),
                 version: gold_band::domain::VERSION.to_string(),
                 id: run_id.to_string(),
                 task_id: task_id.to_string(),
@@ -18628,6 +19224,7 @@ mod tests {
         write_json(
             &app.paths.run_file(task_id, run_id),
             &RunState {
+                connection_specs: Vec::new(),
                 version: gold_band::domain::VERSION.to_string(),
                 id: run_id.to_string(),
                 task_id: task_id.to_string(),
@@ -18822,6 +19419,246 @@ mod tests {
         assert_eq!(*unit_kind, gold_band::app::observability::UnitKind::Worker);
         drop(facts);
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn terminal_history_accumulates_and_round_trips_base64() {
+        // The backend buffer is what makes a session's history survive a detach
+        // to a pop-out window and back (JS module state is per-webview, not
+        // shared). Verify append → read as base64.
+        let store: Mutex<std::collections::HashMap<String, BoundedTerminalHistory>> =
+            Mutex::new(std::collections::HashMap::new());
+
+        append_terminal_history(&store, "sess-a", b"hello ");
+        append_terminal_history(&store, "sess-a", b"world\n");
+
+        let decoded = {
+            let map = store.lock().unwrap();
+            map["sess-a"].buffer.clone()
+        };
+        assert_eq!(decoded, b"hello world\n");
+
+        // get_terminal_history-style read returns the base64 of the buffer.
+        let reencoded = STANDARD.encode(&map_get_for_test(&store, "sess-a"));
+        assert_eq!(STANDARD.decode(&reencoded).unwrap(), b"hello world\n");
+    }
+
+    #[test]
+    fn terminal_history_survives_exit_and_stays_bounded() {
+        // 08: after `Exited` the session's buffered history must survive — the
+        // agent's `read_output` reads the final output through it — and the
+        // retention must stay bounded: oldest ended sessions are evicted once
+        // more than `MAX_ENDED_TERMINAL_HISTORIES` accumulate.
+        let store: Mutex<std::collections::HashMap<String, BoundedTerminalHistory>> =
+            Mutex::new(std::collections::HashMap::new());
+        let ended: Mutex<std::collections::HashMap<String, u64>> =
+            Mutex::new(std::collections::HashMap::new());
+        let ended_seq = std::sync::atomic::AtomicU64::new(0);
+
+        append_terminal_history(&store, "sess-a", b"final output");
+        mark_terminal_history_ended(&store, &ended, &ended_seq, "sess-a");
+
+        // The history survives the exit marker.
+        assert_eq!(map_get_for_test(&store, "sess-a"), b"final output");
+        assert!(ended.lock().unwrap().contains_key("sess-a"));
+
+        // Re-registration (Failed then Exited) is idempotent and keeps the
+        // original sequence.
+        mark_terminal_history_ended(&store, &ended, &ended_seq, "sess-a");
+        assert_eq!(ended.lock().unwrap().len(), 1);
+
+        // Fill the registry up to (not past) the cap so "sess-a" — the oldest
+        // ended session so far — still fits alongside the fill entries. One
+        // more ended session then exceeds the cap and evicts it.
+        for i in 0..MAX_ENDED_TERMINAL_HISTORIES - 1 {
+            mark_terminal_history_ended(&store, &ended, &ended_seq, &format!("sess-fill-{i}"));
+        }
+        assert_eq!(ended.lock().unwrap().len(), MAX_ENDED_TERMINAL_HISTORIES);
+        assert_eq!(map_get_for_test(&store, "sess-a"), b"final output");
+
+        // One more ended session pushes the oldest out.
+        mark_terminal_history_ended(&store, &ended, &ended_seq, "sess-late");
+        assert!(ended.lock().unwrap().contains_key("sess-late"));
+        assert!(
+            !ended.lock().unwrap().contains_key("sess-a"),
+            "the oldest ended session is evicted from the registry"
+        );
+        assert!(
+            map_get_for_test(&store, "sess-a").is_empty(),
+            "the evicted session's buffered history is dropped too"
+        );
+        // The cap holds after eviction.
+        assert_eq!(ended.lock().unwrap().len(), MAX_ENDED_TERMINAL_HISTORIES);
+    }
+
+    #[test]
+    fn terminal_history_is_bounded_to_max_bytes() {
+        let store: Mutex<std::collections::HashMap<String, BoundedTerminalHistory>> =
+            Mutex::new(std::collections::HashMap::new());
+        let big = vec![b'x'; MAX_TERMINAL_HISTORY_BYTES + 1000];
+        append_terminal_history(&store, "sess-b", &big);
+        let len = {
+            let map = store.lock().unwrap();
+            map["sess-b"].buffer.len()
+        };
+        assert!(len <= MAX_TERMINAL_HISTORY_BYTES);
+    }
+
+    fn map_get_for_test(
+        store: &Mutex<std::collections::HashMap<String, BoundedTerminalHistory>>,
+        session_id: &str,
+    ) -> Vec<u8> {
+        store
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|history| history.buffer.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn spawn_connection_mcp_endpoint_serves_bound_run_connections_over_real_tcp() {
+        use gold_band::app::{
+            App, ConnectionAuthMethod, ConnectionEnvironment, ConnectionSpec,
+            TerminalSessionManager,
+        };
+        use gold_band::storage::StoragePathConfig;
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let repo_root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).expect("utf8 path");
+        let home_env_var: &'static str = "GOLD_BAND_TEST_HOME_SPAWN_CONNECTION_MCP_ENDPOINT";
+        // SAFETY: this test runs alone against this specific env var name; it
+        // must never touch the real user's `~/.gold-band`.
+        unsafe {
+            std::env::set_var(home_env_var, temp.path().join("home"));
+        }
+        let path_config = StoragePathConfig {
+            app_key: "gold-band",
+            config_dir_name: ".gold-band",
+            home_env_var,
+        };
+        let app = App::with_config_and_path_config(
+            repo_root.clone(),
+            RuntimeConfig::default(),
+            path_config,
+        );
+        let run = RunState {
+            version: gold_band::domain::VERSION.to_string(),
+            id: "run-001".to_string(),
+            task_id: "task-001".to_string(),
+            task_uuid: None,
+            status: RunStatus::Running,
+            outcome: None,
+            started_at: "2026-09-09T00:00:00Z".to_string(),
+            updated_at: "2026-09-09T00:00:00Z".to_string(),
+            workflow_snapshot: "workflow.snapshot.json".to_string(),
+            current_round: None,
+            current_node: None,
+            current_attempt: None,
+            new_rounds_opened: 0,
+            pause_reason: None,
+            uuid: None,
+            last_executed_node: None,
+            worktree: None,
+            rerun: None,
+            execution: Default::default(),
+            connection_specs: vec![ConnectionSpec {
+                id: "conn-1".to_string(),
+                name: "wb-desktop".to_string(),
+                host: "10.0.0.5".to_string(),
+                port: 22,
+                username: "ops".to_string(),
+                auth_method: ConnectionAuthMethod::PublicKey,
+                env: ConnectionEnvironment::Prod,
+                jump_ref: None,
+            }],
+        };
+        write_json(&app.paths.run_file("task-001", "run-001"), &run).unwrap();
+
+        let terminal_state = TerminalSessionState(Arc::new(TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            temp.path().join("known_hosts"),
+        )));
+        let history_state =
+            TerminalHistoryStore(Arc::new(Mutex::new(std::collections::HashMap::new())));
+
+        let resolver_paths = app.paths.clone();
+        let endpoint = spawn_connection_mcp_endpoint_with_resolver(
+            app,
+            &terminal_state,
+            &history_state,
+            std::sync::Arc::new(move |_| Ok(resolver_paths.clone())),
+        )
+        .expect("endpoint should bind and start serving");
+        let state = DesktopState::new(crate::state::DesktopContext {
+            repo_root: repo_root.clone(),
+            config: RuntimeConfig::default(),
+            recent_workspaces: Vec::new(),
+            needs_workspace: false,
+            connection_mcp_endpoint: None,
+        });
+        state.install_connection_mcp_endpoint(endpoint).unwrap();
+        let context = state.context().unwrap();
+        let initial_config = state
+            .app()
+            .unwrap()
+            .connection_mcp_server_for_run("task-001", "run-001")
+            .unwrap();
+        let workspace_app = app_for_workspace(&context, repo_root.as_str()).unwrap();
+        let follow_up_config = workspace_app
+            .connection_mcp_server_for_run("task-001", "run-001")
+            .unwrap();
+        assert_eq!(initial_config, follow_up_config);
+        let url = follow_up_config["url"].as_str().unwrap();
+
+        // `.no_proxy()`: see the analogous lib-side test in
+        // `src/app/connection_mcp_http.rs` — a corporate/system HTTP proxy can
+        // otherwise intercept loopback requests.
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build http client");
+        // T02 protocol handshake: `initialize` first (no session yet), then
+        // carry the issued `mcp-session-id` on the actual tools/call.
+        let init_resp = client
+            .post(url)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "desktop-test", "version": "0" },
+                },
+            }))
+            .send()
+            .expect("initialize request over real TCP");
+        assert_eq!(init_resp.status(), 200);
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .expect("initialize issues an mcp-session-id")
+            .to_str()
+            .expect("session id header is ascii")
+            .to_string();
+
+        let resp = client
+            .post(url)
+            .header("mcp-session-id", &session_id)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_connections", "arguments": {} },
+            }))
+            .send()
+            .expect("tools/call request over real TCP");
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().expect("json body");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        let specs: Vec<ConnectionSpec> = serde_json::from_str(text).unwrap();
+        assert_eq!(specs[0].name, "wb-desktop");
     }
 }
 

@@ -52,7 +52,7 @@ afterEach(async () => {
   window.localStorage.clear();
 });
 
-async function mount(initialPath = management, projects = workspaces) {
+async function mount(initialPath = management, projects = workspaces, initial: Record<string, ConversationRunModeVm> = initialModes) {
   const fixture = forgeHistoryFixture(false);
   vi.spyOn(browserApi, 'getAppBootstrap').mockImplementation(fixture.getAppBootstrap);
   vi.spyOn(browserApi, 'getConversationWorkspaces').mockResolvedValue(projects);
@@ -62,8 +62,12 @@ async function mount(initialPath = management, projects = workspaces) {
   vi.spyOn(browserApi, 'getConversationTaskPage').mockImplementation(async projectId => ({ projectId, tasks: [], errors: [], nextCursor: null }));
   vi.spyOn(browserApi, 'getConversationRecentTaskPage').mockResolvedValue({ tasks: [], errors: [], nextCursor: null });
   vi.spyOn(browserApi, 'getConversationPinnedTaskPage').mockResolvedValue({ tasks: [], errors: [], nextCursor: null });
-  const modes: Record<string, ConversationRunModeVm> = structuredClone(initialModes);
-  const read = vi.spyOn(browserApi, 'getConversationRunMode').mockImplementation(async id => structuredClone(modes[id]));
+  const modes: Record<string, ConversationRunModeVm> = structuredClone(initial);
+  const read = vi.spyOn(browserApi, 'getConversationRunMode').mockImplementation(async id => {
+    if (!modes[id]) return null;
+    const directDraftDefault = initial[id]?.directDraftDefault;
+    return structuredClone({ ...modes[id], ...(directDraftDefault ? { directDraftDefault } : {}) });
+  });
   const save = vi.spyOn(browserApi, 'saveConversationRunMode').mockImplementation(async (id, mode) => { modes[id] = structuredClone(mode); });
   window.history.replaceState(null, '', initialPath);
   host = document.body.appendChild(document.createElement('div'));
@@ -95,6 +99,41 @@ const confirmApply = () => click(dialogButton('runMode.applyTargetDialogApply'))
 const confirmForge = () => click(dialogButton('runMode.forgeTargetDialogStart'));
 const cancel = () => click(dialogButton('common.cancel'));
 const quickWorkspace = () => element(`${composer} [data-conversation-workspace-value]`).textContent;
+const modelValue = () => element(`${composer} [data-acp-config-value]`).textContent;
+
+function typeDraft(value: string) {
+  return act(async () => {
+    const textarea = element(`${composer} textarea`);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, value);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function openDropdown(trigger: HTMLElement) {
+  return act(async () => {
+    const event = new MouseEvent('pointerdown', { bubbles: true, button: 0 });
+    Object.defineProperty(event, 'pointerType', { value: 'mouse' });
+    trigger.dispatchEvent(event);
+  });
+}
+
+async function pickDirectModel(name: string) {
+  await openDropdown(element(`${composer} [data-acp-config-value]`).closest('button')!);
+  await click(element('[data-slot="dropdown-menu-sub-trigger"]'));
+  const option = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+    .find(item => item.textContent?.includes(name));
+  expect(option, name).toBeDefined();
+  await click(option!);
+}
+
+async function pickQuickWorkspace(name: string) {
+  await click(element(`${composer} [data-context-control="workspace"]`));
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+    .find(item => item.textContent === name);
+  expect(option, name).toBeDefined();
+  await click(option!);
+  expect(quickWorkspace()).toBe(name);
+}
 
 async function browseWorkflow() {
   const tab = labelledButton(i18n.t('runMode.workflowSection'), element(toolbar));
@@ -154,6 +193,138 @@ it('does not write when a confirmed target read completes after cancellation', a
   await act(async () => finish(initialModes.ledger));
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(save).not.toHaveBeenCalled();
+});
+
+it('uses the onboarding model for each new Direct conversation in a configured workspace', async () => {
+  const defaultConfig = { agentType: 'claude-acp', modelId: 'glm-5.2-hs' };
+  const oldConfig = { agentType: 'claude-acp', modelId: 'default' };
+  const atlas = { mode: 'auto' as const, directConfig: oldConfig, directDraftDefault: defaultConfig,
+    autoConfig: initialModes.atlas.autoConfig };
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  const { save } = await mount('/chat', workspaces, { ...initialModes, atlas });
+  const tab = (key: string) => labelledButton(i18n.t(key), element(composer));
+  await act(async () => tab('conversation.home.direct').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })));
+  expect(element(composer).textContent).toContain('GLM 5.2');
+  expect(save.mock.calls.at(-1)?.[1]?.directConfig).toEqual(oldConfig);
+
+  await typeDraft('Use the configured model');
+  await click(labelledButton(i18n.t('acp.send'), element(composer)));
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'atlas', runMode: 'direct', directConfig: expect.objectContaining(defaultConfig) }));
+});
+
+it.each(['selectable', 'read-only'] as const)('shows and sends the onboarding provider default (%s)', async (control) => {
+  const agentType = 'claude-acp';
+  if (control === 'read-only') {
+    const registry = await browserApi.getAgentRegistry();
+    vi.spyOn(browserApi, 'getAgentRegistry').mockResolvedValue({
+      ...registry,
+      agents: registry.agents.map(agent => agent.agentType === agentType
+        ? { ...agent, supportedModels: [], configOptions: [] }
+        : agent),
+    });
+  }
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  await mount('/chat', workspaces, { ...initialModes, atlas: {
+    mode: 'direct',
+    directConfig: { agentType, modelId: 'glm-5.2-hs', permissionMode: 'ask' },
+    directDraftDefault: { agentType, modelId: null },
+  } });
+
+  const label = '供应商默认';
+  const model = element(`${composer} [data-acp-config-value]`);
+  expect(model.textContent).toBe(label);
+  if (control === 'selectable') {
+    await openDropdown(model.closest('button')!);
+    await click(element('[data-slot="dropdown-menu-sub-trigger"]'));
+    expect(element('[role="menuitemradio"][aria-checked="true"]').textContent).toBe(label);
+  } else {
+    expect(model.closest('button')).toBeNull();
+  }
+
+  await typeDraft('Use the provider default');
+  await click(labelledButton(i18n.t('acp.send'), element(composer)));
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    projectId: 'atlas', runMode: 'direct', directConfig: expect.objectContaining({ agentType, permissionMode: 'ask' }),
+  }));
+  expect(create.mock.calls[0][0].directConfig?.modelId).toBeUndefined();
+});
+
+it('sends the model picked for the draft and restores the onboarding model for a new draft', async () => {
+  const defaultConfig = { agentType: 'claude-acp', modelId: 'glm-5.2-hs' };
+  const override = { agentType: defaultConfig.agentType, modelId: 'default' };
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  await mount('/chat', workspaces, { ...initialModes, atlas: { mode: 'direct', directDraftDefault: defaultConfig } });
+
+  expect(modelValue()).toBe('GLM 5.2');
+  await pickDirectModel('Default (recommended)');
+  expect(modelValue()).toContain('Default (recommended)');
+
+  await navigate('/chat/agents');
+  await navigate('/chat');
+  expect(modelValue()).toContain('Default (recommended)');
+  await typeDraft('Use the model picked for this draft');
+  await click(labelledButton(i18n.t('acp.send'), element(composer)));
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'atlas', runMode: 'direct', directConfig: expect.objectContaining(override) }));
+  await navigate('/chat');
+  expect(modelValue()).toBe('GLM 5.2');
+});
+
+it('keeps the effective Direct configuration when creating a scheduled task from the draft', async () => {
+  const profile = { agentType: 'claude-acp', modelId: 'glm-5.2-hs', configOptions: { effort: 'high' } };
+  const permission = { permissionMode: 'ask', autoAccept: true };
+  const saved = { agentType: profile.agentType, modelId: 'default', ...permission, configOptions: { effort: 'low' } };
+  const schedule = vi.spyOn(browserApi, 'createScheduledTask');
+  const { save } = await mount('/chat', workspaces, {
+    ...initialModes, atlas: { mode: 'direct', directConfig: saved, directDraftDefault: profile },
+  });
+
+  const switchSubmission = async (label: string) => {
+    await openDropdown(labelledButton(i18n.t('scheduled.composer.moreSendOptions'), element(composer)));
+    const option = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find(item => item.textContent?.includes(label));
+    expect(option, label).toBeDefined();
+    await click(option!);
+  };
+
+  await typeDraft('Schedule using the current draft configuration');
+  expect(modelValue()).toContain('GLM 5.2');
+  await switchSubmission(i18n.t('scheduled.composer.create'));
+  expect(modelValue()).toContain('GLM 5.2');
+  await switchSubmission(i18n.t('acp.send'));
+  expect(modelValue()).toContain('GLM 5.2');
+  await switchSubmission(i18n.t('scheduled.composer.create'));
+  await click(labelledButton(i18n.t('scheduled.dialog.done'), element('[data-scheduled-task-config-panel]')));
+  await click(labelledButton(i18n.t('scheduled.composer.create'), element(composer)));
+
+  expect(schedule).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    projectId: 'atlas', runMode: 'direct', content: 'Schedule using the current draft configuration',
+    directConfig: expect.objectContaining({ ...profile, ...permission }),
+  }));
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('restores each workspace model choice until the draft is submitted', async () => {
+  const profile = { agentType: 'claude-acp', modelId: 'glm-5.2-hs' };
+  const mode = { mode: 'direct' as const, directDraftDefault: profile };
+  const create = vi.spyOn(browserApi, 'createConversationRun');
+  await mount('/chat', workspaces, { atlas: mode, ledger: mode });
+
+  await typeDraft('Keep the same draft');
+  await pickDirectModel('Default (recommended)');
+  await pickQuickWorkspace('Ledger');
+  expect(modelValue()).toBe('GLM 5.2');
+  await pickDirectModel('Default (recommended)');
+  await pickQuickWorkspace('Atlas');
+  expect((element(`${composer} textarea`) as HTMLTextAreaElement).value).toBe('Keep the same draft');
+  expect(modelValue()).toBe('Default (recommended)');
+  await click(labelledButton(i18n.t('acp.send'), element(composer)));
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({
+    projectId: 'atlas', content: 'Keep the same draft', directConfig: expect.objectContaining({ ...profile, modelId: 'default' }),
+  }));
+  await navigate('/chat');
+  expect(modelValue()).toBe('GLM 5.2');
+  await pickQuickWorkspace('Ledger');
+  expect(modelValue()).toBe('GLM 5.2');
 });
 
 it('applies to Ledger only and leaves the home composer on Atlas with its original default', async () => {

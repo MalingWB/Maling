@@ -11,6 +11,8 @@ interface ConversationHomePageProps {
   workspaceName: string;
   workspaces: ConversationWorkspaceVm[];
   runMode: ConversationRunModeVm;
+  runModeRead?: 'loading' | 'error';
+  onRetryRunMode?: () => void;
   agentRegistry: AgentRegistryVm | null;
   workflowTemplates: WorkflowTemplateStore | null;
   profiles: ProfileVm[];
@@ -31,6 +33,10 @@ interface ConversationHomePageProps {
   onWorkspaceChange: (projectId: string) => void;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;
   onScheduledModeExit?: () => void;
+  connectionAttach?: {
+    selectedId: string | null;
+    onSelect: (connectionId: string | null) => void;
+  };
 }
 
 export function ConversationHomePage({
@@ -38,6 +44,8 @@ export function ConversationHomePage({
   workspaceName,
   workspaces,
   runMode,
+  runModeRead,
+  onRetryRunMode,
   agentRegistry,
   workflowTemplates,
   profiles,
@@ -58,6 +66,7 @@ export function ConversationHomePage({
   onWorkspaceChange,
   onWorkLocationChange,
   onScheduledModeExit,
+  connectionAttach,
 }: ConversationHomePageProps) {
   useThemeWallpaperSurface();
   return (
@@ -74,6 +83,8 @@ export function ConversationHomePage({
           workspaceName={workspaceName}
           workspaces={workspaces}
           runMode={runMode}
+          runModeRead={runModeRead}
+          onRetryRunMode={onRetryRunMode}
           agentRegistry={agentRegistry}
           workflowTemplates={workflowTemplates}
           profiles={profiles}
@@ -94,6 +105,7 @@ export function ConversationHomePage({
           onWorkspaceChange={onWorkspaceChange}
           onWorkLocationChange={onWorkLocationChange}
           onScheduledModeExit={onScheduledModeExit}
+          connectionAttach={connectionAttach}
         />
       </div>
     </div>
