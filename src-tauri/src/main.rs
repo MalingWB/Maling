@@ -117,8 +117,8 @@ use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
     cancel_remote_skill_pull, decide_upstream_pull, get_remote_issue_board, get_remote_skill_detail,
     get_remote_task_requirement, list_remote_skills, list_upstream_pull_pendings,
-    pull_remote_skills, recover_remote_work_dir_sessions, remove_remote_completed_issue_tasks,
-    remove_remote_completed_task, rerun_remote_task, set_active_multica_workspace,
+    pull_remote_skills, recover_remote_work_dir_sessions, get_remote_execution_history, get_remote_execution_summary,
+    remove_remote_completed_task, rerun_remote_issue, set_active_multica_workspace,
     start_remote_conversation_run,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
@@ -708,8 +708,9 @@ fn run() -> anyhow::Result<()> {
             decide_upstream_pull,
             list_upstream_pull_pendings,
             remove_remote_completed_task,
-            remove_remote_completed_issue_tasks,
-            rerun_remote_task,
+            get_remote_execution_summary,
+            get_remote_execution_history,
+            rerun_remote_issue,
             list_remote_skills,
             get_remote_skill_detail,
             pull_remote_skills,

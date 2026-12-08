@@ -86,7 +86,7 @@ describe('composer remote attachment chips', () => {
   it('submits the same excluded IDs on retry, and clears them only after a successful send', async () => {
     const onSubmit = vi.fn<React.ComponentProps<typeof ConversationComposer>['onSubmit']>()
       .mockResolvedValueOnce('temporary failure').mockResolvedValueOnce(null);
-    const seed = { source: 'multica', remoteTaskId: 'task', workspaceId: 'ws', title: 'Task', attachments: [
+    const seed = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'task', workspaceId: 'ws', title: 'Task', attachments: [
       { id: 'a', filename: 'req.zip', contentType: null },
     ] };
     function Prefill() {

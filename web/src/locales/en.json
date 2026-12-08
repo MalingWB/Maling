@@ -1179,7 +1179,8 @@
       "stale-package": "The downloaded package is not newer than the running version."
     },
     "remote": {
-      "source-not-configured": "Task source is not configured. Connect first."
+      "source-not-configured": "Task source is not configured. Connect first.",
+      "rerun-rejected": "The server rejected the requeue request."
     },
     "multica": {
       "skill-pull-busy": "Another SKILL sync is in progress. Try again when it finishes.",
@@ -3222,13 +3223,13 @@
         "removeTaskHint": "Removed on this side only; refresh restores it",
         "removeTaskTerminalHint": "Removes the local completion record; it will not reappear on refresh",
         "rerunTask": "Re-run",
-        "rerunBadge": "Re-run",
         "noWorkspacesBound": "Workspaces you join on {{source}} appear here automatically. You haven't joined any yet — join one on the platform first.",
         "status": {
           "queued": "Todo",
           "running": "Running",
           "completed": "Completed",
-          "failed": "Failed"
+          "failed": "Failed",
+          "dispatched": "Claimed"
         }
       },
       "keepResident": "Keep session running",
@@ -3242,6 +3243,7 @@
       "remoteNeedLocalWorkspace": "Add a local workspace before running a requirement",
       "remoteBindingTag": "{{source}} · {{title}}",
       "removeRemoteBinding": "Unbind task",
+      "startUnconfirmed": "We couldn’t confirm whether the remote task started. Don’t send it again. Check its status in {{page}}.",
       "excludeRemoteAttachment": "Skip “{{name}}” for this run",
       "restoreRemoteAttachment": "Undo: include “{{name}}” in this run",
       "forgeBindingTag": "Generate · {{title}}",
@@ -3482,7 +3484,8 @@
         "in_progress": "In progress",
         "blocked": "Blocked",
         "done": "Done",
-        "cancelled": "Cancelled"
+        "cancelled": "Cancelled",
+        "in_review": "In review"
       },
       "column": {
         "empty": "No issues",
@@ -3499,7 +3502,20 @@
       "account": {
         "connected": "Connected"
       },
-      "openPlatform": "Open {{source}} platform"
+      "openPlatform": "Open {{source}} platform",
+      "assignee": {
+        "agent": "Agent",
+        "member": "Member",
+        "squad": "Squad",
+        "unassigned": "Unassigned",
+        "other": "Other assignee"
+      },
+      "executionUnavailable": "Local task availability could not be verified. Refresh to try again.",
+      "historyLoading": "Loading local execution history…",
+      "historyUnavailable": "Local execution history is unavailable. Refresh to try again.",
+      "workspaceInaccessible": "This workspace board is unavailable. Check your access or select another workspace.",
+      "rerunAccepted": "Requeue request accepted.",
+      "rerunUnconfirmed": "Could not confirm whether the issue was queued. Refresh the board before deciding whether to retry."
     },
     "upstreamPull": {
       "title": "Upstream deliverable not pulled yet",

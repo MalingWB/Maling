@@ -4635,8 +4635,7 @@ pub struct RemoteCompletedTask {
     /// 旧历史条目无此字段 → serde 缺省 false，不渲染徽标。
     #[serde(default)]
     pub dpms_required: bool,
-    /// 终态时已回传的 DPMS story id（`ActiveRemoteRun::last_dpms_report` 载荷快照；成功与 409
-    /// 已链接都算已回传——两种情况关联都已在服务端成立）。None = 未回传。旧历史条目缺省 None。
+    /// claim 或成功回写确认的 DPMS story id。409 不提供实际 ID；未知时保持 None。
     #[serde(default)]
     pub dpms_story_id: Option<i64>,
 }

@@ -412,14 +412,6 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
                 detect_cancelled_active_runs(&app, &client, session).await;
                 trace_stage("cancel_detect", stage);
             }
-
-            // ②.5 rerun 血缘退场排空（#4）：读路径（get_remote_issue_board）观察到的血缘在此持久化
-            //     （读命令不写回，data-loading §5——维护写归心跳生命周期）。空集零开销（锁内
-            //     判空即返回）；命中本地终态历史即真删除并广播，源行不再随后继离场回现。
-            //     纯本地维护，不受失效门控影响。
-            let stage = Instant::now();
-            crate::multica::bridge::drain_observed_rerun_retirements(&app);
-            trace_stage("rerun_retire", stage);
         }
         // tick 总耗时：正常 <1s；超 30s 视为 overrun（warn），便于弱网回归观测 S2 改善（单 tick 不再阻塞数分钟）。
         let tick_elapsed = tick_start.elapsed();
@@ -520,7 +512,7 @@ async fn mirror_workspace_bindings<R: Runtime>(
     let ok = sync_workspace_memberships(app, client, sync, session, |rows| {
         // Only a current, successful list can replace the projection status. A failed
         // fetch cannot undo a known revocation, including during reconnect/backoff.
-        let applied = apply_workspace_memberships(app, rows, schedule.projection_pending);
+        let applied = apply_workspace_memberships(app, rows, session, schedule.projection_pending);
         schedule.projection_pending = !applied;
         applied
     })
@@ -533,6 +525,7 @@ async fn mirror_workspace_bindings<R: Runtime>(
 fn apply_workspace_memberships<R: Runtime>(
     app: &AppHandle<R>,
     server: Vec<crate::multica::client::WorkspaceInfo>,
+    generation: u64,
     projection_pending: bool,
 ) -> bool {
     // The caller holds the current binding. Revoke against the authoritative list,
@@ -556,6 +549,18 @@ fn apply_workspace_memberships<R: Runtime>(
     let Ok(context) = desktop.context() else {
         return false;
     };
+    {
+        let Ok(mut guard) = shared.lock() else {
+            return false;
+        };
+        for workspace in &context.config.desktop_multica_workspaces {
+            if !server_ids.contains(workspace.id.as_str()) {
+                guard
+                    .board_access
+                    .revoke_workspace(generation, &workspace.id);
+            }
+        }
+    }
     let Ok(mut settings) = context.app().load_settings() else {
         return false;
     };
@@ -1557,8 +1562,147 @@ mod tests {
         );
     }
 
+    #[test]
+    fn workspace_board_delete_does_not_wait_for_a_binding_writer() {
+        const CHILD: &str = "GOLD_BAND_TEST_DELETE_LOCK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("GOLD_BAND_HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(std::env::var_os("GOLD_BAND_HOME").is_some());
+        use crate::state::{DesktopContext, DesktopState};
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        app.manage(super::WorkspaceSync::default());
+        app.manage(crate::multica::shared_state());
+        let root = tempfile::tempdir().unwrap();
+        let mut config = gold_band::config::RuntimeConfig::default();
+        config.desktop_multica_pat = Some("pat".into());
+        config.desktop_multica_workspaces = vec![super::RemoteWorkspaceRef {
+            id: "ws".into(),
+            name: "ws".into(),
+            slug: "ws".into(),
+            provider: "provider".into(),
+        }];
+        let context = DesktopContext {
+            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
+            config,
+            recent_workspaces: vec![],
+            needs_workspace: false,
+        };
+        let store = context.app();
+        store.with_state(|s| {
+            s.remote_completed_tasks.push(serde_json::from_value(serde_json::json!({
+                "remoteTaskId":"same", "workspaceId":"ws", "localProjectId":"p", "localTaskId":"t", "localRunId":"r", "status":"completed", "title":"new owner", "completedAt":"now"
+            })).unwrap());
+            (true, ())
+        }).unwrap();
+        app.manage(DesktopState::new(context));
+        let sync = app.state::<super::WorkspaceSync>();
+        let mut binding_writer = sync.binding().unwrap();
+        let delete = |generation| {
+            let handle = app.handle().clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = tauri::async_runtime::block_on(
+                    crate::multica::commands::remove_remote_completed_task(
+                        handle,
+                        "same".into(),
+                        "ws".into(),
+                        generation,
+                    ),
+                );
+                let _ = tx.send(result);
+            });
+            rx
+        };
+        let completed = delete(0).recv_timeout(std::time::Duration::from_secs(2));
+        *binding_writer += 1;
+        drop(binding_writer);
+        assert!(
+            completed
+                .expect("delete must fail closed rather than wait for a binding writer")
+                .is_err()
+        );
+        assert!(
+            delete(0)
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            store.load_state().unwrap().remote_completed_tasks[0].title,
+            "new owner"
+        );
+        // Delete arrives while another state transaction owns the disk. A rebind
+        // must still acquire the binding and its new same-ID row must survive.
+        let waiting = store
+            .with_state(|s| {
+                let waiting = delete(1);
+                assert!(matches!(
+                    waiting.recv_timeout(std::time::Duration::from_millis(100)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ));
+                *sync
+                    .try_binding()
+                    .expect("delete held binding while waiting for disk") += 1;
+                s.remote_completed_tasks[0].title = "replacement".into();
+                (true, waiting)
+            })
+            .unwrap();
+        assert!(
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            store.load_state().unwrap().remote_completed_tasks[0].title,
+            "replacement"
+        );
+        for _ in 0..2 {
+            tauri::async_runtime::block_on(crate::multica::commands::remove_remote_completed_task(
+                app.handle().clone(),
+                "same".into(),
+                "ws".into(),
+                2,
+            ))
+            .unwrap();
+            assert!(
+                store
+                    .load_state()
+                    .unwrap()
+                    .remote_completed_tasks
+                    .is_empty()
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn selected_board_scopes_pending_and_batch_and_only_publishes_complete_reads() {
+    async fn workspace_board_without_runtime_publishes_only_complete_authorized_reads() {
+        // This test damages its local history file. Isolate GOLD_BAND_HOME from the
+        // developer's machine and from parallel tests, without mutating process env.
+        const CHILD: &str = "GOLD_BAND_TEST_BOARD_HISTORY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1").env("GOLD_BAND_HOME", home.path()).output().unwrap();
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
         use crate::state::{DesktopContext, DesktopState};
         use tauri::Manager;
         let app = tauri::test::mock_app();
@@ -1585,26 +1729,100 @@ mod tests {
             recent_workspaces: vec![],
             needs_workspace: false,
         }));
+        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
         let read = |id: Option<&str>| {
             crate::multica::commands::get_remote_issue_board(
-                app.handle().clone(),
+                view.clone(),
                 app.state(),
                 app.state(),
                 id.map(str::to_owned),
+                None,
             )
         };
-        let board = read(None).await.unwrap();
+        let remote_only = async {
+            let response = r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"blocked","status":"blocked","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":1,"next_cursor":null}"#;
+            let (request, _) = capture_request(&listener, "200 OK", response, || {}).await;
+            assert!(request.starts_with("GET /api/daemon/workspaces/ws-a/board?limit=500 "));
+        };
+        let (board, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(read(None), remote_only)
+        })
+        .await
+        .expect("board must fetch workspace issues even without a registered runtime");
+        let board = board.unwrap();
         assert_eq!(board.workspaces.len(), 2);
-        assert!(
-            board.boards_by_workspace.is_empty(),
-            "missing runtime cannot establish an empty pending queue"
+        assert_eq!(board.boards_by_workspace["ws-a"].issues[0].issue_id, "i1");
+        let history = || crate::multica::commands::get_remote_execution_history(
+            app.handle().clone(), app.state(), app.state(), "ws-a".into(),
         );
+        assert!(history().await.unwrap().sync_complete, "history needs no runtime");
+        let state_file = app.state::<DesktopState>().context().unwrap().app().paths.user_state_file();
+        std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        std::fs::write(state_file, "{bad history").unwrap();
+        assert!(history().await.is_err());
+        // Broken history must not affect the live read or the rerun POST tested below.
         {
             let shared = app.state::<super::SharedMulticaState>();
             let mut guard = shared.lock().unwrap();
             guard.set_runtime_id("ws-a", "runtime-a");
             guard.set_runtime_id("ws-b", "runtime-b");
         }
+        let rerun = || {
+            crate::multica::commands::rerun_remote_issue(
+                app.state(),
+                app.handle().clone(),
+                app.state(),
+                "ws-a".into(),
+                "i1".into(),
+                board.binding_generation,
+                None,
+            )
+        };
+        let summary = || {
+            crate::multica::commands::get_remote_execution_summary(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                "ws-a".into(),
+            )
+        };
+        let (first, request) =
+            tokio::join!(summary(), capture_request(&listener, "200 OK", "[]", || {}));
+        assert!(
+            request
+                .0
+                .starts_with("GET /api/daemon/runtimes/runtime-a/tasks/pending ")
+        );
+        assert!(first.unwrap().sync_complete);
+        app.state::<super::SharedMulticaState>()
+            .lock()
+            .unwrap()
+            .set_runtime_id("ws-a", "runtime-a2");
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(1), rerun())
+            .await
+            .expect("R1 evidence must not authorize a POST on R2");
+        assert!(refused.is_err());
+        let (second, request) =
+            tokio::join!(summary(), capture_request(&listener, "200 OK", "[]", || {}));
+        assert!(
+            request
+                .0
+                .starts_with("GET /api/daemon/runtimes/runtime-a2/tasks/pending ")
+        );
+        assert!(second.unwrap().sync_complete);
+        // The issue has no local execution history. A repeat IPC without a fresh
+        // post-send observation may not enqueue a second task, even after 202.
+        let (accepted, request) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(
+                rerun(),
+                capture_request(&listener, "202 Accepted", "{}", || {})
+            )
+        })
+        .await
+        .unwrap();
+        assert!(accepted.is_ok());
+        assert!(request.0.starts_with("POST /api/daemon/issues/i1/rerun "));
+        assert!(rerun().await.is_err());
         let unknown =
             tokio::time::timeout(std::time::Duration::from_secs(1), read(Some("unbound")))
                 .await
@@ -1613,61 +1831,95 @@ mod tests {
         assert_eq!(unknown.workspaces.len(), 2);
         assert!(unknown.boards_by_workspace.is_empty());
 
-        let server = async {
-            let (pending, _) = capture_request(
-                &listener,
-                "200 OK",
-                r#"[{"id":"b-issue-task","issue_id":"b-issue"},{"id":"b-direct"}]"#,
-                || {},
-            )
-            .await;
-            assert!(pending.starts_with("GET /api/daemon/runtimes/runtime-b/tasks/pending "));
-            let (batch, body) = capture_request(&listener, "200 OK", "[]", || {}).await;
-            assert!(batch.starts_with("POST /api/daemon/tasks/batch-status "));
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                serde_json::json!({"task_ids": ["b-issue-task"]})
-            );
-        };
-        let (board, _) = tokio::join!(read(Some("ws-b")), server);
-        let boards = board.unwrap().boards_by_workspace;
-        assert_eq!(boards.len(), 1);
-        assert_eq!(boards["ws-b"].direct_tasks[0].id, "b-direct");
-        assert!(
-            boards["ws-b"].issues.is_empty(),
-            "valid batch omission is authoritative"
+        let (failed, _) = tokio::join!(
+            read(Some("ws-a")),
+            capture_request(&listener, "404 Not Found", "{}", || {})
         );
-
-        let (empty, request) = tokio::join!(
-            read(None),
-            capture_request(&listener, "200 OK", "[]", || {})
-        );
-        assert!(
-            request
-                .0
-                .starts_with("GET /api/daemon/runtimes/runtime-a/tasks/pending ")
-        );
-        let boards = empty.unwrap().boards_by_workspace;
-        assert!(
-            boards["ws-a"].sync_complete
-                && boards["ws-a"].issues.is_empty()
-                && boards["ws-a"].direct_tasks.is_empty()
-        );
-        let partial_batch = async {
+        let failed = failed.unwrap();
+        assert_eq!(failed.inaccessible_workspace_id.as_deref(), Some("ws-a"));
+        assert!(!failed.auth_invalidated && failed.boards_by_workspace.is_empty());
+        let (other, _) = tokio::join!(
+            read(Some("ws-b")),
             capture_request(
                 &listener,
                 "200 OK",
-                r#"[{"id":"b-issue-task","issue_id":"b-issue"}]"#,
-                || {},
+                r#"{"issues":[],"total":0,"next_cursor":null}"#,
+                || {}
             )
-            .await;
-            capture_request(&listener, "206 Partial Content", "[]", || {}).await;
-        };
-        let (partial, _) = tokio::join!(read(Some("ws-b")), partial_batch);
-        assert!(
-            partial.unwrap().boards_by_workspace.is_empty(),
-            "partial batch cannot publish a board"
         );
+        let other = other.unwrap();
+        assert!(other.boards_by_workspace["ws-b"].sync_complete);
+        assert!(other.inaccessible_workspace_id.is_none());
+        let partial = async {
+            capture_request(&listener,"200 OK",r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"blocked","status":"blocked","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":2,"next_cursor":"i1"}"#,||{}).await;
+            capture_request(&listener, "500 Internal Server Error", "{}", || {}).await;
+        };
+        let (snapshot, _) = tokio::join!(read(Some("ws-b")), partial);
+        assert!(snapshot.unwrap().boards_by_workspace.is_empty());
+        // A hidden/unmounted WebView consumer closes just its own lease during page one.
+        let channel = || {
+            Some(
+                "__CHANNEL__:1"
+                    .parse::<tauri::ipc::JavaScriptChannelId>()
+                    .unwrap(),
+            )
+        };
+        let scoped = || {
+            crate::multica::commands::get_remote_issue_board(
+                view.clone(),
+                app.state(),
+                app.state(),
+                Some("ws-b".into()),
+                channel(),
+            )
+        };
+        let lease_id = || {
+            view.resources_table()
+                .names()
+                .find(|(_, name)| name.ends_with("::BoardRead"))
+                .map(|(rid, _)| rid)
+        };
+        let (cancelled, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(scoped(), capture_request(&listener, "200 OK", r#"{"issues":[{"issue_id":"i1","title":"first","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":2,"next_cursor":"i1"}"#, || {
+                let rid = lease_id().unwrap();
+                view.resources_table().close(rid).unwrap();
+            }))
+        }).await.expect("closed lease must not request page two");
+        assert!(cancelled.is_err());
+        let (complete, _) = tokio::join!(
+            scoped(),
+            capture_request(
+                &listener,
+                "200 OK",
+                r#"{"issues":[],"total":0,"next_cursor":null}"#,
+                || {
+                    assert!(lease_id().is_some());
+                }
+            )
+        );
+        assert!(complete.unwrap().boards_by_workspace["ws-b"].sync_complete);
+        assert!(
+            lease_id().is_none(),
+            "command return reclaims the lease without a JS close"
+        );
+        // Binding replacement while page one is on the wire must stop the round before page two.
+        let stale = read(Some("ws-b"));
+        tokio::pin!(stale);
+        let mut page_requests = 0;
+        loop {
+            tokio::select! {
+                result = &mut stale => { assert!(result.is_err()); break; },
+                (_, _, stream) = read_request(&listener) => {
+                    page_requests += 1;
+                    let body = if page_requests == 1 {
+                        *app.state::<super::WorkspaceSync>().binding().unwrap() += 1;
+                        r#"{"issues":[{"issue_id":"i1","title":"first","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":2,"next_cursor":"i1"}"#
+                    } else { r#"{"issues":[],"total":2,"next_cursor":null}"# };
+                    send_response(stream, "200 OK", body).await;
+                }
+            }
+        }
+        assert_eq!(page_requests, 1, "revoked round requested another page");
         let (failed, _) = tokio::join!(
             read(Some("ws-b")),
             capture_request(&listener, "401 Unauthorized", "{}", || {})
@@ -1706,9 +1958,10 @@ mod tests {
             needs_workspace: false,
         }));
         let read = crate::multica::commands::get_remote_issue_board(
-            app.handle().clone(),
+            tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap(),
             app.state(),
             app.state(),
+            None,
             None,
         );
         let server = reply_after_request(listener, "401 Unauthorized", "{}", || {

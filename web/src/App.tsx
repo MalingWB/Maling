@@ -296,6 +296,7 @@ import type {
   ConversationTaskRowVm,
   ConversationPage,
   ConversationCreateInput,
+  ConversationRunLocatorVm,
   ConversationRunModeVm,
   ConversationWorkLocation,
   ConversationRunVm,
@@ -532,6 +533,7 @@ export function App() {
   const [primaryModule, setPrimaryModule] = useState<PrimaryModule>(initialRoute.module);
   const [taskPage, setTaskPage] = useState<TaskPage>(initialRoute.taskPage);
   const [conversationPage, setConversationPage] = useState<ConversationPage>(initialRoute.conversationPage);
+  const [runLoadFailure, setRunLoadFailure] = useState<{ page: ConversationPage; message: string } | null>(null);
   const scheduledTaskCreatedNotice = useScheduledTaskCreatedNotice();
   const [workflowRepairTarget, setWorkflowRepairTarget] = useState<WorkflowRepairTarget | null>(null);
   const conversationPageRef = useRef<ConversationPage>(initialRoute.conversationPage);
@@ -1218,7 +1220,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     onSelectConversation({ kind: 'conversation-home' });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectDraftConversationWorkspace]);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | { title: string; message: string } | null>(null);
   const [gitRequirement, setGitRequirement] = useState<GitRequirementState | null>(null);
 
   const persistConversationWorkLocation = useCallback((
@@ -1835,7 +1837,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           conversationPage,
           conversationPageRef.current,
         )) {
-          setError(displayAppError(t, err));
+          const message = displayAppError(t, err);
+          if (conversationPageMatchesRun(conversationPage, conversationRunRef.current)) setError(message);
+          else setRunLoadFailure({ page: conversationPage, message });
         }
       });
     return () => { cancelled = true; };
@@ -3186,9 +3190,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       <AlertDialog open={Boolean(error)} onOpenChange={(open) => { if (!open) setError(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t('common.operationFailed')}</AlertDialogTitle>
+            <AlertDialogTitle>{typeof error === 'string' || !error ? t('common.operationFailed') : error.title}</AlertDialogTitle>
             <AlertDialogDescription className="whitespace-pre-wrap break-words">
-              {error}
+              {typeof error === 'string' ? error : error?.message}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -3253,19 +3257,27 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems));
         return validation.missingItems.map((m) => t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
       }
-      // draft 带远程绑定 = 远程任务「点击执行」后的发送：复用本地建会话链 + 叠加远程来源簿记；
-      // 否则普通本地新建会话。二者返回同一 ConversationCreateResultVm（task+run），后续导航/侧栏刷新完全复用。
       setWorkflowRepairTarget(null);
-      const { task, run } = remote
-        ? await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId, remote.excludedAttachmentIds)
-        : await createConversationRun(input);
-      applyConversationTask(task);
-      const conversationScope = createConversationWorkspaceScope({
-        projectId: run.projectId,
-        taskId: run.taskId,
-        taskUuid: run.taskUuid,
-        runId: run.runId,
-      });
+      let locator: ConversationRunLocatorVm;
+      if (remote) {
+        const receipt = await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId, remote.excludedAttachmentIds, remote.bindingGeneration);
+        if (receipt.status === 'unknown') {
+          setError({ title: t('status.warning'), message: t('conversation.composer.startUnconfirmed', { page: t('conversation.sidebar.remoteTaskManagement') }) });
+        }
+        if (!receipt.locator) {
+          resetConversationComposerDraft(composerDraftRef.current);
+          return null;
+        }
+        locator = receipt.locator;
+      } else {
+        const { task, run } = await createConversationRun(input);
+        applyConversationTask(task);
+        updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
+        applyConversationRunSnapshot(run, 'create');
+        locator = run;
+      }
+      const { projectId, taskId, taskUuid, runId } = locator;
+      const conversationScope = createConversationWorkspaceScope({ projectId, taskId, taskUuid, runId });
       if (!assetEntry) conversationWorkspaceStore.promoteDraft(
         createDraftConversationWorkspaceScope(input.projectId),
         conversationScope,
@@ -3277,10 +3289,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           sentAttachmentPreviewAliasKey({
             assetKind: 'input-attachment',
             locator: {
-              projectId: run.projectId,
-              taskId: run.taskId,
-              taskUuid: run.taskUuid,
-              runId: run.runId,
+              projectId, taskId, taskUuid, runId,
               roundId: '',
               nodeId: '',
               attemptId: '',
@@ -3290,24 +3299,11 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           }),
         );
       }
-      rememberConversationWorkspace(run.projectId);
-      updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
-      applyConversationRunSnapshot(run, 'create');
+      rememberConversationWorkspace(projectId);
       if (!assetEntry) resetConversationComposerDraft(composerDraftRef.current);
-      setConversationPage({
-        kind: 'conversation-run',
-        projectId: run.projectId,
-        taskId: run.taskId,
-        taskUuid: run.taskUuid,
-        runId: run.runId,
-      });
-      pushRoute('task-orchestration', taskListPage, {
-        kind: 'conversation-run',
-        projectId: run.projectId,
-        taskId: run.taskId,
-        taskUuid: run.taskUuid,
-        runId: run.runId,
-      });
+      const page = { kind: 'conversation-run', projectId, taskId, taskUuid, runId } as const;
+      setConversationPage(page);
+      pushRoute('task-orchestration', taskListPage, page);
       return null;
     } catch (err) {
       const gitRequirementDetailsValue = gitRequirementDetails(err);
@@ -3513,6 +3509,12 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     }
     if (conversationPage.kind === 'conversation-run') {
       if (isConversationRunNavigationLoading(conversationPage, conversationRun) || !conversationRun) {
+        if (runLoadFailure?.page === conversationPage) return (
+          <div role="alert" className="m-auto flex flex-col items-center gap-3 p-4 text-sm">
+            <span>{runLoadFailure.message}</span>
+            <Button variant="outline" size="sm" onClick={() => setConversationPage({ ...conversationPage })}>{t('common.retry')}</Button>
+          </div>
+        );
         return (
           <BrandLoadingState label={t('conversation.runtime.loadingSession')} />
         );

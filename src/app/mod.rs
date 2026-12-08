@@ -1210,6 +1210,7 @@ pub enum RuntimeLifecycleEvent {
     /// control decision; this event is for metrics/sidebar projection, not a
     /// selected-run refresh boundary.
     NodeCompleted {
+        project_id: String,
         // ── IDs (display + UUID) ──
         task_id: String,
         task_uuid: Option<String>,
@@ -10059,6 +10060,7 @@ mod tests {
         }));
         let execution_id = uuid::Uuid::new_v4().to_string();
         app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+            project_id: app.paths.project_id.clone(),
             task_id: "task-001".into(),
             task_uuid: Some(uuid::Uuid::new_v4().to_string()),
             run_id: "run-001".into(),

@@ -28,6 +28,10 @@ pub enum MulticaError {
     RegisterFailed(String),
     #[error("multica claim conflict")]
     ClaimConflict,
+    #[error("issue rerun outcome unknown")]
+    RerunUnconfirmed,
+    #[error("issue rerun rejected")]
+    RerunRejected,
     #[error("multica task not found")]
     TaskNotFound,
     #[error("multica runtime offline")]
@@ -75,6 +79,8 @@ impl MulticaError {
             Self::NetworkFailed(_) => "multica.network-failed",
             Self::RegisterFailed(_) => "multica.register-failed",
             Self::ClaimConflict => "multica.claim-conflict",
+            Self::RerunUnconfirmed => "remote.rerun-unconfirmed",
+            Self::RerunRejected => "remote.rerun-rejected",
             Self::TaskNotFound => "multica.task-not-found",
             Self::RuntimeOffline => "multica.runtime-offline",
             Self::InvalidAddress => "multica.invalid-address",

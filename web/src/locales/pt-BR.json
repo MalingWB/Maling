@@ -1202,7 +1202,8 @@
       }
     },
     "remote": {
-      "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro."
+      "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro.",
+      "rerun-rejected": "O servidor rejeitou a solicitação para recolocar o item na fila."
     },
     "forge": {
       "missing-goal": "A etapa \"{{stage}}\" ainda não tem objetivo",
@@ -3220,7 +3221,8 @@
           "completed": "Concluído",
           "failed": "Falhou",
           "queued": "A fazer",
-          "running": "Em execução"
+          "running": "Em execução",
+          "dispatched": "Já recebida para execução"
         },
         "connectButton": "Conectar {{source}}",
         "emptyDescription": "Conecte para ver e reivindicar requisitos de {{source}}.",
@@ -3228,8 +3230,7 @@
         "removeTask": "Remover da lista",
         "removeTaskHint": "Removido apenas da lista deste lado; ao atualizar, ele volta a aparecer",
         "removeTaskTerminalHint": "Remove o registro local de conclusão; ele não volta a aparecer ao atualizar",
-        "rerunTask": "Reexecutar",
-        "rerunBadge": "Reexecutar"
+        "rerunTask": "Reexecutar"
       },
       "keepResident": "Manter sessão ativa",
       "releaseResident": "Permitir encerramento da sessão",
@@ -3241,6 +3242,7 @@
     "composer": {
       "remoteNeedLocalWorkspace": "Adicione um espaço de trabalho local antes de executar um requisito",
       "removeRemoteBinding": "Desvincular tarefa",
+      "startUnconfirmed": "Não foi possível confirmar se a tarefa remota foi iniciada. Não a envie novamente. Confira o status em {{page}}.",
       "excludeRemoteAttachment": "Não anexar “{{name}}” nesta execução",
       "restoreRemoteAttachment": "Desfazer e anexar “{{name}}” nesta execução",
       "remoteBindingTag": "{{source}} · {{title}}",
@@ -3505,7 +3507,8 @@
         "in_progress": "Em andamento",
         "blocked": "Bloqueado",
         "done": "Concluído",
-        "cancelled": "Cancelado"
+        "cancelled": "Cancelado",
+        "in_review": "Em revisão"
       },
       "directTasks": "Tarefas diretas",
       "staleBoard": "Não foi possível sincronizar. Exibindo o último quadro sincronizado.",
@@ -3514,7 +3517,20 @@
         "title": "Sessão expirada",
         "description": "A credencial de conexão expirou ou foi revogada. Reconecte-se ao {{source}} para retomar a sincronização.",
         "reconnect": "Reconectar"
-      }
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "Membro",
+        "squad": "Equipe",
+        "unassigned": "Sem responsável",
+        "other": "Outro responsável"
+      },
+      "executionUnavailable": "Não foi possível verificar quais tarefas podem ser executadas neste dispositivo. Atualize para tentar novamente.",
+      "historyLoading": "Carregando o histórico de execuções deste dispositivo…",
+      "historyUnavailable": "Não foi possível ler o histórico de execuções deste dispositivo. Atualize para tentar novamente.",
+      "workspaceInaccessible": "O quadro deste espaço de trabalho está indisponível. Verifique seu acesso ou selecione outro espaço.",
+      "rerunAccepted": "A solicitação para recolocar o item na fila foi aceita.",
+      "rerunUnconfirmed": "Não foi possível confirmar se o item entrou na fila. Atualize o quadro antes de decidir se deseja tentar novamente."
     },
     "upstreamPull": {
       "title": "Entrega do upstream ainda não obtida",

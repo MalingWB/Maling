@@ -1197,7 +1197,8 @@
       "workspace-not-found": "No se pudo encontrar este vínculo de espacio de trabajo."
     },
     "remote": {
-      "source-not-configured": "El origen de tareas no está configurado. Conéctese primero."
+      "source-not-configured": "El origen de tareas no está configurado. Conéctese primero.",
+      "rerun-rejected": "El servidor rechazó la solicitud para volver a poner la incidencia en cola."
     },
     "dynamic": {
       "completion": {
@@ -3220,7 +3221,8 @@
           "completed": "Hecho",
           "failed": "Fallido",
           "queued": "Pendiente",
-          "running": "En ejecución"
+          "running": "En ejecución",
+          "dispatched": "Asignada para su ejecución"
         },
         "connectButton": "Conectar {{source}}",
         "emptyDescription": "Conéctese para ver y reclamar requisitos de {{source}}.",
@@ -3228,8 +3230,7 @@
         "removeTask": "Quitar de la lista",
         "removeTaskHint": "Solo se quita de la lista de este lado; al actualizar vuelve a aparecer",
         "removeTaskTerminalHint": "Elimina el registro local de finalización; no volverá a aparecer al actualizar",
-        "rerunTask": "Reejecutar",
-        "rerunBadge": "Reejecutar"
+        "rerunTask": "Reejecutar"
       },
       "keepResident": "Mantener la sesión activa",
       "releaseResident": "Permitir el cierre de la sesión",
@@ -3241,6 +3242,7 @@
     "composer": {
       "remoteNeedLocalWorkspace": "Añada un espacio de trabajo local antes de ejecutar un requisito",
       "removeRemoteBinding": "Desvincular tarea",
+      "startUnconfirmed": "No se pudo confirmar si la tarea remota se inició. No la vuelva a enviar. Consulte su estado en {{page}}.",
       "excludeRemoteAttachment": "Omitir «{{name}}» en esta ejecución",
       "restoreRemoteAttachment": "Deshacer: incluir «{{name}}» en esta ejecución",
       "remoteBindingTag": "{{source}} · {{title}}",
@@ -3505,7 +3507,8 @@
         "in_progress": "En curso",
         "blocked": "Bloqueado",
         "done": "Hecho",
-        "cancelled": "Cancelado"
+        "cancelled": "Cancelado",
+        "in_review": "En revisión"
       },
       "directTasks": "Tareas directas",
       "staleBoard": "No se puede sincronizar. Se muestra el último tablero sincronizado.",
@@ -3514,7 +3517,20 @@
         "title": "Sesión caducada",
         "description": "La credencial de conexión caducó o fue revocada. Reconéctate a {{source}} para reanudar la sincronización.",
         "reconnect": "Reconectar"
-      }
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "Miembro",
+        "squad": "Equipo",
+        "unassigned": "Sin asignar",
+        "other": "Otro responsable"
+      },
+      "executionUnavailable": "No se pudo verificar qué tareas se pueden ejecutar en este equipo. Actualiza la vista para volver a intentarlo.",
+      "historyLoading": "Cargando el historial de ejecuciones de este equipo…",
+      "historyUnavailable": "No se pudo leer el historial de ejecuciones de este equipo. Actualiza la vista para volver a intentarlo.",
+      "workspaceInaccessible": "El tablero de este espacio de trabajo no está disponible. Comprueba tus permisos o selecciona otro espacio.",
+      "rerunAccepted": "Se ha aceptado la solicitud para volver a poner la incidencia en cola.",
+      "rerunUnconfirmed": "No se pudo confirmar si la incidencia está en cola. Actualiza el tablero antes de decidir si vuelves a intentarlo."
     },
     "upstreamPull": {
       "title": "Entrega del upstream aún no obtenida",

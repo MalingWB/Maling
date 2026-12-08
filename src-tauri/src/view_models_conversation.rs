@@ -710,6 +710,23 @@ pub struct ConversationCreateResultVm {
     pub run: ConversationRunVm,
 }
 
+/// The local record exists independently of the remote start acknowledgement.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", content = "locator", rename_all = "camelCase")]
+pub enum RemoteConversationStartVm {
+    Confirmed(ConversationRunLocatorVm),
+    Unknown(Option<ConversationRunLocatorVm>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRunLocatorVm {
+    pub project_id: String,
+    pub task_id: String,
+    pub task_uuid: Option<String>,
+    pub run_id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationRunWorktreeVm {
@@ -5170,20 +5187,36 @@ pub fn create_conversation_task_vm(
     Ok(prepare_conversation_task_vm(app, input)?.accept())
 }
 
-pub fn create_conversation_run_vm(
+/// Launch is the commit point. Callers that own a remote claim need the locator even if
+/// a subsequent read of the task or run projection fails.
+pub(crate) fn launch_conversation_run(
     app: &App,
     input: &ConversationCreateInputVm,
-) -> anyhow::Result<ConversationCreateResultVm> {
+) -> anyhow::Result<gold_band::app::CreatedConversationRun> {
     let created = app.create_conversation_run(
         &conversation_create_command(input)?,
         gold_band::app::ConversationRunLaunch::Background,
     )?;
+    if let Some(run_mode) = conversation_run_mode_from_label(&input.run_mode) {
+        emit_conversation_run_started(
+            app,
+            &input.project_id,
+            &created.task_id,
+            &created.run.id,
+            run_mode,
+        );
+    }
+    Ok(created)
+}
+
+pub fn create_conversation_run_vm(
+    app: &App,
+    input: &ConversationCreateInputVm,
+) -> anyhow::Result<ConversationCreateResultVm> {
+    let created = launch_conversation_run(app, input)?;
     let task_id = created.task_id;
     let task_uuid = created.task_uuid;
     let run = created.run;
-    if let Some(run_mode) = conversation_run_mode_from_label(&input.run_mode) {
-        emit_conversation_run_started(app, &input.project_id, &task_id, &run.id, run_mode);
-    }
 
     // Return an early run snapshot together with the canonical task projection.
     let run =

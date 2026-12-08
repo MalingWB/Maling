@@ -23,6 +23,8 @@ import type { ComposerQuote, ComposerWorkspaceFileRef } from './composer-context
 export interface ConversationComposerRemoteBinding {
   /// 来源标识（`desktop_remote_task_source` 指针取值，如 "multica"）——通用层路由键。
   source: string;
+  /// 预填时的远端连接代次；发送不能以当时的活动连接覆盖它。
+  bindingGeneration: number;
   /// 远程任务 id（start_remote_conversation_run 寻址）。
   remoteTaskId: string;
   /// 远程工作空间 id（start_remote_conversation_run 寻址）。

@@ -5656,6 +5656,7 @@ fn emit_node_completed_lifecycle_event(
         .to_string();
     let snapshot = completed_node_snapshot(round, node, Some(attempt_dir.clone()));
     app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+        project_id: app.paths.project_id.clone(),
         task_id: task_id.to_string(),
         task_uuid: run.task_uuid.clone(),
         run_id: run.id.clone(),
@@ -10174,6 +10175,7 @@ fn emit_dynamic_worker_completed(
     };
 
     app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+        project_id: app.paths.project_id.clone(),
         task_id: ctx.task_id.to_string(),
         task_uuid: ctx.task_uuid.map(|s| s.to_string()),
         run_id: ctx.run_id.to_string(),

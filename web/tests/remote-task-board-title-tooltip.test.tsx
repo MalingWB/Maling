@@ -42,7 +42,7 @@ vi.mock('@/components/ui/button', () => ({
 
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
-import type { RemoteIssueVm, RemoteTaskVm } from '@/types';
+import type { RemoteIssueCard as RemoteIssueCardVm, RemoteTaskVm } from '@/types';
 
 const FULL_TITLE = '很长的任务名：支付网关重构与灰度切换全链路回归验证（含回滚预案）';
 
@@ -61,20 +61,23 @@ function task(overrides: Partial<RemoteTaskVm> = {}): RemoteTaskVm {
     kind: null,
     readiness: null,
     attachments: [],
-    rerunOfTaskId: null,
     dpmsLinkPending: false,
     ...overrides,
   };
 }
 
-function issueCard(overrides: Partial<RemoteIssueVm> = {}): RemoteIssueVm {
+function issueCard(overrides: Partial<RemoteIssueCardVm> = {}): RemoteIssueCardVm {
   return {
     issueId: 'issue-1',
     issueKey: 'GB-1',
     title: FULL_TITLE,
     statusCategory: 'todo',
     statusName: null,
-    updatedAt: null,
+    status: 'todo',
+    assigneeType: 'agent',
+    assigneeName: null,
+    position: 1,
+    updatedAt: '2026-12-08T00:00:00Z',
     kind: null,
     tasks: [task()],
     dpmsLinkPending: false,
@@ -109,10 +112,10 @@ type BoardKind = 'issue' | 'direct';
 
 async function renderBoard(
   kind: BoardKind,
-  card: RemoteIssueVm | RemoteTaskVm,
+  card: RemoteIssueCardVm | RemoteTaskVm,
   onSelectRun = vi.fn(),
 ) {
-  const issues = kind === 'issue' ? [card as RemoteIssueVm] : [];
+  const issues = kind === 'issue' ? [card as RemoteIssueCardVm] : [];
   const directTasks = kind === 'direct' ? [card as RemoteTaskVm] : [];
   await act(async () => root.render(
     <TooltipProvider delayDuration={0}>
@@ -120,10 +123,11 @@ async function renderBoard(
         issues={issues}
         directTasks={directTasks}
         busyKey={null}
-        syncDegraded={false}
+        issueStale={false}
+        executionStale={false}
+        historyStale={false}
         onPrepare={vi.fn()}
         onRerun={vi.fn()}
-        onRemoveCard={vi.fn()}
         onRemoveDirectTask={vi.fn()}
         onSelectRun={onSelectRun}
       />
@@ -179,14 +183,11 @@ describe('remote issue card title tooltip', () => {
   });
 
   it('anchors the trigger on the whole card body (title + badges), not the inner title text or action buttons', async () => {
-    // 主 task 用 failed（状态徽标闭集 running/failed——queued/completed 不渲染徽标），保证
-    // 「标题 + 徽标都在 trigger 内」的断言对象真实存在；再挂一个 queued task 保住执行按钮
-    // 断言（running 主 task 会触发执行串行守卫、不出执行按钮）。无本地链接故 trigger 仍是块级 div。
     const { trigger } = await renderBoard('issue', issueCard({
       tasks: [task({ status: 'failed' }), task({ id: 'q', status: 'queued' })],
     }));
     expect(trigger.querySelector('[data-remote-issue-title="true"]')).toBeTruthy();
-    expect(trigger.textContent).toContain('conversation.sidebar.remoteTasks.status.failed');
+    expect(trigger.textContent).toContain('remote.taskManagement.assignee.agent');
     // 操作按钮保持独立控制，不并入标题 Tooltip 的命中区。
     const executeButton = host.querySelector(
       'button[aria-label="conversation.sidebar.remoteTasks.executeTask"]',

@@ -1197,7 +1197,8 @@
       "workspace-not-found": "找不到該工作區綁定。"
     },
     "remote": {
-      "source-not-configured": "尚未設定任務來源，請先完成連接。"
+      "source-not-configured": "尚未設定任務來源，請先完成連接。",
+      "rerun-rejected": "伺服器已拒絕這次重新排入佇列的要求。"
     },
     "dynamic": {
       "completion": {
@@ -3220,7 +3221,8 @@
           "completed": "已完成",
           "failed": "失敗",
           "queued": "待辦",
-          "running": "進行中"
+          "running": "進行中",
+          "dispatched": "已領取"
         },
         "connectButton": "連接{{source}}",
         "emptyDescription": "連接後可在此查看並領取{{source}}需求。",
@@ -3228,8 +3230,7 @@
         "removeTask": "移出清單",
         "removeTaskHint": "僅從本側清單移除，重新整理後會恢復",
         "removeTaskTerminalHint": "移出並刪除本機完成記錄，重新整理後不再顯示",
-        "rerunTask": "重新執行",
-        "rerunBadge": "重新執行"
+        "rerunTask": "重新執行"
       },
       "keepResident": "常駐工作階段",
       "releaseResident": "解除常駐",
@@ -3241,6 +3242,7 @@
     "composer": {
       "remoteNeedLocalWorkspace": "請先新增本機工作區，再執行需求",
       "removeRemoteBinding": "解除任務綁定",
+      "startUnconfirmed": "無法確認遠端任務是否已啟動。請勿重複傳送，可在「{{page}}」中查看任務狀態。",
       "excludeRemoteAttachment": "這次不附加「{{name}}」",
       "restoreRemoteAttachment": "復原並重新附加「{{name}}」",
       "remoteBindingTag": "{{source}} · {{title}}",
@@ -3505,7 +3507,8 @@
         "in_progress": "進行中",
         "blocked": "已阻塞",
         "done": "已完成",
-        "cancelled": "已取消"
+        "cancelled": "已取消",
+        "in_review": "審查中"
       },
       "directTasks": "直接任務",
       "staleBoard": "暫時無法同步，目前顯示上次同步的看板。",
@@ -3514,7 +3517,20 @@
         "title": "登入已失效",
         "description": "連線憑證已過期或已失效，請重新連線{{source}}以恢復同步。",
         "reconnect": "重新連線"
-      }
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "成員",
+        "squad": "小組",
+        "unassigned": "未指派",
+        "other": "其他指派"
+      },
+      "executionUnavailable": "暫時無法確認可在本機執行的任務，請重新整理後再試。",
+      "historyLoading": "正在讀取本機執行記錄…",
+      "historyUnavailable": "暫時無法讀取本機執行記錄，請重新整理後再試。",
+      "workspaceInaccessible": "無法存取此工作區的看板。請確認存取權限，或選擇其他工作區。",
+      "rerunAccepted": "重新排入佇列的要求已受理。",
+      "rerunUnconfirmed": "無法確認是否已排入佇列。請重新整理看板，再決定是否重試。"
     },
     "upstreamPull": {
       "title": "上游交付說明待拉取",
