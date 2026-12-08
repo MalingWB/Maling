@@ -1,16 +1,17 @@
 # 码灵需求看板：Issue 镜像与执行契约
 
-## 当前契约：工作区 issue 镜像与执行（2026-12-08）
+## 当前契约：本机 daemon 的 issue 镜像与执行（2026-12-08 19:30）
 
-**内网未验证。** 以下按 Multica 最新消费契约和同日书面答复描述新版目标，不是上线记录。无筛选且完整读板后，码灵应与同一 Multica 工作区的非 backlog issue 集合、列及列内顺序一致。**board 决定看见什么，真实 task 决定本机能做什么。** 无 runtime、从未领过任务、指派给其他 Agent/成员/squad 或未指派，都不是隐藏卡片的理由。
+**内网未验证。** 在所选工作区，板面展示直接指派给本机 Agent、或指派给本机 Agent 领衔的 squad 的非 backlog issue。不包含仅有普通成员关系的 squad、其他机器的 Agent、成员或未指派的卡。范围由服务端按 daemon 身份判定，不按用户名、本机 task 或历史过滤。**board 决定看见什么，真实 task 决定本机能做什么。**
 
-### 工作区镜像
+### 本机镜像
 
-- 保留桌面读命令 `get_remote_issue_board`；唯一远端来源是 `GET /api/daemon/workspaces/{workspaceId}/board?limit=500`，以 daemon Bearer PAT 读用户当前远端工作区（校验绑定并编码路径段；不是本地 `project_id`，也不是任务令牌 `mat_`）。不靠 pending、历史、`batch-status` 或逐卡详情发现 issue。
-- 服务端按不可变唯一 ID 升序做 keyset 枚举。首请求不带 cursor，后续原样传 `cursor=<上一页 next_cursor>`，**仅 `next_cursor = null` 为末页**；短页、空列、达到 `total` 都不是结束条件。每页至多 500 条，不是每板至多 500 张。重复 ID、游标重复或不推进、缺必需字段、非末页为空都使整轮作废。
+- `get_remote_issue_board` 唯一远端来源是 `GET /api/daemon/workspaces/{workspaceId}/board?scope=mine&limit=200`。工作区使用编码后的远端绑定 ID，不是本地 `project_id`。本机无 Agent 时，`issues=[]`、`total=0`、`next_cursor=null` 是可发布的完整空板，不重试全量。
+- 服务端按不可变唯一 ID 升序枚举。首请求不带 cursor，续页始终保留 `scope=mine&limit=200` 并追加上一页的 `next_cursor`。每页至多 200 条；**仅 `next_cursor=null` 为末页**，短页或已达到 `total` 不能结束遍历。重复 ID、游标不推进、缺必需字段、非末页为空都使整轮作废。
+- **部署门槛：** 内网 Multica 必须包含 `ba9397e0`。旧服务可忽略 scope 并以 200 返回全板，响应没有证明范围的字段。上线前用同一工作区的两台测试机器比对 ID 集合，而非只检查 HTTP 成功。最新服务契约指定与心跳相同的 daemon token（`mdt_`）；当前码灵复用登录取得的 Bearer，与心跳同源，尚未验证服务端能用它识别本机。不得以改前缀、改用任务令牌 `mat_` 或客户端过滤作替代。
 - 各页暂存，只有全轮成功且连接绑定、空间、选择代次均未变化才一次发布；只有完整成功的空板才能清空。失败从第一页重读，冷启动给出失败和重试，不显示半板。授权仍有效的超时或 5xx 可展示上次完整板并标陈旧；401 进入鉴权恢复。404 可能是撤权、资源不存在或路由未部署：隔离该空间旧板，不展示旧标题/指派，不允许依赖该空间授权的动作，不清其他空间、不判 PAT 全局失效，也不降级。解绑或退出清理对应板与操作权限。
 - keyset 不等于单时刻快照。前页删除、移列不应跳过持续存在的卡；游标前新增、已读行更新/删除可在下一完整轮才可见。双方对账以变更停止后的完整轮为准。
-- `issue_id` 在绑定及远端工作区内唯一标识卡；`issue_key/title` 展示与搜索。`status_category` 决定列：隐藏 `backlog`，展示 `todo / in_progress / in_review / done / blocked / cancelled`；未知类别留诊断，不猜列、不转直接任务。内置状态按 `status` 本地化，自定义状态用 `status_name`；展示 `issue_kind`（dev/test/空）和 `assignee_type/name`。列内按 Multica `position`，不按枚举 ID、`updated_at` 或就绪程度。**fixtures 暂用响应外层 `{issues, total, next_cursor}`、列内 `position` 升序且同值以 issue ID 打破平局；两者都是待核实假设。** ID 升序分页已获答复，不证明网页也按 ID 打破平局。须以脱敏响应核对字段类型和可空性，以含同位次的网页顺序核对排序。
+- `issue_id` 在绑定及远端工作区内唯一标识卡；`issue_key/title` 展示与搜索。`status_category` 决定列：隐藏 `backlog`，展示 `todo / in_progress / in_review / done / blocked / cancelled`；未知类别留诊断，不猜列、不转直接任务。内置状态按 `status` 本地化，自定义状态用 `status_name`；展示 `issue_kind`（dev/test/空）和 `assignee_type/name`。列内按 Multica `position`，不按枚举 ID、`updated_at` 或就绪程度。响应外层为 `{issues, total, next_cursor}`。客户端按 `position` 升序、同值以 issue ID 打破平局；分页 ID 升序不证明网页也以 ID 打破平局。须以脱敏响应核对字段类型和可空性，以含同位次的网页顺序核对排序。
 - 进入页面、切空间、手动刷新、任务事件、恢复前台及前台每 10 秒触发；同域一轮在途，触发合并为至多一次补读。隐藏或未选空间不轮询；A→B→A、重登录的旧响应均不可覆盖新板。保留筛选、列内窗口和刷新前滚动位置；issue 卡不提供本地移出，不以本地 task 数或重跑血缘决定展示。
 
 远程停止后，服务端回 todo 就保留在 todo；终态失败进入 blocked、人工取消进入 cancelled 时按列展示。只有完整成功轮确认缺席才移除卡，不因本机执行停止而移除。
@@ -21,7 +22,7 @@
 | --- | --- |
 | 执行已有 task | 独立批量读当前绑定/workspace/runtime 的 pending 与本机在飞摘要，按 issue ID 关联。必须有原始 `queued` 且无在飞冲突，不以 issue 列、指派名或历史为门槛。dev 不加父任务约束；有父 dev 的 test 沿用就绪展示：`is_ready=true` 显示「已就绪」，false 或缺失不显示正向徽标。该值不禁执行、不改排序。点执行只读 requirement、预填；发送才对准确 `remoteTaskId` claim/start。原绑定代次及远端 workspace/task locator 从 requirement 带到草稿、发送，由后端复核；换绑必须重选，换本地执行项目不等于换绑。 |
 | 已领取或运行 | `dispatched` 即已占用，即使本机 run 尚未登记也不可执行或重跑；release 后须重新观察到 queued。running 仅提供真实本地 locator 对应的会话操作。 |
-| 重新执行 issue | 新鲜的成功板面显示 `assignee_type=agent`，category 为 `todo/backlog/done/blocked/cancelled`，且新鲜执行摘要无 queued/dispatched/running；无需旧 task 或会话。backlog 隐藏，`in_progress/in_review` 无入口。可为另一 Agent 入队；成员、squad、未指派、未知类型、只读、资格未知、陈旧或提交在途均不可重跑。 |
+| 重新执行 issue | 新鲜的成功板面显示 `assignee_type=agent`，category 为 `todo/backlog/done/blocked/cancelled`，且新鲜执行摘要无 queued/dispatched/running；无需旧 task 或会话。backlog 隐藏，`in_progress/in_review` 无入口。重跑仍由服务端为当前指派 Agent 入队；成员、squad、未指派、未知类型、只读、资格未知、陈旧或提交在途均不可重跑。 |
 | 无 issue 的直接任务 | 独立区按自身读取结果预填、执行、回看和本地移出，不调 issue rerun。授权有效时，board 故障不遮直接任务；陈旧卡上已有 task 须重新核验真实归属及资格才能执行。pending 故障不清板，也不凭旧资格重跑。任何一侧都不能绕过鉴权或撤权。 |
 
 `rerun_remote_issue` 在桌面命令层核验原绑定、当前远端 workspace 和 issue locator；同一 PAT 能访问两个空间，不代表旧卡仍是用户的选择。只发 `POST /api/daemon/issues/{issueId}/rerun` + daemon Bearer PAT，不附 workspace 路径、查询或请求头。按书面契约，服务端由 issue 反查 workspace 并验权（不可访问 404，非 Agent 400），按**当前指派 Agent**入队；`done/blocked/cancelled` 先回内置 `todo`。只有 **202 表示受理**，不是本机领取、会话开工或完成；重读板面与执行摘要，不解析新 task 造卡，不手动改列，不自动 claim。

@@ -380,7 +380,7 @@ pub struct TaskStatusResponse {
     pub status: String,
 }
 
-const ISSUE_BOARD_PAGE_LIMIT: usize = 500;
+const ISSUE_BOARD_PAGE_LIMIT: usize = 200;
 
 /// Lightweight workspace board row. Issue identity and display facts are independent of tasks.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1561,6 +1561,7 @@ impl MulticaClient {
     pub async fn issue_board(&self, workspace_id: &str, check: impl Fn() -> Result<(), MulticaError>) -> Result<Vec<BoardIssue>, MulticaError> {
         let mut url = self.issue_route("/api/daemon/workspaces", workspace_id, "board")?;
         url.query_pairs_mut()
+            .append_pair("scope", "mine")
             .append_pair("limit", &ISSUE_BOARD_PAGE_LIMIT.to_string());
         let pat = self.issue_pat()?;
         let mut board = Vec::<BoardIssue>::new();
@@ -2406,13 +2407,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn issue_board_reads_complete_workspace_in_500_row_pages() {
-        for count in [0_usize, 1, 500, 501, 5000] {
-            let pages = count.div_ceil(500).max(1);
+    async fn issue_board_reads_mine_in_200_row_pages() {
+        for count in [0_usize, 1, 200, 201, 5000] {
+            let pages = count.div_ceil(200).max(1);
             let responses = (0..pages)
                 .map(|p| {
-                    let end = ((p + 1) * 500).min(count);
-                    let rows = (p * 500..end)
+                    let end = ((p + 1) * 200).min(count);
+                    let rows = (p * 200..end)
                         .map(|i| issue_row(&format!("id-{i:04}")))
                         .collect();
                     let next = (p + 1 < pages).then(|| format!("id-{:04}", end - 1));
@@ -2439,11 +2440,11 @@ pub(crate) mod tests {
                 let cursor = if p == 0 {
                     String::new()
                 } else {
-                    format!("&cursor=id-{:04}", p * 500 - 1)
+                    format!("&cursor=id-{:04}", p * 200 - 1)
                 };
                 assert_eq!(
                     request.lines().next().unwrap(),
-                    format!("GET /api/daemon/workspaces/team%2Fx/board?limit=500{cursor} HTTP/1.1")
+                    format!("GET /api/daemon/workspaces/team%2Fx/board?scope=mine&limit=200{cursor} HTTP/1.1")
                 );
                 assert!(
                     request
@@ -2479,7 +2480,7 @@ pub(crate) mod tests {
         assert_eq!(row.issue_kind.as_deref(), Some("test"));
         assert!(
             server.join().unwrap()[1]
-                .starts_with("GET /api/daemon/workspaces/ws/board?limit=500&cursor=a%26b HTTP/1.1")
+                .starts_with("GET /api/daemon/workspaces/ws/board?scope=mine&limit=200&cursor=a%26b HTTP/1.1")
         );
     }
 
@@ -2506,8 +2507,8 @@ pub(crate) mod tests {
             (
                 200,
                 board_page(
-                    (0..501).map(|i| issue_row(&format!("b{i:03}"))).collect(),
-                    501,
+                    (0..201).map(|i| issue_row(&format!("b{i:03}"))).collect(),
+                    201,
                     None,
                 ),
             ),
