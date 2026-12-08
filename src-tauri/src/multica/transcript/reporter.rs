@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use camino::Utf8Path;
-use gold_band::acp::usage::{AcpUsageJournalCursor, read_prompt_usage_delta};
+use gold_band::acp::usage::{AcpUsageJournalCursor, read_prompt_usage_delta_through};
 use gold_band::config::{
     RemoteCompletedTask, RemoteTranscriptContinuity, RemoteTranscriptUsageRow, StateConfig,
 };
@@ -51,6 +51,8 @@ use super::registry::{HISTORY_LIMIT, Link, RunKey, TranscriptRegistry};
 use gold_band::app::observability::TranscriptDelivery;
 use gold_band::config::{RemoteTranscriptOrigin, RemoteUsageScope};
 
+pub(super) type UsageCeiling = Arc<HashMap<String, AcpUsageJournalCursor>>;
+
 pub(crate) enum UsageClaim {
     Fresh,
     Reused(Option<HashMap<String, AcpUsageJournalCursor>>),
@@ -76,6 +78,7 @@ pub(super) struct ReporterState {
     /// 待刷新用量的 attempt 目录（节点/turn 边界登记，由 worker 统一做文件读取）。
     pub(super) usage_pending: BTreeSet<String>,
     usage_inflight: BTreeSet<String>,
+    pub(super) usage_ceiling: Option<UsageCeiling>,
     usage_dirty: bool,
     /// 收到终态信号：做完最后一次 flush + 用量上报后退出。
     pub(super) closing: bool,
@@ -149,6 +152,7 @@ impl Reporter {
                 usage: UsageAccumulator::seeded(continuation),
                 usage_pending,
                 usage_inflight: Default::default(),
+                usage_ceiling: None,
                 usage_dirty: false,
                 closing: false,
                 stopped: false,
@@ -189,6 +193,33 @@ impl Reporter {
         Some((key, AcpUsageJournalCursor::at_native_start(&dir, seq)))
     }
 
+    pub(super) fn outstanding_usage_dirs(&self) -> BTreeSet<String> {
+        let s = self.lock();
+        s.usage_pending.union(&s.usage_inflight).cloned().collect()
+    }
+
+    // Reuse the child's boundary for shared attempts. Only parent-pending attempts
+    // omitted from that boundary need an extra EOF/anchor read, outside routing locks.
+    pub(super) fn handoff_ceiling(
+        &self,
+        dirs: BTreeSet<String>,
+        known: &HashMap<String, AcpUsageJournalCursor>,
+    ) -> UsageCeiling {
+        Arc::new(
+            dirs.into_iter()
+                .filter_map(|dir| {
+                    let dir = Utf8Path::new(&dir);
+                    let key = attempt_key(&self.run_root, dir)?;
+                    let end = known
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| AcpUsageJournalCursor::before_owner_change(dir));
+                    Some((key, end))
+                })
+                .collect(),
+        )
+    }
+
     /// 读取待刷新的 attempt 用量日志（worker 独占，不在 lifecycle 热路径上）。
     ///
     /// The single worker consumes only newly committed bytes. File I/O stays
@@ -196,46 +227,77 @@ impl Reporter {
     async fn refresh_usage(self: &Arc<Self>, attempt_dirs: &[String]) {
         let dirs = attempt_dirs.to_vec();
         let reporter = self.clone();
-        let read = tauri::async_runtime::handle().inner().spawn_blocking(move || {
-            for physical in dirs {
-                let dir = Utf8Path::new(&physical);
-                let previous = {
-                    let mut state = reporter.lock();
-                    if state.settled || state.stopped { return; }
-                    let Some(key) = attempt_key(&reporter.run_root, dir).filter(|_| state.usage.scope != RemoteUsageScope::Unattributed) else {
-                        state.usage_inflight.remove(&physical);
-                        continue;
-                    };
-                    let previous = state.usage.cursors.get(&key).cloned();
-                    if previous.is_none() && state.usage.scope == RemoteUsageScope::Reused {
-                        state.usage_inflight.remove(&physical);
-                        continue;
-                    }
-                    (key, previous)
-                };
-                let (key, cursor) = previous;
-                let result = read_prompt_usage_delta(dir, cursor.as_ref()).map(|progress| progress.map(|(cursor,segments)| {
-                    let mut delta = UsageAccumulator::default();
-                    delta.merge(segments);
-                    (cursor,delta.rows())
-                }));
-                let mut state = reporter.lock();
-                if state.settled || state.stopped { return; }
-                match result {
-                    Ok(progress) => {
-                        if let Some((cursor, rows)) = progress {
-                            state.usage_dirty |= !rows.is_empty();
-                            state.usage.apply_seed(&rows);
-                            state.usage.cursors.insert(key, cursor);
-                        }
-                        state.usage_inflight.remove(&physical);
-                    }
-                    Err(error) => warn!(task = %reporter.remote_task_id, %error, "multica usage journal unavailable"),
+        let read = tauri::async_runtime::handle()
+            .inner()
+            .spawn_blocking(move || {
+                for dir in dirs {
+                    reporter.refresh_attempt_usage(&dir);
                 }
-            }
-        });
+            });
         if let Err(error) = read.await {
             warn!(task = %self.remote_task_id, %error, "multica usage refresh failed");
+        }
+    }
+
+    fn refresh_attempt_usage(&self, physical: &str) {
+        loop {
+            let dir = Utf8Path::new(physical);
+            let previous = {
+                let mut state = self.lock();
+                if state.settled || state.stopped {
+                    return;
+                }
+                let Some(key) = attempt_key(&self.run_root, dir)
+                    .filter(|_| state.usage.scope != RemoteUsageScope::Unattributed)
+                else {
+                    state.usage_inflight.remove(physical);
+                    return;
+                };
+                let previous = state.usage.cursors.get(&key).cloned();
+                if previous.is_none() && state.usage.scope == RemoteUsageScope::Reused {
+                    state.usage_inflight.remove(physical);
+                    return;
+                }
+                (key, previous, state.usage_ceiling.clone())
+            };
+            let (key, cursor, ceiling) = previous;
+            let result = match ceiling.as_ref() {
+                Some(ends) if !ends.contains_key(&key) => Ok(None),
+                _ => read_prompt_usage_delta_through(
+                    dir,
+                    cursor.as_ref(),
+                    ceiling.as_ref().and_then(|ends| ends.get(&key)),
+                ),
+            }
+            .map(|progress| {
+                progress.map(|(cursor, segments)| {
+                    let mut delta = UsageAccumulator::default();
+                    delta.merge(segments);
+                    (cursor, delta.rows())
+                })
+            });
+            let mut state = self.lock();
+            if state.settled || state.stopped {
+                return;
+            }
+            // A read already in flight at cutover must not publish an unbounded suffix.
+            if ceiling.as_ref().map(Arc::as_ptr) != state.usage_ceiling.as_ref().map(Arc::as_ptr) {
+                continue;
+            }
+            match result {
+                Ok(progress) => {
+                    if let Some((cursor, rows)) = progress {
+                        state.usage_dirty |= !rows.is_empty();
+                        state.usage.apply_seed(&rows);
+                        state.usage.cursors.insert(key, cursor);
+                    }
+                    state.usage_inflight.remove(physical);
+                }
+                Err(error) => {
+                    warn!(task = %self.remote_task_id, %error, "multica usage journal unavailable")
+                }
+            }
+            return;
         }
     }
 
@@ -349,21 +411,27 @@ pub(crate) fn admit_run<R: Runtime>(
     run: &str,
     initial: Option<&str>,
     claim: UsageClaim,
-) -> Option<super::registry::ClaimAdmission> {
+    parent: Option<&str>,
+) -> Result<Option<super::registry::ClaimAdmission>, MulticaError> {
     let sync = app.state::<crate::multica::loop_::WorkspaceSync>();
     let context = {
-        let _binding = sync.current_binding(session).ok()?;
-        crate::multica::bridge::desktop_context(app)?
+        let _binding = sync.current_binding(session)?;
+        crate::multica::bridge::desktop_context(app)
     };
-    let link = link(app, session, &context)?;
-    app.state::<TranscriptRegistry>().admit_claim(
-        session,
-        RunKey::new(project, task, run),
-        remote,
-        link,
-        initial,
-        claim,
-    )
+    let Some(link) = context.and_then(|context| link(app, session, &context)) else {
+        return Ok(None);
+    };
+    app.state::<TranscriptRegistry>()
+        .admit_claim(
+            session,
+            RunKey::new(project, task, run),
+            remote,
+            link,
+            initial,
+            claim,
+            parent,
+        )
+        .map(Some)
 }
 
 pub(crate) fn native_prompt_started<R: Runtime>(
@@ -1248,7 +1316,9 @@ mod tests {
             .push(completed_entry("remote", "task"));
         assert!(remove_completed_task_entry(
             &mut state,
+            "ws-1",
             "remote",
+            ("proj-1", "task", "run-1"),
             Some(&registry)
         ));
         registry.publish_login(1);
@@ -1285,10 +1355,9 @@ mod tests {
         assert!(registry.baseline(&key()).is_none());
     }
     #[tokio::test]
-    async fn retirements_revoke_only_the_actual_completed_owner_and_fence_dispatched_write() {
-        use crate::multica::bridge::{
-            apply_observed_rerun_retirements, remove_completed_task_entry,
-        };
+    async fn explicit_removal_revokes_only_the_observed_owner_and_fences_dispatched_write() {
+        use crate::multica::bridge::remove_completed_task_entry;
+        let locator = ("proj-1", "task", "run-1");
         let registry = TranscriptRegistry::default();
         let state = Arc::new(Mutex::new(StateConfig::default()));
         let (started, waiting) = tokio::sync::oneshot::channel();
@@ -1326,17 +1395,28 @@ mod tests {
                 Some(HashMap::from([("remote".into(), seed.durable(&key()))]));
             cfg.remote_completed_tasks
                 .push(completed_entry("remote", "different-owner"));
-            assert_eq!(
-                apply_observed_rerun_retirements(
-                    &mut cfg,
-                    &["unknown".to_owned()].into(),
-                    Some(&registry)
-                ),
-                0
+            // Same remote id, different observed execution: the replacement and both
+            // the durable watermark and registry baseline must survive a stale click.
+            assert!(!remove_completed_task_entry(
+                &mut cfg,
+                "ws-1",
+                "remote",
+                locator,
+                Some(&registry)
+            ));
+            assert_eq!(cfg.remote_completed_tasks.len(), 1);
+            assert!(registry.baseline(&key()).is_some());
+            assert!(
+                cfg.remote_transcript_continuity
+                    .as_ref()
+                    .unwrap()
+                    .contains_key("remote")
             );
             assert!(remove_completed_task_entry(
                 &mut cfg,
+                "ws-1",
                 "remote",
+                ("proj-1", "different-owner", "run-1"),
                 Some(&registry)
             ));
             assert!(registry.baseline(&key()).is_some());
@@ -1357,14 +1437,13 @@ mod tests {
             .unwrap()
             .unwrap();
         registry.observe(key(), &text("pending"));
-        assert_eq!(
-            apply_observed_rerun_retirements(
-                &mut state.lock().unwrap(),
-                &["remote".to_owned()].into(),
-                Some(&registry)
-            ),
-            1
-        );
+        assert!(remove_completed_task_entry(
+            &mut state.lock().unwrap(),
+            "ws-1",
+            "remote",
+            locator,
+            Some(&registry)
+        ));
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(3), worker.done.cancelled())
             .await
@@ -1530,7 +1609,8 @@ mod tests {
                     &k.2,
                     None,
                     UsageClaim::Fresh,
-                )
+                    None,
+                ).unwrap()
             };
             let failed: anyhow::Result<()> = launch_with_admission(prepare(), || {
                 observe(TranscriptDelivery::Routed, app.handle(), &k.0, &event, &text("aborted"));
@@ -1988,6 +2068,107 @@ mod tests {
             assert!(!valid_locator(invalid), "{invalid:?}");
         }
         assert!(valid_locator("rounds/一/nodes/alpha.v2/attempt-001"));
+    }
+
+    #[tokio::test]
+    async fn retry_handoff_parent_pending_usage_excludes_child_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap().to_owned();
+        let dir = root.join("attempt");
+        write_usage_turn(&dir, 1, 100);
+        let (frozen, wait) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some((frozen, gate)));
+        let (result, totals) = oneshot::channel();
+        let result = Mutex::new(Some(result));
+        let link = Link {
+            run_root: Arc::new(move |_| root.clone()),
+            persist: Arc::new(move |_, _, seed| {
+                if seed.remote_task_id != "parent" {
+                    return;
+                }
+                if let Some((tx, gate)) = gate.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                } else if let Some(tx) = result.lock().unwrap().take() {
+                    tx.send(
+                        seed.usage_seed
+                            .iter()
+                            .map(|row| row.input_tokens)
+                            .sum::<u64>(),
+                    )
+                    .unwrap();
+                }
+            }),
+            ..test_link()
+        };
+        let reg = TranscriptRegistry::default();
+        reg.register(0, key(), "parent", link.clone(), None);
+        reg.close(&key(), DRAIN_TIMEOUT).unwrap();
+        tokio::time::timeout(DRAIN_TIMEOUT, wait)
+            .await
+            .unwrap()
+            .unwrap();
+        reg.usage(&key(), dir.as_str());
+        let child = reg
+            .admit_claim(
+                0,
+                key(),
+                "child",
+                link,
+                None,
+                UsageClaim::Reused(Some(HashMap::from([(
+                    "attempt".to_owned(),
+                    AcpUsageJournalCursor::before_owner_change(&dir),
+                )]))),
+                Some("parent"),
+            )
+            .unwrap();
+        write_usage_turn(&dir, 2, 20);
+        let child_reporter = reg.active(&key()).unwrap();
+        reg.usage(&key(), dir.as_str());
+        child.commit();
+        reg.close(&key(), DRAIN_TIMEOUT).unwrap().cancelled().await;
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(DRAIN_TIMEOUT, totals)
+                .await
+                .unwrap()
+                .unwrap(),
+            100
+        );
+        assert_eq!(
+            capture_continuation(&child_reporter).usage_seed[0].input_tokens,
+            20
+        );
+        reg.reset(1);
+    }
+
+    #[test]
+    fn retiring_usage_never_follows_an_unproven_or_replaced_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let missing = AcpUsageJournalCursor::before_owner_change(dir);
+        write_usage_turn(dir, 1, 100);
+        let end = AcpUsageJournalCursor::before_owner_change(dir);
+        assert!(
+            read_prompt_usage_delta_through(dir, None, Some(&missing))
+                .unwrap()
+                .is_none()
+        );
+        let path = dir.join("acp.prompt-usage.jsonl");
+        std::fs::write(&path, b"{}\n").unwrap();
+        assert!(
+            read_prompt_usage_delta_through(dir, None, Some(&end))
+                .unwrap()
+                .is_none()
+        );
+        write_usage_turn(dir, 2, 2000);
+        assert!(
+            read_prompt_usage_delta_through(dir, None, Some(&end))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

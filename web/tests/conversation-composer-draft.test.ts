@@ -62,7 +62,7 @@ describe('ConversationComposer draft cross-page retention', () => {
       attachments: [makeAttachment('a1')],
       workspaceFiles: [],
       quotes: [],
-      remote: { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: '远程任务', attachments: [], excludedAttachmentIds: [] },
+      remote: { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: '远程任务', attachments: [], excludedAttachmentIds: [] },
       forge: null,
       submission: { kind: 'send' },
     };
@@ -141,7 +141,7 @@ describe('ConversationComposer draft cross-page retention', () => {
     const next = conversationComposerDraftReducer(state, {
       type: 'prefill',
       content: '远程需求',
-      remote: { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: '远程任务', attachments: [] },
+      remote: { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: '远程任务', attachments: [] },
     });
     expect(next.forge).toBeNull();
     expect(next.remote?.remoteTaskId).toBe('rt-1');
@@ -206,7 +206,7 @@ describe('ConversationComposer draft cross-page retention', () => {
     expect(state.quotes).toEqual([quote]);
     expect(conversationComposerDraftReducer(state, { type: 'setQuotes', quotes: state.quotes })).toBe(state);
     expect(conversationComposerDraftReducer(state, { type: 'setContent', content: 'more' }).quotes).toEqual([quote]);
-    expect(conversationComposerDraftReducer(state, { type: 'prefill', content: 'remote', remote: { source: 'multica', remoteTaskId: 'rt', workspaceId: 'ws', title: 'T', attachments: [] } }).quotes).toEqual([]);
+    expect(conversationComposerDraftReducer(state, { type: 'prefill', content: 'remote', remote: { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt', workspaceId: 'ws', title: 'T', attachments: [] } }).quotes).toEqual([]);
     expect(conversationComposerDraftReducer(state, { type: 'reset' }).quotes).toEqual([]);
   });
 
@@ -319,7 +319,7 @@ describe('ConversationComposer draft cross-page retention', () => {
       quotes: [],
       remote: null,      forge: null,      submission: { kind: 'send' },
     };
-    const binding: ConversationComposerRemoteBinding = { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
+    const binding: ConversationComposerRemoteBinding = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
     const next = conversationComposerDraftReducer(state, { type: 'prefill', content: '远程任务需求正文', remote: binding });
 
     expect(next.content).toBe('远程任务需求正文');
@@ -330,7 +330,7 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('editing prefilled content keeps the remote binding (setContent preserves the binding)', () => {
-    const binding: ConversationComposerRemoteBinding = { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
+    const binding: ConversationComposerRemoteBinding = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
     let state = conversationComposerDraftReducer(
       { content: '需求', attachments: [], workspaceFiles: [], quotes: [], remote: null, forge: null, submission: { kind: 'send' } },
       { type: 'prefill', content: '需求', remote: binding },
@@ -344,7 +344,7 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('clearRemote drops the binding but keeps content and attachments (chip removed → local compose)', () => {
-    const binding: ConversationComposerRemoteBinding = { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
+    const binding: ConversationComposerRemoteBinding = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
     const state: ConversationComposerDraftState = { content: '需求正文', attachments: [makeAttachment('a1')], workspaceFiles: [], quotes: [], remote: binding, forge: null, submission: { kind: 'send' } };
     const next = conversationComposerDraftReducer(state, { type: 'clearRemote' });
 
@@ -369,7 +369,7 @@ describe('ConversationComposer draft cross-page retention', () => {
       { id: 'att-1', filename: '多值测试样本.zip', contentType: 'application/zip' },
       { id: 'att-2', filename: 'att-2', contentType: null },
     ];
-    const binding: ConversationComposerRemoteBinding = { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments, excludedAttachmentIds: [] };
+    const binding: ConversationComposerRemoteBinding = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments, excludedAttachmentIds: [] };
     let state = conversationComposerDraftReducer(
       { content: '', attachments: [], workspaceFiles: [], quotes: [], remote: null, forge: null, submission: { kind: 'send' } },
       { type: 'prefill', content: '需求正文', remote: binding },
@@ -394,7 +394,7 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('scopes exclusions to one prefill, even for another draft with identical task and attachment IDs', () => {
-    const remote = { source: 'multica', remoteTaskId: 'task', workspaceId: 'ws', title: 'Task', attachments: [
+    const remote = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'task', workspaceId: 'ws', title: 'Task', attachments: [
       { id: 'a', filename: 'same.zip', contentType: null }, { id: 'b', filename: 'same.zip', contentType: null },
     ] };
     const prefill = { type: 'prefill' as const, remote, content: 'requirement' };
@@ -427,7 +427,7 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('reset clears a leftover remote binding so the next local compose is not mistaken for a remote run', () => {
-    const binding: ConversationComposerRemoteBinding = { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
+    const binding: ConversationComposerRemoteBinding = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
     let state: ConversationComposerDraftState = { content: '需求', attachments: [], workspaceFiles: [], quotes: [], remote: binding, forge: null, submission: { kind: 'send' } };
     state = conversationComposerDraftReducer(state, { type: 'reset' });
 
@@ -436,7 +436,7 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('prefill from scheduled-task mode returns the draft to send intent (remote prepare owns the draft)', () => {
-    const binding: ConversationComposerRemoteBinding = { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
+    const binding: ConversationComposerRemoteBinding = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
     let state = createInitialConversationComposerDraft();
     state = conversationComposerDraftReducer(state, { type: 'enterScheduledTask' });
     state = conversationComposerDraftReducer(state, { type: 'prefill', content: '远程任务需求正文', remote: binding });
@@ -447,7 +447,7 @@ describe('ConversationComposer draft cross-page retention', () => {
   });
 
   it('enterScheduledTask drops a remote binding (submission intents are mutually exclusive)', () => {
-    const binding: ConversationComposerRemoteBinding = { source: 'multica', remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
+    const binding: ConversationComposerRemoteBinding = { source: 'multica', bindingGeneration: 17, remoteTaskId: 'rt-1', workspaceId: 'ws-1', title: 'T1', attachments: [], excludedAttachmentIds: [] };
     let state = createInitialConversationComposerDraft();
     state = conversationComposerDraftReducer(state, { type: 'prefill', content: '需求', remote: binding });
     state = conversationComposerDraftReducer(state, { type: 'enterScheduledTask' });

@@ -16,9 +16,8 @@
 //!   cancel-detection 上下文消歧）。**M5-bp（开发设计 §12.55）：direct 模式 + issue 关联的 Success
 //!   改为 completion-output 块门控**——最终回复提不出块 → 扣留完成（不上报终态、保留
 //!   active_runs/task_conversations，远端保持 running 供对话继续）；非 direct / 非 issue 维持原
-//!   fail-open 路径。在飞映射落空但 Success 的 run 是**终态后追问 run**：按
-//!   local_task_id 反查 completed 历史，补交了 `completion-output` 时用不带 status 键的 PATCH
-//!   只补写输出（`relay_late_completion_output`，issue 完成输出传递的多 run 场景）。
+//!   fail-open 路径。无在飞映射的 Success 事件仅在 project/task/run 唯一命中已完成的 issue 任务时，
+//!   才补写追问的 `completion-output`，不写 status（`relay_late_completion_output`）。
 //! - `AcpTurnFinished`：Direct 后续追问在同一 attempt 内收尾、**不产生新的 RunCompleted**——
 //!   M5-bp 起该事件兼作门控的 turn 级触发：命中在飞 direct+issue 任务且最终回复带块 → 完成路径
 //!   （complete + issue done + finalize）；在飞但不属门控（workflow/auto/非 issue）→ 交 run 收尾
@@ -27,8 +26,7 @@
 //! - `RunPaused`/`InterventionRequested`：**绝对不上报终态**（multica 继续 running，本地处理
 //!   elicitation/permission，开发设计 2.5 Paused 盲区）。
 //!
-//! 归属：本地 lifecycle 事件只带 display task_id/run_id（无 repo_root），靠 `active_runs`
-//! 反查 (local_task_id, local_run_id) → remote_task_id（多 workspace/多 run 不串台）。
+//! 归属：在飞与迟到补写均按事件的 project/task/run 匹配唯一来源。
 //! HTTP 调用经 `tauri::async_runtime::spawn` 异步执行（订阅器回调在 runtime 热路径，不可阻塞）。
 
 use std::sync::{Arc, OnceLock};
@@ -43,22 +41,24 @@ use tracing::{debug, info, warn};
 
 use crate::multica::client::{MulticaClient, ReportDpmsStoryRequest};
 use crate::multica::config::{get_pat, multica_base_url, multica_settings};
+use crate::multica::error::MulticaError;
 use crate::multica::handoff;
+use crate::multica::loop_::WorkspaceSync;
 use crate::multica::state::{
     ActiveRemoteRun, DPMS_PRODUCT_MEMORY_KEY, DPMS_STORY_MEMORY_KEY, MulticaRuntimeState,
-    SharedMulticaState,
+    SharedMulticaState, UnresolvedRunSource,
 };
 use crate::remote::{REMOTE_SOURCE_SETTINGS_UPDATED_EVENT, REMOTE_TASKS_UPDATED_EVENT};
 use crate::state::{DesktopContext, DesktopState};
 
 /// 通知前端远程任务状态已变更（事件常量定义在通用层 `remote` 模块，前端 sidebar 监听 →
-/// re-fetch `get_remote_issue_board` 刷新，开发设计 M5-b）。
+/// 触发当前 workspace 的看板与执行摘要独立刷新）。
 ///
 /// 语义 = **任务生命周期**（claim/start/complete/fail/cancel、取消检测作废）。由 bridge 终态上报与
 /// loop 取消检测 emit。连接态/工作空间绑定变更走 [`emit_remote_source_settings_updated`]。
 ///
 /// 载荷为空——前端按「全量 re-fetch sidebar」处理（照搬 `emit_agent_registry_updated` 的 unit 载荷模式，
-/// 避免在后端组装易腐化的部分 VM；前端单一数据源 `get_remote_issue_board`）。
+/// 避免在事件里组装部分 VM）。
 pub(crate) fn emit_remote_tasks_updated<R: Runtime>(app_handle: &AppHandle<R>) {
     let _ = app_handle.emit(REMOTE_TASKS_UPDATED_EVENT, ());
 }
@@ -248,7 +248,7 @@ fn read_worker_ref_session(attempt_dir: &str) -> Option<(String, String)> {
 
 /// 构造 multica lifecycle 订阅器（注册于 `register_lifecycle_subscribers`）。
 ///
-/// `Arc<dyn Fn(RuntimeLifecycleEvent) + Send + Sync>`，回调在 runtime 热路径——只做轻量
+/// 回调在 runtime 热路径——只做轻量
 /// 归属查找，命中 multica 在飞任务后 `spawn` 异步 HTTP（pin/complete/fail）。
 pub fn create_multica_subscriber(
     app_handle: AppHandle,
@@ -266,7 +266,7 @@ pub fn create_multica_subscriber(
                 outcome,
                 ..
             } => {
-                let Some((remote_task_id, run)) =
+                let Ok(Some((remote_task_id, run))) =
                     lookup_active_run(&app_handle, delivery, &project_id, &task_id, &run_id)
                 else {
                     return; // 非 multica 在飞任务（本地普通 run）→ 不处理。
@@ -310,22 +310,25 @@ pub fn create_multica_subscriber(
                 attempt_dir,
                 ..
             } => {
-                let Some((remote_task_id, run)) =
+                let Ok(active) =
                     lookup_active_run(&app_handle, delivery, &project_id, &task_id, &run_id)
                 else {
-                    // 无在飞映射的本地 run：绝大多数是普通本地任务；需要处理的例外是
-                    // 「multica 任务终态后的 run」——rerun 等无映射收尾的 run（追问的收尾
-                    // 主边界在 AcpTurnFinished：追问不产生新的 RunCompleted，见该分支）。
-                    // Success 侧迟到补发 completion-output（首 run fail-open 标 done 后补交）；
-                    // 反查 completed 历史含 state.json 磁盘读，故整体移入 spawn 异步执行
-                    // （订阅器回调在热路径，不可阻塞）；Failure/Killed 无补发语义，不进 spawn。
-                    //
+                    return;
+                };
+                let Some((remote_task_id, run)) = active else {
+                    // 无在飞映射的本地 run：绝大多数是普通本地任务；唯一需要处理的例外是
+                    // 「multica 任务终态后的追问 run」——首 run fail-open 标 done 时可能没
+                    // 提出交付说明，用户追问后 agent 补交。反查 completed 历史含 state.json
+                    // 磁盘读，故整体移入 spawn 异步执行（订阅器回调在热路径，不可阻塞）；
+                    // Failure/Killed 无补发语义，不进 spawn。
                     if outcome == RunOutcome::Success {
                         let app_handle = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
                             relay_late_completion_output(
                                 app_handle,
+                                &project_id,
                                 &task_id,
+                                &run_id,
                                 attempt_dir.as_deref(),
                             )
                             .await;
@@ -373,36 +376,46 @@ pub fn create_multica_subscriber(
                 attempt_dir,
                 ..
             } => {
-                let active =
-                    lookup_active_run(&app_handle, delivery, &project_id, &task_id, &run_id);
                 // Failed/Cancelled 无交付语义。
                 if outcome != AcpTurnOutcome::Completed {
                     return;
                 }
                 // Direct 排队的多条追问逐条触发 turn 事件，中间态 turn（batch_continues=true，
                 // 后面还有排队 prompt）不是「最终回复」——此时提取的块可能是中间产物，跳过
-                // 门控也跳过补发（终态 turn / run 收尾会再判）。追问的执行记录收尾不受影响：
-                // 每个 turn 边界都已排空（下一排队 prompt 首事件按新水位重新懒挂载）。
+                // 门控也跳过补发（终态 turn / run 收尾会再判）。
                 if batch_progress.continues {
                     return;
                 }
-                let Some((remote_task_id, run)) = active else {
-                    // 无在飞映射（任务已终态 / 普通本地会话）：M5-bl/bn 迟到补发——按 completed
-                    // 历史反查，在飞任务天然不在历史里。事件逐消息触发，反查含磁盘读故移入 spawn。
+                // M5-bp 决策点 2：命中在飞 direct+issue 任务（含被扣留完成的）→ turn 收尾门控。
+                // Direct 后续追问在同一 attempt 内收尾、不产生新的 RunCompleted，被扣留的任务
+                // 只能靠本事件补判完成。
+                let Ok(active) =
+                    lookup_active_run(&app_handle, delivery, &project_id, &task_id, &run_id)
+                else {
+                    return;
+                };
+                if let Some((remote_task_id, run)) = active {
+                    // 仅 direct 门控：工作流/自动编排的节点回合不经过会话 prompt 层（无本事件），
+                    // 其阶段性上送挂在 NodeCompleted 边界（见上方 NodeCompleted 臂）。
                     let app_handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        relay_late_completion_output(app_handle, &task_id, attempt_dir.as_deref())
+                        handle_turn_completion_gate(app_handle, remote_task_id, run, attempt_dir)
                             .await;
                     });
                     return;
-                };
-                // M5-bp 决策点 2：命中在飞 direct+issue 任务（含被扣留完成的）→ turn 收尾门控。
-                // Direct 后续追问在同一 attempt 内收尾、不产生新的 RunCompleted，被扣留的任务
-                // 只能靠本事件补判完成。仅 direct 门控：工作流/自动编排的节点回合不经过会话
-                // prompt 层（无本事件），其阶段性上送挂在 NodeCompleted 边界。
+                }
+                // 无在飞映射（任务已终态 / 普通本地会话）：M5-bl/bn 迟到补发——按 completed
+                // 历史反查，在飞任务天然不在历史里。事件逐消息触发，反查含磁盘读故移入 spawn。
                 let app_handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    handle_turn_completion_gate(app_handle, remote_task_id, run, attempt_dir).await;
+                    relay_late_completion_output(
+                        app_handle,
+                        &project_id,
+                        &task_id,
+                        &run_id,
+                        attempt_dir.as_deref(),
+                    )
+                    .await;
                 });
             }
             // RunPaused / InterventionRequested / NodeStarted：不上报终态。
@@ -411,42 +424,45 @@ pub fn create_multica_subscriber(
     })
 }
 
-/// 按 (local_task_id, local_run_id) 反查在飞 multica 任务（锁内 clone 后释放）。
+/// 按事件的完整本地身份反查唯一在飞任务（锁内 clone 后释放）。
 fn lookup_active_run(
     app: &AppHandle,
     delivery: gold_band::app::observability::TranscriptDelivery,
-    project_id: &str,
+    local_project_id: &str,
     local_task_id: &str,
     local_run_id: &str,
-) -> Option<(String, ActiveRemoteRun)> {
-    let shared = shared_multica_state(app)?;
-    let guard = shared.lock().ok()?;
-    let (remote, mut run) =
-        guard.find_active_run_by_local(project_id, local_task_id, local_run_id)?;
-    // Restrict this event job, not the canonical claim or another concurrent producer.
-    if delivery == gold_band::app::observability::TranscriptDelivery::LocalOnly {
-        run.transcript_delivery = delivery;
-    }
-    Some((remote, run))
+) -> Result<Option<(String, ActiveRemoteRun)>, UnresolvedRunSource> {
+    let shared = shared_multica_state(app).ok_or(UnresolvedRunSource)?;
+    let guard = MulticaRuntimeState::lock_degraded(&shared).ok_or(UnresolvedRunSource)?;
+    Ok(guard
+        .find_active_run_by_local(local_project_id, local_task_id, local_run_id)?
+        .map(|(id, run)| {
+            let mut run = run.clone();
+            // Restrict this event job, not the canonical claim.
+            if delivery == gold_band::app::observability::TranscriptDelivery::LocalOnly {
+                run.transcript_delivery = delivery;
+            }
+            (id.clone(), run)
+        }))
 }
 
 /// 原子「映射复验 + 认领」完成路径（M5-bp 双事件竞态守卫 + M5-cj，语义见
 /// `MulticaRuntimeState::begin_completion_for_run`）。
 ///
-/// 状态不可达（managed state 缺失/锁中毒）时放行（fail-open：守卫缺失退回旧行为，不让
-/// 竞态守卫反过来卡死完成）。
+/// 映射不可读时无法确认来源，不认领完成。
 fn begin_completion_for_run(app: &AppHandle, remote_task_id: &str, run: &ActiveRemoteRun) -> bool {
     shared_multica_state(app)
         .and_then(|shared| {
             shared.lock().ok().map(|mut guard| {
                 guard.begin_completion_for_run(
                     remote_task_id,
+                    &run.local_project_id,
                     &run.local_task_id,
                     &run.local_run_id,
                 )
             })
         })
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 // ── 异步处理（spawn 内执行）────────────────────────────────────────────────────
@@ -463,7 +479,7 @@ async fn handle_node_completed(
     // M5-cm 早回写（节点成功边界）：故事已写任务记忆即回写，平台立即可见。失败/取消节点无
     // 产出语义不触发；与 pin 逻辑相互独立（worker-ref 未就绪不阻断回写），守卫+去重在
     // [`report_dpms_story_if_changed`] 内。direct 任务同 turn 也有 turn 边界钩子，重复触发由
-    // `last_dpms_report` 去重吸收。
+    // `confirmed_dpms_report` 去重吸收。
     if outcome == NODE_COMPLETED_OUTCOME_SUCCESS
         && let (Some(context), Some(shared)) = (desktop_context(&app), shared_multica_state(&app))
     {
@@ -551,7 +567,7 @@ async fn execute_complete_run(
 ) {
     // 执行时映射复验（M5-cj）：入队（事件回调）到执行（消费者）之间隔着前序作业的 HTTP，
     // 同 turn 的收尾门控（AcpTurnFinished 旁路 spawn）可在等待期间完成并 finalize 同一任务
-    // （active_runs 已清）。事件时快照不回头，此处按 (local_task_id, local_run_id) 重查在飞
+    // （active_runs 已清）。事件时快照不回头，此处按 project/task/run 和 remote task 重查在飞
     // 映射：映射已落 = 他方已终态收尾 → 本作业整体退出（终态上报/历史/刷新均由认领方完成），
     // 防对已终态任务二次 complete。复验后、认领前的窗口仍由 begin_completion 兜底。
     let mapping_alive = shared_multica_state(app).is_some_and(|shared| {
@@ -562,7 +578,7 @@ async fn execute_complete_run(
                     &run.local_task_id,
                     &run.local_run_id,
                 )
-                .is_some()
+                .is_ok_and(|found| found.is_some_and(|(id, _)| id == remote_task_id))
         })
     });
     if !mapping_alive {
@@ -903,16 +919,8 @@ fn read_dpms_report_body(
     .and_then(|snapshot| dpms_report_body_from_snapshot(&snapshot))
 }
 
-/// 回写统一入口（早回写钩子与终态兜底共用，M5-cm 建立）：守卫 → 组装 body → 与在飞 run 的
-/// `last_dpms_report` 比较 → 不同才 POST → 成功/409 后记录。body 只含 story id（M5-cn）。
-///
-/// 去重：相同 body 跳过（服务端已持有）；不同（run 内创建了新 story）再发。409（已链接异
-/// id，服务端不落任何字段）同样记录 body：再发只会再 409，记录即「不再为该 body 重试」。
-/// 网络失败不记录，下一边界（节点/turn/终态）自然重试，终态是最后机会。
-///
-/// 并发容忍：比较与发送不在同一临界区（锁不覆盖网络调用）——同 run 的节点与 turn 钩子并发
-/// 双发由服务端幂等（同 id 重放 200）吸收，最坏一次冗余 POST。run 已不在飞（他方终态收尾
-/// 已清映射）→ 比较时即整体跳过。
+/// 节点、turn 和终态共用：取 claim 和任务记忆，随后按当前 run 决定是否发送。
+/// 2xx 确认关联；409 只记被拒的请求体。网络失败由后续边界重试。
 pub(crate) async fn report_dpms_story_if_changed(
     context: &DesktopContext,
     shared: &SharedMulticaState,
@@ -935,40 +943,56 @@ pub(crate) async fn report_dpms_story_if_changed(
         );
         return;
     };
-    // 锁内只做比较（run 不在飞 = 他方已收尾 → 整体退出，防对已终态任务补发）。
-    let unchanged = MulticaRuntimeState::lock_degraded(&shared).is_some_and(|guard| {
-        guard
-            .active_runs
-            .get(remote_task_id)
-            .is_some_and(|live| live.last_dpms_report.as_ref() == Some(&body))
-    });
-    if unchanged {
-        return;
-    }
-    let Some(issue) = run.issue_id.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return;
-    };
     let Some(client) = multica_client(context) else {
         return;
     };
-    match client
-        .report_issue_dpms_story(&run.workspace_id, issue, &body)
+    report_dpms_body(&client, shared, remote_task_id, run, body).await;
+}
+
+async fn report_dpms_body(
+    client: &MulticaClient,
+    shared: &SharedMulticaState,
+    remote_task_id: &str,
+    run: &ActiveRemoteRun,
+    body: ReportDpmsStoryRequest,
+) {
+    let Some(issue) = crate::multica::vm::normalized_issue_ref(run.issue_id.as_deref()) else {
+        return;
+    };
+    let may_send = || {
+        MulticaRuntimeState::lock_degraded(shared).is_some_and(|state| {
+            state.active_runs.get(remote_task_id).is_some_and(|live| {
+                live.same_execution(run)
+                    && should_report_dpms_story(live)
+                    && live.confirmed_dpms_report.as_ref() != Some(&body)
+                    && live.rejected_dpms_report.as_ref() != Some(&body)
+            })
+        })
+    };
+    let confirmed = match client
+        .report_issue_dpms_story(&run.workspace_id, issue, &body, may_send)
         .await
     {
-        Ok(()) | Err(crate::multica::error::MulticaError::IssueLinkConflict) => {
-            // 记录已发 body（成功与 409 都不再为同一 body 重发）；run 已被终态收尾清出则放弃记录。
-            if let Ok(mut state) = shared.lock() {
-                if let Some(live) = state.active_runs.get_mut(remote_task_id) {
-                    live.last_dpms_report = Some(body);
-                }
+        Ok(false) => return,
+        Ok(true) => true,
+        Err(MulticaError::IssueLinkConflict) => false,
+        Err(e) => {
+            warn!(task = %remote_task_id, issue, %e, "multica report_issue_dpms_story failed (next boundary retries; terminal is last chance)");
+            return;
+        }
+    };
+    if let Some(mut state) = MulticaRuntimeState::lock_degraded(shared) {
+        if let Some(live) = state
+            .active_runs
+            .get_mut(remote_task_id)
+            .filter(|live| live.same_execution(run))
+        {
+            if confirmed {
+                live.confirmed_dpms_report = Some(body);
+            } else {
+                live.rejected_dpms_report = Some(body);
             }
         }
-        Err(e) => warn!(
-            task = %remote_task_id,
-            issue = %issue,
-            %e,
-            "multica report_issue_dpms_story failed (next boundary retries; terminal is last chance)"
-        ),
     }
 }
 
@@ -1269,7 +1293,7 @@ async fn push_workflow_completion_snapshot(
 /// 围栏块）；用户在本地会话继续追问、agent 补交了块。触发源有两个（同一补写通道，PUT 幂等
 /// 覆盖）：终态后追问 **run**（`RunCompleted` 反查不到 active run）与 Direct 后续追问
 /// **turn**（`AcpTurnFinished`——追问在同一 attempt 内收尾、不产生新的 RunCompleted）。
-/// 均按 local_task_id 从「最近完成」历史找回 issue 关联，用**不带 status 键**的 PATCH 只补写
+/// 均按事件的 project/task/run 从终态历史找回唯一 issue 关联，用**不带 status 键**的 PUT 只补写
 /// `completion_output`（服务端字段级 merge：issue 状态可能已被 reopen/人工流转，迟到写入
 /// 不得拉回 done）。
 ///
@@ -1277,7 +1301,7 @@ async fn push_workflow_completion_snapshot(
 ///   逐消息触发，不刷日志）。
 /// - 命中 multica 终态任务但提不出块 → info 日志：这正是「补发触发过但无内容可送」的
 ///   诊断分界（M5-bl 排查时四个静默 return 让触发缺失不可见）。
-/// - PATCH 失败 → warn：迟到的自愈写入，不重试不阻断（下次补交整体覆盖，服务端
+/// - PUT 失败 → warn：迟到的自愈写入，不重试不阻断（下次补交整体覆盖，服务端
 ///   「done 后补写自愈」语义）。
 /// - 本地状态零改动（completed 历史与 issue 状态均不动）。
 ///
@@ -1286,10 +1310,18 @@ async fn push_workflow_completion_snapshot(
 /// 避免每条追问消息都读大 timeline。
 async fn relay_late_completion_output(
     app: AppHandle,
+    local_project_id: &str,
     local_task_id: &str,
+    local_run_id: &str,
     attempt_dir: Option<&str>,
 ) {
-    // 未连接时无处可发（multica_client 是纯内存检查，先挡掉最便宜）。
+    // 读配置、历史和 timeline 前记住绑定；不跨文件读取或 HTTP 持锁。
+    let Some(sync) = app.try_state::<WorkspaceSync>() else {
+        return;
+    };
+    let Ok(generation) = sync.binding().map(|current| *current) else {
+        return;
+    };
     let Some(context) = desktop_context(&app) else {
         return;
     };
@@ -1303,7 +1335,7 @@ async fn relay_late_completion_output(
         return;
     };
     let Some((workspace_id, issue, remote_task_id)) =
-        find_completed_issue_task(&state, local_task_id)
+        find_completed_issue_task(&state, local_project_id, local_task_id, local_run_id)
     else {
         return;
     };
@@ -1326,9 +1358,8 @@ async fn relay_late_completion_output(
         }
         return;
     };
-    if let Err(e) = client
-        .update_issue_completion_output(&workspace_id, &issue, &output)
-        .await
+    if let Err(e) =
+        put_late_completion_output(&sync, generation, &client, &workspace_id, &issue, &output).await
     {
         warn!(
             task = %remote_task_id,
@@ -1346,6 +1377,21 @@ async fn relay_late_completion_output(
     );
 }
 
+/// 最后一次本机绑定校验，不尝试撤销已发出的请求或判定远端是否已有后继 task。
+async fn put_late_completion_output(
+    sync: &WorkspaceSync,
+    generation: u64,
+    client: &MulticaClient,
+    workspace: &str,
+    issue: &str,
+    output: &str,
+) -> Result<(), MulticaError> {
+    drop(sync.current_binding(generation)?);
+    client
+        .update_issue_completion_output(workspace, issue, output)
+        .await
+}
+
 /// 终态本地收尾：移 active_runs + 清 task_conversations + 记 completed 历史快照（status 由 pending 决定）。
 fn finalize_terminal(
     app: &AppHandle,
@@ -1353,75 +1399,81 @@ fn finalize_terminal(
     run: &ActiveRemoteRun,
     pending: PendingUpdate,
 ) {
-    // live 优先读取在飞条目的 DPMS 回传值（与清映射同一临界区，读取先于 drop）：终态路径
-    // 持有的 run 是事件回调时克隆的旧副本，同 turn「回写 + 完成」窗口内快照恒旧——终态
-    // 历史读快照会把已回传记成未回传（徽标常驻），解析规则见 [`resolve_terminal_dpms_report`]。
-    let take_live = || {
-        let shared = shared_multica_state(app)?;
-        let mut g = shared.lock().ok()?;
-        let live = g.active_runs.get(remote_task_id)?;
-        if live.local_project_id != run.local_project_id
-            || live.local_task_id != run.local_task_id
-            || live.local_run_id != run.local_run_id
-        {
-            return None;
-        }
-        let report = live.last_dpms_report.clone();
-        g.drop_active_run(remote_task_id);
-        g.end_completion(remote_task_id);
-        report
-    };
-    let Some(context) = desktop_context(app) else {
-        take_live();
+    let (Some(context), Some(shared)) = (desktop_context(app), shared_multica_state(app)) else {
         return;
     };
     let status = match pending {
         PendingUpdate::ClearOnSuccess => "completed",
         PendingUpdate::AddOnFailure => "failed",
     };
-    // 终态本地收尾经 with_state 原子 RMW（清 task_conversations + 记 completed 历史）；
-    // 防并发终态/取消收尾 lost-update（同一 remote 的 NodeCompleted 与 RunCompleted 并发 save 互不覆盖）。
+    let mut read = false;
     if let Err(e) = context.app().with_state(|state| {
-        // Withdraw runtime ownership only inside the transaction that publishes history:
-        // another reporter pruning watermarks then sees either the claim or the completed row.
-        let mut resolved_run = run.clone();
-        resolved_run.last_dpms_report = resolve_terminal_dpms_report(take_live().as_ref(), run);
-        // 清断点续跑索引（任务已终态，不再续跑此 remote task）。
-        if let Some(convs) = state.remote_task_conversations.as_mut() {
-            convs.remove(remote_task_id);
-        }
-        // 「最近完成」历史快照（Issue 3C）：active→completed，保留 remote↔local 链接供远程 tab 回看。
-        // task_conversations 此处已清（续跑语义不变），但 completed 历史独立常驻，供用户回看本地会话。
-        record_completed_task(
+        read = true;
+        let changed = finalize_terminal_state(
             state,
-            completed_task_from_run(
-                remote_task_id,
-                &resolved_run,
-                status,
-                chrono::Utc::now().to_rfc3339(),
-            ),
+            &shared,
+            remote_task_id,
+            run,
+            status,
             app.try_state::<crate::multica::transcript::TranscriptRegistry>()
                 .as_deref(),
         );
-        (true, ())
+        (changed, ())
     }) {
-        take_live();
+        // A broken history file must not leave a terminal run occupying the live slot.
+        if !read {
+            if let Some(mut runtime) = MulticaRuntimeState::lock_degraded(&shared) {
+                take_terminal_run(&mut runtime, remote_task_id, run);
+            }
+        }
         warn!(%e, "multica finalize: state rmw failed");
     }
 }
 
-/// 终态历史 DPMS 回传值解析（纯函数）：live 在飞条目的 `last_dpms_report` 优先，快照回退。
-///
-/// 根因修正：回写唯一写入 live 条目（[`report_dpms_story_if_changed`]），而终态路径持有的
-/// `run` 是事件回调时克隆的旧副本——「同 turn 回写 + 完成」（direct 单轮完成的最典型路径）
-/// 与「终态兜底才回写成功」两种窗口内快照恒 None，终态历史读快照会把「已回传」记成
-/// 「未回传」，终态行「待回传 DPMS」徽标常驻不清。live 未记/缺席回退快照值：快照是更早
-/// 时刻的 live 克隆，其值 live 必然也持有，缺席只在映射已被他方收尾清除的防御路径出现。
-fn resolve_terminal_dpms_report(
-    live: Option<&crate::multica::client::ReportDpmsStoryRequest>,
-    snapshot: &ActiveRemoteRun,
-) -> Option<crate::multica::client::ReportDpmsStoryRequest> {
-    live.cloned().or_else(|| snapshot.last_dpms_report.clone())
+fn finalize_terminal_state(
+    state: &mut StateConfig,
+    shared: &SharedMulticaState,
+    remote_task_id: &str,
+    run: &ActiveRemoteRun,
+    status: &str,
+    registry: Option<&crate::multica::transcript::TranscriptRegistry>,
+) -> bool {
+    // Stay inside the history transaction but release the runtime lock before registry cleanup.
+    let Some(resolved_run) = MulticaRuntimeState::lock_degraded(shared)
+        .and_then(|mut runtime| take_terminal_run(&mut runtime, remote_task_id, run))
+    else {
+        return false;
+    };
+    if let Some(convs) = state.remote_task_conversations.as_mut() {
+        convs.remove(remote_task_id);
+    }
+    record_completed_task(
+        state,
+        completed_task_from_run(
+            remote_task_id,
+            &resolved_run,
+            status,
+            chrono::Utc::now().to_rfc3339(),
+        ),
+        registry,
+    );
+    true
+}
+
+/// Consume the current run and its completion claim together. A late callback owns neither
+/// the replacement's in-memory facts nor its checkpoint/history row.
+fn take_terminal_run(
+    runtime: &mut MulticaRuntimeState,
+    remote: &str,
+    run: &ActiveRemoteRun,
+) -> Option<ActiveRemoteRun> {
+    runtime
+        .active_runs
+        .get(remote)
+        .filter(|live| live.same_execution(run))?;
+    let current = runtime.drop_active_run(remote)?;
+    runtime.end_completion(remote);
+    Some(current)
 }
 
 /// 由在飞 run 快照构造终态历史条目（纯函数：不碰 AppHandle/StateConfig，便于单测固化字段来源）。
@@ -1452,10 +1504,8 @@ fn completed_task_from_run(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| remote_task_id.to_string()),
         completed_at,
-        // DPMS 回传快照：要求标记（claim 定版）+ 本 run 已回传的 story id（成功 / 409 已链接
-        // 都算已回传——两种情况关联都已在服务端成立）→ 终态行「待回传 DPMS」徽标不丢。
         dpms_required: run.dpms_required,
-        dpms_story_id: run.last_dpms_report.as_ref().map(|r| r.dpms_story_id),
+        dpms_story_id: run.confirmed_dpms_story_id(),
     }
 }
 
@@ -1514,112 +1564,36 @@ fn forget_completed_watermark(
     }
 }
 
+/// 仅移出当前 workspace 的直接任务历史，清理所删执行的追问水位，不影响续跑记录。
 pub(crate) fn remove_completed_task_entry(
     state: &mut StateConfig,
-    remote_task_id: &str,
-    registry: Option<&crate::multica::transcript::TranscriptRegistry>,
-) -> bool {
-    let Some(index) = state
-        .remote_completed_tasks
-        .iter()
-        .position(|c| c.remote_task_id == remote_task_id)
-    else {
-        return false;
-    };
-    let row = state.remote_completed_tasks.remove(index);
-    forget_completed_watermark(state, &row, registry);
-    true
-}
-
-/// Remove only the terminal history rows represented by the original issue card.
-/// As in `build_issue_board`, blank issue references belong to direct tasks.
-pub(crate) fn remove_completed_issue_tasks(
-    state: &mut StateConfig,
     workspace_id: &str,
-    issue_id: &str,
-    remote_task_ids: &std::collections::HashSet<String>,
+    remote_task_id: &str,
+    (project, task, run): (&str, &str, &str),
+    registry: Option<&crate::multica::transcript::TranscriptRegistry>,
 ) -> bool {
-    if issue_id.is_empty() || workspace_id.is_empty() || remote_task_ids.is_empty() {
+    if [project, task, run].iter().any(|id| id.trim().is_empty()) {
         return false;
     }
-    let before = state.remote_completed_tasks.len();
-    state.remote_completed_tasks.retain(|row| {
-        !(row.workspace_id == workspace_id
-            && row.issue_ref.as_deref().map(str::trim) == Some(issue_id)
-            && remote_task_ids.contains(&row.remote_task_id))
-    });
-    before != state.remote_completed_tasks.len()
-}
-
-/// #4 rerun 血缘退场排空（纯状态函数，可单测）：观察到的源任务 id ∩ 本地终态历史 → 真删除。
-///
-/// 观察集来自读命令（[`crate::multica::commands::get_remote_issue_board`]）在 pending 行看到的
-/// `rerun_of_task_id`（server 事实：该任务链已重新排队）。命中本地历史的源行已过时——复用
-/// [`remove_completed_task_entry`] 逐个删除；本地没有的 id no-op（终态历史只增于本机完成路径，
-/// 现在没有 ⇒ 之后也不会有）。返回删除条数（0 = 无变化，调用方不落盘不广播）。
-pub(crate) fn apply_observed_rerun_retirements(
-    state: &mut StateConfig,
-    observed: &std::collections::HashSet<String>,
-    registry: Option<&crate::multica::transcript::TranscriptRegistry>,
-) -> usize {
-    observed
-        .iter()
-        .filter(|source| remove_completed_task_entry(state, source, registry))
-        .count()
-}
-
-/// 心跳循环侧的排空入口（#4 维护写，独立生命周期）：把读路径记入共享态的 rerun 血缘观察集
-/// 持久化为源终态行删除。
-///
-/// 读命令不顺便执行维护写（data-loading 规则 §5）——观察只记入内存备忘，本函数在心跳 tick
-/// 排空：命中即 with_state 真删除（dirty 才落盘）并广播 `remote-tasks-updated`（前端即时收行）。
-/// RMW 失败保留观察集下 tick 重试；观察集为空时零开销（一次锁内判空即返回，不触发 RMW）。
-/// 残余边界（诚实标注）：本机整个离线期间错过 pending 观察窗口（后继从排队到终态全程未见）
-/// 时源行保留——与修复前行为一致，仅显示过时行，不产生错误数据。
-pub(crate) fn drain_observed_rerun_retirements<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    let Some(shared) = app
-        .try_state::<SharedMulticaState>()
-        .map(|s| s.inner().clone())
-    else {
-        return;
-    };
-    let Some(context) = app
-        .try_state::<DesktopState>()
-        .and_then(|s| s.context().ok())
-    else {
-        return;
-    };
-    let observed: std::collections::HashSet<String> = match shared.lock() {
-        Ok(guard) if !guard.observed_rerun_sources.is_empty() => {
-            guard.observed_rerun_sources.clone()
-        }
-        _ => return,
-    };
-    match context.app().with_state(|state| {
-        let removed = apply_observed_rerun_retirements(
-            state,
-            &observed,
-            app.try_state::<crate::multica::transcript::TranscriptRegistry>()
-                .as_deref(),
-        );
-        (removed > 0, removed)
-    }) {
-        Ok(removed) => {
-            // 排空成功（含 0 命中）：只清本批观察，保留排空期间新记入的观察（retain 而非 clear）。
-            if let Ok(mut guard) = shared.lock() {
-                guard
-                    .observed_rerun_sources
-                    .retain(|id| !observed.contains(id));
-            }
-            if removed > 0 {
-                emit_remote_tasks_updated(app);
-                info!(removed, "multica rerun-retired terminal rows drained");
-            }
-        }
-        Err(error) => {
-            warn!(%error, "multica rerun retire drain failed (will retry next tick)");
-        }
+    let removed: Vec<_> = state
+        .remote_completed_tasks
+        .extract_if(.., |row| {
+            row.workspace_id == workspace_id
+                && row.remote_task_id == remote_task_id
+                && row.local_project_id == project
+                && row.local_task_id == task
+                && row.local_run_id == run
+                && row
+                    .issue_ref
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+        })
+        .collect();
+    let changed = !removed.is_empty();
+    for row in removed {
+        forget_completed_watermark(state, &row, registry);
     }
+    changed
 }
 
 /// 终态对「最近完成」历史快照 status 的处置（success→completed / failure→failed）。
@@ -1681,29 +1655,31 @@ fn log_completion_gate_miss(
     }
 }
 
-/// 按 local_task_id 从「最近完成」历史反查迟到补发目标 `(workspace_id, issue_id, remote_task_id)`
-/// （纯函数）。命中条件：status == `completed`（与 [`PendingUpdate::ClearOnSuccess`] 写入的字面量
-/// 一致——failed 任务无 done 流转、无输出可补）且 issue_ref 非空（无 issue 来源任务没有补写
-/// 对象）。多条命中取最新（历史最新在前）。
+/// 先按事件的完整本地身份确定唯一来源，再判断该来源能否补写；历史顺序不代表远端执行代次。
 fn find_completed_issue_task(
     state: &StateConfig,
+    local_project_id: &str,
     local_task_id: &str,
+    local_run_id: &str,
 ) -> Option<(String, String, String)> {
-    state
-        .remote_completed_tasks
-        .iter()
-        .find(|c| {
-            c.local_task_id == local_task_id
-                && c.status == "completed"
-                && c.issue_ref.as_deref().is_some_and(|s| !s.trim().is_empty())
-        })
-        .map(|c| {
-            (
-                c.workspace_id.clone(),
-                c.issue_ref.clone().unwrap_or_default(),
-                c.remote_task_id.clone(),
-            )
-        })
+    let mut sources = state.remote_completed_tasks.iter().filter(|c| {
+        c.local_project_id == local_project_id
+            && c.local_task_id == local_task_id
+            && c.local_run_id == local_run_id
+    });
+    let source = sources.next()?;
+    if sources.next().is_some() || source.status != "completed" {
+        return None;
+    }
+    let issue = source
+        .issue_ref
+        .as_ref()
+        .filter(|id| !id.trim().is_empty())?;
+    Some((
+        source.workspace_id.clone(),
+        issue.clone(),
+        source.remote_task_id.clone(),
+    ))
 }
 
 // ── 配置/状态访问 helper ────────────────────────────────────────────────────────
@@ -1882,11 +1858,173 @@ mod tests {
             run_mode: "direct".into(),
             dpms_required: false,
             claim_system_story_id: None,
-            last_dpms_report: None,
+            confirmed_dpms_report: None,
+            rejected_dpms_report: None,
         }
     }
 
     // ===== DPMS 需求回写（M5-cl 触发条件；M5-cm 载荷组装与守卫；M5-cn 单字段契约 + 守卫可观测）=====
+
+    // Drive the actual client and bridge together; the callback runs after receipt of the POST,
+    // before its response. No sleep, user configuration, or task-memory fixture is involved.
+    async fn dpms_posts(
+        shared: &SharedMulticaState,
+        run: &ActiveRemoteRun,
+        id: i64,
+        mut respond: impl FnMut() -> Option<&'static str>,
+    ) -> usize {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            MulticaClient::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let body = ReportDpmsStoryRequest {
+            dpms_story_id: id,
+            dpms_product_id: None,
+        };
+        let mut count = 0;
+        tokio::select! {
+            () = report_dpms_body(&client, shared, "remote", run, body) => (),
+            () = async {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut lines = String::new();
+                    while !lines.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut lines).await.unwrap(), 0);
+                    }
+                    assert!(lines.starts_with("POST /api/daemon/issues/issue-1/dpms-story "));
+                    let len = lines.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                    }).unwrap();
+                    let mut payload = vec![0; len];
+                    reader.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["dpms_story_id"], id);
+                    count += 1;
+                    if let Some(status) = respond() {
+                        reader.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                    }
+                }
+            } => unreachable!(),
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn dpms_write_skips_absent_and_replaced_active() {
+        let shared = crate::multica::state::shared_state();
+        let mut run = active_run(None, None);
+        run.dpms_required = true;
+        assert_eq!(
+            dpms_posts(&shared, &run, 99, || Some("200 OK")).await,
+            0,
+            "absent active"
+        );
+        for field in ["workspace", "project", "task", "run", "issue"] {
+            let mut replacement = run.clone();
+            match field {
+                "workspace" => replacement.workspace_id.push('2'),
+                "project" => replacement.local_project_id.push('2'),
+                "task" => replacement.local_task_id.push('2'),
+                "run" => replacement.local_run_id.push('2'),
+                _ => replacement.issue_id = Some("issue-2".into()),
+            }
+            shared
+                .lock()
+                .unwrap()
+                .register_active_run("remote", replacement);
+            assert_eq!(
+                dpms_posts(&shared, &run, 99, || Some("200 OK")).await,
+                0,
+                "replaced {field}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dpms_write_does_not_apply_late_response_or_retry_after_replacement() {
+        let shared = crate::multica::state::shared_state();
+        let mut run = active_run(None, None);
+        run.dpms_required = true;
+        for reply in [Some("200 OK"), Some("409 Conflict"), None] {
+            shared
+                .lock()
+                .unwrap()
+                .register_active_run("remote", run.clone());
+            let requests = dpms_posts(&shared, &run, 99, || {
+                let mut replacement = run.clone();
+                replacement.local_run_id.push('2');
+                shared
+                    .lock()
+                    .unwrap()
+                    .register_active_run("remote", replacement);
+                reply
+            })
+            .await;
+            let replacement = shared.lock().unwrap().active_runs["remote"].clone();
+            assert_eq!(requests, 1, "no retry for replaced run");
+            assert_eq!(
+                completed_task_from_run("remote", &replacement, "completed", String::new())
+                    .dpms_story_id,
+                None,
+                "late receipt"
+            );
+            assert_eq!(
+                dpms_posts(&shared, &replacement, 99, || Some("200 OK")).await,
+                1,
+                "new run has no old dedup receipt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dpms_write_conflict_deduplicates_without_confirming_rejected_id() {
+        let shared = crate::multica::state::shared_state();
+        let mut run = active_run(None, None);
+        run.dpms_required = true;
+        shared
+            .lock()
+            .unwrap()
+            .register_active_run("remote", run.clone());
+        let confirmed = || {
+            completed_task_from_run(
+                "remote",
+                &shared.lock().unwrap().active_runs["remote"],
+                "completed",
+                String::new(),
+            )
+            .dpms_story_id
+        };
+        assert_eq!(
+            dpms_posts(&shared, &run, 99, || Some("409 Conflict")).await,
+            1
+        );
+        assert_eq!(confirmed(), None, "remote ID unknown after rejection");
+        assert!(
+            crate::multica::vm::RemoteTaskVm::from_active_run(
+                "remote",
+                &shared.lock().unwrap().active_runs["remote"],
+                "proj-1"
+            )
+            .dpms_link_pending
+        );
+        assert_eq!(
+            dpms_posts(&shared, &run, 99, || Some("409 Conflict")).await,
+            0
+        );
+        assert_eq!(dpms_posts(&shared, &run, 42, || Some("200 OK")).await, 1);
+        assert_eq!(confirmed(), Some(42));
+        assert_eq!(dpms_posts(&shared, &run, 42, || Some("200 OK")).await, 0);
+        assert_eq!(
+            dpms_posts(&shared, &run, 98, || Some("409 Conflict")).await,
+            1
+        );
+        assert_eq!(confirmed(), Some(42), "rejection preserves confirmed ID");
+        assert_eq!(
+            dpms_posts(&shared, &run, 98, || Some("409 Conflict")).await,
+            0
+        );
+    }
 
     #[test]
     fn should_report_dpms_story_requires_all_three_claim_conditions() {
@@ -2030,144 +2168,81 @@ mod tests {
     }
 
     #[test]
-    fn remove_completed_task_entry_deletes_by_remote_id_and_is_noop_when_absent() {
-        // 终态行的唯一数据源是本地 remote_completed_tasks 历史（get_remote_issue_board 三源合并，
-        // 服务端不回传终态）——「移出列表」若只做视图过滤，任何一次刷新都会把行「复活」。
-        // 此处锁住真删除语义：按 remote_task_id 删条目；不存在时 no-op（幂等，不标脏）。
-        let mut state = StateConfig::default();
-        state.remote_completed_tasks = vec![
-            completed("rt-1", "2026-09-20T01:00:00Z"),
-            completed("rt-2", "2026-09-20T02:00:00Z"),
-        ];
-
-        assert!(remove_completed_task_entry(&mut state, "rt-1", None));
-        let ids: Vec<&str> = state
-            .remote_completed_tasks
-            .iter()
-            .map(|c| c.remote_task_id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["rt-2"], "只删目标条目，其余历史保序保留");
-
-        assert!(
-            !remove_completed_task_entry(&mut state, "rt-missing", None),
-            "不存在 → 未删任何条目"
-        );
-        assert_eq!(state.remote_completed_tasks.len(), 1);
-    }
-
-    #[test]
-    fn remove_completed_issue_tasks_scopes_the_batch_and_is_idempotent() {
-        use tauri::Listener;
-
-        // The command opens the desktop's process-wide home. A child keeps this write
-        // isolated from the real home and from other parallel Rust tests.
-        const CHILD: &str = "GOLD_BAND_ISSUE_REMOVAL_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, "1")
-                .env("GOLD_BAND_HOME", home.path())
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let home = camino::Utf8PathBuf::from(std::env::var("GOLD_BAND_HOME").unwrap());
-        let context = DesktopContext {
-            repo_root: home.clone(),
-            config: Default::default(),
-            recent_workspaces: vec![],
-            needs_workspace: false,
-        };
-        let store = context.app();
-        assert!(store.paths.user_state_file().starts_with(&home));
-        let desktop = tauri::test::mock_app();
-        desktop.manage(DesktopState::new(context));
-        let (tx, rx) = std::sync::mpsc::channel();
-        desktop.listen(REMOTE_TASKS_UPDATED_EVENT, move |_| tx.send(()).unwrap());
-        let row = |ws: &str, issue: Option<&str>, id: &str| {
-            let mut row = completed(id, "2026-09-20T01:00:00Z");
+    fn explicit_removal_only_affects_matching_direct_task_in_its_workspace() {
+        let row = |ws: &str, issue: Option<&str>, task_id: &str| {
+            let mut row = completed(task_id, "2026-09-20T01:00:00Z");
             row.workspace_id = ws.into();
             row.issue_ref = issue.map(str::to_owned);
             row
         };
         let keep = vec![
-            row("ws-B", Some("i"), "t1"),
-            row("ws-A", Some("other"), "t2"),
-            row("ws-A", None, "t2"),
-            row("ws-A", Some("i"), "new-since-click"),
+            row("ws-A", Some("issue-1"), "rt-1"),
+            row("ws-B", None, "rt-1"),
+            row("ws-A", None, "rt-other"),
         ];
-        store
-            .with_state(|state| {
-                state.remote_completed_tasks = vec![
-                    row("ws-A", Some(" i "), "t1"),
-                    row("ws-A", Some("i"), "t2"),
-                ];
-                state.remote_completed_tasks.extend(keep.clone());
-                (true, ())
-            })
-            .unwrap();
-        let remove = || {
-            crate::multica::commands::remove_remote_completed_issue_tasks(
-                desktop.state(),
-                desktop.handle().clone(),
-                "ws-A".into(),
-                "i".into(),
-                ["t1", "t2", "absent"].into_iter().map(String::from).collect(),
-            )
-            .unwrap()
-        };
+        let mut state = StateConfig::default();
+        state.remote_completed_tasks = keep.clone();
+        state.remote_completed_tasks.push(row("ws-A", None, "rt-1"));
 
-        remove();
-        assert_eq!(store.load_state().unwrap().remote_completed_tasks, keep);
-        assert_eq!(rx.try_iter().count(), 1);
-        remove();
-        assert_eq!(store.load_state().unwrap().remote_completed_tasks, keep);
-        assert_eq!(rx.try_iter().count(), 0);
+        let locator = ("proj-1", "task-rt-1", "run-rt-1");
+        state.remote_transcript_continuity = Some(
+            [(String::from("rt-1"), Default::default())]
+                .into_iter()
+                .collect(),
+        );
+        for stale in [
+            ("other", locator.1, locator.2),
+            (locator.0, "other", locator.2),
+            (locator.0, locator.1, "other"),
+            (" ", locator.1, locator.2),
+        ] {
+            assert!(!remove_completed_task_entry(
+                &mut state, "ws-A", "rt-1", stale, None
+            ));
+            assert!(
+                state
+                    .remote_transcript_continuity
+                    .as_ref()
+                    .unwrap()
+                    .contains_key("rt-1")
+            );
+        }
+        assert!(remove_completed_task_entry(
+            &mut state, "ws-A", "rt-1", locator, None
+        ));
+        assert_eq!(state.remote_completed_tasks, keep);
+        assert!(
+            !state
+                .remote_transcript_continuity
+                .as_ref()
+                .unwrap()
+                .contains_key("rt-1")
+        );
+        assert!(!remove_completed_task_entry(
+            &mut state, "ws-A", "rt-1", locator, None
+        ));
+        assert_eq!(state.remote_completed_tasks, keep);
     }
 
-    // ===== #4 rerun 血缘退场：观察备忘 → 心跳排空的接口层固化 =====
-
     #[test]
-    fn apply_observed_rerun_retirements_removes_only_observed_local_rows() {
-        use std::collections::HashSet;
-
-        // 退场窗口根因：rerun 移动语义的持久删除只在发起机 202 后执行；他端机器在 pending
-        // 观察到血缘时若只做视图过滤，后继被领取/完成后 pending 不再回传血缘 → 源终态行在
-        // 该机回现且永不过时。锁住排空语义：观察集 ∩ 本地历史 → 真删除；本地没有的 id
-        // （他端执行的历史）no-op；同批重复排空幂等。
+    fn finishing_a_new_task_for_the_same_issue_preserves_both_run_links() {
+        let run = active_run(None, None);
+        let mut second_run = run.clone();
+        second_run.local_run_id = "another-run".into();
         let mut state = StateConfig::default();
-        state.remote_completed_tasks = vec![
-            completed("rt-src", "2026-09-20T01:00:00Z"),
-            completed("rt-keep", "2026-09-20T02:00:00Z"),
-        ];
-        let observed: HashSet<String> = ["rt-src", "rt-foreign"]
-            .iter()
-            .map(|id| id.to_string())
-            .collect();
-
-        let removed = apply_observed_rerun_retirements(&mut state, &observed, None);
-
-        assert_eq!(removed, 1, "只删命中本地历史的源行");
-        let ids: Vec<&str> = state
-            .remote_completed_tasks
-            .iter()
-            .map(|c| c.remote_task_id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["rt-keep"], "未观察到的历史行保留");
-
-        assert_eq!(
-            apply_observed_rerun_retirements(&mut state, &observed, None),
-            0,
-            "同批重复排空 → 幂等 no-op"
-        );
-        assert_eq!(state.remote_completed_tasks.len(), 1);
+        let first = completed_task_from_run("old-task", &run, "failed", "2026-12-07".into());
+        let second =
+            completed_task_from_run("new-task", &second_run, "completed", "2026-12-08".into());
+        record_completed_task(&mut state, first.clone(), None);
+        record_completed_task(&mut state, second.clone(), None);
+        assert!(!remove_completed_task_entry(
+            &mut state,
+            &run.workspace_id,
+            "old-task",
+            (&run.local_project_id, &run.local_task_id, &run.local_run_id),
+            None
+        ));
+        assert_eq!(state.remote_completed_tasks, vec![second, first]);
     }
 
     // ===== story dev/test 拆分：C1「终态历史保留类型快照」的接口层固化 =====
@@ -2216,9 +2291,58 @@ mod tests {
     }
 
     #[test]
+    fn dpms_write_late_terminal_cannot_replace_history_or_drop_current_run() {
+        let old = active_run(None, None);
+        let mut current = old.clone();
+        current.local_project_id.push('2');
+        let runtime = crate::multica::state::shared_state();
+        let mut state = StateConfig::default();
+        let original = completed("remote", "2026-09-10T01:00:00Z");
+        state.remote_completed_tasks.push(original.clone());
+        runtime
+            .lock()
+            .unwrap()
+            .register_active_run("remote", current.clone());
+        assert!(!finalize_terminal_state(
+            &mut state, &runtime, "remote", &old, "failed", None
+        ));
+        assert_eq!(
+            runtime.lock().unwrap().active_runs["remote"].local_project_id,
+            current.local_project_id
+        );
+        assert_eq!(state.remote_completed_tasks, vec![original]);
+        assert!(finalize_terminal_state(
+            &mut state,
+            &runtime,
+            "remote",
+            &current,
+            "completed",
+            None
+        ));
+        assert!(!runtime.lock().unwrap().active_runs.contains_key("remote"));
+        assert_eq!(
+            state.remote_completed_tasks[0].local_project_id,
+            current.local_project_id
+        );
+        assert!(!finalize_terminal_state(
+            &mut state, &runtime, "remote", &old, "failed", None
+        ));
+    }
+
+    #[test]
+    fn dpms_write_history_retains_claim_confirmed_id_without_a_post() {
+        let mut run = active_run(None, None);
+        run.claim_system_story_id = Some(42);
+        assert_eq!(
+            completed_task_from_run("remote", &run, "completed", String::new()).dpms_story_id,
+            Some(42)
+        );
+    }
+
+    #[test]
     fn completed_task_from_run_snapshots_dpms_report_state() {
-        // 终态行「待回传 DPMS」徽标的数据源：dpms_required（claim 定版）+ last_dpms_report
-        // 载荷（成功 / 409 已链接都算已回传）。此处锁住「来源 = run 快照」——被改成常量会让
+        // 终态行「待回传 DPMS」徽标的数据源：dpms_required（claim 定版）+ confirmed_dpms_report
+        // 载荷（仅记录 2xx 确认）。此处锁住「来源 = run 快照」——被改成常量会让
         // 徽标静默失真（该提醒的不提醒 / 已回传的仍提醒）。
         let mut run = active_run(Some("标题"), Some("dev"));
         run.dpms_required = true;
@@ -2230,7 +2354,7 @@ mod tests {
             "未回传 → None（徽标保持提醒）"
         );
 
-        run.last_dpms_report = Some(ReportDpmsStoryRequest {
+        run.confirmed_dpms_report = Some(ReportDpmsStoryRequest {
             dpms_story_id: 889001,
             dpms_product_id: None,
         });
@@ -2249,47 +2373,25 @@ mod tests {
     }
 
     #[test]
-    fn resolve_terminal_dpms_report_prefers_live_entry_over_stale_snapshot() {
-        // M5-cp 根因（同 turn「回写 + 完成」时序）：回写唯一写入 live 在飞条目
-        // （`report_dpms_story_if_changed`），终态路径持有的 run 是事件回调时克隆的旧副本——
-        // 回写发生在快照克隆之后时快照恒 None，终态历史读快照会把「已回传」记成「未回传」，
-        // 终态行「待回传 DPMS」徽标常驻不清。锁定解析规则：live 有值优先；live 未记/缺席
-        // 回退快照值；双缺 → None。
-        let mut snapshot = active_run(Some("标题"), Some("dev"));
-        snapshot.dpms_required = true;
-
-        // live 已回传、快照仍 None（回写发生在快照克隆之后）→ 取 live。
-        let live = ReportDpmsStoryRequest {
-            dpms_story_id: 889001,
-            dpms_product_id: Some(889121),
-        };
-        assert_eq!(
-            resolve_terminal_dpms_report(Some(&live), &snapshot),
-            Some(ReportDpmsStoryRequest {
-                dpms_story_id: 889001,
-                dpms_product_id: Some(889121),
-            }),
-            "live 已回传必须覆盖旧快照，否则终态行徽标常驻"
-        );
-
-        // live 未记（映射已被他方收尾清除的防御路径）→ 回退快照值。
-        snapshot.last_dpms_report = Some(ReportDpmsStoryRequest {
-            dpms_story_id: 889002,
+    fn terminal_history_uses_latest_confirmation_from_same_live_run() {
+        let snapshot = active_run(None, None);
+        let mut live = snapshot.clone();
+        live.confirmed_dpms_report = Some(ReportDpmsStoryRequest {
+            dpms_story_id: 42,
             dpms_product_id: None,
         });
-        assert_eq!(
-            resolve_terminal_dpms_report(None, &snapshot),
-            Some(ReportDpmsStoryRequest {
-                dpms_story_id: 889002,
-                dpms_product_id: None,
-            })
-        );
-
-        // 双缺 → None（徽标保持提醒——本 run 确实未回传）。
-        assert_eq!(
-            resolve_terminal_dpms_report(None, &active_run(None, None)),
+        let runtime = crate::multica::state::shared_state();
+        runtime.lock().unwrap().register_active_run("remote", live);
+        let mut state = StateConfig::default();
+        assert!(finalize_terminal_state(
+            &mut state,
+            &runtime,
+            "remote",
+            &snapshot,
+            "completed",
             None
-        );
+        ));
+        assert_eq!(state.remote_completed_tasks[0].dpms_story_id, Some(42));
     }
 
     #[test]
@@ -2351,15 +2453,14 @@ mod tests {
     }
 
     #[test]
-    fn find_completed_issue_task_returns_relay_target_for_completed_issue_entry() {
-        // 首 run fail-open 标 done 后，追问 run 的 RunCompleted 已无在飞映射 → 按
-        // local_task_id 反查 completed 历史，命中 completed + issue 关联条目 → 补发目标三元组。
+    fn find_completed_issue_task_allows_original_run_even_with_other_history_on_issue() {
         let mut state = StateConfig::default();
-        state
-            .remote_completed_tasks
-            .push(history_entry("lt-1", "completed", Some("iss-1")));
+        state.remote_completed_tasks = vec![
+            history_entry("lt-new", "completed", Some("iss-1")),
+            history_entry("lt-1", "completed", Some("iss-1")),
+        ];
         assert_eq!(
-            find_completed_issue_task(&state, "lt-1"),
+            find_completed_issue_task(&state, "proj-1", "lt-1", "run-lt-1"),
             Some(("ws-1".into(), "iss-1".into(), "rt-lt-1".into()))
         );
     }
@@ -2378,7 +2479,7 @@ mod tests {
                 .remote_completed_tasks
                 .push(history_entry("lt-1", status, issue));
             assert_eq!(
-                find_completed_issue_task(&state, "lt-1"),
+                find_completed_issue_task(&state, "proj-1", "lt-1", "run-lt-1"),
                 None,
                 "status={status} issue={issue:?} 不命中"
             );
@@ -2388,23 +2489,63 @@ mod tests {
         state
             .remote_completed_tasks
             .push(history_entry("lt-other", "completed", Some("iss-1")));
-        assert_eq!(find_completed_issue_task(&state, "lt-1"), None);
+        assert_eq!(
+            find_completed_issue_task(&state, "proj-1", "lt-1", "run-lt-1"),
+            None
+        );
     }
 
     #[test]
-    fn find_completed_issue_task_prefers_newest_match() {
-        // 同一 local_task_id 对过多条远程任务时取最新（历史最新在前；旧条目的输出已被后续
-        // 覆盖，补发目标应与「最近完成」分区展示一致）。
+    fn find_completed_issue_task_rejects_mismatched_project_task_or_run() {
         let mut state = StateConfig::default();
-        let mut older = history_entry("lt-1", "completed", Some("iss-old"));
-        older.remote_task_id = "rt-old".into();
-        let mut newer = history_entry("lt-1", "completed", Some("iss-new"));
-        newer.remote_task_id = "rt-new".into();
-        state.remote_completed_tasks = vec![newer, older];
-        assert_eq!(
-            find_completed_issue_task(&state, "lt-1"),
-            Some(("ws-1".into(), "iss-new".into(), "rt-new".into()))
-        );
+        state
+            .remote_completed_tasks
+            .push(history_entry("lt-1", "completed", Some("iss-1")));
+        for (project, task, run) in [
+            ("proj-2", "lt-1", "run-lt-1"),
+            ("proj-1", "lt-other", "run-lt-1"),
+            ("proj-1", "lt-1", "run-other"),
+        ] {
+            assert_eq!(find_completed_issue_task(&state, project, task, run), None);
+        }
+    }
+
+    #[test]
+    fn find_completed_issue_task_rejects_ambiguous_locator_before_checking_eligibility() {
+        let eligible = history_entry("lt-1", "completed", Some("iss-1"));
+        for (status, issue) in [
+            ("completed", Some("iss-1")),
+            ("failed", Some("iss-1")),
+            ("completed", None),
+        ] {
+            let mut other = history_entry("lt-1", status, issue);
+            other.remote_task_id = "rt-other".into();
+            let mut state = StateConfig::default();
+            state.remote_completed_tasks = vec![eligible.clone(), other];
+            for _ in 0..2 {
+                assert_eq!(
+                    find_completed_issue_task(&state, "proj-1", "lt-1", "run-lt-1"),
+                    None
+                );
+                state.remote_completed_tasks.reverse();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_completion_output_changed_binding_does_not_send_put() {
+        let sync = WorkspaceSync::default();
+        let original = *sync.binding().unwrap();
+        *sync.binding().unwrap() += 1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            MulticaClient::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        tokio::select! {
+            result = put_late_completion_output(&sync, original, &client, "ws", "issue", "output") => {
+                assert!(matches!(result, Err(MulticaError::ConnectCancelled)));
+            }
+            _ = listener.accept() => panic!("late relay contacted the server after rebinding"),
+        }
     }
 
     // ===== M5-bp：direct 模式远程任务完成门控（开发设计 §12.55，纯函数固化）=====

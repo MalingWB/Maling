@@ -155,6 +155,7 @@ export interface MulticaAccountRefVm {
 }
 
 export interface MulticaSettingsVm {
+  bindingGeneration: number;
   enabled: boolean;
   toggleLocked: boolean;
   multicaBaseUrl: string | null;
@@ -194,9 +195,6 @@ export interface RemoteTaskVm {
   /// 仅 detail 行回填：composer 按 ID 展示与排除附件，不预下载。发送时后端按 claim 清单下载未排除项。
   /// 空数组表示无附件，或旧 server 未下发附件。
   attachments: RemoteTaskAttachmentVm[];
-  /// rerun 血缘：本任务是 rerun 产生的新任务时指回源任务 id（wire attribution.rerun_of_task_id）。
-  /// 看板 queued 卡片渲染「重新执行」徽标（multica「归组到源任务行」的看板投影）。null = 普通任务。
-  rerunOfTaskId: string | null;
   /// DPMS 需求「待回传」提醒（后端三源合成：要求创建 DPMS 需求且 story 关联尚未回传）。
   /// true 时看板卡片渲染红色「DPMS」徽标；回传成功（或 issue 已预链接 / 不涉及 DPMS）→ false。
   dpmsLinkPending: boolean;
@@ -220,6 +218,7 @@ export interface RemoteIssueBoardVm {
   workspaces: MulticaWorkspaceRefVm[];
   /// 按 workspace 的看板投影；某 workspace 本轮同步失败时**缺席**（前端沿用上一轮成功快照）。
   boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm>;
+  inaccessibleWorkspaceId?: string | null;
   lastActiveWorkspaceId: string | null;
   connected: boolean;
   /// PAT 已失效（401 过期/吊销，M5-dg）：true → 整表切「登录已失效，请重新连接」重登录态，
@@ -227,29 +226,37 @@ export interface RemoteIssueBoardVm {
   authInvalidated: boolean;
 }
 
-/// 单 workspace 看板：issue 卡 + 直接任务（无 issue_ref）两个分区。
+/// issue 镜像和执行摘要独立读取，后者不参与卡片发现。
 export interface RemoteWorkspaceBoardVm {
-  /// 本轮 pending + batch-status 是否全部成功（后端只在成功时建板；false 仅为兼容旧数据保留）。
   syncComplete: boolean;
-  /// issue 卡，按 issue 聚合、updated_at 倒序（后端 `build_issue_board` 保证）。
   issues: RemoteIssueVm[];
-  /// 无 issue 关联的任务（原 4 列行为）：执行 / 移出 / 回看，无 rerun。
-  directTasks: RemoteTaskVm[];
 }
 
-/// issue 卡（读侧投影）：状态字段每次读取时从 Multica batch-status 现取，本地不缓存。
+/// Shared envelope for independent live-task and local-history reads. syncComplete
+/// describes only the requested source; history is never evidence for eligibility.
+export interface RemoteExecutionSummaryVm {
+  bindingGeneration: number;
+  workspaceId: string;
+  tasks: RemoteTaskVm[];
+  syncComplete: boolean;
+}
+
 export interface RemoteIssueVm {
   issueId: string;
   issueKey: string | null;
-  /// issue_title 优先 → 卡内最新 task title → issue_key → issue_id（后端回退链）。
   title: string;
-  /// 6 类闭集之一（backlog/todo/in_progress/blocked/done/cancelled）；闭集外卡后端已丢弃。
-  statusCategory: string | null;
-  /// Multica 自定义状态名（展示参考）。
+  statusCategory: string;
+  status: string;
   statusName: string | null;
-  updatedAt: string | null;
+  position: number;
+  assigneeType: string | null;
+  assigneeName: string | null;
+  updatedAt: string;
   kind: string | null;
-  /// 卡内任务顺序固定：running → queued → 终态（completed_at 倒序）；前端据此取「主 task」。
+}
+
+export interface RemoteIssueCard extends RemoteIssueVm {
+  /// UI 投影：仅同绑定、同空间、同 issue 的执行摘要可以填入。
   tasks: RemoteTaskVm[];
   dpmsLinkPending: boolean;
 }
@@ -3432,6 +3439,12 @@ export interface RuntimeErrorInfoVm {
   diagnostic: string;
   raw?: unknown | null;
 }
+
+export type ConversationRunLocatorVm = Pick<ConversationRunVm, 'projectId' | 'taskId' | 'taskUuid' | 'runId'>;
+
+export type RemoteConversationStartVm =
+  | { status: 'confirmed'; locator: ConversationRunLocatorVm }
+  | { status: 'unknown'; locator: ConversationRunLocatorVm | null };
 
 export interface ConversationCreateResultVm {
   task: ConversationTaskRowVm;

@@ -1202,7 +1202,9 @@
       }
     },
     "remote": {
-      "source-not-configured": "작업 소스가 구성되어 있지 않습니다. 먼저 연결해 주세요."
+      "source-not-configured": "작업 소스가 구성되어 있지 않습니다. 먼저 연결해 주세요.",
+      "history-busy": "작업 기록이 사용 중입니다. 잠시 후 다시 삭제하세요.",
+      "rerun-rejected": "서버가 대기열에 다시 추가하라는 요청을 거부했습니다."
     },
     "forge": {
       "missing-goal": "\"{{stage}}\" 단계에 아직 목표가 없습니다",
@@ -3220,7 +3222,8 @@
           "completed": "완료",
           "failed": "실패",
           "queued": "할 일",
-          "running": "진행 중"
+          "running": "진행 중",
+          "dispatched": "수신됨"
         },
         "connectButton": "{{source}} 연결",
         "emptyDescription": "연결하면 {{source}} 요구사항을 보고 가져올 수 있습니다.",
@@ -3228,8 +3231,7 @@
         "removeTask": "목록에서 제거",
         "removeTaskHint": "이 쪽 목록에서만 제거되며, 새로 고치면 다시 나타납니다",
         "removeTaskTerminalHint": "로컬 완료 기록을 함께 삭제하며, 새로 고쳐도 다시 나타나지 않습니다",
-        "rerunTask": "다시 실행",
-        "rerunBadge": "다시 실행"
+        "rerunTask": "다시 실행"
       },
       "keepResident": "세션 상시 유지",
       "releaseResident": "상시 유지 해제",
@@ -3241,6 +3243,7 @@
     "composer": {
       "remoteNeedLocalWorkspace": "요구사항을 실행하기 전에 로컬 워크스페이스를 추가해 주세요",
       "removeRemoteBinding": "작업 바인딩 해제",
+      "startUnconfirmed": "원격 작업이 시작되었는지 확인할 수 없습니다. 다시 보내지 말고 ‘{{page}}’에서 작업 상태를 확인하세요.",
       "excludeRemoteAttachment": "이번 실행에서 “{{name}}” 제외",
       "restoreRemoteAttachment": "제외를 취소하고 “{{name}}” 첨부",
       "remoteBindingTag": "{{source}} · {{title}}",
@@ -3505,7 +3508,8 @@
         "in_progress": "진행 중",
         "blocked": "차단됨",
         "done": "완료",
-        "cancelled": "취소됨"
+        "cancelled": "취소됨",
+        "in_review": "검토 중"
       },
       "directTasks": "직접 작업",
       "staleBoard": "동기화할 수 없습니다. 마지막으로 동기화된 보드를 표시합니다.",
@@ -3514,7 +3518,20 @@
         "title": "로그인 만료",
         "description": "연결 자격 증명이 만료되었거나 해지되었습니다. 동기화를 재개하려면 {{source}}에 다시 연결하세요.",
         "reconnect": "다시 연결"
-      }
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "멤버",
+        "squad": "팀",
+        "unassigned": "미배정",
+        "other": "기타 담당자"
+      },
+      "executionUnavailable": "이 기기에서 실행할 수 있는 작업을 확인하지 못했습니다. 새로 고친 후 다시 시도하세요.",
+      "historyLoading": "이 기기의 실행 기록을 불러오는 중…",
+      "historyUnavailable": "이 기기의 실행 기록을 불러올 수 없습니다. 새로 고친 후 다시 시도하세요.",
+      "workspaceInaccessible": "이 워크스페이스의 보드에 접근할 수 없습니다. 접근 권한을 확인하거나 다른 워크스페이스를 선택하세요.",
+      "rerunAccepted": "대기열에 다시 추가하라는 요청을 접수했습니다.",
+      "rerunUnconfirmed": "대기열에 추가되었는지 확인할 수 없습니다. 보드를 새로 고친 후 다시 시도할지 결정하세요."
     },
     "upstreamPull": {
       "title": "업스트림 산출물 설명 미수신",

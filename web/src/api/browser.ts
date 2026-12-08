@@ -3304,7 +3304,13 @@ export const browserApi: RuntimeApi = {
       authInvalidated: false,
     });
   },
-  getRemoteTaskRequirement(_taskId: string, _workspaceId: string) {
+  getRemoteExecutionSummary(workspaceId) {
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
+  },
+  getRemoteExecutionHistory(workspaceId) {
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
+  },
+  getRemoteTaskRequirement(_taskId, _workspaceId, _bindingGeneration) {
     return Promise.resolve({
       id: 'mock-remote-task',
       issueRef: null,
@@ -3319,21 +3325,17 @@ export const browserApi: RuntimeApi = {
       kind: null,
       readiness: null,
       attachments: [],
-      rerunOfTaskId: null,
       dpmsLinkPending: false,
     });
   },
-  startRemoteConversationRun(input, _remoteTaskId, _workspaceId, _excludedAttachmentIds) {
-    // 浏览器桩：复用本地 createConversationRun 桩返回同样的会话 VM（多机端仅桌面端真实执行）。
-    return this.createConversationRun(input);
+  async startRemoteConversationRun(input, _remoteTaskId, _workspaceId, _excludedAttachmentIds, _bindingGeneration) {
+    const { run: { projectId, taskId, taskUuid, runId } } = await this.createConversationRun(input);
+    return { status: 'confirmed', locator: { projectId, taskId, taskUuid, runId } };
   },
-  removeRemoteCompletedTask(_remoteTaskId: string) {
-    return Promise.resolve();
+  removeRemoteCompletedTask() {
+    return Promise.resolve(false);
   },
-  removeRemoteCompletedIssueTasks(_workspaceId, _issueId, _remoteTaskIds) {
-    return Promise.resolve();
-  },
-  rerunRemoteTask(_taskId: string) {
+  rerunRemoteIssue(_workspaceId, _issueId, _bindingGeneration) {
     // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。
     return Promise.reject({ code: 'remote.source-not-configured', params: {} });
   },

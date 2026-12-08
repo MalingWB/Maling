@@ -280,10 +280,7 @@ pub struct RemoteTask {
     /// 并入 `attachment_paths` 走任务输入附件既有管线；pending / 详情路径仅解析不消费。
     #[serde(default)]
     pub issue_attachments: Vec<IssueAttachment>,
-    /// 任务归因（rerun 血缘，multica 任务重试改造）：`attribution.rerun_of_task_id` 指回被
-    /// 重新执行的源任务。仅 rerun 产生的新任务携带（`POST /api/daemon/tasks/{tid}/rerun` 的
-    /// 202 响应与该新任务进 pending 列表后的列表项）；普通任务 / 旧 server 无此键 → None。
-    /// 码灵消费点：看板 queued 卡片的「重新执行」徽标（multica「归组到源任务行」语义的看板投影）。
+    /// Optional lineage from the task payload; not a source of workspace board membership.
     #[serde(default)]
     pub attribution: Option<TaskAttribution>,
 }
@@ -383,46 +380,33 @@ pub struct TaskStatusResponse {
     pub status: String,
 }
 
-// ===== 终态对账 + 任务重新执行（multica 任务重试改造）=====
+const ISSUE_BOARD_PAGE_LIMIT: usize = 500;
 
-/// batch-status 请求 body（`POST /api/daemon/tasks/batch-status`）。
-///
-/// 上限 500 id/批（超出 server 400，调用方按批分片）；重复 id server 自动去重——调用方无需预处理。
-#[derive(Debug, Serialize)]
-pub struct BatchTaskStatusRequest {
-    pub task_ids: Vec<String>,
+/// Lightweight workspace board row. Issue identity and display facts are independent of tasks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoardIssue {
+    pub issue_id: String,
+    pub issue_key: Option<String>,
+    pub title: String,
+    pub status_category: String,
+    pub status: String,
+    pub status_name: Option<String>,
+    pub position: f64,
+    pub assignee_type: Option<String>,
+    pub assignee_name: Option<String>,
+    pub issue_kind: Option<String>,
+    pub updated_at: String,
 }
 
-/// batch-status 响应行（响应为数组，可为空——全部 id 都不认识时）。
-///
-/// 只含 token 工作空间持有的任务；缺失 id = 不存在/非本工作空间/非 issue 任务（三者不可区分，
-/// 看板读取按省略语义过滤该行）。`issue_status_category`
-/// （`backlog`|`todo`|`in_progress`|`blocked`|`done`|`cancelled`，双 L）是看板分列判据；
-/// `issue_status_name` 仅自定义状态时携带；`issue_key`/`issue_title`/`issue_updated_at`
-/// 供 issue 卡展示与排序（码灵侧看板 issue 化后新增消费，旧服务端缺失 → None 回退）。
-/// 字段全 `#[serde(default)]`：缺字段不阻断解析。
-#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
-pub struct TaskIssueStatus {
-    #[serde(default)]
-    pub task_id: String,
-    /// server 侧任务状态（参考值；本地终态行的 status 是本地执行事实，读取不覆写它）。
-    #[serde(default)]
-    pub task_status: String,
-    #[serde(default)]
-    pub issue_id: Option<String>,
-    /// server 原始 issue 状态值（码灵不消费——category 才是判据，透传保真供诊断）。
-    #[serde(default)]
-    pub issue_status: Option<String>,
-    #[serde(default)]
-    pub issue_status_category: Option<String>,
-    #[serde(default)]
-    pub issue_status_name: Option<String>,
-    #[serde(default)]
-    pub issue_key: Option<String>,
-    #[serde(default)]
-    pub issue_title: Option<String>,
-    #[serde(default)]
-    pub issue_updated_at: Option<String>,
+#[derive(Deserialize)]
+struct IssueBoardPage {
+    issues: Vec<BoardIssue>,
+    // Required, but may change between requests; never allocate or stop based on total.
+    #[serde(rename = "total")]
+    _total: u64,
+    // Only an explicit null ends the round. Missing is a malformed response.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    next_cursor: Option<String>,
 }
 
 // ===== M4 终态上报/会话固定/重跑 wire 类型（开发设计 2.2.7 / 接入方案 C6-C8/D1）=====
@@ -805,6 +789,17 @@ pub struct RuntimeAssetsUninstallResult {
     pub removed_key: String,
 }
 
+const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn daemon_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-client-capabilities",
+        reqwest::header::HeaderValue::from_static("runtime-assets-skill-v1"),
+    );
+    headers
+}
+
 /// 进程级共享的 `reqwest::Client`（连接池/TLS 上下文复用）。
 ///
 /// `reqwest::Client` 内部为 `Arc`：构造昂贵（建连接池 + TLS 上下文）、clone 廉价。官方明确「应创建一次并复用」，
@@ -819,19 +814,31 @@ pub struct RuntimeAssetsUninstallResult {
 fn shared_http() -> &'static Client {
     static HTTP: OnceLock<Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "x-client-capabilities",
-            reqwest::header::HeaderValue::from_static("runtime-assets-skill-v1"),
-        );
-        let builder = Client::builder().default_headers(headers);
+        let builder = Client::builder().default_headers(daemon_headers());
         // Loopback HTTP tests must not inherit the Windows desktop proxy.
         #[cfg(test)]
         let builder = builder.no_proxy();
         builder
-            .timeout(Duration::from_secs(30))
+            .timeout(DAEMON_REQUEST_TIMEOUT)
             .build()
             .expect("reqwest client build with default settings must not fail")
+    })
+}
+
+/// Exact-endpoint transport for issue reads and non-replayable rerun/claim POSTs.
+/// Neither redirects nor protocol NACK retries may issue a second request.
+fn single_request_http() -> &'static Client {
+    static HTTP: OnceLock<Client> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        let builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(LIVENESS_TIMEOUT_SECS));
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder
+            .build()
+            .expect("single-request HTTP client build failed")
     })
 }
 
@@ -1389,19 +1396,31 @@ impl MulticaClient {
     ///
     /// body 恒 `{}`（服务端不读请求体）；续跑指针（`parent_task_id` / `prior_session_id`）由**响应**回填，
     /// 调用方从返回的 `RemoteTask` 消费。返回值含 `auth_token`（执行凭证）+ 续跑血缘。
-    /// 一般请求：网络错误重试 3 次，404/409 直接映射 TaskNotFound/ClaimConflict。
+    /// 单次发送：响应丢失不能证明 claim 未生效，也不得在重新绑定后重放旧请求。
     pub async fn claim_specific_task(
         &self,
         runtime_id: &str,
         task_id: &str,
     ) -> Result<RemoteTask, MulticaError> {
         let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim");
-        let body = ClaimRequest {};
-        self.with_network_retry("claim", || async {
-            let resp: ClaimResponse = self.post_json(&path, &body).await?;
-            Ok(resp.task)
-        })
-        .await
+        let mut request = single_request_http()
+            .post(self.url(&path))
+            .headers(daemon_headers())
+            .timeout(DAEMON_REQUEST_TIMEOUT)
+            .json(&ClaimRequest {});
+        if let Some(token) = self.token.as_deref().filter(|s| !s.is_empty()) {
+            request = request.bearer_auth(token);
+        }
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
+        map_status(&path, resp.status())?;
+        let claim: ClaimResponse = resp
+            .json()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+        Ok(claim.task)
     }
 
     /// `GET /api/attachments/{id}/download` —— issue 附件下载（M5-bu，任务作用域通道；文件本体路由，
@@ -1451,9 +1470,9 @@ impl MulticaClient {
             })?;
         }
         // staging 随即读取文件长度；等待 Tokio 的最后一笔后台写入完成再交付路径。
-        file.flush().await.map_err(|e| {
-            MulticaError::NetworkFailed(format!("flush attachment file failed: {e}"))
-        })
+        file.flush()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("flush attachment file failed: {e}")))
     }
 
     /// `POST /api/daemon/runtimes/{rid}/tasks/{tid}/release` —— claim 回滚（接入方案 B4，claim-at-send 失败恢复）。
@@ -1514,76 +1533,103 @@ impl MulticaClient {
         Ok(parsed.status)
     }
 
-    /// `POST /api/daemon/tasks/batch-status` —— 终态任务 issue 状态对账（multica 任务重试改造）。
-    ///
-    /// 空输入直接返回空（不发请求——server 对空批 400，那是调用方应避免的形态而非错误信号）。
-    /// **单次请求、liveness 短超时、client 内不重试**：对账由页面 30s 周期驱动，循环即重试
-    /// （与 heartbeat 同策略），防慢响应在对账 tick 内累积。旧 server 无此端点 → 404 →
-    /// `map_status` 映射 [`TaskNotFound`](MulticaError::TaskNotFound)，调用方静默降级
-    /// （无对账数据，前端不渲染 issue 状态与「重新执行」入口）——无版本协商的自然前向兼容。
-    pub async fn batch_task_statuses(
+    fn issue_route(
         &self,
-        task_ids: &[String],
-    ) -> Result<Vec<TaskIssueStatus>, MulticaError> {
-        if task_ids.is_empty() {
-            return Ok(Vec::new());
+        collection: &str,
+        id: &str,
+        action: &str,
+    ) -> Result<url::Url, MulticaError> {
+        if id.trim().is_empty() || matches!(id, "." | "..") {
+            return Err(MulticaError::InvalidAddress);
         }
-        const PATH: &str = "/api/daemon/tasks/batch-status";
-        let body = BatchTaskStatusRequest {
-            task_ids: task_ids.to_vec(),
-        };
-        let resp = self
-            .json_send(
-                Method::POST,
-                PATH,
-                None,
-                &body,
-                Some(Duration::from_secs(LIVENESS_TIMEOUT_SECS)),
-            )
-            .await?;
-        complete_board_source(PATH, resp).await
+        let mut url =
+            url::Url::parse(&self.url(collection)).map_err(|_| MulticaError::InvalidAddress)?;
+        url.path_segments_mut()
+            .map_err(|_| MulticaError::InvalidAddress)?
+            .extend([id, action]);
+        Ok(url)
     }
 
-    /// `POST /api/daemon/tasks/{tid}/rerun` —— 重新执行终态任务（multica 任务重试改造）。
-    ///
-    /// 无请求体；202 回**新任务**全量对象（与 pending/claim 的 AgentTaskResponse 同构）：新 id、
-    /// `status=queued`、同 issue_id、`attribution.rerun_of_task_id` 指回源任务。源任务与 issue
-    /// 状态不被修改；新任务自然进 server pending 池（调用方 re-fetch 列表即见，按 id 天然去重，
-    /// 服务端按 (issue, agent) pending 槽唯一保证幂等——重复点击至多复用同一新任务）。
-    ///
-    /// 错误体透传：400（任务未绑 issue 等业务错误）的 body 携带 server message，经宽容提取
-    /// （JSON `error`/`message` 字段，否则原文）入 `NetworkFailed(msg)` → 前端经错误码 params
-    /// `{{message}}` 原样展示。故**不走** `json_send`/`map_status`（其吞 body，裸 `HTTP 400`
-    /// 对用户无信息量；参照 `download_issue_attachment` 的自建请求先例）；404（任务不存在/
-    /// 非本工作空间）仍映射 [`TaskNotFound`](MulticaError::TaskNotFound)。用户主动触发的一次性
-    /// 动作，走一般网络重试（3 次）。
-    pub async fn rerun_task(&self, task_id: &str) -> Result<RemoteTask, MulticaError> {
-        self.with_network_retry("rerun", || async {
-            let path = format!("/api/daemon/tasks/{task_id}/rerun");
-            let mut req = self.http.request(Method::POST, self.url(&path));
-            if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
-                req = req.bearer_auth(t);
+    fn issue_pat(&self) -> Result<&str, MulticaError> {
+        self.token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or(MulticaError::NotConfigured)
+    }
+
+    /// Fetch one complete keyset enumeration. No partially read workspace escapes on error.
+    pub async fn issue_board(&self, workspace_id: &str, check: impl Fn() -> Result<(), MulticaError>) -> Result<Vec<BoardIssue>, MulticaError> {
+        let mut url = self.issue_route("/api/daemon/workspaces", workspace_id, "board")?;
+        url.query_pairs_mut()
+            .append_pair("limit", &ISSUE_BOARD_PAGE_LIMIT.to_string());
+        let pat = self.issue_pat()?;
+        let mut board = Vec::<BoardIssue>::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            check()?;
+            let mut request = single_request_http().get(url.clone()).bearer_auth(pat);
+            if let Some(id) = cursor.as_deref() {
+                request = request.query(&[("cursor", id)]);
             }
-            let resp = req
-                .timeout(Duration::from_secs(LIVENESS_TIMEOUT_SECS))
+            let resp = request
                 .send()
                 .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND {
-                return Err(MulticaError::TaskNotFound);
+                .map_err(|e| MulticaError::NetworkFailed(e.to_string()))?;
+            map_status(url.path(), resp.status())?;
+            let page: IssueBoardPage = complete_board_source(url.path(), resp).await?;
+            if page.issues.len() > ISSUE_BOARD_PAGE_LIMIT {
+                return Err(MulticaError::NetworkFailed(
+                    "board page exceeds limit".into(),
+                ));
             }
-            if !status.is_success() {
-                let message = extract_error_message(resp).await;
-                return Err(MulticaError::NetworkFailed(format!(
-                    "{path}: HTTP {status}: {message}"
-                )));
+            // The cursor is the last row's immutable ID. Strict order detects duplicates and
+            // non-advancing cursors across the entire round without another set of N IDs.
+            let mut previous = cursor.as_deref();
+            for row in &page.issues {
+                let id = row.issue_id.as_str();
+                if id.trim().is_empty() || previous.is_some_and(|prev| prev >= id) {
+                    return Err(MulticaError::NetworkFailed(
+                        "invalid board issue order or identity".into(),
+                    ));
+                }
+                previous = Some(id);
             }
-            resp.json::<RemoteTask>()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
-        })
-        .await
+            if page.next_cursor.is_some()
+                && (page.issues.is_empty() || page.next_cursor.as_deref() != previous)
+            {
+                return Err(MulticaError::NetworkFailed(
+                    "invalid board next_cursor".into(),
+                ));
+            }
+            board.extend(page.issues);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Ok(board);
+            }
+        }
+    }
+
+    /// Enqueue for the issue's current assignee. Accepted does not mean started; do not decode a task.
+    pub async fn rerun_issue(&self, issue_id: &str) -> Result<(), MulticaError> {
+        let url = self.issue_route("/api/daemon/issues", issue_id, "rerun")?;
+        let resp = single_request_http()
+            .post(url.clone())
+            .bearer_auth(self.issue_pat()?)
+            .send()
+            .await
+            .map_err(|_| MulticaError::RerunUnconfirmed)?;
+        match resp.status() {
+            StatusCode::ACCEPTED => Ok(()),
+            status if status.is_client_error() => {
+                map_status(url.path(), status).map_err(|err| match err {
+                    MulticaError::NetworkFailed(_) => MulticaError::RerunRejected,
+                    specific => specific,
+                })
+            }
+            // Unexpected success, redirects and upstream failures cannot establish whether the
+            // enqueue happened. Reconcile with fresh reads; never retry the command implicitly.
+            _ => Err(MulticaError::RerunUnconfirmed),
+        }
     }
 
     // ===== M4 终态上报/会话固定/重跑（开发设计 2.5 / 接入方案 C6-C8/D1）=====
@@ -1661,7 +1707,7 @@ impl MulticaClient {
     /// [`with_terminal_retry`] 对业务拒绝盲退避 6 次、降级无从谈起。401/403/404/409 与
     /// 传输/5xx/解码沿用 `map_status` 的码表与重试语义。
     async fn complete_post_once(&self, path: &str, body: &CompleteRequest) -> CompletePostOutcome {
-        // 自建请求先例（rerun_task / download_issue_attachment）：json_send 会把非 2xx 吞进
+        // 自建请求先例（download_issue_attachment）：json_send 会把非 2xx 吞进
         // map_status 的裸错误码（body 丢弃），而 400 需要识别状态 + 透传 server message 供降级。
         let mut req = self.http.request(Method::POST, self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
@@ -1826,25 +1872,37 @@ impl MulticaClient {
     ///
     /// 状态语义：200 = 落库（同 id 重放幂等，带字段时刷新）；**409 = 已链接不同 story**——本端点
     /// 专属语义，映射为 [`MulticaError::IssueLinkConflict`]（不重试：服务端不落任何字段，调用方记
-    /// 录已发 body 即止）；400/404 = 参数/越权错误，同样不重试。走一般网络重试（仅 NetworkFailed）。
+    /// 录被拒 body 用于去重）。返回 true 表示本次 2xx 确认；false 表示发送前资格失效或已去重。
     pub async fn report_issue_dpms_story(
         &self,
         workspace_id: &str,
         issue_id: &str,
         body: &ReportDpmsStoryRequest,
-    ) -> Result<(), MulticaError> {
+        may_send: impl Fn() -> bool,
+    ) -> Result<bool, MulticaError> {
         let path = format!("/api/daemon/issues/{issue_id}/dpms-story");
         self.with_network_retry("report_issue_dpms_story", || async {
-            // body 丢弃：只关心 HTTP 状态。409 在本端点是「已链接异 id」而非 claim 冲突——
-            // 译为 IssueLinkConflict，避免调用方误读（ClaimConflict 语义为任务领取冲突）。
-            let _resp = self
-                .json_send(Method::POST, &path, Some(workspace_id), body, None)
-                .await
-                .map_err(|e| match e {
-                    MulticaError::ClaimConflict => MulticaError::IssueLinkConflict,
-                    other => other,
-                })?;
-            Ok(())
+            let mut request = single_request_http()
+                .post(self.url(&path))
+                .headers(daemon_headers())
+                .header("X-Workspace-ID", workspace_id)
+                .timeout(DAEMON_REQUEST_TIMEOUT)
+                .json(body);
+            if let Some(token) = self.token.as_deref().filter(|token| !token.is_empty()) {
+                request = request.bearer_auth(token);
+            }
+            // No implicit redirect/replay; each retry checks the current run again.
+            if !may_send() {
+                return Ok(false);
+            }
+            let response = request.send().await.map_err(|e| {
+                MulticaError::NetworkFailed(format!("POST {path} failed: {e}"))
+            })?;
+            if response.status() == StatusCode::CONFLICT {
+                return Err(MulticaError::IssueLinkConflict);
+            }
+            map_status(&path, response.status())?;
+            Ok(true)
         })
         .await
     }
@@ -1955,8 +2013,7 @@ impl MulticaClient {
     }
 }
 
-/// Both board endpoints return complete JSON on 200. A parseable 206 slice is not an empty queue
-/// or an authoritative batch omission and must not replace the last complete projection.
+/// Both pending lists and board pages require complete JSON on 200, never a parseable 206 slice.
 async fn complete_board_source<T: DeserializeOwned>(
     path: &str,
     resp: Response,
@@ -2017,7 +2074,7 @@ impl CompletePostOutcome {
     }
 }
 
-/// 错误响应体可读 message 的宽容提取（rerun 400 业务错误透传，码灵不猜文案只透传 server 原文）。
+/// 从上报失败响应中提取有限长度的服务端诊断。
 ///
 /// server 错误体形态不保证：优先按 JSON 取 `error`/`message` 字段，取不到回退 body 原文；
 /// 截断至 200 字符防超长 body 进错误码 params（前端 toast 展示）。读失败（连接断等）回退空串
@@ -2338,56 +2395,194 @@ pub(crate) mod tests {
         assert!(plain.attribution.is_none());
     }
 
-    #[test]
-    fn batch_task_status_request_serializes_task_ids() {
-        // 锁定 batch-status body 契约：{task_ids: [...]}（上限分片由调用方负责，body 原样透传）。
-        let body = BatchTaskStatusRequest {
-            task_ids: vec!["t-1".into(), "t-2".into()],
-        };
-        let json = serde_json::to_value(&body).unwrap();
-        assert_eq!(json["task_ids"][0], "t-1");
-        assert_eq!(json["task_ids"][1], "t-2");
+    fn issue_row(id: &str) -> serde_json::Value {
+        json!({"issue_id": id, "issue_key": null, "title": "Title", "status_category": "todo",
+               "status": "ready", "status_name": null, "assignee_type": null, "assignee_name": null,
+               "issue_kind": null, "position": 1.25, "updated_at": "2026-12-08T00:00:00Z"})
+    }
+
+    fn board_page(rows: Vec<serde_json::Value>, total: usize, cursor: Option<&str>) -> String {
+        json!({"issues": rows, "total": total, "next_cursor": cursor}).to_string()
+    }
+
+    #[tokio::test]
+    async fn issue_board_reads_complete_workspace_in_500_row_pages() {
+        for count in [0_usize, 1, 500, 501, 5000] {
+            let pages = count.div_ceil(500).max(1);
+            let responses = (0..pages)
+                .map(|p| {
+                    let end = ((p + 1) * 500).min(count);
+                    let rows = (p * 500..end)
+                        .map(|i| issue_row(&format!("id-{i:04}")))
+                        .collect();
+                    let next = (p + 1 < pages).then(|| format!("id-{:04}", end - 1));
+                    (200, board_page(rows, count, next.as_deref()))
+                })
+                .collect();
+            let (base, server) = mock_http_with_stats(responses, move |actual_pages, bytes| {
+                eprintln!(
+                    "issue_board fixture: rows={count} pages={actual_pages} response_bytes={bytes}"
+                );
+                assert_eq!(actual_pages, pages);
+            });
+            let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
+            let rows = client.issue_board("team/x", || Ok(())).await.unwrap();
+            assert_eq!(rows.len(), count);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.issue_id, format!("id-{i:04}"));
+                assert_eq!(row.position, 1.25);
+                assert!(row.issue_kind.is_none() && row.assignee_name.is_none());
+            }
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), pages);
+            for (p, request) in requests.iter().enumerate() {
+                let cursor = if p == 0 {
+                    String::new()
+                } else {
+                    format!("&cursor=id-{:04}", p * 500 - 1)
+                };
+                assert_eq!(
+                    request.lines().next().unwrap(),
+                    format!("GET /api/daemon/workspaces/team%2Fx/board?limit=500{cursor} HTTP/1.1")
+                );
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer pat-test\r\n")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_board_follows_short_page_cursor_even_when_total_changes() {
+        let mut assigned = issue_row("z");
+        assigned["issue_key"] = json!("GB-9");
+        assigned["status_name"] = json!("Ready for review");
+        assigned["assignee_type"] = json!("agent");
+        assigned["assignee_name"] = json!("Reviewer");
+        assigned["issue_kind"] = json!("test");
+        let (base, server) = mock_http_responses(vec![
+            (200, board_page(vec![issue_row("a&b")], 1, Some("a&b"))),
+            (200, board_page(vec![assigned], 3, None)),
+        ]);
+        let rows = test_client(base).issue_board("ws", || Ok(())).await.unwrap();
         assert_eq!(
-            json.as_object().unwrap().len(),
-            1,
-            "body 只有 task_ids 一个键"
+            rows.iter().map(|r| r.issue_id.as_str()).collect::<Vec<_>>(),
+            ["a&b", "z"]
+        );
+        let row = &rows[1];
+        assert_eq!(row.issue_key.as_deref(), Some("GB-9"));
+        assert_eq!(row.status_name.as_deref(), Some("Ready for review"));
+        assert_eq!(row.assignee_type.as_deref(), Some("agent"));
+        assert_eq!(row.assignee_name.as_deref(), Some("Reviewer"));
+        assert_eq!(row.issue_kind.as_deref(), Some("test"));
+        assert!(
+            server.join().unwrap()[1]
+                .starts_with("GET /api/daemon/workspaces/ws/board?limit=500&cursor=a%26b HTTP/1.1")
         );
     }
 
-    #[test]
-    fn task_issue_status_rows_parse_leniently() {
-        // 全字段落位：category 是判据、name 仅自定义状态携带；看板 issue 化新增的
-        // issue_key / issue_title / issue_updated_at 同批解析（issue 卡展示与排序消费）。
-        let rows: Vec<TaskIssueStatus> = serde_json::from_str(
-            r#"[{"task_id":"t-1","task_status":"completed","issue_id":"iss-1","issue_status":"done_2","issue_status_category":"done","issue_key":"PROJ-7","issue_title":"修复看板排序","issue_updated_at":"2026-11-27T10:00:00Z"}]"#,
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].task_id, "t-1");
-        assert_eq!(rows[0].task_status, "completed");
-        assert_eq!(rows[0].issue_status_category.as_deref(), Some("done"));
-        assert!(rows[0].issue_status_name.is_none(), "标准分类无 name 键");
-        assert_eq!(rows[0].issue_key.as_deref(), Some("PROJ-7"));
-        assert_eq!(rows[0].issue_title.as_deref(), Some("修复看板排序"));
-        assert_eq!(
-            rows[0].issue_updated_at.as_deref(),
-            Some("2026-11-27T10:00:00Z")
-        );
+    #[tokio::test]
+    async fn issue_board_discards_bad_pages_and_starts_next_read_from_scratch() {
+        let valid = || board_page(vec![issue_row("a")], 10, Some("a"));
+        let mut missing_title = issue_row("b");
+        missing_title.as_object_mut().unwrap().remove("title");
+        for (status, bad) in [
+            (200, json!({"issues":[], "total":0}).to_string()),
+            (200, json!({"issues":[], "next_cursor":null}).to_string()),
+            (200, json!({"total":0, "next_cursor":null}).to_string()),
+            (200, board_page(vec![], 10, Some("b"))),
+            (200, board_page(vec![issue_row("b")], 10, Some(""))),
+            (200, board_page(vec![issue_row("b")], 10, Some("a"))),
+            (200, board_page(vec![issue_row("b")], 10, Some("c"))),
+            (200, board_page(vec![issue_row("a")], 10, None)),
+            (200, board_page(vec![issue_row("0")], 10, None)),
+            (
+                200,
+                board_page(vec![issue_row("b"), issue_row("b")], 10, None),
+            ),
+            (200, board_page(vec![missing_title], 10, None)),
+            (
+                200,
+                board_page(
+                    (0..501).map(|i| issue_row(&format!("b{i:03}"))).collect(),
+                    501,
+                    None,
+                ),
+            ),
+            (206, board_page(vec![], 0, None)),
+            (200, "not JSON".into()),
+            (500, "".into()),
+        ] {
+            let (base, server) = mock_http_responses(vec![
+                (200, valid()),
+                (status, bad),
+                (200, board_page(vec![], 0, None)),
+            ]);
+            let client = test_client(base);
+            assert!(client.issue_board("ws", || Ok(())).await.is_err());
+            assert!(client.issue_board("ws", || Ok(())).await.unwrap().is_empty());
+            let requests = server.join().unwrap();
+            assert!(requests[1].contains("&cursor=a "));
+            assert_eq!(requests[0].lines().next(), requests[2].lines().next());
+        }
+    }
 
-        // 自定义状态：issue_status_name 携带（展示优先于分类）。
-        let custom: Vec<TaskIssueStatus> = serde_json::from_str(
-            r#"[{"task_id":"t-2","issue_status_category":"todo","issue_status_name":"待产品评审"}]"#,
-        )
-        .unwrap();
-        assert_eq!(custom[0].issue_status_name.as_deref(), Some("待产品评审"));
-        assert!(custom[0].issue_key.is_none(), "旧服务端无新键 → 缺省 None");
+    #[tokio::test]
+    async fn issue_board_preserves_access_errors() {
+        for (status, code) in [
+            (401, "multica.token-invalid"),
+            (403, "multica.auth-failed"),
+            (404, "multica.task-not-found"),
+        ] {
+            let (base, server) = mock_http_responses(vec![(status, "{}")]);
+            assert_eq!(
+                test_client(base).issue_board("w", || Ok(())).await.unwrap_err().code(),
+                code
+            );
+            server.join().unwrap();
+        }
+    }
 
-        // 空数组（全部 id 不认识）+ 字段缺省不阻断解析。
-        let empty: Vec<TaskIssueStatus> = serde_json::from_str("[]").unwrap();
-        assert!(empty.is_empty());
-        let minimal: Vec<TaskIssueStatus> = serde_json::from_str(r#"[{"task_id":"t-3"}]"#).unwrap();
-        assert_eq!(minimal[0].task_id, "t-3");
-        assert!(minimal[0].issue_status_category.is_none());
+    #[tokio::test]
+    async fn rerun_issue_only_accepts_202_and_never_replays_a_post() {
+        for (status, expected) in [
+            (200, MulticaError::RerunUnconfirmed),
+            (204, MulticaError::RerunUnconfirmed),
+            (302, MulticaError::RerunUnconfirmed),
+            (307, MulticaError::RerunUnconfirmed),
+            (308, MulticaError::RerunUnconfirmed),
+            (400, MulticaError::RerunRejected),
+            (401, MulticaError::TokenInvalid(String::new())),
+            (403, MulticaError::AuthFailed(String::new())),
+            (404, MulticaError::TaskNotFound),
+            (409, MulticaError::ClaimConflict),
+            (422, MulticaError::RerunRejected),
+            (503, MulticaError::RerunUnconfirmed),
+            (0, MulticaError::RerunUnconfirmed),
+        ] {
+            // A replay (including after an ambiguous disconnect) would consume the second response.
+            let (base, server) = mock_http_responses(vec![(status, ""), (202, "not JSON")]);
+            let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
+            assert_eq!(
+                client.rerun_issue("one").await.unwrap_err().code(),
+                expected.code(),
+                "{status}"
+            );
+            client.rerun_issue("two/x").await.unwrap();
+            let requests = server.join().unwrap();
+            for (request, id) in requests.iter().zip(["one", "two%2Fx"]) {
+                assert_eq!(
+                    request.lines().next().unwrap(),
+                    format!("POST /api/daemon/issues/{id}/rerun HTTP/1.1")
+                );
+                let headers = request.to_ascii_lowercase();
+                assert!(headers.contains("authorization: bearer pat-test\r\n"));
+                assert!(!headers.contains("x-workspace-id"));
+                assert!(request.ends_with("\r\n\r\n"));
+            }
+        }
     }
 
     #[test]
@@ -2563,6 +2758,7 @@ pub(crate) mod tests {
                     dpms_story_id: 889001,
                     dpms_product_id: Some(889121),
                 },
+                || true,
             )
             .await
             .unwrap();
@@ -2595,6 +2791,7 @@ pub(crate) mod tests {
                     dpms_story_id: 777001,
                     dpms_product_id: None,
                 },
+                || true,
             )
             .await
             .unwrap_err();
@@ -2982,7 +3179,14 @@ pub(crate) mod tests {
     /// 裸 TCP mock（`metrics/heartbeat.rs` 同款先例）：按序逐连接返回固定 (status, body)，
     /// `Connection: close` 强制每请求新连接；记录收到的请求原文（headers + body）供断言。
     pub(crate) fn mock_http_responses(
-        responses: Vec<(u16, &'static str)>,
+        responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        mock_http_with_stats(responses, |_, _| {})
+    }
+
+    fn mock_http_with_stats(
+        responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
+        report: impl FnOnce(usize, usize) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2991,6 +3195,7 @@ pub(crate) mod tests {
         let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut requests = Vec::new();
+            let mut response_bytes = 0;
             for (status, body) in responses {
                 let mut stream = loop {
                     match listener.accept() {
@@ -3034,6 +3239,15 @@ pub(crate) mod tests {
                     }
                 }
                 requests.push(String::from_utf8_lossy(&raw).to_string());
+                if status == 0 {
+                    continue; // Request consumed; connection lost before the status line.
+                }
+                let location = if (300..400).contains(&status) {
+                    "Location: /unexpected-redirect\r\n"
+                } else {
+                    ""
+                };
+                let body = body.as_ref();
                 let reason = match status {
                     200 => "OK",
                     400 => "Bad Request",
@@ -3042,11 +3256,13 @@ pub(crate) mod tests {
                     _ => "Status",
                 };
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).unwrap();
+                response_bytes += response.len(); // Actual HTTP/1.1 headers + body written to the socket.
             }
+            report(requests.len(), response_bytes);
             requests
         });
         (format!("http://{address}"), handle)
@@ -3139,6 +3355,56 @@ pub(crate) mod tests {
             .expect_err("404 must surface as TaskNotFound");
         assert!(matches!(error, MulticaError::TaskNotFound), "{error:?}");
         let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn remote_draft_claim_never_replays_on_redirect() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        for status in [307, 308] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client =
+                MulticaClient::new(format!("http://{address}"), Some("test-pat".into())).unwrap();
+            let serve = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /api/daemon/runtimes/r/tasks/t/claim "));
+                let mut headers = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(headers.contains("authorization: bearer test-pat\r\n"));
+                assert!(headers.contains("x-client-capabilities: runtime-assets-skill-v1\r\n"));
+                let mut body = [0; 2];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"{}");
+                let response = format!(
+                    "HTTP/1.1 {status} Redirect\r\nLocation: http://{address}/second-post\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                drop(stream);
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut replay = String::new();
+                BufReader::new(socket).read_line(&mut replay).await.unwrap();
+                panic!("{status} replayed claim: {replay}");
+            };
+            tokio::select! {
+                result = client.claim_specific_task("r", "t") => assert!(matches!(result, Err(MulticaError::NetworkFailed(_)))),
+                _ = serve => unreachable!(),
+            }
+        }
     }
 
     #[tokio::test]

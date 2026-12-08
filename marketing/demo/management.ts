@@ -26,14 +26,17 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       taskId: item.mode === 'direct' ? 'mock-task' : 'demo-review', runId: item.mode === 'workflow' && index ? 'run-051' : DEMO_RUN_ID,
       startedAt: index ? '2026-09-08T01:00:00Z' : timestamp, finishedAt: index ? '2026-09-08T01:03:00Z' : '2026-09-09T01:03:00Z' }));
   }
+  function issueTitles() {
+    return language() === 'en'
+      ? ['Add export options', 'Review configuration defaults', 'Document project structure', 'Investigate acceptance failure', 'Review design']
+      : ['补充导出选项', '检查配置默认值', '整理项目结构说明', '排查验收失败原因', '审阅设计'];
+  }
   function requirements(): RemoteTaskVm[] {
-    const titles = language() === 'en'
-      ? ['Add export options', 'Review configuration defaults', 'Document project structure', 'Investigate acceptance failure']
-      : ['补充导出选项', '检查配置默认值', '整理项目结构说明', '排查验收失败原因'];
-    return ['queued', 'running', 'completed', 'failed'].map((status, index) => ({ id: `demo-requirement-${index}`, issueRef: `GB-${101 + index}`, status,
+    const titles = issueTitles();
+    return ['queued', 'running', 'completed', 'failed'].map((status, index) => ({ id: `demo-requirement-${index}`, issueRef: `demo-issue-${index}`, status,
       workspaceId: workspace.id, title: titles[index], requirement: null, lastActivityAt: timestamp,
       localTaskId: index > 1 ? 'demo-review' : null, runId: index > 1 ? index === 2 ? DEMO_RUN_ID : 'run-051' : null, projectId: index > 1 ? DEMO_PROJECT_ID : null,
-      kind: null, readiness: null, attachments: [], rerunOfTaskId: null, dpmsLinkPending: false }));
+      kind: null, readiness: null, attachments: [], dpmsLinkPending: false }));
   }
   // 远程 skill 同步演示：三个远端 skill（一个本地已存在、一个无更新时间），详情返回已剥离 frontmatter 的正文。
   function remoteSkills(): RemoteSkillListItemVm[] {
@@ -60,20 +63,18 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
       ? '# Project review\n\n1. Read the project documentation.\n2. Inspect the relevant implementation.\n3. Record findings with file references.\n4. Verify the result.\n'
       : '# 项目审阅\n\n1. 阅读项目说明与设计文档。\n2. 检查相关实现。\n3. 记录问题及对应的文件位置。\n4. 验证结果。\n';
   }
-  // 演示看板（issue 锚）：每条需求一格 issue 卡，task 状态映射到对应列（queued→待办、
-  // running→进行中、completed→已完成、failed→已阻塞）——展示层与真实 board 投影同构。
   function issueBoard(workspaceId: string | null) {
-    const categories = { queued: 'todo', running: 'in_progress', completed: 'done', failed: 'blocked' } as const;
+    const titles = issueTitles();
     return {
       source: 'multica', bindingGeneration: 0, connected: true, authInvalidated: false, workspaces: [{ ...workspace }], lastActiveWorkspaceId: workspace.id,
       boardsByWorkspace: workspaceId !== null && workspaceId !== workspace.id ? {} : {
         [workspace.id]: {
           syncComplete: true,
-          directTasks: [],
-          issues: requirements().map((task) => ({
-            issueId: `demo-issue-${task.id}`, issueKey: task.issueRef, title: task.title,
-            statusCategory: categories[task.status as keyof typeof categories], statusName: null,
-            updatedAt: task.lastActivityAt, kind: null, tasks: [task], dpmsLinkPending: false,
+          issues: ['todo', 'in_progress', 'done', 'blocked', 'in_review'].map((category, index) => ({
+            issueId: `demo-issue-${index}`, issueKey: `GB-${101 + index}`, title: titles[index],
+            statusCategory: category, status: category, statusName: null, position: index,
+            assigneeType: index === 4 ? 'member' : 'agent', assigneeName: index === 4 ? 'Demo' : null,
+            updatedAt: timestamp, kind: null,
           })),
         },
       },
@@ -144,7 +145,14 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     },
     async requestMulticaWorkspaceSync() { /* Demo membership is fixed. */ },
     async getRemoteIssueBoard(workspaceId) { return issueBoard(workspaceId); },
-    async getRemoteTaskRequirement(id, workspaceId) {
+    async getRemoteExecutionSummary(workspaceId) {
+      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && task.status !== 'completed' && task.status !== 'failed') };
+    },
+    async getRemoteExecutionHistory(workspaceId) {
+      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && (task.status === 'completed' || task.status === 'failed')) };
+    },
+    async getRemoteTaskRequirement(id, workspaceId, bindingGeneration) {
+      if (bindingGeneration !== 0) return missing();
       const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId) ?? missing();
       return { ...item, requirement: item.title };
     },

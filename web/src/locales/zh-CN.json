@@ -1179,7 +1179,9 @@
       "stale-package": "已下载的更新包不高于当前版本。"
     },
     "remote": {
-      "source-not-configured": "尚未配置任务来源，请先完成连接。"
+      "source-not-configured": "尚未配置任务来源，请先完成连接。",
+      "history-busy": "任务历史正忙，请稍后再移除。",
+      "rerun-rejected": "服务端已拒绝此次重新入队请求。"
     },
     "multica": {
       "skill-pull-busy": "另一项 SKILL 同步正在进行，结束后可重试。",
@@ -3222,13 +3224,13 @@
         "removeTaskHint": "仅从码灵侧列表移除，刷新后恢复",
         "removeTaskTerminalHint": "移出并删除本地完成记录，刷新不再显示",
         "rerunTask": "重新执行",
-        "rerunBadge": "重新执行",
         "noWorkspacesBound": "这里会自动展示你在{{source}}加入的工作区；尚未加入任何工作区，可先到平台加入。",
         "status": {
           "queued": "待办",
           "running": "进行中",
           "completed": "已完成",
-          "failed": "失败"
+          "failed": "失败",
+          "dispatched": "已领取"
         }
       },
       "keepResident": "常驻会话",
@@ -3242,6 +3244,7 @@
       "remoteNeedLocalWorkspace": "请先添加本地工作空间，再执行需求",
       "remoteBindingTag": "{{source}} · {{title}}",
       "removeRemoteBinding": "解除任务绑定",
+      "startUnconfirmed": "无法确认远程任务是否已启动。请勿重复发送，可在「{{page}}」中查看任务状态。",
       "excludeRemoteAttachment": "本次不附带「{{name}}」",
       "restoreRemoteAttachment": "撤销不附带，重新附带「{{name}}」",
       "forgeBindingTag": "生成 · {{title}}",
@@ -3482,7 +3485,8 @@
         "in_progress": "进行中",
         "blocked": "已阻塞",
         "done": "已完成",
-        "cancelled": "已取消"
+        "cancelled": "已取消",
+        "in_review": "评审中"
       },
       "column": {
         "empty": "暂无需求",
@@ -3499,7 +3503,20 @@
       "account": {
         "connected": "已连接"
       },
-      "openPlatform": "打开 {{source}} 平台"
+      "openPlatform": "打开 {{source}} 平台",
+      "assignee": {
+        "agent": "Agent",
+        "member": "成员",
+        "squad": "小组",
+        "unassigned": "未指派",
+        "other": "其他指派"
+      },
+      "executionUnavailable": "暂时无法确认本机可执行的任务，请刷新后再试。",
+      "historyLoading": "正在读取本机执行历史…",
+      "historyUnavailable": "暂时无法读取本机执行历史，请刷新后再试。",
+      "workspaceInaccessible": "无法访问此工作区的看板。请确认访问权限，或选择其他工作区。",
+      "rerunAccepted": "重新入队请求已受理。",
+      "rerunUnconfirmed": "未能确认是否已入队。请刷新看板后再决定是否重试。"
     },
     "upstreamPull": {
       "title": "上游交付说明待拉取",

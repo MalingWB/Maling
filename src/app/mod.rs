@@ -10142,7 +10142,7 @@ mod tests {
         }));
         let execution_id = uuid::Uuid::new_v4().to_string();
         app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
-        project_id: app.paths.project_id.clone(),
+            project_id: app.paths.project_id.clone(),
             task_id: "task-001".into(),
             task_uuid: Some(uuid::Uuid::new_v4().to_string()),
             run_id: "run-001".into(),

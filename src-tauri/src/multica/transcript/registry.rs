@@ -48,8 +48,19 @@ impl Default for Pending {
         }
     }
 }
-// No negative cache: once the one bounded history image has been resolved, ordinary
-// local runs never create an entry.
+// Only a proved parent on the same RunKey can be displaced by a retry. While its
+// child is provisional the parent remains recoverable, even if its worker settles.
+enum WorkerRoute {
+    Current,
+    Retiring(Option<super::reporter::UsageCeiling>),
+}
+struct PreviousRoute {
+    key: RunKey,
+    worker: Arc<Reporter>,
+    pending: Option<Pending>,
+    settled: Option<(FinishedContinuation, Link)>,
+    committed: bool,
+}
 #[derive(Default)]
 struct Entries {
     generation: u64,
@@ -57,18 +68,20 @@ struct Entries {
     // Ready rows can be retired during login's state transaction, but cannot send until settings commit.
     login_pending: bool,
     active: HashMap<RunKey, Arc<Reporter>>,
+    previous: HashMap<String, PreviousRoute>,
     ready: VecDeque<(RunKey, FinishedContinuation, Link)>,
     pending: HashMap<RunKey, Pending>,
 }
 impl Entries {
+    // Both routed and draining workers own their remote sequence until settle.
+    fn owns_remote(&self, remote: &str) -> bool {
+        self.previous.contains_key(remote)
+            || self.active.values().any(|r| r.remote_task_id == remote)
+    }
     fn ready_for(&self, key: &RunKey) -> Option<usize> {
-        self.ready.iter().position(|(k, seed, _)| {
-            k == key
-                && !self
-                    .active
-                    .values()
-                    .any(|r| r.remote_task_id == seed.remote_task_id)
-        })
+        self.ready
+            .iter()
+            .position(|(k, seed, _)| k == key && !self.owns_remote(&seed.remote_task_id))
     }
 }
 #[derive(Default, Clone)]
@@ -81,14 +94,37 @@ pub(crate) struct ClaimAdmission {
     key: RunKey,
     worker: Arc<Reporter>,
     start: Option<tokio::sync::oneshot::Sender<()>>,
+    parent: Option<String>,
+}
+/// The owner admitted for this launch, not whichever reporter later occupies the RunKey.
+pub(crate) struct ClaimReporter(Arc<Reporter>);
+impl ClaimReporter {
+    pub(crate) async fn drain(&self, timeout: Duration) {
+        self.0.close(timeout);
+        let _ = tokio::time::timeout(timeout, self.0.done.cancelled()).await;
+    }
 }
 impl ClaimAdmission {
+    pub(crate) fn reporter(&self) -> ClaimReporter {
+        ClaimReporter(self.worker.clone())
+    }
+
     pub(crate) fn commit(mut self) {
         let mut s = self.registry.lock();
         if s.active
             .get(&self.key)
             .is_some_and(|r| Arc::ptr_eq(r, &self.worker))
         {
+            if let Some(parent) = self.parent.as_ref()
+                && let Some(previous) = s.previous.get_mut(parent)
+            {
+                if previous.settled.is_some() {
+                    s.previous.remove(parent);
+                } else {
+                    previous.committed = true;
+                    previous.worker.close(DRAIN_TIMEOUT);
+                }
+            }
             s.ready.retain(|(k, seed, _)| {
                 k != &self.key && seed.remote_task_id != self.worker.remote_task_id
             });
@@ -108,6 +144,19 @@ impl Drop for ClaimAdmission {
         {
             s.active.remove(&self.key);
             s.pending.remove(&self.key);
+            if let Some(previous) = self.parent.as_ref().and_then(|p| s.previous.remove(p)) {
+                if let Some((seed, link)) = previous.settled {
+                    if !previous.worker.lock().stopped {
+                        TranscriptRegistry::remember(&mut s, self.key.clone(), seed, link);
+                    }
+                } else {
+                    previous.worker.lock().usage_ceiling = None;
+                    s.active.insert(self.key.clone(), previous.worker);
+                    if let Some(p) = previous.pending {
+                        s.pending.insert(self.key.clone(), p);
+                    }
+                }
+            }
         }
         self.worker.cancel.cancel();
     }
@@ -189,7 +238,7 @@ impl TranscriptRegistry {
         initial: Option<&str>,
         claim: UsageClaim,
     ) {
-        if let Some(guard) = self.admit_claim(generation, key, remote, link, initial, claim) {
+        if let Ok(guard) = self.admit_claim(generation, key, remote, link, initial, claim, None) {
             guard.commit();
         }
     }
@@ -201,20 +250,42 @@ impl TranscriptRegistry {
         link: Link,
         initial: Option<&str>,
         claim: UsageClaim,
-    ) -> Option<ClaimAdmission> {
+        parent: Option<&str>,
+    ) -> Result<ClaimAdmission, crate::multica::error::MulticaError> {
+        use crate::multica::error::MulticaError;
         let mut s = self.lock();
         if generation != s.generation || s.login_pending {
-            return None;
+            return Err(MulticaError::ConnectCancelled);
         }
-        // Do not allocate a second remote sequence while the first allocator is still live.
-        if s.active.values().any(|r| r.remote_task_id == remote) {
-            return None;
+        if s.owns_remote(remote) {
+            return Err(MulticaError::ClaimConflict);
         }
-        if let Some(previous) = s.active.remove(&key) {
-            previous.lock().settled = true;
-            previous.cancel.cancel();
-        }
-        s.pending.remove(&key);
+        let mut ceiling_input = None;
+        let parent = if let Some(old) = s.active.get(&key).cloned() {
+            if parent != Some(old.remote_task_id.as_str()) {
+                return Err(MulticaError::ClaimConflict);
+            }
+            let id = old.remote_task_id.clone();
+            let pending = s.pending.remove(&key);
+            let mut dirs = old.outstanding_usage_dirs();
+            if let Some(p) = pending.as_ref() {
+                dirs.extend(p.usage.iter().cloned());
+            }
+            ceiling_input = Some((old.clone(), dirs));
+            s.previous.insert(
+                id.clone(),
+                PreviousRoute {
+                    key: key.clone(),
+                    worker: old,
+                    pending,
+                    settled: None,
+                    committed: false,
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
         use gold_band::config::RemoteUsageScope;
         let (usage_scope, usage_cursors) = match claim {
             UsageClaim::Fresh => (RemoteUsageScope::Fresh, HashMap::new()),
@@ -227,13 +298,14 @@ impl TranscriptRegistry {
             usage_cursors,
             ..Default::default()
         };
+        let mut restored_seed = None;
         if let Some((prior, known, _)) = s
             .ready
             .iter()
             .find(|(_, known, _)| known.remote_task_id == remote)
         {
             if prior == &key {
-                seed = known.clone();
+                restored_seed = Some(known.clone());
             } else {
                 // Same remote task, new local run: totals and seq belong to the remote;
                 // journal locators belong only to the old local run.
@@ -248,17 +320,35 @@ impl TranscriptRegistry {
             remote,
             link,
             initial,
-            &seed,
+            restored_seed.as_ref().unwrap_or(&seed),
             None,
             false,
             Some(rx),
+            WorkerRoute::Current,
         );
-        Some(ClaimAdmission {
+        let admission = ClaimAdmission {
             registry: self.clone(),
             key,
             worker,
             start: Some(tx),
-        })
+            parent,
+        };
+        drop(s);
+        if let Some((old, dirs)) = ceiling_input {
+            let ceiling = old.handoff_ceiling(dirs, &seed.usage_cursors);
+            let s = self.lock();
+            // A parent may have settled to its follow-up during EOF capture. Install
+            // the same cutoff on that exact parent lineage before exposing the launcher.
+            if s.generation == generation
+                && s.active
+                    .get(&admission.key)
+                    .is_some_and(|r| Arc::ptr_eq(r, &admission.worker))
+                && let Some(p) = s.previous.get(&old.remote_task_id)
+            {
+                p.worker.lock().usage_ceiling = Some(ceiling);
+            }
+        }
+        Ok(admission)
     }
     fn activate(
         &self,
@@ -271,7 +361,18 @@ impl TranscriptRegistry {
         pending: Option<Pending>,
         followup: bool,
     ) -> Arc<Reporter> {
-        self.activate_gated(s, key, remote, link, initial, seed, pending, followup, None)
+        self.activate_gated(
+            s,
+            key,
+            remote,
+            link,
+            initial,
+            seed,
+            pending,
+            followup,
+            None,
+            WorkerRoute::Current,
+        )
     }
     fn activate_gated(
         &self,
@@ -284,6 +385,7 @@ impl TranscriptRegistry {
         pending: Option<Pending>,
         followup: bool,
         launch: Option<tokio::sync::oneshot::Receiver<()>>,
+        route: WorkerRoute,
     ) -> Arc<Reporter> {
         let mut reporter = Reporter::with_run_root(
             remote.to_owned(),
@@ -307,7 +409,14 @@ impl TranscriptRegistry {
                 reporter.close(DRAIN_TIMEOUT);
             }
         }
-        s.active.insert(key.clone(), reporter.clone());
+        match route {
+            WorkerRoute::Current => {
+                s.active.insert(key.clone(), reporter.clone());
+            }
+            WorkerRoute::Retiring(ceiling) => {
+                reporter.lock().usage_ceiling = ceiling;
+            }
+        }
         let reg = self.clone();
         let r = reporter.clone();
         let generation = s.generation;
@@ -364,7 +473,40 @@ impl TranscriptRegistry {
         link: Link,
     ) {
         let mut s = self.lock();
-        if generation != s.generation || !s.active.get(&key).is_some_and(|r| Arc::ptr_eq(r, old)) {
+        if generation != s.generation {
+            return;
+        }
+        if !s.active.get(&key).is_some_and(|r| Arc::ptr_eq(r, old)) {
+            if !s
+                .previous
+                .get(&old.remote_task_id)
+                .is_some_and(|p| Arc::ptr_eq(&p.worker, old))
+            {
+                return;
+            }
+            let mut previous = s.previous.remove(&old.remote_task_id).unwrap();
+            // Pre-cutover pending events belong to the parent. Its follow-up reuses the
+            // parent's frozen seq/cursors and never takes the child's event route.
+            if let Some(mut pending) = previous.pending.take().filter(|_| !old.lock().stopped) {
+                pending.closed |= previous.committed;
+                previous.worker = self.activate_gated(
+                    &mut s,
+                    key,
+                    &old.remote_task_id,
+                    link,
+                    None,
+                    &seed,
+                    Some(pending),
+                    true,
+                    None,
+                    WorkerRoute::Retiring(old.lock().usage_ceiling.clone()),
+                );
+            } else if previous.committed {
+                return;
+            } else {
+                previous.settled = Some((seed, link));
+            }
+            s.previous.insert(old.remote_task_id.clone(), previous);
             return;
         }
         s.active.remove(&key);
@@ -422,13 +564,7 @@ impl TranscriptRegistry {
         }
         // No allocation for an ordinary local event when no remote worker is active.
         if let Some(i) = s.ready.iter().position(|(k, seed, _)| {
-            k.0 == project
-                && k.1 == task
-                && k.2 == run
-                && !s
-                    .active
-                    .values()
-                    .any(|r| r.remote_task_id == seed.remote_task_id)
+            k.0 == project && k.1 == task && k.2 == run && !s.owns_remote(&seed.remote_task_id)
         }) {
             let (key, seed, link) = s.ready.remove(i).unwrap();
             let r = self.activate(
@@ -468,9 +604,7 @@ impl TranscriptRegistry {
             return;
         }
         for (key, seed) in baselines.into_iter().rev() {
-            if s.active
-                .values()
-                .any(|r| r.remote_task_id == seed.remote_task_id)
+            if s.owns_remote(&seed.remote_task_id)
                 || s.active.contains_key(&key)
                 || s.ready.iter().any(|(k, _, _)| k == &key)
             {
@@ -699,6 +833,13 @@ impl TranscriptRegistry {
         let key = RunKey::new(&row.local_project_id, &row.local_task_id, &row.local_run_id);
         s.ready
             .retain(|(k, seed, _)| !(k == &key && seed.remote_task_id == row.remote_task_id));
+        if s.previous
+            .get(&row.remote_task_id)
+            .is_some_and(|p| p.key == key && (p.worker.followup || p.worker.lock().closing))
+        {
+            let previous = s.previous.remove(&row.remote_task_id).unwrap();
+            previous.worker.cancel.cancel();
+        }
         if s.active.get(&key).is_some_and(|r| {
             r.remote_task_id == row.remote_task_id && (r.followup || r.lock().closing)
         }) {
@@ -719,5 +860,209 @@ impl TranscriptRegistry {
             .iter()
             .find(|(k, _, _)| k == key)
             .map(|(_, s, _)| s.clone())
+    }
+}
+
+#[cfg(test)]
+mod claim_reporter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closing_parent_pending_keeps_its_remote_and_sequence_across_retry_decision() {
+        use crate::multica::client::{MulticaClient, tests::mock_http_responses};
+        for commit in [false, true] {
+            for settle_first in [false, true] {
+                let reg = TranscriptRegistry::default();
+                let key = RunKey::new("project", "task", "run");
+                let (url, server) =
+                    mock_http_responses(vec![(200, "{}"); if commit { 3 } else { 2 }]);
+                let client = MulticaClient::new(url, None).unwrap();
+                // Freeze the real parent worker between its watermark snapshot and registry settle.
+                let (entered, wait) = tokio::sync::oneshot::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                let gate = Mutex::new(Some((entered, gate)));
+                let link = Link {
+                    run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
+                    client: Arc::new(move || Some(client.clone())),
+                    persist: Arc::new(move |_, _, seed| {
+                        if seed.remote_task_id == "parent"
+                            && let Some((entered, gate)) = gate.lock().unwrap().take()
+                        {
+                            entered.send(()).unwrap();
+                            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                        }
+                    }),
+                };
+                reg.register(0, key.clone(), "parent", link.clone(), None);
+                reg.error(&key, "parent first");
+                let done = reg.close(&key, DRAIN_TIMEOUT).unwrap();
+                tokio::time::timeout(DRAIN_TIMEOUT, wait)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut event = gold_band::acp::events::normalize_session_update(
+                    1,
+                    None,
+                    &serde_json::json!({"sessionUpdate":"user_message_chunk"}),
+                );
+                event.kind = "userTextDelta".into();
+                event.content = Some("parent pending".into());
+                event.raw =
+                    Some(serde_json::json!({"source":"goldBandPrompt","originalUserText":true}));
+                reg.observe(key.clone(), &event);
+                assert!(
+                    reg.admit_claim(
+                        0,
+                        key.clone(),
+                        "child",
+                        link.clone(),
+                        None,
+                        UsageClaim::Reused(None),
+                        Some("unrelated")
+                    )
+                    .is_err()
+                );
+                let child = reg
+                    .admit_claim(
+                        0,
+                        key.clone(),
+                        "child",
+                        link,
+                        None,
+                        UsageClaim::Reused(None),
+                        Some("parent"),
+                    )
+                    .unwrap();
+                reg.error(&key, "child first");
+                if settle_first {
+                    release.send(()).unwrap();
+                    tokio::time::timeout(DRAIN_TIMEOUT, done.cancelled())
+                        .await
+                        .unwrap();
+                }
+                if commit {
+                    child.commit()
+                } else {
+                    drop(child)
+                }
+                if !settle_first {
+                    release.send(()).unwrap();
+                    tokio::time::timeout(DRAIN_TIMEOUT, done.cancelled())
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(
+                    reg.active(&key).unwrap().remote_task_id,
+                    if commit { "child" } else { "parent" }
+                );
+                let current = reg.close(&key, DRAIN_TIMEOUT).unwrap();
+                tokio::time::timeout(DRAIN_TIMEOUT, current.cancelled())
+                    .await
+                    .unwrap();
+                let requests = tokio::task::spawn_blocking(move || server.join().unwrap())
+                    .await
+                    .unwrap();
+                let mut delivered = Vec::new();
+                for request in requests {
+                    let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+                    let path = headers.split_whitespace().nth(1).unwrap().to_owned();
+                    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                    for message in body["messages"].as_array().unwrap() {
+                        delivered.push((
+                            path.clone(),
+                            message["seq"].as_i64().unwrap(),
+                            message["content"].as_str().unwrap().to_owned(),
+                        ));
+                    }
+                }
+                delivered.sort();
+                let mut expected = vec![
+                    (
+                        "/api/daemon/tasks/parent/messages".to_owned(),
+                        1,
+                        "parent first".to_owned(),
+                    ),
+                    (
+                        "/api/daemon/tasks/parent/messages".to_owned(),
+                        2,
+                        "parent pending".to_owned(),
+                    ),
+                ];
+                if commit {
+                    expected.insert(
+                        0,
+                        (
+                            "/api/daemon/tasks/child/messages".to_owned(),
+                            1,
+                            "child first".to_owned(),
+                        ),
+                    );
+                }
+                assert_eq!(
+                    delivered, expected,
+                    "commit={commit} settle_first={settle_first}"
+                );
+                reg.reset(1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn old_claim_drain_does_not_close_same_locator_child_reporter() {
+        let registry = TranscriptRegistry::default();
+        let key = RunKey::new("project", "local-task", "local-run");
+        let link = Link {
+            run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
+            client: Arc::new(|| None),
+            persist: Arc::new(|_, _, _| {}),
+        };
+        let parent = registry
+            .admit_claim(
+                0,
+                key.clone(),
+                "parent",
+                link.clone(),
+                None,
+                UsageClaim::Fresh,
+                None,
+            )
+            .unwrap();
+        let parent_owner = parent.reporter();
+        parent.commit();
+        let admit_child = || {
+            registry
+                .admit_claim(
+                    0,
+                    key.clone(),
+                    "child",
+                    link.clone(),
+                    None,
+                    UsageClaim::Reused(None),
+                    Some("parent"),
+                )
+                .expect("a valid retry must get its own reporter while the parent is still active")
+        };
+        registry.error(&key, "parent before tentative handoff");
+        let rejected = admit_child();
+        registry.error(&key, "aborted child event");
+        drop(rejected);
+        assert!(Arc::ptr_eq(
+            &registry.active(&key).unwrap(),
+            &parent_owner.0
+        ));
+        assert!(!parent_owner.0.cancel.is_cancelled());
+        registry.error(&key, "parent after rollback");
+        let child = admit_child();
+        let child_owner = child.reporter();
+        registry.error(&key, "child before launch returned");
+        child.commit();
+        parent_owner.drain(DRAIN_TIMEOUT).await;
+        assert!(parent_owner.0.closing.is_cancelled());
+        assert!(!child_owner.0.closing.is_cancelled());
+        assert!(Arc::ptr_eq(&registry.active(&key).unwrap(), &child_owner.0));
+        child_owner.drain(DRAIN_TIMEOUT).await;
+        assert_eq!(capture_continuation(&parent_owner.0).last_seq, 2);
+        assert_eq!(capture_continuation(&child_owner.0).last_seq, 1);
+        registry.reset(1);
     }
 }

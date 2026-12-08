@@ -770,27 +770,32 @@ impl DesktopState {
             .clone())
     }
 
-    /// A remote Skill commit must not wait on unrelated settings I/O while pinning its binding.
-    pub(crate) fn try_multica_workspace_member(&self, workspace_id: &str) -> Result<Option<bool>> {
-        let context = match self.context.try_lock() {
-            Ok(context) => context,
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+    /// A remote commit may already hold its binding/file transaction. Never wait for
+    /// unrelated settings I/O or copy the entire desktop context just to check authority.
+    pub(crate) fn try_read_config<T>(
+        &self,
+        read: impl FnOnce(&RuntimeConfig) -> T,
+    ) -> Result<Option<T>> {
+        match self.context.try_lock() {
+            Ok(context) => Ok(Some(read(&context.config))),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
             Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err(anyhow::anyhow!("desktop state lock poisoned"));
+                Err(anyhow::anyhow!("desktop state lock poisoned"))
             }
-        };
-        Ok(Some(
-            context
-                .config
+        }
+    }
+
+    pub(crate) fn try_multica_workspace_member(&self, workspace_id: &str) -> Result<Option<bool>> {
+        self.try_read_config(|config| {
+            config
                 .desktop_multica_pat
                 .as_deref()
                 .is_some_and(|pat| !pat.trim().is_empty())
-                && context
-                    .config
+                && config
                     .desktop_multica_workspaces
                     .iter()
-                    .any(|ws| ws.id == workspace_id),
-        ))
+                    .any(|ws| ws.id == workspace_id)
+        })
     }
 
     pub fn context(&self) -> Result<DesktopContext> {

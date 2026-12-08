@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { CreateWorkspaceEntryInput, FeishuScanMode, RemoteSkillPullEventVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, FeishuScanMode, RemoteSkillPullEventVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -809,12 +809,19 @@ export function requestMulticaWorkspaceSync(): Promise<void> {
   return getRuntimeApi().requestMulticaWorkspaceSync();
 }
 
-export function getRemoteIssueBoard(workspaceId: string | null) {
-  return getRuntimeApi().getRemoteIssueBoard(workspaceId);
+export function getRemoteIssueBoard(workspaceId: string | null, signal?: AbortSignal) {
+  return getRuntimeApi().getRemoteIssueBoard(workspaceId, signal);
 }
 
-export function getRemoteTaskRequirement(taskId: string, workspaceId: string) {
-  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId);
+export function getRemoteExecutionSummary(workspaceId: string) {
+  return getRuntimeApi().getRemoteExecutionSummary(workspaceId);
+}
+export function getRemoteExecutionHistory(workspaceId: string) {
+  return getRuntimeApi().getRemoteExecutionHistory(workspaceId);
+}
+
+export function getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number) {
+  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration);
 }
 
 export function startRemoteConversationRun(
@@ -822,20 +829,17 @@ export function startRemoteConversationRun(
   remoteTaskId: string,
   workspaceId: string,
   excludedAttachmentIds: string[],
+  bindingGeneration: number,
 ) {
-  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds);
+  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration);
 }
 
-export function removeRemoteCompletedTask(remoteTaskId: string) {
-  return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId);
+export function removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string) {
+  return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin);
 }
 
-export function removeRemoteCompletedIssueTasks(workspaceId: string, issueId: string, remoteTaskIds: string[]) {
-  return getRuntimeApi().removeRemoteCompletedIssueTasks(workspaceId, issueId, remoteTaskIds);
-}
-
-export function rerunRemoteTask(taskId: string) {
-  return getRuntimeApi().rerunRemoteTask(taskId);
+export function rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin?: string) {
+  return getRuntimeApi().rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin);
 }
 
 export function pickLocalDirectory() {
@@ -1130,7 +1134,7 @@ export function subscribeWorkspaceFileChanges(listener: Parameters<NonNullable<R
   return getRuntimeApi().subscribeWorkspaceFileChanges?.(listener) ?? Promise.resolve(() => {});
 }
 
-export function subscribeRemoteTaskUpdates(listener: () => void) {
+export function subscribeRemoteTaskUpdates(listener: (origin?: string | null, historyWorkspaceId?: string) => void) {
   return getRuntimeApi().subscribeRemoteTaskUpdates?.(listener) ?? Promise.resolve(() => {});
 }
 

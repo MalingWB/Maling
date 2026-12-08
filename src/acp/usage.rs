@@ -964,6 +964,16 @@ pub fn read_prompt_usage_delta(
     attempt_dir: &Utf8Path,
     previous: Option<&AcpUsageJournalCursor>,
 ) -> Result<Option<(AcpUsageJournalCursor, Vec<AcpPromptUsageSegment>)>> {
+    read_prompt_usage_delta_through(attempt_dir, previous, None)
+}
+
+/// A retiring remote owner may consume its pending delta only through the EOF that
+/// fenced the next owner. Replacement, truncation and unproven boundaries yield no usage.
+pub fn read_prompt_usage_delta_through(
+    attempt_dir: &Utf8Path,
+    previous: Option<&AcpUsageJournalCursor>,
+    end: Option<&AcpUsageJournalCursor>,
+) -> Result<Option<(AcpUsageJournalCursor, Vec<AcpPromptUsageSegment>)>> {
     let path = attempt_dir.join("acp.prompt-usage.jsonl");
     if previous.is_some_and(|p| p.ownership == JournalOwnership::Frozen) {
         return Ok(None);
@@ -975,6 +985,19 @@ pub fn read_prompt_usage_delta(
         };
         let metadata = file.metadata()?;
         let created = metadata.created().ok();
+        let limit = if let Some(end) = end {
+            if end.ownership != JournalOwnership::ParentPrefix
+                || end.created != created
+                || end.offset > metadata.len()
+                || previous.is_some_and(|p| p.offset > end.offset)
+                || journal_anchor(&mut file, end.offset)? != end.anchor
+            {
+                return Ok(None);
+            }
+            end.offset
+        } else {
+            metadata.len()
+        };
         let mut cursor = previous.cloned().unwrap_or_default();
         let same_prefix = cursor.offset <= metadata.len()
             && cursor.created == created
@@ -983,7 +1006,7 @@ pub fn read_prompt_usage_delta(
             return Ok(Some((AcpUsageJournalCursor::unknown_owner(), Vec::new())));
         }
         if cursor.ownership == JournalOwnership::ParentPrefix {
-            if metadata.len() == cursor.offset {
+            if limit == cursor.offset {
                 return Ok(None);
             }
             let Ok(floor) = parent_sequence_floor(&mut file, cursor.offset) else {
@@ -999,7 +1022,7 @@ pub fn read_prompt_usage_delta(
         }
         cursor.created = created;
         file.seek(SeekFrom::Start(cursor.offset))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(file.take(limit - cursor.offset));
         let mut by_seq = HashMap::new();
         let mut line = Vec::new();
         loop {
@@ -1055,7 +1078,7 @@ pub fn read_prompt_usage_delta(
         if same_prefix && previous == Some(&cursor) || previous.is_none() && cursor.offset == 0 {
             return Ok(None);
         }
-        cursor.anchor = journal_anchor(&mut reader.into_inner(), cursor.offset)?;
+        cursor.anchor = journal_anchor(&mut reader.into_inner().into_inner(), cursor.offset)?;
         Ok(Some((
             cursor,
             by_seq.into_values().map(|(_, s)| s).collect::<Vec<_>>(),
