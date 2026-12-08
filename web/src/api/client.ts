@@ -678,10 +678,10 @@ export interface RuntimeApi {
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// claim-at-send 的只读取：点击 queued 任务时拉取需求正文（pending 列表只有 thread_name，正文仅任务详情里有）。
   /// **不改动服务端任务状态**（任务仍 queued）；本地仅据此预填 composer + 绑定 chip。
-  getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number): Promise<RemoteTaskVm>;
+  getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null): Promise<RemoteTaskVm>;
   /// 远程任务「发送」时复用本地 composer 链：claim（pending→dispatched）+ start（dispatched→running）+ 建会话
   /// + 叠加远程簿记（register_active_run）。claim 成功但 start 失败时后端自动 release（dispatched→queued）回滚。
-  startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string, excludedAttachmentIds: string[], bindingGeneration: number): Promise<RemoteConversationStartVm>;
+  startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string, excludedAttachmentIds: string[], bindingGeneration: number, expectedIssueId: string | null): Promise<RemoteConversationStartVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
   /// 仅终态行（completed/failed）有意义——pending/running 行不来自本地历史。
   removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string): Promise<boolean>;

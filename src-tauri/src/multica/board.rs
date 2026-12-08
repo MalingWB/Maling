@@ -1,5 +1,7 @@
 //! 单个远端 workspace 的完整 issue 快照。task 的可执行性与本机历史由执行摘要独立提供。
 
+use std::collections::{HashMap, HashSet};
+
 use crate::multica::client::BoardIssue;
 use crate::multica::vm::{RemoteIssueVm, RemoteWorkspaceBoardVm};
 
@@ -55,21 +57,99 @@ pub(crate) struct BoardAccess {
     selected: String,
     board_read: u64,
     execution_read: u64,
-    board: Option<Evidence>,
-    execution: Option<Evidence>,
+    board: Option<Evidence<Occupancy>>,
+    execution: Option<Evidence<PendingActivity>>,
     permissions: std::collections::HashMap<String, PermissionObservation>,
     latest_board: std::collections::HashMap<String, u64>,
-    posts: std::collections::HashMap<(String, String), Option<u64>>,
+    posts: HashMap<(String, String), RerunFence>,
 }
 /// Last conclusive permission decision, ordered by read start, not response arrival.
 struct PermissionObservation {
     read: u64,
     denied: bool,
 }
-struct Evidence {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Occupancy {
+    Vacant,
+    QueuedOnly,
+    InFlightOrUnknown,
+}
+
+// Board evidence sets the maximum permitted occupancy; pending evidence records the
+// maximum actually observed. A queued row can never hide a dispatched/running sibling.
+type IssueOccupancy = std::collections::HashMap<String, Occupancy>;
+
+pub(crate) fn rerun_limits(board: &RemoteWorkspaceBoardVm) -> IssueOccupancy {
+    board
+        .issues
+        .iter()
+        .filter_map(|issue| {
+            if issue.assignee_type.as_deref() != Some("agent") {
+                return None;
+            }
+            let limit = match issue.status_category.as_str() {
+                "done" => Occupancy::QueuedOnly,
+                "todo" | "backlog" | "blocked" | "cancelled" => Occupancy::Vacant,
+                _ => return None,
+            };
+            Some((issue.issue_id.clone(), limit))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub(crate) struct PendingActivity {
+    queued: HashSet<String>,
+    in_flight_or_unknown: bool,
+}
+impl PendingActivity {
+    fn occupancy(&self) -> Occupancy {
+        if self.in_flight_or_unknown {
+            Occupancy::InFlightOrUnknown
+        } else {
+            Occupancy::QueuedOnly
+        }
+    }
+}
+
+pub(crate) fn pending_occupancy(
+    tasks: &[crate::multica::vm::RemoteTaskVm],
+) -> HashMap<String, PendingActivity> {
+    let mut occupied = HashMap::<String, PendingActivity>::new();
+    for task in tasks {
+        let Some(issue) = &task.issue_ref else {
+            continue;
+        };
+        if matches!(task.status.as_str(), "completed" | "failed" | "cancelled") {
+            continue;
+        }
+        let entry = occupied.entry(issue.clone()).or_default();
+        if task.status == "queued" {
+            entry.queued.insert(task.id.clone());
+        } else {
+            entry.in_flight_or_unknown = true;
+        }
+    }
+    occupied
+}
+
+#[derive(Default)]
+struct RerunFence {
+    finished: Option<u64>,
+    // Capture only the selected issue's actual queued IDs on a replacement POST.
+    candidates: HashSet<String>,
+    // Known/possibly replaced IDs. Distinct from POST eligibility after fresh reads.
+    replaced: HashSet<String>,
+}
+struct Evidence<T> {
     read: u64,
     observed: std::time::Instant,
-    ids: std::collections::HashSet<String>,
+    issues: HashMap<String, T>,
+}
+impl<T> Evidence<T> {
+    fn recent(&self) -> bool {
+        self.observed.elapsed() <= std::time::Duration::from_secs(30)
+    }
 }
 impl BoardAccess {
     fn bind(&mut self, generation: u64) {
@@ -141,7 +221,7 @@ impl BoardAccess {
         workspace: &str,
         read: u64,
         denied: bool,
-        eligible: Option<std::collections::HashSet<String>>,
+        eligible: Option<IssueOccupancy>,
     ) -> bool {
         let current = self.board_read_current(workspace, read);
         // A replacement GET, a transient failure and cancellation prove nothing about
@@ -166,9 +246,9 @@ impl BoardAccess {
         if self.selected != workspace || self.board_read != read {
             return false;
         }
-        self.board = eligible.map(|ids| Evidence {
+        self.board = eligible.map(|issues| Evidence {
             read,
-            ids,
+            issues,
             observed: std::time::Instant::now(),
         });
         self.prune_confirmed();
@@ -178,7 +258,7 @@ impl BoardAccess {
         &mut self,
         workspace: &str,
         read: u64,
-        occupied: Option<std::collections::HashSet<String>>,
+        occupied: Option<HashMap<String, PendingActivity>>,
     ) -> bool {
         if self.selected != workspace
             || self.execution_read != read
@@ -186,9 +266,9 @@ impl BoardAccess {
         {
             return false;
         }
-        self.execution = occupied.map(|ids| Evidence {
+        self.execution = occupied.map(|issues| Evidence {
             read,
-            ids,
+            issues,
             observed: std::time::Instant::now(),
         });
         self.prune_confirmed();
@@ -197,43 +277,87 @@ impl BoardAccess {
     fn prune_confirmed(&mut self) {
         if let (Some(board), Some(execution)) = (&self.board, &self.execution) {
             let fresh = board.read.min(execution.read);
-            self.posts.retain(|(space, _), post| {
-                space != &self.selected || !post.is_some_and(|finished| finished < fresh)
+            self.posts.retain(|(space, issue), post| {
+                if space == &self.selected && post.finished.is_some_and(|finished| finished < fresh)
+                {
+                    post.replaced.retain(|id| {
+                        execution
+                            .issues
+                            .get(issue)
+                            .is_some_and(|seen| seen.queued.contains(id))
+                    });
+                    !post.replaced.is_empty()
+                } else {
+                    true
+                }
             });
         }
     }
     pub(crate) fn reserve(&mut self, generation: u64, workspace: &str, issue: &str) -> bool {
-        let recent = |e: &Evidence| e.observed.elapsed() <= std::time::Duration::from_secs(30);
         if self.generation != generation
             || self.selected != workspace
-            || self.is_inaccessible(self.generation, workspace)
-            || !self
-                .board
-                .as_ref()
-                .is_some_and(|e| recent(e) && e.ids.contains(issue))
-            || !self
-                .execution
-                .as_ref()
-                .is_some_and(|e| recent(e) && !e.ids.contains(issue))
+            || self.is_inaccessible(generation, workspace)
         {
             return false;
         }
-        if let std::collections::hash_map::Entry::Vacant(slot) =
-            self.posts.entry((workspace.to_owned(), issue.to_owned()))
+        let Some((board, execution)) = self.board.as_ref().zip(self.execution.as_ref()) else {
+            return false;
+        };
+        let Some(limit) = board.issues.get(issue) else {
+            return false;
+        };
+        let activity = execution.issues.get(issue);
+        if !board.recent()
+            || !execution.recent()
+            || activity.map_or(Occupancy::Vacant, PendingActivity::occupancy) > *limit
         {
-            slot.insert(None);
-            true
-        } else {
-            false
+            return false;
         }
+        let key = (workspace.to_owned(), issue.to_owned());
+        let fresh = board.read.min(execution.read);
+        if self
+            .posts
+            .get(&key)
+            .is_some_and(|post| !post.finished.is_some_and(|done| done < fresh))
+        {
+            return false;
+        }
+        let post = self.posts.entry(key).or_default();
+        post.finished = None;
+        post.candidates = activity.map(|a| a.queued.clone()).unwrap_or_default();
+        true
     }
-    pub(crate) fn finished(&mut self, generation: u64, workspace: &str, issue: &str) {
+    pub(crate) fn blocks_claim(
+        &self,
+        generation: u64,
+        workspace: &str,
+        issue: &str,
+        task: &str,
+    ) -> bool {
+        self.generation == generation
+            && self
+                .posts
+                .get(&(workspace.to_owned(), issue.to_owned()))
+                .is_some_and(|post| post.finished.is_none() || post.replaced.contains(task))
+    }
+    pub(crate) fn finished(
+        &mut self,
+        generation: u64,
+        workspace: &str,
+        issue: &str,
+        may_have_replaced: bool,
+    ) {
         if generation == self.generation
             && let Some(fence) = self
                 .posts
                 .get_mut(&(workspace.to_owned(), issue.to_owned()))
         {
-            *fence = Some(self.sequence);
+            fence.finished = Some(self.sequence);
+            if may_have_replaced {
+                fence.replaced.extend(fence.candidates.drain());
+            } else {
+                fence.candidates.clear();
+            }
         }
     }
 }
@@ -246,7 +370,7 @@ mod tests {
     #[test]
     fn rerun_fence_survives_navigation_and_requires_both_post_send_reads() {
         let mut access = BoardAccess::default();
-        let eligible = || Some(["i".to_owned()].into_iter().collect());
+        let eligible = || Some([("i".to_owned(), Occupancy::Vacant)].into_iter().collect());
         let vacant = || Some(Default::default());
         let b = access.begin(1, "a", true);
         let e = access.begin(1, "a", false);
@@ -254,7 +378,7 @@ mod tests {
         access.observe_execution("a", e, vacant());
         assert!(access.reserve(1, "a", "i"));
         let old = access.begin(1, "a", true);
-        access.finished(1, "a", "i");
+        access.finished(1, "a", "i", true);
         access.observe_board("a", old, false, eligible());
         assert!(!access.reserve(1, "a", "i"));
         access.select(1, "b");
@@ -269,6 +393,128 @@ mod tests {
         let e = access.begin(1, "a", false);
         access.observe_execution("a", e, vacant());
         assert!(access.reserve(1, "a", "i"));
+    }
+
+    fn queued_tasks(tasks: &[&str]) -> Option<HashMap<String, PendingActivity>> {
+        Some(
+            [(
+                "i".into(),
+                PendingActivity {
+                    queued: tasks.iter().map(|id| (*id).into()).collect(),
+                    in_flight_or_unknown: false,
+                },
+            )]
+            .into(),
+        )
+    }
+
+    #[test]
+    fn uncertain_replacement_still_blocks_a_draft_after_navigation() {
+        let mut access = BoardAccess::default();
+        let b = access.begin(1, "a", true);
+        access.observe_board(
+            "a",
+            b,
+            false,
+            Some([("i".into(), Occupancy::QueuedOnly)].into()),
+        );
+        let e = access.begin(1, "a", false);
+        access.observe_execution("a", e, queued_tasks(&["T1"]));
+        assert!(access.reserve(1, "a", "i"));
+        access.finished(1, "a", "i", true);
+        access.select(1, "b");
+        assert!(
+            access.blocks_claim(1, "a", "i", "T1"),
+            "an unconfirmed replacement must still fence the old draft"
+        );
+        assert!(!access.blocks_claim(1, "a", "i", "T2"));
+        let refresh = |access: &mut BoardAccess, ids: &[&str]| {
+            let b = access.begin(1, "a", true);
+            access.observe_board(
+                "a",
+                b,
+                false,
+                Some([("i".into(), Occupancy::QueuedOnly)].into()),
+            );
+            let e = access.begin(1, "a", false);
+            access.observe_execution("a", e, queued_tasks(ids));
+        };
+        refresh(&mut access, &["T1", "T2"]);
+        assert!(access.blocks_claim(1, "a", "i", "T1"));
+        assert!(
+            access.reserve(1, "a", "i"),
+            "allow an explicit rerun after reconciliation"
+        );
+        assert!(
+            access.blocks_claim(1, "a", "i", "T2"),
+            "POST is still on the wire"
+        );
+        access.finished(1, "a", "i", false);
+        assert!(access.blocks_claim(1, "a", "i", "T1"));
+        assert!(
+            !access.blocks_claim(1, "a", "i", "T2"),
+            "an explicit rejection cannot retire a task"
+        );
+        access.revoke_workspace(1, "a");
+        assert!(!access.reserve(1, "a", "i"));
+        assert!(access.blocks_claim(1, "a", "i", "T1"));
+        refresh(&mut access, &["T2"]);
+        assert!(access.posts.is_empty(), "fresh evidence retired the old ID");
+        assert!(access.reserve(1, "a", "i"));
+        access.select(2, "a");
+        access.finished(1, "a", "i", true);
+        assert!(!access.blocks_claim(2, "a", "i", "T2"));
+    }
+
+    #[test]
+    fn queued_only_exception_is_limited_to_direct_agent_done_with_fresh_evidence() {
+        for assignee in [Some("agent"), Some("squad"), Some("member"), None] {
+            for category in [
+                "done",
+                "todo",
+                "backlog",
+                "blocked",
+                "cancelled",
+                "in_progress",
+                "in_review",
+                "unknown",
+            ] {
+                let row = serde_json::from_value(json!({
+                    "issue_id":"i", "title":"test", "status":"custom", "status_category":category,
+                    "position":1, "updated_at":"now", "assignee_type":assignee
+                }))
+                .unwrap();
+                let board = build_issue_board(vec![row]);
+                let mut access = BoardAccess::default();
+                let b = access.begin(1, "a", true);
+                access.observe_board("a", b, false, Some(rerun_limits(&board)));
+                let e = access.begin(1, "a", false);
+                access.observe_execution("a", e, queued_tasks(&["T1"]));
+                assert_eq!(
+                    access.reserve(1, "a", "i"),
+                    assignee == Some("agent") && category == "done"
+                );
+            }
+        }
+        for stale_board in [true, false] {
+            let mut access = BoardAccess::default();
+            let b = access.begin(1, "a", true);
+            access.observe_board(
+                "a",
+                b,
+                false,
+                Some([("i".into(), Occupancy::QueuedOnly)].into()),
+            );
+            let e = access.begin(1, "a", false);
+            access.observe_execution("a", e, queued_tasks(&["T1"]));
+            let observed = if stale_board {
+                &mut access.board.as_mut().unwrap().observed
+            } else {
+                &mut access.execution.as_mut().unwrap().observed
+            };
+            *observed -= std::time::Duration::from_secs(31);
+            assert!(!access.reserve(1, "a", "i"));
+        }
     }
 
     #[test]

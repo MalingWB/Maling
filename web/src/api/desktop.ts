@@ -822,11 +822,11 @@ export const desktopApi: RuntimeApi = {
   getRemoteExecutionHistory(workspaceId) {
     return invokeCommand<RemoteExecutionSummaryVm>('get_remote_execution_history', { workspaceId });
   },
-  getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration) {
-    return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId, bindingGeneration });
+  getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId) {
+    return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId, bindingGeneration, expectedIssueId });
   },
-  startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration) {
-    return invokeCommand<RemoteConversationStartVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration });
+  startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId) {
+    return invokeCommand<RemoteConversationStartVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId });
   },
   removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin) {
     return invokeCommand<boolean>('remove_remote_completed_task', { remoteTaskId, workspaceId, bindingGeneration, locator, origin });

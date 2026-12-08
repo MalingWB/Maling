@@ -3479,12 +3479,12 @@ export const browserApi: RuntimeApi = {
   getRemoteExecutionHistory(workspaceId) {
     return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
   },
-  getRemoteTaskRequirement(_taskId, _workspaceId, _bindingGeneration) {
+  getRemoteTaskRequirement(taskId, workspaceId, _bindingGeneration, expectedIssueId) {
     return Promise.resolve({
-      id: 'mock-remote-task',
-      issueRef: null,
+      id: taskId,
+      issueRef: expectedIssueId,
       status: 'queued',
-      workspaceId: 'mock-workspace',
+      workspaceId,
       title: 'Mock remote task',
       requirement: null,
       lastActivityAt: null,
@@ -3497,7 +3497,7 @@ export const browserApi: RuntimeApi = {
       dpmsLinkPending: false,
     });
   },
-  async startRemoteConversationRun(input, _remoteTaskId, _workspaceId, _excludedAttachmentIds, _bindingGeneration) {
+  async startRemoteConversationRun(input, _remoteTaskId, _workspaceId, _excludedAttachmentIds, _bindingGeneration, _expectedIssueId) {
     const { run: { projectId, taskId, taskUuid, runId } } = await this.createConversationRun(input);
     return { status: 'confirmed', locator: { projectId, taskId, taskUuid, runId } };
   },

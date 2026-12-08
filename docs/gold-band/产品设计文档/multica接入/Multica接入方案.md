@@ -3,7 +3,9 @@
 > 本文是把码灵客户端接入 Multica 的完整方案，覆盖原理、目标形态、改造/实现清单与接口文档。
 > 早期接口记录注明当时参考的源码；源码与本地夹具均不代表内网部署版本。
 >
-> **需求看板现行契约（2026-12-08，内网未验证）**：详见 [Issue 镜像与执行契约](issue状态一一对应-码灵侧设计.md) 首节。新版每页以 `GET /api/daemon/workspaces/{workspaceId}/board?scope=mine&limit=200` 镜像当前空间内属于本机 daemon 的 issue（直接指派或领衔 squad），不拉整空间再过滤，隐藏 backlog、含 in_review 在内共展示六列；本机只凭当前 runtime 的真实 queued task 开工，点执行预填、点发送才 claim/start。重新执行仅以 daemon PAT 调 `POST /api/daemon/issues/{issueId}/rerun` 为当前指派 Agent 入队，不要求历史，也不自动领取。以下旧版里程碑、流程示例与 B4/D1/D1a 不作为新版实现或回退路径。
+> **需求看板现行契约（2026-12-08，内网未验证）**：详见 [Issue 镜像与执行契约](issue状态一一对应-码灵侧设计.md) 首节。新版每页以 `GET /api/daemon/workspaces/{workspaceId}/board?scope=mine&limit=200` 镜像当前空间内属于本机 daemon 的 issue（直接指派或领衔 squad），不拉整空间再过滤，只展示 `todo / in_progress / done / blocked / cancelled` 五列。`backlog`、`in_review` 一律不展示，真实评审卡不转投其他列或直接任务区；卡上仅隐藏 Agent 指派文案，不改指派事实。
+> - `done` 不执行旧 task；直接指派 Agent 且只有未领取 `queued` 活动任务时，可通过 issue rerun 替换旧任务，不抢占 `dispatched/running`。其他类别和无 issue 的直接任务维持原动作：转入 `backlog` 或 `in_review` 只会隐藏卡片，不会禁止仍符合资格的原草稿发送。预填与发送均复核原 task 及其原始归属（指定 issue 或明确无 issue），草稿不得静默改绑；发送才 claim/start。`POST /api/daemon/issues/{issueId}/rerun` 的 202 只表示受理，不自动领取，领取与替换的竞态由服务端裁定。
+> - 仅在关联 issue 的预填、发送入口各用至多一次单元素 `batch-status` 核对原 task；须确认内网实际支持领取前读取。以下旧版里程碑、流程示例及 B4 全板批量对账、D1/D1a 旧重跑流程不作为新版实现或回退路径。
 >
 > **本文结构**：
 > 1. **Multica 基本原理** —— 三段式架构与码灵客户端的定位、核心实体、PAT 认证、超时与重试模型（聚焦本次接入）。
