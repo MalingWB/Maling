@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AGENT_ICON_ACCEPT, DEFAULT_AGENT_ICON_KEY, MAX_AGENT_ICON_BYTES, agentIconClass, agentIconSrc, readAgentIconFile } from '../src/lib/agent-icons';
 
 afterEach(() => vi.unstubAllGlobals());
+
+const monochromeFilter = /brightness-0|invert|grayscale/;
 
 describe('agent icon helpers', () => {
   it('keeps visual-weight scale on session list icons by default', () => {
@@ -20,16 +23,18 @@ describe('agent icon helpers', () => {
     expect(agentIconClass('claude', 'size-4', { compensateWhitespace: true })).not.toContain('scale-');
   });
 
-  it.each(['deepseek-harness', 'claude', ' amp-acp ', 'pi-acp'])('renders %s in black in light mode and white in dark mode', (iconKey) => {
-    const classes = agentIconClass(iconKey, 'size-4').split(' ');
-    expect(classes).toContain('brightness-0');
-    expect(classes).toContain('dark:invert');
+  it('ships one colored SVG per catalog key and preserves its colors across themes', () => {
+    const catalog = JSON.parse(readFileSync(new URL('../../resources/agent-catalog.json', import.meta.url), 'utf8'));
+    for (const { iconKey } of catalog.agents) {
+      const svg = readFileSync(new URL(`../public/agent-icons/${iconKey}.svg`, import.meta.url), 'utf8');
+      const paints = [...svg.matchAll(/(?:fill|stroke|stop-color)="\#([a-f0-9]{6})"/gi)];
+      expect(paints.some(([, color]) => new Set(color.match(/../g)).size > 1), iconKey).toBe(true);
+      expect(agentIconClass(iconKey, 'size-4'), iconKey).not.toMatch(monochromeFilter);
+    }
   });
 
   it.each([DEFAULT_AGENT_ICON_KEY, 'agent', 'https://example.com/icon.svg', 'data:image/png;base64,aWNvbg=='])('preserves the original colors of %s', (iconKey) => {
-    const classes = agentIconClass(iconKey, 'size-4').split(' ');
-    expect(classes).not.toContain('brightness-0');
-    expect(classes).not.toContain('dark:invert');
+    expect(agentIconClass(iconKey, 'size-4')).not.toMatch(monochromeFilter);
   });
 
   it('routes the Gold Band icon to the app logo', () => {

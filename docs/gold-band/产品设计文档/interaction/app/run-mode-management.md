@@ -128,6 +128,6 @@ AUTO 模式本质上是一个只有 AI-DYNAMIC 节点的工作流。
 ## Direct 模式
 
 - Direct 不在运行模式管理页提供 tab、配置区或保存入口。
-- Direct 的 Agent、模型和权限全部在快速会话 composer 内完成选择；切换 Agent 时按 workspace 恢复该 Agent 上一次的模型与权限偏好。
+- 普通 Direct 新草稿默认使用引导保存的 Agent、模型和思考配置。手动选择保留到该草稿发送成功或被替换，返回同一未发送草稿时继续使用。主动切换 Agent 时按 workspace 恢复对应 Agent 的偏好。未设置全局默认时，Direct 沿用 workspace 偏好。
 - Direct 校验错误在 composer 内联展示，不提供跳转运行模式管理的“去配置 / 修复”按钮。
 - Agent 的 adapter 命令、环境和诊断仍由独立的 Agent 管理页维护；快速会话只引用 Agent，不复制其源配置。

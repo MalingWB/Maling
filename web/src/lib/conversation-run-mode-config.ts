@@ -175,6 +175,7 @@ export function mergeConversationRunMode(
 ): ConversationRunModeVm {
   return {
     mode: patch.mode,
+    ...(current.directDraftDefault ? { directDraftDefault: current.directDraftDefault } : {}),
     workflowTemplateId: patch.workflowTemplateId === undefined
       ? current.workflowTemplateId
       : patch.workflowTemplateId,
@@ -186,6 +187,32 @@ export function mergeConversationRunMode(
       ? current.directPreferences
       : patch.directPreferences,
     autoConfig: patch.autoConfig === undefined ? current.autoConfig : patch.autoConfig,
+  };
+}
+
+export function resolveDirectDraftConfig(
+  mode: ConversationRunModeVm,
+  override: ConversationDirectConfigVm | undefined,
+  draftKind: 'conversation' | 'forge',
+  firstSelectableAgent: string | undefined,
+): { config: ConversationDirectConfigVm | undefined; modelFallback: 'provider-default' | 'unspecified' } {
+  const usesDefaults = draftKind === 'conversation';
+  const profile = usesDefaults ? mode.directDraftDefault : undefined;
+  let config = override;
+  if (!config) {
+    const agentType = profile?.agentType || mode.directConfig?.agentType
+      || (usesDefaults ? firstSelectableAgent : undefined);
+    if (agentType) {
+      const preference = directConfigForAgent(mode, agentType);
+      config = profile ? { ...profile, permissionMode: preference.permissionMode, autoAccept: preference.autoAccept } : preference;
+    }
+  }
+
+  return {
+    config,
+    modelFallback: profile && !profile.modelId && profile.agentType === config?.agentType
+      ? 'provider-default'
+      : 'unspecified',
   };
 }
 

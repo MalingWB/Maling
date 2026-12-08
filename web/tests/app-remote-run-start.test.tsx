@@ -23,6 +23,38 @@ it('returns only the launched run locator at the remote execution boundary', asy
   expect(Object.keys(result.locator!).sort()).toEqual(['projectId', 'runId', 'taskId', 'taskUuid']);
 });
 
+it('offers a pre-attached connection only on an ordinary send draft', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal('IntersectionObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const connection = await browserApi.createServerConnection({ name: 'Fixture', host: 'example.invalid', port: 22, username: 'demo', authMethod: 'password', env: 'test' });
+  window.history.replaceState(null, '', '/chat/remote-tasks');
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const button = (key: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t(key)}"]`);
+  try {
+    await act(async () => root.render(<AppProviders><App /></AppProviders>));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-prefill]')!.click());
+    const unbind = button('conversation.composer.removeRemoteBinding');
+    expect(unbind).not.toBeNull();
+    expect(button('connections.reference.attach')).toBeNull();
+    await act(async () => unbind!.click());
+    expect(button('connections.reference.attach')).not.toBeNull();
+    await act(async () => {
+      window.history.pushState(null, '', '/chat/scheduled-tasks/new');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(host.querySelector('[data-conversation-composer="quick"]')).not.toBeNull();
+    expect(button('connections.reference.attach')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    await browserApi.deleteServerConnection(connection.id);
+    vi.unstubAllGlobals();
+  }
+}, 20_000);
+
 it.each(['confirmed', 'unknown', 'unknown-after-rebind'] as const)('consumes the remote draft without resending when the start outcome is %s', async outcome => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));

@@ -1582,6 +1582,7 @@ mod tests {
                 repo_root: Utf8Path::from_path(temp.path()).unwrap().to_owned(),
                 recent_workspaces: vec![],
                 needs_workspace: false,
+                connection_mcp_endpoint: None,
             }));
             registry.restore(
                 0,
@@ -1793,6 +1794,7 @@ mod tests {
             repo_root: Utf8Path::from_path(temp.path()).unwrap().to_owned(),
             recent_workspaces: vec![],
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         }));
         startup.install(app.handle(), 0);
         let other = RunKey::new("proj-2", "task", "run-1");

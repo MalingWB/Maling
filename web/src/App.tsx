@@ -2,6 +2,16 @@ import type { ConversationComposerRemoteBinding } from '@/lib/conversation-compo
 import { listen } from '@tauri-apps/api/event';
 import { applyAgentDiagnosticUpdate, applyAgentModelConfigUpdate, AGENT_MODEL_CONFIG_UPDATED_EVENT, type AgentModelConfigUpdate } from '@/lib/agent-diagnostic-update';
 import { setChannelAppName } from '@/lib/channel-app-name';
+import { provideTerminalAuth, subscribeTerminalEvents, listTerminalSessions } from './api';
+import { TerminalOtpDialog } from '@/components/terminal/TerminalOtpDialog';
+import {
+  dismissTerminalOtpRequest,
+  reconcileTerminalOtpRequests,
+  resolveTerminalOtpRequest,
+  upsertTerminalOtpRequest,
+  useTerminalOtpRequests,
+} from '@/lib/terminal-otp-bus';
+import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
 import { browserResource, OPEN_BROWSER_PAGE_EVENT } from '@/components/workspace/browser/browser-surface';
@@ -20,6 +30,8 @@ import {
   getAgentRegistry,
   getConversationRun,
   getConversationRunMode,
+  unbindConversationConnection,
+  bindConversationConnection,
   getConversationPinnedTaskPage,
   getConversationRecentTaskPage,
   getConversationRunSummaryPage,
@@ -170,6 +182,7 @@ import { ProjectRunModeManagement } from './pages/ProjectRunModeManagement';
 import { RunModeManagementPage } from './pages/RunModeManagementPage';
 import { RemoteTaskManagementPage } from './pages/RemoteTaskManagementPage';
 import { ScheduledTaskManagementPage } from './pages/ScheduledTaskManagementPage';
+import { ConnectionsTerminalPage } from './pages/ConnectionsTerminalPage';
 import { ScheduledTaskDetailPage } from './pages/ScheduledTaskDetailPage';
 import { scheduledTriggerTarget } from './lib/scheduled-task-navigation';
 import { PersonalAnalyticsPage } from './pages/PersonalAnalyticsPage';
@@ -213,6 +226,7 @@ import {
 import { createDefaultAvatarPreferences } from '@/lib/avatar';
 import { createDefaultWallpaperPreferences } from '@/lib/wallpaper';
 import { AvatarPreferencesProvider } from '@/components/avatar/AvatarPreferencesContext';
+import { FeatureAvailabilityProvider } from '@/lib/feature-availability';
 import {
   ConversationWorkspaceStore,
   createConversationWorkspaceScope,
@@ -412,6 +426,7 @@ const defaultAppInfo: AppInfoVm = {
   appName: 'Gold Band',
   appKey: 'gold-band',
   configDirName: '.gold-band',
+  remoteConnectionsEnabled: false,
 };
 const defaultAppConfig: AppConfigVm = {
   acpSessionTitleRefreshEnabled: false,
@@ -555,6 +570,7 @@ export function App() {
   const conversationUnreadSuppressionsRef = useRef(new Map<string, ConversationUnreadSuppression>());
   const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
   const [conversationRunModesByWorkspace, setConversationRunModesByWorkspace] = useState<ConversationRunModesByWorkspace>({});
+  const [conversationRunModeReadErrors, setConversationRunModeReadErrors] = useState<ReadonlySet<string>>(() => new Set());
   const conversationRunModesRef = useRef<ConversationRunModesByWorkspace>({});
   const conversationRunModeRequestRef = useRef(new Map<string, number>());
   const [conversationRunModePersistence] = useState(
@@ -1283,6 +1299,12 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const loadConversationRunMode = useCallback((projectId: string) => {
     const requestId = (conversationRunModeRequestRef.current.get(projectId) ?? 0) + 1;
     conversationRunModeRequestRef.current.set(projectId, requestId);
+    setConversationRunModeReadErrors(errors => {
+      if (!errors.has(projectId)) return errors;
+      const next = new Set(errors);
+      next.delete(projectId);
+      return next;
+    });
     return conversationRunModePersistence.waitFor(projectId)
       .then(() => getConversationRunMode(projectId))
       .then((mode) => {
@@ -1293,7 +1315,12 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         setConversationRunModesByWorkspace(nextModes);
         return nextMode;
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (requestId === conversationRunModeRequestRef.current.get(projectId)) {
+          setConversationRunModeReadErrors(errors => new Set(errors).add(projectId));
+        }
+        return undefined;
+      });
   }, [conversationRunModePersistence]);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
@@ -1303,6 +1330,90 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     conversationRunRef.current = conversationRun;
     conversationSelectedSessionKeyRef.current = conversationRun?.sessionTree.selectedSessionKey ?? null;
   }, [conversationRun]);
+
+  // 口令输入路由（连接→对话）：壳层是 terminal 事件的唯一订阅者，把 authPrompt
+  // 写入口令请求桥——会话驱动的连接由 ACPChatDialog 在 composer 上方渲染输入卡片，
+  // 手动连接（或发起对话不在屏幕上）由壳层弹窗兜底。事件只做加速器；webview
+  // 重载 / 错过事件时用会话状态 reconcile 恢复（AwaitingAuth 是持续状态）。
+  //
+  // F4-1（评审 round 4）：零提示轮（RFC 4256 InfoRequest，`prompts: []`）必须
+  // 由前端立即回空数组放行，绝不渲染输入框。此前壳层无条件 upsert，弹窗把
+  // `[]` 归一成一个伪造的通用提示 → 用户被迫输入 → answers.len()=1 与后端
+  // prompt_count=0 不符 → AuthFailed 一次性终结整个 connect flow；若无人
+  // 应答则干等 120s 超时。per-session 守卫避免与 TerminalPanel 的自动空答
+  // 重复提交（后端 auth_tx 一次性消费，重复调用会报 Io 噪音）。
+  const otpAutoAnswerRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribeTerminalEvents(async (event) => {
+      if (event.event === 'authPrompt') {
+        let label: string | null = null;
+        try {
+          const sessions = await listTerminalSessions();
+          label = sessions.find((session) => session.sessionId === event.sessionId)?.label ?? null;
+        } catch {
+          // 标签解析失败不阻塞输入框
+        }
+        if (disposed) return;
+        // C-2：负载归一与 TerminalPanel 共用（terminal-auth-prompt.ts）。旧负载
+        // {message} 与 prompts 缺失在此处归一——壳层此前无条件访问
+        // event.prompts.map，旧负载/契约违反会抛 TypeError 使口令弹窗不出现。
+        const normalized = normalizeAuthPromptEvent(event);
+        if (normalized.prompts.length === 0) {
+          // 合法的 0 提示信息轮：立即空答放行，且清掉可能残留的旧请求。
+          if (!otpAutoAnswerRef.current.has(event.sessionId)) {
+            otpAutoAnswerRef.current.add(event.sessionId);
+            void provideTerminalAuth(event.sessionId, []).finally(() => {
+              otpAutoAnswerRef.current.delete(event.sessionId);
+            });
+          }
+          resolveTerminalOtpRequest(event.sessionId);
+          return;
+        }
+        upsertTerminalOtpRequest({
+          sessionId: event.sessionId,
+          // 修复11前端：多提示按序拼接为首条提示文本；桥按单提示简化展示，
+          // 多提示完整渲染仍在终端面板的作用域状态里。
+          message: normalized.instructions || normalized.prompts.map((prompt) => prompt.text).join(' ')
+            || (normalized.prompts.length === 0 ? t('terminal.authPending') : ''),
+          prompts: normalized.prompts,
+          label: normalized.name ?? label,
+          origin: normalized.origin ?? null,
+        });
+        return;
+      }
+      if (event.event === 'failed' || event.event === 'exited') {
+        // 会话已终结（认证超时 / 连接失败 / 用户关闭）：输入请求随之消失。
+        resolveTerminalOtpRequest(event.sessionId);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [t]);
+
+  // 状态兜底：挂载（webview 重载）与切入某个对话 run 时，用后端会话状态恢复
+  // 错过事件的口令输入请求。
+  const presentedOtpRun = presentedConversationPage.kind === 'conversation-run'
+    ? {
+      projectId: presentedConversationPage.projectId,
+      taskId: presentedConversationPage.taskId,
+      runId: presentedConversationPage.runId,
+    }
+    : null;
+  const presentedOtpRunKey = presentedOtpRun
+    ? `${presentedOtpRun.projectId}:${presentedOtpRun.taskId}:${presentedOtpRun.runId}`
+    : null;
+  useEffect(() => {
+    void listTerminalSessions()
+      .then((sessions) => reconcileTerminalOtpRequests(sessions))
+      .catch(() => {});
+  }, [presentedConversationPage.kind, presentedOtpRunKey]);
 
   const handleConversationAutoFollowChange = useCallback((enabled: boolean) => {
     if (conversationPage.kind !== 'conversation-run') return;
@@ -1338,6 +1449,17 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const showSettingsAdvancedUpdateDot = availableUpdateVersion !== null && updateBadges.settingsAdvancedSeenVersion !== availableUpdateVersion;
   const showUpdatesSectionDot = availableUpdateVersion !== null;
   const appInfo = bootstrap?.appInfo ?? defaultAppInfo;
+  // Home-composer pre-attach draft (低频单字符串；run 创建成功后绑定并清空).
+  const [homeAttachConnectionId, setHomeAttachConnectionId] = useState<string | null>(null);
+  // OTP 代输弹窗（连接→对话）：authPrompt 事件在壳层触发，与终端面板挂载状态解耦。
+  // 会话驱动的连接：口令输入卡片由该对话的 ACPChatDialog 承接；壳层弹窗只兜底
+  // 手动连接（无 origin）和发起对话不在屏幕上的请求。
+  const terminalOtpRequests = useTerminalOtpRequests();
+  const shellTerminalOtp = terminalOtpRequests.find((request) => !request.origin
+    || !presentedOtpRun
+    || request.origin.projectId !== presentedOtpRun.projectId
+    || request.origin.taskId !== presentedOtpRun.taskId
+    || request.origin.runId !== presentedOtpRun.runId) ?? null;
   const appConfig = bootstrap?.appConfig ?? defaultAppConfig;
   useEffect(() => {
     setChannelAppName(appInfo.appName);
@@ -3125,6 +3247,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
 
   return (
     <WorkflowGraphDirectionProvider value={workflowGraphDirectionControl}>
+    <FeatureAvailabilityProvider remoteConnectionsEnabled={appInfo.remoteConnectionsEnabled}>
     <AvatarPreferencesProvider preferences={preferences.avatars}>
     <GitBranchPickerSnapshotProvider>
     <ConversationComposerDraftBoundary ref={composerDraftRef}>
@@ -3152,6 +3275,16 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       conversationWorkspaceStore={conversationWorkspaceStore}
       appName={appInfo.appName}
       feedbackEnabled={appInfo.feedbackEnabled}
+      feedbackCurrentSession={appInfo.feedbackEnabled && presentedConversationPage.kind === 'conversation-run'
+        && conversationPageMatchesRun(presentedConversationPage, conversationRun)
+        ? {
+            projectId: presentedConversationPage.projectId,
+            taskId: presentedConversationPage.taskId,
+            taskUuid: conversationRun?.taskUuid,
+            title: presentedTaskHeader?.title ?? presentedConversationPage.taskId,
+            workspaceName: conversationSidebar.workspaces.find(workspace => workspace.projectId === conversationRun?.projectId)?.name ?? '',
+          }
+        : null}
       platform={bootstrap?.platform}
       windowFrameStyle={bootstrap?.windowChrome.frameStyle}
       appConfig={appConfig}
@@ -3227,21 +3360,13 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     </ConversationComposerDraftBoundary>
     </GitBranchPickerSnapshotProvider>
     </AvatarPreferencesProvider>
+    </FeatureAvailabilityProvider>
     </WorkflowGraphDirectionProvider>
   );
 
   async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
     const nextMode: ConversationRunModeVm = input.runMode === 'direct'
-      ? {
-        mode: 'direct',
-        directConfig: input.directConfig ?? conversationRunMode.directConfig,
-        directPreferences: input.directConfig
-          ? {
-            ...conversationRunMode.directPreferences,
-            [input.directConfig.agentType]: input.directConfig,
-          }
-          : conversationRunMode.directPreferences,
-      }
+      ? { mode: 'direct' }
       : input.runMode === 'auto'
         ? { mode: 'auto', autoConfig: input.autoConfig ?? conversationRunMode.autoConfig }
         : {
@@ -3266,11 +3391,14 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         }
         if (!receipt.locator) {
           resetConversationComposerDraft(composerDraftRef.current);
+          setHomeAttachConnectionId(null);
           return null;
         }
         locator = receipt.locator;
       } else {
-        const { task, run } = await createConversationRun(input);
+        const { task, run } = await createConversationRun(!assetEntry && homeAttachConnectionId
+          ? { ...input, connectionId: homeAttachConnectionId }
+          : input);
         applyConversationTask(task);
         updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
         applyConversationRunSnapshot(run, 'create');
@@ -3300,7 +3428,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         );
       }
       rememberConversationWorkspace(projectId);
-      if (!assetEntry) resetConversationComposerDraft(composerDraftRef.current);
+      if (!assetEntry) {
+        resetConversationComposerDraft(composerDraftRef.current);
+        setHomeAttachConnectionId(null);
+      }
       const page = { kind: 'conversation-run', projectId, taskId, taskUuid, runId } as const;
       setConversationPage(page);
       pushRoute('task-orchestration', taskListPage, page);
@@ -3404,6 +3535,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           workspaceName={defaultWorkspaceName}
           workspaces={conversationSidebar.workspaces}
           runMode={conversationRunMode}
+          runModeRead={draftWorkspace && !conversationRunModesByWorkspace[defaultProjectId]
+            ? (conversationRunModeReadErrors.has(defaultProjectId) ? 'error' : 'loading') : undefined}
+          onRetryRunMode={() => { void loadConversationRunMode(defaultProjectId); }}
           agentRegistry={agentRegistry}
           workflowTemplates={conversationWorkflowTemplates}
           profiles={profiles}
@@ -3434,7 +3568,21 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
             void loadConversationRunMode(projectId);
           }}
           onWorkLocationChange={selectConversationWorkLocation}
+          connectionAttach={appInfo.remoteConnectionsEnabled ? {
+            selectedId: homeAttachConnectionId,
+            onSelect: setHomeAttachConnectionId,
+          } : undefined}
         />
+        {shellTerminalOtp ? (
+          <TerminalOtpDialog
+            otp={shellTerminalOtp}
+            onSubmit={async (sessionId, answers) => {
+              await provideTerminalAuth(sessionId, answers);
+              resolveTerminalOtpRequest(sessionId);
+            }}
+            onClose={() => dismissTerminalOtpRequest(shellTerminalOtp.sessionId)}
+          />
+        ) : null}
         {gitRequirement ? (
           <GitRequirementDialog
             key={`${gitRequirement.projectId ?? 'default'}:${gitRequirement.runKind}:${gitRequirement.status}`}
@@ -3476,6 +3624,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     }
     if (conversationPage.kind === 'scheduled-task-detail') {
       return <ScheduledTaskDetailPage projectId={conversationPage.projectId} scheduledTaskId={conversationPage.scheduledTaskId} taskId={conversationPage.taskId} runId={conversationPage.runId} occurrenceId={conversationPage.occurrenceId} onBack={() => onSelectConversation({ kind: 'scheduled-tasks' })} onOpenOccurrence={onSelectConversation} />;
+    }
+    if (conversationPage.kind === 'connections-terminal') {
+      return <ConnectionsTerminalPage workspaceRoot={bootstrap?.repoRoot ?? null} />;
     }
     if (conversationPage.kind === 'run-mode-management') {
       if (conversationPage.projectId && conversationPage.taskId && conversationPage.runId) return (
@@ -3625,6 +3776,40 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
               void loadConversationRunMode(targetRun.projectId);
             }
           }}
+          onRemoveConnection={async (connectionId) => {
+            await unbindConversationConnection(
+              conversationRun.projectId,
+              conversationRun.taskId,
+              conversationRun.runId,
+              connectionId,
+            );
+            const refreshed = await getConversationRun(
+              conversationRun.projectId,
+              conversationRun.taskId,
+              conversationRun.runId,
+            );
+            applyConversationRunSnapshot(refreshed, 'connection-unbind', {
+              selectedSessionKey: conversationSelectedSessionKeyRef.current,
+              preserveSelectedSession: conversationSessionFollowRef.current.mode === 'manual',
+            });
+          }}
+          onAttachConnection={appInfo.remoteConnectionsEnabled ? async (connectionId) => {
+            await bindConversationConnection(
+              conversationRun.projectId,
+              conversationRun.taskId,
+              conversationRun.runId,
+              connectionId,
+            );
+            const refreshed = await getConversationRun(
+              conversationRun.projectId,
+              conversationRun.taskId,
+              conversationRun.runId,
+            );
+            applyConversationRunSnapshot(refreshed, 'connection-bind', {
+              selectedSessionKey: conversationSelectedSessionKeyRef.current,
+              preserveSelectedSession: conversationSessionFollowRef.current.mode === 'manual',
+            });
+          } : undefined}
           onSelectSession={(leaf, followActive) => {
             const key = leaf.outerNodeId
               ? `${leaf.roundId}/${leaf.outerNodeId}/${leaf.outerAttemptId}/${leaf.nodeId}/${leaf.attemptId}`

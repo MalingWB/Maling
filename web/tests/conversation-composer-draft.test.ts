@@ -466,6 +466,7 @@ describe('ConversationComposer draft cross-page retention', () => {
       setAttachments: vi.fn(),
       setWorkspaceFiles: vi.fn(),
       setQuotes: vi.fn(),
+      selectDirect: vi.fn(),
       changeWorkspace,
       prefill: vi.fn(),
       clearRemote: vi.fn(),
