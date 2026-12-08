@@ -31,9 +31,7 @@ use gold_band::config::{
 };
 use gold_band::process::recover_persisted_process_group;
 use gold_band::provider::DoctorResult;
-use gold_band::storage::{
-    GoldBandPaths, active_storage_path_config, load_settings_file, read_json, write_json,
-};
+use gold_band::storage::{GoldBandPaths, active_storage_path_config, read_json, write_json};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -1903,7 +1901,7 @@ fn nearest_parent_containing(start: &Utf8Path, marker: &str) -> Option<Utf8PathB
 }
 
 fn load_configs(paths: &GoldBandPaths) -> Result<(SettingsConfig, StateConfig)> {
-    let mut settings = load_settings_file(&paths.user_settings_file())?;
+    let mut settings = crate::multica::config::load_startup_settings(paths)?;
     let mut settings_changed = false;
     if settings.desktop_language.is_none() {
         settings.desktop_language = Some(gold_band::config::DesktopLanguage::from_system());
@@ -1955,8 +1953,195 @@ mod tests {
         NodeState, RoundState, RunState, RuntimeAttemptLocator, RuntimeExecutionPhase,
         RuntimeExecutionState, TaskState,
     };
+    use gold_band::storage::load_settings_file;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    // Use a child process so neither channel's home override leaks to parallel tests.
+    fn with_daemon_startup_home(test: impl FnOnce(&GoldBandPaths)) {
+        const CHILD: &str = "GB_TEST_DAEMON_STARTUP_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .current_dir(root.path())
+                .env(CHILD, &home)
+                .env("GOLD_BAND_HOME", &home)
+                .env("MALING_HOME", &home)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        gold_band::storage::configure_storage_paths(crate::channel::storage_path_config());
+        let repo = Utf8PathBuf::from_path_buf(std::env::current_dir().unwrap()).unwrap();
+        let paths = GoldBandPaths::new(repo);
+        assert_eq!(
+            paths.user_gold_band_dir(),
+            Utf8PathBuf::from(std::env::var(CHILD).unwrap())
+                .join(crate::channel::storage_path_config().config_dir_name)
+        );
+        test(&paths);
+    }
+
+    fn seed_daemon_settings(paths: &GoldBandPaths, id: Option<&str>, pat: Option<&str>) {
+        let mut settings = load_settings_file(&paths.user_settings_file()).unwrap();
+        settings.desktop_multica_enabled = Some(true);
+        settings.desktop_multica_base_url = Some("https://unused.invalid".into());
+        settings.desktop_multica_daemon_id = id.map(String::from);
+        settings.desktop_multica_pat = pat.map(String::from);
+        settings.desktop_language = Some(gold_band::config::DesktopLanguage::from_system());
+        settings.onboarding = Some(gold_band::onboarding::model::OnboardingState::ExistingInstall);
+        gold_band::storage::save_settings_file(&paths.user_settings_file(), &settings).unwrap();
+    }
+
+    #[test]
+    fn daemon_startup_fresh_and_logged_in_legacy_ids_survive_restart() {
+        with_daemon_startup_home(|paths| {
+            let mut ids = BTreeSet::new();
+            for (id, pat) in [
+                (None, None),
+                (None, Some("fixture")),
+                (Some(""), Some("fixture")),
+                (Some(" \t"), Some("fixture")),
+            ] {
+                if pat.is_some() {
+                    seed_daemon_settings(paths, id, pat);
+                } else {
+                    assert!(!paths.user_settings_file().exists(), "clean channel home");
+                }
+                let load = || {
+                    DesktopContext::from_workspace(paths.repo_root.clone())
+                        .unwrap()
+                        .config
+                };
+                let first = load();
+                let id = crate::multica::config::get_daemon_id(&first)
+                    .expect("enabled startup needs a durable ID before login/registration");
+                assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 4);
+                assert!(ids.insert(id.clone()));
+                let disk = load_settings_file(&paths.user_settings_file()).unwrap();
+                assert_eq!(disk.desktop_multica_daemon_id.as_ref(), Some(&id));
+                assert_eq!(disk.desktop_multica_pat.as_deref(), pat);
+                assert_eq!(load().desktop_multica_daemon_id.as_ref(), Some(&id));
+            }
+        });
+    }
+
+    #[test]
+    fn daemon_startup_keeps_existing_id_verbatim_without_rewriting_settings() {
+        with_daemon_startup_home(|paths| {
+            let id = "  legacy-id  ";
+            seed_daemon_settings(paths, Some(id), Some("fixture"));
+            let before = std::fs::read(paths.user_settings_file()).unwrap();
+            let context = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            assert_eq!(
+                crate::multica::config::get_daemon_id(&context.config).as_deref(),
+                Some(id)
+            );
+            assert_eq!(std::fs::read(paths.user_settings_file()).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn daemon_startup_changes_only_identity_in_persisted_document() {
+        with_daemon_startup_home(|paths| {
+            seed_daemon_settings(paths, None, Some("fixture"));
+            let file = paths.user_settings_file();
+            let mut expected: serde_json::Value = read_json(&file).unwrap();
+            expected["otherBuildSetting"] = serde_json::json!({"mode": 2});
+            write_json(&file, &expected).unwrap();
+            let config = DesktopContext::from_workspace(paths.repo_root.clone())
+                .unwrap()
+                .config;
+            let mut actual: serde_json::Value = read_json(&file).unwrap();
+            let key = "desktopMulticaDaemonId";
+            assert_eq!(
+                actual[key].as_str(),
+                Some(config.desktop_multica_daemon_id.as_deref().unwrap())
+            );
+            actual[key] = expected[key].clone();
+            assert_eq!(
+                actual, expected,
+                "identity initialization must preserve unrelated settings"
+            );
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_startup_write_failure_leaves_no_registerable_id() {
+        use std::os::windows::fs::OpenOptionsExt;
+        with_daemon_startup_home(|paths| {
+            seed_daemon_settings(paths, Some(" \t"), Some("fixture"));
+            // Allow reads but not atomic replacement of settings.json.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(paths.user_settings_file())
+                .unwrap();
+            let context = DesktopContext::from_workspace(paths.repo_root.clone())
+                .expect("identity failure must not block desktop startup");
+            assert_eq!(crate::multica::config::get_daemon_id(&context.config), None);
+            assert_eq!(
+                context.config.desktop_multica_pat.as_deref(),
+                Some("fixture")
+            );
+            assert_eq!(
+                load_settings_file(&paths.user_settings_file())
+                    .unwrap()
+                    .desktop_multica_daemon_id
+                    .as_deref(),
+                Some(" \t")
+            );
+            drop(held);
+            let recovered = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            assert!(
+                uuid::Uuid::parse_str(&recovered.config.desktop_multica_daemon_id.unwrap()).is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn daemon_startup_concurrent_initializers_agree_and_stale_config_edit_conflicts() {
+        with_daemon_startup_home(|paths| {
+            seed_daemon_settings(paths, None, Some("fixture"));
+            let mut stale = load_settings_file(&paths.user_settings_file()).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let start = || {
+                barrier.wait();
+                DesktopContext::from_workspace(paths.repo_root.clone())
+                    .unwrap()
+                    .config
+                    .desktop_multica_daemon_id
+                    .unwrap()
+            };
+            let id = std::thread::scope(|s| {
+                let other = s.spawn(start);
+                let first = start();
+                assert_eq!(other.join().unwrap(), first);
+                first
+            });
+            stale.desktop_metrics_enabled = Some(true);
+            assert!(
+                gold_band::storage::save_settings_file(&paths.user_settings_file(), &stale)
+                    .unwrap_err()
+                    .is::<gold_band::storage::configuration::ConfigurationError>()
+            );
+            let current = load_settings_file(&paths.user_settings_file()).unwrap();
+            assert_eq!(current.desktop_multica_daemon_id, Some(id));
+            assert_eq!(current.desktop_multica_pat.as_deref(), Some("fixture"));
+        });
+    }
 
     fn doctor_probe(available: bool, code: Option<&str>) -> ProviderDoctorProbe {
         ProviderDoctorProbe {

@@ -3,7 +3,7 @@
 > 本文是把码灵客户端接入 Multica 的完整方案，覆盖原理、目标形态、改造/实现清单与接口文档。
 > 早期接口记录注明当时参考的源码；源码与本地夹具均不代表内网部署版本。
 >
-> **需求看板现行契约（2026-12-08，内网未验证）**：详见 [Issue 镜像与执行契约](issue状态一一对应-码灵侧设计.md) 首节。新版以 `GET /api/daemon/workspaces/{workspaceId}/board?limit=500` 完整镜像当前空间，隐藏 backlog、含 in_review 在内共展示六列；本机只凭当前 runtime 的真实 queued task 开工，点执行预填、点发送才 claim/start。重新执行仅以 daemon PAT 调 `POST /api/daemon/issues/{issueId}/rerun` 为当前指派 Agent 入队，不要求历史，也不自动领取。以下旧版里程碑、流程示例与 B4/D1/D1a 不作为新版实现或回退路径。
+> **需求看板现行契约（2026-12-08，内网未验证）**：详见 [Issue 镜像与执行契约](issue状态一一对应-码灵侧设计.md) 首节。新版每页以 `GET /api/daemon/workspaces/{workspaceId}/board?scope=mine&limit=200` 镜像当前空间内属于本机 daemon 的 issue（直接指派或领衔 squad），不拉整空间再过滤，隐藏 backlog、含 in_review 在内共展示六列；本机只凭当前 runtime 的真实 queued task 开工，点执行预填、点发送才 claim/start。重新执行仅以 daemon PAT 调 `POST /api/daemon/issues/{issueId}/rerun` 为当前指派 Agent 入队，不要求历史，也不自动领取。以下旧版里程碑、流程示例与 B4/D1/D1a 不作为新版实现或回退路径。
 >
 > **本文结构**：
 > 1. **Multica 基本原理** —— 三段式架构与码灵客户端的定位、核心实体、PAT 认证、超时与重试模型（聚焦本次接入）。
@@ -358,7 +358,7 @@ run 终局（订阅器穷举 4 分支，源码依据 provider/mod.rs:1086-1100 +
   "desktop_multica_base_url": "",             // multica server API 根地址（daemon/业务接口）。空 = 渠道编译期默认（default: localhost:8080 / wb: GOLD_BAND_WB_MULTICA_URL 注入的独立 origin，见 M5-cv）；**运行期可由远程任务管理页设置弹窗覆盖（M5-ay），单一「连接地址」输入、保存即两值同址**
   "desktop_multica_app_url": "",              // multica Web 前端地址（浏览器登录页 cli_callback 用；常与 base_url 同源，分离配置便于 API/Web 分部署）。与 base_url 同生命周期：**分端口形态（API 8080 / 登录页 3000）只由渠道编译期默认产生，运行期保存一律两值同址**
   "desktop_multica_pat": "",                  // 明文 PAT，永不回显，只暴露 pat_set: bool
-  "desktop_multica_daemon_id": "",            // 本机持久 UUID v7，首次启动生成
+  "desktop_multica_daemon_id": "",            // 本机持久身份；Multica 启用时缺失或空白则生成 UUID v4 并先落盘，保留已有非空 ID；实际 settings.json 键 desktopMulticaDaemonId，不使用 daemon.id 文件
   "desktop_multica_workspaces": [],           // **成员资格自动镜像列表（M5-di）**：server 成员列表为权威事实源，登录后镜像，心跳按前台需求或后台兜底周期 diff 自动增删——[{ "id": "<uuid>", "name": "...", "slug": "...", "provider": "claude-acp" }]，provider 是 runtime 行键（register `type`，M5-dk 恢复，自动镜像新增时写默认值），无本地目录字段。本地工作目录在每次执行时由 composer 下拉选并写入任务级结构（`ActiveRemoteRun.local_project_id` / `MulticaCompletedTask.local_project_id`）
   "desktop_multica_active_workspace_id": ""   // 当前查看的 workspace（workspaces 之一）；切换=纯视图，不触发 register
 }
@@ -552,7 +552,7 @@ start_multica_conversation_run(...)   # Req D：会话级续跑并入 classify_r
   ```jsonc
   {
     "workspace_id": "<workspace UUID>",
-    "daemon_id":    "<本机持久 UUID v7>",
+    "daemon_id":    "<已持久化的本机 daemon ID，已有值不轮换>",
     "device_name":  "dev-host-A",
     "cli_version":  "1.0.0",
     "runtimes": [
@@ -805,7 +805,7 @@ App ──POST /api/issues/<id>/rerun──▶ Srv   force_fresh_session=true �
   - [x] `src/config/mod.rs`：`SettingsConfig` 加 `desktop_multica_enabled/_base_url/_app_url/_pat/_daemon_id/_workspaces/_active_workspace_id/_default_provider`（全 `Option<T>`，PAT 明文存储、永不回显只暴露 `pat_set`）
   - [x] `RuntimeConfig` + `apply_settings` 三层映射（`default_provider` 缺省 `claude-acp`）
   - [x] `MulticaWorkspaceRef { id, name, slug, provider }`（**M5-z：删除 `local_project_id`**，绑定下沉到任务级——`local_project_id` 现位于 `ActiveRemoteRun` / `MulticaCompletedTask`；provider 绑定后不可变）
-  - [x] `configs/channels/*.json` + `channel.rs` 编译期预填 base_url / daemon_id
+  - [x] `configs/channels/*.json` + `channel.rs` 编译期预填服务地址；daemon ID 不由渠道预填
 - [x] **M2 · multica client + loop**（开发设计 2.3 / 2.6）✅
   - [x] `multica/client.rs`：浏览器登录(localhost callback) → 换 PAT → 列 workspace → register → selective claim → start → 15s heartbeat → PinTaskSession → complete/fail（**只基础状态，不上报 progress step/total**）→ recover-orphans → tasks/pending → rerun / resume_multica_task（会话级续跑）；指数退避重试（终态 4/8/16/32/64s ×6，服务端幂等）；**接受 multica auto-retry**；PAT 走 `Authorization: Bearer`，**严禁日志泄露**
   - [x] `multica/loop_.rs`：`start_multica_loop`（启动全量 register / 新添加 register / 15s 心跳 / recover-orphans / 取消检测），照搬 `metrics::start_heartbeat_polling` 骨架 + 三层 guard + 每 tick 重读配置

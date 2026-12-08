@@ -6,7 +6,9 @@
 use gold_band::config::{
     MulticaAccountRef, RemoteWorkspaceRef, RuntimeConfig, SettingsConfig, StateConfig,
 };
+use gold_band::storage::configuration::FileRevision;
 use serde::Serialize;
+use std::borrow::Cow;
 use url::Url;
 
 use crate::channel::current_channel_config;
@@ -73,12 +75,16 @@ pub fn normalize_multica_base_url(raw: &str) -> Option<String> {
 
 /// multica API 根地址：用户配置优先，channel 编译期默认兜底（参考 `metrics_base_url`）。
 pub fn multica_base_url(config: &RuntimeConfig) -> Option<String> {
-    let channel = current_channel_config();
-    config
-        .desktop_multica_base_url
-        .as_deref()
-        .and_then(normalize_multica_base_url)
-        .or_else(|| normalize_multica_base_url(channel.multica_base_url))
+    resolved_base_url(config.desktop_multica_base_url.as_deref())
+}
+
+fn resolved_base_url(raw: Option<&str>) -> Option<String> {
+    raw.and_then(normalize_multica_base_url)
+        .or_else(|| normalize_multica_base_url(current_channel_config().multica_base_url))
+}
+
+fn multica_enabled(flag: bool, base_url: Option<&str>) -> bool {
+    (flag || current_channel_config().multica_enabled) && base_url.is_some()
 }
 
 /// multica Web 前端地址（浏览器登录页），可能与 base_url 不同。
@@ -114,10 +120,11 @@ pub fn get_pat(config: &RuntimeConfig) -> Option<String> {
 
 /// daemon_id（本机持久 UUID）。
 pub fn get_daemon_id(config: &RuntimeConfig) -> Option<String> {
-    config
-        .desktop_multica_daemon_id
-        .clone()
-        .filter(|s| !s.is_empty())
+    usable_daemon_id(config.desktop_multica_daemon_id.as_deref()).map(str::to_owned)
+}
+
+fn usable_daemon_id(id: Option<&str>) -> Option<&str> {
+    id.filter(|value| !value.trim().is_empty())
 }
 
 /// 聚合 multica 设置 VM（照搬 `metrics_settings` 的 channel-priority + normalize）。
@@ -125,12 +132,11 @@ pub fn get_daemon_id(config: &RuntimeConfig) -> Option<String> {
 /// `enabled = config.desktop_multica_enabled || channel.multica_enabled`，且 base_url 必须有效。
 pub fn multica_settings(config: &RuntimeConfig) -> MulticaSettingsVm {
     let channel = current_channel_config();
-    let enabled_flag = config.desktop_multica_enabled || channel.multica_enabled;
     let base_url = multica_base_url(config);
     let app_url = multica_app_url(config);
     let pat_set = get_pat(config).is_some();
     MulticaSettingsVm {
-        enabled: enabled_flag && base_url.is_some(),
+        enabled: multica_enabled(config.desktop_multica_enabled, base_url.as_deref()),
         toggle_locked: channel.multica_toggle_locked,
         multica_base_url: base_url,
         multica_app_url: app_url,
@@ -149,15 +155,72 @@ pub fn multica_settings(config: &RuntimeConfig) -> MulticaSettingsVm {
 /// 返回是否新生成（true → 调用方需 `save_settings` 落盘）。
 /// 参考 `runtime/mod.rs:120-129` 的 uuid 惯例。
 pub fn ensure_daemon_id(settings: &mut SettingsConfig) -> bool {
-    if settings
-        .desktop_multica_daemon_id
-        .as_deref()
-        .map_or(false, |s| !s.is_empty())
-    {
+    let Cow::Owned(id) = existing_or_new_daemon_id(settings.desktop_multica_daemon_id.as_deref())
+    else {
         return false;
-    }
-    settings.desktop_multica_daemon_id = Some(uuid::Uuid::new_v4().simple().to_string());
+    };
+    settings.desktop_multica_daemon_id = Some(id);
     true
+}
+
+fn existing_or_new_daemon_id(existing: Option<&str>) -> Cow<'_, str> {
+    match usable_daemon_id(existing) {
+        Some(id) => Cow::Borrowed(id),
+        None => Cow::Owned(uuid::Uuid::new_v4().simple().to_string()),
+    }
+}
+
+/// Read the startup snapshot under the existing cross-process settings transaction. Registration
+/// and heartbeats consume only the resulting runtime config; neither performs an identity write.
+pub(crate) fn load_startup_settings(
+    paths: &gold_band::storage::GoldBandPaths,
+) -> anyhow::Result<SettingsConfig> {
+    use gold_band::storage::{configuration::with_configuration, load_settings_file};
+
+    let path = paths.user_settings_file();
+    with_configuration(&paths.user_gold_band_dir(), || {
+        let mut settings = load_settings_file(&path)?;
+        if usable_daemon_id(settings.desktop_multica_daemon_id.as_deref()).is_none()
+            && multica_enabled(
+                settings.desktop_multica_enabled.unwrap_or_default(),
+                resolved_base_url(settings.desktop_multica_base_url.as_deref()).as_deref(),
+            )
+        {
+            match persist_startup_daemon_id(&path, &settings.storage_revision) {
+                Ok((id, revision)) => {
+                    settings.desktop_multica_daemon_id = Some(id);
+                    settings.storage_revision = revision;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "multica startup daemon identity not persisted")
+                }
+            }
+        }
+        Ok(settings)
+    })
+}
+
+/// Caller holds the configuration transaction. Patch only this field in the original document:
+/// serializing the typed snapshot would discard settings owned by a different build.
+fn persist_startup_daemon_id(
+    path: &camino::Utf8Path,
+    expected: &FileRevision,
+) -> anyhow::Result<(String, FileRevision)> {
+    use gold_band::storage::{configuration, read_json, write_json};
+    const KEY: &str = "desktopMulticaDaemonId";
+    let mut document: serde_json::Value = read_json(path)?;
+    configuration::verify_revision(path, expected)?;
+    let fields = document
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("settings root must be an object"))?;
+    match existing_or_new_daemon_id(fields.get(KEY).and_then(serde_json::Value::as_str)) {
+        Cow::Borrowed(id) => Ok((id.to_owned(), expected.clone())),
+        Cow::Owned(id) => {
+            fields.insert(KEY.to_owned(), serde_json::Value::String(id.clone()));
+            write_json(path, &document)?;
+            Ok((id, configuration::revision(path)?))
+        }
+    }
 }
 
 /// 清 workspace 绑定（Settings 侧账号作用域）：`workspaces` + `active_workspace_id`。
