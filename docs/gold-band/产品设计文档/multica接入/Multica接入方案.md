@@ -3,8 +3,10 @@
 > 本文是把码灵客户端接入 Multica 的完整方案，覆盖原理、目标形态、改造/实现清单与接口文档。
 > 早期接口记录注明当时参考的源码；源码与本地夹具均不代表内网部署版本。
 >
-> **需求看板现行契约（2026-12-08，内网未验证）**：详见 [Issue 镜像与执行契约](issue状态一一对应-码灵侧设计.md) 首节。新版每页以 `GET /api/daemon/workspaces/{workspaceId}/board?scope=mine&limit=200` 镜像当前空间内属于本机 daemon 的 issue（直接指派或领衔 squad），不拉整空间再过滤，只展示 `todo / in_progress / done / blocked / cancelled` 五列。`backlog`、`in_review` 一律不展示，真实评审卡不转投其他列或直接任务区；卡上仅隐藏 Agent 指派文案，不改指派事实。
-> - `done` 不执行旧 task；直接指派 Agent 且只有未领取 `queued` 活动任务时，可通过 issue rerun 替换旧任务，不抢占 `dispatched/running`。其他类别和无 issue 的直接任务维持原动作：转入 `backlog` 或 `in_review` 只会隐藏卡片，不会禁止仍符合资格的原草稿发送。预填与发送均复核原 task 及其原始归属（指定 issue 或明确无 issue），草稿不得静默改绑；发送才 claim/start。`POST /api/daemon/issues/{issueId}/rerun` 的 202 只表示受理，不自动领取，领取与替换的竞态由服务端裁定。
+> **需求看板现行契约（2026-12-09，内网未验证）**：详见 [Issue 镜像与执行契约](issue状态一一对应-码灵侧设计.md) 首节。新版每页以 `GET /api/daemon/workspaces/{workspaceId}/board?scope=mine&limit=200` 镜像当前空间内属于本机 daemon 的 issue（直接指派或领衔 squad），不拉整空间再过滤，只展示 `todo / in_progress / done / blocked / cancelled` 五列。`backlog`、`in_review` 一律不展示，真实评审卡不转投其他列或直接任务区；卡上仅隐藏 Agent 指派文案，不改指派事实。
+> - `todo` 按资格显示「执行」：有本机可领的真实 task 就准备该 task，不发 rerun；确认无可领 task 且允许派发时，同一次操作只发一次 issue rerun。两种资格都不具备则不显示「执行」。`done` 不执行旧 task；直接指派 Agent、无活动 task 或活动 task 全为未领取的 `queued` 时可重跑，不抢占 `dispatched/running`。
+> - 点「执行」或符合资格的「重新执行」直接进入会话准备页，不必回看板再点一次。若需新派发，`POST /api/daemon/issues/{issueId}/rerun` 的 202 仅表示受理；以该次返回的新 task ID 关联，不用响应体造卡、改列、放行发送或开工。派发回执、准备和发送都认派发时的本机 runtime；同一绑定换了 runtime，即使看到同一 task 也不能开工。已知新 ID 但尚未出现在本机 pending 时，仅在准备页可见期间限时只读复查，不刷全板、不重发；原作用域匹配且可领才就绪。202 无法关联与派发是否受理未知分开提示，都不猜目标。取消只结束本次准备，不撤销派发，不动普通草稿或工作区。
+> - 用户发送时再次复核原 task 与原归属，才 claim/start；不把旧草稿改绑到后继 task。`backlog` 或 `in_review` 只隐藏卡片，不禁止仍合资格的原草稿发送。无 issue 的直接任务不走 issue rerun。
 > - 仅在关联 issue 的预填、发送入口各用至多一次单元素 `batch-status` 核对原 task；须确认内网实际支持领取前读取。以下旧版里程碑、流程示例及 B4 全板批量对账、D1/D1a 旧重跑流程不作为新版实现或回退路径。
 >
 > **本文结构**：

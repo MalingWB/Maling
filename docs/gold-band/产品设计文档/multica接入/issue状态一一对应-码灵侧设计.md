@@ -1,6 +1,6 @@
 # 码灵需求看板：Issue 镜像与执行契约
 
-## 当前契约：本机 daemon 的 issue 镜像与执行（2026-12-08 定案）
+## 当前契约：本机 daemon 的 issue 镜像与执行（2026-12-09）
 
 **真实内网未验证。** 在所选工作区，服务端只返回直接指派给本机 Agent、或指派给本机 Agent 领衔的 squad 的 issue。不包含仅有普通成员关系的 squad、其他机器的 Agent、成员或未指派的卡。范围由服务端按 daemon 身份判定，不按用户名、本机 task 或历史过滤。客户端按 issue 类别决定卡片是否可见，再结合真实 task 判定可用动作；有 task 不代表卡一定显示或可以执行。
 
@@ -22,16 +22,22 @@
 | --- | --- |
 | 执行已有 task | 独立批量读当前绑定/workspace/runtime 的 pending 与本机在飞摘要，按 issue ID 关联。`done` 不提供执行旧 task 的入口，即便它仍是 `queued`。其余已知类别维持原执行规则，卡片是否显示不参与 IPC 资格判定：须有当前 runtime 的原始 `queued` 且无在飞冲突，不以指派名或历史为门槛。dev 不加父任务约束；有父 dev 的 test 沿用就绪展示：`is_ready=true` 显示「已就绪」，false 或缺失不显示正向徽标。该值不禁执行、不改排序。点执行只读 requirement、预填；发送才对所选 `remoteTaskId` claim/start。预填和发送两处均须复核原绑定代次、远端 workspace、issue 类别及原 task 的身份和执行资格。若已转 `done`、原 task 被替换或换绑，应停止该次操作并要求重选；旧草稿不得按 issue ID 静默改用新 task。换本地执行项目不等于换绑。 |
 | 已领取或运行 | `dispatched` 即已占用，即使本机 run 尚未登记也不可执行或重跑；release 后须重新观察到 queued。running 仅提供真实本地 locator 对应的会话操作。 |
-| 重新执行 issue | 须有新鲜板面与执行摘要，且直接指派 Agent（`assignee_type=agent`）。看板有重跑入口的可见列是 `todo/done/blocked/cancelled`：没有 queued/dispatched/running 时可重跑，无需旧 task 或会话。这四列不是底层准入全集；`backlog` 没有看板入口，但直接指派 Agent 的空闲 backlog issue 保留原有 rerun 准入。**只有 `done` 允许 queued-only 例外**：该 issue 的活动 task 全为未领取的 `queued` 时，可请求服务端替换未领取任务，而非执行旧 task。只要有 `dispatched` 或 `running` 就不允许替换或抢占。`in_progress` 不提供重跑。成员、squad、未指派、未知类型、只读、资格未知、陈旧或提交在途均不可重跑。 |
+| 重新执行 issue | 须有新鲜板面与执行摘要，且直接指派 Agent（`assignee_type=agent`）。`todo` 卡只按资格显示「执行」：优先准备已有的本机可领 task（零次 rerun）；确认没有可领 task 且符合派发条件，才由同一按钮提交一次 issue rerun。两种资格均不具备则不显示该按钮。`done/blocked/cancelled` 符合重跑资格时显示「重新执行」。一般派发条件是没有 queued/dispatched/running，无需旧 task 或会话。这四列不是底层准入全集；`backlog` 没有看板入口，但直接指派 Agent 的空闲 backlog issue 保留原有 rerun 准入。**只有 `done` 允许 queued-only 例外**：该 issue 的活动 task 全为未领取的 `queued` 时，可请求服务端替换未领取任务，而非执行旧 task。只要有 `dispatched` 或 `running` 就不允许替换或抢占。`in_progress` 不提供重跑。成员、squad、未指派、未知类型、只读、资格未知、陈旧或提交在途均不可重跑。 |
 | 无 issue 的直接任务 | 独立区按自身读取结果预填、执行、回看和本地移出，不调 issue rerun。授权有效时，board 故障不遮直接任务；陈旧卡上已有 task 须重新核验真实归属及资格才能执行。pending 故障不清板，也不凭旧资格重跑。任何一侧都不能绕过鉴权或撤权。 |
 
 草稿绑定原 task 和它的原始归属：指定 issue ID，或明确为 direct（无 issue）。即使 task ID 未变，只要归属从 I1 变为 I2、I1 变为 direct，或 direct 变为有关联的 issue，都须停止预填或发送，不能顺势切换执行路径。该保护只能核对本进程所见的同代身份；若服务端跨进程仍返回身份一致但已过时的结果，客户端不能凭此识别或阻止，最终由服务端裁定。
 
 关联 issue 的执行动作复用 `POST /api/daemon/tasks/batch-status`：预填前、发送前各至多一次，`task_ids` 只传原 `remoteTaskId`。在原授权作用域下，须唯一匹配 `task_id`、`issue_id`，且 `task_status=queued`、`issue_status_category` 可识别且不是 `done`。`backlog` 和 `in_review` 仅隐藏看板入口，不是 IPC 的执行禁令。预填期间或发送前若仅转入这两类，原 task 仍符合执行资格就沿用原 task，不因卡片消失而拒绝草稿。缺行、字段不全、归属不符或请求失败都不能据此放行，也不改领同 issue 的另一条 task。部署前须用实际 daemon 凭证确认此端点对**尚未领取**的本机 queued task 也返回这些当前字段；HTTP 200 空数组不算支持。读板、周期刷新、历史回看以及无 issue 的直接任务不为此调用该端点。
 
-`rerun_remote_issue` 在桌面命令层核验原绑定、当前远端 workspace 和 issue locator；同一 PAT 能访问两个空间，不代表旧卡仍是用户的选择。只发 `POST /api/daemon/issues/{issueId}/rerun` + daemon Bearer PAT，不附 workspace 路径、查询或请求头。按书面契约，服务端由 issue 反查 workspace 并验权（不可访问 404，非 Agent 400），按**当前指派 Agent**入队；`done/blocked/cancelled` 先回内置 `todo`。**202 只表示请求受理**，不能据此认定旧 task 已替换、新 task 已领取或会话已启动。若领取与重跑并发，服务端按处理时的真实状态裁定；客户端不先取消旧 task，不以本地检查承诺替换成功。重读板面与执行摘要确认结果，不解析新 task 造卡，不手动改列，不自动 claim。
+`rerun_remote_issue` 在桌面命令层核验原绑定、当前远端 workspace 和 issue locator；同一 PAT 能访问两个空间，不代表旧卡仍是用户的选择。只发 `POST /api/daemon/issues/{issueId}/rerun` + daemon Bearer PAT，不附 workspace 路径、查询或请求头。按书面契约，服务端由 issue 反查 workspace 并验权（不可访问 404，非 Agent 400），按**当前指派 Agent**入队；`done/blocked/cancelled` 先回内置 `todo`。**202 只表示请求受理**，不能据此认定旧 task 已替换、新 task 已领取或会话已启动。若领取与重跑并发，服务端按处理时的真实状态裁定；客户端不先取消旧 task，不以本地检查承诺替换成功。看板及列位仍以 board 读取为准，不用响应体造卡或改列。
 
-此 POST **非幂等**。命令层在发送前按绑定/workspace/issue 占位，跨重挂、双击和键盘连发保护同一次请求；202、超时或响应不明都不自动重发。只有 POST 结束后发起的同域读取可作复核，迟到旧 GET 不解锁；复核失败可重读，区分已受理与结果未知。复核后用户明确再入队才是新提交，不等他端 task 出现在本机，也不承诺跨客户端恰好一次。
+点「执行」或「重新执行」一次即进入会话准备页，不必等任务回到待办列再点。已有可领 task 时沿用其 ID；新派发时**只用本次 202 返回的真实新 task ID 关联本次准备**。派发回执与准备中的草稿均关联**提交时的本机 runtime**，不是回包时或发送时碰巧选中的 runtime。准备与发送分别复核原授权、绑定代次、远端 workspace、runtime、issue 和 task；同一绑定代次内换了 runtime，即使新 runtime 也列出同一 ID，仍不得就绪或 claim。响应里的 `queued` 不是领取凭证：只有提交后的本机 pending 精确命中该 ID 且复核可领才允许发送；用户发送时复核通过、claim 成功才 start。
+
+- **已受理且有目标：** 若该 ID 尚未出现在本机 pending，准备页可见时在截止时间内只读复查原 runtime 的执行摘要，不靠全板刷新驱动。到期仍未命中，提示已受理但未确认本机可领；停止复查，不领取同 issue 的其他 task。
+- **无法确认目标：** 收到 202 但空体、缺 ID、返回已知待替换旧 ID 或 issue 不符，是「已受理，但无法关联」；POST 超时且未收到可判定的响应，是「是否受理未知」。明确拒绝则提示拒绝。这些情况均不猜任务、不放行、不自动重派。
+- **取消或切走：** 取消只退出本次准备，不撤销已提交派发，不领取或释放远端 task，也不清空或改写普通草稿、不切换工作区。换绑、撤权、取消或新草稿取代旧准备后，迟到的回执、pending 或预填结果都不能覆盖当前草稿、抢回焦点或打开旧会话。
+
+此 POST **非幂等**。命令层在发送前按绑定/workspace/issue 占位，跨重挂、双击和键盘连发保护同一次请求；202、超时或响应不明都不自动重发。只有 POST 结束后发起的同域读取可作复核，迟到旧 GET 不解锁；复核失败可重读，区分已受理与结果未知。他端领取或执行不会使本机准备就绪。只有用户明确发起且仍符合资格的另一次派发才是新提交；不承诺跨客户端恰好一次。
 
 ### 本轮的开工回执、历史与刷新
 

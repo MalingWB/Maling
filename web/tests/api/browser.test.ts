@@ -6,6 +6,9 @@ import { browserApi } from '../../src/api/browser';
 import { canonicalizeConversationPageIdentity, conversationPageMatchesRun } from '../../src/lib/conversation-navigation';
 
 describe('browserApi', () => {
+  it('cannot issue a remote rerun receipt without a desktop connection', async () => {
+    await expect(browserApi.rerunRemoteIssue('ws', 'issue', 1, undefined, 'R1')).rejects.toMatchObject({ code: 'remote.source-not-configured' });
+  });
   it('isolates equal task/run IDs across projects in generation history, paging and mutations', async () => {
     vi.resetModules();
     const { browserApi } = await import('../../src/api/browser');

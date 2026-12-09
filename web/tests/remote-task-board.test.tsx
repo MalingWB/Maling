@@ -449,7 +449,7 @@ describe('RemoteTaskBoard render', () => {
     expect(healthy.container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeNull();
   });
 
-  it('gates issue rerun on both reads but prepare and direct actions only on execution freshness', async () => {
+  it('gates dispatch on board freshness; targeted queued preparation requires fresh execution facts', async () => {
     const issues = [issueCard({ tasks: [task()] }), issueCard({ issueId: 'done', title: 'Linked stale session', statusCategory: 'done', tasks: [task({ status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' })] })];
     const directTasks = [task({ id: 'direct' })];
     const { container, rerender, onSelectRun } = await renderBoard({ issueStale: true, issues, directTasks });
@@ -479,8 +479,8 @@ describe('RemoteTaskBoard render', () => {
     const { container, onPrepare, onRerun, onRemoveDirectTask } = await renderBoard({ issues: [issueCard(), issueCard({ issueId: 'queued', tasks: [task({ id: 'q' })] })], directTasks: [task({ id: 'd' })] });
     const actions = Array.from(container.querySelectorAll<HTMLButtonElement>('button[aria-label]'));
     expect(actions).toHaveLength(4);
+    expect(actions.map(action => action.disabled)).toEqual([true, false, false, true]);
     for (const action of actions) {
-      expect(action.disabled).toBe(action.getAttribute('aria-label') !== 'conversation.sidebar.remoteTasks.executeTask');
       await act(async () => action.click());
     }
     expect(onPrepare).toHaveBeenNthCalledWith(1, expect.objectContaining({ id: 'q' }));
@@ -744,7 +744,7 @@ describe('RemoteTaskBoard render', () => {
     expect(column.textContent).toContain('Needs triage');
   });
 
-  it('shows assignees and custom status without a task, but only eligible Agent cards offer rerun', async () => {
+  it('shows assignees and custom status without a task, but only eligible Agent cards offer execution', async () => {
     const assignees = ['member', 'squad', null, 'unknown', 'agent'];
     const { container } = await renderBoard({ issues: assignees.map((type, i) => issueCard({ issueId: String(i), assigneeType: type, assigneeName: type && 'Name-' + i, status: 'custom-status', statusName: 'Custom status' })) });
     for (const label of ['member', 'squad', 'unassigned', 'other']) expect(container.textContent).toContain('remote.taskManagement.assignee.' + label);
@@ -752,7 +752,7 @@ describe('RemoteTaskBoard render', () => {
     expect(container.textContent).not.toContain('Name-4');
     expect(container.textContent).toContain('Name-1');
     expect(container.textContent).toContain('Custom status');
-    expect(container.querySelectorAll('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toHaveLength(1);
+    expect(container.querySelectorAll('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toHaveLength(1);
   });
 
   it('disables action buttons while the card is busy (busyKey = issue id or task id)', async () => {

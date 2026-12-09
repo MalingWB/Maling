@@ -14,7 +14,8 @@ import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Page, PageHeader } from '@/components/PageScaffold';
-import { RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
+import type { RemotePreparation } from './RemoteTaskPreparationPage';
+import { canRerunIssueCard, RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
 import { MulticaConnectDialog } from '@/components/conversation/MulticaConnectDialog';
 import { MulticaConnectionSettingsDialog } from '@/components/conversation/MulticaConnectionSettingsDialog';
 import { cn } from '@/lib/utils';
@@ -108,17 +109,12 @@ interface BoardFlight {
 type RowsDomain = 'execution' | 'history';
 type ExecutionRead = { workspaceId: string; bindingGeneration: number; selection: number; origin: string };
 // null partial means the baseline is current; an empty partial still means eligibility is unknown.
-type ExecutionView = { scope: ExecutionRead; order: number; baseline: RemoteTaskVm[]; partial: RemoteTaskVm[] | null };
-// A 202 is not a replacement task. Fence only the queued IDs seen at submission,
-// until post-response reads no longer report them (the new task need not be local).
-type Replacement = { workspaceId: string; generation: number; issueId: string; oldIds: Set<string>; after: number; unconfirmed: boolean };
-type RerunNotice = { scope: ExecutionRead; result: 'rerunAccepted' | 'rerunUnconfirmed' | null; error?: string };
-
+type ExecutionView = { scope: ExecutionRead; runtimeId: string | null; baseline: RemoteTaskVm[]; partial: RemoteTaskVm[] | null };
 interface RemoteTaskManagementPageProps {
   /// 直达指定远程/本地 run 的会话页（复用本地侧栏 onSelectRun 同路径）。
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
   /// 只读预填后进入会话准备页；用户发送时才领取 task。
-  onPrepareRemoteTask: () => void;
+  onPrepareRemoteTask: (request?: RemotePreparation) => void;
 }
 
 /**
@@ -140,14 +136,12 @@ export function RemoteTaskManagementPage({
   const readOnly = useReadOnlyExperience();
   const composerDraft = useConversationComposerDraft();
   const [vm, setVm] = useState<RemoteIssueBoardVm | null>(null);
-  const [publishedBoardRead, setPublishedBoardRead] = useState<{ workspaceId: string; generation: number; selection: number; order: number } | null>(null);
   const [settingsVm, setSettingsVm] = useState<MulticaSettingsVm | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [boardError, setBoardError] = useState<string | null>(null);
   const [busy, setBusy] = useState<{ key: string } | null>(null);
   const busyKey = busy?.key ?? null;
-  const [rerunNotice, setRerunNotice] = useState<RerunNotice | null>(null);
   function startBusy(key: string) {
     const op = { key };
     setBusy(op);
@@ -174,8 +168,7 @@ export function RemoteTaskManagementPage({
   const executionScope = useRef<ExecutionRead | null>(null);
   const [history, setHistory] = useState<{ scope: ExecutionRead; tasks: RemoteTaskVm[]; unavailable: boolean } | null>(null);
   const rowFlights = useRef<Partial<Record<RowsDomain, BoardFlight & { scope: ExecutionRead }>>>({});
-  const [replacements, setReplacements] = useState<ReadonlyMap<string, Replacement>>(new Map());
-  const issuingRerun = useRef(new Set<string>());
+  const openingPreparation = useRef(false);
   const mountRef = useRef(true);
   // One flight per requested workspace. Switching does not queue behind another workspace;
   // only the current selection generation can publish data, errors or loading state.
@@ -210,8 +203,7 @@ export function RemoteTaskManagementPage({
     desired.current = null; cancelBoards();
     setVm(null); setSettingsVm(null); setExecution(null); setHistory(null); setSelectedWorkspaceId(null);
     setInaccessible(new Set()); setRemovedByWorkspace({}); setRetainedWorkspaceIds(new Set());
-    setReplacements(new Map());
-    setBusy(null); setRerunNotice(null); setError(null); setBoardError(null); setLoading(true);
+    setBusy(null); setError(null); setBoardError(null); setLoading(true);
     return 'replaced';
   }, [cancelBoards]);
   const refreshRows = useCallback(function refreshRows(domain: RowsDomain, invalidate = true): Promise<void> {
@@ -234,7 +226,7 @@ export function RemoteTaskManagementPage({
       }
       setExecution(prev => prev?.scope === scope
         ? (prev.partial === null ? { ...prev, partial: [] } : prev)
-        : { scope, order, baseline: [], partial: [] });
+        : { scope, runtimeId: null, baseline: [], partial: [] });
     };
     flight.promise = (domain === 'history' ? getRemoteExecutionHistory : getRemoteExecutionSummary)(scope.workspaceId).then(summary => {
       if (!mountRef.current) return;
@@ -245,8 +237,8 @@ export function RemoteTaskManagementPage({
       if (domain === 'history') {
         if (summary.syncComplete) setHistory({ scope, tasks: summary.tasks, unavailable: false });
         else unavailable();
-      } else if (summary.syncComplete) setExecution({ scope, order, baseline: summary.tasks, partial: null });
-      else setExecution(prev => ({ scope, order, baseline: prev?.scope === scope ? prev.baseline : [], partial: summary.tasks }));
+      } else if (summary.syncComplete) setExecution({ scope, runtimeId: summary.runtimeId, baseline: summary.tasks, partial: null });
+      else setExecution(prev => ({ scope, runtimeId: summary.runtimeId, baseline: prev?.scope === scope ? prev.baseline : [], partial: summary.tasks }));
       if (summary.syncComplete) setRemovedByWorkspace(prev => {
         if (!prev[scope.workspaceId]) return prev;
         const retained = new Map([...prev[scope.workspaceId]].filter(([, removedAt]) => removedAt.domain !== domain || removedAt.order >= order));
@@ -289,7 +281,7 @@ export function RemoteTaskManagementPage({
         // A PAT is revoked for the whole binding, even when the request lost its display target.
         const invalid = { ...(vmRef.current ?? next), authInvalidated: true, boardsByWorkspace: {} };
         vmRef.current = invalid; executionScope.current = null;
-        setVm(invalid); setExecution(null); setHistory(null); setBusy(null); setRerunNotice(null);
+        setVm(invalid); setExecution(null); setHistory(null); setBusy(null);
         setError(null); setBoardError(null); setLoading(false); setRefreshing(false);
         return;
       }
@@ -336,8 +328,6 @@ export function RemoteTaskManagementPage({
       const merged = mergeBoardSnapshot(vmRef.current, next, active);
       vmRef.current = merged.board;
       setVm(merged.board);
-      setPublishedBoardRead(active && merged.board.boardsByWorkspace[active]?.syncComplete && !merged.retainedWorkspaceIds.includes(active)
-        ? { workspaceId: active, generation: next.bindingGeneration, selection: generation, order } : null);
       setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
       desired.current = active;
       setSelectedWorkspaceId(active);
@@ -548,8 +538,7 @@ export function RemoteTaskManagementPage({
   }, [connected, authInvalidated, workspaceInaccessible, effectiveWorkspaceId, bindingGeneration, selection, refreshRows, refreshHistory]);
   const currentExecution = execution && connected && !authInvalidated && !workspaceInaccessible && execution.scope.workspaceId === effectiveWorkspaceId && execution.scope.bindingGeneration === bindingGeneration && execution.scope.selection === selection ? execution : null;
   const currentHistory = history && history.scope === executionScope.current && connected && !authInvalidated && !workspaceInaccessible && history.scope.workspaceId === effectiveWorkspaceId && history.scope.bindingGeneration === bindingGeneration && history.scope.selection === selection ? history : null;
-  const executionStale = currentExecution?.partial !== null;
-  const activeNotice = rerunNotice && rerunNotice.scope === currentExecution?.scope ? rerunNotice : null;
+  const executionStale = currentExecution?.partial !== null || !currentExecution.runtimeId;
   const removedIds = removedByWorkspace[effectiveWorkspaceId] ?? EMPTY_REMOVALS;
   const taskIndex = useMemo(() => {
     const direct: RemoteTaskVm[] = [];
@@ -574,39 +563,6 @@ export function RemoteTaskManagementPage({
     if (currentExecution?.partial) currentExecution.baseline.forEach(task => add(task, false));
     return { direct, byIssue, currentByIssue };
   }, [currentExecution, currentHistory, effectiveWorkspaceId]);
-  // A removed workspace (including 403 or revoked PAT) cannot retain a view operation.
-  useEffect(() => {
-    if (!vm || !replacements.size) return;
-    const allowed = new Set(vm.connected && !vm.authInvalidated ? vm.workspaces.map(w => w.id) : []);
-    setReplacements(prev => {
-      const keep = [...prev].filter(([, slot]) => allowed.has(slot.workspaceId) && !inaccessible.has(slot.workspaceId));
-      return keep.length === prev.size ? prev : new Map(keep);
-    });
-  }, [vm, inaccessible, replacements.size]);
-  const reconciledThrough = !syncDegraded && currentExecution && currentExecution.partial === null && publishedBoardRead
-    && publishedBoardRead.workspaceId === effectiveWorkspaceId && publishedBoardRead.generation === bindingGeneration
-    && publishedBoardRead.selection === currentExecution.scope.selection ? Math.min(publishedBoardRead.order, currentExecution.order) : 0;
-  function replacementKey(issueId: string) { return JSON.stringify([bindingGeneration, effectiveWorkspaceId, issueId]); }
-  function replacementBlocksCard(card: RemoteIssueVm) {
-    if (!replacements.size) return false;
-    const slot = replacements.get(replacementKey(card.issueId));
-    // Fresh done + an unknown POST outcome permits a deliberate retry, not preparing the old ID.
-    return !!slot && !(slot.unconfirmed && card.statusCategory === 'done' && reconciledThrough > slot.after);
-  }
-  useEffect(() => {
-    if (!replacements.size || !workspaceBoard || !reconciledThrough) return;
-    const visible = new Set(workspaceBoard.issues.map(issue => issue.issueId));
-    const released: string[] = [];
-    for (const [key, slot] of replacements) {
-      if (slot.workspaceId !== effectiveWorkspaceId || slot.generation !== bindingGeneration || reconciledThrough <= slot.after) continue;
-      if (!visible.has(slot.issueId) || !taskIndex.byIssue.get(slot.issueId)?.some(task => task.status === 'queued' && slot.oldIds.has(task.id))) released.push(key);
-    }
-    if (released.length) setReplacements(prev => {
-      const next = new Map(prev);
-      for (const key of released) if (next.get(key) === replacements.get(key)) next.delete(key);
-      return next;
-    });
-  }, [workspaceBoard, reconciledThrough, replacements, effectiveWorkspaceId, bindingGeneration, taskIndex]);
   const selectedIssues = useMemo(() => {
     if (!workspaceBoard) return null;
     const cards = filterCardsByIssueKind(workspaceBoard.issues, issueKindFilter).map(card => {
@@ -644,7 +600,14 @@ export function RemoteTaskManagementPage({
 
   async function handlePrepareRemoteTask(task: RemoteTaskVm) {
     if (executionStale || task.status !== 'queued' || task.workspaceId !== effectiveWorkspaceId || bindingGeneration === undefined) return;
-    if (task.issueRef && replacements.get(replacementKey(task.issueRef.trim()))?.oldIds.has(task.id)) return;
+    const issueId = task.issueRef?.trim();
+    if (issueId && workspaceBoard?.issues.some(card => card.issueId === issueId && card.statusCategory === 'todo')) {
+      if (openingPreparation.current || !currentExecution?.runtimeId || !actionScope()()) return;
+      openingPreparation.current = true;
+      onPrepareRemoteTask({ source: vmSource ?? source, workspaceId: task.workspaceId, bindingGeneration,
+        issueId, expectedRuntimeId: currentExecution.runtimeId, dispatched: false, target: Promise.resolve({ id: task.id }) });
+      return;
+    }
     const current = actionScope();
     const finishBusy = startBusy(task.id);
     setError(null);
@@ -653,7 +616,10 @@ export function RemoteTaskManagementPage({
       // **不领取任务**（任务仍 queued）——只在发送时由 start_remote_conversation_run claim+start。
       // 删 chip 只清本地绑定、不触碰服务端，故此处不持有任何 lease。
       const expectedIssueId = task.issueRef?.trim() || null;
-      const detail = await getRemoteTaskRequirement(task.id, task.workspaceId, bindingGeneration, expectedIssueId);
+      const expectedRuntimeId = currentExecution?.runtimeId;
+      const detail = expectedIssueId && expectedRuntimeId
+        ? await getRemoteTaskRequirement(task.id, task.workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId)
+        : await getRemoteTaskRequirement(task.id, task.workspaceId, bindingGeneration, expectedIssueId);
       if (!current()) return;
       const requirement = detail.requirement ?? detail.title ?? '';
       // 绑定记 source + remoteTaskId + workspaceId（决策 a/c）：source 是通用层路由键，
@@ -664,6 +630,7 @@ export function RemoteTaskManagementPage({
         source: vmSource ?? source,
         remoteTaskId: task.id,
         expectedIssueId,
+        ...(expectedIssueId && expectedRuntimeId ? { expectedRuntimeId } : {}),
         bindingGeneration,
         workspaceId: task.workspaceId,
         title: task.title,
@@ -678,53 +645,18 @@ export function RemoteTaskManagementPage({
     }
   }
 
-  async function handleRerun(issueId: string) {
-    if (readOnly || syncDegraded || executionStale || !currentExecution || bindingGeneration === undefined || !workspaceBoard) return;
-    const key = replacementKey(issueId);
-    const card = workspaceBoard.issues.find(issue => issue.issueId === issueId);
-    if (!card || issuingRerun.current.has(key) || replacementBlocksCard(card)) return;
-    const previous = replacements.get(key);
-    issuingRerun.current.add(key);
-    const oldIds = card?.statusCategory === 'done'
-      ? new Set(taskIndex.byIssue.get(issueId)?.filter(task => task.status === 'queued').map(task => task.id)) : null;
-    const slot = oldIds?.size ? { workspaceId: effectiveWorkspaceId, generation: bindingGeneration, issueId, oldIds, after: Infinity, unconfirmed: false } : null;
-    if (slot) setReplacements(prev => new Map(prev).set(key, slot));
-    let reconcileAfter: number | null = null;
-    let unconfirmed = false;
-    const current = actionScope();
-    const finishBusy = startBusy(issueId);
-    setError(null);
-    const op: RerunNotice = { scope: currentExecution.scope, result: null };
-    setRerunNotice(op);
-    const publish = (result: RerunNotice['result'], error?: string) => {
-      if (current()) setRerunNotice(owner => owner === op ? { ...op, result, error } : owner);
-    };
-    try {
-      await rerunRemoteIssue(effectiveWorkspaceId, issueId, bindingGeneration, currentExecution.scope.origin);
-      reconcileAfter = readSequence.current;
-      publish('rerunAccepted');
-    } catch (err) {
-      if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'remote.rerun-unconfirmed') {
-        reconcileAfter = readSequence.current;
-        unconfirmed = true;
-        publish('rerunUnconfirmed');
-      } else {
-        publish(null, displayAppError(t, err));
-      }
-    } finally {
-      // 202 或不明结果都只重读；绝不把重试读取变成再发 POST。
-      if (current()) await refreshBoth();
-      if (slot && mountRef.current) setReplacements(prev => {
-        if (prev.get(key) !== slot) return prev;
-        const next = new Map(prev);
-        if (reconcileAfter !== null) next.set(key, { ...slot, after: reconcileAfter, unconfirmed });
-        else if (previous) next.set(key, previous); // A rejected retry cannot revoke the original fence.
-        else next.delete(key);
-        return next;
-      });
-      issuingRerun.current.delete(key);
-      finishBusy();
-    }
+  function handleRerun(issueId: string) {
+    if (readOnly || openingPreparation.current || syncDegraded || executionStale || !currentExecution?.runtimeId || bindingGeneration === undefined || !actionScope()()) return;
+    const card = workspaceBoard?.issues.find(issue => issue.issueId === issueId);
+    const tasks = taskIndex.byIssue.get(issueId) ?? [];
+    if (!card || !canRerunIssueCard({ ...card, tasks })) return;
+    openingPreparation.current = true;
+    const oldIds = new Set(tasks.map(task => task.id));
+    const target = rerunRemoteIssue(effectiveWorkspaceId, issueId, bindingGeneration, currentExecution.scope.origin, currentExecution.runtimeId).then(
+      id => typeof id === 'string' && id.length > 0 && id === id.trim() && !oldIds.has(id) ? { id } : { error: { code: 'remote.rerun-accepted-unlinked', params: {} } },
+      (error: unknown) => ({ error }),
+    );
+    onPrepareRemoteTask({ source: vmSource ?? source, workspaceId: effectiveWorkspaceId, bindingGeneration, expectedRuntimeId: currentExecution.runtimeId, issueId, dispatched: true, target });
   }
 
   // 直接任务移出（原语义）：终态行真删除本地历史；active 行纯视图过滤。
@@ -1044,7 +976,6 @@ export function RemoteTaskManagementPage({
             issues={selectedIssues}
             directTasks={selectedDirectTasks}
             busyKey={busyKey}
-            replacementBlocksCard={replacementBlocksCard}
             issueStale={syncDegraded}
             executionStale={executionStale}
             historyStale={!currentHistory || currentHistory.unavailable}
@@ -1055,8 +986,7 @@ export function RemoteTaskManagementPage({
           />}
         </>}
 
-        {activeNotice?.result && <p role="status" className="px-1 pt-2 text-xs text-muted-foreground">{t(`remote.taskManagement.${activeNotice.result}`)}</p>}
-        {(error || activeNotice?.error || (vm && boardError)) && <p className="px-1 pt-2 text-xs text-destructive">{error || activeNotice?.error || boardError}</p>}
+        {(error || (vm && boardError)) && <p className="px-1 pt-2 text-xs text-destructive">{error || boardError}</p>}
       </div>
 
       {/* 连接确认弹窗（纯确认 + 连接中取消）与地址设置弹窗（只保存）互斥单飞行 */}

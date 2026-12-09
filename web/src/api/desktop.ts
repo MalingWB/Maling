@@ -822,17 +822,17 @@ export const desktopApi: RuntimeApi = {
   getRemoteExecutionHistory(workspaceId) {
     return invokeCommand<RemoteExecutionSummaryVm>('get_remote_execution_history', { workspaceId });
   },
-  getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId) {
-    return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId, bindingGeneration, expectedIssueId });
+  getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId) {
+    return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId });
   },
-  startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId) {
-    return invokeCommand<RemoteConversationStartVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId });
+  startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId) {
+    return invokeCommand<RemoteConversationStartVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId });
   },
   removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin) {
     return invokeCommand<boolean>('remove_remote_completed_task', { remoteTaskId, workspaceId, bindingGeneration, locator, origin });
   },
-  rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin) {
-    return invokeCommand<void>('rerun_remote_issue', { workspaceId, issueId, bindingGeneration, origin });
+  rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId) {
+    return invokeCommand<string>('rerun_remote_issue', { workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId });
   },
   async pickLocalDirectory() {
     const { open } = await import('@tauri-apps/plugin-dialog');

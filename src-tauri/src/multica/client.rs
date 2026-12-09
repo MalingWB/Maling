@@ -383,22 +383,28 @@ struct DraftTaskFacts {
 }
 
 #[derive(Deserialize)]
-struct DraftStatusRow(#[serde(deserialize_with = "draft_facts_object")] DraftTaskFacts);
+struct RerunTaskIdentity {
+    id: String,
+    issue_id: String,
+}
 
 // Serde structs also accept positional arrays. Require an object without first collecting
 // into a JSON map (which would silently overwrite duplicate keys).
-fn draft_facts_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DraftTaskFacts, D::Error> {
-    struct Object;
-    impl<'de> serde::de::Visitor<'de> for Object {
-        type Value = DraftTaskFacts;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a task status object")
+struct WireObject<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = WireObject<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a task object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, fields: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(fields)).map(WireObject)
+            }
         }
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, fields: M) -> Result<Self::Value, M::Error> {
-            DraftTaskFacts::deserialize(serde::de::value::MapAccessDeserializer::new(fields))
-        }
+        d.deserialize_map(Object(std::marker::PhantomData))
     }
-    d.deserialize_map(Object)
 }
 
 const ISSUE_BOARD_PAGE_LIMIT: usize = 200;
@@ -1405,8 +1411,8 @@ impl MulticaClient {
             .await
             .map_err(|e| MulticaError::NetworkFailed(format!("POST {PATH} failed: {e}")))?;
         map_status(PATH, resp.status())?;
-        let rows: Vec<DraftStatusRow> = complete_board_source(PATH, resp).await?;
-        let [DraftStatusRow(row)] = rows.as_slice() else {
+        let rows: Vec<WireObject<DraftTaskFacts>> = complete_board_source(PATH, resp).await?;
+        let [WireObject(row)] = rows.as_slice() else {
             return Err(MulticaError::ClaimConflict);
         };
         if row.task_id == task
@@ -1666,8 +1672,8 @@ impl MulticaClient {
         }
     }
 
-    /// Enqueue for the issue's current assignee. Accepted does not mean started; do not decode a task.
-    pub async fn rerun_issue(&self, issue_id: &str) -> Result<(), MulticaError> {
+    /// Return only the identity from the daemon's accepted task. This does not prove it is claimable.
+    pub async fn rerun_issue(&self, issue_id: &str) -> Result<String, MulticaError> {
         let url = self.issue_route("/api/daemon/issues", issue_id, "rerun")?;
         let resp = single_request_http()
             .post(url.clone())
@@ -1676,13 +1682,18 @@ impl MulticaClient {
             .await
             .map_err(|_| MulticaError::RerunUnconfirmed)?;
         match resp.status() {
-            StatusCode::ACCEPTED => Ok(()),
-            status if status.is_client_error() => {
-                map_status(url.path(), status).map_err(|err| match err {
-                    MulticaError::NetworkFailed(_) => MulticaError::RerunRejected,
-                    specific => specific,
-                })
+            StatusCode::ACCEPTED => {
+                let WireObject(task) = resp.json::<WireObject<RerunTaskIdentity>>().await
+                    .map_err(|_| MulticaError::RerunAcceptedUnlinked)?;
+                if task.id.is_empty() || task.id.trim() != task.id || task.issue_id != issue_id {
+                    return Err(MulticaError::RerunAcceptedUnlinked);
+                }
+                Ok(task.id)
             }
+            status if status.is_client_error() => Err(match http_status_error(url.path(), status) {
+                MulticaError::NetworkFailed(_) => MulticaError::RerunRejected,
+                specific => specific,
+            }),
             // Unexpected success, redirects and upstream failures cannot establish whether the
             // enqueue happened. Reconcile with fresh reads; never retry the command implicitly.
             _ => Err(MulticaError::RerunUnconfirmed),
@@ -2047,14 +2058,16 @@ fn map_status(path: &str, status: StatusCode) -> Result<(), MulticaError> {
     if status.is_success() {
         return Ok(());
     }
+    Err(http_status_error(path, status))
+}
+
+fn http_status_error(path: &str, status: StatusCode) -> MulticaError {
     match status.as_u16() {
-        401 => Err(MulticaError::TokenInvalid(format!("{path}: HTTP {status}"))),
-        403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
-        404 => Err(MulticaError::TaskNotFound),
-        409 => Err(MulticaError::ClaimConflict),
-        _ => Err(MulticaError::NetworkFailed(format!(
-            "{path}: HTTP {status}"
-        ))),
+        401 => MulticaError::TokenInvalid(format!("{path}: HTTP {status}")),
+        403 => MulticaError::AuthFailed(format!("{path}: HTTP {status}")),
+        404 => MulticaError::TaskNotFound,
+        409 => MulticaError::ClaimConflict,
+        _ => MulticaError::NetworkFailed(format!("{path}: HTTP {status}")),
     }
 }
 
@@ -2556,6 +2569,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rerun_issue_requires_an_unambiguous_new_task_receipt() {
+        for body in [
+            "", "not JSON", "null", "{}", r#"["T2","i1"]"#,
+            r#"{"task":{"id":"T2","issue_id":"i1"}}"#,
+            r#"{"task_id":"T2","issue_id":"i1"}"#, r#"{"id":"T2"}"#,
+            r#"{"id":null,"issue_id":"i1"}"#, r#"{"id":42,"issue_id":"i1"}"#,
+            r#"{"id":"  ","issue_id":"i1"}"#, r#"{"id":" T2 ","issue_id":"i1"}"#,
+            r#"{"id":"T2","issue_id":"i2"}"#, r#"{"id":"T2","issue_id":null}"#,
+            r#"{"id":"T1","id":"T2","issue_id":"i1"}"#,
+            r#"{"id":"T2","issue_id":"i2","issue_id":"i1"}"#,
+        ] {
+            let (base, server) = mock_http_responses(vec![(202, body)]);
+            let receipt = test_client(base).rerun_issue("i1").await;
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert_eq!(receipt.unwrap_err().code(), "remote.rerun-accepted-unlinked", "{body:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn rerun_issue_only_accepts_202_and_never_replays_a_post() {
         for (status, expected) in [
             (200, MulticaError::RerunUnconfirmed),
@@ -2573,14 +2605,14 @@ mod tests {
             (0, MulticaError::RerunUnconfirmed),
         ] {
             // A replay (including after an ambiguous disconnect) would consume the second response.
-            let (base, server) = mock_http_responses(vec![(status, ""), (202, "not JSON")]);
+            let (base, server) = mock_http_responses(vec![(status, ""), (202, r#"{"id":"task-2","issue_id":"two/x","status":"queued","attribution":{"rerun_of_task_id":"old"}}"#)]);
             let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
             assert_eq!(
                 client.rerun_issue("one").await.unwrap_err().code(),
                 expected.code(),
                 "{status}"
             );
-            client.rerun_issue("two/x").await.unwrap();
+            assert_eq!(client.rerun_issue("two/x").await.unwrap(), "task-2");
             let requests = server.join().unwrap();
             for (request, id) in requests.iter().zip(["one", "two%2Fx"]) {
                 assert_eq!(

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::multica::client::BoardIssue;
+use crate::multica::error::MulticaError;
 use crate::multica::vm::{RemoteIssueVm, RemoteWorkspaceBoardVm};
 
 /// 调用方在读完末页后发布。保留服务端的列和位置，展示侧再按列排序、隐藏 backlog。
@@ -136,6 +137,8 @@ pub(crate) fn pending_occupancy(
 #[derive(Default)]
 struct RerunFence {
     finished: Option<u64>,
+    // Monotone for this POST, including when its permission or runtime is later restored.
+    receipt_revoked: bool,
     // Capture only the selected issue's actual queued IDs on a replacement POST.
     candidates: HashSet<String>,
     // Known/possibly replaced IDs. Distinct from POST eligibility after fresh reads.
@@ -170,6 +173,15 @@ impl BoardAccess {
             self.execution_read = 0;
         }
     }
+    /// Only a committed active workspace switch cancels delivery. Reading a different
+    /// board changes the evidence cache, not the user's selected workspace.
+    pub(crate) fn active_workspace_selected(&mut self, generation: u64, previous: Option<&str>, workspace: &str) {
+        if let Some(departed) = previous.filter(|id| *id != workspace) {
+            self.invalidate_runtime(Some(departed));
+        }
+        self.select(generation, workspace);
+    }
+
     /// Called under the binding lock, before a possibly failing settings projection.
     /// A GET started before authoritative membership removal cannot restore permission.
     pub(crate) fn revoke_workspace(&mut self, generation: u64, workspace: &str) {
@@ -185,11 +197,16 @@ impl BoardAccess {
         if self.selected == workspace {
             self.board = None;
             self.board_read = 0;
-            self.invalidate_runtime(Some(workspace));
         }
+        self.invalidate_runtime(Some(workspace));
     }
 
     pub(crate) fn invalidate_runtime(&mut self, workspace: Option<&str>) {
+        for ((space, _), post) in &mut self.posts {
+            if post.finished.is_none() && workspace.is_none_or(|id| id == space) {
+                post.receipt_revoked = true;
+            }
+        }
         if workspace.is_none_or(|id| id == self.selected) {
             self.execution = None;
             self.execution_read = 0;
@@ -234,8 +251,10 @@ impl BoardAccess {
         {
             self.permissions
                 .insert(workspace.to_owned(), PermissionObservation { read, denied });
-            if denied && self.selected == workspace {
-                self.board = None;
+            if denied {
+                if self.selected == workspace {
+                    self.board = None;
+                }
                 self.invalidate_runtime(Some(workspace));
             }
         }
@@ -324,6 +343,7 @@ impl BoardAccess {
         }
         let post = self.posts.entry(key).or_default();
         post.finished = None;
+        post.receipt_revoked = false;
         post.candidates = activity.map(|a| a.queued.clone()).unwrap_or_default();
         true
     }
@@ -340,25 +360,28 @@ impl BoardAccess {
                 .get(&(workspace.to_owned(), issue.to_owned()))
                 .is_some_and(|post| post.finished.is_none() || post.replaced.contains(task))
     }
-    pub(crate) fn finished(
+    pub(crate) fn finish_rerun(
         &mut self,
         generation: u64,
         workspace: &str,
         issue: &str,
-        may_have_replaced: bool,
-    ) {
-        if generation == self.generation
-            && let Some(fence) = self
-                .posts
-                .get_mut(&(workspace.to_owned(), issue.to_owned()))
-        {
-            fence.finished = Some(self.sequence);
-            if may_have_replaced {
-                fence.replaced.extend(fence.candidates.drain());
-            } else {
-                fence.candidates.clear();
-            }
+        receipt: Result<String, MulticaError>,
+    ) -> Result<String, MulticaError> {
+        let fence = self.posts.get_mut(&(workspace.to_owned(), issue.to_owned()));
+        let Some(fence) = fence.filter(|f| generation == self.generation && f.finished.is_none()) else {
+            // The original reservation is gone. Never export a late success into a new binding.
+            return receipt.and(Err(MulticaError::RerunAcceptedUnlinked));
+        };
+        fence.finished = Some(self.sequence);
+        if matches!(receipt, Ok(_) | Err(MulticaError::RerunUnconfirmed | MulticaError::RerunAcceptedUnlinked)) {
+            fence.replaced.extend(fence.candidates.drain());
+        } else {
+            fence.candidates.clear();
         }
+        if receipt.as_ref().is_ok_and(|id| fence.receipt_revoked || fence.replaced.contains(id)) {
+            return Err(MulticaError::RerunAcceptedUnlinked);
+        }
+        receipt
     }
 }
 
@@ -378,7 +401,7 @@ mod tests {
         access.observe_execution("a", e, vacant());
         assert!(access.reserve(1, "a", "i"));
         let old = access.begin(1, "a", true);
-        access.finished(1, "a", "i", true);
+        access.finish_rerun(1, "a", "i", Ok("new".into())).unwrap();
         access.observe_board("a", old, false, eligible());
         assert!(!access.reserve(1, "a", "i"));
         access.select(1, "b");
@@ -409,6 +432,30 @@ mod tests {
     }
 
     #[test]
+    fn restored_access_only_authorizes_a_new_rerun_intent() {
+        let mut access = BoardAccess::default();
+        let eligible = || Some([("i".into(), Occupancy::QueuedOnly)].into());
+        let refresh = |access: &mut BoardAccess| {
+            let b = access.begin(1, "a", true);
+            access.observe_board("a", b, false, eligible());
+            let e = access.begin(1, "a", false);
+            access.observe_execution("a", e, queued_tasks(&["T1"]));
+        };
+        refresh(&mut access);
+        assert!(access.reserve(1, "a", "i"));
+        access.revoke_workspace(1, "a");
+        refresh(&mut access);
+        assert!(!access.reserve(1, "a", "i"));
+        assert!(matches!(access.finish_rerun(1, "a", "i", Ok("T2".into())), Err(MulticaError::RerunAcceptedUnlinked)));
+        assert!(access.blocks_claim(1, "a", "i", "T1"));
+        refresh(&mut access);
+        assert!(access.reserve(1, "a", "i"));
+        access.invalidate_runtime(Some("other-workspace"));
+        assert_eq!(access.finish_rerun(1, "a", "i", Ok("T3".into())).unwrap(), "T3");
+        assert!(access.blocks_claim(1, "a", "i", "T1"));
+    }
+
+    #[test]
     fn uncertain_replacement_still_blocks_a_draft_after_navigation() {
         let mut access = BoardAccess::default();
         let b = access.begin(1, "a", true);
@@ -421,7 +468,7 @@ mod tests {
         let e = access.begin(1, "a", false);
         access.observe_execution("a", e, queued_tasks(&["T1"]));
         assert!(access.reserve(1, "a", "i"));
-        access.finished(1, "a", "i", true);
+        access.finish_rerun(1, "a", "i", Err(MulticaError::RerunUnconfirmed)).unwrap_err();
         access.select(1, "b");
         assert!(
             access.blocks_claim(1, "a", "i", "T1"),
@@ -449,7 +496,7 @@ mod tests {
             access.blocks_claim(1, "a", "i", "T2"),
             "POST is still on the wire"
         );
-        access.finished(1, "a", "i", false);
+        access.finish_rerun(1, "a", "i", Err(MulticaError::RerunRejected)).unwrap_err();
         assert!(access.blocks_claim(1, "a", "i", "T1"));
         assert!(
             !access.blocks_claim(1, "a", "i", "T2"),
@@ -462,7 +509,7 @@ mod tests {
         assert!(access.posts.is_empty(), "fresh evidence retired the old ID");
         assert!(access.reserve(1, "a", "i"));
         access.select(2, "a");
-        access.finished(1, "a", "i", true);
+        assert!(matches!(access.finish_rerun(1, "a", "i", Ok("late".into())), Err(MulticaError::RerunAcceptedUnlinked)));
         assert!(!access.blocks_claim(2, "a", "i", "T2"));
     }
 

@@ -1195,6 +1195,7 @@
     "remote": {
       "source-not-configured": "尚未配置任务来源，请先完成连接。",
       "history-busy": "任务历史正忙，请稍后再移除。",
+      "rerun-accepted-unlinked": "服务器已受理请求，但未能确认应准备哪个任务。请返回看板查看状态。",
       "rerun-rejected": "服务端已拒绝此次重新入队请求。"
     },
     "multica": {
@@ -3565,7 +3566,10 @@
       "historyLoading": "正在读取本机执行历史…",
       "historyUnavailable": "暂时无法读取本机执行历史，请刷新后再试。",
       "workspaceInaccessible": "无法访问此工作区的看板。请确认访问权限，或选择其他工作区。",
-      "rerunAccepted": "重新入队请求已受理。",
+      "preparingTask": "正在准备远程任务…",
+      "receiptPending": "仍在等待服务器确认任务。可以留在此页等待，也可以返回看板。",
+      "prepareTimeout": "任务尚未就绪。可刷新以重新核对此任务。",
+      "prepareExpired": "此任务已不可执行，请返回看板重新选择。",
       "rerunUnconfirmed": "未能确认是否已入队。请刷新看板后再决定是否重试。"
     },
     "upstreamPull": {

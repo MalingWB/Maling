@@ -820,8 +820,8 @@ export function getRemoteExecutionHistory(workspaceId: string) {
   return getRuntimeApi().getRemoteExecutionHistory(workspaceId);
 }
 
-export function getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null) {
-  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId);
+export function getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null, expectedRuntimeId?: string) {
+  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId);
 }
 
 export function startRemoteConversationRun(
@@ -831,16 +831,17 @@ export function startRemoteConversationRun(
   excludedAttachmentIds: string[],
   bindingGeneration: number,
   expectedIssueId: string | null,
+  expectedRuntimeId?: string,
 ) {
-  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId);
+  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId);
 }
 
 export function removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string) {
   return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin);
 }
 
-export function rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin?: string) {
-  return getRuntimeApi().rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin);
+export function rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin: string | undefined, expectedRuntimeId: string): Promise<string> {
+  return getRuntimeApi().rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId);
 }
 
 export function pickLocalDirectory() {

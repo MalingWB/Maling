@@ -1195,6 +1195,7 @@
     "remote": {
       "source-not-configured": "Task source is not configured. Connect first.",
       "history-busy": "Task history is busy. Try removing the task again.",
+      "rerun-accepted-unlinked": "The server accepted the request but did not confirm which task to prepare. Return to the board to check its status.",
       "rerun-rejected": "The server rejected the requeue request."
     },
     "multica": {
@@ -3565,7 +3566,10 @@
       "historyLoading": "Loading local execution history…",
       "historyUnavailable": "Local execution history is unavailable. Refresh to try again.",
       "workspaceInaccessible": "This workspace board is unavailable. Check your access or select another workspace.",
-      "rerunAccepted": "Requeue request accepted.",
+      "preparingTask": "Preparing the remote task…",
+      "receiptPending": "Still waiting for the server to confirm the task. You can stay here or return to the board.",
+      "prepareTimeout": "The task is not ready yet. Refresh to check the same task again.",
+      "prepareExpired": "This task is no longer available. Return to the board to choose another task.",
       "rerunUnconfirmed": "Could not confirm whether the issue was queued. Refresh the board before deciding whether to retry."
     },
     "upstreamPull": {

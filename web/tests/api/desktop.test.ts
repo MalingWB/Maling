@@ -59,19 +59,26 @@ describe('desktopApi', () => {
     await desktopApi.getRemoteIssueBoard(workspaceId);
     await desktopApi.getRemoteExecutionSummary(workspaceId);
     await desktopApi.getRemoteExecutionHistory(workspaceId);
-    await desktopApi.rerunRemoteIssue(workspaceId, 'issue-1', bindingGeneration);
-    await desktopApi.getRemoteTaskRequirement('t', workspaceId, bindingGeneration, 'original');
+    vi.mocked(invokeCommand).mockResolvedValueOnce('task-new');
+    const receipt: Promise<string> = desktopApi.rerunRemoteIssue(workspaceId, 'issue-1', bindingGeneration, 'board-view', 'R1');
+    await expect(receipt).resolves.toBe('task-new');
+    await desktopApi.getRemoteTaskRequirement('t', workspaceId, bindingGeneration, 'original', 'R1');
     await desktopApi.getRemoteTaskRequirement('d', workspaceId, bindingGeneration, null);
     const locator = { projectId: 'p', taskId: 't', runId: 'r' };
     await desktopApi.removeRemoteCompletedTask('t', workspaceId, bindingGeneration, locator, 'page');
     expect(vi.mocked(invokeCommand).mock.calls).toEqual([
       ['get_remote_issue_board', { workspaceId }], ['get_remote_execution_summary', { workspaceId }],
       ['get_remote_execution_history', { workspaceId }],
-      ['rerun_remote_issue', { workspaceId, issueId: 'issue-1', bindingGeneration }],
-      ['get_remote_task_requirement', { taskId: 't', workspaceId, bindingGeneration, expectedIssueId: 'original' }],
+      ['rerun_remote_issue', { workspaceId, issueId: 'issue-1', bindingGeneration, origin: 'board-view', expectedRuntimeId: 'R1' }],
+      ['get_remote_task_requirement', { taskId: 't', workspaceId, bindingGeneration, expectedIssueId: 'original', expectedRuntimeId: 'R1' }],
       ['get_remote_task_requirement', { taskId: 'd', workspaceId, bindingGeneration, expectedIssueId: null }],
       ['remove_remote_completed_task', { remoteTaskId: 't', workspaceId, bindingGeneration, locator, origin: 'page' }],
     ]);
+  });
+  it.each(['remote.rerun-accepted-unlinked', 'remote.rerun-unconfirmed'])('preserves %s without replaying the enqueue', async code => {
+    vi.mocked(invokeCommand).mockRejectedValueOnce({ code });
+    await expect(desktopApi.rerunRemoteIssue('ws', 'i', 3, undefined, 'R1')).rejects.toMatchObject({ code });
+    expect(invokeCommand).toHaveBeenCalledTimes(1);
   });
   it('closes only the cancelled board lease even when its registration arrives after abort', async () => {
     const ipc = vi.fn();
@@ -264,11 +271,11 @@ describe('desktopApi', () => {
 
   it('sends exclusion IDs beside the input only for remote starts', async () => {
     const input = { projectId: 'project-1', attachmentPaths: ['C:/local/same.zip'] } as Parameters<typeof desktopApi.createConversationRun>[0];
-    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', ['b'], 7, 'original');
+    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', ['b'], 7, 'original', 'R1');
     await desktopApi.startRemoteConversationRun(input, 'task', 'ws', [], 7, null);
     await desktopApi.createConversationRun(input);
     expect(vi.mocked(invokeCommand).mock.calls).toEqual([
-      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: ['b'], bindingGeneration: 7, expectedIssueId: 'original' }],
+      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: ['b'], bindingGeneration: 7, expectedIssueId: 'original', expectedRuntimeId: 'R1' }],
       ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: [], bindingGeneration: 7, expectedIssueId: null }],
       ['create_conversation_run', { input }],
     ]);
