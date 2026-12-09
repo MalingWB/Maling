@@ -101,7 +101,7 @@ export function isTaskReady(task: Pick<RemoteTaskVm, 'kind' | 'readiness'>): boo
 }
 
 // Fail closed on new upstream states; only known terminal rows cannot occupy an issue.
-function hasBlockingTask(card: Pick<RemoteIssueCardVm, 'tasks'>, allowQueued: boolean) {
+export function hasBlockingTask(card: Pick<RemoteIssueCardVm, 'tasks'>, allowQueued: boolean) {
   return card.tasks.some(({ status }) => !(status === 'completed' || status === 'failed' || status === 'cancelled' || (allowQueued && status === 'queued')));
 }
 
@@ -168,7 +168,6 @@ interface RemoteTaskBoardProps {
   issues: RemoteIssueCardVm[] | null;
   directTasks: RemoteTaskVm[];
   busyKey: string | null;
-  replacementBlocksCard?: (card: RemoteIssueCardVm) => boolean;
   issueStale: boolean;
   executionStale: boolean;
   historyStale: boolean;
@@ -184,7 +183,6 @@ export function RemoteTaskBoard({
   issues,
   directTasks,
   busyKey,
-  replacementBlocksCard,
   issueStale,
   executionStale,
   historyStale,
@@ -244,7 +242,7 @@ export function RemoteTaskBoard({
                         card={card}
                         issueStale={issueStale}
                         executionStale={executionStale}
-                        busy={replacementBlocksCard?.(card) === true || busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
+                        busy={busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
                         onPrepare={onPrepare}
                         onRerun={onRerun}
                         onSelectRun={onSelectRun}
@@ -353,6 +351,8 @@ function RemoteIssueCard({
   // 点击跳转目标（内网初测反馈）：优先 running 带链接（看现场），否则最新终态带链接（回看）。
   const localRunTarget = pickLocalRunTarget(card);
   const canRerun = canRerunIssueCard(card);
+  const dispatchTodo = card.statusCategory === 'todo';
+  const dispatchLabel = t(dispatchTodo ? 'conversation.sidebar.remoteTasks.executeTask' : 'conversation.sidebar.remoteTasks.rerunTask');
   const issueKind = visibleIssueKind(card.kind);
   const ready = queued !== null && isTaskReady(queued);
   const assignee = card.assigneeType;
@@ -507,12 +507,12 @@ function RemoteIssueCard({
                     className="size-7"
                     disabled={issueStale || executionStale || readOnly || busy}
                     onClick={() => onRerun(card.issueId)}
-                    aria-label={t('conversation.sidebar.remoteTasks.rerunTask')}
+                    aria-label={dispatchLabel}
                   >
-                    {busy ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
+                    {busy ? <Loader2 className="size-3.5 animate-spin" /> : dispatchTodo ? <Play className="size-3.5" /> : <RotateCcw className="size-3.5" />}
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent side="top" className="text-xs">{t('conversation.sidebar.remoteTasks.rerunTask')}</TooltipContent>
+                <TooltipContent side="top" className="text-xs">{dispatchLabel}</TooltipContent>
               </Tooltip>
             )}
             {!executable && !canRerun && busy && (

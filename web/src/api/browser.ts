@@ -3474,10 +3474,10 @@ export const browserApi: RuntimeApi = {
     });
   },
   getRemoteExecutionSummary(workspaceId) {
-    return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, runtimeId: null, tasks: [], syncComplete: false });
   },
   getRemoteExecutionHistory(workspaceId) {
-    return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, runtimeId: null, tasks: [], syncComplete: false });
   },
   getRemoteTaskRequirement(taskId, workspaceId, _bindingGeneration, expectedIssueId) {
     return Promise.resolve({
@@ -3504,7 +3504,7 @@ export const browserApi: RuntimeApi = {
   removeRemoteCompletedTask() {
     return Promise.resolve(false);
   },
-  rerunRemoteIssue(_workspaceId, _issueId, _bindingGeneration) {
+  rerunRemoteIssue(_workspaceId, _issueId, _bindingGeneration): Promise<string> {
     // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。
     return Promise.reject({ code: 'remote.source-not-configured', params: {} });
   },

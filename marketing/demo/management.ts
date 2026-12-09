@@ -3,6 +3,7 @@ import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultV
 import { DEMO_PROJECT_ID, DEMO_RUN_ID } from './fixtures';
 
 const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
+const demoRuntimeId = 'demo-runtime';
 const timestamp = '2026-09-09T01:00:00Z';
 const missing = () => { throw { code: 'demo.resource-not-found', params: {} }; };
 
@@ -146,14 +147,14 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     async requestMulticaWorkspaceSync() { /* Demo membership is fixed. */ },
     async getRemoteIssueBoard(workspaceId) { return issueBoard(workspaceId); },
     async getRemoteExecutionSummary(workspaceId) {
-      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && task.status !== 'completed' && task.status !== 'failed') };
+      return { bindingGeneration: 0, workspaceId, runtimeId: workspaceId === workspace.id ? demoRuntimeId : null, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && task.status !== 'completed' && task.status !== 'failed') };
     },
     async getRemoteExecutionHistory(workspaceId) {
-      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && (task.status === 'completed' || task.status === 'failed')) };
+      return { bindingGeneration: 0, workspaceId, runtimeId: workspaceId === workspace.id ? demoRuntimeId : null, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && (task.status === 'completed' || task.status === 'failed')) };
     },
-    async getRemoteTaskRequirement(id, workspaceId, bindingGeneration) {
-      if (bindingGeneration !== 0) return missing();
-      const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId) ?? missing();
+    async getRemoteTaskRequirement(id, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId) {
+      if (bindingGeneration !== 0 || (expectedRuntimeId !== undefined && expectedRuntimeId !== demoRuntimeId)) return missing();
+      const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId && item.issueRef === expectedIssueId) ?? missing();
       return { ...item, requirement: item.title };
     },
     async listRemoteSkills(_workspaceId) { return remoteSkills(); },

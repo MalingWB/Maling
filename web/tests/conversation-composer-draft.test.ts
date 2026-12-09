@@ -462,6 +462,7 @@ describe('ConversationComposer draft cross-page retention', () => {
     const changeWorkspace = vi.fn();
     const handle = createConversationComposerDraftBoundaryHandle({
       draft: createInitialConversationComposerDraft(),
+      sendingRemote: null, beginRemoteSend: vi.fn(), finishRemoteSend: vi.fn(), detachSendingRemote: vi.fn(),
       setContent: vi.fn(),
       setAttachments: vi.fn(),
       setWorkspaceFiles: vi.fn(),

@@ -23,6 +23,7 @@ interface ComposerLeadingAdornmentProps {
   committedSlashCommand: CommittedSlashItem | null;
   /// 远程任务绑定（需求管理「点击执行」prefill 的 draft.remote），null = 未绑定。
   remoteBinding: ConversationComposerRemoteBinding | null;
+  disableRemoteUnbind?: boolean;
   /// 工作流铸造绑定（会话「铸造为工作流」prefill 的 draft.forge），null = 未绑定。
   forgeBinding: ConversationComposerForgeBinding | null;
   /// slash 标签的 agent 图标 key（kind=command 时按 agent 取图标）。
@@ -38,6 +39,7 @@ interface ComposerLeadingAdornmentProps {
 export function ComposerLeadingAdornment({
   committedSlashCommand,
   remoteBinding,
+  disableRemoteUnbind,
   forgeBinding,
   slashAgentIconKey,
   adornmentRef,
@@ -90,6 +92,7 @@ export function ComposerLeadingAdornment({
           <button
             type="button"
             aria-label={t('conversation.composer.removeRemoteBinding')}
+            disabled={disableRemoteUnbind}
             onClick={onUnbindRemoteTask}
             className="ml-0.5 inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm hover:bg-accent-foreground/15"
           >

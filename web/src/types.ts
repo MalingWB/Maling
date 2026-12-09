@@ -235,6 +235,7 @@ export interface RemoteWorkspaceBoardVm {
 /// Shared envelope for independent live-task and local-history reads. syncComplete
 /// describes only the requested source; history is never evidence for eligibility.
 export interface RemoteExecutionSummaryVm {
+  runtimeId: string | null;
   bindingGeneration: number;
   workspaceId: string;
   tasks: RemoteTaskVm[];

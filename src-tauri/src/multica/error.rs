@@ -30,6 +30,8 @@ pub enum MulticaError {
     ClaimConflict,
     #[error("issue rerun outcome unknown")]
     RerunUnconfirmed,
+    #[error("issue rerun accepted without a usable task receipt")]
+    RerunAcceptedUnlinked,
     #[error("issue rerun rejected")]
     RerunRejected,
     #[error("multica task not found")]
@@ -82,6 +84,7 @@ impl MulticaError {
             Self::RegisterFailed(_) => "multica.register-failed",
             Self::ClaimConflict => "multica.claim-conflict",
             Self::RerunUnconfirmed => "remote.rerun-unconfirmed",
+            Self::RerunAcceptedUnlinked => "remote.rerun-accepted-unlinked",
             Self::RerunRejected => "remote.rerun-rejected",
             Self::TaskNotFound => "multica.task-not-found",
             Self::HistoryBusy => "remote.history-busy",

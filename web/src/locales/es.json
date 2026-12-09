@@ -1213,6 +1213,7 @@
     "remote": {
       "source-not-configured": "El origen de tareas no está configurado. Conéctese primero.",
       "history-busy": "El historial de tareas está en uso. Intenta eliminar la tarea de nuevo.",
+      "rerun-accepted-unlinked": "El servidor aceptó la solicitud, pero no se pudo identificar la tarea que se debe preparar. Vuelve al tablero para consultar su estado.",
       "rerun-rejected": "El servidor rechazó la solicitud para volver a poner la incidencia en cola."
     },
     "dynamic": {
@@ -3580,7 +3581,10 @@
       "historyLoading": "Cargando el historial de ejecuciones de este equipo…",
       "historyUnavailable": "No se pudo leer el historial de ejecuciones de este equipo. Actualiza la vista para volver a intentarlo.",
       "workspaceInaccessible": "El tablero de este espacio de trabajo no está disponible. Comprueba tus permisos o selecciona otro espacio.",
-      "rerunAccepted": "Se ha aceptado la solicitud para volver a poner la incidencia en cola.",
+      "preparingTask": "Preparando la tarea remota…",
+      "receiptPending": "Aún se espera que el servidor confirme la tarea. Puedes esperar aquí o volver al tablero.",
+      "prepareTimeout": "La tarea aún no está lista. Actualiza para volver a comprobar esta misma tarea.",
+      "prepareExpired": "Esta tarea ya no se puede ejecutar. Vuelve al tablero y elige otra.",
       "rerunUnconfirmed": "No se pudo confirmar si la incidencia está en cola. Actualiza el tablero antes de decidir si vuelves a intentarlo."
     },
     "upstreamPull": {

@@ -1213,6 +1213,7 @@
     "remote": {
       "source-not-configured": "尚未設定任務來源，請先完成連接。",
       "history-busy": "任務歷史記錄忙碌中，請稍後再移除。",
+      "rerun-accepted-unlinked": "伺服器已受理要求，但無法確認要準備哪個任務。請返回看板查看狀態。",
       "rerun-rejected": "伺服器已拒絕這次重新排入佇列的要求。"
     },
     "dynamic": {
@@ -3580,7 +3581,10 @@
       "historyLoading": "正在讀取本機執行記錄…",
       "historyUnavailable": "暫時無法讀取本機執行記錄，請重新整理後再試。",
       "workspaceInaccessible": "無法存取此工作區的看板。請確認存取權限，或選擇其他工作區。",
-      "rerunAccepted": "重新排入佇列的要求已受理。",
+      "preparingTask": "正在準備遠端任務…",
+      "receiptPending": "仍在等候伺服器確認任務。您可以在此等候，也可以返回看板。",
+      "prepareTimeout": "任務尚未就緒。可重新整理以再次確認此任務。",
+      "prepareExpired": "此任務已無法執行，請返回看板重新選擇。",
       "rerunUnconfirmed": "無法確認是否已排入佇列。請重新整理看板，再決定是否重試。"
     },
     "upstreamPull": {

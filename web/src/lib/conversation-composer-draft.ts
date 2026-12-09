@@ -29,6 +29,8 @@ export interface ConversationComposerRemoteBinding {
   remoteTaskId: string;
   /// 用户选卡时的 issue 身份；直接任务显式为 null，发送时不可从最新 pending 反推。
   expectedIssueId: string | null;
+  /// Original live summary scope captured by the board click (not a later settings read).
+  expectedRuntimeId?: string;
   /// 远程工作空间 id（start_remote_conversation_run 寻址）。
   workspaceId: string;
   /// 任务标题，仅用于 composer 绑定 chip 的展示（不参与发送寻址）。
@@ -172,6 +174,10 @@ export function conversationComposerDraftReducer(
 
 export interface ConversationComposerDraftContextValue {
   draft: ConversationComposerDraftState;
+  sendingRemote: ConversationComposerRemoteBinding | null;
+  beginRemoteSend: (binding: ConversationComposerRemoteBinding) => boolean;
+  finishRemoteSend: (binding: ConversationComposerRemoteBinding) => void;
+  detachSendingRemote: () => void;
   setContent: (content: string) => void;
   setAttachments: (
     next: AttachmentItem[] | ((prev: AttachmentItem[]) => AttachmentItem[]),
@@ -192,12 +198,15 @@ export interface ConversationComposerDraftContextValue {
   enterScheduledTask: () => void;
   setScheduledTaskConfig: (config: ScheduledTaskConfig) => void;
   exitScheduledTask: () => void;
-  reset: () => void;
+  reset: (expectedRemote?: ConversationComposerRemoteBinding) => void;
 }
 
 export interface ConversationComposerDraftBoundaryHandle {
   occupied: boolean;
-  reset: () => void;
+  detachSendingRemote: () => void;
+  remote: ConversationComposerRemoteBinding | null;
+  prefill: ConversationComposerDraftContextValue['prefill'];
+  reset: (expectedRemote?: ConversationComposerRemoteBinding) => void;
   changeWorkspace: (projectId: string | null) => void;
   /// 会话页「铸造为工作流」入口在 boundary 外触发预填（入口在 run header，composer 在 home）。
   prefillForge: (content: string, forge: ConversationComposerForgeBinding) => void;
@@ -225,6 +234,9 @@ export function createConversationComposerDraftBoundaryHandle(
 ): ConversationComposerDraftBoundaryHandle {
   return {
     occupied: conversationComposerDraftOccupied(owner.draft),
+    detachSendingRemote: owner.detachSendingRemote,
+    remote: owner.draft.remote,
+    prefill: owner.prefill,
     reset: owner.reset,
     changeWorkspace: owner.changeWorkspace,
     prefillForge: owner.prefillForge,
@@ -246,6 +258,21 @@ export function resetConversationComposerDraft(
 export function useConversationComposerDraftOwner(): ConversationComposerDraftContextValue {
   const [draft, setDraft] = useState<ConversationComposerDraftState>(() => createInitialConversationComposerDraft());
   const latestAttachmentsRef = useRef<AttachmentItem[]>(draft.attachments);
+  // This slot belongs to the boundary, not the mounted textarea. Claim synchronously before preflight;
+  // the state projection disables controls and the identity check keeps a late T1 from unlocking T2.
+  const sendingRemoteRef = useRef<ConversationComposerRemoteBinding | null>(null);
+  const [sendingRemote, setSendingRemote] = useState<ConversationComposerRemoteBinding | null>(null);
+  const beginRemoteSend = useCallback((binding: ConversationComposerRemoteBinding) => {
+    if (sendingRemoteRef.current === binding) return false;
+    sendingRemoteRef.current = binding;
+    setSendingRemote(binding);
+    return true;
+  }, []);
+  const finishRemoteSend = useCallback((binding: ConversationComposerRemoteBinding) => {
+    if (sendingRemoteRef.current !== binding) return;
+    sendingRemoteRef.current = null;
+    setSendingRemote(null);
+  }, []);
 
   useEffect(() => {
     latestAttachmentsRef.current = draft.attachments;
@@ -336,7 +363,8 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
   }, []);
 
   const enterScheduledTask = useCallback(() => {
-    setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'enterScheduledTask' }));
+    const pending = sendingRemoteRef.current;
+    setDraft(prev => pending && prev.remote === pending ? prev : conversationComposerDraftReducer(prev, { type: 'enterScheduledTask' }));
   }, []);
 
   const setScheduledTaskConfig = useCallback((config: ScheduledTaskConfig) => {
@@ -347,24 +375,32 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
     setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'exitScheduledTask' }));
   }, []);
 
-  const reset = useCallback(() => {
+  const reset = useCallback((expectedRemote?: ConversationComposerRemoteBinding) => {
     setDraft((prev) => {
+      if (expectedRemote && prev.remote !== expectedRemote) return prev;
       revokeAttachmentPreviewUrls(prev.attachments);
       return conversationComposerDraftReducer(prev, { type: 'reset' });
     });
   }, []);
 
+  const detachSendingRemote = useCallback(() => {
+    if (sendingRemoteRef.current) reset(sendingRemoteRef.current);
+  }, [reset]);
+
   const setRemoteAttachmentExcluded = useCallback((binding: ConversationComposerRemoteBinding, id: string, excluded: boolean) => {
+    if (sendingRemoteRef.current === binding) return;
     setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'setRemoteAttachmentExcluded', binding, id, excluded }));
   }, []);
 
   const clearRemote = useCallback(() => {
-    setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'clearRemote' }));
+    const pending = sendingRemoteRef.current;
+    setDraft(prev => pending && prev.remote === pending ? prev : conversationComposerDraftReducer(prev, { type: 'clearRemote' }));
   }, []);
 
   return useMemo(
     () => ({
       draft,
+      sendingRemote, beginRemoteSend, finishRemoteSend, detachSendingRemote,
       setContent,
       setAttachments,
       setWorkspaceFiles,
@@ -381,6 +417,6 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       exitScheduledTask,
       reset,
     }),
-    [draft, setContent, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefill, setRemoteAttachmentExcluded, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
+    [draft, sendingRemote, beginRemoteSend, finishRemoteSend, detachSendingRemote, setContent, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefill, setRemoteAttachmentExcluded, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
   );
 }

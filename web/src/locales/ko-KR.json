@@ -1218,6 +1218,7 @@
     "remote": {
       "source-not-configured": "작업 소스가 구성되어 있지 않습니다. 먼저 연결해 주세요.",
       "history-busy": "작업 기록이 사용 중입니다. 잠시 후 다시 삭제하세요.",
+      "rerun-accepted-unlinked": "서버가 요청을 수락했지만 준비할 작업을 확인할 수 없습니다. 보드로 돌아가 상태를 확인하세요.",
       "rerun-rejected": "서버가 대기열에 다시 추가하라는 요청을 거부했습니다."
     },
     "terminal": {
@@ -3580,7 +3581,10 @@
       "historyLoading": "이 기기의 실행 기록을 불러오는 중…",
       "historyUnavailable": "이 기기의 실행 기록을 불러올 수 없습니다. 새로 고친 후 다시 시도하세요.",
       "workspaceInaccessible": "이 워크스페이스의 보드에 접근할 수 없습니다. 접근 권한을 확인하거나 다른 워크스페이스를 선택하세요.",
-      "rerunAccepted": "대기열에 다시 추가하라는 요청을 접수했습니다.",
+      "preparingTask": "원격 작업을 준비하는 중…",
+      "receiptPending": "서버에서 작업을 확인하기를 기다리고 있습니다. 여기서 기다리거나 보드로 돌아갈 수 있습니다.",
+      "prepareTimeout": "작업이 아직 준비되지 않았습니다. 새로 고침하여 같은 작업을 다시 확인하세요.",
+      "prepareExpired": "이 작업은 더 이상 실행할 수 없습니다. 보드로 돌아가 다시 선택하세요.",
       "rerunUnconfirmed": "대기열에 추가되었는지 확인할 수 없습니다. 보드를 새로 고친 후 다시 시도할지 결정하세요."
     },
     "upstreamPull": {

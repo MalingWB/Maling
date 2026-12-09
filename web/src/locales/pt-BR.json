@@ -1218,6 +1218,7 @@
     "remote": {
       "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro.",
       "history-busy": "O histórico de tarefas está em uso. Tente remover a tarefa novamente.",
+      "rerun-accepted-unlinked": "O servidor aceitou a solicitação, mas não foi possível identificar a tarefa a preparar. Volte ao quadro para verificar o status.",
       "rerun-rejected": "O servidor rejeitou a solicitação para recolocar o item na fila."
     },
     "terminal": {
@@ -3580,7 +3581,10 @@
       "historyLoading": "Carregando o histórico de execuções deste dispositivo…",
       "historyUnavailable": "Não foi possível ler o histórico de execuções deste dispositivo. Atualize para tentar novamente.",
       "workspaceInaccessible": "O quadro deste espaço de trabalho está indisponível. Verifique seu acesso ou selecione outro espaço.",
-      "rerunAccepted": "A solicitação para recolocar o item na fila foi aceita.",
+      "preparingTask": "Preparando a tarefa remota…",
+      "receiptPending": "Ainda aguardando a confirmação da tarefa pelo servidor. Você pode esperar aqui ou voltar ao quadro.",
+      "prepareTimeout": "A tarefa ainda não está pronta. Atualize para verificar a mesma tarefa novamente.",
+      "prepareExpired": "Esta tarefa não pode mais ser executada. Volte ao quadro e escolha outra.",
       "rerunUnconfirmed": "Não foi possível confirmar se o item entrou na fila. Atualize o quadro antes de decidir se deseja tentar novamente."
     },
     "upstreamPull": {

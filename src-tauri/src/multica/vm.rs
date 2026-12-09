@@ -123,6 +123,7 @@ pub struct RemoteIssueVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteExecutionSummaryVm {
+    pub runtime_id: Option<String>,
     pub binding_generation: u64,
     pub workspace_id: String,
     pub tasks: Vec<RemoteTaskVm>,
@@ -1707,6 +1708,7 @@ mod tests {
     #[test]
     fn execution_summary_has_its_own_workspace_and_completeness() {
         let summary = RemoteExecutionSummaryVm {
+            runtime_id: None,
             binding_generation: 7,
             workspace_id: "ws-1".into(),
             tasks: Vec::new(),
@@ -1715,7 +1717,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(summary).unwrap(),
             json!({
-                "bindingGeneration": 7, "workspaceId": "ws-1", "tasks": [], "syncComplete": false
+                "bindingGeneration": 7, "workspaceId": "ws-1", "runtimeId": null, "tasks": [], "syncComplete": false
             })
         );
     }

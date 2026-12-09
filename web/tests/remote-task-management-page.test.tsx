@@ -217,7 +217,7 @@ function issueCard(overrides: Partial<RemoteIssueCard> = {}): RemoteIssueCard {
 }
 
 function mockTasks(tasks: RemoteTaskVm[], generation = 0) {
-  mocks.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ workspaceId, bindingGeneration: generation, tasks: tasks.filter(task => task.workspaceId === workspaceId), syncComplete: true }));
+  mocks.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ workspaceId, runtimeId: 'rid', bindingGeneration: generation, tasks: tasks.filter(task => task.workspaceId === workspaceId), syncComplete: true }));
 }
 
 function boardOf(issues: RemoteIssueVm[]): RemoteWorkspaceBoardVm {
@@ -266,8 +266,9 @@ beforeEach(() => {
   // not become the next page's mount response. Clearing call history is insufficient.
   stableMocks.realBoard = false;
   vi.resetAllMocks();
+  rerunRemoteIssue.mockResolvedValue('accepted-task');
   mocks.removeRemoteCompletedTask.mockResolvedValue(true);
-  mocks.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: true }));
+  mocks.getRemoteExecutionSummary.mockImplementation(async workspaceId => ({ bindingGeneration: 0, runtimeId: 'rid', workspaceId, tasks: [], syncComplete: true }));
   mocks.getRemoteExecutionHistory.mockImplementation(async workspaceId => ({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: true }));
   mocks.requestMulticaWorkspaceSync.mockResolvedValue(undefined);
   getMulticaSettings.mockResolvedValue(baseSettings());
@@ -329,14 +330,14 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(getRemoteTaskRequirement).toHaveBeenCalledWith('rt-1', ws004.id, 0, null);
     expect(draftMocks.prefill).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ expectedIssueId: null }));
     await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')!.click(); });
-    expect(rerunRemoteIssue).toHaveBeenCalledWith(ws004.id, 'issue-1', 0, expect.any(String));
+    expect(rerunRemoteIssue).toHaveBeenCalledWith(ws004.id, 'issue-1', 0, expect.any(String), 'rid');
     await act(async () => { finish({ workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [task({ id: 'saved', status: 'completed', title: 'Saved history' })] }); });
     await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
     expect(container.textContent).toContain('Saved history');
     expect(container.textContent).toContain('remote.taskManagement.historyUnavailable');
     expect(container.textContent).not.toContain('remote.taskManagement.executionUnavailable');
     await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.executeTask"]')!.click(); });
-    expect(onPrepareRemoteTask).toHaveBeenCalledTimes(2);
+    expect(onPrepareRemoteTask.mock.calls).toEqual([[], [expect.objectContaining({ issueId: 'issue-1', dispatched: true })], []]);
   });
 
   it('keeps blank issue references in direct tasks and excludes historical DPMS flags from the current issue', async () => {
@@ -366,18 +367,19 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(container.textContent).not.toContain('DPMS');
   });
 
-  it('reconciles its own POST exactly once, while other consumers still receive the broadcast', async () => {
+  it('hands reconciliation to the destination, while other boards still receive the broadcast', async () => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard()]) } }));
     await renderPage();
     const { container } = await renderPage();
     rerunRemoteIssue.mockImplementation(async (_ws, _issue, _generation, origin) => {
       for (const [notify] of subscribeRemoteTaskUpdates.mock.calls) notify(origin);
       await flushAsync();
+      return 'new-task';
     });
     await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')!.click(); });
     expect(rerunRemoteIssue).toHaveBeenCalledTimes(1);
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(4); // two mounts, one fresh board per consumer
-    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(4);
+    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(3); // two mounts plus one broadcast to the other board
+    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(3);
   });
 
   it('never publishes a late IPC result from the previous mount into the newly mounted page', async () => {
@@ -609,6 +611,23 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeTruthy();
   });
 
+  it.each([true, false])('distinguishes targeted queued reads from dispatch on retained board snapshots (queued=%s)', async queued => {
+    stableMocks.realBoard = true;
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ statusCategory: 'todo' })]) } }));
+    mockTasks(queued ? [task({ id: 'T1', issueRef: 'issue-1' })] : []);
+    const { container, onPrepareRemoteTask } = await renderPage();
+    getRemoteIssueBoard.mockRejectedValueOnce(new Error('temporary board read failure'));
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="common.refresh"]')!.click(); await flushAsync(); });
+    const execute = container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')!;
+    expect(execute.disabled).toBe(!queued);
+    await act(async () => execute.click());
+    if (queued) {
+      expect(onPrepareRemoteTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ dispatched: false, expectedRuntimeId: 'rid' }));
+      await expect(onPrepareRemoteTask.mock.calls[0][0].target).resolves.toEqual({ id: 'T1' });
+    } else expect(onPrepareRemoteTask).not.toHaveBeenCalled();
+    expect(rerunRemoteIssue).not.toHaveBeenCalled();
+  });
+
   // 选定空间本轮同步失败且无上一轮快照（冷启动部分失败）→ 降级面板 + 重试，不出空 6 列。
   it('shows the sync-unavailable panel with retry when the selected workspace never synced', async () => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({
@@ -764,59 +783,19 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(container.querySelector('button[aria-label="remote.taskManagement.openPlatform"]')).toBeNull();
   });
 
-  it('prepares a queued task (read-only) — fetches requirement, prefills composer draft, then navigates to conversation-home', async () => {
-    const onSelectRun = vi.fn();
-    const onPrepareRemoteTask = vi.fn();
-    mockTasks([task({ id: 'rt-1', title: 'Some task', issueRef: 'i-1' })]);
-    getRemoteIssueBoard.mockResolvedValue(baseVm({
-      workspaces: [ws004],
-      lastActiveWorkspaceId: 'ws-004',
-      boardsByWorkspace: {
-        'ws-004': boardOf([issueCard({ issueId: 'i-1' })]),
-      },
-    }));
-    // 任务详情回填需求正文（pending 列表只有 thread_name，正文仅任务详情里有）+ 附件元数据（输入框可见性）。
-    getRemoteTaskRequirement.mockResolvedValue({
-      id: 'rt-1', issueRef: null, status: 'queued',
-      workspaceId: 'ws-004', title: 'Some task', requirement: '远程任务需求正文', lastActivityAt: null,
-      attachments: [{ id: 'att-1', filename: '多值测试样本.zip', contentType: 'application/zip' }],
-    });
-    const { container } = await renderPage(onSelectRun, onPrepareRemoteTask);
-
-    const claimBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]') as HTMLButtonElement;
-    expect(claimBtn).toBeTruthy();
-    await act(async () => { claimBtn.click(); });
-    await act(async () => { await flushAsync(); });
-
-    // claim-at-send：点击只读取（任务仍 queued），预填正文 + 远程绑定（含附件元数据），落 conversation-home；发送时才 claim+start。
-    expect(getRemoteTaskRequirement).toHaveBeenCalledWith('rt-1', 'ws-004', 0, 'i-1');
-    expect(draftMocks.prefill).toHaveBeenCalledWith('远程任务需求正文', {
-      source: 'multica',
-      remoteTaskId: 'rt-1', bindingGeneration: 0, expectedIssueId: 'i-1',
-      workspaceId: 'ws-004',
-      title: 'Some task',
-      attachments: [{ id: 'att-1', filename: '多值测试样本.zip', contentType: 'application/zip' }],
-    });
-    expect(onPrepareRemoteTask).toHaveBeenCalledWith();
-    expect(onSelectRun).not.toHaveBeenCalled();
-  });
-
-  it('allows read-only demo task preview and navigation without a remote write', async () => {
+  it.each([false, true])('passes the scoped original queued task without a board detail read or POST (readOnly=%s)', async readOnly => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard()]) } }));
-    mockTasks([task({ issueRef: 'issue-1' })]);
-    getRemoteTaskRequirement.mockResolvedValue(task({ requirement: 'Read-only preview' }));
-    const { container, onPrepareRemoteTask } = await renderPage(vi.fn(), vi.fn(), true);
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.executeTask"]')!.click();
-      container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')!.click();
-    });
-    expect(draftMocks.prefill).toHaveBeenCalledWith('Read-only preview', expect.objectContaining({ bindingGeneration: 0 }));
-    expect(onPrepareRemoteTask).toHaveBeenCalledTimes(1);
+    mockTasks([task({ issueRef: 'issue-1', kind: 'test', readiness: false })]);
+    const { container, onPrepareRemoteTask } = await renderPage(vi.fn(), vi.fn(), readOnly);
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.executeTask"]')!.click());
+    expect(onPrepareRemoteTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId: ws004.id, bindingGeneration: 0, issueId: 'issue-1', dispatched: false }));
+    await expect(onPrepareRemoteTask.mock.calls[0][0].target).resolves.toEqual({ id: 'rt-1' });
+    expect(getRemoteTaskRequirement).not.toHaveBeenCalled();
     expect(rerunRemoteIssue).not.toHaveBeenCalled();
   });
 
   it('falls back to the task title when the requirement response has no body', async () => {
-    mockTasks([task({ id: 'rt-1', title: 'Issue title', issueRef: 'i-1' })]);
+    mockTasks([task({ id: 'rt-1', title: 'Issue title', issueRef: null })]);
     getRemoteIssueBoard.mockResolvedValue(baseVm({
       workspaces: [ws004],
       lastActiveWorkspaceId: 'ws-004',
@@ -825,7 +804,7 @@ describe('RemoteTaskManagementPage (container)', () => {
       },
     }));
     getRemoteTaskRequirement.mockResolvedValue({
-      id: 'rt-1', issueRef: 'issue-1', status: 'queued',
+      id: 'rt-1', issueRef: null, status: 'queued',
       workspaceId: 'ws-004', title: 'Issue title', requirement: null, lastActivityAt: null,
       attachments: [],
     });
@@ -858,237 +837,18 @@ describe('RemoteTaskManagementPage (container)', () => {
     assertHidden();
   });
 
-  it.each(['new', 'not-local', 'unconfirmed', 'revoked'] as const)('fences replaced IDs after 202 across independent reads and concurrent actions (%s)', async outcome => {
+  it.each(['T2', 'T1', ' T1 ', ' ', '', undefined])('hands off only the accepted new ID (%s), without retrying or awaiting the board', async id => {
     stableMocks.realBoard = true;
-    const board = (category: string) => baseVm({ workspaces: [ws004], boardsByWorkspace: {
-      [ws004.id]: boardOf([issueCard({ statusCategory: category, status: category, title: 'Replace me' }), issueCard({ issueId: 'other', title: 'Other issue' })]),
-    } });
-    const old = task({ issueRef: 'issue-1', id: 'T1' });
-    const summary = (tasks: RemoteTaskVm[]) => ({ workspaceId: ws004.id, bindingGeneration: 0, tasks, syncComplete: true });
-    getRemoteIssueBoard.mockResolvedValueOnce(board('done')).mockResolvedValue(board('todo'));
-    let finish!: (value: ReturnType<typeof summary>) => void;
-    mocks.getRemoteExecutionSummary.mockResolvedValueOnce(summary([old])).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
-    if (outcome === 'unconfirmed') rerunRemoteIssue.mockRejectedValueOnce({ code: 'remote.rerun-unconfirmed' });
-    else rerunRemoteIssue.mockResolvedValueOnce(undefined);
-    rerunRemoteIssue.mockReturnValueOnce(new Promise(() => {}));
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ statusCategory: 'done' })]) } }));
+    mockTasks([task({ id: 'T1', issueRef: 'issue-1' })]);
+    rerunRemoteIssue.mockResolvedValue(id);
     const { container, onPrepareRemoteTask } = await renderPage();
-    const card = (title: string) => [...container.querySelectorAll('[data-slot="card"]')].find(node => node.textContent?.includes(title))!;
-    const action = (title: string, name: string) => card(title).querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.' + name + '"]');
-    // The issue/action matrix is independently red in the board suite. Drive the real page from the rerun entry.
-    expect(action('Replace me', 'rerunTask')).toBeTruthy();
-    await act(async () => action('Replace me', 'rerunTask')!.click());
-    expect(card('Replace me').closest('section')?.querySelector('h2')?.textContent).toBe('remote.taskManagement.issueStatus.todo');
-    await act(async () => action('Other issue', 'rerunTask')!.click());
-    const expectNoPrepare = () => expect(action('Replace me', 'executeTask')?.disabled ?? true).toBe(true);
-    expectNoPrepare();
-    await act(async () => finish(summary([old])));
-    expectNoPrepare();
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
-    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(2);
-    expect(getRemoteTaskRequirement).not.toHaveBeenCalled();
-    expect(onPrepareRemoteTask).not.toHaveBeenCalled();
-    if (outcome === 'revoked') {
-      getRemoteIssueBoard.mockResolvedValueOnce(baseVm({ workspaces: [ws004], inaccessibleWorkspaceId: ws004.id }));
-      mockTasks([old]);
-      await act(async () => subscribeRemoteTaskUpdates.mock.calls[0][0]());
-      getRemoteIssueBoard.mockResolvedValue(board('done'));
-      await act(async () => subscribeRemoteTaskUpdates.mock.calls[0][0]());
-      expect(action('Replace me', 'rerunTask')?.disabled).toBe(false);
-      return;
-    }
-    mockTasks(outcome !== 'not-local' ? [{ ...old, id: 'T2' }] : []);
-    await act(async () => subscribeRemoteTaskUpdates.mock.calls[0][0]());
-    if (outcome === 'not-local') {
-      expect(action('Replace me', 'executeTask')).toBeNull();
-      expect(action('Replace me', 'rerunTask')?.disabled).toBe(false);
-      expect(getRemoteTaskRequirement).not.toHaveBeenCalled();
-      return;
-    }
-    expect(action('Replace me', 'executeTask')?.disabled).toBe(false);
-    getRemoteTaskRequirement.mockResolvedValue(task({ requirement: 'New task only' }));
-    await act(async () => action('Replace me', 'executeTask')!.click());
-    expect(getRemoteTaskRequirement).toHaveBeenCalledExactlyOnceWith('T2', ws004.id, 0, 'issue-1');
-    expect(onPrepareRemoteTask).toHaveBeenCalledTimes(1);
-  });
-
-  it('allows only a manual retry of unconfirmed done + T1 after both reads, without releasing T1 for prepare', async () => {
-    stableMocks.realBoard = true;
-    const board = (category: string) => baseVm({ workspaces: [ws004], boardsByWorkspace: {
-      [ws004.id]: boardOf([issueCard({ status: category, statusCategory: category })]),
-    } });
-    let publishDone!: (value: RemoteIssueBoardVm) => void;
-    getRemoteIssueBoard.mockResolvedValueOnce(board('done')).mockReturnValueOnce(new Promise(resolve => { publishDone = resolve; })).mockResolvedValue(board('todo'));
-    mockTasks([task({ id: 'T1', issueRef: 'issue-1' })]);
-    rerunRemoteIssue.mockRejectedValueOnce({ code: 'remote.rerun-unconfirmed' }).mockRejectedValueOnce({ code: 'remote.claim-conflict' });
-    const { container, onPrepareRemoteTask } = await renderPage();
-    const action = (name: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="conversation.sidebar.remoteTasks.${name}"]`);
-    await act(async () => action('rerunTask')!.click());
-    expect(action('rerunTask')?.disabled).toBe(true);
-    await act(async () => publishDone(board('done')));
-    expect(action('rerunTask')?.disabled).toBe(false);
-    expect(action('executeTask')).toBeNull();
-    expect(rerunRemoteIssue).toHaveBeenCalledTimes(1);
-    await act(async () => action('rerunTask')!.click());
-    expect(rerunRemoteIssue).toHaveBeenCalledTimes(2);
-    expect(action('executeTask')?.disabled).toBe(true);
-    await act(async () => action('executeTask')!.click());
-    expect(getRemoteTaskRequirement).not.toHaveBeenCalled();
-    expect(onPrepareRemoteTask).not.toHaveBeenCalled();
-  });
-
-  it('waits for the post-202 board read when a hidden submission settles and T2 arrives first on wake', async () => {
-    stableMocks.realBoard = true;
-    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
-    const board = (category: string) => baseVm({ workspaces: [ws004], boardsByWorkspace: {
-      [ws004.id]: boardOf([issueCard({ status: category, statusCategory: category })]),
-    } });
-    let finishBoard!: (vm: RemoteIssueBoardVm) => void;
-    let accept!: () => void;
-    getRemoteIssueBoard.mockResolvedValueOnce(board('done')).mockReturnValueOnce(new Promise(resolve => { finishBoard = resolve; }));
-    mockTasks([task({ id: 'T1', issueRef: 'issue-1' })]);
-    rerunRemoteIssue.mockReturnValueOnce(new Promise(resolve => { accept = () => resolve(undefined); }));
-    const { container } = await renderPage();
-    const action = (name: string) => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.' + name + '"]');
-    await act(async () => action('rerunTask')!.click());
-    visibility.mockReturnValue('hidden');
-    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); accept(); });
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
-    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(1);
-    mockTasks([task({ id: 'T2', issueRef: 'issue-1' })]);
-    visibility.mockReturnValue('visible');
-    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
-    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(2);
-    expect(action('rerunTask')?.disabled).toBe(true);
-    expect(action('executeTask')).toBeNull();
-    await act(async () => finishBoard(board('todo')));
-    expect(action('executeTask')?.disabled).toBe(false);
-    expect(action('rerunTask')).toBeNull();
-    expect(getRemoteTaskRequirement).not.toHaveBeenCalled();
-    expect(rerunRemoteIssue).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not prefill or retry when a remounted page reads a task fenced by the command', async () => {
-    stableMocks.realBoard = true;
-    const board = (category: string) => baseVm({ workspaces: [ws004], boardsByWorkspace: {
-      [ws004.id]: boardOf([issueCard({ status: category, statusCategory: category })]),
-    } });
-    getRemoteIssueBoard.mockResolvedValueOnce(board('done')).mockResolvedValue(board('todo'));
-    mockTasks([task({ id: 'T1', issueRef: 'issue-1' })]);
-    rerunRemoteIssue.mockRejectedValue({ code: 'remote.rerun-unconfirmed' });
-    const first = await renderPage();
-    await act(async () => first.container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')!.click());
-    await act(async () => roots.pop()!.unmount());
-    // The new mount has no view reservation. Rust still refuses the old task ID.
-    getRemoteTaskRequirement.mockRejectedValue({ code: 'remote.claim-conflict' });
-    const second = await renderPage();
-    await act(async () => second.container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.executeTask"]')!.click());
-    expect(getRemoteTaskRequirement).toHaveBeenCalledExactlyOnceWith('T1', ws004.id, 0, 'issue-1');
-    expect(draftMocks.prefill).not.toHaveBeenCalled();
-    expect(second.onPrepareRemoteTask).not.toHaveBeenCalled();
-    expect(rerunRemoteIssue).toHaveBeenCalledTimes(1);
-    expect(second.container.textContent).toContain('mock-error');
-  });
-
-  it('reruns a blocked issue without task history and refreshes both reads after 202', async () => {
-    getRemoteIssueBoard.mockResolvedValue(baseVm({
-      workspaces: [ws004],
-      lastActiveWorkspaceId: 'ws-004',
-      boardsByWorkspace: {
-        'ws-004': boardOf([issueCard({ issueId: 'i-done', statusCategory: 'blocked' })]),
-      },
-    }));
-    rerunRemoteIssue.mockResolvedValue(undefined);
-    const { container } = await renderPage();
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(1);
-
-    const rerunBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]') as HTMLButtonElement;
-    expect(rerunBtn).toBeTruthy();
-    await act(async () => { rerunBtn.click(); rerunBtn.click(); });
-    await act(async () => { await flushAsync(); });
-
-    expect(rerunRemoteIssue.mock.calls).toEqual([['ws-004', 'i-done', 0, expect.any(String)]]);
-    expect(container.querySelector('[role="status"]')?.textContent).toBe('remote.taskManagement.rerunAccepted');
-    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(2);
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
-  });
-
-  it.each(['rerunAccepted', 'rerunUnconfirmed'] as const)('does not carry %s across workspace changes or restored access', async (outcome) => {
-    const identity = { workspaces: [ws004, ws005], lastActiveWorkspaceId: ws004.id };
-    const board = (id: string) => baseVm({ ...identity, boardsByWorkspace: { [id]: boardOf([issueCard({ issueId: 'blocked', statusCategory: 'blocked' })]) } });
-    getRemoteIssueBoard.mockImplementation(async id => board(id ?? ws004.id));
-    if (outcome === 'rerunAccepted') rerunRemoteIssue.mockResolvedValue(undefined);
-    else rerunRemoteIssue.mockRejectedValue({ code: 'remote.rerun-unconfirmed', params: {} });
-    const { container } = await renderPage();
-    const rerun = () => act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')!.click(); });
-    const notice = () => container.querySelector('[role="status"]')?.textContent;
-    const pick = (id: string) => act(async () => { container.querySelector<HTMLButtonElement>(`[data-testid="ws-pick-${id}"]`)!.click(); });
-    await rerun();
-    expect(notice()).toBe(`remote.taskManagement.${outcome}`);
-    await pick(ws005.id);
-    expect(notice()).toBeUndefined();
-    await pick(ws004.id);
-    expect(notice()).toBeUndefined();
-    await rerun();
-    expect(notice()).toBe(`remote.taskManagement.${outcome}`);
-    getRemoteIssueBoard.mockResolvedValueOnce(baseVm({ ...identity, inaccessibleWorkspaceId: ws004.id }));
-    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
-    expect(notice()).toBeUndefined();
-    await act(async () => { subscribeRemoteTaskUpdates.mock.calls[0][0](); });
-    expect(notice()).toBeUndefined();
-  });
-
-  it('does not replace a newer rerun notice when an earlier submission settles last', async () => {
-    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: {
-      [ws004.id]: boardOf(['older', 'newer'].map(issueId => issueCard({ issueId, statusCategory: 'blocked' }))),
-    } }));
-    let finishOlder!: () => void;
-    rerunRemoteIssue.mockReturnValueOnce(new Promise<void>(resolve => { finishOlder = resolve; }))
-      .mockRejectedValueOnce({ code: 'remote.rerun-unconfirmed', params: {} });
-    const { container } = await renderPage();
-    const rerun = (id: string) => act(async () => { container.querySelector<HTMLButtonElement>(`[data-testid="issue-${id}"] button`)!.click(); });
-    await rerun('older');
-    await rerun('newer');
-    await act(async () => finishOlder());
-    expect(container.querySelector('[role="status"]')?.textContent).toBe('remote.taskManagement.rerunUnconfirmed');
-    expect(rerunRemoteIssue).toHaveBeenCalledTimes(2);
-  });
-
-  it('reports an unconfirmed rerun and refreshes both reads without resending', async () => {
-    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: {
-      [ws004.id]: boardOf([issueCard({ issueId: 'i-done', statusCategory: 'blocked' })]),
-    } }));
-    rerunRemoteIssue.mockRejectedValue({ code: 'remote.rerun-unconfirmed', params: {} });
-    const { container } = await renderPage();
     const button = container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')!;
-    await act(async () => { button.click(); button.click(); await flushAsync(); });
-    expect(container.querySelector('[role="status"]')?.textContent).toBe('remote.taskManagement.rerunUnconfirmed');
-    expect(container.textContent).not.toContain('mock-error');
-    expect(rerunRemoteIssue.mock.calls).toEqual([['ws-004', 'i-done', 0, expect.any(String)]]);
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
-    expect(mocks.getRemoteExecutionSummary).toHaveBeenCalledTimes(2);
-  });
-
-  it('shows the structured rejection and keeps the board when rerun is refused', async () => {
-    getRemoteIssueBoard.mockResolvedValue(baseVm({
-      workspaces: [ws004],
-      lastActiveWorkspaceId: 'ws-004',
-      boardsByWorkspace: {
-        'ws-004': boardOf([issueCard({ issueId: 'i-done', statusCategory: 'blocked' })]),
-      },
-    }));
-    rerunRemoteIssue.mockRejectedValue({ code: 'remote.rerun-rejected', params: {} });
-    const { container } = await renderPage();
-
-    const rerunBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]') as HTMLButtonElement;
-    await act(async () => { rerunBtn.click(); });
-    await act(async () => { await flushAsync(); });
-
-    expect(rerunRemoteIssue).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('[role="status"]')).toBeNull();
-    expect(container.textContent).toContain('mock-error');
-    expect(getRemoteIssueBoard).toHaveBeenCalledTimes(2);
-    expect(container.querySelector('[data-testid="issue-i-done"]')).toBeTruthy();
+    await act(async () => { button.click(); button.click(); });
+    expect(rerunRemoteIssue).toHaveBeenCalledExactlyOnceWith(ws004.id, 'issue-1', 0, expect.any(String), 'rid');
+    expect(onPrepareRemoteTask).toHaveBeenCalledTimes(1);
+    await expect(onPrepareRemoteTask.mock.calls[0][0].target).resolves.toEqual(id === 'T2' ? { id } : { error: { code: 'remote.rerun-accepted-unlinked', params: {} } });
+    expect(getRemoteTaskRequirement).not.toHaveBeenCalled();
   });
 
   it('manual refresh re-fetches the board without remounting', async () => {
@@ -1335,7 +1095,7 @@ describe('RemoteTaskManagementPage (container)', () => {
   it('retires old titles and task locators when execution observes a newer binding before board or settings', async () => {
     getMulticaSettings.mockResolvedValueOnce(baseSettings({ workspaces: [ws004], bindingGeneration: 1 })).mockReturnValue(new Promise(() => {}));
     getRemoteIssueBoard.mockResolvedValueOnce(baseVm({ workspaces: [ws004], bindingGeneration: 1, boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title: 'Private old issue' })]) } })).mockReturnValue(new Promise(() => {}));
-    const summary = { workspaceId: ws004.id, bindingGeneration: 1, tasks: [task({ title: 'Private old direct' })], syncComplete: true };
+    const summary = { runtimeId: 'rid', workspaceId: ws004.id, bindingGeneration: 1, tasks: [task({ title: 'Private old direct' })], syncComplete: true };
     mocks.getRemoteExecutionSummary.mockResolvedValueOnce(summary).mockResolvedValueOnce({ ...summary, bindingGeneration: 2, tasks: [] });
     const { container } = await renderPage();
     expect(container.textContent).toContain('Private old direct');
@@ -1383,7 +1143,7 @@ describe('RemoteTaskManagementPage (container)', () => {
 
   it('retains direct task session locators but disables execution on a partial summary', async () => {
     getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([]) } }));
-    const summary = { workspaceId: ws004.id, bindingGeneration: 0, tasks: [task({ title: 'Queued direct' })], syncComplete: true };
+    const summary = { runtimeId: 'rid', workspaceId: ws004.id, bindingGeneration: 0, tasks: [task({ title: 'Queued direct' })], syncComplete: true };
     mocks.getRemoteExecutionHistory.mockResolvedValue({ ...summary, tasks: [task({ id: 'done', status: 'completed', title: 'Saved session', runId: 'r', projectId: 'p', localTaskId: 't' })] });
     mocks.getRemoteExecutionSummary.mockResolvedValueOnce(summary).mockResolvedValueOnce({ ...summary, tasks: [], syncComplete: false });
     const { container } = await renderPage();
@@ -1736,7 +1496,7 @@ describe('RemoteTaskManagementPage (container)', () => {
   // 移出直接任务（原语义）：终态行真删本地历史；无 rerun 入口。
   it('never restores a removed direct task from a read that began before removal, but a new read restores a view-hidden queued task', async () => {
     const tasks = [task({ id: 'old', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' }), task({ id: 'queued' })];
-    const summary = { workspaceId: ws004.id, bindingGeneration: 0, tasks, syncComplete: true };
+    const summary = { runtimeId: 'rid', workspaceId: ws004.id, bindingGeneration: 0, tasks, syncComplete: true };
     getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([]) } }));
     let finish!: (value: typeof summary) => void;
     const live = { ...summary, tasks: tasks.slice(1) }, history = { ...summary, tasks: tasks.slice(0, 1) };
@@ -1760,7 +1520,7 @@ describe('RemoteTaskManagementPage (container)', () => {
     const board = baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([issueCard({ title: 'First board' })]) } });
     let finishBoard!: (value: RemoteIssueBoardVm) => void;
     getRemoteIssueBoard.mockReturnValueOnce(new Promise(resolve => { finishBoard = resolve; })).mockResolvedValue(board);
-    const summary = { workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [task({ id: 'terminal', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' })] };
+    const summary = { runtimeId: 'rid', workspaceId: ws004.id, bindingGeneration: 0, syncComplete: true, tasks: [task({ id: 'terminal', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' })] };
     mocks.getRemoteExecutionHistory.mockResolvedValueOnce(summary).mockResolvedValue({ ...summary, syncComplete: false });
     const { container } = await renderPage();
     const row = () => container.querySelector('[data-testid="task-terminal"]');

@@ -244,6 +244,7 @@ pub async fn get_remote_execution_summary<R: tauri::Runtime>(
         let context = state.context().map_err(command_error)?;
         let mut guard = shared.lock().map_err(|_| lock_error())?;
         let result = RemoteExecutionSummaryVm {
+            runtime_id: None,
             binding_generation: *binding,
             workspace_id: workspace_id.clone(),
             tasks: vec![],
@@ -308,6 +309,7 @@ pub async fn get_remote_execution_summary<R: tauri::Runtime>(
             .map(|(id, r)| RemoteTaskVm::from_active_run(id, r, &r.local_project_id))
             .collect()
     };
+    result.runtime_id = Some(runtime);
     result.tasks = merge_live_tasks(active, pending);
     result.sync_complete = complete;
     Ok(result)
@@ -339,6 +341,7 @@ pub async fn get_remote_execution_history<R: tauri::Runtime>(
         let binding = sync.binding().map_err(|e| command_error(e.into()))?;
         let context = state.context().map_err(command_error)?;
         let result = RemoteExecutionSummaryVm {
+            runtime_id: None,
             binding_generation: *binding,
             workspace_id: workspace_id.clone(),
             tasks: vec![],
@@ -843,6 +846,7 @@ impl<'a> TaskExecutionScope<'a> {
         generation: u64,
         workspace: &'a str,
         task: &'a str,
+        expected_runtime: Option<&str>,
     ) -> anyhow::Result<(Self, crate::state::DesktopContext, MulticaClient)> {
         let _binding = sync.current_binding(generation)?;
         let context = state.context()?;
@@ -860,6 +864,7 @@ impl<'a> TaskExecutionScope<'a> {
             .lock()
             .map_err(|_| MulticaError::RuntimeOffline)?
             .runtime_id(workspace)
+            .filter(|id| expected_runtime.is_none_or(|expected| expected == *id))
             .ok_or(MulticaError::RuntimeOffline)?
             .to_owned();
         let scope = Self {
@@ -1049,6 +1054,7 @@ pub async fn get_remote_task_requirement<R: tauri::Runtime>(
     workspace_id: String,
     binding_generation: u64,
     expected_issue_id: ExpectedIssueId,
+    expected_runtime_id: Option<String>,
 ) -> CommandResult<RemoteTaskVm> {
     let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
     let (scope, context, client) = TaskExecutionScope::capture(
@@ -1058,6 +1064,7 @@ pub async fn get_remote_task_requirement<R: tauri::Runtime>(
         binding_generation,
         &workspace_id,
         &task_id,
+        expected_runtime_id.as_deref(),
     )
     .map_err(command_error)?;
     let read = async {
@@ -1268,6 +1275,7 @@ pub async fn start_remote_conversation_run(
     workspace_id: String,
     binding_generation: u64,
     expected_issue_id: ExpectedIssueId,
+    expected_runtime_id: Option<String>,
     excluded_attachment_ids: Vec<String>,
 ) -> CommandResult<RemoteConversationStartVm> {
     let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
@@ -1278,6 +1286,7 @@ pub async fn start_remote_conversation_run(
         binding_generation,
         &workspace_id,
         &remote_task_id,
+        expected_runtime_id.as_deref(),
     )
     .map_err(command_error)?;
     let desktop_app = {
@@ -1862,7 +1871,8 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
     issue_id: String,
     binding_generation: u64,
     origin: Option<String>,
-) -> CommandResult<()> {
+    expected_runtime_id: String,
+) -> CommandResult<String> {
     let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
     let client = {
         let _binding = sync
@@ -1871,9 +1881,11 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
         let config = state.context().map_err(command_error)?.config;
         let client = reader(&config).map_err(|e| command_error(e.into()))?;
         let mut guard = shared.lock().map_err(|_| lock_error())?;
+        if expected_runtime_id.is_empty() || guard.runtime_id(&workspace_id) != Some(expected_runtime_id.as_str()) {
+            return Err(command_error(MulticaError::RuntimeOffline.into()));
+        }
         if guard.auth_invalidated
             || selected_workspace(&config) != Some(&workspace_id)
-            || guard.runtime_id(&workspace_id).is_none()
             || guard
                 .launching_tasks
                 .iter()
@@ -1895,16 +1907,23 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
         client
     };
     let response = client.rerun_issue(&issue_id).await;
-    shared
-        .lock()
-        .map_err(|_| lock_error())?
-        .board_access
-        .finished(
-            binding_generation,
-            &workspace_id,
-            &issue_id,
-            matches!(response, Ok(()) | Err(MulticaError::RerunUnconfirmed)),
-        );
+    // Always settle the original reservation. Only a still-authorized original scope
+    // may receive a task ID; a late 202 is not an unknown enqueue outcome.
+    let response = {
+        let binding = sync.current_binding(binding_generation);
+        let selected = binding.is_ok() && state.context().is_ok_and(|ctx| {
+            selected_workspace(&ctx.config) == Some(workspace_id.as_str()) && get_pat(&ctx.config).is_some()
+        });
+        if let Ok(mut guard) = shared.lock() {
+            let deliver = selected && !guard.auth_invalidated
+                && !guard.board_access.is_inaccessible(binding_generation, &workspace_id)
+                && guard.runtime_id(&workspace_id) == Some(expected_runtime_id.as_str());
+            let receipt = guard.board_access.finish_rerun(binding_generation, &workspace_id, &issue_id, response);
+            if deliver { receipt } else { receipt.and(Err(MulticaError::RerunAcceptedUnlinked)) }
+        } else {
+            response.and(Err(MulticaError::RerunAcceptedUnlinked))
+        }
+    };
     if matches!(response, Err(MulticaError::TokenInvalid(_))) {
         crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
     }
@@ -1953,7 +1972,7 @@ pub fn set_active_multica_workspace(
         .lock()
         .map_err(|_| lock_error())?
         .board_access
-        .select(*_binding, &workspace_id);
+        .active_workspace_selected(*_binding, selected_workspace(&context.config), &workspace_id);
     // 只保存当前选择，不改变成员资格或连接；调用方已按选定 ID 读取看板。
     let updated_context = state.context().map_err(command_error)?;
     Ok(multica_settings(&updated_context.config))
@@ -2597,10 +2616,34 @@ mod tests {
         app.manage(WorkspaceSync::default());
         let shared = crate::multica::shared_state();
         shared.lock().unwrap().set_runtime_id("ws", "rid");
-        app.manage(shared);
+        app.manage(shared.clone());
+        // R2 can advertise the exact same queued T2/issue. That does not transfer an R1 draft.
+        let sync = app.state::<WorkspaceSync>();
+        let (send_scope, _, send_client) = TaskExecutionScope::capture(
+            &sync, &shared, &app.state(), 0, "ws", "T2", Some("rid"),
+        ).unwrap();
+        shared.lock().unwrap().set_runtime_id("ws", "replacement");
+        let (replacement, _) = tokio::join!(
+            get_remote_execution_summary(app.handle().clone(), app.state(), app.state(), "ws".into()),
+            draft_fixture_reply(&listener, "GET", "/api/daemon/runtimes/replacement/tasks/pending", r#"[{"id":"T2","status":"queued","issue_id":"i"}]"#, || {})
+        );
+        let live = replacement.unwrap();
+        assert_eq!(live.runtime_id.as_deref(), Some("replacement"));
+        assert_eq!(live.tasks[0].id, "T2");
+        let send = tokio::select! {
+            r = send_scope.claim_queued(&send_client, Some("i")) => r,
+            _ = listener.accept() => panic!("a captured R1 send must not issue a request to R2"),
+        };
+        assert!(matches!(send, Err(MulticaError::RuntimeOffline)));
+        let stale = tokio::select! {
+            r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "T2".into(), "ws".into(), 0, ExpectedIssueId(Some("i".into())), Some("rid".into())) => r,
+            _ = listener.accept() => panic!("the original draft must not read R2 pending"),
+        };
+        assert_eq!(stale.unwrap_err().code, MulticaError::RuntimeOffline.code());
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
         for (expected, row) in draft_identity_mismatches() {
             let mismatch = tokio::select! {
-                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(expected.map(str::to_owned))) => r,
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(expected.map(str::to_owned)), None) => r,
                 _ = async {
                     draft_fixture_reply(&listener, "GET", "pending", row, || {}).await;
                     listener.accept().await.unwrap()
@@ -2647,7 +2690,7 @@ mod tests {
                 listener.accept().await.unwrap()
             };
             let result = tokio::select! {
-                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(Some("i".into()))) => r,
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(Some("i".into())), Some("rid".into())) => r,
                 _ = serve => panic!("prefill must not claim"),
             };
             if allowed {
@@ -2681,7 +2724,7 @@ mod tests {
                 listener.accept().await.unwrap()
             };
             let result = tokio::select! {
-                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(None)) => r,
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(None), None) => r,
                 _ = serve => panic!("prefill attempted a third request"),
             };
             if rebind {

@@ -46,6 +46,10 @@ describe('UI locale loading contract', () => {
       expect(label, locale).not.toBe(t('errors.app.unexpected', { message: '' }));
       expect(label, locale).not.toBe(t('remote.taskManagement.rerunUnconfirmed'));
       expect(label, locale).toBe(t('errors.remote.rerun-rejected'));
+      const accepted = displayAppError(t, { code: 'remote.rerun-accepted-unlinked', params: {} });
+      const pending = t('remote.taskManagement.receiptPending');
+      expect(accepted, locale).toBe(localeCatalogs[locale as keyof typeof localeCatalogs].errors.remote['rerun-accepted-unlinked']);
+      expect(new Set([label, accepted, pending, t('remote.taskManagement.rerunUnconfirmed')]).size, locale).toBe(4);
     }
   });
 
