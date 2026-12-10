@@ -58,8 +58,10 @@ test('local timestamped WB builds use NSIS on Windows and native bundles elsewhe
       if (platform === 'win32') {
         assert.ok(bundlesIndex >= 0, 'timestamped local versions cannot be packaged as MSI');
         assert.equal(plan.tauriArgs[bundlesIndex + 1], 'nsis');
+        assert.equal(plan.tauriConfigBuildOptions?.nsisCompression, 'zlib');
       } else {
         assert.equal(bundlesIndex, -1, 'use native bundle targets outside Windows');
+        assert.equal(plan.tauriConfigBuildOptions?.nsisCompression, undefined);
       }
       assert.equal(plan.shouldCollectReleaseArtifacts, !devtools);
     }

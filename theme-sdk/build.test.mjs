@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,14 @@ import test from 'node:test';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureRoot = join(repoRoot, '.codex-tmp');
+
+function runBuild(directory) {
+  return spawnSync(process.execPath, [join(directory, 'theme-sdk', 'build.mjs')], {
+    cwd: directory,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+}
 
 async function withBuildFixture(mutate, inspect) {
   await mkdir(fixtureRoot, { recursive: true });
@@ -17,11 +25,7 @@ async function withBuildFixture(mutate, inspect) {
       cp(join(repoRoot, 'themes'), join(directory, 'themes'), { recursive: true }),
     ]);
     await mutate?.(directory);
-    const result = spawnSync(process.execPath, [join(directory, 'theme-sdk', 'build.mjs')], {
-      cwd: directory,
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
+    const result = runBuild(directory);
     let generatedCss = null;
     try {
       generatedCss = await readFile(join(directory, 'web', 'src', 'themes', 'generated', 'builtin-themes.css'), 'utf8');
@@ -518,6 +522,31 @@ test('validates wallpaper slots, descriptors, and asset kinds', async (t) => {
     assert.notEqual(result.status, 0);
     assert.match(buildOutput(result), /theme\.wallpaper-asset-invalid/u);
   });
+});
+
+test('preserves the Rust theme catalog file on identical builds and replaces it after an edit', async () => {
+  const result = await withBuildFixture(undefined, async (directory, firstBuild) => {
+    assert.equal(firstBuild.status, 0, buildOutput(firstBuild));
+    const catalogPath = join(directory, 'resources', 'themes', 'builtin-theme-catalog.json');
+    const before = await readFile(catalogPath, 'utf8');
+    const originalTime = new Date('2025-01-01T00:00:00Z');
+    await utimes(catalogPath, originalTime, originalTime);
+    const originalMtime = (await stat(catalogPath)).mtimeMs;
+
+    const unchanged = runBuild(directory);
+    assert.equal(unchanged.status, 0, buildOutput(unchanged));
+    assert.equal(await readFile(catalogPath, 'utf8'), before);
+    assert.equal((await stat(catalogPath)).mtimeMs, originalMtime);
+
+    await updateJson(join(directory, 'themes', 'gold-band', 'manifest.json'), (manifest) => {
+      manifest.name.en = 'Gold Band fixture';
+    });
+    const changed = runBuild(directory);
+    assert.equal(changed.status, 0, buildOutput(changed));
+    assert.notEqual((await stat(catalogPath)).mtimeMs, originalMtime);
+    assert.equal(JSON.parse(await readFile(catalogPath, 'utf8'))[0].name.en, 'Gold Band fixture');
+  });
+  assert.equal(result.status, 0, buildOutput(result));
 });
 
 test('does not replace last-known-good generated outputs when validation fails', async () => {

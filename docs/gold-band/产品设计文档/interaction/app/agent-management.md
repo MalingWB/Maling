@@ -85,6 +85,7 @@ Agent Cards
 - 官方条目的 `validatedVersions` 映射必须逐项完整；本地补充条目只使用自身 provenance，policy 不得重复声明。`validatedVersion` 必须为非空、精确 SemVer，缺失、无效或与本地条目版本不一致时，在校验图标和发布前终止生成
 - Catalog 对当前平台的限制使用 `{ os: windows | macos | linux, arch: x86_64 | aarch64 }`，由后端统一过滤并在创建接口再次校验。Web 不拼接 `win32-arm64` 等平台字符串；不支持时返回 `agent.unsupported-platform`。既有实例不因新限制被删除或隐藏
 - 构建与发版脚本合并官方 Registry 与受控 local supplement，校验 14 项内置 Agent 的身份、平台、版本及图标。联网刷新与离线维护从 `web/public/agent-icons/<iconKey>.svg` 读取同一份经过版本管理的彩色资源。图标缺失或内容无效时终止发布，并记录 Agent ID 和本地路径。Registry 图标地址仅作为来源元数据。
+- Catalog 的 `fetchedAt` 记录当前发布内容的来源时间。有效目录内容和来源信息一致时保留该时间与已有编译输入。Registry 的未收录条目变化可单独写入 snapshot，显式 `SOURCE_DATE_EPOCH` 继续用于可复现构建。发布事务只替换字节变化的文件，并清理本次淘汰的内置图标。
 - snapshot、Catalog 和图标先在 staging 中完整生成并校验，全部成功后通过有界 recovery journal 与逐文件原子替换发布；提交前普通失败整批回滚，正式产物必须与执行前逐字节一致。进程中断后，只有全部目标存在状态与摘要均符合新版才确认整批新版，否则整批恢复旧版，包括删除本次新建文件、恢复本次删除文件；恢复所需 journal 或备份无效时停止并保留恢复证据，不能接受新旧混合结果。离线维护使用已提交 snapshot、local supplement 与图标，不访问网络
 - Kimi Code 的主 Skills 根目录为 `.kimi-code`，兼容读取通用 `.agents`；Gold Band 在这些根目录下统一追加 `skills`
 - Pi 的官方 Skills 根目录按作用域不同：全局为 `~/.pi/agent/skills`，项目为 `<project>/.pi/skills`，两端兼容读取 `.agents/skills`；Pi 模板因此默认开启主目录拆分，全局主目录为 `.pi/agent`、项目主目录为 `.pi`

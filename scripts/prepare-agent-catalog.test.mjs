@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -498,6 +498,51 @@ async function initializeGenerationRoot(policy = officialPolicy()) {
   return root;
 }
 
+test('refreshing identical Agent entries preserves the embedded catalog until an input changes', async () => {
+  const root = await createGenerationRoot();
+  const catalogPath = join(root, 'resources', 'agent-catalog.json');
+  const snapshotPath = join(root, 'resources', 'acp-registry.snapshot.json');
+  const originalEpoch = process.env.SOURCE_DATE_EPOCH;
+  try {
+    process.env.SOURCE_DATE_EPOCH = '1735689600';
+    const before = await generateAgentCatalog({ repoRoot: root, ...generationFetchers() });
+    delete process.env.SOURCE_DATE_EPOCH;
+    const initialMtime = new Date('2025-01-01T00:00:00Z');
+    await utimes(catalogPath, initialMtime, initialMtime);
+    await utimes(snapshotPath, initialMtime, initialMtime);
+    const catalogMtime = (await stat(catalogPath)).mtimeMs;
+    const snapshotMtime = (await stat(snapshotPath)).mtimeMs;
+    const unchanged = { afterReplace: (record) => assert.fail(`Unexpected replacement: ${record.target}`) };
+    for (const options of [generationFetchers(), { offline: true }]) {
+      const catalog = await generateAgentCatalog({ repoRoot: root, ...options });
+      assert.deepEqual(catalog, before);
+      await generateAgentCatalog({ repoRoot: root, ...options, hooks: unchanged });
+      assert.equal((await stat(catalogPath)).mtimeMs, catalogMtime);
+      assert.equal((await stat(snapshotPath)).mtimeMs, snapshotMtime);
+    }
+
+    const registry = registryFixture();
+    registry.agents.push({ ...registry.agents[0], id: 'uncurated-agent' });
+    await generateAgentCatalog({ repoRoot: root, ...generationFetchers(registry) });
+    assert.equal(JSON.parse(await readFile(snapshotPath, 'utf8')).agents.at(-1).id, 'uncurated-agent');
+    assert.equal((await stat(catalogPath)).mtimeMs, catalogMtime);
+
+    const changed = await generateAgentCatalog({ repoRoot: root, ...generationFetchers(registryFixture('0.74.0')) });
+    assert.equal(changed.source.officialRegistry.registryVersion, '0.74.0');
+    assert.notEqual(changed.source.officialRegistry.fetchedAt, before.source.officialRegistry.fetchedAt);
+    assert.notEqual((await stat(catalogPath)).mtimeMs, catalogMtime);
+
+    process.env.SOURCE_DATE_EPOCH = '1704067200';
+    const reproducible = await generateAgentCatalog({ repoRoot: root, offline: true });
+    assert.equal(reproducible.source.officialRegistry.fetchedAt, '2024-01-01T00:00:00.000Z');
+    assert.equal(reproducible.source.localSupplement.fetchedAt, '2024-01-01T00:00:00.000Z');
+  } finally {
+    if (originalEpoch === undefined) delete process.env.SOURCE_DATE_EPOCH;
+    else process.env.SOURCE_DATE_EPOCH = originalEpoch;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('online and offline refresh publish the same versioned Agent artwork', async () => {
   const root = await initializeGenerationRoot();
   try {
@@ -575,7 +620,7 @@ test('ordinary catalog generation failures leave official outputs byte-for-byte 
     try {
       const before = await officialState(root);
       await assert.rejects(
-        () => generateAgentCatalog({ repoRoot: root, ...generationFetchers(), ...options }),
+        () => generateAgentCatalog({ repoRoot: root, ...generationFetchers(registryFixture('0.74.0')), ...options }),
         /offline|unavailable|failed|invalid|svg/i,
         name,
       );
@@ -587,7 +632,7 @@ test('ordinary catalog generation failures leave official outputs byte-for-byte 
 });
 
 const PUBLICATION_JOURNAL = 'resources/.agent-catalog-publish-journal.json';
-const PUBLICATION_TARGET_COUNT = BUILTIN_AGENT_IDS.length + 3;
+const PUBLICATION_TARGET_COUNT = 3; // Registry snapshot, catalog and removed icon.
 
 async function initializePublicationRoot() {
   const root = await initializeGenerationRoot();
@@ -617,7 +662,7 @@ async function publicationEvidence(root) {
 
 test('partial publication failures and crashes recover the entire previous set', async (t) => {
   for (const crash of [false, true]) {
-    const positions = crash ? [1, 2, 3, PUBLICATION_TARGET_COUNT - 1] : [1, 2, 3, PUBLICATION_TARGET_COUNT];
+    const positions = crash ? [1, PUBLICATION_TARGET_COUNT - 1] : [1, 2, PUBLICATION_TARGET_COUNT];
     for (const position of positions) {
       await t.test(`${crash ? 'crash' : 'error'} after replacement ${position}`, async () => {
         const root = await initializePublicationRoot();
@@ -721,7 +766,7 @@ test('invalid recovery sources preserve the journal, backups and official files'
           ...generationFetchers(registryFixture('0.74.0')),
           hooks: {
             afterReplace: () => {
-              if (++replacements === 3) throw new SimulatedPublicationCrash();
+              if (++replacements === PUBLICATION_TARGET_COUNT - 1) throw new SimulatedPublicationCrash();
             },
           },
         }), SimulatedPublicationCrash);

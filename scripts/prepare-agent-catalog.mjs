@@ -5,6 +5,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import npa from 'npm-package-arg';
 import semver from 'semver';
 
@@ -465,10 +466,22 @@ export async function generateAgentCatalog(options = {}) {
     );
   await hooks.afterRegistryFetch?.();
   const raw = `${JSON.stringify(registry, null, 2)}\n`;
-  const fetchedAt = process.env.SOURCE_DATE_EPOCH
-    ? new Date(Number(process.env.SOURCE_DATE_EPOCH) * 1000).toISOString()
+  const sourceDateEpoch = process.env.SOURCE_DATE_EPOCH;
+  const fetchedAt = sourceDateEpoch
+    ? new Date(Number(sourceDateEpoch) * 1000).toISOString()
     : new Date().toISOString();
-  const catalog = buildAgentCatalog(registry, fetchedAt, policy, localSupplement, localDigest);
+  const previousCatalog = await readPublishedCatalog(paths.catalog);
+  const previousFetchedAt = previousCatalog?.source?.officialRegistry?.fetchedAt;
+  const snapshotFetchedAt = !sourceDateEpoch
+    && typeof previousFetchedAt === 'string'
+    && Number.isFinite(Date.parse(previousFetchedAt))
+    ? previousFetchedAt
+    : fetchedAt;
+  const catalog = buildAgentCatalog(registry, snapshotFetchedAt, policy, localSupplement, localDigest);
+  if (snapshotFetchedAt !== fetchedAt && !isDeepStrictEqual(catalog, previousCatalog)) {
+    catalog.source.officialRegistry.fetchedAt = fetchedAt;
+    catalog.source.localSupplement.fetchedAt = fetchedAt;
+  }
 
   if (!offline) {
     for (const agent of catalog.agents) {
@@ -556,6 +569,21 @@ async function fileDigest(path) {
   return sha256(await readFile(path));
 }
 
+async function readPublishedCatalog(path) {
+  let content;
+  try {
+    content = await readFile(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const catalog = JSON.parse(content);
+  if (!Array.isArray(catalog?.agents)) {
+    throw new Error('Existing Agent catalog does not contain an agents array.');
+  }
+  return catalog;
+}
+
 async function validateStagedCatalog(staging, catalog) {
   if (catalog.schemaVersion !== 2) throw new Error('Agent catalog schema version must be 2.');
   if (catalog.agents.length !== BUILTIN_AGENT_IDS.length) {
@@ -603,16 +631,10 @@ async function publishStagedCatalog(root, staged, hooks) {
     }
   }
   await mkdir(paths.icons, { recursive: true });
-  const previousManagedIcons = new Set();
-  if (await fileExists(paths.catalog)) {
-    const previousCatalog = JSON.parse(await readFile(paths.catalog, 'utf8'));
-    if (!Array.isArray(previousCatalog.agents)) {
-      throw new Error('Existing Agent catalog does not contain an agents array.');
-    }
-    for (const agent of previousCatalog.agents) {
-      previousManagedIcons.add(`web/public/agent-icons/${agent.iconKey}.svg`);
-    }
-  }
+  const previousCatalog = await readPublishedCatalog(paths.catalog);
+  const previousManagedIcons = new Set(
+    previousCatalog?.agents.map((agent) => `web/public/agent-icons/${agent.iconKey}.svg`),
+  );
   const existingIcons = (await readdir(paths.icons, { withFileTypes: true }))
     .filter((entry) => entry.isFile() && entry.name.endsWith('.svg'))
     .map((entry) => `web/public/agent-icons/${entry.name}`);
@@ -627,8 +649,11 @@ async function publishStagedCatalog(root, staged, hooks) {
     for (const relativePath of [...generated.keys(), ...staleIcons]) {
       const target = resolve(root, relativePath);
       await mkdir(dirname(target), { recursive: true });
-      const originalExists = await fileExists(target);
       const newExists = generated.has(relativePath);
+      const newDigest = newExists ? staged.digests.get(relativePath) : null;
+      const original = await readPublicationState(root, relativePath);
+      if (original.exists === newExists && original.digest === newDigest) continue;
+      const originalExists = original.exists;
       const backup = originalExists ? `${target}.catalog-backup-${token}` : null;
       const temp = `${target}.catalog-temp-${token}`;
       const record = {
@@ -639,7 +664,7 @@ async function publishStagedCatalog(root, staged, hooks) {
         originalExists,
         newExists,
         originalDigest: null,
-        newDigest: newExists ? staged.digests.get(relativePath) : null,
+        newDigest,
       };
       records.push(record);
       if (backup) {
@@ -648,6 +673,7 @@ async function publishStagedCatalog(root, staged, hooks) {
       }
       if (newExists) await copyFile(staged.targets.get(relativePath), temp);
     }
+    if (records.length === 0) return;
     await writePublicationJournal(paths.journal, journal);
     journalReady = true;
     for (const record of records) {
@@ -712,7 +738,7 @@ export async function recoverAgentCatalogPublication(root) {
   if (!await fileExists(paths.journal)) return false;
   const journal = JSON.parse(await readFile(paths.journal, 'utf8'));
   validatePublicationJournal(root, journal);
-  const states = await Promise.all(journal.records.map((record) => readPublicationState(root, record)));
+  const states = await Promise.all(journal.records.map((record) => readPublicationState(root, record.target)));
   const completeNewSet = states.every((state, index) => matchesPublicationState(state, journal.records[index], 'new'));
   if (journal.phase !== 'publishing' || !completeNewSet) {
     // Validate every required rollback source before changing any official file.
@@ -781,9 +807,9 @@ function validatePublicationJournal(root, journal) {
   }
 }
 
-async function readPublicationState(root, record) {
+async function readPublicationState(root, target) {
   try {
-    return { exists: true, digest: await fileDigest(resolve(root, record.target)) };
+    return { exists: true, digest: await fileDigest(resolve(root, target)) };
   } catch (error) {
     if (error.code === 'ENOENT') return { exists: false, digest: null };
     throw error;
@@ -796,7 +822,7 @@ function matchesPublicationState(state, record, version) {
 
 async function verifyPublicationState(root, records, version) {
   for (const record of records) {
-    if (!matchesPublicationState(await readPublicationState(root, record), record, version)) {
+    if (!matchesPublicationState(await readPublicationState(root, record.target), record, version)) {
       throw new Error(`Agent catalog ${version} set digest mismatch: ${record.target}`);
     }
   }

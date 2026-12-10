@@ -99,6 +99,9 @@ export function tauriConfigOverlay(config, version, buildOptions = {}) {
   if (config.bundleTargets) {
     bundle.targets = config.bundleTargets;
   }
+  if (buildOptions.nsisCompression !== undefined) {
+    bundle.windows = { nsis: { compression: buildOptions.nsisCompression } };
+  }
   if (buildOptions.createUpdaterArtifacts !== undefined) {
     bundle.createUpdaterArtifacts = buildOptions.createUpdaterArtifacts;
   }
