@@ -4,6 +4,7 @@
 
 - 本地与 PR 共用 `npm run test:scripts`。该入口单并发执行递归发现的脚本测试和主题 SDK，`npm run --silent test:scripts -- --list` 可输出同一份文件清单。独立的 Claude capture 依赖通过 `npm ci --prefix scripts/diagnostics/claude-capture` 安装。
 - PR 的 Linux Rust 与 Web 检查并行。`verify` 等待两者都成功。macOS 保留独立的 PR 和手动检查，线上合并限制在验证 PR 上单独验收。
+- Vitest 先以 `web/tests/logic/datetime.test.ts` 试点纯逻辑项目。其余测试保留现有翻译初始化；全量、覆盖率和官网测试沿用原有 npm 入口。
 - 当前提交的干净检出作为基线。热回归、Rust 编译和 PR 门禁分别计时，30% 为热回归候选目标。[实施方案与验收口径](全量回归提速实施方案.md)
 
 ## 2026-12-10 WB 增量构建
