@@ -142,6 +142,8 @@ UI 不应根据日志直接推断 workflow 终局，终局状态以 canonical st
 
 ## 6. Tauri 2.x MVP 实现说明
 
+开发者和 PR 使用 `npm run test:scripts` 运行脚本与主题 SDK 回归。首次安装根包依赖后，另执行 `npm ci --prefix scripts/diagnostics/claude-capture`。测试自动发现新增脚本，文件清单可通过 `npm run --silent test:scripts -- --list` 查看。[全量回归提速实施方案](../../../开发计划/全量回归提速实施方案.md)
+
 桌面端 MVP 使用 Tauri 2.x + Vite + React + TypeScript 实现：
 - Tauri 后端位于 `src-tauri/`，通过 path dependency 复用 Rust core 的 `App`、runtime、storage 与 config。
 - 前端位于 `web/`，只负责桌面应用壳、页面栈、图形展示与直接操作。

@@ -62,26 +62,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Install script test dependencies
+        run: npm ci --prefix scripts/diagnostics/claude-capture
+
       - name: Check read-only Demo types
         run: npm run demo:typecheck
 
-      - name: Test macOS installer contract
-        run: npm run test:macos-installer
-
-      - name: Test release checksums
-        run: npm run test:release-checksums
-
-      - name: Test release channels and packaging contracts
-        run: node --test scripts/channel-config.test.mjs scripts/build-channel-options.test.mjs scripts/prepare-release-build.test.mjs scripts/release-please-config.test.mjs scripts/generate-release-assets.test.mjs
-
-      - name: Test README and guide i18n links
-        run: npm run test:readme-i18n
-
-      - name: Test collaboration skills and templates
-        run: npm run test:collaboration-skills
-
-      - name: Test onboarding compatibility matrix
-        run: npm run test:onboarding-compatibility
+      - name: Test scripts and theme SDK
+        run: npm run test:scripts
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

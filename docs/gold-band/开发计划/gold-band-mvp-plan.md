@@ -1,5 +1,10 @@
 # Gold Band Rust MVP 实现方案
 
+## 2026-12-11 全量回归提速
+
+- 本地与 PR 共用 `npm run test:scripts`。该入口单并发执行递归发现的脚本测试和主题 SDK，`npm run --silent test:scripts -- --list` 可输出同一份文件清单。独立的 Claude capture 依赖通过 `npm ci --prefix scripts/diagnostics/claude-capture` 安装。
+- 当前提交的干净检出作为基线。热回归、Rust 编译和 PR 门禁分别计时，30% 为热回归候选目标。[实施方案与验收口径](全量回归提速实施方案.md)
+
 ## 2026-12-10 WB 增量构建
 
 - 目标为同机同工作区的日常热构建在 10 分钟内生成带签名的 NSIS 安装包和当前版本 `latest.json`。冷构建及构建工具、Rust 依赖变化单独记录。用户观察的单次构建总耗时为 20–30 分钟。
