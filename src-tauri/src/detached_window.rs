@@ -16,6 +16,7 @@ use crate::commands::{CommandErrorVm, CommandResult};
 use crate::desktop_lifecycle::DesktopLifecycleCoordinator;
 
 mod file_mutations;
+pub(crate) mod terminal;
 
 const MAIN: &str = "main";
 const RETURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

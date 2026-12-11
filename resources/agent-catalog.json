@@ -48,7 +48,7 @@
     {
       "id": "codebuddy-code",
       "label": "CodeBuddy Code",
-      "version": "2.187.0",
+      "version": "2.188.0",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",
@@ -62,7 +62,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@tencent-ai/codebuddy-code@2.187.0",
+        "@tencent-ai/codebuddy-code@2.188.0",
         "--acp"
       ],
       "localLaunch": {
@@ -384,7 +384,7 @@
     {
       "id": "qwen-code",
       "label": "Qwen Code",
-      "version": "0.28.7",
+      "version": "0.29.1",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",
@@ -398,7 +398,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@qwen-code/qwen-code@0.28.7",
+        "@qwen-code/qwen-code@0.29.1",
         "--acp",
         "--experimental-skills"
       ],
@@ -421,7 +421,7 @@
     {
       "id": "opencode",
       "label": "OpenCode",
-      "version": "2.4.2",
+      "version": "2.4.3",
       "provenance": {
         "sourceKind": "official-registry",
         "integrationOrigin": "official",

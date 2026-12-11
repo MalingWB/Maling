@@ -79,6 +79,7 @@ fn replayed_provider_history_does_not_pollute_the_visible_timeline() {
         "messageId": "answer-1"
     }));
     append_timeline_patch(&path, original_answer.id.clone(), 5, &original_answer).unwrap();
+    let journal_before_replay = std::fs::read_to_string(&path).unwrap();
     let mut replayed_answer = original_answer.clone();
     replayed_answer.seq = 100;
     replayed_answer.timestamp = "100Z".to_string();
@@ -96,9 +97,11 @@ fn replayed_provider_history_does_not_pollute_the_visible_timeline() {
     assert_eq!(items[2].seq, 5);
     assert_eq!(items[2].timestamp, "5Z");
     assert_eq!(latest_timeline_source_seq(&path), 5);
-    // Timeline patches are compacted into their canonical item at write time;
-    // replayed provider history must not leave duplicate patch rows behind.
-    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        journal_before_replay,
+        "replaying the same answer must not append a journal entry"
+    );
 }
 
 #[test]

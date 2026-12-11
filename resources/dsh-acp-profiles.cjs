@@ -100,16 +100,18 @@ function report(code, params) {
 function configureModels(ctx, boot, home) {
   const unsubscribe = ctx.on('internal/status', fiber => {
     const entry = fiber.entry;
-    if (fiber.state !== activeFiberState || entry?.fiber !== fiber ||
+    if (fiber.state !== activeFiberState || entry?.fiber?.ctx.fiber !== fiber ||
         entry.options.id !== modelRowId || entry.options.name !== modelPlugin) return;
     unsubscribe();
-    const active = fiber.config.providers.get();
+    // Cordis 4.1 separates the resolved plugin config from its raw loader input.
+    const active = (fiber.effectiveConfig ?? fiber.config).providers.get();
     const providers = mergeProviders(active, readSources(boot, home, report), definitions => {
       const candidate = { providers: definitions };
-      fiber.ctx.waterfall(fiber, 'internal/config', candidate, () => candidate);
+      if (typeof fiber.resolveConfig === 'function') fiber.resolveConfig(candidate);
+      else fiber.ctx.waterfall(fiber, 'internal/config', candidate, () => candidate);
     }, report, new Set(fiber.ctx.llm.listProviders().map(route => route.id)));
     if (providers !== active) {
-      entry.update({ config: { ...fiber.config, providers } })
+      entry.update({ config: { ...entry.options.config, providers } })
         .catch(() => report('dsh.provider-update-failed', {}));
     }
   }, { global: true });
@@ -168,4 +170,4 @@ async function launch(installAnchor) {
   }
 }
 
-module.exports = { mergeProviders, readSources, launch };
+module.exports = { mergeProviders, readSources, configureModels, launch };

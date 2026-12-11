@@ -108,7 +108,8 @@ fn native_session_selects_each_profiles_provider_with_the_same_model_id() {
         let route = json!({
             "displayName": provider, "api": "openai-completions",
             "baseURL": format!("http://{endpoint}/{provider}/v1"), "apiKeyEnv": "MALING_TEST_MODEL_KEY",
-            "models": [{"id": "same-model", "name": "Same model", "contextWindow": 32768}]
+            // A model switch must leave room for DSH's compaction headroom.
+            "models": [{"id": "same-model", "name": "Same model", "contextWindow": 131072}]
         });
         let mut definitions = json!({ (provider): route });
         if profile != "acp" {

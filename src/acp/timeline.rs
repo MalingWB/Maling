@@ -1568,10 +1568,27 @@ fn timeline_prefix_sample(path: &Utf8Path, covered_offset: u64) -> Result<(u64, 
     }
     const SAMPLE_BYTES: u64 = 4096;
     let mut file = File::open(path.as_std_path())?;
-    let start = covered_offset.saturating_sub(SAMPLE_BYTES);
+    let file_len = file.metadata()?.len();
+    // The index is a hint reconciled on every open via its fingerprint. Under
+    // concurrent atomic rewrites the live JSONL can transiently be shorter than
+    // the covered offset recorded by a still-fresh index; a full-buffer read
+    // would then fail with "failed to fill whole buffer". Sampling the bytes
+    // that actually exist keeps the fingerprint a pure function of the on-disk
+    // prefix (a short read only changes the fingerprint, which the caller
+    // reconciles by rebuilding the index) instead of crashing.
+    let end = covered_offset.min(file_len);
+    let start = end.saturating_sub(SAMPLE_BYTES);
     file.seek(SeekFrom::Start(start))?;
-    let mut sample = vec![0u8; (covered_offset - start) as usize];
-    file.read_exact(&mut sample)?;
+    let mut sample = vec![0u8; (end - start) as usize];
+    let mut read = 0;
+    while read < sample.len() {
+        let n = file.read(&mut sample[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    sample.truncate(read);
     let mut hasher = DefaultHasher::new();
     covered_offset.hash(&mut hasher);
     sample.hash(&mut hasher);

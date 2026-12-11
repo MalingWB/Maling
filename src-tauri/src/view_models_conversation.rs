@@ -689,6 +689,11 @@ pub struct ConversationRunVm {
     pub sealed: bool,
     pub rerun_successor_run_id: Option<String>,
     pub rerun_origin: Option<gold_band::runtime::RunRerunOrigin>,
+    /// Non-secret connections bound to this conversation run (`RunState.connection_specs`).
+    /// Drives the conversation's "connection reference" card; the agent's hidden
+    /// context and connection MCP tool scope read the same specs. Never carries a
+    /// key path or credential.
+    pub connections: Vec<gold_band::app::ConnectionSpec>,
 }
 
 fn rerun_successor_run_id(run: &RunState) -> Option<String> {
@@ -1008,6 +1013,12 @@ pub struct ConversationCreateInputVm {
     pub workspace_files: Vec<PromptWorkspaceFileRef>,
     #[serde(default)]
     pub quotes: Vec<gold_band::provider::UserPromptQuote>,
+    /// Pre-attached connection from the home composer (阶段4). Bound onto the
+    /// run BEFORE its first turn launches, so the agent's first session has the
+    /// connection in its hidden context from turn 1 (a post-create bind races
+    /// the background launch and loses — observed in the field).
+    #[serde(default)]
+    pub connection_id: Option<String>,
     /// 工作流铸造（入口 A）：源会话 task id。后端组装 origin/角色/隐藏材料，
     /// 前端不搬运会话内容。
     #[serde(default)]
@@ -4753,6 +4764,7 @@ pub fn conversation_run_vm(
             .rerun
             .as_ref()
             .and_then(|metadata| metadata.origin.clone()),
+        connections: run.connection_specs.clone(),
         origin: task_state
             .origin
             .map(|origin| origin.as_str().to_string())
@@ -5133,6 +5145,12 @@ fn conversation_create_command(
     command.workspace_files = input.workspace_files.clone();
     command.quotes = input.quotes.clone();
     command.first_prompt_hidden_sections = input.first_prompt_hidden_sections.clone();
+    command.connection_ids = input
+        .connection_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .into_iter()
+        .collect();
     command.forge_source_task_id = input.forge_source_task_id.clone();
     command.forge_source_session = input.forge_source_session.clone();
     command.forge_source_items = input.forge_source_items.clone();
@@ -5213,6 +5231,7 @@ pub fn create_conversation_run_vm(
                     .rerun
                     .as_ref()
                     .and_then(|metadata| metadata.origin.clone()),
+                connections: run.connection_specs.clone(),
             }
         });
     let task = conversation_task_row_vm(app, &input.project_id, &task_id, false, None)?;
@@ -5310,6 +5329,7 @@ pub fn rerun_conversation_task_vm(
                 .rerun
                 .as_ref()
                 .and_then(|metadata| metadata.origin.clone()),
+            connections: run.connection_specs.clone(),
         })
     })
 }
@@ -7597,6 +7617,7 @@ mod tests {
     fn conversation_create_origin_covers_every_forge_entry() {
         let app = App::new(temp_repo_root());
         let mut input = ConversationCreateInputVm {
+            connection_id: Some("conn-1".to_string()),
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7625,6 +7646,7 @@ mod tests {
         input.forge_source_session = Some(serde_json::from_value(serde_json::json!({"runId":"r","roundId":"round","nodeId":"n","attemptId":"a","branchId":"root","after":{"eventId":"m","eventSeq":3}})).unwrap());
         assert_eq!(conversation_create_origin_label(&input), "forge");
         let command = conversation_create_command(&input).unwrap();
+        assert_eq!(command.connection_ids, ["conn-1"]);
         assert_eq!(command.forge_source_task_id.as_deref(), Some("task-source"));
         assert_eq!(command.forge_source_session, input.forge_source_session);
         input.forge_source_task_id = None;
@@ -7644,6 +7666,7 @@ mod tests {
     fn scheduled_auto_snapshot_preserves_agent_and_strategy_identity() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7791,6 +7814,7 @@ mod tests {
             }
         }));
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7842,6 +7866,7 @@ mod tests {
     fn worktree_validation_preserves_the_non_git_preflight_error_code() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7874,6 +7899,7 @@ mod tests {
     fn a_role_is_accepted_only_for_direct_conversations() {
         let app = App::new(temp_repo_root());
         let input_for = |run_mode: ConversationRunMode| ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7918,6 +7944,7 @@ mod tests {
     fn scheduled_task_materialization_creates_task_without_starting_run() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7957,6 +7984,7 @@ mod tests {
     fn task_metadata_update_returns_the_authoritative_task_projection() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -8017,6 +8045,7 @@ mod tests {
         let attachment = app.paths.repo_root.join("context.txt");
         fs::write(attachment.as_std_path(), "attachment content").unwrap();
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -8100,6 +8129,7 @@ mod tests {
             workspace_files: Vec::new(),
             quotes: Vec::new(),
             role: None,
+            connection_id: None,
         };
 
         let (task_id, _, _) = create_conversation_task_vm(&app, &input).unwrap();
@@ -8130,6 +8160,7 @@ mod tests {
     fn conversation_task_creation_rolls_back_when_attachment_copy_fails() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -8925,6 +8956,7 @@ mod tests {
         enqueue_prompt(
             &attempt_dir,
             gold_band::provider::ConversationPromptInput {
+                context_connections: Vec::new(),
                 display_text: "persist after stop".to_string(),
                 quotes: Vec::new(),
                 role: None,

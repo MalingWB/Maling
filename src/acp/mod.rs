@@ -11,6 +11,7 @@ pub mod events;
 pub mod history;
 pub mod images;
 pub mod interaction;
+mod npm;
 pub mod permission;
 mod pipeline_diagnostics;
 pub mod prompt_queue;

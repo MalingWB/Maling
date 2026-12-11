@@ -41,6 +41,7 @@ pub struct AgentCatalogLocalSupplementSource {
 pub struct AgentCatalogEntry {
     pub id: String,
     pub label: String,
+    /// Published Registry version or pinned package version, kept as supplied.
     pub version: String,
     pub provenance: AgentCatalogProvenance,
     pub description: String,
@@ -144,9 +145,10 @@ fn parse_agent_catalog(json: &str) -> Result<AgentCatalog> {
 }
 
 fn validate_entry(entry: &AgentCatalogEntry) -> Result<()> {
-    ensure!(!entry.version.is_empty(), "Agent catalog version is empty");
     ensure!(
-        semver::Version::parse(&entry.version).is_ok(),
+        semver::Version::parse(&entry.version).is_ok()
+            || (entry.provenance.source_kind == AgentCatalogSourceKind::OfficialRegistry
+                && is_registry_version(&entry.version)),
         "Agent `{}` has an invalid version",
         entry.id
     );
@@ -196,6 +198,18 @@ fn validate_entry(entry: &AgentCatalogEntry) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn is_registry_version(version: &str) -> bool {
+    let Some((major, rest)) = version.split_once('.') else {
+        return false;
+    };
+    let Some((minor, patch)) = rest.split_once('.') else {
+        return false;
+    };
+    [major, minor, patch]
+        .into_iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -296,6 +310,31 @@ mod tests {
                 && !entry.provenance.validated_version.is_empty()
                 && (entry.excluded_platforms.is_empty() || entry.id == "qoder")
         }));
+    }
+
+    #[test]
+    fn official_registry_version_preserves_zero_padded_components() {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../resources/agent-catalog.json")).unwrap();
+        let agents = fixture["agents"].as_array_mut().unwrap();
+        agents.retain(|entry| entry["id"] == "cursor");
+        agents[0]["version"] = "2026.12.02".into();
+        agents[0]["provenance"]["validatedVersion"] = "2026.10.22".into();
+
+        let catalog = parse_agent_catalog(&fixture.to_string()).unwrap();
+        assert_eq!(catalog.agents[0].version, "2026.12.02");
+        assert_eq!(catalog.agents[0].provenance.validated_version, "2026.10.22");
+
+        for version in ["", "latest", "2026.12", "2026.12.02.1", " 2026.12.02 "] {
+            fixture["agents"][0]["version"] = version.into();
+            let error = parse_agent_catalog(&fixture.to_string()).unwrap_err();
+            assert!(error.to_string().contains("invalid version"), "{version}");
+        }
+        fixture["agents"][0]["version"] = "2026.12.02".into();
+
+        fixture["agents"][0]["provenance"]["validatedVersion"] = "2026.12.02".into();
+        let error = parse_agent_catalog(&fixture.to_string()).unwrap_err();
+        assert!(error.to_string().contains("invalid validated version"));
     }
 
     #[test]
