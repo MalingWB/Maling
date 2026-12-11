@@ -1621,7 +1621,10 @@ mod tests {
         app.manage(DesktopState::new(context));
         let sync = app.state::<super::WorkspaceSync>();
         let locator = || crate::view_models_conversation::ConversationRunLocatorVm {
-            project_id: "p".into(), task_id: "t".into(), task_uuid: None, run_id: "r".into(),
+            project_id: "p".into(),
+            task_id: "t".into(),
+            task_uuid: None,
+            run_id: "r".into(),
         };
         let delete = |generation| {
             let handle = app.handle().clone();
@@ -1642,20 +1645,48 @@ mod tests {
             rx
         };
         // The user clicked run r; another transaction finishes run r2 under the same binding/key.
-        let waiting = store.with_state(|s| {
-            let waiting = delete(0);
-            assert!(matches!(waiting.recv_timeout(std::time::Duration::from_millis(70)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
-            s.remote_completed_tasks[0].local_run_id = "r2".into();
-            (true, waiting)
-        }).unwrap();
-        waiting.recv_timeout(std::time::Duration::from_secs(2)).unwrap().unwrap();
-        assert_eq!(store.load_state().unwrap().remote_completed_tasks.first().map(|r| r.local_run_id.as_str()), Some("r2"), "stale click cannot delete a replacement run");
-        store.with_state(|s| { s.remote_completed_tasks[0].local_run_id = "r".into(); (true, ()) }).unwrap();
+        let waiting = store
+            .with_state(|s| {
+                let waiting = delete(0);
+                assert!(matches!(
+                    waiting.recv_timeout(std::time::Duration::from_millis(70)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ));
+                s.remote_completed_tasks[0].local_run_id = "r2".into();
+                (true, waiting)
+            })
+            .unwrap();
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .load_state()
+                .unwrap()
+                .remote_completed_tasks
+                .first()
+                .map(|r| r.local_run_id.as_str()),
+            Some("r2"),
+            "stale click cannot delete a replacement run"
+        );
+        store
+            .with_state(|s| {
+                s.remote_completed_tasks[0].local_run_id = "r".into();
+                (true, ())
+            })
+            .unwrap();
         let mut binding_writer = sync.binding().unwrap();
         let completed = delete(0).recv_timeout(std::time::Duration::from_secs(2));
         *binding_writer += 1;
         drop(binding_writer);
-        assert_eq!(completed.expect("delete must not wait for a binding writer").unwrap_err().code, "remote.history-busy");
+        assert_eq!(
+            completed
+                .expect("delete must not wait for a binding writer")
+                .unwrap_err()
+                .code,
+            "remote.history-busy"
+        );
         assert!(
             delete(0)
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -1796,7 +1827,15 @@ mod tests {
         use crate::state::{DesktopContext, DesktopState};
         use tauri::Manager;
         const BOARD: &str = r#"{"issues":[{"issue_id":"i","title":"done","assignee_type":"agent","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":1,"next_cursor":null}"#;
-        for change in ["permission-restored", "runtime-restored", "workspace-restored", "auth-restored", "runtime", "revoke", "binding"] {
+        for change in [
+            "permission-restored",
+            "runtime-restored",
+            "workspace-restored",
+            "auth-restored",
+            "runtime",
+            "revoke",
+            "binding",
+        ] {
             let app = tauri::test::mock_app();
             app.manage(super::WorkspaceSync::default());
             let shared = crate::multica::shared_state();
@@ -1804,33 +1843,79 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let (listener, _) = loopback_client().await;
             let mut config = gold_band::config::RuntimeConfig::default();
-            config.desktop_multica_base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+            config.desktop_multica_base_url =
+                Some(format!("http://{}", listener.local_addr().unwrap()));
             config.desktop_multica_pat = Some("test".into());
             config.desktop_multica_workspaces = vec![super::RemoteWorkspaceRef {
-                id: "ws".into(), name: "ws".into(), slug: "ws".into(), provider: "test".into(),
+                id: "ws".into(),
+                name: "ws".into(),
+                slug: "ws".into(),
+                provider: "test".into(),
             }];
             app.manage(DesktopState::new(DesktopContext {
                 repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
-                config, recent_workspaces: vec![], needs_workspace: false, connection_mcp_endpoint: None,
+                config,
+                recent_workspaces: vec![],
+                needs_workspace: false,
+                connection_mcp_endpoint: None,
             }));
             shared.lock().unwrap().set_runtime_id("ws", "R1");
-            let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
-            let read_board = || crate::multica::commands::get_remote_issue_board(view.as_ref().clone(), app.state(), app.state(), None, None);
-            let (board, _) = tokio::join!(read_board(), capture_request(&listener, "200 OK", BOARD, || {}));
+            let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            let read_board = || {
+                crate::multica::commands::get_remote_issue_board(
+                    view.as_ref().clone(),
+                    app.state(),
+                    app.state(),
+                    None,
+                    None,
+                )
+            };
+            let (board, _) = tokio::join!(
+                read_board(),
+                capture_request(&listener, "200 OK", BOARD, || {})
+            );
             let generation = board.unwrap().binding_generation;
             let (live, _) = tokio::join!(
-                crate::multica::commands::get_remote_execution_summary(app.handle().clone(), app.state(), app.state(), "ws".into()),
-                capture_request(&listener, "200 OK", r#"[{"id":"T1","issue_id":"i","status":"queued"}]"#, || {})
+                crate::multica::commands::get_remote_execution_summary(
+                    app.handle().clone(),
+                    app.state(),
+                    app.state(),
+                    "ws".into()
+                ),
+                capture_request(
+                    &listener,
+                    "200 OK",
+                    r#"[{"id":"T1","issue_id":"i","status":"queued"}]"#,
+                    || {}
+                )
             );
             assert!(live.unwrap().sync_complete);
-            let rerun = || crate::multica::commands::rerun_remote_issue(app.state(), app.handle().clone(), app.state(), "ws".into(), "i".into(), generation, None, "R1".into());
+            let rerun = || {
+                crate::multica::commands::rerun_remote_issue(
+                    app.state(),
+                    app.handle().clone(),
+                    app.state(),
+                    "ws".into(),
+                    "i".into(),
+                    generation,
+                    None,
+                    "R1".into(),
+                )
+            };
             let server = async {
                 let (post, _, stream) = read_request(&listener).await;
                 assert!(post.starts_with("POST /api/daemon/issues/i/rerun "));
                 match change {
                     "permission-restored" => {
-                        for (status, body, denied) in [("403 Forbidden", "{}", true), ("200 OK", BOARD, false)] {
-                            let (snapshot, (request, _)) = tokio::join!(read_board(), capture_request(&listener, status, body, || {}));
+                        for (status, body, denied) in
+                            [("403 Forbidden", "{}", true), ("200 OK", BOARD, false)]
+                        {
+                            let (snapshot, (request, _)) = tokio::join!(
+                                read_board(),
+                                capture_request(&listener, status, body, || {})
+                            );
                             assert!(request.starts_with("GET /api/daemon/workspaces/ws/board?"));
                             let snapshot = snapshot.unwrap();
                             assert_eq!(snapshot.inaccessible_workspace_id.is_some(), denied);
@@ -1839,8 +1924,16 @@ mod tests {
                     }
                     "workspace-restored" => {
                         let mut state = shared.lock().unwrap();
-                        state.board_access.active_workspace_selected(generation, Some("ws"), "other");
-                        state.board_access.active_workspace_selected(generation, Some("other"), "ws");
+                        state.board_access.active_workspace_selected(
+                            generation,
+                            Some("ws"),
+                            "other",
+                        );
+                        state.board_access.active_workspace_selected(
+                            generation,
+                            Some("other"),
+                            "ws",
+                        );
                     }
                     "auth-restored" => {
                         super::observe_token_invalid(app.handle(), generation);
@@ -1852,7 +1945,11 @@ mod tests {
                         state.set_runtime_id("ws", "R1");
                     }
                     "runtime" => shared.lock().unwrap().set_runtime_id("ws", "R2"),
-                    "revoke" => shared.lock().unwrap().board_access.revoke_workspace(generation, "ws"),
+                    "revoke" => shared
+                        .lock()
+                        .unwrap()
+                        .board_access
+                        .revoke_workspace(generation, "ws"),
                     _ => *app.state::<super::WorkspaceSync>().binding().unwrap() += 1,
                 }
                 tokio::select! {
@@ -1863,11 +1960,20 @@ mod tests {
             };
             let (receipt, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 tokio::join!(rerun(), server)
-            }).await.expect("the admitted issue must send a single POST");
-            assert_eq!(receipt.unwrap_err().code, "remote.rerun-accepted-unlinked", "{change}");
+            })
+            .await
+            .expect("the admitted issue must send a single POST");
+            assert_eq!(
+                receipt.unwrap_err().code,
+                "remote.rerun-accepted-unlinked",
+                "{change}"
+            );
             let state = shared.lock().unwrap();
             assert!(state.board_access.blocks_claim(generation, "ws", "i", "T1"));
-            assert!(!state.board_access.blocks_claim(generation, "ws", "i", "T2"), "the original reservation must settle");
+            assert!(
+                !state.board_access.blocks_claim(generation, "ws", "i", "T2"),
+                "the original reservation must settle"
+            );
         }
     }
 
@@ -1880,8 +1986,16 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let output = gold_band::process::background_command(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, "1").env("GOLD_BAND_HOME", home.path()).output().unwrap();
-            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                .env(CHILD, "1")
+                .env("GOLD_BAND_HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         use crate::state::{DesktopContext, DesktopState};
@@ -1911,7 +2025,9 @@ mod tests {
             needs_workspace: false,
             connection_mcp_endpoint: None,
         }));
-        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
         let read = |id: Option<&str>| {
             crate::multica::commands::get_remote_issue_board(
                 view.as_ref().clone(),
@@ -1925,7 +2041,9 @@ mod tests {
         let remote_only = || async {
             let response = r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"done","status":"custom_done","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":1,"next_cursor":null}"#;
             let (request, _) = capture_request(&listener, "200 OK", response, || {}).await;
-            assert!(request.starts_with("GET /api/daemon/workspaces/ws-a/board?scope=mine&limit=200 "));
+            assert!(
+                request.starts_with("GET /api/daemon/workspaces/ws-a/board?scope=mine&limit=200 ")
+            );
         };
         let (board, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             tokio::join!(read(None), remote_only())
@@ -1935,11 +2053,25 @@ mod tests {
         let board = board.unwrap();
         assert_eq!(board.workspaces.len(), 2);
         assert_eq!(board.boards_by_workspace["ws-a"].issues[0].issue_id, "i1");
-        let history = || crate::multica::commands::get_remote_execution_history(
-            app.handle().clone(), app.state(), app.state(), "ws-a".into(),
+        let history = || {
+            crate::multica::commands::get_remote_execution_history(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                "ws-a".into(),
+            )
+        };
+        assert!(
+            history().await.unwrap().sync_complete,
+            "history needs no runtime"
         );
-        assert!(history().await.unwrap().sync_complete, "history needs no runtime");
-        let state_file = app.state::<DesktopState>().context().unwrap().app().paths.user_state_file();
+        let state_file = app
+            .state::<DesktopState>()
+            .context()
+            .unwrap()
+            .app()
+            .paths
+            .user_state_file();
         std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
         std::fs::write(state_file, "{bad history").unwrap();
         assert!(history().await.is_err());
@@ -2026,7 +2158,10 @@ mod tests {
             result = crate::multica::commands::rerun_remote_issue(app.state(), app.handle().clone(), app.state(), "ws-a".into(), "i1".into(), board.binding_generation, None, "runtime-a".into()) => result,
             _ = listener.accept() => panic!("fresh R2 evidence must not authorize an R1 click"),
         };
-        assert_eq!(stale.unwrap_err().code, crate::multica::error::MulticaError::RuntimeOffline.code());
+        assert_eq!(
+            stale.unwrap_err().code,
+            crate::multica::error::MulticaError::RuntimeOffline.code()
+        );
         let shared = app.state::<super::SharedMulticaState>();
         let launch = (board.binding_generation, "ws-a".into(), "local".into());
         shared
@@ -2060,16 +2195,31 @@ mod tests {
         // replacement. Do not expose a task ID, reopen the draft, or replay the POST.
         for (obsolete, body) in [("T1", r#"{"id":"T1","issue_id":"i1"}"#), ("T3", "{}")] {
             let (result, request) = tokio::join!(
-                rerun(), capture_request(&listener, "202 Accepted", body, || {})
+                rerun(),
+                capture_request(&listener, "202 Accepted", body, || {})
             );
-            assert_eq!(result.unwrap_err().code, crate::multica::error::MulticaError::RerunAcceptedUnlinked.code());
+            assert_eq!(
+                result.unwrap_err().code,
+                crate::multica::error::MulticaError::RerunAcceptedUnlinked.code()
+            );
             assert!(request.0.starts_with("POST /api/daemon/issues/i1/rerun "));
-            assert!(shared.lock().unwrap().board_access.blocks_claim(board.binding_generation, "ws-a", "i1", obsolete));
+            assert!(shared.lock().unwrap().board_access.blocks_claim(
+                board.binding_generation,
+                "ws-a",
+                "i1",
+                obsolete
+            ));
             reject_rerun().await;
             let (fresh_board, _) = tokio::join!(read(None), remote_only());
             assert!(fresh_board.unwrap().boards_by_workspace["ws-a"].sync_complete);
             let (fresh_execution, _) = tokio::join!(
-                summary(), capture_request(&listener, "200 OK", r#"[{"id":"T3","issue_id":"i1","status":"queued"}]"#, || {})
+                summary(),
+                capture_request(
+                    &listener,
+                    "200 OK",
+                    r#"[{"id":"T3","issue_id":"i1","status":"queued"}]"#,
+                    || {}
+                )
             );
             assert!(fresh_execution.unwrap().sync_complete);
         }
@@ -2078,7 +2228,12 @@ mod tests {
         let (accepted, request) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
                 rerun(),
-                capture_request(&listener, "202 Accepted", r#"{"id":"T2","issue_id":"i1","status":"queued"}"#, || {})
+                capture_request(
+                    &listener,
+                    "202 Accepted",
+                    r#"{"id":"T2","issue_id":"i1","status":"queued"}"#,
+                    || {}
+                )
             )
         })
         .await
@@ -2086,8 +2241,16 @@ mod tests {
         assert_eq!(accepted.unwrap(), "T2");
         {
             let state = shared.lock().unwrap();
-            assert!(state.board_access.blocks_claim(board.binding_generation, "ws-a", "i1", "T3"));
-            assert!(!state.board_access.blocks_claim(board.binding_generation, "ws-a", "i1", "T2"));
+            assert!(
+                state
+                    .board_access
+                    .blocks_claim(board.binding_generation, "ws-a", "i1", "T3")
+            );
+            assert!(
+                !state
+                    .board_access
+                    .blocks_claim(board.binding_generation, "ws-a", "i1", "T2")
+            );
         }
         assert!(request.0.starts_with("POST /api/daemon/issues/i1/rerun "));
         reject_rerun().await;
@@ -2302,7 +2465,11 @@ mod tests {
             connection_mcp_endpoint: None,
         }));
         let read = crate::multica::commands::get_remote_issue_board(
-            tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap().as_ref().clone(),
+            tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap()
+                .as_ref()
+                .clone(),
             app.state(),
             app.state(),
             None,

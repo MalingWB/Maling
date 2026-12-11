@@ -7428,8 +7428,7 @@ mod tests {
         let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let profiles =
             ensure_default_user_profiles(&crate::storage::GoldBandPaths::new(root)).unwrap();
-        let template =
-            default_lightweight_workflow_template(&profiles, DesktopLanguage::En);
+        let template = default_lightweight_workflow_template(&profiles, DesktopLanguage::En);
         // 模板 DSL 的 provider 留空（运行时按工作区默认填充），验证前补齐——判定只读边表。
         let mut dsl = template.workflow.clone();
         for node in &mut dsl.nodes {

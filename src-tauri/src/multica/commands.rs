@@ -34,13 +34,14 @@ use crate::multica::skill_pull::{
 use crate::multica::state::{ActiveRemoteRun, SharedMulticaState, UpstreamPullDecision};
 use crate::multica::vm::{
     AttachmentFailure, MulticaSkillDetailVm, MulticaSkillListItemVm, MulticaUpstreamPullPendingVm,
-    RemoteExecutionSummaryVm, RemoteIssueBoardVm, RemoteTaskVm, normalized_issue_ref, remote_task_hidden_section,
+    RemoteExecutionSummaryVm, RemoteIssueBoardVm, RemoteTaskVm, normalized_issue_ref,
+    remote_task_hidden_section,
 };
 use crate::remote::remote_task_source;
 use crate::state::DesktopState;
 use crate::view_models_conversation::{
-    ConversationCreateInputVm, ConversationRunLocatorVm, RemoteConversationStartVm, launch_conversation_run,
-    validate_conversation_create_vm,
+    ConversationCreateInputVm, ConversationRunLocatorVm, RemoteConversationStartVm,
+    launch_conversation_run, validate_conversation_create_vm,
 };
 
 /// multica resume 判定前等待启动恢复管线的超时（P2）：正常管线为秒级；超时按 best-effort 继续
@@ -208,7 +209,10 @@ pub async fn get_remote_issue_board<R: tauri::Runtime>(
         if result.auth_invalidated {
             return Ok(result);
         }
-        if guard.board_access.is_inaccessible(result.binding_generation, &id) {
+        if guard
+            .board_access
+            .is_inaccessible(result.binding_generation, &id)
+        {
             result.inaccessible_workspace_id = Some(id);
             return Ok(result);
         }
@@ -733,7 +737,8 @@ fn queued_issue<'a>(
     let issue = normalized_issue_ref(row.issue_id.as_deref());
     if row.status != "queued"
         || rows.iter().any(|t| {
-            (t.id == task_id || (issue.is_some() && issue == normalized_issue_ref(t.issue_id.as_deref())))
+            (t.id == task_id
+                || (issue.is_some() && issue == normalized_issue_ref(t.issue_id.as_deref())))
                 && matches!(t.status.as_str(), "dispatched" | "running")
         })
     {
@@ -858,7 +863,9 @@ impl<'a> TaskExecutionScope<'a> {
             }
             if state.active_runs.iter().any(|(id, run)| {
                 run.workspace_id == self.workspace
-                    && (id == self.task || (issue.is_some() && issue == normalized_issue_ref(run.issue_id.as_deref())))
+                    && (id == self.task
+                        || (issue.is_some()
+                            && issue == normalized_issue_ref(run.issue_id.as_deref())))
             }) {
                 return Err(MulticaError::ClaimConflict);
             }
@@ -943,7 +950,9 @@ impl<'a> TaskExecutionScope<'a> {
             return Err(error);
         }
         let mut task = result?;
-        if task.id != self.task || normalized_issue_ref(task.issue_id.as_deref()) != issue.as_deref() {
+        if task.id != self.task
+            || normalized_issue_ref(task.issue_id.as_deref()) != issue.as_deref()
+        {
             release_after_run_start_failure(client, &self.runtime, self.task).await;
             return Err(MulticaError::ClaimConflict);
         }
@@ -1540,7 +1549,10 @@ pub async fn start_remote_conversation_run(
                 // Acknowledged start on a replaced binding: retire the original remote run.
                 fail_after_run_start_failure(&client, &remote_task_id).await;
             }
-            Err(err(current.err().or_else(|| started.err()).expect("start or scope failed")))
+            Err(err(current
+                .err()
+                .or_else(|| started.err())
+                .expect("start or scope failed")))
         }
     };
     crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
@@ -1617,7 +1629,11 @@ pub async fn remove_remote_completed_task<R: tauri::Runtime>(
     .await
     .map_err(|e| command_error(e.into()))??;
     if removed {
-        let _ = tauri::Emitter::emit(&app_handle, crate::remote::REMOTE_TASKS_UPDATED_EVENT, event);
+        let _ = tauri::Emitter::emit(
+            &app_handle,
+            crate::remote::REMOTE_TASKS_UPDATED_EVENT,
+            event,
+        );
     }
     Ok(removed)
 }
@@ -1738,7 +1754,9 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
         let config = state.context().map_err(command_error)?.config;
         let client = reader(&config).map_err(|e| command_error(e.into()))?;
         let mut guard = shared.lock().map_err(|_| lock_error())?;
-        if expected_runtime_id.is_empty() || guard.runtime_id(&workspace_id) != Some(expected_runtime_id.as_str()) {
+        if expected_runtime_id.is_empty()
+            || guard.runtime_id(&workspace_id) != Some(expected_runtime_id.as_str())
+        {
             return Err(command_error(MulticaError::RuntimeOffline.into()));
         }
         if guard.auth_invalidated
@@ -1749,12 +1767,14 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
                 .any(|((generation, workspace, _), issue)| {
                     *generation == binding_generation
                         && workspace == &workspace_id
-                        && crate::multica::vm::normalized_issue_ref(issue.as_deref()) == Some(issue_id.as_str())
+                        && crate::multica::vm::normalized_issue_ref(issue.as_deref())
+                            == Some(issue_id.as_str())
                 })
-            || guard
-                .active_runs
-                .values()
-                .any(|r| r.workspace_id == workspace_id && crate::multica::vm::normalized_issue_ref(r.issue_id.as_deref()) == Some(issue_id.as_str()))
+            || guard.active_runs.values().any(|r| {
+                r.workspace_id == workspace_id
+                    && crate::multica::vm::normalized_issue_ref(r.issue_id.as_deref())
+                        == Some(issue_id.as_str())
+            })
             || !guard
                 .board_access
                 .reserve(binding_generation, &workspace_id, &issue_id)
@@ -1768,15 +1788,29 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
     // may receive a task ID; a late 202 is not an unknown enqueue outcome.
     let response = {
         let binding = sync.current_binding(binding_generation);
-        let selected = binding.is_ok() && state.context().is_ok_and(|ctx| {
-            selected_workspace(&ctx.config) == Some(workspace_id.as_str()) && get_pat(&ctx.config).is_some()
-        });
+        let selected = binding.is_ok()
+            && state.context().is_ok_and(|ctx| {
+                selected_workspace(&ctx.config) == Some(workspace_id.as_str())
+                    && get_pat(&ctx.config).is_some()
+            });
         if let Ok(mut guard) = shared.lock() {
-            let deliver = selected && !guard.auth_invalidated
-                && !guard.board_access.is_inaccessible(binding_generation, &workspace_id)
+            let deliver = selected
+                && !guard.auth_invalidated
+                && !guard
+                    .board_access
+                    .is_inaccessible(binding_generation, &workspace_id)
                 && guard.runtime_id(&workspace_id) == Some(expected_runtime_id.as_str());
-            let receipt = guard.board_access.finish_rerun(binding_generation, &workspace_id, &issue_id, response);
-            if deliver { receipt } else { receipt.and(Err(MulticaError::RerunAcceptedUnlinked)) }
+            let receipt = guard.board_access.finish_rerun(
+                binding_generation,
+                &workspace_id,
+                &issue_id,
+                response,
+            );
+            if deliver {
+                receipt
+            } else {
+                receipt.and(Err(MulticaError::RerunAcceptedUnlinked))
+            }
         } else {
             response.and(Err(MulticaError::RerunAcceptedUnlinked))
         }
@@ -1784,7 +1818,11 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
     if matches!(response, Err(MulticaError::TokenInvalid(_))) {
         crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
     }
-    let _ = tauri::Emitter::emit(&app_handle, crate::remote::REMOTE_TASKS_UPDATED_EVENT, origin);
+    let _ = tauri::Emitter::emit(
+        &app_handle,
+        crate::remote::REMOTE_TASKS_UPDATED_EVENT,
+        origin,
+    );
     response.map_err(|e| command_error(e.into()))
 }
 
@@ -1829,7 +1867,11 @@ pub fn set_active_multica_workspace(
         .lock()
         .map_err(|_| lock_error())?
         .board_access
-        .active_workspace_selected(*_binding, selected_workspace(&context.config), &workspace_id);
+        .active_workspace_selected(
+            *_binding,
+            selected_workspace(&context.config),
+            &workspace_id,
+        );
     // 只保存当前选择，不改变成员资格或连接；调用方已按选定 ID 读取看板。
     let updated_context = state.context().map_err(command_error)?;
     Ok(multica_settings(&updated_context.config))
@@ -2476,13 +2518,24 @@ mod tests {
         app.manage(shared.clone());
         // R2 can advertise the exact same queued T2/issue. That does not transfer an R1 draft.
         let sync = app.state::<WorkspaceSync>();
-        let (send_scope, _, send_client) = TaskExecutionScope::capture(
-            &sync, &shared, &app.state(), 0, "ws", "T2", Some("rid"),
-        ).unwrap();
+        let (send_scope, _, send_client) =
+            TaskExecutionScope::capture(&sync, &shared, &app.state(), 0, "ws", "T2", Some("rid"))
+                .unwrap();
         shared.lock().unwrap().set_runtime_id("ws", "replacement");
         let (replacement, _) = tokio::join!(
-            get_remote_execution_summary(app.handle().clone(), app.state(), app.state(), "ws".into()),
-            draft_fixture_reply(&listener, "GET", "/api/daemon/runtimes/replacement/tasks/pending", r#"[{"id":"T2","status":"queued","issue_id":"i"}]"#, || {})
+            get_remote_execution_summary(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                "ws".into()
+            ),
+            draft_fixture_reply(
+                &listener,
+                "GET",
+                "/api/daemon/runtimes/replacement/tasks/pending",
+                r#"[{"id":"T2","status":"queued","issue_id":"i"}]"#,
+                || {}
+            )
         );
         let live = replacement.unwrap();
         assert_eq!(live.runtime_id.as_deref(), Some("replacement"));
@@ -3212,10 +3265,13 @@ mod tests {
         // The picker and the saved checkpoint can spell the same existing directory differently.
         let alias = a.join("..").join(if cfg!(windows) { "a" } else { "A" });
         let alias = alias.as_str().replace('\\', "/");
-        assert!(matches!(
-            classify_resume(&home, &app_a, &alias, "child", Some("remote")),
-            ResumeDecision::Resume { .. }
-        ), "the selected directory is the checkpoint's directory");
+        assert!(
+            matches!(
+                classify_resume(&home, &app_a, &alias, "child", Some("remote")),
+                ResumeDecision::Resume { .. }
+            ),
+            "the selected directory is the checkpoint's directory"
+        );
         assert!(matches!(
             classify_resume(&home, &app_b, b.as_str(), "remote", None),
             ResumeDecision::Fresh
@@ -3339,8 +3395,16 @@ mod tests {
 
     #[test]
     fn live_tasks_keep_running_before_pending_and_deduplicate_remote_identity() {
-        let rows = merge_live_tasks(vec![task_vm("r", "running")], vec![task_vm("r", "queued"), task_vm("p", "queued")]);
-        assert_eq!(rows.iter().map(|t| (t.id.as_str(), t.status.as_str())).collect::<Vec<_>>(), [("r", "running"), ("p", "queued")]);
+        let rows = merge_live_tasks(
+            vec![task_vm("r", "running")],
+            vec![task_vm("r", "queued"), task_vm("p", "queued")],
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|t| (t.id.as_str(), t.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("r", "running"), ("p", "queued")]
+        );
     }
 
     fn task_vm(id: &str, status: &str) -> RemoteTaskVm {

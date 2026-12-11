@@ -2057,9 +2057,13 @@ mod tests {
         state.remote_completed_tasks.push(row("ws-A", None, "rt-1"));
 
         let locator = ("proj-1", "task-rt-1", "run-rt-1");
-        assert!(remove_completed_task_entry(&mut state, "ws-A", "rt-1", locator));
+        assert!(remove_completed_task_entry(
+            &mut state, "ws-A", "rt-1", locator
+        ));
         assert_eq!(state.remote_completed_tasks, keep);
-        assert!(!remove_completed_task_entry(&mut state, "ws-A", "rt-1", locator));
+        assert!(!remove_completed_task_entry(
+            &mut state, "ws-A", "rt-1", locator
+        ));
         assert_eq!(state.remote_completed_tasks, keep);
     }
 

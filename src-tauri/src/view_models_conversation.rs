@@ -43,7 +43,7 @@ use gold_band::workflow_model_binding::{
 };
 
 use crate::conversation_attention::{
-    ConversationTerminalResultVm, ConversationTaskAttention, attention_projections,
+    ConversationTaskAttention, ConversationTerminalResultVm, attention_projections,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -8981,14 +8981,16 @@ mod tests {
         record_terminal_result(&app, "task-auto", result).unwrap();
 
         // Nothing has been read yet: the dot already carries the unread state.
-        let row = conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
+        let row =
+            conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
         assert!(row.can_mark_unread);
         assert!(row.unread_terminal_result.is_some());
 
         // Acknowledging restores nothing to show but keeps the affordance: the
         // latest terminal result still exists for the user to mark unread.
         acknowledge_terminal_result(&app, "task-identity", "prompt-done").unwrap();
-        let row = conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
+        let row =
+            conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
         assert!(row.can_mark_unread);
         assert!(row.unread_terminal_result.is_none());
 
@@ -8996,7 +8998,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(restored.event_id, "prompt-done");
-        let row = conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
+        let row =
+            conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
         assert!(row.unread_terminal_result.is_some());
 
         // A Direct task without an agent identity has no conversation to return to.

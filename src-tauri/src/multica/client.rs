@@ -399,7 +399,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a task object")
             }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, fields: M) -> Result<Self::Value, M::Error> {
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                fields: M,
+            ) -> Result<Self::Value, M::Error> {
                 T::deserialize(serde::de::value::MapAccessDeserializer::new(fields)).map(WireObject)
             }
         }
@@ -1620,7 +1623,11 @@ impl MulticaClient {
     }
 
     /// Fetch one complete keyset enumeration. No partially read workspace escapes on error.
-    pub async fn issue_board(&self, workspace_id: &str, check: impl Fn() -> Result<(), MulticaError>) -> Result<Vec<BoardIssue>, MulticaError> {
+    pub async fn issue_board(
+        &self,
+        workspace_id: &str,
+        check: impl Fn() -> Result<(), MulticaError>,
+    ) -> Result<Vec<BoardIssue>, MulticaError> {
         let mut url = self.issue_route("/api/daemon/workspaces", workspace_id, "board")?;
         url.query_pairs_mut()
             .append_pair("scope", "mine")
@@ -1683,17 +1690,21 @@ impl MulticaClient {
             .map_err(|_| MulticaError::RerunUnconfirmed)?;
         match resp.status() {
             StatusCode::ACCEPTED => {
-                let WireObject(task) = resp.json::<WireObject<RerunTaskIdentity>>().await
+                let WireObject(task) = resp
+                    .json::<WireObject<RerunTaskIdentity>>()
+                    .await
                     .map_err(|_| MulticaError::RerunAcceptedUnlinked)?;
                 if task.id.is_empty() || task.id.trim() != task.id || task.issue_id != issue_id {
                     return Err(MulticaError::RerunAcceptedUnlinked);
                 }
                 Ok(task.id)
             }
-            status if status.is_client_error() => Err(match http_status_error(url.path(), status) {
-                MulticaError::NetworkFailed(_) => MulticaError::RerunRejected,
-                specific => specific,
-            }),
+            status if status.is_client_error() => {
+                Err(match http_status_error(url.path(), status) {
+                    MulticaError::NetworkFailed(_) => MulticaError::RerunRejected,
+                    specific => specific,
+                })
+            }
             // Unexpected success, redirects and upstream failures cannot establish whether the
             // enqueue happened. Reconcile with fresh reads; never retry the command implicitly.
             _ => Err(MulticaError::RerunUnconfirmed),
@@ -1916,9 +1927,10 @@ impl MulticaClient {
             if !may_send() {
                 return Ok(false);
             }
-            let response = request.send().await.map_err(|e| {
-                MulticaError::NetworkFailed(format!("POST {path} failed: {e}"))
-            })?;
+            let response = request
+                .send()
+                .await
+                .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
             if response.status() == StatusCode::CONFLICT {
                 return Err(MulticaError::IssueLinkConflict);
             }
@@ -2466,7 +2478,9 @@ mod tests {
                 };
                 assert_eq!(
                     request.lines().next().unwrap(),
-                    format!("GET /api/daemon/workspaces/team%2Fx/board?scope=mine&limit=200{cursor} HTTP/1.1")
+                    format!(
+                        "GET /api/daemon/workspaces/team%2Fx/board?scope=mine&limit=200{cursor} HTTP/1.1"
+                    )
                 );
                 assert!(
                     request
@@ -2489,7 +2503,10 @@ mod tests {
             (200, board_page(vec![issue_row("a&b")], 1, Some("a&b"))),
             (200, board_page(vec![assigned], 3, None)),
         ]);
-        let rows = test_client(base).issue_board("ws", || Ok(())).await.unwrap();
+        let rows = test_client(base)
+            .issue_board("ws", || Ok(()))
+            .await
+            .unwrap();
         assert_eq!(
             rows.iter().map(|r| r.issue_id.as_str()).collect::<Vec<_>>(),
             ["a&b", "z"]
@@ -2500,10 +2517,9 @@ mod tests {
         assert_eq!(row.assignee_type.as_deref(), Some("agent"));
         assert_eq!(row.assignee_name.as_deref(), Some("Reviewer"));
         assert_eq!(row.issue_kind.as_deref(), Some("test"));
-        assert!(
-            server.join().unwrap()[1]
-                .starts_with("GET /api/daemon/workspaces/ws/board?scope=mine&limit=200&cursor=a%26b HTTP/1.1")
-        );
+        assert!(server.join().unwrap()[1].starts_with(
+            "GET /api/daemon/workspaces/ws/board?scope=mine&limit=200&cursor=a%26b HTTP/1.1"
+        ));
     }
 
     #[tokio::test]
@@ -2545,7 +2561,13 @@ mod tests {
             ]);
             let client = test_client(base);
             assert!(client.issue_board("ws", || Ok(())).await.is_err());
-            assert!(client.issue_board("ws", || Ok(())).await.unwrap().is_empty());
+            assert!(
+                client
+                    .issue_board("ws", || Ok(()))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             let requests = server.join().unwrap();
             assert!(requests[1].contains("&cursor=a "));
             assert_eq!(requests[0].lines().next(), requests[2].lines().next());
@@ -2561,7 +2583,11 @@ mod tests {
         ] {
             let (base, server) = mock_http_responses(vec![(status, "{}")]);
             assert_eq!(
-                test_client(base).issue_board("w", || Ok(())).await.unwrap_err().code(),
+                test_client(base)
+                    .issue_board("w", || Ok(()))
+                    .await
+                    .unwrap_err()
+                    .code(),
                 code
             );
             server.join().unwrap();
@@ -2571,19 +2597,31 @@ mod tests {
     #[tokio::test]
     async fn rerun_issue_requires_an_unambiguous_new_task_receipt() {
         for body in [
-            "", "not JSON", "null", "{}", r#"["T2","i1"]"#,
+            "",
+            "not JSON",
+            "null",
+            "{}",
+            r#"["T2","i1"]"#,
             r#"{"task":{"id":"T2","issue_id":"i1"}}"#,
-            r#"{"task_id":"T2","issue_id":"i1"}"#, r#"{"id":"T2"}"#,
-            r#"{"id":null,"issue_id":"i1"}"#, r#"{"id":42,"issue_id":"i1"}"#,
-            r#"{"id":"  ","issue_id":"i1"}"#, r#"{"id":" T2 ","issue_id":"i1"}"#,
-            r#"{"id":"T2","issue_id":"i2"}"#, r#"{"id":"T2","issue_id":null}"#,
+            r#"{"task_id":"T2","issue_id":"i1"}"#,
+            r#"{"id":"T2"}"#,
+            r#"{"id":null,"issue_id":"i1"}"#,
+            r#"{"id":42,"issue_id":"i1"}"#,
+            r#"{"id":"  ","issue_id":"i1"}"#,
+            r#"{"id":" T2 ","issue_id":"i1"}"#,
+            r#"{"id":"T2","issue_id":"i2"}"#,
+            r#"{"id":"T2","issue_id":null}"#,
             r#"{"id":"T1","id":"T2","issue_id":"i1"}"#,
             r#"{"id":"T2","issue_id":"i2","issue_id":"i1"}"#,
         ] {
             let (base, server) = mock_http_responses(vec![(202, body)]);
             let receipt = test_client(base).rerun_issue("i1").await;
             assert_eq!(server.join().unwrap().len(), 1);
-            assert_eq!(receipt.unwrap_err().code(), "remote.rerun-accepted-unlinked", "{body:?}");
+            assert_eq!(
+                receipt.unwrap_err().code(),
+                "remote.rerun-accepted-unlinked",
+                "{body:?}"
+            );
         }
     }
 
@@ -2605,7 +2643,13 @@ mod tests {
             (0, MulticaError::RerunUnconfirmed),
         ] {
             // A replay (including after an ambiguous disconnect) would consume the second response.
-            let (base, server) = mock_http_responses(vec![(status, ""), (202, r#"{"id":"task-2","issue_id":"two/x","status":"queued","attribution":{"rerun_of_task_id":"old"}}"#)]);
+            let (base, server) = mock_http_responses(vec![
+                (status, ""),
+                (
+                    202,
+                    r#"{"id":"task-2","issue_id":"two/x","status":"queued","attribution":{"rerun_of_task_id":"old"}}"#,
+                ),
+            ]);
             let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
             assert_eq!(
                 client.rerun_issue("one").await.unwrap_err().code(),

@@ -2477,14 +2477,14 @@ mod tests {
         ColorSchemePreference, ConversationDirectConfig, ConversationRunMode,
         ConversationRunModeEntry, DEFAULT_ACP_PROMPT_TERMINAL_ROUTE_TIMEOUT_MS,
         DEFAULT_DESKTOP_WALLPAPER_OPACITY_PERCENT, DEFAULT_MULTICA_PROVIDER,
-        DesktopAvailableUpdate, DesktopLanguage,
-        DesktopUpdateBadgeState, FontSizePreference, FontStackPreference, ManagedAgentConfig,
-        ManagedAgentId, MulticaAccountRef, PersonalizationPreference, ProjectAppConfig,
-        ProjectIdentityConfig, RemoteCompletedTask, RemoteTaskConversation, RemoteWorkspaceRef,
-        ResolvedColorScheme, RuntimeConfig, RuntimeLogLevel, SettingsConfig, StateConfig,
-        SystemPromptDelivery, TurnFilesConfig, VisualQuality, WallpaperFitPreference,
-        WallpaperImagePreference, WallpaperSchemePersonalization, WorkflowGraphDirectionPreference,
-        WorkspaceLayoutConfig, catalog_agent_default_config, project_identity_config,
+        DesktopAvailableUpdate, DesktopLanguage, DesktopUpdateBadgeState, FontSizePreference,
+        FontStackPreference, ManagedAgentConfig, ManagedAgentId, MulticaAccountRef,
+        PersonalizationPreference, ProjectAppConfig, ProjectIdentityConfig, RemoteCompletedTask,
+        RemoteTaskConversation, RemoteWorkspaceRef, ResolvedColorScheme, RuntimeConfig,
+        RuntimeLogLevel, SettingsConfig, StateConfig, SystemPromptDelivery, TurnFilesConfig,
+        VisualQuality, WallpaperFitPreference, WallpaperImagePreference,
+        WallpaperSchemePersonalization, WorkflowGraphDirectionPreference, WorkspaceLayoutConfig,
+        catalog_agent_default_config, project_identity_config,
     };
     use crate::agent_catalog::{builtin_agent, builtin_agent_catalog};
     use std::collections::BTreeMap;

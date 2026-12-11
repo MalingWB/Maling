@@ -536,11 +536,19 @@ mod tests {
         let unread = attention_projections(&app).unwrap();
         assert_eq!(unread.len(), 2);
         assert_eq!(
-            unread["task-001"].unread_terminal_result.as_ref().unwrap().event_id,
+            unread["task-001"]
+                .unread_terminal_result
+                .as_ref()
+                .unwrap()
+                .event_id,
             "event-001"
         );
         assert_eq!(
-            unread["task-002"].unread_terminal_result.as_ref().unwrap().event_id,
+            unread["task-002"]
+                .unread_terminal_result
+                .as_ref()
+                .unwrap()
+                .event_id,
             "event-002"
         );
 
@@ -549,7 +557,11 @@ mod tests {
         let unread = attention_projections(&app).unwrap();
         assert!(!unread.contains_key("task-001"));
         assert_eq!(
-            unread["task-002"].unread_terminal_result.as_ref().unwrap().event_id,
+            unread["task-002"]
+                .unread_terminal_result
+                .as_ref()
+                .unwrap()
+                .event_id,
             "event-002"
         );
     }
@@ -570,10 +582,15 @@ mod tests {
         );
         assert!(unread_terminal_result(&app, "task-001").unwrap().is_none());
 
-        let marked = mark_terminal_result_unread(&app, "task-001").unwrap().unwrap();
+        let marked = mark_terminal_result_unread(&app, "task-001")
+            .unwrap()
+            .unwrap();
         assert_eq!(marked.event_id, "event-001");
         assert_eq!(
-            unread_terminal_result(&app, "task-001").unwrap().unwrap().kind,
+            unread_terminal_result(&app, "task-001")
+                .unwrap()
+                .unwrap()
+                .kind,
             ConversationTerminalResultKind::Completed
         );
 
@@ -591,7 +608,11 @@ mod tests {
     #[test]
     fn marking_unread_requires_an_existing_terminal_result_and_never_revives_older_events() {
         let (_root, app) = app();
-        assert!(mark_terminal_result_unread(&app, "task-001").unwrap().is_none());
+        assert!(
+            mark_terminal_result_unread(&app, "task-001")
+                .unwrap()
+                .is_none()
+        );
 
         record_terminal_result(
             &app,
@@ -606,11 +627,16 @@ mod tests {
         )
         .unwrap();
         acknowledge_terminal_result(&app, "task-001", "event-002").unwrap();
-        let marked = mark_terminal_result_unread(&app, "task-001").unwrap().unwrap();
+        let marked = mark_terminal_result_unread(&app, "task-001")
+            .unwrap()
+            .unwrap();
         assert_eq!(marked.event_id, "event-002");
         assert_eq!(marked.kind, ConversationTerminalResultKind::Failed);
         assert_eq!(
-            unread_terminal_result(&app, "task-001").unwrap().unwrap().event_id,
+            unread_terminal_result(&app, "task-001")
+                .unwrap()
+                .unwrap()
+                .event_id,
             "event-002"
         );
     }
