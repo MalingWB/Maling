@@ -132,8 +132,7 @@ pub const RUNTIME_CONTROL_RESUME: LocalizedText =
 pub const RUNTIME_CONTROL_RESUME_WITH_MESSAGE: LocalizedText =
     localized_prompt!("runtime/runtime_control_resume_with_message.md");
 pub const RUNTIME_WORKFLOW_RESUME: LocalizedText = localized_prompt!("runtime/workflow_resume.md");
-pub const CONNECTION_TOOL_USAGE: LocalizedText =
-    localized_prompt!("connections/tool-usage.md");
+pub const CONNECTION_TOOL_USAGE: LocalizedText = localized_prompt!("connections/tool-usage.md");
 pub const RUNTIME_USER_ROLE_MESSAGE: LocalizedText =
     localized_prompt!("runtime/user_role_message.md");
 pub const RUNTIME_USER_QUOTE: LocalizedText = localized_prompt!("runtime/user_quote.md");

@@ -15,6 +15,18 @@ test('matrix covers every current npm catalog entry including Gemini, without ex
   assert.equal(new Set(targets.map((entry) => entry.id)).size, targets.length);
 });
 
+test('matrix reads the exact package after supported npx installation flags', () => {
+  const launch = (args) => ({ agents: [{ id: 'fixture', command: 'npx', args }] });
+  const spec = '@scope/fixture@1.0.0';
+  assert.deepEqual(compatibilityTargets(launch(['--yes', '--ignore-scripts', spec, '--acp']), policy)[0], {
+    id: 'fixture',
+    package: '@scope/fixture',
+    version: '1.0.0',
+  });
+  assert.throws(() => compatibilityTargets(launch(['--package', spec, 'fixture']), policy), /Exact npm package version required/);
+  assert.throws(() => compatibilityTargets(launch(['-y', '--ignore-scripts']), policy), /Exact npm package version required/);
+});
+
 test('unknown engines remain unknown; declarations never become runtime results', () => {
   const result = assessMetadata(target, manifest, policy);
   assert.ok(Object.values(result.nodeCandidates).every((status) => status === 'unknown'));

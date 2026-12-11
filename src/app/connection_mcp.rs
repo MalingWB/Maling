@@ -704,10 +704,7 @@ impl AppConnectionMcpRuntime {
     /// specific dead entry removed?" unassertable in a single pass.
     /// R3-1: no manager lock — the manager is interior-mutable, so the
     /// caller's registry guard is the only lock in play.
-    fn ended_opened_session_ids(
-        &self,
-        registry: &HashMap<String, String>,
-    ) -> Vec<String> {
+    fn ended_opened_session_ids(&self, registry: &HashMap<String, String>) -> Vec<String> {
         // Materialize the views first: `live` borrows `&str` slices out of
         // them, so the Vec must outlive the set (E0716).
         let views = self.manager.list();
@@ -757,8 +754,9 @@ impl AppConnectionMcpRuntime {
             .map_err(|_| anyhow!("opened-sessions lock poisoned"))?
             .get(session_id)
             .cloned();
-        let still_bound = opening_connection
-            .is_some_and(|connection_id| self.bound_specs.iter().any(|spec| spec.id == connection_id));
+        let still_bound = opening_connection.is_some_and(|connection_id| {
+            self.bound_specs.iter().any(|spec| spec.id == connection_id)
+        });
         if !still_bound {
             // Same error as an unknown session: unbinding must be
             // indistinguishable from the session never having existed, so the
@@ -2258,9 +2256,7 @@ mod tests {
             runtime.manager.close(&session_id).unwrap();
         }
         // Three live sessions that must survive the sweep.
-        let live_ids: Vec<String> = (0..3)
-            .map(|i| format!("sess-live-{i}"))
-            .collect();
+        let live_ids: Vec<String> = (0..3).map(|i| format!("sess-live-{i}")).collect();
         for session_id in &live_ids {
             runtime
                 .manager
@@ -2406,12 +2402,9 @@ mod tests {
             late_manager.set_status_for_test("sess-fresh", TerminalSessionStatus::Connected);
         });
 
-        let view = settle_terminal_session(
-            &manager,
-            "sess-fresh",
-            std::time::Duration::from_secs(2),
-        )
-        .expect("settle succeeds once the session is connected");
+        let view =
+            settle_terminal_session(&manager, "sess-fresh", std::time::Duration::from_secs(2))
+                .expect("settle succeeds once the session is connected");
         assert_eq!(
             view.status,
             TerminalSessionStatus::Connected,
@@ -2433,12 +2426,9 @@ mod tests {
             .unwrap();
         manager.set_status_for_test("sess-auth", TerminalSessionStatus::AwaitingAuth);
 
-        let view = settle_terminal_session(
-            &manager,
-            "sess-auth",
-            std::time::Duration::from_secs(2),
-        )
-        .expect("AwaitingAuth is a settle success");
+        let view =
+            settle_terminal_session(&manager, "sess-auth", std::time::Duration::from_secs(2))
+                .expect("AwaitingAuth is a settle success");
         assert_eq!(view.status, TerminalSessionStatus::AwaitingAuth);
     }
 
@@ -2455,12 +2445,9 @@ mod tests {
             .unwrap();
         manager.set_status_for_test("sess-slow", TerminalSessionStatus::Connecting);
 
-        let view = settle_terminal_session(
-            &manager,
-            "sess-slow",
-            std::time::Duration::from_millis(120),
-        )
-        .expect("timeout is still a settle success with a fresh view");
+        let view =
+            settle_terminal_session(&manager, "sess-slow", std::time::Duration::from_millis(120))
+                .expect("timeout is still a settle success with a fresh view");
         assert_eq!(
             view.status,
             TerminalSessionStatus::Connecting,

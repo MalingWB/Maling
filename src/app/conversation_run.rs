@@ -628,6 +628,7 @@ mod tests {
         CreateConversationTaskCommand,
     };
     use crate::app::App;
+    use crate::app::credentials::test_in_memory_store;
     use crate::config::{ConversationAutoConfig, ConversationRunMode, RuntimeConfig};
     use crate::process::background_command;
     use crate::storage::read_json;
@@ -1006,10 +1007,12 @@ mod tests {
             ConversationRunMode::Direct,
         );
         command.work_location = super::ConversationWorkLocation::Worktree;
-        command.direct_config = Some(serde_json::from_value(json!({
-            "agentType": "claude-acp"
-        }))
-        .unwrap());
+        command.direct_config = Some(
+            serde_json::from_value(json!({
+                "agentType": "claude-acp"
+            }))
+            .unwrap(),
+        );
         command.connection_ids = vec![connection_id.to_string()];
         command
     }
@@ -1023,19 +1026,20 @@ mod tests {
         let (temp, repo) = git_repo();
         // claude-acp must look available or workflow validation rejects the
         // direct preset (agent-unavailable).
-        let config = RuntimeConfig::default().with_provider_diagnostics(
-            std::collections::BTreeMap::from([(
-                "claude-acp".to_string(),
-                crate::config::ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
-                    available: true,
-                    error: None,
-                    checked_at: "2026-11-30T00:00:00Z".to_string(),
-                    capabilities: Some(json!({})),
-                },
-            )]),
-        );
-        let app = App::with_config(repo, config);
+        let config =
+            RuntimeConfig::default().with_provider_diagnostics(std::collections::BTreeMap::from([
+                (
+                    "claude-acp".to_string(),
+                    crate::config::ProviderDiagnosticSnapshot {
+                        config_fingerprint: None,
+                        available: true,
+                        error: None,
+                        checked_at: "2026-11-30T00:00:00Z".to_string(),
+                        capabilities: Some(json!({})),
+                    },
+                ),
+            ]));
+        let app = App::with_config(repo, config).with_credential_store(test_in_memory_store());
         let connection = app
             .create_server_connection(crate::app::ServerConnectionInput {
                 name: "wb".to_string(),
