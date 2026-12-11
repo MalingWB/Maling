@@ -34,7 +34,7 @@ jobs:
       - name: Verify macOS trash round trip
         run: cargo test -p gold-band-desktop --bin gold-band-desktop workspace_files::trash_bin -- --include-ignored
 
-  verify:
+  verify-rust:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
 
@@ -52,24 +52,6 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Install script test dependencies
-        run: npm ci --prefix scripts/diagnostics/claude-capture
-
-      - name: Check read-only Demo types
-        run: npm run demo:typecheck
-
-      - name: Test scripts and theme SDK
-        run: npm run test:scripts
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -91,8 +73,47 @@ jobs:
       - name: Test Rust workspace
         run: cargo test --workspace --all-targets
 
+  verify-web:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install script test dependencies
+        run: npm ci --prefix scripts/diagnostics/claude-capture
+
+      - name: Check read-only Demo types
+        run: npm run demo:typecheck
+
+      - name: Test scripts and theme SDK
+        run: npm run test:scripts
+
       - name: Test frontend
         run: npm run web:test
 
       - name: Build frontend
         run: npm run web:build
+
+  verify:
+    name: verify
+    if: always() && github.event_name == 'pull_request'
+    needs: [verify-rust, verify-web]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check Rust and Web results
+        shell: bash
+        env:
+          RUST_RESULT: ${{ needs.verify-rust.result }}
+          WEB_RESULT: ${{ needs.verify-web.result }}
+        run: test "$RUST_RESULT" = success && test "$WEB_RESULT" = success

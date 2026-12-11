@@ -1,22 +1,27 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'yaml';
+import { resolveBash } from './test-support/bash.mjs';
 
 const workflow = parse(readFileSync(new URL('../.github/workflows/pr-checks.yml', import.meta.url), 'utf8'));
 const prOnly = "github.event_name == 'pull_request'";
 
 function requiredCommand(job, command) {
-  const index = job.steps.findIndex(step => step.run === command);
-  assert.ok(index >= 0, 'missing step: ' + command);
-  const step = job.steps[index];
+  assert.ok(!job['continue-on-error'], command);
+  const matches = job.steps.filter(step => step.run === command);
+  assert.equal(matches.length, 1, 'expected one step: ' + command);
+  const [step] = matches;
   assert.ok(!step.if && !step['continue-on-error'], command);
-  return index;
+  return job.steps.indexOf(step);
 }
 
 test('PR Web checks install the root and diagnostics dependencies before exercising all three suites', () => {
-  const job = workflow.jobs.verify;
+  const job = workflow.jobs['verify-web'];
+  assert.ok(job, 'missing verify-web job');
   assert.equal(job.if, prOnly);
+  assert.equal(job.needs, undefined);
   const setup = job.steps.findIndex(step => step.uses?.startsWith('actions/setup-node@') && Number(step.with['node-version']) === 22);
   const root = requiredCommand(job, 'npm ci');
   const capture = requiredCommand(job, 'npm ci --prefix scripts/diagnostics/claude-capture');
@@ -28,18 +33,44 @@ test('PR Web checks install the root and diagnostics dependencies before exercis
 });
 
 test('PR Rust checks exercise formatting, the disallowed-methods lint and all workspace targets', () => {
-  const job = workflow.jobs.verify;
+  const job = workflow.jobs['verify-rust'];
+  assert.ok(job, 'missing verify-rust job');
   assert.equal(job.if, prOnly);
+  assert.equal(job.needs, undefined);
   requiredCommand(job, 'cargo fmt --all -- --check');
   requiredCommand(job, 'cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::disallowed_methods');
   requiredCommand(job, 'cargo test --workspace --all-targets');
 });
 
-test('verify requires success from the PR verification steps', () => {
+test('verify requires success from the PR verification steps', t => {
   const job = workflow.jobs.verify;
-  assert.equal(job.if, prOnly);
+  assert.equal(job.name, 'verify');
+  assert.equal(job.if, 'always() && ' + prOnly);
+  assert.deepEqual(job.needs.toSorted(), ['verify-rust', 'verify-web']);
   assert.ok(!job['continue-on-error']);
-  assert.ok(job.steps.every(step => !step['continue-on-error']));
+  const step = job.steps.find(step => step.shell === 'bash');
+  assert.ok(step && !step.if && !step['continue-on-error']);
+  const env = { ...workflow.env, ...job.env, ...step.env };
+  assert.equal(env.RUST_RESULT, '${{ needs.verify-rust.result }}');
+  assert.equal(env.WEB_RESULT, '${{ needs.verify-web.result }}');
+
+  const script = [
+    'check_result() {', step.run, '}',
+    'for RUST_RESULT in success failure skipped cancelled; do',
+    '  for WEB_RESULT in success failure skipped cancelled; do',
+    '    if check_result; then echo "$RUST_RESULT $WEB_RESULT"; fi',
+    '  done',
+    'done',
+  ].join('\n');
+  const bash = resolveBash();
+  if (process.platform === 'win32' && spawnSync(bash, ['--version'], { windowsHide: true }).status !== 0) {
+    t.skip('Git Bash is unavailable on this Windows installation');
+    return;
+  }
+  const result = spawnSync(bash, ['-s'], { input: script, encoding: 'utf8', windowsHide: true });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'success success');
 });
 
 test('macOS independently checks the desktop crate and trash round trip on PRs and manual dispatch', () => {

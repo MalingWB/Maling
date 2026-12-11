@@ -38,7 +38,7 @@ test('PR verification and production builds use the same read-only Demo type che
   const repo = resolve(import.meta.dirname, '..');
   const { scripts } = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'));
   const workflow = parse(readFileSync(join(repo, '.github/workflows/pr-checks.yml'), 'utf8'));
-  const steps = workflow.jobs.verify.steps;
+  const steps = workflow.jobs['verify-web'].steps;
   const install = steps.findIndex(step => step.run === 'npm ci');
   const check = steps.findIndex(step => step.run === 'npm run demo:typecheck');
   assert.equal(scripts['demo:typecheck'], 'tsc -p marketing/demo/tsconfig.json');
