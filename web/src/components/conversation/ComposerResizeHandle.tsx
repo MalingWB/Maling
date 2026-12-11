@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import type { ComposerResizeController } from '@/hooks/use-composer-resize';
 
@@ -12,30 +13,35 @@ export function ComposerResizeHandle({ resize, className }: {
   className?: string;
 }) {
   const { t } = useTranslation();
+  const label = t('errors.composer.resizeHandle');
   return (
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label={t('composer.resizeHandle')}
-      title={t('composer.resizeHandle')}
-      tabIndex={0}
-      data-composer-resize-handle="true"
-      onPointerDown={resize.gripPointerDown}
-      onKeyDown={resize.gripKeyDown}
-      className={cn(
-        'group/handle absolute -top-[7px] left-1/2 z-20 flex h-3.5 w-16 -translate-x-1/2 cursor-ns-resize touch-none items-center justify-center rounded-full outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
-        className,
-      )}
-    >
-      <span
-        aria-hidden="true"
-        className={cn(
-          'h-[3px] w-10 rounded-full bg-border transition-colors',
-          'group-hover/handle:bg-muted-foreground/60',
-          'group-hover/composer:group-hover/handle:bg-muted-foreground/60',
-          resize.isResizing && 'bg-muted-foreground/70',
-        )}
-      />
-    </div>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={label}
+          tabIndex={0}
+          data-composer-resize-handle="true"
+          onPointerDown={resize.gripPointerDown}
+          onKeyDown={resize.gripKeyDown}
+          className={cn(
+            'group/handle absolute -top-[7px] left-1/2 z-20 flex h-3.5 w-16 -translate-x-1/2 cursor-ns-resize touch-none items-center justify-center rounded-full outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
+            className,
+          )}
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              'h-[3px] w-10 rounded-full bg-border transition-colors',
+              'group-hover/handle:bg-muted-foreground/60',
+              'group-hover/composer:group-hover/handle:bg-muted-foreground/60',
+              resize.isResizing && 'bg-muted-foreground/70',
+            )}
+          />
+        </div>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   );
 }
