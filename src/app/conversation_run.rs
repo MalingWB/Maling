@@ -628,6 +628,7 @@ mod tests {
         CreateConversationTaskCommand,
     };
     use crate::app::App;
+    use crate::app::credentials::test_in_memory_store;
     use crate::config::{ConversationAutoConfig, ConversationRunMode, RuntimeConfig};
     use crate::process::background_command;
     use crate::storage::read_json;
@@ -1038,7 +1039,7 @@ mod tests {
                     },
                 ),
             ]));
-        let app = App::with_config(repo, config);
+        let app = App::with_config(repo, config).with_credential_store(test_in_memory_store());
         let connection = app
             .create_server_connection(crate::app::ServerConnectionInput {
                 name: "wb".to_string(),
