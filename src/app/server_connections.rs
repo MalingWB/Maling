@@ -862,12 +862,12 @@ impl App {
         let path = self.paths.recent_connections_file();
         crate::storage::with_file_lock(&path, || {
             let mut store = self.load_recent_connection_store()?;
-            store.recent.retain(
-                |recent| match (recent.connection_ref.as_deref(), connection_ref) {
+            store.recent.retain(|recent| {
+                match (recent.connection_ref.as_deref(), connection_ref) {
                     (Some(existing), Some(current)) => existing != current,
                     _ => !(recent.host == host && recent.username == username && recent.env == env),
-                },
-            );
+                }
+            });
             store.recent.insert(
                 0,
                 RecentConnection {
@@ -1430,9 +1430,7 @@ mod tests {
         // Creation must succeed (its secret write goes through the wrapper), so
         // disarm the injected credential failure before creating; only the
         // config-save failure is armed for the update.
-        failing
-            .fail_writes
-            .store(false, Ordering::SeqCst);
+        failing.fail_writes.store(false, Ordering::SeqCst);
         let connection = app
             .create_server_connection(input("svc", "10.0.0.7"))
             .unwrap();
@@ -1446,9 +1444,7 @@ mod tests {
         );
 
         // Arm the injected credential failure only after creation succeeded.
-        failing
-            .fail_writes
-            .store(false, Ordering::SeqCst);
+        failing.fail_writes.store(false, Ordering::SeqCst);
         let mut new_secret_input = input("svc", "10.0.0.8");
         new_secret_input.secret = Some("rotated".to_string());
         let guard = block_config_replacement(&app.paths.server_connections_file());
@@ -1464,7 +1460,10 @@ mod tests {
 
         // The config file still describes the old host ...
         let stored = app.get_server_connection(&connection.id).unwrap();
-        assert_eq!(stored.host, "10.0.0.7", "config save failed: host unchanged");
+        assert_eq!(
+            stored.host, "10.0.0.7",
+            "config save failed: host unchanged"
+        );
         // ... and the credential store still serves the old secret, so the
         // previous combination stays usable.
         assert_eq!(
@@ -1486,9 +1485,7 @@ mod tests {
         let (app, _temp) = connection_app_with_credential_store(failing.clone());
         // Disarm before creating so the initial secret write succeeds (see the
         // sibling test above); the failure mode under test is the config save.
-        failing
-            .fail_writes
-            .store(false, Ordering::SeqCst);
+        failing.fail_writes.store(false, Ordering::SeqCst);
         let connection = app
             .create_server_connection(input("svc-clear", "10.0.0.11"))
             .unwrap();
@@ -1498,7 +1495,10 @@ mod tests {
         clear_input.clear_secret = true;
         let guard = block_config_replacement(&app.paths.server_connections_file());
 
-        assert!(app.update_server_connection(&connection.id, clear_input).is_err());
+        assert!(
+            app.update_server_connection(&connection.id, clear_input)
+                .is_err()
+        );
 
         drop(guard);
         assert_eq!(
@@ -1578,9 +1578,7 @@ mod tests {
         let failing = FailingWriteCredentialStore::armed();
         let (app, _temp) = connection_app_with_credential_store(failing.clone());
         // Creation must succeed: disarm the injected failure first.
-        failing
-            .fail_writes
-            .store(false, Ordering::SeqCst);
+        failing.fail_writes.store(false, Ordering::SeqCst);
         let connection = app
             .create_server_connection(input("svc-orphan", "10.0.0.14"))
             .unwrap();

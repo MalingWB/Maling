@@ -1676,7 +1676,10 @@ mod tests {
                 let port = listener.local_addr().expect("local addr").port();
                 let _ = port_tx.send(port);
                 let mut notice = NoticeServer;
-                notice.run_on_socket(config, &listener).await.expect("server run");
+                notice
+                    .run_on_socket(config, &listener)
+                    .await
+                    .expect("server run");
             });
         });
         let port = port_rx.recv().expect("server reported a port");
@@ -1765,7 +1768,9 @@ mod tests {
                 let port = listener.local_addr().expect("local addr").port();
                 let _ = port_tx.send(port);
                 let mut duo = DuoPromptServer::default();
-                duo.run_on_socket(config, &listener).await.expect("server run");
+                duo.run_on_socket(config, &listener)
+                    .await
+                    .expect("server run");
             });
         });
         let port = port_rx.recv().expect("server reported a port");
@@ -1892,7 +1897,10 @@ mod tests {
         // The user types once; across several keepalive intervals the echo
         // must stay exactly that input — no injected space+backspace bytes.
         manager
-            .write(&view.session_id, &STANDARD.encode(b"user-typed\r\n".as_slice()))
+            .write(
+                &view.session_id,
+                &STANDARD.encode(b"user-typed\r\n".as_slice()),
+            )
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(700));
         let mut acc = String::new();
