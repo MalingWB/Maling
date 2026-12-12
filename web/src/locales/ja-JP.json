@@ -1056,7 +1056,6 @@
       "continue-launch-channel-closed": "ワークフローの再開は開始されませんでした。もう一度やり直してください。"
     },
     "composer": {
-      "resizeHandle": "ドラッグして入力欄の高さを調整",
       "context-limit-exceeded": "コンテキストに追加できる参照と添付ファイルは最大 {{max}} 件です。",
       "referenceUnavailable": "参照は利用できません"
     },
@@ -3246,6 +3245,7 @@
       "resident": "常駐セッション"
     },
     "composer": {
+      "resizeHandle": "ドラッグして入力欄の高さを調整",
       "remoteNeedLocalWorkspace": "要件を実行する前に、ローカルワークスペースを追加してください",
       "removeRemoteBinding": "タスクのバインド解除",
       "remoteAttachmentHint": "リモートタスクの添付ファイル。送信時に自動でダウンロードして添付されます",

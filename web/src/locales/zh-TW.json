@@ -1056,7 +1056,6 @@
       "continue-launch-channel-closed": "工作流還原未能啟動，請重試。"
     },
     "composer": {
-      "resizeHandle": "拖動調整輸入框高度",
       "context-limit-exceeded": "上下文最多可包含 {{max}} 個引用和附件。",
       "referenceUnavailable": "引用已失效"
     },
@@ -3246,6 +3245,7 @@
       "resident": "常駐工作階段"
     },
     "composer": {
+      "resizeHandle": "拖動調整輸入框高度",
       "remoteNeedLocalWorkspace": "請先新增本機工作區，再執行需求",
       "removeRemoteBinding": "解除任務綁定",
       "remoteAttachmentHint": "遠端任務附件，發送時自動下載並附加",

@@ -35,13 +35,22 @@ describe('theme preference API contract', () => {
       original.language,
       original.useLocalClaude,
       original.verboseLogging,
+      original.browser,
     );
 
     expect(saved.appearance).toEqual(appearance);
     expect(browserPreviewState.getPreferences().appearance).toEqual(appearance);
     expect(saved.appearance).not.toBe(appearance);
     expect(saved.appearance.visualQualityByTheme).not.toBe(appearance.visualQualityByTheme);
-    expect(saved.personalization).toEqual(personalization);
+    // Tech Neutral has no theme wallpapers in either scheme. Saving a theme
+    // switch normalizes the wallpaper source while preserving custom typography.
+    const canonical = structuredClone(personalization);
+    for (const scheme of ['light', 'dark'] as const) {
+      expect(personalization.wallpaper.byColorScheme[scheme].image.source).toBe('theme');
+      canonical.wallpaper.byColorScheme[scheme].image = { source: 'none' };
+    }
+    expect(saved.personalization).toEqual(canonical);
+    expect(browserPreviewState.getPreferences().personalization).toEqual(canonical);
     expect(saved.personalization).not.toBe(personalization);
     expect(saved.personalization.typography.ui).not.toBe(personalization.typography.ui);
   });
@@ -58,6 +67,7 @@ describe('theme preference API contract', () => {
       original.language,
       original.useLocalClaude,
       original.verboseLogging,
+      original.browser,
     );
 
     expect(saved.appearance.themeId).toBe('builtin.gold-band');

@@ -13,6 +13,9 @@ import {
   storeComposerInputHeight,
 } from '../src/lib/composer-resize';
 import { useComposerResize, type ComposerResizeController } from '../src/hooks/use-composer-resize';
+import { ComposerResizeHandle } from '../src/components/conversation/ComposerResizeHandle';
+import { TooltipProvider } from '../src/components/ui/tooltip';
+import '@/i18n';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -27,15 +30,7 @@ function ResizeProbe({ controller, getBaseHeight }: {
   const resize = useComposerResize({ getBaseHeight, scope: 'session' });
   controller.read = () => resize;
   return (
-    <div
-      data-testid="probe"
-      onPointerDown={resize.gripPointerDown}
-      onKeyDown={resize.gripKeyDown}
-      data-manual={resize.manualHeight ?? ''}
-      data-drag={resize.dragHeight ?? ''}
-      data-style={JSON.stringify(resize.inputContainerStyle)}
-      data-max-height={String(resize.promptInputMaxHeight)}
-    />
+    <TooltipProvider><ComposerResizeHandle resize={resize} /></TooltipProvider>
   );
 }
 
@@ -72,7 +67,7 @@ describe('composer manual resize', () => {
     act(() => {
       root.render(<ResizeProbe controller={controller} getBaseHeight={getBaseHeight} />);
     });
-    probe = host.querySelector<HTMLElement>('[data-testid="probe"]')!;
+    probe = host.querySelector<HTMLElement>('[role="separator"]')!;
     // Route addEventListener into a capture map the test can dispatch through.
     const listeners = new Map<string, Array<(e: unknown) => void>>();
     (probe as unknown as { __listeners: Map<string, Array<(e: unknown) => void>> }).__listeners = listeners;
@@ -168,6 +163,9 @@ describe('composer manual resize', () => {
   it('nudges the pinned height with the keyboard and stops at autosize', () => {
     setViewportHeight(1000);
     mount(() => 96);
+    expect(probe.getAttribute('aria-label')).toBe('拖动调整输入框高度');
+    expect(probe.hasAttribute('title')).toBe(false);
+    expect(probe.dataset.slot).toBe('tooltip-trigger');
     act(() => {
       probe.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
     });

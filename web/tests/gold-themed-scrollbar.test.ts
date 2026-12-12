@@ -57,9 +57,12 @@ describe('Gold themed scrollbar', () => {
         const thumb = parseRgba(semantic.scrollbarThumb);
         const hover = parseRgba(semantic.scrollbarThumbHover);
 
-        expect(new Set(track.rgb).size, `${theme.id}/${schemeName} track should stay neutral`).toBe(1);
-        expect(new Set(thumb.rgb).size, `${theme.id}/${schemeName} thumb should stay neutral`).toBe(1);
-        expect(new Set(hover.rgb).size, `${theme.id}/${schemeName} hover should stay neutral`).toBe(1);
+        for (const [role, { rgb }] of Object.entries({ track, thumb, hover })) {
+          if (new Set(rgb).size === 1) continue;
+          const hex = '#' + rgb.map(channel => channel.toString(16).padStart(2, '0')).join('');
+          expect(hex, `${theme.id}/${schemeName} ${role} should use the text foreground`)
+            .toBe(semantic.foreground.toLowerCase());
+        }
         expect(track.alpha).toBeLessThan(thumb.alpha);
         expect(thumb.alpha).toBeLessThan(hover.alpha);
         expect(hover.alpha).toBeLessThanOrEqual(0.4);

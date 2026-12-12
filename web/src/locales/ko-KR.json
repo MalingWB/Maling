@@ -1056,7 +1056,6 @@
       "continue-launch-channel-closed": "워크플로 재개가 시작되지 않았습니다. 다시 시도하세요."
     },
     "composer": {
-      "resizeHandle": "드래그하여 입력창 높이 조절",
       "context-limit-exceeded": "컨텍스트에는 참조와 첨부 파일을 최대 {{max}}개까지 포함할 수 있습니다.",
       "referenceUnavailable": "참조를 사용할 수 없습니다"
     },
@@ -3246,6 +3245,7 @@
       "resident": "상시 유지 세션"
     },
     "composer": {
+      "resizeHandle": "드래그하여 입력창 높이 조절",
       "remoteNeedLocalWorkspace": "요구사항을 실행하기 전에 로컬 워크스페이스를 추가해 주세요",
       "removeRemoteBinding": "작업 바인딩 해제",
       "remoteAttachmentHint": "원격 작업 첨부 파일이며 전송 시 자동으로 다운로드되어 첨부됩니다",

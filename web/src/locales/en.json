@@ -1056,7 +1056,6 @@
       "continue-launch-channel-closed": "The workflow resume did not start. Try again."
     },
     "composer": {
-      "resizeHandle": "Drag to resize the input box",
       "context-limit-exceeded": "Context can contain at most {{max}} references and attachments.",
       "referenceUnavailable": "Reference unavailable"
     },
@@ -3246,6 +3245,7 @@
       "resident": "Kept running"
     },
     "composer": {
+      "resizeHandle": "Drag to resize the input box",
       "remoteNeedLocalWorkspace": "Add a local workspace before running a requirement",
       "remoteBindingTag": "{{source}} · {{title}}",
       "removeRemoteBinding": "Unbind task",

@@ -1056,7 +1056,6 @@
       "continue-launch-channel-closed": "La reanudación del flujo de trabajo no se inició. Vuelva a intentarlo."
     },
     "composer": {
-      "resizeHandle": "Arrastra para ajustar la altura del cuadro de entrada",
       "context-limit-exceeded": "El contexto puede contener como máximo {{max}} referencias y archivos adjuntos.",
       "referenceUnavailable": "Referencia no disponible"
     },
@@ -3246,6 +3245,7 @@
       "resident": "Sesión mantenida activa"
     },
     "composer": {
+      "resizeHandle": "Arrastra para ajustar la altura del cuadro de entrada",
       "remoteNeedLocalWorkspace": "Añada un espacio de trabajo local antes de ejecutar un requisito",
       "removeRemoteBinding": "Desvincular tarea",
       "remoteAttachmentHint": "Adjunto de la tarea remota; se descarga y adjunta automáticamente al enviar",
