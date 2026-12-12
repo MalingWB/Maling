@@ -88,4 +88,4 @@ uzers = { version = "0.12", default-features = false }
 # dependency on the exact revision used by the desktop build so the test
 # cannot silently exercise a different tao implementation.
 tao = { git = "https://github.com/tauri-apps/tao", rev = "c704261c519c58cfdd0bc2d58ba24e06a0b71c92", default-features = false, features = ["rwh_06"] }
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
