@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 const sourceRoot = resolve(process.cwd(), 'web/src');
 const tooltipSourcePath = join(sourceRoot, 'components', 'ui', 'tooltip.tsx');
 const stylesSourcePath = join(sourceRoot, 'styles.css');
+const tooltipTag = 'TooltipContent';
 const composerOverflowTooltipSources = [
   join(sourceRoot, 'components', 'acp', 'AcpSingleConfigMenu.tsx'),
   join(sourceRoot, 'components', 'acp', 'AcpModelThoughtSelects.tsx'),
@@ -60,29 +61,31 @@ function jsxTreeHasScrollOverflow(node: ts.Node, file: ts.SourceFile): boolean {
   return found;
 }
 
-function scrollableTooltipContentWithoutPointerOptIn() {
+function scrollableTooltipViolations(path: string, source: string): string[] {
+  if (!source.includes(tooltipTag)) return [];
+
   const locations: string[] = [];
-  for (const path of sourceFiles(sourceRoot)) {
-    const source = readFileSync(path, 'utf8');
-    const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    const visit = (node: ts.Node) => {
-      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-        if (node.tagName.getText(file) !== 'TooltipContent') {
-          ts.forEachChild(node, visit);
-          return;
-        }
-        const tree = ts.isJsxOpeningElement(node) && ts.isJsxElement(node.parent) ? node.parent : node;
-        const classes = jsxClassName(node, file);
-        if (jsxTreeHasScrollOverflow(tree, file) && !classes.includes('pointer-events-auto')) {
-          const position = file.getLineAndCharacterOfPosition(node.tagName.getStart(file));
-          locations.push(`${relative(process.cwd(), path)}:${position.line + 1}`);
-        }
+  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, false, ts.ScriptKind.TSX);
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const opening = ts.isJsxElement(node) ? node.openingElement : node;
+      if (
+        opening.tagName.getText(file) === tooltipTag
+        && !jsxClassName(opening, file).includes('pointer-events-auto')
+        && jsxTreeHasScrollOverflow(node, file)
+      ) {
+        const position = file.getLineAndCharacterOfPosition(opening.tagName.getStart(file));
+        locations.push(`${relative(process.cwd(), path)}:${position.line + 1}`);
       }
-      ts.forEachChild(node, visit);
-    };
-    visit(file);
-  }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
   return locations;
+}
+
+function scrollableTooltipContentWithoutPointerOptIn() {
+  return sourceFiles(sourceRoot).flatMap(path => scrollableTooltipViolations(path, readFileSync(path, 'utf8')));
 }
 
 describe('Tooltip pointer-events contract', () => {
@@ -91,7 +94,7 @@ describe('Tooltip pointer-events contract', () => {
     const file = ts.createSourceFile(tooltipSourcePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const defaultClasses: string[] = [];
     const visit = (node: ts.Node) => {
-      if (ts.isFunctionDeclaration(node) && node.name?.text === 'TooltipContent') {
+      if (ts.isFunctionDeclaration(node) && node.name?.text === tooltipTag) {
         defaultClasses.push(...stringLiterals(node));
       }
       ts.forEachChild(node, visit);
@@ -101,6 +104,13 @@ describe('Tooltip pointer-events contract', () => {
   });
 
   it('requires scrollable tooltip content to opt back into pointer events', () => {
+    const fixture = [
+      '<TooltipContent className="pointer-events-auto overflow-auto">',
+      '  <TooltipContent><div className="overflow-y-auto" /></TooltipContent>',
+      '  <TooltipContent className="overflow-y-scroll" />',
+      '</TooltipContent>',
+    ].join('\n');
+    expect(scrollableTooltipViolations('fixture.tsx', fixture)).toEqual(['fixture.tsx:2', 'fixture.tsx:3']);
     expect(scrollableTooltipContentWithoutPointerOptIn()).toEqual([]);
   });
 

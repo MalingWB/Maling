@@ -148,6 +148,8 @@ UI 不应根据日志直接推断 workflow 终局，终局状态以 canonical st
 
 日常修改输入框高度交互，可执行 `npm run web:test -- web/tests/composer-resize.test.tsx` 验证真实手柄。修改 Rust 集成用例时，`cargo test -p gold-band --test ai_dynamic_node ai_dynamic_acceptance_continues` 只运行该目标下名称匹配的用例。完整 PR 工作流仍通过各自的全量入口验证两个模块。
 
+修改可滚动 Tooltip 时，`npm run web:test -- web/tests/ui-tooltip-pointer-events-contract.test.ts` 会检查所有产品 JSX 文件。需要滚动的内容仍须显式开启指针事件，嵌套 Tooltip 分别验收。
+
 桌面端 MVP 使用 Tauri 2.x + Vite + React + TypeScript 实现：
 - Tauri 后端位于 `src-tauri/`，通过 path dependency 复用 Rust core 的 `App`、runtime、storage 与 config。
 - 前端位于 `web/`，只负责桌面应用壳、页面栈、图形展示与直接操作。
