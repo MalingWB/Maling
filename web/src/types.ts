@@ -139,16 +139,13 @@ export interface MetricsSettingsVm {
   apiKeySet: boolean;
 }
 
+/// multica 远程工作区引用（绑定列表 ≡ multica 成员资格列表，自动镜像增删，无本地手动入口）。
 export interface MulticaWorkspaceRefVm {
   id: string;
   name: string;
   slug: string;
+  /// 绑定的执行 provider（multica runtime 行键的一部分，如 "claude-acp"）。
   provider: string;
-}
-
-export interface MulticaServerWorkspaceVm {
-  id: string;
-  name: string;
 }
 
 /// 已连接 multica 账号身份（`/api/me`）；仅 UI 展示用，非凭证。
@@ -158,6 +155,7 @@ export interface MulticaAccountRefVm {
 }
 
 export interface MulticaSettingsVm {
+  bindingGeneration: number;
   enabled: boolean;
   toggleLocked: boolean;
   multicaBaseUrl: string | null;
@@ -166,7 +164,6 @@ export interface MulticaSettingsVm {
   daemonIdSet: boolean;
   workspaces: MulticaWorkspaceRefVm[];
   activeWorkspaceId: string | null;
-  defaultProvider: string;
   connected: boolean;
   connectedAccount: MulticaAccountRefVm | null;
   /// 是否存在运行期地址覆盖（desktop_multica_base_url 已设置）；false = 使用渠道编译期默认。
@@ -181,7 +178,7 @@ export interface RemoteTaskVm {
   workspaceId: string;
   title: string;
   /// claim 响应里解析出的需求正文（quick-create/chat/comment/autopilot/handoff 来源优先级取首个非空，无则 null）。
-  /// 仅 claim 后回填；pending 列表（get_remote_tasks）该字段恒为 null——预填 composer 必须先 claim。
+  /// 仅 claim 后回填；pending 列表（看板读取）该字段恒为 null——预填 composer 必须先 claim。
   requirement: string | null;
   lastActivityAt: string | null;
   /// 终态行（completed/failed）才回填：本地 run 链接，供整行点击 onSelectRun(projectId, taskId, runId) 直达会话。
@@ -195,20 +192,9 @@ export interface RemoteTaskVm {
   /// 就绪标记（原 is_ready；服务端派生：父 dev issue 已 done 才 true）。仅 pending/detail 行有值，
   /// running/completed 行恒 null（已领取/终态无「能否执行」语义）。旧 server 不发 → null。
   readiness: boolean | null;
-  /// issue 需求附件元数据（仅展示，不下载）：仅 detail 行回填，供 composer 在「点执行 → 进输入框」
-  /// 阶段渲染附件 chips；文件本体在发送时由后端 stage_issue_attachments 下载。空数组 = 无附件
-  /// 或旧 server 未下发，前端不渲染。
+  /// 仅 detail 行回填：composer 按 ID 展示与排除附件，不预下载。发送时后端按 claim 清单下载未排除项。
+  /// 空数组表示无附件，或旧 server 未下发附件。
   attachments: RemoteTaskAttachmentVm[];
-  /// 终态行关联 issue 的状态分类（todo|backlog|in_progress|done|canceled；对账 batch-status 回填，
-  /// 仅 completed/failed 行有值）。∈ {todo,backlog,done} 时渲染「重新执行」入口（in_progress =
-  /// 他端在执行，multica 按 issue+agent 串行）；∈ {todo,backlog} 时渲染 issue 状态标记
-  /// （任务终了但 issue 仍未开工）。null = 未对账 / 旧历史条目 / 非终态行，不渲染。
-  issueStatusCategory: string | null;
-  /// 自定义 issue 状态名（对账回填，仅终态行）：issue 状态标记展示优先于分类文案（更精确）。
-  issueStatusName: string | null;
-  /// rerun 血缘：本任务是 rerun 产生的新任务时指回源任务 id（wire attribution.rerun_of_task_id）。
-  /// 看板 queued 卡片渲染「重新执行」徽标（multica「归组到源任务行」的看板投影）。null = 普通任务。
-  rerunOfTaskId: string | null;
   /// DPMS 需求「待回传」提醒（后端三源合成：要求创建 DPMS 需求且 story 关联尚未回传）。
   /// true 时看板卡片渲染红色「DPMS」徽标；回传成功（或 issue 已预链接 / 不涉及 DPMS）→ false。
   dpmsLinkPending: boolean;
@@ -216,20 +202,64 @@ export interface RemoteTaskVm {
 
 /// issue 需求附件元数据展示投影（RemoteTaskVm.attachments 元素）。
 export interface RemoteTaskAttachmentVm {
+  id: string;
   /// 展示名（后端已做空白回退附件 id 的归一）。
   filename: string;
   /// 可选 content_type；仅展示参考，码灵侧不消费 mime（落盘扩展名判定）。
   contentType: string | null;
 }
 
-export interface RemoteConversationSidebarVm {
+/// 远程任务看板（issue 锚）：一张卡 = 一个 Multica issue，列 = 6 类 issue category。
+/// 码灵对 issue 状态零写入——看板只由执行、重试、拉取三条路径更新。
+export interface RemoteIssueBoardVm {
+  bindingGeneration: number;
   /// 当前任务来源指针取值（`desktop_remote_task_source`，如 "multica"）——来源选择器的选中值。
   source: string;
   workspaces: MulticaWorkspaceRefVm[];
-  /// 该工作空间的全部远程任务（active queued/running + 终态 completed/failed）；终态行带 localTaskId/runId/projectId 可直达会话。
-  tasksByWorkspace: Record<string, RemoteTaskVm[]>;
+  /// 按 workspace 的看板投影；某 workspace 本轮同步失败时**缺席**（前端沿用上一轮成功快照）。
+  boardsByWorkspace: Record<string, RemoteWorkspaceBoardVm>;
+  inaccessibleWorkspaceId?: string | null;
   lastActiveWorkspaceId: string | null;
   connected: boolean;
+  /// PAT 已失效（401 过期/吊销，M5-dg）：true → 整表切「登录已失效，请重新连接」重登录态，
+  /// 快照保留语义不适用（数据不可能再新鲜）；boardsByWorkspace 恒空。
+  authInvalidated: boolean;
+}
+
+/// issue 镜像和执行摘要独立读取，后者不参与卡片发现。
+export interface RemoteWorkspaceBoardVm {
+  syncComplete: boolean;
+  issues: RemoteIssueVm[];
+}
+
+/// Shared envelope for independent live-task and local-history reads. syncComplete
+/// describes only the requested source; history is never evidence for eligibility.
+export interface RemoteExecutionSummaryVm {
+  runtimeId: string | null;
+  bindingGeneration: number;
+  workspaceId: string;
+  tasks: RemoteTaskVm[];
+  syncComplete: boolean;
+}
+
+export interface RemoteIssueVm {
+  issueId: string;
+  issueKey: string | null;
+  title: string;
+  statusCategory: string;
+  status: string;
+  statusName: string | null;
+  position: number;
+  assigneeType: string | null;
+  assigneeName: string | null;
+  updatedAt: string;
+  kind: string | null;
+}
+
+export interface RemoteIssueCard extends RemoteIssueVm {
+  /// UI 投影：仅同绑定、同空间、同 issue 的执行摘要可以填入。
+  tasks: RemoteTaskVm[];
+  dpmsLinkPending: boolean;
 }
 
 /// 上游拉取决策事件载荷（M5-ch 决策点）：pending 与 settled 同形，pending 的 outcome 为 null。
@@ -278,9 +308,19 @@ export interface RemoteSkillListItemVm {
   description: string;
   /// "new" | "exists"：exists = 本地全局库已有清洗后同名目录，同步将覆盖。
   localState: string;
+  /// 远端最后更新时间（server 原样透传；老 server 无该列时为 null）。
+  updatedAt: string | null;
 }
 
-/// 单个选中项的同步结果（pull_remote_skills 返回）。
+/// 远程 skill 预览详情（get_remote_skill_detail 返回；content 已剥离 frontmatter）。
+export interface RemoteSkillDetailVm {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+}
+
+/// 单个选中项的同步结果（pull_remote_skills 返回 / 逐项进度事件携带）。
 export interface RemoteSkillPullItemResultVm {
   id: string;
   name: string;
@@ -289,6 +329,11 @@ export interface RemoteSkillPullItemResultVm {
   /// skipped/failed 时的结构化错误码（如 multica.skill.not-found；failed 也可能是落库错误原文）。
   reason: string | null;
 }
+
+/// 本次 pull IPC 的私有通道：先确认可取消的登记，再逐项报告真实结果。
+export type RemoteSkillPullEventVm =
+  | { kind: 'registered'; registration: number }
+  | { kind: 'progress'; done: number; total: number; item: RemoteSkillPullItemResultVm };
 
 export interface RemoteSkillPullReportVm {
   results: RemoteSkillPullItemResultVm[];
@@ -2998,6 +3043,8 @@ export interface ConversationTaskRowVm {
   lastActivityAt?: string | null;
   activity?: ConversationTaskActivityVm | null;
   unreadTerminalResult?: ConversationTerminalResultVm | null;
+  /** Direct conversation with an agent identity and a terminal result to mark unread again. */
+  canMarkUnread?: boolean;
   latestRun?: ConversationRunSummaryVm | null;
   runs: ConversationRunSummaryVm[];
   runHistoryStatus: ConversationLoadStatus;
@@ -3539,6 +3586,12 @@ export interface RuntimeErrorInfoVm {
   diagnostic: string;
   raw?: unknown | null;
 }
+
+export type ConversationRunLocatorVm = Pick<ConversationRunVm, 'projectId' | 'taskId' | 'taskUuid' | 'runId'>;
+
+export type RemoteConversationStartVm =
+  | { status: 'confirmed'; locator: ConversationRunLocatorVm }
+  | { status: 'unknown'; locator: ConversationRunLocatorVm | null };
 
 export interface ConversationCreateResultVm {
   task: ConversationTaskRowVm;

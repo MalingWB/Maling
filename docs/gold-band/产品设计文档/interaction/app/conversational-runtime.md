@@ -1,5 +1,17 @@
 # 会话式运行时
 
+## 2026-11-26：Direct 会话标为未读
+
+- Direct 会话行右键菜单在常驻开关之下提供“标为未读”，仅当该行当前已读且存在可恢复的最新终局结果时出现；已有未读圆点、没有终局结果或缺少 Agent identity 时不显示该项目，因此菜单项本身就是可用性说明。
+- “标为未读”针对点开菜单时的会话实例，而不是可复用的任务编号。缺少 `taskUuid` 时不能执行。写入前必须确认 `(projectId, taskId, taskUuid)` 仍指向原实例；旧菜单或延迟请求不得改变同编号新会话的已读状态。
+- 标为未读不新增持久字段，只清除该 task 的 `seenTerminalEventId`，复用既有未读投影：侧栏提醒点、通知合并、已读确认、排序与后台回复规则全部保持单一事实源。最新终局结果保留，因此重复标为未读是幂等的。
+- 侧栏行由后端一次性 attention 投影给出 `canMarkUnread`（Direct + Agent identity + 存在最新终局结果），前端不根据 `unreadTerminalResult` 猜测是否有可恢复结果；整页仍只读一次 attention 文件，不按行追加读取。
+- 用户主动标为未读后，当前仍打开该会话的自动已读不能立即把它清掉：前端维护仅内存的短暂抑制表（project+task → eventId），已读请求在抑制期间跳过，已发出的确认响应也按事件匹配丢弃。用户重新进入会话、收到较新终局事件或删除 task 时清除抑制，不跨重启持久化。同一会话在标记请求未返回时收到较新终局事件，旧标记回包不能覆盖新结果，也不能恢复旧事件的抑制；即使新结果已经自动读过，也不重新点亮旧圆点。
+- 用户发起标记后又主动打开本会话，以后来的阅读意图为准，迟到的标记回包不能恢复未读。若会话只是一直聚焦，没有新的阅读意图，则同一终局事件的自动已读确认（ACK）等待标记结果：标记成功不确认该事件；标记失败才按通常的已读规则处理。
+- 失败时后端只返回错误码：会话不存在返回 `task.not-found`，没有可恢复终局结果返回 `conversation.unread-unavailable`；前端按错误码本地化，不新增对客文案分支。
+- 过度设计评审：现有 `latestTerminalResult` + `seenTerminalEventId` 已能表达“已读/未读”，未新增 flag、事件或第二套状态机；抑制表是单个有界 UI 竞态护栏，不写入磁盘，也不参与通知。
+- 性能评审：每页 attention 投影次数不变，`hasTerminalResult` 与未读结果在同一次文件读取中投影；菜单项在既有 memo 行内按布尔值渲染，不触发额外请求或列表重排。
+
 ## 2026-10-13：交互归属修正、后台停止结算与取消语义
 
 - 前端停止路由按"停止对象归属"判定，不按展示状态：无前台 turn 归属（后端 acpActive / runtimeActive 为 false，且本地没有发送中、等待乐观提示或等待响应的新 prompt）且存在 backgroundControl 时走 Direct 后台停止路径；`canStop` 只控制按钮可用性。会话级提问/权限挂起造成的 interaction-waiting 不得把停止推入前台路径。
@@ -801,7 +813,7 @@ Direct 在运行中的输入不是第二条并发 prompt，而是 attempt 级待
 - run 级导航缓存必须把 `followMode + selectedSessionKey + sessionTreeExpansion` 作为轻量视图状态与 run locator 一起保存。session tree 的 round/node 展开项使用完整 run locator 与树路径隔离，关闭下拉、切换页面或后台刷新时保留，关闭应用后清空；不得写入后端、localStorage、sessionStorage 或用户偏好文件。用户选择历史 attempt 或滚离底部后进入 manual 浏览态；页面卸载、路由切换、run 完成和首次后台 revalidate 都不得把 manual 静默重置为 auto。再次进入同一 run 时按“显式 attempt deep link → manual 记忆位置 → 后端当前/latest 默认”的优先级选择 session；命中 manual 记忆后继续复用该 attempt 的 ACP event-window 滚动锚点，viewport 首帧 follow 意图必须直接取缓存的 `atBottom`，不得先按贴底初始化再覆盖缓存。只有用户明确选择 active/current attempt 并回到底部才恢复 auto-follow。该视图状态沿用最多 12 项的进程内 LRU。
 - session tree 选择器复用共享 shadcn/Radix `Popover + ScrollArea`，不使用手写 absolute 浮层或全局 mousedown 监听。浮层按触发器定位并执行视口碰撞调整；树内容最大高度同时受组件设计上限与 Radix 当前可用视口高度约束，超出后只有树内容区纵向滚动，短列表不得被强制撑高。
 - 导航请求使用单调递增 request id；快速连续选择时只有最新请求且返回快照的 `projectId + taskUuid + runId` 完整匹配目标身份才能提交，较慢的旧请求即使顺序 locator 相同且最后返回也必须丢弃。加载态是 locator 对应内容的 transient 投影，不持久化、不复制 canonical session 生命周期。目标会话的实时订阅在首轮目标快照提交后启动，避免旧响应覆盖新选择。
-- 删除 Task 是同一导航生命周期中的破坏式状态转换：前端必须在发起删除 command 前，按 `projectId + taskUuid` 作废该实体已有的 Run 详情请求；`taskUuid` 从侧栏 Task 行经过工作区壳到删除事务必须完整透传，不得在中间层退化成 `taskId`。后端删除目录后才返回期间，迟到的旧读取成功或 `not found` 失败都不得提交或展示为全局操作错误。Run 快照首次补齐页面 `taskUuid` 时允许提交一次 canonical identity；后续 UUID 未变化时必须保持原页面对象 identity，不得通过等价 state 写入重新触发详情加载 effect。删除成功后，侧栏、Run/ACP 缓存、右侧工作区、当前页面与浏览器路由一次性收敛；删除失败且用户仍停留在目标 Task 时，重新读取权威详情。不得按错误字符串吞掉一般的 `not found`，也不得让同 `taskId` 的不同 UUID 互相作废请求。
+- 删除 Task 是同一导航生命周期中的破坏式状态转换：前端必须在发起删除 command 前，按 `projectId + taskUuid` 作废该实体已有的 Run 详情请求；`taskUuid` 从侧栏 Task 行经过工作区壳到删除事务必须完整透传，不得在中间层退化成 `taskId`。后端删除目录后才返回期间，迟到的旧读取成功或 `not found` 失败都不得提交或展示为全局操作错误。Run 快照首次补齐页面 `taskUuid` 时允许提交一次 canonical identity；后续 UUID 未变化时必须保持原页面对象 identity，不得通过等价 state 写入重新触发详情加载 effect。删除成功后，侧栏、Run/ACP 缓存、右侧工作区、当前页面与浏览器路由一次性收敛；删除失败且用户仍停留在目标 Task 时，重新读取权威详情。不得按错误字符串吞掉一般的 `not found`，也不得让同 `taskId` 的不同 UUID 互相作废请求。侧栏行缺少 `taskUuid` 时不发起删除；后端核对 UUID 不符时拒绝删除。只有删除成功才清理该会话的未读状态，不影响复用同一 `taskId` 的新会话。
 - ACP 首屏状态只由当前完整 session locator 的 `getAcpSession` 响应决定：请求未完成，或后端把纯 runtime-control placeholder 过滤为 `null` 时，始终显示品牌加载态并沿用有界重试。snapshot 已包含非 `none` lifecycle 或合法 `turnError` 时，即使 `availability=unavailable`、无 `sessionId` 且 timeline 为空，也属于成功查询结果，后端必须返回 Attempt VM；前端据 `eventPage.total=0` 进入 `ready-empty`，失败则展示结构化错误。只有 canonical Agent branch、包含 Gold Band 初始 metadata 与 prompt、已有可展示 timeline、或上述 settled empty VM 可以标记详情查询成功；Workflow/AUTO 初始化中断判断仍只把前三类 canonical 内容视为 Provider session 已建立，不能由空失败 VM 覆盖专用 shell。`eventPage.total>0` 且当前页为空时继续分页，不能显示空态。空态只展示居中的弱化提示文字，不使用背景、边框、圆角或卡片表面。run/session tree、switch 摘要、本地缓存、单独的 session established 标志或 live shell 都不是该请求的完成信号。
 - 已成功 hydrate 的 ACP 正文缓存是上条的明确例外：它必须使用完整 event-window identity 与仅由成功 `getAcpSession` 写入的运行期 `contentHydrated` 标记，不得由 summary/session prop/live event 伪造。命中时立即展示有界缓存内容并在后台 revalidate；刷新失败保留可用缓存，不回退到全屏 loading。
 - Conversation run 轻量摘要继续使用最多 12 项的内存 LRU；完整 ACP resource LRU 的会话数由 `acpChatResourceCacheSessionCount` 控制，默认 8，并按同一 event-window identity 原子持有 Session VM、有限事件窗口、正文 hydrate 标记与滚动/分页视图状态。两层共用现有 canonical locator且不持久化；切回已访问会话时，run 与正文均命中才允许直接恢复完整页面，任一层未命中则保持单一连续的页面级品牌加载态，不先显示全屏 Logo、再切换为会话框架内第二个 Logo。

@@ -1064,6 +1064,7 @@
     },
     "conversation": {
       "task-not-found": "This conversation could not be found.",
+      "unread-unavailable": "This conversation has no AI reply to mark as unread.",
       "session-superseded": "This session was continued by {{nodeId}} / {{attemptId}}. Continue in that attempt.",
       "task-running": "This conversation is still running. Stop it before deleting.",
       "task-delete-failed": "Failed to delete conversation: {{message}}",
@@ -1192,9 +1193,13 @@
       "stale-package": "The downloaded package is not newer than the running version."
     },
     "remote": {
-      "source-not-configured": "Task source is not configured. Connect first."
+      "source-not-configured": "Task source is not configured. Connect first.",
+      "history-busy": "Task history is busy. Try removing the task again.",
+      "rerun-accepted-unlinked": "The server accepted the request but did not confirm which task to prepare. Return to the board to check its status.",
+      "rerun-rejected": "The server rejected the requeue request."
     },
     "multica": {
+      "skill-pull-busy": "Another SKILL sync is in progress. Try again when it finishes.",
       "attachment-stage-failed": "Failed to download task attachments: {{message}}",
       "auth-failed": "Multica authentication failed: {{message}}",
       "claim-conflict": "This task has already been claimed by another daemon.",
@@ -1205,6 +1210,7 @@
       "runtime-offline": "Runtime is not ready. Please try again shortly.",
       "session-resume-failed": "Session resume failed. It will rerun as a new task.",
       "task-not-found": "This multica task could not be found.",
+      "token-invalid": "Multica sign-in has expired. Please reconnect.",
       "upstream-pull-invalid-decision": "Invalid decision. Please check and try again.",
       "upstream-pull-not-pending": "This pull has already finished; no choice is needed.",
       "workspace-already-bound": "This workspace is already bound.",
@@ -1576,16 +1582,26 @@
         "title": "Sync SKILLs from remote",
         "workspace": "Workspace",
         "reload": "Reload",
+        "searchPlaceholder": "Search name or description…",
         "newBadge": "New",
         "existsBadge": "Exists, will overwrite",
         "selectAll": "Select all",
         "selectedCount": "{{selected}} / {{total}} selected",
         "confirm": "Sync",
         "confirmWithOverwrite": "Sync (overwrite {{count}})",
+        "cancelSync": "Cancel sync",
+        "syncingProgress": "Syncing {{done}} / {{total}}",
+        "updatedAtLabel": "Updated {{time}}",
         "empty": "No SKILLs in this workspace",
         "notConnected": "Not connected to {{source}}",
         "connect": "Connect {{source}}",
         "loadFailed": "Failed to load remote SKILLs",
+        "preview": {
+          "emptyHint": "Click a card on the left to preview the SKILL",
+          "failed": "Failed to load preview",
+          "retry": "Retry",
+          "emptyContent": "This SKILL has no content"
+        },
         "reportTitle": "Sync Results",
         "reportSummary": "Created {{created}} · Overwritten {{overwritten}} · Skipped {{skipped}} · Failed {{failed}}",
         "outcomeCreated": "Created",
@@ -1595,6 +1611,7 @@
         "reason": {
           "multica.skill.not-found": "Already deleted on the remote",
           "multica.skill.name-collision": "Name conflict within this batch",
+          "multica.skill.cancelled": "Cancelled",
           "multica.remote-error": "Server error",
           "multica.not-connected": "Remote source not connected"
         }
@@ -3251,33 +3268,23 @@
         "emptyDescription": "Connect to view and claim {{source}} requirements.",
         "connectButton": "Connect {{source}}",
         "connectionSettings": "Connection address settings",
-        "cancelTask": "Cancel task",
         "executeTask": "Run",
         "removeTask": "Remove from list",
         "removeTaskHint": "Removed on this side only; refresh restores it",
         "removeTaskTerminalHint": "Removes the local completion record; it will not reappear on refresh",
         "rerunTask": "Re-run",
-        "rerunBadge": "Re-run",
-        "addWorkspace": "Add Workspace",
-        "noWorkspacesBound": "No workspaces bound",
+        "noWorkspacesBound": "Workspaces you join on {{source}} appear here automatically. You haven't joined any yet — join one on the platform first.",
         "status": {
           "queued": "Todo",
           "running": "Running",
           "completed": "Completed",
-          "failed": "Failed"
-        },
-        "dialog": {
-          "title": "Add Workspace",
-          "remoteWorkspace": "Remote workspace",
-          "provider": "Provider",
-          "add": "Add",
-          "needWorkspace": "Please select a remote workspace",
-          "noServerWorkspaces": "No bindable workspaces on the server yet. Create one in multica Web first.",
-          "allWorkspacesBound": "All remote workspaces are already bound."
+          "failed": "Failed",
+          "dispatched": "Claimed"
         }
       },
       "keepResident": "Keep session running",
       "releaseResident": "Allow session eviction",
+      "markUnread": "Mark as unread",
       "keepResidentHint": "Keep this session running when the Agent has scheduled tasks or other long-running work, so it is not closed while idle",
       "releaseResidentHint": "Session is kept running and will not be closed while idle. Click to allow eviction",
       "resident": "Kept running",
@@ -3287,7 +3294,9 @@
       "remoteNeedLocalWorkspace": "Add a local workspace before running a requirement",
       "remoteBindingTag": "{{source}} · {{title}}",
       "removeRemoteBinding": "Unbind task",
-      "remoteAttachmentHint": "Remote task attachment; downloaded and attached automatically on send",
+      "startUnconfirmed": "We couldn’t confirm whether the remote task started. Don’t send it again. Check its status in {{page}}.",
+      "excludeRemoteAttachment": "Skip “{{name}}” for this run",
+      "restoreRemoteAttachment": "Undo: include “{{name}}” in this run",
       "forgeBindingTag": "Generate · {{title}}",
       "removeForgeBinding": "Remove workflow source",
       "forgeProjectMismatch": "The workflow source belongs to another project — switch back to it, or remove the source tag in the composer before sending",
@@ -3499,9 +3508,7 @@
         "multica": "Multica"
       },
       "workspace": {
-        "label": "Workspace",
-        "remove": "Remove workspace",
-        "removeConfirm": "Remove this workspace? Its requirements will no longer be shown."
+        "label": "Workspace"
       },
       "issueKind": {
         "dev": "Dev",
@@ -3524,16 +3531,46 @@
         "hint": "This task must create a DPMS story and report its link; the badge clears once reported"
       },
       "issueStatus": {
+        "backlog": "Backlog",
         "todo": "To do",
-        "backlog": "Backlog"
+        "in_progress": "In progress",
+        "blocked": "Blocked",
+        "done": "Done",
+        "cancelled": "Cancelled",
+        "in_review": "In review"
       },
       "column": {
-        "empty": "No tasks"
+        "empty": "No issues",
+        "loadMore": "Load more ({{count}} left)"
+      },
+      "directTasks": "Direct tasks",
+      "staleBoard": "Sync is unavailable. Showing the last synced board.",
+      "syncUnavailable": "Status sync is temporarily unavailable",
+      "authInvalidated": {
+        "title": "Sign-in expired",
+        "description": "The connection credential has expired or been revoked. Reconnect to {{source}} to resume syncing.",
+        "reconnect": "Reconnect"
       },
       "account": {
         "connected": "Connected"
       },
-      "openPlatform": "Open {{source}} platform"
+      "openPlatform": "Open {{source}} platform",
+      "assignee": {
+        "agent": "Agent",
+        "member": "Member",
+        "squad": "Squad",
+        "unassigned": "Unassigned",
+        "other": "Other assignee"
+      },
+      "executionUnavailable": "Local task availability could not be verified. Refresh to try again.",
+      "historyLoading": "Loading local execution history…",
+      "historyUnavailable": "Local execution history is unavailable. Refresh to try again.",
+      "workspaceInaccessible": "This workspace board is unavailable. Check your access or select another workspace.",
+      "preparingTask": "Preparing the remote task…",
+      "receiptPending": "Still waiting for the server to confirm the task. You can stay here or return to the board.",
+      "prepareTimeout": "The task is not ready yet. Refresh to check the same task again.",
+      "prepareExpired": "This task is no longer available. Return to the board to choose another task.",
+      "rerunUnconfirmed": "Could not confirm whether the issue was queued. Refresh the board before deciding whether to retry."
     },
     "upstreamPull": {
       "title": "Upstream deliverable not pulled yet",

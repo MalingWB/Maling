@@ -1,7 +1,7 @@
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ExternalLink, Folders, Globe, ListFilter, Loader2, Plus, RotateCw, Search, Settings, Trash2, User, Wifi, WifiOff } from 'lucide-react';
+import { ChevronDown, ExternalLink, Folders, Globe, ListFilter, Loader2, RotateCw, Search, Settings, User, Wifi, WifiOff } from 'lucide-react';
 import {
   Select,
   SelectContent,
@@ -9,24 +9,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Page, PageHeader } from '@/components/PageScaffold';
-import { RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
-import { MulticaAddWorkspaceDialog } from '@/components/conversation/MulticaAddWorkspaceDialog';
+import type { RemotePreparation } from './RemoteTaskPreparationPage';
+import { canRerunIssueCard, RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
 import { MulticaConnectDialog } from '@/components/conversation/MulticaConnectDialog';
 import { MulticaConnectionSettingsDialog } from '@/components/conversation/MulticaConnectionSettingsDialog';
 import { cn } from '@/lib/utils';
@@ -34,24 +23,25 @@ import { useConversationComposerDraft } from '@/lib/conversation-composer-draft'
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { isRemoteTaskSource, REMOTE_TASK_SOURCES, remoteTaskSourceLabel, type RemoteTaskSource } from '@/lib/remote-sources';
 import {
-  cancelRemoteTask,
   getMulticaSettings,
+  getRemoteExecutionSummary,
+  getRemoteExecutionHistory,
+  getRemoteIssueBoard,
   getRemoteTaskRequirement,
-  getRemoteTasks,
   openExternalUrl,
-  reconcileRemoteTaskStatuses,
-  removeMulticaWorkspace,
   removeRemoteCompletedTask,
-  rerunRemoteTask,
+  requestMulticaWorkspaceSync,
+  rerunRemoteIssue,
   setActiveMulticaWorkspace,
   subscribeRemoteSourceSettingsUpdates,
   subscribeRemoteTaskUpdates,
 } from '@/api';
 import { displayAppError } from '@/i18n';
 import type {
+  ConversationRunLocatorVm,
   MulticaSettingsVm,
-  MulticaWorkspaceRefVm,
-  RemoteConversationSidebarVm,
+  RemoteIssueBoardVm,
+  RemoteIssueVm,
   RemoteTaskVm,
 } from '@/types';
 
@@ -61,54 +51,82 @@ import type {
  * `bug`/`general` 只在「全部」出现——三档贴合本次拆分场景（开发/测试两条主线），
  * 不为闭集枚举铺全量过滤 UI；后续需要再扩一档，成本为零。
  * 纯客户端过滤已加载列表（O(n)，无新请求）：multica 已确认无需 `?kind=` 服务端过滤。
+ * 只按 issue 镜像的 `kind` 过滤，与本机 task 列表无关。
  * 瞬时 UI 状态（useState），不持久化（ui-interaction §7：不记忆临时业务输入）。
  */
 const ISSUE_KIND_FILTERS = ['all', 'dev', 'test'] as const;
 type IssueKindFilter = (typeof ISSUE_KIND_FILTERS)[number];
 
-/// 终态对账轮询周期（毫秒，multica 状态对账改造）：页面驱动——mount 即一轮 + 周期轮询，
-/// document 隐藏时跳过。30s 在「issue 状态及时性」与「无谓 batch 请求」间取衡（本地终态
-/// 历史有界 50，单批即达；后端单飞防叠发）。
-const REMOTE_TASK_RECONCILE_INTERVAL_MS = 30_000;
+const REMOTE_TASK_REFRESH_INTERVAL_MS = 10_000;
+// 系统可能连续发送 focus / visibilitychange；与相邻 tick 合并，第一次唤醒不等待。
+const BOARD_WAKE_COALESCE_MS = 1_000;
 
-/// 纯函数：按类型过滤任务（接口层可单测）。`all` 原样返回；dev/test 仅保留该类型。
-/// 未知/缺失 kind 只在「全部」出现——旧 server 不发类型字段时所有任务都是 `null`，
-/// 此时选开发/测试会把任务**全部过滤掉**（四列皆空）。这是版本解耦下的既定行为（默认「全部」
-/// 故不影响用户），不是遗漏：类型过滤的前提就是拿到了类型字段。
-export function filterTasksByIssueKind(tasks: RemoteTaskVm[], filter: IssueKindFilter): RemoteTaskVm[] {
-  if (filter === 'all') return tasks;
-  return tasks.filter((task) => task.kind === filter);
+type Removal = { order: number } & ({ domain: 'execution' } | { domain: 'history'; locator: ConversationRunLocatorVm });
+const EMPTY_REMOVALS: ReadonlyMap<string, Removal> = new Map();
+
+/// 纯函数：按类型过滤 issue 卡（接口层可单测）。`all` 原样返回；dev/test 仅保留
+/// `card.kind` 匹配的卡。未知/缺失 kind 只在「全部」出现——旧 server 不发类型字段时
+/// 所有卡都是 `null`，此时选开发/测试会把卡**全部过滤掉**（可见列皆空）。这是版本解耦下的
+/// 既定行为（默认「全部」故不影响用户），不是遗漏：类型过滤的前提就是拿到了类型字段。
+export function filterCardsByIssueKind<T extends RemoteIssueVm>(cards: T[], filter: IssueKindFilter): T[] {
+  if (filter === 'all') return cards;
+  return cards.filter((card) => card.kind === filter);
 }
 
-/// 纯函数：按任务名过滤（任务多了之后的检索入口）——大小写不敏感子串匹配，query trim 后
-/// 为空 = 不过滤（原样引用返回，与 `filterTasksByIssueKind` 的 `all` 同约定）。
-/// 纯客户端过滤已加载列表（O(n·m)，n = 单工作空间任务数：pending 随 backlog 增长 + 终态
-/// 硬上限 50 + running 个位数；人频按键单次执行），无新请求。退化兜底：pending 行 title
-/// 缺失时后端已回退为 remote_task_id，退化标题仍可被搜索。导出供单测固化匹配语义。
-export function filterTasksByTitle(tasks: RemoteTaskVm[], query: string): RemoteTaskVm[] {
+/// 搜索只依赖 issue 镜像；pending 波动不能改变同一查询下的卡片集合。
+export function filterCardsBySearch<T extends RemoteIssueVm>(cards: T[], query: string): T[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) return tasks;
-  return tasks.filter((task) => task.title.toLowerCase().includes(needle));
+  return needle ? cards.filter(card => card.title.toLowerCase().includes(needle) || card.issueKey?.toLowerCase().includes(needle)) : cards;
 }
 
+/// 只留当前选择的一份完整板。授权未失效的临时错误可以保留同域快照。
+export function mergeBoardSnapshot(previous: RemoteIssueBoardVm | null, next: RemoteIssueBoardVm, workspaceId = selectBoardWorkspace(next, null)) {
+  if (!next.connected || next.authInvalidated) return { board: next, retainedWorkspaceIds: [] as string[] };
+  const allowed = workspaceId && next.inaccessibleWorkspaceId !== workspaceId && next.workspaces.some(w => w.id === workspaceId);
+  const fresh = allowed && next.boardsByWorkspace[workspaceId]?.syncComplete ? next.boardsByWorkspace[workspaceId] : undefined;
+  const retained = !fresh && allowed && previous?.bindingGeneration === next.bindingGeneration ? previous.boardsByWorkspace[workspaceId] : undefined;
+  const boardsByWorkspace = workspaceId && (fresh || retained) ? { [workspaceId]: (fresh ?? retained)! } : {};
+  return { board: { ...next, boardsByWorkspace }, retainedWorkspaceIds: retained && workspaceId ? [workspaceId] : [] };
+}
+
+type BoardIdentity = Pick<RemoteIssueBoardVm, 'bindingGeneration' | 'workspaces' | 'lastActiveWorkspaceId' | 'connected'>;
+
+function selectBoardWorkspace(identity: BoardIdentity, desired: string | null) {
+  return identity.workspaces.find(w => w.id === desired)?.id
+    ?? identity.workspaces.find(w => w.id === identity.lastActiveWorkspaceId)?.id ?? identity.workspaces[0]?.id ?? null;
+}
+
+function authorizedBoards(boards: RemoteIssueBoardVm['boardsByWorkspace'], identity: BoardIdentity) {
+  const allowed = new Set(identity.workspaces.map(w => w.id));
+  return Object.fromEntries(Object.entries(boards).filter(([id]) => identity.connected && allowed.has(id)));
+}
+
+interface BoardFlight {
+  pending: boolean;
+  promise: Promise<void>;
+}
+
+type RowsDomain = 'execution' | 'history';
+type ExecutionRead = { workspaceId: string; bindingGeneration: number; selection: number; origin: string };
+// null partial means the baseline is current; an empty partial still means eligibility is unknown.
+type ExecutionView = { scope: ExecutionRead; runtimeId: string | null; baseline: RemoteTaskVm[]; partial: RemoteTaskVm[] | null };
 interface RemoteTaskManagementPageProps {
   /// 直达指定远程/本地 run 的会话页（复用本地侧栏 onSelectRun 同路径）。
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
-  /// 远程任务「点击执行」claim 后进入会话准备页（落 conversation-home，预选最近活跃本地工作区）。
-  onPrepareRemoteTask: () => void;
+  /// 只读预填后进入会话准备页；用户发送时才领取 task。
+  onPrepareRemoteTask: (request?: RemotePreparation) => void;
 }
 
 /**
- * 远程任务管理页（容器）--会话模式专用整页。
+ * 远程任务管理页（容器）——会话模式专用整页（issue 锚看板）。
  *
  * 页头与定时任务/运行模式管理页同构：`variant="integrated"` + icon + 标题，无 actions/副标题。
  * 来源/工作空间/账号/刷新等 multica 专属控件统一下沉到底部工具条，且仅在 `source === 'multica'`
- * 且已连接时渲染--工作空间与 PAT 账号都是 multica 专属概念，未来接入其他来源未必有；source 门控
+ * 且已连接时渲染——工作空间与 PAT 账号都是 multica 专属概念，未来接入其他来源未必有；source 门控
  * 让本页前向兼容（新来源只需在自己的 body 分支自绘控件，不污染 multica 路径）。
  *
- * 工作空间控件是 Popover picker：选定工作空间 + 内嵌「添加/移除工作空间」（移除走 AlertDialog 确认，
- * 对齐定时任务 delete 模式 + ui-interaction §1）。选定值持久化到 `active_workspace_id`
- * （`setActiveMulticaWorkspace`），默认 `lastActiveWorkspaceId`。
+ * Issue 快照决定卡片，本机执行摘要决定 task 入口。两者独立刷新、各自合并并发读取。
+ * 暂时失败可保留同域已知内容；切换绑定或失去权限则撤销展示和操作资格。
  */
 export function RemoteTaskManagementPage({
   onSelectRun,
@@ -117,82 +135,365 @@ export function RemoteTaskManagementPage({
   const { t } = useTranslation();
   const readOnly = useReadOnlyExperience();
   const composerDraft = useConversationComposerDraft();
-  const [vm, setVm] = useState<RemoteConversationSidebarVm | null>(null);
+  const [vm, setVm] = useState<RemoteIssueBoardVm | null>(null);
   const [settingsVm, setSettingsVm] = useState<MulticaSettingsVm | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [boardError, setBoardError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<{ key: string } | null>(null);
+  const busyKey = busy?.key ?? null;
+  function startBusy(key: string) {
+    const op = { key };
+    setBusy(op);
+    return () => { if (mountRef.current) setBusy(owner => owner === op ? null : owner); };
+  }
+  // 本轮发生「同步失败保留快照」的空间 id 集合（设计 §3.5-4）：提示按选定空间派生
+  // （`syncDegraded`，见 effectiveWorkspaceId 之后），不做全局标志——他空间保留快照不该
+  // 把当前新鲜视图误标为「暂不可用」。整轮 fetch 失败时所有已知空间都算保留。
+  const [retainedWorkspaceIds, setRetainedWorkspaceIds] = useState<ReadonlySet<string>>(new Set());
   // 连接弹窗（M5-ay）：null=关闭；'connect'=连接按钮入口（纯确认后连接）；'settings'=设置
   // icon 入口（地址设置，只保存不连接）。两弹窗互斥单飞行（同一时刻至多一个连接流程）。
   const [connectionDialog, setConnectionDialog] = useState<'connect' | 'settings' | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [source, setSource] = useState<RemoteTaskSource>('multica');
   const [issueKindFilter, setIssueKindFilter] = useState<IssueKindFilter>('all');
-  // 任务名搜索（列表检索增强）：与类型筛选同层的纯客户端过滤，见 `filterTasksByTitle`。
+  // 卡片/任务检索：与类型筛选同层的纯客户端过滤，见 `filterCardsBySearch`。
   // 瞬时 UI 状态（useState），不持久化（ui-interaction §7：不记忆临时业务输入）。
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>('');
-  const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-  const [pendingRemoveWorkspace, setPendingRemoveWorkspace] = useState<MulticaWorkspaceRefVm | null>(null);
-  // 「移出列表」的任务 id（本页视图过滤层）：终态行（completed/failed）的唯一数据源是本地
-  // remote_completed_tasks 历史（服务端不回传终态），移出时已真删除本地条目（见
-  // handleRemoveTask）——此集合只为删除到下一次 fetch 之间提供即时移除；pending/running 行
-  // 每次从服务端/内存重建，视图过滤即全部语义（服务端删除后自然消失）。任何一次成功
-  // re-fetch 都清空此集合。瞬时 UI 状态，不持久化（ui-interaction §7）。
-  const [removedTaskIds, setRemovedTaskIds] = useState<ReadonlySet<string>>(new Set());
+  // 直接任务可以移出视图；issue 镜像没有本地移除路径。
+  const [removedByWorkspace, setRemovedByWorkspace] = useState<Record<string, ReadonlyMap<string, Removal>>>({});
+  const [inaccessible, setInaccessible] = useState<ReadonlySet<string>>(new Set());
+  const [execution, setExecution] = useState<ExecutionView | null>(null);
+  const executionScope = useRef<ExecutionRead | null>(null);
+  const [history, setHistory] = useState<{ scope: ExecutionRead; tasks: RemoteTaskVm[]; unavailable: boolean } | null>(null);
+  const rowFlights = useRef<Partial<Record<RowsDomain, BoardFlight & { scope: ExecutionRead }>>>({});
+  const openingPreparation = useRef(false);
   const mountRef = useRef(true);
-
-  const fetchTasks = useCallback(() => {
-    setError(null);
-    // 返回 promise 供手动刷新链接 refreshing 收尾（mount/event 调用忽略返回值）。
-    return getRemoteTasks()
-      .then((next) => {
-        if (mountRef.current) {
-          setVm(next);
-          // 新数据到达 = 一次「刷新」：视图级移出全部恢复（刷新即恢复语义）。
-          setRemovedTaskIds(new Set());
-        }
-      })
-      .catch((err) => { if (mountRef.current) setError(displayAppError(t, err)); })
-      .finally(() => { if (mountRef.current) setLoading(false); });
-  }, [t]);
-
-  const fetchSettings = useCallback(() => {
-    return getMulticaSettings()
-      .then((next) => { if (mountRef.current) setSettingsVm(next); })
-      .catch((err) => { if (mountRef.current) setError(displayAppError(t, err)); });
-  }, [t]);
-
-  const refreshAll = useCallback((): Promise<void> => {
-    // 返回 Promise 供 useEventDrivenRefresh 做事件去重计时（in-flight + pending 合并）。
-    return Promise.all([fetchTasks(), fetchSettings()]).then(() => undefined);
-  }, [fetchTasks, fetchSettings]);
-
-  const handleManualRefresh = useCallback(() => {
-    setRefreshing(true);
-    // 手动刷新附带一轮终态对账（静默——列表/设置错误照常回显，对账是增强路径失败不打扰；
-    // 后端有变更会 emit remote-tasks-updated，经事件通道再触发一次合并刷新）。
-    reconcileRemoteTaskStatuses().catch(() => undefined);
-    Promise.all([fetchTasks(), fetchSettings()]).finally(() => {
-      if (mountRef.current) setRefreshing(false);
+  // One flight per requested workspace. Switching does not queue behind another workspace;
+  // only the current selection generation can publish data, errors or loading state.
+  const desired = useRef<string | null>(null);
+  const selectionGeneration = useRef(0);
+  const flights = useRef(new Map<string | null, BoardFlight & { controller: AbortController }>());
+  const cancelBoards = useCallback(() => {
+    for (const flight of flights.current.values()) flight.controller.abort();
+    flights.current.clear();
+  }, []);
+  const vmRef = useRef<RemoteIssueBoardVm | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const binding = useRef<number | null>(null);
+  // Settings and board commands both capture local identities before board HTTP. Order their
+  // observations by request start, not completion; cards are never membership authority.
+  const readSequence = useRef(0);
+  // A cached board (or its absence) is not a timestamp for workspace authorization.
+  const accessOrder = useRef(new Map<string, number>());
+  const membership = useRef<{ order: number; identity: BoardIdentity } | null>(null);
+  const hiddenBoardDemand = useRef<'none' | 'sample' | 'invalidate'>('none');
+  const hiddenSettingsDirty = useRef(false);
+  const settingsGeneration = useRef(0);
+  const rediscover = useRef<() => void>(() => {});
+  // Board、设置、执行摘要共享绑定代次。更高代先撤销全部旧权限；来自任一域的低代结果无效。
+  const observeBinding = useCallback((next: number) => {
+    if (binding.current !== null && next < binding.current) return 'obsolete';
+    const replaced = binding.current !== null && next > binding.current;
+    binding.current = next;
+    if (!replaced) return 'same';
+    ++selectionGeneration.current;
+    vmRef.current = null; membership.current = null; executionScope.current = null; accessOrder.current.clear();
+    desired.current = null; cancelBoards();
+    setVm(null); setSettingsVm(null); setExecution(null); setHistory(null); setSelectedWorkspaceId(null);
+    setInaccessible(new Set()); setRemovedByWorkspace({}); setRetainedWorkspaceIds(new Set());
+    setBusy(null); setError(null); setBoardError(null); setLoading(true);
+    return 'replaced';
+  }, [cancelBoards]);
+  const refreshRows = useCallback(function refreshRows(domain: RowsDomain, invalidate = true): Promise<void> {
+    const scope = executionScope.current;
+    if (!scope || document.visibilityState !== 'visible') return Promise.resolve();
+    const existing = rowFlights.current[domain];
+    if (existing?.scope === scope) {
+      if (invalidate) existing.pending = true;
+      return existing.promise;
+    }
+    const order = ++readSequence.current;
+    const current = () => mountRef.current && executionScope.current === scope && selectionGeneration.current === scope.selection && binding.current === scope.bindingGeneration;
+    const flight = { scope, pending: false, promise: Promise.resolve() };
+    rowFlights.current[domain] = flight;
+    const unavailable = () => {
+      if (!current()) return;
+      if (domain === 'history') {
+        setHistory(prev => ({ scope, tasks: prev?.scope === scope ? prev.tasks : [], unavailable: true }));
+        return;
+      }
+      setExecution(prev => prev?.scope === scope
+        ? (prev.partial === null ? { ...prev, partial: [] } : prev)
+        : { scope, runtimeId: null, baseline: [], partial: [] });
+    };
+    flight.promise = (domain === 'history' ? getRemoteExecutionHistory : getRemoteExecutionSummary)(scope.workspaceId).then(summary => {
+      if (!mountRef.current) return;
+      const transition = observeBinding(summary.bindingGeneration);
+      if (transition === 'replaced') { rediscover.current(); return; }
+      if (transition === 'obsolete' || !current()) return;
+      if (summary.workspaceId !== scope.workspaceId || summary.bindingGeneration !== scope.bindingGeneration) { unavailable(); return; }
+      if (domain === 'history') {
+        if (summary.syncComplete) setHistory({ scope, tasks: summary.tasks, unavailable: false });
+        else unavailable();
+      } else if (summary.syncComplete) setExecution({ scope, runtimeId: summary.runtimeId, baseline: summary.tasks, partial: null });
+      else setExecution(prev => ({ scope, runtimeId: summary.runtimeId, baseline: prev?.scope === scope ? prev.baseline : [], partial: summary.tasks }));
+      if (summary.syncComplete) setRemovedByWorkspace(prev => {
+        if (!prev[scope.workspaceId]) return prev;
+        const retained = new Map([...prev[scope.workspaceId]].filter(([, removedAt]) => removedAt.domain !== domain || removedAt.order >= order));
+        if (retained.size === prev[scope.workspaceId].size) return prev;
+        const next = { ...prev }; if (retained.size) next[scope.workspaceId] = retained; else delete next[scope.workspaceId];
+        return next;
+      });
+    }).catch(unavailable).finally(() => {
+      if (rowFlights.current[domain] !== flight) return;
+      delete rowFlights.current[domain];
+      if (current() && flight.pending) return refreshRows(domain, false);
     });
-  }, [fetchTasks, fetchSettings]);
+    return flight.promise;
+  }, [observeBinding]);
+  const refreshHistory = useCallback((invalidate = true) => refreshRows('history', invalidate), [refreshRows]);
+  const refreshBoard = useCallback(function refreshBoard(invalidate = true): Promise<void> {
+    if (document.visibilityState !== 'visible') {
+      if (invalidate) hiddenBoardDemand.current = 'invalidate';
+      return Promise.resolve();
+    }
+    const id = desired.current;
+    const existing = flights.current.get(id);
+    if (existing) {
+      if (invalidate) existing.pending = true;
+      return existing.promise;
+    }
+    const generation = selectionGeneration.current;
+    const order = ++readSequence.current;
+    const current = () => mountRef.current && generation === selectionGeneration.current;
+    setRefreshing(true);
+    const flight = { pending: false, promise: Promise.resolve(), controller: new AbortController() };
+    flights.current.set(id, flight);
+    flight.promise = getRemoteIssueBoard(id, flight.controller.signal).then(response => {
+      const next = { ...response };
+      if (!mountRef.current) return;
+      const selected = current() && !flight.controller.signal.aborted;
+      const transition = observeBinding(next.bindingGeneration);
+      if (transition === 'obsolete') return;
+      if (next.authInvalidated) {
+        // A PAT is revoked for the whole binding, even when the request lost its display target.
+        const invalid = { ...(vmRef.current ?? next), authInvalidated: true, boardsByWorkspace: {} };
+        vmRef.current = invalid; executionScope.current = null;
+        setVm(invalid); setExecution(null); setHistory(null); setBusy(null);
+        setError(null); setBoardError(null); setLoading(false); setRefreshing(false);
+        return;
+      }
+      if (vmRef.current?.authInvalidated) return; // Reconnect installs a new binding generation.
+      const known = membership.current;
+      const newerMembership = known && known.order > order && known.identity.bindingGeneration === next.bindingGeneration;
+      const identity = newerMembership ? known.identity : next;
+      const active = selectBoardWorkspace(identity, id);
+      const denied = next.inaccessibleWorkspaceId;
+      if (denied && identity.connected && identity.workspaces.some(w => w.id === denied)) {
+        if (order < (accessOrder.current.get(denied) ?? 0)) return;
+        accessOrder.current.set(denied, order);
+        setInaccessible(prev => prev.has(denied) ? prev : new Set([...prev, denied]));
+        const previous = vmRef.current;
+        if (previous && (previous.boardsByWorkspace[denied] || executionScope.current?.workspaceId === denied)) {
+          const boards = { ...previous.boardsByWorkspace };
+          delete boards[denied];
+          // Also fence an already pending action before the React effects drop its execution scope.
+          vmRef.current = { ...previous, inaccessibleWorkspaceId: denied, boardsByWorkspace: boards };
+          setVm(vmRef.current);
+        }
+      } else if (active && identity.connected && next.boardsByWorkspace[active]?.syncComplete) {
+        // An authorized read may also arrive after leaving A. Record its order, not its card payload.
+        if (order < (accessOrder.current.get(active) ?? 0)) return;
+        accessOrder.current.set(active, order);
+        setInaccessible(prev => {
+          if (!prev.has(active)) return prev;
+          const ids = new Set(prev); ids.delete(active); return ids;
+        });
+      }
+      if (!selected) {
+        if (transition === 'replaced') rediscover.current();
+        return;
+      }
+      if (transition === 'replaced') { setRefreshing(false); setLoading(false); }
+      setBoardError(null);
+      if (newerMembership) {
+        Object.assign(next, known.identity);
+        next.boardsByWorkspace = authorizedBoards(next.boardsByWorkspace, known.identity);
+      } else {
+        const { bindingGeneration, workspaces, lastActiveWorkspaceId, connected } = next;
+        membership.current = { order, identity: { bindingGeneration, workspaces, lastActiveWorkspaceId, connected } };
+      }
+      const merged = mergeBoardSnapshot(vmRef.current, next, active);
+      vmRef.current = merged.board;
+      setVm(merged.board);
+      setRetainedWorkspaceIds(new Set(merged.retainedWorkspaceIds));
+      desired.current = active;
+      setSelectedWorkspaceId(active);
+      // An explicitly requested workspace was unbound. Its response contains identities only;
+      // the newly selected fallback must be read under its own ID.
+      if (next.connected && !next.authInvalidated && id && active && active !== id) {
+        ++selectionGeneration.current;
+        setLoading(true);
+        void refreshBoard();
+      }
+    }).catch(err => {
+      if (!current() || flight.controller.signal.aborted || vmRef.current?.authInvalidated) return;
+      if (id && vmRef.current?.boardsByWorkspace[id]) {
+        setRetainedWorkspaceIds(prev => new Set([...prev, id]));
+      } else {
+        setBoardError(displayAppError(t, err));
+      }
+    }).finally(() => {
+      if (flights.current.get(id) !== flight) return;
+      flights.current.delete(id);
+      if (mountRef.current && flight.pending && (current() || desired.current === id)) {
+        if (document.visibilityState === 'visible') return refreshBoard(false);
+        hiddenBoardDemand.current = 'invalidate';
+      }
+      if (current()) { setLoading(false); setRefreshing(false); }
+    });
+    return flight.promise;
+  }, [t, observeBinding]);
 
-  // mountRef 守卫卸载后的 setState（fetch 链异步 resolve 可能晚于 unmount）。
+  const fetchSettings = useCallback(async (invalidation = false) => {
+    const order = ++readSequence.current;
+    const gen = ++settingsGeneration.current;
+    try {
+      const next = await getMulticaSettings();
+      if (!mountRef.current) return;
+      const transition = observeBinding(next.bindingGeneration);
+      if (transition === 'obsolete' || (transition !== 'replaced' && gen !== settingsGeneration.current)) return;
+      const replacement = transition === 'replaced';
+      const identity: BoardIdentity = { bindingGeneration: next.bindingGeneration, connected: next.connected, workspaces: next.workspaces, lastActiveWorkspaceId: next.activeWorkspaceId };
+      if (replacement || !membership.current || order > membership.current.order) {
+        membership.current = { order, identity };
+        const previous = vmRef.current;
+        if (previous || invalidation) {
+          const projected: RemoteIssueBoardVm = {
+            source: previous?.source ?? 'multica', ...identity,
+            authInvalidated: previous?.authInvalidated ?? false,
+            boardsByWorkspace: authorizedBoards(previous?.boardsByWorkspace ?? {}, identity),
+          };
+          vmRef.current = projected;
+          setVm(projected);
+          const allowed = new Set(identity.workspaces.map(w => w.id));
+          for (const id of accessOrder.current.keys()) if (!allowed.has(id)) accessOrder.current.delete(id);
+          setRemovedByWorkspace(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => allowed.has(id))));
+          setRetainedWorkspaceIds(prev => new Set([...prev].filter(id => allowed.has(id))));
+        }
+        const active = identity.connected ? selectBoardWorkspace(identity, desired.current) : null;
+        if (replacement || (invalidation && active !== desired.current)) {
+          if (!replacement) { ++selectionGeneration.current; cancelBoards(); }
+          desired.current = active;
+          setSelectedWorkspaceId(active);
+          setBoardError(null);
+          setBusy(null);
+          setError(null);
+          setLoading(active !== null);
+          setRefreshing(active !== null);
+          if (active !== null) void refreshBoard();
+        }
+      }
+      setSettingsVm(next);
+    } catch (err) {
+      if (mountRef.current && gen === settingsGeneration.current) setError(displayAppError(t, err));
+    }
+  }, [t, refreshBoard, observeBinding, cancelBoards]);
+
+  const refreshBoth = useCallback((invalidate = true) => Promise.all([refreshBoard(invalidate), refreshRows('execution', invalidate)]).then(() => {}), [refreshBoard, refreshRows]);
+  const refreshVisible = useCallback((invalidate = true) => {
+    void refreshHistory(invalidate);
+    return refreshBoth(invalidate);
+  }, [refreshHistory, refreshBoth]);
+  const handleManualRefresh = useCallback(() => {
+    setError(null);
+    setBoardError(null);
+    void refreshVisible();
+  }, [refreshVisible]);
+  const refreshConnection = useCallback(() => {
+    if (document.visibilityState !== 'visible') {
+      hiddenSettingsDirty.current = true;
+      return refreshVisible();
+    }
+    // No board read for known empty membership; discovery starts the new explicit scope.
+    const board = desired.current || !vmRef.current || flights.current.has(null)
+      ? refreshVisible() : Promise.resolve();
+    void fetchSettings(true);
+    return board;
+  }, [fetchSettings, refreshVisible]);
+
+  useEffect(() => { rediscover.current = () => { void refreshConnection(); }; }, [refreshConnection]);
+  useEventDrivenRefresh(() => { void refreshVisible(); }, [notify => subscribeRemoteTaskUpdates((sender, historyWorkspaceId) => {
+    // Only the originating mount owns the guaranteed post-response reconciliation.
+    const scope = executionScope.current;
+    if (sender && sender === scope?.origin) return;
+    if (historyWorkspaceId !== undefined) {
+      if (scope?.workspaceId === historyWorkspaceId) void refreshHistory();
+    } else notify();
+  })]);
+  useEventDrivenRefresh(() => { void refreshConnection(); }, [subscribeRemoteSourceSettingsUpdates]);
   useEffect(() => {
     mountRef.current = true;
-    return () => { mountRef.current = false; };
-  }, []);
+    const initialize = () => {
+      if (document.visibilityState !== 'visible') {
+        if (flights.current.size) { cancelBoards(); hiddenBoardDemand.current = 'invalidate'; }
+        const previous = vmRef.current;
+        if (previous?.connected && !previous.authInvalidated && previous.workspaces.length && hiddenBoardDemand.current === 'none') hiddenBoardDemand.current = 'sample';
+        return;
+      }
+      if (hiddenSettingsDirty.current) {
+        hiddenSettingsDirty.current = false;
+        hiddenBoardDemand.current = 'none';
+        void refreshConnection();
+        return;
+      }
+      if (settingsGeneration.current === 0) void fetchSettings();
+      if (hiddenBoardDemand.current !== 'none' || !vmRef.current) {
+        const invalidate = hiddenBoardDemand.current === 'invalidate';
+        hiddenBoardDemand.current = 'none';
+        void refreshVisible(invalidate);
+      }
+    };
+    initialize();
+    document.addEventListener('visibilitychange', initialize);
+    return () => { mountRef.current = false;
+      // A synchronous StrictMode effect replay keeps the same visible demand.
+      queueMicrotask(() => { if (!mountRef.current) cancelBoards(); });
+      document.removeEventListener('visibilitychange', initialize); };
+  }, [refreshVisible, fetchSettings, refreshConnection, cancelBoards]);
 
-  // 任务生命周期（remote-tasks-updated）+ 连接/工作空间配置变更（remote-source-settings-updated）
-  // 都触发 refreshAll；两通道经 useEventDrivenRefresh 合并去重（事件风暴→1 in-flight + 1 pending，
-  // 不再每事件双 fetch），并修复异步 unlisten 泄漏 + 解耦 refreshAll 身份变化（不再因 t 重订阅）。
-  useEventDrivenRefresh(
-    refreshAll,
-    [subscribeRemoteTaskUpdates, subscribeRemoteSourceSettingsUpdates],
-    { refreshOnMount: true },
-  );
+  const connected = vm?.connected ?? settingsVm?.connected ?? false;
+  // PAT 失效（M5-dg）：重登录态判据——整表替换快照、隐藏工具条、渲染重连入口。
+  const authInvalidated = vm?.authInvalidated ?? false;
+  const workspaces = vm?.workspaces ?? settingsVm?.workspaces ?? [];
+  const hasWorkspaces = workspaces.length > 0;
+
+  // 成员资格由后端限频校准；即便空间为空也发需求信号，变更由设置事件回流。
+  // 不等待 sync 结果、不以其完成为由重读看板；空集没有可轮询的板。
+  useEffect(() => {
+    if (source !== 'multica' || !connected || authInvalidated) return;
+    let lastWake = -Infinity;
+    const requestVisibleData = (initial: boolean) => {
+      if (document.visibilityState !== 'visible') return;
+      const now = performance.now();
+      if (now - lastWake < BOARD_WAKE_COALESCE_MS) return;
+      lastWake = now;
+      void requestMulticaWorkspaceSync().catch(() => { /* best effort; retry on next tick */ });
+      if (!initial && vmRef.current?.workspaces.length) void refreshBoth(false);
+    };
+    requestVisibleData(true); // mount/连接事件已读板，不能再拉一次。
+    const wake = () => requestVisibleData(false);
+    const timer = window.setInterval(wake, REMOTE_TASK_REFRESH_INTERVAL_MS);
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', wake);
+      document.removeEventListener('visibilitychange', wake);
+    };
+  }, [source, connected, authInvalidated, refreshBoth]);
 
   // 来源指针来自服务端 VM（`desktop_remote_task_source`，如 "multica"）：vm 到达后同步到本地选择器
   // 镜像 state。注册表外的值不进选择器（保持 UI 闭集），prefill 绑定仍以 vm.source 为准。
@@ -203,9 +504,6 @@ export function RemoteTaskManagementPage({
     }
   }, [vmSource, source]);
 
-  const connected = vm?.connected ?? false;
-  const workspaces = vm?.workspaces ?? [];
-
   // 有效选定工作空间：用户选择优先；失效（被移除/未绑定）则回退 lastActive -> 首个。恒为合法 id 或 ''。
   // lastActive 也要校验是否仍存在于当前 workspaces，避免移除活跃空间后回退到已失效 id（state §4）。
   const effectiveWorkspaceId = useMemo(() => {
@@ -213,50 +511,116 @@ export function RemoteTaskManagementPage({
     if (selectedWorkspaceId && workspaces.some((w) => w.id === selectedWorkspaceId)) {
       return selectedWorkspaceId;
     }
-    const lastActive = vm?.lastActiveWorkspaceId;
+    const lastActive = vm?.lastActiveWorkspaceId ?? settingsVm?.activeWorkspaceId;
     if (lastActive && workspaces.some((w) => w.id === lastActive)) {
       return lastActive;
     }
     return workspaces[0].id;
-  }, [workspaces, selectedWorkspaceId, vm?.lastActiveWorkspaceId]);
+  }, [workspaces, selectedWorkspaceId, vm?.lastActiveWorkspaceId, settingsVm?.activeWorkspaceId]);
 
-  const hasWorkspaces = workspaces.length > 0;
-
-  // 终态对账轮询（multica 状态对账改造，页面驱动）：mount 即一轮 + 30s 周期，document 隐藏时
-  // 跳过（frontend-performance §5：不可见不刷新）。后端单飞（叠发触发整体退出）+ 静默降级
-  // （旧 server 404 / 网络失败返回 0），故前端 catch 后无事可做；有变更时后端 emit
-  // remote-tasks-updated → useEventDrivenRefresh 合并触发列表刷新（issue 状态标记与
-  // 「重新执行」入口随 re-fetch 到达）。
+  const workspaceInaccessible = inaccessible.has(effectiveWorkspaceId);
+  const workspaceBoard = !workspaceInaccessible && vm?.boardsByWorkspace[effectiveWorkspaceId] || null;
+  const boardMissing = connected && hasWorkspaces && !workspaceBoard;
+  const syncDegraded = retainedWorkspaceIds.has(effectiveWorkspaceId);
+  const bindingGeneration = vm?.bindingGeneration ?? settingsVm?.bindingGeneration;
+  const selection = selectionGeneration.current;
   useEffect(() => {
-    if (source !== 'multica' || !connected || !hasWorkspaces) return;
-    const tick = () => {
-      if (document.visibilityState !== 'visible') return;
-      reconcileRemoteTaskStatuses().catch(() => undefined);
+    if (!connected || authInvalidated || workspaceInaccessible || !effectiveWorkspaceId || bindingGeneration === undefined) {
+      executionScope.current = null;
+      setExecution(null); setHistory(null);
+      return;
+    }
+    const scope = { workspaceId: effectiveWorkspaceId, bindingGeneration, selection, origin: crypto.randomUUID() };
+    executionScope.current = scope;
+    void refreshRows('execution', false);
+    void refreshHistory(false);
+    return () => { executionScope.current = null; };
+  }, [connected, authInvalidated, workspaceInaccessible, effectiveWorkspaceId, bindingGeneration, selection, refreshRows, refreshHistory]);
+  const currentExecution = execution && connected && !authInvalidated && !workspaceInaccessible && execution.scope.workspaceId === effectiveWorkspaceId && execution.scope.bindingGeneration === bindingGeneration && execution.scope.selection === selection ? execution : null;
+  const currentHistory = history && history.scope === executionScope.current && connected && !authInvalidated && !workspaceInaccessible && history.scope.workspaceId === effectiveWorkspaceId && history.scope.bindingGeneration === bindingGeneration && history.scope.selection === selection ? history : null;
+  const executionStale = currentExecution?.partial !== null || !currentExecution.runtimeId;
+  const removedIds = removedByWorkspace[effectiveWorkspaceId] ?? EMPTY_REMOVALS;
+  const taskIndex = useMemo(() => {
+    const direct: RemoteTaskVm[] = [];
+    const byIssue = new Map<string, RemoteTaskVm[]>();
+    const seen = new Set<string>();
+    const currentByIssue = new Map<string, RemoteTaskVm>();
+    const rank = (status: string) => status === 'running' ? 3 : status === 'dispatched' ? 2 : status === 'queued' ? 1 : 0;
+    const add = (task: RemoteTaskVm, live: boolean) => {
+      if (task.workspaceId !== effectiveWorkspaceId || seen.has(task.id)) return;
+      seen.add(task.id);
+      const issue = task.issueRef?.trim();
+      if (!issue) { direct.push(task); return; }
+      if (live && rank(task.status) > rank(currentByIssue.get(issue)?.status ?? '')) currentByIssue.set(issue, task);
+      const group = byIssue.get(issue);
+      if (group) group.push(task); else byIssue.set(issue, [task]);
     };
-    tick();
-    const timer = window.setInterval(tick, REMOTE_TASK_RECONCILE_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [source, connected, hasWorkspaces]);
-  const workspaceTasks = vm?.tasksByWorkspace[effectiveWorkspaceId] ?? [];
-  // 投影 = 类型过滤 ∩ 标题过滤 ∩ 未移出：三级都是纯客户端过滤，不触碰数据源。
-  const selectedTasks = useMemo(
-    () =>
-      filterTasksByTitle(filterTasksByIssueKind(workspaceTasks, issueKindFilter), searchQuery).filter(
-        (task) => !removedTaskIds.has(task.id),
-      ),
-    [workspaceTasks, issueKindFilter, searchQuery, removedTaskIds],
-  );
+    // Current live rows win by task ID; terminal history stays newest first. A known
+    // terminal row takes precedence over an unconfirmed row from an older live read.
+    const live = currentExecution?.partial ?? currentExecution?.baseline ?? [];
+    live.forEach(task => add(task, true));
+    currentHistory?.tasks.forEach(task => add(task, false));
+    if (currentExecution?.partial) currentExecution.baseline.forEach(task => add(task, false));
+    return { direct, byIssue, currentByIssue };
+  }, [currentExecution, currentHistory, effectiveWorkspaceId]);
+  const selectedIssues = useMemo(() => {
+    if (!workspaceBoard) return null;
+    const cards = filterCardsByIssueKind(workspaceBoard.issues, issueKindFilter).map(card => {
+      const tasks = taskIndex.byIssue.get(card.issueId) ?? [];
+      // An issue has no authoritative current task once cancelled. Its old runs remain
+      // available for navigation, never as evidence that a story still needs reporting.
+      return { ...card, tasks, dpmsLinkPending: taskIndex.currentByIssue.get(card.issueId)?.dpmsLinkPending === true };
+    });
+    return filterCardsBySearch(cards, searchQuery);
+  }, [workspaceBoard, issueKindFilter, searchQuery, taskIndex]);
+  const selectedDirectTasks = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    return taskIndex.direct.filter(task => {
+      const removal = removedIds.get(task.id);
+      if (removal?.domain === 'execution') return false;
+      if (removal && (task.status === 'completed' || task.status === 'failed') && task.projectId === removal.locator.projectId
+        && task.localTaskId === removal.locator.taskId && task.runId === removal.locator.runId) return false;
+      return (issueKindFilter === 'all' || task.kind === issueKindFilter) && (!needle || task.title.toLowerCase().includes(needle));
+    });
+  }, [taskIndex, issueKindFilter, searchQuery, removedIds]);
   const activeWorkspaceName = workspaces.find((w) => w.id === effectiveWorkspaceId)?.name ?? '';
 
+  // Scope a user operation to its original binding and selection, including a return to the same ID.
+  function actionScope() {
+    const identity = binding.current;
+    const generation = selectionGeneration.current;
+    const scope = executionScope.current;
+    return () => {
+      const board = vmRef.current;
+      return mountRef.current && identity === binding.current && generation === selectionGeneration.current
+        && scope !== null && executionScope.current === scope && !board?.authInvalidated
+        && board?.inaccessibleWorkspaceId !== scope.workspaceId;
+    };
+  }
+
   async function handlePrepareRemoteTask(task: RemoteTaskVm) {
-    if (!task.workspaceId) return;
-    setBusyTaskId(task.id);
+    if (executionStale || task.status !== 'queued' || task.workspaceId !== effectiveWorkspaceId || bindingGeneration === undefined) return;
+    const issueId = task.issueRef?.trim();
+    if (issueId && workspaceBoard?.issues.some(card => card.issueId === issueId && card.statusCategory === 'todo')) {
+      if (openingPreparation.current || !currentExecution?.runtimeId || !actionScope()()) return;
+      openingPreparation.current = true;
+      onPrepareRemoteTask({ source: vmSource ?? source, workspaceId: task.workspaceId, bindingGeneration,
+        issueId, expectedRuntimeId: currentExecution.runtimeId, dispatched: false, target: Promise.resolve({ id: task.id }) });
+      return;
+    }
+    const current = actionScope();
+    const finishBusy = startBusy(task.id);
     setError(null);
     try {
       // claim-at-send 的只读取：拿到需求正文（pending 列表只有 thread_name，正文仅任务详情里有），
       // **不领取任务**（任务仍 queued）——只在发送时由 start_remote_conversation_run claim+start。
       // 删 chip 只清本地绑定、不触碰服务端，故此处不持有任何 lease。
-      const detail = await getRemoteTaskRequirement(task.id, task.workspaceId);
+      const expectedIssueId = task.issueRef?.trim() || null;
+      const expectedRuntimeId = currentExecution?.runtimeId;
+      const detail = expectedIssueId && expectedRuntimeId
+        ? await getRemoteTaskRequirement(task.id, task.workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId)
+        : await getRemoteTaskRequirement(task.id, task.workspaceId, bindingGeneration, expectedIssueId);
+      if (!current()) return;
       const requirement = detail.requirement ?? detail.title ?? '';
       // 绑定记 source + remoteTaskId + workspaceId（决策 a/c）：source 是通用层路由键，
       // 本地工作区延迟到执行时由 composer 下拉选，不再随绑定钉死。
@@ -265,6 +629,9 @@ export function RemoteTaskManagementPage({
       composerDraft.prefill(requirement, {
         source: vmSource ?? source,
         remoteTaskId: task.id,
+        expectedIssueId,
+        ...(expectedIssueId && expectedRuntimeId ? { expectedRuntimeId } : {}),
+        bindingGeneration,
         workspaceId: task.workspaceId,
         title: task.title,
         attachments: detail.attachments,
@@ -272,108 +639,87 @@ export function RemoteTaskManagementPage({
       // 落 conversation-home：composer 已预填正文 + 远程绑定；本地工作区由 App 预选最近活跃，用户可改（决策 c/d）。
       onPrepareRemoteTask();
     } catch (err) {
-      setError(displayAppError(t, err));
+      if (current()) setError(displayAppError(t, err));
     } finally {
-      setBusyTaskId(null);
+      finishBusy();
     }
   }
 
-  async function handleCancel(task: RemoteTaskVm) {
-    if (readOnly) return;
-    setBusyTaskId(task.id);
-    setError(null);
-    try {
-      await cancelRemoteTask(task.id);
-      fetchTasks();
-    } catch (err) {
-      setError(displayAppError(t, err));
-    } finally {
-      setBusyTaskId(null);
-    }
+  function handleRerun(issueId: string) {
+    if (readOnly || openingPreparation.current || syncDegraded || executionStale || !currentExecution?.runtimeId || bindingGeneration === undefined || !actionScope()()) return;
+    const card = workspaceBoard?.issues.find(issue => issue.issueId === issueId);
+    const tasks = taskIndex.byIssue.get(issueId) ?? [];
+    if (!card || !canRerunIssueCard({ ...card, tasks })) return;
+    openingPreparation.current = true;
+    const oldIds = new Set(tasks.map(task => task.id));
+    const target = rerunRemoteIssue(effectiveWorkspaceId, issueId, bindingGeneration, currentExecution.scope.origin, currentExecution.runtimeId).then(
+      id => typeof id === 'string' && id.length > 0 && id === id.trim() && !oldIds.has(id) ? { id } : { error: { code: 'remote.rerun-accepted-unlinked', params: {} } },
+      (error: unknown) => ({ error }),
+    );
+    onPrepareRemoteTask({ source: vmSource ?? source, workspaceId: effectiveWorkspaceId, bindingGeneration, expectedRuntimeId: currentExecution.runtimeId, issueId, dispatched: true, target });
   }
 
-  // 重新执行（multica 任务重试改造）：rerun 202 后直接重取列表（server pending 单一事实源，
-  // 新任务按 id 天然去重，不做本地注入）。非 202/网络错误按错误码原样回显（可重试）；
-  // 400 的业务 message 已由后端透传进错误 params。
-  async function handleRerun(task: RemoteTaskVm) {
-    if (readOnly) return;
-    setBusyTaskId(task.id);
-    setError(null);
-    try {
-      await rerunRemoteTask(task.id);
-      await fetchTasks();
-    } catch (err) {
-      setError(displayAppError(t, err));
-    } finally {
-      setBusyTaskId(null);
-    }
-  }
-
-  // 行级「移出列表」，按行数据源分派：
-  // - 终态行（completed/failed）：唯一数据源是本地 remote_completed_tasks 历史——真删除
-  //   本地条目（后端命令），刷新不再「复活」；删除的是列表回看索引，不动本地会话本体。
-  // - pending/running 行：每次 re-fetch 从服务端/内存重建——纯视图过滤即全部语义
-  //   （服务端侧删除后自然消失），不调服务端。
-  async function handleRemoveTask(task: RemoteTaskVm) {
-    if (readOnly) return;
+  // 直接任务移出（原语义）：终态行真删除本地历史；active 行纯视图过滤。
+  async function handleRemoveDirectTask(task: RemoteTaskVm) {
     const terminal = task.status === 'completed' || task.status === 'failed';
+    if (readOnly || (terminal ? !currentHistory || currentHistory.unavailable : executionStale) || bindingGeneration === undefined) return;
+    const current = actionScope();
     if (terminal) {
-      setBusyTaskId(task.id);
+      const origin = executionScope.current?.origin;
+      if (!origin || !task.projectId?.trim() || !task.localTaskId?.trim() || !task.runId?.trim()) return;
+      const locator = { projectId: task.projectId, taskId: task.localTaskId, runId: task.runId };
+      const finishBusy = startBusy(task.id);
       setError(null);
       try {
-        await removeRemoteCompletedTask(task.id);
-        markRemovedFromView(task.id);
+        const removed = await removeRemoteCompletedTask(task.id, effectiveWorkspaceId, bindingGeneration, locator, origin);
+        if (current()) {
+          if (removed) markRemovedFromView(effectiveWorkspaceId, task.id, { domain: 'history', locator, order: readSequence.current });
+          void refreshHistory();
+        }
       } catch (err) {
-        setError(displayAppError(t, err));
+        if (current()) setError(displayAppError(t, err));
       } finally {
-        setBusyTaskId(null);
+        finishBusy();
       }
       return;
     }
-    markRemovedFromView(task.id);
+    markRemovedFromView(effectiveWorkspaceId, task.id, { domain: 'execution', order: readSequence.current });
   }
 
-  function markRemovedFromView(taskId: string) {
-    setRemovedTaskIds((prev) => {
-      if (prev.has(taskId)) return prev;
-      const next = new Set(prev);
-      next.add(taskId);
-      return next;
+  function markRemovedFromView(workspaceId: string, id: string, removal: Removal) {
+    if (!workspaceId) return;
+    setRemovedByWorkspace((prev) => {
+      const current = prev[workspaceId];
+      const nextSet = new Map(current ?? []);
+      nextSet.set(id, removal);
+      return { ...prev, [workspaceId]: nextSet };
     });
   }
 
   async function handleWorkspaceChange(id: string) {
+    if (desired.current === id) return;
+    const generation = ++selectionGeneration.current;
+    cancelBoards();
+    setBoardError(null);
+    setBusy(null);
+    desired.current = id;
     setSelectedWorkspaceId(id);
+    setLoading(true);
+    setError(null);
+    setRetainedWorkspaceIds(new Set());
+    if (vmRef.current) {
+      vmRef.current = { ...vmRef.current, boardsByWorkspace: {} };
+      setVm(vmRef.current);
+    }
+    void refreshBoard();
     if (readOnly) return;
     // 持久化活跃工作空间（best-effort；本地已即时切换，失败只回显错误，不回滚选择）。
+    // 选择写入与新空间读取独立，不等待持久化。
     try {
       await setActiveMulticaWorkspace(id);
     } catch (err) {
+      if (selectionGeneration.current !== generation || !mountRef.current) return;
       setError(displayAppError(t, err));
-    }
-  }
-
-  // 行级移除：Popover 列表每行一个 Trash2 -> 走 AlertDialog 确认（对齐定时任务 delete 模式）。
-  function handleRemoveWorkspaceRequest(id: string) {
-    if (readOnly) return;
-    const target = workspaces.find((w) => w.id === id) ?? null;
-    setPendingRemoveWorkspace(target);
-  }
-
-  async function handleConfirmRemove() {
-    if (readOnly) return;
-    const target = pendingRemoveWorkspace;
-    if (!target) return;
-    setError(null);
-    try {
-      await removeMulticaWorkspace(target.id);
-      // 若移除的正是当前选择，清空选择让 effectiveWorkspaceId 回退到 lastActive/首个。
-      setSelectedWorkspaceId((prev) => (prev === target.id ? '' : prev));
-      setPendingRemoveWorkspace(null);
-      refreshAll();
-    } catch (err) {
-      setError(displayAppError(t, err));
-      setPendingRemoveWorkspace(null);
     }
   }
 
@@ -407,13 +753,160 @@ export function RemoteTaskManagementPage({
         }
       />
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-5 xl:p-6">
-        {source !== 'multica' ? null : loading ? (
-          <div className="flex items-center justify-center py-8">
+      {/*
+        顶部工具栏（内网初测上移）：工作空间管理（Popover picker，内嵌添加/移除）+ 类型过滤 +
+        搜索在左，账号 / 平台跳转 / 刷新在右——筛选控件一眼可见。固定在滚动区外，不随板面滚走。
+        来源（根选择器）在页头 actions；此处仅 multica 专属控件，受 source + 连接态门控；
+        PAT 失效（重登录态）下账号/刷新控件随板面一并隐藏，不渲染空壳工具条。
+      */}
+      {source === 'multica' && connected && !authInvalidated && (
+        <div
+          data-testid="remote-board-toolbar"
+          className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border/60 bg-background/60 px-5 py-2.5 backdrop-blur xl:px-6"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 工作空间 Popover picker：选择立即切换，仅读取选定空间。
+                绑定列表 ≡ multica 成员资格列表（自动镜像），无本地添加/移除入口。 */}
+            {hasWorkspaces && (
+              <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" size="sm" className="max-w-[220px] gap-1.5">
+                    <Folders className="size-3.5 shrink-0" />
+                    <span className="truncate">{activeWorkspaceName}</span>
+                    <ChevronDown className="size-3 shrink-0 opacity-50" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="w-[260px] p-0">
+                  <div className="max-h-64 overflow-auto p-1">
+                    {workspaces.map((w) => (
+                      <div
+                        key={w.id}
+                        className={cn(
+                          'flex items-center gap-1 rounded-sm p-1',
+                          w.id === effectiveWorkspaceId && 'bg-accent text-accent-foreground',
+                        )}
+                      >
+                        <button
+                          type="button"
+                          data-testid={`ws-pick-${w.id}`}
+                          className="flex min-w-0 flex-1 items-center px-1 py-0.5 text-left text-sm"
+                          onClick={() => {
+                            void handleWorkspaceChange(w.id);
+                            setWorkspacePickerOpen(false);
+                          }}
+                        >
+                          <span className="truncate">{w.name}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </PopoverContent>
+              </Popover>
+            )}
+
+            {/* 类型过滤（story dev/test 拆分）：纯客户端过滤已加载卡列表，瞬时状态不持久化。 */}
+            {hasWorkspaces && (
+              <Select value={issueKindFilter} onValueChange={(v) => setIssueKindFilter(v as IssueKindFilter)}>
+                <SelectTrigger size="sm" className="w-[120px]" aria-label={t('remote.taskManagement.issueKindFilter.label')}>
+                  <ListFilter className="size-3.5 shrink-0 text-muted-foreground" />
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  {ISSUE_KIND_FILTERS.map((value) => (
+                    <SelectItem key={value} value={value}>
+                      {t(`remote.taskManagement.issueKindFilter.${value}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            {/* 卡片/任务检索：纯客户端大小写不敏感子串过滤（issue 标题/key + 卡内 task 标题），瞬时状态不持久化。 */}
+            {hasWorkspaces && (
+              <div className="relative w-[180px]">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="h-8 pl-8"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder={t('remote.taskManagement.searchPlaceholder')}
+                  aria-label={t('remote.taskManagement.searchPlaceholder')}
+                  data-testid="task-search-input"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="ml-auto flex items-center gap-2">
+            {/* 账号标识（纯展示）：连接身份信息。不设切换账号/断开连接入口——用户只在首次连接，
+                后续无切换/断开场景（换账号/换地址走连接与地址设置弹窗即可覆盖）。 */}
+            <span className="flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground">
+              <User className="size-3.5 shrink-0" />
+              <span className="truncate">{accountLabel}</span>
+            </span>
+
+            {/* 快捷跳转 multica 平台（app_url = 平台 Web 前端地址，settings VM 已加载）：
+                工具栏已受 source === 'multica' 门控；地址未配置（null）时不渲染。 */}
+            {settingsVm?.multicaAppUrl && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="size-7"
+                    aria-label={t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+                    onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
+                  >
+                    <ExternalLink className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top" className="text-xs">
+                  {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+                </TooltipContent>
+              </Tooltip>
+            )}
+
+            {/* 手动刷新 */}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  disabled={refreshing}
+                  onClick={handleManualRefresh}
+                  aria-label={t('common.refresh')}
+                >
+                  <RotateCw className={cn('size-3.5', refreshing && 'animate-spin')} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="text-xs">{t('common.refresh')}</TooltipContent>
+            </Tooltip>
+          </div>
+        </div>
+      )}
+
+      {/* 穿模修复（内网三测反馈）：滚动容器不带顶部 padding——sticky 列头吸附在内容顶边、
+          裁剪在 padding box 顶边，容器 pt 会让卡片从列头上方穿出。顶部留白由吸顶 header
+          自带 pt 承担；下列非看板状态容器各自补回等量留白（pt-13/xl:pt-14 = 旧 pt + py-8）。 */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5 xl:px-6 xl:pb-6">
+        {source !== 'multica' ? null : loading && !connected && !vm ? (
+          <div className="flex items-center justify-center pt-13 pb-8 xl:pt-14">
             <Loader2 className="size-4 animate-spin text-muted-foreground" />
           </div>
+        ) : vm === null && boardError && !hasWorkspaces ? (
+          /* 冷启动即失败（设计 §3.5-4）：不出半成品看板，显示错误 + 重试入口。 */
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
+            <WifiOff className="size-5 text-muted-foreground" />
+            <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.syncUnavailable')}</p>
+            <p className="max-w-[420px] text-xs text-muted-foreground">{boardError}</p>
+            <Button size="sm" variant="outline" disabled={refreshing} onClick={handleManualRefresh}>
+              <RotateCw className={cn('mr-1.5 size-3.5', refreshing && 'animate-spin')} />
+              {t('common.retry')}
+            </Button>
+          </div>
         ) : !connected ? (
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
             <WifiOff className="size-5 text-muted-foreground" />
             <p className="text-sm font-medium text-sidebar-foreground">{t('conversation.sidebar.remoteTasks.emptyTitle', { source: sourceLabel })}</p>
             <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.emptyDescription', { source: sourceLabel })}</p>
@@ -439,191 +932,62 @@ export function RemoteTaskManagementPage({
               </Tooltip>
             </div>
           </div>
-        ) : !hasWorkspaces ? (
-          /* 未绑定任何工作空间 -> 引导添加（工作空间 picker 内亦可进添加弹窗） */
-          <div className="flex flex-col items-center gap-3 px-3 py-8 text-center">
-            <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.noWorkspacesBound')}</p>
-            <Button size="sm" variant="outline" onClick={() => setAddWorkspaceOpen(true)}>
-              {t('conversation.sidebar.remoteTasks.addWorkspace')}
+        ) : authInvalidated ? (
+          /* PAT 已失效（M5-dg）：重登录态优先于一切看板状态——保留快照/降级提示/工具条全部
+             让位（数据不可能再新鲜），按钮复用连接确认弹窗（重连即 connect_multica 换发新 PAT）。 */
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
+            <WifiOff className="size-5 text-muted-foreground" />
+            <p className="text-sm font-medium text-sidebar-foreground">{t('remote.taskManagement.authInvalidated.title')}</p>
+            <p className="max-w-[420px] text-xs text-muted-foreground">{t('remote.taskManagement.authInvalidated.description', { source: sourceLabel })}</p>
+            <Button size="sm" variant="outline" onClick={() => setConnectionDialog('connect')}>
+              <Wifi className="mr-1.5 size-3.5" />
+              {t('remote.taskManagement.authInvalidated.reconnect')}
             </Button>
           </div>
-        ) : (
-          <RemoteTaskBoard
-            tasks={selectedTasks}
-            busyTaskId={busyTaskId}
-            onPrepare={(task) => void handlePrepareRemoteTask(task)}
-            onCancel={(task) => void handleCancel(task)}
-            onRerun={(task) => void handleRerun(task)}
-            onRemove={handleRemoveTask}
-            onSelectRun={onSelectRun}
-          />
-        )}
-
-        {error && <p className="px-1 pt-2 text-xs text-destructive">{error}</p>}
-      </div>
-
-      {/*
-        底部工具条：工作空间管理（Popover picker，内嵌添加/移除）+ 账号 + 刷新。
-        来源（根选择器）已上移到页头 actions；此处仅 multica 专属控件，受 source + 连接态门控。
-      */}
-      {source === 'multica' && connected && (
-        <footer className="shrink-0 border-t border-border/60 bg-background/60 px-5 py-3 backdrop-blur xl:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              {/* 工作空间 Popover picker：选定后只看该空间任务；内嵌添加/移除工作空间（选定值 = active workspace，持久化） */}
-              {hasWorkspaces && (
-                <Popover open={workspacePickerOpen} onOpenChange={setWorkspacePickerOpen}>
-                  <PopoverTrigger asChild>
-                    <Button variant="outline" size="sm" className="max-w-[220px] gap-1.5">
-                      <Folders className="size-3.5 shrink-0" />
-                      <span className="truncate">{activeWorkspaceName}</span>
-                      <ChevronDown className="size-3 shrink-0 opacity-50" />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" className="w-[260px] p-0">
-                    <div className="p-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="w-full justify-start gap-1.5"
-                        disabled={readOnly}
-                        onClick={() => {
-                          setWorkspacePickerOpen(false);
-                          setAddWorkspaceOpen(true);
-                        }}
-                      >
-                        <Plus className="size-3.5" />
-                        {t('conversation.sidebar.remoteTasks.addWorkspace')}
-                      </Button>
-                    </div>
-                    <Separator />
-                    <div className="max-h-64 overflow-auto p-1">
-                      {workspaces.map((w) => (
-                        <div
-                          key={w.id}
-                          className={cn(
-                            'flex items-center gap-1 rounded-sm p-1',
-                            w.id === effectiveWorkspaceId && 'bg-accent text-accent-foreground',
-                          )}
-                        >
-                          <button
-                            type="button"
-                            data-testid={`ws-pick-${w.id}`}
-                            className="flex min-w-0 flex-1 items-center px-1 py-0.5 text-left text-sm"
-                            onClick={() => {
-                              void handleWorkspaceChange(w.id);
-                              setWorkspacePickerOpen(false);
-                            }}
-                          >
-                            <span className="truncate">{w.name}</span>
-                          </button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="size-6 shrink-0 hover:text-destructive"
-                            disabled={readOnly}
-                            data-testid={`ws-remove-${w.id}`}
-                            aria-label={t('remote.taskManagement.workspace.remove')}
-                            onClick={() => handleRemoveWorkspaceRequest(w.id)}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  </PopoverContent>
-                </Popover>
-              )}
-
-              {/* 类型过滤（story dev/test 拆分）：纯客户端过滤已加载列表，瞬时状态不持久化。 */}
-              {hasWorkspaces && (
-                <Select value={issueKindFilter} onValueChange={(v) => setIssueKindFilter(v as IssueKindFilter)}>
-                  <SelectTrigger size="sm" className="w-[120px]" aria-label={t('remote.taskManagement.issueKindFilter.label')}>
-                    <ListFilter className="size-3.5 shrink-0 text-muted-foreground" />
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align="start">
-                    {ISSUE_KIND_FILTERS.map((value) => (
-                      <SelectItem key={value} value={value}>
-                        {t(`remote.taskManagement.issueKindFilter.${value}`)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-
-              {/* 任务名搜索（列表检索增强）：纯客户端大小写不敏感子串过滤，瞬时状态不持久化。 */}
-              {hasWorkspaces && (
-                <div className="relative w-[180px]">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    className="h-8 pl-8"
-                    value={searchQuery}
-                    onChange={(event) => setSearchQuery(event.target.value)}
-                    placeholder={t('remote.taskManagement.searchPlaceholder')}
-                    aria-label={t('remote.taskManagement.searchPlaceholder')}
-                    data-testid="task-search-input"
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {/* 账号标识（纯展示）：连接身份信息。不设切换账号/断开连接入口——用户只在首次连接，
-                  后续无切换/断开场景（换账号/换地址走连接与地址设置弹窗即可覆盖）。 */}
-              <span className="flex min-w-0 max-w-[200px] items-center gap-1.5 text-xs text-muted-foreground">
-                <User className="size-3.5 shrink-0" />
-                <span className="truncate">{accountLabel}</span>
-              </span>
-
-              {/* 快捷跳转 multica 平台（app_url = 平台 Web 前端地址，settings VM 已加载）：
-                  footer 已受 source === 'multica' 门控；地址未配置（null）时不渲染。 */}
-              {settingsVm?.multicaAppUrl && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="size-7"
-                      aria-label={t('remote.taskManagement.openPlatform', { source: sourceLabel })}
-                      onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
-                    >
-                      <ExternalLink className="size-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" className="text-xs">
-                    {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
-                  </TooltipContent>
-                </Tooltip>
-              )}
-
-              {/* 手动刷新 */}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="size-7"
-                    disabled={refreshing}
-                    onClick={handleManualRefresh}
-                    aria-label={t('common.refresh')}
-                  >
-                    <RotateCw className={cn('size-3.5', refreshing && 'animate-spin')} />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="top" className="text-xs">{t('common.refresh')}</TooltipContent>
-              </Tooltip>
-            </div>
+        ) : !hasWorkspaces ? (
+          /* 已连接但无工作空间（强镜像）：加入的工作区自动出现在这里——引导去 multica 平台加入 */
+          <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
+            <Folders className="size-5 text-muted-foreground" />
+            <p className="text-xs text-muted-foreground">{t('conversation.sidebar.remoteTasks.noWorkspacesBound', { source: sourceLabel })}</p>
+            {settingsVm?.multicaAppUrl && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void openExternalUrl(settingsVm.multicaAppUrl!)}
+              >
+                <ExternalLink className="mr-1.5 size-3.5" />
+                {t('remote.taskManagement.openPlatform', { source: sourceLabel })}
+              </Button>
+            )}
           </div>
-        </footer>
-      )}
+        ) : <>
+          {boardMissing && (
+            <div className="flex flex-col items-center gap-3 px-3 pt-13 pb-8 text-center xl:pt-14">
+              {loading && !workspaceInaccessible ? <Loader2 className="size-4 animate-spin text-muted-foreground" /> : <>
+                <p className="text-sm font-medium text-sidebar-foreground">{t(workspaceInaccessible ? 'remote.taskManagement.workspaceInaccessible' : 'remote.taskManagement.syncUnavailable')}</p>
+                <Button size="sm" variant="outline" disabled={refreshing} onClick={handleManualRefresh}>{t('common.retry')}</Button>
+              </>}
+            </div>
+          )}
+          {!workspaceInaccessible && effectiveWorkspaceId && (!currentHistory || currentHistory.unavailable) && <p className="px-1 pt-2 text-xs text-muted-foreground">{t(currentHistory ? 'remote.taskManagement.historyUnavailable' : 'remote.taskManagement.historyLoading')}</p>}
+          {currentExecution && executionStale && <p className="px-1 pt-2 text-xs text-muted-foreground">{t('remote.taskManagement.executionUnavailable')}</p>}
+          {(workspaceBoard || selectedDirectTasks.length > 0) && <RemoteTaskBoard
+            key={effectiveWorkspaceId}
+            issues={selectedIssues}
+            directTasks={selectedDirectTasks}
+            busyKey={busyKey}
+            issueStale={syncDegraded}
+            executionStale={executionStale}
+            historyStale={!currentHistory || currentHistory.unavailable}
+            onPrepare={(task) => void handlePrepareRemoteTask(task)}
+            onRerun={(id) => void handleRerun(id)}
+            onRemoveDirectTask={handleRemoveDirectTask}
+            onSelectRun={onSelectRun}
+          />}
+        </>}
 
-      <MulticaAddWorkspaceDialog
-        open={addWorkspaceOpen}
-        onOpenChange={setAddWorkspaceOpen}
-        boundWorkspaceIds={workspaces.map((w) => w.id)}
-        onAdded={refreshAll}
-      />
+        {(error || (vm && boardError)) && <p className="px-1 pt-2 text-xs text-destructive">{error || boardError}</p>}
+      </div>
 
       {/* 连接确认弹窗（纯确认 + 连接中取消）与地址设置弹窗（只保存）互斥单飞行 */}
       <MulticaConnectDialog
@@ -631,32 +995,13 @@ export function RemoteTaskManagementPage({
         onOpenChange={(open) => { if (!open) setConnectionDialog(null); }}
         settingsVm={settingsVm}
         sourceLabel={sourceLabel}
-        onConnected={refreshAll}
+        onConnected={refreshConnection}
       />
       <MulticaConnectionSettingsDialog
         open={connectionDialog === 'settings'}
         onOpenChange={(open) => { if (!open) setConnectionDialog(null); }}
         settingsVm={settingsVm}
       />
-
-      {/* 移除工作空间确认（对齐定时任务 delete 模式 + ui-interaction §1 删除确认用 Dialog） */}
-      <AlertDialog open={!!pendingRemoveWorkspace} onOpenChange={(open) => { if (!open) setPendingRemoveWorkspace(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('remote.taskManagement.workspace.remove')}</AlertDialogTitle>
-            <AlertDialogDescription>{t('remote.taskManagement.workspace.removeConfirm')}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => void handleConfirmRemove()}
-            >
-              {t('common.confirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Page>
   );
 }

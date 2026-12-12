@@ -1064,6 +1064,7 @@
     },
     "conversation": {
       "task-not-found": "找不到该会话。",
+      "unread-unavailable": "这条会话没有可标为未读的 AI 回复。",
       "session-superseded": "此会话已由 {{nodeId}} / {{attemptId}} 接续，请前往该 attempt 继续。",
       "task-running": "该会话仍在运行，请先停止后再删除。",
       "task-delete-failed": "删除会话失败：{{message}}",
@@ -1192,9 +1193,13 @@
       "stale-package": "已下载的更新包不高于当前版本。"
     },
     "remote": {
-      "source-not-configured": "尚未配置任务来源，请先完成连接。"
+      "source-not-configured": "尚未配置任务来源，请先完成连接。",
+      "history-busy": "任务历史正忙，请稍后再移除。",
+      "rerun-accepted-unlinked": "服务器已受理请求，但未能确认应准备哪个任务。请返回看板查看状态。",
+      "rerun-rejected": "服务端已拒绝此次重新入队请求。"
     },
     "multica": {
+      "skill-pull-busy": "另一项 SKILL 同步正在进行，结束后可重试。",
       "attachment-stage-failed": "下载任务附件失败：{{message}}",
       "auth-failed": "Multica 鉴权失败：{{message}}",
       "claim-conflict": "该任务已被其他 Daemon 领取。",
@@ -1205,6 +1210,7 @@
       "runtime-offline": "运行时未就绪，请稍后重试。",
       "session-resume-failed": "会话恢复失败，将以全新任务重跑。",
       "task-not-found": "找不到该 Multica 任务。",
+      "token-invalid": "Multica 登录已失效，请重新连接。",
       "upstream-pull-invalid-decision": "决策无效，请检查后重试。",
       "upstream-pull-not-pending": "该拉取已结束，无需再选择。",
       "workspace-already-bound": "该工作空间已绑定。",
@@ -1576,16 +1582,26 @@
         "title": "从远程同步 SKILL",
         "workspace": "工作空间",
         "reload": "重新加载",
+        "searchPlaceholder": "搜索名称或描述…",
         "newBadge": "新增",
         "existsBadge": "已存在，将覆盖",
         "selectAll": "全选",
         "selectedCount": "已选 {{selected}} / {{total}}",
         "confirm": "同步",
         "confirmWithOverwrite": "同步（覆盖 {{count}}）",
+        "cancelSync": "取消同步",
+        "syncingProgress": "同步中 {{done}} / {{total}}",
+        "updatedAtLabel": "更新于 {{time}}",
         "empty": "该工作空间暂无 SKILL",
         "notConnected": "未连接{{source}}",
         "connect": "连接{{source}}",
         "loadFailed": "加载远端 SKILL 失败",
+        "preview": {
+          "emptyHint": "点击左侧卡片预览 SKILL 内容",
+          "failed": "预览加载失败",
+          "retry": "重试",
+          "emptyContent": "该 SKILL 暂无正文内容"
+        },
         "reportTitle": "同步结果",
         "reportSummary": "新建 {{created}} · 覆盖 {{overwritten}} · 跳过 {{skipped}} · 失败 {{failed}}",
         "outcomeCreated": "新建",
@@ -1595,6 +1611,7 @@
         "reason": {
           "multica.skill.not-found": "远端已被删除",
           "multica.skill.name-collision": "本批次内名称冲突",
+          "multica.skill.cancelled": "已取消",
           "multica.remote-error": "服务器错误",
           "multica.not-connected": "未连接远程来源"
         }
@@ -3251,33 +3268,23 @@
         "emptyDescription": "连接后可在此查看并领取{{source}}需求。",
         "connectButton": "连接{{source}}",
         "connectionSettings": "连接地址设置",
-        "cancelTask": "取消任务",
         "executeTask": "执行",
         "removeTask": "移出列表",
         "removeTaskHint": "仅从码灵侧列表移除，刷新后恢复",
         "removeTaskTerminalHint": "移出并删除本地完成记录，刷新不再显示",
         "rerunTask": "重新执行",
-        "rerunBadge": "重新执行",
-        "addWorkspace": "添加工作空间",
-        "noWorkspacesBound": "尚未绑定工作空间",
+        "noWorkspacesBound": "这里会自动展示你在{{source}}加入的工作区；尚未加入任何工作区，可先到平台加入。",
         "status": {
           "queued": "待办",
           "running": "进行中",
           "completed": "已完成",
-          "failed": "失败"
-        },
-        "dialog": {
-          "title": "添加工作空间",
-          "remoteWorkspace": "远程工作空间",
-          "provider": "Provider",
-          "add": "添加",
-          "needWorkspace": "请选择远程工作空间",
-          "noServerWorkspaces": "服务端暂无可绑定的工作空间，请先在 multica Web 创建工作空间。",
-          "allWorkspacesBound": "所有远程工作空间均已绑定。"
+          "failed": "失败",
+          "dispatched": "已领取"
         }
       },
       "keepResident": "常驻会话",
       "releaseResident": "解除常驻",
+      "markUnread": "标为未读",
       "keepResidentHint": "Agent 有定时任务等需要长时间运行的工作时，请开启常驻，避免会话空闲后被回收",
       "releaseResidentHint": "已常驻，空闲时不会被回收。点击解除常驻",
       "resident": "常驻会话",
@@ -3287,7 +3294,9 @@
       "remoteNeedLocalWorkspace": "请先添加本地工作空间，再执行需求",
       "remoteBindingTag": "{{source}} · {{title}}",
       "removeRemoteBinding": "解除任务绑定",
-      "remoteAttachmentHint": "远程任务附件，发送时自动下载并附加",
+      "startUnconfirmed": "无法确认远程任务是否已启动。请勿重复发送，可在「{{page}}」中查看任务状态。",
+      "excludeRemoteAttachment": "本次不附带「{{name}}」",
+      "restoreRemoteAttachment": "撤销不附带，重新附带「{{name}}」",
       "forgeBindingTag": "生成 · {{title}}",
       "removeForgeBinding": "解除生成绑定",
       "forgeProjectMismatch": "生成来源属于其他项目，请切换回该项目，或移除输入框中的生成标记后再发送",
@@ -3499,9 +3508,7 @@
         "multica": "Multica"
       },
       "workspace": {
-        "label": "工作空间",
-        "remove": "移除工作空间",
-        "removeConfirm": "确定移除该工作空间？该空间的需求将不再展示。"
+        "label": "工作空间"
       },
       "issueKind": {
         "dev": "开发",
@@ -3524,16 +3531,46 @@
         "hint": "该任务需创建 DPMS 系统需求并回传关联，回传完成后此标签自动消失"
       },
       "issueStatus": {
+        "backlog": "待办池",
         "todo": "待办",
-        "backlog": "待办池"
+        "in_progress": "进行中",
+        "blocked": "已阻塞",
+        "done": "已完成",
+        "cancelled": "已取消",
+        "in_review": "评审中"
       },
       "column": {
-        "empty": "暂无任务"
+        "empty": "暂无需求",
+        "loadMore": "加载更多（剩 {{count}}）"
+      },
+      "directTasks": "直接任务",
+      "staleBoard": "同步暂不可用，当前显示上次同步的看板。",
+      "syncUnavailable": "状态同步暂不可用",
+      "authInvalidated": {
+        "title": "登录已失效",
+        "description": "连接凭据已过期或已失效，请重新连接{{source}}以恢复同步。",
+        "reconnect": "重新连接"
       },
       "account": {
         "connected": "已连接"
       },
-      "openPlatform": "打开 {{source}} 平台"
+      "openPlatform": "打开 {{source}} 平台",
+      "assignee": {
+        "agent": "Agent",
+        "member": "成员",
+        "squad": "小组",
+        "unassigned": "未指派",
+        "other": "其他指派"
+      },
+      "executionUnavailable": "暂时无法确认本机可执行的任务，请刷新后再试。",
+      "historyLoading": "正在读取本机执行历史…",
+      "historyUnavailable": "暂时无法读取本机执行历史，请刷新后再试。",
+      "workspaceInaccessible": "无法访问此工作区的看板。请确认访问权限，或选择其他工作区。",
+      "preparingTask": "正在准备远程任务…",
+      "receiptPending": "仍在等待服务器确认任务。可以留在此页等待，也可以返回看板。",
+      "prepareTimeout": "任务尚未就绪。可刷新以重新核对此任务。",
+      "prepareExpired": "此任务已不可执行，请返回看板重新选择。",
+      "rerunUnconfirmed": "未能确认是否已入队。请刷新看板后再决定是否重试。"
     },
     "upstreamPull": {
       "title": "上游交付说明待拉取",

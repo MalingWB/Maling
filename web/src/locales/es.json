@@ -1064,6 +1064,7 @@
     },
     "conversation": {
       "task-not-found": "No se pudo encontrar esta conversación.",
+      "unread-unavailable": "Esta conversación no tiene una respuesta de la IA para marcar como no leída.",
       "session-superseded": "Esta sesión fue continuada por {{nodeId}} / {{attemptId}}. Continúa en ese attempt.",
       "task-running": "Esta conversación aún se está ejecutando. Deténgala antes de eliminarla.",
       "task-delete-failed": "No se pudo eliminar la conversación: {{message}}",
@@ -1192,6 +1193,7 @@
       "stale-package": "El paquete descargado no es más reciente que la versión en ejecución."
     },
     "multica": {
+      "skill-pull-busy": "Hay otra sincronización de SKILL en curso. Vuelve a intentarlo cuando termine.",
       "attachment-stage-failed": "Error al descargar los archivos adjuntos de la tarea: {{message}}",
       "auth-failed": "La autenticación de Multica falló: {{message}}",
       "claim-conflict": "Esta tarea ya fue reclamada por otro daemon.",
@@ -1202,13 +1204,17 @@
       "runtime-offline": "Runtime no está listo. Vuelva a intentarlo en breve.",
       "session-resume-failed": "La reanudación de la sesión falló. Se iniciará una ejecución nueva.",
       "task-not-found": "No se pudo encontrar esta tarea de Multica.",
+      "token-invalid": "La sesión de Multica caducó. Vuelve a conectarte.",
       "upstream-pull-invalid-decision": "Elección no válida. Compruébala e inténtalo de nuevo.",
       "upstream-pull-not-pending": "Esta obtención ya finalizó; no se necesita elegir.",
       "workspace-already-bound": "Este espacio de trabajo ya está vinculado.",
       "workspace-not-found": "No se pudo encontrar este vínculo de espacio de trabajo."
     },
     "remote": {
-      "source-not-configured": "El origen de tareas no está configurado. Conéctese primero."
+      "source-not-configured": "El origen de tareas no está configurado. Conéctese primero.",
+      "history-busy": "El historial de tareas está en uso. Intenta eliminar la tarea de nuevo.",
+      "rerun-accepted-unlinked": "El servidor aceptó la solicitud, pero no se pudo identificar la tarea que se debe preparar. Vuelve al tablero para consultar su estado.",
+      "rerun-rejected": "El servidor rechazó la solicitud para volver a poner la incidencia en cola."
     },
     "dynamic": {
       "completion": {
@@ -1573,6 +1579,7 @@
       "storageProject": "Nivel de proyecto. Guardado en {{path}}",
       "remoteSync": {
         "action": "Sincronizar SKILL remotos",
+        "cancelSync": "Cancelar sincronización",
         "confirm": "Sincronizar",
         "confirmWithOverwrite": "Sincronizar (sobrescribir {{count}})",
         "connect": "Conectar {{source}}",
@@ -1585,18 +1592,28 @@
         "outcomeFailed": "Fallido",
         "outcomeOverwritten": "Sobrescrito",
         "outcomeSkipped": "Omitido",
+        "preview": {
+          "emptyContent": "Este SKILL no tiene contenido",
+          "emptyHint": "Haz clic en una tarjeta de la izquierda para previsualizar el SKILL",
+          "failed": "No se pudo cargar la vista previa",
+          "retry": "Reintentar"
+        },
         "reason": {
           "multica.not-connected": "Origen remoto no conectado",
           "multica.remote-error": "Error del servidor",
+          "multica.skill.cancelled": "Cancelado",
           "multica.skill.name-collision": "Conflicto de nombres en este lote",
           "multica.skill.not-found": "Ya fue eliminado en el remoto"
         },
         "reload": "Recargar",
         "reportSummary": "Creados {{created}} · Sobrescritos {{overwritten}} · Omitidos {{skipped}} · Con error {{failed}}",
         "reportTitle": "Resultados de la sincronización",
+        "searchPlaceholder": "Buscar nombre o descripción…",
         "selectAll": "Seleccionar todo",
         "selectedCount": "{{selected}} / {{total}} seleccionados",
+        "syncingProgress": "Sincronizando {{done}} / {{total}}",
         "title": "Sincronizar SKILL desde el remoto",
+        "updatedAtLabel": "Actualizado {{time}}",
         "workspace": "Espacio de trabajo"
       },
       "forgeLimit": "Selecciona hasta {{count}} materiales.",
@@ -3246,26 +3263,16 @@
       "settings": "Configuración",
       "remoteTaskManagement": "Requisitos",
       "remoteTasks": {
-        "addWorkspace": "Agregar espacio de trabajo",
-        "cancelTask": "Cancelar tarea",
         "connectionSettings": "Configuración de la dirección de conexión",
-        "dialog": {
-          "add": "Agregar",
-          "allWorkspacesBound": "Todos los espacios de trabajo remotos ya están vinculados.",
-          "needWorkspace": "Seleccione un espacio de trabajo remoto",
-          "noServerWorkspaces": "Aún no hay espacios de trabajo vinculables en el servidor. Cree uno primero en multica Web.",
-          "provider": "Provider",
-          "remoteWorkspace": "Espacio de trabajo remoto",
-          "title": "Agregar espacio de trabajo"
-        },
         "executeTask": "Ejecutar",
-        "noWorkspacesBound": "No hay espacios de trabajo vinculados",
+        "noWorkspacesBound": "Los espacios de trabajo a los que te has unido en {{source}} aparecen aquí automáticamente. Aún no te has unido a ninguno: únete primero en la plataforma.",
         "sectionTitle": "Requisitos",
         "status": {
           "completed": "Hecho",
           "failed": "Fallido",
           "queued": "Pendiente",
-          "running": "En ejecución"
+          "running": "En ejecución",
+          "dispatched": "Asignada para su ejecución"
         },
         "connectButton": "Conectar {{source}}",
         "emptyDescription": "Conéctese para ver y reclamar requisitos de {{source}}.",
@@ -3273,11 +3280,11 @@
         "removeTask": "Quitar de la lista",
         "removeTaskHint": "Solo se quita de la lista de este lado; al actualizar vuelve a aparecer",
         "removeTaskTerminalHint": "Elimina el registro local de finalización; no volverá a aparecer al actualizar",
-        "rerunTask": "Reejecutar",
-        "rerunBadge": "Reejecutar"
+        "rerunTask": "Reejecutar"
       },
       "keepResident": "Mantener la sesión activa",
       "releaseResident": "Permitir el cierre de la sesión",
+      "markUnread": "Marcar como no leída",
       "keepResidentHint": "Active la permanencia cuando el Agent tenga tareas programadas u otros trabajos de larga duración, para que la sesión no se cierre al quedar inactiva",
       "releaseResidentHint": "La sesión es permanente y no se cerrará por inactividad. Haga clic para permitir el cierre",
       "resident": "Sesión mantenida activa",
@@ -3286,7 +3293,9 @@
     "composer": {
       "remoteNeedLocalWorkspace": "Añada un espacio de trabajo local antes de ejecutar un requisito",
       "removeRemoteBinding": "Desvincular tarea",
-      "remoteAttachmentHint": "Adjunto de la tarea remota; se descarga y adjunta automáticamente al enviar",
+      "startUnconfirmed": "No se pudo confirmar si la tarea remota se inició. No la vuelva a enviar. Consulte su estado en {{page}}.",
+      "excludeRemoteAttachment": "Omitir «{{name}}» en esta ejecución",
+      "restoreRemoteAttachment": "Deshacer: incluir «{{name}}» en esta ejecución",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "Generación · {{title}}",
       "removeForgeBinding": "Desvincular generación",
@@ -3513,7 +3522,8 @@
       },
       "openPlatform": "Abrir la plataforma de {{source}}",
       "column": {
-        "empty": "Sin tareas"
+        "empty": "Sin demandas",
+        "loadMore": "Cargar más (quedan {{count}})"
       },
       "source": {
         "label": "Origen de la tarea",
@@ -3521,9 +3531,7 @@
       },
       "title": "Requisitos",
       "workspace": {
-        "label": "Espacio de trabajo",
-        "remove": "Quitar espacio de trabajo",
-        "removeConfirm": "¿Quitar este espacio de trabajo? Sus requisitos ya no se mostrarán."
+        "label": "Espacio de trabajo"
       },
       "issueKind": {
         "bug": "Defecto",
@@ -3546,9 +3554,38 @@
         "hint": "Esta tarea debe crear una demanda en DPMS y reportar el vínculo; la etiqueta desaparece al completar el reporte"
       },
       "issueStatus": {
+        "backlog": "Backlog",
         "todo": "Pendiente",
-        "backlog": "Backlog"
-      }
+        "in_progress": "En curso",
+        "blocked": "Bloqueado",
+        "done": "Hecho",
+        "cancelled": "Cancelado",
+        "in_review": "En revisión"
+      },
+      "directTasks": "Tareas directas",
+      "staleBoard": "No se puede sincronizar. Se muestra el último tablero sincronizado.",
+      "syncUnavailable": "Sincronización de estado no disponible",
+      "authInvalidated": {
+        "title": "Sesión caducada",
+        "description": "La credencial de conexión caducó o fue revocada. Reconéctate a {{source}} para reanudar la sincronización.",
+        "reconnect": "Reconectar"
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "Miembro",
+        "squad": "Equipo",
+        "unassigned": "Sin asignar",
+        "other": "Otro responsable"
+      },
+      "executionUnavailable": "No se pudo verificar qué tareas se pueden ejecutar en este equipo. Actualiza la vista para volver a intentarlo.",
+      "historyLoading": "Cargando el historial de ejecuciones de este equipo…",
+      "historyUnavailable": "No se pudo leer el historial de ejecuciones de este equipo. Actualiza la vista para volver a intentarlo.",
+      "workspaceInaccessible": "El tablero de este espacio de trabajo no está disponible. Comprueba tus permisos o selecciona otro espacio.",
+      "preparingTask": "Preparando la tarea remota…",
+      "receiptPending": "Aún se espera que el servidor confirme la tarea. Puedes esperar aquí o volver al tablero.",
+      "prepareTimeout": "La tarea aún no está lista. Actualiza para volver a comprobar esta misma tarea.",
+      "prepareExpired": "Esta tarea ya no se puede ejecutar. Vuelve al tablero y elige otra.",
+      "rerunUnconfirmed": "No se pudo confirmar si la incidencia está en cola. Actualiza el tablero antes de decidir si vuelves a intentarlo."
     },
     "upstreamPull": {
       "title": "Entrega del upstream aún no obtenida",

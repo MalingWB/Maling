@@ -13,7 +13,7 @@ import {
 
 function registryFixture(version = '0.73.0') {
   return { version, agents: BUILTIN_AGENT_IDS.map((id) => ({
-    id, version,
+    id, version: id === 'cursor' ? '2026.11.22' : version,
     name: id,
     description: id,
     icon: `https://icons.example/${id}.svg`,
@@ -39,20 +39,17 @@ test('names the CodeBuddy CLI integration independently of WorkBuddy Desktop', (
 
 test('preserves zero-padded Registry versions and rejects malformed release versions', () => {
   const registry = registryFixture();
-  const cursor = registry.agents.find(({ id }) => id === 'cursor');
-  cursor.version = '2026.12.02';
-  cursor.distribution = { binary: {} };
-  const catalog = buildAgentCatalog(registry, 'fixed', officialPolicy());
-  const entry = catalog.agents.find(({ id }) => id === cursor.id);
-  assert.equal(entry.version, '2026.12.02');
-  assert.equal(entry.provenance.validatedVersion, '0.73.0');
-
-  for (const version of [undefined, null, 73, '', 'latest', '2026.12', '2026.12.02.1', ' 2026.12.02 ']) {
-    cursor.version = version;
-    assert.throws(
-      () => buildAgentCatalog(registry, 'fixed', officialPolicy()),
-      /Agent cursor has an invalid catalog version/,
-    );
+  const goose = registry.agents.find(({ id }) => id === 'goose');
+  for (const version of ['2026.12.02', '001.02.003', '1.2.3-rc.1+build']) {
+    goose.version = version;
+    const { agents } = buildAgentCatalog(registry, 'fixed', officialPolicy());
+    const entry = agents.find(({ id }) => id === goose.id);
+    assert.equal(entry.version, version);
+    assert.equal(entry.provenance.validatedVersion, '0.73.0');
+  }
+  for (const version of [undefined, null, 73, '', 'latest', '2026.12', '2026.12.02.1', ' 2026.12.02 ', '001.02.003\n']) {
+    goose.version = version;
+    assert.throws(() => buildAgentCatalog(registry, 'fixed', officialPolicy()), /goose.*version/i);
   }
 });
 
@@ -192,7 +189,7 @@ test('filters the official registry to the curated catalog without GLM', () => {
   const agents = BUILTIN_AGENT_IDS.map((id) => ({
     id,
     name: id,
-    version: '1.0.0',
+    version: id === 'cursor' ? '2026.11.22' : '1.0.0',
     description: id,
     icon: `https://example.com/${id}.svg`,
     distribution: { npx: { package: `${id}@1.0.0`, args: ['--acp'] } },
@@ -294,6 +291,52 @@ test('checked-in catalog pins Qoder and defines the local DeepSeek and ZCode lau
   assert.deepEqual(zcode.excludedPlatforms, []);
 });
 
+test('official Cursor candidate versions must be exact calendar dates', async () => {
+  const cases = JSON.parse(await readFile(new URL('../tests/fixtures/cursor-candidate-versions.json', import.meta.url), 'utf8'));
+  const registry = registryFixture();
+  const cursor = registry.agents.find(({ id }) => id === 'cursor');
+  for (const version of cases.valid) {
+    cursor.version = version;
+    const result = buildAgentCatalog(registry, 'fixed', officialPolicy());
+    assert.equal(result.agents.find(({ id }) => id === 'cursor').version, version);
+  }
+  for (const version of cases.invalid) {
+    cursor.version = version;
+    assert.throws(() => buildAgentCatalog(registry, 'fixed', officialPolicy()), /cursor.*version/i, JSON.stringify(version));
+  }
+});
+
+test('publication accepts a Cursor date without treating it as validation evidence or accepting impossible dates', async () => {
+  const root = await createGenerationRoot();
+  try {
+    const registry = registryFixture();
+    const cursor = registry.agents.find(({ id }) => id === 'cursor');
+    cursor.version = '2026.12.02';
+    await generateAgentCatalog({ repoRoot: root, ...generationFetchers(registry) });
+    const before = await officialState(root);
+    const published = JSON.parse(before.catalog).agents.find(({ id }) => id === 'cursor');
+    assert.equal(published.command, 'cursor-agent');
+    assert.deepEqual(published.args, ['acp']);
+    assert.equal(published.version, '2026.12.02');
+    assert.equal(published.provenance.validatedVersion, '0.73.0');
+    cursor.version = '2026.11.31';
+    await assert.rejects(() => generateAgentCatalog({ repoRoot: root, ...generationFetchers(registry) }), /cursor.*version/i);
+    assert.deepEqual(await officialState(root), before);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('zero-padded candidate versions are not pins or validation evidence', () => {
+  const version = '2026.12.02';
+  const policy = officialPolicy();
+  policy.validatedVersions.cursor = version;
+  assert.throws(() => buildAgentCatalog(registryFixture(), 'fixed', policy), /cursor.*validated version.*validatedVersion.*"2026\.12\.02"/);
+  assert.throws(() => buildAgentCatalog(registryFixture(), 'fixed', officialPolicy({
+    versionPins: { 'claude-acp': version },
+  })), /version pin/i);
+});
+
 test('official registry versions cannot silently become validation evidence', () => {
   const invalid = officialPolicy();
   invalid.validatedVersions['claude-acp'] = null;
@@ -377,7 +420,7 @@ test('local supplement entries carry provenance and typed platform exclusions', 
       /local.*validated version|validated version.*local/i,
     );
   });
-  for (const version of [undefined, null, '', 73, 'latest', 'v0.2.1', ' 0.2.1 ']) {
+  for (const version of [undefined, null, '', 73, 'latest', 'v0.2.1', ' 0.2.1 ', '2026.12.02']) {
     await t.test(`rejects local validated version ${String(version)}`, () => {
       const invalid = structuredClone(local);
       invalid.agents[0].version = version;

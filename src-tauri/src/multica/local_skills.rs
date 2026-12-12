@@ -95,6 +95,8 @@ fn is_windows_illegal(c: char) -> bool {
 /// 仅上报码灵自有库（`agent_source == ".gold-band"`）；name/description 取 frontmatter
 /// （`parse_skill_md` 已做目录名回退，无需二次兜底）；file_count 递归统计目录内全部文件
 /// （含 SKILL.md）。key 为空（directory_path 无文件名段，理论不可达）的条目跳过。
+/// `provider` 为该 workspace 绑定的执行 provider（与 register `type` 同值，服务端按
+/// provider 维度聚合展示）。
 pub fn own_global_skill_summaries(skills: &[SkillMeta], provider: &str) -> Vec<LocalSkillSummary> {
     skills
         .iter()
@@ -146,6 +148,7 @@ fn count_skill_files(dir: &Path) -> i64 {
 /// content 为 SKILL.md **原文**（含 frontmatter 与附加字段——multica DB 不强制 body-only，
 /// 2026-09-09 Q5 修正：原样透传即天然保真）；name/description 从 frontmatter 解析
 /// （name 缺失回退目录名）。支撑文件路径为相对路径（`/` 分隔），按路径排序保证上报确定性。
+/// `provider` 为该 workspace 绑定的执行 provider（与 register `type` 同值）。
 pub fn read_local_skill_bundle(
     dir: &Utf8Path,
     skill_key: &str,
@@ -374,29 +377,14 @@ pub fn assemble_pulled_skill_md(
     render_frontmatter_document(&updates, &body)
 }
 
-/// 拉取「已存在」判定 + 覆盖定位：全局自有库（`agent_source == ".gold-band"`）中存在同名目录时，
-/// 返回该 skill 的 `directory_path`（**绝对路径**）。
-///
-/// 返回值直接作为 `write_instance` 的 `current_directory_path`——该参数是路径而非目录名
-/// （`save_target_dir` 原样取其作目标目录、`write_instance` 校验其存在），传裸目录名会被当作
-/// 相对路径按进程 CWD 解析而报 `SKILL dir not found`。同时该目录也是覆盖时读取旧内容
-/// （保留本地未知 frontmatter 字段）的基准。
-pub fn own_global_skill_dir(skills: &[SkillMeta], dir_name: &str) -> Option<String> {
-    skills
-        .iter()
-        .find(|meta| {
-            meta.agent_source == OWN_LIBRARY_AGENT_SOURCE
-                && skill_dir_name_from_str(&meta.directory_path) == Some(dir_name)
-        })
-        .map(|meta| meta.directory_path.clone())
-}
-
 // ── 心跳 ack 待办处理（loop_.rs spawn 调用；绝不阻塞心跳 tick）──────────────────────
 
 /// 处理发现待办：扫描全局库 → 上报结果（completed/failed）。
 ///
 /// 无状态消费：requestId 不持久化，上报失败经 client 内 3 次网络重试后放弃并记日志，
 /// 服务端 60s running 超时终态化兜底（multica 对迟到/重复上报幂等返回 200）。
+/// `provider` 为该 workspace 绑定的执行 provider（loop_.rs 经 `provider_for_workspace`
+/// 从绑定查得后传入）。
 pub(crate) async fn handle_local_skill_discovery<R: Runtime>(
     app: AppHandle<R>,
     client: MulticaClient,
@@ -439,6 +427,8 @@ pub(crate) async fn handle_local_skill_discovery<R: Runtime>(
 /// 处理导入待办：按 skill_key 读目录打包 → 上报结果（completed/failed）。
 ///
 /// skill 在发现后被本地删除/破坏 → failed 上报（Web 端可见原因），不静默吞掉。
+/// `provider` 为该 workspace 绑定的执行 provider（loop_.rs 经 `provider_for_workspace`
+/// 从绑定查得后传入）。
 pub(crate) async fn handle_local_skill_import(
     client: MulticaClient,
     runtime_id: String,
@@ -454,6 +444,7 @@ pub(crate) async fn handle_local_skill_import(
         },
         Ok(dir) => {
             let key = skill_key.clone();
+            let provider = provider.clone();
             let bundle = tauri::async_runtime::spawn_blocking(move || {
                 read_local_skill_bundle(&dir, &key, &provider)
             })
@@ -647,23 +638,6 @@ mod tests {
         assert_eq!(first.provider, "claude-acp");
         assert_eq!(first.root, "provider");
         assert_eq!(first.source_path, "C:/home/.gold-band/skills/pr-review");
-    }
-
-    #[test]
-    fn own_global_skill_dir_returns_absolute_dir_of_matching_own_library_skill() {
-        let skills = vec![
-            meta("C:/home/.gold-band/skills/to-spec", ".gold-band"),
-            meta("C:/home/.gold-band/skills/pr-review", ".gold-band"),
-            meta("C:/home/.claude/skills/other", ".claude"),
-        ];
-        // 命中自有库同名目录 → 返回既有 skill 的 directory_path（绝对路径，覆盖写入定位用）。
-        assert_eq!(
-            own_global_skill_dir(&skills, "to-spec").as_deref(),
-            Some("C:/home/.gold-band/skills/to-spec")
-        );
-        // 仅 agent 来源命中（.claude）不算存在——那是外部库，覆盖会误伤。
-        assert_eq!(own_global_skill_dir(&skills, "other"), None);
-        assert_eq!(own_global_skill_dir(&skills, "absent"), None);
     }
 
     /// 回归用户实测症状：覆盖拉取必须把**既有目录绝对路径**交给 `write_instance`，

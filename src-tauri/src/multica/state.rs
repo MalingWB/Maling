@@ -11,10 +11,13 @@ use std::sync::{Arc, Mutex};
 /// 运行期内存状态容器。
 #[derive(Default)]
 pub struct MulticaRuntimeState {
+    pub(crate) board_access: super::board::BoardAccess,
     /// workspace_id → server 分配的 runtime_id（register 幂等取回，内存缓存）。
     pub runtime_ids: HashMap<String, String>,
     /// remote_task_id → 本地 task/run 映射（claim/start 后填充；bridge 归属用）。
     pub active_runs: HashMap<String, ActiveRemoteRun>,
+    /// (binding generation, workspace, remote task) → optional issue, from pre-claim until active registration.
+    pub(super) launching_tasks: HashMap<(u64, String, String), Option<String>>,
     /// 完成路径认领集（M5-bp）：正在执行 complete+finalize 的 remote_task_id。
     ///
     /// 门控命中时同一终 turn 会触发 `RunCompleted` 与 `AcpTurnFinished` 两个事件，且两者的
@@ -22,10 +25,6 @@ pub struct MulticaRuntimeState {
     /// 跑完整完成路径（重复 complete HTTP + 冗余日志/通知）。认领保证完成路径单飞：先到者
     /// 进入，后到者整体退出；认领随 finalize 终结（成功/失败皆走 finalize，见 bridge）。
     pub completing: HashSet<String>,
-    /// 对账进行中标记（状态对账改造，单飞）：batch-status 对账由页面 mount / 30s 周期 /
-    /// 手动刷新三处触发，慢响应期间可能再次触发——重复对账虽幂等（值 diff 后写），但重复
-    /// 扇出 batch 请求无意义。全局单飞（对账无任务粒度，与 `completing` 的按 id 认领不同）。
-    pub reconcile_in_flight: bool,
     /// issue → 最近一次即时上送的 `completion_output` 值（M5-cf 工作流阶段性上传的发送侧
     /// 去重投影：值未变即跳过 PUT，逐 turn 触发下不重发）。
     ///
@@ -45,14 +44,14 @@ pub struct MulticaRuntimeState {
     /// 同生命周期清理。旧版冻结段任务（M5-cg 前旧 run 重放）不经过解析器 → 集合为空 →
     /// 快照上送一律拒绝（开发阶段破坏式更新，不做兼容放行）。
     pub designated_output_nodes: HashMap<String, HashSet<String>>,
-    /// 观察到的 rerun 血缘（#4 退场窗口）：读命令（get_remote_tasks）在 pending 行看到的
-    /// `rerun_of_task_id` 集合——server 事实「该源任务链已重新排队」的内存备忘。
-    ///
-    /// 读命令不执行维护写（data-loading 规则 §5），持久退场由心跳循环排空
-    /// （bridge::drain_observed_rerun_retirements：命中本地终态历史即真删除）后按批清出。
-    /// 有界：单批 ≤ 一次 pending 拉取的行数，排空即清；进程重启丢失无害——丢失窗口内
-    /// 退化为仅视图过滤（本机制引入前的行为）。
-    pub observed_rerun_sources: HashSet<String>,
+    /// PAT 已失效（401 过期/吊销，M5-dg）：任一 server 路径观察到 [`crate::multica::error::MulticaError::TokenInvalid`]
+    /// 即置位。置位后心跳循环跳过全部 server 调用（只会刷 401），看板命令早退重登录态；
+    /// `connect_multica`（新 PAT 落盘）/ `disconnect_multica` 清除。**瞬态内存**：重启后由
+    /// 启动 verify_pat / 首轮 renew 重新观察（server 事实不变，观察可重放）。
+    pub auth_invalidated: bool,
+    /// PAT 续期调度（M5-dg）：下次允许发起 renew 的时刻；None = 立即（进程启动首 tick 探测
+    /// 一次，兼作启动期 401 检测）。成功（含 no-op）+3d；非 401 失败短周期重试。
+    pub pat_renew_not_before: Option<std::time::Instant>,
 }
 
 /// 上游拉取的等待决策（M5-ch）：父 `completion_output` 首拉为空时交还控制权。
@@ -119,11 +118,38 @@ pub struct ActiveRemoteRun {
     /// claim 时已链接的 DPMS story id（`system_story_id`，M5-cl）：Some = 已链接（rerun 场景，
     /// claim 后已种进任务记忆），终态不再回写；None = 未链接。
     pub claim_system_story_id: Option<i64>,
-    /// 最近一次已发送（成功或 409）的 DPMS 回写 body（M5-cm 早回写去重的事实源）：与新组装
-    /// body 相同 → 跳过（服务端已持有）；不同（run 内创建了新 story，或 M5-cu 后产品 ID 晚到
-    /// 补齐）→ 再发。发送网络失败不写（下一节点/turn/终态边界自然重试）。仅内存，随 run
-    /// 生命周期清理。
-    pub last_dpms_report: Option<crate::multica::client::ReportDpmsStoryRequest>,
+    /// Last request accepted by the server; never inferred from a rejected candidate.
+    pub confirmed_dpms_report: Option<crate::multica::client::ReportDpmsStoryRequest>,
+    /// Most recent rejected body. Retained only for this run to avoid repeating a 409.
+    pub rejected_dpms_report: Option<crate::multica::client::ReportDpmsStoryRequest>,
+}
+
+impl ActiveRemoteRun {
+    pub(super) fn same_execution(&self, snapshot: &Self) -> bool {
+        !self.workspace_id.trim().is_empty()
+            && self.workspace_id == snapshot.workspace_id
+            && self.matches_local_locator(
+                &snapshot.local_project_id,
+                &snapshot.local_task_id,
+                &snapshot.local_run_id,
+            )
+            && crate::multica::vm::normalized_issue_ref(self.issue_id.as_deref())
+                == crate::multica::vm::normalized_issue_ref(snapshot.issue_id.as_deref())
+    }
+
+    pub(super) fn confirmed_dpms_story_id(&self) -> Option<i64> {
+        self.claim_system_story_id
+            .or_else(|| self.confirmed_dpms_report.as_ref().map(|r| r.dpms_story_id))
+    }
+
+    pub(super) fn matches_local_locator(&self, project: &str, task: &str, run: &str) -> bool {
+        !project.trim().is_empty()
+            && !task.trim().is_empty()
+            && !run.trim().is_empty()
+            && self.local_project_id == project
+            && self.local_task_id == task
+            && self.local_run_id == run
+    }
 }
 
 /// 任务记忆中 DPMS story 身份的键名（M5-cl 回传对接）。角色创建成功后写入（`storyId`，与
@@ -228,9 +254,32 @@ impl MulticaConnectCancel {
     }
 }
 
+/// Distinguish an unknown/ambiguous event source from a verified absence of active runs.
+#[derive(Debug)]
+pub(super) struct UnresolvedRunSource;
+
 impl MulticaRuntimeState {
+    /// 置 PAT 失效标志，返回是否**首次**置位（true = 本次观察才失效，调用方据此只记一次
+    /// warn + 发一次前端刷新事件；重复观察静默幂等）。
+    pub fn mark_auth_invalidated(&mut self) -> bool {
+        let newly = !self.auth_invalidated;
+        self.auth_invalidated = true;
+        newly
+    }
+
+    /// 清除失效态并重置续期调度（connect 新 PAT 落盘 / disconnect / 服务器变更作废时调用）。
+    ///
+    /// 续期调度回 None：下个心跳 tick 立即 renew 一次（no-op 即 200，兼作新凭据的活性确认）。
+    pub fn reset_auth_state(&mut self) {
+        self.auth_invalidated = false;
+        self.pat_renew_not_before = None;
+    }
+
     /// 写入 workspace → runtime_id 映射（register 成功后调用）。
     pub fn set_runtime_id(&mut self, workspace_id: &str, runtime_id: &str) {
+        if self.runtime_id(workspace_id) != Some(runtime_id) {
+            self.board_access.invalidate_runtime(Some(workspace_id));
+        }
         self.runtime_ids
             .insert(workspace_id.to_string(), runtime_id.to_string());
     }
@@ -251,6 +300,7 @@ impl MulticaRuntimeState {
     /// （真实在飞本地 run 的 remote 映射；断开后 bridge 上报因无 PAT 失败但不影响本地 run，重连同账号仍有效）。
     pub fn clear_runtime_ids(&mut self) {
         self.runtime_ids.clear();
+        self.board_access.invalidate_runtime(None);
     }
 
     /// 清单个 workspace 的 runtime_id 缓存（心跳 404 runtime_not_found 时调用）。
@@ -259,6 +309,7 @@ impl MulticaRuntimeState {
     /// `self_heal_registration` 会重注册取回新 runtime_id（自愈，开发设计 4.1）。
     pub fn clear_runtime_id(&mut self, workspace_id: &str) {
         self.runtime_ids.remove(workspace_id);
+        self.board_access.invalidate_runtime(Some(workspace_id));
     }
 
     /// 所有已注册 `(workspace_id, runtime_id)` 对（常驻心跳遍历用--需 workspace_id 才能在
@@ -297,18 +348,28 @@ impl MulticaRuntimeState {
         dropped
     }
 
-    /// 按 (local_task_id, local_run_id) 反查在飞 remote task（bridge 事件归属键）。
-    ///
-    /// 返回 `(remote_task_id, run 克隆)`（锁内 clone 以便释放锁后再做 async HTTP）。
-    pub fn find_active_run_by_local(
+    /// 事件的 project/task/run 须唯一对应一条在飞映射；display ID 可能在不同项目重用。
+    pub(super) fn find_active_run_by_local(
         &self,
+        local_project_id: &str,
         local_task_id: &str,
         local_run_id: &str,
-    ) -> Option<(String, ActiveRemoteRun)> {
-        self.active_runs
+    ) -> Result<Option<(&String, &ActiveRemoteRun)>, UnresolvedRunSource> {
+        if [local_project_id, local_task_id, local_run_id]
             .iter()
-            .find(|(_, r)| r.local_task_id == local_task_id && r.local_run_id == local_run_id)
-            .map(|(rid, r)| (rid.clone(), r.clone()))
+            .any(|id| id.trim().is_empty())
+        {
+            return Err(UnresolvedRunSource);
+        }
+        let mut matches = self.active_runs.iter().filter(|(_, run)| {
+            run.matches_local_locator(local_project_id, local_task_id, local_run_id)
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            Err(UnresolvedRunSource)
+        } else {
+            Ok(first)
+        }
     }
 
     /// 按 remote_task_id 取在飞映射（cancel 命令用，键即 remote_task_id）。
@@ -340,19 +401,19 @@ impl MulticaRuntimeState {
     /// 消费者执行，与 turn 收尾门控（旁路 spawn）的到达顺序不再同步。认领随 finalize 释放
     /// （`end_completion`）——他方可在本方「复验映射 → 认领」两步之间完成并释放认领，单独
     /// 认领成功不再等价于「无人完成过」，会二次 complete 已终态任务。故复验与认领必须在
-    /// **同一次加锁**内完成：映射（仍在本 run 名下，按 remote 键 + 双 local 身份匹配，防同
+    /// **同一次加锁**内完成：映射（仍在本 run 名下，按 remote 键 + 唯一本地 project/task/run 匹配，防同
     /// remote 键被新 run 重注册后误放行）与认领任一不满足 → false，调用方整体退出
     /// （终态/历史/刷新均由认领方负责）。按 remote_task_id 粒度，不同任务互不阻塞。
     pub fn begin_completion_for_run(
         &mut self,
         remote_task_id: &str,
+        local_project_id: &str,
         local_task_id: &str,
         local_run_id: &str,
     ) -> bool {
         let mapping_alive = self
-            .active_runs
-            .get(remote_task_id)
-            .is_some_and(|r| r.local_task_id == local_task_id && r.local_run_id == local_run_id);
+            .find_active_run_by_local(local_project_id, local_task_id, local_run_id)
+            .is_ok_and(|found| found.is_some_and(|(id, _)| id == remote_task_id));
         if !mapping_alive {
             return false;
         }
@@ -363,22 +424,6 @@ impl MulticaRuntimeState {
     /// （如 server 侧 complete 失败后的迟到重试路径）。
     pub fn end_completion(&mut self, remote_task_id: &str) {
         self.completing.remove(remote_task_id);
-    }
-
-    /// 原子认领对账（状态对账改造）：返回 false = 已有对账在飞，调用方整体退出
-    /// （结果与广播由在飞方负责）。全局粒度——对账操作无 per-task 语义。
-    pub fn begin_reconcile(&mut self) -> bool {
-        if self.reconcile_in_flight {
-            false
-        } else {
-            self.reconcile_in_flight = true;
-            true
-        }
-    }
-
-    /// 终结对账认领（命令收尾统一调用，成功/失败皆然；幂等）。
-    pub fn end_reconcile(&mut self) {
-        self.reconcile_in_flight = false;
     }
 
     /// 注册上游拉取决策槽（M5-ch）：首拉空值时由拉取解析器调用，返回 notify 句柄供
@@ -514,7 +559,8 @@ mod tests {
             run_mode: "direct".into(),
             dpms_required: false,
             claim_system_story_id: None,
-            last_dpms_report: None,
+            confirmed_dpms_report: None,
+            rejected_dpms_report: None,
         }
     }
 
@@ -600,17 +646,61 @@ mod tests {
     fn find_active_run_by_local_matches_and_misses() {
         let mut state = MulticaRuntimeState::default();
         state.register_active_run("remote-9", sample_run("9"));
-        // 命中：local_task_id + local_run_id 双键匹配。
-        let found = state.find_active_run_by_local("task-9", "run-9");
-        assert_eq!(found.as_ref().map(|(r, _)| r.as_str()), Some("remote-9"));
-        // 串台防护：仅 task_id 匹配但 run_id 不同 → 不命中（多 workspace/多 run 不串台）。
+        let found = state
+            .find_active_run_by_local("proj-9", "task-9", "run-9")
+            .unwrap();
+        assert_eq!(found.map(|(id, _)| id.as_str()), Some("remote-9"));
+        for (task, run) in [("task-9", "run-other"), ("task-x", "run-x")] {
+            assert!(matches!(
+                state.find_active_run_by_local("proj-9", task, run),
+                Ok(None)
+            ));
+        }
+    }
+
+    #[test]
+    fn ordinary_project_event_with_same_task_and_run_does_not_target_active_remote() {
+        let mut state = MulticaRuntimeState::default();
+        state.register_active_run("remote-A", sample_run("A"));
+        // A regular event in project B reuses the display IDs of A's in-flight task.
+        assert!(matches!(
+            state.find_active_run_by_local("proj-B", "task-A", "run-A"),
+            Ok(None)
+        ));
+        assert!(!state.begin_completion_for_run("remote-A", "proj-B", "task-A", "run-A"));
+        assert!(state.begin_completion_for_run("remote-A", "proj-A", "task-A", "run-A"));
+        let mut second = sample_run("A");
+        second.local_project_id = "proj-B".into();
+        state.register_active_run("remote-B", second);
+        assert_eq!(
+            state
+                .find_active_run_by_local("proj-B", "task-A", "run-A")
+                .unwrap()
+                .map(|(id, _)| id.as_str()),
+            Some("remote-B")
+        );
+    }
+
+    #[test]
+    fn active_run_with_missing_or_ambiguous_project_locator_is_not_an_event_target() {
+        let mut state = MulticaRuntimeState::default();
+        let mut run = sample_run("A");
+        run.local_project_id.clear();
+        state.register_active_run("missing-project", run);
         assert!(
             state
-                .find_active_run_by_local("task-9", "run-other")
-                .is_none()
+                .find_active_run_by_local("", "task-A", "run-A")
+                .is_err()
         );
-        // 完全不命中。
-        assert!(state.find_active_run_by_local("task-x", "run-x").is_none());
+        for remote in ["remote-A", "remote-duplicate"] {
+            state.register_active_run(remote, sample_run("A"));
+        }
+        assert!(
+            state
+                .find_active_run_by_local("proj-A", "task-A", "run-A")
+                .is_err()
+        );
+        assert!(!state.begin_completion_for_run("remote-A", "proj-A", "task-A", "run-A"));
     }
 
     #[test]
@@ -828,42 +918,54 @@ mod tests {
     // ---- M5-bp：完成路径认领（RunCompleted / AcpTurnFinished 双事件竞态单飞）----
 
     #[test]
+    fn mark_auth_invalidated_fires_only_on_first_observation() {
+        // 首次观察 → true（调用方记 warn + 发刷新事件）；后续重复观察（心跳/看板/续期多路径
+        // 都会撞同一 401）→ false，静默幂等，不刷屏。
+        let mut state = MulticaRuntimeState::default();
+        assert!(!state.auth_invalidated, "默认未失效");
+        assert!(state.mark_auth_invalidated(), "首次置位返回 true");
+        assert!(state.auth_invalidated);
+        assert!(!state.mark_auth_invalidated(), "重复置位返回 false");
+        assert!(state.auth_invalidated);
+    }
+
+    #[test]
+    fn reset_auth_state_clears_flag_and_renews_immediately() {
+        // connect/disconnect 清除失效态：标志复位 + 续期调度回 None（下 tick 立即探测，
+        // 兼作新凭据活性确认）。
+        let mut state = MulticaRuntimeState::default();
+        state.mark_auth_invalidated();
+        state.pat_renew_not_before =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+
+        state.reset_auth_state();
+
+        assert!(!state.auth_invalidated);
+        assert!(state.pat_renew_not_before.is_none());
+    }
+
+    #[test]
     fn begin_completion_for_run_claims_only_on_live_mapping() {
         let mut state = MulticaRuntimeState::default();
         state.register_active_run("remote-1", sample_run("1"));
         // 首个认领成功（先到事件进入完成路径）。
-        assert!(state.begin_completion_for_run("remote-1", "task-1", "run-1"));
+        assert!(state.begin_completion_for_run("remote-1", "proj-1", "task-1", "run-1"));
         // 并发第二事件认领失败 → 整体退出，完成路径单飞。
-        assert!(!state.begin_completion_for_run("remote-1", "task-1", "run-1"));
+        assert!(!state.begin_completion_for_run("remote-1", "proj-1", "task-1", "run-1"));
         // 不同任务互不阻塞（认领按 remote_task_id 粒度）。
         state.register_active_run("remote-2", sample_run("2"));
-        assert!(state.begin_completion_for_run("remote-2", "task-2", "run-2"));
+        assert!(state.begin_completion_for_run("remote-2", "proj-2", "task-2", "run-2"));
         // 身份不匹配不放行：同 remote 键但 local 身份对不上（防误放行二次 complete）。
-        assert!(!state.begin_completion_for_run("remote-1", "task-1", "run-other"));
+        assert!(!state.begin_completion_for_run("remote-1", "proj-1", "task-1", "run-other"));
         // finalize 终结认领（成功/失败皆然）：之后同任务可再认领（重试/新事件）。
         state.end_completion("remote-1");
-        assert!(state.begin_completion_for_run("remote-1", "task-1", "run-1"));
+        assert!(state.begin_completion_for_run("remote-1", "proj-1", "task-1", "run-1"));
         // 幂等：重复 end 无副作用。
         state.end_completion("remote-1");
         state.end_completion("remote-x");
         // M5-cj：映射已清（他方已 finalize）→ 复验失败，不再放行认领（防二次 complete）。
         state.drop_active_run("remote-1");
-        assert!(!state.begin_completion_for_run("remote-1", "task-1", "run-1"));
-    }
-
-    // ---- 状态对账改造：对账单飞（mount / 30s 周期 / 手动刷新并发触发）----
-
-    #[test]
-    fn begin_reconcile_claims_exclusively_and_end_releases() {
-        let mut state = MulticaRuntimeState::default();
-        // 首个触发认领成功；在飞期间后续触发整体退出（全局单飞，无任务粒度）。
-        assert!(state.begin_reconcile());
-        assert!(!state.begin_reconcile());
-        // 收尾释放后可再认领；重复 end 幂等。
-        state.end_reconcile();
-        assert!(state.begin_reconcile());
-        state.end_reconcile();
-        state.end_reconcile();
+        assert!(!state.begin_completion_for_run("remote-1", "proj-1", "task-1", "run-1"));
     }
 
     #[test]

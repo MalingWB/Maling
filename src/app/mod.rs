@@ -1243,6 +1243,7 @@ pub enum RuntimeLifecycleEvent {
     /// control decision; this event is for metrics/sidebar projection, not a
     /// selected-run refresh boundary.
     NodeCompleted {
+        project_id: String,
         // ── IDs (display + UUID) ──
         task_id: String,
         task_uuid: Option<String>,
@@ -4992,6 +4993,28 @@ impl App {
         Ok(task)
     }
 
+    /// Pin the canonical task generation against deletion and numeric ID reuse.
+    /// Keep the returned guard through the operation that consumes this identity.
+    pub fn lock_task_instance(
+        &self,
+        task_id: &str,
+        expected_uuid: &str,
+    ) -> Result<Option<(impl Drop + use<>, Utf8PathBuf)>> {
+        use crate::execution_plan as plan;
+        if expected_uuid.is_empty()
+            || Utf8Path::new(task_id).file_name() != Some(task_id)
+            || task_id.contains(['/', '\\', ':'])
+        {
+            return Ok(None);
+        }
+        let key = plan::authoring_lock_key(&self.paths.project_id, task_id);
+        let guard = plan::acquire_plan_write_wait(&key)?;
+        let Ok((dir, task)) = self.checked_task_locator(task_id) else {
+            return Ok(None);
+        };
+        Ok((task.uuid.as_deref() == Some(expected_uuid)).then_some((guard, dir)))
+    }
+
     /// Numeric IDs can be reused. Validate generation and run admission under the same
     /// task lock used by authoring mutations; retain admission through trash and cleanup.
     pub fn with_task_deletion_guard<T>(
@@ -5001,20 +5024,9 @@ impl App {
         mutate: impl FnOnce(&Utf8Path) -> T,
     ) -> Result<T> {
         use crate::execution_plan as plan;
-        if expected_uuid.is_empty()
-            || Utf8Path::new(task_id).file_name() != Some(task_id)
-            || task_id.contains(['/', '\\', ':'])
-        {
-            return Err(TaskDeletionError::NotFound.into());
-        }
-        let key = plan::authoring_lock_key(&self.paths.project_id, task_id);
-        let _task_guard = plan::acquire_plan_write_wait(&key)?;
-        let (dir, task) = self
-            .checked_task_locator(task_id)
-            .map_err(|_| TaskDeletionError::NotFound)?;
-        if expected_uuid.is_empty() || task.uuid.as_deref() != Some(expected_uuid) {
-            return Err(TaskDeletionError::NotFound.into());
-        }
+        let (_task_guard, dir) = self
+            .lock_task_instance(task_id, expected_uuid)?
+            .ok_or(TaskDeletionError::NotFound)?;
         let runs_dir = dir.join("runs");
         let mut run_guards = Vec::new();
         match fs::symlink_metadata(&runs_dir) {
@@ -7403,6 +7415,37 @@ mod tests {
         assert!(cicd.output.is_none());
         assert!(cicd.success_condition.is_none());
         assert_eq!(cicd.profile.as_deref(), Some("pf-builtin-cicd"));
+    }
+
+    #[test]
+    fn default_lightweight_workflow_accept_is_designated_final() {
+        // 内网回归固化（M5-cg sink 判定把 failure→$new-round 返工边算进出边否决 sink，默认
+        // 轻量工作流 accept 被判 Prohibited → completion-output 链路整体失效）：内置轻量模板
+        // 的 accept（success→$end + failure→$new-round 返工）必须指定为 Final。后续改边表 /
+        // 改判定时该测试守住「内置工作流末节点可交付」不变量。
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let profiles =
+            ensure_default_user_profiles(&crate::storage::GoldBandPaths::new(root)).unwrap();
+        let template = default_lightweight_workflow_template(&profiles, DesktopLanguage::En);
+        // 模板 DSL 的 provider 留空（运行时按工作区默认填充），验证前补齐——判定只读边表。
+        let mut dsl = template.workflow.clone();
+        for node in &mut dsl.nodes {
+            if let NodeDsl::Worker(worker) = node {
+                worker.provider = Some("claude-acp".to_string());
+            }
+        }
+        let validated = validate_workflow(dsl).unwrap();
+        assert_eq!(
+            super::upstream::workflow_node_designation(&validated, "accept", None, None),
+            super::upstream::CompletionProtocolDesignation::Final
+        );
+        // 中段节点不受判定收窄影响：dev-test 的 success 出边仍指向后续节点 → Prohibited。
+        assert_eq!(
+            super::upstream::workflow_node_designation(&validated, "dev-test", None, None),
+            super::upstream::CompletionProtocolDesignation::Prohibited
+        );
     }
     use super::observability;
     use super::{
@@ -10114,6 +10157,7 @@ mod tests {
         }));
         let execution_id = uuid::Uuid::new_v4().to_string();
         app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+            project_id: app.paths.project_id.clone(),
             task_id: "task-001".into(),
             task_uuid: Some(uuid::Uuid::new_v4().to_string()),
             run_id: "run-001".into(),
@@ -11890,8 +11934,6 @@ mod tests {
             status: "completed".into(),
             title: format!("title-{remote}"),
             completed_at: "2026-08-13T00:00:00Z".into(),
-            issue_status_category: None,
-            issue_status_name: None,
             dpms_required: false,
             dpms_story_id: None,
         }

@@ -1070,7 +1070,6 @@ pub struct SettingsConfig {
     pub desktop_multica_daemon_id: Option<String>,
     pub desktop_multica_workspaces: Option<Vec<RemoteWorkspaceRef>>,
     pub desktop_multica_active_workspace_id: Option<String>,
-    pub desktop_multica_default_provider: Option<String>,
     /// 已连接 multica 账号身份（connect 写、disconnect 清）；仅 UI 展示用，非凭证。
     pub desktop_multica_account: Option<MulticaAccountRef>,
     // —— 远程来源指针（远程来源解耦不变量 3：任务来源与 SKILL 来源是两个独立指针）——
@@ -2129,7 +2128,6 @@ pub struct RuntimeConfig {
     pub desktop_multica_daemon_id: Option<String>,
     pub desktop_multica_workspaces: Vec<RemoteWorkspaceRef>,
     pub desktop_multica_active_workspace_id: Option<String>,
-    pub desktop_multica_default_provider: String,
     pub desktop_multica_account: Option<MulticaAccountRef>,
     // —— 远程来源指针镜像（apply_settings 灌入，缺省 multica；不变量 3：任务/SKILL 独立）——
     pub desktop_remote_task_source: String,
@@ -2205,7 +2203,6 @@ impl Default for RuntimeConfig {
             desktop_multica_daemon_id: None,
             desktop_multica_workspaces: Vec::new(),
             desktop_multica_active_workspace_id: None,
-            desktop_multica_default_provider: "claude-acp".to_string(),
             desktop_multica_account: None,
             desktop_remote_task_source: "multica".to_string(),
             desktop_remote_skill_source: "multica".to_string(),
@@ -2265,10 +2262,6 @@ impl RuntimeConfig {
             .unwrap_or_default();
         self.desktop_multica_active_workspace_id =
             settings.desktop_multica_active_workspace_id.clone();
-        self.desktop_multica_default_provider = settings
-            .desktop_multica_default_provider
-            .clone()
-            .unwrap_or_else(|| "claude-acp".to_string());
         self.desktop_multica_account = settings.desktop_multica_account.clone();
         self.desktop_remote_task_source = settings
             .desktop_remote_task_source
@@ -2483,14 +2476,15 @@ mod tests {
         AcpAdapterConfig, AppearancePreference, BrowserPreferences, BrowserSearchEngine,
         ColorSchemePreference, ConversationDirectConfig, ConversationRunMode,
         ConversationRunModeEntry, DEFAULT_ACP_PROMPT_TERMINAL_ROUTE_TIMEOUT_MS,
-        DEFAULT_DESKTOP_WALLPAPER_OPACITY_PERCENT, DesktopAvailableUpdate, DesktopLanguage,
-        DesktopUpdateBadgeState, FontSizePreference, FontStackPreference, ManagedAgentConfig,
-        ManagedAgentId, MulticaAccountRef, PersonalizationPreference, ProjectAppConfig,
-        ProjectIdentityConfig, RemoteCompletedTask, RemoteTaskConversation, RemoteWorkspaceRef,
-        ResolvedColorScheme, RuntimeConfig, RuntimeLogLevel, SettingsConfig, StateConfig,
-        SystemPromptDelivery, TurnFilesConfig, VisualQuality, WallpaperFitPreference,
-        WallpaperImagePreference, WallpaperSchemePersonalization, WorkflowGraphDirectionPreference,
-        WorkspaceLayoutConfig, catalog_agent_default_config, project_identity_config,
+        DEFAULT_DESKTOP_WALLPAPER_OPACITY_PERCENT, DEFAULT_MULTICA_PROVIDER,
+        DesktopAvailableUpdate, DesktopLanguage, DesktopUpdateBadgeState, FontSizePreference,
+        FontStackPreference, ManagedAgentConfig, ManagedAgentId, MulticaAccountRef,
+        PersonalizationPreference, ProjectAppConfig, ProjectIdentityConfig, RemoteCompletedTask,
+        RemoteTaskConversation, RemoteWorkspaceRef, ResolvedColorScheme, RuntimeConfig,
+        RuntimeLogLevel, SettingsConfig, StateConfig, SystemPromptDelivery, TurnFilesConfig,
+        VisualQuality, WallpaperFitPreference, WallpaperImagePreference,
+        WallpaperSchemePersonalization, WorkflowGraphDirectionPreference, WorkspaceLayoutConfig,
+        catalog_agent_default_config, project_identity_config,
     };
     use crate::agent_catalog::{builtin_agent, builtin_agent_catalog};
     use std::collections::BTreeMap;
@@ -4225,7 +4219,23 @@ mod tests {
         assert_eq!(json["id"], "ws-1");
         assert_eq!(json["provider"], "claude-acp");
         let roundtripped: RemoteWorkspaceRef = serde_json::from_value(json).unwrap();
-        assert_eq!(roundtripped.provider, "claude-acp");
+        assert_eq!(roundtripped.slug, "gold-band");
+    }
+
+    #[test]
+    fn remote_workspace_ref_provider_defaults_for_m5di_erased_files() {
+        // 0.22.99（M5-di）落盘的配置没有 provider 键——反序列化按默认值自愈为 claude-acp，
+        // re-register 才能命中存量 runtime 行（provider 是服务端 runtime 行键的一部分）。
+        let erased = serde_json::json!({ "id": "ws-1", "name": "Gold Band", "slug": "gold-band" });
+        let parsed: RemoteWorkspaceRef = serde_json::from_value(erased).unwrap();
+        assert_eq!(parsed.provider, DEFAULT_MULTICA_PROVIDER);
+
+        // 更早的配置（M5-di 前）显式存了 provider——必须原样保留，不得被默认值覆写。
+        let explicit = serde_json::json!({
+            "id": "ws-2", "name": "Gold Band", "slug": "gold-band", "provider": "codex-acp"
+        });
+        let parsed: RemoteWorkspaceRef = serde_json::from_value(explicit).unwrap();
+        assert_eq!(parsed.provider, "codex-acp");
     }
 
     #[test]
@@ -4245,21 +4255,19 @@ mod tests {
     }
 
     #[test]
-    fn runtime_config_defaults_multica_disabled_with_default_provider() {
+    fn runtime_config_defaults_multica_disabled() {
         let config = RuntimeConfig::default();
         assert!(!config.desktop_multica_enabled);
-        assert_eq!(config.desktop_multica_default_provider, "claude-acp");
         assert!(config.desktop_multica_base_url.is_none());
         assert!(config.desktop_multica_workspaces.is_empty());
     }
 
     #[test]
-    fn apply_settings_propagates_multica_fields_with_provider_fallback() {
+    fn apply_settings_propagates_multica_fields() {
         let config = RuntimeConfig::default().apply_settings(&SettingsConfig {
             desktop_multica_enabled: Some(true),
             desktop_multica_base_url: Some("http://example.invalid".to_string()),
             desktop_multica_app_url: Some("http://example.invalid".to_string()),
-            desktop_multica_default_provider: None,
             desktop_multica_workspaces: Some(vec![RemoteWorkspaceRef {
                 id: "ws-1".to_string(),
                 name: "Gold Band".to_string(),
@@ -4273,17 +4281,9 @@ mod tests {
             config.desktop_multica_base_url.as_deref(),
             Some("http://example.invalid")
         );
-        // default_provider=None 时 fallback 到 claude-acp（与 Default 一致）。
-        assert_eq!(config.desktop_multica_default_provider, "claude-acp");
         assert_eq!(config.desktop_multica_workspaces.len(), 1);
         assert_eq!(config.desktop_multica_workspaces[0].id, "ws-1");
-
-        // 显式 provider 覆盖 fallback。
-        let with_provider = RuntimeConfig::default().apply_settings(&SettingsConfig {
-            desktop_multica_default_provider: Some("codex-acp".to_string()),
-            ..SettingsConfig::default()
-        });
-        assert_eq!(with_provider.desktop_multica_default_provider, "codex-acp");
+        assert_eq!(config.desktop_multica_workspaces[0].provider, "claude-acp");
     }
 
     #[test]
@@ -4299,7 +4299,6 @@ mod tests {
                 slug: "gold-band".to_string(),
                 provider: "claude-acp".to_string(),
             }]),
-            desktop_multica_default_provider: Some("claude-acp".to_string()),
             desktop_multica_account: Some(MulticaAccountRef {
                 name: Some("张三".to_string()),
                 email: Some("zhangsan@maling.local".to_string()),
@@ -4420,8 +4419,6 @@ mod tests {
                 status: "completed".to_string(),
                 title: "Fix bug".to_string(),
                 completed_at: "2026-08-06T01:00:00Z".to_string(),
-                issue_status_category: None,
-                issue_status_name: None,
                 dpms_required: false,
                 dpms_story_id: None,
             }],
@@ -4549,18 +4546,36 @@ pub struct ConversationPin {
     pub order: usize,
 }
 
+/// multica 绑定的默认 provider（register `type` 路由键）。
+///
+/// **是 multica 服务端 runtime 行唯一键 `(workspace_id, daemon_id, provider)` 的一部分**——
+/// 换值 = 服务端新建 runtime 行，旧行上的 queued 任务/agent 绑定全部滞留旧行（不可迁移）。
+/// 因此该值一经绑定不可变；镜像自动添加的工作区也固定写此默认值（claude-acp = 旧手动添加
+/// 弹窗的默认选项，保证存量 runtime 行命中）。执行 provider 与此无关（发送时由 composer 选定）。
+pub const DEFAULT_MULTICA_PROVIDER: &str = "claude-acp";
+
 /// multica 远程工作区引用（SettingsConfig.desktop_multica_workspaces 条目）。
 ///
-/// 一个 multica workspace 只绑定一个执行 provider（绑定后不可变）；**本地工作目录不在
-/// 工作区级绑定**，推迟到每次任务执行时由用户在 composer 下拉选定，并随任务生命周期落到
-/// 任务级结构体（`ActiveRemoteRun` / `RemoteCompletedTask`）。详见 Multica远程任务管理设计 §3。
+/// 绑定列表 ≡ multica 成员资格列表（自动镜像：登录/连接/心跳 30 分钟 diff 自动增删，
+/// 不提供本地手动添加/移除入口）；**本地工作目录不在工作区级绑定**，推迟到每次任务执行时
+/// 由用户在 composer 下拉选定，并随任务生命周期落到任务级结构体
+/// （`ActiveRemoteRun` / `RemoteCompletedTask`）。详见 Multica远程任务管理设计 §3。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteWorkspaceRef {
     pub id: String,
     pub name: String,
     pub slug: String,
+    /// multica runtime 行键（register `type`）。serde 默认 [`DEFAULT_MULTICA_PROVIDER`]：
+    /// 0.22.99（M5-di）曾删除该字段，其落盘的配置缺键——重新加回后按默认值反序列化自愈，
+    /// 命中存量 claude-acp runtime 行。
+    #[serde(default = "default_multica_provider")]
     pub provider: String,
+}
+
+/// [`RemoteWorkspaceRef::provider`] 的 serde 缺省（迁移自愈）。
+fn default_multica_provider() -> String {
+    DEFAULT_MULTICA_PROVIDER.to_string()
 }
 
 /// multica 登录账号身份（connect 时由 `/api/me` 返回的 `UserInfo`，disconnect 时清空）。
@@ -4615,23 +4630,12 @@ pub struct RemoteCompletedTask {
     pub status: String,
     pub title: String,
     pub completed_at: String,
-    /// 终态时关联 issue 的状态分类（`todo`|`backlog`|`in_progress`|`done`|`canceled`，对账
-    /// `batch-status` 回填）。写入时（finalize）不知 server 侧 issue 状态 → 恒 None，由
-    /// `reconcile_remote_task_statuses` 周期对账首填/更新。旧历史条目无此字段 → serde 缺省
-    /// None（无对账数据时前端不渲染 issue 状态标记、不渲染「重新执行」入口）。
-    #[serde(default)]
-    pub issue_status_category: Option<String>,
-    /// 自定义状态名（仅 server issue 用自定义状态时 `batch-status` 才回填；标准分类无值）。
-    /// 展示优先于分类（更精确），旧条目同样缺省 None。
-    #[serde(default)]
-    pub issue_status_name: Option<String>,
     /// DPMS 需求创建要求快照（finalize 时从 `ActiveRemoteRun.dpms_required` 快照，claim 定版）。
     /// 与 `dpms_story_id` 组成终态行「待回传 DPMS」徽标判定：`dpms_required && dpms_story_id.is_none()`。
     /// 旧历史条目无此字段 → serde 缺省 false，不渲染徽标。
     #[serde(default)]
     pub dpms_required: bool,
-    /// 终态时已回传的 DPMS story id（`ActiveRemoteRun::last_dpms_report` 载荷快照；成功与 409
-    /// 已链接都算已回传——两种情况关联都已在服务端成立）。None = 未回传。旧历史条目缺省 None。
+    /// claim 或成功回写确认的 DPMS story id。409 不提供实际 ID；未知时保持 None。
     #[serde(default)]
     pub dpms_story_id: Option<i64>,
 }

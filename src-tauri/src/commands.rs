@@ -6409,9 +6409,22 @@ pub fn save_metrics_settings(
 }
 
 #[tauri::command]
-pub fn get_multica_settings(state: State<'_, DesktopState>) -> CommandResult<MulticaSettingsVm> {
+pub fn get_multica_settings(
+    state: State<'_, DesktopState>,
+    sync: State<'_, crate::multica::loop_::WorkspaceSync>,
+) -> CommandResult<crate::multica::config::MulticaSettingsSnapshotVm> {
+    let binding = sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
-    Ok(multica_settings(&context.config))
+    Ok(crate::multica::config::MulticaSettingsSnapshotVm {
+        binding_generation: *binding,
+        settings: multica_settings(&context.config),
+    })
+}
+
+/// Fire-and-forget freshness hint, not a request to wait for an HTTP result.
+#[tauri::command]
+pub fn request_multica_workspace_sync(sync: State<'_, crate::multica::loop_::WorkspaceSync>) {
+    sync.request();
 }
 
 /// 触发浏览器登录：开浏览器 → JWT → PAT → verify → 落盘 PAT + 首次生成 daemon_id。
@@ -6427,6 +6440,8 @@ pub async fn connect_multica(
     connect_cancel: State<'_, MulticaConnectCancel>,
     app_handle: AppHandle,
 ) -> CommandResult<MulticaSettingsVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let login_session = *sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
     let base_url = multica_base_url(&context.config)
         .ok_or(MulticaError::NotConfigured)
@@ -6438,54 +6453,75 @@ pub async fn connect_multica(
     // 即释放本地 listener，无状态写入（create_token 未拿到 PAT，server 侧无残留影响本地）。
     let cancel_token = CancellationToken::new();
     let cancel_id = connect_cancel.register(&cancel_token);
-    let login = MulticaClient::browser_login(&base_url, &app_url, "Maling Desktop", 90);
+    let login = async {
+        let (pat, user) =
+            MulticaClient::browser_login(&base_url, &app_url, "Maling Desktop", 90).await?;
+        // Reserve the single flight before publishing the new credentials. A tick
+        // cannot claim a second initial mirror between the settings event and register.
+        Ok((pat, user, sync.flight.lock().await))
+    };
     let login_result = tokio::select! {
         result = login => result,
         _ = cancel_token.cancelled() => Err(MulticaError::ConnectCancelled),
     };
     connect_cancel.clear_if_same(cancel_id);
-    let (pat, user) = login_result.map_err(|e| command_error(e.into()))?;
-    let context = state.context().map_err(command_error)?;
-    let app = context.app();
-    let mut existing = app.load_settings().map_err(command_error)?;
-    // 换号检测：旧账号身份与新登录 email 不同 → 旧账号 PAT 发现的 workspace 绑定 + 任务/会话本地索引
-    // 均成脏数据（且跨账号泄漏，典型：旧账号 remote task 续跑索引/完成历史串到新账号）。
-    // 换号即统一作废账号作用域状态（Settings 绑定 + State 两索引）+ register 缓存；
-    // daemon_id 保留（本机持久），PAT/账号身份紧接着由新登录覆写。任一 email 缺失视为未切换
-    // （同账号重连主流派保留绑定；脏绑定由 register 404 自愈）。
-    if multica_account_changed(
-        existing.desktop_multica_account.as_ref(),
-        user.email.as_deref(),
-    ) {
-        clear_multica_workspace_bindings(&mut existing);
-        // 账号切换清索引经 with_state 原子 RMW（StateConfig 唯一读改写入口，防并发 lost-update）。
-        if let Err(error) = app.with_state(|state_cfg| {
-            clear_multica_state_indices(state_cfg);
-            (true, ())
-        }) {
-            warn!(%error, "multica connect: state rmw after account-switch clear failed");
+    let (pat, user, mut schedule) = login_result.map_err(|e| command_error(e.into()))?;
+    let session = {
+        let mut binding = sync
+            .current_binding(login_session)
+            .map_err(|e| command_error(e.into()))?;
+        let context = state.context().map_err(command_error)?;
+        let app = context.app();
+        let mut existing = app.load_settings().map_err(command_error)?;
+        // 换号检测：旧账号身份与新登录 email 不同 → 旧账号 PAT 发现的 workspace 绑定 + 任务/会话本地索引
+        // 均成脏数据（且跨账号泄漏，典型：旧账号 remote task 续跑索引/完成历史串到新账号）。
+        // 换号即统一作废账号作用域状态（Settings 绑定 + State 两索引）+ register 缓存；
+        // daemon_id 保留（本机持久），PAT/账号身份紧接着由新登录覆写。任一 email 缺失视为未切换
+        // （同账号重连主流派保留绑定；脏绑定由 register 404 自愈）。
+        if multica_account_changed(
+            existing.desktop_multica_account.as_ref(),
+            user.email.as_deref(),
+        ) {
+            clear_multica_workspace_bindings(&mut existing);
+            // 账号切换清索引经 with_state 原子 RMW（StateConfig 唯一读改写入口，防并发 lost-update）。
+            if let Err(error) = app.with_state(|state_cfg| {
+                clear_multica_state_indices(state_cfg);
+                (true, ())
+            }) {
+                warn!(%error, "multica connect: state rmw after account-switch clear failed");
+            }
+            if let Ok(mut guard) = shared.lock() {
+                guard.clear_runtime_ids();
+            }
         }
+        existing.desktop_multica_pat = Some(pat);
+        ensure_daemon_id(&mut existing);
+        // 记录已连接账号身份（`/api/me`），供 UI 展示「已连接：<email>」，让用户核对浏览器 cookie
+        // 是否静默连到了非预期账号（码灵把认证委托给浏览器，cookie 不受控——见设计文档 M5-l）。
+        existing.desktop_multica_account = Some(MulticaAccountRef {
+            name: user.name,
+            email: user.email,
+        });
+        app.save_settings(&existing).map_err(command_error)?;
+        *binding += 1;
+        state
+            .update_settings_config(&existing)
+            .map_err(command_error)?;
+        // 重连清除失效态（M5-dg）：上轮 PAT 401 观察挂起的 `auth_invalidated` 随新 PAT 落盘解除；
+        // 续期调度重置为首 tick 立即探测一次（no-op 即 200，兼作新凭据的活性确认）。
         if let Ok(mut guard) = shared.lock() {
-            guard.clear_runtime_ids();
+            guard.reset_auth_state();
         }
-    }
-    existing.desktop_multica_pat = Some(pat);
-    ensure_daemon_id(&mut existing);
-    // 记录已连接账号身份（`/api/me`），供 UI 展示「已连接：<email>」，让用户核对浏览器 cookie
-    // 是否静默连到了非预期账号（码灵把认证委托给浏览器，cookie 不受控——见设计文档 M5-l）。
-    existing.desktop_multica_account = Some(MulticaAccountRef {
-        name: user.name,
-        email: user.email,
-    });
-    app.save_settings(&existing).map_err(command_error)?;
-    state
-        .update_settings_config(&existing)
-        .map_err(command_error)?;
+        *binding
+    };
     // 连接态变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
     crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
     // 即时注册所有已绑定 workspace（根因修复 Bug 1：旧实现 connect 不注册，首连后心跳空转）。
     // await：claim 需 runtime_id，注册完成后才返回，避免用户连上立即领取撞 RuntimeOffline。
-    crate::multica::loop_::register_all_bound_workspaces(&app_handle).await;
+    crate::multica::loop_::register_all_bound_workspaces(&app_handle, session, &mut schedule).await;
+    let _binding = sync
+        .current_binding(session)
+        .map_err(|e| command_error(e.into()))?;
     let updated_context = state.context().map_err(command_error)?;
     Ok(multica_settings(&updated_context.config))
 }
@@ -6502,6 +6538,8 @@ pub fn disconnect_multica(
     shared: State<'_, SharedMulticaState>,
     app_handle: AppHandle,
 ) -> CommandResult<MulticaSettingsVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let mut binding = sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
     let app = context.app();
     let mut existing = app.load_settings().map_err(command_error)?;
@@ -6515,13 +6553,17 @@ pub fn disconnect_multica(
         warn!(%error, "multica disconnect: state rmw failed");
     }
     app.save_settings(&existing).map_err(command_error)?;
+    *binding += 1;
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
-    // 清 register 缓存（active_runs 保留：在飞本地 run 的 remote 映射，断开不改其归属）。
+    // 清 register 缓存 + 失效态（M5-dg：auth_invalidated 是 PAT 作用域运行期标志，随登录态
+    // 一并作废；active_runs 保留：在飞本地 run 的 remote 映射，断开不改其归属）。
     if let Ok(mut guard) = shared.lock() {
         guard.clear_runtime_ids();
+        guard.reset_auth_state();
     }
+    drop(binding);
     // 连接态变更 → 通知任务列表 + 设置页 re-fetch（回到「连接 Multica」空状态）。
     crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
     let updated_context = state.context().map_err(command_error)?;
@@ -6561,6 +6603,8 @@ pub fn save_multica_connection_address(
     base_url: Option<String>,
     app_url: Option<String>,
 ) -> CommandResult<MulticaSettingsVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let mut binding = sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
     // 服务器变更判定基准：保存前的生效地址（settings 覆盖优先 → 渠道兜底）。
     let before = multica_base_url(&context.config);
@@ -6581,12 +6625,17 @@ pub fn save_multica_connection_address(
         }
         if let Ok(mut guard) = shared.lock() {
             guard.clear_runtime_ids();
+            guard.reset_auth_state(); // 服务器变更作废：旧 PAT 的失效观察一并作废（M5-dg）
         }
     }
     app.save_settings(&existing).map_err(command_error)?;
+    if before != after {
+        *binding += 1;
+    }
     state
         .update_settings_config(&existing)
         .map_err(command_error)?;
+    drop(binding);
     // 地址覆盖变更 → 通知任务列表 + 设置页 re-fetch（弹窗回显与侧栏连接态同步）。
     crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
     let updated_context = state.context().map_err(command_error)?;
@@ -13314,9 +13363,12 @@ pub async fn list_skills(state: State<'_, DesktopState>) -> CommandResult<SkillL
 
 #[tauri::command]
 pub async fn list_global_skills(state: State<'_, DesktopState>) -> CommandResult<Vec<SkillMetaVm>> {
-    let context = state.context().map_err(command_error)?;
+    let agents = state.configured_agents().map_err(command_error)?;
     spawn_blocking_command(move || {
-        let skills = gold_band::skill::SkillManager::list_global(&context.config.agents);
+        let skills = gold_band::skill::SkillManager::list_global(
+            &gold_band::storage::GoldBandPaths::global_skills_dir(),
+            &agents,
+        );
         Ok(skills.iter().map(skill_meta_vm).collect())
     })
     .await

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { formatAgentMessageDetailedTime, formatCompactRelativeTime } from '@/lib/datetime';
+import {
+  formatAgentMessageDetailedTime,
+  formatCompactRelativeTime,
+  formatLocalDateTime,
+  splitDateTimeParts,
+} from '@/lib/datetime';
 
 const NOW_MS = Date.UTC(2026, 6, 28, 0, 0, 0);
 const MINUTE_MS = 60_000;
@@ -41,6 +46,21 @@ describe('formatCompactRelativeTime', () => {
     expect(formatCompactRelativeTime(new Date(NOW_MS + HOUR_MS).toISOString(), '刚刚', NOW_MS)).toBe('刚刚');
     expect(formatCompactRelativeTime('not-a-time', '刚刚', NOW_MS)).toBe('');
     expect(formatCompactRelativeTime(null, '刚刚', NOW_MS)).toBe('');
+  });
+});
+
+describe('splitDateTimeParts', () => {
+  it('splits a formatted local datetime into date and clock segments that rejoin exactly', () => {
+    const value = '2026-08-06T02:30:00Z';
+    const parts = splitDateTimeParts(value);
+    expect(parts.clock).not.toBeNull();
+    expect(`${parts.date} ${parts.clock}`).toBe(formatLocalDateTime(value));
+  });
+
+  it('returns the raw text with no clock for values that cannot be parsed', () => {
+    expect(splitDateTimeParts('not-a-time')).toEqual({ date: 'not-a-time', clock: null });
+    expect(splitDateTimeParts('', '—')).toEqual({ date: '—', clock: null });
+    expect(splitDateTimeParts(null, '—')).toEqual({ date: '—', clock: null });
   });
 });
 

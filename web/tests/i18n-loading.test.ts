@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import i18n, { loadI18nLanguage } from '@/i18n';
+import i18n, { displayAppError, loadI18nLanguage } from '@/i18n';
 import en from '@/locales/en.json';
 import es from '@/locales/es.json';
 import jaJP from '@/locales/ja-JP.json';
@@ -37,6 +37,21 @@ function leafKeys(value: unknown, prefix = ''): string[] {
 
 describe('UI locale loading contract', () => {
   afterEach(restoreTestCatalogs);
+
+  it('renders a definite requeue rejection separately from an uncertain outcome in every locale', async () => {
+    for (const locale of Object.keys(localeCatalogs)) {
+      await loadI18nLanguage(locale);
+      const t = i18n.getFixedT(locale);
+      const label = displayAppError(t, { code: 'remote.rerun-rejected', params: {} });
+      expect(label, locale).not.toBe(t('errors.app.unexpected', { message: '' }));
+      expect(label, locale).not.toBe(t('remote.taskManagement.rerunUnconfirmed'));
+      expect(label, locale).toBe(t('errors.remote.rerun-rejected'));
+      const accepted = displayAppError(t, { code: 'remote.rerun-accepted-unlinked', params: {} });
+      const pending = t('remote.taskManagement.receiptPending');
+      expect(accepted, locale).toBe(localeCatalogs[locale as keyof typeof localeCatalogs].errors.remote['rerun-accepted-unlinked']);
+      expect(new Set([label, accepted, pending, t('remote.taskManagement.rerunUnconfirmed')]).size, locale).toBe(4);
+    }
+  });
 
   it('keeps every locale key set identical to English', () => {
     const baseline = leafKeys(en).sort();

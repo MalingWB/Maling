@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
+import type { Channel } from '@tauri-apps/api/core';
 import type { RuntimeResumeOfferVm } from '../../src/types';
 
 const runtimeContinueOffer: RuntimeResumeOfferVm = {
@@ -52,6 +54,56 @@ describe('desktopApi', () => {
       projectId: 'project-a', taskId: 'task-002', spec, taskUuid: 'old-forge-generation',
     });
   });
+  it('routes independent issue/execution reads and binds each write or requirement read to its original locator', async () => {
+    const workspaceId = 'ws-A', bindingGeneration = 3;
+    await desktopApi.getRemoteIssueBoard(workspaceId);
+    await desktopApi.getRemoteExecutionSummary(workspaceId);
+    await desktopApi.getRemoteExecutionHistory(workspaceId);
+    vi.mocked(invokeCommand).mockResolvedValueOnce('task-new');
+    const receipt: Promise<string> = desktopApi.rerunRemoteIssue(workspaceId, 'issue-1', bindingGeneration, 'board-view', 'R1');
+    await expect(receipt).resolves.toBe('task-new');
+    await desktopApi.getRemoteTaskRequirement('t', workspaceId, bindingGeneration, 'original', 'R1');
+    await desktopApi.getRemoteTaskRequirement('d', workspaceId, bindingGeneration, null);
+    const locator = { projectId: 'p', taskId: 't', runId: 'r' };
+    await desktopApi.removeRemoteCompletedTask('t', workspaceId, bindingGeneration, locator, 'page');
+    expect(vi.mocked(invokeCommand).mock.calls).toEqual([
+      ['get_remote_issue_board', { workspaceId }], ['get_remote_execution_summary', { workspaceId }],
+      ['get_remote_execution_history', { workspaceId }],
+      ['rerun_remote_issue', { workspaceId, issueId: 'issue-1', bindingGeneration, origin: 'board-view', expectedRuntimeId: 'R1' }],
+      ['get_remote_task_requirement', { taskId: 't', workspaceId, bindingGeneration, expectedIssueId: 'original', expectedRuntimeId: 'R1' }],
+      ['get_remote_task_requirement', { taskId: 'd', workspaceId, bindingGeneration, expectedIssueId: null }],
+      ['remove_remote_completed_task', { remoteTaskId: 't', workspaceId, bindingGeneration, locator, origin: 'page' }],
+    ]);
+  });
+  it.each(['remote.rerun-accepted-unlinked', 'remote.rerun-unconfirmed'])('preserves %s without replaying the enqueue', async code => {
+    vi.mocked(invokeCommand).mockRejectedValueOnce({ code });
+    await expect(desktopApi.rerunRemoteIssue('ws', 'i', 3, undefined, 'R1')).rejects.toMatchObject({ code });
+    expect(invokeCommand).toHaveBeenCalledTimes(1);
+  });
+  it('closes only the cancelled board lease even when its registration arrives after abort', async () => {
+    const ipc = vi.fn();
+    vi.stubGlobal('window', { crypto: globalThis.crypto });
+    mockIPC(ipc);
+    try {
+      const finish: Array<() => void> = [];
+      const channels: Channel<number>[] = [];
+      const pending = (_cmd: string, args?: unknown) => {
+        channels.push((args as { onRead: Channel<number> }).onRead);
+        return new Promise<void>(resolve => finish.push(resolve));
+      };
+      vi.mocked(invokeCommand).mockImplementationOnce(pending).mockImplementationOnce(pending);
+      const a = new AbortController(), b = new AbortController();
+      const reads = [desktopApi.getRemoteIssueBoard('a', a.signal), desktopApi.getRemoteIssueBoard('b', b.signal)];
+      a.abort();
+      channels[0].onmessage(17);
+      channels[1].onmessage(23);
+      expect(ipc.mock.calls).toEqual([['plugin:resources|close', { rid: 17 }]]);
+      finish.forEach(resolve => resolve());
+      await Promise.all(reads);
+      b.abort();
+      expect(ipc).toHaveBeenCalledTimes(1); // normal return reclaims the lease in Rust
+    } finally { clearMocks(); vi.unstubAllGlobals(); }
+  });
   it('requires the confirmed task generation at the delete IPC boundary', async () => {
     await desktopApi.deleteConversationTask('project-a', 'task-001', 'uuid-a');
     expect(invokeCommand).toHaveBeenCalledWith('delete_conversation_task', {
@@ -75,6 +127,13 @@ describe('desktopApi', () => {
     await desktopApi.openExternalUrl('https://github.com/diodeme/Gold-Band/stargazers');
 
     expect(openerMocks.openUrl).toHaveBeenCalledWith('https://github.com/diodeme/Gold-Band/stargazers');
+  });
+
+  it('reads global Skills without invoking the aggregate or project scan', async () => {
+    const snapshot: Awaited<ReturnType<typeof desktopApi.listGlobalSkills>> = [];
+    vi.mocked(invokeCommand).mockResolvedValueOnce(snapshot);
+    expect(await desktopApi.listGlobalSkills()).toBe(snapshot);
+    expect(invokeCommand).toHaveBeenCalledExactlyOnceWith('list_global_skills');
   });
 
   it('forwards deleteProfile directly to the Tauri command path', async () => {
@@ -208,6 +267,18 @@ describe('desktopApi', () => {
       promptId: 'prompt-1',
       attachmentPaths: ['C:/attachments/example.png'],
     });
+  });
+
+  it('sends exclusion IDs beside the input only for remote starts', async () => {
+    const input = { projectId: 'project-1', attachmentPaths: ['C:/local/same.zip'] } as Parameters<typeof desktopApi.createConversationRun>[0];
+    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', ['b'], 7, 'original', 'R1');
+    await desktopApi.startRemoteConversationRun(input, 'task', 'ws', [], 7, null);
+    await desktopApi.createConversationRun(input);
+    expect(vi.mocked(invokeCommand).mock.calls).toEqual([
+      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: ['b'], bindingGeneration: 7, expectedIssueId: 'original', expectedRuntimeId: 'R1' }],
+      ['start_remote_conversation_run', { input, remoteTaskId: 'task', workspaceId: 'ws', excludedAttachmentIds: [], bindingGeneration: 7, expectedIssueId: null }],
+      ['create_conversation_run', { input }],
+    ]);
   });
 
   it('preserves the project-scoped runtime admission command contracts', async () => {
@@ -359,6 +430,18 @@ describe('desktopApi', () => {
         projectId: 'project-1',
         taskId: 'task-1',
         eventId: 'event-1',
+      },
+    });
+  });
+
+  it('marks a Direct conversation unread through a scoped command input', async () => {
+    await desktopApi.markConversationTaskUnread('project-1', 'task-1', 'uuid-1');
+
+    expect(invokeCommand).toHaveBeenCalledWith('mark_conversation_task_unread', {
+      input: {
+        projectId: 'project-1',
+        taskId: 'task-1',
+        taskUuid: 'uuid-1',
       },
     });
   });

@@ -3,7 +3,7 @@ export function resolveRightWorkspaceFileTarget(source: import('./types').Prompt
 export function revealRightWorkspaceFile(source: import('./types').PromptWorkspaceFileRef) { return getRuntimeApi().revealRightWorkspaceFile(source); }
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from './lib/agent-diagnostic-update';
 import type { RuntimeApi } from './api/client';
-import type { CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, RecentConnectionVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ServerConnectionInput, ServerConnectionVm, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
+import type { ConversationRunLocatorVm, CreateWorkspaceEntryInput, DetachedWindowKind, DetachedWindowVm, FeishuScanMode, RecentConnectionVm, RemoteSkillPullEventVm, ResolvedColorScheme, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ServerConnectionInput, ServerConnectionVm, TerminalEventVm, TerminalHistorySnapshotVm, TerminalSessionVm, WorkspaceRootRef } from './types';
 
 export { isTauriRuntime } from './api/shared';
 export function readProjectMemory(projectId: string) { return getRuntimeApi().readProjectMemory(projectId); }
@@ -805,52 +805,47 @@ export function cancelMulticaConnect() {
   return getRuntimeApi().cancelMulticaConnect();
 }
 
-export function getRemoteTasks() {
-  return getRuntimeApi().getRemoteTasks();
+export function requestMulticaWorkspaceSync(): Promise<void> {
+  return getRuntimeApi().requestMulticaWorkspaceSync();
 }
 
-export function getRemoteTaskRequirement(taskId: string, workspaceId: string) {
-  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId);
+export function getRemoteIssueBoard(workspaceId: string | null, signal?: AbortSignal) {
+  return getRuntimeApi().getRemoteIssueBoard(workspaceId, signal);
+}
+
+export function getRemoteExecutionSummary(workspaceId: string) {
+  return getRuntimeApi().getRemoteExecutionSummary(workspaceId);
+}
+export function getRemoteExecutionHistory(workspaceId: string) {
+  return getRuntimeApi().getRemoteExecutionHistory(workspaceId);
+}
+
+export function getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null, expectedRuntimeId?: string) {
+  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId);
 }
 
 export function startRemoteConversationRun(
   input: Parameters<ReturnType<typeof getRuntimeApi>['startRemoteConversationRun']>[0],
   remoteTaskId: string,
   workspaceId: string,
+  excludedAttachmentIds: string[],
+  bindingGeneration: number,
+  expectedIssueId: string | null,
+  expectedRuntimeId?: string,
 ) {
-  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId);
+  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId);
 }
 
-export function cancelRemoteTask(taskId: string) {
-  return getRuntimeApi().cancelRemoteTask(taskId);
+export function removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string) {
+  return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin);
 }
 
-export function removeRemoteCompletedTask(remoteTaskId: string) {
-  return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId);
-}
-
-export function reconcileRemoteTaskStatuses() {
-  return getRuntimeApi().reconcileRemoteTaskStatuses();
-}
-
-export function rerunRemoteTask(taskId: string) {
-  return getRuntimeApi().rerunRemoteTask(taskId);
-}
-
-export function listServerMulticaWorkspaces() {
-  return getRuntimeApi().listServerMulticaWorkspaces();
+export function rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin: string | undefined, expectedRuntimeId: string): Promise<string> {
+  return getRuntimeApi().rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId);
 }
 
 export function pickLocalDirectory() {
   return getRuntimeApi().pickLocalDirectory();
-}
-
-export function addMulticaWorkspace(workspaceId: string, workspaceName: string, provider: string) {
-  return getRuntimeApi().addMulticaWorkspace(workspaceId, workspaceName, provider);
-}
-
-export function removeMulticaWorkspace(workspaceId: string) {
-  return getRuntimeApi().removeMulticaWorkspace(workspaceId);
 }
 
 export function setActiveMulticaWorkspace(workspaceId: string) {
@@ -861,8 +856,16 @@ export function listRemoteSkills(workspaceId: string) {
   return getRuntimeApi().listRemoteSkills(workspaceId);
 }
 
-export function pullRemoteSkills(workspaceId: string, skillIds: string[]) {
-  return getRuntimeApi().pullRemoteSkills(workspaceId, skillIds);
+export function getRemoteSkillDetail(workspaceId: string, skillId: string) {
+  return getRuntimeApi().getRemoteSkillDetail(workspaceId, skillId);
+}
+
+export function pullRemoteSkills(workspaceId: string, skillIds: string[], notify: (event: RemoteSkillPullEventVm) => void) {
+  return getRuntimeApi().pullRemoteSkills(workspaceId, skillIds, notify);
+}
+
+export function cancelRemoteSkillPull(registration: number) {
+  return getRuntimeApi().cancelRemoteSkillPull(registration);
 }
 
 export function recordActivity() {
@@ -914,6 +917,10 @@ export function getConversationRunSummaryPage(projectId: string, taskId: string,
 
 export function acknowledgeConversationTerminalResult(projectId: string, taskId: string, eventId: string) {
   return getRuntimeApi().acknowledgeConversationTerminalResult(projectId, taskId, eventId);
+}
+
+export function markConversationTaskUnread(projectId: string, taskId: string, taskUuid: string) {
+  return getRuntimeApi().markConversationTaskUnread(projectId, taskId, taskUuid);
 }
 
 export function setAcpSessionConfigOption(projectId: string | null | undefined, taskId: string, runId: string, roundId: string, nodeId: string, attemptId: string, optionId: string, optionValue: string | null, outerNodeId?: string | null, outerAttemptId?: string | null) {
@@ -1221,7 +1228,7 @@ export function subscribeWorkspaceFileChanges(listener: Parameters<NonNullable<R
   return getRuntimeApi().subscribeWorkspaceFileChanges?.(listener) ?? Promise.resolve(() => {});
 }
 
-export function subscribeRemoteTaskUpdates(listener: () => void) {
+export function subscribeRemoteTaskUpdates(listener: (origin?: string | null, historyWorkspaceId?: string) => void) {
   return getRuntimeApi().subscribeRemoteTaskUpdates?.(listener) ?? Promise.resolve(() => {});
 }
 

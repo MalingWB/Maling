@@ -589,6 +589,15 @@ fn focus_window_after_bootstrap<R: Runtime>(app_handle: AppHandle<R>) {
 
 pub fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
     match event {
+        RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Focused(true),
+            ..
+        } if label == "main" => {
+            app_handle
+                .state::<crate::multica::loop_::WorkspaceSync>()
+                .request();
+        }
         RunEvent::ExitRequested { api, .. } => {
             let lifecycle = app_handle.state::<DesktopLifecycleCoordinator>();
             let action = lifecycle.on_exit_requested(

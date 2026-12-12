@@ -1,6 +1,6 @@
 //! multica 远程任务命令（开发设计 2.4 / 第 6 章表）。
 //!
-//! - [`get_remote_tasks`]：按 workspace 分组的远程 pending 列表 + 本地终态历史（`remote_completed_tasks`）。
+//! - Workspace issue discovery and runtime execution summaries have independent failure boundaries.
 //! - [`get_remote_task_requirement`]：claim-at-send 只读取——拉任务详情 + 需求正文预填 composer、绑定 chip，
 //!   不改 server 状态（任务仍 queued）。删除 chip 即解绑回普通会话。
 //! - [`start_remote_conversation_run`]：发送预填好的远程任务——发送即事务边界：先 claim（pending→dispatched）
@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use camino::Utf8PathBuf;
 use gold_band::app::{App, is_run_continuable};
-use gold_band::config::{RemoteTaskConversation, RemoteWorkspaceRef};
+use gold_band::config::RemoteTaskConversation;
 use gold_band::domain::{PauseReason, RunStatus};
-use tauri::{AppHandle, State};
+use gold_band::frontmatter::parse_optional_frontmatter_document;
+use tauri::{AppHandle, Manager, State};
 use tracing::{info, warn};
 
 use crate::commands::{
@@ -21,213 +22,373 @@ use crate::commands::{
     command_error, schedule_agent_command_catalog_refresh,
 };
 use crate::conversation_workspace::workspace_entry_for_project;
-use crate::multica::client::{
-    MULTICA_ISSUE_IN_PROGRESS_STATUS, MulticaClient, RemoteTask, TaskIssueStatus, WorkspaceInfo,
-};
-use crate::multica::config::{
-    MulticaSettingsVm, get_daemon_id, get_pat, multica_base_url, multica_settings,
-};
+use crate::multica::board::build_issue_board;
+use crate::multica::client::{MulticaClient, RemoteTask};
+use crate::multica::config::{MulticaSettingsVm, get_pat, multica_base_url, multica_settings};
 use crate::multica::error::MulticaError;
-use crate::multica::local_skills::{
-    assemble_pulled_skill_md, multica_skill_dir_name, own_global_skill_dir,
+use crate::multica::local_skills::{assemble_pulled_skill_md, multica_skill_dir_name};
+use crate::multica::skill_pull::{
+    MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillPullCancel, SkillPullBusy,
+    SkillPullEvent,
 };
 use crate::multica::state::{ActiveRemoteRun, SharedMulticaState, UpstreamPullDecision};
 use crate::multica::vm::{
-    AttachmentFailure, MulticaPullItemResultVm, MulticaPullReportVm, MulticaSkillListItemVm,
-    MulticaUpstreamPullPendingVm, RemoteConversationSidebarVm, RemoteTaskVm,
+    AttachmentFailure, MulticaSkillDetailVm, MulticaSkillListItemVm, MulticaUpstreamPullPendingVm,
+    RemoteExecutionSummaryVm, RemoteIssueBoardVm, RemoteTaskVm, normalized_issue_ref,
     remote_task_hidden_section,
 };
 use crate::remote::remote_task_source;
 use crate::state::DesktopState;
 use crate::view_models_conversation::{
-    ConversationCreateInputVm, ConversationCreateResultVm, conversation_run_vm,
-    conversation_task_row_vm, create_conversation_run_vm, validate_conversation_create_vm,
+    ConversationCreateInputVm, ConversationRunLocatorVm, RemoteConversationStartVm,
+    launch_conversation_run, validate_conversation_create_vm,
 };
 
 /// multica resume 判定前等待启动恢复管线的超时（P2）：正常管线为秒级；超时按 best-effort 继续
 /// 判定（不永久阻塞用户发送，不劣于无等待语义），下一轮重试自愈。
 const MULTICA_RESUME_STARTUP_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `batch-status` 单批 task_id 上限（server 侧硬上限，超出 400）——本地终态历史有界 50，
-/// 当前一批即够；常量锁定分片契约，历史上限调整后仍按 server 上限分批。
-const BATCH_STATUS_MAX_IDS: usize = 500;
+fn selected_workspace(config: &gold_band::config::RuntimeConfig) -> Option<&str> {
+    let rows = &config.desktop_multica_workspaces;
+    rows.iter()
+        .find(|w| Some(&w.id) == config.desktop_multica_active_workspace_id.as_ref())
+        .or_else(|| rows.first())
+        .map(|w| w.id.as_str())
+}
+fn reader(config: &gold_band::config::RuntimeConfig) -> Result<MulticaClient, MulticaError> {
+    MulticaClient::new(
+        multica_base_url(config).ok_or(MulticaError::InvalidAddress)?,
+        Some(get_pat(config).ok_or(MulticaError::NotConfigured)?),
+    )
+}
+fn lock_error() -> CommandErrorVm {
+    command_error(MulticaError::RuntimeOffline.into())
+}
 
-/// 远程任务列表（按 workspace 分组，对齐 `ConversationSidebarVm` 形状）。
-///
-/// 数据源：远程 queued（`list_pending_tasks`，逐已注册 workspace）+ 本地终态历史
-/// （`remote_completed_tasks`，按 workspace 归组）。未连接（无 PAT）→ 空状态 sidebar
-/// （`connected=false`，前端展示连接入口，不报错、不另查 patSet）。
+struct BoardRead;
+impl tauri::Resource for BoardRead {}
+
+/// One IPC invocation owns the lease. Navigation without JS teardown cannot leak it.
+struct BoardReadLease<'a, R: tauri::Runtime> {
+    view: &'a tauri::Webview<R>,
+    rid: tauri::ResourceId,
+    token: std::sync::Arc<BoardRead>,
+}
+impl<R: tauri::Runtime> BoardReadLease<'_, R> {
+    fn current(&self) -> bool {
+        self.view
+            .resources_table()
+            .get::<BoardRead>(self.rid)
+            .is_ok_and(|entry| std::sync::Arc::ptr_eq(&entry, &self.token))
+    }
+
+    // The winner of this take vs. the caller's close owns the publish decision.
+    // No resource-table lock spans a state update or destruction of a full board.
+    fn take(&self) -> bool {
+        let mut table = self.view.resources_table();
+        if table
+            .get::<BoardRead>(self.rid)
+            .is_ok_and(|entry| std::sync::Arc::ptr_eq(&entry, &self.token))
+        {
+            return table.take::<BoardRead>(self.rid).is_ok();
+        }
+        false
+    }
+}
+impl<R: tauri::Runtime> Drop for BoardReadLease<'_, R> {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
+
+/// Only a complete workspace response can publish issue membership. No local runtime,
+/// task history, or pending endpoint participates in issue discovery.
 #[tauri::command]
-pub async fn get_remote_tasks(
+pub async fn get_remote_issue_board<R: tauri::Runtime>(
+    view: tauri::Webview<R>,
     state: State<'_, DesktopState>,
     shared: State<'_, SharedMulticaState>,
-) -> CommandResult<RemoteConversationSidebarVm> {
-    let context = state.context().map_err(command_error)?;
-    let settings = multica_settings(&context.config);
-    let workspaces = context.config.desktop_multica_workspaces.clone();
-    let last_active_workspace_id = context.config.desktop_multica_active_workspace_id.clone();
-
-    // 未连接 → 空状态（前端展示连接入口，开发设计 2.4）。
-    if !settings.connected {
-        return Ok(RemoteConversationSidebarVm {
-            source: remote_task_source(&context.config),
-            workspaces,
-            tasks_by_workspace: BTreeMap::new(),
-            last_active_workspace_id,
-            connected: false,
-        });
-    }
-
-    let base_url = multica_base_url(&context.config).unwrap_or_default();
-    let pat = get_pat(&context.config).unwrap_or_default();
-    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-
-    // 本地终态历史（remote_completed_tasks，最新在前）：同一次 load_state 读取。读失败不阻断列表（仅记日志返回空）。
-    // 改动六：终态行不再进扁平全局「最近完成」桶，改为按 workspace_id 归入对应工作空间组。
-    let completed_by_workspace = match context.app().load_state() {
-        Ok(state_cfg) => {
-            // 终态行按 workspace_id 分组。local_project_id 在 finalize 时从 ActiveRemoteRun 快照到
-            // RemoteCompletedTask（绑定模型下沉到任务级），terminal 行据此做本地深链，无需再查工作区绑定。
-            let mut by_ws: BTreeMap<String, Vec<RemoteTaskVm>> = BTreeMap::new();
-            for c in state_cfg.remote_completed_tasks.iter() {
-                by_ws
-                    .entry(c.workspace_id.clone())
-                    .or_default()
-                    .push(RemoteTaskVm::from_completed(c, &c.local_project_id));
-            }
-            by_ws
+    workspace_id: Option<String>,
+    on_read: Option<tauri::ipc::JavaScriptChannelId>,
+) -> CommandResult<RemoteIssueBoardVm> {
+    let app_handle = view.app_handle();
+    let lease = if let Some(channel) = on_read {
+        let token = std::sync::Arc::new(BoardRead);
+        let rid = view.resources_table().add_arc(token.clone());
+        let lease = BoardReadLease {
+            view: &view,
+            rid,
+            token,
+        };
+        channel
+            .channel_on(view.clone())
+            .send(rid)
+            .map_err(|_| command_error(MulticaError::ConnectCancelled.into()))?;
+        Some(lease)
+    } else {
+        None
+    };
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let (mut result, client, id, read) = {
+        let binding = sync.binding().map_err(|e| command_error(e.into()))?;
+        let config = state.context().map_err(command_error)?.config;
+        let mut guard = shared.lock().map_err(|_| lock_error())?;
+        let result = RemoteIssueBoardVm {
+            binding_generation: *binding,
+            source: remote_task_source(&config),
+            workspaces: config.desktop_multica_workspaces.clone(),
+            boards_by_workspace: BTreeMap::new(),
+            last_active_workspace_id: config.desktop_multica_active_workspace_id.clone(),
+            connected: get_pat(&config).is_some(),
+            auth_invalidated: guard.auth_invalidated,
+            inaccessible_workspace_id: None,
+        };
+        let Some(id) = workspace_id
+            .as_deref()
+            .or_else(|| selected_workspace(&config))
+        else {
+            return Ok(result);
+        };
+        if !result.connected
+            || result.auth_invalidated
+            || !result.workspaces.iter().any(|w| w.id == id)
+        {
+            return Ok(result);
         }
+        let read = guard.board_access.begin(*binding, id, true);
+        (
+            result,
+            reader(&config).map_err(|e| command_error(e.into()))?,
+            id.to_owned(),
+            read,
+        )
+    };
+    let response = client
+        .issue_board(&id, || {
+            let _binding = sync.current_binding(result.binding_generation)?;
+            let guard = shared.lock().map_err(|_| MulticaError::RuntimeOffline)?;
+            if guard.auth_invalidated || !guard.board_access.board_read_current(&id, read) {
+                return Err(MulticaError::ConnectCancelled);
+            }
+            if lease.as_ref().is_some_and(|lease| !lease.current()) {
+                return Err(MulticaError::ConnectCancelled);
+            }
+            Ok(())
+        })
+        .await;
+    let cancelled = matches!(response, Err(MulticaError::ConnectCancelled))
+        || (response.is_ok() && lease.as_ref().is_some_and(|lease| !lease.current()));
+    let denied = matches!(
+        response,
+        Err(MulticaError::TaskNotFound | MulticaError::AuthFailed(_))
+    );
+    if matches!(response, Err(MulticaError::TokenInvalid(_))) {
+        crate::multica::loop_::observe_token_invalid(app_handle, result.binding_generation);
+    }
+    let board = match response {
+        Ok(_) if cancelled => None,
+        Ok(rows) => Some(build_issue_board(rows)),
         Err(error) => {
-            warn!(%error, "multica load_state for completed failed");
-            BTreeMap::new()
+            warn!(workspace=%id,%error,"workspace issue board unavailable");
+            None
         }
     };
-
-    // 远程任务（running + pending + 终态）按 workspace 分组：每个 workspace 单次取锁取在飞 running 行
-    // （active_runs，改动七）与 runtime_id，再按 runtime_id 拉 server pending，最后并入本地终态行
-    // （按 remote_task_id 去重：running > pending > terminal，避免同一任务同时显多个状态）。
-    // 终态行先经 rerun 血缘退场过滤（[`filter_rerun_retired_terminal`]，移动语义：有活跃排队
-    // 后继的源终态行不进响应）。
-    let mut tasks_by_workspace: BTreeMap<String, Vec<RemoteTaskVm>> = BTreeMap::new();
-    for workspace in &workspaces {
-        // 单次取锁：在飞 running 行（active_runs，改动七：执行中任务不再从侧栏消失）+ workspace 的 runtime_id。
-        let (running, runtime_id) = match shared.lock() {
-            Ok(guard) => {
-                let running: Vec<RemoteTaskVm> = guard
-                    .active_runs
-                    .iter()
-                    .filter(|(_, r)| r.workspace_id == workspace.id)
-                    .map(|(rid, r)| RemoteTaskVm::from_active_run(rid, r, &r.local_project_id))
-                    .collect();
-                let runtime_id = guard.runtime_id(&workspace.id).map(str::to_string);
-                (running, runtime_id)
-            }
-            Err(_) => (Vec::new(), None),
-        };
-        // pending 行：server 可领取队列（逐已注册 workspace；未注册 workspace 无 pending，仍有 running/终态）。
-        let pending: Vec<RemoteTaskVm> = match runtime_id {
-            Some(runtime_id) => match client.list_pending_tasks(&runtime_id).await {
-                Ok(tasks) => tasks
-                    .iter()
-                    .map(|task| RemoteTaskVm::from_pending(task, &workspace.id))
-                    .collect(),
-                Err(error) => {
-                    warn!(
-                        workspace = %workspace.id,
-                        %error,
-                        "multica list_pending failed (skipped workspace)"
-                    );
-                    Vec::new()
-                }
-            },
-            None => Vec::new(),
-        };
-        let terminal = completed_by_workspace
-            .get(&workspace.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        // 移动语义兜底：rerun 血缘活跃的源终态行不进本次响应（纯视图过滤，不写回——读命令不顺便
-        // 执行维护写，data-loading 规则 §5）。持久退场两路：rerun 命令 202 后本机真删除；他端
-        // 发起的 rerun 由「此处记入观察备忘 + 心跳循环排空真删除」（#4，见
-        // record_observed_rerun_lineage / bridge::drain_observed_rerun_retirements）补齐——否则
-        // 后继被领取/完成后 pending 不再回传血缘，源行在本机回现且永不过时。pending 拉取失败
-        // → 血缘集合为空 → 不过滤（失败安全，不误删显示）。
-        record_observed_rerun_lineage(&shared, &pending);
-        let terminal = filter_rerun_retired_terminal(&pending, terminal);
-        tasks_by_workspace.insert(
-            workspace.id.clone(),
-            merge_workspace_tasks(running, pending, &terminal),
-        );
+    let eligible = board.as_ref().map(crate::multica::board::rerun_limits);
+    let _binding = sync
+        .current_binding(result.binding_generation)
+        .map_err(|e| command_error(e.into()))?;
+    let config = state.context().map_err(command_error)?.config;
+    result.workspaces = config.desktop_multica_workspaces;
+    result.last_active_workspace_id = config.desktop_multica_active_workspace_id;
+    let mut guard = shared.lock().map_err(|_| lock_error())?;
+    result.auth_invalidated = guard.auth_invalidated;
+    if cancelled || (board.is_some() && lease.as_ref().is_some_and(|lease| !lease.take())) {
+        guard.board_access.observe_board(&id, read, false, None);
+        // Return authoritative permission loss, never a partial board or a transient
+        // error that would keep already-revoked titles in the last-good view.
+        if result.auth_invalidated {
+            return Ok(result);
+        }
+        if guard
+            .board_access
+            .is_inaccessible(result.binding_generation, &id)
+        {
+            result.inaccessible_workspace_id = Some(id);
+            return Ok(result);
+        }
+        return Err(command_error(MulticaError::ConnectCancelled.into()));
     }
-
-    Ok(RemoteConversationSidebarVm {
-        source: remote_task_source(&context.config),
-        workspaces,
-        tasks_by_workspace,
-        last_active_workspace_id,
-        connected: true,
-    })
+    if !result.auth_invalidated && result.workspaces.iter().any(|w| w.id == id) {
+        let current = guard
+            .board_access
+            .observe_board(&id, read, denied, eligible);
+        if guard
+            .board_access
+            .is_inaccessible(result.binding_generation, &id)
+        {
+            result.inaccessible_workspace_id = Some(id);
+        } else if current && let Some(board) = board {
+            result.boards_by_workspace.insert(id, board);
+        }
+    }
+    Ok(result)
 }
 
-/// 合并某工作空间的 running / pending / 终态行（改动六 + 改动七，纯逻辑可单测）。
-///
-/// 顺序：running（在跑的最重要）→ pending（可领取）→ 终态历史（最新在前，由 `record_completed_task` 保证）。
-/// 按 `id`（remote_task_id）去重，优先级 running > pending > terminal：重派/竞态场景下同一任务可能
-/// 同时落在多个来源，running 是当前真相（在执行），优先保留，避免一行同时显多个状态。
-fn merge_workspace_tasks(
+#[tauri::command]
+pub async fn get_remote_execution_summary<R: tauri::Runtime>(
+    app_handle: AppHandle<R>,
+    state: State<'_, DesktopState>,
+    shared: State<'_, SharedMulticaState>,
+    workspace_id: String,
+) -> CommandResult<RemoteExecutionSummaryVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let (mut result, client, runtime, read) = {
+        let binding = sync.binding().map_err(|e| command_error(e.into()))?;
+        let context = state.context().map_err(command_error)?;
+        let mut guard = shared.lock().map_err(|_| lock_error())?;
+        let result = RemoteExecutionSummaryVm {
+            runtime_id: None,
+            binding_generation: *binding,
+            workspace_id: workspace_id.clone(),
+            tasks: vec![],
+            sync_complete: false,
+        };
+        if guard.auth_invalidated
+            || guard.board_access.is_inaccessible(*binding, &workspace_id)
+            || get_pat(&context.config).is_none()
+            || !context
+                .config
+                .desktop_multica_workspaces
+                .iter()
+                .any(|w| w.id == workspace_id)
+        {
+            return Ok(result);
+        }
+        let read = guard.board_access.begin(*binding, &workspace_id, false);
+        let Some(runtime) = guard.runtime_id(&workspace_id).map(str::to_owned) else {
+            guard
+                .board_access
+                .observe_execution(&workspace_id, read, None);
+            return Ok(result);
+        };
+        let client = reader(&context.config).map_err(|e| command_error(e.into()))?;
+        (result, client, runtime, read)
+    };
+    let pending = client.list_pending_tasks(&runtime).await;
+    if matches!(pending, Err(MulticaError::TokenInvalid(_))) {
+        crate::multica::loop_::observe_token_invalid(&app_handle, result.binding_generation);
+    }
+    let complete = pending.is_ok();
+    let pending: Vec<_> = pending
+        .unwrap_or_default()
+        .iter()
+        .map(|t| RemoteTaskVm::from_pending(t, &workspace_id))
+        .collect();
+    // Active/launching runs are checked from live state when accepting a rerun;
+    // only the remote pending observation needs a per-issue lookup here.
+    let occupied = complete.then(|| crate::multica::board::pending_occupancy(&pending));
+    let active = {
+        let _binding = sync
+            .current_binding(result.binding_generation)
+            .map_err(|e| command_error(e.into()))?;
+        let config = state.context().map_err(command_error)?.config;
+        let mut guard = shared.lock().map_err(|_| lock_error())?;
+        if guard.auth_invalidated
+            || guard.runtime_id(&workspace_id) != Some(runtime.as_str())
+            || !config
+                .desktop_multica_workspaces
+                .iter()
+                .any(|w| w.id == workspace_id)
+            || !guard
+                .board_access
+                .observe_execution(&workspace_id, read, occupied)
+        {
+            return Ok(result);
+        }
+        guard
+            .active_runs
+            .iter()
+            .filter(|(_, r)| r.workspace_id == workspace_id)
+            .map(|(id, r)| RemoteTaskVm::from_active_run(id, r, &r.local_project_id))
+            .collect()
+    };
+    result.runtime_id = Some(runtime);
+    result.tasks = merge_live_tasks(active, pending);
+    result.sync_complete = complete;
+    Ok(result)
+}
+
+/// Terminal history is local, bounded to 50 records, and not evidence for remote actions.
+#[tauri::command]
+pub async fn get_remote_execution_history<R: tauri::Runtime>(
+    app_handle: AppHandle<R>,
+    state: State<'_, DesktopState>,
+    shared: State<'_, SharedMulticaState>,
+    workspace_id: String,
+) -> CommandResult<RemoteExecutionSummaryVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let authorized =
+        |generation, config: &gold_band::config::RuntimeConfig| -> CommandResult<bool> {
+            let guard = shared.lock().map_err(|_| lock_error())?;
+            Ok(!guard.auth_invalidated
+                && !guard
+                    .board_access
+                    .is_inaccessible(generation, &workspace_id)
+                && get_pat(config).is_some()
+                && config
+                    .desktop_multica_workspaces
+                    .iter()
+                    .any(|w| w.id == workspace_id))
+        };
+    let (mut result, context) = {
+        let binding = sync.binding().map_err(|e| command_error(e.into()))?;
+        let context = state.context().map_err(command_error)?;
+        let result = RemoteExecutionSummaryVm {
+            runtime_id: None,
+            binding_generation: *binding,
+            workspace_id: workspace_id.clone(),
+            tasks: vec![],
+            sync_complete: false,
+        };
+        if !authorized(*binding, &context.config)? {
+            return Ok(result);
+        }
+        (result, context)
+    };
+    let id = workspace_id.clone();
+    let tasks = tauri::async_runtime::spawn_blocking(move || {
+        context.app().load_state().map(|s| {
+            s.remote_completed_tasks
+                .iter()
+                .filter(|r| r.workspace_id == id)
+                .map(|r| RemoteTaskVm::from_completed(r, &r.local_project_id))
+                .collect()
+        })
+    })
+    .await
+    .map_err(|e| command_error(e.into()))?
+    .map_err(command_error)?;
+    let _binding = sync
+        .current_binding(result.binding_generation)
+        .map_err(|e| command_error(e.into()))?;
+    if authorized(
+        result.binding_generation,
+        &state.context().map_err(command_error)?.config,
+    )? {
+        result.tasks = tasks;
+        result.sync_complete = true;
+    }
+    Ok(result)
+}
+
+/// Running observations beat pending rows for the same remote task.
+fn merge_live_tasks(
     mut running: Vec<RemoteTaskVm>,
     pending: Vec<RemoteTaskVm>,
-    terminal: &[RemoteTaskVm],
 ) -> Vec<RemoteTaskVm> {
     let mut seen: HashSet<String> = running.iter().map(|t| t.id.clone()).collect();
-    for vm in pending {
-        if seen.insert(vm.id.clone()) {
-            running.push(vm);
-        }
-    }
-    for vm in terminal {
-        if seen.insert(vm.id.clone()) {
-            running.push(vm.clone());
-        }
-    }
+    running.extend(pending.into_iter().filter(|t| seen.insert(t.id.clone())));
     running
-}
-
-/// rerun 血缘退场过滤（移动语义，纯逻辑可单测）：pending 行的 `rerun_of_task_id` 指回源任务，
-/// 命中的终态行已过时（该任务链 server 侧重新排队为后继任务）——从本次响应排除，看板呈现
-/// 「任务移回待办」的单行移动语义。与 [`merge_workspace_tasks`] 的同 id 三源去重互补：本过滤
-/// 处理跨 id 的血缘退场。源行的持久删除由 [`rerun_remote_task`] 在 202 后执行，本过滤只管
-/// 显示正确性（兜底他端发起的 rerun 与删除瞬时失败）。
-fn filter_rerun_retired_terminal(
-    pending: &[RemoteTaskVm],
-    terminal: &[RemoteTaskVm],
-) -> Vec<RemoteTaskVm> {
-    let rerun_sources: HashSet<&str> = pending
-        .iter()
-        .filter_map(|task| task.rerun_of_task_id.as_deref())
-        .collect();
-    terminal
-        .iter()
-        .filter(|task| !rerun_sources.contains(task.id.as_str()))
-        .cloned()
-        .collect()
-}
-
-/// 把 pending 观察到的 rerun 血缘记入共享内存态（#4，纯记录不写回）。
-///
-/// pending 行的 `rerun_of_task_id` 是 server 事实——源任务链已重新排队。读命令只记备忘，
-/// 持久退场由心跳循环排空（[`crate::multica::bridge::drain_observed_rerun_retirements`]）。
-/// claim-at-send 的 UI 入口即本列表（发送前必有本命令观察到血缘），故无需在 claim 时点
-/// 另设记录。锁中毒静默跳过——最坏延迟一个观察周期（下一次列表刷新重记）。
-fn record_observed_rerun_lineage(shared: &SharedMulticaState, pending: &[RemoteTaskVm]) {
-    let Ok(mut guard) = shared.lock() else {
-        return;
-    };
-    guard.observed_rerun_sources.extend(
-        pending
-            .iter()
-            .filter_map(|task| task.rerun_of_task_id.clone()),
-    );
 }
 
 /// 断点续跑判定结果（开发设计 改动三）。
@@ -297,6 +458,20 @@ fn resolve_resume_checkpoint(
         .or_else(|| parent_task_id.and_then(|pid| map.get(pid).cloned()))
 }
 
+fn checkpoint_matches_project(
+    checkpoint: &RemoteTaskConversation,
+    selected_work_dir: &str,
+) -> bool {
+    use gold_band::storage::normalize_workspace_path;
+    !selected_work_dir.is_empty()
+        && checkpoint.work_dir.as_deref().is_some_and(|dir| {
+            !dir.is_empty()
+                && (dir == selected_work_dir
+                    || normalize_workspace_path(camino::Utf8Path::new(dir))
+                        == normalize_workspace_path(camino::Utf8Path::new(selected_work_dir)))
+        })
+}
+
 /// 断点续跑判定（start 续跑分支用，决定续既有 run vs 新建）。
 ///
 /// 读 home-repo `remote_task_conversations` → [`resolve_resume_checkpoint`] 两级解析出 checkpoint →
@@ -304,6 +479,8 @@ fn resolve_resume_checkpoint(
 /// （`is_run_continuable` 校验）。仅判定，不改状态：start 命中 Resume 才真正续跑。
 fn classify_resume(
     home_app: &App,
+    workspace_app: &App,
+    selected_work_dir: &str,
     remote_task_id: &str,
     parent_task_id: Option<&str>,
 ) -> ResumeDecision {
@@ -334,13 +511,8 @@ fn classify_resume(
         .as_ref()
         .and_then(|c| c.session_id.as_deref())
         .is_some_and(|s| !s.trim().is_empty());
+    let conv = conv.filter(|c| checkpoint_matches_project(c, selected_work_dir));
     let run = conv.as_ref().and_then(|conv| {
-        let work_dir = conv.work_dir.as_deref()?.trim();
-        if work_dir.is_empty() {
-            return None;
-        }
-        let workspace_app =
-            home_app.with_repo_root(Utf8PathBuf::from(work_dir), home_app.config.clone());
         workspace_app
             .run_status(&conv.local_task_id, &conv.local_run_id)
             .ok()
@@ -396,6 +568,7 @@ fn migrate_resume_index_map(
 /// 不阻断——退化为本轮可续、下次崩溃落 Fresh（与修复前等价，不劣化）。
 fn migrate_resume_index(
     home_app: &App,
+    selected_work_dir: &str,
     child_task_id: &str,
     parent_task_id: &str,
     local_task_id: &str,
@@ -403,6 +576,19 @@ fn migrate_resume_index(
 ) {
     // RMW 经 with_state 原子化：迁移 task_conversations 与终态/取消收尾并发 save 互不覆盖（lost-update）。
     if let Err(error) = home_app.with_state(|state| {
+        let Some(map) = state.remote_task_conversations.as_ref() else {
+            return (false, ());
+        };
+        // Literal hit already belongs to the child. Only migrate the actual resumed parent.
+        if map.contains_key(child_task_id)
+            || !map.get(parent_task_id).is_some_and(|c| {
+                checkpoint_matches_project(c, selected_work_dir)
+                    && c.local_task_id == local_task_id
+                    && c.local_run_id == local_run_id
+            })
+        {
+            return (false, ());
+        }
         let conversations = state.remote_task_conversations.take().unwrap_or_default();
         let migrated = migrate_resume_index_map(
             conversations,
@@ -524,6 +710,258 @@ pub fn recover_remote_work_dir_sessions(home_app: &App) {
     );
 }
 
+/// Required IPC argument: a string is an issue locator, explicit null is a direct task.
+/// The newtype (not a transparent Option) makes Tauri reject a missing argument.
+#[derive(serde::Deserialize)]
+pub struct ExpectedIssueId(Option<String>);
+
+/// Original draft locator plus the runtime registered at command entry. No board snapshot or
+/// readiness bit participates in execution; only an explicit access denial is authoritative.
+struct TaskExecutionScope<'a> {
+    sync: &'a crate::multica::loop_::WorkspaceSync,
+    shared: &'a SharedMulticaState,
+    generation: u64,
+    workspace: &'a str,
+    task: &'a str,
+    runtime: String,
+}
+
+fn queued_issue<'a>(
+    rows: &'a [RemoteTask],
+    task_id: &str,
+) -> Result<Option<&'a str>, MulticaError> {
+    let row = rows
+        .iter()
+        .find(|t| t.id == task_id)
+        .ok_or(MulticaError::TaskNotFound)?;
+    let issue = normalized_issue_ref(row.issue_id.as_deref());
+    if row.status != "queued"
+        || rows.iter().any(|t| {
+            (t.id == task_id
+                || (issue.is_some() && issue == normalized_issue_ref(t.issue_id.as_deref())))
+                && matches!(t.status.as_str(), "dispatched" | "running")
+        })
+    {
+        return Err(MulticaError::ClaimConflict);
+    }
+    Ok(issue)
+}
+
+#[derive(Clone, Copy)]
+enum TaskRunCheck<'a> {
+    Unoccupied(Option<&'a str>),
+    Launching(Option<&'a str>),
+    Registered {
+        local_task: &'a str,
+        local_run: &'a str,
+    },
+    Bound,
+}
+
+struct LaunchReservation<'a> {
+    shared: &'a SharedMulticaState,
+    key: (u64, String, String),
+}
+
+impl Drop for LaunchReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.launching_tasks.remove(&self.key);
+        }
+    }
+}
+
+impl<'a> TaskExecutionScope<'a> {
+    fn capture(
+        sync: &'a crate::multica::loop_::WorkspaceSync,
+        shared: &'a SharedMulticaState,
+        state: &DesktopState,
+        generation: u64,
+        workspace: &'a str,
+        task: &'a str,
+        expected_runtime: Option<&str>,
+    ) -> anyhow::Result<(Self, crate::state::DesktopContext, MulticaClient)> {
+        let _binding = sync.current_binding(generation)?;
+        let context = state.context()?;
+        let pat = get_pat(&context.config).ok_or(MulticaError::NotConfigured)?;
+        if !context
+            .config
+            .desktop_multica_workspaces
+            .iter()
+            .any(|w| w.id == workspace)
+        {
+            return Err(MulticaError::RuntimeOffline.into());
+        }
+        let base_url = multica_base_url(&context.config).ok_or(MulticaError::InvalidAddress)?;
+        let runtime = shared
+            .lock()
+            .map_err(|_| MulticaError::RuntimeOffline)?
+            .runtime_id(workspace)
+            .filter(|id| expected_runtime.is_none_or(|expected| expected == *id))
+            .ok_or(MulticaError::RuntimeOffline)?
+            .to_owned();
+        let scope = Self {
+            sync,
+            shared,
+            generation,
+            workspace,
+            task,
+            runtime,
+        };
+        drop(scope.checked_state(TaskRunCheck::Unoccupied(None))?);
+        drop(_binding);
+        Ok((scope, context, MulticaClient::new(base_url, Some(pat))?))
+    }
+
+    /// Caller holds the binding lock. Some(issue) additionally checks for local execution
+    /// conflicts (including direct tasks with no issue); never match an empty issue ID.
+    fn checked_state(
+        &self,
+        run: TaskRunCheck<'_>,
+    ) -> Result<std::sync::MutexGuard<'_, crate::multica::state::MulticaRuntimeState>, MulticaError>
+    {
+        let state = self
+            .shared
+            .lock()
+            .map_err(|_| MulticaError::RuntimeOffline)?;
+        if state.auth_invalidated {
+            return Err(MulticaError::TokenInvalid(String::new()));
+        }
+        if state
+            .board_access
+            .is_inaccessible(self.generation, self.workspace)
+        {
+            return Err(MulticaError::AuthFailed(String::new()));
+        }
+        if state.runtime_id(self.workspace) != Some(self.runtime.as_str()) {
+            return Err(MulticaError::RuntimeOffline);
+        }
+        if let TaskRunCheck::Unoccupied(issue) | TaskRunCheck::Launching(issue) = run {
+            let issue = normalized_issue_ref(issue);
+            if issue.is_some_and(|id| {
+                state
+                    .board_access
+                    .blocks_claim(self.generation, self.workspace, id, self.task)
+            }) {
+                return Err(MulticaError::ClaimConflict);
+            }
+            let owns = matches!(run, TaskRunCheck::Launching(_));
+            if state
+                .launching_tasks
+                .iter()
+                .any(|((generation, ws, task), reserved)| {
+                    *generation == self.generation
+                        && ws == self.workspace
+                        && (if task == self.task {
+                            !owns
+                        } else {
+                            issue.is_some() && reserved.as_deref() == issue
+                        })
+                })
+            {
+                return Err(MulticaError::ClaimConflict);
+            }
+            if state.active_runs.iter().any(|(id, run)| {
+                run.workspace_id == self.workspace
+                    && (id == self.task
+                        || (issue.is_some()
+                            && issue == normalized_issue_ref(run.issue_id.as_deref())))
+            }) {
+                return Err(MulticaError::ClaimConflict);
+            }
+        }
+        if let TaskRunCheck::Registered {
+            local_task,
+            local_run,
+        } = run
+            && !state.active_runs.get(self.task).is_some_and(|r| {
+                r.workspace_id == self.workspace
+                    && r.local_task_id == local_task
+                    && r.local_run_id == local_run
+            })
+        {
+            return Err(MulticaError::ClaimConflict);
+        }
+        Ok(state)
+    }
+
+    fn check(&self, run: TaskRunCheck<'_>) -> Result<(), MulticaError> {
+        let _binding = self.sync.current_binding(self.generation)?;
+        self.checked_state(run).map(drop)
+    }
+
+    fn reserve(&self, issue: Option<&str>) -> Result<LaunchReservation<'a>, MulticaError> {
+        let _binding = self.sync.current_binding(self.generation)?;
+        let mut state = self.checked_state(TaskRunCheck::Unoccupied(issue))?;
+        let key = (
+            self.generation,
+            self.workspace.to_owned(),
+            self.task.to_owned(),
+        );
+        state
+            .launching_tasks
+            .insert(key.clone(), normalized_issue_ref(issue).map(str::to_owned));
+        Ok(LaunchReservation {
+            shared: self.shared,
+            key,
+        })
+    }
+
+    async fn queued(
+        &self,
+        client: &MulticaClient,
+        expected_issue: Option<&str>,
+    ) -> Result<Option<String>, MulticaError> {
+        self.check(TaskRunCheck::Unoccupied(None))?;
+        let rows = client.list_pending_tasks(&self.runtime).await;
+        self.check(TaskRunCheck::Unoccupied(None))?;
+        let rows = rows?;
+        let issue = queued_issue(&rows, self.task)?;
+        if issue != expected_issue {
+            return Err(MulticaError::ClaimConflict);
+        }
+        self.check(TaskRunCheck::Unoccupied(issue))?;
+        Ok(issue.map(str::to_owned))
+    }
+
+    async fn claim_queued(
+        &self,
+        client: &MulticaClient,
+        expected_issue: Option<&str>,
+    ) -> Result<(RemoteTask, LaunchReservation<'a>), MulticaError> {
+        let issue = self.queued(client, expected_issue).await?;
+        let reservation = self.reserve(issue.as_deref())?;
+        if let Some(id) = issue.as_deref() {
+            // Hold the local launch reservation (not the state lock) across the final targeted
+            // check and claim. Cross-client races still require a server-side atomic claim guard.
+            let status = client.check_queued_issue_task(self.task, id).await;
+            self.check(TaskRunCheck::Launching(Some(id)))?;
+            status?;
+        }
+        let result = client.claim_specific_task(&self.runtime, self.task).await;
+        // A successful late claim belongs to the original account only. Undo it with the
+        // captured client; never register it under a replacement binding.
+        if let Err(error) = self.check(TaskRunCheck::Launching(
+            result.as_ref().ok().and_then(|t| t.issue_id.as_deref()),
+        )) {
+            if result.is_ok() {
+                release_after_run_start_failure(client, &self.runtime, self.task).await;
+            }
+            return Err(error);
+        }
+        let mut task = result?;
+        if task.id != self.task
+            || normalized_issue_ref(task.issue_id.as_deref()) != issue.as_deref()
+        {
+            release_after_run_start_failure(client, &self.runtime, self.task).await;
+            return Err(MulticaError::ClaimConflict);
+        }
+        // Normalize once at claim acceptance; registration and bridge writes inherit this identity.
+        task.issue_id = issue;
+        Ok((task, reservation))
+    }
+}
+
 /// 只读取远程任务需求（claim-at-send，接入方案 B3）。
 ///
 /// 点击「认领执行」只读拉任务详情 + 需求正文，预填 composer、绑定 chip——**不**改 server 任务状态
@@ -531,33 +969,54 @@ pub fn recover_remote_work_dir_sessions(home_app: &App) {
 /// （pending→dispatched）推迟到用户点「发送」时由 [`start_remote_conversation_run`] 执行——兑现
 /// 「删除 chip 不影响任务待办态、点发送才开始」的契约。`auth_token` 不回显（执行凭证不进 VM）。
 #[tauri::command]
-pub async fn get_remote_task_requirement(
+pub async fn get_remote_task_requirement<R: tauri::Runtime>(
+    app_handle: AppHandle<R>,
     state: State<'_, DesktopState>,
     shared: State<'_, SharedMulticaState>,
     task_id: String,
     workspace_id: String,
+    binding_generation: u64,
+    expected_issue_id: ExpectedIssueId,
+    expected_runtime_id: Option<String>,
 ) -> CommandResult<RemoteTaskVm> {
-    let context = state.context().map_err(command_error)?;
-    if !multica_settings(&context.config).connected {
-        return Err(command_error(MulticaError::NotConfigured.into()));
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let (scope, context, client) = TaskExecutionScope::capture(
+        &sync,
+        &shared,
+        &state,
+        binding_generation,
+        &workspace_id,
+        &task_id,
+        expected_runtime_id.as_deref(),
+    )
+    .map_err(command_error)?;
+    let read = async {
+        let issue = scope
+            .queued(&client, expected_issue_id.0.as_deref())
+            .await?;
+        let result = client.get_task_requirement(&scope.runtime, &task_id).await;
+        scope.check(TaskRunCheck::Unoccupied(issue.as_deref()))?;
+        let task = result?;
+        if task.id != task_id
+            || task.status != "queued"
+            || normalized_issue_ref(task.issue_id.as_deref()) != issue.as_deref()
+        {
+            return Err(MulticaError::ClaimConflict);
+        }
+        if let Some(id) = issue.as_deref() {
+            let status = client.check_queued_issue_task(&task_id, id).await;
+            scope.check(TaskRunCheck::Unoccupied(Some(id)))?;
+            status?;
+        }
+        Ok(task)
     }
-    let base_url = multica_base_url(&context.config).unwrap_or_default();
-    let pat = get_pat(&context.config).unwrap_or_default();
-    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-
-    // runtime_id 来自该 workspace 的启动注册缓存（未注册 → runtime-offline）。
-    let runtime_id = shared
-        .lock()
-        .ok()
-        .and_then(|guard| guard.runtime_id(&workspace_id).map(str::to_string))
-        .ok_or(MulticaError::RuntimeOffline)
-        .map_err(|e| command_error(e.into()))?;
-
-    // 只读取：GET 任务详情（裸 AgentTaskResponse → RemoteTask），不改 server 状态。
-    let task = client
-        .get_task_requirement(&runtime_id, &task_id)
-        .await
-        .map_err(|e| command_error(e.into()))?;
+    .await;
+    let task = read.map_err(|e| {
+        if matches!(e, MulticaError::TokenInvalid(_)) {
+            crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
+        }
+        command_error(e.into())
+    })?;
 
     Ok(RemoteTaskVm::from_detail(
         &task,
@@ -598,7 +1057,8 @@ async fn release_after_run_start_failure(client: &MulticaClient, runtime_id: &st
 ///
 /// - 查询返回 `running` → start 实际成功（响应丢失）→ [`StartFailureAction::Continue`]：本地 run 正在执行、
 ///   server 也 running，两者一致，继续即可（尤其续跑分支已 `run_continue` 的进度不浪费）。
-/// - 查询返回其他非 running（dispatched/failed/cancelled/…）→ [`StartFailureAction::RollbackRelease`]：start 未生效
+/// - `completed` 已证明任务启动并成功收尾；不再对成功终态执行补偿。
+/// - 查询返回其他状态（dispatched/failed/cancelled/…）→ [`StartFailureAction::RollbackRelease`]：start 未生效
 ///   或任务已终态 → `release` 回滚（对 dispatched 正确；对终态幂等 no-op）+ 本地 teardown。
 /// - 查询本身失败（`None`，无法确认）→ [`StartFailureAction::Terminate`]：不能 release（可能 running）→
 ///   `fail_task`（reason=`timeout`，resume-safe、可 auto-retry）保证 server 侧任务终结，杜绝任何卡 running。
@@ -606,7 +1066,9 @@ async fn release_after_run_start_failure(client: &MulticaClient, runtime_id: &st
 enum StartFailureAction {
     /// start 已生效（server running）→ 调用方继续执行已建好的 run。
     Continue,
-    /// start 未生效 / 已终态（非 running）→ `release` 回滚 + 本地 teardown。
+    /// 成功终态已确认，不再 release 或 fail。
+    Completed,
+    /// start 未生效 / 已失败或取消 → `release` 回滚 + 本地 teardown。
     RollbackRelease,
     /// 无法确认（status 查询失败）→ `fail_task` 终结 + 本地 teardown，保证不卡 running。
     Terminate,
@@ -616,6 +1078,7 @@ enum StartFailureAction {
 fn decide_start_failure_action(status: Option<&str>) -> StartFailureAction {
     match status {
         Some("running") => StartFailureAction::Continue,
+        Some("completed") => StartFailureAction::Completed,
         Some(_) => StartFailureAction::RollbackRelease,
         None => StartFailureAction::Terminate,
     }
@@ -700,33 +1163,6 @@ fn seed_dpms_story_memory(app: &App, project_id: &str, task_id: &str, story_id: 
     }
 }
 
-async fn mark_issue_in_progress(
-    client: &MulticaClient,
-    workspace_id: &str,
-    issue_id: Option<&str>,
-) {
-    if let Some(issue) = in_progress_target(issue_id) {
-        if let Err(e) = client
-            .update_issue_status(workspace_id, issue, MULTICA_ISSUE_IN_PROGRESS_STATUS)
-            .await
-        {
-            warn!(
-                issue = %issue,
-                %e,
-                "multica update_issue_status(in_progress) failed (task already started; ignored)"
-            );
-        }
-    }
-}
-
-/// 纯判定（无 I/O，可单测）：是否需要把 issue 流转到「进行中」，返回应推进的 issue id 引用。
-///
-/// None / 空 / 纯空白 → None（跳过：非 issue 来源任务，或脏数据，避免对 issue-less 任务发空 id 的
-/// `PUT /api/issues/`）。与 `bridge.rs` done 路径的 issue 过滤同构。
-fn in_progress_target(issue_id: Option<&str>) -> Option<&str> {
-    issue_id.filter(|s| !s.trim().is_empty())
-}
-
 /// 发送预填好的远程任务：claim-at-send（点发送才 claim+start）+ 复用本地会话创建链路 + multica 簿记
 /// （开发设计 2.5 / 2.8 / 4.3，接入方案 B2/C2/B4）。
 ///
@@ -760,34 +1196,28 @@ pub async fn start_remote_conversation_run(
     input: ConversationCreateInputVm,
     remote_task_id: String,
     workspace_id: String,
-) -> CommandResult<ConversationCreateResultVm> {
-    let context = state.context().map_err(command_error)?;
-    if !multica_settings(&context.config).connected {
-        return Err(command_error(MulticaError::NotConfigured.into()));
-    }
-    let base_url = multica_base_url(&context.config).unwrap_or_default();
-    let pat = get_pat(&context.config).unwrap_or_default();
-    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-
-    // ① claim-at-send：发送即领取。先解析 runtime_id（该 workspace 启动注册缓存），再 claim
-    //    （pending→dispatched）。claim 失败（404 任务已不在 / 409 已被领取 / 网络）→ 任务未被本端领取，
-    //    直接报错；其后任意失败才走 release 回滚（见 release_after_run_start_failure）。
-    let runtime_id = shared
-        .lock()
-        .ok()
-        .and_then(|guard| guard.runtime_id(&workspace_id).map(str::to_string))
-        .ok_or(MulticaError::RuntimeOffline)
-        .map_err(|e| command_error(e.into()))?;
-    let task = client
-        .claim_specific_task(&runtime_id, &remote_task_id)
-        .await
-        .map_err(|e| command_error(e.into()))?;
-    // claim 响应携带的任务身份（替代旧 lease 缓存）：供后续 register_active_run / 续跑判定 / issue 流转消费。
-    // prior_session_id 当前未消费（保留 claim 响应既有字段，不扩范围）。
-    let issue_id = task.issue_id.clone();
-    let title = task.title.clone();
-    let parent_task_id = task.parent_task_id.clone();
-
+    binding_generation: u64,
+    expected_issue_id: ExpectedIssueId,
+    expected_runtime_id: Option<String>,
+    excluded_attachment_ids: Vec<String>,
+) -> CommandResult<RemoteConversationStartVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let (scope, context, client) = TaskExecutionScope::capture(
+        &sync,
+        &shared,
+        &state,
+        binding_generation,
+        &workspace_id,
+        &remote_task_id,
+        expected_runtime_id.as_deref(),
+    )
+    .map_err(command_error)?;
+    let desktop_app = {
+        let _binding = sync
+            .current_binding(binding_generation)
+            .map_err(|e| command_error(e.into()))?;
+        state.app().map_err(command_error)?
+    };
     // ② resolve workspace（input.project_id = composer 下拉选定的本地工作区，执行时由用户决定；
     //    绑定模型已下沉到任务级，工作区不再绑本地目录）。
     let global_app = context.app();
@@ -795,8 +1225,6 @@ pub async fn start_remote_conversation_run(
     let Some((workspace_path, resolved_project_id)) =
         workspace_entry_for_project(&app_state, &input.project_id)
     else {
-        // claim 已成功、workspace 解析失败 → 回滚（dispatched→queued），任务回可领取态。
-        release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
         return Err(CommandErrorVm::new(
             "workspace.not-found",
             serde_json::json!({ "projectId": input.project_id }),
@@ -804,10 +1232,8 @@ pub async fn start_remote_conversation_run(
     };
 
     // ③ workspace-bound App + 与 create_conversation_run 同款的 ACP emitter 注入（事件流向前端）。
-    let workspace_app = state
-        .app()
-        .map_err(command_error)?
-        .with_repo_root(Utf8PathBuf::from(&workspace_path), context.config.clone());
+    let workspace_app =
+        desktop_app.with_repo_root(Utf8PathBuf::from(&workspace_path), context.config.clone());
     let mut input = input;
     input.project_id = resolved_project_id.clone();
     // 远程任务上下文隐式注入（改动四十八 + 二次修正 + 三次调整）在 Fresh 分支（⑥ 之后）执行：
@@ -824,18 +1250,13 @@ pub async fn start_remote_conversation_run(
         .with_acp_live_update(live_update)
         .with_acp_session_update(acp_session_update_emitter(
             app_handle.clone(),
-            state
-                .app()
-                .map_err(command_error)?
-                .with_repo_root(Utf8PathBuf::from(&workspace_path), context.config.clone()),
+            desktop_app.with_repo_root(Utf8PathBuf::from(&workspace_path), context.config.clone()),
             Some(resolved_project_id.clone()),
         ));
 
     // ④ 复用本地链路校验（与本地「+」同一校验：模型/agent 可用性等）。
     let validation = validate_conversation_create_vm(&app, &input).map_err(command_error)?;
     if !validation.valid {
-        // claim 已成功、模型/agent 校验失败 → 回滚（dispatched→queued），任务回可领取态。
-        release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
         return Err(CommandErrorVm::new(
             "conversation.validation-failed",
             serde_json::json!({
@@ -868,443 +1289,281 @@ pub async fn start_remote_conversation_run(
             "multica resume: startup recovery gate not open (proceed best-effort)"
         );
     }
-    if let ResumeDecision::Resume {
-        local_task_id,
-        local_run_id,
-    } = classify_resume(&context.app(), &remote_task_id, parent_task_id.as_deref())
-    {
-        let prior_task_id = local_task_id;
-        let prior_run_id = local_run_id;
-        let register_task_id = prior_task_id.clone();
-        let register_run_id = prior_run_id.clone();
-        let resume_project_id = resolved_project_id.clone();
-        // 续跑索引迁移所需：子任务 id（= remote_task_id）、父任务 id（claim 响应血缘）、home-repo App。
-        // 仅当续跑经父任务反查解析（parent_task_id 有且 ≠ 子 id）时迁；同 id 场景索引已挂正确键，跳过。
-        let resume_remote_task_id = remote_task_id.clone();
-        let resume_parent_task_id = parent_task_id.clone();
-        let resume_home_app = context.app();
-        // M5-bt：续跑沿用被续 run 的实际执行模式（持久化元数据），不快照本次 UI 选定——
-        // 完成门控（bridge 只认 direct）按 UI 选定登记会与实际模式不一致。
-        let resume_run_mode = resumed_run_mode(
-            &context.app().paths.task_dir(&prior_task_id),
-            &input.run_mode,
-        );
-        // clone_for_background 保留全部字段（含 ACP emitter）→ 续跑事件仍流向前端；原 `app` 留给 Fresh 兜底。
-        let resume_app = app.clone_for_background();
-        let join = tauri::async_runtime::spawn_blocking(
-            move || -> anyhow::Result<ConversationCreateResultVm> {
-                // 纯续跑：prompt=None，接着被中断的编排往下跑（不新增一轮用户消息、不换模型/模式）。
-                resume_app.run_continue_background(&prior_task_id, &prior_run_id, None, None)?;
-                // 续跑成功 → 迁移续跑索引到子任务（断点续跑方案 §3.3）：子任务 T' 续的是父 T 的本地
-                // run/session，索引原挂 T 名下；迁到 T' 后后续再次重试（T'→T''）仍能链式反查。
-                if let Some(parent) = resume_parent_task_id.as_deref() {
-                    if parent != resume_remote_task_id.as_str() {
-                        migrate_resume_index(
-                            &resume_home_app,
-                            &resume_remote_task_id,
-                            parent,
-                            &prior_task_id,
-                            &prior_run_id,
-                        );
-                    }
-                }
-                // 从既有 run 还原 VM（导航到既有会话，非新建）+ 任务的 canonical 行投影，
-                // 对齐 create_conversation_run_vm 的 {task, run} 返回契约。
-                let run = conversation_run_vm(
-                    &resume_app,
-                    &resume_project_id,
-                    &prior_task_id,
-                    &prior_run_id,
-                    None,
-                )?;
-                let task = conversation_task_row_vm(
-                    &resume_app,
-                    &resume_project_id,
-                    &prior_task_id,
-                    false,
-                    None,
-                )?;
-                Ok(ConversationCreateResultVm { task, run })
-            },
-        )
+    let runtime_id = scope.runtime.clone();
+    let (task, reservation) = scope
+        .claim_queued(&client, expected_issue_id.0.as_deref())
         .await
-        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
-
-        match join {
-            Ok(vm) => {
-                // 登记 active_run（既有 local ids，先于 NodeCompleted/RunCompleted 归属反查）。
-                if let Ok(mut guard) = shared.lock() {
-                    guard.register_active_run(
-                        &remote_task_id,
-                        ActiveRemoteRun {
-                            workspace_id: workspace_id.clone(),
-                            local_project_id: resolved_project_id.clone(),
-                            local_task_id: register_task_id.clone(),
-                            local_run_id: register_run_id.clone(),
-                            issue_id: issue_id.clone(),
-                            title: title.clone(),
-                            started_at: chrono::Utc::now().to_rfc3339(),
-                            issue_kind: task.issue_kind.clone(),
-                            // M5-bp：run 模式快照（lifecycle 事件不携带，bridge 完成/issue
-                            // 门控的唯一事实源）。续跑 = 继续既有 run，模式不随本次请求变化：
-                            // 取被续 run 持久化的实际模式（resumed_run_mode），读不到才回退
-                            // 本次请求选定（M5-bt 修复：原样快照 input.run_mode 会与实际执行
-                            // 模式不一致——direct 门控误判完成/永不完成）。
-                            run_mode: resume_run_mode.clone(),
-                            // M5-cl：DPMS 回写条件快照（claim 响即定版）。续跑不播种——被续
-                            // 本地任务的记忆随其首次 claim 已播种/由角色写入。
-                            dpms_required: task.dpms_required == Some(true),
-                            claim_system_story_id: task.system_story_id,
-                            last_dpms_report: None,
-                        },
-                    );
-                }
-                // M5-cn 可观测性：claim 快照即定版的 DPMS 回写条件落日志——「为何没回写」
-                // 无需再靠日志往返反推（内网实例：dpms_required=false 导致回写休眠）。
-                info!(
-                    task = %remote_task_id,
-                    issue = issue_id.as_deref().unwrap_or(""),
-                    dpms_required = task.dpms_required == Some(true),
-                    system_story_id = ?task.system_story_id,
-                    "multica claim snapshot (resume): DPMS write-back conditions fixed at claim"
-                );
-                // 通知 server dispatched→running（续跑与 Fresh 都 false；force_fresh 仅整任务重跑）。
-                if let Err(start_err) = client.start_task(&remote_task_id, false).await {
-                    // start 响应可能在传输层丢失而 server 已 running：盲目 release 会致任务永久卡 running
-                    // （release 对 running 是 no-op）。用 get_task_status 消歧，决策见 decide_start_failure_action。
-                    let action = decide_start_failure_action(
-                        client
-                            .get_task_status(&remote_task_id)
-                            .await
-                            .ok()
-                            .as_deref(),
-                    );
-                    if action == StartFailureAction::Continue {
-                        // start 实际成功（响应丢失）：续跑 run 正在执行、server running，一致 → 继续。
-                        mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
-                        crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-                        return Ok(vm);
-                    }
-                    // 未生效（release）或无法确认（fail）→ 回滚 server，再本地 teardown。
-                    match action {
-                        StartFailureAction::RollbackRelease => {
-                            release_after_run_start_failure(&client, &runtime_id, &remote_task_id)
-                                .await
-                        }
-                        StartFailureAction::Terminate => {
-                            fail_after_run_start_failure(&client, &remote_task_id).await
-                        }
-                        StartFailureAction::Continue => unreachable!(),
-                    }
-                    let home_app = context.app();
-                    let workspace_app = home_app
-                        .with_repo_root(Utf8PathBuf::from(&workspace_path), context.config.clone());
-                    crate::multica::bridge::teardown_active_run(
-                        &workspace_app,
-                        shared.inner(),
-                        &home_app,
-                        &remote_task_id,
-                        &register_task_id,
-                        &register_run_id,
-                    );
-                    crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-                    return Err(command_error(start_err.into()));
-                }
-                // start 成功 → 把关联 issue 流转到「进行中」（改动五：与完成时 done 对称）。
-                mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
-                // 通知侧栏刷新：active_runs 已登记，前端即时显示 running 行（改动七）。
-                crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-                return Ok(vm);
+        .map_err(|e| {
+            if matches!(e, MulticaError::TokenInvalid(_)) {
+                crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
             }
-            Err(error) => {
-                // 续跑失败（session 死 / strict_continue 失败 / run 已不可续）→ 落 Fresh。
-                // checkpoint 由下面 Fresh 分支覆盖（session_id 重置 None），无需单独清理。
-                warn!(
-                    task = %remote_task_id,
-                    %error,
-                    "multica resume failed; falling back to fresh"
-                );
+            command_error(e.into())
+        })?;
+    let joined_error = |_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({}));
+    let err = |e: MulticaError| command_error(e.into());
+    let free = TaskRunCheck::Launching(task.issue_id.as_deref());
+    let local_result: CommandResult<_> = async {
+        if let ResumeDecision::Resume { local_task_id, local_run_id } =
+            classify_resume(&global_app, &app, &workspace_path, &remote_task_id, task.parent_task_id.as_deref())
+        {
+            let run_mode = resumed_run_mode(&app.paths.task_dir(&local_task_id), &input.run_mode);
+            let resume_app = app.clone_for_background();
+            let project_id = resolved_project_id.clone();
+            scope.check(free).map_err(err)?;
+            let resumed = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<_> {
+                let run = resume_app.run_continue_background(&local_task_id, &local_run_id, None, None)?;
+                Ok(ConversationRunLocatorVm {
+                    project_id, task_id: local_task_id, task_uuid: run.task_uuid, run_id: local_run_id,
+                })
+            }).await.map_err(joined_error)?;
+            match resumed {
+                Ok(locator) => return Ok((locator, run_mode, true)),
+                Err(error) => warn!(task = %remote_task_id, %error, "multica resume failed; falling back to fresh"),
             }
         }
-    }
+        scope.check(free).map_err(err)?;
+        let mut used_attachment_names = input
+            .attachment_paths
+            .iter()
+            .flatten()
+            .filter_map(|path| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .collect::<HashSet<_>>();
+        let staging = stage_issue_attachments(
+            &client,
+            &task,
+            &excluded_attachment_ids,
+            &mut used_attachment_names,
+        ).await.map_err(err)?;
+        let cleanup_staging = || {
+            if let Some(dir) = &staging.dir && let Err(error) = std::fs::remove_dir_all(dir) {
+                warn!(%error, dir = %dir.display(), "multica attachment staging cleanup failed");
+            }
+        };
+        if let Err(error) = scope.check(free) {
+            cleanup_staging();
+            return Err(err(error));
+        }
+        if !staging.paths.is_empty() {
+            input
+                .attachment_paths
+                .get_or_insert_with(Vec::new)
+                .extend(staging.paths.iter().cloned());
+        }
+        // 远程任务上下文隐式注入（原 ③ 处移此）：完成输出协议块（**direct 模式** + issue 关联，
+        // M5-cg 收敛——编排形态的协议按节点身份在装配时注入，任务级冻结段不再承载）+ 附件软失败
+        // 清单块（有失败才渲染）。claim 时刻数据即执行依据（multica 设计：领取即定版），前端不
+        // 感知该字段。run_mode 与 ActiveRemoteRun 快照同源（下方 register 同字段）。
+        input.first_prompt_hidden_sections = remote_task_hidden_section(
+            &task,
+            context.config.desktop_language,
+            &staging.failures,
+            &input.run_mode,
+        )
+        .map(|section| vec![section]);
 
-    // ⑥ issue 需求附件中转下载（M5-bu，Fresh 分支专属——续跑不发新首条 prompt，无新建任务的
-    //    附件通道）：claim 时刻的 issue_attachments 即执行依据（领取即定版）。成功文件并入
-    //    input.attachment_paths 走**原生 attachment 通道**（create 时 fs::copy 进任务
-    //    authoring/inputs，agent 以 task-inputs 文件引用消费——chips/重试/重跑全复用，零新增
-    //    prompt 与前端通路）；逐文件下载失败为软失败（局部失败隔离），仅中转目录创建失败为
-    //    硬失败 → release 回滚。先取既有占用名（composer 本地附件 basename）参与消歧。
-    let mut used_attachment_names = input
-        .attachment_paths
-        .iter()
-        .flatten()
-        .filter_map(|path| {
-            std::path::Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-        })
-        .collect::<HashSet<_>>();
-    let staging = match stage_issue_attachments(&client, &task, &mut used_attachment_names).await {
-        Ok(staging) => staging,
+
+        let run_mode = input.run_mode.clone();
+        let fresh_app = app.clone_for_background();
+        let launch = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<_> {
+            let created = launch_conversation_run(&fresh_app, &input)?;
+            Ok(ConversationRunLocatorVm {
+                project_id: input.project_id, task_id: created.task_id,
+                task_uuid: created.task_uuid, run_id: created.run.id,
+            })
+        }).await;
+        cleanup_staging();
+        let locator = launch.map_err(joined_error)?.map_err(command_error)?;
+        Ok((locator, run_mode, false))
+    }.await;
+    let (locator, run_mode, resumed) = match local_result {
+        Ok(value) => value,
         Err(error) => {
-            // claim 已成功、中转目录不可建（磁盘满/权限）→ 回滚（dispatched→queued）。
             release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
-            return Err(command_error(error.into()));
+            return Err(error);
         }
     };
-    if !staging.paths.is_empty() {
-        input
-            .attachment_paths
-            .get_or_insert_with(Vec::new)
-            .extend(staging.paths.iter().cloned());
-    }
-    // 远程任务上下文隐式注入（原 ③ 处移此）：完成输出协议块（**direct 模式** + issue 关联，
-    // M5-cg 收敛——编排形态的协议按节点身份在装配时注入，任务级冻结段不再承载）+ 附件软失败
-    // 清单块（有失败才渲染）。claim 时刻数据即执行依据（multica 设计：领取即定版），前端不
-    // 感知该字段。run_mode 与 ActiveRemoteRun 快照同源（下方 register 同字段）。
-    input.first_prompt_hidden_sections = remote_task_hidden_section(
-        &task,
-        context.config.desktop_language,
-        &staging.failures,
-        &input.run_mode,
-    )
-    .map(|section| vec![section]);
-
-    // 搬运到 spawn_blocking 闭包的 multica 簿记数据。
-    let remote = remote_task_id.clone();
-    let ws_id = workspace_id.clone();
-    let issue = issue_id.clone();
-    let title = title.clone();
-    let local_project = resolved_project_id.clone();
-    let ws_path = workspace_path.clone();
-    let shared_clone = shared.inner().clone();
-    let ctx_clone = context.clone();
-
-    // ⑤ 复用 create_conversation_run_vm（建工作流 + 建任务 + 写 conversation.json + 启动 run）+ 叠加簿记。
-    let result = tauri::async_runtime::spawn_blocking(
-        move || -> anyhow::Result<ConversationCreateResultVm> {
-            let created = create_conversation_run_vm(&app, &input)?;
-            let run = &created.run;
-            // 登记 active_run（真实 run.id，先于 NodeCompleted/RunCompleted 归属反查）。
-            if let Ok(mut guard) = shared_clone.lock() {
-                guard.register_active_run(
-                    &remote,
-                    ActiveRemoteRun {
-                        workspace_id: ws_id,
-                        local_project_id: local_project.clone(),
-                        local_task_id: run.task_id.clone(),
-                        local_run_id: run.run_id.clone(),
-                        issue_id: issue.clone(),
-                        title,
-                        started_at: chrono::Utc::now().to_rfc3339(),
-                        issue_kind: task.issue_kind.clone(),
-                        // M5-bp：run 模式快照（bridge 完成/issue 门控的事实源）。
-                        run_mode: input.run_mode.clone(),
-                        // M5-cl：DPMS 回写条件快照（claim 响应即定版）+ 记忆播种（已链接
-                        // system_story_id → storyId，核实复用不重复创建）。
-                        dpms_required: task.dpms_required == Some(true),
-                        claim_system_story_id: task.system_story_id,
-                        last_dpms_report: None,
-                    },
-                );
-                // 建成 run + 登记 active_run（claim-at-send 无 lease 需释放）。
+    let (local_task, local_run) = (&locator.task_id, &locator.run_id);
+    let register = || -> anyhow::Result<()> {
+        let _binding = sync.current_binding(binding_generation)?;
+        scope.checked_state(free)?.register_active_run(
+            &remote_task_id,
+            ActiveRemoteRun {
+                workspace_id: workspace_id.clone(),
+                local_project_id: resolved_project_id.clone(),
+                local_task_id: local_task.clone(),
+                local_run_id: local_run.clone(),
+                issue_id: task.issue_id.clone(),
+                title: task.title.clone(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                issue_kind: task.issue_kind.clone(),
+                run_mode,
+                dpms_required: task.dpms_required == Some(true),
+                claim_system_story_id: task.system_story_id,
+                confirmed_dpms_report: None,
+                rejected_dpms_report: None,
+            },
+        );
+        Ok(())
+    };
+    // A late cleanup may stop only its concrete local run, never a new binding's same-ID task.
+    let teardown = || {
+        if let Ok(mut guard) = shared.lock() {
+            if guard.active_runs.get(&remote_task_id).is_some_and(|r| {
+                r.workspace_id == workspace_id
+                    && r.local_project_id == resolved_project_id
+                    && &r.local_task_id == local_task
+                    && &r.local_run_id == local_run
+            }) {
+                guard.drop_active_run(&remote_task_id);
             }
-            // M5-cn 可观测性：同续跑路径——claim 快照的 DPMS 回写条件落日志。
-            info!(
-                task = %remote,
-                issue = issue.as_deref().unwrap_or(""),
-                dpms_required = task.dpms_required == Some(true),
-                system_story_id = ?task.system_story_id,
-                "multica claim snapshot (fresh): DPMS write-back conditions fixed at claim"
-            );
-            if let Some(story_id) = task.system_story_id {
-                seed_dpms_story_memory(&app, &local_project, &run.task_id, story_id);
-            }
-            // 落断点续跑索引（home-repo StateConfig）：新 run 的 local ids + work_dir；session_id 待 bridge 回填。
-            // RMW 经 with_state 原子化：与 bridge NodeCompleted/终态收尾并发 save 互不覆盖（lost-update）。
-            ctx_clone.app().with_state(|state| {
-                let mut conversations = state.remote_task_conversations.take().unwrap_or_default();
-                let entry = conversations
-                    .entry(remote.clone())
-                    .or_insert(RemoteTaskConversation {
-                        local_task_id: run.task_id.clone(),
-                        local_run_id: run.run_id.clone(),
-                        session_id: None,
-                        work_dir: Some(ws_path.clone()),
-                    });
-                entry.local_task_id = run.task_id.clone();
-                entry.local_run_id = run.run_id.clone();
-                // 命中 stale checkpoint 时重置 session_id（旧 session 随旧 run 失效；新 run 的 session_id
-                // 待 bridge 在 NodeCompleted 回填）。修旧漏：此前 Fresh 覆盖既有 checkpoint 时漏清 session_id。
-                entry.session_id = None;
-                entry.work_dir = Some(ws_path.clone());
-                state.remote_task_conversations = Some(conversations);
-                (true, ())
-            })?;
-            Ok(created)
-        },
-    )
-    .await
-    .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
-
-    // 附件中转目录使命完成：成功文件已复制进任务 authoring/inputs（create_conversation_run 的
-    // fs::copy），源文件不再需要 → best-effort 清理（失败仅记日志；create 失败路径同样清理——
-    // 任务已回滚，下次重试按新 claim 重新下载）。
-    if let Some(staging_dir) = &staging.dir {
-        if let Err(error) = std::fs::remove_dir_all(staging_dir) {
-            warn!(
-                error = %error,
-                dir = %staging_dir.display(),
-                "multica attachment staging cleanup failed"
-            );
         }
-    }
-
-    match result {
-        Ok(created) => {
-            // 本地 run 已登记 → 通知 server dispatched→running。
-            // composer 流总是 fresh（与本地「+」一致；断点续跑由 server 重派 + bridge 兜底，不在此分支）。
-            if let Err(start_err) = client.start_task(&remote_task_id, false).await {
-                // start 响应可能在传输层丢失而 server 已 running：盲目 release 会致任务永久卡 running
-                // （release 对 running 是 no-op）。用 get_task_status 消歧，决策见 decide_start_failure_action。
-                let action = decide_start_failure_action(
-                    client
-                        .get_task_status(&remote_task_id)
-                        .await
-                        .ok()
-                        .as_deref(),
-                );
-                if action == StartFailureAction::Continue {
-                    // start 实际成功（响应丢失）：本地 run 正在执行、server running，一致 → 继续。
-                    mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
-                    crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-                    return Ok(created);
+        let _ = app.run_pause(local_task, local_run, PauseReason::ProcessInterrupted);
+        app.cancel_active_acp_attempts_for_run_best_effort(local_task, local_run);
+        let _ = global_app.with_state(|state| {
+            let removed = state.remote_task_conversations.as_mut().is_some_and(|map| {
+                if map.get(&remote_task_id).is_some_and(|c| {
+                    &c.local_task_id == local_task
+                        && &c.local_run_id == local_run
+                        && checkpoint_matches_project(c, &workspace_path)
+                }) {
+                    map.remove(&remote_task_id);
+                    true
+                } else {
+                    false
                 }
-                // 未生效（release）或无法确认（fail）→ 回滚 server，再本地 teardown。
-                match action {
-                    StartFailureAction::RollbackRelease => {
-                        release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await
-                    }
-                    StartFailureAction::Terminate => {
-                        fail_after_run_start_failure(&client, &remote_task_id).await
-                    }
-                    StartFailureAction::Continue => unreachable!(),
-                }
-                let home_app = context.app();
-                let workspace_app = home_app
-                    .with_repo_root(Utf8PathBuf::from(&workspace_path), context.config.clone());
-                crate::multica::bridge::teardown_active_run(
-                    &workspace_app,
-                    shared.inner(),
-                    &home_app,
-                    &remote_task_id,
-                    &created.run.task_id,
-                    &created.run.run_id,
-                );
-                crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-                return Err(command_error(start_err.into()));
-            }
-            // start 成功 → 把关联 issue 流转到「进行中」（改动五：与完成时 done 对称）。
-            mark_issue_in_progress(&client, &workspace_id, issue_id.as_deref()).await;
-            // 通知侧栏刷新：active_runs 已登记，前端即时显示 running 行（改动七）。
-            crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-            Ok(created)
-        }
-        Err(error) => {
-            // 本地建 run 失败：release 回滚（dispatched→queued），任务回可领取态供重试（替代 fail_task 终态化——
-            // 本地环境失败非任务本身失败，requeue 比 terminal 更合理）。
-            release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
-            Err(command_error(error))
-        }
+            });
+            (removed, ())
+        });
+    };
+    if let Err(error) = register() {
+        teardown();
+        release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
+        return Err(command_error(error));
     }
+    drop(reservation); // active_runs now owns the conflict under the same lock domain.
+    let checkpoint = {
+        let app_handle = app_handle.clone();
+        let global_app = global_app.clone_for_background();
+        let workspace_app = app.clone_for_background();
+        let project_id = resolved_project_id.clone();
+        let parent_task_id = task.parent_task_id.clone();
+        let story_id = task.system_story_id;
+        let workspace_path = workspace_path.clone();
+        let remote_task_id = remote_task_id.clone();
+        let local_task = local_task.clone();
+        let local_run = local_run.clone();
+        tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
+            let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+            let _binding = sync.current_binding(binding_generation)?;
+            if resumed {
+                if let Some(parent) = parent_task_id.as_deref().filter(|p| *p != remote_task_id) {
+                    migrate_resume_index(
+                        &global_app,
+                        &workspace_path,
+                        &remote_task_id,
+                        parent,
+                        &local_task,
+                        &local_run,
+                    );
+                }
+            } else {
+                global_app.with_state(|state| {
+                    state
+                        .remote_task_conversations
+                        .get_or_insert_with(Default::default)
+                        .insert(
+                            remote_task_id.clone(),
+                            RemoteTaskConversation {
+                                local_task_id: local_task.clone(),
+                                local_run_id: local_run.clone(),
+                                session_id: None,
+                                work_dir: Some(workspace_path.clone()),
+                            },
+                        );
+                    (true, ())
+                })?;
+            }
+            drop(_binding);
+            if !resumed && let Some(story_id) = story_id {
+                seed_dpms_story_memory(&workspace_app, &project_id, &local_task, story_id);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(joined_error)
+        .and_then(|result| result.map_err(command_error))
+    };
+    if let Err(error) = checkpoint {
+        teardown();
+        release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
+        return Err(error);
+    }
+    info!(task = %remote_task_id, issue = task.issue_id.as_deref().unwrap_or(""), resumed, dpms_required = task.dpms_required == Some(true), system_story_id = ?task.system_story_id, "multica claim snapshot: DPMS write-back conditions fixed at claim");
+    if let Err(error) = scope.check(TaskRunCheck::Registered {
+        local_task,
+        local_run,
+    }) {
+        teardown();
+        release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
+        return Err(err(error));
+    }
+    let started = client.start_task(&remote_task_id, false).await;
+    let action = if started.is_ok() {
+        StartFailureAction::Continue
+    } else {
+        // The original ambiguous POST must be settled even if its binding was replaced.
+        decide_start_failure_action(
+            client
+                .get_task_status(&remote_task_id)
+                .await
+                .ok()
+                .as_deref(),
+        )
+    };
+    let current = scope.check(TaskRunCheck::Bound);
+    let result = match action {
+        StartFailureAction::Completed => current
+            .map(|()| RemoteConversationStartVm::Confirmed(locator))
+            .map_err(err),
+        StartFailureAction::Continue if current.is_ok() => {
+            Ok(RemoteConversationStartVm::Confirmed(locator))
+        }
+        StartFailureAction::Terminate => {
+            teardown();
+            fail_after_run_start_failure(&client, &remote_task_id).await;
+            // Compensation is best effort, not evidence of either the POST or the final state.
+            // Recheck the binding after the terminal retries before exposing the local record.
+            let visible_locator = scope.check(TaskRunCheck::Bound).ok().map(|()| locator);
+            Ok(RemoteConversationStartVm::Unknown(visible_locator))
+        }
+        other @ (StartFailureAction::RollbackRelease | StartFailureAction::Continue) => {
+            teardown();
+            if other == StartFailureAction::RollbackRelease {
+                release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
+            } else {
+                // Acknowledged start on a replaced binding: retire the original remote run.
+                fail_after_run_start_failure(&client, &remote_task_id).await;
+            }
+            Err(err(current
+                .err()
+                .or_else(|| started.err())
+                .expect("start or scope failed")))
+        }
+    };
+    crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
+    result
 }
 
-/// 用户手动中断 multica 远程任务（前端看板 running 列「取消」按钮触发）。
-///
-/// 双通道收尾，缺一即致 running 孤儿（🔴 根因：webank 对 running 任务无逐任务 liveness，
-/// 码灵静默 drop 会让它永久卡 running）：
-/// 1. **远端终态上报**：`fail_task(reason=agent_error)` 把 remote running 任务终态化为 failed。
-///    bare `agent_error` 是**不可重试**（webank retryableReasons 不含），用户主动取消的任务不自动 requeue。
-///    best-effort：任务已被 sweeper/他端终态化时 fail 返回 4xx，吞掉即可（与 fail_after_run_start_failure
-///    同语义；失败不阻断本地收尾，本地 run 无论如何都要作废）。
-/// 2. **本地收尾**：`run_pause(ProcessInterrupted)` + 杀 ACP + 清 `active_runs`/`task_conversations`，
-///    cancelled task 不再断点续跑。bridge 对 RunPaused 不上报终态（Paused 盲区）——远端终态由通道 1 负责，
-///    本地 pause 事件不复用为远端上报，两通道职责分离。
-///
-/// 注：取消检测（remote 已 cancelled/failed/404，loop 命中）是**独立路径**，不经本命令；那里 remote 已
-/// terminal，无需 fail。本命令恒为「码灵侧 running 任务的主动取消」。
-#[tauri::command]
-pub async fn cancel_remote_task(
-    state: State<'_, DesktopState>,
-    shared: State<'_, SharedMulticaState>,
-    task_id: String,
-) -> CommandResult<()> {
-    let context = state.context().map_err(command_error)?;
-    // 反查在飞映射（remote_task_id → 本地 task/run + workspace）。
-    let run = shared
-        .lock()
-        .ok()
-        .and_then(|guard| guard.active_run(&task_id))
-        .ok_or(MulticaError::TaskNotFound)
-        .map_err(|e| command_error(e.into()))?;
-    // 解析 workspace 目录（任务级 local_project_id → workspace_path；绑定模型已下沉到任务级，
-    // 工作区不再绑本地目录，故从在飞 run 取 local_project_id 而非 workspace 绑定）。
-    let home_state = context.app().load_state().map_err(command_error)?;
-    let Some((workspace_path, _)) = workspace_entry_for_project(&home_state, &run.local_project_id)
-    else {
-        return Err(command_error(MulticaError::TaskNotFound.into()));
-    };
-    let workspace_app = state
-        .app()
-        .map_err(command_error)?
-        .with_repo_root(Utf8PathBuf::from(workspace_path), context.config.clone());
-
-    // 通道 1：远端终态上报（best-effort）。码灵主动取消的 running 任务须 fail 化，否则永久卡 running。
-    // bare agent_error 非重试——用户取消不应被 webank 自动 requeue。
-    if let (Some(base_url), Some(pat)) =
-        (multica_base_url(&context.config), get_pat(&context.config))
-    {
-        if let Ok(client) = MulticaClient::new(base_url, Some(pat)) {
-            if let Err(fail_err) = client
-                .fail_task(&task_id, "cancelled by user (manual cancel)", "agent_error")
-                .await
-            {
-                warn!(
-                    error = %fail_err,
-                    task_id = %task_id,
-                    "multica cancel: best-effort fail_task failed (task may already be terminal); proceeding with local teardown"
-                );
-            }
-        }
+fn history_lock_error<T>(err: std::sync::TryLockError<T>) -> CommandErrorVm {
+    match err {
+        std::sync::TryLockError::WouldBlock => command_error(MulticaError::HistoryBusy.into()),
+        std::sync::TryLockError::Poisoned(_) => lock_error(),
     }
-    // M5-cl 建立取消路径回写；M5-cm 改走统一入口（自建 client）：取消也是 failed 终态——角色
-    // 可能在取消前已创建 DPMS 需求并写入记忆，链接事实照样要落。teardown 前执行（本地收尾后
-    // active_runs 即清，条件快照与 last_dpms_report 去重都依赖在飞映射）。
-    crate::multica::bridge::report_dpms_story_if_changed(&context, shared.inner(), &task_id, &run)
-        .await;
-
-    let local_task_id = run.local_task_id.clone();
-    let local_run_id = run.local_run_id.clone();
-    let remote = task_id.clone();
-    let shared_clone = shared.inner().clone();
-    let home_app = context.app();
-
-    tauri::async_runtime::spawn_blocking(move || {
-        // 通道 2：作废本地 run（Paused，bridge 不上报）+ 杀 ACP + 清 active_runs/task_conversations。
-        // 复用 bridge::teardown_active_run（取消检测 / 启动 reconcile 共用同一收尾）。
-        crate::multica::bridge::teardown_active_run(
-            &workspace_app,
-            &shared_clone,
-            &home_app,
-            &remote,
-            &local_task_id,
-            &local_run_id,
-        );
-    })
-    .await
-    .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
-    Ok(())
 }
 
 /// 移出终态行的「最近完成」历史条目（`remote_completed_tasks`，真删除）。
@@ -1313,24 +1572,70 @@ pub async fn cancel_remote_task(
 /// pending/running 行不经此命令（pending 每次从服务端拉取，服务端删除自然消失）。
 /// 不存在时幂等成功（用户意图「不在列表」已满足）；删除后广播任务列表刷新（同步侧栏等视图）。
 #[tauri::command]
-pub fn remove_remote_completed_task(
-    state: State<'_, DesktopState>,
-    app_handle: AppHandle,
+pub async fn remove_remote_completed_task<R: tauri::Runtime>(
+    app_handle: AppHandle<R>,
     remote_task_id: String,
-) -> CommandResult<()> {
-    let context = state.context().map_err(command_error)?;
-    let removed = context
-        .app()
-        .with_state(|state_cfg| {
-            let removed =
-                crate::multica::bridge::remove_completed_task_entry(state_cfg, &remote_task_id);
-            (removed, removed)
+    workspace_id: String,
+    binding_generation: u64,
+    locator: ConversationRunLocatorVm,
+    origin: String,
+) -> CommandResult<bool> {
+    let worker = app_handle.clone();
+    let event = serde_json::json!({ "origin": origin, "historyWorkspaceId": workspace_id });
+    let removed = tauri::async_runtime::spawn_blocking(move || -> CommandResult<bool> {
+        let desktop = worker.state::<DesktopState>();
+        let app = desktop.context().map_err(command_error)?.app();
+        // Rebinding cleanup uses this same state.json transaction. Check the owner AFTER
+        // loading the file; never wait for a binding writer while holding the file lock.
+        app.with_state(|state_cfg| {
+            let mut remove = || -> CommandResult<bool> {
+                let sync = worker.state::<crate::multica::loop_::WorkspaceSync>();
+                let binding = sync.try_binding().map_err(history_lock_error)?;
+                if *binding != binding_generation {
+                    return Err(command_error(MulticaError::ConnectCancelled.into()));
+                }
+                let permitted = desktop
+                    .try_read_config(|config| {
+                        config
+                            .desktop_multica_pat
+                            .as_deref()
+                            .is_some_and(|pat| !pat.trim().is_empty())
+                            && selected_workspace(config) == Some(&workspace_id)
+                    })
+                    .map_err(command_error)?
+                    .ok_or_else(|| command_error(MulticaError::HistoryBusy.into()))?;
+                let shared = worker.state::<SharedMulticaState>();
+                let guard = shared.try_lock().map_err(history_lock_error)?;
+                if !permitted
+                    || guard.auth_invalidated
+                    || guard
+                        .board_access
+                        .is_inaccessible(binding_generation, &workspace_id)
+                {
+                    return Err(command_error(MulticaError::NotConfigured.into()));
+                }
+                Ok(crate::multica::bridge::remove_completed_task_entry(
+                    state_cfg,
+                    &workspace_id,
+                    &remote_task_id,
+                    (&locator.project_id, &locator.task_id, &locator.run_id),
+                ))
+            };
+            let result = remove();
+            (matches!(result, Ok(true)), result)
         })
-        .map_err(command_error)?;
+        .map_err(command_error)?
+    })
+    .await
+    .map_err(|e| command_error(e.into()))??;
     if removed {
-        crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
+        let _ = tauri::Emitter::emit(
+            &app_handle,
+            crate::remote::REMOTE_TASKS_UPDATED_EVENT,
+            event,
+        );
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// 决策字符串（前端 → 命令）与 [`UpstreamPullDecision`] 的字面量约定。
@@ -1429,141 +1734,96 @@ pub async fn list_upstream_pull_pendings(
     Ok(pendings)
 }
 
-// ===== 状态对账 + 任务重新执行（multica 任务重试改造）=====
-
-/// 终态任务 issue 状态对账（页面 mount / 30s 周期 / 手动刷新驱动）。
-///
-/// 收集本地终态历史（`remote_completed_tasks`，有界 50）全部 task id，按 server 上限
-/// （[`BATCH_STATUS_MAX_IDS`]）分批调 `batch-status`，把回执的 issue 状态分类/自定义名 diff 写回
-/// 历史条目；有变更才落盘 + 广播 `remote-tasks-updated`（前端 re-fetch 即见 issue 状态标记与
-/// 「重新执行」入口）。返回变更条数（0 = 无变化 / 无终态历史 / 未连接 / 单飞退出 / 本轮失败）。
-///
-/// **静默降级**：任何失败（旧 server 无端点 → 404、网络抖动、读盘失败）只 warn 返回 0——
-/// 对账是刷新路径的增强，失败不影响基础列表（下一次周期自然重试），不得弹错误打扰用户。
+/// Non-idempotent issue enqueue: a POST never owns or starts a local task.
 #[tauri::command]
-pub async fn reconcile_remote_task_statuses(
+pub async fn rerun_remote_issue<R: tauri::Runtime>(
     state: State<'_, DesktopState>,
+    app_handle: AppHandle<R>,
     shared: State<'_, SharedMulticaState>,
-    app_handle: AppHandle,
-) -> CommandResult<u64> {
-    let context = state.context().map_err(command_error)?;
-    if !multica_settings(&context.config).connected {
-        return Ok(0);
-    }
-    // 对账单飞：在飞期间的后续触发（mount/周期/手动刷新叠合）整体退出，结果由在飞方广播。
-    // 锁中毒按放行处理——对账本身幂等（值 diff 后写），认领只是防重复扇出。
-    let claimed = shared
-        .lock()
-        .map(|mut guard| guard.begin_reconcile())
-        .unwrap_or(true);
-    if !claimed {
-        return Ok(0);
-    }
-    // 认领必须释放（成功/失败皆然）：主体包进 async 块，出口统一 end_reconcile。
-    let outcome = async {
-        let task_ids: Vec<String> = context
-            .app()
-            .load_state()
-            .map_err(command_error)?
-            .remote_completed_tasks
-            .iter()
-            .map(|c| c.remote_task_id.clone())
-            .collect();
-        if task_ids.is_empty() {
-            return Ok(0);
-        }
-        let base_url = multica_base_url(&context.config).unwrap_or_default();
-        let pat = get_pat(&context.config).unwrap_or_default();
-        let client =
-            MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-        let mut rows: Vec<TaskIssueStatus> = Vec::new();
-        for chunk in task_ids.chunks(BATCH_STATUS_MAX_IDS) {
-            match client.batch_task_statuses(chunk).await {
-                Ok(batch) => rows.extend(batch),
-                Err(MulticaError::TaskNotFound) => {
-                    // 旧 server 无此端点（404）→ 静默降级：无对账数据，前端不渲染新标记。
-                    warn!("multica reconcile: batch-status 404 (legacy server? skip round)");
-                    return Ok(0);
-                }
-                Err(error) => {
-                    warn!(%error, "multica reconcile: batch-status failed (skip round)");
-                    return Ok(0);
-                }
-            }
-        }
-        let changed = context
-            .app()
-            .with_state(|state_cfg| {
-                let changed =
-                    crate::multica::bridge::apply_reconciled_issue_status(state_cfg, &rows);
-                (changed > 0, changed as u64)
-            })
-            .map_err(command_error)?;
-        if changed > 0 {
-            crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-            info!(changed, "multica reconcile updated issue statuses");
-        }
-        Ok(changed)
-    }
-    .await;
-    if let Ok(mut guard) = shared.lock() {
-        guard.end_reconcile();
-    }
-    outcome
-}
-
-/// 重新执行终态任务（multica 任务重试改造，移动语义）。
-///
-/// `POST /api/daemon/tasks/{task_id}/rerun`：server 克隆出新任务（新 id、`status=queued`、同
-/// issue、`attribution.rerun_of_task_id` 指回源任务）——源任务与 issue 状态都不被修改。成功
-/// 后广播 `remote-tasks-updated`：前端 re-fetch 列表，新任务自然进 pending（server pending
-/// 是唯一事实源，按 id 天然去重；服务端 (issue, agent) pending 槽唯一保证重复点击幂等）。
-/// 返回新任务 id（调用方测试断言用；进板走 re-fetch，不做本地注入）。
-///
-/// 移动语义（202 后源终态行退场）：server 侧该任务链重新排队，本地终态历史行已过时——真删除
-/// （复用 [`bridge::remove_completed_task_entry`]，旧会话本体不动、悬空可从会话列表直达），看板
-/// 呈现「已完成的任务移回待办」。删除失败不阻断 rerun（202 已成事实），读取侧由
-/// [`filter_rerun_retired_terminal`] 的血缘过滤兜底显示，仅记 warn。
-///
-/// 错误透传：400 的业务 message（如「任务未绑定 issue」）已由 client 提取进
-/// `NetworkFailed(msg)` → 前端经错误码 params `{{message}}` 原样展示，可重试。
-#[tauri::command]
-pub async fn rerun_remote_task(
-    state: State<'_, DesktopState>,
-    app_handle: AppHandle,
-    task_id: String,
+    workspace_id: String,
+    issue_id: String,
+    binding_generation: u64,
+    origin: Option<String>,
+    expected_runtime_id: String,
 ) -> CommandResult<String> {
-    let context = state.context().map_err(command_error)?;
-    if !multica_settings(&context.config).connected {
-        return Err(command_error(MulticaError::NotConfigured.into()));
-    }
-    let base_url = multica_base_url(&context.config).unwrap_or_default();
-    let pat = get_pat(&context.config).unwrap_or_default();
-    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-    let new_task = client
-        .rerun_task(&task_id)
-        .await
-        .map_err(|e| command_error(e.into()))?;
-    // 先落盘后广播（状态规则 §5）：源终态历史行真删除；with_state 原子 RMW，未删到（本就不在
-    // 历史，如他端执行的任务）不落盘。删除失败仅降级为 warn——不把已成事实的 rerun 报成失败。
-    let retired = match context.app().with_state(|state_cfg| {
-        let removed = crate::multica::bridge::remove_completed_task_entry(state_cfg, &task_id);
-        (removed, removed)
-    }) {
-        Ok(removed) => removed,
-        Err(error) => {
-            warn!(%error, source = %task_id, "multica retire rerun source row failed");
-            false
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let client = {
+        let _binding = sync
+            .current_binding(binding_generation)
+            .map_err(|e| command_error(e.into()))?;
+        let config = state.context().map_err(command_error)?.config;
+        let client = reader(&config).map_err(|e| command_error(e.into()))?;
+        let mut guard = shared.lock().map_err(|_| lock_error())?;
+        if expected_runtime_id.is_empty()
+            || guard.runtime_id(&workspace_id) != Some(expected_runtime_id.as_str())
+        {
+            return Err(command_error(MulticaError::RuntimeOffline.into()));
+        }
+        if guard.auth_invalidated
+            || selected_workspace(&config) != Some(&workspace_id)
+            || guard
+                .launching_tasks
+                .iter()
+                .any(|((generation, workspace, _), issue)| {
+                    *generation == binding_generation
+                        && workspace == &workspace_id
+                        && crate::multica::vm::normalized_issue_ref(issue.as_deref())
+                            == Some(issue_id.as_str())
+                })
+            || guard.active_runs.values().any(|r| {
+                r.workspace_id == workspace_id
+                    && crate::multica::vm::normalized_issue_ref(r.issue_id.as_deref())
+                        == Some(issue_id.as_str())
+            })
+            || !guard
+                .board_access
+                .reserve(binding_generation, &workspace_id, &issue_id)
+        {
+            return Err(command_error(MulticaError::ClaimConflict.into()));
+        }
+        client
+    };
+    let response = client.rerun_issue(&issue_id).await;
+    // Always settle the original reservation. Only a still-authorized original scope
+    // may receive a task ID; a late 202 is not an unknown enqueue outcome.
+    let response = {
+        let binding = sync.current_binding(binding_generation);
+        let selected = binding.is_ok()
+            && state.context().is_ok_and(|ctx| {
+                selected_workspace(&ctx.config) == Some(workspace_id.as_str())
+                    && get_pat(&ctx.config).is_some()
+            });
+        if let Ok(mut guard) = shared.lock() {
+            let deliver = selected
+                && !guard.auth_invalidated
+                && !guard
+                    .board_access
+                    .is_inaccessible(binding_generation, &workspace_id)
+                && guard.runtime_id(&workspace_id) == Some(expected_runtime_id.as_str());
+            let receipt = guard.board_access.finish_rerun(
+                binding_generation,
+                &workspace_id,
+                &issue_id,
+                response,
+            );
+            if deliver {
+                receipt
+            } else {
+                receipt.and(Err(MulticaError::RerunAcceptedUnlinked))
+            }
+        } else {
+            response.and(Err(MulticaError::RerunAcceptedUnlinked))
         }
     };
-    crate::multica::bridge::emit_remote_tasks_updated(&app_handle);
-    info!(
-        source = %task_id,
-        rerun = %new_task.id,
-        retired,
-        "multica rerun accepted (new queued task)"
+    if matches!(response, Err(MulticaError::TokenInvalid(_))) {
+        crate::multica::loop_::observe_token_invalid(&app_handle, binding_generation);
+    }
+    let _ = tauri::Emitter::emit(
+        &app_handle,
+        crate::remote::REMOTE_TASKS_UPDATED_EVENT,
+        origin,
     );
-    Ok(new_task.id)
+    response.map_err(|e| command_error(e.into()))
 }
 
 // ===== M3.5 / M5-c：multica workspace 绑定 CRUD（开发设计 2.2.1 / 2.5）=====
@@ -1573,166 +1833,6 @@ pub async fn rerun_remote_task(
 // （`ActiveRemoteRun` / `RemoteCompletedTask`，见 Multica远程任务管理设计 §3）。故此处不再派生
 // project_id、不再落 conversation_workspaces 条目。
 
-/// 列出 multica server 侧可见的 workspace（下拉单选用，id+name）。
-///
-/// 未连接（无 PAT）-> `remote.source-not-configured`，前端引导连接。
-#[tauri::command]
-pub async fn list_server_multica_workspaces(
-    state: State<'_, DesktopState>,
-) -> CommandResult<Vec<WorkspaceInfo>> {
-    let context = state.context().map_err(command_error)?;
-    if !multica_settings(&context.config).connected {
-        return Err(command_error(MulticaError::NotConfigured.into()));
-    }
-    let base_url = multica_base_url(&context.config).unwrap_or_default();
-    let pat = get_pat(&context.config).unwrap_or_default();
-    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
-    client
-        .list_workspaces()
-        .await
-        .map_err(|e| command_error(e.into()))
-}
-
-/// 添加一个 multica 远程工作区绑定（首个自动设为 active），并即时 register。
-///
-/// 仅绑定 provider（执行器类型，绑定后不可变）；本地工作目录推迟到任务执行时由 composer 下拉
-/// 选定，不在工作区级绑定（见 Multica远程任务管理设计 §3）。
-///
-/// `slug`：server `list_workspaces` 不暴露 slug，用 `id` 兜底（slug 不在任何关键路径）。
-///
-/// 绑定后即时 register（取回 runtime_id）——「绑定即可用」，无需重启等启动 loop 全量 register
-/// （复刻 `loop_.rs::run_startup_registration` 单 workspace 逻辑，失败非致命，启动 loop 兜底）。
-#[tauri::command]
-pub async fn add_multica_workspace(
-    state: State<'_, DesktopState>,
-    shared: State<'_, SharedMulticaState>,
-    app_handle: AppHandle,
-    workspace_id: String,
-    workspace_name: String,
-    provider: String,
-) -> CommandResult<MulticaSettingsVm> {
-    let context = state.context().map_err(command_error)?;
-    let app = context.app();
-
-    // 落 multica 绑定（去重 by multica workspace id；SettingsConfig 字段为 Option<Vec>）
-    let mut settings = app.load_settings().map_err(command_error)?;
-    let workspaces = settings
-        .desktop_multica_workspaces
-        .get_or_insert_with(Vec::new);
-    if workspaces.iter().any(|w| w.id == workspace_id) {
-        return Err(CommandErrorVm::new(
-            "multica.workspace-already-bound",
-            serde_json::json!({ "workspaceId": workspace_id }),
-        ));
-    }
-    workspaces.push(RemoteWorkspaceRef {
-        id: workspace_id.clone(),
-        name: workspace_name,
-        slug: workspace_id.clone(),
-        provider: provider.clone(),
-    });
-    if settings.desktop_multica_active_workspace_id.is_none() {
-        settings.desktop_multica_active_workspace_id = Some(workspace_id.clone());
-    }
-    app.save_settings(&settings).map_err(command_error)?;
-    state
-        .update_settings_config(&settings)
-        .map_err(command_error)?;
-
-    // 即时 register：绑定后立即可用（无需重启等启动 loop）。失败非致命——启动 loop 兜底重试。
-    register_workspace_best_effort(&state, &shared, &workspace_id, &provider).await;
-
-    // 工作空间绑定变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
-    crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
-
-    let updated_context = state.context().map_err(command_error)?;
-    Ok(multica_settings(&updated_context.config))
-}
-
-/// 绑定后即时 register 单个 workspace（取回 runtime_id 缓存到 [`SharedMulticaState`]）。
-///
-/// 复刻 `loop_.rs::run_startup_registration` 的单 workspace 注册逻辑。未连接（无 PAT/daemon_id）
-/// 或 register 失败 → 静默跳过（非致命：启动 loop 会兜底全量 register）。
-async fn register_workspace_best_effort(
-    state: &State<'_, DesktopState>,
-    shared: &State<'_, SharedMulticaState>,
-    workspace_id: &str,
-    provider: &str,
-) {
-    let Ok(context) = state.context() else {
-        return;
-    };
-    let Some(base_url) = multica_base_url(&context.config) else {
-        return;
-    };
-    let Some(pat) = get_pat(&context.config) else {
-        return;
-    };
-    let Some(daemon_id) = get_daemon_id(&context.config) else {
-        return;
-    };
-    let Ok(client) = MulticaClient::new(base_url, Some(pat)) else {
-        return;
-    };
-    // 委托共享 register 逻辑（与启动全量 / 自愈 / connect 触发同一实现，杜绝复制）。
-    match crate::multica::loop_::register_workspace(
-        &client,
-        workspace_id,
-        provider,
-        &daemon_id,
-        shared.inner(),
-        true,
-    )
-    .await
-    {
-        Ok(runtime_id) => info!(
-            workspace = %workspace_id,
-            runtime_id = %runtime_id,
-            "multica register-on-add ok"
-        ),
-        Err(error) => warn!(
-            workspace = %workspace_id,
-            %error,
-            "multica register-on-add failed (non-fatal, startup loop will retry)"
-        ),
-    }
-}
-
-/// 移除 multica workspace 绑定（不删 conversation_workspaces 条目--其可能被本地会话复用）。
-/// 移除的是 active -> 回退到首个绑定（无则清空）。
-#[tauri::command]
-pub fn remove_multica_workspace(
-    state: State<'_, DesktopState>,
-    app_handle: AppHandle,
-    workspace_id: String,
-) -> CommandResult<MulticaSettingsVm> {
-    let context = state.context().map_err(command_error)?;
-    let app = context.app();
-    let mut settings = app.load_settings().map_err(command_error)?;
-    let workspaces = settings
-        .desktop_multica_workspaces
-        .get_or_insert_with(Vec::new);
-    let before = workspaces.len();
-    workspaces.retain(|w| w.id != workspace_id);
-    if workspaces.len() == before {
-        return Err(CommandErrorVm::new(
-            "multica.workspace-not-found",
-            serde_json::json!({ "workspaceId": workspace_id }),
-        ));
-    }
-    if settings.desktop_multica_active_workspace_id.as_deref() == Some(workspace_id.as_str()) {
-        settings.desktop_multica_active_workspace_id = workspaces.first().map(|w| w.id.clone());
-    }
-    app.save_settings(&settings).map_err(command_error)?;
-    state
-        .update_settings_config(&settings)
-        .map_err(command_error)?;
-    // 工作空间绑定变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
-    crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
-    let updated_context = state.context().map_err(command_error)?;
-    Ok(multica_settings(&updated_context.config))
-}
-
 /// 设当前活跃 multica workspace（纯视图切换，不触发 register--register 由 loop 全量/增量处理）。
 #[tauri::command]
 pub fn set_active_multica_workspace(
@@ -1740,6 +1840,8 @@ pub fn set_active_multica_workspace(
     app_handle: AppHandle,
     workspace_id: String,
 ) -> CommandResult<MulticaSettingsVm> {
+    let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
+    let _binding = sync.binding().map_err(|e| command_error(e.into()))?;
     let context = state.context().map_err(command_error)?;
     let app = context.app();
     let mut settings = app.load_settings().map_err(command_error)?;
@@ -1755,13 +1857,22 @@ pub fn set_active_multica_workspace(
             serde_json::json!({ "workspaceId": workspace_id }),
         ));
     }
-    settings.desktop_multica_active_workspace_id = Some(workspace_id);
+    settings.desktop_multica_active_workspace_id = Some(workspace_id.clone());
     app.save_settings(&settings).map_err(command_error)?;
     state
         .update_settings_config(&settings)
         .map_err(command_error)?;
-    // 工作空间绑定变更 → 通知任务列表 + 设置页 re-fetch（跨视图同步）。
-    crate::multica::bridge::emit_remote_source_settings_updated(&app_handle);
+    app_handle
+        .state::<SharedMulticaState>()
+        .lock()
+        .map_err(|_| lock_error())?
+        .board_access
+        .active_workspace_selected(
+            *_binding,
+            selected_workspace(&context.config),
+            &workspace_id,
+        );
+    // 只保存当前选择，不改变成员资格或连接；调用方已按选定 ID 读取看板。
     let updated_context = state.context().map_err(command_error)?;
     Ok(multica_settings(&updated_context.config))
 }
@@ -1791,26 +1902,66 @@ pub async fn list_remote_skills(
         .await
         .map_err(|e| command_error(e.into()))?;
 
-    // 本地全局自有库单次扫描（exists 判定基准；与 discovery 上报同源，spawn_blocking 隔离盘 I/O）。
-    let scan_app = context.app();
-    let local = tauri::async_runtime::spawn_blocking(move || scan_app.skill_manager().list())
-        .await
-        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?
-        .map_err(command_error)?;
+    let local = tauri::async_runtime::spawn_blocking(|| {
+        gold_band::skill::owned_global_skill_dirs(|| false)
+    })
+    .await
+    .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
 
     Ok(remote
         .into_iter()
         .map(|s| {
             let dir_name = multica_skill_dir_name(&s.name, &s.id);
-            let exists = own_global_skill_dir(&local.global, &dir_name).is_some();
+            let exists = local.contains_key(&dir_name);
             MulticaSkillListItemVm {
                 id: s.id,
                 name: s.name,
                 description: s.description,
                 local_state: if exists { "exists" } else { "new" },
+                updated_at: s.updated_at,
             }
         })
         .collect())
+}
+
+/// 「从 Multica 同步」卡片预览详情：远端 skill 的名称/描述/正文（渐进加载——列表阶段
+/// 不取详情，点开卡片才按 id 取一次，前端会话内按 id 缓存）。
+///
+/// `content` 返回**剥离 frontmatter 后的正文**：名称/描述已由元信息区承载，正文只给
+/// 用户要读的内容。判别式与 [`assemble_pulled_skill_md`] 同源——`---` 开头且能解析出
+/// 闭合 frontmatter 与至少一个有效字段才剥，防水平分割线误判。
+#[tauri::command]
+pub async fn get_remote_skill_detail(
+    state: State<'_, DesktopState>,
+    workspace_id: String,
+    skill_id: String,
+) -> CommandResult<MulticaSkillDetailVm> {
+    let context = state.context().map_err(command_error)?;
+    if !multica_settings(&context.config).connected {
+        return Err(command_error(MulticaError::NotConfigured.into()));
+    }
+    let base_url = multica_base_url(&context.config).unwrap_or_default();
+    let pat = get_pat(&context.config).unwrap_or_default();
+    let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
+    let detail = client
+        .get_remote_skill(&workspace_id, &skill_id)
+        .await
+        .map_err(|e| command_error(e.into()))?;
+    Ok(MulticaSkillDetailVm {
+        id: detail.id,
+        name: detail.name,
+        description: detail.description,
+        content: remote_skill_preview_body(&detail.content),
+    })
+}
+
+/// 预览正文剥离（纯函数）：`---` 开头且能解析出闭合 frontmatter 与至少一个有效字段 →
+/// 返回 body；其余（含水平分割线开头、零字段 frontmatter、解析失败）原样返回。
+fn remote_skill_preview_body(content: &str) -> String {
+    match parse_optional_frontmatter_document(content).ok() {
+        Some(doc) if !doc.fields.is_empty() => doc.body,
+        _ => content.to_string(),
+    }
 }
 
 /// 「从 Multica 同步」拉取落库（设计 §5.3-§5.4）：逐项 详情 → 支撑文件（含正文）→ 清洗目录名 →
@@ -1825,12 +1976,17 @@ pub async fn list_remote_skills(
 ///
 /// exists 判定基于**批前**扫描 + `seen` 集合：同批先 created 的目录名会被 seen 捕获为
 /// name-collision，不会误判 overwritten。落库后统一刷新 agent 命令目录（与 `write_skill` 同款）。
+///
+/// 登记后经本次 IPC 通道确认并报告逐项进度。扫描和网络准备可取消；已经开始的
+/// bundle 写入等待真实结果，未安装项入报告为 skipped，已安装项不回滚。
 #[tauri::command]
 pub async fn pull_remote_skills(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
+    pull_cancel: State<'_, MulticaSkillPullCancel>,
     workspace_id: String,
     skill_ids: Vec<String>,
+    events: tauri::ipc::Channel<SkillPullEvent>,
 ) -> CommandResult<MulticaPullReportVm> {
     let context = state.context().map_err(command_error)?;
     if !multica_settings(&context.config).connected {
@@ -1840,128 +1996,113 @@ pub async fn pull_remote_skills(
     let pat = get_pat(&context.config).unwrap_or_default();
     let client = MulticaClient::new(base_url, Some(pat)).map_err(|e| command_error(e.into()))?;
 
-    // 批前一次性扫描本地全局自有库（exists 判定基准）。
-    let scan_app = context.app();
-    let local = tauri::async_runtime::spawn_blocking(move || scan_app.skill_manager().list())
-        .await
-        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?
-        .map_err(command_error)?;
-    let global_metas = local.global;
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut results: Vec<MulticaPullItemResultVm> = Vec::new();
-    let mut any_written = false;
-
-    for skill_id in skill_ids {
-        // ① 详情（含 SKILL.md 正文）。
-        let detail = match client.get_remote_skill(&workspace_id, &skill_id).await {
-            Ok(detail) => detail,
-            Err(MulticaError::TaskNotFound) => {
-                results.push(skipped_result(
-                    &skill_id,
-                    &skill_id,
-                    "multica.skill.not-found",
-                ));
-                continue;
-            }
-            Err(error) => {
-                warn!(skill = %skill_id, %error, "multica pull: get skill detail failed");
-                results.push(failed_result(&skill_id, &skill_id, "multica.remote-error"));
-                continue;
-            }
-        };
-        let name = detail.name.clone();
-
-        // ② 支撑文件（含正文；根 SKILL.md 由 detail.content 承载，不在 files 列表——multica 契约）。
-        let files = match client
-            .get_remote_skill_files(&workspace_id, &skill_id)
-            .await
-        {
-            Ok(files) => files,
-            Err(MulticaError::TaskNotFound) => {
-                results.push(skipped_result(&skill_id, &name, "multica.skill.not-found"));
-                continue;
-            }
-            Err(error) => {
-                warn!(skill = %skill_id, %error, "multica pull: get skill files failed");
-                results.push(failed_result(&skill_id, &name, "multica.remote-error"));
-                continue;
-            }
-        };
-
-        // ③ 清洗目录名 + 批内重名（seen 含本批已 created 的目录名）。
-        let dir_name = multica_skill_dir_name(&detail.name, &skill_id);
-        if !seen.insert(dir_name.clone()) {
-            results.push(skipped_result(
-                &skill_id,
-                &name,
-                "multica.skill.name-collision",
-            ));
-            continue;
-        }
-        // 既有目录绝对路径（None = 新建）；作为 write_bundle_instance 的 current_directory_path，
-        // 不能传裸目录名（会被当作相对路径按进程 CWD 解析 → `SKILL dir not found`）。
-        let existing_dir = own_global_skill_dir(&global_metas, &dir_name);
-        let exists = existing_dir.is_some();
-
-        // ④ 落库：SKILL.md = 远端正文 + 名称/描述覆写组装（设计 §5.3）；支撑文件原样落盘。
-        //    new 建目录；exists 经 directory_path 定位既有目录做镜像覆盖（远端已删的本地
-        //    支撑文件随之清除）。bundle 尺寸/路径契约在写入入口统一校验，超限整项 failed。
-        let content = assemble_pulled_skill_md(&detail.name, &detail.description, &detail.content);
-        let support_files: Vec<(String, String)> = files
-            .into_iter()
-            .map(|file| (file.path, file.content))
-            .collect();
-        let write_app = context.app();
-        let write_name = if exists {
-            detail.name.clone()
-        } else {
-            dir_name.clone()
-        };
-        let write_dir = existing_dir;
-        let write = tauri::async_runtime::spawn_blocking(move || {
-            write_app.skill_manager().write_bundle_instance(
-                &write_name,
-                gold_band::config::SkillSource::Global,
-                &content,
-                &support_files,
-                None,
-                write_dir.as_deref(),
-                None,
-            )
+    let scan = |token: tokio_util::sync::CancellationToken| async move {
+        tauri::async_runtime::spawn_blocking(move || {
+            gold_band::skill::owned_global_skill_dirs(|| token.is_cancelled())
         })
         .await
-        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))?;
-
-        match write {
-            Ok(_) => {
-                any_written = true;
-                results.push(MulticaPullItemResultVm {
-                    id: skill_id,
-                    name,
-                    outcome: if exists { "overwritten" } else { "created" },
-                    reason: None,
-                });
-            }
-            Err(error) => {
-                warn!(skill = %skill_id, %error, "multica pull: write_instance failed");
-                results.push(MulticaPullItemResultVm {
-                    id: skill_id,
-                    name,
-                    outcome: "failed",
-                    reason: Some(format!("{error:#}")),
-                });
-            }
-        }
+        .map_err(|_| CommandErrorVm::new("app.task-join-failed", serde_json::json!({})))
+    };
+    let mut seen = HashSet::new();
+    let report = pull_cancel
+        .run(
+            skill_ids,
+            scan,
+            |skill_id| {
+                let (client, workspace_id) = (&client, &workspace_id);
+                async move {
+                let remote_error = |name: &str, error: MulticaError| match error {
+                    MulticaError::TaskNotFound => {
+                        skipped_result(&skill_id, name, "multica.skill.not-found")
+                    }
+                    error => {
+                        warn!(skill = %skill_id, %error, "multica pull: read remote bundle failed");
+                        failed_result(&skill_id, name, "multica.remote-error")
+                    }
+                };
+                let detail = client
+                    .get_remote_skill(workspace_id, &skill_id)
+                    .await
+                    .map_err(|error| remote_error(&skill_id, error))?;
+                let files = client
+                    .get_remote_skill_files(workspace_id, &skill_id)
+                    .await
+                    .map_err(|error| remote_error(&detail.name, error))?;
+                Ok((detail, files))
+                }
+            },
+            |global, skill_id, (detail, files)| {
+                let dir_name = multica_skill_dir_name(&detail.name, &skill_id);
+                let duplicate = !seen.insert(dir_name.clone());
+                let write_dir = global.get(&dir_name).cloned();
+                let exists = write_dir.is_some();
+                let write_app = context.app();
+                async move {
+                    if duplicate { return skipped_result(&skill_id, &detail.name, "multica.skill.name-collision"); }
+                    let name = detail.name.clone();
+                    let write = tauri::async_runtime::spawn_blocking(move || {
+                        let content = assemble_pulled_skill_md(
+                            &detail.name,
+                            &detail.description,
+                            &detail.content,
+                        );
+                        let support_files: Vec<_> =
+                            files.into_iter().map(|f| (f.path, f.content)).collect();
+                        write_app.skill_manager().write_bundle_instance(
+                            if exists { &detail.name } else { &dir_name },
+                            gold_band::config::SkillSource::Global,
+                            &content,
+                            &support_files,
+                            None,
+                            write_dir.as_deref(),
+                            None,
+                        )
+                    })
+                    .await;
+                    match write {
+                        Ok(Ok(_)) => MulticaPullItemResultVm {
+                            id: skill_id,
+                            name,
+                            outcome: if exists { "overwritten" } else { "created" },
+                            reason: None,
+                        },
+                        Ok(Err(error)) => {
+                            warn!(skill = %skill_id, %error, "multica pull: write_instance failed");
+                            failed_result(&skill_id, &name, &format!("{error:#}"))
+                        }
+                        Err(_) => failed_result(&skill_id, &name, "app.task-join-failed"),
+                    }
+                }
+            },
+            |event| {
+                let _ = events.send(event);
+            },
+        )
+        .await?;
+    if report
+        .results
+        .iter()
+        .any(|item| matches!(item.outcome, "created" | "overwritten"))
+    {
+        schedule_agent_command_catalog_refresh(app_handle, context.app().paths.repo_root.clone());
     }
+    Ok(report)
+}
 
-    // 落库后统一刷新 agent 命令目录（后台线程，与 write_skill 同款；全局库 → home repo root）。
-    if any_written {
-        let app = context.app();
-        schedule_agent_command_catalog_refresh(app_handle, app.paths.repo_root.clone());
+impl From<SkillPullBusy> for CommandErrorVm {
+    fn from(_: SkillPullBusy) -> Self {
+        Self::new("multica.skill-pull-busy", serde_json::json!({}))
     }
+}
 
-    Ok(MulticaPullReportVm { results })
+/// 只取消对应登记；重复取消或上一批的迟到请求都是 no-op。
+#[tauri::command]
+pub fn cancel_remote_skill_pull(
+    pull_cancel: State<'_, MulticaSkillPullCancel>,
+    registration: u64,
+) -> CommandResult<()> {
+    pull_cancel.cancel(registration);
+    Ok(())
 }
 
 /// 逐项报告构造助手：skipped + 结构化原因码（前端 i18n 映射）。
@@ -2027,28 +2168,33 @@ struct IssueAttachmentStaging {
 async fn stage_issue_attachments(
     client: &MulticaClient,
     task: &RemoteTask,
+    excluded_attachment_ids: &[String],
     used_names: &mut HashSet<String>,
 ) -> Result<IssueAttachmentStaging, MulticaError> {
-    if task.issue_attachments.is_empty() {
-        // 诊断信号（info 落运行日志）：区分「server claim 响应未携带 issue_attachments」与
-        // 「携带但下载失败」——内网排查依赖本行（bug-fix-verification 外部系统例外的替代证据）。
+    // claim 是执行清单的唯一来源；详情之后新增的附件不在排除集中，按原顺序保留。
+    let excluded: HashSet<_> = excluded_attachment_ids.iter().collect();
+    let attachments: Vec<_> = task
+        .issue_attachments
+        .iter()
+        .filter(|a| !excluded.contains(&a.id))
+        .collect();
+    if attachments.is_empty() {
         info!(
             task_id = %task.id,
-            "multica issue attachments: claim response carried none"
+            claimed = task.issue_attachments.len(),
+            "multica issue attachments: none selected for staging"
         );
         return Ok(IssueAttachmentStaging::default());
     }
-    // 令牌缺失：全部附件记软失败（不建目录——无令牌一个也下载不了）。
     let Some(token) = task.auth_token.as_deref() else {
         warn!(
             task_id = %task.id,
-            count = task.issue_attachments.len(),
+            count = attachments.len(),
             "multica issue attachments skipped: claim response carried no task token"
         );
         return Ok(IssueAttachmentStaging {
-            failures: task
-                .issue_attachments
-                .iter()
+            failures: attachments
+                .into_iter()
                 .map(|a| AttachmentFailure {
                     filename: a.display_name(),
                     reason: "task token missing".into(),
@@ -2069,7 +2215,7 @@ async fn stage_issue_attachments(
         dir: Some(dir.clone()),
         ..IssueAttachmentStaging::default()
     };
-    for attachment in &task.issue_attachments {
+    for attachment in attachments {
         // 本地名：先归一（剥路径/非法字符/保留名/限长），再对既有占用名（composer 本地附件
         // basename + 已下载件）消歧——create 侧 fs::copy 按 basename 落 authoring/inputs，同名
         // 会互相覆盖。
@@ -2220,6 +2366,517 @@ fn disambiguate_attachment_filename(name: &str, used: &mut HashSet<String>) -> S
 mod tests {
     use super::*;
     use crate::multica::client::IssueAttachment;
+
+    #[test]
+    fn remote_draft_raw_queued_ignores_readiness_but_not_conflicting_execution() {
+        let row = |id: &str, status: &str, issue: Option<&str>| RemoteTask {
+            id: id.into(),
+            status: status.into(),
+            issue_id: issue.map(str::to_owned),
+            issue_kind: Some("test".into()),
+            is_ready: Some(false),
+            ..Default::default()
+        };
+        let queued = row("t", "queued", Some(" issue "));
+        assert_eq!(
+            queued_issue(std::slice::from_ref(&queued), "t").unwrap(),
+            Some("issue")
+        );
+        for status in ["dispatched", "running", "done", "", "pending"] {
+            assert!(matches!(
+                queued_issue(&[row("t", status, None)], "t"),
+                Err(MulticaError::ClaimConflict)
+            ));
+        }
+        assert!(matches!(
+            queued_issue(&[queued.clone()], "other"),
+            Err(MulticaError::TaskNotFound)
+        ));
+        assert!(matches!(
+            queued_issue(
+                &[queued.clone(), row("other", "dispatched", Some("issue"))],
+                "t"
+            ),
+            Err(MulticaError::ClaimConflict)
+        ));
+        assert_eq!(
+            queued_issue(&[queued, row("other", "running", Some("other-issue"))], "t").unwrap(),
+            Some("issue")
+        );
+        assert_eq!(
+            queued_issue(
+                &[row("t", "queued", None), row("other", "dispatched", None)],
+                "t"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    async fn draft_fixture_reply(
+        listener: &tokio::net::TcpListener,
+        method: &str,
+        path: &str,
+        body: &str,
+        before_reply: impl FnOnce(),
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            request.push_str(&line);
+        }
+        let route = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/api/daemon/runtimes/rid/tasks/{path}")
+        };
+        assert!(
+            request.starts_with(&format!("{method} {route} ")),
+            "unexpected request: {request}"
+        );
+        if path == "/api/daemon/tasks/batch-status" {
+            use tokio::io::AsyncReadExt;
+            let size = request
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut bytes = vec![0; size];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"task_ids":["t"]})
+            );
+        }
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer a\r\n")
+        );
+        before_reply();
+        stream
+            .get_mut()
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn draft_identity_mismatches() -> [(Option<&'static str>, &'static str); 3] {
+        [
+            (Some("i"), r#"[{"id":"t","status":"queued"}]"#),
+            (
+                Some("i"),
+                r#"[{"id":"t","status":"queued","issue_id":"other"}]"#,
+            ),
+            (None, r#"[{"id":"t","status":"queued","issue_id":"i"}]"#),
+        ]
+    }
+
+    #[tokio::test]
+    async fn remote_draft_prefill_checks_binding_after_detail_without_claiming() {
+        use crate::multica::loop_::WorkspaceSync;
+        use crate::state::DesktopContext;
+        let app = tauri::test::mock_app();
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = gold_band::config::RuntimeConfig::default();
+        config.desktop_multica_pat = Some("A".into());
+        config.desktop_multica_base_url =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        config.desktop_multica_workspaces = vec![gold_band::config::RemoteWorkspaceRef {
+            id: "ws".into(),
+            name: "ws".into(),
+            slug: "ws".into(),
+            provider: "test".into(),
+        }];
+        app.manage(DesktopState::new(DesktopContext {
+            repo_root: Utf8PathBuf::from_path_buf(root.path().into()).unwrap(),
+            config,
+            recent_workspaces: vec![],
+            needs_workspace: false,
+            connection_mcp_endpoint: None,
+        }));
+        app.manage(WorkspaceSync::default());
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        app.manage(shared.clone());
+        // R2 can advertise the exact same queued T2/issue. That does not transfer an R1 draft.
+        let sync = app.state::<WorkspaceSync>();
+        let (send_scope, _, send_client) =
+            TaskExecutionScope::capture(&sync, &shared, &app.state(), 0, "ws", "T2", Some("rid"))
+                .unwrap();
+        shared.lock().unwrap().set_runtime_id("ws", "replacement");
+        let (replacement, _) = tokio::join!(
+            get_remote_execution_summary(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                "ws".into()
+            ),
+            draft_fixture_reply(
+                &listener,
+                "GET",
+                "/api/daemon/runtimes/replacement/tasks/pending",
+                r#"[{"id":"T2","status":"queued","issue_id":"i"}]"#,
+                || {}
+            )
+        );
+        let live = replacement.unwrap();
+        assert_eq!(live.runtime_id.as_deref(), Some("replacement"));
+        assert_eq!(live.tasks[0].id, "T2");
+        let send = tokio::select! {
+            r = send_scope.claim_queued(&send_client, Some("i")) => r,
+            _ = listener.accept() => panic!("a captured R1 send must not issue a request to R2"),
+        };
+        assert!(matches!(send, Err(MulticaError::RuntimeOffline)));
+        let stale = tokio::select! {
+            r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "T2".into(), "ws".into(), 0, ExpectedIssueId(Some("i".into())), Some("rid".into())) => r,
+            _ = listener.accept() => panic!("the original draft must not read R2 pending"),
+        };
+        assert_eq!(stale.unwrap_err().code, MulticaError::RuntimeOffline.code());
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        for (expected, row) in draft_identity_mismatches() {
+            let mismatch = tokio::select! {
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(expected.map(str::to_owned)), None) => r,
+                _ = async {
+                    draft_fixture_reply(&listener, "GET", "pending", row, || {}).await;
+                    listener.accept().await.unwrap()
+                } => panic!("changed issue identity must stop before detail or status lookup"),
+            };
+            assert_eq!(
+                mismatch.unwrap_err().code,
+                MulticaError::ClaimConflict.code()
+            );
+        }
+        // A queued row and its requirement are not proof that its issue may still start.
+        for (category, allowed) in [
+            ("done", false),
+            ("backlog", true),
+            ("in_review", true),
+            ("unknown", false),
+        ] {
+            let facts = serde_json::json!([{"task_id":"t", "task_status":"queued", "issue_id":"i", "issue_status_category":category}]).to_string();
+            let serve = async {
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "pending",
+                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "t",
+                    r#"{"id":"t","status":"queued","issue_id":"i"}"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "/api/daemon/tasks/batch-status",
+                    &facts,
+                    || {},
+                )
+                .await;
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(Some("i".into())), Some("rid".into())) => r,
+                _ = serve => panic!("prefill must not claim"),
+            };
+            if allowed {
+                assert_eq!(result.unwrap().id, "t");
+            } else {
+                assert_eq!(result.unwrap_err().code, MulticaError::ClaimConflict.code());
+            }
+        }
+        for rebind in [false, true] {
+            let serve = async {
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "pending",
+                    r#"[{"id":"t","status":"queued","is_ready":false}]"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "t",
+                    r#"{"id":"t","status":"queued","is_ready":false}"#,
+                    || {
+                        if rebind {
+                            *app.state::<WorkspaceSync>().try_binding().unwrap() += 1;
+                        }
+                    },
+                )
+                .await;
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(None), None) => r,
+                _ = serve => panic!("prefill attempted a third request"),
+            };
+            if rebind {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    MulticaError::ConnectCancelled.code()
+                );
+            } else {
+                assert_eq!(result.unwrap().id, "t");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_draft_issue_claim_rejects_done_and_replaced_exact_task() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = MulticaClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("A".into()),
+        )
+        .unwrap();
+        let sync = crate::multica::loop_::WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        let scope = TaskExecutionScope {
+            sync: &sync,
+            shared: &shared,
+            generation: 0,
+            workspace: "ws",
+            task: "t",
+            runtime: "rid".into(),
+        };
+        for (expected, row) in draft_identity_mismatches() {
+            let result = tokio::select! {
+                r = scope.claim_queued(&client, expected) => r,
+                _ = async {
+                    draft_fixture_reply(&listener, "GET", "pending", row, || {}).await;
+                    listener.accept().await.unwrap()
+                } => panic!("draft for issue i must reject missing or replaced issue before any other request"),
+            };
+            assert!(matches!(result, Err(MulticaError::ClaimConflict)));
+        }
+        const CONTRADICTORY: &str = r#"[{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"done","issue_status_category":"todo"}]"#;
+        for facts in [
+            CONTRADICTORY,
+            r#"[["t","queued","i","todo"]]"#,
+            r#"[{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"done"}]"#,
+            r#"[{"task_id":"t","task_status":"cancelled","issue_id":"i","issue_status_category":"todo"}]"#,
+            r#"[{"task_id":"T2","task_status":"queued","issue_id":"i","issue_status_category":"todo"}]"#,
+            r#"[{"task_id":"t","task_status":"queued","issue_id":"other","issue_status_category":"todo"}]"#,
+            "[]",
+        ] {
+            let serve = async {
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "pending",
+                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "/api/daemon/tasks/batch-status",
+                    facts,
+                    || {},
+                )
+                .await;
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = scope.claim_queued(&client, Some("i")) => r,
+                _ = serve => panic!("stale draft attempted claim"),
+            };
+            if facts == CONTRADICTORY || facts.starts_with("[[") {
+                assert!(matches!(result, Err(MulticaError::NetworkFailed(_))));
+            } else {
+                assert!(matches!(result, Err(MulticaError::ClaimConflict)));
+            }
+            assert!(shared.lock().unwrap().launching_tasks.is_empty());
+        }
+        let stale = tokio::select! {
+            r = scope.claim_queued(&client, Some("i")) => r,
+            _ = async {
+                draft_fixture_reply(&listener, "GET", "pending", r#"[{"id":"T2","status":"queued","issue_id":"i"}]"#, || {}).await;
+                listener.accept().await.unwrap()
+            } => panic!("a stale T1 draft must not follow the issue to T2"),
+        };
+        assert!(matches!(stale, Err(MulticaError::TaskNotFound)));
+        for category in ["backlog", "in_review", "todo"] {
+            let facts = serde_json::json!([{"task_id":"t", "task_status":"queued", "issue_id":"i", "issue_status_category":category}]).to_string();
+            let serve = async {
+                draft_fixture_reply(
+                    &listener,
+                    "GET",
+                    "pending",
+                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "/api/daemon/tasks/batch-status",
+                    &facts,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "t/claim",
+                    r#"{"task":{"id":"t","status":"dispatched","issue_id":"i"}}"#,
+                    || {},
+                )
+                .await;
+                listener.accept().await.unwrap()
+            };
+            let claimed = tokio::select! {
+                r = scope.claim_queued(&client, Some("i")) => r,
+                _ = serve => panic!("claiming the exact task needs no other request"),
+            };
+            assert_eq!(claimed.unwrap().0.id, "t");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_draft_rebind_during_pending_sends_zero_claims() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = MulticaClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("A".into()),
+        )
+        .unwrap();
+        let sync = crate::multica::loop_::WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        let scope = TaskExecutionScope {
+            sync: &sync,
+            shared: &shared,
+            generation: 0,
+            workspace: "ws",
+            task: "t",
+            runtime: "rid".into(),
+        };
+        let serve = draft_fixture_reply(
+            &listener,
+            "GET",
+            "pending",
+            r#"[{"id":"t","status":"queued","is_ready":false}]"#,
+            || {
+                // Same workspace, runtime and task IDs in B; only the binding changes.
+                *sync
+                    .try_binding()
+                    .expect("network must not hold binding lock") += 1;
+            },
+        );
+        let result = tokio::select! {
+            result = scope.claim_queued(&client, None) => result,
+            _ = async { serve.await; listener.accept().await.unwrap() } => panic!("unexpected second HTTP request (claim) after rebinding"),
+        };
+        assert!(matches!(result, Err(MulticaError::ConnectCancelled)));
+    }
+
+    #[test]
+    fn remote_draft_reservations_serialize_same_issue_and_same_direct_task() {
+        let sync = crate::multica::loop_::WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        let scope = |task: &'static str| TaskExecutionScope {
+            sync: &sync,
+            shared: &shared,
+            generation: 0,
+            workspace: "ws",
+            task,
+            runtime: "rid".into(),
+        };
+        let first = scope("first");
+        let second = scope("second");
+        let lease = first.reserve(Some(" issue ")).unwrap();
+        assert!(matches!(
+            second.reserve(Some("issue")),
+            Err(MulticaError::ClaimConflict)
+        ));
+        assert!(matches!(
+            first.reserve(None),
+            Err(MulticaError::ClaimConflict)
+        ));
+        assert!(second.reserve(None).is_ok()); // a different direct task is independent
+        drop(lease);
+        let direct = second.reserve(None).unwrap();
+        assert!(matches!(
+            second.reserve(None),
+            Err(MulticaError::ClaimConflict)
+        ));
+        assert!(first.reserve(None).is_ok());
+        drop(direct);
+        assert!(second.reserve(Some("issue")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn remote_draft_ambiguous_claim_response_after_rebind_is_not_replayed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = MulticaClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("A".into()),
+        )
+        .unwrap();
+        let sync = crate::multica::loop_::WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        let scope = TaskExecutionScope {
+            sync: &sync,
+            shared: &shared,
+            generation: 0,
+            workspace: "ws",
+            task: "t",
+            runtime: "rid".into(),
+        };
+        let serve = async {
+            draft_fixture_reply(
+                &listener,
+                "GET",
+                "pending",
+                r#"[{"id":"t","status":"queued"}]"#,
+                || {},
+            )
+            .await;
+            draft_fixture_reply(&listener, "POST", "t/claim", "invalid-json", || {
+                *sync.try_binding().unwrap() += 1
+            })
+            .await;
+            listener.accept().await.unwrap()
+        };
+        let result = tokio::select! {
+            result = scope.claim_queued(&client, None) => result,
+            _ = serve => panic!("ambiguous claim replayed after binding changed"),
+        };
+        assert!(matches!(result, Err(MulticaError::ConnectCancelled)));
+        assert!(shared.lock().unwrap().launching_tasks.is_empty());
+    }
 
     // ---- 改动三：断点续跑判定（classify_resume_from 纯逻辑固化）----
     use gold_band::domain::{PauseReason, RunStatus};
@@ -2575,6 +3232,57 @@ mod tests {
     }
 
     #[test]
+    fn remote_draft_checkpoint_only_resumes_its_selected_local_project() {
+        let directory = tempdir().unwrap();
+        let home = recovery_test_home_app(&directory);
+        let dir = |name: &str| Utf8PathBuf::from_path_buf(directory.path().join(name)).unwrap();
+        let (a, b) = (dir("A"), dir("B"));
+        for root in [&a, &b] {
+            std::fs::create_dir_all(root.as_std_path()).unwrap();
+            seed_workspace_run(
+                &home,
+                root.as_str(),
+                "local-task",
+                "local-run",
+                RunStatus::Running,
+            );
+        }
+        home.with_state(|s| {
+            s.remote_task_conversations = Some(std::collections::HashMap::from([(
+                "remote".into(),
+                checkpoint(None, Some(a.as_str())),
+            )]));
+            (true, ())
+        })
+        .unwrap();
+        recover_remote_work_dir_sessions(&home);
+        let app_a = home.with_repo_root(a.clone(), home.config.clone());
+        let app_b = home.with_repo_root(b.clone(), home.config.clone());
+        assert!(matches!(
+            classify_resume(&home, &app_a, a.as_str(), "remote", None),
+            ResumeDecision::Resume { .. }
+        ));
+        // The picker and the saved checkpoint can spell the same existing directory differently.
+        let alias = a.join("..").join(if cfg!(windows) { "a" } else { "A" });
+        let alias = alias.as_str().replace('\\', "/");
+        assert!(
+            matches!(
+                classify_resume(&home, &app_a, &alias, "child", Some("remote")),
+                ResumeDecision::Resume { .. }
+            ),
+            "the selected directory is the checkpoint's directory"
+        );
+        assert!(matches!(
+            classify_resume(&home, &app_b, b.as_str(), "remote", None),
+            ResumeDecision::Fresh
+        ));
+        assert!(matches!(
+            classify_resume(&home, &app_b, b.as_str(), "child", Some("remote")),
+            ResumeDecision::Fresh
+        ));
+    }
+
+    #[test]
     fn recover_remote_work_dir_sessions_pauses_only_checkpointed_orphan_runs() {
         let directory = tempdir().unwrap();
         let work_dir = Utf8PathBuf::from_path_buf(directory.path().join("ws")).unwrap();
@@ -2686,91 +3394,19 @@ mod tests {
     }
 
     #[test]
-    fn in_progress_status_constant_is_in_progress() {
-        // 锁定状态字符串（改动五）：与 server validIssueStatuses 的 in_progress 一致。
-        assert_eq!(MULTICA_ISSUE_IN_PROGRESS_STATUS, "in_progress");
-    }
-
-    #[test]
-    fn in_progress_target_skips_absent_or_blank_issue() {
-        // 非 issue 来源任务（issue_id=None）→ 跳过，不发空 id 的 PUT。
-        assert_eq!(in_progress_target(None), None);
-        // 空字符串 / 纯空白 → 跳过（脏数据兜底）。
-        assert_eq!(in_progress_target(Some("")), None);
-        assert_eq!(in_progress_target(Some("   ")), None);
-        // 合法 issue id → 返回该 id（应推进到 in_progress）。
-        assert_eq!(in_progress_target(Some("iss-42")), Some("iss-42"));
-    }
-
-    #[test]
-    fn merge_workspace_tasks_orders_running_pending_terminal_with_dedup() {
-        // 顺序：running（在跑）→ pending（可领取）→ terminal（历史）。
-        let running = vec![task_vm("rt-1", "running")];
-        let pending = vec![task_vm("rt-2", "queued")];
-        let terminal = vec![task_vm("rt-3", "completed"), task_vm("rt-4", "failed")];
-        let merged = merge_workspace_tasks(running, pending, &terminal);
-        assert_eq!(
-            merged.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
-            vec!["rt-1", "rt-2", "rt-3", "rt-4"]
+    fn live_tasks_keep_running_before_pending_and_deduplicate_remote_identity() {
+        let rows = merge_live_tasks(
+            vec![task_vm("r", "running")],
+            vec![task_vm("r", "queued"), task_vm("p", "queued")],
         );
-
-        // 去重优先级 running > pending > terminal：同 id 多源时 running（当前真相）胜出。
-        let running2 = vec![task_vm("rt-1", "running")];
-        let pending2 = vec![task_vm("rt-1", "queued"), task_vm("rt-5", "queued")];
-        let terminal2 = vec![task_vm("rt-1", "completed"), task_vm("rt-2", "completed")];
-        let merged2 = merge_workspace_tasks(running2, pending2, &terminal2);
         assert_eq!(
-            merged2
-                .iter()
-                .map(|t| (t.id.clone(), t.status.clone()))
+            rows.iter()
+                .map(|t| (t.id.as_str(), t.status.as_str()))
                 .collect::<Vec<_>>(),
-            vec![
-                ("rt-1".into(), "running".into()),
-                ("rt-5".into(), "queued".into()),
-                ("rt-2".into(), "completed".into())
-            ]
-        );
-
-        // running 与 pending 都空 → 仅终态行（未注册 workspace 仍展示已完成历史）。
-        let merged3 = merge_workspace_tasks(Vec::new(), Vec::new(), &terminal);
-        assert_eq!(
-            merged3.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
-            vec!["rt-3", "rt-4"]
+            [("r", "running"), ("p", "queued")]
         );
     }
 
-    // ---- 移动语义：rerun 血缘退场过滤（filter_rerun_retired_terminal 纯逻辑固化）----
-    #[test]
-    fn filter_rerun_retired_terminal_excludes_rows_with_active_rerun_successor() {
-        // pending 后继 rerun_of_task_id=rt-1 → 源终态行 rt-1 退场（移回待办的显示语义）；
-        // 无后继的 rt-2 保留。
-        let pending = vec![
-            RemoteTaskVm {
-                rerun_of_task_id: Some("rt-1".into()),
-                ..task_vm("rt-9", "queued")
-            },
-            task_vm("rt-8", "queued"),
-        ];
-        let terminal = vec![task_vm("rt-1", "completed"), task_vm("rt-2", "failed")];
-        let kept = filter_rerun_retired_terminal(&pending, &terminal);
-        assert_eq!(
-            kept.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
-            vec!["rt-2"]
-        );
-    }
-
-    #[test]
-    fn filter_rerun_retired_terminal_keeps_all_when_no_lineage() {
-        // 无血缘 pending（普通排队任务）与 pending 拉取失败（空列表）都不退场任何终态行
-        // ——失败安全：只有后继在场的正面证据才触发退场。
-        let terminal = vec![task_vm("rt-1", "completed"), task_vm("rt-2", "completed")];
-        let kept = filter_rerun_retired_terminal(&[task_vm("rt-8", "queued")], &terminal);
-        assert_eq!(kept.len(), 2);
-        let kept = filter_rerun_retired_terminal(&[], &terminal);
-        assert_eq!(kept.len(), 2);
-    }
-
-    /// 构造最小 RemoteTaskVm（仅 id + status 影响 merge 判定）。
     fn task_vm(id: &str, status: &str) -> RemoteTaskVm {
         RemoteTaskVm {
             id: id.into(),
@@ -2786,9 +3422,6 @@ mod tests {
             kind: None,
             readiness: None,
             attachments: Vec::new(),
-            issue_status_category: None,
-            issue_status_name: None,
-            rerun_of_task_id: None,
             dpms_link_pending: false,
         }
     }
@@ -2805,10 +3438,19 @@ mod tests {
     }
 
     #[test]
+    fn start_failure_action_recognizes_completed_as_already_started() {
+        assert_eq!(
+            decide_start_failure_action(Some("completed")),
+            StartFailureAction::Completed,
+            "a successful terminal task must not be released as an unstarted send"
+        );
+    }
+
+    #[test]
     fn start_failure_action_rollback_when_other_non_running_status() {
         // 仍 dispatched（start 未生效）/ queued（已被 requeue）/ 终态化（failed/cancelled）→
         // release 回滚（dispatched→queued CAS；对非 dispatched 幂等 no-op）。
-        for status in ["dispatched", "queued", "failed", "cancelled", "completed"] {
+        for status in ["dispatched", "queued", "failed", "cancelled"] {
             assert_eq!(
                 decide_start_failure_action(Some(status)),
                 StartFailureAction::RollbackRelease,
@@ -2947,6 +3589,124 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remote_skill_preview_body_strips_frontmatter_only() {
+        // 有效 frontmatter（含至少一个字段）→ 剥离后返回正文（仅吃掉闭合围栏后的首个换行，
+        // 作者写的空行保留；Markdown 渲染会忽略前导空白，无需二次规整）。
+        let with_fm = "---\nname: demo\n---\n\n# 正文标题\n\n正文段落。";
+        assert_eq!(
+            remote_skill_preview_body(with_fm),
+            "\n# 正文标题\n\n正文段落。"
+        );
+        // 开头的水平分割线（`---` 后直接空行/正文，零字段）不是 frontmatter → 原样返回。
+        let hr = "---\n\n这是一段以水平分割线开头的正文。";
+        assert_eq!(remote_skill_preview_body(hr), hr);
+        // 无 frontmatter 的普通正文 → 原样返回。
+        let plain = "# 直接正文\n\n没有 frontmatter。";
+        assert_eq!(remote_skill_preview_body(plain), plain);
+    }
+
+    /// 用实际 GET 计数；staging 返回即停止接收，无预设请求数或 sleep。
+    async fn stage_with_request_log(
+        token: Option<&str>,
+        excluded: &[&str],
+    ) -> (IssueAttachmentStaging, Vec<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = crate::multica::client::test_client(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+        let task: RemoteTask = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(), "status": "dispatched", "auth_token": token,
+            "issue_attachments": [
+                {"id":"removed", "filename":"same.pdf"},
+                {"id":"kept", "filename":"same.pdf"},
+                {"id":"new-at-claim", "filename":"new.txt"}
+            ]
+        }))
+        .unwrap();
+        let excluded: Vec<String> = excluded.iter().map(|id| id.to_string()).collect();
+        let mut names = HashSet::new();
+        let stage = stage_issue_attachments(&client, &task, &excluded, &mut names);
+        tokio::pin!(stage);
+        let mut requests = Vec::new();
+        let server = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                requests.push(lines.next_line().await.unwrap().unwrap());
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let staging = tokio::select! {
+            result = &mut stage => result.unwrap(),
+            () = server => unreachable!(),
+        };
+        (staging, requests)
+    }
+
+    #[tokio::test]
+    async fn stage_issue_attachments_excludes_only_selected_ids_from_claim() {
+        let (staging, requests) =
+            stage_with_request_log(Some("mat_x"), &["removed", "removed", "no-longer-present"])
+                .await;
+        let dir = staging.dir.unwrap();
+        for path in &staging.paths {
+            assert_eq!(std::fs::read(path).unwrap(), b"ok");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            requests,
+            [
+                "GET /api/attachments/kept/download HTTP/1.1",
+                "GET /api/attachments/new-at-claim/download HTTP/1.1"
+            ]
+        );
+        assert_eq!(
+            staging.paths,
+            [
+                dir.join("same.pdf").to_string_lossy(),
+                dir.join("new.txt").to_string_lossy()
+            ]
+        );
+        assert!(staging.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stage_issue_attachments_all_excluded_skips_io_with_or_without_token() {
+        for token in [Some("mat_x"), None] {
+            let (staging, requests) =
+                stage_with_request_log(token, &["new-at-claim", "removed", "kept"]).await;
+            if let Some(dir) = &staging.dir {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+            assert!(requests.is_empty());
+            assert!(staging.dir.is_none());
+            assert!(staging.paths.is_empty());
+            assert!(staging.failures.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_issue_attachments_excluded_ids_do_not_become_token_failures() {
+        let (staging, requests) = stage_with_request_log(None, &["removed", "new-at-claim"]).await;
+        assert!(requests.is_empty());
+        assert!(staging.dir.is_none());
+        assert_eq!(staging.failures.len(), 1);
+        assert_eq!(staging.failures[0].filename, "same.pdf");
+    }
+
     #[tokio::test]
     async fn stage_issue_attachments_empty_list_is_zero_cost_noop() {
         // 兼容性契约：无附件（绝大多数任务：issue 无附件 / 非 issue 任务 / 旧 server 缺键）→
@@ -2959,7 +3719,7 @@ mod tests {
             issue_attachments: Vec::new(),
             ..minimal_remote_task()
         };
-        let staging = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let staging = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap();
         assert!(staging.dir.is_none());
@@ -2990,7 +3750,7 @@ mod tests {
             ],
             ..minimal_remote_task()
         };
-        let staging = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let staging = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap();
         assert!(staging.dir.is_none());
@@ -3018,7 +3778,7 @@ mod tests {
             }],
             ..minimal_remote_task()
         };
-        let staging = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let staging = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap();
         assert!(staging.paths.is_empty());
@@ -3054,7 +3814,7 @@ mod tests {
         };
         let blocked = std::env::temp_dir().join("gold-band-multica-attachments-t-dir-clash");
         std::fs::write(&blocked, b"not a dir").unwrap();
-        let error = stage_issue_attachments(&client, &task, &mut HashSet::new())
+        let error = stage_issue_attachments(&client, &task, &[], &mut HashSet::new())
             .await
             .unwrap_err();
         assert!(matches!(error, MulticaError::AttachmentStageFailed(_)));

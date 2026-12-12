@@ -6,6 +6,9 @@ import { browserApi } from '../../src/api/browser';
 import { canonicalizeConversationPageIdentity, conversationPageMatchesRun } from '../../src/lib/conversation-navigation';
 
 describe('browserApi', () => {
+  it('cannot issue a remote rerun receipt without a desktop connection', async () => {
+    await expect(browserApi.rerunRemoteIssue('ws', 'issue', 1, undefined, 'R1')).rejects.toMatchObject({ code: 'remote.source-not-configured' });
+  });
   it('isolates equal task/run IDs across projects in generation history, paging and mutations', async () => {
     vi.resetModules();
     const { browserApi } = await import('../../src/api/browser');
@@ -34,6 +37,21 @@ describe('browserApi', () => {
       expect((await browserApi.getGenerationHistoryPage({ projectId: 'a', origin: 'forge' })).tasks[0].title).toBe('Renamed flow');
       expect((await browserApi.getGenerationHistoryPage({ origin: 'forge-trial' })).tasks).toEqual([]);
     } finally { workspaces.mockRestore(); timestamp.mockRestore(); }
+  });
+  it('requires the clicked instance before restoring the preview terminal result', async () => {
+    vi.resetModules();
+    const { browserApi } = await import('../../src/api/browser');
+    const project = 'default';
+    const id = 'mock-direct-mark-unread';
+    const row = async () => (await browserApi.getConversationTaskPage(project)).tasks.find(t => t.taskId === id)!;
+    for (const uuid of ['stale-instance', '']) {
+      await expect(browserApi.markConversationTaskUnread(project, id, uuid)).rejects.toMatchObject({ code: 'task.not-found' });
+      expect((await row()).unreadTerminalResult).toBeNull();
+    }
+    const uuid = (await row()).taskUuid!;
+    expect(uuid).toBeTruthy();
+    const result = await browserApi.markConversationTaskUnread(project, id, uuid);
+    expect((await browserApi.getConversationTaskSummary(project, id, uuid)).unreadTerminalResult).toEqual(result);
   });
   it('resolves the ErrorBlocked preview deep link to its canonical run identity', async () => {
     const run = await browserApi.getConversationRun('default', 'mock-task', 'run-051');

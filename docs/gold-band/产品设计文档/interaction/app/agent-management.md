@@ -82,8 +82,9 @@ Agent Cards
 - system prompt 传递能力不在新建或编辑界面展示，也不接受 `ManagedAgentInput` 覆盖；Catalog 只提供默认能力元数据，内置 Agent 的实际能力仍以当前 Doctor／ACP `initialize` 观测为准，自定义 Agent 固定为不支持，编辑时保留实例已有的内部能力值
 - 新增 Agent 下拉使用 cmdk 的 active 项仅支持键盘确认，不表达业务选中态；下拉刚展开时所有可选项都不显示状态，只有鼠标悬停在具体项上时才显示 hover 背景，避免把“自定义 Agent”误看成默认选中
 - Catalog 条目必须携带结构化 `sourceKind: official-registry | local-supplement`、`integrationOrigin: official | community-adapter` 和完成真实验收的 `validatedVersion`。来源标签通过七语言 key 展示；不得只在英文 description 中标注社区风险
-- 官方条目的 `version` 保留 Registry 原值或构建期 npm 锁定版本。构建和客户端都接受官方 Registry 中允许补零的三段数字版本（例如 `2026.12.02`）及精确 SemVer。无效版本在生成阶段终止。`versionPins` 继续使用精确 npm 版本
 - 官方条目的 `validatedVersions` 映射必须逐项完整；本地补充条目只使用自身 provenance，policy 不得重复声明。`validatedVersion` 必须为非空、精确 SemVer，缺失、无效或与本地条目版本不一致时，在校验图标和发布前终止生成
+- 官方 Cursor 的候选 `version` 是上游发布日期（`YYYY.MM.DD`，必须是真实日期），原样记录，包括月、日的前导零；它不参与 `cursor-agent acp` 启动命令。其他官方条目接受精确 SemVer 或允许补零的三段数字版本（如 `001.02.003`），保留 Registry 原值；配置 `versionPins` 时使用锁定的精确 npm 版本。本地补充版本须与验收版本一致。刷新候选版本不等于重新验收，不得改写 `validatedVersion`。
+- 同一 worktree 先完成目录刷新，再编译和封包；构建期间不得并发刷新 Catalog。Cargo 用桌面端实际使用的 Rust 解析器校验该目录，不兼容时终止构建。异步打多个包应使用独立 worktree；发布门禁按原生平台 runner 验证。
 - Catalog 对当前平台的限制使用 `{ os: windows | macos | linux, arch: x86_64 | aarch64 }`，由后端统一过滤并在创建接口再次校验。Web 不拼接 `win32-arm64` 等平台字符串；不支持时返回 `agent.unsupported-platform`。既有实例不因新限制被删除或隐藏
 - 构建与发版脚本合并官方 Registry 与受控 local supplement，校验 14 项内置 Agent 的身份、平台、版本及图标。联网刷新与离线维护从 `web/public/agent-icons/<iconKey>.svg` 读取同一份经过版本管理的品牌资源。图标缺失或内容无效时终止发布，并记录 Agent ID 和本地路径。Registry 图标地址仅作为来源元数据。
 - 内置 Agent 优先使用官方品牌包或产品官网发布的独立图标，保留原始轮廓、品牌配色和官方底色。单色标识按原色交付。官方明暗版本由同一 SVG 根据客户端当前 `color-scheme` 显示。官网图标更新通过仓库资源变更随新安装包交付。逐项来源见 [Agent 管理开发计划](../../../开发计划/新增流程/agent管理.md)。

@@ -1064,6 +1064,7 @@
     },
     "conversation": {
       "task-not-found": "この会話は見つかりませんでした。",
+      "unread-unavailable": "この会話には未読にできる AI の返信がありません。",
       "session-superseded": "このセッションは {{nodeId}} / {{attemptId}} に引き継がれました。その attempt で続行してください。",
       "task-running": "この会話はまだ続いています。削除する前に停止してください。",
       "task-delete-failed": "会話を削除できませんでした: {{message}}",
@@ -1192,6 +1193,7 @@
       "stale-package": "ダウンロード済みのパッケージは現在のバージョンより新しくありません。"
     },
     "multica": {
+      "skill-pull-busy": "別の SKILL 同期が進行中です。完了後にもう一度お試しください。",
       "attachment-stage-failed": "タスクの添付ファイルのダウンロードに失敗しました: {{message}}",
       "auth-failed": "Multica 認証が失敗しました: {{message}}",
       "claim-conflict": "このタスクは、別の Daemon がすでに受け取っています。",
@@ -1202,13 +1204,17 @@
       "runtime-offline": "ランタイムの準備ができていません。しばらくしてからもう一度お試しください。",
       "session-resume-failed": "セッションの再開に失敗しました。新たな実行が開始されます。",
       "task-not-found": "この Multica タスクが見つかりませんでした。",
+      "token-invalid": "Multica のサインインが無効になりました。再接続してください。",
       "upstream-pull-invalid-decision": "選択が無効です。確認してもう一度お試しください。",
       "upstream-pull-not-pending": "この取得はすでに終了しました。選択は不要です。",
       "workspace-already-bound": "このワークスペースはすでにバインドされています。",
       "workspace-not-found": "このワークスペース バインディングが見つかりませんでした。"
     },
     "remote": {
-      "source-not-configured": "タスクソースが構成されていません。先に接続してください。"
+      "source-not-configured": "タスクソースが構成されていません。先に接続してください。",
+      "history-busy": "タスク履歴は使用中です。少し待ってから削除してください。",
+      "rerun-accepted-unlinked": "サーバーはリクエストを受け付けましたが、準備するタスクを特定できませんでした。ボードに戻って状態を確認してください。",
+      "rerun-rejected": "キューに再追加するリクエストがサーバーに拒否されました。"
     },
     "dynamic": {
       "completion": {
@@ -1573,6 +1579,7 @@
       "storageProject": "プロジェクトレベル。 {{path}} に保存されました",
       "remoteSync": {
         "action": "リモート SKILL を同期",
+        "cancelSync": "同期をキャンセル",
         "confirm": "同期",
         "confirmWithOverwrite": "同期（{{count}}件を上書き）",
         "connect": "{{source}}に接続",
@@ -1585,18 +1592,28 @@
         "outcomeFailed": "失敗",
         "outcomeOverwritten": "上書き",
         "outcomeSkipped": "スキップ",
+        "preview": {
+          "emptyContent": "この SKILL には本文がありません",
+          "emptyHint": "左のカードをクリックして SKILL の内容をプレビュー",
+          "failed": "プレビューの読み込みに失敗しました",
+          "retry": "再試行"
+        },
         "reason": {
           "multica.not-connected": "リモートソースに接続されていません",
           "multica.remote-error": "サーバーエラー",
+          "multica.skill.cancelled": "キャンセル済み",
           "multica.skill.name-collision": "このバッチ内で名前が重複しています",
           "multica.skill.not-found": "リモート側で既に削除されています"
         },
         "reload": "再読み込み",
         "reportSummary": "作成 {{created}} · 上書き {{overwritten}} · スキップ {{skipped}} · 失敗 {{failed}}",
         "reportTitle": "同期結果",
+        "searchPlaceholder": "名前または説明を検索…",
         "selectAll": "すべて選択",
         "selectedCount": "{{selected}} / {{total}} 件を選択中",
+        "syncingProgress": "同期中 {{done}} / {{total}}",
         "title": "リモートから SKILL を同期",
+        "updatedAtLabel": "更新: {{time}}",
         "workspace": "ワークスペース"
       },
       "forgeLimit": "素材は {{count}} 件まで選択できます。",
@@ -3246,26 +3263,16 @@
       "settings": "設定",
       "remoteTaskManagement": "要件",
       "remoteTasks": {
-        "addWorkspace": "ワークスペースの追加",
-        "cancelTask": "タスクをキャンセルする",
         "connectionSettings": "接続アドレスの設定",
-        "dialog": {
-          "add": "追加",
-          "allWorkspacesBound": "すべてのリモート ワークスペースはすでにバインドされています。",
-          "needWorkspace": "リモート ワークスペースを選択してください",
-          "noServerWorkspaces": "サーバーには、まだ紐付けできるワークスペースがありません。先に multica Web で作成してください。",
-          "provider": "Provider",
-          "remoteWorkspace": "リモートワークスペース",
-          "title": "ワークスペースの追加"
-        },
         "executeTask": "実行",
-        "noWorkspacesBound": "バインドされたワークスペースはありません",
+        "noWorkspacesBound": "ここには{{source}}に参加したワークスペースが自動的に表示されます。まだ参加していない場合は、先にプラットフォームで参加してください。",
         "sectionTitle": "要件",
         "status": {
           "completed": "完了",
           "failed": "失敗した",
           "queued": "待機中",
-          "running": "進行中"
+          "running": "進行中",
+          "dispatched": "取得済み"
         },
         "connectButton": "{{source}}に接続",
         "emptyDescription": "接続して {{source}} 要件を表示し、要求します。",
@@ -3273,11 +3280,11 @@
         "removeTask": "リストから削除",
         "removeTaskHint": "この側のリストから削除されるだけです。更新すると復元されます",
         "removeTaskTerminalHint": "ローカルの完了記録を削除します。更新しても再表示されません",
-        "rerunTask": "再実行",
-        "rerunBadge": "再実行"
+        "rerunTask": "再実行"
       },
       "keepResident": "セッションを常駐",
       "releaseResident": "常駐を解除",
+      "markUnread": "未読にする",
       "keepResidentHint": "Agent に定時タスクなど長時間実行する作業がある場合は常駐を有効にし、アイドル時にセッションが回収されないようにしてください",
       "releaseResidentHint": "常駐中のため、アイドル時に回収されません。クリックして常駐を解除します",
       "resident": "常駐セッション",
@@ -3286,7 +3293,9 @@
     "composer": {
       "remoteNeedLocalWorkspace": "要件を実行する前に、ローカルワークスペースを追加してください",
       "removeRemoteBinding": "タスクのバインド解除",
-      "remoteAttachmentHint": "リモートタスクの添付ファイル。送信時に自動でダウンロードして添付されます",
+      "startUnconfirmed": "リモートタスクが開始されたか確認できません。再送せず、「{{page}}」でタスクの状態を確認してください。",
+      "excludeRemoteAttachment": "今回は「{{name}}」を添付しない",
+      "restoreRemoteAttachment": "取り消して「{{name}}」を添付する",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "生成 · {{title}}",
       "removeForgeBinding": "生成のバインドを解除",
@@ -3513,7 +3522,8 @@
       },
       "openPlatform": "{{source}} プラットフォームを開く",
       "column": {
-        "empty": "タスクがありません"
+        "empty": "需求はありません",
+        "loadMore": "さらに読み込む（残り {{count}}）"
       },
       "source": {
         "label": "タスクソース",
@@ -3521,9 +3531,7 @@
       },
       "title": "要件",
       "workspace": {
-        "label": "ワークスペース",
-        "remove": "ワークスペースを削除する",
-        "removeConfirm": "このワークスペースを削除しますか?その要件は表示されなくなります。"
+        "label": "ワークスペース"
       },
       "issueKind": {
         "bug": "バグ",
@@ -3546,9 +3554,38 @@
         "hint": "このタスクは DPMS 要求の作成と関連付けの報告が必要です。報告が完了するとこのラベルは自動的に消えます"
       },
       "issueStatus": {
+        "backlog": "バックログ",
         "todo": "未着手",
-        "backlog": "バックログ"
-      }
+        "in_progress": "進行中",
+        "blocked": "ブロック中",
+        "done": "完了",
+        "cancelled": "取り消し",
+        "in_review": "レビュー中"
+      },
+      "directTasks": "直接タスク",
+      "staleBoard": "現在同期できません。最後に同期したボードを表示しています。",
+      "syncUnavailable": "状態の同期は現在利用できません",
+      "authInvalidated": {
+        "title": "サインインの有効期限が切れました",
+        "description": "接続資格情報の有効期限が切れたか失効しました。同期を再開するには{{source}}に再接続してください。",
+        "reconnect": "再接続"
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "メンバー",
+        "squad": "チーム",
+        "unassigned": "担当なし",
+        "other": "その他の担当者"
+      },
+      "executionUnavailable": "この端末で実行できるタスクを確認できません。更新してもう一度お試しください。",
+      "historyLoading": "この端末の実行履歴を読み込み中…",
+      "historyUnavailable": "この端末の実行履歴を読み込めません。更新してもう一度お試しください。",
+      "workspaceInaccessible": "このワークスペースのボードにアクセスできません。アクセス権を確認するか、別のワークスペースを選択してください。",
+      "preparingTask": "リモートタスクを準備しています…",
+      "receiptPending": "タスクの確定を待っています。このまま待つか、ボードに戻ってください。",
+      "prepareTimeout": "タスクの準備ができていません。更新して同じタスクを再確認できます。",
+      "prepareExpired": "このタスクは実行できません。ボードに戻って選び直してください。",
+      "rerunUnconfirmed": "キューに追加されたか確認できません。再試行する前にボードを更新してください。"
     },
     "upstreamPull": {
       "title": "上流の成果物説明を未取得",

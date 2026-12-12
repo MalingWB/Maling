@@ -1064,6 +1064,7 @@
     },
     "conversation": {
       "task-not-found": "找不到該工作階段。",
+      "unread-unavailable": "這個工作階段沒有可以標為未讀的 AI 回覆。",
       "session-superseded": "此工作階段已由 {{nodeId}} / {{attemptId}} 接續，請前往該 attempt 繼續。",
       "task-running": "該工作階段仍在執行，請先停止後再刪除。",
       "task-delete-failed": "刪除工作階段失敗：{{message}}",
@@ -1192,6 +1193,7 @@
       "stale-package": "已下載的更新套件不高於目前版本。"
     },
     "multica": {
+      "skill-pull-busy": "另一項 SKILL 同步正在進行，結束後可重試。",
       "attachment-stage-failed": "下載任務附件失敗：{{message}}",
       "auth-failed": "Multica 鑑權失敗：{{message}}",
       "claim-conflict": "該任務已被其他 Daemon 領取。",
@@ -1202,13 +1204,17 @@
       "runtime-offline": "執行時未就緒，請稍後重試。",
       "session-resume-failed": "工作階段還原失敗，將以全新任務重跑。",
       "task-not-found": "找不到該 Multica 任務。",
+      "token-invalid": "Multica 登入已失效，請重新連線。",
       "upstream-pull-invalid-decision": "決策無效，請檢查後再試。",
       "upstream-pull-not-pending": "該拉取已結束，無需再選擇。",
       "workspace-already-bound": "該工作區已綁定。",
       "workspace-not-found": "找不到該工作區綁定。"
     },
     "remote": {
-      "source-not-configured": "尚未設定任務來源，請先完成連接。"
+      "source-not-configured": "尚未設定任務來源，請先完成連接。",
+      "history-busy": "任務歷史記錄忙碌中，請稍後再移除。",
+      "rerun-accepted-unlinked": "伺服器已受理要求，但無法確認要準備哪個任務。請返回看板查看狀態。",
+      "rerun-rejected": "伺服器已拒絕這次重新排入佇列的要求。"
     },
     "dynamic": {
       "completion": {
@@ -1573,6 +1579,7 @@
       "storageProject": "專案級。儲存到 {{path}}",
       "remoteSync": {
         "action": "同步遠端 SKILL",
+        "cancelSync": "取消同步",
         "confirm": "同步",
         "confirmWithOverwrite": "同步（覆蓋 {{count}}）",
         "connect": "連接{{source}}",
@@ -1585,18 +1592,28 @@
         "outcomeFailed": "失敗",
         "outcomeOverwritten": "覆蓋",
         "outcomeSkipped": "跳過",
+        "preview": {
+          "emptyContent": "該 SKILL 暫無正文內容",
+          "emptyHint": "點擊左側卡片預覽 SKILL 內容",
+          "failed": "預覽載入失敗",
+          "retry": "重試"
+        },
         "reason": {
           "multica.not-connected": "未連接遠端來源",
           "multica.remote-error": "伺服器錯誤",
+          "multica.skill.cancelled": "已取消",
           "multica.skill.name-collision": "本批次內名稱衝突",
           "multica.skill.not-found": "遠端已被刪除"
         },
         "reload": "重新載入",
         "reportSummary": "新建 {{created}} · 覆蓋 {{overwritten}} · 跳過 {{skipped}} · 失敗 {{failed}}",
         "reportTitle": "同步結果",
+        "searchPlaceholder": "搜尋名稱或描述…",
         "selectAll": "全選",
         "selectedCount": "已選 {{selected}} / {{total}}",
+        "syncingProgress": "同步中 {{done}} / {{total}}",
         "title": "從遠端同步 SKILL",
+        "updatedAtLabel": "更新於 {{time}}",
         "workspace": "工作區"
       },
       "forgeLimit": "最多可選擇 {{count}} 項素材。",
@@ -3246,26 +3263,16 @@
       "settings": "設定",
       "remoteTaskManagement": "需求管理",
       "remoteTasks": {
-        "addWorkspace": "新增工作區",
-        "cancelTask": "取消任務",
         "connectionSettings": "連線網址設定",
-        "dialog": {
-          "add": "新增",
-          "allWorkspacesBound": "所有遠端工作區均已綁定。",
-          "needWorkspace": "請選擇遠端工作區",
-          "noServerWorkspaces": "服務端沒有可綁定的工作區，請先在 multica Web 建立工作區。",
-          "provider": "Provider",
-          "remoteWorkspace": "遠端工作區",
-          "title": "新增工作區"
-        },
         "executeTask": "執行",
-        "noWorkspacesBound": "尚未綁定工作區",
+        "noWorkspacesBound": "這裡會自動展示你在{{source}}加入的工作區；尚未加入任何工作區，可先到平台加入。",
         "sectionTitle": "需求",
         "status": {
           "completed": "已完成",
           "failed": "失敗",
           "queued": "待辦",
-          "running": "進行中"
+          "running": "進行中",
+          "dispatched": "已領取"
         },
         "connectButton": "連接{{source}}",
         "emptyDescription": "連接後可在此查看並領取{{source}}需求。",
@@ -3273,11 +3280,11 @@
         "removeTask": "移出清單",
         "removeTaskHint": "僅從本側清單移除，重新整理後會恢復",
         "removeTaskTerminalHint": "移出並刪除本機完成記錄，重新整理後不再顯示",
-        "rerunTask": "重新執行",
-        "rerunBadge": "重新執行"
+        "rerunTask": "重新執行"
       },
       "keepResident": "常駐工作階段",
       "releaseResident": "解除常駐",
+      "markUnread": "標為未讀",
       "keepResidentHint": "Agent 有定時任務等需要長時間執行的工作時，請開啟常駐，避免工作階段閒置後被回收",
       "releaseResidentHint": "已常駐，閒置時不會被回收。點選解除常駐",
       "resident": "常駐工作階段",
@@ -3286,7 +3293,9 @@
     "composer": {
       "remoteNeedLocalWorkspace": "請先新增本機工作區，再執行需求",
       "removeRemoteBinding": "解除任務綁定",
-      "remoteAttachmentHint": "遠端任務附件，發送時自動下載並附加",
+      "startUnconfirmed": "無法確認遠端任務是否已啟動。請勿重複傳送，可在「{{page}}」中查看任務狀態。",
+      "excludeRemoteAttachment": "這次不附加「{{name}}」",
+      "restoreRemoteAttachment": "復原並重新附加「{{name}}」",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "產生 · {{title}}",
       "removeForgeBinding": "解除產生綁定",
@@ -3513,7 +3522,8 @@
       },
       "openPlatform": "開啟 {{source}} 平台",
       "column": {
-        "empty": "沒有任務"
+        "empty": "暫無需求",
+        "loadMore": "載入更多（剩 {{count}}）"
       },
       "source": {
         "label": "任務來源",
@@ -3521,9 +3531,7 @@
       },
       "title": "需求管理",
       "workspace": {
-        "label": "工作區",
-        "remove": "移除工作區",
-        "removeConfirm": "確定移除該工作區？該空間的需求將不再展示。"
+        "label": "工作區"
       },
       "issueKind": {
         "bug": "缺陷",
@@ -3546,9 +3554,38 @@
         "hint": "該任務需建立 DPMS 系統需求並回傳關聯，回傳完成後此標籤自動消失"
       },
       "issueStatus": {
+        "backlog": "待辦池",
         "todo": "待辦",
-        "backlog": "待辦池"
-      }
+        "in_progress": "進行中",
+        "blocked": "已阻塞",
+        "done": "已完成",
+        "cancelled": "已取消",
+        "in_review": "審查中"
+      },
+      "directTasks": "直接任務",
+      "staleBoard": "暫時無法同步，目前顯示上次同步的看板。",
+      "syncUnavailable": "狀態同步暫無法使用",
+      "authInvalidated": {
+        "title": "登入已失效",
+        "description": "連線憑證已過期或已失效，請重新連線{{source}}以恢復同步。",
+        "reconnect": "重新連線"
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "成員",
+        "squad": "小組",
+        "unassigned": "未指派",
+        "other": "其他指派"
+      },
+      "executionUnavailable": "暫時無法確認可在本機執行的任務，請重新整理後再試。",
+      "historyLoading": "正在讀取本機執行記錄…",
+      "historyUnavailable": "暫時無法讀取本機執行記錄，請重新整理後再試。",
+      "workspaceInaccessible": "無法存取此工作區的看板。請確認存取權限，或選擇其他工作區。",
+      "preparingTask": "正在準備遠端任務…",
+      "receiptPending": "仍在等候伺服器確認任務。您可以在此等候，也可以返回看板。",
+      "prepareTimeout": "任務尚未就緒。可重新整理以再次確認此任務。",
+      "prepareExpired": "此任務已無法執行，請返回看板重新選擇。",
+      "rerunUnconfirmed": "無法確認是否已排入佇列。請重新整理看板，再決定是否重試。"
     },
     "upstreamPull": {
       "title": "上游交付說明待拉取",

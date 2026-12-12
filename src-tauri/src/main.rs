@@ -105,7 +105,7 @@ use commands_conversation::{
     get_conversation_task_page, get_conversation_task_summary, get_conversation_workspaces,
     get_generation_history_page, get_scheduled_runtime_settings, get_scheduled_task,
     get_scheduled_task_diagnostics, list_scheduled_execution_history, list_scheduled_tasks,
-    materialize_conversation_attachments, pin_conversation,
+    mark_conversation_task_unread, materialize_conversation_attachments, pin_conversation,
     preflight_conversation_execution_plan_save, recover_conversation_execution_plan_operation,
     remove_conversation_workspace, reorder_pinned_conversations, rerun_conversation_task,
     run_scheduled_task_now, save_conversation_execution_plan, save_conversation_preference,
@@ -119,11 +119,11 @@ use gold_band::observability::{init_tracing, touch_log_file_best_effort};
 use gold_band::storage::sqlite::init_search_index;
 use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
-    add_multica_workspace, cancel_remote_task, decide_upstream_pull, get_remote_task_requirement,
-    get_remote_tasks, list_remote_skills, list_server_multica_workspaces,
-    list_upstream_pull_pendings, pull_remote_skills, reconcile_remote_task_statuses,
-    recover_remote_work_dir_sessions, remove_multica_workspace, remove_remote_completed_task,
-    rerun_remote_task, set_active_multica_workspace, start_remote_conversation_run,
+    cancel_remote_skill_pull, decide_upstream_pull, get_remote_execution_history,
+    get_remote_execution_summary, get_remote_issue_board, get_remote_skill_detail,
+    get_remote_task_requirement, list_remote_skills, list_upstream_pull_pendings,
+    pull_remote_skills, recover_remote_work_dir_sessions, remove_remote_completed_task,
+    rerun_remote_issue, set_active_multica_workspace, start_remote_conversation_run,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
 use image_actions::{copy_image_to_clipboard, save_image_as};
@@ -368,7 +368,9 @@ fn run() -> anyhow::Result<()> {
         .manage(browser_history::BrowserHistoryHost::default())
         .manage(browser_bookmarks::BrowserBookmarkHost::default())
         .manage(multica::shared_state())
+        .manage(multica::loop_::WorkspaceSync::default())
         .manage(multica::MulticaConnectCancel::default())
+        .manage(multica::MulticaSkillPullCancel::default())
         .manage(wallpaper_runtime)
         .manage(detached_window::terminal::DetachedWindowRegistry::default());
     #[cfg(all(debug_assertions, target_os = "windows"))]
@@ -587,6 +589,7 @@ fn run() -> anyhow::Result<()> {
             copy_image_to_clipboard,
             save_image_as,
             acknowledge_conversation_terminal_result,
+            mark_conversation_task_unread,
             get_system_fonts,
             check_local_claude,
             get_agent_registry,
@@ -762,24 +765,24 @@ fn run() -> anyhow::Result<()> {
             send_scheduled_native_notification,
             save_metrics_settings,
             get_multica_settings,
+            commands::request_multica_workspace_sync,
             connect_multica,
             disconnect_multica,
             cancel_multica_connect,
             save_multica_connection_address,
-            get_remote_tasks,
+            get_remote_issue_board,
             get_remote_task_requirement,
             start_remote_conversation_run,
-            cancel_remote_task,
             decide_upstream_pull,
             list_upstream_pull_pendings,
             remove_remote_completed_task,
-            reconcile_remote_task_statuses,
-            rerun_remote_task,
-            list_server_multica_workspaces,
+            get_remote_execution_summary,
+            get_remote_execution_history,
+            rerun_remote_issue,
             list_remote_skills,
+            get_remote_skill_detail,
             pull_remote_skills,
-            add_multica_workspace,
-            remove_multica_workspace,
+            cancel_remote_skill_pull,
             set_active_multica_workspace,
             record_activity,
             report_frontend_error,

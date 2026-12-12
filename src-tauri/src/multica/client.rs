@@ -32,6 +32,18 @@ struct TokenResponse {
     token: String,
 }
 
+/// PAT 续期响应（`POST /api/tokens/current/renew` resp，server 契约 2026-11-30 确认）。
+///
+/// `expires_at` 为**权威**到期时间（客户端不自行推算）：剩余 >7d 时 no-op 回当前值、
+/// `renewed=false`；≤7d 时顺延 now+90d、`renewed=true`。NULL 过期 token → 字段缺失/空。
+#[derive(Debug, Deserialize)]
+pub struct RenewPatResponse {
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub renewed: bool,
+}
+
 /// `/api/me` 响应（verify_pat）。字段均可缺失（旧 server）。
 #[derive(Debug, Default, Deserialize)]
 pub struct UserInfo {
@@ -40,9 +52,7 @@ pub struct UserInfo {
 }
 
 /// multica workspace 成员（id+name，对齐 server 侧 `WorkspaceInfo`）。
-///
-/// `Serialize` 供 `list_server_multica_workspaces` 命令直接回传前端（下拉单选用，开发设计 M3.5）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceInfo {
     pub id: String,
     pub name: String,
@@ -81,15 +91,6 @@ const LIVENESS_TIMEOUT_SECS: u64 = 10;
 /// 附件与任务启动）。
 const ATTACHMENT_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
 
-/// issue 完成态（接入方案 D2：码灵完成远程任务后用 PAT 把关联 issue 流转到 done）。
-pub const MULTICA_ISSUE_DONE_STATUS: &str = "done";
-
-/// issue 进行中态（改动五：start_task 成功后用 PAT 把关联 issue 流转到 in_progress，与 done 对称）。
-///
-/// server 设计把 issue 状态交给 agent 管（start 只 flip task→running + 广播 EventTaskRunning，
-/// 看板列由 issue.status 派生故卡片不会自动移到「进行中」列）；码灵作为中介补齐这条流转。
-pub const MULTICA_ISSUE_IN_PROGRESS_STATUS: &str = "in_progress";
-
 // ===== M2 daemon 注册/心跳 wire 类型（开发设计 2.2.7）=====
 // 字段权威源：multica `server/internal/daemon/types.go` 的 json tag。
 
@@ -107,11 +108,13 @@ pub struct RegisterRequest {
     pub runtimes: Vec<RuntimeSpec>,
 }
 
-/// 单个执行 runtime。`type` = provider（如 `claude-acp`），固定；其余为展示/版本字段。
+/// 单个执行 runtime。`type` = provider 路由键（如 `claude-acp`，**服务端 runtime 行唯一键
+/// `(workspace_id, daemon_id, provider)` 的一部分，一经绑定不可变**——换值 = 服务端新建
+/// runtime 行，旧行上的 queued 任务/agent 绑定滞留旧行）；其余为展示/版本字段。
 #[derive(Debug, Serialize)]
 pub struct RuntimeSpec {
     pub name: String,
-    /// provider 固定值（claude-acp / codex-acp），序列化为 `"type"` 键。
+    /// provider 值（claude-acp / codex-acp），序列化为 `"type"` 键。
     #[serde(rename = "type")]
     pub runtime_type: String,
     pub version: String,
@@ -269,10 +272,7 @@ pub struct RemoteTask {
     /// 并入 `attachment_paths` 走任务输入附件既有管线；pending / 详情路径仅解析不消费。
     #[serde(default)]
     pub issue_attachments: Vec<IssueAttachment>,
-    /// 任务归因（rerun 血缘，multica 任务重试改造）：`attribution.rerun_of_task_id` 指回被
-    /// 重新执行的源任务。仅 rerun 产生的新任务携带（`POST /api/daemon/tasks/{tid}/rerun` 的
-    /// 202 响应与该新任务进 pending 列表后的列表项）；普通任务 / 旧 server 无此键 → None。
-    /// 码灵消费点：看板 queued 卡片的「重新执行」徽标（multica「归组到源任务行」语义的看板投影）。
+    /// Optional lineage from the task payload; not a source of workspace board membership.
     #[serde(default)]
     pub attribution: Option<TaskAttribution>,
 }
@@ -372,38 +372,71 @@ pub struct TaskStatusResponse {
     pub status: String,
 }
 
-// ===== 终态对账 + 任务重新执行（multica 任务重试改造）=====
-
-/// batch-status 请求 body（`POST /api/daemon/tasks/batch-status`）。
-///
-/// 上限 500 id/批（超出 server 400，调用方按批分片）；重复 id server 自动去重——调用方无需预处理。
-#[derive(Debug, Serialize)]
-pub struct BatchTaskStatusRequest {
-    pub task_ids: Vec<String>,
+/// Only the four daemon facts that authorize a specific issue-bound draft. Derived
+/// struct decoding rejects repeated fields, including contradictory status categories.
+#[derive(Deserialize)]
+struct DraftTaskFacts {
+    task_id: String,
+    task_status: String,
+    issue_id: String,
+    issue_status_category: String,
 }
 
-/// batch-status 响应行（响应为数组，可为空——全部 id 都不认识时）。
-///
-/// 只含 token 工作空间持有的任务；缺失 id = 不存在/非本工作空间/非 issue 任务（三者不可区分，
-/// 调用方按「无对账数据」处理，不据此清除本地值）。`issue_status_category`
-/// （`todo`|`backlog`|`in_progress`|`done`|`canceled`）是客户端展示/动作判据；
-/// `issue_status_name` 仅自定义状态时携带。字段全 `#[serde(default)]`：缺字段不阻断解析。
-#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
-pub struct TaskIssueStatus {
-    #[serde(default)]
-    pub task_id: String,
-    /// server 侧任务状态（参考值；本地终态行的 status 是本地执行事实，对账不覆写它）。
-    #[serde(default)]
-    pub task_status: String,
-    #[serde(default)]
-    pub issue_id: Option<String>,
-    /// server 原始 issue 状态值（码灵不消费——category 才是判据，透传保真供诊断）。
-    #[serde(default)]
-    pub issue_status: Option<String>,
-    #[serde(default)]
-    pub issue_status_category: Option<String>,
-    #[serde(default)]
-    pub issue_status_name: Option<String>,
+#[derive(Deserialize)]
+struct RerunTaskIdentity {
+    id: String,
+    issue_id: String,
+}
+
+// Serde structs also accept positional arrays. Require an object without first collecting
+// into a JSON map (which would silently overwrite duplicate keys).
+struct WireObject<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = WireObject<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a task object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                fields: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(fields)).map(WireObject)
+            }
+        }
+        d.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+const ISSUE_BOARD_PAGE_LIMIT: usize = 200;
+
+/// Lightweight workspace board row. Issue identity and display facts are independent of tasks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoardIssue {
+    pub issue_id: String,
+    pub issue_key: Option<String>,
+    pub title: String,
+    pub status_category: String,
+    pub status: String,
+    pub status_name: Option<String>,
+    pub position: f64,
+    pub assignee_type: Option<String>,
+    pub assignee_name: Option<String>,
+    pub issue_kind: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct IssueBoardPage {
+    issues: Vec<BoardIssue>,
+    // Required, but may change between requests; never allocate or stop based on total.
+    #[serde(rename = "total")]
+    _total: u64,
+    // Only an explicit null ends the round. Missing is a malformed response.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    next_cursor: Option<String>,
 }
 
 // ===== M4 终态上报/会话固定/重跑 wire 类型（开发设计 2.2.7 / 接入方案 C6-C8/D1）=====
@@ -443,19 +476,6 @@ pub struct PinTaskSessionRequest {
     pub work_dir: Option<String>,
 }
 
-/// issue 状态更新请求（接入方案 D2：`PUT /api/issues/{id}` body `{status}`）。
-///
-/// 码灵完成远程任务后用自身 PAT 把关联 issue 流转到 [`MULTICA_ISSUE_DONE_STATUS`]（码灵作为中介，
-/// 非 agent 直调 multica API）。issue 维度接口，path 不含 workspace，靠 `X-Workspace-ID` 头路由。
-///
-/// multica C6 改造（2026-10）后纯状态流转：`completion_output` 改随 [`complete_task`] 携带
-/// （单一写入来源），本 PUT 不再携带输出键；迟到补写走 [`UpdateIssueCompletionOutputRequest`]
-/// 的单键形态。
-#[derive(Debug, Serialize)]
-struct UpdateIssueStatusRequest {
-    status: String,
-}
-
 /// issue 详情的最小消费投影（`GET /api/issues/{id}`，M5-cf 拉取链路）。
 ///
 /// 只解码码灵实际消费的字段：拉取侧解析自身 issue 的 `parent_issue_id`（父寻址）与轮询父
@@ -473,8 +493,9 @@ pub struct IssueDetail {
 
 /// issue 迟到输出补发请求（issue 完成输出传递特性，多 run 场景）。
 ///
-/// 与 [`UpdateIssueStatusRequest`] 同一 `PUT /api/issues/{id}` 端点，但**只写
-/// `completion_output`、不带 `status` 键**——服务端字段级 merge「未触摸字段保留现值」，
+/// `PUT /api/issues/{id}` 端点的单键形态：**只写 `completion_output`、不带 `status` 键**
+/// （码灵对 issue 状态零写入，状态流转唯一归 Multica 服务端聚合）——服务端字段级
+/// merge「未触摸字段保留现值」，
 /// 用于任务终态后的追问 run 补交交付说明的场景：issue 状态（可能已被服务端 reopen 或
 /// 人工流转）不被码灵的迟到写入强行拉回 done。结构体上不存在 status 字段即契约本身。
 #[derive(Debug, Serialize)]
@@ -680,9 +701,7 @@ pub enum SkillFilesResponse {
 
 /// `GET /api/daemon/runtimes/{rid}/assets/request/{requestId}` —— 工单详情（权威 action 来源）。
 ///
-/// 只建模消费字段（id/slug/version 等信息性字段不承载；serde 未知字段容忍即忽略）。
-/// `payload` 形态随工单变化（export 是 `{asset_key}`、push-install 是资产正文），故承载为
-/// `Value` 由处理侧按工单解析（`runtime_assets::classify_runtime_assets_request`）。
+/// 分类后才解码 payload：避免把尚未校验数量的 Skill 附件展开成 JSON 对象树。
 #[derive(Debug, Deserialize)]
 pub struct RuntimeAssetsRequest {
     /// `list` | `install` | `uninstall`（详情权威值；ack 里的 action 只是建议）。wire 上
@@ -696,8 +715,14 @@ pub struct RuntimeAssetsRequest {
     /// 空 = export（本机提取），非空（market item uuid）= push-install（推送安装）。
     #[serde(default)]
     pub item_id: String,
+    /// Market Skill 的本地目录 key（不从 payload.name 推断）。
     #[serde(default)]
-    pub payload: Option<serde_json::Value>,
+    pub slug: Option<String>,
+    /// Present on lifecycle-aware servers. A terminal/stale detail cannot authorize a Skill write.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub payload: Option<Box<serde_json::value::RawValue>>,
 }
 
 /// export 工单详情 payload（`{"asset_key":"pf-my-role"}`；两类资产同形，key 空间各归各）。
@@ -726,7 +751,8 @@ pub struct RuntimeAssetSummary {
     pub name: String,
     pub description: String,
     pub is_builtin: bool,
-    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// export 工单回传的交付物 payload：角色交换文档或工作流模板 envelope（两类资产同端点，
@@ -736,6 +762,7 @@ pub struct RuntimeAssetSummary {
 pub enum RuntimeAssetPayload {
     Role(gold_band::app::MulticaRoleExchange),
     Workflow(gold_band::app::MulticaWorkflowExchange),
+    Skill(super::runtime_assets::runtime_skill::WireSkillBundle),
 }
 
 /// export / push-install / uninstall 工单上报 body（`POST .../assets/install/{requestId}/result`
@@ -760,6 +787,13 @@ pub struct RuntimeAssetsInstallReport {
 pub enum RuntimeAssetsReportResult {
     Install(RuntimeAssetsInstallResult),
     Uninstall(RuntimeAssetsUninstallResult),
+    SkillInstall {
+        installed_key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        installed_display_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outcome: Option<&'static str>,
+    },
 }
 
 /// push-install completed 的结果。
@@ -785,6 +819,17 @@ pub struct RuntimeAssetsUninstallResult {
     pub removed_key: String,
 }
 
+const DAEMON_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn daemon_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-client-capabilities",
+        reqwest::header::HeaderValue::from_static("runtime-assets-skill-v1"),
+    );
+    headers
+}
+
 /// 进程级共享的 `reqwest::Client`（连接池/TLS 上下文复用）。
 ///
 /// `reqwest::Client` 内部为 `Arc`：构造昂贵（建连接池 + TLS 上下文）、clone 廉价。官方明确「应创建一次并复用」，
@@ -799,10 +844,31 @@ pub struct RuntimeAssetsUninstallResult {
 fn shared_http() -> &'static Client {
     static HTTP: OnceLock<Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        Client::builder()
-            .timeout(Duration::from_secs(30))
+        let builder = Client::builder().default_headers(daemon_headers());
+        // Loopback HTTP tests must not inherit the Windows desktop proxy.
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder
+            .timeout(DAEMON_REQUEST_TIMEOUT)
             .build()
             .expect("reqwest client build with default settings must not fail")
+    })
+}
+
+/// Exact-endpoint transport for issue reads and non-replayable rerun/claim POSTs.
+/// Neither redirects nor protocol NACK retries may issue a second request.
+fn single_request_http() -> &'static Client {
+    static HTTP: OnceLock<Client> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        let builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(LIVENESS_TIMEOUT_SECS));
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        builder
+            .build()
+            .expect("single-request HTTP client build failed")
     })
 }
 
@@ -1023,6 +1089,21 @@ impl MulticaClient {
         Ok(token_resp.token)
     }
 
+    /// `POST /api/tokens/current/renew` —— PAT 续期（M5-dg，幂等安全可盲调）。
+    ///
+    /// server 契约：剩余 >7d → 200 no-op（`renewed=false`）；≤7d → 200 顺延 now+90d；已过期/
+    /// 吊销 → 401（[`MulticaError::TokenInvalid`]）；非 `mul_` token → 400。到期时间以响应
+    /// `expires_at` 为准。client 内不重试：401/4xx 是确定结论，网络失败由调用方（心跳循环）
+    /// 按短周期重试（`PAT_RENEW_RETRY_SECS`，不吃满 3d 轮询间隔）。
+    pub async fn renew_pat(&self) -> Result<RenewPatResponse, MulticaError> {
+        let resp = self
+            .send(Method::POST, "/api/tokens/current/renew", None, None)
+            .await?;
+        resp.json::<RenewPatResponse>().await.map_err(|e| {
+            MulticaError::NetworkFailed(format!("decode /api/tokens/current/renew failed: {e}"))
+        })
+    }
+
     /// `GET /api/workspaces` —— workspace 成员列表（容错包装/裸数组）。
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>, MulticaError> {
         let resp = self
@@ -1159,13 +1240,41 @@ impl MulticaClient {
         &self,
         runtime_id: &str,
         request_id: &str,
-    ) -> Result<RuntimeAssetsRequest, MulticaError> {
+    ) -> Result<Result<RuntimeAssetsRequest, String>, MulticaError> {
+        // HTTP/transport failures retain the normal retry lifecycle. A malformed or oversized
+        // *delivered* order instead needs one failed result, never another download.
         self.with_network_retry("get_runtime_assets_request", || async {
             let path = format!("/api/daemon/runtimes/{runtime_id}/assets/request/{request_id}");
-            let resp = self.send(Method::GET, &path, None, None).await?;
-            resp.json::<RuntimeAssetsRequest>()
+            let mut resp = self.send(Method::GET, &path, None, None).await?;
+            // Allow JSON escaping (up to six bytes per content byte), plus envelope metadata.
+            const WIRE_LIMIT: usize =
+                6 * gold_band::skill::RUNTIME_SKILL_MAX_BUNDLE_BYTES + 1024 * 1024;
+            let oversized = || Err("runtime-assets detail exceeds wire limit".to_owned());
+            if resp.content_length().is_some_and(|n| n > WIRE_LIMIT as u64) {
+                return Ok(oversized());
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
                 .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
+                .map_err(|e| MulticaError::NetworkFailed(format!("read {path} failed: {e}")))?
+            {
+                if chunk.len() > WIRE_LIMIT - bytes.len() {
+                    return Ok(oversized());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(tokio::task::spawn_blocking(move || {
+                serde_json::from_slice(&bytes).map_err(|e| {
+                    format!(
+                        "invalid runtime-assets detail at {}:{}",
+                        e.line(),
+                        e.column()
+                    )
+                })
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("runtime-assets detail decode failed: {e}"))))
         })
         .await
     }
@@ -1279,16 +1388,48 @@ impl MulticaClient {
         self.with_network_retry("list_pending", || async {
             let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/pending");
             let resp = self.send(Method::GET, &path, None, None).await?;
-            let parsed = resp
-                .json::<TasksListResponse>()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+            let parsed = complete_board_source::<TasksListResponse>(&path, resp).await?;
             Ok(match parsed {
                 TasksListResponse::Wrapped { tasks } => tasks,
                 TasksListResponse::Bare(v) => v,
             })
         })
         .await
+    }
+
+    /// Reuse the daemon's batch-status contract for just the task named by this draft.
+    /// A confirmed category is needed even when the board is closed or its snapshot is stale.
+    pub async fn check_queued_issue_task(
+        &self,
+        task: &str,
+        issue: &str,
+    ) -> Result<(), MulticaError> {
+        const PATH: &str = "/api/daemon/tasks/batch-status";
+        let resp = single_request_http()
+            .post(self.url(PATH))
+            .headers(daemon_headers())
+            .bearer_auth(self.issue_pat()?)
+            .json(&serde_json::json!({ "task_ids": [task] }))
+            .send()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("POST {PATH} failed: {e}")))?;
+        map_status(PATH, resp.status())?;
+        let rows: Vec<WireObject<DraftTaskFacts>> = complete_board_source(PATH, resp).await?;
+        let [WireObject(row)] = rows.as_slice() else {
+            return Err(MulticaError::ClaimConflict);
+        };
+        if row.task_id == task
+            && row.task_status == "queued"
+            && row.issue_id.trim() == issue
+            && matches!(
+                row.issue_status_category.as_str(),
+                "backlog" | "todo" | "in_progress" | "in_review" | "blocked" | "cancelled"
+            )
+        {
+            Ok(())
+        } else {
+            Err(MulticaError::ClaimConflict)
+        }
     }
 
     /// `GET /api/daemon/runtimes/{rid}/tasks/{tid}` —— 只读取单个任务详情（接入方案 B3，claim-at-send）。
@@ -1320,19 +1461,31 @@ impl MulticaClient {
     ///
     /// body 恒 `{}`（服务端不读请求体）；续跑指针（`parent_task_id` / `prior_session_id`）由**响应**回填，
     /// 调用方从返回的 `RemoteTask` 消费。返回值含 `auth_token`（执行凭证）+ 续跑血缘。
-    /// 一般请求：网络错误重试 3 次，404/409 直接映射 TaskNotFound/ClaimConflict。
+    /// 单次发送：响应丢失不能证明 claim 未生效，也不得在重新绑定后重放旧请求。
     pub async fn claim_specific_task(
         &self,
         runtime_id: &str,
         task_id: &str,
     ) -> Result<RemoteTask, MulticaError> {
         let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim");
-        let body = ClaimRequest {};
-        self.with_network_retry("claim", || async {
-            let resp: ClaimResponse = self.post_json(&path, &body).await?;
-            Ok(resp.task)
-        })
-        .await
+        let mut request = single_request_http()
+            .post(self.url(&path))
+            .headers(daemon_headers())
+            .timeout(DAEMON_REQUEST_TIMEOUT)
+            .json(&ClaimRequest {});
+        if let Some(token) = self.token.as_deref().filter(|s| !s.is_empty()) {
+            request = request.bearer_auth(token);
+        }
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
+        map_status(&path, resp.status())?;
+        let claim: ClaimResponse = resp
+            .json()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+        Ok(claim.task)
     }
 
     /// `GET /api/attachments/{id}/download` —— issue 附件下载（M5-bu，任务作用域通道；文件本体路由，
@@ -1381,7 +1534,10 @@ impl MulticaClient {
                 MulticaError::NetworkFailed(format!("write attachment file failed: {e}"))
             })?;
         }
-        Ok(())
+        // staging 随即读取文件长度；等待 Tokio 的最后一笔后台写入完成再交付路径。
+        file.flush()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("flush attachment file failed: {e}")))
     }
 
     /// `POST /api/daemon/runtimes/{rid}/tasks/{tid}/release` —— claim 回滚（接入方案 B4，claim-at-send 失败恢复）。
@@ -1442,78 +1598,117 @@ impl MulticaClient {
         Ok(parsed.status)
     }
 
-    /// `POST /api/daemon/tasks/batch-status` —— 终态任务 issue 状态对账（multica 任务重试改造）。
-    ///
-    /// 空输入直接返回空（不发请求——server 对空批 400，那是调用方应避免的形态而非错误信号）。
-    /// **单次请求、liveness 短超时、client 内不重试**：对账由页面 30s 周期驱动，循环即重试
-    /// （与 heartbeat 同策略），防慢响应在对账 tick 内累积。旧 server 无此端点 → 404 →
-    /// `map_status` 映射 [`TaskNotFound`](MulticaError::TaskNotFound)，调用方静默降级
-    /// （无对账数据，前端不渲染 issue 状态与「重新执行」入口）——无版本协商的自然前向兼容。
-    pub async fn batch_task_statuses(
+    fn issue_route(
         &self,
-        task_ids: &[String],
-    ) -> Result<Vec<TaskIssueStatus>, MulticaError> {
-        if task_ids.is_empty() {
-            return Ok(Vec::new());
+        collection: &str,
+        id: &str,
+        action: &str,
+    ) -> Result<url::Url, MulticaError> {
+        if id.trim().is_empty() || matches!(id, "." | "..") {
+            return Err(MulticaError::InvalidAddress);
         }
-        const PATH: &str = "/api/daemon/tasks/batch-status";
-        let body = BatchTaskStatusRequest {
-            task_ids: task_ids.to_vec(),
-        };
-        let resp = self
-            .json_send(
-                Method::POST,
-                PATH,
-                None,
-                &body,
-                Some(Duration::from_secs(LIVENESS_TIMEOUT_SECS)),
-            )
-            .await?;
-        resp.json::<Vec<TaskIssueStatus>>()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("decode {PATH} failed: {e}")))
+        let mut url =
+            url::Url::parse(&self.url(collection)).map_err(|_| MulticaError::InvalidAddress)?;
+        url.path_segments_mut()
+            .map_err(|_| MulticaError::InvalidAddress)?
+            .extend([id, action]);
+        Ok(url)
     }
 
-    /// `POST /api/daemon/tasks/{tid}/rerun` —— 重新执行终态任务（multica 任务重试改造）。
-    ///
-    /// 无请求体；202 回**新任务**全量对象（与 pending/claim 的 AgentTaskResponse 同构）：新 id、
-    /// `status=queued`、同 issue_id、`attribution.rerun_of_task_id` 指回源任务。源任务与 issue
-    /// 状态不被修改；新任务自然进 server pending 池（调用方 re-fetch 列表即见，按 id 天然去重，
-    /// 服务端按 (issue, agent) pending 槽唯一保证幂等——重复点击至多复用同一新任务）。
-    ///
-    /// 错误体透传：400（任务未绑 issue 等业务错误）的 body 携带 server message，经宽容提取
-    /// （JSON `error`/`message` 字段，否则原文）入 `NetworkFailed(msg)` → 前端经错误码 params
-    /// `{{message}}` 原样展示。故**不走** `json_send`/`map_status`（其吞 body，裸 `HTTP 400`
-    /// 对用户无信息量；参照 `download_issue_attachment` 的自建请求先例）；404（任务不存在/
-    /// 非本工作空间）仍映射 [`TaskNotFound`](MulticaError::TaskNotFound)。用户主动触发的一次性
-    /// 动作，走一般网络重试（3 次）。
-    pub async fn rerun_task(&self, task_id: &str) -> Result<RemoteTask, MulticaError> {
-        self.with_network_retry("rerun", || async {
-            let path = format!("/api/daemon/tasks/{task_id}/rerun");
-            let mut req = self.http.request(Method::POST, self.url(&path));
-            if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
-                req = req.bearer_auth(t);
+    fn issue_pat(&self) -> Result<&str, MulticaError> {
+        self.token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or(MulticaError::NotConfigured)
+    }
+
+    /// Fetch one complete keyset enumeration. No partially read workspace escapes on error.
+    pub async fn issue_board(
+        &self,
+        workspace_id: &str,
+        check: impl Fn() -> Result<(), MulticaError>,
+    ) -> Result<Vec<BoardIssue>, MulticaError> {
+        let mut url = self.issue_route("/api/daemon/workspaces", workspace_id, "board")?;
+        url.query_pairs_mut()
+            .append_pair("scope", "mine")
+            .append_pair("limit", &ISSUE_BOARD_PAGE_LIMIT.to_string());
+        let pat = self.issue_pat()?;
+        let mut board = Vec::<BoardIssue>::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            check()?;
+            let mut request = single_request_http().get(url.clone()).bearer_auth(pat);
+            if let Some(id) = cursor.as_deref() {
+                request = request.query(&[("cursor", id)]);
             }
-            let resp = req
-                .timeout(Duration::from_secs(LIVENESS_TIMEOUT_SECS))
+            let resp = request
                 .send()
                 .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND {
-                return Err(MulticaError::TaskNotFound);
+                .map_err(|e| MulticaError::NetworkFailed(e.to_string()))?;
+            map_status(url.path(), resp.status())?;
+            let page: IssueBoardPage = complete_board_source(url.path(), resp).await?;
+            if page.issues.len() > ISSUE_BOARD_PAGE_LIMIT {
+                return Err(MulticaError::NetworkFailed(
+                    "board page exceeds limit".into(),
+                ));
             }
-            if !status.is_success() {
-                let message = extract_error_message(resp).await;
-                return Err(MulticaError::NetworkFailed(format!(
-                    "{path}: HTTP {status}: {message}"
-                )));
+            // The cursor is the last row's immutable ID. Strict order detects duplicates and
+            // non-advancing cursors across the entire round without another set of N IDs.
+            let mut previous = cursor.as_deref();
+            for row in &page.issues {
+                let id = row.issue_id.as_str();
+                if id.trim().is_empty() || previous.is_some_and(|prev| prev >= id) {
+                    return Err(MulticaError::NetworkFailed(
+                        "invalid board issue order or identity".into(),
+                    ));
+                }
+                previous = Some(id);
             }
-            resp.json::<RemoteTask>()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
-        })
-        .await
+            if page.next_cursor.is_some()
+                && (page.issues.is_empty() || page.next_cursor.as_deref() != previous)
+            {
+                return Err(MulticaError::NetworkFailed(
+                    "invalid board next_cursor".into(),
+                ));
+            }
+            board.extend(page.issues);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Ok(board);
+            }
+        }
+    }
+
+    /// Return only the identity from the daemon's accepted task. This does not prove it is claimable.
+    pub async fn rerun_issue(&self, issue_id: &str) -> Result<String, MulticaError> {
+        let url = self.issue_route("/api/daemon/issues", issue_id, "rerun")?;
+        let resp = single_request_http()
+            .post(url.clone())
+            .bearer_auth(self.issue_pat()?)
+            .send()
+            .await
+            .map_err(|_| MulticaError::RerunUnconfirmed)?;
+        match resp.status() {
+            StatusCode::ACCEPTED => {
+                let WireObject(task) = resp
+                    .json::<WireObject<RerunTaskIdentity>>()
+                    .await
+                    .map_err(|_| MulticaError::RerunAcceptedUnlinked)?;
+                if task.id.is_empty() || task.id.trim() != task.id || task.issue_id != issue_id {
+                    return Err(MulticaError::RerunAcceptedUnlinked);
+                }
+                Ok(task.id)
+            }
+            status if status.is_client_error() => {
+                Err(match http_status_error(url.path(), status) {
+                    MulticaError::NetworkFailed(_) => MulticaError::RerunRejected,
+                    specific => specific,
+                })
+            }
+            // Unexpected success, redirects and upstream failures cannot establish whether the
+            // enqueue happened. Reconcile with fresh reads; never retry the command implicitly.
+            _ => Err(MulticaError::RerunUnconfirmed),
+        }
     }
 
     // ===== M4 终态上报/会话固定/重跑（开发设计 2.5 / 接入方案 C6-C8/D1）=====
@@ -1591,7 +1786,7 @@ impl MulticaClient {
     /// [`with_terminal_retry`] 对业务拒绝盲退避 6 次、降级无从谈起。401/403/404/409 与
     /// 传输/5xx/解码沿用 `map_status` 的码表与重试语义。
     async fn complete_post_once(&self, path: &str, body: &CompleteRequest) -> CompletePostOutcome {
-        // 自建请求先例（rerun_task / download_issue_attachment）：json_send 会把非 2xx 吞进
+        // 自建请求先例（download_issue_attachment）：json_send 会把非 2xx 吞进
         // map_status 的裸错误码（body 丢弃），而 400 需要识别状态 + 透传 server message 供降级。
         let mut req = self.http.request(Method::POST, self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
@@ -1668,38 +1863,6 @@ impl MulticaClient {
         .await
     }
 
-    /// `PUT /api/issues/{id}` —— 更新 issue 状态（接入方案 D2：码灵完成远程任务后流转 issue 到 done）。
-    ///
-    /// **码灵作为中介**：完成远程任务（[`complete_task`]）成功后，若该 task 关联了 issue，用码灵自身
-    /// PAT（**非** agent 的 task-scoped `auth_token`）把 issue 状态推进到 [`MULTICA_ISSUE_DONE_STATUS`]。
-    /// issue 维度接口，path 不含 workspace，靠 `X-Workspace-ID` 头路由（开发设计 4.1）。走一般网络重试
-    /// （3 次）；该步骤**失败仅记日志、不阻断任务终态**——complete 已送达、任务已 done，issue 状态推进
-    /// 失败由调用方兜底（issue 保持原状，不影响 multica 任务生命周期）。
-    ///
-    /// multica C6 改造后**纯状态流转**（body 恰为 `{status}`）：交付说明改随 [`complete_task`] 的
-    /// `completion_output` 携带，本接口不再写输出键。
-    ///
-    /// [`complete_task`]: MulticaClient::complete_task
-    pub async fn update_issue_status(
-        &self,
-        workspace_id: &str,
-        issue_id: &str,
-        status: &str,
-    ) -> Result<(), MulticaError> {
-        let path = format!("/api/issues/{issue_id}");
-        let body = UpdateIssueStatusRequest {
-            status: status.to_string(),
-        };
-        self.with_network_retry("update_issue_status", || async {
-            // body 丢弃：issue 状态更新只关心 HTTP 状态（map_status 已校验），无需解码响应。
-            let _resp = self
-                .json_send(Method::PUT, &path, Some(workspace_id), &body, None)
-                .await?;
-            Ok(())
-        })
-        .await
-    }
-
     /// `PUT /api/issues/{id}` —— 只补写 `completion_output`（**不带 status 键**，多 run 场景）。
     ///
     /// 任务终态后的追问 run 补交了交付说明时（首 run fail-open 标 done 时未提取到块），
@@ -1720,7 +1883,7 @@ impl MulticaClient {
             completion_output: completion_output.to_string(),
         };
         self.with_network_retry("update_issue_completion_output", || async {
-            // body 丢弃：同 update_issue_status，只关心 HTTP 状态（map_status 已校验）。
+            // body 丢弃：只关心 HTTP 状态（map_status 已校验），无需解码响应。
             let _resp = self
                 .json_send(Method::PUT, &path, Some(workspace_id), &body, None)
                 .await?;
@@ -1741,25 +1904,38 @@ impl MulticaClient {
     ///
     /// 状态语义：200 = 落库（同 id 重放幂等，带字段时刷新）；**409 = 已链接不同 story**——本端点
     /// 专属语义，映射为 [`MulticaError::IssueLinkConflict`]（不重试：服务端不落任何字段，调用方记
-    /// 录已发 body 即止）；400/404 = 参数/越权错误，同样不重试。走一般网络重试（仅 NetworkFailed）。
+    /// 录被拒 body 用于去重）。返回 true 表示本次 2xx 确认；false 表示发送前资格失效或已去重。
     pub async fn report_issue_dpms_story(
         &self,
         workspace_id: &str,
         issue_id: &str,
         body: &ReportDpmsStoryRequest,
-    ) -> Result<(), MulticaError> {
+        may_send: impl Fn() -> bool,
+    ) -> Result<bool, MulticaError> {
         let path = format!("/api/daemon/issues/{issue_id}/dpms-story");
         self.with_network_retry("report_issue_dpms_story", || async {
-            // body 丢弃：只关心 HTTP 状态。409 在本端点是「已链接异 id」而非 claim 冲突——
-            // 译为 IssueLinkConflict，避免调用方误读（ClaimConflict 语义为任务领取冲突）。
-            let _resp = self
-                .json_send(Method::POST, &path, Some(workspace_id), body, None)
+            let mut request = single_request_http()
+                .post(self.url(&path))
+                .headers(daemon_headers())
+                .header("X-Workspace-ID", workspace_id)
+                .timeout(DAEMON_REQUEST_TIMEOUT)
+                .json(body);
+            if let Some(token) = self.token.as_deref().filter(|token| !token.is_empty()) {
+                request = request.bearer_auth(token);
+            }
+            // No implicit redirect/replay; each retry checks the current run again.
+            if !may_send() {
+                return Ok(false);
+            }
+            let response = request
+                .send()
                 .await
-                .map_err(|e| match e {
-                    MulticaError::ClaimConflict => MulticaError::IssueLinkConflict,
-                    other => other,
-                })?;
-            Ok(())
+                .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
+            if response.status() == StatusCode::CONFLICT {
+                return Err(MulticaError::IssueLinkConflict);
+            }
+            map_status(&path, response.status())?;
+            Ok(true)
         })
         .await
     }
@@ -1870,18 +2046,40 @@ impl MulticaClient {
     }
 }
 
+/// Both pending lists and board pages require complete JSON on 200, never a parseable 206 slice.
+async fn complete_board_source<T: DeserializeOwned>(
+    path: &str,
+    resp: Response,
+) -> Result<T, MulticaError> {
+    if resp.status() != StatusCode::OK {
+        return Err(MulticaError::NetworkFailed(format!(
+            "{path}: HTTP {}",
+            resp.status()
+        )));
+    }
+    resp.json()
+        .await
+        .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
+}
+
 /// 按状态码映射 multica 错误（开发设计第 5 章码表）。
+///
+/// 401 与 403 分流（M5-dg）：401 = PAT 本身失效（过期/吊销）→ [`MulticaError::TokenInvalid`]
+/// （重登录可恢复）；403 = 权限不足 → `AuthFailed`（重登录无济于事）。
 fn map_status(path: &str, status: StatusCode) -> Result<(), MulticaError> {
     if status.is_success() {
         return Ok(());
     }
+    Err(http_status_error(path, status))
+}
+
+fn http_status_error(path: &str, status: StatusCode) -> MulticaError {
     match status.as_u16() {
-        401 | 403 => Err(MulticaError::AuthFailed(format!("{path}: HTTP {status}"))),
-        404 => Err(MulticaError::TaskNotFound),
-        409 => Err(MulticaError::ClaimConflict),
-        _ => Err(MulticaError::NetworkFailed(format!(
-            "{path}: HTTP {status}"
-        ))),
+        401 => MulticaError::TokenInvalid(format!("{path}: HTTP {status}")),
+        403 => MulticaError::AuthFailed(format!("{path}: HTTP {status}")),
+        404 => MulticaError::TaskNotFound,
+        409 => MulticaError::ClaimConflict,
+        _ => MulticaError::NetworkFailed(format!("{path}: HTTP {status}")),
     }
 }
 
@@ -1911,7 +2109,7 @@ impl CompletePostOutcome {
     }
 }
 
-/// 错误响应体可读 message 的宽容提取（rerun 400 业务错误透传，码灵不猜文案只透传 server 原文）。
+/// 从上报失败响应中提取有限长度的服务端诊断。
 ///
 /// server 错误体形态不保证：优先按 JSON 取 `error`/`message` 字段，取不到回退 body 原文；
 /// 截断至 200 字符防超长 body 进错误码 params（前端 toast 展示）。读失败（连接断等）回退空串
@@ -2046,6 +2244,18 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// 测试用 client：`no_proxy` 防 Windows 系统代理劫持本地 HTTP fixture。
+#[cfg(test)]
+pub(super) fn test_client(base_url: String) -> MulticaClient {
+    let mut client = MulticaClient::new(base_url, Some("pat-test".into())).unwrap();
+    client.http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    client
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2072,9 +2282,10 @@ mod tests {
     fn map_status_translates_http_codes_to_multica_errors() {
         assert!(map_status("/x", StatusCode::OK).is_ok());
         assert!(map_status("/x", StatusCode::NO_CONTENT).is_ok());
+        // M5-dg：401 与 403 分流——401 = PAT 失效（重登录可恢复），403 = 权限不足。
         assert!(matches!(
             map_status("/x", StatusCode::UNAUTHORIZED),
-            Err(MulticaError::AuthFailed(_))
+            Err(MulticaError::TokenInvalid(_))
         ));
         assert!(matches!(
             map_status("/x", StatusCode::FORBIDDEN),
@@ -2142,7 +2353,7 @@ mod tests {
             device_name: "maling-host".into(),
             cli_version: "0.1.0".into(),
             runtimes: vec![RuntimeSpec {
-                // name = 客户端展示名（channel app_name，默认 "Gold Band"），≠ type(=provider)。
+                // name = 客户端展示名（channel app_name，默认 "Gold Band"），≠ type(=provider 路由键)。
                 name: "Gold Band".into(),
                 runtime_type: "claude-acp".into(),
                 version: "0.1.0".into(),
@@ -2154,7 +2365,7 @@ mod tests {
         assert_eq!(json["daemon_id"], "d-abc");
         assert_eq!(json["device_name"], "maling-host");
         assert_eq!(json["cli_version"], "0.1.0");
-        // name 是展示名（独立序列化键），type 是 provider 路由键——二者分离。
+        // name 是展示名（独立序列化键），type 是 provider（服务端 runtime 行键的一部分）——二者分离。
         assert_eq!(json["runtimes"][0]["name"], "Gold Band");
         assert_eq!(json["runtimes"][0]["type"], "claude-acp");
         assert_eq!(json["runtimes"][0]["status"], "ready");
@@ -2219,48 +2430,245 @@ mod tests {
         assert!(plain.attribution.is_none());
     }
 
-    #[test]
-    fn batch_task_status_request_serializes_task_ids() {
-        // 锁定 batch-status body 契约：{task_ids: [...]}（上限分片由调用方负责，body 原样透传）。
-        let body = BatchTaskStatusRequest {
-            task_ids: vec!["t-1".into(), "t-2".into()],
-        };
-        let json = serde_json::to_value(&body).unwrap();
-        assert_eq!(json["task_ids"][0], "t-1");
-        assert_eq!(json["task_ids"][1], "t-2");
-        assert_eq!(
-            json.as_object().unwrap().len(),
-            1,
-            "body 只有 task_ids 一个键"
-        );
+    fn issue_row(id: &str) -> serde_json::Value {
+        json!({"issue_id": id, "issue_key": null, "title": "Title", "status_category": "todo",
+               "status": "ready", "status_name": null, "assignee_type": null, "assignee_name": null,
+               "issue_kind": null, "position": 1.25, "updated_at": "2026-12-08T00:00:00Z"})
     }
 
-    #[test]
-    fn task_issue_status_rows_parse_leniently() {
-        // 全字段落位：category 是判据、name 仅自定义状态携带。
-        let rows: Vec<TaskIssueStatus> = serde_json::from_str(
-            r#"[{"task_id":"t-1","task_status":"completed","issue_id":"iss-1","issue_status":"done_2","issue_status_category":"done"}]"#,
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].task_id, "t-1");
-        assert_eq!(rows[0].task_status, "completed");
-        assert_eq!(rows[0].issue_status_category.as_deref(), Some("done"));
-        assert!(rows[0].issue_status_name.is_none(), "标准分类无 name 键");
+    fn board_page(rows: Vec<serde_json::Value>, total: usize, cursor: Option<&str>) -> String {
+        json!({"issues": rows, "total": total, "next_cursor": cursor}).to_string()
+    }
 
-        // 自定义状态：issue_status_name 携带（展示优先于分类）。
-        let custom: Vec<TaskIssueStatus> = serde_json::from_str(
-            r#"[{"task_id":"t-2","issue_status_category":"todo","issue_status_name":"待产品评审"}]"#,
-        )
-        .unwrap();
-        assert_eq!(custom[0].issue_status_name.as_deref(), Some("待产品评审"));
+    #[tokio::test]
+    async fn issue_board_reads_mine_in_200_row_pages() {
+        for count in [0_usize, 1, 200, 201, 5000] {
+            let pages = count.div_ceil(200).max(1);
+            let responses = (0..pages)
+                .map(|p| {
+                    let end = ((p + 1) * 200).min(count);
+                    let rows = (p * 200..end)
+                        .map(|i| issue_row(&format!("id-{i:04}")))
+                        .collect();
+                    let next = (p + 1 < pages).then(|| format!("id-{:04}", end - 1));
+                    (200, board_page(rows, count, next.as_deref()))
+                })
+                .collect();
+            let (base, server) = mock_http_with_stats(responses, move |actual_pages, bytes| {
+                eprintln!(
+                    "issue_board fixture: rows={count} pages={actual_pages} response_bytes={bytes}"
+                );
+                assert_eq!(actual_pages, pages);
+            });
+            let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
+            let rows = client.issue_board("team/x", || Ok(())).await.unwrap();
+            assert_eq!(rows.len(), count);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.issue_id, format!("id-{i:04}"));
+                assert_eq!(row.position, 1.25);
+                assert!(row.issue_kind.is_none() && row.assignee_name.is_none());
+            }
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), pages);
+            for (p, request) in requests.iter().enumerate() {
+                let cursor = if p == 0 {
+                    String::new()
+                } else {
+                    format!("&cursor=id-{:04}", p * 200 - 1)
+                };
+                assert_eq!(
+                    request.lines().next().unwrap(),
+                    format!(
+                        "GET /api/daemon/workspaces/team%2Fx/board?scope=mine&limit=200{cursor} HTTP/1.1"
+                    )
+                );
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer pat-test\r\n")
+                );
+            }
+        }
+    }
 
-        // 空数组（全部 id 不认识）+ 字段缺省不阻断解析。
-        let empty: Vec<TaskIssueStatus> = serde_json::from_str("[]").unwrap();
-        assert!(empty.is_empty());
-        let minimal: Vec<TaskIssueStatus> = serde_json::from_str(r#"[{"task_id":"t-3"}]"#).unwrap();
-        assert_eq!(minimal[0].task_id, "t-3");
-        assert!(minimal[0].issue_status_category.is_none());
+    #[tokio::test]
+    async fn issue_board_follows_short_page_cursor_even_when_total_changes() {
+        let mut assigned = issue_row("z");
+        assigned["issue_key"] = json!("GB-9");
+        assigned["status_name"] = json!("Ready for review");
+        assigned["assignee_type"] = json!("agent");
+        assigned["assignee_name"] = json!("Reviewer");
+        assigned["issue_kind"] = json!("test");
+        let (base, server) = mock_http_responses(vec![
+            (200, board_page(vec![issue_row("a&b")], 1, Some("a&b"))),
+            (200, board_page(vec![assigned], 3, None)),
+        ]);
+        let rows = test_client(base)
+            .issue_board("ws", || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.issue_id.as_str()).collect::<Vec<_>>(),
+            ["a&b", "z"]
+        );
+        let row = &rows[1];
+        assert_eq!(row.issue_key.as_deref(), Some("GB-9"));
+        assert_eq!(row.status_name.as_deref(), Some("Ready for review"));
+        assert_eq!(row.assignee_type.as_deref(), Some("agent"));
+        assert_eq!(row.assignee_name.as_deref(), Some("Reviewer"));
+        assert_eq!(row.issue_kind.as_deref(), Some("test"));
+        assert!(server.join().unwrap()[1].starts_with(
+            "GET /api/daemon/workspaces/ws/board?scope=mine&limit=200&cursor=a%26b HTTP/1.1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn issue_board_discards_bad_pages_and_starts_next_read_from_scratch() {
+        let valid = || board_page(vec![issue_row("a")], 10, Some("a"));
+        let mut missing_title = issue_row("b");
+        missing_title.as_object_mut().unwrap().remove("title");
+        for (status, bad) in [
+            (200, json!({"issues":[], "total":0}).to_string()),
+            (200, json!({"issues":[], "next_cursor":null}).to_string()),
+            (200, json!({"total":0, "next_cursor":null}).to_string()),
+            (200, board_page(vec![], 10, Some("b"))),
+            (200, board_page(vec![issue_row("b")], 10, Some(""))),
+            (200, board_page(vec![issue_row("b")], 10, Some("a"))),
+            (200, board_page(vec![issue_row("b")], 10, Some("c"))),
+            (200, board_page(vec![issue_row("a")], 10, None)),
+            (200, board_page(vec![issue_row("0")], 10, None)),
+            (
+                200,
+                board_page(vec![issue_row("b"), issue_row("b")], 10, None),
+            ),
+            (200, board_page(vec![missing_title], 10, None)),
+            (
+                200,
+                board_page(
+                    (0..201).map(|i| issue_row(&format!("b{i:03}"))).collect(),
+                    201,
+                    None,
+                ),
+            ),
+            (206, board_page(vec![], 0, None)),
+            (200, "not JSON".into()),
+            (500, "".into()),
+        ] {
+            let (base, server) = mock_http_responses(vec![
+                (200, valid()),
+                (status, bad),
+                (200, board_page(vec![], 0, None)),
+            ]);
+            let client = test_client(base);
+            assert!(client.issue_board("ws", || Ok(())).await.is_err());
+            assert!(
+                client
+                    .issue_board("ws", || Ok(()))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let requests = server.join().unwrap();
+            assert!(requests[1].contains("&cursor=a "));
+            assert_eq!(requests[0].lines().next(), requests[2].lines().next());
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_board_preserves_access_errors() {
+        for (status, code) in [
+            (401, "multica.token-invalid"),
+            (403, "multica.auth-failed"),
+            (404, "multica.task-not-found"),
+        ] {
+            let (base, server) = mock_http_responses(vec![(status, "{}")]);
+            assert_eq!(
+                test_client(base)
+                    .issue_board("w", || Ok(()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                code
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rerun_issue_requires_an_unambiguous_new_task_receipt() {
+        for body in [
+            "",
+            "not JSON",
+            "null",
+            "{}",
+            r#"["T2","i1"]"#,
+            r#"{"task":{"id":"T2","issue_id":"i1"}}"#,
+            r#"{"task_id":"T2","issue_id":"i1"}"#,
+            r#"{"id":"T2"}"#,
+            r#"{"id":null,"issue_id":"i1"}"#,
+            r#"{"id":42,"issue_id":"i1"}"#,
+            r#"{"id":"  ","issue_id":"i1"}"#,
+            r#"{"id":" T2 ","issue_id":"i1"}"#,
+            r#"{"id":"T2","issue_id":"i2"}"#,
+            r#"{"id":"T2","issue_id":null}"#,
+            r#"{"id":"T1","id":"T2","issue_id":"i1"}"#,
+            r#"{"id":"T2","issue_id":"i2","issue_id":"i1"}"#,
+        ] {
+            let (base, server) = mock_http_responses(vec![(202, body)]);
+            let receipt = test_client(base).rerun_issue("i1").await;
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert_eq!(
+                receipt.unwrap_err().code(),
+                "remote.rerun-accepted-unlinked",
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rerun_issue_only_accepts_202_and_never_replays_a_post() {
+        for (status, expected) in [
+            (200, MulticaError::RerunUnconfirmed),
+            (204, MulticaError::RerunUnconfirmed),
+            (302, MulticaError::RerunUnconfirmed),
+            (307, MulticaError::RerunUnconfirmed),
+            (308, MulticaError::RerunUnconfirmed),
+            (400, MulticaError::RerunRejected),
+            (401, MulticaError::TokenInvalid(String::new())),
+            (403, MulticaError::AuthFailed(String::new())),
+            (404, MulticaError::TaskNotFound),
+            (409, MulticaError::ClaimConflict),
+            (422, MulticaError::RerunRejected),
+            (503, MulticaError::RerunUnconfirmed),
+            (0, MulticaError::RerunUnconfirmed),
+        ] {
+            // A replay (including after an ambiguous disconnect) would consume the second response.
+            let (base, server) = mock_http_responses(vec![
+                (status, ""),
+                (
+                    202,
+                    r#"{"id":"task-2","issue_id":"two/x","status":"queued","attribution":{"rerun_of_task_id":"old"}}"#,
+                ),
+            ]);
+            let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
+            assert_eq!(
+                client.rerun_issue("one").await.unwrap_err().code(),
+                expected.code(),
+                "{status}"
+            );
+            assert_eq!(client.rerun_issue("two/x").await.unwrap(), "task-2");
+            let requests = server.join().unwrap();
+            for (request, id) in requests.iter().zip(["one", "two%2Fx"]) {
+                assert_eq!(
+                    request.lines().next().unwrap(),
+                    format!("POST /api/daemon/issues/{id}/rerun HTTP/1.1")
+                );
+                let headers = request.to_ascii_lowercase();
+                assert!(headers.contains("authorization: bearer pat-test\r\n"));
+                assert!(!headers.contains("x-workspace-id"));
+                assert!(request.ends_with("\r\n\r\n"));
+            }
+        }
     }
 
     #[test]
@@ -2436,6 +2844,7 @@ mod tests {
                     dpms_story_id: 889001,
                     dpms_product_id: Some(889121),
                 },
+                || true,
             )
             .await
             .unwrap();
@@ -2468,6 +2877,7 @@ mod tests {
                     dpms_story_id: 777001,
                     dpms_product_id: None,
                 },
+                || true,
             )
             .await
             .unwrap_err();
@@ -2800,24 +3210,6 @@ mod tests {
     }
 
     #[test]
-    fn multica_issue_done_status_constant_is_done() {
-        // 锁定完成态字面量（接入方案 D2：码灵完成远程任务后流转 issue 到 done）。
-        assert_eq!(MULTICA_ISSUE_DONE_STATUS, "done");
-    }
-
-    #[test]
-    fn update_issue_status_request_serializes_status_key() {
-        // 接入方案 D2：PUT /api/issues/{id} body 恰为 {status}——multica C6 改造后 completion_output
-        // 改随 /complete 携带，issue PUT 回归纯状态流转（单一写入来源；迟到补写走
-        // UpdateIssueCompletionOutputRequest 的单键形态）。
-        let body = serde_json::to_value(UpdateIssueStatusRequest {
-            status: "done".into(),
-        })
-        .unwrap();
-        assert_eq!(body, serde_json::json!({"status": "done"}));
-    }
-
-    #[test]
     fn update_issue_completion_output_request_omits_status_key() {
         // 多 run 迟到补发（终态后追问 run 补交交付说明）：同一 PUT 端点**只写
         // completion_output、不带 status 键**——服务端字段级 merge「未触摸字段保留现值」，
@@ -2873,7 +3265,14 @@ mod tests {
     /// 裸 TCP mock（`metrics/heartbeat.rs` 同款先例）：按序逐连接返回固定 (status, body)，
     /// `Connection: close` 强制每请求新连接；记录收到的请求原文（headers + body）供断言。
     fn mock_http_responses(
-        responses: Vec<(u16, &'static str)>,
+        responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        mock_http_with_stats(responses, |_, _| {})
+    }
+
+    fn mock_http_with_stats(
+        responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
+        report: impl FnOnce(usize, usize) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2882,6 +3281,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut requests = Vec::new();
+            let mut response_bytes = 0;
             for (status, body) in responses {
                 let mut stream = loop {
                     match listener.accept() {
@@ -2925,6 +3325,15 @@ mod tests {
                     }
                 }
                 requests.push(String::from_utf8_lossy(&raw).to_string());
+                if status == 0 {
+                    continue; // Request consumed; connection lost before the status line.
+                }
+                let location = if (300..400).contains(&status) {
+                    "Location: /unexpected-redirect\r\n"
+                } else {
+                    ""
+                };
+                let body = body.as_ref();
                 let reason = match status {
                     200 => "OK",
                     400 => "Bad Request",
@@ -2933,25 +3342,111 @@ mod tests {
                     _ => "Status",
                 };
                 let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).unwrap();
+                response_bytes += response.len(); // Actual HTTP/1.1 headers + body written to the socket.
             }
+            report(requests.len(), response_bytes);
             requests
         });
         (format!("http://{address}"), handle)
     }
 
-    /// 测试用 client：`no_proxy` 防 Windows 系统代理劫持 127.0.0.1（metrics 测试同款处理）。
-    fn test_client(base_url: String) -> MulticaClient {
-        let mut client = MulticaClient::new(base_url, Some("pat-test".into())).unwrap();
-        client.http = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        client
+    #[tokio::test]
+    async fn remote_draft_status_requires_a_complete_unique_fact() {
+        let fact = r#"{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"todo","extra":true}"#;
+        for (status, body, allowed) in [
+            (200, format!("[{fact}]"), true),
+            (206, format!("[{fact}]"), false),
+            (200, fact.to_owned(), false),
+            (200, format!("[{fact},{fact}]"), false),
+            (200, "[{}]".into(), false),
+            (200, format!("[{}]", fact.replace("todo", "")), false),
+            (200, format!("[{}]", fact.replace("todo", "custom")), false),
+        ] {
+            let (base, server) = mock_http_responses(vec![(status, body.clone())]);
+            let client = MulticaClient::new(base, Some("pat".into())).unwrap();
+            assert_eq!(
+                client.check_queued_issue_task("t", "i").await.is_ok(),
+                allowed,
+                "{status} {body}"
+            );
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("POST /api/daemon/tasks/batch-status HTTP/1.1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_draft_single_status_does_not_follow_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = MulticaClient::new(base.clone(), Some("test".into())).unwrap();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            socket.write_all(format!("HTTP/1.1 307 Redirect\r\nLocation: {base}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            drop(socket);
+            listener.accept().await.unwrap()
+        };
+        tokio::select! {
+            r = client.check_queued_issue_task("t", "i") => assert!(r.is_err()),
+            _ = serve => panic!("single-task status read hit redirect target"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_draft_claim_never_replays_on_redirect() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        for status in [307, 308] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client =
+                MulticaClient::new(format!("http://{address}"), Some("test-pat".into())).unwrap();
+            let serve = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /api/daemon/runtimes/r/tasks/t/claim "));
+                let mut headers = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(headers.contains("authorization: bearer test-pat\r\n"));
+                assert!(headers.contains("x-client-capabilities: runtime-assets-skill-v1\r\n"));
+                let mut body = [0; 2];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"{}");
+                let response = format!(
+                    "HTTP/1.1 {status} Redirect\r\nLocation: http://{address}/second-post\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                drop(stream);
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut replay = String::new();
+                BufReader::new(socket).read_line(&mut replay).await.unwrap();
+                panic!("{status} replayed claim: {replay}");
+            };
+            tokio::select! {
+                result = client.claim_specific_task("r", "t") => assert!(matches!(result, Err(MulticaError::NetworkFailed(_)))),
+                _ = serve => unreachable!(),
+            }
+        }
     }
 
     #[tokio::test]
@@ -3052,12 +3547,54 @@ mod tests {
         assert_eq!(handle.join().unwrap().len(), 1);
     }
 
+    // ===== M5-dg：PAT 续期（POST /api/tokens/current/renew）真 socket 集成测试 =====
+
+    #[tokio::test]
+    async fn renew_pat_posts_current_renew_with_pat_bearer_and_parses_response() {
+        // 契约：PAT bearer 认证 + 空 body POST；响应 expires_at（权威）与 renewed 均解析。
+        let (base, handle) = mock_http_responses(vec![(
+            200,
+            r#"{"expires_at":"2027-02-28T10:00:00Z","renewed":true}"#,
+        )]);
+        let client = test_client(base);
+        let resp = client.renew_pat().await.expect("renew must succeed");
+        assert_eq!(resp.expires_at.as_deref(), Some("2027-02-28T10:00:00Z"));
+        assert!(resp.renewed);
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("POST /api/tokens/current/renew"),
+            "应 POST 续期端点：{}",
+            requests[0]
+        );
+        assert!(
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: bearer pat-test"),
+            "应携带 PAT bearer：{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn renew_pat_maps_401_to_token_invalid_without_retry() {
+        // 过期/吊销 → 401 → TokenInvalid（确定结论，client 内不重试，单次请求）。
+        let (base, handle) =
+            mock_http_responses(vec![(401, r#"{"error":"token is no longer valid"}"#)]);
+        let client = test_client(base);
+        assert!(matches!(
+            client.renew_pat().await,
+            Err(MulticaError::TokenInvalid(_))
+        ));
+        assert_eq!(handle.join().unwrap().len(), 1);
+    }
+
     #[test]
-    fn update_issue_status_path_is_workspace_scoped_put() {
-        // 锁定 PUT path 形状（issue 维度接口，靠 X-Workspace-ID 头路由，path 不含 workspace）。
-        // 头注入在 json_send 内，由 HTTP 集成测试覆盖；此处锁定 path。
-        let path = format!("/api/issues/{}", "iss-7");
-        assert_eq!(path, "/api/issues/iss-7");
+    fn renew_pat_response_tolerates_missing_fields() {
+        // NULL 过期 token：expires_at 缺失 + renewed 缺失（serde default）→ 不报错。
+        let resp: RenewPatResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(resp.expires_at, None);
+        assert!(!resp.renewed);
     }
 
     #[test]
@@ -3207,6 +3744,155 @@ mod tests {
         assert!(legacy.pending_runtime_assets.is_none());
     }
 
+    #[tokio::test]
+    async fn runtime_skill_default_transport_negotiates_and_uses_only_asset_endpoints() {
+        let (base, server) = mock_http_responses(vec![
+            (200, r#"{"runtimes":[{"id":"r1"}]}"#),
+            (
+                200,
+                r#"{"status":"ok","pending_runtime_assets":{"id":"i1","action":"install"}}"#,
+            ),
+            (
+                200,
+                r#"{"action":"install","asset_type":"skill","slug":"market-key","item_id":"i","payload":{"name":"Display"}}"#,
+            ),
+            (200, "{}"),
+            (200, "{}"),
+        ]);
+        // Use the real shared HTTP pool, not test_client's replacement builder.
+        let client = MulticaClient::new(base, Some("daemon-token".into())).unwrap();
+        let register = RegisterRequest {
+            workspace_id: "ws".into(),
+            daemon_id: "d".into(),
+            device_name: "desktop".into(),
+            cli_version: "test".into(),
+            runtimes: vec![],
+        };
+        let rid = client
+            .register(&register)
+            .await
+            .unwrap()
+            .runtimes
+            .remove(0)
+            .id;
+        let ack = client.heartbeat(&rid).await.unwrap();
+        assert!(ack.pending_local_skills.is_none() && ack.pending_local_skill_imports.is_none());
+        let pending = ack.pending_runtime_assets.unwrap();
+        let detail = client
+            .get_runtime_assets_request(&rid, &pending.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.slug.as_deref(), Some("market-key"));
+        assert_eq!(detail.asset_type, "skill");
+        client
+            .report_runtime_assets_install_result(
+                &rid,
+                &pending.id,
+                &RuntimeAssetsInstallReport {
+                    status: "failed",
+                    payload: None,
+                    result: None,
+                    error: Some("missing content".into()),
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .report_runtime_assets_list_result(
+                &rid,
+                "l1",
+                &RuntimeAssetsListReport {
+                    status: "completed",
+                    supported: true,
+                    assets: vec![RuntimeAssetSummary {
+                        key: "k".into(),
+                        r#type: "skill",
+                        name: "Display".into(),
+                        description: "d".into(),
+                        is_builtin: false,
+                        updated_at: None,
+                    }],
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+        let calls = server.join().unwrap();
+        for call in &calls {
+            let headers = call.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+            assert_eq!(
+                headers
+                    .lines()
+                    .find_map(|s| s.strip_prefix("x-client-capabilities: ")),
+                Some("runtime-assets-skill-v1")
+            );
+            assert!(headers.contains("authorization: bearer daemon-token"));
+        }
+        for (i, path) in [
+            "POST /api/daemon/register ",
+            "POST /api/daemon/heartbeat ",
+            "GET /api/daemon/runtimes/r1/assets/request/i1 ",
+            "POST /api/daemon/runtimes/r1/assets/install/i1/result ",
+            "POST /api/daemon/runtimes/r1/assets/l1/result ",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(calls[i].starts_with(path));
+        }
+        let body = |i: usize| {
+            serde_json::from_str::<serde_json::Value>(calls[i].split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        assert_eq!(
+            body(1),
+            json!({"runtime_id":"r1","supports_batch_import":true})
+        );
+        assert_eq!(body(3)["status"], "failed");
+        assert_eq!(
+            body(4)["assets"][0],
+            json!({"key":"k","name":"Display","description":"d","type":"skill","is_builtin":false})
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_skill_rejects_oversized_http_detail_before_downloading_or_retrying() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = [0_u8; 4096];
+            assert!(stream.read(&mut headers).await.unwrap() > 0);
+            // No body follows. Attempting to download this would be a network failure.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2000000000\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let client = MulticaClient::new(url, None).unwrap();
+        let rejection = client
+            .get_runtime_assets_request("r", "i")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(rejection.contains("exceeds wire limit"));
+        server.await.unwrap();
+        let (base, server) = mock_http_responses(vec![(200, "{bad")]);
+        let client = MulticaClient::new(base, None).unwrap();
+        assert!(
+            client
+                .get_runtime_assets_request("r", "bad")
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
     #[test]
     fn runtime_assets_request_detail_parses_three_work_order_shapes() {
         // list：无 item_id/payload 语义；id/slug/version 等信息性字段被忽略。
@@ -3258,7 +3944,7 @@ mod tests {
                 name: "我的角色".into(),
                 description: "一句话".into(),
                 is_builtin: false,
-                updated_at: "2026-10-31T10:00:00Z".into(),
+                updated_at: Some("2026-10-31T10:00:00Z".into()),
             }],
             error: None,
         };

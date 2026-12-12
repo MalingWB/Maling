@@ -2627,6 +2627,7 @@ dependencies = [
  "blake3",
  "bytes",
  "camino",
+ "cap-primitives",
  "cap-std",
  "chrono",
  "chrono-tz",
@@ -2662,6 +2663,7 @@ dependencies = [
  "rmcp",
  "rusqlite",
  "russh",
+ "rustix 1.1.4",
  "schemars 0.8.22",
  "semver",
  "serde",
@@ -2687,8 +2689,11 @@ dependencies = [
  "uuid",
  "uzers",
  "walkdir",
+ "winapi-util",
  "windows 0.61.3",
+ "windows-sys 0.59.0",
  "winreg 0.55.0",
+ "winx",
 ]
 
 [[package]]

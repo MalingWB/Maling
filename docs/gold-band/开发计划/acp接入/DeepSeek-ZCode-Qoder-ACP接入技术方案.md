@@ -56,7 +56,9 @@ CatalogProvenance
 - `integrationOrigin` 说明 ACP 实现由供应商官方维护还是社区桥接，不通过英文 `description` 暗示。
 - `validatedVersion` 表示 Gold Band 完整执行本文真实验收的版本，不表示自动锁定用户本机版本。
 - 官方 Registry 条目的 `validatedVersion` 来自 `configs/agent-catalog-policy.json` 的显式 `validatedVersions` 映射；Registry 升级只改变候选 `version`，不得自动改写验收证据。本地补充条目在自身 provenance 中声明同一字段。
-- `validatedVersions` 必须覆盖全部正式官方条目；本地补充 ID 不得重复放入 policy。生成器复用现有 `semver` 库按 Rust 加载契约校验非空精确版本，拒绝 `latest`、范围、`v` 前缀和空白包裹；预发布与 build metadata 合法时原样保留。构建结果与 staging 发布边界均校验完整 provenance；缺失验收证据在下载和发布前失败。
+- `validatedVersions` 必须覆盖全部正式官方条目；本地补充 ID 不得重复放入 policy。生成器复用现有 `semver` 库按 Rust 加载契约校验非空精确版本，拒绝 `latest`、范围、`v` 前缀和空白包裹；预发布与 build metadata 合法时原样保留。构建结果与 staging 发布边界均校验完整 provenance；缺失验收证据在校验图标和发布前失败。
+- 候选版本兼容性回归：用官方 Cursor `2026.12.02` 贯穿 Registry 生成、staging 校验和桌面目录解析，断言原值与 `cursor-agent acp` 命令不变，拒绝无效日期。其他官方候选版本可为精确 SemVer 或含前导零的三段数字；补零只适用于 Registry 候选值，不能作为 npm 固定版本、本地补充版本或验收证据。
+- 发布验收：Rust 构建阶段以与桌面启动相同的解析器校验最终内置目录，失败时阻止封包。Windows WB 冒烟使用独立临时配置启动新发布程序，以主窗口可见为成功，而不是只看安装器生成或进程创建。
 - 没有完整真实验收的版本不能写入 `validatedVersion`，也不能进入发布 Catalog。ZCode 在第二阶段准入前不生成正式 Catalog 条目。
 - UI 只消费结构化 `integrationOrigin`，通过七语言 key 展示简短来源标签或帮助说明；上游 `description` 不承担信任边界或对客本地化。
 
@@ -212,14 +214,14 @@ ZCode 第二阶段发布门槛：
 snapshot、Catalog 和图标由单一发布函数管理同一事务；恢复判断以整批目标为单位，不能逐文件接受旧版或新版：
 
 1. 在仓库外或系统临时目录创建本次 staging 目录，不直接写正式路径。
-2. 在 staging 中生成 snapshot、Catalog 和完整图标集合；offline 模式复制并校验已有图标，不访问网络。online 模式逐项下载图标，沿用单次 15 秒、最多 3 次的有界请求；下载失败后读取 `web/public/agent-icons/<iconKey>.svg` 中同一 Agent 的本地图标，使用相同 SVG 校验，并记录 Agent ID、本地路径和原始下载错误。本地图标缺失或无效时返回 `AGENT_CATALOG_ICON_UNAVAILABLE`，保留下载错误和本地错误，整批不发布；下载成功但内容不是 SVG 时仍拒绝发布，不掩盖内容校验失败。
+2. 在 staging 中生成 snapshot、Catalog 和完整图标集合。online 和 offline 模式均从 `web/public/agent-icons/<iconKey>.svg` 复制并校验随仓库发布的图标，不从 Registry 下载图标。文件缺失或不是有效 SVG 时返回 `AGENT_CATALOG_ICON_UNAVAILABLE`，记录 Agent ID、本地路径与失败原因，整批不发布。
 3. 对 staging 执行全部校验：schema、ID/顺序、provenance、固定版本、平台枚举、目录字段、HTTPS SVG、文件名、内容摘要和预期数量。
 4. 所有校验通过后，为每个正式目标准备同目录临时文件与旧内容备份，再原子写入 schema 2 recovery journal。每条记录显式区分 `originalExists` / `newExists`，分别记录旧、新摘要、目标、临时文件和备份；事务阶段为 `publishing` 或 `rolling-back`。
 5. 使用原子 rename/replace 发布；旧 Catalog 管理、但新版不再使用的图标也作为删除记录参与事务。提交前普通失败必须先记录 `rolling-back`，再恢复整个旧集合，即使异常发生在最后一个替换之后也必须回滚。恢复使用备份副本加原子替换，验证完整旧集合前不消耗备份，保证恢复过程可以重复执行。
-6. 进程中断后，下次生成先校验全部 journal 记录、路径和目标状态：只有 `publishing` 且全部目标符合新存在状态与摘要时才确认整批新版；其他状态先校验所有必需备份，再整批恢复旧版。备份缺失、摘要不符或 journal 无效时停止，保留 journal、备份和临时文件，不在不可判定状态上继续生成。整批旧版或新版验证后才清理；清理中断后重复恢复继续收敛。online snapshot 属于同一次提交，不能先写 snapshot 再下载图标。
+6. 进程中断后，下次生成先校验全部 journal 记录、路径和目标状态：只有 `publishing` 且全部目标符合新存在状态与摘要时才确认整批新版；其他状态先校验所有必需备份，再整批恢复旧版。备份缺失、摘要不符或 journal 无效时停止，保留 journal、备份和临时文件，不在不可判定状态上继续生成。整批旧版或新版验证后才清理；清理中断后重复恢复继续收敛。online snapshot 属于同一次提交，不能在图标校验前先发布 snapshot。
 7. 失败或取消后清理 staging；不得修改 local supplement。
 
-测试必须提供失败注入点，至少覆盖 registry fetch、npm pin 校验、图标下载、SVG 校验、Catalog 校验和正式替换失败。图标下载失败需分别验证单个和全部 Agent 复用本地 SVG，其他图标与元数据仍正常刷新；本地 SVG 缺失或损坏时验证结构化错误包含两次失败原因，正式产物逐字节不变。fixture 的新旧 snapshot、Catalog 与图标必须真实不同；分别在第 1、2、首个图标和末尾替换点验证普通失败整批回滚与中断恢复。覆盖首次生成原文件不存在、旧图标删除、新图标创建、无关图标保留、完整新版确认、备份损坏/缺失、无效 journal 和重复恢复；普通提交前失败后正式文件逐字节一致。
+测试必须提供失败注入点，至少覆盖 registry fetch、npm pin 校验、SVG 校验、Catalog 校验和正式替换失败。验证 online 与 offline 发布的图标与受版本管理的 SVG 逐字节一致；本地 SVG 缺失或损坏时验证结构化错误包含 Agent ID、路径与原因，正式产物保持原状。fixture 的新旧 snapshot、Catalog 应能区分；分别在第 1、2、首个图标和末尾替换点验证普通失败整批回滚与中断恢复。覆盖首次生成原文件不存在、旧图标删除、新图标创建、无关图标保留、完整新版确认、备份损坏/缺失、无效 journal 和重复恢复；普通提交前失败后正式文件逐字节一致。
 
 ## 6. Catalog 模板
 

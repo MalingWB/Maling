@@ -16,6 +16,7 @@ import type {
   ConnectionRefVm,
   ConversationAutoConfigVm,
   ConversationCreateResultVm,
+  RemoteConversationStartVm,
   ConversationCreateInput,
   InstalledPluginVm,
   ForgeCompileOutcomeVm,
@@ -27,6 +28,7 @@ import type {
   ForgeSpecVm,
   ConversationRunModeVm,
   ConversationRunVm,
+  ConversationRunLocatorVm,
   ConversationRunSummaryPageVm,
   ConversationSearchResultVm,
   ConversationSidebarBootstrapVm,
@@ -94,8 +96,9 @@ import type {
   FeishuScanMode,
   ImScanAuthorizationVm,
   MulticaSettingsVm,
-  MulticaServerWorkspaceVm,
   RemoteSkillListItemVm,
+  RemoteSkillDetailVm,
+  RemoteSkillPullEventVm,
   RemoteSkillPullReportVm,
   MulticaWorkspaceRefVm,
   MulticaUpstreamPullEventVm,
@@ -103,7 +106,8 @@ import type {
   RuntimeAssetInstalledEventVm,
   RuntimeAssetUninstalledEventVm,
   UpstreamPullDecisionKind,
-  RemoteConversationSidebarVm,
+  RemoteIssueBoardVm,
+  RemoteExecutionSummaryVm,
   RemoteTaskVm,
   WorkflowDsl,
   WorkflowModelBindings,
@@ -660,39 +664,38 @@ export interface RuntimeApi {
   updateNotificationAttention?(input: NotificationAttentionInput): Promise<void>;
   getMetricsSettings(): Promise<MetricsSettingsVm>;
   saveMetricsSettings(enabled: boolean, metricsBaseUrl: string | null, apiKey: string | null): Promise<MetricsSettingsVm>;
-  getMulticaSettings(): Promise<MulticaSettingsVm>;
+  getMulticaSettings(): Promise<MulticaSettingsVm & { bindingGeneration: number }>;
   connectMultica(): Promise<MulticaSettingsVm>;
   disconnectMultica(): Promise<MulticaSettingsVm>;
   /// 保存连接地址覆盖（双 null = 清除覆盖回落渠道默认）；返回新 VM。
   saveMulticaConnectionAddress(baseUrl: string | null, appUrl: string | null): Promise<MulticaSettingsVm>;
   /// 取消进行中的 multica 连接（连接确认弹窗「取消连接」）；无进行中连接时幂等 no-op。
   cancelMulticaConnect(): Promise<void>;
-  getRemoteTasks(): Promise<RemoteConversationSidebarVm>;
+  /// 请求后端校准成员资格；后端限频，有变更时通过设置事件通知。
+  requestMulticaWorkspaceSync(): Promise<void>;
+  getRemoteIssueBoard(workspaceId: string | null, signal?: AbortSignal): Promise<RemoteIssueBoardVm>;
+  getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
+  getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   /// claim-at-send 的只读取：点击 queued 任务时拉取需求正文（pending 列表只有 thread_name，正文仅任务详情里有）。
   /// **不改动服务端任务状态**（任务仍 queued）；本地仅据此预填 composer + 绑定 chip。
-  getRemoteTaskRequirement(taskId: string, workspaceId: string): Promise<RemoteTaskVm>;
+  getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null, expectedRuntimeId?: string): Promise<RemoteTaskVm>;
   /// 远程任务「发送」时复用本地 composer 链：claim（pending→dispatched）+ start（dispatched→running）+ 建会话
   /// + 叠加远程簿记（register_active_run）。claim 成功但 start 失败时后端自动 release（dispatched→queued）回滚。
-  startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string): Promise<ConversationCreateResultVm>;
-  cancelRemoteTask(taskId: string): Promise<void>;
+  startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string, excludedAttachmentIds: string[], bindingGeneration: number, expectedIssueId: string | null, expectedRuntimeId?: string): Promise<RemoteConversationStartVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
   /// 仅终态行（completed/failed）有意义——pending/running 行不来自本地历史。
-  removeRemoteCompletedTask(remoteTaskId: string): Promise<void>;
-  /// 终态任务 issue 状态对账（batch-status 分批 → diff 写回本地历史，有变更才广播刷新）。
-  /// 返回变更条数；0 = 无变化 / 未连接 / 单飞退出 / 本轮失败（静默降级，不抛错）。
-  reconcileRemoteTaskStatuses(): Promise<number>;
-  /// 重新执行终态任务：server 克隆新任务（新 id、queued、同 issue、attribution 指回源任务），
-  /// 成功返回新任务 id；源任务与 issue 状态不变，新任务经列表刷新自然进板（按 id 去重）。
-  rerunRemoteTask(taskId: string): Promise<string>;
-  listServerMulticaWorkspaces(): Promise<MulticaServerWorkspaceVm[]>;
+  removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string): Promise<boolean>;
+  /** Accepted remote task ID, not a claim or start receipt. */
+  rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin: string | undefined, expectedRuntimeId: string): Promise<string>;
   pickLocalDirectory(): Promise<string | null>;
-  addMulticaWorkspace(workspaceId: string, workspaceName: string, provider: string): Promise<MulticaSettingsVm>;
-  removeMulticaWorkspace(workspaceId: string): Promise<MulticaSettingsVm>;
   setActiveMulticaWorkspace(workspaceId: string): Promise<MulticaSettingsVm>;
   /// 「从远程同步」勾选列表：远端 workspace skill + 本地同名匹配（1 次 GET + 本地匹配）。
   listRemoteSkills(workspaceId: string): Promise<RemoteSkillListItemVm[]>;
+  /// 远程 skill 预览详情（SKILL.md 正文，已剥离 frontmatter；点击列表卡片时按需拉取）。
+  getRemoteSkillDetail(workspaceId: string, skillId: string): Promise<RemoteSkillDetailVm>;
   /// 拉取选中项落全局库；返回逐项结果（created/overwritten/skipped/failed + 结构化错误码）。
-  pullRemoteSkills(workspaceId: string, skillIds: string[]): Promise<RemoteSkillPullReportVm>;
+  pullRemoteSkills(workspaceId: string, skillIds: string[], notify: (event: RemoteSkillPullEventVm) => void): Promise<RemoteSkillPullReportVm>;
+  cancelRemoteSkillPull(registration: number): Promise<void>;
   recordActivity(): Promise<void>;
   reportFrontendError(input: FrontendErrorReportInput): Promise<void>;
   getUpdateStatus(): Promise<UpdateStatusVm>;
@@ -712,6 +715,7 @@ export interface RuntimeApi {
   getConversationRecentTaskPage(cursor?: string | null, limit?: number): Promise<ConversationRecentTaskPageVm>;
   getConversationRunSummaryPage(projectId: string, taskId: string, cursor?: string | null, limit?: number): Promise<ConversationRunSummaryPageVm>;
   acknowledgeConversationTerminalResult(projectId: string, taskId: string, eventId: string): Promise<import('../types').ConversationTerminalResultAcknowledgementVm>;
+  markConversationTaskUnread(projectId: string, taskId: string, taskUuid: string): Promise<import('../types').ConversationTerminalResultVm>;
   listScheduledTasks(projectId?: string | null): Promise<import('../types').ScheduledTaskVm[]>;
   setScheduledTaskEnabled(projectId: string | null | undefined, scheduledTaskId: string, enabled: boolean): Promise<import('../types').ScheduledTaskVm>;
   createScheduledTask(input: import('../types').CreateScheduledTaskInput): Promise<import('../types').ScheduledTaskVm>;
@@ -779,7 +783,7 @@ export interface RuntimeApi {
   startWorkspaceFileWatch(root: WorkspaceRootRef): Promise<void>;
   stopWorkspaceFileWatch(root: WorkspaceRootRef): Promise<void>;
   subscribeWorkspaceFileChanges?(listener: (event: WorkspaceFileChangedEventVm) => void): Promise<() => void>;
-  subscribeRemoteTaskUpdates?(listener: () => void): Promise<() => void>;
+  subscribeRemoteTaskUpdates?(listener: (origin?: string | null, historyWorkspaceId?: string) => void): Promise<() => void>;
   subscribeRemoteSourceSettingsUpdates?(listener: () => void): Promise<() => void>;
   /// multica 上游拉取决策点（M5-ch）：pending（outcome=null，弹决策）与 settled（收口，关弹窗）
   /// 合流为同一事件流；仅桌面端实现。

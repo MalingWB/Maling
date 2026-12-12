@@ -4,6 +4,7 @@ import type {
   ConversationRunVm,
   ConversationSidebarVm,
   ConversationSessionLeafVm,
+  ConversationTaskRowVm,
   ConversationSessionTargetVm,
   ConversationSessionTreeVm,
   InterventionNavigateEventVm,
@@ -200,6 +201,26 @@ export function shouldSurfaceConversationNavigationError(
     && conversationRunLocatorResolvesTo(requested, currentPage);
 }
 
+/**
+ * A user explicitly marked this terminal result unread while viewing it; the
+ * automatic acknowledgement must not undo that within the same viewing episode.
+ * Suppressions are transient (one event per task) and cleared when the user
+ * explicitly re-enters the conversation or a newer result arrives.
+ */
+export function conversationUnreadSuppressionKey(projectId: string, taskId: string) {
+  return `${projectId}:${taskId}`;
+}
+
+export type ConversationUnreadSuppression = Pick<ConversationTaskRowVm, 'taskUuid'> & { eventId: string };
+
+export function isConversationUnreadSuppressed(
+  suppressions: ReadonlyMap<string, ConversationUnreadSuppression>,
+  target: Pick<ConversationTaskRowVm, 'projectId' | 'taskId'> & ConversationUnreadSuppression,
+) {
+  const suppression = suppressions.get(conversationUnreadSuppressionKey(target.projectId, target.taskId));
+  return suppression?.eventId === target.eventId && (suppression.taskUuid ?? null) === (target.taskUuid ?? null);
+}
+
 export function conversationTerminalResultAcknowledgementTarget(
   sidebar: ConversationSidebarVm,
   page: ConversationPage,
@@ -211,12 +232,14 @@ export function conversationTerminalResultAcknowledgementTarget(
     || !sameConversationRunEntity(page, loadedRun)) {
     return null;
   }
-  const unread = findConversationTask(sidebar, page.projectId, page.taskId)?.unreadTerminalResult;
+  const row = findConversationTask(sidebar, page.projectId, page.taskId, loadedRun.taskUuid);
+  const unread = row?.unreadTerminalResult;
   if (!unread || unread.runId !== page.runId) return null;
   if (!visibility.foreground || (unread.eventId.startsWith('background:') && !visibility.atBottom)) return null;
   return {
     projectId: page.projectId,
     taskId: page.taskId,
+    taskUuid: row.taskUuid,
     runId: page.runId,
     eventId: unread.eventId,
   };

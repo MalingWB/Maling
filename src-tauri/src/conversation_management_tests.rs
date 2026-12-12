@@ -31,6 +31,7 @@ fn window(ctx: DesktopContext) -> (tauri::App<MockRuntime>, tauri::WebviewWindow
             update_task_metadata,
             get_conversation_task_summary,
             delete_conversation_task,
+            mark_conversation_task_unread,
             pin_conversation,
             get_conversation_task_page,
             get_generation_history_page,
@@ -159,8 +160,7 @@ fn public_task_management_lifecycle() {
     .unwrap();
     let (ordinary, _, _) =
         crate::view_models_conversation::create_conversation_task_vm(&app, &input).unwrap();
-    let other =
-        ipc(&other_view, "create_task", ordinary_input.clone()).unwrap()["task"]["id"].clone();
+    let other = ipc(&other_view, "create_task", ordinary_input).unwrap()["task"]["id"].clone();
     assert_eq!(other, ordinary);
     let uuid = app.task_show(&ordinary).unwrap().uuid.unwrap();
     let locator = |id: &str, uuid: &str| json!({"projectId":pid,"taskId":id,"taskUuid":uuid});
@@ -455,10 +455,62 @@ fn public_task_management_lifecycle() {
             before_templates
         );
     }
-    let replacement = ipc(&reopened, "create_task", ordinary_input).unwrap();
-    assert_eq!(replacement["task"]["id"], ordinary);
+    let mark = |input: Value| {
+        ipc(
+            &reopened,
+            "mark_conversation_task_unread",
+            json!({"input":input}),
+        )
+    };
+    assert_eq!(
+        mark(locator(&ordinary, &uuid)).unwrap_err()["code"],
+        "task.not-found"
+    );
+    let (replacement, _, _) =
+        crate::view_models_conversation::create_conversation_task_vm(&app, &input).unwrap();
+    assert_eq!(replacement, ordinary);
     let replacement_uuid = app.task_show(&ordinary).unwrap().uuid.unwrap();
     assert_ne!(replacement_uuid, uuid);
+    let terminal = ConversationTerminalResultVm {
+        event_id: "replacement-event".into(),
+        run_id: "run-001".into(),
+        kind: crate::conversation_attention::ConversationTerminalResultKind::Completed,
+        occurred_at: "2026-01-01T00:00:00Z".into(),
+    };
+    crate::conversation_attention::record_terminal_result(&app, &ordinary, terminal.clone())
+        .unwrap();
+    let ack = acknowledge_terminal_result(&app, &ordinary, &terminal.event_id).unwrap();
+    assert!(ack.acknowledged && ack.unread_terminal_result.is_none());
+    let attention = app.paths.conversation_attention_file();
+    let before = fs::read(&attention).unwrap();
+    for invalid in [
+        locator(&ordinary, &uuid),
+        json!({"projectId":pid,"taskId":ordinary}),
+        locator(&ordinary, ""),
+    ] {
+        let response = mark(invalid.clone());
+        let unread =
+            crate::conversation_attention::unread_terminal_result(&app, &ordinary).unwrap();
+        assert!(
+            unread.is_none(),
+            "{invalid} marked replacement unread: {unread:?}; response={response:?}"
+        );
+        assert_eq!(fs::read(&attention).unwrap(), before);
+        let error = response.expect_err("invalid locator accepted");
+        if invalid.get("taskUuid").is_some() {
+            assert_eq!(error["code"], "task.not-found");
+        } else {
+            assert!(error.as_str().unwrap().contains("taskUuid"), "{error}");
+        }
+    }
+    assert_eq!(
+        mark(locator(&ordinary, &replacement_uuid)).unwrap(),
+        json!(terminal)
+    );
+    assert_eq!(
+        crate::conversation_attention::unread_terminal_result(&app, &ordinary).unwrap(),
+        Some(terminal)
+    );
     let stale = ipc(
         &reopened,
         "delete_conversation_task",
