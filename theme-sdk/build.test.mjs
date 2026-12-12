@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { globSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -111,7 +112,9 @@ async function enableWallpaperCapability(directory, descriptor = {
   opacity: 1, overlayColor: 'background', overlayOpacity: 0.5,
 }) {
   const themeDirectory = join(directory, 'themes', 'gold-band');
-  await updateJson(join(themeDirectory, 'manifest.json'), (manifest) => manifest.capabilities.push('wallpapers'));
+  await updateJson(join(themeDirectory, 'manifest.json'), (manifest) => {
+    if (!manifest.capabilities.includes('wallpapers')) manifest.capabilities.push('wallpapers');
+  });
   if (descriptor.assetId === 'fixture-wallpaper') {
     await addRasterAsset(directory, { assetId: 'fixture-wallpaper', kind: 'wallpaper' });
   }
@@ -122,12 +125,24 @@ async function enableWallpaperCapability(directory, descriptor = {
 }
 
 test('builds every declarative package and discovers a package without application changes', async () => {
-  const result = await withBuildFixture();
+  const discoveredId = 'builtin.discovery-fixture';
+  const result = await withBuildFixture(async (directory) => {
+    await updateJson(join(directory, 'themes', 'tech-neutral', 'manifest.json'), (manifest) => {
+      manifest.id = discoveredId;
+    });
+  }, async (directory, build) => {
+    if (build.status !== 0) return;
+    const themes = join(directory, 'themes');
+    const expected = await Promise.all(globSync('*/manifest.json', { cwd: themes }).map(async (path) =>
+      JSON.parse(await readFile(join(themes, path), 'utf8')).id
+    ));
+    const catalog = JSON.parse(await readFile(join(directory, 'web', 'src', 'themes', 'generated', 'catalog.json'), 'utf8'));
+    return { expected, actual: catalog.map((theme) => theme.id) };
+  });
 
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /Built 2 Theme Contract v2 packages/u);
-  assert.match(result.stdout, /builtin\.gold-band/u);
-  assert.match(result.stdout, /builtin\.tech-neutral/u);
+  assert.equal(result.status, 0, buildOutput(result));
+  assert.ok(result.inspection.actual.includes(discoveredId));
+  assert.deepEqual(result.inspection.actual.toSorted(), result.inspection.expected.toSorted());
 });
 
 test('rejects a package with a missing required semantic token', async () => {
@@ -245,7 +260,7 @@ test('emits a complete v2 runtime package with non-distributed icon and wallpape
     return {
       schemaVersion: runtime.schemaVersion,
       contractVersion: runtime.contractVersion,
-      capabilities: runtime.capabilities,
+      capabilities: runtime.capabilities.toSorted(),
       iconKind: icon?.kind,
       wallpaperKind: wallpaper?.kind,
       iconExists: Boolean(icon && await readFile(join(directory, 'web', 'public', icon.outputUrl.slice(1)))),
@@ -259,7 +274,7 @@ test('emits a complete v2 runtime package with non-distributed icon and wallpape
   assert.deepEqual(result.inspection, {
     schemaVersion: 2,
     contractVersion: 2,
-    capabilities: ['tokens', 'component-recipes', 'fonts', 'avatars', 'icons', 'wallpapers'],
+    capabilities: ['avatars', 'component-recipes', 'fonts', 'icons', 'tokens', 'wallpapers'],
     iconKind: 'icon',
     wallpaperKind: 'wallpaper',
     iconExists: true,

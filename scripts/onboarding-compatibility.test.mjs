@@ -22,6 +22,17 @@ test('unknown engines remain unknown; declarations never become runtime results'
   assert.ok(result.platforms.every((entry) => entry.runtime === 'not-tested'));
 });
 
+test('compatibility targets separate npx install flags from the pinned package and its arguments', () => {
+  const spec = '@scope/example@1.2.3';
+  const fromArgs = (args) => compatibilityTargets({ agents: [{ id: 'fixture', command: 'npx', args }] }, policy)[0];
+  for (const args of [[spec], ['-y', '--ignore-scripts', spec, '--acp'], ['--ignore-scripts', '--yes', spec]]) {
+    assert.deepEqual(fromArgs(args), { id: 'fixture', package: '@scope/example', version: '1.2.3' });
+  }
+  for (const args of [['--yes'], ['--registry', 'https://example.invalid', spec], ['--ignore-scripts=false', spec], ['-y', '@scope/example@^1.2.3']]) {
+    assert.throws(() => fromArgs(args), /Exact npm package version required: fixture/);
+  }
+});
+
 test('npm semver syntax, platform exclusions, and exact metadata identity are enforced', () => {
   const result = assessMetadata(target, { ...manifest, engines: { node: '^22.20.0 || >=24.0.0 <25' }, os: ['!win32'], cpu: ['x64'] }, policy);
   assert.ok(Object.values(result.nodeCandidates).every((status) => status === 'declared-compatible'));

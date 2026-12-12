@@ -51,6 +51,8 @@ Catalog 同时提供本机 ACP 命令与 npm 适配器启动信息。优先使�
 
 版本比较复用已有 Rust `semver`，不按字符串比较；正式门槛不接受预发布版本。npm engines 的范围语法在构建兼容矩阵时使用 npm 生态的标准解析器处理，不能假定它与 Rust 版本范围语法完全相同。安装器下载成功不等于检测成功，必须重新解析实际使用的本机工具链。
 
+兼容矩阵从 Catalog 的 npx 启动参数读取包名和精确版本。包名前支持安装选项 `-y`、`--yes` 和 `--ignore-scripts`。包名之后的参数交给 Agent。未识别的前置选项或非精确版本会使矩阵生成失败，并指出对应的 Catalog 条目。
+
 2026-11-04 npm 12 策略复核：npm 12.2.1 是官方 `latest`，engines 为 `^22.22.2 || ^24.15.0 || >=26.0.0`，`npx -y` 仍可用且 `_npx` 缓存布局未变，因此加入已验证 major 窗口。窗口只声明 npx 行为契约，不承担 Node 兼容性判断；Node 组合兼容仍由实际 npm 包的 engines 与实际 Node 版本交叉校验。不改成单纯的 `>=10.9` 下限，因为未验证的更高 major 会在发布第一天被静默接受，而 Agent 启动依赖 npx 的 exec 语义。
 
 2026-11-04 版本状态区分：`EnvironmentStatus` 增加 `unverified`，与 `unsupported` 分离。低于最小已验证 major、落在已验证 major 的接收区间外或预发布版本仍为 `unsupported`；高于或不属于任何已验证 major 的稳定版本为 `unverified`，返回 `setup.runtime-version-unverified`。2026-11-05 起，`unverified` 不再单独阻断 `runtimeReady`：只有当实际 Node/npm/npx 探针、路径一致性和 npm engines 交叉检查也通过时，才允许继续并在界面显示警告；过低、预发布、缺失、启动失败、路径不一致或 engines 不兼容仍硬阻断。`verifiedMajors` 与 `ranges` 同属打包策略，并以测试固定每个区间的下界 major 已登记。
