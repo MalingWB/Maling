@@ -2,7 +2,7 @@
 //! `.claude/design/multica-workflow-management/码灵对接说明(1).md` §5）。
 //!
 //! 与角色共享（`profiles::MulticaRoleExchange`）同通道不同资产：multica 只中转**编排模板**，
-//! 执行留在码灵。wire envelope 形状（§5.1）：`{id, name, isBuiltIn, workflow}`——字段名与本地
+//! 执行留在码灵。wire envelope：`{id, name, isBuiltIn, workflow, roles}`——模板字段与本地
 //! `WorkflowTemplate` camelCase 序列化天然对齐，`workflow` 即 `WorkflowDsl` 原生 wire 形态
 //! （节点 `type` tag、边 `$end`/`$new-round` 伪节点、`on` kebab 值两端一致）。
 //!
@@ -10,9 +10,15 @@
 //! 没有该字段——剥离由构造保证，序列化不可能带出（multica 发布校验 `MODEL_BINDINGS_PRESENT`
 //! 双保险的另一侧）。下载侧同理：payload 恒不带绑定，落库为空绑定，首次打开由客户端提示重绑。
 
+use std::collections::BTreeSet;
+use std::io;
+
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{WorkflowDsl, WorkflowTemplate};
+use super::profiles::{MulticaRoleExchange, profile_to_multica_exchange, visit_bundle_roles};
+use super::{App, WorkflowDsl, WorkflowTemplate};
+use crate::dsl::NodeDsl;
 
 /// multica 工作流共享的交换文档载荷（export 工单回传 body 的 `payload`；push-install 详情
 /// payload 同形）。wire 字段名即字段名：`isBuiltIn` camelCase（§4.2 示例），与角色交换的
@@ -29,21 +35,137 @@ pub struct MulticaWorkflowExchange {
     pub is_built_in: bool,
     /// 编排正文（节点/边/控制；不含任何设备私有配置——见模块注释 modelBindings 规则）。
     pub workflow: WorkflowDsl,
+    /// Referenced custom role definitions, keyed by their original profile IDs.
+    #[serde(default)]
+    pub roles: Vec<MulticaRoleExchange>,
 }
 
-/// 本地模板 → multica 交换文档（export 工单回传 body 的 payload）。
-///
-/// `modelBindings`/`optionalEntryStage`/时间戳不进 envelope：前两者是本地私有（§5.2），
-/// 时间戳无 wire 字段（multaca §4.2 envelope 定稿只有四键，未知键由服务端宽松保留是指
-/// **接收**第三方 payload 时的容忍，不是码灵要主动多发的理由）。
-pub fn workflow_template_to_multica_exchange(
-    template: &WorkflowTemplate,
-) -> MulticaWorkflowExchange {
-    MulticaWorkflowExchange {
-        id: template.id.clone(),
-        name: template.name.clone(),
-        is_built_in: template.is_built_in,
-        workflow: template.workflow.clone(),
+impl MulticaWorkflowExchange {
+    /// UTF-8 JSON payload (excluding the surrounding runtime-assets work order).
+    pub const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_ROLES: usize = 128;
+    const MAX_ROLE_CONTENT_BYTES: usize = 1024 * 1024;
+
+    fn new(template: WorkflowTemplate, roles: Vec<MulticaRoleExchange>) -> Self {
+        Self {
+            id: template.id,
+            name: template.name,
+            is_built_in: template.is_built_in,
+            workflow: template.workflow,
+            roles,
+        }
+    }
+
+    pub(super) fn validate_bundle_limits(&self) -> Result<()> {
+        ensure!(
+            self.roles.len() <= Self::MAX_ROLES,
+            "workflow role count exceeds limit"
+        );
+        ensure!(
+            self.roles
+                .iter()
+                .all(|role| role.content.len() <= Self::MAX_ROLE_CONTENT_BYTES),
+            "workflow role content exceeds limit"
+        );
+        // Count escaped JSON bytes without buffering a second copy. Stop on overflow.
+        struct Budget(usize);
+        impl io::Write for Budget {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| io::Error::other("workflow payload exceeds wire limit"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        serde_json::to_writer(Budget(Self::MAX_WIRE_BYTES), self)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("multica.workflow.role-missing: node={node_id}, role={role_id}")]
+pub(super) struct MissingWorkflowRole {
+    pub(super) node_id: String,
+    pub(super) role_id: String,
+}
+
+pub(super) fn workflow_role_refs(workflow: &WorkflowDsl) -> impl Iterator<Item = (&str, &str)> {
+    workflow.nodes.iter().flat_map(|node| {
+        let ids: &[String] = match node {
+            NodeDsl::Worker(worker) => worker.profile.as_slice(),
+            NodeDsl::AiDynamic(dynamic) => &dynamic.allowed_profiles,
+            NodeDsl::ParallelGroup(_) => &[],
+        };
+        ids.iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(move |id| (node.id(), id))
+    })
+}
+
+pub(super) fn workflow_role_ids(workflow: &WorkflowDsl) -> BTreeSet<String> {
+    workflow_role_refs(workflow)
+        .map(|(_, id)| id.to_owned())
+        .collect()
+}
+
+impl App {
+    pub fn export_workflow_template_for_multica(
+        &self,
+        key: &str,
+    ) -> Result<MulticaWorkflowExchange> {
+        // Use the authoring projection, never the executable snapshot with machine bindings.
+        let template = self
+            .prepared_workflow_templates()?
+            .templates
+            .into_iter()
+            .find(|template| template.id == key)
+            .ok_or_else(|| anyhow!("workflow template `{key}` not found"))?;
+        let ids = workflow_role_refs(&template.workflow)
+            .map(|(_, id)| id)
+            .collect();
+        let mut resolved = BTreeSet::new();
+        let mut roles = Vec::new();
+        let mut content_bytes = 0;
+        visit_bundle_roles(&self.paths, &ids, self.config.desktop_language, |profile| {
+            resolved.insert(profile.id.clone());
+            if profile.is_built_in {
+                return Ok(());
+            }
+            ensure!(
+                roles.len() < MulticaWorkflowExchange::MAX_ROLES,
+                "workflow role count exceeds limit"
+            );
+            ensure!(
+                profile.content.len() <= MulticaWorkflowExchange::MAX_ROLE_CONTENT_BYTES,
+                "workflow role content exceeds limit"
+            );
+            let role = profile_to_multica_exchange(&profile);
+            content_bytes += role.content.len();
+            ensure!(
+                content_bytes <= MulticaWorkflowExchange::MAX_WIRE_BYTES,
+                "workflow payload exceeds wire limit"
+            );
+            roles.push(role);
+            Ok(())
+        })?;
+        if let Some((node, id)) =
+            workflow_role_refs(&template.workflow).find(|(_, id)| !resolved.contains(*id))
+        {
+            return Err(MissingWorkflowRole {
+                node_id: node.into(),
+                role_id: id.into(),
+            }
+            .into());
+        }
+        roles.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let exchange = MulticaWorkflowExchange::new(template, roles);
+        exchange.validate_bundle_limits()?;
+        Ok(exchange)
     }
 }
 
@@ -100,13 +222,14 @@ mod tests {
 
     #[test]
     fn exchange_serializes_canonical_envelope_without_model_bindings() {
-        // wire 形态：四键 envelope、isBuiltIn camelCase、workflow 原生 DSL 形态；
+        // wire 形态：isBuiltIn camelCase、workflow 原生 DSL 形态、roles 恒为数组；
         // 永不携带 modelBindings / optionalEntryStage / 时间戳（§4.5/§5.2 剥离规则）。
-        let exchange = workflow_template_to_multica_exchange(&sample_template());
+        let exchange = MulticaWorkflowExchange::new(sample_template(), vec![]);
         let json = serde_json::to_value(&exchange).unwrap();
         assert_eq!(json["id"], "my-pipeline");
         assert_eq!(json["name"], "我的流水线");
         assert_eq!(json["isBuiltIn"], false);
+        assert_eq!(json["roles"], json!([]));
         assert_eq!(json["workflow"]["entry"], "dev");
         assert_eq!(json["workflow"]["nodes"][0]["type"], "worker");
         assert_eq!(json["workflow"]["nodes"][0]["profile"], "pf-builtin-dev");
@@ -121,7 +244,7 @@ mod tests {
     #[test]
     fn exchange_round_trips_through_wire_bytes() {
         // 外来 envelope（multica 推送安装 payload）→ 本地 exchange 反序列化（未知键如
-        // optionalEntryStage 宽容忽略）；再序列化与原 payload 键集一致（round-trip 稳定）。
+        // optionalEntryStage 宽容忽略）；旧包缺少 roles 时解码为空。
         let wire = json!({
             "id": "shared-pipeline",
             "name": "共享流水线",
@@ -143,6 +266,7 @@ mod tests {
         });
         let exchange: MulticaWorkflowExchange = serde_json::from_value(wire).unwrap();
         assert_eq!(exchange.id, "shared-pipeline");
+        assert!(exchange.roles.is_empty());
         assert!(exchange.is_built_in);
         assert_eq!(exchange.workflow.nodes.len(), 1);
         assert_eq!(exchange.workflow.control.max_attempts, Some(10));
@@ -150,7 +274,7 @@ mod tests {
         assert_eq!(back["id"], "shared-pipeline");
         assert_eq!(back["isBuiltIn"], true);
         assert_eq!(back["workflow"]["control"]["max_attempts"], 10);
-        // wire 键名锁定（本地 WorkflowDsl 序列化漂移时此处先红）：envelope camelCase 四键、
+        // wire 键名锁定（本地 WorkflowDsl 序列化漂移时此处先红）：envelope camelCase、
         // DSL 正文混合命名（executionSlotId 显式 camel，其余 Rust 原名）与 multica §5.1 一致。
         assert!(
             back["workflow"]["nodes"][0]
@@ -167,6 +291,130 @@ mod tests {
                 .get("executionSlotId")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn bundled_role_survives_workflow_wire_roundtrip() {
+        let mut wire =
+            serde_json::to_value(MulticaWorkflowExchange::new(sample_template(), vec![])).unwrap();
+        wire["roles"] = json!([{ "name": "pf-owned", "description": "review", "content": "role body", "is_builtin": false }]);
+        let exchange: MulticaWorkflowExchange = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(exchange).unwrap()["roles"],
+            wire["roles"]
+        );
+    }
+
+    #[test]
+    fn export_collects_only_referenced_custom_profiles_and_reports_missing_node() {
+        use crate::app::ProfileInput;
+        let root = tempfile::tempdir().unwrap();
+        let app = App::new(camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap());
+        let create = |name: &str| {
+            app.create_profile(ProfileInput {
+                name: name.into(),
+                summary: name.into(),
+                content: format!("body of {name}"),
+                dynamic_template: false,
+            })
+            .unwrap()
+        };
+        let worker = create("worker");
+        let planner = create("planner");
+        let _unused = create("not bundled");
+        let mut template = sample_template();
+        let NodeDsl::Worker(node) = &mut template.workflow.nodes[0] else {
+            unreachable!()
+        };
+        node.profile = Some(worker.id.clone());
+        template.workflow.nodes.push(serde_json::from_value(json!({"type": "ai-dynamic", "id": "plan", "provider": "agent", "allowedProfiles": [worker.id, planner.id, planner.id, "pf-builtin-dev"]})).unwrap());
+        let mut store = app.workflow_templates().unwrap();
+        store.templates.push(template);
+        app.save_workflow_template_store(&mut store).unwrap();
+        let exchange = app
+            .export_workflow_template_for_multica("my-pipeline")
+            .unwrap();
+        let expected = BTreeSet::from([worker.id.clone(), planner.id.clone()]);
+        assert_eq!(
+            exchange.roles.iter().map(|r| &r.name).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        assert!(
+            exchange
+                .roles
+                .contains(&profile_to_multica_exchange(&planner))
+        );
+        let wire = serde_json::to_value(exchange).unwrap();
+        assert!(wire.get("modelBindings").is_none());
+        assert!(wire["workflow"]["nodes"][0]["provider"].is_null());
+        std::fs::remove_file(&planner.path).unwrap();
+        let error = app
+            .export_workflow_template_for_multica("my-pipeline")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("node=plan") && error.contains(&planner.id),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn multica_review_null_slug_survives_three_hosts() {
+        let roots = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let hosts = roots
+            .each_ref()
+            .map(|root| App::new(camino::Utf8PathBuf::from_path_buf(root.path().into()).unwrap()));
+        let mut template = sample_template();
+        let NodeDsl::Worker(worker) = &mut template.workflow.nodes[0] else {
+            unreachable!()
+        };
+        worker.profile = Some("null".into());
+        let mut exchange = MulticaWorkflowExchange::new(
+            template,
+            vec![MulticaRoleExchange {
+                name: "null".into(),
+                description: "s".into(),
+                content: "---\nname: 'null'\nid: 'null'\ntitle: Role\n---\nbody".into(),
+                is_builtin: false,
+            }],
+        );
+        for host in &hosts {
+            host.install_workflow_bundle_from_multica(&exchange)
+                .unwrap();
+            assert_eq!(host.profile_show("null").unwrap().content, "body");
+            exchange = host
+                .export_workflow_template_for_multica("my-pipeline")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn bundle_limits_count_wire_escaping_and_accept_exact_limits() {
+        let role = MulticaRoleExchange {
+            name: "role".into(),
+            description: String::new(),
+            content: String::new(),
+            is_builtin: false,
+        };
+        let mut exchange = MulticaWorkflowExchange::new(
+            sample_template(),
+            vec![role.clone(); MulticaWorkflowExchange::MAX_ROLES],
+        );
+        exchange.validate_bundle_limits().unwrap();
+        exchange.roles.push(role);
+        assert!(exchange.validate_bundle_limits().is_err());
+        exchange.roles.truncate(1);
+        exchange.roles[0].content = "x".repeat(MulticaWorkflowExchange::MAX_ROLE_CONTENT_BYTES);
+        exchange.validate_bundle_limits().unwrap();
+        exchange.roles[0].content.push('x');
+        assert!(exchange.validate_bundle_limits().is_err());
+        exchange.roles[0].content = "\n引号\"".into();
+        let padding =
+            MulticaWorkflowExchange::MAX_WIRE_BYTES - serde_json::to_vec(&exchange).unwrap().len();
+        exchange.name.push_str(&"x".repeat(padding));
+        exchange.validate_bundle_limits().unwrap();
+        exchange.name.push('x');
+        assert!(exchange.validate_bundle_limits().is_err());
     }
 
     #[test]

@@ -968,6 +968,90 @@ fn stale_bound_forge_cannot_overwrite_a_worker_added_in_the_template_editor() {
 }
 
 #[test]
+fn multica_workflow_roles_round_trip_between_isolated_runtimes() {
+    use gold_band::app::ProfileInput;
+    use gold_band::dsl::NodeDsl;
+
+    let (publisher, _source_home) = fixture();
+    let (recipient, _target_home) = fixture();
+    let role_input = |body: &str| ProfileInput {
+        name: "Quality reviewer".into(),
+        summary: "Review the proposed change".into(),
+        content: body.into(),
+        dynamic_template: false,
+    };
+    let source = publisher
+        .create_profile(role_input("Publisher instructions"))
+        .unwrap();
+    let unrelated = recipient
+        .create_profile(role_input("Local instructions"))
+        .unwrap();
+    assert_ne!(source.id, unrelated.id);
+    let base = expect_saved(publisher.forge_compile(&spec(), None, 1));
+    let mut workflow = template_of(&publisher, &base.template_ids[0]).workflow;
+    let NodeDsl::Worker(worker) = &mut workflow.nodes[0] else {
+        panic!("expected worker")
+    };
+    worker.profile = Some(source.id.clone());
+    let saved = publisher
+        .save_workflow_template("Portable review".into(), workflow)
+        .unwrap();
+    let template = saved
+        .templates
+        .iter()
+        .find(|t| t.name == "Portable review")
+        .unwrap();
+    let artifact = serde_json::to_value(
+        publisher
+            .export_workflow_template_for_multica(&template.id)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(artifact.get("modelBindings").is_none());
+    assert_eq!(artifact["roles"].as_array().unwrap().len(), 1);
+    let exchange = serde_json::from_value(artifact).unwrap();
+    let (installed, _) = recipient
+        .install_workflow_template_from_multica(&exchange)
+        .unwrap();
+    assert_eq!(installed.id, template.id);
+    let NodeDsl::Worker(worker) = &installed.workflow.nodes[0] else {
+        panic!("expected worker")
+    };
+    assert_eq!(worker.profile.as_deref(), Some(source.id.as_str()));
+    assert_eq!(
+        recipient.profile_show(&source.id).unwrap().content,
+        source.content
+    );
+    assert_eq!(
+        recipient.profile_show(&unrelated.id).unwrap().content,
+        unrelated.content
+    );
+
+    let mut edit = role_input("Edited on recipient");
+    edit.name = recipient.profile_show(&source.id).unwrap().name;
+    let edited = recipient.update_profile(&source.id, edit).unwrap();
+    recipient
+        .install_workflow_template_from_multica(&exchange)
+        .unwrap();
+    assert_eq!(
+        recipient.profile_show(&source.id).unwrap().content,
+        edited.content
+    );
+    recipient.delete_profile(&source.id, true).unwrap();
+    recipient
+        .install_workflow_template_from_multica(&exchange)
+        .unwrap();
+    assert_eq!(
+        recipient.profile_show(&source.id).unwrap().content,
+        source.content
+    );
+    assert_eq!(
+        template_of(&recipient, &installed.id).workflow.id,
+        installed.workflow.id
+    );
+}
+
+#[test]
 fn reinstalled_external_key_is_not_the_bound_source_instance() {
     let (app, _temp) = fixture();
     let source = expect_saved(app.forge_compile(&spec(), None, 1));
@@ -975,6 +1059,7 @@ fn reinstalled_external_key_is_not_the_bound_source_instance() {
         id: "fixture-external".into(),
         name: "Imported".into(),
         is_built_in: false,
+        roles: vec![],
         workflow: template_of(&app, &source.template_ids[0]).workflow,
     };
     let (first, _) = app
@@ -1073,6 +1158,7 @@ fn multica_reuses_same_key_but_rejects_other_key_with_same_name() {
         id: "fixture-a".into(),
         name: "Imported".into(),
         is_built_in: false,
+        roles: vec![],
         workflow: source.workflow,
     };
     let imported = app
