@@ -96,17 +96,21 @@ pub(crate) struct ClaimAdmission {
     start: Option<tokio::sync::oneshot::Sender<()>>,
     parent: Option<String>,
 }
-/// The owner admitted for this launch, not whichever reporter later occupies the RunKey.
-pub(crate) struct ClaimReporter(Arc<Reporter>);
-impl ClaimReporter {
-    pub(crate) async fn drain(&self, timeout: Duration) {
-        self.0.close(timeout);
-        let _ = tokio::time::timeout(timeout, self.0.done.cancelled()).await;
-    }
-}
 impl ClaimAdmission {
-    pub(crate) fn reporter(&self) -> ClaimReporter {
-        ClaimReporter(self.worker.clone())
+    pub(crate) fn reject_start(&self) {
+        self.registry.revoke(
+            &self.worker.remote_task_id,
+            &self.key,
+            DRAIN_TIMEOUT,
+            None,
+            |s| {
+                s.active
+                    .get(&self.key)
+                    .is_some_and(|r| Arc::ptr_eq(r, &self.worker))
+            },
+        );
+        // The start sender has never been released: there is no allocated batch to drain.
+        self.worker.cancel.cancel();
     }
 
     pub(crate) fn commit(mut self) {
@@ -144,7 +148,12 @@ impl Drop for ClaimAdmission {
         {
             s.active.remove(&self.key);
             s.pending.remove(&self.key);
-            if let Some(previous) = self.parent.as_ref().and_then(|p| s.previous.remove(p)) {
+            if let Some(parent) = self.parent.as_ref()
+                && s.previous
+                    .get(parent)
+                    .is_some_and(|p| !p.worker.continuation.is_cancelled())
+                && let Some(previous) = s.previous.remove(parent)
+            {
                 if let Some((seed, link)) = previous.settled {
                     if !previous.worker.lock().stopped {
                         TranscriptRegistry::remember(&mut s, self.key.clone(), seed, link);
@@ -158,10 +167,73 @@ impl Drop for ClaimAdmission {
                 }
             }
         }
+        // Revoked while launch was provisional: its gated worker will never enter settle.
+        if s.previous
+            .get(&self.worker.remote_task_id)
+            .is_some_and(|p| Arc::ptr_eq(&p.worker, &self.worker))
+        {
+            s.previous.remove(&self.worker.remote_task_id);
+            // A displaced parent cannot resume producing, but retains its original drain deadline.
+            if let Some(id) = self.parent.as_ref()
+                && let Some(parent) = s.previous.get_mut(id)
+            {
+                if parent.settled.is_some() {
+                    s.previous.remove(id);
+                } else {
+                    parent.pending = None;
+                    parent.committed = true;
+                    parent.worker.close(DRAIN_TIMEOUT);
+                }
+            }
+        }
         self.worker.cancel.cancel();
     }
 }
+// Called in the existing state transaction, after in-memory admission has been sealed.
+fn discard_saved(
+    state: &mut gold_band::config::StateConfig,
+    config: &gold_band::config::RuntimeConfig,
+    remote: &str,
+    key: Option<&RunKey>,
+) -> bool {
+    let Some(origin) = super::reporter::origin(config) else {
+        return false;
+    };
+    if state.remote_transcript_origin.as_ref() != Some(&origin) {
+        return false;
+    }
+    state
+        .remote_transcript_continuity
+        .as_mut()
+        .is_some_and(|map| {
+            if key
+                .is_some_and(|k| map.get(remote).and_then(|s| s.owner.as_ref()) != Some(&k.owner()))
+            {
+                return false;
+            }
+            map.remove(remote).is_some()
+        })
+}
+
 impl TranscriptRegistry {
+    pub(crate) fn discard_invalidated(
+        &self,
+        state: &mut gold_band::config::StateConfig,
+        config: &gold_band::config::RuntimeConfig,
+        generation: u64,
+        remote: &str,
+        (project, task, run): (&str, &str, &str),
+    ) -> bool {
+        self.connection(generation)
+            .is_some_and(|fence| !fence.is_cancelled())
+            && discard_saved(
+                state,
+                config,
+                remote,
+                Some(&RunKey::new(project, task, run)),
+            )
+    }
+
     fn lock(&self) -> MutexGuard<'_, Entries> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -218,6 +290,28 @@ impl TranscriptRegistry {
         )
     }
     #[cfg(test)]
+    pub(in crate::multica) fn admit_loopback_fixture(
+        &self,
+        client: crate::multica::client::MulticaClient,
+        root: camino::Utf8PathBuf,
+    ) -> ClaimAdmission {
+        let link = Link {
+            run_root: Arc::new(move |_| root.clone()),
+            client: Arc::new(move || Some(client.clone())),
+            persist: Arc::new(|_, _, _| {}),
+        };
+        self.admit_claim(
+            0,
+            RunKey::new("p", "t", "r"),
+            "remote",
+            link,
+            None,
+            UsageClaim::Fresh,
+            None,
+        )
+        .unwrap()
+    }
+    #[cfg(test)]
     pub(super) fn register(
         &self,
         generation: u64,
@@ -242,6 +336,7 @@ impl TranscriptRegistry {
             guard.commit();
         }
     }
+    #[cfg(test)]
     pub(super) fn admit_claim(
         &self,
         generation: u64,
@@ -252,6 +347,21 @@ impl TranscriptRegistry {
         claim: UsageClaim,
         parent: Option<&str>,
     ) -> Result<ClaimAdmission, crate::multica::error::MulticaError> {
+        self.try_admit_claim(generation, key, remote, link, initial, claim, parent, false)
+            .map(|claim| claim.expect("new claim has no prior baseline requirement"))
+    }
+
+    pub(super) fn try_admit_claim(
+        &self,
+        generation: u64,
+        key: RunKey,
+        remote: &str,
+        link: Link,
+        initial: Option<&str>,
+        claim: UsageClaim,
+        parent: Option<&str>,
+        require_seed: bool,
+    ) -> Result<Option<ClaimAdmission>, crate::multica::error::MulticaError> {
         use crate::multica::error::MulticaError;
         let mut s = self.lock();
         if generation != s.generation || s.login_pending {
@@ -259,6 +369,14 @@ impl TranscriptRegistry {
         }
         if s.owns_remote(remote) {
             return Err(MulticaError::ClaimConflict);
+        }
+        if require_seed
+            && !s
+                .ready
+                .iter()
+                .any(|(_, seed, _)| seed.remote_task_id == remote)
+        {
+            return Ok(None); // Explicitly recognized redelivery; unknown sequence must not start at one.
         }
         let mut ceiling_input = None;
         let parent = if let Some(old) = s.active.get(&key).cloned() {
@@ -348,7 +466,7 @@ impl TranscriptRegistry {
                 p.worker.lock().usage_ceiling = Some(ceiling);
             }
         }
-        Ok(admission)
+        Ok(Some(admission))
     }
     fn activate(
         &self,
@@ -396,6 +514,7 @@ impl TranscriptRegistry {
         );
         reporter.followup = followup;
         reporter.cancel = s.connection.child_token();
+        reporter.continuation = reporter.cancel.child_token();
         let reporter = Arc::new(reporter);
         if let Some(p) = pending {
             let mut st = reporter.lock();
@@ -449,11 +568,11 @@ impl TranscriptRegistry {
                     tracing::warn!(task = %r.remote_task_id, dropped, "multica transcript dropped messages");
                 }
                 let seed = capture_continuation(&r);
-                if !r.lock().stopped {
+                if !r.lock().stopped && !r.continuation.is_cancelled() {
                     let cb = link.persist.clone();
                     let snapshot = seed.clone();
                     let owner = key.clone();
-                    let fence = r.cancel.clone();
+                    let fence = r.continuation.clone();
                     let _ =
                         tauri::async_runtime::spawn_blocking(move || cb(&fence, &owner, &snapshot))
                             .await;
@@ -485,6 +604,9 @@ impl TranscriptRegistry {
                 return;
             }
             let mut previous = s.previous.remove(&old.remote_task_id).unwrap();
+            if old.continuation.is_cancelled() {
+                return;
+            }
             // Pre-cutover pending events belong to the parent. Its follow-up reuses the
             // parent's frozen seq/cursors and never takes the child's event route.
             if let Some(mut pending) = previous.pending.take().filter(|_| !old.lock().stopped) {
@@ -537,9 +659,18 @@ impl TranscriptRegistry {
     }
     #[cfg(test)]
     pub(super) fn observe(&self, key: RunKey, event: &AcpUiEvent) {
-        self.observe_for(&key.0, &key.1, &key.2, event);
+        let mut context = super::projector::test_context();
+        context.task_id = key.1;
+        context.run_id = key.2;
+        self.observe_for(&key.0, &context, event);
     }
-    pub(super) fn observe_for(&self, project: &str, task: &str, run: &str, event: &AcpUiEvent) {
+    pub(super) fn observe_for(
+        &self,
+        project: &str,
+        context: &gold_band::app::AcpLiveEventContext,
+        event: &AcpUiEvent,
+    ) {
+        let (task, run) = (context.task_id.as_str(), context.run_id.as_str());
         let mut s = self.lock();
         if s.login_pending {
             return;
@@ -552,12 +683,12 @@ impl TranscriptRegistry {
                     return;
                 }
                 if !st.closing {
-                    st.project.observe(event);
+                    st.project.observe_for(context, event);
                     return;
                 }
                 drop(st);
                 let p = s.pending.entry(key).or_default();
-                p.project.observe(event);
+                p.project.observe_for(context, event);
                 p.closed = false;
                 return;
             }
@@ -577,7 +708,7 @@ impl TranscriptRegistry {
                 None,
                 true,
             );
-            r.lock().project.observe(event);
+            r.lock().project.observe_for(context, event);
         }
     }
     #[cfg(test)]
@@ -822,6 +953,79 @@ impl TranscriptRegistry {
             }),
         );
     }
+    /// Unlike normal completion, invalidation seals only the verified connection and execution.
+    pub(crate) fn remote_invalidated(
+        &self,
+        generation: u64,
+        remote: &str,
+        (project, task, run): (&str, &str, &str),
+        error: Option<&str>,
+    ) {
+        self.revoke(
+            remote,
+            &RunKey::new(project, task, run),
+            DRAIN_TIMEOUT,
+            error,
+            |s| s.generation == generation,
+        );
+    }
+
+    fn revoke(
+        &self,
+        remote: &str,
+        key: &RunKey,
+        timeout: Duration,
+        error: Option<&str>,
+        current: impl FnOnce(&Entries) -> bool,
+    ) -> Option<CancellationToken> {
+        let mut s = self.lock();
+        if !current(&s) {
+            return None;
+        }
+        s.ready
+            .retain(|(k, seed, _)| seed.remote_task_id != remote || k != key);
+        let retiring = if let Some(p) = s.previous.get_mut(remote).filter(|p| &p.key == key) {
+            if p.settled.is_some() {
+                s.previous.remove(remote);
+                return None;
+            }
+            p.pending = None;
+            p.committed = true;
+            p.worker.clone()
+        } else {
+            if s.active.get(key)?.remote_task_id != remote {
+                return None;
+            }
+            let worker = s.active.remove(key)?;
+            s.pending.remove(key);
+            s.ready.retain(|(k, _, _)| k != key);
+            // Keep sequence ownership until this worker exits, but remove it from all producer routes.
+            s.previous.insert(
+                remote.into(),
+                PreviousRoute {
+                    key: key.clone(),
+                    worker: worker.clone(),
+                    pending: None,
+                    settled: None,
+                    committed: true,
+                },
+            );
+            worker
+        };
+        if !retiring.continuation.is_cancelled() {
+            let mut st = retiring.lock();
+            retiring.continuation.cancel();
+            if !st.closing
+                && !st.stopped
+                && let Some(message) = error
+            {
+                st.project.push_error(message);
+            }
+        }
+        retiring.close(timeout);
+        Some(retiring.done.clone())
+    }
+
     pub(super) fn close(&self, key: &RunKey, timeout: Duration) -> Option<CancellationToken> {
         let s = self.lock();
         let r = s.active.get(key)?;
@@ -1008,6 +1212,49 @@ mod claim_reporter_tests {
     }
 
     #[tokio::test]
+    async fn start_authority_rejected_child_does_not_abort_confirmed_parent_batch() {
+        let registry = TranscriptRegistry::default();
+        let key = RunKey::new("project", "task", "run");
+        let link = Link {
+            run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
+            client: Arc::new(|| None),
+            persist: Arc::new(|_, _, _| {}),
+        };
+        let parent = registry
+            .admit_claim(
+                0,
+                key.clone(),
+                "parent",
+                link.clone(),
+                Some("accepted"),
+                UsageClaim::Fresh,
+                None,
+            )
+            .unwrap();
+        let worker = parent.worker.clone();
+        parent.commit();
+        let child = registry
+            .admit_claim(
+                0,
+                key.clone(),
+                "child",
+                link,
+                Some("unconfirmed"),
+                UsageClaim::Reused(None),
+                Some("parent"),
+            )
+            .unwrap();
+        child.reject_start();
+        drop(child);
+        assert!(registry.active(&key).is_none());
+        assert!(!worker.cancel.is_cancelled());
+        tokio::time::timeout(DRAIN_TIMEOUT, worker.done.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(capture_continuation(&worker).last_seq, 1);
+    }
+
+    #[tokio::test]
     async fn old_claim_drain_does_not_close_same_locator_child_reporter() {
         let registry = TranscriptRegistry::default();
         let key = RunKey::new("project", "local-task", "local-run");
@@ -1027,7 +1274,7 @@ mod claim_reporter_tests {
                 None,
             )
             .unwrap();
-        let parent_owner = parent.reporter();
+        let parent_worker = parent.worker.clone();
         parent.commit();
         let admit_child = || {
             registry
@@ -1046,23 +1293,27 @@ mod claim_reporter_tests {
         let rejected = admit_child();
         registry.error(&key, "aborted child event");
         drop(rejected);
-        assert!(Arc::ptr_eq(
-            &registry.active(&key).unwrap(),
-            &parent_owner.0
-        ));
-        assert!(!parent_owner.0.cancel.is_cancelled());
+        assert!(Arc::ptr_eq(&registry.active(&key).unwrap(), &parent_worker));
+        assert!(!parent_worker.cancel.is_cancelled());
         registry.error(&key, "parent after rollback");
         let child = admit_child();
-        let child_owner = child.reporter();
+        let child_worker = child.worker.clone();
         registry.error(&key, "child before launch returned");
         child.commit();
-        parent_owner.drain(DRAIN_TIMEOUT).await;
-        assert!(parent_owner.0.closing.is_cancelled());
-        assert!(!child_owner.0.closing.is_cancelled());
-        assert!(Arc::ptr_eq(&registry.active(&key).unwrap(), &child_owner.0));
-        child_owner.drain(DRAIN_TIMEOUT).await;
-        assert_eq!(capture_continuation(&parent_owner.0).last_seq, 2);
-        assert_eq!(capture_continuation(&child_owner.0).last_seq, 1);
+        let locator = (key.0.as_str(), key.1.as_str(), key.2.as_str());
+        registry.remote_invalidated(0, "parent", locator, None);
+        tokio::time::timeout(DRAIN_TIMEOUT, parent_worker.done.cancelled())
+            .await
+            .unwrap();
+        assert!(parent_worker.closing.is_cancelled());
+        assert!(!child_worker.closing.is_cancelled());
+        assert!(Arc::ptr_eq(&registry.active(&key).unwrap(), &child_worker));
+        registry.remote_invalidated(0, "child", locator, None);
+        tokio::time::timeout(DRAIN_TIMEOUT, child_worker.done.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(capture_continuation(&parent_worker).last_seq, 2);
+        assert_eq!(capture_continuation(&child_worker).last_seq, 1);
         registry.reset(1);
     }
 }

@@ -351,7 +351,7 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
     // 作废本地 Paused run。**不在 failed 上作废**--retryable 失败会被 server 重派，由 re-claim 续跑
     // （断点续跑）；作废 failed 会丢失续跑索引。terminal-failed（agent_error）的本地 Paused run 由
     // strict_continue fallback 兜底（用户续跑死 session -> 自动降级 fresh）。
-    reconcile_startup_orphans(app, &client).await;
+    reconcile_startup_orphans(app, &client, session).await;
 }
 
 /// 常驻心跳循环（3s）：PAT 续期 + 成员镜像 + 自愈注册 + 心跳 + 取消检测。
@@ -1044,6 +1044,9 @@ async fn detect_cancelled_active_runs<R: Runtime>(
         return;
     }
     for remote in active_run_remote_ids(app) {
+        let Some(run) = active_run_for(app, &remote) else {
+            continue;
+        };
         let invalidate = match client.get_task_status(&remote).await {
             Ok(status) => is_active_terminal(&status),
             Err(MulticaError::TokenInvalid(_)) => {
@@ -1054,7 +1057,7 @@ async fn detect_cancelled_active_runs<R: Runtime>(
             Err(_) => false,                         // 暂态网络/解码 -> 下 tick 重试
         };
         if invalidate {
-            spawn_invalidate(app, &remote).await;
+            spawn_invalidate(app, &remote, session, InvalidationOwner::Active(run)).await;
             // 本地 run 已作废（remote terminal / 404）-> 通知前端刷新 sidebar。
             emit_remote_tasks_updated(app);
         }
@@ -1062,15 +1065,19 @@ async fn detect_cancelled_active_runs<R: Runtime>(
 }
 
 /// 启动 reconcile：崩溃残留的 task_conversations 条目，remote cancelled/404 -> 作废本地 Paused run。
-async fn reconcile_startup_orphans<R: Runtime>(app: &AppHandle<R>, client: &MulticaClient) {
-    for remote in orphan_remote_ids(app) {
+async fn reconcile_startup_orphans<R: Runtime>(
+    app: &AppHandle<R>,
+    client: &MulticaClient,
+    session: u64,
+) {
+    for (remote, checkpoint) in orphan_checkpoints(app) {
         let invalidate = match client.get_task_status(&remote).await {
             Ok(status) => is_orphan_terminal(&status),
             Err(MulticaError::TaskNotFound) => true,
             Err(_) => false,
         };
         if invalidate {
-            spawn_invalidate(app, &remote).await;
+            spawn_invalidate(app, &remote, session, InvalidationOwner::Orphan(checkpoint)).await;
             // 本地 run 已作废（remote terminal / 404）-> 通知前端刷新 sidebar。
             emit_remote_tasks_updated(app);
         }
@@ -1090,51 +1097,77 @@ pub(super) fn active_run_remote_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<Strin
 }
 
 /// 崩溃残留 task_conversations 的 remote_task_id 集合（启动 reconcile 遍历用）。
-fn orphan_remote_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
+fn orphan_checkpoints<R: Runtime>(
+    app: &AppHandle<R>,
+) -> std::collections::HashMap<String, gold_band::config::RemoteTaskConversation> {
     app.try_state::<DesktopState>()
         .and_then(|desktop| desktop.context().ok())
         .and_then(|context| context.app().load_state().ok())
         .and_then(|state| state.remote_task_conversations)
-        .map(|map| map.keys().cloned().collect())
         .unwrap_or_default()
 }
 
+enum InvalidationOwner {
+    Active(super::state::ActiveRemoteRun),
+    Orphan(gold_band::config::RemoteTaskConversation),
+}
+
+// The GET owns only the captured transcript locator. No active row is needed after local finish;
+// a newer execution at that very locator, however, cannot be distinguished by the registry.
+fn polled_transcript_key<'a>(
+    expected: &'a super::state::ActiveRemoteRun,
+    live: Option<&super::state::ActiveRemoteRun>,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let key = (
+        expected.local_project_id.as_str(),
+        expected.local_task_id.as_str(),
+        expected.local_run_id.as_str(),
+    );
+    if live.is_some_and(|r| {
+        r.matches_local_locator(key.0, key.1, key.2)
+            && !(r.same_execution(expected) && r.started_at == expected.started_at)
+    }) {
+        return None;
+    }
+    Some(key)
+}
+
 /// 异步包装：sync 作废本地 run 经 spawn_blocking 执行（不阻塞 async runtime）。
-async fn spawn_invalidate<R: Runtime>(app: &AppHandle<R>, remote: &str) {
-    // 执行记录终态：remote 已被取消/删除 → 先落 error 行（立即入缓冲），排空放后台。
-    // 本函数在 3s 心跳 tick 上被 await，不能为了最多 5s 的排空阻塞取消检测循环。
-    let owned = active_run_for(app, remote);
-    if let Some(run) = &owned {
-        crate::multica::transcript::report_error(
-            run.transcript_delivery,
-            app,
-            &run.local_project_id,
-            &run.local_task_id,
-            &run.local_run_id,
-            "remote task cancelled or not found; local run invalidated",
-        );
+async fn spawn_invalidate<R: Runtime>(
+    app: &AppHandle<R>,
+    remote: &str,
+    session: u64,
+    owner: InvalidationOwner,
+) {
+    if let InvalidationOwner::Active(expected) = &owner {
+        let Some(sync) = app.try_state::<WorkspaceSync>() else {
+            return;
+        };
+        let Ok(_binding) = sync.current_binding(session) else {
+            return;
+        };
+        let Some(shared) = app.try_state::<SharedMulticaState>() else {
+            return;
+        };
+        let Ok(state) = shared.lock() else { return };
+        let live = state.active_runs.get(remote);
+        let Some(key) = polled_transcript_key(expected, live) else {
+            return;
+        };
+        if let Some(registry) = app.try_state::<crate::multica::transcript::TranscriptRegistry>() {
+            let error = (live.is_some_and(|r| r.same_execution(expected))
+                && expected.transcript_delivery
+                    == gold_band::app::observability::TranscriptDelivery::Routed)
+                .then_some("remote task cancelled or not found; local run invalidated");
+            registry.remote_invalidated(session, remote, key, error);
+        }
     }
     let teardown = app.clone();
     let remote = remote.to_owned();
-    let _ =
-        tauri::async_runtime::spawn_blocking(move || invalidate_remote_task(&teardown, &remote))
-            .await;
-    if let Some(run) = owned {
-        // Stop the local attempt before closing transcript admission; an asynchronous journal
-        // boundary arriving later is reconciled on the same owning reporter/baseline.
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            crate::multica::transcript::finish_run(
-                run.transcript_delivery,
-                &handle,
-                &run.local_project_id,
-                &run.local_task_id,
-                &run.local_run_id,
-                crate::multica::transcript::DRAIN_TIMEOUT,
-            )
-            .await;
-        });
-    }
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        invalidate_remote_task(&teardown, &remote, session, owner)
+    })
+    .await;
 }
 
 /// 取在飞 run 的本地映射（取消检测的终态上报用）。
@@ -1156,7 +1189,18 @@ fn active_run_for<R: Runtime>(
 /// `local_project_id` 经 `workspace_entry_for_project` 解析路径——绑定模型已下沉到任务级）；
 /// 回退 `task_conversations[remote]`（崩溃 orphan 场景，active_runs 已丢，用持久化 work_dir + local ids）。
 /// 再交 `bridge::teardown_active_run` 收尾。
-fn invalidate_remote_task<R: Runtime>(app: &AppHandle<R>, remote: &str) {
+fn invalidate_remote_task<R: Runtime>(
+    app: &AppHandle<R>,
+    remote: &str,
+    session: u64,
+    owner: InvalidationOwner,
+) {
+    let Some(sync) = app.try_state::<WorkspaceSync>() else {
+        return;
+    };
+    let Ok(binding) = sync.current_binding(session) else {
+        return;
+    };
     let Some(desktop) = app.try_state::<DesktopState>() else {
         return;
     };
@@ -1169,34 +1213,98 @@ fn invalidate_remote_task<R: Runtime>(app: &AppHandle<R>, remote: &str) {
     let home_app = context.app();
 
     // active_run 优先（在飞）-> 回退 task_conversations（崩溃 orphan）。
-    let active = shared.lock().ok().and_then(|g| g.active_run(remote));
-    let Some((workspace_path, local_task_id, local_run_id)) = active
-        .and_then(|run| {
-            let home_state = home_app.load_state().ok()?;
-            let (wp, _) = workspace_entry_for_project(&home_state, &run.local_project_id)?;
-            Some((wp, run.local_task_id, run.local_run_id))
-        })
-        .or_else(|| {
-            let state = home_app.load_state().ok()?;
-            let conv = state.remote_task_conversations.as_ref()?.get(remote)?;
-            let wp = conv.work_dir.clone()?;
-            Some((wp, conv.local_task_id.clone(), conv.local_run_id.clone()))
-        })
-    else {
+    let registry = app.try_state::<crate::multica::transcript::TranscriptRegistry>();
+    let mut locator = None;
+    if let Err(error) = home_app.with_state(|state| {
+        let Ok(mut runtime) = shared.lock() else {
+            return (false, ());
+        };
+        let live = runtime.active_runs.get(remote);
+        // A completed row is not authority to stop anything locally. Its matching saved
+        // transcript can still be retired, even if completion already consumed the live row.
+        let mut saved = false;
+        if let InvalidationOwner::Active(expected) = &owner {
+            let Some(key) = polled_transcript_key(expected, live) else {
+                return (false, ());
+            };
+            saved = registry.as_ref().is_some_and(|r| {
+                r.discard_invalidated(state, &context.config, session, remote, key)
+            });
+            if !live
+                .is_some_and(|r| r.same_execution(expected) && r.started_at == expected.started_at)
+            {
+                return (saved, ());
+            }
+        }
+        let checkpoint = state
+            .remote_task_conversations
+            .as_ref()
+            .and_then(|map| map.get(remote));
+        let (wp, project, task, run) = match &owner {
+            InvalidationOwner::Active(expected) => {
+                let Some((wp, project)) =
+                    workspace_entry_for_project(state, &expected.local_project_id)
+                else {
+                    return (saved, ());
+                };
+                (wp, project, &expected.local_task_id, &expected.local_run_id)
+            }
+            InvalidationOwner::Orphan(expected)
+                if live.is_none()
+                    && checkpoint.is_some_and(|c| {
+                        c.work_dir == expected.work_dir
+                            && c.local_task_id == expected.local_task_id
+                            && c.local_run_id == expected.local_run_id
+                    }) =>
+            {
+                let Some(wp) = expected.work_dir.as_ref().filter(|p| !p.is_empty()) else {
+                    return (false, ());
+                };
+                (
+                    wp.clone(),
+                    gold_band::storage::project_id_for_workspace(camino::Utf8Path::new(wp)),
+                    &expected.local_task_id,
+                    &expected.local_run_id,
+                )
+            }
+            _ => return (false, ()),
+        };
+        let Ok(local) = super::commands::LocalStartReservation::acquire(&project, task, run) else {
+            return (saved, ());
+        };
+        if matches!(owner, InvalidationOwner::Orphan(_)) {
+            let key = (project.as_str(), task.as_str(), run.as_str());
+            saved = registry.as_ref().is_some_and(|r| {
+                r.remote_invalidated(session, remote, key, None);
+                r.discard_invalidated(state, &context.config, session, remote, key)
+            });
+        }
+        let mut removed = false;
+        if let Some(map) = state.remote_task_conversations.as_mut()
+            && map.get(remote).is_some_and(|c| {
+                c.work_dir.as_deref() == Some(&wp)
+                    && &c.local_task_id == task
+                    && &c.local_run_id == run
+            })
+        {
+            map.remove(remote);
+            removed = true;
+        }
+        runtime.drop_active_run(remote);
+        locator = Some((wp, task.clone(), run.clone(), local));
+        (saved || removed, ())
+    }) {
+        tracing::warn!(task = %remote, %error, "multica invalidation: transcript state cleanup failed");
+    }
+    drop(binding);
+    let Some((workspace_path, local_task_id, local_run_id, _local_owner)) = locator else {
         return;
     };
 
     tracing::info!(task = %remote, "multica cancel-detection: invalidating local run");
     let workspace_app =
         home_app.with_repo_root(Utf8PathBuf::from(workspace_path), context.config.clone());
-    teardown_active_run(
-        &workspace_app,
-        &shared,
-        &home_app,
-        remote,
-        &local_task_id,
-        &local_run_id,
-    );
+    teardown_active_run(&workspace_app, &local_task_id, &local_run_id);
 }
 
 #[cfg(test)]
@@ -1314,6 +1422,341 @@ mod tests {
             body
         );
         stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum TranscriptBoundary {
+        Cancel,
+        Replaced,
+        Rollback,
+        SettledRollback,
+        Complete,
+    }
+
+    fn transcript_active_run() -> crate::multica::state::ActiveRemoteRun {
+        crate::multica::state::ActiveRemoteRun {
+            transcript_delivery: gold_band::app::observability::TranscriptDelivery::Routed,
+            workspace_id: "ws".into(),
+            issue_id: None,
+            local_project_id: "p".into(),
+            local_task_id: "t".into(),
+            local_run_id: "r".into(),
+            title: None,
+            started_at: String::new(),
+            issue_kind: None,
+            run_mode: "direct".into(),
+            dpms_required: false,
+            claim_system_story_id: None,
+            confirmed_dpms_report: None,
+            rejected_dpms_report: None,
+        }
+    }
+
+    async fn transcript_after_terminal(boundary: TranscriptBoundary) -> (bool, bool) {
+        use crate::multica::transcript::{self, DRAIN_TIMEOUT, TranscriptRegistry};
+        use gold_band::app::observability::TranscriptDelivery::Routed;
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        app.manage(TranscriptRegistry::default());
+        app.manage(super::WorkspaceSync::default());
+        let shared = crate::multica::shared_state();
+        shared
+            .lock()
+            .unwrap()
+            .register_active_run("remote", transcript_active_run());
+        let replacement = matches!(boundary, TranscriptBoundary::Replaced).then(|| shared.clone());
+        if let Some(state) = &replacement {
+            state
+                .lock()
+                .unwrap()
+                .active_runs
+                .get_mut("remote")
+                .unwrap()
+                .local_run_id = "before".into();
+        }
+        app.manage(shared);
+        let root = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(root.path()).unwrap();
+        let (listener, client) = loopback_client().await;
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (line, body, socket) = read_request(&listener).await;
+                seen.lock()
+                    .unwrap()
+                    .push((line.clone(), String::from_utf8(body).unwrap()));
+                let response = if line.starts_with("GET ") {
+                    if let Some(state) = &replacement {
+                        state
+                            .lock()
+                            .unwrap()
+                            .active_runs
+                            .get_mut("remote")
+                            .unwrap()
+                            .local_run_id = "r".into();
+                    }
+                    r#"{"status":"cancelled"}"#
+                } else {
+                    "{}"
+                };
+                send_response(socket, "200 OK", response).await;
+            }
+        });
+        let admission = app
+            .state::<TranscriptRegistry>()
+            .admit_loopback_fixture(client.clone(), root.to_owned());
+        let (_, pending) = transcript::launch_pending_start(Some(admission), || Ok(())).unwrap();
+        let pending = pending.unwrap();
+        let finish = || transcript::finish_run(Routed, handle, "p", "t", "r", DRAIN_TIMEOUT);
+        match boundary {
+            TranscriptBoundary::Cancel | TranscriptBoundary::Replaced => {
+                pending.commit();
+                super::detect_cancelled_active_runs(handle, &client, 0).await;
+            }
+            TranscriptBoundary::Rollback => pending.reject_start(),
+            TranscriptBoundary::SettledRollback => {
+                finish().await;
+                pending.reject_start();
+            }
+            TranscriptBoundary::Complete => pending.commit(),
+        }
+        finish().await;
+        let dir = root.join("attempt");
+        std::fs::create_dir_all(&dir).unwrap();
+        gold_band::acp::usage::append_prompt_completed(
+            &dir.join("acp.prompt-usage.jsonl"),
+            "late",
+            1,
+            "1Z",
+            None,
+            &gold_band::acp::usage::AcpPromptTokenUsage {
+                input_tokens: Some(37),
+                ..Default::default()
+            },
+            Some("provider"),
+            Some("model"),
+        )
+        .unwrap();
+        transcript::accumulate_usage(Routed, handle, "p", "t", "r", dir.as_str());
+        finish().await;
+        let mut event = gold_band::acp::events::normalize_session_update(
+            1,
+            None,
+            &serde_json::json!({"sessionUpdate":"agent_message_chunk"}),
+        );
+        event.kind = "textDelta".into();
+        event.content = Some("late-marker".into());
+        transcript::observe(
+            Routed,
+            handle,
+            "p",
+            &gold_band::app::AcpLiveEventContext {
+                task_id: "t".into(),
+                task_uuid: None,
+                run_id: "r".into(),
+                round_id: "rd".into(),
+                node_id: "n".into(),
+                attempt_id: "a".into(),
+                outer_node_id: None,
+                outer_attempt_id: None,
+            },
+            &event,
+        );
+        finish().await;
+        server.abort();
+        let _ = server.await;
+        let rows = requests.lock().unwrap();
+        (
+            rows.iter()
+                .any(|(p, b)| p.contains("/remote/messages") && b.contains("late-marker")),
+            rows.iter()
+                .any(|(p, b)| p.contains("/remote/usage") && b.contains("37")),
+        )
+    }
+
+    #[tokio::test]
+    async fn start_authority_status_after_local_finish_controls_live_and_restart_followup() {
+        use crate::multica::transcript::{
+            self, DRAIN_TIMEOUT, StartupTranscripts, TranscriptRegistry,
+        };
+        use crate::state::{DesktopContext, DesktopState};
+        use tauri::Manager;
+        const CHILD: &str = "GB_TEST_STATUS_AFTER_FINISH_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("GOLD_BAND_HOME", home.path().join("gold"))
+                .env("MALING_HOME", home.path().join("maling"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        for (status, can_follow_up) in [("completed", true), ("cancelled", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let (listener, client) = loopback_client().await;
+            let app = tauri::test::mock_app();
+            let handle = app.handle();
+            let registry = TranscriptRegistry::default();
+            let shared = crate::multica::shared_state();
+            let run = transcript_active_run();
+            app.manage(registry.clone());
+            app.manage(super::WorkspaceSync::default());
+            app.manage(shared.clone());
+            let context = DesktopContext {
+                repo_root: camino::Utf8Path::from_path(root.path()).unwrap().to_owned(),
+                config: gold_band::config::RuntimeConfig {
+                    desktop_multica_base_url: Some(format!(
+                        "http://{}",
+                        listener.local_addr().unwrap()
+                    )),
+                    desktop_multica_pat: Some("test".into()),
+                    desktop_multica_account: Some(gold_band::config::MulticaAccountRef {
+                        name: None,
+                        email: Some("test@example.invalid".into()),
+                    }),
+                    ..Default::default()
+                },
+                recent_workspaces: vec![],
+                needs_workspace: false,
+                connection_mcp_endpoint: None,
+            };
+            let store = context.app();
+            let config = context.config.clone();
+            app.manage(DesktopState::new(context));
+            shared
+                .lock()
+                .unwrap()
+                .register_active_run(status, run.clone());
+            transcript::admit_run(
+                handle,
+                0,
+                "p",
+                status,
+                "t",
+                "r",
+                None,
+                transcript::UsageClaim::Fresh,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap()
+            .commit();
+            let answer = async {
+                let (line, _, socket) = read_request(&listener).await;
+                assert!(line.starts_with("GET ") && line.contains(status));
+                transcript::finish_run(
+                    run.transcript_delivery,
+                    handle,
+                    "p",
+                    "t",
+                    "r",
+                    DRAIN_TIMEOUT,
+                )
+                .await;
+                store
+                    .with_state(|s| {
+                        assert!(crate::multica::bridge::finalize_terminal_state(
+                            s,
+                            &shared,
+                            status,
+                            &run,
+                            "completed",
+                            Some(&registry)
+                        ));
+                        assert!(
+                            s.remote_transcript_continuity
+                                .as_ref()
+                                .unwrap()
+                                .contains_key(status)
+                        );
+                        s.remote_task_conversations
+                            .get_or_insert_with(Default::default)
+                            .insert(
+                                status.into(),
+                                gold_band::config::RemoteTaskConversation {
+                                    local_task_id: "next-task".into(),
+                                    local_run_id: "next-run".into(),
+                                    session_id: None,
+                                    work_dir: None,
+                                },
+                            );
+                        (true, ())
+                    })
+                    .unwrap();
+                send_response(socket, "200 OK", &format!(r#"{{"status":"{status}"}}"#)).await;
+            };
+            tokio::join!(
+                super::detect_cancelled_active_runs(handle, &client, 0),
+                answer
+            );
+            let same_process = registry.begin_login(1).1.contains_key(status);
+            registry.reset(2);
+            let disk = store.load_state().unwrap();
+            assert!(
+                disk.remote_completed_tasks
+                    .iter()
+                    .any(|c| c.remote_task_id == status)
+            );
+            assert_eq!(
+                disk.remote_task_conversations.as_ref().unwrap()[status].local_run_id,
+                "next-run"
+            );
+            StartupTranscripts::new(&config, &disk).install(handle, 2);
+            let restarted = registry.begin_login(3).1.contains_key(status);
+            assert_eq!(
+                (same_process, restarted),
+                (can_follow_up, can_follow_up),
+                "late {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_authority_late_status_cannot_revoke_replacement_owner() {
+        assert_eq!(
+            transcript_after_terminal(TranscriptBoundary::Replaced).await,
+            (true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_route_cancellation_excludes_late_messages_and_usage() {
+        assert_eq!(
+            transcript_after_terminal(TranscriptBoundary::Cancel).await,
+            (false, false)
+        );
+    }
+    #[tokio::test]
+    async fn terminal_route_start_rollback_excludes_late_messages_and_usage() {
+        assert_eq!(
+            transcript_after_terminal(TranscriptBoundary::Rollback).await,
+            (false, false)
+        );
+    }
+    #[tokio::test]
+    async fn terminal_route_start_rollback_after_finish_removes_ready_route() {
+        assert_eq!(
+            transcript_after_terminal(TranscriptBoundary::SettledRollback).await,
+            (false, false)
+        );
+    }
+    #[tokio::test]
+    async fn terminal_route_normal_completion_allows_followup_messages_and_usage() {
+        assert_eq!(
+            transcript_after_terminal(TranscriptBoundary::Complete).await,
+            (true, true)
+        );
     }
 
     async fn loopback_client() -> (tokio::net::TcpListener, super::MulticaClient) {

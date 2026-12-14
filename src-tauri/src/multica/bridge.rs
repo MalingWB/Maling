@@ -88,37 +88,15 @@ enum TerminalAction {
 
 /// 作废 remote task 对应的本地 run（取消检测 / 启动 reconcile 共用，开发设计 4.4）。
 ///
-/// `run_pause(ProcessInterrupted)` + 杀 ACP + 清 `active_runs` + 清 `task_conversations[remote]`。
-/// 纯本地收尾，**不上报 multica 终态、不写终态历史、不做 DPMS 回写**（调用场景下 remote 已
-/// terminal——事后补写没有意义；本地会话保留可从会话列表直达）。
-/// 取 `workspace_app`（run_pause/杀 ACP）与 `home_app`（task_conversations 落 home-repo StateConfig）
-/// 两个不同 App 实例——索引与执行分属不同 repo root（开发设计 2.5）。
+/// 调用方已经按连接及执行身份移除远端映射，并保留本地启动占位直到这里返回。
+/// 这里只停对应本地 run，不上报终态、不写历史，也不按 remote ID 再次删除索引。
 ///
 /// ACP 取消按 `(local_task_id, local_run_id)` **定点**（run 级）：单任务收尾不得波及同工作区
 /// 其他会话/任务的活动 ACP 会话（workspace 级 `cancel_all_active_acp_attempts_best_effort`
 /// 仅用于应用关闭/全局恢复，不可复用到 task 级生命周期）。
-pub(crate) fn teardown_active_run(
-    workspace_app: &App,
-    shared: &SharedMulticaState,
-    home_app: &App,
-    remote_task_id: &str,
-    local_task_id: &str,
-    local_run_id: &str,
-) {
+pub(crate) fn teardown_active_run(workspace_app: &App, local_task_id: &str, local_run_id: &str) {
     let _ = workspace_app.run_pause(local_task_id, local_run_id, PauseReason::ProcessInterrupted);
     workspace_app.cancel_active_acp_attempts_for_run_best_effort(local_task_id, local_run_id);
-    if let Ok(mut guard) = shared.lock() {
-        guard.drop_active_run(remote_task_id);
-    }
-    // 清断点续跑索引经 with_state 原子 RMW（防并发终态/取消收尾 lost-update）；dirty 由键是否存在决定。
-    let _ = home_app.with_state(|state| {
-        let dirty = state
-            .remote_task_conversations
-            .as_mut()
-            .map(|convs| convs.remove(remote_task_id).is_some())
-            .unwrap_or(false);
-        (dirty, ())
-    });
 }
 
 /// 按 `RunOutcome` 分类终态动作（纯函数，开发设计 2.5 终态表）。
@@ -1430,7 +1408,7 @@ fn finalize_terminal(
     }
 }
 
-fn finalize_terminal_state(
+pub(super) fn finalize_terminal_state(
     state: &mut StateConfig,
     shared: &SharedMulticaState,
     remote_task_id: &str,

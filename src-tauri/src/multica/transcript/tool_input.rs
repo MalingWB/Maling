@@ -21,60 +21,166 @@ const PATCH_MARKERS: [&str; 4] = [
     "*** Delete File:",
 ];
 
-/// 归一化入口：必定返回一个 JSON 对象（形状优先，兜底透传 + 上限收紧）。
-pub(crate) fn normalize_tool_input(input: &Value) -> Value {
+/// `None` means the work or wire budget was exhausted, not a provider-supplied snapshot.
+pub(super) fn normalize_tool_input(input: &Value) -> Option<Value> {
     let Some(object) = input.as_object() else {
-        return json!({});
+        return Some(json!({}));
     };
-    let normalized = normalize_object(object);
-    cap_serialized(normalized)
+    let mut budget = InputBudget {
+        nodes: 1024,
+        bytes: MAX_INPUT_BYTES,
+    };
+    // Reserve the usable command before trying richer shapes. A malformed/over-budget
+    // changes array cannot mask it; a valid file change still takes precedence.
+    let command = object
+        .get("command")
+        .and_then(Value::as_str)
+        .and_then(|s| budget.string(s));
+    if let Some(projected) = budget.file_or_patch(object).and_then(cap_serialized) {
+        return Some(projected);
+    }
+    if let Some(command) = command {
+        return cap_serialized(json!({"command": command}));
+    }
+    cap_serialized(Value::Object(budget.object(object, 0)?))
 }
 
-fn normalize_object(object: &Map<String, Value>) -> Value {
-    if let Some(changes) = object.get("changes").and_then(Value::as_array) {
-        let changes: Vec<Value> = changes.iter().filter_map(change_object).collect();
-        if !changes.is_empty() {
-            return json!({ "changes": changes });
+struct InputBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl InputBudget {
+    fn string(&mut self, text: &str) -> Option<String> {
+        let mut clean = String::new();
+        for ch in text.chars().take(MAX_INPUT_FIELD_CHARS) {
+            self.bytes = self.bytes.checked_sub(ch.len_utf8())?;
+            if ch != '\0' {
+                clean.push(ch);
+            }
         }
+        Some(clean)
     }
 
-    if let Some(file_path) = first_string(object, &["file_path", "path", "file"]) {
-        if let Some(content) = object.get("content").and_then(Value::as_str) {
-            return json!({
-                "file_path": file_path,
-                "content": cap_field(content),
-            });
+    fn object(&mut self, object: &Map<String, Value>, depth: usize) -> Option<Map<String, Value>> {
+        if object.len() > self.nodes {
+            return None;
         }
-        if let (Some(old_string), Some(new_string)) = (
-            object.get("old_string").and_then(Value::as_str),
-            object.get("new_string").and_then(Value::as_str),
-        ) {
-            return json!({
-                "file_path": file_path,
-                "old_string": cap_field(old_string),
-                "new_string": cap_field(new_string),
-            });
+        let mut result = Map::new();
+        for (key, value) in object {
+            let key = self.string(key)?;
+            // Truncation or NUL stripping must not silently replace another member.
+            if result.insert(key, self.value(value, depth + 1)?).is_some() {
+                return None;
+            }
         }
-        if let Some(edits) = object.get("edits").and_then(Value::as_array)
-            && let Some(synthesized) = edits_to_changes(&file_path, edits)
+        Some(result)
+    }
+
+    fn value(&mut self, value: &Value, depth: usize) -> Option<Value> {
+        if depth > 32 {
+            return None;
+        }
+        self.nodes = self.nodes.checked_sub(1)?;
+        Some(match value {
+            Value::String(s) => Value::String(self.string(s)?),
+            Value::Object(obj) => Value::Object(self.object(obj, depth)?),
+            Value::Array(items) => {
+                if items.len() > self.nodes {
+                    return None;
+                }
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|v| self.value(v, depth + 1))
+                        .collect::<Option<_>>()?,
+                )
+            }
+            scalar => scalar.clone(),
+        })
+    }
+}
+
+impl InputBudget {
+    // Read only fields consumed by the wire shape. Unrelated metadata must neither
+    // allocate nor spend the budget of an otherwise reportable command or edit.
+    fn file_or_patch(&mut self, object: &Map<String, Value>) -> Option<Value> {
+        if let Some(rows) = object.get("changes").and_then(Value::as_array) {
+            let rows = self.string_rows(
+                rows,
+                &[
+                    "path",
+                    "file_path",
+                    "file",
+                    "kind",
+                    "diff",
+                    "move_path",
+                    "move_to",
+                    "moveTo",
+                ],
+            )?;
+            let changes: Vec<_> = rows.iter().filter_map(change_object).collect();
+            if !changes.is_empty() {
+                return Some(json!({"changes": changes}));
+            }
+        }
+        let text = |key: &str| object.get(key).and_then(Value::as_str);
+        let content = text("content");
+        let replace = text("old_string").zip(text("new_string"));
+        let edits = object.get("edits").and_then(Value::as_array);
+        if content.is_some() || replace.is_some() || edits.is_some() {
+            for path in ["file_path", "path", "file"].into_iter().filter_map(text) {
+                let clean = self.string(path)?;
+                let path = clean.trim();
+                if path.is_empty() {
+                    continue;
+                }
+                if let Some(content) = content {
+                    return Some(json!({"file_path":path, "content":self.string(content)?}));
+                }
+                if let Some((old, new)) = replace {
+                    return Some(
+                        json!({"file_path":path, "old_string":self.string(old)?, "new_string":self.string(new)?}),
+                    );
+                }
+                if let Some(edits) = edits {
+                    let rows = self.string_rows(edits, &["old_string", "new_string"])?;
+                    if let Some(changes) = edits_to_changes(path, &rows) {
+                        return Some(json!({"changes":changes}));
+                    }
+                }
+                break;
+            }
+        }
+        for raw in ["content", "diff", "input", "patch", "rawInput", "text"]
+            .into_iter()
+            .filter_map(text)
         {
-            return json!({ "changes": synthesized });
+            let candidate = self.string(raw)?;
+            if PATCH_MARKERS.iter().any(|m| candidate.contains(m))
+                && let Some(changes) = parse_patch(&candidate)
+            {
+                return Some(json!({"changes":changes}));
+            }
         }
+        None
     }
 
-    if let Some(changes) = object
-        .iter()
-        .find_map(|(key, value)| patch_candidate(key, value))
-        .and_then(parse_patch)
-    {
-        return json!({ "changes": changes });
+    fn string_rows(&mut self, rows: &[Value], fields: &[&str]) -> Option<Vec<Value>> {
+        self.nodes = self.nodes.checked_sub(rows.len())?;
+        let mut selected = Vec::with_capacity(rows.len());
+        for row in rows.iter().filter_map(Value::as_object) {
+            let mut result = Map::new();
+            for &key in fields {
+                if let Some(s) = row.get(key).and_then(Value::as_str) {
+                    self.nodes = self.nodes.checked_sub(1)?;
+                    result.insert(key.to_owned(), Value::String(self.string(s)?));
+                }
+            }
+            selected.push(Value::Object(result));
+        }
+        Some(selected)
     }
-
-    if let Some(command) = object.get("command").and_then(Value::as_str) {
-        return json!({ "command": cap_field(command) });
-    }
-
-    Value::Object(object.clone())
 }
 
 fn first_string(object: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -143,23 +249,6 @@ fn edits_to_changes(file_path: &str, edits: &[Value]) -> Option<Vec<Value>> {
             "diff": cap_field(&diff),
         })]
     })
-}
-
-/// Codex `apply_patch`：`*** Begin Patch` / `*** Update File:` / `*** Add File:` /
-/// `*** Delete File:` / `*** Move to:` / `*** End Patch`。
-///
-/// 兼容多种承载 key（`patch` / `input` / `diff` / `content` / `text` / `rawInput`），
-/// 只对含补丁标记的字符串做解析，避免把普通文件内容误判成补丁。
-fn patch_candidate<'a>(key: &str, value: &'a Value) -> Option<&'a str> {
-    const KEYS: [&str; 6] = ["patch", "input", "diff", "content", "text", "rawInput"];
-    if !KEYS.contains(&key) {
-        return None;
-    }
-    let text = value.as_str()?;
-    PATCH_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
-        .then_some(text)
 }
 
 fn parse_patch(text: &str) -> Option<Vec<Value>> {
@@ -235,21 +324,27 @@ fn cap_field(value: &str) -> String {
 
 /// 单字段上限之后仍超整体上限时，二次收紧所有字符串；还不行就只报一个截断标记，
 /// 保证批次能被服务端接受（服务端对超大体量不做拒绝，但我们不把几百 KB 塞进一条消息）。
-fn cap_serialized(value: Value) -> Value {
+fn cap_serialized(value: Value) -> Option<Value> {
     if serialized_len(&value) <= MAX_INPUT_BYTES {
-        return value;
+        return Some(value);
     }
     let tightened = cap_strings(value, MAX_INPUT_FIELD_CHARS / 8);
-    if serialized_len(&tightened) <= MAX_INPUT_BYTES {
-        return tightened;
-    }
-    json!({ "truncated": true })
+    (serialized_len(&tightened) <= MAX_INPUT_BYTES).then_some(tightened)
 }
 
-fn serialized_len(value: &Value) -> usize {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .unwrap_or(0)
+pub(super) fn serialized_len(value: &impl serde::Serialize) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Counter(0);
+    serde_json::to_writer(&mut count, value).map_or(usize::MAX, |()| count.0)
 }
 
 fn cap_strings(value: Value, max_chars: usize) -> Value {
@@ -275,6 +370,10 @@ fn cap_strings(value: Value, max_chars: usize) -> Value {
 mod tests {
     use super::*;
 
+    fn normalized(input: &Value) -> Value {
+        normalize_tool_input(input).expect("expected reportable input")
+    }
+
     fn changes(value: &Value) -> &Vec<Value> {
         value
             .get("changes")
@@ -290,7 +389,7 @@ mod tests {
                 {"file_path": "b.rs", "kind": "add", "diff": "+new"},
             ]
         });
-        let normalized = normalize_tool_input(&input);
+        let normalized = normalized(&input);
         let changes = changes(&normalized);
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0]["path"], "a.rs");
@@ -303,7 +402,7 @@ mod tests {
     fn normalizes_whole_file_write() {
         let input = json!({"file_path": "src/a.rs", "content": "hello"});
         assert_eq!(
-            normalize_tool_input(&input),
+            normalized(&input),
             json!({"file_path": "src/a.rs", "content": "hello"})
         );
     }
@@ -312,7 +411,7 @@ mod tests {
     fn normalizes_string_replace_edit() {
         let input = json!({"file_path": "src/a.rs", "old_string": "old", "new_string": "new"});
         assert_eq!(
-            normalize_tool_input(&input),
+            normalized(&input),
             json!({"file_path": "src/a.rs", "old_string": "old", "new_string": "new"})
         );
     }
@@ -323,7 +422,7 @@ mod tests {
             "file_path": "src/a.rs",
             "edits": [{"old_string": "old\nline", "new_string": "new\nline"}],
         });
-        let normalized = normalize_tool_input(&input);
+        let normalized = normalized(&input);
         let changes = changes(&normalized);
         assert_eq!(changes[0]["path"], "src/a.rs");
         assert_eq!(changes[0]["kind"], "update");
@@ -345,7 +444,7 @@ mod tests {
                      *** Delete File: src/c.rs\n\
                      *** End Patch";
         let input = json!({"input": patch});
-        let normalized = normalize_tool_input(&input);
+        let normalized = normalized(&input);
         let changes = changes(&normalized);
         assert_eq!(changes.len(), 3);
         assert_eq!(changes[0]["path"], "src/a.rs");
@@ -368,7 +467,7 @@ mod tests {
                      -a\n\
                      +b\n\
                      *** End Patch";
-        let normalized = normalize_tool_input(&json!({"patch": patch}));
+        let normalized = normalized(&json!({"patch": patch}));
         let changes = changes(&normalized);
         assert_eq!(changes[0]["path"], "old/path.rs");
         assert_eq!(changes[0]["move_path"], "new/path.rs");
@@ -378,34 +477,31 @@ mod tests {
     #[test]
     fn plain_content_is_not_mistaken_for_patch() {
         let input = json!({"content": "no patch markers here"});
-        assert_eq!(normalize_tool_input(&input), input);
+        assert_eq!(normalized(&input), input);
     }
 
     #[test]
     fn shell_command_shape_wins_over_passthrough() {
         let input = json!({"command": "cargo test", "description": "run tests"});
-        assert_eq!(
-            normalize_tool_input(&input),
-            json!({"command": "cargo test"})
-        );
+        assert_eq!(normalized(&input), json!({"command": "cargo test"}));
     }
 
     #[test]
     fn unknown_shape_passes_through() {
         let input = json!({"query": "gold band", "limit": 5});
-        assert_eq!(normalize_tool_input(&input), input);
+        assert_eq!(normalized(&input), input);
     }
 
     #[test]
     fn capped_input_never_exceeds_budget() {
         let input = json!({"content": "x".repeat(10 * MAX_INPUT_BYTES)});
-        let normalized = normalize_tool_input(&input);
+        let normalized = normalized(&input);
         assert!(serialized_len(&normalized) <= MAX_INPUT_BYTES);
     }
 
     #[test]
     fn nul_bytes_are_removed() {
         let input = json!({"file_path": "a.rs", "content": "a\0b"});
-        assert_eq!(normalize_tool_input(&input)["content"], "ab");
+        assert_eq!(normalized(&input)["content"], "ab");
     }
 }

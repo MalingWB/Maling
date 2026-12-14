@@ -67,6 +67,8 @@ pub(crate) struct Reporter {
     state: Mutex<ReporterState>,
     pub(super) notify: Notify,
     pub(super) cancel: CancellationToken,
+    // Revocation fences journal reads and continuation writes without aborting a buffered batch.
+    pub(super) continuation: CancellationToken,
     pub(super) closing: CancellationToken,
     pub(super) done: CancellationToken,
 }
@@ -162,6 +164,7 @@ impl Reporter {
             }),
             notify: Notify::new(),
             cancel: Default::default(),
+            continuation: Default::default(),
             closing: Default::default(),
             done: Default::default(),
         }
@@ -244,7 +247,7 @@ impl Reporter {
             let dir = Utf8Path::new(physical);
             let previous = {
                 let mut state = self.lock();
-                if state.settled || state.stopped {
+                if state.settled || state.stopped || self.continuation.is_cancelled() {
                     return;
                 }
                 let Some(key) = attempt_key(&self.run_root, dir)
@@ -277,7 +280,7 @@ impl Reporter {
                 })
             });
             let mut state = self.lock();
-            if state.settled || state.stopped {
+            if state.settled || state.stopped || self.continuation.is_cancelled() {
                 return;
             }
             // A read already in flight at cutover must not publish an unbounded suffix.
@@ -318,7 +321,7 @@ impl Reporter {
     }
 }
 
-fn origin(config: &gold_band::config::RuntimeConfig) -> Option<RemoteTranscriptOrigin> {
+pub(super) fn origin(config: &gold_band::config::RuntimeConfig) -> Option<RemoteTranscriptOrigin> {
     let server = crate::multica::config::multica_base_url(config)?;
     let url = url::Url::parse(&server).ok()?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -391,6 +394,16 @@ pub(crate) fn resume_usage_boundary(
     })
 }
 
+pub(crate) fn launch_pending_start<T>(
+    admission: Option<super::registry::ClaimAdmission>,
+    launch: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<(T, Option<super::registry::ClaimAdmission>)> {
+    // Local execution can publish synchronously, but only the remote start result owns the sender.
+    let result = launch()?;
+    Ok((result, admission))
+}
+
+#[cfg(test)]
 pub(crate) fn launch_with_admission<T>(
     admission: Option<super::registry::ClaimAdmission>,
     launch: impl FnOnce() -> anyhow::Result<T>,
@@ -412,6 +425,7 @@ pub(crate) fn admit_run<R: Runtime>(
     initial: Option<&str>,
     claim: UsageClaim,
     parent: Option<&str>,
+    require_seed: bool,
 ) -> Result<Option<super::registry::ClaimAdmission>, MulticaError> {
     let sync = app.state::<crate::multica::loop_::WorkspaceSync>();
     let context = {
@@ -421,17 +435,16 @@ pub(crate) fn admit_run<R: Runtime>(
     let Some(link) = context.and_then(|context| link(app, session, &context)) else {
         return Ok(None);
     };
-    app.state::<TranscriptRegistry>()
-        .admit_claim(
-            session,
-            RunKey::new(project, task, run),
-            remote,
-            link,
-            initial,
-            claim,
-            parent,
-        )
-        .map(Some)
+    app.state::<TranscriptRegistry>().try_admit_claim(
+        session,
+        RunKey::new(project, task, run),
+        remote,
+        link,
+        initial,
+        claim,
+        parent,
+        require_seed,
+    )
 }
 
 pub(crate) fn native_prompt_started<R: Runtime>(
@@ -462,12 +475,8 @@ pub(crate) fn observe<R: Runtime>(
     {
         return;
     }
-    app.state::<TranscriptRegistry>().observe_for(
-        project,
-        &context.task_id,
-        &context.run_id,
-        event,
-    );
+    app.state::<TranscriptRegistry>()
+        .observe_for(project, context, event);
 }
 
 /// Taken from the state already read by desktop bootstrap (or by explicit login), before
@@ -879,7 +888,7 @@ async fn report_usage_if_dirty(reporter: &Reporter) {
 async fn report_usage(reporter: &Reporter) {
     let rows = {
         let state = reporter.lock();
-        if state.stopped {
+        if state.stopped || reporter.continuation.is_cancelled() {
             return;
         }
         state.usage.rows()
@@ -1611,17 +1620,31 @@ mod tests {
                     None,
                     UsageClaim::Fresh,
                     None,
-                ).unwrap()
+                    false,
+                )
+                .unwrap()
             };
             let failed: anyhow::Result<()> = launch_with_admission(prepare(), || {
-                observe(TranscriptDelivery::Routed, app.handle(), &k.0, &event, &text("aborted"));
+                observe(
+                    TranscriptDelivery::Routed,
+                    app.handle(),
+                    &k.0,
+                    &event,
+                    &text("aborted"),
+                );
                 anyhow::bail!("launch rejected")
             });
             assert!(failed.is_err() && registry.active(&k).is_none());
             assert_eq!(registry.baseline(&key()).unwrap().last_seq, 7);
             launch_with_admission(prepare(), || {
                 // Simulates a writer that synchronously emits before returning a VM/launch result.
-                observe(TranscriptDelivery::Routed, app.handle(), &k.0, &event, &text("first accepted"));
+                observe(
+                    TranscriptDelivery::Routed,
+                    app.handle(),
+                    &k.0,
+                    &event,
+                    &text("first accepted"),
+                );
                 assert_eq!(
                     capture_continuation(&registry.active(&k).unwrap()).last_seq,
                     expected - 1
@@ -2251,8 +2274,11 @@ mod tests {
         // missing acceptance above remains uncharged; only the proven suffix counts.
         let app = tauri::test::mock_app();
         app.manage(reg.clone());
-        let accepted =
-            crate::commands::remote_usage_lifecycle_callback(app.handle().clone(), paths, TranscriptDelivery::Routed);
+        let accepted = crate::commands::remote_usage_lifecycle_callback(
+            app.handle().clone(),
+            paths,
+            TranscriptDelivery::Routed,
+        );
         for (attempt, seq, tokens, node, nested) in
             [(&omitted, 3, 20, "A", false), (&fresh, 1, 7, "leaf", true)]
         {
@@ -2889,6 +2915,188 @@ mod tests {
         let continuation = capture_continuation(&reporter);
         assert_eq!(continuation.remote_task_id, "task-1");
         assert_eq!(continuation.last_seq, 1);
+    }
+
+    #[tokio::test]
+    async fn start_authority_local_finish_never_sends_or_persists_before_remote_confirmation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registry = TranscriptRegistry::default();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let called = sends.clone();
+        let disk = Arc::new(Mutex::new(StateConfig {
+            remote_transcript_origin: Some(test_origin()),
+            ..Default::default()
+        }));
+        let written = disk.clone();
+        let link = Link {
+            run_root: test_link().run_root,
+            client: Arc::new(move || {
+                called.fetch_add(1, Ordering::SeqCst);
+                None
+            }),
+            persist: Arc::new(move |_, k, seed| {
+                apply_continuation_write(&mut written.lock().unwrap(), k, seed)
+            }),
+        };
+        let claim = registry
+            .admit_claim(
+                0,
+                key(),
+                "remote",
+                link,
+                Some("unconfirmed"),
+                UsageClaim::Fresh,
+                None,
+            )
+            .unwrap();
+        let (_, pending) = launch_pending_start(Some(claim), || Ok(())).unwrap();
+        let done = registry.close(&key(), DRAIN_TIMEOUT).unwrap();
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, done.cancelled()).await;
+        drop(pending); // No disk cleanup: even a failed write must not resurrect an unconfirmed claim.
+        let mut disk = disk.lock().unwrap();
+        disk.remote_completed_tasks
+            .push(completed_entry("remote", &key().1));
+        assert_eq!(
+            (
+                sends.load(Ordering::SeqCst),
+                restore_baselines(&disk, &test_origin()).len()
+            ),
+            (0, 0)
+        );
+        assert!(registry.baseline(&key()).is_none());
+    }
+
+    #[tokio::test]
+    async fn start_authority_confirmed_cancel_discards_only_matching_saved_owner() {
+        let registry = TranscriptRegistry::default();
+        let state = Arc::new(Mutex::new(StateConfig {
+            remote_transcript_origin: Some(test_origin()),
+            ..Default::default()
+        }));
+        let mut link = test_link();
+        let disk = state.clone();
+        link.persist = Arc::new(move |_, k, seed| {
+            apply_continuation_write(&mut disk.lock().unwrap(), k, seed)
+        });
+        let claim = registry
+            .admit_claim(
+                0,
+                key(),
+                "remote",
+                link,
+                Some("first"),
+                UsageClaim::Fresh,
+                None,
+            )
+            .unwrap();
+        claim.commit();
+        registry
+            .close(&key(), DRAIN_TIMEOUT)
+            .unwrap()
+            .cancelled()
+            .await;
+        let mut disk = state.lock().unwrap();
+        disk.remote_completed_tasks
+            .push(completed_entry("remote", &key().1));
+        assert_eq!(restore_baselines(&disk, &test_origin()).len(), 1);
+        let key = key();
+        let locator = (key.0.as_str(), key.1.as_str(), key.2.as_str());
+        registry.remote_invalidated(0, "remote", locator, None);
+        let config = gold_band::config::RuntimeConfig {
+            desktop_multica_base_url: Some(test_origin().server),
+            desktop_multica_account: Some(gold_band::config::MulticaAccountRef {
+                name: None,
+                email: Some(test_origin().account),
+            }),
+            ..Default::default()
+        };
+        assert!(!registry.discard_invalidated(&mut disk, &config, 1, "remote", locator));
+        assert!(!registry.discard_invalidated(
+            &mut disk,
+            &config,
+            0,
+            "remote",
+            (locator.0, locator.1, "replacement")
+        ));
+        assert!(registry.discard_invalidated(&mut disk, &config, 0, "remote", locator));
+        assert!(
+            restore_baselines(&disk, &test_origin()).is_empty(),
+            "cancelled owner restored after restart"
+        );
+        assert_eq!(disk.remote_completed_tasks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_authority_explicit_reclaim_after_release_sends_only_its_own_observations() {
+        for next in [key(), RunKey::new("proj-1", "other", "other-run")] {
+            let registry = TranscriptRegistry::default();
+            let claim = registry
+                .admit_claim(
+                    0,
+                    key(),
+                    "remote",
+                    test_link(),
+                    Some("unconfirmed"),
+                    UsageClaim::Fresh,
+                    None,
+                )
+                .unwrap();
+            let (_, pending) = launch_pending_start(Some(claim), || Ok(())).unwrap();
+            pending.as_ref().unwrap().reject_start();
+            drop(pending);
+            registry.observe(key(), &text("must not reactivate"));
+            assert!(registry.active(&key()).is_none());
+            assert!(
+                registry
+                    .try_admit_claim(
+                        0,
+                        next.clone(),
+                        "missing",
+                        test_link(),
+                        None,
+                        UsageClaim::Fresh,
+                        None,
+                        true
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            let (url, server) =
+                crate::multica::client::tests::mock_http_responses(vec![(200, "{}")]);
+            let client = crate::multica::client::test_client(url);
+            let mut link = test_link();
+            link.client = Arc::new(move || Some(client.clone()));
+            let claim = registry
+                .admit_claim(
+                    0,
+                    next.clone(),
+                    "remote",
+                    link,
+                    None,
+                    UsageClaim::Fresh,
+                    None,
+                )
+                .unwrap();
+            let (_, pending) = launch_pending_start(Some(claim), || Ok(())).unwrap();
+            registry.error(&next, "claimed again");
+            pending.unwrap().commit();
+            registry
+                .close(&next, DRAIN_TIMEOUT)
+                .unwrap()
+                .cancelled()
+                .await;
+            let requests = tokio::task::spawn_blocking(move || server.join().unwrap())
+                .await
+                .unwrap();
+            let wire: Vec<serde_json::Value> = requests
+                .iter()
+                .map(|r| serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap())
+                .collect();
+            assert_eq!(wire[0]["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(wire[0]["messages"][0]["seq"], 1);
+            assert_eq!(wire[0]["messages"][0]["content"], "claimed again");
+            registry.reset(1);
+        }
     }
 
     /// 重启恢复解析：只认最新 completed 条目（旧 remote 已被 rerun 顶替，续报会写错任务）；

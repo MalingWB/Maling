@@ -530,7 +530,11 @@ fn classify_resume(
         decision = ?decision,
         "multica classify_resume decision"
     );
-    (decision, resolved_via == "parent", run.map(|_| workspace_app.paths.project_id.clone()))
+    (
+        decision,
+        resolved_via == "parent",
+        run.map(|_| workspace_app.paths.project_id.clone()),
+    )
 }
 
 pub(crate) fn claim_producer(app: &App, admitted: bool) -> App {
@@ -813,11 +817,13 @@ enum TaskRunCheck<'a> {
 type LocalLaunchKey = (String, String, String);
 static UNSETTLED_REMOTE_STARTS: std::sync::LazyLock<std::sync::Mutex<HashSet<LocalLaunchKey>>> =
     std::sync::LazyLock::new(Default::default);
-struct LocalStartReservation(LocalLaunchKey);
+pub(super) struct LocalStartReservation(LocalLaunchKey);
 impl LocalStartReservation {
-    fn acquire(project: &str, task: &str, run: &str) -> Result<Self, MulticaError> {
+    pub(super) fn acquire(project: &str, task: &str, run: &str) -> Result<Self, MulticaError> {
         let key = (project.to_owned(), task.to_owned(), run.to_owned());
-        let mut starts = UNSETTLED_REMOTE_STARTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut starts = UNSETTLED_REMOTE_STARTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !starts.insert(key.clone()) {
             return Err(MulticaError::ClaimConflict);
         }
@@ -826,7 +832,10 @@ impl LocalStartReservation {
 }
 impl Drop for LocalStartReservation {
     fn drop(&mut self) {
-        UNSETTLED_REMOTE_STARTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        UNSETTLED_REMOTE_STARTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 
@@ -964,12 +973,24 @@ impl<'a> TaskExecutionScope<'a> {
 
     /// Authorize the actual launch after preparation/admission. Reporting availability is
     /// not claim authority. Never keep either global lock during local launch I/O.
-    fn launch_reserved<T>(&self, issue: Option<&str>, launch: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    fn launch_reserved<T>(
+        &self,
+        issue: Option<&str>,
+        launch: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         {
             let _binding = self.sync.current_binding(self.generation)?;
             let state = self.checked_state(TaskRunCheck::Launching(issue))?;
-            let key = (self.generation, self.workspace.to_owned(), self.task.to_owned());
-            if !state.launching_tasks.get(&key).is_some_and(|reserved| reserved.as_deref() == normalized_issue_ref(issue)) {
+            let key = (
+                self.generation,
+                self.workspace.to_owned(),
+                self.task.to_owned(),
+            );
+            if !state
+                .launching_tasks
+                .get(&key)
+                .is_some_and(|reserved| reserved.as_deref() == normalized_issue_ref(issue))
+            {
                 return Err(MulticaError::ClaimConflict.into());
             }
         }
@@ -1365,6 +1386,11 @@ pub async fn start_remote_conversation_run(
         );
     }
     let runtime_id = scope.runtime.clone();
+    // The exact remote checkpoint proves redelivery even if this run must fall back to fresh.
+    let prior_remote = app_state
+        .remote_task_conversations
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&remote_task_id));
     let (task, reservation) = scope
         .claim_queued(&client, expected_issue_id.0.as_deref())
         .await
@@ -1378,9 +1404,14 @@ pub async fn start_remote_conversation_run(
     let err = |e: MulticaError| command_error(e.into());
     let free = TaskRunCheck::Launching(task.issue_id.as_deref());
     // Blocking workers need the captured claim, never a freshly discovered binding/runtime.
-    let worker_authority = || (
-        workspace_id.clone(), remote_task_id.clone(), runtime_id.clone(), task.issue_id.clone(),
-    );
+    let worker_authority = || {
+        (
+            workspace_id.clone(),
+            remote_task_id.clone(),
+            runtime_id.clone(),
+            task.issue_id.clone(),
+        )
+    };
     let local_result: CommandResult<_> = async {
         if let (ResumeDecision::Resume { local_task_id, local_run_id }, from_parent, checkpoint_project) =
             classify_resume(&global_app, &app, &workspace_path, &remote_task_id, task.parent_task_id.as_deref())
@@ -1410,16 +1441,15 @@ pub async fn start_remote_conversation_run(
                     };
                     crate::multica::transcript::admit_run(
                         &transcript_app, binding_generation, project, &remote, &local_task_id,
-                        &local_run_id, initial.as_deref(), usage, retry_parent.as_deref(),
+                        &local_run_id, initial.as_deref(), usage, retry_parent.as_deref(), prior_remote || !from_parent,
                     )
                 }).transpose()?.flatten();
                 let producer = remote_producer_callbacks(claim_producer(&resume_app, admission.is_some()), &transcript_app);
                 let sync = transcript_app.state::<crate::multica::loop_::WorkspaceSync>();
                 let shared = transcript_app.state::<SharedMulticaState>();
                 let claim = TaskExecutionScope { sync: &sync, shared: &shared, generation: binding_generation, workspace: &workspace, task: &remote, runtime };
-                let reporter = admission.as_ref().map(|claim| claim.reporter());
-                let run = claim.launch_reserved(issue.as_deref(), || {
-                    crate::multica::transcript::launch_with_admission(admission, || {
+                let (run, reporter) = claim.launch_reserved(issue.as_deref(), || {
+                    crate::multica::transcript::launch_pending_start(admission, || {
                         producer.run_continue_background(&local_task_id, &local_run_id, None, None)
                     })
                 })?;
@@ -1492,19 +1522,20 @@ pub async fn start_remote_conversation_run(
                 let admission = crate::multica::transcript::admit_run(
                     &transcript_app, binding_generation, &input.project_id, &remote,
                     task_id, &prepared.run().id, Some(&input.content),
-                    crate::multica::transcript::UsageClaim::Fresh, None,
+                    crate::multica::transcript::UsageClaim::Fresh, None, prior_remote,
                 )?;
                 let producer = remote_producer_callbacks(claim_producer(&fresh_app, admission.is_some()), &transcript_app);
                 delivery = producer.lifecycle_bus.transcript_delivery();
-                reporter = admission.as_ref().map(|claim| claim.reporter());
                 let sync = transcript_app.state::<crate::multica::loop_::WorkspaceSync>();
                 let shared = transcript_app.state::<SharedMulticaState>();
                 let claim = TaskExecutionScope { sync: &sync, shared: &shared, generation: binding_generation, workspace: &workspace, task: &remote, runtime };
-                claim.launch_reserved(issue.as_deref(), || {
-                    crate::multica::transcript::launch_with_admission(admission, || {
+                let (run, pending) = claim.launch_reserved(issue.as_deref(), || {
+                    crate::multica::transcript::launch_pending_start(admission, || {
                         producer.launch_prepared_run_background(task_id, prepared.accept())
                     })
-                })
+                })?;
+                reporter = pending;
+                Ok(run)
             })?;
             Ok((ConversationRunLocatorVm {
                 project_id: input.project_id, task_id: created.task_id,
@@ -1515,13 +1546,14 @@ pub async fn start_remote_conversation_run(
         let (locator, delivery, reporter, local_owner) = launch.map_err(joined_error)?.map_err(command_error)?;
         Ok((locator, run_mode, false, delivery, reporter, local_owner))
     }.await;
-    let (locator, run_mode, resumed, transcript_delivery, reporter, _local_owner) = match local_result {
-        Ok(value) => value,
-        Err(error) => {
-            release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
-            return Err(error);
-        }
-    };
+    let (locator, run_mode, resumed, transcript_delivery, mut reporter, _local_owner) =
+        match local_result {
+            Ok(value) => value,
+            Err(error) => {
+                release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
+                return Err(error);
+            }
+        };
     let (local_task, local_run) = (&locator.task_id, &locator.run_id);
     let register = || -> anyhow::Result<()> {
         let _binding = sync.current_binding(binding_generation)?;
@@ -1547,7 +1579,7 @@ pub async fn start_remote_conversation_run(
         Ok(())
     };
     // A late cleanup may stop only its concrete local run, never a new binding's same-ID task.
-    let teardown = || async {
+    let teardown = |reporter: Option<crate::multica::transcript::ClaimAdmission>| {
         if let Ok(mut guard) = shared.lock() {
             if guard.active_runs.get(&remote_task_id).is_some_and(|r| {
                 r.workspace_id == workspace_id
@@ -1558,12 +1590,12 @@ pub async fn start_remote_conversation_run(
                 guard.drop_active_run(&remote_task_id);
             }
         }
+        // Revoke producer admission before stopping locally: pause/cancel can emit late boundaries.
+        if let Some(claim) = &reporter {
+            claim.reject_start();
+        }
         let _ = app.run_pause(local_task, local_run, PauseReason::ProcessInterrupted);
         app.cancel_active_acp_attempts_for_run_best_effort(local_task, local_run);
-        // Drain the admitted producer after the local stop fence and before remote release/fail.
-        if let Some(reporter) = &reporter {
-            reporter.drain(crate::multica::transcript::DRAIN_TIMEOUT).await;
-        }
         let _ = global_app.with_state(|state| {
             let removed = state.remote_task_conversations.as_mut().is_some_and(|map| {
                 if map.get(&remote_task_id).is_some_and(|c| {
@@ -1581,7 +1613,7 @@ pub async fn start_remote_conversation_run(
         });
     };
     if let Err(error) = register() {
-        teardown().await;
+        teardown(reporter);
         release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
         return Err(command_error(error));
     }
@@ -1640,7 +1672,7 @@ pub async fn start_remote_conversation_run(
         .and_then(|result| result.map_err(command_error))
     };
     if let Err(error) = checkpoint {
-        teardown().await;
+        teardown(reporter);
         release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
         return Err(error);
     }
@@ -1649,7 +1681,7 @@ pub async fn start_remote_conversation_run(
         local_task,
         local_run,
     }) {
-        teardown().await;
+        teardown(reporter);
         release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
         return Err(err(error));
     }
@@ -1666,16 +1698,26 @@ pub async fn start_remote_conversation_run(
                 .as_deref(),
         )
     };
-    let current = scope.check(TaskRunCheck::Bound);
+    let current = sync
+        .current_binding(binding_generation)
+        .and_then(|_binding| {
+            let _state = scope.checked_state(TaskRunCheck::Bound)?;
+            if matches!(
+                action,
+                StartFailureAction::Continue | StartFailureAction::Completed
+            ) && let Some(claim) = reporter.take()
+            {
+                claim.commit();
+            }
+            Ok(())
+        });
     let result = match action {
-        StartFailureAction::Completed => current
-            .map(|()| RemoteConversationStartVm::Confirmed(locator))
-            .map_err(err),
-        StartFailureAction::Continue if current.is_ok() => {
+        StartFailureAction::Completed | StartFailureAction::Continue if current.is_ok() => {
             Ok(RemoteConversationStartVm::Confirmed(locator))
         }
+        StartFailureAction::Completed => Err(err(current.unwrap_err())),
         StartFailureAction::Terminate => {
-            teardown().await;
+            teardown(reporter);
             fail_after_run_start_failure(&client, &remote_task_id).await;
             // Compensation is best effort, not evidence of either the POST or the final state.
             // Recheck the binding after the terminal retries before exposing the local record.
@@ -1683,7 +1725,7 @@ pub async fn start_remote_conversation_run(
             Ok(RemoteConversationStartVm::Unknown(visible_locator))
         }
         other @ (StartFailureAction::RollbackRelease | StartFailureAction::Continue) => {
-            teardown().await;
+            teardown(reporter);
             if other == StartFailureAction::RollbackRelease {
                 release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
             } else {
@@ -1761,7 +1803,9 @@ pub async fn remove_remote_completed_task<R: tauri::Runtime>(
                     &workspace_id,
                     &remote_task_id,
                     (&locator.project_id, &locator.task_id, &locator.run_id),
-                    worker.try_state::<crate::multica::transcript::TranscriptRegistry>().as_deref(),
+                    worker
+                        .try_state::<crate::multica::transcript::TranscriptRegistry>()
+                        .as_deref(),
                 ))
             };
             let result = remove();
@@ -2983,7 +3027,10 @@ mod tests {
     fn same_local_run_cannot_be_taken_by_a_retry_until_remote_start_settles() {
         // Different remote task IDs or binding generations do not change this local key.
         let first = LocalStartReservation::acquire("claim-project", "task", "run").unwrap();
-        assert!(matches!(LocalStartReservation::acquire("claim-project", "task", "run"), Err(MulticaError::ClaimConflict)));
+        assert!(matches!(
+            LocalStartReservation::acquire("claim-project", "task", "run"),
+            Err(MulticaError::ClaimConflict)
+        ));
         let other = LocalStartReservation::acquire("other-claim-project", "task", "run").unwrap();
         drop(first);
         assert!(LocalStartReservation::acquire("claim-project", "task", "run").is_ok());
@@ -2996,8 +3043,12 @@ mod tests {
         let shared = crate::multica::shared_state();
         shared.lock().unwrap().set_runtime_id("ws", "rid");
         let claim = TaskExecutionScope {
-            sync: &sync, shared: &shared, generation: 0,
-            workspace: "ws", task: "remote", runtime: "rid".into(),
+            sync: &sync,
+            shared: &shared,
+            generation: 0,
+            workspace: "ws",
+            task: "remote",
+            runtime: "rid".into(),
         };
         let launches = std::cell::Cell::new(0);
         let start = || {

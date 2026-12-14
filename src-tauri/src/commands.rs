@@ -990,7 +990,9 @@ pub(crate) fn register_lifecycle_subscribers(app: &App, app_handle: &AppHandle) 
         "desktop.conversation-run-state",
         create_conversation_run_state_subscriber(app_handle.clone()),
     );
-    app_handle.state::<crate::multica::transcript::TranscriptRegistry>().subscribe_boundaries(&app.lifecycle_bus);
+    app_handle
+        .state::<crate::multica::transcript::TranscriptRegistry>()
+        .subscribe_boundaries(&app.lifecycle_bus);
     app.lifecycle_bus.subscribe_named_scoped(
         "desktop.multica",
         gold_band::app::observability::SubscriberMode::Async,
@@ -6530,7 +6532,9 @@ pub async fn connect_multica(
     let registry = app_handle.state::<crate::multica::transcript::TranscriptRegistry>();
     let next_session = login_session + 1;
     let (mut context, completed, fence) = {
-        let _binding = sync.current_binding(login_session).map_err(|e| command_error(e.into()))?;
+        let _binding = sync
+            .current_binding(login_session)
+            .map_err(|e| command_error(e.into()))?;
         // Reserve transcript admission before releasing the old credentials. Producers can
         // still see only login_session; the registry will only admit next_session.
         let context = state.context().map_err(command_error)?;
@@ -6542,16 +6546,28 @@ pub async fn connect_multica(
         && matches!((context.config.desktop_multica_account.as_ref().and_then(|a| a.email.as_deref()), user.email.as_deref()),
             (Some(old), Some(new)) if !old.trim().is_empty() && old == new);
     context.config.desktop_multica_pat = Some(pat.clone());
-    context.config.desktop_multica_account = Some(MulticaAccountRef { name: user.name.clone(), email: user.email.clone() });
-    let stage = crate::multica::transcript::StartupTranscripts::stager(&app_handle, next_session, &context);
+    context.config.desktop_multica_account = Some(MulticaAccountRef {
+        name: user.name.clone(),
+        email: user.email.clone(),
+    });
+    let stage =
+        crate::multica::transcript::StartupTranscripts::stager(&app_handle, next_session, &context);
     app.with_state(|cfg| {
-        if fence.is_cancelled() { return (false, ()); }
-        let (dirty, image) = crate::multica::transcript::StartupTranscripts::reauthenticate(&context.config, cfg, same_identity, &completed);
+        if fence.is_cancelled() {
+            return (false, ());
+        }
+        let (dirty, image) = crate::multica::transcript::StartupTranscripts::reauthenticate(
+            &context.config,
+            cfg,
+            same_identity,
+            &completed,
+        );
         // Stage inside the same transaction as history retirement; no row can be resurrected
         // between this snapshot and publication. The staged link cannot emit before commit.
         stage(image, Some(&fence));
         (dirty, ())
-    }).map_err(command_error)?;
+    })
+    .map_err(command_error)?;
     let session = {
         let mut binding = sync
             .current_binding(login_session)
@@ -6565,12 +6581,19 @@ pub async fn connect_multica(
         // daemon_id 保留（本机持久），PAT/账号身份紧接着由新登录覆写。任一 email 缺失视为未切换
         // （同账号重连主流派保留绑定；脏绑定由 register 404 自愈）。
         let account_changed = multica_account_changed(
-            existing.desktop_multica_account.as_ref(), user.email.as_deref(),
+            existing.desktop_multica_account.as_ref(),
+            user.email.as_deref(),
         );
-        if fence.is_cancelled() { return Err(command_error(MulticaError::ConnectCancelled.into())); }
+        if fence.is_cancelled() {
+            return Err(command_error(MulticaError::ConnectCancelled.into()));
+        }
         if account_changed {
             // Existing account transition: clear the shared claim/history indices with settings.
-            app.with_state(|cfg| { clear_multica_state_indices(cfg); (true, ()) }).map_err(command_error)?;
+            app.with_state(|cfg| {
+                clear_multica_state_indices(cfg);
+                (true, ())
+            })
+            .map_err(command_error)?;
             clear_multica_workspace_bindings(&mut existing);
             if let Ok(mut guard) = shared.lock() {
                 guard.clear_runtime_ids();
@@ -6588,7 +6611,11 @@ pub async fn connect_multica(
         state
             .update_settings_config(&existing)
             .map_err(command_error)?;
-        if account_changed { registry.reset(next_session); } else { registry.publish_login(next_session); }
+        if account_changed {
+            registry.reset(next_session);
+        } else {
+            registry.publish_login(next_session);
+        }
         *binding = next_session;
         // 重连清除失效态（M5-dg）：上轮 PAT 401 观察挂起的 `auth_invalidated` 随新 PAT 落盘解除；
         // 续期调度重置为首 tick 立即探测一次（no-op 即 200，兼作新凭据的活性确认）。

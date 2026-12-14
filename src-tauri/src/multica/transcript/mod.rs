@@ -29,8 +29,9 @@ mod reporter;
 mod tool_input;
 
 pub(crate) use model::{DRAIN_TIMEOUT, TranscriptMessage, UsageRow};
+pub(crate) use registry::ClaimAdmission;
 pub use registry::TranscriptRegistry;
 pub(crate) use reporter::{
-    StartupTranscripts, UsageClaim, accumulate_usage, admit_run, finish_run, launch_with_admission,
+    StartupTranscripts, UsageClaim, accumulate_usage, admit_run, finish_run, launch_pending_start,
     native_prompt_started, observe, report_error, resume_usage_boundary, safe_component,
 };

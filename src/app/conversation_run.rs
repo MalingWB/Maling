@@ -1055,7 +1055,9 @@ mod tests {
 
         let (prepared_task, prepared_run) = app.prepare_conversation_run(&command).unwrap();
         let task_dir = app.paths.task_dir(prepared_task.task_id());
-        let run_file = app.paths.run_file(prepared_task.task_id(), &prepared_run.run().id);
+        let run_file = app
+            .paths
+            .run_file(prepared_task.task_id(), &prepared_run.run().id);
         let durable: crate::runtime::RunState = read_json(&run_file).unwrap();
         assert_eq!(
             durable
@@ -1067,7 +1069,8 @@ mod tests {
             "the pre-attached connection survives the worktree durable re-read"
         );
         assert_eq!(
-            prepared_run.run().connection_specs, durable.connection_specs,
+            prepared_run.run().connection_specs,
+            durable.connection_specs,
             "direct prepare → accept callers must launch the same bindings they persisted"
         );
         // A remote admission failure drops both guards; preparing connections is not acceptance.

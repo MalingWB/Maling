@@ -33,9 +33,49 @@ const TERMINAL_TOOL_STATUSES: [&str; 8] = [
     "rejected",
 ];
 
+// Projector already owns the run; the producer supplies the remaining attempt locator.
+// Keep components distinct (including the dynamic parent) rather than joining labels.
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ItemKey {
+    locator: [String; 3],
+    outer: [Option<String>; 2],
+    kind: &'static str,
+    id: String,
+}
+impl ItemKey {
+    fn new(context: &gold_band::app::AcpLiveEventContext, kind: &'static str, id: &str) -> Self {
+        Self {
+            locator: [
+                context.round_id.clone(),
+                context.node_id.clone(),
+                context.attempt_id.clone(),
+            ],
+            outer: [
+                context.outer_node_id.clone(),
+                context.outer_attempt_id.clone(),
+            ],
+            kind,
+            id: id.into(),
+        }
+    }
+}
+#[cfg(test)]
+pub(super) fn test_context() -> gold_band::app::AcpLiveEventContext {
+    gold_band::app::AcpLiveEventContext {
+        task_id: "task".into(),
+        task_uuid: None,
+        run_id: "run".into(),
+        round_id: "round".into(),
+        node_id: "node".into(),
+        attempt_id: "a".into(),
+        outer_node_id: None,
+        outer_attempt_id: None,
+    }
+}
+
 struct Segment {
     kind: &'static str,
-    item_id: String,
+    item_id: ItemKey,
     content: String,
 }
 
@@ -46,6 +86,7 @@ struct ToolState {
     input: Option<Value>,
     /// `tool_use` 行已排入 outbox（或已随批次发出）。
     use_queued: bool,
+    input_frozen: bool,
     result_sent: bool,
 }
 
@@ -57,24 +98,22 @@ struct ToolState {
 struct OutboxEntry {
     message: TranscriptMessage,
     /// `Some(tool_key)`：发出时用该工具的最新输入快照覆盖 `message.input`。
-    pending_input: Option<String>,
+    pending_input: Option<ItemKey>,
 }
 
 pub(crate) struct Projector {
     outbox: VecDeque<OutboxEntry>,
     segment: Option<Segment>,
     /// stable item id → 已投影的字符数（live 文本是全量快照）。
-    streams: HashMap<String, usize>,
-    stream_order: VecDeque<String>,
+    streams: HashMap<ItemKey, usize>,
+    stream_order: VecDeque<ItemKey>,
     /// tool_call_id → 工具行状态（`use` 只能发一次，`result` 只能发一次）。
-    tools: HashMap<String, ToolState>,
-    tool_order: VecDeque<String>,
+    tools: HashMap<ItemKey, ToolState>,
+    tool_order: VecDeque<ItemKey>,
     dropped_messages: u64,
     /// 初始需求原话（已 sanitize）。仅用于回声去重：fresh 直发模式下首拍回声与它逐字
     /// 相等且先于任何 agent 输出，跳过以免与 seq=1 显式上报双报。
     initial_user_text: Option<String>,
-    /// 是否已观测到 agent 产出（文本/工具）。回声去重只在该标志为假时生效。
-    agent_activity_seen: bool,
 }
 
 impl Projector {
@@ -90,7 +129,6 @@ impl Projector {
             tool_order: VecDeque::new(),
             dropped_messages: 0,
             initial_user_text: None,
-            agent_activity_seen: false,
         };
         if let Some(text) = initial_user_text {
             let text = sanitize_text(text);
@@ -103,12 +141,30 @@ impl Projector {
     }
 
     /// 观测一个 live 事件。非上报类型由调用方过滤，这里再兜一层。
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, event: &AcpUiEvent) {
+        self.observe_for(&test_context(), event);
+    }
+
+    pub(super) fn observe_for(
+        &mut self,
+        ctx: &gold_band::app::AcpLiveEventContext,
+        event: &AcpUiEvent,
+    ) {
         match event.kind.as_str() {
-            "textDelta" => self.observe_text(event, TYPE_TEXT),
-            "thoughtDelta" if REPORT_THINKING => self.observe_text(event, TYPE_THINKING),
-            "toolCall" | "toolCallUpdate" => self.observe_tool(event),
-            "userTextDelta" => self.observe_user_echo(event),
+            "textDelta" => self.observe_text(event, ItemKey::new(ctx, TYPE_TEXT, &event.id)),
+            "thoughtDelta" if REPORT_THINKING => {
+                self.observe_text(event, ItemKey::new(ctx, TYPE_THINKING, &event.id))
+            }
+            "toolCall" | "toolCallUpdate" => self.observe_tool(
+                event,
+                ItemKey::new(
+                    ctx,
+                    "tool",
+                    event.tool_call_id.as_deref().unwrap_or(&event.id),
+                ),
+            ),
+            "userTextDelta" => self.observe_user_echo(event, ctx),
             _ => {}
         }
     }
@@ -133,7 +189,7 @@ impl Projector {
     /// - `hiddenFromChat != true`：隐藏注入不上报；
     /// - `raw.originalUserText == true`：`prompt.display_text` 存在 = composer 里用户亲手
     ///   输入的文本；workflow/auto 节点驱动的 turn（display_text 缺失 → 组装 prompt）不报。
-    fn observe_user_echo(&mut self, event: &AcpUiEvent) {
+    fn observe_user_echo(&mut self, event: &AcpUiEvent, ctx: &gold_band::app::AcpLiveEventContext) {
         let Some(raw) = event.raw.as_ref() else {
             return;
         };
@@ -149,6 +205,10 @@ impl Projector {
         let Some(content) = event.content.as_deref() else {
             return;
         };
+        let key = ItemKey::new(ctx, super::model::TYPE_USER, &event.id);
+        if self.streams.contains_key(&key) {
+            return;
+        }
         let content = sanitize_text(content);
         if content.trim().is_empty() {
             return;
@@ -156,8 +216,8 @@ impl Projector {
         // 初始输入的回声去重：fresh 直发场景 seq=1 已显式上报初始需求，而首拍回声与它逐字
         // 相等且必然先于任何 agent 输出（回声在 prompt 发送给 agent 之前合成）——跳过以免
         // 双报。agent 一旦有产出，之后所有 originalUserText 回声都是真实中途插话，照常上报。
-        if !self.agent_activity_seen && self.initial_user_text.as_deref() == Some(content.as_str())
-        {
+        self.remember_stream(&key, 0);
+        if self.initial_user_text.take().as_deref() == Some(content.as_str()) {
             return;
         }
         // 先收起进行中的 agent 文本段，用户消息排在其后，保持时间线因果顺序。
@@ -181,7 +241,7 @@ impl Projector {
         let Some(segment) = self.segment.take() else {
             return;
         };
-        if segment.content.trim().is_empty() {
+        if segment.content.is_empty() {
             return;
         }
         self.push(TranscriptMessage::body(segment.kind, segment.content));
@@ -196,34 +256,37 @@ impl Projector {
         // Count the exact UTF-8 JSON body, including the envelope, commas and final seq.
         let mut bytes = br#"{"messages":[]}"#.len();
         while batch.len() < MAX_BATCH_MESSAGES {
-            let Some(front) = self.outbox.front() else {
+            let Some(mut entry) = self.outbox.pop_front() else {
                 break;
             };
-            // 待冻结的工具输入在**这一刻**定型：此前所有修订快照都已观测过。
-            let (mut message, pending_input) = (front.message.clone(), front.pending_input.clone());
-            if let Some(key) = pending_input {
-                let input = self
-                    .tools
-                    .get(&key)
-                    .and_then(|state| state.input.clone())
-                    .unwrap_or_else(|| json!({}));
-                message.input = Some(normalize_tool_input(&input));
+            // Move (rather than clone) the sanitized snapshot. If the row belongs to the
+            // next batch, undo the swap so later revisions can still update that snapshot.
+            let mut pending = entry
+                .pending_input
+                .as_ref()
+                .and_then(|k| self.tools.get_mut(k));
+            if let Some(state) = pending.as_mut() {
+                entry.message.input = Some(state.input.take().unwrap_or_else(|| json!({})));
             }
-            message.seq = *next_seq;
-            let size = serde_json::to_vec(&message)
-                .map(|body| body.len())
-                .unwrap_or(MAX_BATCH_BYTES)
-                + usize::from(!batch.is_empty());
-            if bytes.saturating_add(size) > MAX_BATCH_BYTES {
-                if !batch.is_empty() {
-                    break;
+            entry.message.seq = *next_seq;
+            let size = super::tool_input::serialized_len(&entry.message)
+                .saturating_add(usize::from(!batch.is_empty()));
+            let oversized = bytes.saturating_add(size) > MAX_BATCH_BYTES;
+            if oversized && !batch.is_empty() {
+                if let Some(state) = pending {
+                    state.input = entry.message.input.take();
                 }
-                // A single oversized row must neither violate the wire cap nor block later rows.
-                self.outbox.pop_front();
+                self.outbox.push_front(entry);
+                break;
+            }
+            if let Some(state) = pending {
+                state.input_frozen = true;
+            }
+            if oversized {
                 self.dropped_messages += 1;
                 continue;
             }
-            self.outbox.pop_front();
+            let message = entry.message;
             *next_seq = next_seq.saturating_add(1);
             bytes = bytes.saturating_add(size);
             batch.push(message);
@@ -257,7 +320,8 @@ impl Projector {
         self.dropped_messages
     }
 
-    fn observe_text(&mut self, event: &AcpUiEvent, kind: &'static str) {
+    fn observe_text(&mut self, event: &AcpUiEvent, key: ItemKey) {
+        let kind = key.kind;
         let Some(content) = event.content.as_deref() else {
             return;
         };
@@ -265,10 +329,10 @@ impl Projector {
             return;
         }
         // 非空文本 = agent 已有可见产出（回声去重从此失效，用户消息一律上报）。
-        self.agent_activity_seen = true;
+        self.initial_user_text = None;
         let content = sanitize_text(content);
         let total = content.chars().count();
-        let seen = self.streams.get(&event.id).copied().unwrap_or(0);
+        let seen = self.streams.get(&key).copied().unwrap_or(0);
         // 常规情形 live 文本是全量快照 → 只取新增部分；若快照变短（压缩/重建），
         // 说明旧快照已失效，按新分段整段重投影，避免静默丢内容。
         let delta = if total >= seen {
@@ -276,7 +340,7 @@ impl Projector {
         } else {
             content.clone()
         };
-        self.remember_stream(&event.id, total);
+        self.remember_stream(&key, total);
         if delta.is_empty() {
             return;
         }
@@ -285,14 +349,14 @@ impl Projector {
         loop {
             let need_new_segment = self.segment.as_ref().is_none_or(|segment| {
                 segment.kind != kind
-                    || segment.item_id != event.id
+                    || segment.item_id != key
                     || segment.content.chars().count() >= MAX_TEXT_CHARS
             });
             if need_new_segment {
                 self.close_segment();
                 self.segment = Some(Segment {
                     kind,
-                    item_id: event.id.clone(),
+                    item_id: key.clone(),
                     content: String::new(),
                 });
             }
@@ -314,13 +378,9 @@ impl Projector {
         }
     }
 
-    fn observe_tool(&mut self, event: &AcpUiEvent) {
+    fn observe_tool(&mut self, event: &AcpUiEvent, key: ItemKey) {
         // 工具事件本身就是 agent 活动（无论是否产出 use/result 行）。
-        self.agent_activity_seen = true;
-        let key = event
-            .tool_call_id
-            .clone()
-            .unwrap_or_else(|| event.id.clone());
+        self.initial_user_text = None;
         let name = match self.tools.get(&key) {
             Some(state) => state.name.clone(),
             None => {
@@ -329,18 +389,22 @@ impl Projector {
                 name
             }
         };
-        if let Some(input) = event_tool_input(event) {
-            self.remember_input(&key, input.clone());
+        let state = self.tools.get_mut(&key).expect("registered tool");
+        if !state.input_frozen
+            && let Some(input) = event_tool_input(event)
+        {
+            match normalize_tool_input(input) {
+                Some(input) if has_substantive_value(&input) => state.input = Some(input),
+                // Report a cutoff when it is all we know, never instead of a known input.
+                None if state.input.is_none() => state.input = Some(json!({"truncated": true})),
+                _ => {}
+            }
         }
         let terminal = event.status.as_deref().is_some_and(is_terminal_tool_status);
         // 流式适配器（codebuddy 等）首个 `tool_call` 只是空占位，参数由后续
         // `tool_call_update` 补齐。`tool_use` 一行定终身，必须等到「有实质输入」或
         // 「已到终态」才能入队；占位帧入队会把空命令永久锁死（并在 drain 时冻结）。
-        let substantive = self
-            .tools
-            .get(&key)
-            .and_then(|state| state.input.as_ref())
-            .is_some_and(has_substantive_value);
+        let substantive = state.input.is_some();
 
         // `use` 每个工具调用只发一次：输入在 drain 时冻结（见 `OutboxEntry`）。
         // 先收起进行中的文本段，保证工具行排在它之前的文本之后。
@@ -365,57 +429,62 @@ impl Projector {
         }
     }
 
-    /// 记住最新一版**实质性**输入快照：空占位（`{}` / `{"command": ""}`）不覆盖已知值，
-    /// 终态前的显式 `rawInput: null` 也不覆盖——multica 的 `tool_use` 一行定终身，
-    /// 宁可保留最后一次真实快照，也不回退成空占位。
-    fn remember_input(&mut self, key: &str, input: Value) {
-        let substantive = has_substantive_value(&input);
-        self.mark_tool(key, |state| {
-            if substantive || state.input.is_none() {
-                state.input = Some(input);
-            }
-        });
-    }
-
-    fn mark_tool(&mut self, key: &str, update: impl FnOnce(&mut ToolState)) {
+    fn mark_tool(&mut self, key: &ItemKey, update: impl FnOnce(&mut ToolState)) {
         if let Some(state) = self.tools.get_mut(key) {
             update(state);
         }
     }
 
-    fn remember_stream(&mut self, item_id: &str, total: usize) {
-        if self.streams.contains_key(item_id) {
-            self.streams.insert(item_id.to_string(), total);
+    fn remember_stream(&mut self, item_id: &ItemKey, total: usize) {
+        if let Some(cursor) = self.streams.get_mut(item_id) {
+            *cursor = total;
             return;
         }
-        if self.streams.len() >= MAX_TRACKED_STREAMS
-            && let Some(evicted) = self.stream_order.pop_front()
-        {
-            self.streams.remove(&evicted);
+        if self.streams.len() >= MAX_TRACKED_STREAMS {
+            // A burst of agent items must not age out the prompt awaiting its status revision.
+            let index = self
+                .stream_order
+                .iter()
+                .position(|old| old.kind == item_id.kind)
+                .unwrap_or(0);
+            if let Some(evicted) = self.stream_order.remove(index) {
+                self.streams.remove(&evicted);
+            }
         }
-        self.streams.insert(item_id.to_string(), total);
-        self.stream_order.push_back(item_id.to_string());
+        self.streams.insert(item_id.clone(), total);
+        self.stream_order.push_back(item_id.clone());
     }
 
-    fn remember_tool(&mut self, key: &str, name: String) {
+    fn remember_tool(&mut self, key: &ItemKey, name: String) {
         if self.tools.contains_key(key) {
             return;
         }
-        if self.tools.len() >= MAX_TRACKED_TOOLS
-            && let Some(evicted) = self.tool_order.pop_front()
-        {
-            self.tools.remove(&evicted);
+        if self.tools.len() >= MAX_TRACKED_TOOLS {
+            // A queued row still points at this snapshot. At most MAX_OUTBOX_MESSAGES
+            // are pinned, strictly fewer than MAX_TRACKED_TOOLS.
+            let index = self
+                .tool_order
+                .iter()
+                .position(|k| {
+                    let state = &self.tools[k];
+                    !state.use_queued || state.input_frozen
+                })
+                .expect("outbox cannot pin the whole tool table");
+            if let Some(evicted) = self.tool_order.remove(index) {
+                self.tools.remove(&evicted);
+            }
         }
         self.tools.insert(
-            key.to_string(),
+            key.clone(),
             ToolState {
                 name,
                 input: None,
                 use_queued: false,
+                input_frozen: false,
                 result_sent: false,
             },
         );
-        self.tool_order.push_back(key.to_string());
+        self.tool_order.push_back(key.clone());
     }
 
     fn push(&mut self, message: TranscriptMessage) {
@@ -423,6 +492,17 @@ impl Projector {
             message,
             pending_input: None,
         });
+    }
+
+    fn forget_input(&mut self, entry: &OutboxEntry) {
+        if let Some(state) = entry
+            .pending_input
+            .as_ref()
+            .and_then(|key| self.tools.get_mut(key))
+        {
+            state.input = None;
+            state.input_frozen = true;
+        }
     }
 
     fn push_entry(&mut self, entry: OutboxEntry) {
@@ -433,7 +513,9 @@ impl Projector {
                 .iter()
                 .position(|item| matches!(item.message.message_type, TYPE_TEXT | TYPE_THINKING))
                 .unwrap_or(0);
-            self.outbox.remove(evict);
+            if let Some(evicted) = self.outbox.remove(evict) {
+                self.forget_input(&evicted);
+            }
             self.dropped_messages = self.dropped_messages.saturating_add(1);
         }
         self.outbox.push_back(entry);
@@ -595,6 +677,364 @@ mod tests {
     fn drain(projector: &mut Projector) -> Vec<TranscriptMessage> {
         let mut next_seq = 1;
         projector.drain(&mut next_seq)
+    }
+
+    // Hold launch admission open: the worker cannot flush between observations.
+    fn routed(
+        initial: Option<&str>,
+        exercise: impl FnOnce(&mut dyn FnMut(&str, &AcpUiEvent), &super::super::reporter::Reporter),
+    ) {
+        use super::super::{
+            registry::{Link, RunKey, TranscriptRegistry},
+            reporter::{UsageClaim, observe},
+        };
+        use std::sync::Arc;
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        let reg = TranscriptRegistry::default();
+        app.manage(reg.clone());
+        let key = RunKey::new("project", "task", "run");
+        let link = Link {
+            run_root: Arc::new(|_| camino::Utf8PathBuf::new()),
+            client: Arc::new(|| None),
+            persist: Arc::new(|_, _, _| {}),
+        };
+        let _guard = reg
+            .admit_claim(
+                0,
+                key.clone(),
+                "remote",
+                link,
+                initial,
+                UsageClaim::Fresh,
+                None,
+            )
+            .unwrap();
+        let r = reg.active(&key).unwrap();
+        exercise(
+            &mut |attempt, event| {
+                observe(
+                    gold_band::app::observability::TranscriptDelivery::Routed,
+                    app.handle(),
+                    &key.0,
+                    &gold_band::app::AcpLiveEventContext {
+                        task_id: key.1.clone(),
+                        task_uuid: None,
+                        run_id: key.2.clone(),
+                        round_id: "round".into(),
+                        node_id: "node".into(),
+                        attempt_id: attempt.into(),
+                        outer_node_id: None,
+                        outer_attempt_id: None,
+                    },
+                    event,
+                )
+            },
+            &r,
+        );
+    }
+
+    #[test]
+    fn projection_boundary_reused_ids() {
+        routed(None, |observe, r| {
+            for attempt in ["a", "b"] {
+                observe(attempt, &text_chunk("same", attempt));
+                observe(
+                    attempt,
+                    &wire_tool(
+                        1,
+                        json!({"sessionUpdate":"tool_call", "toolCallId":"same", "status":"completed", "rawInput":{"command":attempt}, "rawOutput":attempt}),
+                    ),
+                );
+            }
+            let batch = drain(&mut r.lock().project);
+            let rows: Vec<_> = batch
+                .iter()
+                .map(|m| {
+                    m.content
+                        .as_deref()
+                        .or(m.output.as_deref())
+                        .or_else(|| m.input.as_ref()?["command"].as_str())
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    Some("a"),
+                    Some("a"),
+                    Some("a"),
+                    Some("b"),
+                    Some("b"),
+                    Some("b")
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn projection_boundary_interleaved_snapshots() {
+        routed(None, |observe, r| {
+            observe("a", &text_chunk("same", "A"));
+            observe("b", &text_chunk("same", "B"));
+            observe("a", &text_chunk("same", "AC"));
+            r.lock().project.close_segment();
+            let batch = drain(&mut r.lock().project);
+            assert_eq!(
+                batch
+                    .iter()
+                    .map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>(),
+                [Some("A"), Some("B"), Some("C")]
+            );
+        });
+    }
+
+    #[test]
+    fn projection_boundary_prompt_revisions() {
+        routed(Some("same"), |observe, r| {
+            let mut prompt = user_echo("same");
+            observe("a", &prompt);
+            let mut next = user_echo("same");
+            next.id = "new-id".into();
+            observe("a", &next);
+            observe("a", &text_chunk("agent", "reply"));
+            prompt.status = Some("completed".into());
+            observe("a", &prompt);
+            next.status = Some("completed".into());
+            observe("a", &next);
+            observe("b", &next);
+            r.lock().project.close_segment();
+            let batch = drain(&mut r.lock().project);
+            assert_eq!(
+                batch
+                    .iter()
+                    .map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>(),
+                [Some("same"), Some("same"), Some("reply"), Some("same")]
+            );
+        });
+    }
+
+    #[test]
+    fn projection_pressure_reply_streams_do_not_forget_prompt() {
+        routed(None, |observe, r| {
+            let mut prompt = user_echo("once");
+            observe("a", &prompt);
+            for i in 0..MAX_TRACKED_STREAMS {
+                observe("a", &text_chunk(&format!("reply-{i}"), "reply"));
+            }
+            prompt.status = Some("completed".into());
+            observe("a", &prompt);
+            let rows = drain(&mut r.lock().project);
+            assert_eq!(
+                rows.iter().filter(|m| m.message_type == TYPE_USER).count(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn projection_pressure_unused_metadata_does_not_hide_command() {
+        routed(None, |observe, r| {
+            observe(
+                "a",
+                &wire_tool(
+                    1,
+                    json!({"sessionUpdate":"tool_call", "toolCallId":"t", "rawInput":{"command":"keep", "unused":vec![0; 2048]}}),
+                ),
+            );
+            let rows = drain(&mut r.lock().project);
+            assert_eq!(rows[0].input, Some(json!({"command":"keep"})));
+        });
+    }
+
+    #[test]
+    fn projection_pressure_unusable_changes_do_not_hide_command() {
+        routed(None, |observe, r| {
+            observe(
+                "a",
+                &wire_tool(
+                    1,
+                    json!({"sessionUpdate":"tool_call", "toolCallId":"t", "rawInput":{"command":"keep", "changes":vec![Value::Null; 2048]}}),
+                ),
+            );
+            let rows = drain(&mut r.lock().project);
+            assert_eq!(rows[0].input, Some(json!({"command":"keep"})));
+        });
+    }
+
+    #[test]
+    fn projection_pressure_truncated_revision_preserves_pending_input() {
+        routed(None, |observe, r| {
+            observe(
+                "a",
+                &wire_tool(
+                    1,
+                    json!({"sessionUpdate":"tool_call", "toolCallId":"t", "rawInput":{"command":"keep"}}),
+                ),
+            );
+            observe(
+                "a",
+                &wire_tool(
+                    2,
+                    json!({"sessionUpdate":"tool_call_update", "toolCallId":"t", "rawInput":{"unknown":vec![0; 2048]}}),
+                ),
+            );
+            let rows = drain(&mut r.lock().project);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].input, Some(json!({"command":"keep"})));
+        });
+    }
+
+    #[test]
+    fn projection_pressure_pending_use_survives_empty_tools() {
+        routed(None, |observe, r| {
+            observe(
+                "a",
+                &wire_tool(
+                    1,
+                    json!({"sessionUpdate":"tool_call", "toolCallId":"target", "rawInput":{"command":"first"}}),
+                ),
+            );
+            for i in 0..MAX_TRACKED_TOOLS {
+                let mut e = event("placeholder", "toolCall");
+                e.tool_call_id = Some(format!("empty-{i}"));
+                observe("a", &e);
+            }
+            observe(
+                "a",
+                &wire_tool(
+                    2,
+                    json!({"sessionUpdate":"tool_call_update", "toolCallId":"target", "rawInput":{"command":"latest"}}),
+                ),
+            );
+            let rows = drain(&mut r.lock().project);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].input, Some(json!({"command":"latest"})));
+        });
+    }
+
+    #[test]
+    fn projection_boundary_space_between_flushes() {
+        routed(None, |observe, r| {
+            let mut content = String::new();
+            for snapshot in ["A", "A \n", "A \nB"] {
+                observe("a", &text_chunk("item", snapshot));
+                r.lock().project.close_segment();
+                for row in drain(&mut r.lock().project) {
+                    content.push_str(row.content.as_deref().unwrap());
+                }
+            }
+            assert_eq!(content, "A \nB");
+        });
+    }
+
+    #[test]
+    fn projection_boundary_tool_retention() {
+        use super::super::model::MAX_INPUT_BYTES;
+        use std::time::Instant;
+        routed(None, |observe, r| {
+            let frame = wire_tool(
+                1,
+                json!({"sessionUpdate":"tool_call", "toolCallId":"t", "rawInput":{"unknown":[{"body":"x".repeat(2*1024*1024)}]}}),
+            );
+            let retained = || {
+                r.lock()
+                    .project
+                    .tools
+                    .values()
+                    .filter_map(|s| s.input.as_ref())
+                    .map(|v| serde_json::to_vec(v).unwrap().len())
+                    .sum::<usize>()
+            };
+            let start = Instant::now();
+            observe("a", &frame);
+            let observed = start.elapsed();
+            let before = retained();
+            let start = Instant::now();
+            let batch = drain(&mut r.lock().project);
+            let drained = start.elapsed();
+            let after = retained();
+            observe("a", &frame);
+            let revised = retained();
+            eprintln!(
+                "tool sample: observe={observed:?} drain={drained:?} retained JSON bytes before={before} after={after} after_revision={revised}"
+            );
+            assert_eq!(batch.len(), 1);
+            assert!(before <= MAX_INPUT_BYTES && after == 0 && revised == 0);
+        });
+    }
+
+    #[test]
+    fn pending_tool_can_still_be_revised_after_batch_byte_cutoff() {
+        routed(None, |observe, r| {
+            let text = "x".repeat(MAX_TEXT_CHARS - 100);
+            for _ in 0..8 {
+                r.lock().project.push_error(&text);
+            }
+            observe(
+                "a",
+                &wire_tool(
+                    1,
+                    json!({"sessionUpdate":"tool_call", "toolCallId":"t", "rawInput":{"command":"x".repeat(4096)}}),
+                ),
+            );
+            let batch = drain(&mut r.lock().project);
+            assert_eq!(batch.len(), 8);
+            observe(
+                "a",
+                &wire_tool(
+                    2,
+                    json!({"sessionUpdate":"tool_call_update", "toolCallId":"t", "rawInput":{"command":"final"}}),
+                ),
+            );
+            let next = drain(&mut r.lock().project);
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].input, Some(json!({"command":"final"})));
+        });
+    }
+
+    #[test]
+    fn projection_boundary_shape_budget() {
+        routed(None, |observe, r| {
+            let deep = (0..48).fold(json!(1), |child, _| Value::Array(vec![child]));
+            for raw in [json!({"wide": vec![0; 2048]}), json!({"deep": deep})] {
+                observe(
+                    "a",
+                    &wire_tool(
+                        1,
+                        json!({"sessionUpdate":"tool_call", "toolCallId": if raw.get("wide").is_some() { "wide" } else { "deep" }, "rawInput":raw}),
+                    ),
+                );
+            }
+            let rows = drain(&mut r.lock().project);
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .all(|m| m.input == Some(json!({"truncated":true})))
+            );
+        });
+    }
+
+    #[test]
+    fn projection_boundary_unknown_fields() {
+        use super::super::model::MAX_INPUT_FIELD_CHARS;
+        routed(None, |observe, r| {
+            let frame = wire_tool(
+                1,
+                json!({"sessionUpdate":"tool_call", "toolCallId":"t", "rawInput":{"unk\0nown":[{"body":format!("a\0{}", "界".repeat(MAX_INPUT_FIELD_CHARS+1))}]}}),
+            );
+            observe("a", &frame);
+            let batch = drain(&mut r.lock().project);
+            let body = batch[0].input.as_ref().unwrap()["unknown"][0]["body"]
+                .as_str()
+                .expect("clean nested input");
+            assert!(
+                body.starts_with('a')
+                    && !body.contains('\0')
+                    && body.chars().count() <= MAX_INPUT_FIELD_CHARS
+            );
+        });
     }
 
     #[test]
