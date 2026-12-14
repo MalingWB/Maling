@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { globSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { existsSync, globSync } from 'node:fs';
+import { cp, link, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -384,12 +384,17 @@ test('rejects duplicate IDs and case-insensitive physical-file aliases', async (
   });
   await t.test('case-insensitive physical alias', async () => {
     const result = await withBuildFixture(async (directory) => {
-      await updateJson(join(directory, 'themes', 'gold-band', 'resources.json'), (resources) => {
-        resources.assets.push({ id: 'inter-alias', kind: 'font', path: 'assets/fonts/INTER-LATIN-VARIABLE.WOFF2', licenseId: 'inter-ofl' });
+      const themeDirectory = join(directory, 'themes', 'gold-band');
+      const aliasPath = 'assets/fonts/INTER-LATIN-VARIABLE.WOFF2';
+      const aliasFile = join(themeDirectory, aliasPath);
+      // On case-sensitive filesystems both spellings must resolve before the SDK can compare them.
+      if (!existsSync(aliasFile)) await link(join(themeDirectory, aliasPath.toLowerCase()), aliasFile);
+      await updateJson(join(themeDirectory, 'resources.json'), (resources) => {
+        resources.assets.push({ id: 'inter-alias', kind: 'font', path: aliasPath, licenseId: 'inter-ofl' });
       });
     });
     assert.notEqual(result.status, 0);
-    assert.match(buildOutput(result), /theme\.asset-id-duplicate|one physical file/u);
+    assert.match(buildOutput(result), /theme\.asset-id-duplicate/u);
   });
 });
 
