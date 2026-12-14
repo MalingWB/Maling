@@ -87,7 +87,9 @@ Agent Cards
 - 构建与发版脚本合并官方 Registry 与受控 local supplement，校验 14 项内置 Agent 的身份、平台、版本及图标。联网刷新与离线维护从 `web/public/agent-icons/<iconKey>.svg` 读取同一份经过版本管理的彩色资源。图标缺失或内容无效时终止发布，并记录 Agent ID 和本地路径。Registry 图标地址仅作为来源元数据。
 - Catalog 的 `fetchedAt` 记录当前发布内容的来源时间。有效目录内容和来源信息一致时保留该时间与已有编译输入。Registry 的未收录条目变化可单独写入 snapshot，显式 `SOURCE_DATE_EPOCH` 继续用于可复现构建。`resources/agent-catalog.json` 与 `resources/acp-registry.snapshot.json` 统一按 LF 检出，避免 Windows 换行转换触发重新发布。
 - snapshot、Catalog 和图标先在 staging 中完整生成并校验。全部字节一致且无淘汰项时，跳过备份、恢复日志和正式文件写入。存在变化时，恢复日志覆盖两个 JSON、全部在用图标及本次淘汰的受管图标，备份其中已有的文件。只原子替换内容变化的文件，删除本次淘汰的受管图标。替换或删除前复核原文件，提交前校验整组结果。
-- 生成与手动恢复入口使用跨进程文件锁串行执行；锁文件由 proper-lockfile 管理，运行期持续续期，异常退出后按陈旧锁自动回收。并发生成不得读取或清理另一进程的恢复日志。
+- 生成与手动恢复共用 proper-lockfile 跨进程锁。每秒续期，30 秒未续期的锁可回收。只有锁竞争（`ELOCKED`）会退避重试，每次取锁默认最多等待 35 秒，超时报 `AGENT_CATALOG_LOCK_TIMEOUT`。目录缺失、权限不足等错误立即返回原始原因。
+- 联网生成先在锁内恢复上次发布并读取输入，释放锁后请求 Registry 和校验 npm 版本。重新取锁后再次恢复，再进行暂存和发布。离线生成只取锁一次。发布前复核 policy、local supplement、snapshot 和 Catalog 的内容摘要及存在状态，发生变化时报 `AGENT_CATALOG_INPUT_CHANGED` 并保留当前文件，防止迟到结果覆盖新输入。
+- 恢复日志 v3 的 SHA-256 覆盖版本、发布阶段和完整记录，包括删除操作、目标路径、新旧文件摘要、临时文件及备份路径。确认新版、回滚或清理前先校验日志。摘要不符、缺失或版本不受支持时保留现场并停止恢复。此版本号只用于临时日志，Agent Catalog 仍为 v2。
 - 提交前普通失败整批回滚。进程中断后，只有仍处于发布阶段且全部目标的存在状态和摘要均符合新版，才确认新版。否则恢复到逐字节一致的旧版，包括删除本次新建文件和找回缺失文件。恢复日志缺项、所需备份无效或发现文件内容与新旧两版均不符时，停止恢复并保留日志与备份供排查。离线维护使用已提交 snapshot、local supplement 与图标，不访问网络。
 - Kimi Code 的主 Skills 根目录为 `.kimi-code`，兼容读取通用 `.agents`；Gold Band 在这些根目录下统一追加 `skills`
 - Pi 的官方 Skills 根目录按作用域不同：全局为 `~/.pi/agent/skills`，项目为 `<project>/.pi/skills`，两端兼容读取 `.agents/skills`；Pi 模板因此默认开启主目录拆分，全局主目录为 `.pi/agent`、项目主目录为 `.pi`

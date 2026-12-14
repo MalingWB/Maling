@@ -5,6 +5,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import lock from 'proper-lockfile';
 import npa from 'npm-package-arg';
@@ -34,13 +35,18 @@ const operatingSystems = ['windows', 'macos', 'linux'];
 const architectures = ['x86_64', 'aarch64'];
 const sourceKinds = ['official-registry', 'local-supplement'];
 const integrationOrigins = ['official', 'community-adapter'];
-const publicationJournalSchemaVersion = 2;
+const publicationJournalSchemaVersion = 3;
+const policyTarget = 'configs/agent-catalog-policy.json';
 const snapshotTarget = 'resources/acp-registry.snapshot.json';
 const catalogTarget = 'resources/agent-catalog.json';
 const iconPrefix = 'web/public/agent-icons/';
 const generationLockTarget = 'resources/.agent-catalog-generation';
 const GENERATION_LOCK_STALE_MS = 30_000;
 const GENERATION_LOCK_UPDATE_MS = 1_000;
+// Allow a recently orphaned lock to become stale before giving up.
+const GENERATION_LOCK_TIMEOUT_MS = GENERATION_LOCK_STALE_MS + 5_000;
+const GENERATION_LOCK_RETRY_MS = 50;
+const GENERATION_LOCK_MAX_RETRY_MS = 1_000;
 const NETWORK_TIMEOUT_MS = 15_000;
 const NETWORK_MAX_ATTEMPTS = 3;
 const NETWORK_RETRY_BASE_DELAY_MS = 500;
@@ -416,9 +422,7 @@ async function fetchJson(url, { signal } = {}) {
 async function requestWithRetry(url, stage, request, options = {}) {
   const maxAttempts = options.maxAttempts ?? NETWORK_MAX_ATTEMPTS;
   const timeoutMs = options.timeoutMs ?? NETWORK_TIMEOUT_MS;
-  const retrySleep = options.retrySleep ?? ((delayMs) => new Promise((resolveDelay) => {
-    setTimeout(resolveDelay, delayMs);
-  }));
+  const retrySleep = options.retrySleep ?? delay;
   let lastError;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -448,22 +452,52 @@ function describeError(error) {
 export async function generateAgentCatalog(options = {}) {
   const root = resolve(options.repoRoot ?? repoRoot);
   const paths = catalogPaths(root);
-  const release = await lockAgentCatalogGeneration(paths);
-  try {
-    return await generateAgentCatalogUnlocked(options, root, paths);
-  } finally {
-    await release();
+  const locked = (work) => withRecoveredCatalog(root, options.lockTimeoutMs, work);
+  const readInputs = () => readGenerationInputs(paths, options.offline);
+  if (options.offline) {
+    return locked(async () => {
+      const prepared = await prepareCatalog(options, await readInputs());
+      return stageAndPublishCatalog(root, prepared, options.hooks);
+    });
   }
+
+  // Fetch without holding the lock. Recover again on re-entry in case another
+  // publisher was interrupted while we were fetching.
+  const inputs = await locked(readInputs);
+  const prepared = await prepareCatalog(options, inputs);
+  return locked(() => stageAndPublishCatalog(root, prepared, options.hooks));
 }
 
-async function generateAgentCatalogUnlocked(options, root, paths) {
-  await recoverAgentCatalogPublicationUnlocked(root);
+async function readGenerationInputs(paths, offline) {
+  const [policy, localSupplement, snapshot, catalog] = await Promise.all([
+    readFile(paths.policy, 'utf8'),
+    readFile(paths.localSupplement, 'utf8'),
+    offline ? readFile(paths.snapshot, 'utf8') : readOptionalFile(paths.snapshot),
+    readOptionalFile(paths.catalog),
+  ]);
+  const previousCatalog = catalog === null ? null : JSON.parse(catalog);
+  if (catalog !== null && !Array.isArray(previousCatalog?.agents)) {
+    throw new Error('Existing Agent catalog does not contain an agents array.');
+  }
+  return {
+    policy: JSON.parse(policy),
+    localSupplement: JSON.parse(localSupplement),
+    previousCatalog,
+    snapshot: offline ? JSON.parse(snapshot) : null,
+    inputDigests: new Map([
+      [policyTarget, sha256(policy)],
+      [LOCAL_SUPPLEMENT_RESOURCE_PATH, sha256(localSupplement)],
+      [snapshotTarget, snapshot === null ? null : sha256(snapshot)],
+      [catalogTarget, catalog === null ? null : sha256(catalog)],
+    ]),
+  };
+}
+
+async function prepareCatalog(options, inputs) {
   const offline = options.offline ?? false;
   const hooks = options.hooks ?? {};
-  const policy = JSON.parse(await readFile(paths.policy, 'utf8'));
-  const localRaw = await readFile(paths.localSupplement, 'utf8');
-  const localSupplement = JSON.parse(localRaw);
-  const localDigest = sha256(localRaw);
+  const { policy, localSupplement, previousCatalog, inputDigests } = inputs;
+  const localDigest = inputDigests.get(LOCAL_SUPPLEMENT_RESOURCE_PATH);
   const networkOptions = {
     maxAttempts: options.networkMaxAttempts,
     timeoutMs: options.networkTimeoutMs,
@@ -473,7 +507,7 @@ async function generateAgentCatalogUnlocked(options, root, paths) {
 
   await hooks.beforeRegistryFetch?.();
   const registry = offline
-    ? JSON.parse(await readFile(paths.snapshot, 'utf8'))
+    ? inputs.snapshot
     : await requestWithRetry(
       ACP_REGISTRY_URL,
       'registry',
@@ -486,7 +520,6 @@ async function generateAgentCatalogUnlocked(options, root, paths) {
   const fetchedAt = sourceDateEpoch
     ? new Date(Number(sourceDateEpoch) * 1000).toISOString()
     : new Date().toISOString();
-  const previousCatalog = await readPublishedCatalog(paths.catalog);
   const previousFetchedAt = previousCatalog?.source?.officialRegistry?.fetchedAt;
   const snapshotFetchedAt = !sourceDateEpoch
     && typeof previousFetchedAt === 'string'
@@ -517,15 +550,19 @@ async function generateAgentCatalogUnlocked(options, root, paths) {
     }
   }
 
+  return { raw, catalog, previousCatalog, inputDigests };
+}
+
+async function stageAndPublishCatalog(root, prepared, hooks = {}) {
+  const { raw, catalog } = prepared;
   const staging = await mkdtemp(join(tmpdir(), 'gold-band-agent-catalog-'));
   try {
-    await mkdir(staging, { recursive: true });
     await writeFile(join(staging, 'snapshot.json'), raw, 'utf8');
     await writeFile(join(staging, 'agent-catalog.json'), `${JSON.stringify(catalog, null, 2)}\n`, 'utf8');
     await stageIcons(root, staging, catalog, hooks);
     await hooks.beforeCatalogValidation?.();
     const staged = await validateStagedCatalog(staging, catalog);
-    await publishStagedCatalog(root, staged, hooks);
+    await publishStagedCatalog(root, staged, prepared, hooks);
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
@@ -536,7 +573,7 @@ function catalogPaths(root) {
   return {
     snapshot: join(root, snapshotTarget),
     catalog: join(root, catalogTarget),
-    policy: join(root, 'configs', 'agent-catalog-policy.json'),
+    policy: join(root, policyTarget),
     localSupplement: join(root, LOCAL_SUPPLEMENT_RESOURCE_PATH),
     icons: join(root, iconPrefix),
     journal: join(root, 'resources', '.agent-catalog-publish-journal.json'),
@@ -544,13 +581,41 @@ function catalogPaths(root) {
   };
 }
 
-async function lockAgentCatalogGeneration(paths) {
-  return lock(paths.generationLock, {
-    realpath: false,
-    stale: GENERATION_LOCK_STALE_MS,
-    update: GENERATION_LOCK_UPDATE_MS,
-    retries: { forever: true, factor: 1.2, minTimeout: 50, maxTimeout: 1_000 },
-  });
+async function lockAgentCatalogGeneration(target, timeoutMs = GENERATION_LOCK_TIMEOUT_MS) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new RangeError('lockTimeoutMs must be a finite non-negative number.');
+  }
+  const deadline = performance.now() + timeoutMs;
+  let retryMs = GENERATION_LOCK_RETRY_MS;
+  for (;;) {
+    try {
+      // proper-lockfile's built-in retries include permanent filesystem failures.
+      return await lock(target, {
+        realpath: false, stale: GENERATION_LOCK_STALE_MS, update: GENERATION_LOCK_UPDATE_MS,
+        retries: 0,
+      });
+    } catch (cause) {
+      if (cause.code !== 'ELOCKED') throw cause;
+      const remaining = deadline - performance.now();
+      if (remaining > 0) await delay(Math.min(retryMs, remaining));
+      if (performance.now() >= deadline) {
+        throw Object.assign(new Error(`Agent catalog lock timed out after ${timeoutMs} ms: ${target}`, { cause }), {
+          code: 'AGENT_CATALOG_LOCK_TIMEOUT', timeoutMs, path: target,
+        });
+      }
+      retryMs = Math.min(retryMs * 2, GENERATION_LOCK_MAX_RETRY_MS);
+    }
+  }
+}
+
+async function withRecoveredCatalog(root, timeoutMs, work) {
+  const release = await lockAgentCatalogGeneration(catalogPaths(root).generationLock, timeoutMs);
+  try {
+    const recovered = await recoverAgentCatalogPublicationUnlocked(root);
+    return work ? await work() : recovered;
+  } finally {
+    await release();
+  }
 }
 
 function relativeTarget(root, target) {
@@ -595,19 +660,13 @@ async function fileDigest(path) {
   return sha256(await readFile(path));
 }
 
-async function readPublishedCatalog(path) {
-  let content;
+async function readOptionalFile(path) {
   try {
-    content = await readFile(path, 'utf8');
+    return await readFile(path, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
-  const catalog = JSON.parse(content);
-  if (!Array.isArray(catalog?.agents)) {
-    throw new Error('Existing Agent catalog does not contain an agents array.');
-  }
-  return catalog;
 }
 
 async function validateStagedCatalog(staging, catalog) {
@@ -643,11 +702,10 @@ async function validateStagedCatalog(staging, catalog) {
   return { targets, digests };
 }
 
-async function publishStagedCatalog(root, staged, hooks) {
+async function publishStagedCatalog(root, staged, { previousCatalog, inputDigests }, hooks) {
   const paths = catalogPaths(root);
   const generated = staged.targets;
   await mkdir(paths.icons, { recursive: true });
-  const previousCatalog = await readPublishedCatalog(paths.catalog);
   const previousManagedIcons = new Set(
     previousCatalog?.agents.map((agent) => `${iconPrefix}${agent.iconKey}.svg`),
   );
@@ -659,14 +717,21 @@ async function publishStagedCatalog(root, staged, hooks) {
   );
   const records = [];
   const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
-  const journal = { schemaVersion: publicationJournalSchemaVersion, phase: 'publishing', records };
   let journalReady = false;
   try {
-    for (const relativePath of [...generated.keys(), ...staleIcons]) {
+    // Check the files used to prepare this generation against the same originals
+    // we will back up. A competing refresh may have committed while we fetched.
+    for (const relativePath of [policyTarget, LOCAL_SUPPLEMENT_RESOURCE_PATH, ...generated.keys(), ...staleIcons]) {
       const target = resolve(root, relativePath);
+      const original = await readPublicationState(root, relativePath);
+      if (inputDigests.has(relativePath) && original.digest !== inputDigests.get(relativePath)) {
+        throw Object.assign(new Error(`Agent catalog input changed during refresh: ${target}`), {
+          code: 'AGENT_CATALOG_INPUT_CHANGED', path: target,
+        });
+      }
+      if (relativePath === policyTarget || relativePath === LOCAL_SUPPLEMENT_RESOURCE_PATH) continue;
       const newExists = generated.has(relativePath);
       const newDigest = newExists ? staged.digests.get(relativePath) : null;
-      const original = await readPublicationState(root, relativePath);
       // Icons are also the checked-in sources. A staged copy cannot replace a later edit.
       if (newExists && relativePath.startsWith(iconPrefix) && original.digest !== newDigest) {
         throw new Error(`Agent catalog icon changed during staging: ${relativePath}`);
@@ -689,7 +754,7 @@ async function publishStagedCatalog(root, staged, hooks) {
     // Only replace changed outputs, but a commit and its rollback cover the entire set.
     const changes = records.filter(record => record.originalDigest !== record.newDigest);
     if (changes.length === 0) return;
-    validatePublicationJournal(root, journal);
+    validatePublicationRecords(root, records);
     for (const record of records) {
       if (!record.backup) continue;
       const backup = resolve(root, record.backup);
@@ -701,7 +766,7 @@ async function publishStagedCatalog(root, staged, hooks) {
     for (const record of changes) {
       if (record.newExists) await copyFile(generated.get(record.target), resolve(root, record.temp));
     }
-    await writePublicationJournal(paths.journal, journal);
+    await writePublicationJournal(paths.journal, 'publishing', records);
     journalReady = true;
     for (const record of changes) {
       await hooks.beforeReplace?.(record);
@@ -719,8 +784,7 @@ async function publishStagedCatalog(root, staged, hooks) {
     if (error instanceof SimulatedPublicationCrash) throw error;
     if (journalReady) {
       // An ordinary pre-commit failure must roll back even after the last replacement.
-      journal.phase = 'rolling-back';
-      await writePublicationJournal(paths.journal, journal);
+      await writePublicationJournal(paths.journal, 'rolling-back', records);
       await recoverAgentCatalogPublicationUnlocked(root);
     } else {
       await cleanupRecords(root, records);
@@ -761,21 +825,22 @@ async function writeAtomicFile(target, content) {
   }
 }
 
-export async function recoverAgentCatalogPublication(root) {
-  const paths = catalogPaths(root);
-  const release = await lockAgentCatalogGeneration(paths);
-  try {
-    return await recoverAgentCatalogPublicationUnlocked(root);
-  } finally {
-    await release();
-  }
+export async function recoverAgentCatalogPublication(root, { lockTimeoutMs } = {}) {
+  return withRecoveredCatalog(root, lockTimeoutMs);
 }
 
 async function recoverAgentCatalogPublicationUnlocked(root) {
   const paths = catalogPaths(root);
   if (!await fileExists(paths.journal)) return false;
   const journal = JSON.parse(await readFile(paths.journal, 'utf8'));
-  validatePublicationJournal(root, journal);
+  // The number of retired icons varies by publication. Verify the complete
+  // transaction before trusting any paths, even if backups were already cleaned.
+  if (journal?.schemaVersion !== publicationJournalSchemaVersion
+      || !['publishing', 'rolling-back'].includes(journal.phase)
+      || !Array.isArray(journal.records) || journal.digest !== publicationJournalDigest(journal)) {
+    throw new Error('Invalid or incomplete Agent catalog recovery journal.');
+  }
+  validatePublicationRecords(root, journal.records);
   const states = await Promise.all(journal.records.map((record) => readPublicationState(root, record.target)));
   const completeNewSet = states.every((state, index) => matchesPublicationState(state, journal.records[index], 'new'));
   if (journal.phase !== 'publishing' || !completeNewSet) {
@@ -797,8 +862,7 @@ async function recoverAgentCatalogPublicationUnlocked(root) {
       }
     }
     if (journal.phase !== 'rolling-back') {
-      journal.phase = 'rolling-back';
-      await writePublicationJournal(paths.journal, journal);
+      await writePublicationJournal(paths.journal, 'rolling-back', journal.records);
     }
     for (const record of restore) {
       const target = resolve(root, record.target);
@@ -818,23 +882,19 @@ async function recoverAgentCatalogPublicationUnlocked(root) {
   return true;
 }
 
-function validatePublicationJournal(root, journal) {
-  if (!journal || journal.schemaVersion !== publicationJournalSchemaVersion
-      || !['publishing', 'rolling-back'].includes(journal.phase)
-      || !Array.isArray(journal.records) || journal.records.length === 0) {
-    throw new Error('Invalid Agent catalog recovery journal.');
-  }
+function validatePublicationRecords(root, records) {
   const seen = new Set();
   let publishedIcons = 0;
   const validPath = (path) => typeof path === 'string' && path
     && !isAbsolute(path) && relativeTarget(root, resolve(root, path)) === path;
   const validDigest = (digest) => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest);
-  for (const record of journal.records) {
+  for (const record of records) {
     if (!record || !validPath(record.target) || seen.has(record.target)
         || !['publish', 'remove'].includes(record.operation)
         || typeof record.originalExists !== 'boolean'
         || typeof record.newExists !== 'boolean'
         || record.newExists !== (record.operation === 'publish')
+        || (!record.newExists && !record.originalExists)
         || (record.originalExists ? !validDigest(record.originalDigest) : record.originalDigest !== null)
         || (record.newExists ? !validDigest(record.newDigest) : record.newDigest !== null)
         || !validPath(record.temp) || !record.temp.startsWith(`${record.target}.catalog-temp-`)
@@ -880,7 +940,13 @@ async function verifyPublicationState(root, records, version) {
   }
 }
 
-async function writePublicationJournal(path, journal) {
+function publicationJournalDigest({ schemaVersion, phase, records }) {
+  return sha256(JSON.stringify({ schemaVersion, phase, records }));
+}
+
+async function writePublicationJournal(path, phase, records) {
+  const journal = { schemaVersion: publicationJournalSchemaVersion, phase, records };
+  journal.digest = publicationJournalDigest(journal);
   await writeAtomicFile(path, `${JSON.stringify(journal, null, 2)}\n`);
 }
 
