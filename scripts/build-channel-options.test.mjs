@@ -68,6 +68,34 @@ test('local timestamped WB builds use NSIS on Windows and native bundles elsewhe
   }
 });
 
+test('Windows WB builds pass the desktop-only release override through Tauri to Cargo', () => {
+  for (const args of [['wb'], ['wb', '--critical']]) {
+    const options = parseChannelBuildArgs(args);
+    assert.deepEqual(channelBuildPlan('tauri.wb.conf.json', options, 'win32'), {
+      tauriArgs: [
+        'tauri', 'build', '--config', 'tauri.wb.conf.json', '--bundles', 'nsis',
+        '--', '--config', 'profile.release.package.gold-band-desktop.incremental=true',
+      ],
+      tauriConfigBuildOptions: { nsisCompression: 'zlib' },
+      shouldCollectReleaseArtifacts: true,
+    });
+  }
+});
+
+test('diagnostics, non-Windows builds and other channels keep their existing Cargo settings', () => {
+  for (const [platform, args] of [
+    ['win32', ['wb', '--devtools']],
+    ['win32', ['wb', '--critical', '--devtools']],
+    ['win32', ['default']],
+    ['win32', ['other']],
+    ['darwin', ['wb']],
+    ['linux', ['wb']],
+  ]) {
+    const plan = channelBuildPlan('overlay.json', parseChannelBuildArgs(args), platform);
+    assert.equal(plan.tauriArgs.some(arg => arg.includes('incremental=')), false, `${platform} ${args.join(' ')}`);
+  }
+});
+
 test('metrics-enabled channel requires a non-empty metrics API key', () => {
   assert.doesNotThrow(() => assertChannelBuildSecrets(
     'wb',

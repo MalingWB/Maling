@@ -33,6 +33,11 @@ export function channelBuildPlan(overlayPath, { channel = 'default', devtools = 
     tauriArgs.push('--bundles', 'nsis');
     if (channel === 'wb') {
       tauriConfigBuildOptions = { nsisCompression: 'zlib' };
+      if (!devtools) {
+        // The WB timestamp changes on each build. Pass the package override
+        // after -- so Cargo can reuse desktop code without changing the core.
+        tauriArgs.push('--', '--config', 'profile.release.package.gold-band-desktop.incremental=true');
+      }
     }
   }
   if (devtools) {
