@@ -142,7 +142,7 @@ UI 不应根据日志直接推断 workflow 终局，终局状态以 canonical st
 
 ## 6. Tauri 2.x MVP 实现说明
 
-开发者和 PR 使用 `npm run test:scripts` 运行脚本与主题 SDK 回归。首次安装根包依赖后，另执行 `npm ci --prefix scripts/diagnostics/claude-capture`。测试自动发现新增脚本，文件清单可通过 `npm run --silent test:scripts -- --list` 查看。PR 并行运行 Linux Rust 与 Web 检查，两者均成功时汇总检查 `verify` 通过。[全量回归提速实施方案](../../../开发计划/全量回归提速实施方案.md)
+开发者和 PR 使用 `npm run test:scripts` 运行脚本与主题 SDK 回归。在仓库根目录执行一次 `npm ci` 即可准备测试依赖。Claude capture 测试使用根包开发依赖 `split2`，实际运行诊断工具时再按其说明安装独立依赖。测试自动发现新增脚本，文件清单可通过 `npm run --silent test:scripts -- --list` 查看。PR 并行运行 Linux Rust 与 Web 检查，两者均成功时汇总检查 `verify` 通过。[全量回归提速实施方案](../../../开发计划/全量回归提速实施方案.md)
 
 `npm run web:test` 和 `npm run web:test:coverage` 均覆盖两个 Vitest 项目。`web/tests/logic/` 下的纯逻辑测试使用 Node 环境；应用测试在原有环境中初始化翻译。可用 `npm run web:test -- --project=logic` 单独验证纯逻辑文件。
 

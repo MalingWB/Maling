@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
+import lock from 'proper-lockfile';
 import npa from 'npm-package-arg';
 import semver from 'semver';
 
@@ -34,6 +35,12 @@ const architectures = ['x86_64', 'aarch64'];
 const sourceKinds = ['official-registry', 'local-supplement'];
 const integrationOrigins = ['official', 'community-adapter'];
 const publicationJournalSchemaVersion = 2;
+const snapshotTarget = 'resources/acp-registry.snapshot.json';
+const catalogTarget = 'resources/agent-catalog.json';
+const iconPrefix = 'web/public/agent-icons/';
+const generationLockTarget = 'resources/.agent-catalog-generation';
+const GENERATION_LOCK_STALE_MS = 30_000;
+const GENERATION_LOCK_UPDATE_MS = 1_000;
 const NETWORK_TIMEOUT_MS = 15_000;
 const NETWORK_MAX_ATTEMPTS = 3;
 const NETWORK_RETRY_BASE_DELAY_MS = 500;
@@ -441,7 +448,16 @@ function describeError(error) {
 export async function generateAgentCatalog(options = {}) {
   const root = resolve(options.repoRoot ?? repoRoot);
   const paths = catalogPaths(root);
-  await recoverAgentCatalogPublication(root);
+  const release = await lockAgentCatalogGeneration(paths);
+  try {
+    return await generateAgentCatalogUnlocked(options, root, paths);
+  } finally {
+    await release();
+  }
+}
+
+async function generateAgentCatalogUnlocked(options, root, paths) {
+  await recoverAgentCatalogPublicationUnlocked(root);
   const offline = options.offline ?? false;
   const hooks = options.hooks ?? {};
   const policy = JSON.parse(await readFile(paths.policy, 'utf8'));
@@ -518,13 +534,23 @@ export async function generateAgentCatalog(options = {}) {
 
 function catalogPaths(root) {
   return {
-    snapshot: join(root, 'resources', 'acp-registry.snapshot.json'),
-    catalog: join(root, 'resources', 'agent-catalog.json'),
+    snapshot: join(root, snapshotTarget),
+    catalog: join(root, catalogTarget),
     policy: join(root, 'configs', 'agent-catalog-policy.json'),
     localSupplement: join(root, LOCAL_SUPPLEMENT_RESOURCE_PATH),
-    icons: join(root, 'web', 'public', 'agent-icons'),
+    icons: join(root, iconPrefix),
     journal: join(root, 'resources', '.agent-catalog-publish-journal.json'),
+    generationLock: join(root, generationLockTarget),
   };
+}
+
+async function lockAgentCatalogGeneration(paths) {
+  return lock(paths.generationLock, {
+    realpath: false,
+    stale: GENERATION_LOCK_STALE_MS,
+    update: GENERATION_LOCK_UPDATE_MS,
+    retries: { forever: true, factor: 1.2, minTimeout: 50, maxTimeout: 1_000 },
+  });
 }
 
 function relativeTarget(root, target) {
@@ -536,7 +562,7 @@ function relativeTarget(root, target) {
 }
 
 async function stageIcons(root, staging, catalog, hooks) {
-  const sourceDir = join(root, 'web', 'public', 'agent-icons');
+  const sourceDir = join(root, iconPrefix);
   const targetDir = join(staging, 'icons');
   await mkdir(targetDir, { recursive: true });
   const iconKeys = new Set();
@@ -593,8 +619,8 @@ async function validateStagedCatalog(staging, catalog) {
     throw new Error('Agent catalog source is incomplete.');
   }
   const targets = new Map([
-    ['resources/acp-registry.snapshot.json', join(staging, 'snapshot.json')],
-    ['resources/agent-catalog.json', join(staging, 'agent-catalog.json')],
+    [snapshotTarget, join(staging, 'snapshot.json')],
+    [catalogTarget, join(staging, 'agent-catalog.json')],
   ]);
   const iconKeys = new Set();
   for (const agent of catalog.agents) {
@@ -602,15 +628,15 @@ async function validateStagedCatalog(staging, catalog) {
     validateCatalogProvenance(agent.id, agent.provenance);
     if (iconKeys.has(agent.iconKey)) throw new Error(`Duplicate Agent icon key: ${agent.iconKey}`);
     iconKeys.add(agent.iconKey);
-    targets.set(`web/public/agent-icons/${agent.iconKey}.svg`, join(staging, 'icons', `${agent.iconKey}.svg`));
+    targets.set(`${iconPrefix}${agent.iconKey}.svg`, join(staging, 'icons', `${agent.iconKey}.svg`));
   }
   const digests = new Map();
   for (const [relativePath, stagedPath] of targets) {
     digests.set(relativePath, await fileDigest(stagedPath));
   }
-  const catalogText = await readFile(targets.get('resources/agent-catalog.json'), 'utf8');
+  const catalogText = await readFile(targets.get(catalogTarget), 'utf8');
   const actualCatalog = JSON.parse(catalogText);
-  if (sha256(catalogText) !== digests.get('resources/agent-catalog.json')
+  if (sha256(catalogText) !== digests.get(catalogTarget)
       || JSON.stringify(actualCatalog) !== JSON.stringify(catalog)) {
     throw new Error('Staged Agent catalog does not match the built catalog.');
   }
@@ -619,25 +645,15 @@ async function validateStagedCatalog(staging, catalog) {
 
 async function publishStagedCatalog(root, staged, hooks) {
   const paths = catalogPaths(root);
-  const generated = new Map([
-    ['resources/acp-registry.snapshot.json', paths.snapshot],
-    ['resources/agent-catalog.json', paths.catalog],
-  ]);
-  for (const [relativePath, stagedPath] of staged.targets) {
-    if (relativePath.startsWith('web/public/agent-icons/')) {
-      if (stagedPath) generated.set(relativePath, resolve(root, relativePath));
-    } else if (!generated.has(relativePath)) {
-      throw new Error(`Unexpected staged target: ${relativePath}`);
-    }
-  }
+  const generated = staged.targets;
   await mkdir(paths.icons, { recursive: true });
   const previousCatalog = await readPublishedCatalog(paths.catalog);
   const previousManagedIcons = new Set(
-    previousCatalog?.agents.map((agent) => `web/public/agent-icons/${agent.iconKey}.svg`),
+    previousCatalog?.agents.map((agent) => `${iconPrefix}${agent.iconKey}.svg`),
   );
   const existingIcons = (await readdir(paths.icons, { withFileTypes: true }))
     .filter((entry) => entry.isFile() && entry.name.endsWith('.svg'))
-    .map((entry) => `web/public/agent-icons/${entry.name}`);
+    .map((entry) => `${iconPrefix}${entry.name}`);
   const staleIcons = existingIcons.filter(
     (relativePath) => previousManagedIcons.has(relativePath) && !generated.has(relativePath),
   );
@@ -648,11 +664,13 @@ async function publishStagedCatalog(root, staged, hooks) {
   try {
     for (const relativePath of [...generated.keys(), ...staleIcons]) {
       const target = resolve(root, relativePath);
-      await mkdir(dirname(target), { recursive: true });
       const newExists = generated.has(relativePath);
       const newDigest = newExists ? staged.digests.get(relativePath) : null;
       const original = await readPublicationState(root, relativePath);
-      if (original.exists === newExists && original.digest === newDigest) continue;
+      // Icons are also the checked-in sources. A staged copy cannot replace a later edit.
+      if (newExists && relativePath.startsWith(iconPrefix) && original.digest !== newDigest) {
+        throw new Error(`Agent catalog icon changed during staging: ${relativePath}`);
+      }
       const originalExists = original.exists;
       const backup = originalExists ? `${target}.catalog-backup-${token}` : null;
       const temp = `${target}.catalog-temp-${token}`;
@@ -663,21 +681,31 @@ async function publishStagedCatalog(root, staged, hooks) {
         backup: backup && relativeTarget(root, backup),
         originalExists,
         newExists,
-        originalDigest: null,
+        originalDigest: original.digest,
         newDigest,
       };
       records.push(record);
-      if (backup) {
-        await copyFile(target, backup);
-        record.originalDigest = await fileDigest(backup);
-      }
-      if (newExists) await copyFile(staged.targets.get(relativePath), temp);
     }
-    if (records.length === 0) return;
+    // Only replace changed outputs, but a commit and its rollback cover the entire set.
+    const changes = records.filter(record => record.originalDigest !== record.newDigest);
+    if (changes.length === 0) return;
+    validatePublicationJournal(root, journal);
+    for (const record of records) {
+      if (!record.backup) continue;
+      const backup = resolve(root, record.backup);
+      await copyFile(resolve(root, record.target), backup);
+      if (await fileDigest(backup) !== record.originalDigest) {
+        throw new Error(`Agent catalog target changed during backup: ${record.target}`);
+      }
+    }
+    for (const record of changes) {
+      if (record.newExists) await copyFile(generated.get(record.target), resolve(root, record.temp));
+    }
     await writePublicationJournal(paths.journal, journal);
     journalReady = true;
-    for (const record of records) {
+    for (const record of changes) {
       await hooks.beforeReplace?.(record);
+      await verifyPublicationState(root, [record], 'original');
       const target = resolve(root, record.target);
       if (record.operation === 'publish') {
         await rename(resolve(root, record.temp), target);
@@ -693,7 +721,7 @@ async function publishStagedCatalog(root, staged, hooks) {
       // An ordinary pre-commit failure must roll back even after the last replacement.
       journal.phase = 'rolling-back';
       await writePublicationJournal(paths.journal, journal);
-      await recoverAgentCatalogPublication(root);
+      await recoverAgentCatalogPublicationUnlocked(root);
     } else {
       await cleanupRecords(root, records);
     }
@@ -735,6 +763,16 @@ async function writeAtomicFile(target, content) {
 
 export async function recoverAgentCatalogPublication(root) {
   const paths = catalogPaths(root);
+  const release = await lockAgentCatalogGeneration(paths);
+  try {
+    return await recoverAgentCatalogPublicationUnlocked(root);
+  } finally {
+    await release();
+  }
+}
+
+async function recoverAgentCatalogPublicationUnlocked(root) {
+  const paths = catalogPaths(root);
   if (!await fileExists(paths.journal)) return false;
   const journal = JSON.parse(await readFile(paths.journal, 'utf8'));
   validatePublicationJournal(root, journal);
@@ -742,7 +780,15 @@ export async function recoverAgentCatalogPublication(root) {
   const completeNewSet = states.every((state, index) => matchesPublicationState(state, journal.records[index], 'new'));
   if (journal.phase !== 'publishing' || !completeNewSet) {
     // Validate every required rollback source before changing any official file.
-    const restore = journal.records.filter((record, index) => !matchesPublicationState(states[index], record, 'original'));
+    const restore = journal.records.filter((record, index) => {
+      const current = states[index];
+      if (matchesPublicationState(current, record, 'original')) return false;
+      // A missing file is restorable. Bytes outside both versions belong to another writer.
+      if (current.exists && !matchesPublicationState(current, record, 'new')) {
+        throw new Error(`Agent catalog recovery conflict: ${record.target}`);
+      }
+      return true;
+    });
     for (const record of restore) {
       if (!record.originalExists) continue;
       const backup = resolve(root, record.backup);
@@ -779,6 +825,7 @@ function validatePublicationJournal(root, journal) {
     throw new Error('Invalid Agent catalog recovery journal.');
   }
   const seen = new Set();
+  let publishedIcons = 0;
   const validPath = (path) => typeof path === 'string' && path
     && !isAbsolute(path) && relativeTarget(root, resolve(root, path)) === path;
   const validDigest = (digest) => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest);
@@ -796,14 +843,19 @@ function validatePublicationJournal(root, journal) {
           : record.backup !== null)) {
       throw new Error('Invalid Agent catalog recovery record.');
     }
-    const iconPrefix = 'web/public/agent-icons/';
-    if (!['resources/acp-registry.snapshot.json', 'resources/agent-catalog.json'].includes(record.target)) {
+    if (record.target === snapshotTarget || record.target === catalogTarget) {
+      if (!record.newExists) throw new Error('Invalid Agent catalog recovery target.');
+    } else {
       if (!record.target.startsWith(iconPrefix) || !record.target.endsWith('.svg')) {
         throw new Error('Invalid Agent catalog recovery target.');
       }
       validateIconKey('recovery', record.target.slice(iconPrefix.length, -4));
+      if (record.newExists) publishedIcons += 1;
     }
     seen.add(record.target);
+  }
+  if (!seen.has(snapshotTarget) || !seen.has(catalogTarget) || publishedIcons !== BUILTIN_AGENT_IDS.length) {
+    throw new Error('Incomplete Agent catalog recovery journal.');
   }
 }
 

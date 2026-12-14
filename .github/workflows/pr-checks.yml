@@ -87,11 +87,8 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install frontend dependencies
+      - name: Install project dependencies
         run: npm ci
-
-      - name: Install script test dependencies
-        run: npm ci --prefix scripts/diagnostics/claude-capture
 
       - name: Check read-only Demo types
         run: npm run demo:typecheck

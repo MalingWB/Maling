@@ -1,8 +1,19 @@
 # Gold Band Rust MVP 实现方案
 
+## 2026-12-14 WB 增量构建与脚本回归复核
+
+- Agent Catalog 复用现有恢复日志管理两个 JSON、14 张在用图标和本次淘汰的受管图标。无变化时跳过发布写入。有变化时备份整组已有文件，按差异替换，并在提交和中断恢复时核对整组。回归覆盖仅 snapshot 变化时的文件丢失、并发编辑、日志缺项与重复恢复。
+- 生成与手动恢复入口共用 proper-lockfile 跨进程锁；锁内完成恢复、联网或离线生成、staging 和发布，锁文件每秒续期、30 秒未续期视为陈旧。并发回归先在无锁时复现第二个进程删除首个进程临时文件，加锁后同一用例转绿。
+- 在 Windows、Node 22.22.3 上以 `1bd04be3` 为对照，用仓库的 14 项 Agent 离线交替采样。每组预热 2 次后测 10 次，无变化时两侧均无正式文件替换，中位数为 62.6 毫秒和 58.0 毫秒。每轮改变 `SOURCE_DATE_EPOCH` 使仅 Catalog 变化，两侧每次只替换 1 个文件。新方案备份整组 116,824 字节并校验，中位数从 77.9 毫秒增至 132.5 毫秒。该测量只覆盖离线生成。
+- 在隔离副本只更改 Catalog，分别在提交前、崩溃后移除 `claude.svg`。原分支两次均接受缺失图标的新版，修正后两次均恢复完整旧版。崩溃后外部编辑图标时，恢复流程报冲突并保留编辑和日志。复原图标后可再次恢复。
+- 两个生成的 JSON 固定按 LF 检出。在隔离 Git 仓库启用 `core.autocrlf=true` 后重新检出，离线生成时的无效替换从 2 次降至 0 次。
+- 本地与 PR 的脚本回归只需在根目录执行一次 `npm ci`。Claude capture 测试与独立诊断工具使用同一版本的 `split2`。干净安装后，在没有诊断子包依赖和 Claude 适配器的环境中，4 项 capture 测试和 5 项 PR 契约测试通过。
+- Windows 定向回归 66 项通过。`npm run test:scripts` 发现 42 个文件，使用系统代理访问 SchemaStore 后全量复跑，314 项通过、0 项失败。未设置 `DEMO_DATASET_PATH` 和 `STATIC_PREVIEW_URL`，相应的 2 项集成检查按设计跳过。
+- 线上 `verify` 合并限制与完整 WB 签名构建耗时仍需在真实 PR 和配有 WB 服务地址、签名密钥的构建环境中验收。
+
 ## 2026-12-11 全量回归提速
 
-- 本地与 PR 共用 `npm run test:scripts`。该入口单并发执行递归发现的脚本测试和主题 SDK，`npm run --silent test:scripts -- --list` 可输出同一份文件清单。独立的 Claude capture 依赖通过 `npm ci --prefix scripts/diagnostics/claude-capture` 安装。
+- 本地与 PR 共用 `npm run test:scripts`。该入口单并发执行递归发现的脚本测试和主题 SDK，`npm run --silent test:scripts -- --list` 可输出同一份文件清单。脚本测试依赖的安装方式见 12 月 14 日更新。
 - PR 的 Linux Rust 与 Web 检查并行。`verify` 等待两者都成功。macOS 保留独立的 PR 和手动检查，线上合并限制在验证 PR 上单独验收。
 - Vitest 先以 `web/tests/logic/datetime.test.ts` 试点纯逻辑项目。其余测试保留现有翻译初始化；全量、覆盖率和官网测试沿用原有 npm 入口。
 - 当前提交的干净检出作为基线。热回归、Rust 编译和 PR 门禁分别计时，30% 为热回归候选目标。[实施方案与验收口径](全量回归提速实施方案.md)

@@ -17,19 +17,28 @@ function requiredCommand(job, command) {
   return job.steps.indexOf(step);
 }
 
-test('PR Web checks install the root and diagnostics dependencies before exercising all three suites', () => {
+test('PR Web checks install only the root dependencies before exercising all three suites', () => {
   const job = workflow.jobs['verify-web'];
   assert.ok(job, 'missing verify-web job');
   assert.equal(job.if, prOnly);
   assert.equal(job.needs, undefined);
   const setup = job.steps.findIndex(step => step.uses?.startsWith('actions/setup-node@') && Number(step.with['node-version']) === 22);
   const root = requiredCommand(job, 'npm ci');
-  const capture = requiredCommand(job, 'npm ci --prefix scripts/diagnostics/claude-capture');
-  assert.ok(setup >= 0 && setup < root && setup < capture);
+  assert.ok(setup >= 0 && setup < root);
+  const installs = job.steps.filter(step => /\bnpm\s+(?:ci|install)\b/u.test(step.run));
+  assert.deepEqual(installs.map(step => step.run), ['npm ci']);
   assert.ok(requiredCommand(job, 'npm run demo:typecheck') > root);
-  assert.ok(requiredCommand(job, 'npm run test:scripts') > Math.max(root, capture));
+  assert.ok(requiredCommand(job, 'npm run test:scripts') > root);
   assert.ok(requiredCommand(job, 'npm run web:test') > root);
   assert.ok(requiredCommand(job, 'npm run web:build') > root);
+});
+
+test('root test dependencies match the capture wrapper parser without installing the Claude adapter', () => {
+  const root = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const capture = JSON.parse(readFileSync(new URL('./diagnostics/claude-capture/package.json', import.meta.url), 'utf8'));
+  assert.equal(root.devDependencies.split2, capture.dependencies.split2);
+  assert.equal(root.devDependencies['@agentclientprotocol/claude-agent-acp'], undefined);
+  assert.equal(root.dependencies['@agentclientprotocol/claude-agent-acp'], undefined);
 });
 
 test('PR Rust checks exercise formatting, the disallowed-methods lint and all workspace targets', () => {

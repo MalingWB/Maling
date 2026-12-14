@@ -471,6 +471,46 @@ function generationFetchers(registry = registryFixture()) {
     },
   };
 }
+test('concurrent catalog generations serialize recovery and publication', async () => {
+  const root = await initializeGenerationRoot();
+  try {
+    const fetchers = generationFetchers(registryFixture('0.74.0'));
+    let signalFirst;
+    const firstEntered = new Promise(resolve => { signalFirst = resolve; });
+    let releaseFirst;
+    const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+    let secondFetches = 0;
+    const first = generateAgentCatalog({
+      repoRoot: root,
+      ...fetchers,
+      hooks: {
+        beforeReplace: async () => {
+          signalFirst();
+          await firstGate;
+        },
+      },
+    });
+    await firstEntered;
+    const second = generateAgentCatalog({
+      repoRoot: root,
+      fetchJson: async (url) => {
+        secondFetches += 1;
+        return fetchers.fetchJson(url);
+      },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(secondFetches, 0, 'second generation must wait for the active publication lock');
+    releaseFirst();
+    const [firstCatalog, secondCatalog] = await Promise.all([first, second]);
+    assert.equal(secondFetches, 1);
+    assert.equal(firstCatalog.source.officialRegistry.registryVersion, '0.74.0');
+    assert.equal(secondCatalog.source.officialRegistry.registryVersion, '0.74.0');
+    const resources = await readdir(join(root, 'resources'));
+    assert.equal(resources.some(name => name.endsWith('.lock')), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 async function officialState(root) {
   const iconDir = join(root, 'web', 'public', 'agent-icons');
@@ -632,7 +672,92 @@ test('ordinary catalog generation failures leave official outputs byte-for-byte 
 });
 
 const PUBLICATION_JOURNAL = 'resources/.agent-catalog-publish-journal.json';
-const PUBLICATION_TARGET_COUNT = 3; // Registry snapshot, catalog and removed icon.
+const PUBLICATION_CHANGE_COUNT = 3; // Registry snapshot, catalog and removed icon.
+
+test('a snapshot-only publication verifies all retained files before commit and after a crash', async (t) => {
+  for (const scenario of ['missing-icon', 'missing-icon-after-crash', 'missing-catalog-after-crash']) {
+    await t.test(scenario, async (t) => {
+      const root = await initializeGenerationRoot();
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const before = await officialState(root);
+      const registry = registryFixture();
+      registry.agents.push({ ...registry.agents[0], id: 'uncurated-agent' });
+      const icon = join(root, 'web/public/agent-icons/claude.svg');
+      const replacements = [];
+      const publish = () => generateAgentCatalog({
+        repoRoot: root,
+        ...generationFetchers(registry),
+        hooks: {
+          afterReplace: async ({ target }) => {
+            replacements.push(target);
+            if (scenario === 'missing-icon') await rm(icon);
+            else throw new SimulatedPublicationCrash();
+          },
+        },
+      });
+      if (scenario === 'missing-icon') {
+        await assert.rejects(publish, /digest mismatch.*claude\.svg/);
+      } else {
+        await assert.rejects(publish, SimulatedPublicationCrash);
+        if (scenario === 'missing-icon-after-crash') await rm(icon);
+        else await rm(join(root, 'resources/agent-catalog.json'));
+        assert.equal(await recoverAgentCatalogPublication(root), true);
+      }
+      assert.deepEqual(replacements, ['resources/acp-registry.snapshot.json']);
+      assert.deepEqual(await officialState(root), before);
+      assert.equal(await recoverAgentCatalogPublication(root), false);
+    });
+  }
+});
+
+test('publication and recovery preserve concurrent icon edits', async (t) => {
+  for (const [stage, name] of [
+    ['before-publication', 'claude.svg'],
+    ['before-removal', 'claude-legacy.svg'],
+    ['after-crash', 'claude.svg'],
+    ['after-crash', 'claude-legacy.svg'],
+  ]) {
+    await t.test(`${name} ${stage}`, async (t) => {
+      const root = await initializePublicationRoot();
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const before = await officialState(root);
+      const icon = join(root, 'web/public/agent-icons', name);
+      const original = await readFile(icon);
+      const edited = '<svg>concurrent edit</svg>';
+      const publish = (hooks) => generateAgentCatalog({
+        repoRoot: root, ...generationFetchers(registryFixture('0.74.0')), hooks,
+      });
+      if (stage === 'before-publication') {
+        await assert.rejects(() => publish({
+          beforeCatalogValidation: () => writeFile(icon, edited),
+        }), /claude\.svg/);
+        assert.equal(await readFile(icon, 'utf8'), edited);
+        assert.equal(await recoverAgentCatalogPublication(root), false);
+        return;
+      }
+      if (stage === 'before-removal') {
+        await assert.rejects(() => publish({
+          beforeReplace: async ({ operation }) => {
+            if (operation === 'remove') await writeFile(icon, edited);
+          },
+        }), /claude-legacy\.svg/);
+      } else {
+        await assert.rejects(() => publish({
+          afterReplace: () => { throw new SimulatedPublicationCrash(); },
+        }), SimulatedPublicationCrash);
+        await writeFile(icon, edited);
+      }
+      const evidence = await publicationEvidence(root);
+      await assert.rejects(() => recoverAgentCatalogPublication(root), /recovery conflict/);
+      assert.deepEqual(await publicationEvidence(root), evidence);
+      assert.equal(await readFile(icon, 'utf8'), edited);
+      await writeFile(icon, original);
+      assert.equal(await recoverAgentCatalogPublication(root), true);
+      assert.deepEqual(await officialState(root), before);
+      assert.equal(await recoverAgentCatalogPublication(root), false);
+    });
+  }
+});
 
 async function initializePublicationRoot() {
   const root = await initializeGenerationRoot();
@@ -662,7 +787,7 @@ async function publicationEvidence(root) {
 
 test('partial publication failures and crashes recover the entire previous set', async (t) => {
   for (const crash of [false, true]) {
-    const positions = crash ? [1, PUBLICATION_TARGET_COUNT - 1] : [1, 2, PUBLICATION_TARGET_COUNT];
+    const positions = crash ? [1, PUBLICATION_CHANGE_COUNT - 1] : [1, 2, PUBLICATION_CHANGE_COUNT];
     for (const position of positions) {
       await t.test(`${crash ? 'crash' : 'error'} after replacement ${position}`, async () => {
         const root = await initializePublicationRoot();
@@ -710,7 +835,7 @@ test('a fully replaced publication confirms the complete new set without requiri
       ...generationFetchers(registryFixture('0.74.0')),
       hooks: {
         afterReplace: () => {
-          if (++replacements === PUBLICATION_TARGET_COUNT) throw new SimulatedPublicationCrash();
+          if (++replacements === PUBLICATION_CHANGE_COUNT) throw new SimulatedPublicationCrash();
         },
       },
     }), SimulatedPublicationCrash);
@@ -756,7 +881,7 @@ test('interrupted first publication restores absent metadata files', async () =>
 });
 
 test('invalid recovery sources preserve the journal, backups and official files', async (t) => {
-  for (const scenario of ['corrupt-backup', 'missing-backup', 'invalid-record']) {
+  for (const scenario of ['corrupt-backup', 'missing-backup', 'invalid-record', 'incomplete-journal']) {
     await t.test(scenario, async () => {
       const root = await initializePublicationRoot();
       try {
@@ -766,7 +891,7 @@ test('invalid recovery sources preserve the journal, backups and official files'
           ...generationFetchers(registryFixture('0.74.0')),
           hooks: {
             afterReplace: () => {
-              if (++replacements === PUBLICATION_TARGET_COUNT - 1) throw new SimulatedPublicationCrash();
+              if (++replacements === PUBLICATION_CHANGE_COUNT - 1) throw new SimulatedPublicationCrash();
             },
           },
         }), SimulatedPublicationCrash);
@@ -776,6 +901,9 @@ test('invalid recovery sources preserve the journal, backups and official files'
           await writeFile(join(root, journal.records[1].backup), 'corrupt backup');
         } else if (scenario === 'missing-backup') {
           await rm(join(root, journal.records[1].backup));
+        } else if (scenario === 'incomplete-journal') {
+          journal.records = journal.records.filter(record => !record.target.endsWith('.svg'));
+          await writeFile(journalPath, JSON.stringify(journal));
         } else {
           journal.records.at(-1).operation = 'invalid';
           await writeFile(journalPath, JSON.stringify(journal));
