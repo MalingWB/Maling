@@ -28,7 +28,9 @@ test('PR Web checks install only the root dependencies before exercising all thr
   const installs = job.steps.filter(step => /\bnpm\s+(?:ci|install)\b/u.test(step.run));
   assert.deepEqual(installs.map(step => step.run), ['npm ci']);
   assert.ok(requiredCommand(job, 'npm run demo:typecheck') > root);
-  assert.ok(requiredCommand(job, 'npm run test:scripts') > root);
+  const rust = job.steps.findIndex(step => step.uses === 'dtolnay/rust-toolchain@stable' && !step.if && !step['continue-on-error']);
+  const scripts = requiredCommand(job, 'npm run test:scripts');
+  assert.ok(scripts > root && rust >= 0 && rust < scripts, 'the Agent Catalog build gate needs Cargo');
   assert.ok(requiredCommand(job, 'npm run web:test') > root);
   assert.ok(requiredCommand(job, 'npm run web:build') > root);
 });

@@ -53,7 +53,8 @@ export function useEventDrivenRefresh(
       }
       refreshInFlight = true;
       try {
-        await refreshRef.current();
+        const refresh = refreshRef.current();
+        if (refresh) await refresh; // void = synchronous dispatch to a caller-owned refresh queue.
       } catch {
         // best-effort：事件驱动刷新失败不应阻断 UI；refresh 自身负责 setError/降级。
       } finally {

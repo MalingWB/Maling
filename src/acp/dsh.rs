@@ -1,9 +1,4 @@
-use std::{
-    ffi::OsStr,
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{ffi::OsStr, path::Path, process::Command};
 
 use crate::config::DiagnosticError;
 use crate::process::{background_command, find_executable_in_paths};
@@ -11,7 +6,6 @@ use serde::Deserialize;
 
 pub(super) const AGENT: &str = "deepseek-harness";
 const PACKAGE: &str = "@deepseek-ai/dsh";
-const MAX_SHIM_BYTES: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "code", content = "params")]
@@ -69,7 +63,7 @@ pub(super) fn launch(
     if agent != AGENT || args != ["--profile", "acp"] {
         return None;
     }
-    let anchor = installation(executable)?;
+    let installation = super::npm::resolve(executable, PACKAGE, "dsh")?;
     let node_name = if cfg!(windows) { "node.exe" } else { "node" };
     let local_node = executable.parent()?.join(node_name);
     let node = if local_node.is_file() {
@@ -80,61 +74,18 @@ pub(super) fn launch(
     let mut command = background_command(node);
     command
         .args(["--input-type=commonjs", "-e", HOST, "--"])
-        .arg(anchor);
+        .arg(installation.manifest);
     Some(command)
-}
-
-// Resolve only the package that owns the selected binary. npm uses a symlink
-// on Unix and a package-relative shim on Windows. Custom launchers run as supplied.
-fn installation(executable: &Path) -> Option<PathBuf> {
-    let real = dunce::canonicalize(executable).ok()?;
-    let dir = real.parent()?;
-    let anchor = if real.extension() == Some(OsStr::new("js")) {
-        dir.parent()?.join("package.json")
-    } else {
-        if !executable
-            .file_stem()?
-            .to_str()?
-            .eq_ignore_ascii_case("dsh")
-            || !matches!(
-                real.extension().and_then(OsStr::to_str),
-                None | Some("cmd" | "ps1" | "bat")
-            )
-        {
-            return None;
-        }
-        if fs::metadata(&real).ok()?.len() > MAX_SHIM_BYTES {
-            return None;
-        }
-        let shim = fs::read_to_string(&real).ok()?.replace('\\', "/");
-        let package = if shim.contains("node_modules/@deepseek-ai/dsh/") {
-            dir.join("node_modules").join(PACKAGE)
-        } else if dir.file_name() == Some(OsStr::new(".bin"))
-            && shim.contains("../@deepseek-ai/dsh/")
-        {
-            dir.parent()?.join(PACKAGE)
-        } else {
-            return None;
-        };
-        package.join("package.json")
-    };
-    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&anchor).ok()?).ok()?;
-    if manifest["name"] != PACKAGE {
-        return None;
-    }
-    let bin = dunce::canonicalize(anchor.parent()?.join(manifest["bin"]["dsh"].as_str()?)).ok()?;
-    if real.extension() == Some(OsStr::new("js")) && real != bin {
-        return None;
-    }
-    Some(anchor)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn only_the_selected_npm_binary_activates_the_builtin_adapter() {
+        let installation = |path: &Path| crate::acp::npm::resolve(path, PACKAGE, "dsh");
         let temp = tempfile::tempdir().unwrap();
         let prefix = temp.path().join("npm prefix");
         let root = prefix.join("node_modules").join(PACKAGE);

@@ -9,7 +9,7 @@ import {
   listMcpServers, addMcpServer, updateMcpServer, deleteMcpServer,
   toggleMcpServer, checkMcpServerHealth, listMcpTools,
   listGlobalSkills, listProjectSkills, readSkill, writeSkill, deleteSkill, getSkillSyncStatus,
-  checkSkillNameConflict, updateSkillSyncTargets,
+  checkSkillNameConflict, updateSkillSyncTargets, subscribeRuntimeAssetInstalled, subscribeRuntimeAssetUninstalled,
   getConversationWorkspaces, doctorAgent,
 } from '../api';
 import { displayAppError } from '../i18n';
@@ -62,6 +62,7 @@ import {
 import { skillStorageHint } from '@/lib/skill-storage-hint';
 import { forgeItemKey, MAX_FORGE_ITEMS, profileForgeEntry, pruneForgeSelection, skillForgeEntry, type ForgeSelectionEntry } from '@/lib/forge-items';
 import { readRememberedSkillProjectWorkspace, rememberSkillProjectWorkspace } from '@/lib/skill-workspace-memory';
+import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { initialProfileImportState, profileImportReducer } from '@/lib/profile-import-state';
 
 type ProfileSheetMode = 'view' | 'create' | 'edit';
@@ -160,8 +161,10 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
 
   // ── SKILL state ──
   const [globalSkills, setGlobalSkills] = useState<SkillMetaVm[] | null>(null);
+  const skillMutationGeneration = useRef(0);
   const [projectSkills, setProjectSkills] = useState<SkillMetaVm[]>([]);
-  const [skillLoading, setSkillLoading] = useState(false);
+  const [globalSkillLoading, setGlobalSkillLoading] = useState(false);
+  const [projectSkillLoading, setProjectSkillLoading] = useState(false);
   const [skillError, setSkillError] = useState<string | null>(null);
   const skillErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [skillSheetMode, setSkillSheetMode] = useState<SkillSheetMode | null>(null);
@@ -174,6 +177,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   const [mcpDiagnosingAgent, setMcpDiagnosingAgent] = useState<string | null>(null);
 
   const [skillTab, setSkillTab] = useState<SkillTab>('global');
+  const skillLoading = skillTab === 'global' ? globalSkillLoading : projectSkillLoading;
   const [skillQuery, setSkillQuery] = useState('');
   /// 已选素材集合：canonical 身份（catalog/source/assetId）+ 页头清单核对所需的
   /// 轻量展示信息（名称、种类）。只来自各列表已加载的元数据，不预读其他目录。
@@ -198,9 +202,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   const currentProjectId = useRef(selectedProjectId);
   const reads = useRef(new RefreshSingleFlight());
   const [profileImportVersion, markProfileImported] = useReducer(n => n + 1, 0);
-  const [skillImportVersion, markGlobalSkillImported] = useReducer(n => n + 1, 0);
   const profileLoadedVersion = useRef(-1);
-  const globalLoadedVersion = useRef(-1);
   const [projectImportVersion, markProjectSkillImported] = useReducer(n => n + 1, 0);
   function changeWorkspace(id: string | null) {
     if (id === currentProjectId.current) return;
@@ -345,7 +347,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     const owner = selectedProjectId;
     if (currentProjectId.current !== owner) return;
     if (!wsPath || !owner) { setProjectSkills([]); return; }
-    setSkillLoading(true);
+    setProjectSkillLoading(true);
     try {
       const next = await reads.current.run(`project-skills:${owner}:${wsPath}`, () => listProjectSkills(wsPath), true);
       if (currentProjectId.current === owner) {
@@ -354,7 +356,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
         setForgeSelection(prev => prev.size ? pruneForgeSelection(prev, item => item.catalog === 'skill' && item.source === 'project', next.map(skill => skillForgeEntry(skill, projectName))) : prev);
       }
     } catch (err) { if (currentProjectId.current === owner) setSkillError(displayAppError(t, err)); }
-    finally { if (currentProjectId.current === owner) setSkillLoading(false); }
+    finally { if (currentProjectId.current === owner) setProjectSkillLoading(false); }
   };
 
   useEffect(() => {
@@ -364,7 +366,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
       return;
     }
     void loadProjectSkills(selectedWorkspace);
-  }, [selectedProjectId, selectedWorkspace, skillTab, activeTab, projectImportVersion]);
+  }, [selectedProjectId, selectedWorkspace, skillTab, activeTab, projectImportVersion, readOnly ? t : null]);
 
   function applyGlobalSkills(next: SkillMetaVm[]) {
     setGlobalSkills(next);
@@ -379,6 +381,11 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     if (host) return host.agentType === 'codebuddy-code' ? t('plugin.codeBuddyCli') : host.label;
     if (skill.agentSource === '.maling') return 'MALING';
     return skill.agentSource || undefined;
+  }
+
+  function applySkillMutation(next: SkillListVm) {
+    skillMutationGeneration.current++;
+    applyGlobalSkills(next.global);
   }
 
   const handleSkillSyncToggle = async (skill: SkillMetaVm, agentType: string) => {
@@ -402,7 +409,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
         skill.directoryPath,
         [...nextTargets],
       );
-      applyGlobalSkills(next.global);
+      applySkillMutation(next);
       if (skillTab === 'project' && selectedWorkspace) {
         await loadProjectSkills(selectedWorkspace);
       }
@@ -448,25 +455,53 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     } catch (err) { setMcpError(displayAppError(t, err)); }
     finally { setMcpLoading(false); }
   };
-  const refreshSkills = async () => {
-    setSkillLoading(true);
-    setSkillError(null);
+  const globalSkillListVisible = activeTab === 'skills' && skillTab === 'global';
+  const visibleGlobalSkills = useRef(globalSkillListVisible);
+  const globalSkillsDirty = useRef(true);
+  useEffect(() => {
+    visibleGlobalSkills.current = globalSkillListVisible;
+    return () => { visibleGlobalSkills.current = false; };
+  }, [globalSkillListVisible]);
+
+  const refreshGlobalSkills = () => reads.current.run('global-skills', async () => {
+    // A trailing read may become unnecessary if the user leaves the list mid-flight.
+    if (!visibleGlobalSkills.current) return;
+    globalSkillsDirty.current = false;
+    setGlobalSkillLoading(true);
+    const generation = skillMutationGeneration.current;
     try {
-      const next = await reads.current.run('global-skills', listGlobalSkills, true);
-      applyGlobalSkills(next);
-      globalLoadedVersion.current = skillImportVersion;
-    } catch (err) { setSkillError(displayAppError(t, err)); }
-    finally { setSkillLoading(false); }
+      const next = await listGlobalSkills();
+      if (generation === skillMutationGeneration.current && !globalSkillsDirty.current) applyGlobalSkills(next);
+    } catch (err) {
+      if (generation !== skillMutationGeneration.current) return;
+      globalSkillsDirty.current = true;
+      if (visibleGlobalSkills.current) setSkillError(displayAppError(t, err));
+    } finally { setGlobalSkillLoading(false); }
+  }, globalSkillsDirty.current);
+  const invalidateGlobalSkills = () => {
+    globalSkillsDirty.current = true;
+    if (visibleGlobalSkills.current) void refreshGlobalSkills();
   };
+  const refreshSkills = () => {
+    setSkillError(null);
+    if (skillTab === 'project') void loadProjectSkills(selectedWorkspace);
+    else invalidateGlobalSkills();
+  };
+
+  useEventDrivenRefresh(invalidateGlobalSkills, [
+    notify => subscribeRuntimeAssetInstalled(event => { if (event.assetType === 'skill') notify(); }),
+    notify => subscribeRuntimeAssetUninstalled(event => { if (event.assetType === 'skill') notify(); }),
+  ]);
 
   useEffect(() => {
     if (activeTab === 'profiles' && (readOnly || profileLoadedVersion.current !== profileImportVersion)) void refresh();
   }, [activeTab, profileImportVersion, readOnly ? t : null]);
   useEffect(() => { if (activeTab === 'mcp' && mcpServers.length === 0) void refreshMcp(); }, [activeTab]);
   useEffect(() => {
-    if (activeTab !== 'skills') return;
-    if (skillTab === 'global' && (readOnly || globalLoadedVersion.current !== skillImportVersion)) void refreshSkills();
-  }, [activeTab, skillTab, skillImportVersion, readOnly ? t : null]);
+    if (!globalSkillListVisible) return;
+    if (readOnly) invalidateGlobalSkills();
+    else if (!globalSkills || globalSkillsDirty.current) void refreshGlobalSkills();
+  }, [globalSkillListVisible, readOnly ? t : null]);
 
   const handleMcpSave = async () => {
     setMcpSaving(true); setMcpError(null);
@@ -1030,8 +1065,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
                   loading={skillTab === 'plugins' ? pluginsLoading : skillLoading}
                   onRefresh={() => {
                     if (skillTab === 'plugins') { setPluginRefreshToken((token) => token + 1); return; }
-                    if (skillTab === 'project') { void loadProjectSkills(selectedWorkspace); return; }
-                    void refreshSkills();
+                    refreshSkills();
                   }}
                 />
                 {skillTab === 'global' && !readOnly && (
@@ -1072,7 +1106,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
                 canGenerate={!!onForgeItems} readOnly={readOnly}
                 onImported={({kind, projectId}) => {
                   if (kind === 'agent') markProfileImported();
-                  else if (projectId === null) markGlobalSkillImported();
+                  else if (projectId === null) invalidateGlobalSkills();
                   else if (currentProjectId.current === projectId) markProjectSkillImported();
                 }}
                 refreshToken={pluginRefreshToken}
@@ -1184,7 +1218,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
       <RemoteSkillSyncDialog
         open={remoteSyncOpen}
         onOpenChange={setRemoteSyncOpen}
-        onFinished={() => void refreshSkills()}
+        onFinished={invalidateGlobalSkills}
       />
 
       {/* 入口 B/C 项目挂靠对话框(方案 §5.2):含用户级素材时选择铸造会话
@@ -1235,7 +1269,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
                 setSkillDeleting(true);
                 deleteSkill(skillDeleteTarget.name, skillDeleteTarget.source, wsPath, skillDeleteTarget.directoryPath)
                   .then(async (next) => {
-                    applyGlobalSkills(next.global);
+                    applySkillMutation(next);
                     if (skillTab === 'project' && selectedWorkspace) {
                       await loadProjectSkills(selectedWorkspace);
                     }
@@ -1368,7 +1402,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
         skillTab={skillTab === 'plugins' ? 'global' : skillTab}
         selectedWorkspace={selectedWorkspace}
         onOpenChange={(open) => { if (!open) setSkillSheetMode(null); }}
-        onSaved={next => applyGlobalSkills(next.global)}
+        onSaved={applySkillMutation}
         onReloadProjectSkills={loadProjectSkills}
         onError={setSkillError}
       />

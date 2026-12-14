@@ -6,7 +6,9 @@
 use gold_band::config::{
     MulticaAccountRef, RemoteWorkspaceRef, RuntimeConfig, SettingsConfig, StateConfig,
 };
+use gold_band::storage::configuration::FileRevision;
 use serde::Serialize;
+use std::borrow::Cow;
 use url::Url;
 
 use crate::channel::current_channel_config;
@@ -28,8 +30,6 @@ pub struct MulticaSettingsVm {
     pub daemon_id_set: bool,
     pub workspaces: Vec<RemoteWorkspaceRef>,
     pub active_workspace_id: Option<String>,
-    /// 添加 workspace 时的默认 provider 预选（claude-acp）。
-    pub default_provider: String,
     /// 视为已连接：PAT 存在即乐观认为有效；实际失效时操作报 auth-failed 引导重连。
     pub connected: bool,
     /// 已连接 multica 账号身份（`/api/me`）；仅 UI 展示，让用户核对连了哪个账号。非凭证。
@@ -37,6 +37,15 @@ pub struct MulticaSettingsVm {
     /// 是否存在运行期地址覆盖（`desktop_multica_base_url` 已设置）；false = 使用渠道编译期默认。
     /// 供前端区分「默认（渠道）」与「自定义」，决定是否显示「恢复默认地址」。
     pub address_override_set: bool,
+}
+
+/// Lightweight settings read, captured under the same binding as scoped board reads.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulticaSettingsSnapshotVm {
+    pub binding_generation: u64,
+    #[serde(flatten)]
+    pub settings: MulticaSettingsVm,
 }
 
 /// 容错归一化 multica 根 URL（同 `normalize_metrics_base_url` 的 scheme/host 校验）。
@@ -66,12 +75,16 @@ pub fn normalize_multica_base_url(raw: &str) -> Option<String> {
 
 /// multica API 根地址：用户配置优先，channel 编译期默认兜底（参考 `metrics_base_url`）。
 pub fn multica_base_url(config: &RuntimeConfig) -> Option<String> {
-    let channel = current_channel_config();
-    config
-        .desktop_multica_base_url
-        .as_deref()
-        .and_then(normalize_multica_base_url)
-        .or_else(|| normalize_multica_base_url(channel.multica_base_url))
+    resolved_base_url(config.desktop_multica_base_url.as_deref())
+}
+
+fn resolved_base_url(raw: Option<&str>) -> Option<String> {
+    raw.and_then(normalize_multica_base_url)
+        .or_else(|| normalize_multica_base_url(current_channel_config().multica_base_url))
+}
+
+fn multica_enabled(flag: bool, base_url: Option<&str>) -> bool {
+    (flag || current_channel_config().multica_enabled) && base_url.is_some()
 }
 
 /// multica Web 前端地址（浏览器登录页），可能与 base_url 不同。
@@ -107,10 +120,11 @@ pub fn get_pat(config: &RuntimeConfig) -> Option<String> {
 
 /// daemon_id（本机持久 UUID）。
 pub fn get_daemon_id(config: &RuntimeConfig) -> Option<String> {
-    config
-        .desktop_multica_daemon_id
-        .clone()
-        .filter(|s| !s.is_empty())
+    usable_daemon_id(config.desktop_multica_daemon_id.as_deref()).map(str::to_owned)
+}
+
+fn usable_daemon_id(id: Option<&str>) -> Option<&str> {
+    id.filter(|value| !value.trim().is_empty())
 }
 
 /// 聚合 multica 设置 VM（照搬 `metrics_settings` 的 channel-priority + normalize）。
@@ -118,12 +132,11 @@ pub fn get_daemon_id(config: &RuntimeConfig) -> Option<String> {
 /// `enabled = config.desktop_multica_enabled || channel.multica_enabled`，且 base_url 必须有效。
 pub fn multica_settings(config: &RuntimeConfig) -> MulticaSettingsVm {
     let channel = current_channel_config();
-    let enabled_flag = config.desktop_multica_enabled || channel.multica_enabled;
     let base_url = multica_base_url(config);
     let app_url = multica_app_url(config);
     let pat_set = get_pat(config).is_some();
     MulticaSettingsVm {
-        enabled: enabled_flag && base_url.is_some(),
+        enabled: multica_enabled(config.desktop_multica_enabled, base_url.as_deref()),
         toggle_locked: channel.multica_toggle_locked,
         multica_base_url: base_url,
         multica_app_url: app_url,
@@ -131,7 +144,6 @@ pub fn multica_settings(config: &RuntimeConfig) -> MulticaSettingsVm {
         daemon_id_set: get_daemon_id(config).is_some(),
         workspaces: config.desktop_multica_workspaces.clone(),
         active_workspace_id: config.desktop_multica_active_workspace_id.clone(),
-        default_provider: config.desktop_multica_default_provider.clone(),
         connected: pat_set,
         connected_account: config.desktop_multica_account.clone(),
         address_override_set: config.desktop_multica_base_url.is_some(),
@@ -143,22 +155,80 @@ pub fn multica_settings(config: &RuntimeConfig) -> MulticaSettingsVm {
 /// 返回是否新生成（true → 调用方需 `save_settings` 落盘）。
 /// 参考 `runtime/mod.rs:120-129` 的 uuid 惯例。
 pub fn ensure_daemon_id(settings: &mut SettingsConfig) -> bool {
-    if settings
-        .desktop_multica_daemon_id
-        .as_deref()
-        .map_or(false, |s| !s.is_empty())
-    {
+    let Cow::Owned(id) = existing_or_new_daemon_id(settings.desktop_multica_daemon_id.as_deref())
+    else {
         return false;
-    }
-    settings.desktop_multica_daemon_id = Some(uuid::Uuid::new_v4().simple().to_string());
+    };
+    settings.desktop_multica_daemon_id = Some(id);
     true
+}
+
+fn existing_or_new_daemon_id(existing: Option<&str>) -> Cow<'_, str> {
+    match usable_daemon_id(existing) {
+        Some(id) => Cow::Borrowed(id),
+        None => Cow::Owned(uuid::Uuid::new_v4().simple().to_string()),
+    }
+}
+
+/// Read the startup snapshot under the existing cross-process settings transaction. Registration
+/// and heartbeats consume only the resulting runtime config; neither performs an identity write.
+pub(crate) fn load_startup_settings(
+    paths: &gold_band::storage::GoldBandPaths,
+) -> anyhow::Result<SettingsConfig> {
+    use gold_band::storage::{configuration::with_configuration, load_settings_file};
+
+    let path = paths.user_settings_file();
+    with_configuration(&paths.user_gold_band_dir(), || {
+        let mut settings = load_settings_file(&path)?;
+        if usable_daemon_id(settings.desktop_multica_daemon_id.as_deref()).is_none()
+            && multica_enabled(
+                settings.desktop_multica_enabled.unwrap_or_default(),
+                resolved_base_url(settings.desktop_multica_base_url.as_deref()).as_deref(),
+            )
+        {
+            match persist_startup_daemon_id(&path, &settings.storage_revision) {
+                Ok((id, revision)) => {
+                    settings.desktop_multica_daemon_id = Some(id);
+                    settings.storage_revision = revision;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "multica startup daemon identity not persisted")
+                }
+            }
+        }
+        Ok(settings)
+    })
+}
+
+/// Caller holds the configuration transaction. Patch only this field in the original document:
+/// serializing the typed snapshot would discard settings owned by a different build.
+fn persist_startup_daemon_id(
+    path: &camino::Utf8Path,
+    expected: &FileRevision,
+) -> anyhow::Result<(String, FileRevision)> {
+    use gold_band::storage::{configuration, read_json, write_json};
+    const KEY: &str = "desktopMulticaDaemonId";
+    let mut document: serde_json::Value = read_json(path)?;
+    configuration::verify_revision(path, expected)?;
+    let fields = document
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("settings root must be an object"))?;
+    match existing_or_new_daemon_id(fields.get(KEY).and_then(serde_json::Value::as_str)) {
+        Cow::Borrowed(id) => Ok((id.to_owned(), expected.clone())),
+        Cow::Owned(id) => {
+            fields.insert(KEY.to_owned(), serde_json::Value::String(id.clone()));
+            write_json(path, &document)?;
+            Ok((id, configuration::revision(path)?))
+        }
+    }
 }
 
 /// 清 workspace 绑定（Settings 侧账号作用域）：`workspaces` + `active_workspace_id`。
 ///
 /// 仅清绑定，**保留** PAT / 账号身份 / daemon_id。换号重连专用：旧账号 PAT 发现的 `workspace_id`
 /// 对新账号无意义（且新账号可能根本不是其成员），换号即作废；但 PAT / 账号身份紧接着由新登录覆写，
-/// daemon_id 是本机持久标识，均不在此清。运行期 register 缓存（`MulticaRuntimeState::runtime_ids`，
+/// daemon_id 是本机持久标识，均不在此清。重连后由成员资格自动镜像按新账号成员列表重建绑定。
+/// 运行期 register 缓存（`MulticaRuntimeState::runtime_ids`，
 /// workspace→runtime_id）由命令层另行清。
 pub fn clear_multica_workspace_bindings(settings: &mut SettingsConfig) {
     settings.desktop_multica_workspaces = None;
@@ -195,7 +265,7 @@ pub fn multica_account_changed(
 /// workspace 绑定与 active workspace——它们的 `workspace_id` 都由当前账号 PAT 发现、仅在登录态下有效，
 /// 断开/换号后残留即脏数据，故与登录态同生共灭（杜绝「断开后设置页仍展示上个账号绑定的工作空间」，
 /// 与左侧远程任务列表 `connected=false` 空态对齐）。**保留** daemon_id（本机持久标识，换账号/重连不变）；
-/// 断开后回到干净入口，重连同账号需重新绑定 workspace。State 侧任务/会话索引（`task_conversations`/
+/// 断开后回到干净入口，重连后由成员资格自动镜像按成员列表重建绑定。State 侧任务/会话索引（`task_conversations`/
 /// `completed_tasks`）由命令层在断开时另行调 [`clear_multica_state_indices`] 清（同样账号作用域，换号/断开须一并作废）。
 /// 运行期 register 缓存由命令层另行清 `MulticaRuntimeState`。
 pub fn clear_multica_session(settings: &mut SettingsConfig) {
@@ -284,7 +354,6 @@ mod tests {
         );
         assert!(!vm.pat_set);
         assert!(!vm.connected);
-        assert_eq!(vm.default_provider, "claude-acp");
         // VM 结构体本身无明文 PAT 字段（编译期保证永不回显）。
     }
 
@@ -307,7 +376,7 @@ mod tests {
         let mut settings = gold_band::config::SettingsConfig::default();
         settings.desktop_multica_pat = Some("secret-token".into());
         ensure_daemon_id(&mut settings);
-        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1", "claude-acp")]);
+        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1")]);
         settings.desktop_multica_active_workspace_id = Some("ws-1".into());
         settings.desktop_multica_account = Some(gold_band::config::MulticaAccountRef {
             name: Some("Demo".into()),
@@ -357,8 +426,6 @@ mod tests {
                 status: "completed".into(),
                 title: "T1".into(),
                 completed_at: "2026-08-11T00:00:00".into(),
-                issue_status_category: None,
-                issue_status_name: None,
                 dpms_required: false,
                 dpms_story_id: None,
             }],
@@ -400,9 +467,6 @@ mod tests {
             status: "completed".into(),
             title: "T1".into(),
             completed_at: "2026-09-10T00:00:00Z".into(),
-            // 状态对账改造：issue 状态字段可缺省（对账首填前 None），roundtrip 不丢。
-            issue_status_category: Some("done".into()),
-            issue_status_name: None,
             // DPMS 回传快照（M5-cn 后引入）：roundtrip 不丢，旧条目缺键缺省。
             dpms_required: true,
             dpms_story_id: Some(889001),
@@ -415,16 +479,13 @@ mod tests {
         let back: RemoteCompletedTask = serde_json::from_str(&json).unwrap();
         assert_eq!(back, task);
 
-        // 旧条目（本次改造前落盘的 JSON，无 kind 键）→ 缺省 None，徽标不渲染；
-        // 无迁移、无兼容层（开发阶段破坏式更新规约）。
+        // 旧条目（看板 issue 化前落盘的 JSON）携带已删除的 issue 状态键 → serde 默认忽略未知
+        // 字段，照常解析（issue 状态不再本地持久化——看板读取时从 Multica 取，防第二事实源）。
         let legacy: RemoteCompletedTask = serde_json::from_str(
-            r#"{"remoteTaskId":"rt-0","localTaskId":"task-0","localRunId":"run-0","workspaceId":"ws-1","localProjectId":"proj-1","issueRef":null,"status":"completed","title":"T0","completedAt":"2026-08-01T00:00:00Z"}"#,
+            r#"{"remoteTaskId":"rt-0","localTaskId":"task-0","localRunId":"run-0","workspaceId":"ws-1","localProjectId":"proj-1","issueRef":null,"status":"completed","title":"T0","completedAt":"2026-08-01T00:00:00Z","issueStatusCategory":"done","issueStatusName":null}"#,
         )
         .unwrap();
         assert!(legacy.kind.is_none());
-        // 旧条目同样缺 issue 状态键 → 缺省 None（未对账，前端不渲染 issue 状态/重新执行入口）。
-        assert!(legacy.issue_status_category.is_none());
-        assert!(legacy.issue_status_name.is_none());
         // 旧条目缺 DPMS 快照键 → 缺省 false/None（不渲染「待回传 DPMS」徽标）。
         assert!(!legacy.dpms_required);
         assert!(legacy.dpms_story_id.is_none());
@@ -441,7 +502,7 @@ mod tests {
             name: Some("Demo".into()),
             email: Some("demo@maling.local".into()),
         });
-        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1", "claude-acp")]);
+        settings.desktop_multica_workspaces = Some(vec![multica_ref("ws-1")]);
         settings.desktop_multica_active_workspace_id = Some("ws-1".into());
 
         clear_multica_workspace_bindings(&mut settings);
@@ -497,32 +558,28 @@ mod tests {
         assert!(!multica_account_changed(None, None));
     }
 
-    fn multica_ref(id: &str, provider: &str) -> RemoteWorkspaceRef {
+    fn multica_ref(id: &str) -> RemoteWorkspaceRef {
         RemoteWorkspaceRef {
             id: id.into(),
             name: format!("ws {id}"),
             slug: id.into(),
-            provider: provider.into(),
+            provider: "claude-acp".into(),
         }
     }
 
     #[test]
     fn multica_settings_exposes_bound_workspaces_and_active() {
-        // add_multica_workspace 落绑后，VM 应回显 workspaces 列表 + activeWorkspaceId（M5-c 设置页契约）。
+        // 绑定落盘后，VM 应回显 workspaces 列表 + activeWorkspaceId（M5-c 设置页契约）。
         let mut config = RuntimeConfig::default();
-        config
-            .desktop_multica_workspaces
-            .push(multica_ref("ws-1", "claude-acp"));
-        config
-            .desktop_multica_workspaces
-            .push(multica_ref("ws-2", "claude-acp"));
+        config.desktop_multica_workspaces.push(multica_ref("ws-1"));
+        config.desktop_multica_workspaces.push(multica_ref("ws-2"));
         config.desktop_multica_active_workspace_id = Some("ws-2".into());
         let vm = multica_settings(&config);
         assert_eq!(vm.workspaces.len(), 2);
         assert_eq!(vm.workspaces[0].id, "ws-1");
         assert_eq!(vm.workspaces[1].id, "ws-2");
         assert_eq!(vm.active_workspace_id.as_deref(), Some("ws-2"));
-        // slug=id 兜底（add_multica_workspace 路径，server list_workspaces 不含 slug）。
+        // slug=id 兜底（成员镜像路径，server list_workspaces 不含 slug）。
         assert_eq!(vm.workspaces[0].slug, "ws-1");
     }
 

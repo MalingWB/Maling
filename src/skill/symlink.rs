@@ -24,6 +24,9 @@ pub fn create_link(src: &Path, dst: &Path) {
             Err(error) => debug!("symlink_dir failed (will try junction): {error}"),
         }
 
+        // mklink interprets forward slashes as switches even inside an absolute Rust path.
+        let dst: std::path::PathBuf = dst.components().collect();
+        let src: std::path::PathBuf = src.components().collect();
         let output = background_command("cmd")
             .args(["/c", "mklink", "/J"])
             .arg(dst.as_os_str())
@@ -49,26 +52,185 @@ pub fn create_link(src: &Path, dst: &Path) {
 }
 
 pub fn remove_link_if_points_to(link_path: &Path, expected_src: &Path) {
-    if !link_path.exists() {
-        return;
+    if let Err(error) = remove_direct_link(link_path, expected_src) {
+        debug!(%error, "skill link cleanup failed");
     }
-    let is_link = link_path.is_symlink() || link_path.read_link().is_ok();
-    if !is_link {
-        return;
-    }
-    let target = match link_path.read_link() {
-        Ok(target) => target,
-        Err(_) => return,
+}
+
+/// Compare the named directory entry, not the final referent: distinct links may ultimately
+/// lead to the same foreign directory. This also removes managed links to a missing skill.
+pub(super) fn remove_direct_link(link: &Path, expected: &Path) -> std::io::Result<bool> {
+    let Some(meta) = super::bundle_fs::metadata(link)? else {
+        return Ok(false);
     };
-    let canonical_target = fs::canonicalize(&target).unwrap_or(target);
-    let canonical_expected =
-        fs::canonicalize(expected_src).unwrap_or_else(|_| expected_src.to_path_buf());
-    if canonical_target != canonical_expected {
-        return;
+    if !super::bundle_fs::is_link(&meta) {
+        return Ok(false);
     }
-    if fs::remove_file(link_path).is_err() {
-        let _ = fs::remove_dir(link_path);
+    let target = link
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(fs::read_link(link)?);
+    fn entry_identity(path: &Path) -> Option<std::path::PathBuf> {
+        let parent = path.parent()?;
+        Some(
+            dunce::canonicalize(parent)
+                .unwrap_or_else(|_| parent.to_owned())
+                .join(path.file_name()?),
+        )
     }
+    if entry_identity(&target).is_none_or(|target| Some(target) != entry_identity(expected)) {
+        return Ok(false);
+    }
+    unlink(link, &meta)?;
+    Ok(true)
+}
+
+pub(super) fn unlink(path: &Path, _meta: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if _meta.file_attributes() & 0x10 != 0 {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
+pub(super) fn cap_reparse(meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+pub(super) fn is_directory_link(
+    dir: &cap_std::fs::Dir,
+    key: &str,
+    m: &cap_std::fs::Metadata,
+    _parent: &Path,
+) -> std::io::Result<bool> {
+    if !cap_reparse(m) {
+        return Ok(false);
+    }
+    let Ok(_target) = dir.read_link_contents(key) else {
+        return Ok(false);
+    }; // excludes unknown reparse tags
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        Ok(m.file_attributes() & 0x10 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(fs::metadata(_parent.join(_target)).is_ok_and(|m| m.is_dir()))
+    }
+}
+pub(super) fn unlink_detached_dir_link(
+    dir: &cap_std::fs::Dir,
+    key: &str,
+    m: &cap_std::fs::Metadata,
+) -> std::io::Result<()> {
+    if !cap_reparse(m) {
+        return Err(std::io::Error::other("not a directory link"));
+    }
+    dir.read_link_contents(key)?;
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        if m.file_attributes() & 0x10 == 0 {
+            return Err(std::io::Error::other("not a directory link"));
+        }
+        dir.remove_dir(key)
+    }
+    #[cfg(not(windows))]
+    {
+        dir.remove_file(key)
+    }
+}
+/// Bind the configured Agent directory without following any intermediate link. Once bound,
+/// a redirected parent cannot make the deletion operate on another tree.
+pub(super) fn bind_managed_link_candidate(
+    agent_dir: &Path,
+    key: &str,
+) -> anyhow::Result<Option<cap_std::fs::Dir>> {
+    use cap_std::fs::Dir;
+    use std::path::Component;
+    anyhow::ensure!(agent_dir.is_absolute(), "invalid Agent skills root");
+    let mut path = std::path::PathBuf::new();
+    let mut components = agent_dir.components().peekable();
+    while matches!(
+        components.peek(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        path.push(components.next().unwrap());
+    }
+    let mut dir = Dir::open_ambient_dir(&path, cap_std::ambient_authority())?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Ok(None);
+        };
+        let Some(m) = super::bundle_fs::optional(dir.symlink_metadata(name))? else {
+            return Ok(None);
+        };
+        if !m.is_dir() || cap_reparse(&m) {
+            return Ok(None);
+        }
+        dir = super::bundle_fs::plain_dir(&dir, name.as_ref())?;
+    }
+    Ok(super::bundle_fs::optional(dir.symlink_metadata(key))?
+        .filter(cap_reparse)
+        .map(|_| dir))
+}
+
+pub(super) fn remove_bound_managed_link(
+    dir: &cap_std::fs::Dir,
+    agent_dir: &Path,
+    key: &str,
+    owned: &Path,
+) -> anyhow::Result<bool> {
+    let Some(m) = super::bundle_fs::optional(dir.symlink_metadata(key))? else {
+        return Ok(false);
+    };
+    if !cap_reparse(&m) {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        if m.file_attributes() & 0x10 == 0 {
+            return Ok(false);
+        }
+    }
+    let Ok(target) = dir.read_link_contents(key) else {
+        return Ok(false);
+    };
+    let target = agent_dir.join(target);
+    let Some(target_key) = target.file_name().and_then(|s| s.to_str()) else {
+        return Ok(false);
+    };
+    #[cfg(windows)]
+    let name_matches = target_key.to_uppercase() == key.to_uppercase();
+    #[cfg(not(windows))]
+    let name_matches = target_key == key;
+    if !name_matches {
+        return Ok(false);
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(false);
+    };
+    let parent =
+        dunce::canonicalize(parent).unwrap_or_else(|_| dunce::simplified(parent).to_owned());
+    let expected =
+        dunce::canonicalize(owned).unwrap_or_else(|_| dunce::simplified(owned).to_owned());
+    if parent != expected {
+        return Ok(false);
+    }
+    unlink_detached_dir_link(dir, key, &m)?;
+    Ok(true)
 }
 
 #[cfg(test)]

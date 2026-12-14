@@ -10,11 +10,12 @@ const REGISTRY = 'https://registry.npmjs.org';
 const NODE_RELEASES = 'https://nodejs.org/dist/index.json';
 const NETWORK_TIMEOUT_MS = 20_000;
 const METADATA_CONCURRENCY = 4;
-const NPX_INSTALL_FLAGS = new Set(['-y', '--yes', '--ignore-scripts']);
+// Match the install-only flags supported by the npx launch path.
+const NPX_INSTALL_ONLY_FLAGS = new Set(['-y', '--yes', '--ignore-scripts']);
 
 export function compatibilityTargets(catalog, policy) {
   const targets = catalog.agents.filter((agent) => agent.command === 'npx').map((agent) => {
-    const spec = agent.args.find((arg) => !NPX_INSTALL_FLAGS.has(arg));
+    const spec = agent.args.find((arg) => !NPX_INSTALL_ONLY_FLAGS.has(arg));
     const parsed = spec && !spec.startsWith('-') ? npa(spec) : null;
     if (parsed?.type !== 'version' || !parsed.name || !semver.valid(parsed.rawSpec)) {
       throw new Error(`Exact npm package version required: ${agent.id}`);

@@ -22,7 +22,8 @@ use gold_band::acp::session_config::{
 use gold_band::app::ActiveMetricTurn;
 use gold_band::app::observability::{ExecutionObservabilityState, RuntimeLifecycleBus};
 use gold_band::app::{
-    App, NotificationDedup, ProviderDoctorProbe, RuntimeLifecycleEvent, RuntimeRecoveryCoordinator,
+    App, ConnectionMcpEndpoint, NotificationDedup, ProviderDoctorProbe, RuntimeLifecycleEvent,
+    RuntimeRecoveryCoordinator, TerminalSessionManager,
 };
 use gold_band::config::{
     ManagedAgentConfig, ManagedAgentId, ProviderDiagnosticSnapshot, RuntimeConfig, SettingsConfig,
@@ -30,9 +31,7 @@ use gold_band::config::{
 };
 use gold_band::process::recover_persisted_process_group;
 use gold_band::provider::DoctorResult;
-use gold_band::storage::{
-    GoldBandPaths, active_storage_path_config, load_settings_file, read_json, write_json,
-};
+use gold_band::storage::{GoldBandPaths, active_storage_path_config, read_json, write_json};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -48,6 +47,8 @@ pub struct DesktopContext {
     pub config: RuntimeConfig,
     pub recent_workspaces: Vec<String>,
     pub needs_workspace: bool,
+    /// The running listener and all request-scoped Apps share its authority.
+    pub connection_mcp_endpoint: Option<ConnectionMcpEndpoint>,
 }
 
 static PROJECT_MANIFEST_IO_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -115,11 +116,13 @@ impl DesktopContext {
             config,
             recent_workspaces,
             needs_workspace,
+            connection_mcp_endpoint: None,
         })
     }
 
     pub fn app(&self) -> App {
         App::with_config(self.repo_root.clone(), self.config.clone())
+            .with_connection_mcp_endpoint(self.connection_mcp_endpoint.clone())
     }
 }
 
@@ -324,6 +327,37 @@ pub(crate) fn for_each_diagnostic_agent(
         }
     });
 }
+
+/// Tauri-managed holder for the in-memory terminal session manager.
+///
+/// The manager is transient (no persistence) and must outlive individual Tauri
+/// command calls, so it lives here rather than on the ephemeral `App`. The
+/// event sink is wired to `app.emit` at setup time, when the `AppHandle` is
+/// available.
+///
+/// R3-1 (review round 3): this is a bare `Arc` — the manager's whole state is
+/// interior-mutable (`local: Arc<Mutex<..>>`, `session_count: Arc<AtomicUsize>`,
+/// `remote: Arc<SshSessionManager>`) and every public method takes `&self`, so
+/// an outer `Mutex` added nothing but serialization. Worse, `close` runs the
+/// slow ConPTY teardown (seconds-long freeze on Windows) while the caller still
+/// holds the outer guard, stalling every other terminal command for the whole
+/// teardown. An earlier "drop the guard before `close` runs" comment relied on
+/// a wrong reading of Rust block evaluation order (the guard drops at the END
+/// of the block, so `close` ran under the lock) — removing the outer lock is
+/// the actual fix, not a lock-scope dance.
+pub struct TerminalSessionState(pub Arc<TerminalSessionManager>);
+
+/// Bounded per-session output buffer accumulated by the terminal event sink.
+///
+/// `TerminalHistory` is a JS module in each webview, so it is NOT shared across
+/// the main window and a detached pop-out window: the detached webview's copy is
+/// destroyed when that window closes, losing anything produced while detached.
+/// This backend store is the single source of truth. Every output chunk the sink
+/// sees is appended here (decoded), and any window replays it on `TerminalView`
+/// mount — so a session's history survives window detach/reattach.
+pub struct TerminalHistoryStore(
+    pub Arc<Mutex<std::collections::HashMap<String, gold_band::app::BoundedTerminalHistory>>>,
+);
 
 pub struct DesktopState {
     pub(crate) setup_active: AtomicBool,
@@ -570,17 +604,12 @@ impl DesktopState {
         let model_catalogs = self.agent_model_catalogs.clone();
         let metrics_enabled = crate::metrics::core_metrics_collection_enabled(&context.config);
         let app = App::with_config(context.repo_root, context.config)
+            .with_connection_mcp_endpoint(context.connection_mcp_endpoint)
             .with_lifecycle_bus(self.lifecycle_bus.clone())
             .with_observability_states(self.observability_states.clone())
             .with_active_metric_turns(self.active_metric_turns.clone())
             .with_runtime_recovery(self.runtime_recovery.clone())
-            .with_metrics_collection_enabled(metrics_enabled)
-            .with_provider_diagnostics_source(Arc::new(move || {
-                Ok(project_agent_diagnostics(&diagnostics, &model_catalogs)?
-                    .into_iter()
-                    .map(|(agent_type, diagnostic)| (agent_type.as_str().to_string(), diagnostic))
-                    .collect())
-            }));
+            .with_metrics_collection_enabled(metrics_enabled);
         // M5-cf：上游交付解析器非必装（装入前/未装时组装 App 不应失败），装了才挂。
         let resolver = self
             .upstream_output_resolver
@@ -601,7 +630,12 @@ impl DesktopState {
             Some(resolver) => app.with_completion_protocol_section_resolver(resolver),
             None => app,
         };
-        Ok(app)
+        Ok(app.with_provider_diagnostics_source(Arc::new(move || {
+            Ok(project_agent_diagnostics(&diagnostics, &model_catalogs)?
+                .into_iter()
+                .map(|(agent_type, diagnostic)| (agent_type.as_str().to_string(), diagnostic))
+                .collect())
+        })))
     }
 
     pub fn recover_interrupted_conversation_workspaces(
@@ -765,6 +799,44 @@ impl DesktopState {
             .collect())
     }
 
+    pub fn configured_agents(&self) -> Result<BTreeMap<ManagedAgentId, ManagedAgentConfig>> {
+        Ok(self
+            .context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
+            .config
+            .agents
+            .clone())
+    }
+
+    /// A remote commit may already hold its binding/file transaction. Never wait for
+    /// unrelated settings I/O or copy the entire desktop context just to check authority.
+    pub(crate) fn try_read_config<T>(
+        &self,
+        read: impl FnOnce(&RuntimeConfig) -> T,
+    ) -> Result<Option<T>> {
+        match self.context.try_lock() {
+            Ok(context) => Ok(Some(read(&context.config))),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(anyhow::anyhow!("desktop state lock poisoned"))
+            }
+        }
+    }
+
+    pub(crate) fn try_multica_workspace_member(&self, workspace_id: &str) -> Result<Option<bool>> {
+        self.try_read_config(|config| {
+            config
+                .desktop_multica_pat
+                .as_deref()
+                .is_some_and(|pat| !pat.trim().is_empty())
+                && config
+                    .desktop_multica_workspaces
+                    .iter()
+                    .any(|ws| ws.id == workspace_id)
+        })
+    }
+
     pub fn context(&self) -> Result<DesktopContext> {
         Ok(self
             .context
@@ -807,6 +879,22 @@ impl DesktopState {
             .lock()
             .map_err(|_| anyhow::anyhow!("completion protocol resolver lock poisoned"))? =
             Some(resolver);
+        Ok(())
+    }
+
+    /// Publishes the listening endpoint for subsequent command and workspace Apps.
+    pub fn install_connection_mcp_endpoint(&self, endpoint: ConnectionMcpEndpoint) -> Result<()> {
+        if !crate::commands::connection_mcp_enabled_for_channel() {
+            anyhow::bail!(
+                "connection MCP endpoint unavailable: remote connections disabled for channel `{}`",
+                crate::channel::current_channel_config().channel
+            );
+        }
+        let mut context = self
+            .context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
+        context.connection_mcp_endpoint = Some(endpoint);
         Ok(())
     }
 
@@ -1813,7 +1901,7 @@ fn nearest_parent_containing(start: &Utf8Path, marker: &str) -> Option<Utf8PathB
 }
 
 fn load_configs(paths: &GoldBandPaths) -> Result<(SettingsConfig, StateConfig)> {
-    let mut settings = load_settings_file(&paths.user_settings_file())?;
+    let mut settings = crate::multica::config::load_startup_settings(paths)?;
     let mut settings_changed = false;
     if settings.desktop_language.is_none() {
         settings.desktop_language = Some(gold_band::config::DesktopLanguage::from_system());
@@ -1865,8 +1953,195 @@ mod tests {
         NodeState, RoundState, RunState, RuntimeAttemptLocator, RuntimeExecutionPhase,
         RuntimeExecutionState, TaskState,
     };
+    use gold_band::storage::load_settings_file;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    // Use a child process so neither channel's home override leaks to parallel tests.
+    fn with_daemon_startup_home(test: impl FnOnce(&GoldBandPaths)) {
+        const CHILD: &str = "GB_TEST_DAEMON_STARTUP_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .current_dir(root.path())
+                .env(CHILD, &home)
+                .env("GOLD_BAND_HOME", &home)
+                .env("MALING_HOME", &home)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        gold_band::storage::configure_storage_paths(crate::channel::storage_path_config());
+        let repo = Utf8PathBuf::from_path_buf(std::env::current_dir().unwrap()).unwrap();
+        let paths = GoldBandPaths::new(repo);
+        assert_eq!(
+            paths.user_gold_band_dir(),
+            Utf8PathBuf::from(std::env::var(CHILD).unwrap())
+                .join(crate::channel::storage_path_config().config_dir_name)
+        );
+        test(&paths);
+    }
+
+    fn seed_daemon_settings(paths: &GoldBandPaths, id: Option<&str>, pat: Option<&str>) {
+        let mut settings = load_settings_file(&paths.user_settings_file()).unwrap();
+        settings.desktop_multica_enabled = Some(true);
+        settings.desktop_multica_base_url = Some("https://unused.invalid".into());
+        settings.desktop_multica_daemon_id = id.map(String::from);
+        settings.desktop_multica_pat = pat.map(String::from);
+        settings.desktop_language = Some(gold_band::config::DesktopLanguage::from_system());
+        settings.onboarding = Some(gold_band::onboarding::model::OnboardingState::ExistingInstall);
+        gold_band::storage::save_settings_file(&paths.user_settings_file(), &settings).unwrap();
+    }
+
+    #[test]
+    fn daemon_startup_fresh_and_logged_in_legacy_ids_survive_restart() {
+        with_daemon_startup_home(|paths| {
+            let mut ids = BTreeSet::new();
+            for (id, pat) in [
+                (None, None),
+                (None, Some("fixture")),
+                (Some(""), Some("fixture")),
+                (Some(" \t"), Some("fixture")),
+            ] {
+                if pat.is_some() {
+                    seed_daemon_settings(paths, id, pat);
+                } else {
+                    assert!(!paths.user_settings_file().exists(), "clean channel home");
+                }
+                let load = || {
+                    DesktopContext::from_workspace(paths.repo_root.clone())
+                        .unwrap()
+                        .config
+                };
+                let first = load();
+                let id = crate::multica::config::get_daemon_id(&first)
+                    .expect("enabled startup needs a durable ID before login/registration");
+                assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 4);
+                assert!(ids.insert(id.clone()));
+                let disk = load_settings_file(&paths.user_settings_file()).unwrap();
+                assert_eq!(disk.desktop_multica_daemon_id.as_ref(), Some(&id));
+                assert_eq!(disk.desktop_multica_pat.as_deref(), pat);
+                assert_eq!(load().desktop_multica_daemon_id.as_ref(), Some(&id));
+            }
+        });
+    }
+
+    #[test]
+    fn daemon_startup_keeps_existing_id_verbatim_without_rewriting_settings() {
+        with_daemon_startup_home(|paths| {
+            let id = "  legacy-id  ";
+            seed_daemon_settings(paths, Some(id), Some("fixture"));
+            let before = std::fs::read(paths.user_settings_file()).unwrap();
+            let context = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            assert_eq!(
+                crate::multica::config::get_daemon_id(&context.config).as_deref(),
+                Some(id)
+            );
+            assert_eq!(std::fs::read(paths.user_settings_file()).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn daemon_startup_changes_only_identity_in_persisted_document() {
+        with_daemon_startup_home(|paths| {
+            seed_daemon_settings(paths, None, Some("fixture"));
+            let file = paths.user_settings_file();
+            let mut expected: serde_json::Value = read_json(&file).unwrap();
+            expected["otherBuildSetting"] = serde_json::json!({"mode": 2});
+            write_json(&file, &expected).unwrap();
+            let config = DesktopContext::from_workspace(paths.repo_root.clone())
+                .unwrap()
+                .config;
+            let mut actual: serde_json::Value = read_json(&file).unwrap();
+            let key = "desktopMulticaDaemonId";
+            assert_eq!(
+                actual[key].as_str(),
+                Some(config.desktop_multica_daemon_id.as_deref().unwrap())
+            );
+            actual[key] = expected[key].clone();
+            assert_eq!(
+                actual, expected,
+                "identity initialization must preserve unrelated settings"
+            );
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_startup_write_failure_leaves_no_registerable_id() {
+        use std::os::windows::fs::OpenOptionsExt;
+        with_daemon_startup_home(|paths| {
+            seed_daemon_settings(paths, Some(" \t"), Some("fixture"));
+            // Allow reads but not atomic replacement of settings.json.
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(paths.user_settings_file())
+                .unwrap();
+            let context = DesktopContext::from_workspace(paths.repo_root.clone())
+                .expect("identity failure must not block desktop startup");
+            assert_eq!(crate::multica::config::get_daemon_id(&context.config), None);
+            assert_eq!(
+                context.config.desktop_multica_pat.as_deref(),
+                Some("fixture")
+            );
+            assert_eq!(
+                load_settings_file(&paths.user_settings_file())
+                    .unwrap()
+                    .desktop_multica_daemon_id
+                    .as_deref(),
+                Some(" \t")
+            );
+            drop(held);
+            let recovered = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            assert!(
+                uuid::Uuid::parse_str(&recovered.config.desktop_multica_daemon_id.unwrap()).is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn daemon_startup_concurrent_initializers_agree_and_stale_config_edit_conflicts() {
+        with_daemon_startup_home(|paths| {
+            seed_daemon_settings(paths, None, Some("fixture"));
+            let mut stale = load_settings_file(&paths.user_settings_file()).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let start = || {
+                barrier.wait();
+                DesktopContext::from_workspace(paths.repo_root.clone())
+                    .unwrap()
+                    .config
+                    .desktop_multica_daemon_id
+                    .unwrap()
+            };
+            let id = std::thread::scope(|s| {
+                let other = s.spawn(start);
+                let first = start();
+                assert_eq!(other.join().unwrap(), first);
+                first
+            });
+            stale.desktop_metrics_enabled = Some(true);
+            assert!(
+                gold_band::storage::save_settings_file(&paths.user_settings_file(), &stale)
+                    .unwrap_err()
+                    .is::<gold_band::storage::configuration::ConfigurationError>()
+            );
+            let current = load_settings_file(&paths.user_settings_file()).unwrap();
+            assert_eq!(current.desktop_multica_daemon_id, Some(id));
+            assert_eq!(current.desktop_multica_pat.as_deref(), Some("fixture"));
+        });
+    }
 
     fn doctor_probe(available: bool, code: Option<&str>) -> ProviderDoctorProbe {
         ProviderDoctorProbe {
@@ -1883,6 +2158,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installed_connection_mcp_endpoint_is_shared_by_new_apps() {
+        let (_root, state) = desktop_state();
+        let endpoint = ConnectionMcpEndpoint::new(9123);
+        let expected = endpoint.server_config(&gold_band::app::ConnectionRunLocator {
+            project_id: state.app().unwrap().paths.project_id,
+            task_id: "task-001".into(),
+            run_id: "run-001".into(),
+        });
+        state.install_connection_mcp_endpoint(endpoint).unwrap();
+        assert_eq!(
+            state
+                .app()
+                .unwrap()
+                .connection_mcp_server_for_run("task-001", "run-001"),
+            Some(expected)
+        );
+    }
+
     fn desktop_state() -> (tempfile::TempDir, DesktopState) {
         let root = tempfile::tempdir().unwrap();
         let repo_root = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
@@ -1891,6 +2185,7 @@ mod tests {
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         };
         (root, DesktopState::new(context))
     }
@@ -2158,6 +2453,7 @@ mod tests {
         );
         execution.recovery_candidate_token = candidate_token;
         let run = RunState {
+            connection_specs: Vec::new(),
             version: VERSION.to_string(),
             id: "run-001".to_string(),
             task_id: "task-001".to_string(),
@@ -2302,6 +2598,7 @@ mod tests {
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
+            connection_mcp_endpoint: None,
         };
 
         let persisted_candidate = {
@@ -2802,6 +3099,7 @@ mod tests {
                 .is_none()
         );
         let reloaded = DesktopState::new(DesktopContext {
+            connection_mcp_endpoint: None,
             repo_root: Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap(),
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),

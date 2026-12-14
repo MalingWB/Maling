@@ -1,9 +1,13 @@
+mod connection_mcp;
+mod connection_mcp_http;
 mod conversation_run;
+mod credentials;
 mod execution_plan_service;
 mod failed_node_rerun;
 pub mod forge_service;
 mod ids;
 pub mod intervention;
+mod known_hosts;
 mod node_executor;
 mod notification;
 pub mod observability;
@@ -12,8 +16,12 @@ mod profile_resolver;
 pub(crate) mod profiles;
 mod runtime_recovery;
 pub mod runtime_resume;
+mod server_connections;
+mod ssh_sessions;
 mod state_access;
 mod state_factory;
+mod terminal_history;
+mod terminal_sessions;
 mod transition_context;
 pub mod upstream;
 mod workflow_share;
@@ -86,6 +94,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use self::credentials::CredentialStore;
 use self::ids::{generate_uuid, next_workflow_id, now_rfc3339_like, reserve_next_task_dir};
 pub use self::orchestrator::ManualCheckSubmissionLease;
 use self::orchestrator::{
@@ -175,10 +184,34 @@ pub(crate) fn attempt_runtime_state_lock(
 /// 按规范化后的 `user_state_file()` 路径取同一把锁）。
 const STATE_CONFIG_LOCK_SHARDS: usize = 32;
 static STATE_CONFIG_LOCKS: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+pub use self::connection_mcp::{
+    AppConnectionMcpRuntime, CONNECTION_MCP_PROTOCOL_VERSION, CONNECTION_MCP_SERVER_NAME,
+    CONNECTION_MCP_SERVER_VERSION, ConnectionMcpEndpoint, ConnectionMcpRuntime,
+    ConnectionMcpRuntimeFactory, ConnectionOutputChunk, ConnectionToolError,
+    connection_mcp_server_config, connection_tools_schema, handle_jsonrpc,
+};
+pub(crate) use self::connection_mcp_http::redact_connection_mcp_token;
+pub use self::connection_mcp_http::{
+    HttpRequest, HttpResponse, MCP_ENDPOINT_PATH, connection_mcp_url, parse_http_request, respond,
+    respond_scoped, serve,
+};
+pub use self::known_hosts::{HostKeyTrust, KnownHostsError, KnownHostsStore};
 pub use self::profiles::{
     ImportProfileFilesInput, ImportProfilesInput, ImportProfilesResult, MulticaInstallOutcome,
     MulticaRoleExchange, ProfileCommandError, ProfileEntry, ProfileInput, ProfileList,
     ProfileScope, multica_exchange_to_profile_input, profile_to_multica_exchange,
+};
+pub use self::server_connections::{
+    ConnectionAuthMethod, ConnectionEnvironment, ConnectionSpec, RecentConnectionSummary,
+    ServerConnection, ServerConnectionCommandError, ServerConnectionInput, ServerConnectionStore,
+    ServerConnectionSummary,
+};
+pub use self::ssh_sessions::{SshAuth, SshOpenRequest, SshSessionCommandError};
+pub use self::terminal_history::{BoundedTerminalHistory, MAX_TERMINAL_HISTORY_BYTES};
+pub use self::terminal_sessions::{
+    ConnectionRunLocator, MAX_TERMINAL_SESSIONS, TerminalEvent, TerminalEventSink,
+    TerminalSessionCommandError, TerminalSessionKind, TerminalSessionManager,
+    TerminalSessionStatus, TerminalSessionView,
 };
 pub use self::workflow_share::{MulticaWorkflowExchange, workflow_template_to_multica_exchange};
 
@@ -1210,6 +1243,7 @@ pub enum RuntimeLifecycleEvent {
     /// control decision; this event is for metrics/sidebar projection, not a
     /// selected-run refresh boundary.
     NodeCompleted {
+        project_id: String,
         // ── IDs (display + UUID) ──
         task_id: String,
         task_uuid: Option<String>,
@@ -1384,6 +1418,7 @@ impl RuntimeLifecycleEvent {
 pub struct App {
     pub paths: GoldBandPaths,
     pub config: RuntimeConfig,
+    credential_store: Arc<dyn CredentialStore>,
     task_search_indexer: Arc<dyn Fn(&Utf8Path, &str) + Send + Sync>,
     provider_override: Option<Arc<dyn ProviderAdapter>>,
     upstream_output_resolver: Option<Arc<dyn upstream::UpstreamOutputResolver>>,
@@ -1414,6 +1449,7 @@ pub struct App {
     scheduled_occurrence_id: Option<String>,
     scheduled_task_context: Option<crate::provider::ScheduledTaskContextInfo>,
     runtime_recovery: Option<Arc<RuntimeRecoveryCoordinator>>,
+    connection_mcp_endpoint: Option<ConnectionMcpEndpoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1759,6 +1795,7 @@ impl App {
         Self {
             paths: self.paths.clone(),
             config: self.config.clone(),
+            credential_store: self.credential_store.clone(),
             task_search_indexer: self.task_search_indexer.clone(),
             provider_override: self.provider_override.clone(),
             upstream_output_resolver: self.upstream_output_resolver.clone(),
@@ -1774,7 +1811,43 @@ impl App {
             scheduled_occurrence_id: self.scheduled_occurrence_id.clone(),
             scheduled_task_context: self.scheduled_task_context.clone(),
             runtime_recovery: self.runtime_recovery.clone(),
+            connection_mcp_endpoint: self.connection_mcp_endpoint.clone(),
         }
+    }
+
+    /// Replaces the credential store (tests inject a deterministic in-memory
+    /// store; production uses the OS keyring by default).
+    pub fn with_credential_store(mut self, credential_store: Arc<dyn CredentialStore>) -> Self {
+        self.credential_store = credential_store;
+        self
+    }
+
+    pub fn with_connection_mcp_endpoint(mut self, endpoint: Option<ConnectionMcpEndpoint>) -> Self {
+        self.connection_mcp_endpoint = endpoint;
+        self
+    }
+
+    /// Include the tools whenever the endpoint is available. The endpoint reads
+    /// current run bindings per request, including bindings added mid-session.
+    pub fn connection_mcp_server_for_run(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> Option<serde_json::Value> {
+        let endpoint = self.connection_mcp_endpoint.as_ref()?;
+        Some(endpoint.server_config(&ConnectionRunLocator {
+            project_id: self.paths.project_id.clone(),
+            task_id: task_id.to_string(),
+            run_id: run_id.to_string(),
+        }))
+    }
+
+    /// Capture the current task's grants before deleting its files. Call the
+    /// returned revocation only after deletion succeeds.
+    pub fn connection_mcp_task_revocation(&self, task_id: &str) -> Option<impl FnOnce() + use<>> {
+        self.connection_mcp_endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.task_revocation(&self.paths.project_id, task_id))
     }
 
     pub fn with_provider_diagnostics_source(
@@ -1824,6 +1897,7 @@ impl App {
         Self {
             paths,
             config,
+            credential_store: self.credential_store.clone(),
             task_search_indexer: self.task_search_indexer.clone(),
             provider_override: self.provider_override.clone(),
             upstream_output_resolver: self.upstream_output_resolver.clone(),
@@ -1839,6 +1913,7 @@ impl App {
             scheduled_occurrence_id: self.scheduled_occurrence_id.clone(),
             scheduled_task_context: self.scheduled_task_context.clone(),
             runtime_recovery: self.runtime_recovery.clone(),
+            connection_mcp_endpoint: self.connection_mcp_endpoint.clone(),
         }
     }
 
@@ -4878,6 +4953,7 @@ impl App {
         Self {
             paths,
             config,
+            credential_store: self::credentials::default_credential_store(),
             task_search_indexer: default_task_search_indexer(),
             provider_override: None,
             upstream_output_resolver: None,
@@ -4893,6 +4969,7 @@ impl App {
             scheduled_occurrence_id: None,
             scheduled_task_context: None,
             runtime_recovery: None,
+            connection_mcp_endpoint: None,
         }
     }
 
@@ -4916,6 +4993,28 @@ impl App {
         Ok(task)
     }
 
+    /// Pin the canonical task generation against deletion and numeric ID reuse.
+    /// Keep the returned guard through the operation that consumes this identity.
+    pub fn lock_task_instance(
+        &self,
+        task_id: &str,
+        expected_uuid: &str,
+    ) -> Result<Option<(impl Drop + use<>, Utf8PathBuf)>> {
+        use crate::execution_plan as plan;
+        if expected_uuid.is_empty()
+            || Utf8Path::new(task_id).file_name() != Some(task_id)
+            || task_id.contains(['/', '\\', ':'])
+        {
+            return Ok(None);
+        }
+        let key = plan::authoring_lock_key(&self.paths.project_id, task_id);
+        let guard = plan::acquire_plan_write_wait(&key)?;
+        let Ok((dir, task)) = self.checked_task_locator(task_id) else {
+            return Ok(None);
+        };
+        Ok((task.uuid.as_deref() == Some(expected_uuid)).then_some((guard, dir)))
+    }
+
     /// Numeric IDs can be reused. Validate generation and run admission under the same
     /// task lock used by authoring mutations; retain admission through trash and cleanup.
     pub fn with_task_deletion_guard<T>(
@@ -4925,20 +5024,9 @@ impl App {
         mutate: impl FnOnce(&Utf8Path) -> T,
     ) -> Result<T> {
         use crate::execution_plan as plan;
-        if expected_uuid.is_empty()
-            || Utf8Path::new(task_id).file_name() != Some(task_id)
-            || task_id.contains(['/', '\\', ':'])
-        {
-            return Err(TaskDeletionError::NotFound.into());
-        }
-        let key = plan::authoring_lock_key(&self.paths.project_id, task_id);
-        let _task_guard = plan::acquire_plan_write_wait(&key)?;
-        let (dir, task) = self
-            .checked_task_locator(task_id)
-            .map_err(|_| TaskDeletionError::NotFound)?;
-        if expected_uuid.is_empty() || task.uuid.as_deref() != Some(expected_uuid) {
-            return Err(TaskDeletionError::NotFound.into());
-        }
+        let (_task_guard, dir) = self
+            .lock_task_instance(task_id, expected_uuid)?
+            .ok_or(TaskDeletionError::NotFound)?;
         let runs_dir = dir.join("runs");
         let mut run_guards = Vec::new();
         match fs::symlink_metadata(&runs_dir) {
@@ -5062,6 +5150,10 @@ impl App {
         validate_ai_dynamic_allowed_workflows(&validated.raw, &store)?;
 
         let (task_id, task_dir) = reserve_next_task_dir(&self.paths.tasks_dir())?;
+        // Reserving a previously used ID must not carry over a deleted task's grant.
+        if let Some(endpoint) = &self.connection_mcp_endpoint {
+            endpoint.revoke_task(&self.paths.project_id, &task_id);
+        }
         let mut owned_task_dir = OwnedTaskDirectory::new(task_dir.clone());
         let key = crate::execution_plan::authoring_lock_key(&self.paths.project_id, &task_id);
         let _creation_guard = crate::execution_plan::acquire_plan_write_wait(&key)?;
@@ -6535,6 +6627,12 @@ impl App {
         invocation
             .extra_hidden_sections
             .retain(|section| section.title == forge_service::FORGE_BASELINE_SECTION_TITLE);
+        invocation
+            .extra_hidden_sections
+            .extend(crate::provider::connection_hidden_sections(
+                &run.connection_specs,
+                self.config.desktop_language,
+            ));
         let prompt = prepare_prompt_bundle(&mut invocation)?;
         Ok(PreparedAcpPrompt {
             prompt,
@@ -7318,6 +7416,37 @@ mod tests {
         assert!(cicd.success_condition.is_none());
         assert_eq!(cicd.profile.as_deref(), Some("pf-builtin-cicd"));
     }
+
+    #[test]
+    fn default_lightweight_workflow_accept_is_designated_final() {
+        // 内网回归固化（M5-cg sink 判定把 failure→$new-round 返工边算进出边否决 sink，默认
+        // 轻量工作流 accept 被判 Prohibited → completion-output 链路整体失效）：内置轻量模板
+        // 的 accept（success→$end + failure→$new-round 返工）必须指定为 Final。后续改边表 /
+        // 改判定时该测试守住「内置工作流末节点可交付」不变量。
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let profiles =
+            ensure_default_user_profiles(&crate::storage::GoldBandPaths::new(root)).unwrap();
+        let template = default_lightweight_workflow_template(&profiles, DesktopLanguage::En);
+        // 模板 DSL 的 provider 留空（运行时按工作区默认填充），验证前补齐——判定只读边表。
+        let mut dsl = template.workflow.clone();
+        for node in &mut dsl.nodes {
+            if let NodeDsl::Worker(worker) = node {
+                worker.provider = Some("claude-acp".to_string());
+            }
+        }
+        let validated = validate_workflow(dsl).unwrap();
+        assert_eq!(
+            super::upstream::workflow_node_designation(&validated, "accept", None, None),
+            super::upstream::CompletionProtocolDesignation::Final
+        );
+        // 中段节点不受判定收窄影响：dev-test 的 success 出边仍指向后续节点 → Prohibited。
+        assert_eq!(
+            super::upstream::workflow_node_designation(&validated, "dev-test", None, None),
+            super::upstream::CompletionProtocolDesignation::Prohibited
+        );
+    }
     use super::observability;
     use super::{
         AcpLiveEventContext, AcpPromptLifecycleEvent, AcpTurnOutcome, App,
@@ -7413,6 +7542,7 @@ mod tests {
         runtime_execution_id: Option<&str>,
     ) {
         let run = RunState {
+            connection_specs: Vec::new(),
             version: VERSION.to_string(),
             id: "run-001".to_string(),
             task_id: "task-001".to_string(),
@@ -7819,6 +7949,7 @@ mod tests {
             "direct",
             "manual",
             "blocked",
+            "waiting-for-input",
             "permission",
             "task-missing",
             "run-missing",
@@ -7849,6 +7980,7 @@ mod tests {
                     write_json(&path, &node).unwrap();
                 }
                 "blocked" => run.pause_reason = Some(PauseReason::ErrorBlocked),
+                "waiting-for-input" => run.pause_reason = Some(PauseReason::WaitingForUserInput),
                 "permission" => run.pause_reason = Some(PauseReason::PermissionRequested),
                 "task-missing" => {
                     let mut task: TaskState = read_json(&app.paths.task_file("task-001")).unwrap();
@@ -7934,6 +8066,21 @@ mod tests {
             ],
         );
         bind_resume_test_identity(&app);
+        let locator = super::intervention::InterventionLocator {
+            project_id: app.paths.project_id.clone(),
+            node_id: "leaf-a".into(),
+            outer_node_id: Some("ai-dynamic".into()),
+            outer_attempt_id: Some("attempt-001".into()),
+            ..resume_test_locator()
+        };
+        write_json(
+            &app.runtime_resume_attempt_dir(&locator)
+                .join("acp.snapshot.json"),
+            &serde_json::json!({"latestTurnStatus":"cancelled", "stopReason":"cancelled"}),
+        )
+        .unwrap();
+        let error = app.inspect_runtime_resume(locator.clone()).unwrap_err();
+        assert_eq!(error.details.get("reason").unwrap(), "leaf-not-resumable");
         app.pause_dynamic_attempt_runtime_state(
             "task-001",
             "run-001",
@@ -7949,13 +8096,6 @@ mod tests {
             app.run_status("task-001", "run-001").unwrap().status,
             RunStatus::Running
         );
-        let locator = super::intervention::InterventionLocator {
-            project_id: app.paths.project_id.clone(),
-            node_id: "leaf-a".into(),
-            outer_node_id: Some("ai-dynamic".into()),
-            outer_attempt_id: Some("attempt-001".into()),
-            ..resume_test_locator()
-        };
         let inspected = app.inspect_runtime_resume(locator.clone()).unwrap();
         assert_eq!(
             inspected.pause_reason,
@@ -9024,6 +9164,7 @@ mod tests {
 
     fn resumability_run(reason: PauseReason) -> RunState {
         RunState {
+            connection_specs: Vec::new(),
             version: VERSION.to_string(),
             id: "run-001".to_string(),
             task_id: "task-001".to_string(),
@@ -10016,6 +10157,7 @@ mod tests {
         }));
         let execution_id = uuid::Uuid::new_v4().to_string();
         app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeCompleted {
+            project_id: app.paths.project_id.clone(),
             task_id: "task-001".into(),
             task_uuid: Some(uuid::Uuid::new_v4().to_string()),
             run_id: "run-001".into(),
@@ -10772,6 +10914,7 @@ mod tests {
         write_json(
             &app.paths.run_file(task_id, run_id),
             &RunState {
+                connection_specs: Vec::new(),
                 version: VERSION.to_string(),
                 id: run_id.to_string(),
                 task_id: task_id.to_string(),
@@ -11290,6 +11433,7 @@ mod tests {
         write_json(
             &app.paths.run_file(task_id, run_id),
             &RunState {
+                connection_specs: Vec::new(),
                 version: VERSION.to_string(),
                 id: run_id.to_string(),
                 task_id: task_id.to_string(),
@@ -11412,6 +11556,7 @@ mod tests {
         write_json(
             &app.paths.run_file(task_id, run_id),
             &RunState {
+                connection_specs: Vec::new(),
                 version: VERSION.to_string(),
                 id: run_id.to_string(),
                 task_id: task_id.to_string(),
@@ -11789,8 +11934,6 @@ mod tests {
             status: "completed".into(),
             title: format!("title-{remote}"),
             completed_at: "2026-08-13T00:00:00Z".into(),
-            issue_status_category: None,
-            issue_status_name: None,
             dpms_required: false,
             dpms_story_id: None,
         }

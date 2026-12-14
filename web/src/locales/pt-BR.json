@@ -757,7 +757,9 @@
         }
       },
       "remoteMarkdownImages": "Este documento contém {{count}} imagens da web de {{hosts}}",
-      "remoteMarkdownImageHostSeparator": ", "
+      "remoteMarkdownImageHostSeparator": ", ",
+      "resetImage": "Redefinir imagem",
+      "draftPreviewUnavailable": "Este anexo poderá ser pré-visualizado no espaço de trabalho após o envio"
     },
     "discardWorkflowChanges": "Este fluxo de trabalho tem alterações não salvas. Descartá-las e fechar a aba?",
     "rootUnavailable": {
@@ -1061,6 +1063,7 @@
     },
     "conversation": {
       "task-not-found": "Esta conversa não foi encontrada.",
+      "unread-unavailable": "Esta conversa não tem resposta da IA para marcar como não lida.",
       "session-superseded": "Esta sessão foi continuada por {{nodeId}} / {{attemptId}}. Continue nesse attempt.",
       "task-running": "Esta conversa ainda está em execução. Pare-a antes de excluir.",
       "task-delete-failed": "Falha ao excluir conversa: {{message}}",
@@ -1122,7 +1125,8 @@
         "validation-failed": "O plano de execução não passou na validação.",
         "partial-commit": "Apenas parte foi publicada. Revise cada destino de salvamento.",
         "recovery-required": "Este salvamento precisa ser recuperado antes de continuar."
-      }
+      },
+      "session-restore-reference-missing": "Esta sessão não tem uma referência de sessão do Provider."
     },
     "workflow": {
       "retry": {
@@ -1188,6 +1192,7 @@
       "stale-package": "O pacote baixado não é mais recente que a versão em execução."
     },
     "multica": {
+      "skill-pull-busy": "Há outra sincronização de SKILL em andamento. Tente novamente quando ela terminar.",
       "attachment-stage-failed": "Falha ao baixar os anexos da tarefa: {{message}}",
       "auth-failed": "Falha na autenticação Multica: {{message}}",
       "claim-conflict": "Esta tarefa já foi reivindicada por outro daemon.",
@@ -1198,6 +1203,7 @@
       "runtime-offline": "O runtime ainda não está pronto. Tente novamente em breve.",
       "session-resume-failed": "Falha ao retomar sessão. Uma nova execução será iniciada.",
       "task-not-found": "Esta tarefa multica não foi encontrada.",
+      "token-invalid": "A sessão do Multica expirou. Reconecte-se.",
       "upstream-pull-invalid-decision": "Escolha inválida. Verifique e tente novamente.",
       "upstream-pull-not-pending": "Esta busca já foi concluída; nenhuma escolha é necessária.",
       "workspace-already-bound": "Este espaço de trabalho já está vinculado.",
@@ -1209,7 +1215,25 @@
       }
     },
     "remote": {
-      "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro."
+      "source-not-configured": "A origem das tarefas não está configurada. Conecte-se primeiro.",
+      "history-busy": "O histórico de tarefas está em uso. Tente remover a tarefa novamente.",
+      "rerun-accepted-unlinked": "O servidor aceitou a solicitação, mas não foi possível identificar a tarefa a preparar. Volte ao quadro para verificar o status.",
+      "rerun-rejected": "O servidor rejeitou a solicitação para recolocar o item na fila."
+    },
+    "terminal": {
+      "session-limit": "Limite de sessões de terminal atingido ({{max}}); feche algumas sessões primeiro."
+    },
+    "connection": {
+      "not-found": "Conexão não encontrada.",
+      "name-conflict": "Já existe uma conexão com este nome. Tente outro nome.",
+      "invalid-input": "Configuração de conexão inválida. Revise os dados informados.",
+      "jump-cycle": "A cadeia de saltos contém um ciclo. Ajuste as configurações de salto.",
+      "jump-missing": "O host de salto não existe: {{jumpRef}}.",
+      "jump-referenced": "Esta conexão é usada como host de salto por outras conexões e não pode ser excluída: {{referents}}."
+    },
+    "credential": {
+      "store-failed": "Falha ao salvar a credencial no chaveiro do sistema: {{reason}}.",
+      "missing": "Não há credencial salva para esta conexão. Ela será solicitada em tempo real ao conectar, e nada é persistido."
     },
     "forge": {
       "missing-goal": "A etapa \"{{stage}}\" ainda não tem objetivo",
@@ -1554,6 +1578,7 @@
       "storageProject": "Nível de projeto. Salvo em {{path}}",
       "remoteSync": {
         "action": "Sincronizar SKILLs remotos",
+        "cancelSync": "Cancelar sincronização",
         "confirm": "Sincronizar",
         "confirmWithOverwrite": "Sincronizar (sobrescrever {{count}})",
         "connect": "Conectar {{source}}",
@@ -1566,18 +1591,28 @@
         "outcomeFailed": "Falha",
         "outcomeOverwritten": "Sobrescrito",
         "outcomeSkipped": "Ignorado",
+        "preview": {
+          "emptyContent": "Este SKILL não tem conteúdo",
+          "emptyHint": "Clique em um cartão à esquerda para pré-visualizar o SKILL",
+          "failed": "Falha ao carregar a pré-visualização",
+          "retry": "Tentar novamente"
+        },
         "reason": {
           "multica.not-connected": "Origem remota não conectada",
           "multica.remote-error": "Erro do servidor",
+          "multica.skill.cancelled": "Cancelado",
           "multica.skill.name-collision": "Conflito de nomes neste lote",
           "multica.skill.not-found": "Já foi excluído no remoto"
         },
         "reload": "Recarregar",
         "reportSummary": "Criados {{created}} · Sobrescritos {{overwritten}} · Ignorados {{skipped}} · Com falha {{failed}}",
         "reportTitle": "Resultados da sincronização",
+        "searchPlaceholder": "Buscar nome ou descrição…",
         "selectAll": "Selecionar tudo",
         "selectedCount": "{{selected}} / {{total}} selecionados",
+        "syncingProgress": "Sincronizando {{done}} / {{total}}",
         "title": "Sincronizar SKILLs do remoto",
+        "updatedAtLabel": "Atualizado {{time}}",
         "workspace": "Workspace"
       },
       "forgeLimit": "Selecione até {{count}} materiais.",
@@ -2544,7 +2579,8 @@
       "interruptConfirmAction": "Interromper e enviar",
       "itemStateEditing": "Restaurando para edição",
       "itemStateSending": "Enviando",
-      "storageError": "Não foi possível ler a fila de envio"
+      "storageError": "Não foi possível ler a fila de envio",
+      "use": "Usar"
     },
     "composerDrafts": {
       "title": "Rascunhos",
@@ -2682,7 +2718,14 @@
       "total": "Total",
       "excludesBackground": "Não inclui o uso de ativações em segundo plano"
     },
-    "hiddenRemoteTaskContext": "Contexto de tarefa remota oculto"
+    "hiddenRemoteTaskContext": "Contexto de tarefa remota oculto",
+    "slashModelMissingValue": "Especifique um modelo após /model ou escolha um na barra de configuração da sessão.",
+    "slashModelUnknown": "O modelo \"{{requested}}\" não foi encontrado — escolha um na barra de configuração da sessão.",
+    "connectionToolsRecoveryNotice": "As ferramentas de conexão ficaram brevemente indisponíveis e foram registradas novamente. Repita a última mensagem para continuar.",
+    "connectionToolsRecoveryRetry": "Repetir última mensagem",
+    "userQuoteLabel": "Citação {{index}}",
+    "subAgentRunning": "Sub-Agent em execução",
+    "preparingAgent": "Preparando Agent"
   },
   "graph": {
     "emptyGraph": "Nenhum grafo de trabalho",
@@ -3104,6 +3147,16 @@
         "empty": "Esta versão não tem notas da versão.",
         "loadFailed": "Não foi possível carregar as notas da versão.",
         "more": "Mais"
+      },
+      "install": "Baixar e instalar",
+      "announcement": {
+        "title": "Nova versão {{version}} disponível",
+        "description": "Acesse Configurações → Avançado → Atualizações para revisar e instalar.",
+        "dismiss": "Fechar",
+        "view": "Ver atualização",
+        "dialogTitle": "Nova versão {{version}} disponível",
+        "dialogDescription": "Uma nova versão do cliente foi detectada. Acesse Configurações → Avançado → Atualizações para baixar e instalar.",
+        "goToSettings": "Ir para Configurações"
       }
     },
     "remoteImages": {
@@ -3120,7 +3173,8 @@
       "title": "Mensagens pendentes",
       "description": "Enquanto uma resposta está em andamento, \"Enviar agora\" interrompe a resposta atual primeiro.",
       "confirmInterrupt": "Confirmar antes de \"Enviar agora\" interromper uma resposta"
-    }
+    },
+    "advanced": "Avançado"
   },
   "conversation": {
     "title": "Conversa",
@@ -3208,26 +3262,16 @@
       "settings": "Configurações",
       "remoteTaskManagement": "Requisitos",
       "remoteTasks": {
-        "addWorkspace": "Adicionar espaço de trabalho",
-        "cancelTask": "Cancelar tarefa",
         "connectionSettings": "Configurações de endereço de conexão",
-        "dialog": {
-          "add": "Adicionar",
-          "allWorkspacesBound": "Todos os espaços de trabalho remotos já estão vinculados.",
-          "needWorkspace": "Selecione um espaço de trabalho remoto",
-          "noServerWorkspaces": "Nenhum espaço de trabalho vinculável no servidor ainda. Crie um no multica Web primeiro.",
-          "provider": "Provider",
-          "remoteWorkspace": "Espaço de trabalho remoto",
-          "title": "Adicionar espaço de trabalho"
-        },
         "executeTask": "Executar",
-        "noWorkspacesBound": "Nenhum espaço de trabalho vinculado",
+        "noWorkspacesBound": "Os espaços de trabalho aos quais você ingressou no {{source}} aparecem aqui automaticamente. Você ainda não ingressou em nenhum — ingresso em um na plataforma primeiro.",
         "sectionTitle": "Requisitos",
         "status": {
           "completed": "Concluído",
           "failed": "Falhou",
           "queued": "A fazer",
-          "running": "Em execução"
+          "running": "Em execução",
+          "dispatched": "Já recebida para execução"
         },
         "connectButton": "Conectar {{source}}",
         "emptyDescription": "Conecte para ver e reivindicar requisitos de {{source}}.",
@@ -3235,20 +3279,23 @@
         "removeTask": "Remover da lista",
         "removeTaskHint": "Removido apenas da lista deste lado; ao atualizar, ele volta a aparecer",
         "removeTaskTerminalHint": "Remove o registro local de conclusão; ele não volta a aparecer ao atualizar",
-        "rerunTask": "Reexecutar",
-        "rerunBadge": "Reexecutar"
+        "rerunTask": "Reexecutar"
       },
       "keepResident": "Manter sessão ativa",
       "releaseResident": "Permitir encerramento da sessão",
+      "markUnread": "Marcar como não lida",
       "keepResidentHint": "Ative a permanência quando o Agent tiver tarefas agendadas ou outros trabalhos de longa duração, para que a sessão não seja encerrada quando ficar ociosa",
       "releaseResidentHint": "A sessão está em permanência e não será encerrada quando ociosa. Clique para permitir o encerramento",
-      "resident": "Sessão mantida ativa"
+      "resident": "Sessão mantida ativa",
+      "connectionsTerminal": "Conexões"
     },
     "composer": {
       "resizeHandle": "Arraste para ajustar a altura da caixa de entrada",
       "remoteNeedLocalWorkspace": "Adicione um espaço de trabalho local antes de executar um requisito",
       "removeRemoteBinding": "Desvincular tarefa",
-      "remoteAttachmentHint": "Anexo da tarefa remota; baixado e anexado automaticamente no envio",
+      "startUnconfirmed": "Não foi possível confirmar se a tarefa remota foi iniciada. Não a envie novamente. Confira o status em {{page}}.",
+      "excludeRemoteAttachment": "Não anexar “{{name}}” nesta execução",
+      "restoreRemoteAttachment": "Desfazer e anexar “{{name}}” nesta execução",
       "remoteBindingTag": "{{source}} · {{title}}",
       "forgeBindingTag": "Geração · {{title}}",
       "removeForgeBinding": "Desvincular geração",
@@ -3475,7 +3522,8 @@
       },
       "openPlatform": "Abrir a plataforma {{source}}",
       "column": {
-        "empty": "Nenhuma tarefa"
+        "empty": "Nenhuma demanda",
+        "loadMore": "Carregar mais ({{count}} restantes)"
       },
       "source": {
         "label": "Origem da tarefa",
@@ -3483,9 +3531,7 @@
       },
       "title": "Requisitos",
       "workspace": {
-        "label": "Espaço de trabalho",
-        "remove": "Remover espaço de trabalho",
-        "removeConfirm": "Remover este espaço de trabalho? Seus requisitos não serão mais exibidos."
+        "label": "Espaço de trabalho"
       },
       "issueKind": {
         "bug": "Bug",
@@ -3508,9 +3554,38 @@
         "hint": "Esta tarefa precisa criar uma demanda no DPMS e reportar o vínculo; o selo desaparece após o reporte"
       },
       "issueStatus": {
+        "backlog": "Backlog",
         "todo": "A fazer",
-        "backlog": "Backlog"
-      }
+        "in_progress": "Em andamento",
+        "blocked": "Bloqueado",
+        "done": "Concluído",
+        "cancelled": "Cancelado",
+        "in_review": "Em revisão"
+      },
+      "directTasks": "Tarefas diretas",
+      "staleBoard": "Não foi possível sincronizar. Exibindo o último quadro sincronizado.",
+      "syncUnavailable": "Sincronização de status indisponível",
+      "authInvalidated": {
+        "title": "Sessão expirada",
+        "description": "A credencial de conexão expirou ou foi revogada. Reconecte-se ao {{source}} para retomar a sincronização.",
+        "reconnect": "Reconectar"
+      },
+      "assignee": {
+        "agent": "Agent",
+        "member": "Membro",
+        "squad": "Equipe",
+        "unassigned": "Sem responsável",
+        "other": "Outro responsável"
+      },
+      "executionUnavailable": "Não foi possível verificar quais tarefas podem ser executadas neste dispositivo. Atualize para tentar novamente.",
+      "historyLoading": "Carregando o histórico de execuções deste dispositivo…",
+      "historyUnavailable": "Não foi possível ler o histórico de execuções deste dispositivo. Atualize para tentar novamente.",
+      "workspaceInaccessible": "O quadro deste espaço de trabalho está indisponível. Verifique seu acesso ou selecione outro espaço.",
+      "preparingTask": "Preparando a tarefa remota…",
+      "receiptPending": "Ainda aguardando a confirmação da tarefa pelo servidor. Você pode esperar aqui ou voltar ao quadro.",
+      "prepareTimeout": "A tarefa ainda não está pronta. Atualize para verificar a mesma tarefa novamente.",
+      "prepareExpired": "Esta tarefa não pode mais ser executada. Volte ao quadro e escolha outra.",
+      "rerunUnconfirmed": "Não foi possível confirmar se o item entrou na fila. Atualize o quadro antes de decidir se deseja tentar novamente."
     },
     "upstreamPull": {
       "title": "Entrega do upstream ainda não obtida",
@@ -3652,6 +3727,137 @@
       "npm-engines-incompatible": "Este npm não suporta o Node.js atual. Requisito: {{nodeRange}}.",
       "npm-version-mismatch": "As informações de versão de npm diferem. Saída: {{expectedVersion}}; pacote: {{actualVersion}}.",
       "npm-package-mismatch": "npm e npx pertencem a instalações diferentes. npm: {{expectedNpmRoot}}; esta ferramenta: {{actualNpmRoot}}."
+    }
+  },
+  "connections": {
+    "management": {
+      "title": "Conexões",
+      "create": "Nova conexão",
+      "refresh": "Atualizar conexões",
+      "loading": "Carregando",
+      "loadFailed": "Falha ao carregar conexões",
+      "actionFailed": "A ação falhou. Tente novamente.",
+      "empty": "Nenhuma conexão",
+      "disableNotice": "Conexões remotas são um recurso exclusivo da intranet, não habilitado nesta versão. Use o terminal local no painel “Terminal” do espaço de trabalho.",
+      "columns": {
+        "name": "Nome",
+        "host": "Host",
+        "username": "Usuário",
+        "env": "Ambiente",
+        "credential": "Credencial",
+        "lastConnected": "Última conexão",
+        "jump": "Salto"
+      },
+      "more": "Mais ações",
+      "edit": "Editar",
+      "delete": "Excluir",
+      "credentialSaved": "Salvo",
+      "credentialMissing": "Não salvo",
+      "jumpMarker": "Via salto",
+      "jumpMissing": "Salto ausente",
+      "keyAuth": "Chave",
+      "passwordAuth": "Senha",
+      "deleteTitle": "Excluir conexão?",
+      "deleteDescription": "Isso não pode ser desfeito. Qualquer credencial salva no chaveiro do sistema para esta conexão também será removida.",
+      "cancel": "Cancelar",
+      "confirmDelete": "Excluir"
+    },
+    "dialog": {
+      "createTitle": "Nova conexão",
+      "editTitle": "Editar conexão",
+      "name": "Nome",
+      "host": "Host",
+      "port": "Porta",
+      "username": "Usuário",
+      "authMethod": "Autenticação",
+      "authPassword": "Senha",
+      "authPublicKey": "Chave SSH",
+      "keyPath": "Caminho da chave",
+      "keyPathPlaceholder": "ex.: ~/.ssh/id_ed25519",
+      "secret": "Senha",
+      "keyPassphrase": "Frase secreta da chave",
+      "saveSecret": "Salvar no chaveiro do sistema",
+      "saveSecretHint": "Inserida automaticamente ao conectar. Sem solicitação.",
+      "dynamicPasswordHint": "Se a senha for dinâmica ou de uso único, deixe em branco sem salvá-la: ela será solicitada em tempo real a cada conexão e nada será persistido. Se o menu do próprio host de salto pedir a senha novamente depois que a conexão for estabelecida, isso é entrada normal de terminal — digite-a no terminal.",
+      "dismissError": "Dispensar erro",
+      "clearSecret": "Remover credencial salva",
+      "jump": "Host de salto",
+      "jumpNone": "Nenhum (direto)",
+      "env": "Ambiente",
+      "envTest": "Teste",
+      "envStage": "Homologação",
+      "envProd": "Produção",
+      "prodWarning": "A produção está fora do escopo com suporte; exibida apenas para demonstração.",
+      "save": "Salvar",
+      "cancel": "Cancelar",
+      "namePlaceholder": "ex.: Servidor de logs",
+      "hostPlaceholder": "ex.: 10.0.0.5"
+    },
+    "recent": {
+      "title": "Conexões recentes",
+      "empty": "Nenhuma conexão recente",
+      "reconnect": "Reconectar",
+      "notReconnectable": "Conexão excluída",
+      "reconnectOpened": "Nova sessão aberta",
+      "reconnectBusy": "Outra reconexão está em andamento",
+      "dismissNotice": "Fechar aviso"
+    },
+    "reference": {
+      "groupLabel": "Referências de conexão",
+      "remove": "Remover",
+      "removing": "Removendo…",
+      "removeFailed": "Falha ao remover. Tente novamente.",
+      "spec": "Detalhes da conexão",
+      "attach": "Anexar conexão",
+      "attachFailed": "Falha ao anexar. Tente novamente."
+    }
+  },
+  "terminal": {
+    "panelTitle": "Sessões de terminal",
+    "panelDescription": "Abra um terminal local ou remoto",
+    "newLocal": "Novo terminal local",
+    "close": "Fechar sessão",
+    "empty": "Nenhuma sessão de terminal",
+    "error": "Falha ao abrir o terminal. Tente novamente.",
+    "loading": "Criando terminal",
+    "localLabel": "Terminal local",
+    "sessionLabel": "Sessão {{index}}",
+    "limitReached": "Limite de sessões atingido ({{max}})",
+    "connect": "Conectar terminal remoto",
+    "connecting": "Conectando",
+    "awaitingAuth": "Aguardando autenticação",
+    "openTerminalTab": "Abrir terminal (⌘/Ctrl+T)",
+    "dismissError": "Dispensar erro",
+    "openInNewWindow": "Abrir em nova janela",
+    "returnToMain": "Retornar à janela principal",
+    "detachedSessionNotFound": "Esta sessão de terminal foi encerrada ou não existe mais.",
+    "authPromptPlaceholder": "Insira a frase secreta / código de uso único",
+    "authPromptSubmit": "Enviar",
+    "authPending": "Uma sessão está aguardando a frase secreta de uso único — digite-a abaixo para continuar",
+    "otpDialogTitle": "Frase secreta de uso único necessária",
+    "otpDialogTitleNamed": "{{name}} precisa da frase secreta de uso único",
+    "otpSubmitFailed": "Falha ao enviar a frase secreta. Tente novamente.",
+    "quoteToConversation": "Citar na conversa",
+    "contextMenu": {
+      "copy": "Copiar",
+      "paste": "Colar",
+      "pasteDenied": "Área de transferência indisponível",
+      "selectAll": "Selecionar tudo"
+    },
+    "failed": {
+      "sessionNotFound": "Sessão não encontrada ou já fechada",
+      "sessionLimit": "Limite de sessões atingido — feche uma aba primeiro",
+      "jumpForwardFailed": "Falha ao encaminhar ao destino pelo host de salto — verifique a acessibilidade do host de salto e do destino",
+      "authRequired": "Tempo limite esgotado aguardando a frase secreta de uso único — tente novamente e digite-a rapidamente",
+      "credentialMissing": "Nenhuma credencial salva encontrada — edite a conexão e salve a frase secreta",
+      "authFailed": "A autenticação falhou; verifique a conta e a frase secreta",
+      "hostKeyMismatch": "A chave do host difere da registrada — conexão recusada por segurança",
+      "connectTimeout": "A conexão expirou; verifique a rede e o endereço",
+      "connectionLost": "Conexão perdida",
+      "channelFailed": "Não foi possível abrir um canal de terminal remoto",
+      "io": "Erro de E/S do terminal; tente novamente",
+      "localStartFailed": "Falha ao iniciar o terminal local. Tente novamente.",
+      "invalidCwd": "Diretório de trabalho inválido"
     }
   },
   "forge": {

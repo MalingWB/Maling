@@ -174,7 +174,7 @@ export function buildAgentCatalog(
       distribution.args[1] = `${spec.name}@${pin}`;
     }
     if (override.extraArgs?.length) distribution.args.push(...override.extraArgs);
-    const version = pin ?? String(agent.version ?? '');
+    const version = pin ?? agent.version;
     const validatedVersion = validatedVersions[id];
     return {
       id,
@@ -208,7 +208,7 @@ export function buildAgentCatalog(
       excludedPlatforms: validateExcludedPlatforms(id, override.excludedPlatforms),
     };
   });
-  for (const agent of agents) validateCatalogProvenance(agent.id, agent.provenance);
+  for (const agent of agents) validateCatalogVersions(agent);
 
   return {
     schemaVersion: 2,
@@ -239,8 +239,8 @@ function validatePolicy(policy) {
   }
   for (const [id, version] of Object.entries(pins)) {
     if (!BUILTIN_AGENT_IDS.includes(id)) throw new Error(`Unknown Agent version pin: ${id}`);
-    if (typeof version !== 'string' || !version || npa.resolve('version-pin', version).type !== 'version') {
-      throw new Error(`Agent ${id} version pin must be an exact npm version.`);
+    if (!isExactSemanticVersion(version) || npa.resolve('version-pin', version).type !== 'version') {
+      throw new Error(`Agent ${id} version pin must be an exact npm version; versionPins[${id}]=${JSON.stringify(version)}.`);
     }
   }
   const validatedVersions = policy.validatedVersions === undefined ? {} : policy.validatedVersions;
@@ -315,11 +315,33 @@ function localCatalogAgent(id, agent) {
   };
 }
 
-function validateValidatedVersion(id, version) {
+function isExactSemanticVersion(version) {
   const parsed = typeof version === 'string' ? semver.parse(version) : null;
-  const canonical = parsed && `${parsed.version}${parsed.build.length ? `+${parsed.build.join('.')}` : ''}`;
-  if (!parsed || canonical !== version) {
-    throw new Error(`Agent ${id} validated version must be an exact semantic version.`);
+  return parsed !== null && `${parsed.version}${parsed.build.length ? `+${parsed.build.join('.')}` : ''}` === version;
+}
+
+function isExactCalendarDate(version) {
+  if (typeof version !== 'string' || !/^\d{4}\.\d{2}\.\d{2}$/.test(version) || version.startsWith('0000')) return false;
+  const iso = version.replaceAll('.', '-');
+  const date = new Date(`${iso}T00:00:00Z`);
+  // Date normalizes e.g. November 31 to December 1; require an exact round trip.
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === iso;
+}
+
+function validateCatalogVersions({ id, version, provenance }) {
+  validateCatalogProvenance(id, provenance);
+  const official = provenance.sourceKind === 'official-registry';
+  const valid = official && id === 'cursor'
+    ? isExactCalendarDate(version)
+    : isExactSemanticVersion(version) || (official && typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version));
+  if (!valid) {
+    throw new Error(`Agent ${id} has an invalid candidate version: ${JSON.stringify(version)}.`);
+  }
+}
+
+function validateValidatedVersion(id, version) {
+  if (!isExactSemanticVersion(version)) {
+    throw new Error(`Agent ${id} validated version must be an exact semantic version; validatedVersion=${JSON.stringify(version)}.`);
   }
 }
 
@@ -684,7 +706,7 @@ async function validateStagedCatalog(staging, catalog) {
   const iconKeys = new Set();
   for (const agent of catalog.agents) {
     if (!BUILTIN_AGENT_IDS.includes(agent.id)) throw new Error(`Uncurated Agent in catalog: ${agent.id}`);
-    validateCatalogProvenance(agent.id, agent.provenance);
+    validateCatalogVersions(agent);
     if (iconKeys.has(agent.iconKey)) throw new Error(`Duplicate Agent icon key: ${agent.iconKey}`);
     iconKeys.add(agent.iconKey);
     targets.set(`${iconPrefix}${agent.iconKey}.svg`, join(staging, 'icons', `${agent.iconKey}.svg`));

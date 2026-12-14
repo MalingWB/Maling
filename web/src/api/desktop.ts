@@ -1,4 +1,4 @@
-import type { AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AppearancePreference, AppBootstrapVm, AppExitRequestVm, AutoTemplate, ConversationAutoConfigVm, ConversationCreateInput, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSessionTreeVm, ConversationSidebarBootstrapVm, ConversationSidebarVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, InstalledPluginVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeOnFailureVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceItemVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InterventionNavigateEventVm, ManagedAgentInput, MulticaServerWorkspaceVm, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, MulticaWorkspaceRefVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteConversationSidebarVm, RemoteImageTrustVm, RemoteSkillListItemVm, RemoteSkillPullReportVm, RemoteTaskVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, ManagedAgentInput, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteConversationStartVm, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, RemoteTaskVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, ForgeTurnSettledEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
@@ -30,7 +30,7 @@ import {
 import { invokeCommand, isTauriRuntime, toRoundSelectionInput } from './shared';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { Channel, Resource, convertFileSrc } from '@tauri-apps/api/core';
 
 // ── Metrics Settings ──
 
@@ -274,7 +274,10 @@ export const desktopApi: RuntimeApi = {
   },
   async subscribeRemoteTaskUpdates(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
-    const unlisten: UnlistenFn = await listen(REMOTE_TASKS_UPDATED_EVENT, () => listener());
+    const unlisten: UnlistenFn = await listen<string | null | { origin: string; historyWorkspaceId: string }>(REMOTE_TASKS_UPDATED_EVENT, ({ payload }) => {
+      if (payload && typeof payload === 'object') listener(payload.origin, payload.historyWorkspaceId);
+      else listener(payload);
+    });
     return () => unlisten();
   },
   async subscribeUpstreamPullEvents(listener) {
@@ -458,6 +461,86 @@ export const desktopApi: RuntimeApi = {
   },
   replaceAutoTemplates(templates: AutoTemplate[]) {
     return invokeCommand('replace_auto_templates', { input: { templates } });
+  },
+  listServerConnections() {
+    return invokeCommand('list_server_connections');
+  },
+  getServerConnection(id: string) {
+    return invokeCommand('get_server_connection', { id });
+  },
+  createServerConnection(input) {
+    return invokeCommand('create_server_connection', { input });
+  },
+  updateServerConnection(id: string, input) {
+    return invokeCommand('update_server_connection', { id, input });
+  },
+  deleteServerConnection(id: string) {
+    return invokeCommand('delete_server_connection', { id });
+  },
+  listRecentConnections() {
+    return invokeCommand('list_recent_connections');
+  },
+  listTerminalSessions() {
+    return invokeCommand('list_terminal_sessions');
+  },
+  async pickDirectory() {
+    if (!isTauriRuntime()) return null;
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    return await open({ directory: true }) ?? null;
+  },
+  openLocalTerminal(cwd?: string | null) {
+    return invokeCommand('open_local_terminal', { cwd: cwd ?? null });
+  },
+  openRemoteTerminal(connectionId: string) {
+    return invokeCommand('open_remote_terminal', { connectionId });
+  },
+  provideTerminalAuth(sessionId: string, answers: string[]) {
+    return invokeCommand('provide_terminal_auth', { sessionId, answers });
+  },
+  openDetachedWindow(kind: import('../types').DetachedWindowKind, sessionId?: string | null) {
+    return invokeCommand('open_detached_window', { kind, sessionId: sessionId ?? null });
+  },
+  closeDetachedWindow(label: string) {
+    return invokeCommand('close_detached_window', { label });
+  },
+  listDetachedWindows() {
+    return invokeCommand('list_detached_windows');
+  },
+  getTerminalHistory(sessionId: string, from?: number | null) {
+    return invokeCommand('get_terminal_history', { sessionId, from: from ?? null });
+  },
+  writeTerminalInput(sessionId: string, base64: string) {
+    return invokeCommand('write_terminal_input', { sessionId, base64 });
+  },
+  resizeTerminal(sessionId: string, rows: number, cols: number) {
+    return invokeCommand('resize_terminal', { sessionId, rows, cols });
+  },
+  closeTerminalSession(sessionId: string) {
+    return invokeCommand('close_terminal_session', { sessionId });
+  },
+  async subscribeTerminalEvents(listener) {
+    if (!isTauriRuntime()) return noopUnlisten;
+    const listenOn = (channel: string) =>
+      listen<import('../types').TerminalEventVm>(channel, (event) => {
+        if (event.payload) listener(event.payload);
+      });
+    const unlistenOutput = await listenOn('gold-band://terminal-output');
+    const unlistenExited = await listenOn('gold-band://terminal-exited');
+    const unlistenAuthPrompt = await listenOn('gold-band://terminal-auth-prompt');
+    const unlistenFailed = await listenOn('gold-band://terminal-failed');
+    return () => {
+      unlistenOutput();
+      unlistenExited();
+      unlistenAuthPrompt();
+      unlistenFailed();
+    };
+  },
+  async subscribeDetachedWindowClosed(listener) {
+    if (!isTauriRuntime()) return noopUnlisten;
+    const unlisten = await listen<import('../types').DetachedWindowVm>('gold-band://detached-window-closed', () => {
+      listener();
+    });
+    return unlisten;
   },
   getRunDetail(taskId: string, runId: string) {
     return invokeCommand('get_run_detail', { taskId, runId });
@@ -697,7 +780,7 @@ export const desktopApi: RuntimeApi = {
     return invokeCommand<MetricsSettingsVm>('save_metrics_settings', { enabled, metricsBaseUrl, apiKey });
   },
   getMulticaSettings() {
-    return invokeCommand<MulticaSettingsVm>('get_multica_settings');
+    return invokeCommand<MulticaSettingsVm & { bindingGeneration: number }>('get_multica_settings');
   },
   connectMultica() {
     return invokeCommand<MulticaSettingsVm>('connect_multica');
@@ -711,43 +794,49 @@ export const desktopApi: RuntimeApi = {
   cancelMulticaConnect() {
     return invokeCommand<void>('cancel_multica_connect');
   },
-  getRemoteTasks() {
-    return invokeCommand<RemoteConversationSidebarVm>('get_remote_tasks');
+  requestMulticaWorkspaceSync() {
+    return invokeCommand<void>('request_multica_workspace_sync');
   },
-  getRemoteTaskRequirement(taskId: string, workspaceId: string) {
-    return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId });
+  async getRemoteIssueBoard(workspaceId, signal) {
+    if (!signal) return invokeCommand<RemoteIssueBoardVm>('get_remote_issue_board', { workspaceId });
+    signal.throwIfAborted();
+    let resource: Resource | undefined;
+    let settled = false;
+    const close = () => { void resource?.close().catch(() => {}); };
+    const onRead = new Channel<number>(rid => {
+      if (settled) return; // the command already reclaimed its own WebView resource
+      resource = new Resource(rid);
+      if (signal.aborted) close();
+    });
+    signal.addEventListener('abort', close, { once: true });
+    try {
+      return await invokeCommand<RemoteIssueBoardVm>('get_remote_issue_board', { workspaceId, onRead });
+    } finally {
+      settled = true;
+      signal.removeEventListener('abort', close);
+    }
   },
-  startRemoteConversationRun(input, remoteTaskId, workspaceId) {
-    return invokeCommand<ConversationCreateResultVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId });
+  getRemoteExecutionSummary(workspaceId) {
+    return invokeCommand<RemoteExecutionSummaryVm>('get_remote_execution_summary', { workspaceId });
   },
-  cancelRemoteTask(taskId: string) {
-    return invokeCommand<void>('cancel_remote_task', { taskId });
+  getRemoteExecutionHistory(workspaceId) {
+    return invokeCommand<RemoteExecutionSummaryVm>('get_remote_execution_history', { workspaceId });
   },
-  removeRemoteCompletedTask(remoteTaskId: string) {
-    return invokeCommand<void>('remove_remote_completed_task', { remoteTaskId });
+  getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId) {
+    return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId });
   },
-  reconcileRemoteTaskStatuses() {
-    return invokeCommand<number>('reconcile_remote_task_statuses');
+  startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId) {
+    return invokeCommand<RemoteConversationStartVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId });
   },
-  rerunRemoteTask(taskId: string) {
-    return invokeCommand<string>('rerun_remote_task', { taskId });
+  removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin) {
+    return invokeCommand<boolean>('remove_remote_completed_task', { remoteTaskId, workspaceId, bindingGeneration, locator, origin });
   },
-  listServerMulticaWorkspaces() {
-    return invokeCommand<MulticaServerWorkspaceVm[]>('list_server_multica_workspaces');
+  rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId) {
+    return invokeCommand<string>('rerun_remote_issue', { workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId });
   },
   async pickLocalDirectory() {
     const { open } = await import('@tauri-apps/plugin-dialog');
     return open({ directory: true });
-  },
-  addMulticaWorkspace(workspaceId: string, workspaceName: string, provider: string) {
-    return invokeCommand<MulticaSettingsVm>('add_multica_workspace', {
-      workspaceId,
-      workspaceName,
-      provider,
-    });
-  },
-  removeMulticaWorkspace(workspaceId: string) {
-    return invokeCommand<MulticaSettingsVm>('remove_multica_workspace', { workspaceId });
   },
   setActiveMulticaWorkspace(workspaceId: string) {
     return invokeCommand<MulticaSettingsVm>('set_active_multica_workspace', { workspaceId });
@@ -755,8 +844,15 @@ export const desktopApi: RuntimeApi = {
   listRemoteSkills(workspaceId: string) {
     return invokeCommand<RemoteSkillListItemVm[]>('list_remote_skills', { workspaceId });
   },
-  pullRemoteSkills(workspaceId: string, skillIds: string[]) {
-    return invokeCommand<RemoteSkillPullReportVm>('pull_remote_skills', { workspaceId, skillIds });
+  getRemoteSkillDetail(workspaceId: string, skillId: string) {
+    return invokeCommand<RemoteSkillDetailVm>('get_remote_skill_detail', { workspaceId, skillId });
+  },
+  pullRemoteSkills(workspaceId, skillIds, notify) {
+    const events = new Channel<RemoteSkillPullEventVm>(notify);
+    return invokeCommand<RemoteSkillPullReportVm>('pull_remote_skills', { workspaceId, skillIds, events });
+  },
+  cancelRemoteSkillPull(registration) {
+    return invokeCommand<void>('cancel_remote_skill_pull', { registration });
   },
   recordActivity() {
     return invokeCommand('record_activity');
@@ -813,6 +909,11 @@ export const desktopApi: RuntimeApi = {
   acknowledgeConversationTerminalResult(projectId, taskId, eventId) {
     return invokeCommand('acknowledge_conversation_terminal_result', {
       input: { projectId, taskId, eventId },
+    });
+  },
+  markConversationTaskUnread(projectId, taskId, taskUuid) {
+    return invokeCommand<ConversationTerminalResultVm>('mark_conversation_task_unread', {
+      input: { projectId, taskId, taskUuid },
     });
   },
   async subscribeScheduledNotifications(listener) {
@@ -926,6 +1027,14 @@ export const desktopApi: RuntimeApi = {
   },
   getConversationRun(projectId, taskId, runId, selectedSessionKey) {
     return invokeCommand<ConversationRunVm>('get_conversation_run', { projectId, taskId, runId, selectedSessionKey });
+  },
+  /** Binds a connection to the conversation run; resolves with the non-secret spec. */
+  bindConversationConnection(projectId, taskId, runId, connectionId) {
+    return invokeCommand<ConnectionRefVm>('bind_conversation_connection', { projectId, taskId, runId, connectionId });
+  },
+  /** Removes a connection from the conversation run; resolves whether it was bound. */
+  unbindConversationConnection(projectId, taskId, runId, connectionId) {
+    return invokeCommand<boolean>('unbind_conversation_connection', { projectId, taskId, runId, connectionId });
   },
   validateConversationCreate(input) {
     return invokeCommand<ConversationValidationResultVm>('validate_conversation_create', { input });

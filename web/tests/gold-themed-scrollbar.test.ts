@@ -49,7 +49,7 @@ describe('Gold themed scrollbar', () => {
     expect(styles).not.toContain('@supports selector(::-webkit-scrollbar)');
   });
 
-  it('keeps every theme scrollbar neutral and low contrast until hover', () => {
+  it('keeps each theme scrollbar low contrast with neutral or foreground colors', () => {
     for (const theme of builtinThemes) {
       for (const schemeName of ['light', 'dark'] as const) {
         const semantic = theme.schemes[schemeName].semantic;
@@ -57,12 +57,12 @@ describe('Gold themed scrollbar', () => {
         const thumb = parseRgba(semantic.scrollbarThumb);
         const hover = parseRgba(semantic.scrollbarThumbHover);
 
-        for (const [role, { rgb }] of Object.entries({ track, thumb, hover })) {
-          if (new Set(rgb).size === 1) continue;
-          const hex = '#' + rgb.map(channel => channel.toString(16).padStart(2, '0')).join('');
-          expect(hex, `${theme.id}/${schemeName} ${role} should use the text foreground`)
-            .toBe(semantic.foreground.toLowerCase());
+        for (const [name, color] of Object.entries({ track, thumb, hover })) {
+          const hex = `#${color.rgb.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`;
+          const neutral = new Set(color.rgb).size === 1;
+          expect(neutral || hex === semantic.foreground.toLowerCase(), `${theme.id}/${schemeName} ${name} color`).toBe(true);
         }
+        expect(thumb.rgb).toEqual(hover.rgb);
         expect(track.alpha).toBeLessThan(thumb.alpha);
         expect(thumb.alpha).toBeLessThan(hover.alpha);
         expect(hover.alpha).toBeLessThanOrEqual(0.4);

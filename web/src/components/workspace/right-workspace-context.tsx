@@ -216,6 +216,10 @@ export type MermaidDiagramWorkspaceResource = RightWorkspaceResourceBase & {
   source: string;
 };
 
+export type TerminalWorkspaceResource = RightWorkspaceResourceBase & {
+  kind: 'terminal';
+};
+
 export type RightWorkspaceResource =
   | AcpImageWorkspaceResource
   | MermaidDiagramWorkspaceResource
@@ -238,7 +242,8 @@ export type RightWorkspaceResource =
   | RawFramesWorkspaceResource
   | ScheduledTaskConfigWorkspaceResource
   | ForgePreviewWorkspaceResource
-  | BrowserWorkspaceResource;
+  | BrowserWorkspaceResource
+  | TerminalWorkspaceResource;
 
 export interface RightWorkspaceSessionState {
   tabs: RightWorkspaceResource[];

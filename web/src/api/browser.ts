@@ -1,4 +1,4 @@
-import type { AcpRawFramePageVm, AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AgentInsightOperationVm, AgentRegistryVm, AppearancePreference, AppBootstrapVm, AutoTemplate, ContentVm, ConversationAttemptLifecycleVm, ConversationAutoConfigVm, ConversationComposerDraftBoxVm, ConversationQueuedPromptDraftVm, ConversationCreateInput, ConversationRunModeVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarVm, ConversationTaskRowVm, ConversationTurnIndexEntryVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DesktopLanguage, FileRevisionVm, GitStateChangedEventVm, ImChannelKind, ImChannelSnapshotVm, ImNotificationPreferencesVm, ImSettingsVm, LocalClaudeStatusVm, LogPageVm, LogQueryInput, ManagedAgentInput, McpServerVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, PromptQueueSettingsVm, ProfileInput, ProfileVm, RoundDetailVm, RoundSelection, RunDetailVm, RunSummaryVm, RunScheduledTaskResultVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, ScheduledTaskEditVm, ScheduledTaskVm, TaskDetailVm, TaskListVm, UpdateBadgeStateVm, UpdateScheduledTaskInput, UpdateStatusVm, UpdaterSettingsVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplateStore, WorkflowVm, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpRawFramePageVm, AcpRawFrameQueryInput, AcpSessionQueryInput, AcpSessionVm, AgentInsightOperationVm, AgentRegistryVm, AppBootstrapVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ContentVm, ConversationAttemptLifecycleVm, ConversationAutoConfigVm, ConversationComposerDraftBoxVm, ConversationCreateInput, ConversationQueuedPromptDraftVm, ConversationRunModeVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationTurnIndexEntryVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DesktopLanguage, FileRevisionVm, GitStateChangedEventVm, ImChannelKind, ImChannelSnapshotVm, ImNotificationPreferencesVm, ImSettingsVm, LocalClaudeStatusVm, LogPageVm, LogQueryInput, ManagedAgentInput, McpServerVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, ProfileVm, PromptQueueSettingsVm, RecentConnectionVm, RoundDetailVm, RoundSelection, RunDetailVm, RunScheduledTaskResultVm, RunSummaryVm, ScheduledOccurrenceVm, ScheduledTaskDiagnosticsVm, ScheduledTaskEditVm, ScheduledTaskVm, ServerConnectionInput, ServerConnectionVm, TaskDetailVm, TaskListVm, TerminalEventVm, TerminalSessionVm, UpdateBadgeStateVm, UpdateScheduledTaskInput, UpdateStatusVm, UpdaterSettingsVm, WorkflowDsl, WorkflowModelBindings, WorkflowTemplateStore, WorkflowVm, WorkspaceFileChangedEventVm } from '../types';
 import { mockAgentRegistry, mockBootstrap, mockContent, mockErrorBlockedConversationRun, mockErrorBlockedConversationSession, mockLogPage, mockRoundDetail, mockRunDetail, mockTaskDetail, mockTaskList, mockWorkflow, mockWorkflowTemplates } from '../mockData';
 import type { AcpSessionUpdatedEventVm, ImageActionInput, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { GitCommitVm, GitHubOperationVm, GitOperationVm, ImChannelCapabilitiesVm } from '../types';
@@ -30,7 +30,49 @@ function imageActionBlob(input: ImageActionInput): Blob {
 
 const previewConversationKey = (projectId: string | null | undefined, taskId: string, runId?: string) => JSON.stringify([projectId, taskId, runId]);
 const browserConversationRuns = new Map<string, ConversationRunVm>();
+/** In-memory connection bindings per run for the browser preview. */
+const browserRunConnections = new Map<string, ConnectionRefVm[]>();
 const browserConversationTasks = new Map<string, ConversationTaskRowVm>();
+/// Latest terminal result per task; kept after acknowledgement so the preview
+/// can exercise the explicit "mark unread" path.
+const browserConversationTerminalResults = new Map<string, { taskUuid: string; result: ConversationTerminalResultVm }>();
+const browserMockDirectTaskId = 'mock-direct-mark-unread';
+const browserMockDirectTaskUuid = '227d41e5-681b-4cb9-8ef8-182652bf73e2';
+const browserMockDirectTaskKey = previewConversationKey('default', browserMockDirectTaskId);
+browserConversationTasks.set(browserMockDirectTaskKey, {
+  projectId: 'default',
+  taskId: browserMockDirectTaskId,
+  taskUuid: browserMockDirectTaskUuid,
+  title: '未读标记预览',
+  autoTitle: true,
+  runMode: 'direct',
+  agentIdentity: browserAgentIdentity('claude-acp'),
+  lastActivityAt: '2026-05-02T16:09:00Z',
+  latestRun: {
+    runId: 'mock-direct-run',
+    status: 'completed',
+    outcome: 'success',
+    startedAt: '2026-05-02T16:08:00Z',
+    updatedAt: '2026-05-02T16:09:00Z',
+    resumable: false,
+  },
+  runs: [],
+  runHistoryStatus: 'ready',
+  runsNextCursor: null,
+  unreadTerminalResult: null,
+  canMarkUnread: true,
+  pinned: false,
+  pinnedOrder: null,
+});
+browserConversationTerminalResults.set(browserMockDirectTaskKey, {
+  taskUuid: browserMockDirectTaskUuid,
+  result: {
+    eventId: 'mock-direct-turn-finished',
+    runId: 'mock-direct-run',
+    kind: 'completed',
+    occurredAt: '2026-05-02T16:09:00Z',
+  },
+});
 const browserConversationRunModes = new Map<string, ConversationRunModeVm>();
 const browserScheduledTasks: ScheduledTaskVm[] = [];
 const browserScheduledTaskDefinitions = new Map<string, ScheduledTaskEditVm>();
@@ -1382,6 +1424,21 @@ function browserExecutionPlan(projectId: string, taskId: string, taskUuid: strin
   };
 }
 
+let browserServerConnections: ServerConnectionVm[] = [];
+function getBrowserConnections() {
+  return browserServerConnections;
+}
+function setBrowserConnections(next: ServerConnectionVm[]) {
+  browserServerConnections = next;
+}
+let browserRecentConnections: RecentConnectionVm[] = [];
+let browserTerminalSessions: TerminalSessionVm[] = [];
+const browserTerminalSessionMap = new Map<string, TerminalSessionVm>();
+const browserTerminalEventListeners = new Set<(event: TerminalEventVm) => void>();
+function emitBrowserTerminalEvent(event: TerminalEventVm) {
+  browserTerminalEventListeners.forEach((listener) => listener(event));
+}
+
 export const browserApi: RuntimeApi = {
   resolveRightWorkspaceFileTarget: async () => { throw { code: 'conversation.workspace-file-project-unavailable', params: {} }; },
   revealRightWorkspaceFile: async () => { throw { code: 'conversation.workspace-file-project-unavailable', params: {} }; },
@@ -2316,6 +2373,158 @@ export const browserApi: RuntimeApi = {
   replaceAutoTemplates(templates: AutoTemplate[]) {
     return Promise.resolve(browserPreviewState.setAutoTemplates({ version: '0.1', templates }));
   },
+  listServerConnections() {
+    return Promise.resolve(getBrowserConnections());
+  },
+  getServerConnection(id: string) {
+    const found = getBrowserConnections().find((connection) => connection.id === id);
+    return found
+      ? Promise.resolve(found)
+      : Promise.reject(new Error(`connection.not-found: ${id}`));
+  },
+  createServerConnection(input: ServerConnectionInput) {
+    const id = `conn-${crypto.randomUUID().replaceAll('-', '')}`;
+    const now = new Date().toISOString();
+    const connection: ServerConnectionVm = {
+      id,
+      name: input.name,
+      host: input.host,
+      port: input.port,
+      username: input.username,
+      authMethod: input.authMethod,
+      keyPath: input.keyPath ?? null,
+      jumpRef: input.jumpRef ?? null,
+      env: input.env,
+      createdAt: now,
+      updatedAt: now,
+      credentialRef: Boolean(input.secret),
+      jumpLabel: null,
+      jumpMissing: false,
+    };
+    setBrowserConnections([...getBrowserConnections(), connection]);
+    return Promise.resolve(connection);
+  },
+  updateServerConnection(id: string, input: ServerConnectionInput) {
+    const list = getBrowserConnections();
+    const index = list.findIndex((connection) => connection.id === id);
+    if (index < 0) {
+      return Promise.reject(new Error(`connection.not-found: ${id}`));
+    }
+    const updated: ServerConnectionVm = {
+      ...list[index],
+      name: input.name,
+      host: input.host,
+      port: input.port,
+      username: input.username,
+      authMethod: input.authMethod,
+      keyPath: input.keyPath ?? null,
+      jumpRef: input.jumpRef ?? null,
+      env: input.env,
+      updatedAt: new Date().toISOString(),
+      credentialRef: input.clearSecret ? false : input.secret ? true : list[index].credentialRef,
+    };
+    const next = [...list];
+    next[index] = updated;
+    setBrowserConnections(next);
+    return Promise.resolve(updated);
+  },
+  deleteServerConnection(id: string) {
+    setBrowserConnections(getBrowserConnections().filter((connection) => connection.id !== id));
+    return Promise.resolve(getBrowserConnections());
+  },
+  listRecentConnections() {
+    return Promise.resolve(browserRecentConnections);
+  },
+  listTerminalSessions() {
+    return Promise.resolve(browserTerminalSessions);
+  },
+  pickDirectory() {
+    // Browser preview has no OS directory picker; the page falls back to home.
+    return Promise.resolve(null);
+  },
+  openLocalTerminal(cwd?: string | null) {
+    const sessionId = `sess-${crypto.randomUUID().replaceAll('-', '')}`;
+    const session: TerminalSessionVm = { sessionId, kind: 'local', cwd: cwd ?? null, status: 'Connected' };
+    browserTerminalSessions.push(session);
+    browserTerminalSessionMap.set(sessionId, session);
+    if (cwd) {
+      const now = new Date().toISOString();
+      browserRecentConnections.unshift({
+        host: 'localhost',
+        username: 'local',
+        env: 'test',
+        lastConnectedAt: now,
+        reconnectable: true,
+      });
+    }
+    const banner = `Gold Band browser preview shell\r\n$ `;
+    emitBrowserTerminalEvent({
+      event: 'output',
+      sessionId,
+      base64: btoa(banner),
+      endOffset: banner.length,
+    });
+    return Promise.resolve(session);
+  },
+  openRemoteTerminal(connectionId: string) {
+    const sessionId = `sess-${crypto.randomUUID().replaceAll('-', '')}`;
+    const connection = browserServerConnections.find((entry) => entry.id === connectionId);
+    const label = connection
+      ? `${connection.name} (${connection.host}:${connection.port})`
+      : `connection ${connectionId}`;
+    const session: TerminalSessionVm = { sessionId, kind: 'remote', label, status: 'Connected' };
+    browserTerminalSessions.push(session);
+    browserTerminalSessionMap.set(sessionId, session);
+    const banner = `${label}\r\nConnected (browser preview)\r\n$ `;
+    emitBrowserTerminalEvent({
+      event: 'output',
+      sessionId,
+      base64: btoa(banner),
+      endOffset: banner.length,
+    });
+    return Promise.resolve(session);
+  },
+  provideTerminalAuth(_sessionId: string, _answers: string[]) {
+    // Browser preview never raises an auth prompt.
+    return Promise.resolve();
+  },
+  openDetachedWindow(_kind: import('../types').DetachedWindowKind, _sessionId?: string | null) {
+    // Browser preview cannot create a separate OS window.
+    return Promise.resolve({ label: 'detached-preview' });
+  },
+  closeDetachedWindow(_label: string) {
+    return Promise.resolve();
+  },
+  listDetachedWindows() {
+    return Promise.resolve([]);
+  },
+  getTerminalHistory(_sessionId: string, _from?: number | null) {
+    return Promise.resolve({ base64: '', base: 0, end: 0, trimmed: false });
+  },
+  subscribeDetachedWindowClosed() {
+    return Promise.resolve(() => {});
+  },
+  writeTerminalInput(_sessionId: string, _base64: string) {
+    return Promise.resolve();
+  },
+  resizeTerminal(_sessionId: string, _rows: number, _cols: number) {
+    return Promise.resolve();
+  },
+  closeTerminalSession(sessionId: string) {
+    const index = browserTerminalSessions.findIndex((session) => session.sessionId === sessionId);
+    if (index >= 0) {
+      browserTerminalSessions.splice(index, 1);
+      emitBrowserTerminalEvent({ event: 'exited', sessionId, exitCode: 0, status: 'Closed' });
+    }
+    browserTerminalSessionMap.delete(sessionId);
+    return Promise.resolve();
+  },
+  async subscribeTerminalEvents(listener) {
+    browserTerminalEventListeners.add(listener);
+    return () => {
+      browserTerminalEventListeners.delete(listener);
+    };
+  },
   getRunDetail(taskId: string, runId: string) {
     return Promise.resolve({ ...mockRunDetail, run: { ...mockRunDetail.run, id: runId, taskId } });
   },
@@ -3207,6 +3416,7 @@ export const browserApi: RuntimeApi = {
   },
   getMulticaSettings() {
     return Promise.resolve({
+      bindingGeneration: 0,
       enabled: false,
       toggleLocked: false,
       multicaBaseUrl: browserMulticaAddressOverride?.baseUrl ?? null,
@@ -3215,7 +3425,6 @@ export const browserApi: RuntimeApi = {
       daemonIdSet: false,
       workspaces: [],
       activeWorkspaceId: null,
-      defaultProvider: 'claude-acp',
       connected: false,
       connectedAccount: null,
       addressOverrideSet: browserMulticaAddressOverride !== null,
@@ -3250,21 +3459,32 @@ export const browserApi: RuntimeApi = {
     // 浏览器态无连接流程，取消为幂等 no-op（与 desktop cancel_multica_connect 语义对齐）。
     return Promise.resolve();
   },
-  getRemoteTasks() {
+  requestMulticaWorkspaceSync() {
+    return Promise.resolve();
+  },
+  getRemoteIssueBoard(_workspaceId) {
     return Promise.resolve({
+      bindingGeneration: 0,
       source: 'multica',
       workspaces: [],
-      tasksByWorkspace: {},
+      boardsByWorkspace: {},
       lastActiveWorkspaceId: null,
       connected: false,
+      authInvalidated: false,
     });
   },
-  getRemoteTaskRequirement(_taskId: string, _workspaceId: string) {
+  getRemoteExecutionSummary(workspaceId) {
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, runtimeId: null, tasks: [], syncComplete: false });
+  },
+  getRemoteExecutionHistory(workspaceId) {
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, runtimeId: null, tasks: [], syncComplete: false });
+  },
+  getRemoteTaskRequirement(taskId, workspaceId, _bindingGeneration, expectedIssueId) {
     return Promise.resolve({
-      id: 'mock-remote-task',
-      issueRef: null,
+      id: taskId,
+      issueRef: expectedIssueId,
       status: 'queued',
-      workspaceId: 'mock-workspace',
+      workspaceId,
       title: 'Mock remote task',
       requirement: null,
       lastActivityAt: null,
@@ -3274,41 +3494,22 @@ export const browserApi: RuntimeApi = {
       kind: null,
       readiness: null,
       attachments: [],
-      issueStatusCategory: null,
-      issueStatusName: null,
-      rerunOfTaskId: null,
       dpmsLinkPending: false,
     });
   },
-  startRemoteConversationRun(input, _remoteTaskId, _workspaceId) {
-    // 浏览器桩：复用本地 createConversationRun 桩返回同样的会话 VM（多机端仅桌面端真实执行）。
-    return this.createConversationRun(input);
+  async startRemoteConversationRun(input, _remoteTaskId, _workspaceId, _excludedAttachmentIds, _bindingGeneration, _expectedIssueId) {
+    const { run: { projectId, taskId, taskUuid, runId } } = await this.createConversationRun(input);
+    return { status: 'confirmed', locator: { projectId, taskId, taskUuid, runId } };
   },
-  cancelRemoteTask(_taskId: string) {
-    return Promise.resolve();
+  removeRemoteCompletedTask() {
+    return Promise.resolve(false);
   },
-  removeRemoteCompletedTask(_remoteTaskId: string) {
-    return Promise.resolve();
-  },
-  reconcileRemoteTaskStatuses() {
-    // 浏览器桩：无对账数据源，静默 0（与后端「无终态历史/失败降级」同返回形态）。
-    return Promise.resolve(0);
-  },
-  rerunRemoteTask(_taskId: string) {
+  rerunRemoteIssue(_workspaceId, _issueId, _bindingGeneration): Promise<string> {
     // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。
     return Promise.reject({ code: 'remote.source-not-configured', params: {} });
   },
-  listServerMulticaWorkspaces() {
-    return Promise.resolve([]);
-  },
   pickLocalDirectory() {
     return Promise.resolve(null);
-  },
-  addMulticaWorkspace(_workspaceId: string, _workspaceName: string, _provider: string) {
-    return this.getMulticaSettings();
-  },
-  removeMulticaWorkspace(_workspaceId: string) {
-    return this.getMulticaSettings();
   },
   setActiveMulticaWorkspace(_workspaceId: string) {
     return this.getMulticaSettings();
@@ -3316,8 +3517,14 @@ export const browserApi: RuntimeApi = {
   listRemoteSkills(_workspaceId: string) {
     return Promise.resolve([]);
   },
+  getRemoteSkillDetail(_workspaceId: string, _skillId: string) {
+    return Promise.resolve({ id: '', name: '', description: '', content: '' });
+  },
   pullRemoteSkills(_workspaceId: string, _skillIds: string[]) {
     return Promise.resolve({ results: [] });
+  },
+  cancelRemoteSkillPull() {
+    return Promise.resolve();
   },
   getUpdateStatus() {
     return Promise.resolve(browserPreviewState.getUpdateStatus());
@@ -3466,6 +3673,19 @@ export const browserApi: RuntimeApi = {
       return Promise.resolve({ acknowledged: true, unreadTerminalResult: null });
     }
     return Promise.resolve({ acknowledged: false, unreadTerminalResult: current });
+  },
+  markConversationTaskUnread(projectId, taskId, taskUuid) {
+    const key = previewConversationKey(projectId, taskId);
+    const task = browserConversationTasks.get(key);
+    if (!taskUuid || !task || task.taskUuid !== taskUuid) {
+      return Promise.reject({ code: 'task.not-found', params: { projectId, taskId } });
+    }
+    const latest = browserConversationTerminalResults.get(key);
+    if (!latest || latest.taskUuid !== taskUuid) {
+      return Promise.reject({ code: 'conversation.unread-unavailable', params: { projectId, taskId } });
+    }
+    browserConversationTasks.set(key, { ...task, unreadTerminalResult: { ...latest.result } });
+    return Promise.resolve({ ...latest.result });
   },
   listScheduledTasks(projectId) {
     return Promise.resolve(browserScheduledTasks
@@ -3721,6 +3941,7 @@ export const browserApi: RuntimeApi = {
       resumable: false,
       runtimeErrorMessage: null,
       worktree: null,
+      connections: [],
     });
     emitBrowserScheduledOccurrenceUpdated(finished, task.projectId);
     emitBrowserScheduledTaskUpdated(task);
@@ -3758,11 +3979,33 @@ export const browserApi: RuntimeApi = {
       resumable: false,
       runtimeErrorMessage: null,
       worktree: null,
+      connections: browserRunConnections.get(runId) ?? [],
     };
     return Promise.resolve(run);
   },
   validateConversationCreate(_input) {
     return Promise.resolve({ valid: true, missingItems: [] });
+  },
+  bindConversationConnection(_projectId, _taskId, runId, connectionId) {
+    const spec: ConnectionRefVm = {
+      id: connectionId,
+      name: connectionId,
+      host: '127.0.0.1',
+      port: 22,
+      username: 'mock',
+      authMethod: 'password',
+      env: 'test',
+      jumpRef: null,
+    };
+    const bound = browserRunConnections.get(runId) ?? [];
+    browserRunConnections.set(runId, [...bound.filter((c) => c.id !== connectionId), spec]);
+    return Promise.resolve(spec);
+  },
+  unbindConversationConnection(_projectId, _taskId, runId, connectionId) {
+    const bound = browserRunConnections.get(runId) ?? [];
+    const next = bound.filter((c) => c.id !== connectionId);
+    browserRunConnections.set(runId, next);
+    return Promise.resolve(next.length !== bound.length);
   },
   forgeSourceDigest(_projectId, _taskId, _session) {
     // 浏览器桩:无桌面文件系统,返回空摘要。
@@ -3825,6 +4068,7 @@ export const browserApi: RuntimeApi = {
           forkCommit: 'preview-head',
         }
         : null,
+      connections: [],
     };
     const task: ConversationTaskRowVm = {
       projectId: run.projectId,

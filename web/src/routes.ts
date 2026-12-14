@@ -32,6 +32,7 @@ export function routeFromPath(pathname: string): AppRoute {
       return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage };
     }
     if (segments[1] === 'remote-tasks') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'remote-tasks' } };
+    if (segments[1] === 'connections') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'connections-terminal' } };
     if (segments[1] === 'scheduled-tasks') {
       if (segments[2] === 'new') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'scheduled-task-create' } };
       return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'scheduled-tasks' } };
@@ -113,6 +114,7 @@ export function pathFromRoute(module: PrimaryModule, taskPage: TaskPage, convers
       return conversationPage.initialTab ? `/chat/run-modes/${conversationPage.initialTab}` : '/chat/run-modes';
     }
     if (conversationPage.kind === 'remote-tasks') return '/chat/remote-tasks';
+    if (conversationPage.kind === 'connections-terminal') return '/chat/connections';
     if (conversationPage.kind === 'scheduled-tasks') return '/chat/scheduled-tasks';
     if (conversationPage.kind === 'scheduled-task-create') return '/chat/scheduled-tasks/new';
     if (conversationPage.kind === 'scheduled-task-detail') {

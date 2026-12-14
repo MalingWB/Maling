@@ -23,16 +23,21 @@ import type { ComposerQuote, ComposerWorkspaceFileRef } from './composer-context
 export interface ConversationComposerRemoteBinding {
   /// 来源标识（`desktop_remote_task_source` 指针取值，如 "multica"）——通用层路由键。
   source: string;
+  /// 预填时的远端连接代次；发送不能以当时的活动连接覆盖它。
+  bindingGeneration: number;
   /// 远程任务 id（start_remote_conversation_run 寻址）。
   remoteTaskId: string;
+  /// 用户选卡时的 issue 身份；直接任务显式为 null，发送时不可从最新 pending 反推。
+  expectedIssueId: string | null;
+  /// Original live summary scope captured by the board click (not a later settings read).
+  expectedRuntimeId?: string;
   /// 远程工作空间 id（start_remote_conversation_run 寻址）。
   workspaceId: string;
   /// 任务标题，仅用于 composer 绑定 chip 的展示（不参与发送寻址）。
   title: string;
-  /// issue 需求附件元数据（仅展示）：进入输入框时的附件可见性——文件本体在发送时由后端
-  /// 用 claim 令牌下载并入任务输入，前端不持有文件、不参与发送寻址。随绑定同生命周期
-  /// （删绑定 chip / 进排程即一并消失）。空数组 = 无附件（不渲染）。
+  /// 原始附件元数据不随排除而删除，文件由后端在发送时按 ID 筛选后下载。
   attachments: readonly RemoteTaskAttachmentVm[];
+  excludedAttachmentIds: string[];
 }
 
 /**
@@ -90,7 +95,8 @@ export type ConversationComposerDraftAction =
   | { type: 'setQuotes'; quotes: ComposerQuote[] }
   | { type: 'selectDirect'; projectId: string; config: ConversationDirectConfigVm }
   | { type: 'changeWorkspace'; projectId: string | null }
-  | { type: 'prefill'; content: string; remote: ConversationComposerRemoteBinding }
+  | { type: 'prefill'; content: string; remote: Omit<ConversationComposerRemoteBinding, 'excludedAttachmentIds'> }
+  | { type: 'setRemoteAttachmentExcluded'; binding: ConversationComposerRemoteBinding; id: string; excluded: boolean }
   | { type: 'clearRemote' }
   | { type: 'prefillForge'; content: string; forge: ConversationComposerForgeBinding }
   | { type: 'clearForge' }
@@ -127,7 +133,17 @@ export function conversationComposerDraftReducer(
       // 远程任务 prepare：覆盖式新草稿——正文预填 + 绑定 remote + 清空附件、工作区文件引用与引用片段，
       // 并回到 send 提交意图（scheduled-task 与远程绑定是互斥的提交意图，prefill 即声明本草稿为远程执行草稿；
       // 远程任务在远程工作空间执行，本地工作区文件引用与引用片段不适用）。远程与铸造绑定互斥，一并清除。
-      return { content: action.content, attachments: [], workspaceFiles: [], quotes: [], remote: action.remote, forge: null, submission: { kind: 'send' } };
+      return { content: action.content, attachments: [], workspaceFiles: [], quotes: [], remote: { ...action.remote, excludedAttachmentIds: [] }, forge: null, submission: { kind: 'send' } };
+    case 'setRemoteAttachmentExcluded': {
+      const remote = state.remote;
+      // A new prefill of the same task can contain the same IDs. An old undo belongs
+      // only to the binding snapshot from which its button was rendered.
+      if (remote !== action.binding || !remote.attachments.some(({ id }) => id === action.id)) return state;
+      const ids = remote.excludedAttachmentIds;
+      if (ids.includes(action.id) === action.excluded) return state;
+      const excludedAttachmentIds = action.excluded ? [...ids, action.id] : ids.filter((id) => id !== action.id);
+      return { ...state, remote: { ...remote, excludedAttachmentIds } };
+    }
     case 'clearRemote':
       // 解除远程绑定但保留正文与附件：用户删掉绑定 chip 后，草稿降级为普通本地会话（发送走 create_conversation_run）。
       return state.remote === null ? state : { ...state, remote: null };
@@ -158,6 +174,10 @@ export function conversationComposerDraftReducer(
 
 export interface ConversationComposerDraftContextValue {
   draft: ConversationComposerDraftState;
+  sendingRemote: ConversationComposerRemoteBinding | null;
+  beginRemoteSend: (binding: ConversationComposerRemoteBinding) => boolean;
+  finishRemoteSend: (binding: ConversationComposerRemoteBinding) => void;
+  detachSendingRemote: () => void;
   setContent: (content: string) => void;
   setAttachments: (
     next: AttachmentItem[] | ((prev: AttachmentItem[]) => AttachmentItem[]),
@@ -167,7 +187,8 @@ export interface ConversationComposerDraftContextValue {
   selectDirect: (projectId: string, config: ConversationDirectConfigVm) => void;
   changeWorkspace: (projectId: string | null) => void;
   /// 远程任务点击执行后预填：写正文 + 绑定 remote，清空既有附件与工作区文件引用。仅在 draft boundary 内可用。
-  prefill: (content: string, remote: ConversationComposerRemoteBinding) => void;
+  prefill: (content: string, remote: Omit<ConversationComposerRemoteBinding, 'excludedAttachmentIds'>) => void;
+  setRemoteAttachmentExcluded: (binding: ConversationComposerRemoteBinding, id: string, excluded: boolean) => void;
   /// 解除远程绑定（保留正文与附件）。claim-at-send 下删 chip 纯属本地解绑——任务未被领取（仍 queued），无需通知服务端。
   clearRemote: () => void;
   /// 会话「铸造为工作流」预填：写正文（源会话摘要）+ 绑定 forge，清空既有附件与引用。
@@ -177,12 +198,15 @@ export interface ConversationComposerDraftContextValue {
   enterScheduledTask: () => void;
   setScheduledTaskConfig: (config: ScheduledTaskConfig) => void;
   exitScheduledTask: () => void;
-  reset: () => void;
+  reset: (expectedRemote?: ConversationComposerRemoteBinding) => void;
 }
 
 export interface ConversationComposerDraftBoundaryHandle {
   occupied: boolean;
-  reset: () => void;
+  detachSendingRemote: () => void;
+  remote: ConversationComposerRemoteBinding | null;
+  prefill: ConversationComposerDraftContextValue['prefill'];
+  reset: (expectedRemote?: ConversationComposerRemoteBinding) => void;
   changeWorkspace: (projectId: string | null) => void;
   /// 会话页「铸造为工作流」入口在 boundary 外触发预填（入口在 run header，composer 在 home）。
   prefillForge: (content: string, forge: ConversationComposerForgeBinding) => void;
@@ -210,6 +234,9 @@ export function createConversationComposerDraftBoundaryHandle(
 ): ConversationComposerDraftBoundaryHandle {
   return {
     occupied: conversationComposerDraftOccupied(owner.draft),
+    detachSendingRemote: owner.detachSendingRemote,
+    remote: owner.draft.remote,
+    prefill: owner.prefill,
     reset: owner.reset,
     changeWorkspace: owner.changeWorkspace,
     prefillForge: owner.prefillForge,
@@ -231,6 +258,21 @@ export function resetConversationComposerDraft(
 export function useConversationComposerDraftOwner(): ConversationComposerDraftContextValue {
   const [draft, setDraft] = useState<ConversationComposerDraftState>(() => createInitialConversationComposerDraft());
   const latestAttachmentsRef = useRef<AttachmentItem[]>(draft.attachments);
+  // This slot belongs to the boundary, not the mounted textarea. Claim synchronously before preflight;
+  // the state projection disables controls and the identity check keeps a late T1 from unlocking T2.
+  const sendingRemoteRef = useRef<ConversationComposerRemoteBinding | null>(null);
+  const [sendingRemote, setSendingRemote] = useState<ConversationComposerRemoteBinding | null>(null);
+  const beginRemoteSend = useCallback((binding: ConversationComposerRemoteBinding) => {
+    if (sendingRemoteRef.current === binding) return false;
+    sendingRemoteRef.current = binding;
+    setSendingRemote(binding);
+    return true;
+  }, []);
+  const finishRemoteSend = useCallback((binding: ConversationComposerRemoteBinding) => {
+    if (sendingRemoteRef.current !== binding) return;
+    sendingRemoteRef.current = null;
+    setSendingRemote(null);
+  }, []);
 
   useEffect(() => {
     latestAttachmentsRef.current = draft.attachments;
@@ -295,7 +337,7 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
   }, []);
 
   const prefill = useCallback(
-    (content: string, remote: ConversationComposerRemoteBinding) => {
+    (content: string, remote: Omit<ConversationComposerRemoteBinding, 'excludedAttachmentIds'>) => {
       setDraft((prev) => {
         // 覆盖式预填：释放上一份附件的预览 URL（与 reset 一致），再写入新草稿 + remote 绑定。
         revokeAttachmentPreviewUrls(prev.attachments);
@@ -321,7 +363,8 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
   }, []);
 
   const enterScheduledTask = useCallback(() => {
-    setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'enterScheduledTask' }));
+    const pending = sendingRemoteRef.current;
+    setDraft(prev => pending && prev.remote === pending ? prev : conversationComposerDraftReducer(prev, { type: 'enterScheduledTask' }));
   }, []);
 
   const setScheduledTaskConfig = useCallback((config: ScheduledTaskConfig) => {
@@ -332,20 +375,32 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
     setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'exitScheduledTask' }));
   }, []);
 
-  const reset = useCallback(() => {
+  const reset = useCallback((expectedRemote?: ConversationComposerRemoteBinding) => {
     setDraft((prev) => {
+      if (expectedRemote && prev.remote !== expectedRemote) return prev;
       revokeAttachmentPreviewUrls(prev.attachments);
       return conversationComposerDraftReducer(prev, { type: 'reset' });
     });
   }, []);
 
+  const detachSendingRemote = useCallback(() => {
+    if (sendingRemoteRef.current) reset(sendingRemoteRef.current);
+  }, [reset]);
+
+  const setRemoteAttachmentExcluded = useCallback((binding: ConversationComposerRemoteBinding, id: string, excluded: boolean) => {
+    if (sendingRemoteRef.current === binding) return;
+    setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'setRemoteAttachmentExcluded', binding, id, excluded }));
+  }, []);
+
   const clearRemote = useCallback(() => {
-    setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'clearRemote' }));
+    const pending = sendingRemoteRef.current;
+    setDraft(prev => pending && prev.remote === pending ? prev : conversationComposerDraftReducer(prev, { type: 'clearRemote' }));
   }, []);
 
   return useMemo(
     () => ({
       draft,
+      sendingRemote, beginRemoteSend, finishRemoteSend, detachSendingRemote,
       setContent,
       setAttachments,
       setWorkspaceFiles,
@@ -353,6 +408,7 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       selectDirect,
       changeWorkspace,
       prefill,
+      setRemoteAttachmentExcluded,
       clearRemote,
       prefillForge,
       clearForge,
@@ -361,6 +417,6 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       exitScheduledTask,
       reset,
     }),
-    [draft, setContent, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefill, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
+    [draft, sendingRemote, beginRemoteSend, finishRemoteSend, detachSendingRemote, setContent, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefill, setRemoteAttachmentExcluded, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
   );
 }

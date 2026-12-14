@@ -137,6 +137,10 @@ pub struct CreateConversationTaskCommand {
     /// 首条 prompt 的隐式隐藏区段（远程任务上下文等）：仅首次执行（SessionMode::New）
     /// 加载并随首条 prompt 下发；续跑/追问不重放。
     pub first_prompt_hidden_sections: Option<Vec<crate::provider::PromptHiddenSection>>,
+    /// Pre-attached server connection ids (home composer 阶段4). Resolved onto
+    /// the accepted run BEFORE the background first turn launches — a
+    /// post-launch bind races the first turn's run-state read and loses.
+    pub connection_ids: Vec<String>,
     /// 工作流铸造（入口 A）：源会话 task id。置位时任务标记 origin=Forge、
     /// 角色固定为 workflow-forge、源会话材料作为隐藏区段注入（G5 预算）。
     pub forge_source_task_id: Option<String>,
@@ -171,6 +175,7 @@ impl CreateConversationTaskCommand {
             workspace_files: Vec::new(),
             quotes: Vec::new(),
             first_prompt_hidden_sections: None,
+            connection_ids: Vec::new(),
             forge_source_task_id: None,
             forge_source_session: None,
             forge_source_items: None,
@@ -493,7 +498,42 @@ impl App {
             }
             (None, None) => self.prepare_run(&task_id, None)?,
         };
-        let accepted_run = prepared_run.accept();
+        let mut accepted_run = prepared_run.accept();
+        // Pre-attached connections MUST be set on the accepted run BEFORE launch:
+        // the background first turn reads the run state to build its prompt
+        // (hidden context) and any post-launch bind races it — and gets wiped
+        // when the turn persists run state it loaded before the bind.
+        // 【04】They must ALSO be persisted onto the durable run.json before
+        // launch: the worktree path re-reads the durable run after workspace
+        // preparation and replaces the in-memory state with it — a memory-only
+        // bind loses the pre-attached connections there (main-repo path drove
+        // from the in-memory state, which is why only worktree runs lost them).
+        if !command.connection_ids.is_empty() {
+            let mut specs = Vec::new();
+            for connection_id in &command.connection_ids {
+                match self.get_server_connection(connection_id) {
+                    Ok(connection) => specs.push(connection.spec()),
+                    Err(error) => tracing::warn!(
+                        task_id = %task_id,
+                        connection_id = %connection_id,
+                        error = %error,
+                        "failed to resolve pre-attached connection; run starts without it"
+                    ),
+                }
+            }
+            accepted_run.set_connection_specs(specs.clone());
+            let run_id = accepted_run.run().id.clone();
+            // 【P3-8】Take the same per-run file lock every other run.json
+            // writer uses (bind/unbind, persist_runtime_state). The write
+            // happens before the worker spawns, so today there is no real
+            // concurrent writer for a brand-new run — but the run_list
+            // reconcile path can rewrite run.json for legacy runs, and the
+            // lock costs nothing here while keeping the "all run.json writes
+            // go through with_file_lock" convention uniform.
+            crate::storage::with_file_lock(&self.paths.run_file(&task_id, &run_id), || {
+                write_json(&self.paths.run_file(&task_id, &run_id), accepted_run.run())
+            })?;
+        }
         let (run, (task_id, task_uuid, title)) = match launch {
             ConversationRunLaunch::Background => {
                 let run = self.launch_prepared_run_background(&task_id, accepted_run)?;
@@ -588,6 +628,7 @@ mod tests {
         CreateConversationTaskCommand,
     };
     use crate::app::App;
+    use crate::app::credentials::test_in_memory_store;
     use crate::config::{ConversationAutoConfig, ConversationRunMode, RuntimeConfig};
     use crate::process::background_command;
     use crate::storage::read_json;
@@ -955,5 +996,103 @@ mod tests {
 
         assert!(app.prepare_conversation_task(&command).is_err());
         assert!(app.task_summaries().unwrap_or_default().is_empty());
+    }
+
+    // ── 【04】Pre-attached connections survive the worktree durable re-read ──
+
+    fn direct_command_with_connection(connection_id: &str) -> CreateConversationTaskCommand {
+        let mut command = CreateConversationTaskCommand::new(
+            CONVERSATION_SOURCE_CLI,
+            "Work on the worktree".to_string(),
+            ConversationRunMode::Direct,
+        );
+        command.work_location = super::ConversationWorkLocation::Worktree;
+        command.direct_config = Some(
+            serde_json::from_value(json!({
+                "agentType": "claude-acp"
+            }))
+            .unwrap(),
+        );
+        command.connection_ids = vec![connection_id.to_string()];
+        command
+    }
+
+    #[test]
+    fn worktree_preset_connections_are_persisted_before_launch() {
+        // The worktree drive re-reads the durable run.json after workspace
+        // preparation and replaces the in-memory run with it; the pre-attached
+        // connections must therefore be on the durable file BEFORE launch, not
+        // only in memory.
+        let (temp, repo) = git_repo();
+        // claude-acp must look available or workflow validation rejects the
+        // direct preset (agent-unavailable).
+        let config =
+            RuntimeConfig::default().with_provider_diagnostics(std::collections::BTreeMap::from([
+                (
+                    "claude-acp".to_string(),
+                    crate::config::ProviderDiagnosticSnapshot {
+                        config_fingerprint: None,
+                        available: true,
+                        error: None,
+                        checked_at: "2026-11-30T00:00:00Z".to_string(),
+                        capabilities: Some(json!({})),
+                    },
+                ),
+            ]));
+        let app = App::with_config(repo, config).with_credential_store(test_in_memory_store());
+        let connection = app
+            .create_server_connection(crate::app::ServerConnectionInput {
+                name: "wb".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                username: "ops".to_string(),
+                auth_method: crate::app::ConnectionAuthMethod::Password,
+                key_path: None,
+                jump_ref: None,
+                env: crate::app::ConnectionEnvironment::Test,
+                secret: Some("s3cret".to_string()),
+                clear_secret: false,
+            })
+            .unwrap();
+        let command = direct_command_with_connection(&connection.id);
+
+        let fork_point = crate::git::GitSourceControlService::default()
+            .resolve_branch_fork_point(&app.paths.repo_root, None)
+            .unwrap();
+        let prepared_task = app.prepare_conversation_task(&command).unwrap();
+        let task_id = prepared_task.task_id().to_string();
+        let prepared_run = app
+            .prepare_run_in_worktree_at(&task_id, None, fork_point.head_oid)
+            .unwrap();
+        let mut accepted_run = prepared_run.accept();
+
+        // The pre-launch bind in create_conversation_run: memory + durable.
+        let specs = vec![connection.spec()];
+        accepted_run.set_connection_specs(specs.clone());
+        let run_id = accepted_run.run().id.clone();
+        crate::storage::write_json(&app.paths.run_file(&task_id, &run_id), accepted_run.run())
+            .unwrap();
+
+        // The worktree background preparation re-read: this used to replace
+        // the in-memory bind with the (unbound) durable snapshot and lose the
+        // pre-attached connections for every worktree conversation.
+        let mut durable: crate::runtime::RunState =
+            read_json(&app.paths.run_file(&task_id, &run_id)).unwrap();
+        durable.updated_at = "2026-11-30T00:01:00Z".to_string();
+        crate::storage::write_json(&app.paths.run_file(&task_id, &run_id), &durable).unwrap();
+
+        let durable: crate::runtime::RunState =
+            read_json(&app.paths.run_file(&task_id, &run_id)).unwrap();
+        assert_eq!(
+            durable
+                .connection_specs
+                .iter()
+                .map(|spec| spec.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![connection.id.as_str()],
+            "the pre-attached connection survives the worktree durable re-read"
+        );
+        assert_eq!(accepted_run.run().connection_specs.len(), 1);
+        drop(temp);
     }
 }

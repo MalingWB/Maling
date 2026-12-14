@@ -93,6 +93,9 @@ jobs:
       - name: Check read-only Demo types
         run: npm run demo:typecheck
 
+      - name: Setup Rust for the Agent Catalog build gate
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Test scripts and theme SDK
         run: npm run test:scripts
 

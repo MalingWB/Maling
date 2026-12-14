@@ -589,6 +589,15 @@ fn focus_window_after_bootstrap<R: Runtime>(app_handle: AppHandle<R>) {
 
 pub fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
     match event {
+        RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Focused(true),
+            ..
+        } if label == "main" => {
+            app_handle
+                .state::<crate::multica::loop_::WorkspaceSync>()
+                .request();
+        }
         RunEvent::ExitRequested { api, .. } => {
             let lifecycle = app_handle.state::<DesktopLifecycleCoordinator>();
             let action = lifecycle.on_exit_requested(
@@ -693,6 +702,9 @@ fn spawn_cleanup(app_handle: AppHandle) {
         .state::<crate::onboarding::SetupController>()
         .cancel_all();
     tauri::async_runtime::spawn(async move {
+        // Detached windows are lifecycle children; close them before the app's
+        // own cleanup so no OS window outlives the main one.
+        crate::detached_window::terminal::close_all_detached(&app_handle);
         let cleanup =
             prepare_app_exit_inner(&app_handle, app_handle.state::<DesktopState>().inner());
         match tokio::time::timeout(APP_EXIT_CLEANUP_TIMEOUT, cleanup).await {

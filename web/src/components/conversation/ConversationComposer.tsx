@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { displayAppError } from '@/i18n';
 import { useComposerResize } from '@/hooks/use-composer-resize';
@@ -19,6 +19,7 @@ import { useConversationComposerDraft, type ConversationComposerRemoteBinding } 
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { shouldBackspaceClearRemoteBinding } from '@/lib/conversation-composer-remote-chip';
 import { AgentIcon, AgentIdentityLabel } from '@/components/AgentIdentityLabel';
+import { ConversationHomeAttach } from '@/components/conversation/ConversationConnectionRefs';
 import { useAgentCommands } from '@/hooks/useAgentCommands';
 import { useSlashCommandController } from '@/hooks/useSlashCommandController';
 import { useMentionMenuLabels } from '@/hooks/useMentionWorkspaceFiles';
@@ -56,6 +57,7 @@ import {
   type ComposerWorkspaceFileRef,
 } from '@/lib/composer-context';
 import { composerQuoteFailureMessage } from '@/lib/composer-quote-i18n';
+import { onTerminalQuote } from '@/lib/terminal-quote-bus';
 import { GitBranchSelector } from '@/components/git/GitBranchSelector';
 import {
   createDraftAttachmentWorkspaceResource,
@@ -95,6 +97,12 @@ interface ConversationComposerProps {
   onWorkspaceChange: (projectId: string) => void;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;
   onScheduledModeExit?: () => void;
+  /** Home-composer connection attach (pre-first-turn). Draft state lives in the
+   *  parent; the run binding happens after creation. Omit to hide the entry. */
+  connectionAttach?: {
+    selectedId: string | null;
+    onSelect: (connectionId: string | null) => void;
+  };
 }
 
 interface ConversationWorkspaceControlProps {
@@ -475,10 +483,16 @@ export function ConversationComposer({
   onWorkspaceChange,
   onWorkLocationChange,
   onScheduledModeExit,
+  connectionAttach,
 }: ConversationComposerProps) {
   const measuredComposerRef = useWebviewMeasuredContainer<HTMLDivElement>('conversation-composer');
   const { t } = useTranslation();
   const composerDraft = useConversationComposerDraft();
+  const liveRemote = useRef(composerDraft.draft.remote);
+  useLayoutEffect(() => {
+    liveRemote.current = composerDraft.draft.remote;
+    return () => { liveRemote.current = null; };
+  }, [composerDraft.draft.remote]);
   // Generation is a Direct draft, not a change to the workspace's preferred run mode.
   const forgeDraft = composerDraft.draft.forge !== null;
   const runMode = useMemo(() => forgeDraft && workspaceRunMode.mode !== 'direct'
@@ -500,7 +514,8 @@ export function ConversationComposer({
   const [workflowTemplateId, setWorkflowTemplateId] = useState(runMode.workflowTemplateId ?? '');
   const [runModeError, setRunModeError] = useState<string | null>(null);
   const [contextError, setContextError] = useState<string | null>(null);
-  const [submittingAttachments, setSubmittingAttachments] = useState(false);
+  const [pendingSubmit, setPendingSubmit] = useState(false);
+  const submittingAttachments = pendingSubmit || (composerDraft.draft.remote !== null && composerDraft.sendingRemote === composerDraft.draft.remote);
   const [branchSelection, setBranchSelection] = useState<{ projectId: string; branch: string } | null>(null);
   const [branchMutationPending, setBranchMutationPending] = useState(false);
   const previousInitialScheduledModeRef = useRef(initialScheduledMode);
@@ -635,6 +650,23 @@ export function ConversationComposer({
     addQuote: (draft, options) => addQuote(draft, options.isDocked) ? { kind: 'added' } : { kind: 'rejected' },
     addWorkspaceFileRef: (reference, options) => addWorkspaceFile(reference, options.isDocked),
   }), [addQuote, addWorkspaceFile, workspaceFileReferenceBridge]);
+
+  // Terminal selection → conversation quote (connection → conversation).
+  // The conversation-home composer never goes through ACPChatDialog, and
+  // ACPChatDialog used to be the ONLY subscriber of the quote bus — quoting
+  // from a terminal while on the home page was silently dropped. Subscribe
+  // here as well so both composers receive terminal quotes. Under the
+  // read-only experience the quote still lands in the chip list (visible,
+  // removable); only sending is disabled — same as file references.
+  useEffect(() => onTerminalQuote(({ text }) => {
+    addQuote(
+      {
+        source: { kind: 'agentMessage', messageKey: `terminal:${Date.now()}` },
+        text,
+      },
+      false,
+    );
+  }), [addQuote]);
 
   const openWorkspaceFile = useCallback((file: ComposerWorkspaceFileRef) => {
     if (!rightWorkspace?.scopeKey) return;
@@ -983,7 +1015,9 @@ export function ConversationComposer({
           }
         : {}),
     };
-    setSubmittingAttachments(true);
+    if (remoteBinding) {
+      if (!composerDraft.beginRemoteSend(remoteBinding)) return;
+    } else setPendingSubmit(true);
     try {
       const localIssues = [
         ...(forgeProjectMismatch ? [t('conversation.composer.forgeProjectMismatch')] : []),
@@ -1004,6 +1038,7 @@ export function ConversationComposer({
             )),
       ];
       if (localIssues.length > 0) {
+        if (remoteBinding && liveRemote.current !== remoteBinding) return;
         if (!isDirect && !isAuto) {
           onWorkflowRepairTargetChange?.(workflowRepairTargetForTemplate(
             inputBase.workflowTemplateId,
@@ -1017,7 +1052,7 @@ export function ConversationComposer({
         return;
       }
       const paths = await resolveAttachmentPaths();
-      setRunModeError(null);
+      if (!remoteBinding || liveRemote.current === remoteBinding) setRunModeError(null);
       // Forward the draft's remote binding to onSubmit: the caller routes remote task vs. local
       // new conversation accordingly. The composer itself makes no decision here — it only forwards.
       const submitError = await onSubmit(
@@ -1025,19 +1060,21 @@ export function ConversationComposer({
           ...inputBase,
           attachmentPaths: paths.length > 0 ? paths : undefined,
         },
-        composerDraft.draft.remote,
+        remoteBinding,
         attachments.map(({ id, name }) => ({ id, name })),
       );
       if (submitError) {
-        setRunModeError(submitError);
+        if (!remoteBinding || liveRemote.current === remoteBinding) setRunModeError(submitError);
         return;
       }
-      composerDraft.reset();
-      setContextError(null);
+      // The shared draft boundary survives this composer. Consume the sent binding, never its replacement.
+      composerDraft.reset(remoteBinding ?? undefined);
+      if (!remoteBinding || liveRemote.current === remoteBinding) setContextError(null);
     } catch {
       // Attachment hook owns the user-facing file error.
     } finally {
-      setSubmittingAttachments(false);
+      if (remoteBinding) composerDraft.finishRemoteSend(remoteBinding);
+      else setPendingSubmit(false);
     }
   };
 
@@ -1075,7 +1112,7 @@ export function ConversationComposer({
       setRunModeError(localIssues.join('\n'));
       return;
     }
-    setSubmittingAttachments(true);
+    setPendingSubmit(true);
     try {
       const paths = await resolveAttachmentPaths();
       await onCreateScheduledTask({ ...inputBase, ...scheduledConfig, attachmentPaths: paths.length ? paths : undefined });
@@ -1088,7 +1125,7 @@ export function ConversationComposer({
     } catch (error) {
       setRunModeError(displayAppError(t, error));
     } finally {
-      setSubmittingAttachments(false);
+      setPendingSubmit(false);
     }
   };
 
@@ -1189,7 +1226,12 @@ export function ConversationComposer({
           {!readOnly ? <ComposerResizeHandle resize={resize} /> : null}
           <ComposerContextArea
             attachments={attachments}
-            remoteAttachments={remoteBinding?.attachments}
+            remoteAttachments={remoteBinding ? {
+              items: remoteBinding.attachments,
+              excludedIds: remoteBinding.excludedAttachmentIds,
+              disabled: readOnly || busy || submittingAttachments,
+              onSetExcluded: (id, excluded) => composerDraft.setRemoteAttachmentExcluded(remoteBinding, id, excluded),
+            } : undefined}
             quotes={quotes}
             workspaceFiles={workspaceFiles}
             error={contextError}
@@ -1224,6 +1266,7 @@ export function ConversationComposer({
               <ComposerLeadingAdornment
                 committedSlashCommand={committedSlashCommand}
                 remoteBinding={remoteBinding}
+                disableRemoteUnbind={readOnly || busy || submittingAttachments}
                 forgeBinding={composerDraft.draft.forge}
                 slashAgentIconKey={slashAgentIconKey}
                 adornmentRef={committedInputLayout.adornmentRef}
@@ -1271,6 +1314,13 @@ export function ConversationComposer({
               >
                 <Paperclip className="size-3.5" />
               </Button>
+              {connectionAttach && !remoteActive && !scheduledMode ? (
+                <ConversationHomeAttach
+                  selectedId={connectionAttach.selectedId}
+                  onSelect={connectionAttach.onSelect}
+                  disabled={busy}
+                />
+              ) : null}
             </div>
             <div
               data-slot="conversation-composer-trailing-actions"

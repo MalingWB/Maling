@@ -25,13 +25,15 @@ function PopoverContent({
   className,
   align = "center",
   sideOffset = 4,
+  container,
   collisionBoundary,
   collisionPadding,
   ...props
-}: React.ComponentProps<typeof PopoverPrimitive.Content>) {
+}: React.ComponentProps<typeof PopoverPrimitive.Content> &
+  Pick<React.ComponentProps<typeof PopoverPrimitive.Portal>, "container">) {
   const positioning = useOverlayPositioning(collisionBoundary as HTMLElement | null | undefined, collisionPadding)
   return (
-    <PopoverPrimitive.Portal>
+    <PopoverPrimitive.Portal container={container}>
       <PopoverPrimitive.Content
         data-slot="popover-content"
         data-theme-role="popover"

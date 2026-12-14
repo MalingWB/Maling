@@ -21,7 +21,7 @@ export const ConversationComposerDraftBoundary = forwardRef<
   useImperativeHandle(
     ref,
     () => createConversationComposerDraftBoundaryHandle(owner),
-    [occupied, owner.changeWorkspace, owner.prefillForge, owner.reset],
+    [occupied, owner.draft.remote, owner.detachSendingRemote, owner.changeWorkspace, owner.prefill, owner.prefillForge, owner.reset],
   );
 
   return (

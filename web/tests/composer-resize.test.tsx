@@ -3,6 +3,9 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ComposerResizeHandle } from '../src/components/conversation/ComposerResizeHandle';
+import { TooltipProvider } from '../src/components/ui/tooltip';
+import i18n from '../src/i18n';
 import {
   COMPOSER_INPUT_AUTO_DROP_PX,
   composerInputHeightStorageKey,
@@ -13,9 +16,6 @@ import {
   storeComposerInputHeight,
 } from '../src/lib/composer-resize';
 import { useComposerResize, type ComposerResizeController } from '../src/hooks/use-composer-resize';
-import { ComposerResizeHandle } from '../src/components/conversation/ComposerResizeHandle';
-import { TooltipProvider } from '../src/components/ui/tooltip';
-import '@/i18n';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -30,7 +30,9 @@ function ResizeProbe({ controller, getBaseHeight }: {
   const resize = useComposerResize({ getBaseHeight, scope: 'session' });
   controller.read = () => resize;
   return (
-    <TooltipProvider><ComposerResizeHandle resize={resize} /></TooltipProvider>
+    <TooltipProvider>
+      <ComposerResizeHandle resize={resize} />
+    </TooltipProvider>
   );
 }
 
@@ -67,7 +69,7 @@ describe('composer manual resize', () => {
     act(() => {
       root.render(<ResizeProbe controller={controller} getBaseHeight={getBaseHeight} />);
     });
-    probe = host.querySelector<HTMLElement>('[role="separator"]')!;
+    probe = host.querySelector<HTMLElement>('[data-composer-resize-handle="true"]')!;
     // Route addEventListener into a capture map the test can dispatch through.
     const listeners = new Map<string, Array<(e: unknown) => void>>();
     (probe as unknown as { __listeners: Map<string, Array<(e: unknown) => void>> }).__listeners = listeners;
@@ -135,6 +137,10 @@ describe('composer manual resize', () => {
   it('drags from the current content height and commits above the drop threshold', () => {
     setViewportHeight(1000);
     mount(() => 96);
+    expect(probe.matches('[role="separator"][data-slot="tooltip-trigger"]')).toBe(true);
+    expect(probe.getAttribute('aria-label')).toBe(i18n.t('conversation.composer.resizeHandle'));
+    expect(probe.getAttribute('aria-label')).toBe('拖动调整输入框高度');
+    expect(probe.hasAttribute('title')).toBe(false);
     expect(controller.read().manualHeight).toBeNull();
     expect(controller.read().promptInputMaxHeight).toBeUndefined();
     expect(controller.read().inputContainerStyle).toBeNull();
@@ -163,9 +169,6 @@ describe('composer manual resize', () => {
   it('nudges the pinned height with the keyboard and stops at autosize', () => {
     setViewportHeight(1000);
     mount(() => 96);
-    expect(probe.getAttribute('aria-label')).toBe('拖动调整输入框高度');
-    expect(probe.hasAttribute('title')).toBe(false);
-    expect(probe.dataset.slot).toBe('tooltip-trigger');
     act(() => {
       probe.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
     });

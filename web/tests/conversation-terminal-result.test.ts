@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { conversationSidebarTerminalResultDotClass } from '@/components/conversation/ConversationSidebar';
 import { conversationTerminalResultAcknowledgementTarget } from '@/lib/conversation-navigation';
 import {
+  applyConversationSidebarTaskUnread,
   applyConversationSidebarTerminalResultAcknowledgement,
   applyConversationSidebarTerminalResultUpdate,
 } from '@/lib/conversation-sidebar-activity';
@@ -75,6 +76,45 @@ describe('Direct unread terminal result', () => {
     expect(next.tasksByWorkspace['project-001']?.[0]?.unreadTerminalResult).toEqual(result);
   });
 
+  it.each(['workflow', 'auto', 'direct without agent'] as const)('does not grant mark-unread capability for %s on a live result', mode => {
+    const current = sidebar(null);
+    const row = current.pinnedTasks[0]!;
+    current.pinnedTasks = [{ ...row, runMode: mode === 'direct without agent' ? 'direct' : mode,
+      agentIdentity: mode === 'direct without agent' ? null : row.agentIdentity, canMarkUnread: false }];
+    const next = applyConversationSidebarTerminalResultUpdate(current, {
+      projectId: row.projectId, taskId: row.taskId, unreadTerminalResult: terminalResult('event-001'),
+    });
+    expect(next.pinnedTasks[0]?.canMarkUnread).toBe(false);
+  });
+
+  it('restores an explicit unread mark across pinned, workspace, and recent rows without reordering', () => {
+    const other = { ...task(null), taskId: 'task-002', taskUuid: 'task-uuid-002', pinned: false, pinnedOrder: null, lastActivityAt: '2026-08-18T10:01:00Z' };
+    const target = { ...task(null), pinned: false, pinnedOrder: null, lastActivityAt: '2026-08-18T10:00:00Z' };
+    const pinnedTarget = task(null);
+    const pinnedOther = { ...other, pinned: true, pinnedOrder: 1 };
+    const current: ConversationSidebarVm = {
+      ...sidebar(null),
+      pinnedTasks: [pinnedTarget, pinnedOther],
+      tasksByWorkspace: { 'project-001': [other, target] },
+      recentTasks: [
+        { ...other, workspaceName: 'Project' },
+        { ...target, workspaceName: 'Project' },
+      ],
+    };
+    const result = terminalResult('event-001', 'failed');
+
+    const next = applyConversationSidebarTaskUnread(current, 'project-001', 'task-001', result, 'task-uuid-001');
+
+    expect(next.pinnedTasks[0]?.unreadTerminalResult).toEqual(result);
+    expect(next.tasksByWorkspace['project-001']?.map((row) => row.taskId)).toEqual(['task-002', 'task-001']);
+    expect(next.tasksByWorkspace['project-001']?.[1]?.unreadTerminalResult).toEqual(result);
+    expect(next.tasksByWorkspace['project-001']?.[1]?.lastActivityAt).toBe('2026-08-18T10:00:00Z');
+    expect(next.recentTasks?.map((row) => row.taskId)).toEqual(['task-002', 'task-001']);
+    expect(next.recentTasks?.[1]?.unreadTerminalResult).toEqual(result);
+    // Unchanged rows keep their identity so memoized rows do not re-render.
+    expect(next.pinnedTasks[1]).toBe(current.pinnedTasks[1]);
+  });
+
   it('advances activity time and moves the row to the front when a background reply carries task activity', () => {
     const background = { ...task(null), taskId: 'task-002', taskUuid: 'task-uuid-002', pinned: false, pinnedOrder: null, lastActivityAt: '2026-08-18T09:59:00Z' };
     const latest = { ...task(null), pinned: false, pinnedOrder: null, lastActivityAt: '2026-08-18T10:00:00Z' };
@@ -144,6 +184,7 @@ describe('Direct unread terminal result', () => {
     })).toEqual({
       projectId: 'project-001',
       taskId: 'task-001',
+      taskUuid: 'task-uuid-001',
       runId: 'run-001',
       eventId: 'event-001',
     });

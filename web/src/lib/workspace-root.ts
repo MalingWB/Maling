@@ -61,6 +61,15 @@ export function worktreePathOfLocation(location: SessionWorkLocationVm | null | 
   return location?.kind === 'worktree' ? location.path : null;
 }
 
+/**
+ * FIX 06: whether the session's work location is unusable (released worktree
+ * or unresolvable path). Terminal creation must not silently fall back to the
+ * repository root in this state — the shell would act on main-repo files.
+ */
+export function isWorkLocationUnavailable(location: SessionWorkLocationVm | null | undefined) {
+  return location?.kind === 'unavailable';
+}
+
 export function worktreeBranchOfLocation(location: SessionWorkLocationVm | null | undefined) {
   return location?.kind === 'worktree' ? location.branch ?? null : null;
 }

@@ -249,11 +249,16 @@ function applyConversationSidebarTaskTerminalResult(
   taskId: string,
   update: (current: ConversationTerminalResultVm | null) => ConversationTerminalResultVm | null,
   taskActivityAt?: string | null,
+  taskUuid?: string | null,
 ): ConversationSidebarVm {
   return projectConversationSidebarTask(sidebar, projectId, taskId, taskActivityAt, (task) => {
+    if (taskUuid && task.taskUuid !== taskUuid) return task;
     const current = task.unreadTerminalResult ?? null;
     const next = update(current);
-    return sameTerminalResult(current, next) ? task : { ...task, unreadTerminalResult: next };
+    if (sameTerminalResult(current, next)) return task;
+    // A new terminal result establishes the restore capability; acknowledging it does not revoke it.
+    const canMarkUnread = next && task.runMode === 'direct' && task.agentIdentity ? true : task.canMarkUnread;
+    return { ...task, unreadTerminalResult: next, canMarkUnread };
   });
 }
 
@@ -270,17 +275,36 @@ export function applyConversationSidebarTerminalResultUpdate(
   );
 }
 
+/** Restores the explicit "mark unread" result on every sidebar list at once. */
+export function applyConversationSidebarTaskUnread(
+  sidebar: ConversationSidebarVm,
+  projectId: string,
+  taskId: string,
+  unreadTerminalResult: ConversationTerminalResultVm,
+  taskUuid: string,
+): ConversationSidebarVm {
+  return applyConversationSidebarTaskTerminalResult(
+    sidebar,
+    projectId,
+    taskId,
+    () => unreadTerminalResult,
+    undefined,
+    taskUuid,
+  );
+}
+
 export function applyConversationSidebarTerminalResultAcknowledgement(
   sidebar: ConversationSidebarVm,
   projectId: string,
   taskId: string,
   requestedEventId: string,
   unreadTerminalResult: ConversationTerminalResultVm | null | undefined,
+  taskUuid?: string | null,
 ): ConversationSidebarVm {
   return applyConversationSidebarTaskTerminalResult(sidebar, projectId, taskId, (current) => {
     if (current?.eventId !== requestedEventId) return current;
     return unreadTerminalResult ?? null;
-  });
+  }, undefined, taskUuid);
 }
 
 export function applyConversationSidebarRunLifecycle(

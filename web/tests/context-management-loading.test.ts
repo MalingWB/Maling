@@ -15,7 +15,7 @@ describe('context management loading boundaries', () => {
     expect(source).not.toContain('getAgentRegistry().then(setAgentRegistry)');
     expect(source).toContain("if (activeTab === 'profiles'");
     expect(source).toContain("useEffect(() => { if (activeTab === 'mcp'");
-    expect(source).toContain("if (activeTab !== 'skills') return;");
+    expect(source).toContain("const globalSkillListVisible = activeTab === 'skills' && skillTab === 'global';");
   });
 
   it('reuses the app-level persisted agent registry for MCP compatibility', () => {

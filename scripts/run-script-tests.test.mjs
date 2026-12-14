@@ -16,6 +16,8 @@ test('the npm manifest includes every tracked script and theme SDK test exactly 
   const selected = new Set(files);
   assert.deepEqual(files, [...selected].sort());
   assert.ok(selected.has('theme-sdk/build.test.mjs'));
+  assert.ok(selected.has('scripts/prepare-agent-catalog.test.mjs'));
+  assert.ok(selected.has('scripts/agent-catalog-build-gate.test.mjs'));
   assert.deepEqual(tracked.filter(file => !selected.has(file)), []);
   if (process.env.CI === 'true') assert.deepEqual(files, tracked);
 });

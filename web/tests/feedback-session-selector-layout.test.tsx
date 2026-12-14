@@ -2,8 +2,8 @@
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { overlayPortalHostId } from "@/lib/portal-container";
 
 const stableMocks = vi.hoisted(() => ({
   t: (key: string) => key,
@@ -11,18 +11,6 @@ const stableMocks = vi.hoisted(() => ({
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: stableMocks.t }),
-}));
-
-vi.mock("@/components/ui/dialog", () => ({
-  Dialog: ({ open, children }: { open: boolean; children: ReactNode }) =>
-    open ? <>{children}</> : null,
-  DialogContent: ({ className, children }: { className?: string; children: ReactNode }) => (
-    <div data-slot="dialog-content" className={className}>{children}</div>
-  ),
-  DialogDescription: ({ children }: { children: ReactNode }) => <p>{children}</p>,
-  DialogFooter: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  DialogHeader: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  DialogTitle: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
 }));
 
 vi.mock("@/components/shared/AttachmentComponents", () => ({
@@ -79,6 +67,15 @@ const page = (items = [recent], cursor: string | null = null) => ({ items, works
 const picker = () => document.querySelector<HTMLButtonElement>('[data-slot="popover-trigger"]')!;
 const options = () => [...document.querySelectorAll<HTMLElement>('[data-slot="command-item"]')];
 const action = (key: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === key)!;
+const workspaceTrigger = () => document.querySelector<HTMLButtonElement>('[data-slot="select-trigger"]')!;
+const workspaceMenu = () => document.querySelector<HTMLElement>('[data-slot="select-content"]')!;
+
+async function pressEnterOn(element: HTMLElement) {
+  await act(async () => {
+    element.focus();
+    element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+}
 
 function replaceText(input: HTMLInputElement | HTMLTextAreaElement, text: string) {
   const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -95,6 +92,8 @@ async function mount(currentSession?: typeof older) {
 
 describe("FeedbackDialog related session selector layout", () => {
   beforeEach(() => {
+    const overlayHost = document.body.appendChild(document.createElement("div"));
+    overlayHost.id = overlayPortalHostId;
     Element.prototype.scrollIntoView = () => {};
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
     runtimeApiMocks.getConversationSidebarBootstrap.mockResolvedValue({
@@ -149,6 +148,74 @@ describe("FeedbackDialog related session selector layout", () => {
         document.querySelector('[data-slot="command-input"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
       });
       expect(picker().textContent).toContain(longSessionTitle);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("uses Enter to change workspace and reset pagination without selecting a session", async () => {
+    runtimeApiMocks.listFeedbackSessionCandidates.mockImplementation(({ projectId }) => Promise.resolve(
+      projectId === older.projectId ? page([older]) : page([recent], "next"),
+    ));
+    const dispose = await mount();
+    try {
+      await act(async () => picker().click());
+      await vi.waitFor(() => expect(action("common.feedbackNextSessionPage")).toBeTruthy());
+      const input = document.querySelector<HTMLInputElement>('[data-slot="command-input"]')!;
+      expect(document.activeElement).toBe(input);
+      await act(async () => replaceText(input, "task"));
+      await vi.waitFor(() => expect(action("common.feedbackNextSessionPage")).toBeTruthy());
+      await act(async () => action("common.feedbackNextSessionPage").click());
+      await vi.waitFor(() => expect(options()[0]?.textContent).toContain(longSessionTitle));
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "task", projectId: undefined, cursor: "next" });
+
+      await pressEnterOn(workspaceTrigger());
+      const workspace = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
+        .find(option => option.textContent === older.workspaceName)!;
+      await pressEnterOn(workspace);
+
+      expect(picker().getAttribute("aria-expanded")).toBe("true");
+      expect(runtimeApiMocks.previewFeedbackSessionArchive).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(options()[0]?.textContent).toContain(older.title));
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "task", projectId: older.projectId, cursor: undefined });
+      expect(options()).toHaveLength(1);
+      expect(input.value).toBe("task");
+
+      await pressEnterOn(workspaceTrigger());
+      const allWorkspaces = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
+        .find(option => option.textContent === "common.feedbackAllWorkspaces")!;
+      await pressEnterOn(allWorkspaces);
+      await vi.waitFor(() => expect(options()[0]?.textContent).toContain(longSessionTitle));
+      expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenLastCalledWith({ query: "task", projectId: undefined, cursor: undefined });
+      expect(runtimeApiMocks.previewFeedbackSessionArchive).not.toHaveBeenCalled();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("stacks the workspace menu above the session panel and bounds it to the trigger", async () => {
+    const longName = "WorkspaceWithAnUnbreakableName".repeat(10);
+    runtimeApiMocks.listFeedbackSessionCandidates.mockResolvedValue({
+      ...page(), workspaces: [{ ...workspaces[0], name: longName }, workspaces[1]],
+    });
+    const dispose = await mount();
+    try {
+      await act(async () => picker().click());
+      await vi.waitFor(() => expect(workspaceTrigger()).toBeTruthy());
+      await pressEnterOn(workspaceTrigger());
+
+      const panelPositioner = document.querySelector('[data-slot="popover-content"]')!
+        .closest('[data-radix-popper-content-wrapper]')!;
+      const menuPositioner = workspaceMenu().closest('[data-radix-popper-content-wrapper]')!;
+      expect(panelPositioner.parentElement?.dataset.slot).toBe("dialog-content");
+      expect(menuPositioner.parentElement).toBe(panelPositioner.parentElement);
+      expect(panelPositioner.compareDocumentPosition(menuPositioner) & Node.DOCUMENT_POSITION_FOLLOWING)
+        .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(workspaceMenu().classList).toContain("w-[var(--radix-select-trigger-width)]");
+      expect(workspaceMenu().classList).toContain("max-w-[var(--radix-select-content-available-width)]");
+      const longOption = [...workspaceMenu().querySelectorAll<HTMLElement>('[data-slot="select-item"]')]
+        .find(option => option.textContent === longName)!;
+      expect(longOption.classList).toContain("[overflow-wrap:anywhere]");
     } finally {
       await dispose();
     }

@@ -42,7 +42,9 @@ use gold_band::workflow_model_binding::{
     TaskAuthoringWorkflow, migrate_authoring_workflow, validate_and_inject,
 };
 
-use crate::conversation_attention::{ConversationTerminalResultVm, unread_terminal_results};
+use crate::conversation_attention::{
+    ConversationTaskAttention, ConversationTerminalResultVm, attention_projections,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -578,6 +580,9 @@ pub struct ConversationTaskRowVm {
     pub last_activity_at: Option<String>,
     pub activity: Option<ConversationTaskActivityVm>,
     pub unread_terminal_result: Option<ConversationTerminalResultVm>,
+    /// Explicit "mark unread" affordance: a Direct conversation with an agent
+    /// identity and an existing terminal result to restore.
+    pub can_mark_unread: bool,
     pub latest_run: Option<ConversationRunSummaryVm>,
     pub runs: Vec<ConversationRunSummaryVm>,
     pub run_history_status: String,
@@ -689,6 +694,11 @@ pub struct ConversationRunVm {
     pub sealed: bool,
     pub rerun_successor_run_id: Option<String>,
     pub rerun_origin: Option<gold_band::runtime::RunRerunOrigin>,
+    /// Non-secret connections bound to this conversation run (`RunState.connection_specs`).
+    /// Drives the conversation's "connection reference" card; the agent's hidden
+    /// context and connection MCP tool scope read the same specs. Never carries a
+    /// key path or credential.
+    pub connections: Vec<gold_band::app::ConnectionSpec>,
 }
 
 fn rerun_successor_run_id(run: &RunState) -> Option<String> {
@@ -703,6 +713,23 @@ fn rerun_successor_run_id(run: &RunState) -> Option<String> {
 pub struct ConversationCreateResultVm {
     pub task: ConversationTaskRowVm,
     pub run: ConversationRunVm,
+}
+
+/// The local record exists independently of the remote start acknowledgement.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", content = "locator", rename_all = "camelCase")]
+pub enum RemoteConversationStartVm {
+    Confirmed(ConversationRunLocatorVm),
+    Unknown(Option<ConversationRunLocatorVm>),
+}
+
+#[derive(Debug, serde::Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRunLocatorVm {
+    pub project_id: String,
+    pub task_id: String,
+    pub task_uuid: Option<String>,
+    pub run_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1008,6 +1035,12 @@ pub struct ConversationCreateInputVm {
     pub workspace_files: Vec<PromptWorkspaceFileRef>,
     #[serde(default)]
     pub quotes: Vec<gold_band::provider::UserPromptQuote>,
+    /// Pre-attached connection from the home composer (阶段4). Bound onto the
+    /// run BEFORE its first turn launches, so the agent's first session has the
+    /// connection in its hidden context from turn 1 (a post-create bind races
+    /// the background launch and loses — observed in the field).
+    #[serde(default)]
+    pub connection_id: Option<String>,
     /// 工作流铸造（入口 A）：源会话 task id。后端组装 origin/角色/隐藏材料，
     /// 前端不搬运会话内容。
     #[serde(default)]
@@ -1438,7 +1471,7 @@ fn conversation_task_row_vm_from_task(
     task: &TaskState,
     pinned: bool,
     pin_order: Option<usize>,
-    unread_terminal_result: Option<&ConversationTerminalResultVm>,
+    attention: Option<&ConversationTaskAttention>,
 ) -> ConversationTaskRowVm {
     let task_id = &task.id;
     let metadata = read_conversation_metadata(app, task_id);
@@ -1463,9 +1496,16 @@ fn conversation_task_row_vm_from_task(
     });
     let last_activity_at = latest_conversation_activity_at(metadata.as_ref());
     let activity = conversation_task_activity(&app.paths.task_dir(task_id), latest_run.as_ref());
-    let unread_terminal_result = (run_mode == "direct")
-        .then(|| unread_terminal_result.cloned())
+    let agent_identity = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.agent_identity.clone());
+    let is_direct = run_mode == "direct";
+    let unread_terminal_result = is_direct
+        .then(|| attention.and_then(|attention| attention.unread_terminal_result.clone()))
         .flatten();
+    let can_mark_unread = is_direct
+        && agent_identity.is_some()
+        && attention.is_some_and(|attention| attention.has_terminal_result);
 
     ConversationTaskRowVm {
         resident: run_mode == "direct" && metadata.as_ref().is_some_and(|m| m.resident),
@@ -1477,12 +1517,11 @@ fn conversation_task_row_vm_from_task(
         auto_title: conversation_title_is_automatic(task, metadata.as_ref()),
         run_mode,
         workflow_template_id: None,
-        agent_identity: metadata
-            .as_ref()
-            .and_then(|metadata| metadata.agent_identity.clone()),
+        agent_identity,
         last_activity_at,
         activity,
         unread_terminal_result,
+        can_mark_unread,
         latest_run,
         runs,
         run_history_status: "ready".to_string(),
@@ -1505,14 +1544,14 @@ pub fn conversation_task_row_vm(
     let task = app
         .task_show(task_id)
         .map_err(|error| anyhow::anyhow!("task not found: {task_id}: {error}"))?;
-    let unread_terminal_results = unread_terminal_results(app).unwrap_or_default();
+    let attention = attention_projections(app).unwrap_or_default();
     Ok(conversation_task_summary_vm_from_task(
         &app.paths,
         project_id,
         &task,
         pinned,
         pin_order,
-        unread_terminal_results.get(task_id),
+        attention.get(task_id),
     ))
 }
 
@@ -1682,7 +1721,7 @@ pub(crate) fn conversation_task_summary_vm_from_task(
     task: &TaskState,
     pinned: bool,
     pin_order: Option<usize>,
-    unread_terminal_result: Option<&ConversationTerminalResultVm>,
+    attention: Option<&ConversationTaskAttention>,
 ) -> ConversationTaskRowVm {
     let task_id = &task.id;
     let metadata = read_conversation_metadata_from_paths(paths, task_id);
@@ -1693,9 +1732,16 @@ pub(crate) fn conversation_task_summary_vm_from_task(
     let latest_run = latest_conversation_run_summary(paths, task_id);
     let last_activity_at = latest_conversation_activity_at(metadata.as_ref());
     let activity = conversation_task_activity(&paths.task_dir(task_id), latest_run.as_ref());
-    let unread_terminal_result = (run_mode == "direct")
-        .then(|| unread_terminal_result.cloned())
+    let agent_identity = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.agent_identity.clone());
+    let is_direct = run_mode == "direct";
+    let unread_terminal_result = is_direct
+        .then(|| attention.and_then(|attention| attention.unread_terminal_result.clone()))
         .flatten();
+    let can_mark_unread = is_direct
+        && agent_identity.is_some()
+        && attention.is_some_and(|attention| attention.has_terminal_result);
 
     ConversationTaskRowVm {
         resident: run_mode == "direct" && metadata.as_ref().is_some_and(|m| m.resident),
@@ -1707,12 +1753,11 @@ pub(crate) fn conversation_task_summary_vm_from_task(
         auto_title: conversation_title_is_automatic(task, metadata.as_ref()),
         run_mode,
         workflow_template_id: None,
-        agent_identity: metadata
-            .as_ref()
-            .and_then(|metadata| metadata.agent_identity.clone()),
+        agent_identity,
         last_activity_at,
         activity,
         unread_terminal_result,
+        can_mark_unread,
         latest_run,
         runs: Vec::new(),
         run_history_status: "not-loaded".to_string(),
@@ -1744,7 +1789,7 @@ pub fn conversation_task_page_vm(
             .collect::<HashMap<_, _>>();
         paged_task_ids_by_activity(canonical_task_ids, &activity_by_task, cursor, limit)?
     };
-    let unread_terminal_results = unread_terminal_results(app).unwrap_or_default();
+    let attention = attention_projections(app).unwrap_or_default();
     let mut tasks = Vec::with_capacity(task_ids.len());
     let mut errors = Vec::new();
     for task_id in task_ids {
@@ -1761,7 +1806,7 @@ pub fn conversation_task_page_vm(
                     &task,
                     pin_order.is_some(),
                     pin_order,
-                    unread_terminal_results.get(&task_id),
+                    attention.get(&task_id),
                 ));
             }
             Err(_) => errors.push(ConversationListItemErrorVm {
@@ -1807,7 +1852,7 @@ pub fn conversation_pinned_task_page_vm(
     let has_more = page_pins.len() > limit;
     let mut tasks = Vec::new();
     let mut errors = Vec::new();
-    let mut unread_by_project = HashMap::new();
+    let mut attention_by_project = HashMap::new();
     for pin in page_pins.iter().take(limit) {
         let Some(source) = sources
             .iter()
@@ -1821,16 +1866,16 @@ pub fn conversation_pinned_task_page_vm(
         };
         match source.app.task_show(&pin.task_id) {
             Ok(task) => {
-                let unread = unread_by_project
+                let attention = attention_by_project
                     .entry(pin.project_id.clone())
-                    .or_insert_with(|| unread_terminal_results(&source.app).unwrap_or_default());
+                    .or_insert_with(|| attention_projections(&source.app).unwrap_or_default());
                 tasks.push(conversation_task_summary_vm_from_task(
                     &source.app.paths,
                     &pin.project_id,
                     &task,
                     true,
                     Some(pin.order),
-                    unread.get(&pin.task_id),
+                    attention.get(&pin.task_id),
                 ));
             }
             Err(_) => errors.push(ConversationListItemErrorVm {
@@ -1965,19 +2010,19 @@ pub fn conversation_recent_task_page_vm(
     let mut tasks = Vec::with_capacity(page.len());
     // Outer `Some` marks an attempt; a failed read stays `Some(None)` so a
     // broken source is not re-queried once per row of the page.
-    let mut unread_by_source: Vec<Option<Option<HashMap<String, ConversationTerminalResultVm>>>> =
+    let mut attention_by_source: Vec<Option<Option<HashMap<String, ConversationTaskAttention>>>> =
         (0..sources.len()).map(|_| None).collect();
     for (index, key) in page {
         let source = &sources[index];
         match source.app.task_show(&key.task_id) {
             Ok(task) => {
-                if unread_by_source[index].is_none() {
-                    unread_by_source[index] = Some(unread_terminal_results(&source.app).ok());
+                if attention_by_source[index].is_none() {
+                    attention_by_source[index] = Some(attention_projections(&source.app).ok());
                 }
-                let unread = unread_by_source[index]
+                let attention = attention_by_source[index]
                     .as_ref()
-                    .and_then(|unread| unread.as_ref())
-                    .and_then(|unread| unread.get(&key.task_id));
+                    .and_then(|attention| attention.as_ref())
+                    .and_then(|attention| attention.get(&key.task_id));
                 tasks.push(ConversationRecentTaskRowVm {
                     task: conversation_task_summary_vm_from_task(
                         &source.app.paths,
@@ -1985,7 +2030,7 @@ pub fn conversation_recent_task_page_vm(
                         &task,
                         false,
                         None,
-                        unread,
+                        attention,
                     ),
                     workspace_name: source.workspace.name.clone(),
                 });
@@ -2077,7 +2122,7 @@ pub fn conversation_sidebar_vm_from_sources(
     }
 
     for source in sources {
-        let unread_terminal_results = unread_terminal_results(&source.app).unwrap_or_default();
+        let attention = attention_projections(&source.app).unwrap_or_default();
         if let Ok(tasks) = source.app.task_list() {
             for task in tasks {
                 let task_id = &task.id;
@@ -2095,7 +2140,7 @@ pub fn conversation_sidebar_vm_from_sources(
                     &task,
                     pinned,
                     pin_order,
-                    unread_terminal_results.get(task_id),
+                    attention.get(task_id),
                 );
 
                 if pinned {
@@ -4753,6 +4798,7 @@ pub fn conversation_run_vm(
             .rerun
             .as_ref()
             .and_then(|metadata| metadata.origin.clone()),
+        connections: run.connection_specs.clone(),
         origin: task_state
             .origin
             .map(|origin| origin.as_str().to_string())
@@ -5133,6 +5179,12 @@ fn conversation_create_command(
     command.workspace_files = input.workspace_files.clone();
     command.quotes = input.quotes.clone();
     command.first_prompt_hidden_sections = input.first_prompt_hidden_sections.clone();
+    command.connection_ids = input
+        .connection_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .into_iter()
+        .collect();
     command.forge_source_task_id = input.forge_source_task_id.clone();
     command.forge_source_session = input.forge_source_session.clone();
     command.forge_source_items = input.forge_source_items.clone();
@@ -5154,20 +5206,36 @@ pub fn create_conversation_task_vm(
     Ok(prepare_conversation_task_vm(app, input)?.accept())
 }
 
-pub fn create_conversation_run_vm(
+/// Launch is the commit point. Callers that own a remote claim need the locator even if
+/// a subsequent read of the task or run projection fails.
+pub(crate) fn launch_conversation_run(
     app: &App,
     input: &ConversationCreateInputVm,
-) -> anyhow::Result<ConversationCreateResultVm> {
+) -> anyhow::Result<gold_band::app::CreatedConversationRun> {
     let created = app.create_conversation_run(
         &conversation_create_command(input)?,
         gold_band::app::ConversationRunLaunch::Background,
     )?;
+    if let Some(run_mode) = conversation_run_mode_from_label(&input.run_mode) {
+        emit_conversation_run_started(
+            app,
+            &input.project_id,
+            &created.task_id,
+            &created.run.id,
+            run_mode,
+        );
+    }
+    Ok(created)
+}
+
+pub fn create_conversation_run_vm(
+    app: &App,
+    input: &ConversationCreateInputVm,
+) -> anyhow::Result<ConversationCreateResultVm> {
+    let created = launch_conversation_run(app, input)?;
     let task_id = created.task_id;
     let task_uuid = created.task_uuid;
     let run = created.run;
-    if let Some(run_mode) = conversation_run_mode_from_label(&input.run_mode) {
-        emit_conversation_run_started(app, &input.project_id, &task_id, &run.id, run_mode);
-    }
 
     // Return an early run snapshot together with the canonical task projection.
     let run =
@@ -5213,6 +5281,7 @@ pub fn create_conversation_run_vm(
                     .rerun
                     .as_ref()
                     .and_then(|metadata| metadata.origin.clone()),
+                connections: run.connection_specs.clone(),
             }
         });
     let task = conversation_task_row_vm(app, &input.project_id, &task_id, false, None)?;
@@ -5310,6 +5379,7 @@ pub fn rerun_conversation_task_vm(
                 .rerun
                 .as_ref()
                 .and_then(|metadata| metadata.origin.clone()),
+            connections: run.connection_specs.clone(),
         })
     })
 }
@@ -7597,6 +7667,7 @@ mod tests {
     fn conversation_create_origin_covers_every_forge_entry() {
         let app = App::new(temp_repo_root());
         let mut input = ConversationCreateInputVm {
+            connection_id: Some("conn-1".to_string()),
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7625,6 +7696,7 @@ mod tests {
         input.forge_source_session = Some(serde_json::from_value(serde_json::json!({"runId":"r","roundId":"round","nodeId":"n","attemptId":"a","branchId":"root","after":{"eventId":"m","eventSeq":3}})).unwrap());
         assert_eq!(conversation_create_origin_label(&input), "forge");
         let command = conversation_create_command(&input).unwrap();
+        assert_eq!(command.connection_ids, ["conn-1"]);
         assert_eq!(command.forge_source_task_id.as_deref(), Some("task-source"));
         assert_eq!(command.forge_source_session, input.forge_source_session);
         input.forge_source_task_id = None;
@@ -7644,6 +7716,7 @@ mod tests {
     fn scheduled_auto_snapshot_preserves_agent_and_strategy_identity() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7791,6 +7864,7 @@ mod tests {
             }
         }));
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7842,6 +7916,7 @@ mod tests {
     fn worktree_validation_preserves_the_non_git_preflight_error_code() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7874,6 +7949,7 @@ mod tests {
     fn a_role_is_accepted_only_for_direct_conversations() {
         let app = App::new(temp_repo_root());
         let input_for = |run_mode: ConversationRunMode| ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7918,6 +7994,7 @@ mod tests {
     fn scheduled_task_materialization_creates_task_without_starting_run() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -7957,6 +8034,7 @@ mod tests {
     fn task_metadata_update_returns_the_authoritative_task_projection() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -8017,6 +8095,7 @@ mod tests {
         let attachment = app.paths.repo_root.join("context.txt");
         fs::write(attachment.as_std_path(), "attachment content").unwrap();
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -8100,6 +8179,7 @@ mod tests {
             workspace_files: Vec::new(),
             quotes: Vec::new(),
             role: None,
+            connection_id: None,
         };
 
         let (task_id, _, _) = create_conversation_task_vm(&app, &input).unwrap();
@@ -8130,6 +8210,7 @@ mod tests {
     fn conversation_task_creation_rolls_back_when_attachment_copy_fails() {
         let app = App::new(temp_repo_root());
         let input = ConversationCreateInputVm {
+            connection_id: None,
             forge_source_task_id: None,
             forge_source_items: None,
             forge_source_session: None,
@@ -8847,6 +8928,95 @@ mod tests {
     }
 
     #[test]
+    fn direct_task_row_exposes_mark_unread_only_with_a_restorable_terminal_result() {
+        use crate::conversation_attention::{
+            ConversationTerminalResultKind, ConversationTerminalResultVm,
+            acknowledge_terminal_result, mark_terminal_result_unread, record_terminal_result,
+        };
+
+        let repo = short_temp_repo_root();
+        let app = App::new(repo);
+        let identity = json!({
+            "agentType": "claude-acp",
+            "displayName": "Claude",
+            "iconKey": "claude"
+        });
+        for task_id in ["task-identity", "task-no-identity"] {
+            write_sidebar_task_fixture(
+                &app,
+                task_id,
+                "Direct conversation",
+                "run-001",
+                "2026-08-18T10:00:00Z",
+            );
+        }
+        write_direct_conversation_metadata_fixture_with_identity(
+            &app,
+            "task-identity",
+            "2026-08-18T10:00:00Z",
+            Some(identity),
+        );
+        write_direct_conversation_metadata_fixture_with_identity(
+            &app,
+            "task-no-identity",
+            "2026-08-18T10:00:00Z",
+            None,
+        );
+        write_sidebar_task_fixture(
+            &app,
+            "task-auto",
+            "Auto conversation",
+            "run-001",
+            "2026-08-18T10:00:00Z",
+        );
+
+        let result = ConversationTerminalResultVm {
+            event_id: "prompt-done".to_string(),
+            run_id: "run-001".to_string(),
+            kind: ConversationTerminalResultKind::Completed,
+            occurred_at: "2026-08-18T10:05:00Z".to_string(),
+        };
+        record_terminal_result(&app, "task-identity", result.clone()).unwrap();
+        record_terminal_result(&app, "task-no-identity", result.clone()).unwrap();
+        record_terminal_result(&app, "task-auto", result).unwrap();
+
+        // Nothing has been read yet: the dot already carries the unread state.
+        let row =
+            conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
+        assert!(row.can_mark_unread);
+        assert!(row.unread_terminal_result.is_some());
+
+        // Acknowledging restores nothing to show but keeps the affordance: the
+        // latest terminal result still exists for the user to mark unread.
+        acknowledge_terminal_result(&app, "task-identity", "prompt-done").unwrap();
+        let row =
+            conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
+        assert!(row.can_mark_unread);
+        assert!(row.unread_terminal_result.is_none());
+
+        let restored = mark_terminal_result_unread(&app, "task-identity")
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.event_id, "prompt-done");
+        let row =
+            conversation_task_row_vm(&app, "project-001", "task-identity", true, None).unwrap();
+        assert!(row.unread_terminal_result.is_some());
+
+        // A Direct task without an agent identity has no conversation to return to.
+        acknowledge_terminal_result(&app, "task-no-identity", "prompt-done").unwrap();
+        let row =
+            conversation_task_row_vm(&app, "project-001", "task-no-identity", true, None).unwrap();
+        assert!(!row.can_mark_unread);
+        assert!(row.unread_terminal_result.is_none());
+
+        // Non-Direct rows never expose the affordance or an unread dot.
+        acknowledge_terminal_result(&app, "task-auto", "prompt-done").unwrap();
+        let row = conversation_task_row_vm(&app, "project-001", "task-auto", true, None).unwrap();
+        assert!(!row.can_mark_unread);
+        assert!(row.unread_terminal_result.is_none());
+    }
+
+    #[test]
     fn conversation_search_target_summary_is_lightweight_and_preserves_identity() {
         let repo_root = temp_repo_root();
         let app = App::new(repo_root);
@@ -8925,6 +9095,7 @@ mod tests {
         enqueue_prompt(
             &attempt_dir,
             gold_band::provider::ConversationPromptInput {
+                context_connections: Vec::new(),
                 display_text: "persist after stop".to_string(),
                 quotes: Vec::new(),
                 role: None,
@@ -9810,6 +9981,33 @@ mod tests {
                 "includeOptionalEntry": null,
                 "directConfig": null,
                 "agentIdentity": null,
+                "titleAutoGenerated": false,
+                "initialAttachmentNames": null,
+                "createdAt": last_activity_at,
+                "lastActivityAt": last_activity_at
+            }),
+        )
+        .unwrap();
+    }
+
+    fn write_direct_conversation_metadata_fixture_with_identity(
+        app: &App,
+        task_id: &str,
+        last_activity_at: &str,
+        agent_identity: Option<serde_json::Value>,
+    ) {
+        let authoring_dir = app.paths.task_dir(task_id).join("authoring");
+        std::fs::create_dir_all(authoring_dir.as_std_path()).unwrap();
+        gold_band::storage::write_json(
+            &authoring_dir.join("conversation.json"),
+            &json!({
+                "version": "1",
+                "source": "conversation-ui",
+                "runMode": "direct",
+                "workflowTemplateId": null,
+                "includeOptionalEntry": null,
+                "directConfig": null,
+                "agentIdentity": agent_identity,
                 "titleAutoGenerated": false,
                 "initialAttachmentNames": null,
                 "createdAt": last_activity_at,

@@ -9,7 +9,7 @@ import type { ConversationComposerRemoteBinding } from '@/lib/conversation-compo
 import type { CommittedSlashItem } from '@/lib/slash-command';
 import '@/i18n';
 
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 /**
  * 回归测试：multica 远程绑定 chip 与已提交 @角色 标签必须同时可见。
@@ -21,10 +21,12 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
  */
 const remoteBinding: ConversationComposerRemoteBinding = {
   source: 'multica',
-  remoteTaskId: 'task-1',
+  bindingGeneration: 17,
+  expectedIssueId: null, remoteTaskId: 'task-1',
   workspaceId: 'ws-1',
   title: '修复登录超时',
   attachments: [],
+  excludedAttachmentIds: [],
 };
 
 const committedRole: CommittedSlashItem = {

@@ -16,7 +16,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Languages, AlertCircle, RotateCw } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
-import { ConversationComposerDraftBoundary } from '@/components/conversation/ConversationComposerDraftBoundary';
+import type { RemotePreparation } from '@/pages/RemoteTaskPreparationPage';
+import { ConversationComposerDraftBoundary, type ConversationComposerDraftBoundaryHandle } from '@/components/conversation/ConversationComposerDraftBoundary';
 import { DemoFrame } from './DemoFrame';
 import { demoAgentRegistry, demoProfiles, demoWorkflowTemplates } from './catalog';
 import { browserApi } from './runtime';
@@ -31,6 +32,7 @@ const AgentManagementPage = lazy(() => import('@/pages/AgentManagementPage').the
 const ConversationHomePage = lazy(() => import('@/pages/ConversationHomePage').then((m) => ({ default: m.ConversationHomePage })));
 const ProjectRunModeManagement = lazy(() => import('@/pages/ProjectRunModeManagement').then((m) => ({ default: m.ProjectRunModeManagement })));
 const RemoteTaskManagementPage = lazy(() => import('@/pages/RemoteTaskManagementPage').then((m) => ({ default: m.RemoteTaskManagementPage })));
+const RemoteTaskPreparationPage = lazy(() => import('@/pages/RemoteTaskPreparationPage').then(m => ({ default: m.RemoteTaskPreparationPage })));
 const ScheduledTaskManagementPage = lazy(() => import('@/pages/ScheduledTaskManagementPage').then((m) => ({ default: m.ScheduledTaskManagementPage })));
 const ScheduledTaskDetailPage = lazy(() => import('@/pages/ScheduledTaskDetailPage').then((m) => ({ default: m.ScheduledTaskDetailPage })));
 const noop = () => {};
@@ -46,6 +48,8 @@ function pageFromHash(): ConversationPage {
 export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootstrapVm; layoutPreferences: Record<string, unknown> }) {
   const { t } = useTranslation();
   const [page, setPage] = useState(pageFromHash);
+  const [preparation, setPreparation] = useState<RemotePreparation>();
+  const draft = useRef<ConversationComposerDraftBoundaryHandle>(null);
   const [hash, setHash] = useState(location.hash);
   const linkParameters = useMemo(() => demoLinkParameters(hash), [hash]);
   const [preferences, setPreferences] = useState(bootstrap.preferences);
@@ -76,6 +80,7 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
   useEffect(() => {
     const changed = () => {
       const next = pageFromHash();
+      if (next.kind !== 'conversation-home') setPreparation(undefined);
       setPage(next);
       setHash(location.hash);
       const params = demoLinkParameters(location.hash);
@@ -91,6 +96,7 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
     return () => window.removeEventListener('hashchange', changed);
   }, []);
   function navigate(next: ConversationPage) {
+    setPreparation(undefined);
     location.hash = demoHashForPage(next);
     setPage(pageFromHash());
     setNavigationOpen(false);
@@ -110,7 +116,7 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
   }
   return <AvatarPreferencesProvider preferences={preferences.avatars}>
     <DemoFrame clientRef={clientRef}>
-    <ConversationComposerDraftBoundary><WorkspaceShell
+    <ConversationComposerDraftBoundary ref={draft}><WorkspaceShell
       browserPreferences={preferences.browser}
       titleBarTrailingContent={<Select value={preferences.language} onValueChange={(language) => {
         void browserApi.saveDesktopPreferences(preferences.appearance, preferences.personalization, language as PreferencesVm['language'], preferences.useLocalClaude, preferences.verboseLogging, preferences.browser).then(updatePreferences);
@@ -131,9 +137,12 @@ export function DemoApp({ bootstrap, layoutPreferences }: { bootstrap: AppBootst
         {historyState.status === 'error' ? <Alert variant="destructive" className="rounded-none border-0"><AlertCircle /><AlertDescription className="flex flex-wrap items-center gap-2">{t('demo.historyLoadFailed')}<Button variant="ghost" size="sm" onClick={() => setHistoryRequest((value) => value + 1)}><RotateCw className="size-4" />{t('common.retry')}</Button></AlertDescription></Alert> : null}
         {page.kind === 'contexts' ? <ContextManagementPage key={linkParameters.get('tab')} initialTab={linkParameters.get('tab') === 'mcp' ? 'mcp' : linkParameters.get('tab') === 'skills' ? 'skills' : 'profiles'} agentRegistry={demoAgentRegistry} onAgentRegistryChange={noop} />
           : page.kind === 'agents' ? <AgentManagementPage vm={demoAgentRegistry} loading={false} onRefresh={noop} onRegistryChange={noop} />
-          : page.kind === 'remote-tasks' ? <RemoteTaskManagementPage key={preferences.language} onSelectRun={(projectId, taskId, runId) => navigate({ kind: 'conversation-run', projectId, taskId, runId })} onPrepareRemoteTask={() => navigate({ kind: 'conversation-home' })} />
+          : page.kind === 'remote-tasks' ? <RemoteTaskManagementPage key={preferences.language} onSelectRun={(projectId, taskId, runId) => navigate({ kind: 'conversation-run', projectId, taskId, runId })} onPrepareRemoteTask={request => { navigate({ kind: 'conversation-home' }); setPreparation(request); }} />
           : page.kind === 'scheduled-tasks' ? <ScheduledTaskManagementPage key={preferences.language} onCreate={() => navigate({ kind: 'scheduled-task-create' })} onOpenDetail={(task) => navigate({ kind: 'scheduled-task-detail', projectId: task.projectId, scheduledTaskId: task.id })} />
           : page.kind === 'scheduled-task-detail' ? <ScheduledTaskDetailPage key={`${page.scheduledTaskId}:${preferences.language}`} projectId={page.projectId} scheduledTaskId={page.scheduledTaskId} onBack={() => navigate({ kind: 'scheduled-tasks' })} onOpenOccurrence={navigate} />
+          : page.kind === 'conversation-home' && preparation ? <RemoteTaskPreparationPage request={preparation}
+            onReady={(text, binding) => { draft.current?.prefill(text, binding); setPreparation(undefined); }}
+            onBack={() => navigate({ kind: 'remote-tasks' })} />
           : page.kind === 'conversation-home' || page.kind === 'scheduled-task-create' ? <ConversationHomePage
             initialScheduledMode={page.kind === 'scheduled-task-create'}
             onScheduledModeExit={() => navigate({ kind: 'conversation-home' })}

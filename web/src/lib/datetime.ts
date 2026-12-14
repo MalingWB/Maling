@@ -30,6 +30,18 @@ export function formatLocalDateTime(value?: string | null, fallback = '-') {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+/**
+ * 把 `formatLocalDateTime` 的输出拆成「日期 + 时钟」两段（窄容器只显示日期的宽度自适应
+ * 降级用）：正常输出 `2026-11-28 14:30:05` → `{ date: '2026-11-28', clock: '14:30:05' }`；
+ * 无空格（不可解析原样返回的脏值 / fallback）→ `{ date: 原文, clock: null }`。
+ */
+export function splitDateTimeParts(value: string, fallback = '-'): { date: string; clock: string | null } {
+  const formatted = formatLocalDateTime(value, fallback);
+  const separator = formatted.indexOf(' ');
+  if (separator === -1) return { date: formatted, clock: null };
+  return { date: formatted.slice(0, separator), clock: formatted.slice(separator + 1) };
+}
+
 export function formatCompactRelativeTime(
   value: string | null | undefined,
   justNowLabel: string,

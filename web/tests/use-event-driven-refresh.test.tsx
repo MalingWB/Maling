@@ -93,6 +93,15 @@ describe('useEventDrivenRefresh', () => {
     expect(refresh).not.toHaveBeenCalled();
   });
 
+  it('forwards void notifications synchronously without a second coalescing queue', async () => {
+    const notify = vi.fn(() => {});
+    const channel = fakeSubscribe();
+    const { root } = await renderHarness({ refresh: notify, subscribeFns: [channel.subscribe] });
+    act(() => { channel.fire(); channel.fire(); channel.fire(); });
+    expect(notify).toHaveBeenCalledTimes(3);
+    await act(async () => root.unmount());
+  });
+
   it('coalesces concurrent events into 1 in-flight + 1 pending (no fetch storm)', async () => {
     const { fn: refresh, release } = controlledRefresh();
     const channel = fakeSubscribe();
