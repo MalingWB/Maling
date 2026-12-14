@@ -291,7 +291,19 @@ impl<'a> WorkspaceIdentityMigrator<'a> {
         }
     }
 
-    pub(crate) fn execute(
+    pub(crate) fn load_state(
+        &self,
+        default_workspace: Option<&Utf8Path>,
+    ) -> Result<StateConfig, WorkspaceIdentityMigrationError> {
+        // The version in core.db covers state.json, project directories and the search
+        // index. Acquire the lock before reading state so waiters see the committed IDs.
+        let _identity_lock = self.base_paths.lock_workspace_identity()?;
+        let mut state = read_json(&self.base_paths.user_state_file()).unwrap_or_default();
+        self.execute(default_workspace, &mut state)?;
+        Ok(state)
+    }
+
+    fn execute(
         &self,
         default_workspace: Option<&Utf8Path>,
         state: &mut StateConfig,
