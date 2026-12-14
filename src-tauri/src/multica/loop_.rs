@@ -2528,7 +2528,8 @@ mod tests {
             let response = r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"done","status":"custom_done","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":1,"next_cursor":null}"#;
             let (request, _) = capture_request(&listener, "200 OK", response, || {}).await;
             assert!(
-                request.starts_with("GET /api/daemon/workspaces/ws-a/board?scope=mine&limit=200 ")
+                request
+                    .starts_with("GET /api/daemon/workspaces/ws-a/board?scope=maling&limit=200 ")
             );
         };
         let (board, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {

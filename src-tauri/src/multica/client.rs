@@ -1688,7 +1688,7 @@ impl MulticaClient {
     ) -> Result<Vec<BoardIssue>, MulticaError> {
         let mut url = self.issue_route("/api/daemon/workspaces", workspace_id, "board")?;
         url.query_pairs_mut()
-            .append_pair("scope", "mine")
+            .append_pair("scope", "maling")
             .append_pair("limit", &ISSUE_BOARD_PAGE_LIMIT.to_string());
         let pat = self.issue_pat()?;
         let mut board = Vec::<BoardIssue>::new();
@@ -2546,7 +2546,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn issue_board_reads_mine_in_200_row_pages() {
+    async fn issue_board_reads_maling_in_200_row_pages() {
         for count in [0_usize, 1, 200, 201, 5000] {
             let pages = count.div_ceil(200).max(1);
             let responses = (0..pages)
@@ -2584,7 +2584,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     request.lines().next().unwrap(),
                     format!(
-                        "GET /api/daemon/workspaces/team%2Fx/board?scope=mine&limit=200{cursor} HTTP/1.1"
+                        "GET /api/daemon/workspaces/team%2Fx/board?scope=maling&limit=200{cursor} HTTP/1.1"
                     )
                 );
                 assert!(
@@ -2623,7 +2623,7 @@ pub(crate) mod tests {
         assert_eq!(row.assignee_name.as_deref(), Some("Reviewer"));
         assert_eq!(row.issue_kind.as_deref(), Some("test"));
         assert!(server.join().unwrap()[1].starts_with(
-            "GET /api/daemon/workspaces/ws/board?scope=mine&limit=200&cursor=a%26b HTTP/1.1"
+            "GET /api/daemon/workspaces/ws/board?scope=maling&limit=200&cursor=a%26b HTTP/1.1"
         ));
     }
 
