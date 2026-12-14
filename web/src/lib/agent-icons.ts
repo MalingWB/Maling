@@ -2,8 +2,6 @@ import { cn } from '@/lib/utils';
 
 const AGENT_ICON_SCALE_CLASS: Record<string, string> = {
   codex: 'scale-125',
-  gemini: 'scale-110',
-  opencode: 'scale-110',
 };
 
 export const AGENT_ICON_ACCEPT = 'image/png,image/jpeg,image/webp,image/svg+xml';

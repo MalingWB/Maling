@@ -86,7 +86,8 @@ Agent Cards
 - 官方 Cursor 的候选 `version` 是上游发布日期（`YYYY.MM.DD`，必须是真实日期），原样记录，包括月、日的前导零；它不参与 `cursor-agent acp` 启动命令。其他官方条目接受精确 SemVer 或允许补零的三段数字版本（如 `001.02.003`），保留 Registry 原值；配置 `versionPins` 时使用锁定的精确 npm 版本。本地补充版本须与验收版本一致。刷新候选版本不等于重新验收，不得改写 `validatedVersion`。
 - 同一 worktree 先完成目录刷新，再编译和封包；构建期间不得并发刷新 Catalog。Cargo 用桌面端实际使用的 Rust 解析器校验该目录，不兼容时终止构建。异步打多个包应使用独立 worktree；发布门禁按原生平台 runner 验证。
 - Catalog 对当前平台的限制使用 `{ os: windows | macos | linux, arch: x86_64 | aarch64 }`，由后端统一过滤并在创建接口再次校验。Web 不拼接 `win32-arm64` 等平台字符串；不支持时返回 `agent.unsupported-platform`。既有实例不因新限制被删除或隐藏
-- 构建与发版脚本合并官方 Registry 与受控 local supplement，校验 14 项内置 Agent 的身份、平台、版本及图标。联网刷新与离线维护从 `web/public/agent-icons/<iconKey>.svg` 读取同一份经过版本管理的彩色资源。图标缺失或内容无效时终止发布，并记录 Agent ID 和本地路径。Registry 图标地址仅作为来源元数据。
+- 构建与发版脚本合并官方 Registry 与受控 local supplement，校验 14 项内置 Agent 的身份、平台、版本及图标。联网刷新与离线维护从 `web/public/agent-icons/<iconKey>.svg` 读取同一份经过版本管理的品牌资源。图标缺失或内容无效时终止发布，并记录 Agent ID 和本地路径。Registry 图标地址仅作为来源元数据。
+- 内置 Agent 优先使用官方品牌包或产品官网发布的独立图标，保留原始轮廓、品牌配色和官方底色。单色标识按原色交付。官方明暗版本由同一 SVG 根据客户端当前 `color-scheme` 显示。官网图标更新通过仓库资源变更随新安装包交付。逐项来源见 [Agent 管理开发计划](../../../开发计划/新增流程/agent管理.md)。
 - snapshot、Catalog 和图标先在 staging 中完整生成并校验，全部成功后通过有界 recovery journal 与逐文件原子替换发布；提交前普通失败整批回滚，正式产物必须与执行前逐字节一致。进程中断后，只有全部目标存在状态与摘要均符合新版才确认整批新版，否则整批恢复旧版，包括删除本次新建文件、恢复本次删除文件；恢复所需 journal 或备份无效时停止并保留恢复证据，不能接受新旧混合结果。离线维护使用已提交 snapshot、local supplement 与图标，不访问网络
 - Kimi Code 的主 Skills 根目录为 `.kimi-code`，兼容读取通用 `.agents`；Gold Band 在这些根目录下统一追加 `skills`
 - Pi 的官方 Skills 根目录按作用域不同：全局为 `~/.pi/agent/skills`，项目为 `<project>/.pi/skills`，两端兼容读取 `.agents/skills`；Pi 模板因此默认开启主目录拆分，全局主目录为 `.pi/agent`、项目主目录为 `.pi`
@@ -200,7 +201,7 @@ Agent 管理页不是 workflow 编辑器，但它决定 workflow 里声明的 ag
 
 当前约束：
 - workflow 节点中的 `provider` 字段表示稳定的 managed Agent ID
-- workflow 画布、Agent 选择器、会话标题和侧栏统一从当前 `AgentRegistryVm.agents` 实例读取 display name 与 icon，不允许维护按 provider ID 推导图标的内置白名单；因此 Catalog Agent、自定义 Agent、用户上传图标和默认通用图标共享同一展示语义。Select / 列表式 Agent 选择器的触发器与选项都必须渲染该 icon，不能只展示 display name，也不得用通用 Bot 图标替代实例 icon。Select 身份槽按 SVG viewBox 原样绘制，避免缩放裁切花瓣；会话栏、搜索和会话头继续用 `agentIconClass` 默认视觉重量缩放。带浅色底座的画布节点和 Agent 卡片井同样保留缩放
+- workflow 画布、Agent 选择器、会话标题和侧栏统一从当前 `AgentRegistryVm.agents` 实例读取 display name 与 icon，不允许维护按 provider ID 推导图标的内置白名单；因此 Catalog Agent、自定义 Agent、用户上传图标和默认通用图标共享同一展示语义。Select / 列表式 Agent 选择器的触发器与选项都必须渲染该 icon，不能只展示 display name，也不得用通用 Bot 图标替代实例 icon。图标按 SVG viewBox 显示，避免裁切原始轮廓和底色。现有 Codex 资源的透明留白补偿集中在 `agentIconClass`，仅用于允许补偿的图标槽。
 - 创建任务与工作流编辑器的节点 Agent 下拉展示全部已配置 Agent；最近一次 doctor 成功的 Agent 可选择，未运行 doctor、doctor 失败或诊断缓存缺失的 Agent 保留展示但禁用，并展示与 Agent 管理横幅相同的 compact 诊断原因，不展开完整 stderr。是否来自内置 Catalog 不参与可用性判断
 - 已有节点引用的 Agent 诊断失败后必须保留原选择，不得把节点表现为“未关联 Agent”；该工作流不能保存或启动，后端命令入口继续拦截，用户可到 Agent 管理页手动重试诊断
 - 若节点引用的 agent type 未在 Agent 管理页中配置或未通过 doctor，则 workflow 校验失败

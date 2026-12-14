@@ -41,7 +41,7 @@ Catalog 与实例必须分域管理：
 主 Skills 目录默认由全局与项目作用域共用。编辑 Sheet 在标题右侧提供带 Tooltip 的分裂图标按钮；开启后按钮呈选中态，单输入框拆为“全局主目录 / 项目主目录”，关闭后恢复共用主目录。数据层以可选项目主目录字段表达拆分状态，不维护独立布尔值。目录策略按作用域生成：全局写入全局主目录，项目写入项目主目录；两端读取时都在各自主目录后追加共用兼容目录，兼容目录始终只读。Catalog、设置实例、Tauri 输入/VM、SkillManager、原生命令扫描和同步状态必须消费同一目录策略接口，禁止在 Pi 调用点判断 Agent ID。
 
 自定义 Agent 表单需要用户配置稳定 Agent ID、display name、icon、命令、参数、环境和主/兼容 Skills 目录。界面将原“Agent 类型”准确命名为“Agent ID”，说明其创建后不可修改。编辑器显式维护 Catalog 新建、自定义新建、已有实例编辑三种来源状态，Agent ID 锁定规则不得从当前输入文本推导；自定义输入即使暂时与 `kimi` 等 Catalog ID 相同，也必须允许继续输入后缀。Agent ID 的即时规范化必须识别 IME composition 生命周期，组合期间不改写临时文本，组合结束后再过滤为小写字母、数字和连字符。system prompt 能力由 Gold Band 内部维护，不提供用户开关；自定义 Agent 固定为不支持。icon 可使用系统文件选择器导入不超过 1 MB 的 PNG、JPEG、WebP 或 SVG，并以 data URI 持久化；新建自定义 Agent 与空 icon 默认使用项目 `gold-band` Logo，已有明确保存为 `agent` 的实例不迁移。主 Skills 目录允许为空，表示该 Agent 不参与 Skills 读写与同步。
-Agent 图标按 Catalog `iconKey` 从同一目录打包。Amp、Claude、CodeBuddy Code、Codex、Gemini、Kimi Code、Qoder 和 Qwen Code 取自 Lobe Icons 提交 `5034719d101444e1e5931831bdc1a858c9111f8a` 中 `packages/static-svg/icons` 的彩色 SVG，随包附 `LICENSE-lobe-icons.txt`。Kimi Code 和 Qoder 增加浅色底座，以便在深色主题的小尺寸控件上保留轮廓。Cursor、Goose、OpenCode、Pi 和 ZCode 保留既有标识轮廓并加入彩色底座。DeepSeek Harness 沿用现有官方蓝色标识。
+Agent 图标按 Catalog `iconKey` 从同一目录打包。内置图标使用官方品牌包或产品官网发布的标识，逐项来源见本文件的「内置 Agent 官方品牌图标」记录。
 新增agent时，已经新增过的agent类型，不能重复新增
 agent配置需要做持久化管理；修改 Sheet 的参数和环境变量使用可换行的多行编辑区，编辑时不即时吞掉空行或换行；参数保存时按空格或换行拆分，环境变量保存时按行解析；保存成功后只清空当前 agent 的旧诊断状态，并由后端后台自动诊断该 agent 一次，保存接口不得等待本次或已经运行中的 doctor，持久化完成后前端立即关闭 Sheet 并提示“配置已保存，正在后台诊断”；自动诊断期间卡片显示诊断中并禁用重复修改、删除和诊断，完成后通过桌面事件刷新全局 Agent registry；新增、编辑或删除某个 agent 时，不允许把其他已诊断 agent 一并回退成未诊断
 
@@ -178,7 +178,7 @@ Agent 实例新增两个独立能力配置：
 - 公共 Sheet 已让 overlay 默认跟随 `modal`：桌面编辑/详情侧栏统一标记为非模态且不再渲染遮罩，窄屏工作区等真正模态的 Sheet 继续保留遮罩，消除保存/关闭时全局页面由暗变亮的闪烁
 - Agent 删除确认框已将 `open` 与 target 统一管理；确认、取消或删除失败只关闭弹窗，退出动画期间保留 Agent 名称，避免文案中间消失
 - 编辑器来源状态同时保存默认 icon key 与名称：Catalog Agent 的恢复目标为自身 Catalog 图标，自定义 Agent 的恢复目标为 Gold Band Logo；Rust 创建接口对空 icon 使用同一来源规则
-- 内置单色 Agent icon 已通过统一图标 helper 适配深色主题；品牌彩色、自定义 URL 和默认 Gold Band Logo 不做反色处理
+- 内置图标中的官方明暗版本随客户端配色显示，导入图片和 Gold Band Logo 直接使用各自的资源。
 - 已将 system prompt 和跨端会话能力下沉到实例运行策略，补齐 schema v3 一次性迁移
 - 接口级回归覆盖：精选十一项完整性、Amp/Pi/GLM 范围、全局/项目目录拆分策略、空 Skills 目录、默认 icon、跨端能力归一化、system prompt 注入策略和 Catalog 生成失败策略
 - 验证结果：`cargo check --workspace --all-targets -j 1` 通过；Rust 库实际执行 518 项，517 项通过，本功能新增测试全部通过，唯一失败为既有 `acp::branches::tests::result_migration_v2_removes_legacy_background_acknowledgements`（期望 `queued`、实际 `completed`），单独复跑仍失败；桌面 `ManagedAgentInput` 命令边界测试 2 项全部通过
@@ -238,3 +238,28 @@ Agent 实例新增两个独立能力配置：
 - 构建和客户端统一校验 Catalog 版本，保留官方 Registry 的原始版本格式。`validatedVersion` 与 `versionPins` 继续校验精确版本。
 - 原实现中 Rust 回归复现版本校验错误，生成器回归复现非法版本未被拒绝。修复后 Catalog 生成测试 52 项通过，Rust Catalog、配置和引导相关测试 143 项通过。使用实际 Registry 快照生成 14 条模板，从新 NSIS 包提取 EXE 并用临时用户目录启动，确认 Windows 主窗口显示首次引导。
 - 过度设计与性能复核。复用现有生成器、解析器与 SemVer 库。构建处理固定 14 项，客户端继续一次性解析内置数据，启动过程没有额外 I/O 或进程。
+
+## 2026-12-03 内置 Agent 官方品牌图标
+
+之前的彩色图标方案给部分单色标识增加了项目自定义底色，并要求所有内置资源都有彩色填色。本轮以官方产品标识的配色为验收标准，沿用 `iconKey` 与本地 SVG。品牌包有独立图标时采用该图标。产品站点仅提供 PNG 或 ICO 时，把官方图片嵌入独立 SVG，ICO 取官方 64 像素帧再转为 PNG。Cursor 和 OpenCode 的两份官方资源共用一个 SVG，通过 `prefers-color-scheme` 响应客户端设置后的 `color-scheme`。Pi 和 DeepSeek Harness 沿用官方 SVG 自带的配色逻辑。
+
+| Agent | 随包资源出处 |
+| --- | --- |
+| Amp | [官网标签页图标](https://ampcode.com/favicon.svg?v=2) |
+| Claude | [Claude 官网图标](https://claude.com/icon.svg) |
+| CodeBuddy Code | [CLI 官网图标](https://download.codebuddy.cn/web/website/946a8a71f9985f34f0bfdc87ce1af2c8d9635b9a/assets/logo.svg) |
+| Codex | [Lobe Icons Codex 彩色图标](https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/codex-color.svg)，随包附 `LICENSE-lobe-icons.txt`。已查到的商店和扩展图标为 ChatGPT 通用标识，独立的 Codex 官方图标文件待确认。 |
+| Cursor | [官网浅色图标](https://cursor.com/marketing-static/favicon-light.svg) · [官网深色图标](https://cursor.com/marketing-static/favicon.svg) |
+| DeepSeek Harness | [Harness 官网标签页图标](https://www.deepseek.com/harness/favicon.svg) |
+| Gemini | [Gemini CLI 品牌包](https://geminicli.com/brand-kit/)的全彩图标 |
+| goose | [goose 官网标签页图标](https://goose-docs.ai/img/favicon.ico)，源文件内容为 PNG |
+| Kimi Code | [Kimi Code CLI 官方文档图标](https://moonshotai.github.io/kimi-code/favicon.ico) |
+| OpenCode | [品牌包](https://opencode.ai/brand/)的浅色和深色方形标识 |
+| Pi | [官网标签页图标](https://pi.dev/favicon.svg) |
+| Qoder | [官网标签页图标](https://qoder.com/favIcon.svg) |
+| Qwen Code | [Qwen Code 官方文档图标](https://qwenlm.github.io/qwen-code-docs/favicon.png?v=2) |
+| ZCode | [ZCode 官网 48 像素标签页图标](https://zcode.z.ai/favicon-48x48.png?v=20260707-transparent) |
+
+过度设计复核。复用现有 Catalog、SVG 发布流程和浏览器配色机制，主题变化通过现有颜色模式传递。性能复核。14 份内置 SVG 共约 152 KiB，每个可见图标加载一份本地资源，Catalog 数据和 I/O 路径沿用原实现。
+
+验收覆盖选项中的全部 14 个图标、官方配色和紧凑尺寸。旧资源触发 5 项失败，替换后 29 项前端相关测试、51 项 Catalog 测试、类型检查和生产构建通过。内置浏览器用 1280 与 390 像素宽度验证浅色和深色主题、选中及禁用项，以及 135 字符名称的编辑预览和拉宽恢复。生产产物中的图标逐个与源文件比对一致。

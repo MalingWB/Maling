@@ -44,19 +44,10 @@ describe('conversation composer autosize contract', () => {
     // multica chip / 斜杠标签（绝对定位在包装层内）随正文首行滚出视野，不再悬浮遮挡。
     expect(composerSource).toContain('maxHeight={null}');
     expect(composerSource).not.toContain('textareaMaxHeightPx');
-    expect(composerSource).toContain(
-      '<div className={CONVERSATION_HOME_COMPOSER_LAYOUT.inputScrollContainerClassName}>',
+    expect(composerSource).toMatch(
+      /<div\s+[^>]*className=\{CONVERSATION_HOME_COMPOSER_LAYOUT\.inputScrollContainerClassName\}[^>]*>\s*<ComposerLeadingAdornment\b/u,
     );
-    // leading adornment 槽（slash 标签 + multica chip）由 ComposerLeadingAdornment 组件渲染，
-    // 其消费点必须位于滚动包装层内部（在其开标签之后渲染），组件内的槽位 span 必须使用
-    // COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME 槽位常量（absolute z-10 inline-flex … +
-    // left-0 top-2）绝对定位，不再各自硬编码类名字符串。
-    const wrapperIndex = composerSource.indexOf(
-      'CONVERSATION_HOME_COMPOSER_LAYOUT.inputScrollContainerClassName',
-    );
-    const slotIndex = composerSource.indexOf('<ComposerLeadingAdornment');
-    expect(wrapperIndex).toBeGreaterThan(-1);
-    expect(slotIndex).toBeGreaterThan(wrapperIndex);
+    // leading adornment 槽在滚动包装层内使用共享的绝对定位类。
     expect(adornmentSource).toContain(
       '${COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME} left-0 top-2 max-w-full',
     );

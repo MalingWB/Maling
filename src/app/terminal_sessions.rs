@@ -17,8 +17,8 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use base64::Engine as _;
@@ -995,10 +995,7 @@ mod tests {
 
         // The closed session is gone from the merged view.
         assert!(
-            !manager
-                .list()
-                .iter()
-                .any(|v| v.session_id == session_id),
+            !manager.list().iter().any(|v| v.session_id == session_id),
             "the closed session disappears from list()"
         );
     }

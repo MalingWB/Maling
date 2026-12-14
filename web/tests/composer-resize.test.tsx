@@ -3,6 +3,9 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ComposerResizeHandle } from '../src/components/conversation/ComposerResizeHandle';
+import { TooltipProvider } from '../src/components/ui/tooltip';
+import i18n from '../src/i18n';
 import {
   COMPOSER_INPUT_AUTO_DROP_PX,
   composerInputHeightStorageKey,
@@ -27,15 +30,9 @@ function ResizeProbe({ controller, getBaseHeight }: {
   const resize = useComposerResize({ getBaseHeight, scope: 'session' });
   controller.read = () => resize;
   return (
-    <div
-      data-testid="probe"
-      onPointerDown={resize.gripPointerDown}
-      onKeyDown={resize.gripKeyDown}
-      data-manual={resize.manualHeight ?? ''}
-      data-drag={resize.dragHeight ?? ''}
-      data-style={JSON.stringify(resize.inputContainerStyle)}
-      data-max-height={String(resize.promptInputMaxHeight)}
-    />
+    <TooltipProvider>
+      <ComposerResizeHandle resize={resize} />
+    </TooltipProvider>
   );
 }
 
@@ -72,7 +69,7 @@ describe('composer manual resize', () => {
     act(() => {
       root.render(<ResizeProbe controller={controller} getBaseHeight={getBaseHeight} />);
     });
-    probe = host.querySelector<HTMLElement>('[data-testid="probe"]')!;
+    probe = host.querySelector<HTMLElement>('[data-composer-resize-handle="true"]')!;
     // Route addEventListener into a capture map the test can dispatch through.
     const listeners = new Map<string, Array<(e: unknown) => void>>();
     (probe as unknown as { __listeners: Map<string, Array<(e: unknown) => void>> }).__listeners = listeners;
@@ -140,6 +137,8 @@ describe('composer manual resize', () => {
   it('drags from the current content height and commits above the drop threshold', () => {
     setViewportHeight(1000);
     mount(() => 96);
+    expect(probe.matches('[role="separator"][data-slot="tooltip-trigger"]')).toBe(true);
+    expect(probe.getAttribute('aria-label')).toBe(i18n.t('errors.composer.resizeHandle'));
     expect(controller.read().manualHeight).toBeNull();
     expect(controller.read().promptInputMaxHeight).toBeUndefined();
     expect(controller.read().inputContainerStyle).toBeNull();

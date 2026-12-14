@@ -104,8 +104,8 @@ use commands_conversation::{
     get_conversation_run_summary_page, get_conversation_sidebar_bootstrap,
     get_conversation_task_page, get_conversation_task_summary, get_conversation_workspaces,
     get_generation_history_page, get_scheduled_runtime_settings, get_scheduled_task,
-    get_scheduled_task_diagnostics, list_scheduled_execution_history, list_scheduled_tasks, mark_conversation_task_unread,
-    materialize_conversation_attachments, pin_conversation,
+    get_scheduled_task_diagnostics, list_scheduled_execution_history, list_scheduled_tasks,
+    mark_conversation_task_unread, materialize_conversation_attachments, pin_conversation,
     preflight_conversation_execution_plan_save, recover_conversation_execution_plan_operation,
     remove_conversation_workspace, reorder_pinned_conversations, rerun_conversation_task,
     run_scheduled_task_now, save_conversation_execution_plan, save_conversation_preference,
@@ -119,11 +119,11 @@ use gold_band::observability::{init_tracing, touch_log_file_best_effort};
 use gold_band::storage::sqlite::init_search_index;
 use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
-    cancel_remote_skill_pull, decide_upstream_pull, get_remote_issue_board, get_remote_skill_detail,
+    cancel_remote_skill_pull, decide_upstream_pull, get_remote_execution_history,
+    get_remote_execution_summary, get_remote_issue_board, get_remote_skill_detail,
     get_remote_task_requirement, list_remote_skills, list_upstream_pull_pendings,
-    pull_remote_skills, recover_remote_work_dir_sessions, get_remote_execution_history, get_remote_execution_summary,
-    remove_remote_completed_task, rerun_remote_issue, set_active_multica_workspace,
-    start_remote_conversation_run,
+    pull_remote_skills, recover_remote_work_dir_sessions, remove_remote_completed_task,
+    rerun_remote_issue, set_active_multica_workspace, start_remote_conversation_run,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
 use image_actions::{copy_image_to_clipboard, save_image_as};

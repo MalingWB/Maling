@@ -175,7 +175,12 @@ impl BoardAccess {
     }
     /// Only a committed active workspace switch cancels delivery. Reading a different
     /// board changes the evidence cache, not the user's selected workspace.
-    pub(crate) fn active_workspace_selected(&mut self, generation: u64, previous: Option<&str>, workspace: &str) {
+    pub(crate) fn active_workspace_selected(
+        &mut self,
+        generation: u64,
+        previous: Option<&str>,
+        workspace: &str,
+    ) {
         if let Some(departed) = previous.filter(|id| *id != workspace) {
             self.invalidate_runtime(Some(departed));
         }
@@ -367,18 +372,27 @@ impl BoardAccess {
         issue: &str,
         receipt: Result<String, MulticaError>,
     ) -> Result<String, MulticaError> {
-        let fence = self.posts.get_mut(&(workspace.to_owned(), issue.to_owned()));
-        let Some(fence) = fence.filter(|f| generation == self.generation && f.finished.is_none()) else {
+        let fence = self
+            .posts
+            .get_mut(&(workspace.to_owned(), issue.to_owned()));
+        let Some(fence) = fence.filter(|f| generation == self.generation && f.finished.is_none())
+        else {
             // The original reservation is gone. Never export a late success into a new binding.
             return receipt.and(Err(MulticaError::RerunAcceptedUnlinked));
         };
         fence.finished = Some(self.sequence);
-        if matches!(receipt, Ok(_) | Err(MulticaError::RerunUnconfirmed | MulticaError::RerunAcceptedUnlinked)) {
+        if matches!(
+            receipt,
+            Ok(_) | Err(MulticaError::RerunUnconfirmed | MulticaError::RerunAcceptedUnlinked)
+        ) {
             fence.replaced.extend(fence.candidates.drain());
         } else {
             fence.candidates.clear();
         }
-        if receipt.as_ref().is_ok_and(|id| fence.receipt_revoked || fence.replaced.contains(id)) {
+        if receipt
+            .as_ref()
+            .is_ok_and(|id| fence.receipt_revoked || fence.replaced.contains(id))
+        {
             return Err(MulticaError::RerunAcceptedUnlinked);
         }
         receipt
@@ -446,12 +460,18 @@ mod tests {
         access.revoke_workspace(1, "a");
         refresh(&mut access);
         assert!(!access.reserve(1, "a", "i"));
-        assert!(matches!(access.finish_rerun(1, "a", "i", Ok("T2".into())), Err(MulticaError::RerunAcceptedUnlinked)));
+        assert!(matches!(
+            access.finish_rerun(1, "a", "i", Ok("T2".into())),
+            Err(MulticaError::RerunAcceptedUnlinked)
+        ));
         assert!(access.blocks_claim(1, "a", "i", "T1"));
         refresh(&mut access);
         assert!(access.reserve(1, "a", "i"));
         access.invalidate_runtime(Some("other-workspace"));
-        assert_eq!(access.finish_rerun(1, "a", "i", Ok("T3".into())).unwrap(), "T3");
+        assert_eq!(
+            access.finish_rerun(1, "a", "i", Ok("T3".into())).unwrap(),
+            "T3"
+        );
         assert!(access.blocks_claim(1, "a", "i", "T1"));
     }
 
@@ -468,7 +488,9 @@ mod tests {
         let e = access.begin(1, "a", false);
         access.observe_execution("a", e, queued_tasks(&["T1"]));
         assert!(access.reserve(1, "a", "i"));
-        access.finish_rerun(1, "a", "i", Err(MulticaError::RerunUnconfirmed)).unwrap_err();
+        access
+            .finish_rerun(1, "a", "i", Err(MulticaError::RerunUnconfirmed))
+            .unwrap_err();
         access.select(1, "b");
         assert!(
             access.blocks_claim(1, "a", "i", "T1"),
@@ -496,7 +518,9 @@ mod tests {
             access.blocks_claim(1, "a", "i", "T2"),
             "POST is still on the wire"
         );
-        access.finish_rerun(1, "a", "i", Err(MulticaError::RerunRejected)).unwrap_err();
+        access
+            .finish_rerun(1, "a", "i", Err(MulticaError::RerunRejected))
+            .unwrap_err();
         assert!(access.blocks_claim(1, "a", "i", "T1"));
         assert!(
             !access.blocks_claim(1, "a", "i", "T2"),
@@ -509,7 +533,10 @@ mod tests {
         assert!(access.posts.is_empty(), "fresh evidence retired the old ID");
         assert!(access.reserve(1, "a", "i"));
         access.select(2, "a");
-        assert!(matches!(access.finish_rerun(1, "a", "i", Ok("late".into())), Err(MulticaError::RerunAcceptedUnlinked)));
+        assert!(matches!(
+            access.finish_rerun(1, "a", "i", Ok("late".into())),
+            Err(MulticaError::RerunAcceptedUnlinked)
+        ));
         assert!(!access.blocks_claim(2, "a", "i", "T2"));
     }
 
