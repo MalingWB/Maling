@@ -770,6 +770,13 @@ pub struct RuntimeAssetSummary {
 pub enum RuntimeAssetPayload {
     Role(gold_band::app::MulticaRoleExchange),
     Workflow(gold_band::app::MulticaWorkflowExchange),
+    WorkflowLegacy {
+        id: String,
+        name: String,
+        #[serde(rename = "isBuiltIn")]
+        is_built_in: bool,
+        workflow: gold_band::dsl::WorkflowDsl,
+    },
     Skill(super::runtime_assets::runtime_skill::WireSkillBundle),
 }
 
@@ -833,7 +840,9 @@ fn daemon_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         "x-client-capabilities",
-        reqwest::header::HeaderValue::from_static("runtime-assets-skill-v1"),
+        reqwest::header::HeaderValue::from_static(
+            "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1",
+        ),
     );
     headers
 }
@@ -954,6 +963,22 @@ impl MulticaClient {
         body: &T,
         per_request_timeout: Option<Duration>,
     ) -> Result<Response, MulticaError> {
+        let response = self
+            .json_send_raw(method, path, workspace_id, body, per_request_timeout)
+            .await?;
+        map_status(path, response.status())?;
+        Ok(response)
+    }
+
+    /// Preserve the HTTP status for endpoints with a specific rejection contract.
+    async fn json_send_raw<T: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        workspace_id: Option<&str>,
+        body: &T,
+        per_request_timeout: Option<Duration>,
+    ) -> Result<Response, MulticaError> {
         let mut req = self.http.request(method.clone(), self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
@@ -964,13 +989,10 @@ impl MulticaClient {
         if let Some(d) = per_request_timeout {
             req = req.timeout(d);
         }
-        let resp = req
-            .json(body)
+        req.json(body)
             .send()
             .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("{method} {path} failed: {e}")))?;
-        map_status(path, resp.status())?;
-        Ok(resp)
+            .map_err(|e| MulticaError::NetworkFailed(format!("{method} {path} failed: {e}")))
     }
 
     /// 发送带 body 的已认证 POST 并按状态码映射错误，返回反序列化结果。
@@ -1311,12 +1333,40 @@ impl MulticaClient {
         request_id: &str,
         report: &RuntimeAssetsInstallReport,
     ) -> Result<(), MulticaError> {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/assets/install/{request_id}/result");
+        let bundled = report.status == "completed"
+            && matches!(&report.payload, Some(RuntimeAssetPayload::Workflow(w)) if !w.roles.is_empty());
+        let status = self.send_asset_report(&path, report, bundled).await?;
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            // The gateway definitively rejected the bytes. Retry delivery only of the
+            // small terminal report, even if its response is subsequently lost.
+            let failure = RuntimeAssetsInstallReport {
+                status: "failed",
+                payload: None,
+                result: None,
+                error: Some("multica.workflow.export-payload-too-large".into()),
+            };
+            let status = self.send_asset_report(&path, &failure, true).await?;
+            map_status(&path, status)?;
+        }
+        Ok(())
+    }
+
+    async fn send_asset_report(
+        &self,
+        path: &str,
+        report: &RuntimeAssetsInstallReport,
+        distinguish_413: bool,
+    ) -> Result<StatusCode, MulticaError> {
         self.with_network_retry("report_runtime_assets_install", || async {
-            let path =
-                format!("/api/daemon/runtimes/{runtime_id}/assets/install/{request_id}/result");
-            self.json_send(Method::POST, &path, None, report, None)
-                .await?;
-            Ok(())
+            let status = self
+                .json_send_raw(Method::POST, path, None, report, None)
+                .await?
+                .status();
+            if !(distinguish_413 && status == StatusCode::PAYLOAD_TOO_LARGE) {
+                map_status(path, status)?;
+            }
+            Ok(status)
         })
         .await
     }
@@ -3568,7 +3618,9 @@ pub(crate) mod tests {
                     headers.push_str(&line.to_ascii_lowercase());
                 }
                 assert!(headers.contains("authorization: bearer test-pat\r\n"));
-                assert!(headers.contains("x-client-capabilities: runtime-assets-skill-v1\r\n"));
+                assert!(headers.contains(
+                    "x-client-capabilities: runtime-assets-skill-v1, runtime-assets-workflow-roles-v1\r\n"
+                ));
                 let mut body = [0; 2];
                 stream.read_exact(&mut body).await.unwrap();
                 assert_eq!(&body, b"{}");
@@ -3969,7 +4021,7 @@ pub(crate) mod tests {
                 headers
                     .lines()
                     .find_map(|s| s.strip_prefix("x-client-capabilities: ")),
-                Some("runtime-assets-skill-v1")
+                Some("runtime-assets-skill-v1, runtime-assets-workflow-roles-v1")
             );
             assert!(headers.contains("authorization: bearer daemon-token"));
         }
@@ -3997,6 +4049,68 @@ pub(crate) mod tests {
         assert_eq!(
             body(4)["assets"][0],
             json!({"key":"k","name":"Display","description":"d","type":"skill","is_builtin":false})
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_role_export_replaces_only_definite_http_413_with_small_failure() {
+        let exchange = serde_json::from_value(json!({
+            "id":"w", "name":"w", "workflow":{"version":"0.1","id":"w","entry":"dev","nodes":[],"edges":[]},
+            "roles":[{"name":"r","description":"","content":"private role body","is_builtin":false}]
+        })).unwrap();
+        let mut report = RuntimeAssetsInstallReport {
+            status: "completed",
+            payload: Some(RuntimeAssetPayload::Workflow(exchange)),
+            result: None,
+            error: None,
+        };
+        // A lost response has no authoritative status: retry the original. After an
+        // explicit rejection, even a lost response to the small report must not replay it.
+        for (statuses, completed_count) in [(vec![413, 200], 1), (vec![0, 413, 0, 200], 2)] {
+            let (base, server) = mock_http_responses(
+                statuses
+                    .into_iter()
+                    .map(|s| (s, "private gateway diagnostic"))
+                    .collect(),
+            );
+            let client = MulticaClient::new(base, None).unwrap();
+            client
+                .report_runtime_assets_install_result("runtime", "order", &report)
+                .await
+                .unwrap();
+            for (index, call) in server.join().unwrap().iter().enumerate() {
+                assert!(
+                    call.starts_with(
+                        "POST /api/daemon/runtimes/runtime/assets/install/order/result"
+                    )
+                );
+                let body = serde_json::from_str::<serde_json::Value>(
+                    call.split_once("\r\n\r\n").unwrap().1,
+                )
+                .unwrap();
+                let expected = if index < completed_count {
+                    serde_json::to_value(&report).unwrap()
+                } else {
+                    json!({"status":"failed", "payload":null, "result":null,"error":"multica.workflow.export-payload-too-large"})
+                };
+                assert_eq!(body, expected);
+            }
+        }
+        // A role-free workflow remains on the pre-existing endpoint retry contract.
+        let Some(RuntimeAssetPayload::Workflow(workflow)) = report.payload.as_mut() else {
+            unreachable!()
+        };
+        workflow.roles.clear();
+        let (base, server) = mock_http_responses(vec![(413, ""), (200, "")]);
+        MulticaClient::new(base, None)
+            .unwrap()
+            .report_runtime_assets_install_result("runtime", "order", &report)
+            .await
+            .unwrap();
+        let calls = server.join().unwrap();
+        assert_eq!(
+            calls[0].split_once("\r\n\r\n").unwrap().1,
+            calls[1].split_once("\r\n\r\n").unwrap().1
         );
     }
 
@@ -4122,7 +4236,7 @@ pub(crate) mod tests {
         assert!(json["result"].is_null());
 
         // export completed（workflow）：payload 承载模板 envelope（isBuiltIn camelCase、
-        // 四键形状、绝不携带 modelBindings——multaca 发布校验 MODEL_BINDINGS_PRESENT 双保险）。
+        // 保留嵌套角色，绝不携带 modelBindings）。
         let export = RuntimeAssetsInstallReport {
             status: "completed",
             payload: Some(RuntimeAssetPayload::Workflow(
@@ -4130,6 +4244,12 @@ pub(crate) mod tests {
                     id: "my-pipeline".into(),
                     name: "我的流水线".into(),
                     is_built_in: true,
+                    roles: vec![gold_band::app::MulticaRoleExchange {
+                        name: "pf-worker".into(),
+                        description: "role".into(),
+                        content: "body".into(),
+                        is_builtin: false,
+                    }],
                     workflow: WorkflowDsl {
                         version: "0.1".into(),
                         id: "workflow-abc".into(),
@@ -4146,6 +4266,7 @@ pub(crate) mod tests {
         let json = serde_json::to_value(&export).unwrap();
         assert_eq!(json["payload"]["id"], "my-pipeline");
         assert_eq!(json["payload"]["isBuiltIn"], true);
+        assert_eq!(json["payload"]["roles"][0]["name"], "pf-worker");
         assert_eq!(json["payload"]["workflow"]["entry"], "dev");
         assert!(json["payload"].get("modelBindings").is_none());
         assert!(json["payload"].get("is_builtin").is_none());

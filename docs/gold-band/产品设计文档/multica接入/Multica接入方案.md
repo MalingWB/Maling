@@ -9,6 +9,8 @@
 > - 用户发送时再次复核原 task 与原归属，才 claim/start；不把旧草稿改绑到后继 task。`backlog` 或 `in_review` 只隐藏卡片，不禁止仍合资格的原草稿发送。无 issue 的直接任务不走 issue rerun。
 > - 仅在关联 issue 的预填、发送入口各用至多一次单元素 `batch-status` 核对原 task；须确认内网实际支持领取前读取。以下旧版里程碑、流程示例及 B4 全板批量对账、D1/D1a 旧重跑流程不作为新版实现或回退路径。
 >
+> **Multica 工作流共享（2026-12-14，待内网验收）**：以[工作流随包角色对接契约](工作流随包角色-内网对接契约.md)为当前依据。安装成功意味着普通节点与动态候选的角色都能在本机按原 ID 找到；本地同 ID 不覆盖，重装可补缺。旧包仅在已有全部依赖时可安装。服务端必须在导出工单中明确选择随包格式，旧服务的请求不能取得角色正文。仅扩展 Multica 工作流工单，不改变文件交换或独立角色安装。
+>
 > **本文结构**：
 > 1. **Multica 基本原理** —— 三段式架构与码灵客户端的定位、核心实体、PAT 认证、超时与重试模型（聚焦本次接入）。
 > 2. **码灵客户端接入后的流程** —— 部署形态与目标产品形态（按钮拉列表 → 人工挑选 → 执行）。
@@ -735,6 +737,8 @@ start_multica_conversation_run(...)   # Req D：会话级续跑并入 classify_r
 - 码灵消费（开发设计 §12.83 / §12.84 / §12.85）：**中介回写**（职责铁律同 D2/D3——agent 会话只写任务记忆，HTTP 由码灵以自身 PAT 执行）。**早回写（M5-cm）**：workflow/auto 节点成功边界 + direct turn 边界即回写（产出后平台立即可见，不等终态）；终态（complete 三处 / fail / 手动取消）保留兜底，覆盖「最后一轮才写记忆」与「中途回写网络失败」。触发条件 = claim 快照 `dpms_required=true && system_story_id 为空 && issue_id 非空`（快照值随 claim 落 INFO 日志，未命中带原因落 debug——M5-cn 可观测性，内网实例 `dpms_required=false` 曾需日志往返定位）；body 从任务记忆 `storyId` 组装（正整数才回写）。去重（2026-12-08 取代旧里程碑中的 `last_dpms_report`）：在飞 run 分记成功与被拒的请求体；仅 claim 或回传成功确认关联 ID，409 的候选值不覆盖确认值；发送网络失败不记录（下一边界重试，终态是最后机会）；角色未创建/未写记忆/`storyId` 不可解析 → debug 可观测跳过（服务端 `dpms_story_missing` 对账告警兜底「任务已终态但从未回写」的运营缺口，multica web 看板渲染，码灵不消费）。
 
 **D5. 角色/工作流共享工单（runtime-assets）** ★ M5-cq（role）/ M5-cr（workflow）/ M5-cw（uninstall）/ M5-cz（Runtime 页签协议对齐） ｜ **multica 角色管理 + 工作流管理页面工单通道（共享 / Runtime 双页签，daemon API，PAT；multica ADR-0008 已全量就绪；权威契约 = `.claude/design/multica/2026-11-13-maling-runtime-asset-protocol.md`，M5-cz 起按其字段名对齐）**
+> 以下保留首版记录；其中 workflow 四键、缺失角色不阻断的说明已由[工作流随包角色对接契约](工作流随包角色-内网对接契约.md)取代。独立 role 工单不变。
+
 - 心跳 ack 增字段 ｜ `POST /api/daemon/heartbeat` 响应：`pending_runtime_assets: {id, action}`（**建议性预分类**，权威 action/asset_type 在详情；action 取值 `list` / `install` / `uninstall`——wire 上 export 仍是 `install`〔multica 兼容已部署客户端的别名：item_id 空 + payload.asset_key 即 export〕；每次心跳最多认领一个工单，多个靠后续心跳消化；pending 3min / running 60s 超时；请求为 server 内存态，404 = 已消失，放弃不重试；重复上报 stale 静默忽略，终态重复上报幂等忽略）
 - `GET /api/daemon/runtimes/{rid}/assets/request/{requestId}` ｜ 工单详情（码灵只消费 action / asset_type / item_id / payload 四字段；action 详情枚举为 `install`/`export`/`uninstall`——export 在心跳 ack 上仍别名 install 兼容已部署客户端，**详情可能显式携带 `export`**，码灵同臂处理〔M5-cz，协议 §2〕；`asset_type` 为 role/workflow 权威分派——心跳 ack 只带 {id, action} 不带类型，必须先读详情；空 = 旧版 role 容忍〔role 通道早于该字段〕；install/export/uninstall 收到未知类型 → failed 上报〔§6 防御：web gate 只挡界面入口，CLI 直连同样能触发安装端点，不得误当 role〕，list 未知类型 → `supported:false` 降级）
 - `POST /api/daemon/runtimes/{rid}/assets/{requestId}/result` ｜ list（盘点）上报：`{status, supported, assets:[{key,type,name,description,is_builtin,updated_at}]}`——**只报摘要不报正文**（role：key = 本地 profile.id，`updated_at` 上报层转 RFC3339 带本地时区偏移——multica 反馈 P4，本地存储格式 `%Y-%m-%d %H:%M:%S` 是本地约定不外露；workflow：key = 本地模板 id，`updated_at` epoch `{secs}Z` → RFC3339 UTC，description 恒空〔本地模板无描述字段〕）；`asset_type` 空 = role+workflow 合并上报（逐条带 `type`），非空**只回该类型**（web 弹窗按传入类型渲染，混入另一类显示错乱）——**`all`（M5-cz，协议 §3.1 新枚举值）与空同义全量盘点**：multica Runtime 页签重构后打开页签显式下发 `all`，若按未知类型降级 `supported:false` 会让页签直接报错

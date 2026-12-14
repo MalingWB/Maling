@@ -7,6 +7,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
 };
@@ -162,10 +163,32 @@ fn recover_unlocked(root: &Utf8Path) -> Result<()> {
     let Some(content) = bytes(&pending_path)? else {
         return Ok(());
     };
-    let pending: PendingCommit =
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Pending {
+        Onboarding(PendingCommit),
+        Bundle(WorkflowBundleCommit),
+    }
+    let pending: Pending =
         serde_json::from_slice(&content).map_err(|_| ConfigurationError::RecoveryRequired {
             phase: "read-journal".into(),
         })?;
+    let pending = match pending {
+        Pending::Onboarding(pair) => pair,
+        Pending::Bundle(bundle) => {
+            let present = crate::app::workflow_bundle_existing_ids(root, &bundle.required_roles)?;
+            match bundle.apply(root, &present, |_| Ok(())) {
+                Ok(()) => (),
+                // Only a known before/after (or Keep revision) and a missing reused role
+                // can abort. Keep any files created safely; never publish or roll back the
+                // template here. The incoming operation can now supply the missing definition.
+                Err(error) if error.is::<ReusedRoleGone>() => (),
+                Err(error) => return Err(error),
+            }
+            fs::remove_file(pending_path)?;
+            return Ok(());
+        }
+    };
     let settings = root.join("settings.json");
     let workflows = root.join("context/workflows.json");
     // Validate both before writing either: a conflict in settings must not rewrite workflows.
@@ -179,6 +202,221 @@ fn recover_unlocked(root: &Utf8Path) -> Result<()> {
     }
     fs::remove_file(pending_path)?;
     Ok(())
+}
+
+// The journal carries role IDs, never paths. Even recovery of an edited journal can only
+// publish a regular role file inside the canonical profile directory, without replacing it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowBundleCommit {
+    new_roles: BTreeMap<String, String>,
+    // ID -> one referring node, including roles reused rather than created.
+    required_roles: BTreeMap<String, String>,
+    workflows: BundleWorkflowWrite,
+}
+
+#[derive(Serialize, Deserialize)]
+enum BundleWorkflowWrite {
+    Keep { revision: String },
+    Publish(Change),
+}
+
+pub(crate) fn is_bundle_slug(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+}
+
+fn check_plain_path(path: &Utf8Path, directory: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                anyhow::ensure!(
+                    metadata.file_attributes() & 0x400 == 0,
+                    "multica.workflow.link-not-allowed"
+                );
+            }
+            anyhow::ensure!(
+                if directory {
+                    metadata.is_dir()
+                } else {
+                    metadata.is_file()
+                },
+                "multica.workflow.invalid-storage-target"
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+pub(crate) fn check_workflow_bundle_paths(root: &Utf8Path) -> Result<()> {
+    check_plain_path(&root.join("context"), true)?;
+    check_plain_path(&root.join("context/profiles"), true)?;
+    check_plain_path(&root.join("context/workflows.json"), false)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("multica.workflow.role-missing: node={node}, role={id}")]
+struct ReusedRoleGone {
+    node: String,
+    id: String,
+}
+
+impl WorkflowBundleCommit {
+    fn role_path(root: &Utf8Path, id: &str) -> Result<Utf8PathBuf> {
+        anyhow::ensure!(
+            is_bundle_slug(id) && !id.starts_with("pf-builtin-"),
+            "multica.workflow.invalid-role-id"
+        );
+        let path = root
+            .join("context/profiles")
+            .join(format!("shared-{id}.md"));
+        check_plain_path(&path, false)?;
+        Ok(path)
+    }
+
+    fn apply(
+        &self,
+        root: &Utf8Path,
+        present: &BTreeSet<String>,
+        mut after_write: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        check_workflow_bundle_paths(root)?;
+        let workflows = root.join("context/workflows.json");
+        anyhow::ensure!(
+            self.new_roles
+                .keys()
+                .all(|id| self.required_roles.contains_key(id)
+                    && is_bundle_slug(id)
+                    && !id.starts_with("pf-builtin-")),
+            ConfigurationError::RecoveryRequired {
+                phase: "validate-bundle".into()
+            }
+        );
+        let mut missing = Vec::new();
+        let mut unavailable = None;
+        for (id, node) in &self.required_roles {
+            if present.contains(id) {
+                continue;
+            }
+            let Some(after) = self.new_roles.get(id) else {
+                unavailable.get_or_insert_with(|| ReusedRoleGone {
+                    node: node.clone(),
+                    id: id.clone(),
+                });
+                continue;
+            };
+            let path = Self::role_path(root, id)?;
+            if path.try_exists()? {
+                return Err(ConfigurationError::Conflict {
+                    file: path.file_name().unwrap_or_default().into(),
+                }
+                .into());
+            }
+            missing.push((path, after));
+        }
+        let publish_workflow = match &self.workflows {
+            BundleWorkflowWrite::Keep { revision } => {
+                verify_revision(&workflows, &FileRevision::Present(revision.clone()))?;
+                None
+            }
+            BundleWorkflowWrite::Publish(change) if !state_matches(&workflows, change)? => {
+                Some(&change.after)
+            }
+            BundleWorkflowWrite::Publish(_) => None,
+        };
+        if let Some(error) = unavailable {
+            return Err(error.into());
+        }
+        for (n, (path, markdown)) in missing.into_iter().enumerate() {
+            ensure_parent_dir(&path)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().expect("role directory"))?;
+            tmp.write_all(markdown.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(path)?;
+            after_write(n + 1)?;
+        }
+        if let Some(text) = publish_workflow {
+            write_text(&workflows, text)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! { static INTERRUPT_AFTER_ROLES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+
+#[cfg(test)]
+pub(crate) fn interrupt_next_bundle_after_roles(count: usize) {
+    INTERRUPT_AFTER_ROLES.set(Some(count));
+}
+
+pub(crate) fn commit_workflow_bundle(
+    root: &Utf8Path,
+    new_roles: BTreeMap<String, String>,
+    required_roles: BTreeMap<String, String>,
+    workflows: Option<&impl Serialize>,
+    expected: &FileRevision,
+) -> Result<()> {
+    with_configuration(root, || {
+        let path = root.join("context/workflows.json");
+        verify_revision(&path, expected)?;
+        check_workflow_bundle_paths(root)?;
+        for id in new_roles.keys() {
+            let path = WorkflowBundleCommit::role_path(root, id)?;
+            if path.try_exists()? {
+                return Err(ConfigurationError::Conflict {
+                    file: path.file_name().unwrap_or_default().into(),
+                }
+                .into());
+            }
+        }
+        // The caller checked canonical identities under this same lock. Only replay
+        // after an interruption needs to scan the live role directory again.
+        let present = required_roles
+            .keys()
+            .filter(|id| !new_roles.contains_key(*id))
+            .cloned()
+            .collect();
+        let bundle = WorkflowBundleCommit {
+            required_roles,
+            new_roles,
+            workflows: match (workflows, expected) {
+                (Some(store), _) => BundleWorkflowWrite::Publish(Change {
+                    before: current_text(&path)?,
+                    after: serde_json::to_string_pretty(store)?,
+                }),
+                (None, FileRevision::Present(revision)) => BundleWorkflowWrite::Keep {
+                    revision: revision.clone(),
+                },
+                _ => {
+                    return Err(ConfigurationError::Conflict {
+                        file: path.file_name().unwrap_or_default().into(),
+                    }
+                    .into());
+                }
+            },
+        };
+        let journal = root.join(PENDING_NAME);
+        write_text(&journal, &serde_json::to_string(&bundle)?)?;
+        bundle.apply(root, &present, |_stage| {
+            #[cfg(test)]
+            if INTERRUPT_AFTER_ROLES.get() == Some(_stage) {
+                INTERRUPT_AFTER_ROLES.set(None);
+                anyhow::bail!("injected workflow bundle interruption");
+            }
+            Ok(())
+        })?;
+        fs::remove_file(journal)?;
+        Ok(())
+    })
 }
 
 pub fn commit_pair(

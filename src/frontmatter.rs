@@ -66,21 +66,49 @@ fn optional_header_start(reader: &mut impl std::io::BufRead) -> Result<Option<u6
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("material header exceeds byte budget")]
+struct HeaderLimit;
+
+/// Unlike a display-only projection, installation must not infer that an unknown ID is absent.
+/// An invalid closed header cannot describe a loadable role; an I/O error or an incomplete
+/// over-budget header can. Support legacy long fields without reading an unbounded file.
+pub(crate) fn read_role_header(
+    reader: impl std::io::Read,
+) -> Result<Option<BTreeMap<String, String>>> {
+    const ROLE_HEADER_LIMIT: usize = 1024 * 1024;
+    let mut reader = std::io::BufReader::with_capacity(
+        INVENTORY_BUFFER_BYTES,
+        reader.take((3 + ROLE_HEADER_LIMIT + 1) as u64),
+    );
+    if optional_header_start(&mut reader)?.is_none() {
+        return Ok(None);
+    }
+    match read_header_fields_with_limit(&mut reader, ROLE_HEADER_LIMIT) {
+        Err(e) if !e.is::<HeaderLimit>() && !e.is::<std::io::Error>() => Ok(None),
+        result => result,
+    }
+}
+
 fn read_header_fields(
     reader: &mut impl std::io::BufRead,
 ) -> Result<Option<BTreeMap<String, String>>> {
+    read_header_fields_with_limit(reader, MAX_HEADER_BYTES)
+}
+
+fn read_header_fields_with_limit(
+    reader: &mut impl std::io::BufRead,
+    limit: usize,
+) -> Result<Option<BTreeMap<String, String>>> {
     use std::io::{BufRead, Read};
-    let mut limited = (&mut *reader).take(MAX_HEADER_BYTES as u64 + 1);
+    let mut limited = (&mut *reader).take(limit as u64 + 1);
     let mut header = Vec::new();
     loop {
         let start = header.len();
         if limited.read_until(b'\n', &mut header)? == 0 {
             return Ok(None);
         }
-        anyhow::ensure!(
-            header.len() <= MAX_HEADER_BYTES,
-            "material header exceeds byte budget"
-        );
+        anyhow::ensure!(header.len() <= limit, HeaderLimit);
         if start != 0 && matches!(&header[start..], b"---" | b"---\n" | b"---\r\n") {
             let parts = split_frontmatter(std::str::from_utf8(&header)?)
                 .context("invalid header delimiter")?;
@@ -423,13 +451,23 @@ fn yaml_scalar(value: &str) -> String {
     if value.is_empty() {
         return "\"\"".to_string();
     }
+    // Existing boolean flags use these canonical unquoted spellings. They also
+    // round-trip unchanged through this module's string projection.
+    if matches!(value, "true" | "false") {
+        return value.to_owned();
+    }
     if value
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
     {
-        return value.to_string();
+        // Let the same YAML codec that reads the header decide which strings
+        // need quotes (e.g. null, hex integers, exponent and document markers).
+        return serde_yaml::to_string(value)
+            .expect("a string scalar is serializable")
+            .trim_end_matches('\n')
+            .to_owned();
     }
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    serde_json::to_string(value).expect("a string scalar is serializable")
 }
 
 fn unquote(value: &str) -> &str {
@@ -455,6 +493,19 @@ fn detect_line_ending(content: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_identity_reads_one_header_not_a_large_body() {
+        use std::io::Cursor;
+        let mut bytes = b"---\nid: pf-role\n---\n".to_vec();
+        bytes.resize(9 * 1024 * 1024, b'x');
+        let mut file = Cursor::new(bytes);
+        assert_eq!(
+            read_role_header(&mut file).unwrap().unwrap()["id"],
+            "pf-role"
+        );
+        assert_eq!(file.position(), INVENTORY_BUFFER_BYTES as u64);
+    }
 
     #[test]
     fn inventory_header_bounds_physical_io_even_for_a_single_long_line() {
@@ -490,6 +541,40 @@ mod tests {
                 1024,
                 "only buffered header I/O"
             );
+        }
+    }
+
+    #[test]
+    fn string_scalar_literals_survive_first_save_and_edit() {
+        for value in [
+            "null",
+            "NULL",
+            "0x10",
+            "1.50",
+            "-0",
+            "True",
+            "---",
+            "role-normal",
+        ] {
+            let fields = [FrontmatterUpdate {
+                key: "name",
+                value,
+                source: None,
+            }];
+            let fresh = render_frontmatter_document(&fields, "body");
+            let edited =
+                update_frontmatter_document("---\nname: old\n---\nbody", &fields, "body").unwrap();
+            for doc in [fresh, edited] {
+                assert_eq!(
+                    parse_frontmatter_document(&doc)
+                        .unwrap()
+                        .fields
+                        .get("name")
+                        .map(String::as_str),
+                    Some(value),
+                    "{doc}"
+                );
+            }
         }
     }
 
