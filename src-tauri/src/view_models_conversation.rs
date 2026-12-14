@@ -5211,28 +5211,29 @@ pub fn create_conversation_task_vm(
 pub(crate) fn launch_conversation_run(
     app: &App,
     input: &ConversationCreateInputVm,
+    launch: impl FnOnce(&str, gold_band::app::PreparedRun) -> anyhow::Result<RunState>,
 ) -> anyhow::Result<gold_band::app::CreatedConversationRun> {
-    let created = app.create_conversation_run(
-        &conversation_create_command(input)?,
-        gold_band::app::ConversationRunLaunch::Background,
-    )?;
+    let (task, prepared) = app.prepare_conversation_run(&conversation_create_command(input)?)?;
+    let run = launch(task.task_id(), prepared)?;
+    let (task_id, task_uuid, title) = task.accept();
     if let Some(run_mode) = conversation_run_mode_from_label(&input.run_mode) {
-        emit_conversation_run_started(
-            app,
-            &input.project_id,
-            &created.task_id,
-            &created.run.id,
-            run_mode,
-        );
+        emit_conversation_run_started(app, &input.project_id, &task_id, &run.id, run_mode);
     }
-    Ok(created)
+    Ok(gold_band::app::CreatedConversationRun {
+        task_id,
+        task_uuid,
+        title,
+        run,
+    })
 }
 
 pub fn create_conversation_run_vm(
     app: &App,
     input: &ConversationCreateInputVm,
 ) -> anyhow::Result<ConversationCreateResultVm> {
-    let created = launch_conversation_run(app, input)?;
+    let created = launch_conversation_run(app, input, |task_id, prepared| {
+        app.launch_prepared_run_background(task_id, prepared.accept())
+    })?;
     let task_id = created.task_id;
     let task_uuid = created.task_uuid;
     let run = created.run;

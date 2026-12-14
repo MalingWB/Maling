@@ -715,10 +715,18 @@ pub enum SubscriberMode {
     Inline,
 }
 
+/// Per-producer transcript side effect; not the lifecycle or identity of the local run.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub enum TranscriptDelivery {
+    #[default]
+    Routed,
+    LocalOnly,
+}
+
 #[derive(Clone)]
 struct RuntimeLifecycleSubscriber {
     mode: SubscriberMode,
-    handler: Arc<dyn Fn(RuntimeLifecycleEvent) + Send + Sync>,
+    handler: Arc<dyn Fn(TranscriptDelivery, RuntimeLifecycleEvent) + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -729,12 +737,24 @@ struct RuntimeLifecycleSubscribers {
 
 #[derive(Clone, Default)]
 pub struct RuntimeLifecycleBus {
+    delivery: TranscriptDelivery,
     subscribers: Arc<RwLock<RuntimeLifecycleSubscribers>>,
 }
 
 impl RuntimeLifecycleBus {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn transcript_delivery(&self) -> TranscriptDelivery {
+        self.delivery
+    }
+
+    pub fn local_only_producer(&self) -> Self {
+        Self {
+            subscribers: self.subscribers.clone(),
+            delivery: TranscriptDelivery::LocalOnly,
+        }
     }
 
     pub fn subscribe(&self, handler: Arc<dyn Fn(RuntimeLifecycleEvent) + Send + Sync>) {
@@ -759,6 +779,15 @@ impl RuntimeLifecycleBus {
         mode: SubscriberMode,
         handler: Arc<dyn Fn(RuntimeLifecycleEvent) + Send + Sync>,
     ) -> bool {
+        self.subscribe_named_scoped(name, mode, Arc::new(move |_, event| handler(event)))
+    }
+
+    pub fn subscribe_named_scoped(
+        &self,
+        name: &'static str,
+        mode: SubscriberMode,
+        handler: Arc<dyn Fn(TranscriptDelivery, RuntimeLifecycleEvent) + Send + Sync>,
+    ) -> bool {
         let mut subscribers = self
             .subscribers
             .write()
@@ -781,7 +810,10 @@ impl RuntimeLifecycleBus {
             .write()
             .expect("RuntimeLifecycleBus subscriber state poisoned; this is a bug")
             .entries
-            .push(RuntimeLifecycleSubscriber { mode, handler });
+            .push(RuntimeLifecycleSubscriber {
+                mode,
+                handler: Arc::new(move |_, event| handler(event)),
+            });
     }
 
     pub fn emit(&self, event: RuntimeLifecycleEvent) {
@@ -792,6 +824,7 @@ impl RuntimeLifecycleBus {
             Ok(subscribers) => subscribers.entries.clone(),
             Err(poisoned) => poisoned.into_inner().entries.clone(),
         };
+        let delivery = self.delivery;
         for subscriber in subscribers {
             let event = event.clone();
             match subscriber.mode {
@@ -799,7 +832,7 @@ impl RuntimeLifecycleBus {
                     let handler = subscriber.handler;
                     let run = move || {
                         let _ = panic::catch_unwind(AssertUnwindSafe(move || {
-                            handler(event);
+                            handler(delivery, event);
                         }));
                     };
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -813,7 +846,7 @@ impl RuntimeLifecycleBus {
                 SubscriberMode::Inline => {
                     let handler = subscriber.handler;
                     let _ = panic::catch_unwind(AssertUnwindSafe(move || {
-                        handler(event);
+                        handler(delivery, event);
                     }));
                 }
             }

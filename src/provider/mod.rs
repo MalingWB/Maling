@@ -1382,7 +1382,8 @@ impl AcpLiveTimelinePosition {
 
 pub type AcpLiveUpdate<'a> = &'a dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>;
 pub type AcpSessionUpdate<'a> = &'a dyn Fn() -> Result<()>;
-pub type AcpPromptAccepted<'a> = &'a dyn Fn(&str) -> Result<()>;
+/// Native ACP supplies its journal operation sequence, distinct from the logical prompt ID.
+pub type AcpPromptAccepted<'a> = &'a dyn Fn(&str, Option<u64>) -> Result<()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderRuntimePhase {
