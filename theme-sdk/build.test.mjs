@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync, globSync } from 'node:fs';
+import { cp, link, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,14 @@ import test from 'node:test';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureRoot = join(repoRoot, '.codex-tmp');
+
+function runBuild(directory) {
+  return spawnSync(process.execPath, [join(directory, 'theme-sdk', 'build.mjs')], {
+    cwd: directory,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+}
 
 async function withBuildFixture(mutate, inspect) {
   await mkdir(fixtureRoot, { recursive: true });
@@ -17,11 +26,7 @@ async function withBuildFixture(mutate, inspect) {
       cp(join(repoRoot, 'themes'), join(directory, 'themes'), { recursive: true }),
     ]);
     await mutate?.(directory);
-    const result = spawnSync(process.execPath, [join(directory, 'theme-sdk', 'build.mjs')], {
-      cwd: directory,
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
+    const result = runBuild(directory);
     let generatedCss = null;
     try {
       generatedCss = await readFile(join(directory, 'web', 'src', 'themes', 'generated', 'builtin-themes.css'), 'utf8');
@@ -107,7 +112,9 @@ async function enableWallpaperCapability(directory, descriptor = {
   opacity: 1, overlayColor: 'background', overlayOpacity: 0.5,
 }) {
   const themeDirectory = join(directory, 'themes', 'gold-band');
-  await updateJson(join(themeDirectory, 'manifest.json'), (manifest) => manifest.capabilities.push('wallpapers'));
+  await updateJson(join(themeDirectory, 'manifest.json'), (manifest) => {
+    if (!manifest.capabilities.includes('wallpapers')) manifest.capabilities.push('wallpapers');
+  });
   if (descriptor.assetId === 'fixture-wallpaper') {
     await addRasterAsset(directory, { assetId: 'fixture-wallpaper', kind: 'wallpaper' });
   }
@@ -118,12 +125,24 @@ async function enableWallpaperCapability(directory, descriptor = {
 }
 
 test('builds every declarative package and discovers a package without application changes', async () => {
-  const result = await withBuildFixture();
+  const discoveredId = 'builtin.discovery-fixture';
+  const result = await withBuildFixture(async (directory) => {
+    await updateJson(join(directory, 'themes', 'tech-neutral', 'manifest.json'), (manifest) => {
+      manifest.id = discoveredId;
+    });
+  }, async (directory, build) => {
+    if (build.status !== 0) return;
+    const themes = join(directory, 'themes');
+    const expected = await Promise.all(globSync('*/manifest.json', { cwd: themes }).map(async (path) =>
+      JSON.parse(await readFile(join(themes, path), 'utf8')).id
+    ));
+    const catalog = JSON.parse(await readFile(join(directory, 'web', 'src', 'themes', 'generated', 'catalog.json'), 'utf8'));
+    return { expected, actual: catalog.map((theme) => theme.id) };
+  });
 
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /Built 2 Theme Contract v2 packages/u);
-  assert.match(result.stdout, /builtin\.gold-band/u);
-  assert.match(result.stdout, /builtin\.tech-neutral/u);
+  assert.equal(result.status, 0, buildOutput(result));
+  assert.ok(result.inspection.actual.includes(discoveredId));
+  assert.deepEqual(result.inspection.actual.toSorted(), result.inspection.expected.toSorted());
 });
 
 test('rejects a package with a missing required semantic token', async () => {
@@ -241,7 +260,7 @@ test('emits a complete v2 runtime package with non-distributed icon and wallpape
     return {
       schemaVersion: runtime.schemaVersion,
       contractVersion: runtime.contractVersion,
-      capabilities: runtime.capabilities,
+      capabilities: runtime.capabilities.toSorted(),
       iconKind: icon?.kind,
       wallpaperKind: wallpaper?.kind,
       iconExists: Boolean(icon && await readFile(join(directory, 'web', 'public', icon.outputUrl.slice(1)))),
@@ -255,7 +274,7 @@ test('emits a complete v2 runtime package with non-distributed icon and wallpape
   assert.deepEqual(result.inspection, {
     schemaVersion: 2,
     contractVersion: 2,
-    capabilities: ['tokens', 'component-recipes', 'fonts', 'avatars', 'icons', 'wallpapers'],
+    capabilities: ['avatars', 'component-recipes', 'fonts', 'icons', 'tokens', 'wallpapers'],
     iconKind: 'icon',
     wallpaperKind: 'wallpaper',
     iconExists: true,
@@ -365,12 +384,17 @@ test('rejects duplicate IDs and case-insensitive physical-file aliases', async (
   });
   await t.test('case-insensitive physical alias', async () => {
     const result = await withBuildFixture(async (directory) => {
-      await updateJson(join(directory, 'themes', 'gold-band', 'resources.json'), (resources) => {
-        resources.assets.push({ id: 'inter-alias', kind: 'font', path: 'assets/fonts/INTER-LATIN-VARIABLE.WOFF2', licenseId: 'inter-ofl' });
+      const themeDirectory = join(directory, 'themes', 'gold-band');
+      const aliasPath = 'assets/fonts/INTER-LATIN-VARIABLE.WOFF2';
+      const aliasFile = join(themeDirectory, aliasPath);
+      // On case-sensitive filesystems both spellings must resolve before the SDK can compare them.
+      if (!existsSync(aliasFile)) await link(join(themeDirectory, aliasPath.toLowerCase()), aliasFile);
+      await updateJson(join(themeDirectory, 'resources.json'), (resources) => {
+        resources.assets.push({ id: 'inter-alias', kind: 'font', path: aliasPath, licenseId: 'inter-ofl' });
       });
     });
     assert.notEqual(result.status, 0);
-    assert.match(buildOutput(result), /theme\.asset-id-duplicate|one physical file/u);
+    assert.match(buildOutput(result), /theme\.asset-id-duplicate/u);
   });
 });
 
@@ -518,6 +542,31 @@ test('validates wallpaper slots, descriptors, and asset kinds', async (t) => {
     assert.notEqual(result.status, 0);
     assert.match(buildOutput(result), /theme\.wallpaper-asset-invalid/u);
   });
+});
+
+test('preserves the Rust theme catalog file on identical builds and replaces it after an edit', async () => {
+  const result = await withBuildFixture(undefined, async (directory, firstBuild) => {
+    assert.equal(firstBuild.status, 0, buildOutput(firstBuild));
+    const catalogPath = join(directory, 'resources', 'themes', 'builtin-theme-catalog.json');
+    const before = await readFile(catalogPath, 'utf8');
+    const originalTime = new Date('2025-01-01T00:00:00Z');
+    await utimes(catalogPath, originalTime, originalTime);
+    const originalMtime = (await stat(catalogPath)).mtimeMs;
+
+    const unchanged = runBuild(directory);
+    assert.equal(unchanged.status, 0, buildOutput(unchanged));
+    assert.equal(await readFile(catalogPath, 'utf8'), before);
+    assert.equal((await stat(catalogPath)).mtimeMs, originalMtime);
+
+    await updateJson(join(directory, 'themes', 'gold-band', 'manifest.json'), (manifest) => {
+      manifest.name.en = 'Gold Band fixture';
+    });
+    const changed = runBuild(directory);
+    assert.equal(changed.status, 0, buildOutput(changed));
+    assert.notEqual((await stat(catalogPath)).mtimeMs, originalMtime);
+    assert.equal(JSON.parse(await readFile(catalogPath, 'utf8'))[0].name.en, 'Gold Band fixture');
+  });
+  assert.equal(result.status, 0, buildOutput(result));
 });
 
 test('does not replace last-known-good generated outputs when validation fails', async () => {

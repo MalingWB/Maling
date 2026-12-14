@@ -5,6 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { channelBuildPlan } from './build-channel-options.mjs';
 import { readChannelConfig, repoRoot, tauriConfigOverlay } from './channel-config.mjs';
 
 const baseChannelConfig = {
@@ -66,6 +67,19 @@ test('wb uses Tauri native bundle targets on every release platform', () => {
   assert.equal(overlay.bundle.targets ?? base.bundle.targets, 'all');
   assert.equal(overlay.plugins.updater.pubkey, readChannelConfig('wb').updaterPublicKey);
   assert.equal(base.bundle.createUpdaterArtifacts, true);
+});
+
+test('Windows WB installer overlay enables ZLIB and inherits updater signing for ordinary builds', () => {
+  const base = JSON.parse(readFileSync(join(repoRoot, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+  const config = readChannelConfig('wb');
+  for (const devtools of [false, true]) {
+    const plan = channelBuildPlan('tauri.wb.conf.json', { channel: 'wb', devtools }, 'win32');
+    const overlay = tauriConfigOverlay(config, '0.22.0-wb.fixture', plan.tauriConfigBuildOptions);
+    assert.deepEqual(overlay.bundle.windows, { nsis: { compression: 'zlib' } });
+    assert.equal(overlay.bundle.createUpdaterArtifacts ?? base.bundle.createUpdaterArtifacts, !devtools);
+    assert.equal(overlay.plugins.updater.pubkey, config.updaterPublicKey);
+    assert.equal(plan.shouldCollectReleaseArtifacts, !devtools);
+  }
 });
 
 test('channel overlay sets the configured main binary name', () => {

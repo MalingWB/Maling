@@ -260,8 +260,9 @@ version = 3
 
 ```text
 读取 app identity config
+  -> 获取用户数据目录下 workspace-identity.lock 的独占文件锁
   -> 打开最小 StateConfig/core.db
-  -> 检查 workspace_identity migration version
+  -> 检查 workspace_identity migration version（已完成则直接释放锁）
   -> 构建并全量预检查迁移计划
   -> 迁移目录与 manifest
   -> 原子保存 StateConfig
@@ -269,11 +270,17 @@ version = 3
   -> 清空搜索旧投影
   -> 同步完成搜索 backfill
   -> 写入 workspace_identity=3
+  -> 释放身份迁移锁
+  -> 有默认工作空间时，单独取得同一把锁，校验或创建项目 manifest 后释放
   -> 初始化正常搜索服务
   -> 执行 Runtime recovery
   -> 启动 Scheduler
   -> 开放正常 workspace 命令
 ```
+
+所有启动实例都在取得锁后读取 `StateConfig` 并检查版本，避免等待者沿用迁移前的快照。锁随文件句柄关闭而释放，保留锁文件以便并发进程始终锁定同一文件。迁移未完成时沿用现有重试规则。并发验收时，两个实例从不同默认工作目录同时首次启动，返回的工作空间身份必须与磁盘中的同一条记录一致。
+
+`provision_project_manifest` 使用同一把锁覆盖目录检查、归属校验与原子写入，防止另一实例将写入中的临时文件误判为无主数据。迁移内部替换 manifest 时已持锁，不重复加锁。并发首次创建应只有一次写入，其他调用读取并验证已提交的清单。非空目录缺少清单时仍拒绝写入。
 
 迁移和 Runtime recovery、Scheduler、新 Run admission 不并发。目录和 SQLite 临界区内不执行 provider、网络或其它长任务。
 

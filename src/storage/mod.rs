@@ -180,7 +180,24 @@ impl GoldBandPaths {
         self.runtime_root.join("project.json")
     }
 
+    /// Migration and manifest provisioning share a lock across processes. Keep the
+    /// file in place so every opener locks the same file, even while others wait.
+    pub fn lock_workspace_identity(&self) -> std::io::Result<std::fs::File> {
+        std::fs::create_dir_all(&self.user_gold_band_root)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.user_gold_band_root.join("workspace-identity.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     pub fn provision_project_manifest(&self) -> Result<ProjectManifestProvision> {
+        // An atomic write exposes a temporary file before project.json is published.
+        // Check the directory and publish under the same lock.
+        let _identity_lock = self.lock_workspace_identity()?;
         let path = self.project_manifest_file();
         let expected = self.expected_project_manifest();
         if self.runtime_root.exists() {
@@ -1682,6 +1699,42 @@ mod tests {
                 .replace('\\', "/")
                 .contains("gold-band-test")
         );
+    }
+
+    #[test]
+    fn concurrent_project_manifest_provision_publishes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = Utf8PathBuf::from_path_buf(dir.path().join("workspace")).unwrap();
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let paths = GoldBandPaths::new_with_path_config(repo_root, DEFAULT_STORAGE_PATH_CONFIG);
+        let barrier = std::sync::Barrier::new(2);
+        let provision = || {
+            barrier.wait();
+            paths.provision_project_manifest().unwrap()
+        };
+        let results = std::thread::scope(|scope| {
+            let other = scope.spawn(provision);
+            [provision(), other.join().unwrap()]
+        });
+        assert!(results.contains(&ProjectManifestProvision::Written));
+        assert!(results.contains(&ProjectManifestProvision::Unchanged));
+        paths.validate_project_manifest().unwrap();
+    }
+
+    #[test]
+    fn project_manifest_provision_rejects_nonempty_unowned_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = Utf8PathBuf::from_path_buf(dir.path().join("workspace")).unwrap();
+        let paths = GoldBandPaths::new_with_path_config(repo_root, DEFAULT_STORAGE_PATH_CONFIG);
+        std::fs::create_dir_all(&paths.runtime_root).unwrap();
+        std::fs::write(paths.runtime_root.join("existing"), b"data").unwrap();
+
+        let error = paths.provision_project_manifest().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<ProjectManifestError>(),
+            Some(ProjectManifestError::Missing { .. })
+        ));
+        assert!(!paths.project_manifest_file().exists());
     }
 
     #[test]

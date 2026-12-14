@@ -94,12 +94,9 @@ impl DesktopContext {
         let repo_root = resolved_repo_root.unwrap_or(repo_root);
         let paths = GoldBandPaths::new(repo_root.clone());
         gold_band::onboarding::initialization::initialize(&paths)?;
-        let (settings, mut state) = load_configs(&paths)?;
-        WorkspaceIdentityMigrator::new(&paths)
-            .execute(
-                (!needs_workspace).then_some(repo_root.as_path()),
-                &mut state,
-            )
+        let settings = load_desktop_settings(&paths)?;
+        let state = WorkspaceIdentityMigrator::new(&paths)
+            .load_state((!needs_workspace).then_some(repo_root.as_path()))
             .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
         if !needs_workspace {
             provision_project_manifest_for_desktop(&paths)?;
@@ -1900,7 +1897,7 @@ fn nearest_parent_containing(start: &Utf8Path, marker: &str) -> Option<Utf8PathB
     }
 }
 
-fn load_configs(paths: &GoldBandPaths) -> Result<(SettingsConfig, StateConfig)> {
+fn load_desktop_settings(paths: &GoldBandPaths) -> Result<SettingsConfig> {
     let mut settings = crate::multica::config::load_startup_settings(paths)?;
     let mut settings_changed = false;
     if settings.desktop_language.is_none() {
@@ -1928,8 +1925,7 @@ fn load_configs(paths: &GoldBandPaths) -> Result<(SettingsConfig, StateConfig)> 
         complete_legacy_avatar_personalization(&paths.user_gold_band_dir())
             .map_err(|error| anyhow::anyhow!(error.code))?;
     }
-    let state: StateConfig = read_json(&paths.user_state_file()).unwrap_or_default();
-    Ok((settings, state))
+    Ok(settings)
 }
 
 fn recent_workspaces(state: &StateConfig, repo_root: &Utf8Path) -> Vec<String> {
@@ -2108,6 +2104,36 @@ mod tests {
             assert!(
                 uuid::Uuid::parse_str(&recovered.config.desktop_multica_daemon_id.unwrap()).is_ok()
             );
+        });
+    }
+
+    #[test]
+    fn concurrent_first_starts_observe_one_committed_workspace_identity() {
+        with_daemon_startup_home(|paths| {
+            let first = paths.repo_root.join("first");
+            let second = paths.repo_root.join("second");
+            for workspace in [&first, &second] {
+                std::fs::create_dir_all(workspace).unwrap();
+            }
+            let barrier = std::sync::Barrier::new(2);
+            let start = |workspace: &Utf8Path| {
+                let migrator = WorkspaceIdentityMigrator::new(paths);
+                barrier.wait();
+                migrator.load_state(Some(workspace)).unwrap()
+            };
+            let (left, right) = std::thread::scope(|scope| {
+                let other = scope.spawn(|| start(&second));
+                (start(&first), other.join().unwrap())
+            });
+            let persisted: StateConfig = read_json(&paths.user_state_file()).unwrap();
+            assert_eq!(persisted.conversation_workspaces.len(), 1);
+            for state in [left, right] {
+                assert_eq!(state.conversation_workspaces.len(), 1);
+                assert_eq!(
+                    state.conversation_workspaces[0].project_id,
+                    persisted.conversation_workspaces[0].project_id
+                );
+            }
         });
     }
 

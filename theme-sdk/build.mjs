@@ -499,6 +499,11 @@ async function pruneAssetSnapshot(target, snapshot) {
   await pruneDirectory(target, '');
 }
 async function replaceFile(source, target) {
+  const current = await readFile(target).catch((error) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (current?.equals(await readFile(source))) return;
   await mkdir(dirname(target), { recursive: true });
   const staged = `${target}.next-${randomUUID()}`;
   await copyFile(source, staged);
