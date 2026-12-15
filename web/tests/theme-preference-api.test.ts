@@ -54,6 +54,7 @@ describe('theme preference API contract', () => {
       original.language,
       original.useLocalClaude,
       original.verboseLogging,
+      original.browser,
     );
 
     expect(saved.appearance).toEqual(appearance);
@@ -80,6 +81,7 @@ describe('theme preference API contract', () => {
       original.language,
       original.useLocalClaude,
       original.verboseLogging,
+      original.browser,
     );
 
     expect(saved.appearance.themeId).toBe('builtin.gold-band');

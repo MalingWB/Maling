@@ -13,25 +13,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { resolveBash } from './test-support/bash.mjs';
 
 const installer = path.resolve('scripts/install-gold-band-macos.sh');
 const bash = resolveBash();
 const bashProbe = spawnSync(bash, ['--version'], { encoding: 'utf8' });
 const bashAvailable = !bashProbe.error && bashProbe.status === 0;
 const digest = 'a'.repeat(64);
-
-function resolveBash() {
-  if (process.env.GOLD_BAND_TEST_BASH) return process.env.GOLD_BAND_TEST_BASH;
-  if (process.platform !== 'win32') return 'bash';
-
-  const whereGit = spawnSync('where.exe', ['git'], { encoding: 'utf8' });
-  const gitPath = whereGit.stdout?.split(/\r?\n/).find(Boolean);
-  if (gitPath) {
-    const candidate = path.join(path.dirname(path.dirname(gitPath)), 'bin', 'bash.exe');
-    if (existsSync(candidate)) return candidate;
-  }
-  return 'bash';
-}
 
 function shellPath(filePath) {
   const normalized = path.resolve(filePath).replaceAll('\\', '/');
