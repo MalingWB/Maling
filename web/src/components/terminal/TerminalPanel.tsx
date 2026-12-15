@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, MoreHorizontal, Plug, Plus, Router, SquareTerminal, X } from 'lucide-react';
 import {
@@ -108,7 +108,11 @@ export function TerminalPanel(
     // Remote connections are intranet-only; on external channels skip loading
     // them entirely (the backend rejects the calls anyway).
     if (remoteConnectionsEnabled) {
-      void listServerConnections().then(setConnections).catch(() => {});
+      let cancelled = false;
+      void listServerConnections().then(list => {
+        if (!cancelled) setConnections(current => [...list, ...current.filter(item => !list.some(row => row.id === item.id))]);
+      }).catch(() => {});
+      return () => { cancelled = true; };
     }
   }, [loadSessions, remoteConnectionsEnabled]);
 
@@ -287,13 +291,13 @@ export function TerminalPanel(
   const [connectionSaving, setConnectionSaving] = useState(false);
   const [connectionDialogError, setConnectionDialogError] = useState<string | null>(null);
   const saveQuickConnection = async (input: ServerConnectionInput) => {
+    if (connectionSaving) return;
     setConnectionSaving(true);
     setConnectionDialogError(null);
     try {
-      await createServerConnection(input);
+      const created = await createServerConnection(input);
+      setConnections(current => [...current.filter(item => item.id !== created.id), created]);
       setConnectionDialogOpen(false);
-      const next = await listServerConnections();
-      setConnections(next);
     } catch (error) {
       setConnectionDialogError(connectionActionErrorMessage(t, error));
     } finally {
@@ -434,40 +438,29 @@ export function TerminalPanel(
   // runs on layout + session-list changes; the row simply hides tabs past the
   // computed budget, so no virtualization or resize-per-tab is needed.
   const tabRowRef = useRef<HTMLDivElement | null>(null);
-  const [visibleTabBudget, setVisibleTabBudget] = useState(Number.POSITIVE_INFINITY);
+  const hasSessions = visibleSessions.length > 0;
+  const [rowWidth, setRowWidth] = useState(0);
   useLayoutEffect(() => {
     const row = tabRowRef.current;
     if (!row) return;
-    const measure = () => {
-      // 96px ≈ icon + label + detach/close buttons for one compact tab;
-      // 8px gap between tabs; keep a little slack for the row padding.
-      const budget = Math.max(1, Math.floor((row.clientWidth + 8) / (96 + 8)));
-      setVisibleTabBudget(budget);
-    };
+    const measure = () => setRowWidth(row.clientWidth);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(row);
     return () => observer.disconnect();
-  }, []);
+  }, [hasSessions]);
 
-  // Keep the active session visible: if it falls into the overflow range,
-  // scroll... no — render windows always include the active tab by reserving
-  // it as the LAST visible slot when it would otherwise be cut.
-  const { inlineSessions, overflowSessions } = useMemo(() => {
-    if (visibleSessions.length <= visibleTabBudget) {
-      return { inlineSessions: visibleSessions, overflowSessions: [] };
-    }
-    const activeIndex = visibleSessions.findIndex((session) => session.sessionId === effectiveActiveSessionId);
-    const keep = Math.max(1, visibleTabBudget);
-    if (activeIndex >= 0 && activeIndex < keep) {
-      return { inlineSessions: visibleSessions.slice(0, keep), overflowSessions: visibleSessions.slice(keep) };
-    }
-    // Active tab is beyond the budget: show the first (keep - 1) sessions and
-    // pin the active one as the last inline tab so it never hides.
-    const inline = [...visibleSessions.slice(0, keep - 1), visibleSessions[activeIndex]];
-    const overflow = visibleSessions.filter((session) => session !== visibleSessions[activeIndex] && !inline.includes(session));
-    return { inlineSessions: inline, overflowSessions: overflow };
-  }, [visibleSessions, visibleTabBudget, effectiveActiveSessionId]);
+  // Keep the CSS tab basis, gap and overflow trigger in sync. Zero means
+  // the host has not been laid out yet, not a one-tab window.
+  const tabWidth = 144;
+  const gap = 4;
+  const menuWidth = 52;
+  const allFit = !rowWidth || visibleSessions.length * (tabWidth + gap) <= rowWidth + gap;
+  const keep = allFit ? visibleSessions.length : Math.max(1, Math.floor((rowWidth - menuWidth) / (tabWidth + gap)));
+  const inlineSessions = visibleSessions.slice(0, keep);
+  const activeIndex = visibleSessions.findIndex(session => session.sessionId === effectiveActiveSessionId);
+  if (activeIndex >= keep) inlineSessions[keep - 1] = visibleSessions[activeIndex];
+  const overflowSessions = allFit ? [] : visibleSessions.filter(session => !inlineSessions.includes(session));
 
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
 
@@ -478,13 +471,15 @@ export function TerminalPanel(
         key={session.sessionId}
         type="button"
         onClick={() => setActiveSessionId(session.sessionId)}
-        className={`group flex shrink-0 items-center gap-2 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
+        style={{ width: tabWidth }}
+        title={sessionLabel(t, session, index)}
+        className={`group flex min-w-0 items-center gap-1 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
       >
         <SquareTerminal className="size-3" />
         <span className="max-w-36 truncate">{sessionLabel(t, session, index)}</span>
         {session.kind === 'remote' && session.status !== 'Connected' ? (
           <span
-            className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400"
+            className="min-w-0 truncate text-[10px] text-amber-600 dark:text-amber-400"
             data-testid="terminal-tab-status"
             data-status={session.status}
           >
@@ -495,8 +490,8 @@ export function TerminalPanel(
           role="button"
           tabIndex={0}
           className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-          onClick={(event) => { event.stopPropagation(); void openInNewWindow(session.sessionId); }}
-          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
+          onClick={(event) => { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); }}
+          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
           aria-label={t('terminal.openInNewWindow')}
         >
           <ExternalLink className="size-3" />
@@ -505,8 +500,8 @@ export function TerminalPanel(
           role="button"
           tabIndex={0}
           className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-          onClick={(event) => { event.stopPropagation(); void closeSession(session.sessionId); }}
-          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void closeSession(session.sessionId); } }}
+          onClick={(event) => { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); }}
+          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); } }}
           aria-label={t('terminal.close')}
         >
           <X className="size-3" />
@@ -523,12 +518,13 @@ export function TerminalPanel(
       <div className="flex items-center gap-2 border-b border-border/60 px-3 pt-1.5">
         {visibleSessions.length > 0 ? (
           <div ref={tabRowRef} className="flex min-w-0 flex-1 items-end gap-1 overflow-hidden">
-            {inlineSessions.map((session, index) => renderTabButton(session, index))}
+            {inlineSessions.map(session => renderTabButton(session, visibleSessions.indexOf(session)))}
             {overflowSessions.length > 0 ? (
               <DropdownMenu open={overflowMenuOpen} onOpenChange={setOverflowMenuOpen}>
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
+                    style={{ width: menuWidth }}
                     className="flex shrink-0 items-center gap-1 rounded-t-md border border-b-0 px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
                     aria-label={t('terminal.moreSessions')}
                     data-testid="terminal-tab-overflow"
@@ -549,7 +545,7 @@ export function TerminalPanel(
                         <SquareTerminal className="size-3.5 shrink-0" />
                         <span className="min-w-0 flex-1 truncate">{sessionLabel(t, session, visibleSessions.indexOf(session))}</span>
                         {session.kind === 'remote' && session.status !== 'Connected' ? (
-                          <span className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400" data-status={session.status}>
+                          <span className="min-w-0 truncate text-[10px] text-amber-600 dark:text-amber-400" data-status={session.status}>
                             {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
                           </span>
                         ) : null}
@@ -557,8 +553,8 @@ export function TerminalPanel(
                           role="button"
                           tabIndex={0}
                           className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                          onClick={(event) => { event.stopPropagation(); void openInNewWindow(session.sessionId); }}
-                          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
+                          onClick={(event) => { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); }}
+                          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
                           aria-label={t('terminal.openInNewWindow')}
                         >
                           <ExternalLink className="size-3" />
@@ -567,8 +563,8 @@ export function TerminalPanel(
                           role="button"
                           tabIndex={0}
                           className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                          onClick={(event) => { event.stopPropagation(); void closeSession(session.sessionId); }}
-                          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void closeSession(session.sessionId); } }}
+                          onClick={(event) => { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); }}
+                          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); } }}
                           aria-label={t('terminal.close')}
                         >
                           <X className="size-3" />

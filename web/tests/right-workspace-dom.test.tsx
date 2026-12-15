@@ -8,7 +8,7 @@ vi.mock('@/lib/conversation-event-router', async () => {
   const actual = await vi.importActual<typeof import('@/lib/conversation-event-router')>('@/lib/conversation-event-router');
   return {
     ...actual,
-    useConversationBranchLiveSnapshot: () => ({ revision: 0, contentRevision: 0, status: null, attention: false }),
+    useConversationBranchLiveSnapshot: () => ({ revision: 1, contentRevision: 1, status: null, attention: true }),
   };
 });
 
@@ -196,7 +196,35 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+function LifecycleRail() {
+  const w = useRightWorkspace();
+  return <><RightWorkspaceIconRail expanded={w.requestedOpen} onToggleExpanded={() => void w.closeWorkspace()} />
+    {w.requestedOpen && !w.tabs.length && <RightWorkspaceDock />}<WorkspaceProbe /></>;
+}
+
 describe('right workspace DOM lifecycle', () => {
+  it.each(['browser', 'dynamic', 'last'])('preserves presentation and close semantics: %s', async kind => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const resolve = vi.fn().mockResolvedValue(true);
+    const click = (attr: string) => act(async () => container.querySelector<HTMLButtonElement>(`[data-right-workspace-rail-${attr}]`)!.click());
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider>
+        {kind === 'dynamic' && <TransitionGuardProbe resolve={resolve} />}<LifecycleRail />
+      </RightWorkspaceProvider></TooltipProvider>));
+      const selector = kind === 'dynamic' ? 'dynamic' : 'option="browser"';
+      if (kind !== 'dynamic') await click(selector);
+      if (kind !== 'last') {
+        await click('toggle');
+        await click(selector);
+        expect(container.querySelector('output')?.dataset.workspaceTabCount).toBe('1');
+        expect(container.querySelector('output')?.dataset.workspaceOpen).toBe('true');
+        expect(resolve).not.toHaveBeenCalledWith(expect.anything(), 'close');
+      }
+      await click(selector);
+      expect(container.querySelector('[data-right-workspace-empty]')).not.toBeNull();
+    } finally { await act(async () => root.unmount()); }
+  });
   it('honors transition guards and reports deactivation separately from actual close', async () => {
     const container = document.createElement('div');
     document.body.append(container);
@@ -523,7 +551,7 @@ describe('right workspace DOM lifecycle', () => {
             <RightWorkspaceProvider scope={scope} workLocation={{ kind: 'worktree', path: secondPath, branch: null }}>
               <OpenEmptyWorkspace />
               <RightWorkspaceDock />
-              <RightWorkspaceIconRail expanded={false} />
+              <RightWorkspaceIconRail expanded />
               <WorkspaceProbe />
             </RightWorkspaceProvider>
           </TooltipProvider>,
@@ -612,6 +640,7 @@ describe('right workspace DOM lifecycle', () => {
       expect(container.querySelector('[data-right-workspace-overflow-menu="true"]')).toBeNull();
       const dynamicIcons = container.querySelectorAll<HTMLElement>('[data-right-workspace-rail-dynamic]');
       expect(dynamicIcons).toHaveLength(2);
+      expect(dynamicIcons[0].querySelector('[data-rail-attention]')).not.toBeNull();
       const iconFor = (branchId: string) => container.querySelector<HTMLElement>(`[data-right-workspace-rail-dynamic="${agentTranscriptResourceKey(locator(branchId))}"]`);
       expect(iconFor('agent-b')?.getAttribute('aria-pressed')).toBe('true');
 

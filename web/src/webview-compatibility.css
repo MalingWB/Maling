@@ -146,3 +146,8 @@
 :root[data-webview-responsive-layout='measured'] [data-webview-container='avatar-editor'][data-webview-container-tiers~='xl'] [class~='@xl/avatar-editor:row-start-1'] { grid-row-start: 1; }
 :root[data-webview-responsive-layout='measured'] [data-webview-container='workflow-editor'][data-webview-container-tiers~='lg'] [class~='@lg/workflow-editor:flex-row'] { flex-direction: row; }
 :root[data-webview-responsive-layout='measured'] [data-webview-container='workflow-editor'][data-webview-container-tiers~='lg'] [class~='@lg/workflow-editor:items-center'] { align-items: center; }
+
+:root.dark[data-webview-theme-rendering='fallback-tokens'] {
+  --gold-conversation-scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --gold-conversation-scrollbar-thumb-hover: rgba(255, 255, 255, 0.22);
+}

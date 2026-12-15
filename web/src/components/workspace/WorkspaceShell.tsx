@@ -12,7 +12,7 @@ import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { MarkdownLocalImageConfigProvider } from '@/components/prompt-kit/markdown-local-images';
 import { cn } from '@/lib/utils';
-import { CollisionBoundaryContext, conversationOverlayCollisionBoundary } from '@/lib/portal-container';
+import { overlayOwnerAttribute, rightWorkspaceOverlayOwner, CollisionBoundaryContext, conversationOverlayCollisionBoundary } from '@/lib/portal-container';
 import {
   isWorkspaceLayoutDiagnosticsEnabled,
   installWorkspaceLayoutDiagnosticShortcut,
@@ -42,6 +42,7 @@ import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen
 import {
   conversationPageHasDraftWorkspaceScope,
   reduceWorkspaceAutoCollapse,
+  resolveRightWorkspaceSheetOpenTransition,
   resolveRightWorkspaceWidthFromLayout,
   resolveWorkspaceCanonicalLayout,
   resolveWorkspacePanelWidthFromLayout,
@@ -484,10 +485,12 @@ function WorkspaceShellLayout({
       : appConfig.workspaceLayout.rightWorkspace.minWidth,
   };
   const showLeft = !sidebarCollapsed && !autoCollapse.left;
-  // Narrow-window auto collapse folds the drawer, but never the icon rail: the
-  // user's open intent (requestedOpen) is preserved and the drawer restores on
-  // its own once the window widens again (per ui-interaction.md §5.3).
-  const showRightDock = wantsRight && !autoCollapse.right;  if (workspaceLayoutDiagnosticsEnabled) {
+  const rightWorkspaceCompact = wantsRight && autoCollapse.right;
+  const showRightDock = wantsRight && !rightWorkspaceCompact;
+  const compactSheetContentRef = useRef<HTMLDivElement>(null);
+  const handled = useRef({ scope: workspace.scopeKey, revision: workspace.openRevision });
+  const [sheetScope, setSheetScope] = useState<string | null>(null);
+  if (workspaceLayoutDiagnosticsEnabled) {
     diagnosticContextRef.current = {
       page: active.kind,
       sidebar: {
@@ -539,19 +542,13 @@ function WorkspaceShellLayout({
     setSidebarWidth(storedSidebarWidth);
   }, [storedSidebarWidth]);
 
+  const panelBudget = useCallback((width: number) => Math.max(0,
+    Math.round(width - (rightWorkspaceAvailable ? RIGHT_WORKSPACE_ICON_RAIL_WIDTH : 0)),
+  ), [rightWorkspaceAvailable]);
   const evaluateAutoCollapse = useCallback((availableWidth: number) => {
     const current = autoCollapseStateRef.current;
-    const input = {
-      ...autoCollapseInputRef.current,
-      // The icon rail is a persistent sibling of the panel group, so the
-      // width the three panels may actually occupy excludes it. Without this
-      // reservation a drawer open near the threshold pushes the rail out of
-      // the window instead of auto-collapsing.
-      availableWidth: Math.max(0, Math.round(availableWidth - RIGHT_WORKSPACE_ICON_RAIL_WIDTH)),
-    };
-    const next = reduceWorkspaceAutoCollapse(current, {
-      ...input,
-    });
+    const input = { ...autoCollapseInputRef.current, availableWidth: panelBudget(availableWidth) };
+    const next = reduceWorkspaceAutoCollapse(current, input);
     if (workspaceLayoutDiagnosticsEnabled) {
       recordWorkspaceLayoutDiagnostic('auto-collapse-evaluated', () => ({
         ...diagnosticContextRef.current,
@@ -571,7 +568,7 @@ function WorkspaceShellLayout({
       });
     }
     return next;
-  }, []);
+  }, [panelBudget]);
 
   useEffect(() => {
     const element = shellRef.current;
@@ -772,7 +769,21 @@ function WorkspaceShellLayout({
     }
   }, [appConfig.workspaceLayout.rightWorkspace, setRightWorkspaceWidth, sidebarWidth, workspace.width]);
 
-  const rightWorkspacePresented = showRightDock;
+  const [navigationSheetOpen, setNavigationSheetOpen] = useState(false);
+  // Read the result of the layout pass above, not the previous render: opening
+  // a resource can itself change the minimum width and force compact mode.
+  useLayoutEffect(() => {
+    const compact = wantsRight && autoCollapseStateRef.current.right;
+    const sameScope = handled.current.scope === workspace.scopeKey;
+    const transition = resolveRightWorkspaceSheetOpenTransition({
+      compact, previousOpenRevision: handled.current.revision, openRevision: workspace.openRevision,
+    });
+    handled.current = { scope: workspace.scopeKey, revision: workspace.openRevision };
+    if (!sameScope || !compact || navigationSheetOpen || memoryWorkspace) setSheetScope(null);
+    else if (transition.openSheet) setSheetScope(workspace.scopeKey);
+  }, [workspace.scopeKey, workspace.openRevision, wantsRight, rightWorkspaceCompact, navigationSheetOpen, memoryWorkspace]);
+  const compactSheetOpen = rightWorkspaceCompact && sheetScope === workspace.scopeKey && !navigationSheetOpen && !memoryWorkspace;
+  const rightWorkspacePresented = showRightDock || compactSheetOpen;
   const removeWorkspace = useCallback(async (projectId: string) => {
     if (!onRemoveWorkspace) return;
     const saved = await fileContentStore.flushAll(projectId);
@@ -793,7 +804,7 @@ function WorkspaceShellLayout({
     [showRightDock],
   );
 
-  const [navigationSheetOpen, setNavigationSheetOpen] = useState(false);
+
   const managementRequest = workspaceRevealRequest?.manageOnly ? workspaceRevealRequest : null;
   useLayoutEffect(() => {
     if (showLeft) setNavigationSheetOpen(false);
@@ -802,7 +813,7 @@ function WorkspaceShellLayout({
   const toggleNavigation = () => {
     // When the dock cannot fit, present the same navigation without changing dock intent.
     const wouldCollapse = !showLeft && reduceWorkspaceAutoCollapse(autoCollapseStateRef.current, {
-      ...autoCollapseInputRef.current, availableWidth: shellRef.current?.clientWidth ?? 0, sidebarManuallyCollapsed: false,
+      ...autoCollapseInputRef.current, availableWidth: panelBudget(shellRef.current?.clientWidth ?? 0), sidebarManuallyCollapsed: false,
     }).left;
     if (wouldCollapse) setNavigationSheetOpen(true);
     else onToggleSidebar();
@@ -862,7 +873,7 @@ function WorkspaceShellLayout({
       <BrowserNativeLifecycle
         scopeKey={workspace.scopeKey}
         presented={active.kind === 'browser' || rightWorkspacePresented}
-        autoCollapsedHidden={false}
+        autoCollapsedHidden={active.kind !== 'browser' && rightWorkspaceCompact && !compactSheetOpen}
         available={active.kind === 'browser' || rightWorkspaceAvailable}
         requestedOpen={active.kind === 'browser' || workspace.requestedOpen}
         activeIsBrowser={active.kind === 'browser' || activeRightResource?.kind === 'browser'}
@@ -970,12 +981,40 @@ function WorkspaceShellLayout({
           />
         ) : null}
       </div>
-      {!showLeft && navigationSheetOpen && <Sheet open onOpenChange={open => { if (!open) closeNavigation(); }}>
+      {!showLeft && navigationSheetOpen && !memoryWorkspace && <Sheet open onOpenChange={open => { if (!open) closeNavigation(); }}>
         <SheetContent side="left" className="w-[min(92%,22rem)] gap-0 bg-sidebar p-0" onOpenAutoFocus={event => event.preventDefault()}>
           <SheetTitle className="sr-only">{t('conversation.sidebar.workspaces')}</SheetTitle>
           {sidebar}
         </SheetContent>
       </Sheet>}
+      <Sheet
+        open={compactSheetOpen}
+        onOpenChange={(open) => {
+          if (!open) workspace.closeWorkspace();
+        }}
+      >
+        <SheetContent
+          ref={compactSheetContentRef}
+          side="right"
+          tabIndex={-1}
+          className="flex w-[min(92%,44rem)] flex-col gap-0 p-0 focus:outline-none sm:max-w-none"
+          overlayProps={{ [overlayOwnerAttribute]: rightWorkspaceOverlayOwner }}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            compactSheetContentRef.current?.focus({ preventScroll: true });
+          }}
+        >
+          <SheetTitle className="sr-only">{t('workspace.rightWorkspace')}</SheetTitle>
+          {compactSheetOpen ? (
+            <div className="flex min-h-0 flex-1 flex-col" data-right-workspace-presentation="sheet">
+              <RightWorkspaceDock
+                acpChatEventPageSize={appConfig.acpChatEventPageSize}
+                acpChatEventWindowPageCount={appConfig.acpChatEventWindowPageCount}
+              />
+            </div>
+          ) : null}
+        </SheetContent>
+      </Sheet>
     </div>
     </DesktopWindowFrame>
     </WorkspaceFileReferencePresentationProvider>

@@ -443,6 +443,14 @@ export function ConversationRunPage({
   const isDirect = run.runMode === 'direct';
   const selectedLeaf = findSelectedLeaf(run);
   const sessionReadOnly = readOnly || run.sealed === true || selectedLeaf?.inherited === true;
+  const connectionRefs = (run.connections?.length || onRemoveConnection || onAttachConnection) ? (
+    <ConversationComposerConnectionRefs
+      connections={run.connections ?? []}
+      onRemove={onRemoveConnection}
+      onAttach={onAttachConnection}
+      disabled={sessionReadOnly}
+    />
+  ) : null;
   const selectedSessionKey = run.sessionTree.selectedSessionKey ?? (selectedLeaf ? leafKey(selectedLeaf) : null);
   useEffect(() => () => {
     manualCheckNavigationVersionRef.current += 1;
@@ -827,14 +835,7 @@ export function ConversationRunPage({
             onForgeFromHere={!run.origin && !readOnly && onForgeWorkflow ? onForgeWorkflow : undefined}
             usageCompact
             cacheNamespace={run.taskUuid ?? `${run.projectId}:${run.taskId}`}
-            connectionRefs={(onRemoveConnection || onAttachConnection) ? (
-              <ConversationComposerConnectionRefs
-                connections={run.connections ?? []}
-                onRemove={onRemoveConnection ?? (() => Promise.resolve())}
-                onAttach={onAttachConnection}
-                disabled={sessionReadOnly}
-              />
-            ) : undefined}
+            connectionRefs={connectionRefs}
           />
         ) : (
           <ConversationEmptySessionState
@@ -843,6 +844,7 @@ export function ConversationRunPage({
           />
         )}
       </div>
+      {(!selectedLeaf || selectedLeaf.inherited) && connectionRefs}
 
       {/* Rerun confirmation dialog */}
       <AlertDialog open={rerunConfirmOpen} onOpenChange={setRerunConfirmOpen}>

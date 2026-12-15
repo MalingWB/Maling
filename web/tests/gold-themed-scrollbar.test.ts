@@ -105,7 +105,7 @@ describe('Gold themed scrollbar', () => {
     expect(fallback).not.toMatch(/--gold-conversation-scrollbar-thumb:\s*color-mix/u);
   });
 
-  it('keeps the conversation scrollbar full-height while the composer uses a stable viewport layer', () => {
+  it('limits the conversation scrollbar to messages while the composer uses a stable viewport layer', () => {
     const dialog = readFileSync(path.resolve(__dirname, '../src/components/acp/ACPChatDialog.tsx'), 'utf8');
     const viewport = readFileSync(path.resolve(__dirname, '../src/components/conversation/ConversationViewport.tsx'), 'utf8');
 
@@ -115,7 +115,7 @@ describe('Gold themed scrollbar', () => {
     expect(dialog).toContain('wallpaperSurface ? "bg-transparent" : "bg-background"');
     expect(dialog).toContain('className="absolute right-4 top-0 z-30 -translate-y-[calc(100%+1rem)]');
     expect(viewport).toContain('data-conversation-viewport-footer="true"');
-    expect(viewport).toContain('paddingBottom: hasFooter');
+    expect(viewport).toContain('style={hasFooter ? { paddingBottom:');
     expect(viewport).toContain("new ResizeObserver");
   });
 

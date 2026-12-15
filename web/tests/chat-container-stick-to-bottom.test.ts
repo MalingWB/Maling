@@ -112,9 +112,8 @@ describe('prompt-kit ChatContainer stick-to-bottom lifecycle', () => {
       expect(footerLayer).not.toBeNull();
       expect(footer).not.toBeNull();
       expect(viewport?.contains(footer)).toBe(false);
-      expect(content?.style.paddingBottom).toBe(
-        'var(--conversation-viewport-footer-height, 0px)',
-      );
+      expect(content?.style.paddingBottom).toBe('');
+      expect(viewport?.parentElement?.style.paddingBottom).toBe('var(--conversation-viewport-footer-height, 0px)');
 
       const footerObserver = ControlledResizeObserver.instances.find(
         (observer) => observer.elements.has(footerLayer!),
@@ -130,14 +129,14 @@ describe('prompt-kit ChatContainer stick-to-bottom lifecycle', () => {
         { top: 400 - footerHeight - badgeHeight, bottom: 400 - footerHeight, height: badgeHeight } as DOMRect
       ));
       let scrollTop = 100;
-      const availableHeight = () => 600 + Number.parseFloat(
+      const availableHeight = () => 400 - Number.parseFloat(
         frame!.style.getPropertyValue('--conversation-viewport-footer-height'),
       );
       Object.defineProperties(viewport, {
-        clientHeight: { configurable: true, value: 400 },
-        scrollHeight: { configurable: true, get: availableHeight },
+        clientHeight: { configurable: true, get: availableHeight },
+        scrollHeight: { configurable: true, value: 600 },
         scrollTop: { configurable: true, get: () => scrollTop, set: (value: number) => {
-          scrollTop = Math.min(value, availableHeight() - 400);
+          scrollTop = Math.min(value, 600 - availableHeight());
         } },
       });
       vi.spyOn(viewport!, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect);
@@ -207,16 +206,16 @@ describe('prompt-kit ChatContainer stick-to-bottom lifecycle', () => {
       ));
 
       let scrollTop = 200;
-      const scrollHeight = () => 600 + Number.parseFloat(
+      const availableHeight = () => 400 - Number.parseFloat(
         frame.style.getPropertyValue('--conversation-viewport-footer-height') || '0',
       );
       Object.defineProperties(viewport, {
-        clientHeight: { configurable: true, value: 400 },
-        scrollHeight: { configurable: true, get: scrollHeight },
+        clientHeight: { configurable: true, get: availableHeight },
+        scrollHeight: { configurable: true, value: 600 },
         scrollTop: {
           configurable: true,
           get: () => scrollTop,
-          set: (value: number) => { scrollTop = Math.min(Math.max(0, value), scrollHeight() - 400); },
+          set: (value: number) => { scrollTop = Math.min(Math.max(0, value), 600 - availableHeight()); },
         },
       });
 
@@ -226,7 +225,7 @@ describe('prompt-kit ChatContainer stick-to-bottom lifecycle', () => {
         await waitForScrollFrames();
       });
       expect(scrollTop).toBe(380);
-      expect(scrollHeight() - scrollTop - viewport.clientHeight).toBe(0);
+      expect(viewport.scrollHeight - scrollTop - viewport.clientHeight).toBe(0);
 
       // A user reading history must not be pulled to the bottom by composer growth.
       scrollTop = 50;

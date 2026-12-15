@@ -158,6 +158,17 @@ const inputsInPromptRow = (): HTMLInputElement[] => {
 };
 
 describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
+  it('measures the tab row when the async session list first arrives', async () => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(220);
+    try {
+      h.setSessionList(Array.from({ length: 5 }, (_, i) => ({
+        sessionId: `remote-${i}`, kind: 'remote' as const, status: 'Connected' as const, cwd: null, label: `long-host-name-${i}`,
+      })));
+      await render();
+      await flush();
+      expect(host.querySelector('[data-testid="terminal-tab-overflow"]')?.textContent).toContain('4');
+    } finally { width.mockRestore(); await act(async () => root.unmount()); }
+  });
   it('renders each prompt of a multi-prompt auth event and submits answers in order', async () => {
     await render();
     await flush();

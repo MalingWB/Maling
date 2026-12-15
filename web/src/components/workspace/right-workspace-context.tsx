@@ -800,19 +800,17 @@ export function RightWorkspaceProvider({
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
     }
-    if (!commit({ type: 'activate', key })) return;
-    effectiveStore.openWorkspace(scope, { explicit: false });
+    if (!target || scopeRef.current?.key !== scope.key || !commit({ type: 'activate', key })) return;
+    effectiveStore.openWorkspace(scope, { explicit: true });
     render();
   }, [commit, effectiveStore, peekProjectedState, scope]);
   const closeTab = useCallback(async (key: string) => {
     if (!scope) return;
     const resource = peekProjectedState(scope).tabs.find((tab) => tab.key === key);
     if (resource && await closeResolverRegistryRef.current.get(resource.kind)?.(resource, 'close') === false) return;
-    const next = commit({ type: 'close', key });
-    if (!next) return;
-    if (next.tabs.length === 0) effectiveStore.closeWorkspace(scope);
+    if (!resource || scopeRef.current?.key !== scope.key || !commit({ type: 'close', key })) return;
     render();
-  }, [commit, effectiveStore, peekProjectedState, scope]);
+  }, [commit, peekProjectedState, scope]);
   const aliasOpenDraftAttachment = useCallback((attachmentId: string, previewAliasKey: string) => {
     const currentScope = scopeRef.current;
     if (!currentScope) return false;

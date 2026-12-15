@@ -433,7 +433,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 ### 1. 终端会话 Tab 溢出收纳（下拉菜单）
 
-多会话时 tab 条出现横向滚动条，选择不便。改为浏览器式收纳：tab 条 `overflow-x-auto` → `overflow-hidden`，`ResizeObserver`（`useLayoutEffect` 首测）按固定预算估可容纳的 tab 数（96px/tab + 8px 间隔）；超预算的会话折叠进 `MoreHorizontal` 触发的 `DropdownMenu`（`data-testid="terminal-tab-overflow"`，含数量徽标）。菜单项提供激活 / 弹出新窗口 / 关闭三种操作，当前会话带 sr-only `terminal.activeSession` 标记；**激活会话永远可见**——在预算内时排前部 + 溢出区，超预算时钉在最后一个 inline 槽位。i18n 新增 `terminal.moreSessions` / `terminal.quickCreateConnection` / `terminal.activeSession`（7 语言同步）。
+多会话时 tab 条出现横向滚动条，选择不便。改为浏览器式收纳：tab 条 `overflow-x-auto` → `overflow-hidden`，`ResizeObserver`（`useLayoutEffect` 首测）按固定预算估可容纳的 tab 数（144px/tab + 4px 间隔，发生溢出时预留 52px 菜单按钮，异步首批会话到达后开始测量）；超预算的会话折叠进 `MoreHorizontal` 触发的 `DropdownMenu`（`data-testid="terminal-tab-overflow"`，含数量徽标）。菜单项提供激活 / 弹出新窗口 / 关闭三种操作，当前会话带 sr-only `terminal.activeSession` 标记；**激活会话永远可见**——在预算内时排前部 + 溢出区，超预算时钉在最后一个 inline 槽位。i18n 新增 `terminal.moreSessions` / `terminal.quickCreateConnection` / `terminal.activeSession`（7 语言同步）。
 
 ### 2. 图标栏选中态一体化
 
@@ -443,14 +443,9 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 会话 header 右侧「原始帧」等小按钮继承 `rounded-md`，与左侧内容卡片大圆角不协调。header 按钮统一 `rounded-full` 药丸形。
 
-### 4. 会话滚动条柔化（样式层，结构不变）
+### 4. 消息区滚动条
 
-用户反馈滚动条突兀且「整体纵向滚动」。核实结论：composer 实为 `absolute` 固定 overlay（不随内容滚动），滚动条全高是 `conversational-runtime.md` 明文设计（viewport 占满 + composer 稳定 overlay sibling，防流式 sticky 重排闪烁，有 golden 测试锁定）——观感问题出在样式层，本次**不改结构只柔化样式**：
-
-- thumb 透明度 11%→8%、hover 22%→15%（`--gold-conversation-scrollbar-thumb(-hover)`）。
-- WebKit fallback（项目 WebView 不支持 `scrollbar-width`）conversation 特化：宽 10px→8px、thumb border inset 3px→2px。
-- 老 WebView fallback 令牌从**不透明** `var(--border)` 改为显式 `rgba(0,0,0,.14)/.22`（fallback WebView 无 `color-mix()`，必须显式 rgba）。
-- 回归：`gold-themed-scrollbar.test.ts` 令牌断言同步更新并新增宽度/fallback 断言；`acp-session-reentry-reconciliation` 的 1 项失败为既有 flaky（干净基线同败）。
+复审后替代原全高轨道：输入层仍为固定 sibling，滚动区父层按 footer 与角标实高让位。消息区 thumb 为前景色 8%（悬停 15%），旧 WebView 分浅深色使用显式透明色。
 
 ### 5. 「浏览当前会话的运行文件」图标更换
 
@@ -463,4 +458,8 @@ rail `conversation-directory` 入口 `FolderOpen` → `FileText`（折角文档 
 ### 回归
 
 - `tsc -p web/tsconfig.build.json` 0 error；`web:build` 成功。
-- 终端 6 文件 50 项 + 7 文件 37 项、scrollbar/stick-to-bottom/right-workspace 42 项、ACP 会话 199 项（1 项既有 flaky，干净基线同败）全绿。
+- 终端 6 文件 50 项 + 7 文件 37 项、scrollbar/stick-to-bottom/right-workspace 42 项、ACP 会话 199 项中 198 项通过，1 项历史分页用例在对照中也曾失败。
+
+### PR #57 复审（2026-12-15）
+
+快捷创建直接使用创建接口返回的连接更新菜单，不再二次读取。首次列表迟到时按 ID 合并，不覆盖新建项。溢出区切换后保留原会话编号，暂无活动项时不向可见列表插入空值。

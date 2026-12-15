@@ -19,7 +19,7 @@ interface ConversationConnectionRefsProps {
   connections: ConnectionRefVm[];
   /** Unbinds a connection: it leaves the agent's hidden context and tool scope
    *  on the next turn. */
-  onRemove: (connectionId: string) => Promise<void>;
+  onRemove?: (connectionId: string) => Promise<void>;
   /** Binds a connection to this conversation (the agent's context and tool scope
    *  pick it up on the next turn). Omitting it hides the attach entry. */
   onAttach?: (connectionId: string) => Promise<void>;
@@ -86,13 +86,14 @@ export function ConversationComposerConnectionRefs({
   disabled,
 }: {
   connections: ConnectionRefVm[];
-  onRemove: (connectionId: string) => Promise<void>;
+  onRemove?: (connectionId: string) => Promise<void>;
   onAttach?: (connectionId: string) => Promise<void>;
   disabled?: boolean;
 }) {
   const [availableConnections, setAvailableConnections] = useState<ServerConnectionVm[]>([]);
+  const canAttach = Boolean(onAttach) && !disabled;
   useEffect(() => {
-    if (!onAttach) return;
+    if (!canAttach) return;
     let cancelled = false;
     listServerConnections()
       .then((list) => {
@@ -102,13 +103,13 @@ export function ConversationComposerConnectionRefs({
     return () => {
       cancelled = true;
     };
-  }, [onAttach]);
+  }, [canAttach]);
 
   if (connections.length === 0 && !onAttach) return null;
   return (
     <ConversationConnectionRefs
       connections={connections}
-      onRemove={onRemove}
+      onRemove={disabled ? undefined : onRemove}
       onAttach={disabled ? undefined : onAttach}
       availableConnections={onAttach && !disabled ? availableConnections : []}
     />
@@ -264,7 +265,7 @@ function ConnectionRefChip({
   onRemove,
 }: {
   connection: ConnectionRefVm;
-  onRemove: (connectionId: string) => Promise<void>;
+  onRemove?: (connectionId: string) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -285,7 +286,7 @@ function ConnectionRefChip({
   );
 
   const handleRemove = async () => {
-    if (removing) return;
+    if (!onRemove || removing) return;
     setRemoving(true);
     setRemoveFailed(false);
     try {
@@ -356,16 +357,18 @@ function ConnectionRefChip({
             </p>
           ) : null}
 
-          <Button
-            variant="ghost"
-            size="sm"
-            className={cn('h-7 justify-start gap-1.5 px-2 text-xs text-destructive')}
-            onClick={() => void handleRemove()}
-            disabled={removing}
-          >
-            <Trash2 className="size-3.5" aria-hidden="true" />
-            {removing ? t('connections.reference.removing') : t('connections.reference.remove')}
-          </Button>
+          {onRemove && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className={cn('h-7 justify-start gap-1.5 px-2 text-xs text-destructive')}
+              onClick={() => void handleRemove()}
+              disabled={removing}
+            >
+              <Trash2 className="size-3.5" aria-hidden="true" />
+              {removing ? t('connections.reference.removing') : t('connections.reference.remove')}
+            </Button>
+          )}
         </div>
       </PopoverContent>
     </Popover>

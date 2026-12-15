@@ -244,6 +244,7 @@ async function renderPausedDialog(options: {
   initialDraft?: AcpComposerDraft;
   onSubmitManualCheck?: (outcome: 'success' | 'failure') => Promise<void>;
   onOptimisticEventsChange?: (events: AcpUiEventVm[]) => void;
+  workflowValid?: boolean;
   initialLifecycle?: ConversationAttemptLifecycleVm;
   isOrchestrated?: boolean;
   runtimeError?: string | null;
@@ -295,6 +296,7 @@ async function renderPausedDialog(options: {
       <TestProviders>
         <ACPChatDialog
           ref={options.dialogRef}
+          connectionRefs={<button data-run-connections />}
           session={nextSession}
           projectId={`project-${id}`}
           taskId={`task-${id}`}
@@ -305,7 +307,7 @@ async function renderPausedDialog(options: {
           runtimeComposerContext={{
             isOrchestrated: options.isOrchestrated ?? true,
             lifecycle,
-            workflowValid: true,
+            workflowValid: options.workflowValid ?? true,
             runtimeError: options.runtimeError,
             runtimeErrorFallback: options.runtimeErrorFallback,
           }}
@@ -506,6 +508,16 @@ describe('ACP programmatic repair admission', () => {
 });
 
 describe('ACP runtime continue submission', () => {
+  it.each(['invalid-workflow', 'runtime-error'] as const)('keeps run connections available for %s', async mode => {
+    const lifecycle = pausedLifecycle();
+    const result = await renderPausedDialog({ workflowValid: mode !== 'invalid-workflow', isOrchestrated: true,
+      initialLifecycle: { ...lifecycle, composer: { ...lifecycle.composer, mode } },
+    });
+    try {
+      expect(result.container.querySelectorAll("[data-run-connections]")).toHaveLength(1);
+    } finally { await unmount(result.root); }
+  });
+
   it('keeps a saving draft in the composer until storage succeeds and preserves edits on failure', async () => {
     let rejectSave!: (error: unknown) => void;
     apiMocks.saveConversationComposerDraft.mockReturnValue(new Promise((_, reject) => { rejectSave = reject; }));
@@ -1569,6 +1581,7 @@ describe('ACP error banner ownership', () => {
       });
       try {
         expect(result.container.textContent).toContain('old Workflow provider failure');
+        expect(result.container.querySelectorAll('[data-run-connections]')).toHaveLength(1);
         await result.render(recovered, { ...result.session, status: phase });
         expect(result.container.textContent).not.toContain('old Workflow provider failure');
         expect(recovered.runtime.status).toBe('paused');

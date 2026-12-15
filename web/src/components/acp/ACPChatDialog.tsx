@@ -7660,6 +7660,7 @@ export function ACPChatDialog(
                 />
               </div>
             ) : null}
+            {(historyDamaged || ((readOnly || composerState.externalKind) && !showDisabledComposer)) && connectionRefs}
             {historyDamaged || (readOnly && !showDisabledComposer) ? null : composerState.externalKind && !showDisabledComposer ? (
               <AcpExternalComposerState
                 kind={composerState.externalKind}

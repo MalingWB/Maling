@@ -9,6 +9,8 @@ import { ErrorBoundary, type FallbackProps } from 'react-error-boundary';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { RightWorkspaceFileMenu } from './RightWorkspaceFileMenu';
+import { useFileContentEntry } from './files/file-content-store';
 import { useConversationBranchLiveSnapshot } from '@/lib/conversation-event-router';
 import { AgentConversationPanel } from './AgentConversationPanel';
 import { MAIN_WORKSPACE_TAB_ROOT, conversationDirectoryWorkspaceResourceKey, fileBrowserWorkspaceResourceKey, browserWorkspaceResourceKey, sourceControlWorkspaceResourceKey, useRightWorkspace, type RightWorkspaceResource } from './right-workspace-context';
@@ -90,6 +92,7 @@ function RightWorkspacePanelFallback({ resetErrorBoundary }: FallbackProps) {
 }
 
 type WorkspaceEntryOption = {
+  key: string;
   id: 'file-browser' | 'source-control' | 'conversation-directory' | 'browser' | 'terminal';
   label: string;
   description: string;
@@ -107,6 +110,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
     if (!projectId || !scopeKey) return [];
     const entries: WorkspaceEntryOption[] = [{
       id: 'file-browser',
+      key: fileBrowserWorkspaceResourceKey(projectId),
       label: t('workspace.files'),
       description: t('workspace.browseWorkspaceFiles'),
       icon: FolderOpen,
@@ -126,6 +130,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       },
     }, {
       id: 'source-control',
+      key: sourceControlWorkspaceResourceKey(projectId),
       label: t('sourceControl.title'),
       description: t('sourceControl.description'),
       icon: GitBranch,
@@ -144,6 +149,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       },
     }, {
       id: 'browser',
+      key: browserWorkspaceResourceKey(),
       label: t('workspace.browser.title'),
       description: t('workspace.browser.description'),
       icon: Globe,
@@ -159,6 +165,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       },
     }, {
       id: 'terminal',
+      key: 'terminal',
       label: t('terminal.panelTitle'),
       description: t('terminal.panelDescription'),
       icon: SquareTerminal,
@@ -176,6 +183,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
     if (conversationDirectoryEntry) {
       entries.push({
         id: 'conversation-directory',
+        key: conversationDirectoryWorkspaceResourceKey(conversationDirectoryEntry.locator),
         label: t('workspace.runDirectory'),
         description: t('workspace.browseRunDirectory'),
         icon: FileText,
@@ -212,28 +220,10 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   const { t } = useTranslation();
   const { tabs, activeTabKey, activateTab, closeTab } = useRightWorkspace();
   const options = useWorkspaceEntryOptions();
-  const activeResource = tabs.find((tab) => tab.key === activeTabKey) ?? null;
-  // Resources already covered by a fixed rail entry are excluded from the
-  // dynamic section (their icon position is stable regardless of open state).
-  const fixedKinds = new Set(['file-browser', 'source-control', 'browser', 'terminal', 'conversation-directory']);
-  const dynamicTabs = useMemo(
-    () => tabs.filter((tab) => !fixedKinds.has(tab.kind)),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [tabs],
-  );
-  const railActiveId = activeResource
-    ? (fixedKinds.has(activeResource.kind)
-      ? options.find((option) => optionMatchesKind(option.id, activeResource.kind))?.id ?? null
-      : `dynamic:${activeResource.key}`)
-    : null;
-
-  const handleFixedClick = (option: WorkspaceEntryOption, currentlyActive: boolean) => {
-    if (currentlyActive) {
-      const openTab = tabs.find((tab) => optionMatchesKind(option.id, tab.kind) && tab.key === activeTabKey);
-      if (openTab) void closeTab(openTab.key);
-      return;
-    }
-    option.open();
+  const dynamicTabs = tabs.filter(tab => !options.some(option => option.key === tab.key));
+  const selectTab = (key: string) => {
+    if (expanded && activeTabKey === key) void closeTab(key);
+    else void activateTab(key);
   };
 
   return (
@@ -247,7 +237,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
     >
       {options.map((option) => {
         const Icon = option.icon;
-        const active = railActiveId === option.id;
+        const active = activeTabKey === option.key;
         return (
           <Tooltip key={option.id}>
             <TooltipTrigger asChild>
@@ -257,15 +247,15 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
                   'relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
                   active && expanded && 'bg-primary text-primary-foreground shadow-sm hover:bg-primary hover:text-primary-foreground',
                 )}
-                onClick={() => handleFixedClick(option, active)}
+                onClick={() => tabs.some(tab => tab.key === option.key) ? selectTab(option.key) : option.open()}
                 aria-label={option.label}
-                aria-pressed={active}
+                aria-pressed={active && expanded}
                 data-right-workspace-rail-option={option.id}
               >
                 <Icon className="size-4" aria-hidden="true" />
               </button>
             </TooltipTrigger>
-            <TooltipContent side="right">{option.description}</TooltipContent>
+            <TooltipContent side="left">{option.description}</TooltipContent>
           </Tooltip>
         );
       })}
@@ -273,30 +263,24 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
         const active = activeTabKey === tab.key;
         return (
           <Tooltip key={tab.key}>
-            <TooltipTrigger asChild>
-              <button
-                type="button"
-                className={cn(
-                  'relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                  active && expanded && 'bg-primary text-primary-foreground shadow-sm hover:bg-primary hover:text-primary-foreground',
-                )}
-                onClick={() => {
-                  if (active) {
-                    void closeTab(tab.key);
-                  } else {
-                    void activateTab(tab.key);
-                  }
-                }}
-                aria-label={tab.title}
-                aria-pressed={active}
-                data-right-workspace-rail-dynamic={tab.key}
-              >
-                <RailAttentionDot shown={tab.attention}>
-                  {workspaceTabIcon(tab)}
-                </RailAttentionDot>
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right">{tab.title}</TooltipContent>
+            <RightWorkspaceFileMenu tab={tab}>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  className={cn(
+                    'relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                    active && expanded && 'bg-primary text-primary-foreground shadow-sm hover:bg-primary hover:text-primary-foreground',
+                  )}
+                  onClick={() => selectTab(tab.key)}
+                  aria-label={tab.title}
+                  aria-pressed={active && expanded}
+                  data-right-workspace-rail-dynamic={tab.key}
+                >
+                  <ResourceIcon tab={tab} />
+                </button>
+              </TooltipTrigger>
+            </RightWorkspaceFileMenu>
+            <TooltipContent side="left">{tab.title}</TooltipContent>
           </Tooltip>
         );
       })}
@@ -317,7 +301,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
               <PanelRightClose className="size-4" aria-hidden="true" />
             </button>
           </TooltipTrigger>
-          <TooltipContent side="right">
+          <TooltipContent side="left">
             {expanded ? t('workspace.closeWorkspace') : t('workspace.openWorkspace')}
           </TooltipContent>
         </Tooltip>
@@ -326,8 +310,21 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   );
 });
 
-function optionMatchesKind(optionId: WorkspaceEntryOption['id'], kind: RightWorkspaceResource['kind']) {
-  return optionId === kind || (optionId === 'conversation-directory' && kind === 'conversation-directory');
+function ResourceIcon({ tab }: { tab: RightWorkspaceResource }) {
+  if (tab.kind === 'agent-transcript') return <AgentIcon tab={tab} />;
+  if (tab.kind === 'file') return <FileIcon tab={tab} />;
+  return <RailAttentionDot shown={tab.attention}>{workspaceTabIcon(tab)}</RailAttentionDot>;
+}
+
+function AgentIcon({ tab }: { tab: Extract<RightWorkspaceResource, { kind: 'agent-transcript' }> }) {
+  const live = useConversationBranchLiveSnapshot(tab.locator, tab.locator.branchId);
+  return <RailAttentionDot shown={live.revision > 0 ? live.attention : tab.attention}>{workspaceTabIcon(tab)}</RailAttentionDot>;
+}
+
+function FileIcon({ tab }: { tab: Extract<RightWorkspaceResource, { kind: 'file' }> }) {
+  const entry = useFileContentEntry(tab.key);
+  const failed = entry.status === 'error' || entry.saveState.kind === 'error' || entry.saveState.kind === 'conflict';
+  return <RailAttentionDot shown={tab.attention || failed}>{workspaceTabIcon(tab)}</RailAttentionDot>;
 }
 
 function RailAttentionDot({ shown, children }: { shown: boolean; children: ReactNode }) {
@@ -335,7 +332,7 @@ function RailAttentionDot({ shown, children }: { shown: boolean; children: React
   return (
     <span className="relative">
       {children}
-      <span className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+      <span data-rail-attention="true" className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
     </span>
   );
 }

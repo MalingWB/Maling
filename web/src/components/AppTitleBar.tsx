@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BarChart3, Copy, MessageSquareWarning, Minus, NotebookText, PanelLeft, PanelRight, Square, X } from 'lucide-react';
+import { BarChart3, Copy, MessageSquareWarning, Minus, NotebookText, PanelLeft, Square, X } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
 import type { DesktopPlatform, FeedbackSessionCandidate } from '../types';
@@ -21,8 +21,6 @@ interface AppTitleBarProps {
   platform?: DesktopPlatform | null;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
-  rightWorkspaceOpen?: boolean;
-  onToggleRightWorkspace?: () => void;
   onOpenPersonalAnalytics?: () => void;
   onOpenReleaseNotes?: () => void;
 }
@@ -43,8 +41,6 @@ export function AppTitleBar({
   platform,
   sidebarCollapsed,
   onToggleSidebar,
-  rightWorkspaceOpen = false,
-  onToggleRightWorkspace,
   onOpenPersonalAnalytics,
   onOpenReleaseNotes,
 }: AppTitleBarProps) {
@@ -169,7 +165,7 @@ export function AppTitleBar({
       />
 
       {trailingContent}
-      {hasHelpMenu || onToggleRightWorkspace || updateAction ? (
+      {hasHelpMenu || updateAction ? (
         <div
           className={cn(
             'app-titlebar-no-drag flex h-full flex-none items-center gap-0.5',
@@ -219,27 +215,6 @@ export function AppTitleBar({
             </DropdownMenu>
           ) : null}
           {updateAction}
-          {onToggleRightWorkspace ? (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className={cn(
-                    'size-7 rounded-[6px] text-titlebar-muted hover:bg-titlebar-hover hover:text-titlebar-foreground',
-                    rightWorkspaceOpen && 'bg-titlebar-hover/70 text-titlebar-foreground',
-                  )}
-                  onClick={onToggleRightWorkspace}
-                  aria-label={rightWorkspaceOpen ? t('workspace.closeWorkspace') : t('workspace.openWorkspace')}
-                  data-titlebar-sidebar-toggle="right"
-                  data-state={rightWorkspaceOpen ? 'open' : 'closed'}
-                >
-                  <PanelRight className="size-3.5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{rightWorkspaceOpen ? t('workspace.closeWorkspace') : t('workspace.openWorkspace')}</TooltipContent>
-            </Tooltip>
-          ) : null}
         </div>
       ) : null}
       {policy.showCustomControls ? (

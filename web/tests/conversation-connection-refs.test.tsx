@@ -286,6 +286,17 @@ describe('conversation connection reference card', () => {
     }
   });
 
+  it.each([false, true])('loads by capability, not callback identity (disabled=%s)', async disabled => {
+    const { listServerConnections } = await import('../src/api');
+    vi.mocked(listServerConnections).mockClear().mockResolvedValue([]);
+    for (let i = 0; i < 4; i++) {
+      await act(async () => root.render(<TooltipProvider>
+        <ConversationComposerConnectionRefs connections={[]} onAttach={async () => {}} onRemove={async () => {}} disabled={disabled} />
+      </TooltipProvider>));
+    }
+    expect(listServerConnections).toHaveBeenCalledTimes(disabled ? 0 : 1);
+  });
+
   it('composer refs hide the attach entry while disabled', async () => {
     const { listServerConnections } = await import('../src/api');
     vi.mocked(listServerConnections).mockResolvedValue([available]);
