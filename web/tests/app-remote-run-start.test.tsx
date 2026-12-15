@@ -64,20 +64,27 @@ it('offers a pre-attached connection only on an ordinary send draft', async () =
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   const button = (key: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t(key)}"]`);
+  const offersConnection = async () => {
+    await act(async () => { button('acp.addMenu')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
+    const offered = [...menu.querySelectorAll('[role="menuitem"]')].some(el => el.textContent === i18n.t('connections.reference.attach'));
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    return offered;
+  };
   try {
     await act(async () => root.render(<StrictMode><AppProviders><App /></AppProviders></StrictMode>));
     await act(async () => action(host)!.click());
     const unbind = button('conversation.composer.removeRemoteBinding');
     expect(unbind).not.toBeNull();
-    expect(button('connections.reference.attach')).toBeNull();
+    expect(await offersConnection()).toBe(false);
     await act(async () => unbind!.click());
-    expect(button('connections.reference.attach')).not.toBeNull();
+    expect(await offersConnection()).toBe(true);
     await act(async () => {
       window.history.pushState(null, '', '/chat/scheduled-tasks/new');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
     expect(host.querySelector('[data-conversation-composer="quick"]')).not.toBeNull();
-    expect(button('connections.reference.attach')).toBeNull();
+    expect(await offersConnection()).toBe(false);
   } finally {
     await act(async () => root.unmount());
     host.remove();

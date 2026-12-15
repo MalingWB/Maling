@@ -174,6 +174,14 @@ export function useSlashCommandController({
     replaceQuery('@');
   }, [replaceQuery]);
 
+  const selectCatalogItem = (item: SlashCatalogItem, body: string) => {
+    setSelectedIdentity({ kind: item.kind, id: item.id });
+    const token = composerTokenText(item);
+    const next = replaceComposerMenuQuery(body, 0, token);
+    applyInput(next.input, next.input.length);
+    setDismissed(true);
+  };
+
   const selectByIndex = useCallback((index: number) => {
     const item = filteredItems[index];
     if (!item) return false;
@@ -281,6 +289,7 @@ export function useSlashCommandController({
     isOpen,
     onKeyDown,
     selectByIndex,
+    selectCatalogItem,
     dismiss,
     setActiveIndex,
   };

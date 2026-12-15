@@ -15,11 +15,13 @@ import { canOpenRunModeManagement, CONVERSATION_RUN_MODE_ORDER, directConfigForA
 import { groupSelectableAgentOptions, normalizeConfigOptionOverrides, selectableAgentOptions, type SelectableAgentOption, validateAutoConfig, validateDirectConfig, validateWorkflowTemplateForConversationStartWithFreshProfiles, workflowRepairTargetForTemplate } from '@/lib/run-mode-validation';
 import { useAttachmentPicker, useWindowDragGuard } from '@/lib/attachment-service';
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
+import { useComposerConnectionContext } from './ComposerConnectionContext';
+import type { ComposerConnectionBinding } from './ComposerConnectionMenu';
 import { useConversationComposerDraft, type ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { shouldBackspaceClearRemoteBinding } from '@/lib/conversation-composer-remote-chip';
 import { AgentIcon, AgentIdentityLabel } from '@/components/AgentIdentityLabel';
-import { ConversationHomeAttach } from '@/components/conversation/ConversationConnectionRefs';
+import { ComposerAddMenu, type OpenComposerManagement } from './ComposerAddMenu';
 import { useAgentCommands } from '@/hooks/useAgentCommands';
 import { useSlashCommandController } from '@/hooks/useSlashCommandController';
 import { useMentionMenuLabels } from '@/hooks/useMentionWorkspaceFiles';
@@ -91,6 +93,7 @@ interface ConversationComposerProps {
   onCreateScheduledTask?: (input: ConversationCreateInput & { schedule: ScheduledScheduleInput; overlapPolicy: 'skip_when_running' | 'retry_when_busy'; sessionPolicy?: 'new' | 'continuous' }) => Promise<void>;
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
+  onOpenComposerManagement?: OpenComposerManagement;
   onOpenScheduledTasks: () => void;
   onOpenRunModeSettings: (tab: RunModeManagementTab) => void;
   onWorkflowRepairTargetChange?: (target: WorkflowRepairTarget | null) => void;
@@ -99,10 +102,7 @@ interface ConversationComposerProps {
   onScheduledModeExit?: () => void;
   /** Home-composer connection attach (pre-first-turn). Draft state lives in the
    *  parent; the run binding happens after creation. Omit to hide the entry. */
-  connectionAttach?: {
-    selectedId: string | null;
-    onSelect: (connectionId: string | null) => void;
-  };
+  connectionAttach?: Extract<ComposerConnectionBinding, { kind: 'draft' }>;
 }
 
 interface ConversationWorkspaceControlProps {
@@ -477,6 +477,7 @@ export function ConversationComposer({
   onCreateScheduledTask,
   onScheduledTaskCreated,
   onOpenAgentManagement,
+  onOpenComposerManagement,
   onOpenScheduledTasks,
   onOpenRunModeSettings,
   onWorkflowRepairTargetChange,
@@ -676,6 +677,8 @@ export function ConversationComposer({
       .catch(error => setContextError(displayAppError(t, error)));
   }, [rightWorkspace, t]);
   const remoteActive = remoteBinding !== null;
+  const connection = !readOnly && !remoteActive && !scheduledMode ? connectionAttach : undefined;
+  const connectionContext = useComposerConnectionContext(projectId, connection, busy || submittingAttachments);
   const hasLocalWorkspaces = workspaces.length > 0;
   const scheduledSummary = scheduledConfig
     ? formatScheduledScheduleInput(t, scheduledConfig.schedule)
@@ -1225,6 +1228,7 @@ export function ConversationComposer({
         >
           {!readOnly ? <ComposerResizeHandle resize={resize} /> : null}
           <ComposerContextArea
+            connectionContext={connectionContext.content}
             attachments={attachments}
             remoteAttachments={remoteBinding ? {
               items: remoteBinding.attachments,
@@ -1277,7 +1281,7 @@ export function ConversationComposer({
                 ref={composerTextareaRef}
                 style={committedInputLayout.textareaStyle}
                 className={CONVERSATION_HOME_COMPOSER_LAYOUT.textareaClassName}
-                placeholder={t(readOnly ? 'demo.inputDisabled' : 'conversation.home.inputPlaceholder')}
+                placeholder={readOnly ? t('demo.inputDisabled') : t(isDirect ? 'acp.shortcutsWithRole' : 'acp.shortcuts', { lead: t('conversation.home.inputPlaceholder') })}
                 onKeyDown={handleKeyDown}
                 onPaste={(e) => { if (readOnly) e.preventDefault(); else void handlePaste(e); }}
                 onDragEnter={dropZoneHandlers.onDragEnter}
@@ -1304,6 +1308,10 @@ export function ConversationComposer({
                 disabled={readOnly}
                 onChange={readOnly ? undefined : handleFilesFromInput}
               />
+              <ComposerAddMenu key={projectId} groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement} disabled={readOnly || busy || submittingAttachments}
+                textareaRef={composerTextareaRef} connection={connection} onConnectionSaved={connectionContext.onSaved}
+                onChoose={item => slashCommands.selectCatalogItem(item, visibleContent)}
+                onFile={entry => { if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false); }} />
               <Button
                 variant="ghost"
                 size="icon"
@@ -1314,13 +1322,6 @@ export function ConversationComposer({
               >
                 <Paperclip className="size-3.5" />
               </Button>
-              {connectionAttach && !remoteActive && !scheduledMode ? (
-                <ConversationHomeAttach
-                  selectedId={connectionAttach.selectedId}
-                  onSelect={connectionAttach.onSelect}
-                  disabled={busy}
-                />
-              ) : null}
             </div>
             <div
               data-slot="conversation-composer-trailing-actions"

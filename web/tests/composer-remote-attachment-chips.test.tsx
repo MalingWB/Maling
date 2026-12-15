@@ -106,6 +106,7 @@ describe('composer remote attachment chips', () => {
           onRunModeChange={vi.fn()} onLoadProfiles={async () => []} onSubmit={onSubmit} onOpenAgentManagement={vi.fn()}
           onOpenScheduledTasks={vi.fn()} onOpenRunModeSettings={vi.fn()} onWorkspaceChange={vi.fn()} onWorkLocationChange={vi.fn()} />
       </ConversationComposerDraftBoundary></TooltipProvider>));
+      expect(container.querySelector('textarea')?.placeholder).toMatch(/@.*\//);
       await act(async () => container.querySelector<HTMLButtonElement>('[data-composer-remote-attachment-chip] button')!.click());
       const send = container.querySelector('.lucide-send')!.closest('button')!;
       await act(async () => send.click());

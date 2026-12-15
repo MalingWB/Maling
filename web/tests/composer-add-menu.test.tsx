@@ -1,0 +1,309 @@
+/** @vitest-environment jsdom */
+import { act, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ComposerAddMenu } from '@/components/conversation/ComposerAddMenu';
+import type { ComposerConnectionBinding, ConnectionLabel } from '@/components/conversation/ComposerConnectionMenu';
+import { useComposerConnectionContext } from '@/components/conversation/ComposerConnectionContext';
+import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { createServerConnection, listServerConnections, listWorkspaceDirectory, searchWorkspaceFiles } from '@/api';
+import type { ServerConnectionVm } from '@/types';
+import type { SlashCatalogItem } from '@/lib/slash-command';
+
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, args?: { name?: string }) => args?.name ? `${key}: ${args.name}` : key }) }));
+vi.mock('@/api', () => ({ createServerConnection: vi.fn(), listServerConnections: vi.fn(), listWorkspaceDirectory: vi.fn(), searchWorkspaceFiles: vi.fn() }));
+let root: Root;
+const textareaRef: { current: HTMLTextAreaElement | null } = { current: null };
+const server = { id: 'connection-a', name: 'Remote', host: 'server', port: 22, username: 'ops', env: 'prod',
+  keyPath: 'private-key-path', authMethod: 'publicKey', jumpRef: null } as ServerConnectionVm;
+const role: SlashCatalogItem = { id: 'reviewer', name: 'review', kind: 'role', description: '质量审查' };
+const skill: SlashCatalogItem = { id: 'build', name: 'build', kind: 'command', description: 'Build artifacts' };
+const onChoose = vi.fn();
+const onFile = vi.fn();
+const onManage = vi.fn();
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  root = createRoot(document.body.appendChild(document.createElement('div')));
+  textareaRef.current = document.body.appendChild(document.createElement('textarea'));
+  vi.mocked(listServerConnections).mockResolvedValue([server]);
+});
+afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
+async function render(binding: ComposerConnectionBinding = { kind: 'draft', selected: null, onSelect: vi.fn() }, docked = false) {
+  await act(async () => root.render(<TooltipProvider><ComposerAddMenu docked={docked} textareaRef={textareaRef} disabled={false} root={{ projectId: 'project', workspacePath: null }}
+    groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'agent', heading: '', items: [skill] }]}
+    onChoose={onChoose} onFile={onFile} onManage={onManage} connection={binding} /></TooltipProvider>));
+}
+function find(text: string) { return [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find(el => el.textContent?.includes(text))!; }
+async function key(el: HTMLElement, key: string) { await act(async () => { el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); }); }
+async function open(sub: string) {
+  await key(document.querySelector('button')!, 'ArrowDown');
+  expect(listServerConnections).not.toHaveBeenCalled();
+  expect(listWorkspaceDirectory).not.toHaveBeenCalled();
+  await key(find(sub), 'ArrowRight');
+}
+async function search(value: string) {
+  const input = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  return input;
+}
+it.each([false, true])('uses the correct space for each submenu (docked=%s)', async docked => {
+  vi.mocked(listWorkspaceDirectory).mockResolvedValue([]);
+  for (const sub of ['acp.mentionRoles', 'acp.addWorkspaceFile', 'acp.addSkill', 'connections.reference.attach']) {
+    await render(undefined, docked);
+    await key(document.querySelector('button')!, 'ArrowDown');
+    await key(find(sub), 'ArrowRight');
+    const menu = document.querySelector<HTMLElement>('[data-slot="dropdown-menu-sub-content-positioner"]')!;
+    expect(menu.dataset.align).toBe(docked ? 'end' : 'start');
+    expect(Boolean(menu.style.getPropertyValue('--composer-submenu-room'))).toBe(!docked);
+    await key(document.activeElement as HTMLElement, 'Escape');
+  }
+});
+it('does not reclaim focus when a pointer dismisses the menu outside', async () => {
+  await render();
+  const trigger = document.querySelector('button')!;
+  const outside = document.body.appendChild(document.createElement('textarea'));
+  await key(trigger, 'ArrowDown');
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  await act(async () => {
+    outside.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+    outside.focus();
+    outside.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0 }));
+    outside.click();
+  });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(outside);
+});
+it('returns keyboard focus to the trigger after Escape', async () => {
+  await render();
+  const trigger = document.querySelector('button')!;
+  await key(trigger, 'ArrowDown');
+  await key(document.activeElement as HTMLElement, 'Escape');
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(trigger);
+});
+it.each([['acp.mentionRoles', 'workflowEditor.manageProfiles', 'profiles'], ['acp.addSkill', 'acp.manageSkills', 'skills']])(
+  'keeps %s management outside the filtered scroll area', async (sub, label, tab) => {
+    await render(); await open(sub); await search('missing');
+    const action = find(label);
+    expect(action).toBeDefined();
+    const list = action.closest('[role="menu"]')!.querySelector('.overflow-y-auto')!;
+    expect(list.contains(find('common.noResults'))).toBe(true);
+    expect(list.contains(action)).toBe(false);
+    await key(document.querySelector('input[type="search"]')!, 'ArrowDown');
+    expect(document.activeElement).toBe(action);
+    await act(async () => action.click());
+    expect(onManage).toHaveBeenCalledExactlyOnceWith({ kind: 'contexts', tab });
+  },
+);
+async function openCreate(binding: ComposerConnectionBinding, available: ServerConnectionVm[] = []) {
+  vi.mocked(listServerConnections).mockResolvedValue(available);
+  await render(binding);
+  await open('connections.reference.attach');
+  expect(find('acp.mentionRoles').textContent).toBe('acp.mentionRoles');
+  expect(find('acp.addSkill').textContent).toBe('acp.addSkill');
+  if (!available.length) expect(find('connections.management.empty')).toBeDefined();
+  await search('missing');
+  await act(async () => find('connections.management.create').click());
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(document.querySelector('[data-connection-form-fields]')!.contains(document.querySelector('#connection-host'))).toBe(true);
+  expect(document.querySelector('[data-connection-form-fields]')!.contains(dialogButton('connections.dialog.save'))).toBe(false);
+  expect(onManage).not.toHaveBeenCalled();
+  expect(listServerConnections).toHaveBeenCalledTimes(1);
+}
+function dialogButton(label: string) {
+  return [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button, [role="alertdialog"] button')]
+    .find(el => el.textContent === label)!;
+}
+async function fillConnection() {
+  await act(async () => {
+    for (const [id, value] of [['connection-name', 'Example'], ['connection-host', 'example.invalid'], ['connection-username', 'demo']]) {
+      const el = document.getElementById(id)!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+}
+it('cancels inline creation without changing the current draft selection', async () => {
+  const onSelect = vi.fn();
+  await openCreate({ kind: 'draft', selected: { id: 'previous', name: 'Previous' }, onSelect });
+  expect(dialogButton('connections.dialog.save').disabled).toBe(true);
+  await act(async () => dialogButton('connections.dialog.cancel').click());
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(createServerConnection).not.toHaveBeenCalled();
+});
+it('keeps failed input and offers the saved draft connection without selecting it', async () => {
+  const onSelect = vi.fn();
+  vi.mocked(createServerConnection).mockRejectedValueOnce(new Error()).mockResolvedValueOnce(server);
+  const previous = { ...server, id: 'previous', name: 'Existing selection' };
+  await openCreate({ kind: 'draft', selected: previous, onSelect }, [previous]); await fillConnection();
+  await act(async () => dialogButton('connections.dialog.save').click());
+  expect(document.querySelector('[role=alert]')).not.toBeNull();
+  expect((document.querySelector('#connection-name') as HTMLInputElement).value).toBe('Example');
+  expect(onSelect).not.toHaveBeenCalled();
+  await act(async () => dialogButton('connections.dialog.save').click());
+  expect(createServerConnection).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'Example', host: 'example.invalid', username: 'demo', port: 22, secret: null }));
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(document.querySelector('[role=dialog]')).toBeNull();
+  expect(document.querySelector('[role=status]')?.textContent).toContain(`acp.connectionSaved: ${server.name}`);
+  expect(document.querySelector('[data-composer-saved-list]')?.contains(find(server.name))).toBe(true);
+  expect((document.querySelector('input[type=search]') as HTMLInputElement).value).toBe('');
+  expect(document.querySelector('[role=menuitemcheckbox]')).toBe(find(server.name));
+  expect(find(previous.name).getAttribute('aria-checked')).toBe('true');
+  expect(listServerConnections).toHaveBeenCalledTimes(1);
+  expect(find(server.name).getAttribute('aria-checked')).toBe('false');
+  await act(async () => find(server.name).click());
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith({ id: server.id, name: server.name });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(document.activeElement).toBe(textareaRef.current);
+});
+it('blocks duplicate saves and attaches to a run only after explicit selection', async () => {
+  const attach = vi.fn().mockResolvedValue(undefined);
+  let finish!: (value: ServerConnectionVm) => void;
+  vi.mocked(createServerConnection).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await openCreate({ kind: 'run', connections: [], onAttach: attach }); await fillConnection();
+  const save = dialogButton('connections.dialog.save');
+  await act(async () => { save.click(); save.click(); });
+  expect(save.disabled).toBe(true);
+  await act(async () => finish(server));
+  expect(attach).not.toHaveBeenCalled();
+  expect(find(server.name).getAttribute('aria-checked')).toBe('false');
+  await act(async () => find(server.name).click());
+  expect(attach).toHaveBeenCalledExactlyOnceWith(server.id);
+  expect(createServerConnection).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('[role=alertdialog]')).toBeNull();
+});
+it('notifies the composer of a saved connection independently of the closed menu', async () => {
+  const onSaved = vi.fn();
+  const onSelect = vi.fn();
+  vi.mocked(createServerConnection).mockResolvedValueOnce(server);
+  await act(async () => root.render(<TooltipProvider><ComposerAddMenu textareaRef={textareaRef} groups={[]} root={null}
+    disabled={false} onChoose={onChoose} onFile={onFile} onConnectionSaved={onSaved}
+    connection={{ kind: 'draft', selected: null, onSelect }} /></TooltipProvider>));
+  await open('connections.reference.attach');
+  await act(async () => find('connections.management.create').click());
+  await fillConnection();
+  await act(async () => dialogButton('connections.dialog.save').click());
+  await key(document.activeElement as HTMLElement, 'Escape');
+  expect(document.querySelector('[role=menu]')).toBeNull();
+  expect(onSaved).toHaveBeenCalledExactlyOnceWith({ id: server.id, name: server.name });
+  expect(onSelect).not.toHaveBeenCalled();
+});
+it('replaces the visible save receipt with a removable named chip only after selection', async () => {
+  function Draft() {
+    const [selected, onSelect] = useState<ConnectionLabel | null>(null);
+    const binding = { kind: 'draft', selected, onSelect } as const;
+    const context = useComposerConnectionContext('project', binding, false);
+    return <><ComposerAddMenu textareaRef={textareaRef} groups={[]} root={null} disabled={false} onChoose={onChoose} onFile={onFile}
+      connection={binding} onConnectionSaved={context.onSaved} />
+      <ComposerContextArea connectionContext={context.content} attachments={[]} onRemoveAttachment={vi.fn()} onPreviewAttachment={vi.fn()} /></>;
+  }
+  vi.mocked(createServerConnection).mockResolvedValueOnce(server);
+  await act(async () => root.render(<TooltipProvider><Draft /></TooltipProvider>));
+  await open('connections.reference.attach');
+  await act(async () => find('connections.management.create').click());
+  await fillConnection();
+  await act(async () => dialogButton('connections.dialog.save').click());
+  await key(document.activeElement as HTMLElement, 'Escape');
+  const area = () => document.querySelector('[data-composer-context-area]');
+  expect(area()?.querySelector('[role=status]')?.textContent).toContain(server.name);
+  expect(area()?.querySelector('[data-composer-connection-chip]')).toBeNull();
+  await key(document.querySelector('button')!, 'ArrowDown');
+  expect(find('connections.reference.attach').querySelector('.lucide-plug')).not.toBeNull();
+  await key(find('connections.reference.attach'), 'ArrowRight');
+  await act(async () => find(server.name).click());
+  expect(area()?.querySelector('[role=status]')).toBeNull();
+  const chip = area()?.querySelector('[data-composer-connection-chip]')!;
+  expect(chip.querySelector('.lucide-plug')).not.toBeNull();
+  expect(chip.textContent).toBe(server.name);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(document.activeElement).toBe(textareaRef.current);
+  await act(async () => chip.querySelector('button')!.click());
+  expect(area()).toBeNull();
+});
+it.each([['acp.mentionRoles', '审查', role], ['acp.addSkill', 'ARTIFACT', skill]] as const)(
+  'filters %s by description and selects the matching identity with Enter', async (sub, query, expected) => {
+    await render(); await open(sub); await search('missing');
+    expect(find('common.noResults')).toBeDefined();
+    expect(find(expected.name)).toBeUndefined();
+    const input = await search(query);
+    await key(input, 'ArrowDown'); expect(document.activeElement).toBe(find(expected.name));
+    await key(find(expected.name), 'ArrowUp'); expect(document.activeElement).toBe(input);
+    await key(input, 'Enter'); expect(onChoose).toHaveBeenCalledExactlyOnceWith(expected);
+  },
+);
+it('filters connections by account and host without reloading or searching private fields', async () => {
+  const onSelect = vi.fn();
+  await render({ kind: 'draft', selected: null, onSelect }); await open('connections.reference.attach');
+  await search('private-key-path'); expect(find('Remote')).toBeUndefined();
+  await search('OPS@SERVER'); expect(find('Remote')).toBeDefined();
+  await key(await search('server:22'), 'Enter');
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith({ id: server.id, name: server.name });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(document.activeElement).toBe(textareaRef.current);
+  expect(listServerConnections).toHaveBeenCalledTimes(1);
+});
+it('searches the workspace once for the latest query and selects a nested file by path', async () => {
+  const entry = { name: 'plan.md', relativePath: 'docs/plan.md', canonicalPath: '/project/docs/plan.md', kind: 'file' as const,
+    byteLength: 24, modifiedAtNs: null, hasChildren: false };
+  vi.mocked(listWorkspaceDirectory).mockResolvedValue([]);
+  const other = { ...entry, relativePath: 'archive/plan.md', canonicalPath: '/project/archive/plan.md' };
+  vi.mocked(searchWorkspaceFiles).mockResolvedValue({ entries: [other, entry], requestId: 'search', truncated: false });
+  await render(); await open('acp.addWorkspaceFile'); await search('p'); await search('plan');
+  expect(searchWorkspaceFiles).not.toHaveBeenCalled();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+  expect(searchWorkspaceFiles).toHaveBeenCalledExactlyOnceWith({ projectId: 'project', workspacePath: null }, 'plan', expect.any(String), 20);
+  expect(find('archive/plan.md')).toBeDefined();
+  await act(async () => find('docs/plan.md').click());
+  expect(onFile).toHaveBeenCalledExactlyOnceWith(entry);
+});
+it('returns to the browsed directory when a workspace search is cleared', async () => {
+  const dir = { name: 'src', relativePath: 'src', canonicalPath: '/project/src', kind: 'directory' as const,
+    byteLength: null, modifiedAtNs: null, hasChildren: true };
+  vi.mocked(listWorkspaceDirectory).mockImplementation(async (_, path) => path === '' ? [dir] : []);
+  await render(); await open('acp.addWorkspaceFile');
+  await act(async () => find('src').click());
+  await search('elsewhere'); await search('');
+  expect(listWorkspaceDirectory).toHaveBeenLastCalledWith({ projectId: 'project', workspacePath: null }, 'src');
+  expect(find('src')).toBeDefined();
+  expect(searchWorkspaceFiles).not.toHaveBeenCalled();
+});
+it.each([['acp.mentionRoles', role], ['acp.addSkill', skill]] as const)('selects a catalog identity from %s', async (sub, item) => {
+  await render(); await open(sub);
+  await act(async () => find(item.name).click());
+  expect(onChoose).toHaveBeenCalledExactlyOnceWith(item);
+});
+it('references the selected workspace file without invoking the attachment picker', async () => {
+  const entry = { name: 'note.md', relativePath: 'note.md', canonicalPath: '/project/note.md', kind: 'file' as const,
+    byteLength: 24, modifiedAtNs: null, hasChildren: false };
+  vi.mocked(listWorkspaceDirectory).mockResolvedValue([entry]);
+  await render(); await open('acp.addWorkspaceFile');
+  expect(listWorkspaceDirectory).toHaveBeenCalledExactlyOnceWith({ projectId: 'project', workspacePath: null }, '');
+  await act(async () => find('note.md').click());
+  expect(onFile).toHaveBeenCalledExactlyOnceWith(entry);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(document.activeElement).toBe(textareaRef.current);
+});
+it.each([false, true])('toggles the pre-first-turn draft selection (bound=%s)', async selected => {
+  const onSelect = vi.fn();
+  await render({ kind: 'draft', selected: selected ? server : null, onSelect }); await open('connections.reference.attach');
+  expect(listServerConnections).toHaveBeenCalledTimes(1);
+  await act(async () => find('Remote').click());
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(selected ? null : { id: server.id, name: server.name });
+});
+it.each([false, true])('uses the run binding and reports a failed mutation (bound=%s)', async bound => {
+  const mutate = vi.fn().mockRejectedValue(new Error());
+  await render({ kind: 'run', connections: bound ? [server] : [], onRemove: mutate, onAttach: mutate }); await open('connections.reference.attach');
+  expect(document.body.textContent).not.toContain('private-key-path');
+  expect(find('Remote').getAttribute('aria-checked')).toBe(String(bound));
+  await act(async () => find('Remote').click());
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(server.id);
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(bound ? 'connections.reference.removeFailed' : 'connections.reference.attachFailed');
+});

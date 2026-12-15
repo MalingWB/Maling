@@ -3,6 +3,7 @@ import { mockAgentRegistry, mockBootstrap, mockContent, mockErrorBlockedConversa
 import type { AcpSessionUpdatedEventVm, ImageActionInput, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { GitCommitVm, GitHubOperationVm, GitOperationVm, ImChannelCapabilitiesVm } from '../types';
 import { browserPreviewState } from './browserState';
+import { sidebarPreviewData, sidebarPreviewRun, sidebarPreviewSession } from './browserSidebarFixture';
 import { clampInterfaceZoomPercent } from '@/lib/desktop-zoom';
 import { localTimestamp, toRoundSelectionInput } from './shared';
 import { scheduledScheduleSpecFromInput } from '@/lib/scheduled-task-authoring';
@@ -33,6 +34,15 @@ const browserConversationRuns = new Map<string, ConversationRunVm>();
 /** In-memory connection bindings per run for the browser preview. */
 const browserRunConnections = new Map<string, ConnectionRefVm[]>();
 const browserConversationTasks = new Map<string, ConversationTaskRowVm>();
+const sidebarPreview = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('sidebar') === 'preview'
+  ? sidebarPreviewData(Date.now()) : null;
+const previewWorkspaces: ConversationWorkspaceVm[] = sidebarPreview?.workspaces ?? [{ projectId: 'default', workspacePath: '/default', name: 'Default Workspace' }];
+for (const task of sidebarPreview?.tasks ?? []) browserConversationTasks.set(previewConversationKey(task.projectId, task.taskId), task);
+function sidebarTaskForRun(projectId: string | null | undefined, taskId: string, runId: string) {
+  if (!sidebarPreview || !runId.startsWith('sidebar-run-')) return undefined;
+  const task = browserConversationTasks.get(previewConversationKey(projectId, taskId));
+  return task?.latestRun?.runId === runId ? task : undefined;
+}
 /// Latest terminal result per task; kept after acknowledgement so the preview
 /// can exercise the explicit "mark unread" path.
 const browserConversationTerminalResults = new Map<string, { taskUuid: string; result: ConversationTerminalResultVm }>();
@@ -1428,6 +1438,12 @@ let browserServerConnections: ServerConnectionVm[] = [];
 function getBrowserConnections() {
   return browserServerConnections;
 }
+function browserConnectionRef(connectionId: string): ConnectionRefVm {
+  const row = getBrowserConnections().find(connection => connection.id === connectionId);
+  if (!row) throw new Error(`connection.not-found: ${connectionId}`);
+  const { id, name, host, port, username, authMethod, env, jumpRef } = row;
+  return { id, name, host, port, username, authMethod, env, jumpRef };
+}
 function setBrowserConnections(next: ServerConnectionVm[]) {
   browserServerConnections = next;
 }
@@ -2756,6 +2772,10 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(entries);
   },
   getAcpSession(_projectId, _taskId, runId, _roundId, _nodeId, _attemptId, query, fallback, _outerNodeId, _outerAttemptId) {
+    const preview = sidebarTaskForRun(_projectId, _taskId, runId);
+    if (preview && _roundId === 'round-001' && _nodeId === 'dev' && _attemptId === 'attempt-001' && !_outerNodeId && !_outerAttemptId && (!query?.branchId || query.branchId === 'root')) {
+      return Promise.resolve(sidebarPreviewSession(preview, mockErrorBlockedConversationSession));
+    }
     const rerunPreview = runId === 'run-056' ? browserFailedWorkflowFixture() : browserConversationRuns.get(previewConversationKey(_projectId, _taskId, runId));
     if (_projectId === 'default' && _taskId === 'mock-task' && rerunPreview
       && (runId === 'run-056' || rerunPreview.rerunOrigin) && !_outerNodeId && !_outerAttemptId) {
@@ -3561,12 +3581,12 @@ export const browserApi: RuntimeApi = {
   },
   getConversationSidebarBootstrap() {
     return Promise.resolve({
-      workspaces: [{ projectId: 'default', workspacePath: '/default', name: 'Default Workspace' }],
+      workspaces: previewWorkspaces,
       pinRefs: [...browserConversationTasks.values()]
         .filter((task) => task.pinned)
         .map((task) => ({ projectId: task.projectId, taskId: task.taskId })),
       lastActiveWorkspaceId: 'default',
-      preferences: {},
+      preferences: sidebarPreview ? { 'workspaces.collapsed': false } : {},
     });
   },
   async getGenerationHistoryPage({ projectId, origin, query, cursor, limit = 30 }) {
@@ -3644,7 +3664,7 @@ export const browserApi: RuntimeApi = {
     const start = cursor ? Math.max(0, tasks.findIndex((task) => task.taskId === cursor) + 1) : 0;
     const page = tasks.slice(start, start + limit);
     return Promise.resolve({
-      tasks: page.map((task) => ({ ...task, workspaceName: 'Default Workspace' })),
+      tasks: page.map((task) => ({ ...task, workspaceName: previewWorkspaces.find(ws => ws.projectId === task.projectId)?.name ?? task.projectId })),
       nextCursor: start + limit < tasks.length ? page.at(-1)?.taskId ?? null : null,
       errors: [],
     });
@@ -3954,16 +3974,21 @@ export const browserApi: RuntimeApi = {
     } satisfies RunScheduledTaskResultVm;
   },
   getConversationWorkspaces() {
-    return Promise.resolve([{ projectId: 'default', workspacePath: '/default', name: 'Default Workspace' }]);
+    return Promise.resolve(previewWorkspaces);
   },
   getConversationRun(_projectId, _taskId, runId) {
-    if (runId === 'run-056') return Promise.resolve(structuredClone(browserFailedWorkflowFixture()));
-    if (isBrowserPausedWorkflow(_projectId, _taskId, runId)) return Promise.resolve(structuredClone(browserPausedWorkflowFixture().run));
-    if (runId === 'run-051') return Promise.resolve(mockErrorBlockedConversationRun);
-    if (runId === 'run-052') return Promise.resolve(browserCompletedConversationRun());
-    if (runId === 'run-053') return Promise.resolve(browserQueuedConversationRun());
-    const created = browserConversationRuns.get(previewConversationKey(_projectId, _taskId, runId));
-    if (created) return Promise.resolve(created);
+    const key = previewConversationKey(_projectId, _taskId, runId);
+    const bindings = browserRunConnections.get(key);
+    const snapshot = (run: ConversationRunVm) => Promise.resolve(bindings ? { ...run, connections: bindings } : run);
+    const preview = sidebarTaskForRun(_projectId, _taskId, runId);
+    if (preview) return snapshot(sidebarPreviewRun(preview, mockErrorBlockedConversationRun));
+    if (runId === 'run-056') return snapshot(structuredClone(browserFailedWorkflowFixture()));
+    if (isBrowserPausedWorkflow(_projectId, _taskId, runId)) return snapshot(structuredClone(browserPausedWorkflowFixture().run));
+    if (runId === 'run-051') return snapshot(mockErrorBlockedConversationRun);
+    if (runId === 'run-052') return snapshot(browserCompletedConversationRun());
+    if (runId === 'run-053') return snapshot(browserQueuedConversationRun());
+    const created = browserConversationRuns.get(key);
+    if (created) return snapshot(created);
     const run: ConversationRunVm = {
       projectId: 'default',
       taskId: 'mock-task',
@@ -3979,32 +4004,27 @@ export const browserApi: RuntimeApi = {
       resumable: false,
       runtimeErrorMessage: null,
       worktree: null,
-      connections: browserRunConnections.get(runId) ?? [],
+      connections: bindings ?? [],
     };
     return Promise.resolve(run);
   },
   validateConversationCreate(_input) {
     return Promise.resolve({ valid: true, missingItems: [] });
   },
-  bindConversationConnection(_projectId, _taskId, runId, connectionId) {
-    const spec: ConnectionRefVm = {
-      id: connectionId,
-      name: connectionId,
-      host: '127.0.0.1',
-      port: 22,
-      username: 'mock',
-      authMethod: 'password',
-      env: 'test',
-      jumpRef: null,
-    };
-    const bound = browserRunConnections.get(runId) ?? [];
-    browserRunConnections.set(runId, [...bound.filter((c) => c.id !== connectionId), spec]);
-    return Promise.resolve(spec);
+  async bindConversationConnection(projectId, taskId, runId, connectionId) {
+    const spec = browserConnectionRef(connectionId);
+    const key = previewConversationKey(projectId, taskId, runId);
+    const run = await this.getConversationRun(projectId, taskId, runId);
+    const bound = browserRunConnections.get(key) ?? run.connections ?? [];
+    browserRunConnections.set(key, [...bound.filter(c => c.id !== connectionId), spec]);
+    return spec;
   },
-  unbindConversationConnection(_projectId, _taskId, runId, connectionId) {
-    const bound = browserRunConnections.get(runId) ?? [];
+  async unbindConversationConnection(projectId, taskId, runId, connectionId) {
+    const key = previewConversationKey(projectId, taskId, runId);
+    const run = await this.getConversationRun(projectId, taskId, runId);
+    const bound = browserRunConnections.get(key) ?? run.connections ?? [];
     const next = bound.filter((c) => c.id !== connectionId);
-    browserRunConnections.set(runId, next);
+    browserRunConnections.set(key, next);
     return Promise.resolve(next.length !== bound.length);
   },
   forgeSourceDigest(_projectId, _taskId, _session) {
@@ -4041,7 +4061,7 @@ export const browserApi: RuntimeApi = {
   forgeSetStageFailure(_projectId: string, _taskId: string, _stageId: string, _onFailure) {
     return Promise.reject(new Error('forge is desktop-only'));
   },
-  createConversationRun(input) {
+  async createConversationRun(input) {
     const timestamp = new Date().toISOString();
     const run: ConversationRunVm = {
       projectId: input.projectId,
@@ -4068,7 +4088,7 @@ export const browserApi: RuntimeApi = {
           forkCommit: 'preview-head',
         }
         : null,
-      connections: [],
+      connections: input.connectionId ? [browserConnectionRef(input.connectionId)] : [],
     };
     const task: ConversationTaskRowVm = {
       projectId: run.projectId,
@@ -4152,7 +4172,7 @@ export const browserApi: RuntimeApi = {
       task.title.toLocaleLowerCase().includes(needle));
     return Promise.resolve(matches.slice(0, limit).map(task => ({
       projectId: task.projectId, taskId: task.taskId, taskUuid: task.taskUuid, origin: task.origin,
-      workspaceName: task.projectId === 'default' ? 'Default Workspace' : task.projectId,
+      workspaceName: previewWorkspaces.find(ws => ws.projectId === task.projectId)?.name ?? task.projectId,
       workspacePath: `/${task.projectId}`, title: task.title, requirementPreview: '', matchPreview: task.title,
       runMode: task.runMode, agentIdentity: task.agentIdentity, latestRun: task.latestRun, lastActivityAt: task.lastActivityAt,
     })));

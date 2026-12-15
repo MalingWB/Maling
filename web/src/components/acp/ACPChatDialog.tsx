@@ -194,6 +194,9 @@ import { composerWorkspaceFileRefFromEntry, openWorkspaceFileReference } from "@
 import type { ConversationPromptInput, ProfileVm } from "@/types";
 import { readAgentMessageQuote } from "@/lib/agent-message-selection";
 import { AcpConversationComposer, AcpStopButton } from "@/components/conversation/AcpConversationComposer";
+import { ComposerAddMenu, type OpenComposerManagement } from '@/components/conversation/ComposerAddMenu';
+import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
+import { useComposerConnectionContext } from '@/components/conversation/ComposerConnectionContext';
 import { useReadOnlyExperience } from "@/components/ReadOnlyExperience";
 import { ComposerDraftBox, type CapturedComposerDraft } from "@/components/conversation/ComposerDraftBox";
 import { useDirectBackgroundActive } from "@/lib/acp-background-control";
@@ -466,6 +469,8 @@ interface ACPChatDialogProps {
   directSessionHeader?: AcpDirectSessionHeaderProps;
   /** `@` role selection is a Direct conversation input; Workflow and AUTO nodes use their own profiles. */
   roleSelectionEnabled?: boolean;
+  onOpenComposerManagement?: OpenComposerManagement;
+  connectionBinding?: ComposerConnectionBinding;
   eventIdPrefix?: string;
   eventPageSize?: number;
   eventWindowPageCount?: number;
@@ -1534,6 +1539,8 @@ export function ACPChatDialog(
     showBranchControl = false,
     managedWorktreeBranch,
     roleSelectionEnabled = false,
+    onOpenComposerManagement,
+    connectionBinding,
     onForgeFromHere,
     ref,
   }: ACPChatDialogProps,
@@ -3094,6 +3101,7 @@ export function ACPChatDialog(
   const stopInProgress = composerState.stopInProgress;
   const stopCommandInFlight = composerState.stopCommandInFlight;
   const composerInputDisabled = composerState.inputDisabled;
+  const connectionContext = useComposerConnectionContext(runId, connectionBinding, composerInputDisabled || queueRestorePending);
   // 会话驱动的连接进入口令等待：输入卡片出现在发起它的对话 composer 上方
   // （AskUserQuestion 式，非阻塞）。请求来自口令桥，与本对话 run 精确匹配。
   const conversationOtpRequest = useTerminalOtpRequests().find((request) => request.origin
@@ -3117,7 +3125,7 @@ export function ACPChatDialog(
   const composerProcessingKind: AcpProcessingKind = composerState.processingKind;
   const showComposerStatus = composerState.showStatus;
   const composerStatusLabel = processingLabel(t, composerProcessingKind);
-  const composerPlaceholder = composerPlaceholderText(composerState, t);
+  const composerPlaceholder = composerPlaceholderText(composerState, t, roleSelectionEnabled);
   const supersededBy = localLifecycle?.composer.supersededBy;
   const supersededSession = composerState.mode === 'session-superseded'
     && supersededBy
@@ -7668,6 +7676,15 @@ export function ACPChatDialog(
               />
             ) : (
               <AcpConversationComposer
+                connectionContext={connectionContext.content}
+                addMenu={<ComposerAddMenu docked groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement}
+                  textareaRef={composerTextareaRef} connection={connectionBinding} onConnectionSaved={connectionContext.onSaved} disabled={composerInputDisabled || queueRestorePending}
+                  onChoose={item => {
+                    const draft = composerDraft.draft;
+                    if (draft.role && !composerDraft.replaceIfUnchanged(draft, { ...draft, role: null })) return;
+                    slashCommands.selectCatalogItem(item, committedSlashCommand?.suffix ?? prompt);
+                  }}
+                  onFile={entry => { if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false); }} />}
                 historyLocator={projectId ? { projectId, taskId, runId, roundId, nodeId, attemptId, outerNodeId, outerAttemptId } : null}
                 prompt={prompt}
                 onPromptChange={setPrompt}
@@ -11446,11 +11463,13 @@ function processingLabel(
 function composerPlaceholderText(
   state: ReturnType<typeof deriveAcpRuntimeComposerState>,
   t: ReturnType<typeof useTranslation>["t"],
+  roleSelectionEnabled: boolean,
 ) {
   if (state.placeholderKind === "stopping") return t("conversation.runtime.composerStoppingPlaceholder");
   if (state.placeholderKind === "runtime-controlled") return t("conversation.runtime.composerRuntimeControlledPlaceholder");
-  if (state.placeholderKind === "message") return state.message && state.message !== "runtime-error" ? state.message : t("acp.composerPlaceholder");
-  return t("acp.composerPlaceholder");
+  if (state.placeholderKind === "message" && state.message && state.message !== "runtime-error") return state.message;
+  const lead = t("acp.composerPlaceholder");
+  return state.inputDisabled ? lead : t(roleSelectionEnabled ? 'acp.shortcutsWithRole' : 'acp.shortcuts', { lead });
 }
 
 export function pendingPermissionFromEvents(
