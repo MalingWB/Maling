@@ -3857,7 +3857,10 @@
       "io": "连接 IO 出错，请重试",
       "localStartFailed": "本地终端启动失败，请重试",
       "invalidCwd": "工作目录无效"
-    }
+    },
+    "moreSessions": "更多会话",
+    "quickCreateConnection": "新建连接…",
+    "activeSession": "当前会话"
   },
   "forge": {
     "entry": {

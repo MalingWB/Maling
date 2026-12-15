@@ -1,4 +1,5 @@
 import { AlarmClock, Bot, Braces, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, SquareTerminal, TriangleAlert, Workflow } from 'lucide-react';
+
 import { memo, type ReactNode, useMemo } from 'react';
 import { ExternalLink, LoaderCircle } from 'lucide-react';
 import { isTauriRuntime } from '@/api/shared';
@@ -177,7 +178,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
         id: 'conversation-directory',
         label: t('workspace.runDirectory'),
         description: t('workspace.browseRunDirectory'),
-        icon: FolderOpen,
+        icon: FileText,
         open: () => {
           void openResource({
             ...conversationDirectoryEntry,
@@ -253,8 +254,8 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
               <button
                 type="button"
                 className={cn(
-                  'relative grid size-9 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                  active && expanded && 'bg-sidebar-accent text-foreground',
+                  'relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                  active && expanded && 'bg-primary text-primary-foreground shadow-sm hover:bg-primary hover:text-primary-foreground',
                 )}
                 onClick={() => handleFixedClick(option, active)}
                 aria-label={option.label}
@@ -276,8 +277,8 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
               <button
                 type="button"
                 className={cn(
-                  'relative grid size-9 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                  active && expanded && 'bg-sidebar-accent text-foreground',
+                  'relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                  active && expanded && 'bg-primary text-primary-foreground shadow-sm hover:bg-primary hover:text-primary-foreground',
                 )}
                 onClick={() => {
                   if (active) {

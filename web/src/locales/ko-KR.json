@@ -3857,7 +3857,10 @@
       "io": "터미널 IO 오류입니다. 다시 시도하세요",
       "localStartFailed": "로컬 터미널을 시작하지 못했습니다. 다시 시도하세요.",
       "invalidCwd": "잘못된 작업 디렉터리"
-    }
+    },
+    "moreSessions": "더 많은 세션",
+    "quickCreateConnection": "새 연결…",
+    "activeSession": "현재 세션"
   },
   "forge": {
     "entry": {

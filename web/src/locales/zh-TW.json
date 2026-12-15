@@ -3857,7 +3857,10 @@
       "io": "連線 IO 發生錯誤，請重試",
       "localStartFailed": "本地終端機啟動失敗，請重試",
       "invalidCwd": "工作目錄無效"
-    }
+    },
+    "moreSessions": "更多會話",
+    "quickCreateConnection": "新增連線…",
+    "activeSession": "目前會話"
   },
   "forge": {
     "entry": {

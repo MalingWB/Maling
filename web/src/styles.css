@@ -350,8 +350,8 @@
   --workspace-main-surface-shadow:
     0 -8px 16px -8px color-mix(in srgb, var(--gold-window-edge-shadow) 85%, transparent),
     0 0 16px color-mix(in srgb, var(--gold-window-edge-shadow) 45%, transparent);
-  --gold-conversation-scrollbar-thumb: color-mix(in srgb, var(--foreground) 11%, transparent);
-  --gold-conversation-scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 22%, transparent);
+  --gold-conversation-scrollbar-thumb: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --gold-conversation-scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 15%, transparent);
   --workspace-editor-divider: color-mix(in srgb, var(--border) 55%, transparent);
   --workspace-editor-active-line: color-mix(in srgb, var(--muted) 35%, transparent);
   --workspace-editor-deleted-line: color-mix(in srgb, var(--destructive) 10%, transparent);
@@ -617,7 +617,15 @@
       background: transparent;
     }
 
+    .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
     .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-thumb {
+      min-height: 40px;
+      border: 2px solid transparent;
+      border-radius: 999px;
       background: var(--gold-conversation-scrollbar-thumb);
       background-clip: content-box;
     }

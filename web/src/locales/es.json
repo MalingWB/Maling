@@ -3857,7 +3857,10 @@
       "io": "Error de E/S del terminal; inténtalo de nuevo",
       "localStartFailed": "No se pudo iniciar el terminal local. Inténtalo de nuevo.",
       "invalidCwd": "Directorio de trabajo no válido"
-    }
+    },
+    "moreSessions": "Más sesiones",
+    "quickCreateConnection": "Nueva conexión…",
+    "activeSession": "Sesión activa"
   },
   "forge": {
     "entry": {

@@ -1,8 +1,10 @@
-/* WebKit 613 compatibility is selected by capability policy, never by OS version. */
+/* WebKit 613 compatibility is selected by capability policy, never by OS version.
+   Scrollbar thumb tokens stay explicit rgba(): the fallback WebView lacks color-mix(),
+   so a color-mix() value would fail to parse and the thumb would lose its color. */
 :root[data-webview-theme-rendering='fallback-tokens'] {
   --workspace-divider: var(--sidebar-border);
-  --gold-conversation-scrollbar-thumb: var(--border);
-  --gold-conversation-scrollbar-thumb-hover: var(--muted-foreground);
+  --gold-conversation-scrollbar-thumb: rgba(0, 0, 0, 0.14);
+  --gold-conversation-scrollbar-thumb-hover: rgba(0, 0, 0, 0.22);
   --gold-scrollbar-track: transparent;
   --gold-scrollbar-thumb: var(--border);
   --gold-scrollbar-thumb-hover: var(--muted-foreground);

@@ -87,15 +87,22 @@ describe('Gold themed scrollbar', () => {
   it('keeps the conversation viewport scrollbar quieter than the global scrollbar', () => {
     const viewport = readFileSync(path.resolve(__dirname, '../src/components/conversation/ConversationViewport.tsx'), 'utf8');
     const styles = readFileSync(path.resolve(__dirname, '../src/styles.css'), 'utf8');
+    const fallback = readFileSync(path.resolve(__dirname, '../src/webview-compatibility.css'), 'utf8');
 
     expect(viewport).toContain('cn(GOLD_CONVERSATION_SCROLLBAR_CLASS, scrollClassName)');
     expect(GOLD_CONVERSATION_SCROLLBAR_CLASS).toBe('gold-conversation-scrollbar');
     expect(styles).not.toContain('--gold-conversation-scrollbar-track');
-    expect(styles).toContain('--gold-conversation-scrollbar-thumb: color-mix(in srgb, var(--foreground) 11%, transparent)');
-    expect(styles).toContain('--gold-conversation-scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 22%, transparent)');
+    expect(styles).toContain('--gold-conversation-scrollbar-thumb: color-mix(in srgb, var(--foreground) 8%, transparent)');
+    expect(styles).toContain('--gold-conversation-scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 15%, transparent)');
     expect(styles).toMatch(/\.gold-themed-scrollbar\.gold-conversation-scrollbar:hover::-webkit-scrollbar-track \{\s*background: transparent;/u);
     expect(styles).toContain('.gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-thumb');
     expect(styles).toMatch(/\.gold-themed-scrollbar\.gold-conversation-scrollbar \{\s*scrollbar-color: var\(--gold-conversation-scrollbar-thumb\) transparent;/u);
+    // The conversation scrollbar renders thinner than the global 10px webkit fallback.
+    expect(styles).toMatch(/\.gold-themed-scrollbar\.gold-conversation-scrollbar::-webkit-scrollbar \{\s*width: 8px;\s*height: 8px;/u);
+    // The fallback WebView lacks color-mix(), so its thumb tokens stay explicit rgba().
+    expect(fallback).toContain('--gold-conversation-scrollbar-thumb: rgba(0, 0, 0, 0.14)');
+    expect(fallback).toContain('--gold-conversation-scrollbar-thumb-hover: rgba(0, 0, 0, 0.22)');
+    expect(fallback).not.toMatch(/--gold-conversation-scrollbar-thumb:\s*color-mix/u);
   });
 
   it('keeps the conversation scrollbar full-height while the composer uses a stable viewport layer', () => {

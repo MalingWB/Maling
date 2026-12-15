@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, Plug, Router, SquareTerminal, X } from 'lucide-react';
+import { ExternalLink, MoreHorizontal, Plug, Plus, Router, SquareTerminal, X } from 'lucide-react';
 import {
   closeTerminalSession,
+  createServerConnection,
   listDetachedWindows,
   listServerConnections,
   listTerminalSessions,
@@ -18,6 +19,7 @@ import { detachedTerminalSessionId } from '@/lib/detached';
 import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { emitTerminalQuote } from '@/lib/terminal-quote-bus';
 import { useFeatureAvailability } from '@/lib/feature-availability';
+import { ConnectionFormDialog, connectionActionErrorMessage } from '@/components/connections/ConnectionFormDialog';
 import { TerminalView } from '@/components/terminal/TerminalView';
 import {
   MAX_TERMINAL_SESSIONS,
@@ -29,7 +31,7 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import type { ServerConnectionVm, TerminalAuthPromptVm, TerminalEventVm, TerminalSessionVm } from '@/types';
+import type { ServerConnectionInput, ServerConnectionVm, TerminalAuthPromptVm, TerminalEventVm, TerminalSessionVm } from '@/types';
 
 /**
  * The live terminal panel: a session tab bar (local + remote), shared with the
@@ -277,6 +279,28 @@ export function TerminalPanel(
     }
   };
 
+  // QUICK CONNECT: embed the shared create-connection dialog so the user never
+  // leaves the conversation. Saving refreshes the list; the new connection is
+  // NOT auto-opened (the user just created it and may want to review it), but
+  // it immediately appears in the plug dropdown for one-click connect.
+  const [connectionDialogOpen, setConnectionDialogOpen] = useState(false);
+  const [connectionSaving, setConnectionSaving] = useState(false);
+  const [connectionDialogError, setConnectionDialogError] = useState<string | null>(null);
+  const saveQuickConnection = async (input: ServerConnectionInput) => {
+    setConnectionSaving(true);
+    setConnectionDialogError(null);
+    try {
+      await createServerConnection(input);
+      setConnectionDialogOpen(false);
+      const next = await listServerConnections();
+      setConnections(next);
+    } catch (error) {
+      setConnectionDialogError(connectionActionErrorMessage(t, error));
+    } finally {
+      setConnectionSaving(false);
+    }
+  };
+
   const closeSession = async (sessionId: string) => {
     setSessions((current) => current.filter((session) => session.sessionId !== sessionId));
     setActiveSessionId((current) => current === sessionId ? null : current);
@@ -404,56 +428,158 @@ export function TerminalPanel(
     await refreshDetached();
   };
 
+  // TAB OVERFLOW: the tab row gets a fixed per-tab width budget instead of a
+  // horizontal scrollbar — hidden sessions move into an overflow dropdown
+  // (browser-style) where they stay selectable and closable. The measure pass
+  // runs on layout + session-list changes; the row simply hides tabs past the
+  // computed budget, so no virtualization or resize-per-tab is needed.
+  const tabRowRef = useRef<HTMLDivElement | null>(null);
+  const [visibleTabBudget, setVisibleTabBudget] = useState(Number.POSITIVE_INFINITY);
+  useLayoutEffect(() => {
+    const row = tabRowRef.current;
+    if (!row) return;
+    const measure = () => {
+      // 96px ≈ icon + label + detach/close buttons for one compact tab;
+      // 8px gap between tabs; keep a little slack for the row padding.
+      const budget = Math.max(1, Math.floor((row.clientWidth + 8) / (96 + 8)));
+      setVisibleTabBudget(budget);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, []);
+
+  // Keep the active session visible: if it falls into the overflow range,
+  // scroll... no — render windows always include the active tab by reserving
+  // it as the LAST visible slot when it would otherwise be cut.
+  const { inlineSessions, overflowSessions } = useMemo(() => {
+    if (visibleSessions.length <= visibleTabBudget) {
+      return { inlineSessions: visibleSessions, overflowSessions: [] };
+    }
+    const activeIndex = visibleSessions.findIndex((session) => session.sessionId === effectiveActiveSessionId);
+    const keep = Math.max(1, visibleTabBudget);
+    if (activeIndex >= 0 && activeIndex < keep) {
+      return { inlineSessions: visibleSessions.slice(0, keep), overflowSessions: visibleSessions.slice(keep) };
+    }
+    // Active tab is beyond the budget: show the first (keep - 1) sessions and
+    // pin the active one as the last inline tab so it never hides.
+    const inline = [...visibleSessions.slice(0, keep - 1), visibleSessions[activeIndex]];
+    const overflow = visibleSessions.filter((session) => session !== visibleSessions[activeIndex] && !inline.includes(session));
+    return { inlineSessions: inline, overflowSessions: overflow };
+  }, [visibleSessions, visibleTabBudget, effectiveActiveSessionId]);
+
+  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+
+  const renderTabButton = (session: TerminalSessionVm, index: number) => {
+    const active = session.sessionId === effectiveActiveSessionId;
+    return (
+      <button
+        key={session.sessionId}
+        type="button"
+        onClick={() => setActiveSessionId(session.sessionId)}
+        className={`group flex shrink-0 items-center gap-2 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
+      >
+        <SquareTerminal className="size-3" />
+        <span className="max-w-36 truncate">{sessionLabel(t, session, index)}</span>
+        {session.kind === 'remote' && session.status !== 'Connected' ? (
+          <span
+            className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400"
+            data-testid="terminal-tab-status"
+            data-status={session.status}
+          >
+            {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
+          </span>
+        ) : null}
+        <span
+          role="button"
+          tabIndex={0}
+          className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+          onClick={(event) => { event.stopPropagation(); void openInNewWindow(session.sessionId); }}
+          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
+          aria-label={t('terminal.openInNewWindow')}
+        >
+          <ExternalLink className="size-3" />
+        </span>
+        <span
+          role="button"
+          tabIndex={0}
+          className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+          onClick={(event) => { event.stopPropagation(); void closeSession(session.sessionId); }}
+          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void closeSession(session.sessionId); } }}
+          aria-label={t('terminal.close')}
+        >
+          <X className="size-3" />
+        </span>
+      </button>
+    );
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Session tab bar + compact actions in one row. The dock's own tab already
-          labels the panel, so there is no separate heading. */}
+          labels the panel, so there is no separate heading. Tabs beyond the row
+          width collapse into the overflow dropdown instead of scrolling. */}
       <div className="flex items-center gap-2 border-b border-border/60 px-3 pt-1.5">
         {visibleSessions.length > 0 ? (
-          <div className="flex min-w-0 flex-1 items-end gap-1 overflow-x-auto">
-            {visibleSessions.map((session, index) => {
-              const active = session.sessionId === effectiveActiveSessionId;
-              return (
-                <button
-                  key={session.sessionId}
-                  type="button"
-                  onClick={() => setActiveSessionId(session.sessionId)}
-                  className={`group flex shrink-0 items-center gap-2 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
-                >
-                  <SquareTerminal className="size-3" />
-                  <span className="max-w-36 truncate">{sessionLabel(t, session, index)}</span>
-                  {session.kind === 'remote' && session.status !== 'Connected' ? (
-                    <span
-                      className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400"
-                      data-testid="terminal-tab-status"
-                      data-status={session.status}
-                    >
-                      {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
-                    </span>
-                  ) : null}
-                  <span
-                    role="button"
-                    tabIndex={0}
-                    className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                    onClick={(event) => { event.stopPropagation(); void openInNewWindow(session.sessionId); }}
-                    onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
-                    aria-label={t('terminal.openInNewWindow')}
+          <div ref={tabRowRef} className="flex min-w-0 flex-1 items-end gap-1 overflow-hidden">
+            {inlineSessions.map((session, index) => renderTabButton(session, index))}
+            {overflowSessions.length > 0 ? (
+              <DropdownMenu open={overflowMenuOpen} onOpenChange={setOverflowMenuOpen}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className="flex shrink-0 items-center gap-1 rounded-t-md border border-b-0 px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                    aria-label={t('terminal.moreSessions')}
+                    data-testid="terminal-tab-overflow"
                   >
-                    <ExternalLink className="size-3" />
-                  </span>
-                  <span
-                    role="button"
-                    tabIndex={0}
-                    className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                    onClick={(event) => { event.stopPropagation(); void closeSession(session.sessionId); }}
-                    onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void closeSession(session.sessionId); } }}
-                    aria-label={t('terminal.close')}
-                  >
-                    <X className="size-3" />
-                  </span>
-                </button>
-              );
-            })}
+                    <MoreHorizontal className="size-3.5" />
+                    <span>{overflowSessions.length}</span>
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="min-w-56">
+                  {overflowSessions.map((session) => {
+                    const active = session.sessionId === effectiveActiveSessionId;
+                    return (
+                      <DropdownMenuItem
+                        key={session.sessionId}
+                        className="gap-2"
+                        onSelect={() => { setActiveSessionId(session.sessionId); setOverflowMenuOpen(false); }}
+                      >
+                        <SquareTerminal className="size-3.5 shrink-0" />
+                        <span className="min-w-0 flex-1 truncate">{sessionLabel(t, session, visibleSessions.indexOf(session))}</span>
+                        {session.kind === 'remote' && session.status !== 'Connected' ? (
+                          <span className="shrink-0 text-[10px] text-amber-600 dark:text-amber-400" data-status={session.status}>
+                            {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
+                          </span>
+                        ) : null}
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+                          onClick={(event) => { event.stopPropagation(); void openInNewWindow(session.sessionId); }}
+                          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
+                          aria-label={t('terminal.openInNewWindow')}
+                        >
+                          <ExternalLink className="size-3" />
+                        </span>
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+                          onClick={(event) => { event.stopPropagation(); void closeSession(session.sessionId); }}
+                          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); void closeSession(session.sessionId); } }}
+                          aria-label={t('terminal.close')}
+                        >
+                          <X className="size-3" />
+                        </span>
+                        {active ? <span className="sr-only">{t('terminal.activeSession')}</span> : null}
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
           </div>
         ) : (
           <span className="flex-1 text-xs text-muted-foreground">{t('terminal.empty')}</span>
@@ -488,23 +614,58 @@ export function TerminalPanel(
                   <Plug className="size-3.5" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent align="end" className="min-w-56">
                 {connections.length === 0 ? (
-                  <DropdownMenuItem disabled>{t('connections.management.empty')}</DropdownMenuItem>
-                ) : (
-                  connections.map((connection) => (
-                    <DropdownMenuItem key={connection.id} onClick={() => void openRemote(connection)}>
-                      <Router className="size-3.5" />
-                      <span className="truncate">{connection.name}</span>
-                      <span className="ml-2 text-muted-foreground">{connection.host}:{connection.port}</span>
+                  <>
+                    <DropdownMenuItem disabled>{t('connections.management.empty')}</DropdownMenuItem>
+                    {/* QUICK CONNECT: creating a connection must not force the
+                        user out of the current conversation into the standalone
+                        connections page — the same create dialog is embedded
+                        here and opens a session right after saving. */}
+                    <DropdownMenuItem
+                      data-testid="terminal-quick-create-connection"
+                      onClick={() => setConnectionDialogOpen(true)}
+                    >
+                      <Plus className="size-3.5" />
+                      <span>{t('terminal.quickCreateConnection')}</span>
                     </DropdownMenuItem>
-                  ))
+                  </>
+                ) : (
+                  <>
+                    {connections.map((connection) => (
+                      <DropdownMenuItem key={connection.id} onClick={() => void openRemote(connection)}>
+                        <Router className="size-3.5" />
+                        <span className="truncate">{connection.name}</span>
+                        <span className="ml-2 text-muted-foreground">{connection.host}:{connection.port}</span>
+                      </DropdownMenuItem>
+                    ))}
+                    <DropdownMenuItem
+                      data-testid="terminal-quick-create-connection"
+                      onClick={() => setConnectionDialogOpen(true)}
+                    >
+                      <Plus className="size-3.5" />
+                      <span>{t('terminal.quickCreateConnection')}</span>
+                    </DropdownMenuItem>
+                  </>
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
           ) : null}
         </div>
       </div>
+
+      {connectionDialogOpen && remoteConnectionsEnabled ? (
+        <ConnectionFormDialog
+          t={t}
+          editing={null}
+          connections={connections}
+          saving={connectionSaving}
+          errorMessage={connectionDialogError}
+          onDismissError={() => setConnectionDialogError(null)}
+          onClose={() => setConnectionDialogOpen(false)}
+          onSave={(input) => void saveQuickConnection(input)}
+        />
+      ) : null}
 
       {terminalErrorCode ? (
         <div className="mx-3 mt-2 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">

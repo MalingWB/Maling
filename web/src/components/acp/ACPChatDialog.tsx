@@ -8460,7 +8460,7 @@ export function ACPSessionHeader({
             <Button
               size="sm"
               variant="outline"
-              className="h-5.5 gap-1 border-border/60 bg-background/22 px-2 text-ui-micro font-normal text-foreground/80 hover:bg-background/38"
+              className="h-5.5 gap-1 rounded-full border-border/60 bg-background/22 px-2 text-ui-micro font-normal text-foreground/80 hover:bg-background/38"
               onClick={onOpenSystemPrompt}
               disabled={!hasSystemPrompt}
             >
@@ -8473,7 +8473,7 @@ export function ACPSessionHeader({
               size="sm"
               variant={rawActive ? "default" : "outline"}
               className={cn(
-                "h-5.5 gap-1 px-2 text-ui-micro font-normal",
+                "h-5.5 gap-1 rounded-full px-2 text-ui-micro font-normal",
                 rawActive
                   ? "bg-primary/18 text-foreground hover:bg-primary/24"
                   : "border-border/60 bg-background/22 text-foreground/80 hover:bg-background/38",

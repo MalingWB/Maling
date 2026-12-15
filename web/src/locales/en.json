@@ -3857,7 +3857,10 @@
       "io": "Terminal IO error, please retry",
       "localStartFailed": "Failed to start the local terminal. Please retry.",
       "invalidCwd": "Invalid working directory"
-    }
+    },
+    "moreSessions": "More sessions",
+    "quickCreateConnection": "New connection…",
+    "activeSession": "Active session"
   },
   "forge": {
     "entry": {

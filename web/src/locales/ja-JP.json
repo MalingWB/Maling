@@ -3857,7 +3857,10 @@
       "io": "ターミナルの IO エラーです。もう一度やり直してください",
       "localStartFailed": "ローカルターミナルの起動に失敗しました。もう一度やり直してください。",
       "invalidCwd": "作業ディレクトリが無効です"
-    }
+    },
+    "moreSessions": "その他のセッション",
+    "quickCreateConnection": "新規接続…",
+    "activeSession": "現在のセッション"
   },
   "forge": {
     "entry": {
