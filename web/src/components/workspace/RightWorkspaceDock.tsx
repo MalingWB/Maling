@@ -1,4 +1,4 @@
-import { AlarmClock, Bot, Braces, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, Terminal, TriangleAlert, Workflow } from 'lucide-react';
+import { AlarmClock, Bot, Braces, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, SquareTerminal, TriangleAlert, Workflow } from 'lucide-react';
 import { memo, type ReactNode, useMemo } from 'react';
 import { ExternalLink, LoaderCircle } from 'lucide-react';
 import { isTauriRuntime } from '@/api/shared';
@@ -160,7 +160,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
       id: 'terminal',
       label: t('terminal.panelTitle'),
       description: t('terminal.panelDescription'),
-      icon: Terminal,
+      icon: SquareTerminal,
       open: () => {
         void openResource({
           kind: 'terminal',
@@ -369,6 +369,6 @@ function workspaceTabIcon(tab: RightWorkspaceResource) {
             : tab.kind === 'mermaid-diagram'
               ? <Workflow className="size-3.5 shrink-0" />
             : tab.kind === 'terminal'
-              ? <Terminal className="size-3.5 shrink-0" />
+              ? <SquareTerminal className="size-3.5 shrink-0" />
               : <FileText className="size-3.5 shrink-0" />;
 }

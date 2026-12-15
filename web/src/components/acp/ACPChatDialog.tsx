@@ -38,7 +38,7 @@ import {
   PlugZap,
   Search,
   ShieldQuestion,
-  Terminal,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -13602,8 +13602,8 @@ function toolIcon(name: string | null | undefined) {
   const normalized = name?.toLowerCase();
   if (normalized === "read") return FileText;
   if (normalized === "glob" || normalized === "grep") return Search;
-  if (normalized === "bash" || normalized === "powershell") return Terminal;
-  return Terminal;
+  if (normalized === "bash" || normalized === "powershell") return SquareTerminal;
+  return SquareTerminal;
 }
 
 function cleanToolOutput(value: unknown): unknown {

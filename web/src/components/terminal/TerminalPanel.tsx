@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, Plug, Router, Terminal, X } from 'lucide-react';
+import { ExternalLink, Plug, Router, SquareTerminal, X } from 'lucide-react';
 import {
   closeTerminalSession,
   listDetachedWindows,
@@ -420,7 +420,7 @@ export function TerminalPanel(
                   onClick={() => setActiveSessionId(session.sessionId)}
                   className={`group flex shrink-0 items-center gap-2 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
                 >
-                  <Terminal className="size-3" />
+                  <SquareTerminal className="size-3" />
                   <span className="max-w-36 truncate">{sessionLabel(t, session, index)}</span>
                   {session.kind === 'remote' && session.status !== 'Connected' ? (
                     <span
@@ -470,7 +470,7 @@ export function TerminalPanel(
                 disabled={terminalLoading || limitReached}
                 aria-label={t('terminal.newLocal')}
               >
-                <Terminal className="size-3.5" />
+                <SquareTerminal className="size-3.5" />
               </Button>
             </TooltipTrigger>
             <TooltipContent>{t('terminal.newLocal')}</TooltipContent>
