@@ -195,8 +195,8 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 - 终端会话为**全局共享**模型：任意入口（workspace dock 终端标签 / 独立连接页）显示同一会话集合，共用全局 4–8 上限，关任意处即释放 pty/SSH 与额度（对应原「多会话标签 + 会话上限」小节）。
 - 本地终端落点（三级回退）：当前 active conversation workspace 根 → 全局 repo 根 → 目录选择（不再仅依赖全局 repo 根，解决「与项目不挂钩」）。**不可用工作位置不回退（2026-11-30 PR-46 评审⑥）**：工作位置为 `unavailable`（worktree 已释放或路径未解析）时不再回退全局 repo 根自动开 shell——应用内 shell 不静默作用于主仓库文件，改走目录选择由用户显式指定；用户取消则不开会话。正常 worktree 对话仍在自己目录打开。
-- 终端头部常驻显示**完整工作路径**（monospace、可复制），会话标签仍为 basename（解决「不显示路径」）。
-- 终端主承载从「独立页」迁入 conversation workspace 视图的 **`RightWorkspaceDock` 新增 `terminal` 资源标签**：顶栏「终端」按钮 + 全局快捷键 Cmd/Ctrl+T 打开；与 agent-transcript 等面板同级分栏（解决「层级深 / 项目↔终端切换不便」）。
+- ~~终端头部常驻显示**完整工作路径**（monospace、可复制）~~ **已删除（2026-12-15）**：该信息条与上方会话标签、终端 shell prompt 内的路径三重重复，不再渲染；会话标签仍为 basename，完整路径以终端 prompt 自身为准。
+- 终端主承载从「独立页」迁入 conversation workspace 视图的 **`RightWorkspaceDock` 新增 `terminal` 资源标签**：右侧图标栏终端图标 + 全局快捷键 Cmd/Ctrl+T 打开（2026-12-14 起顶栏「终端」按钮已删除，见 [应用壳](shell.md) 变更记录）；与 agent-transcript 等面板同级分栏（解决「层级深 / 项目↔终端切换不便」）。
 - 独立「连接」页定位：连接管理为主，保留共享终端面板（与 dock 同一会话），全局活动终端概览为可选细化。
 - 交互规则：主路径不在独立页 / 连接管理里堆终端心智；打开终端是项目视图内的一步操作。
 
@@ -408,3 +408,21 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - **证据固化**：`terminal-interaction.test.tsx` 新增树身份测试——挂载后 flush 翻转 tick，断言 `[data-terminal-host]` 是**同一 DOM 节点**；修复前失败输出直接显示新节点带 `data-slot="context-menu-trigger"`（Radix Trigger 重建），复现与根因完全一致。
 - **修复（树身份契约）**：删除 `TerminalContextMenuSurface` 状态翻转层；`TerminalContextMenu` 改收 `termRef`，菜单树从**首次渲染**就恒定——`ContextMenu > Trigger(asChild) > host div`，Radix Trigger 经 Slot 把 contextmenu 处理器合并到既有 host 节点上（零新增 DOM、零重挂载）；菜单动作点击时经 ref 惰性取 term，term 未就绪时菜单项禁用。Radix Trigger 仅接管 contextmenu 与 touch 长按，鼠标左键链路（xterm 选区、drag-scroll）原样穿透。
 - **回归**：树身份测试转绿；终端链路 9 个测试文件 46 项全绿；tsc（src）0 error。
+
+## 终端列宽溢出 + cwd 信息条删除（2026-12-15，已落地）
+
+用户截图反馈两个问题：① 终端首行 prompt 在右缘被硬切断（分支名 `3d22f74d967` 截断、`333e4)` 折到下一行行首）；② tab 栏下方的完整 cwd 信息条与上方会话标签、终端 shell prompt 中的路径三重重复。
+
+### 根因（FitAddon 源码核对）
+
+`TerminalView.tsx` 的 host div（`data-terminal-host`）带 `px-3 py-2`（左右各 12px）。FitAddon `proposeDimensions()` 用 **host 的 computed width（border-box，含 padding）** 减去 `.xterm` 元素自身 padding 计算列数——host 自身的 24px 水平 padding 不在扣除范围内，列数多算约 3 列，pty 行末 2-3 个字符渲染到可视区右缘之外。首次渲染即以错误列数打开，后续 fit 沿用同一错误容器宽度，问题持续存在。
+
+### 修复
+
+- **padding 迁移**：`px-3 py-2` 从 host div 移到外层 wrapper（`relative h-full w-full px-3 py-2`）。FitAddon 测量容器（host parent 链）不再含 padding，列数精确等于可视宽度；视觉留白不变。host div 上加注释固化「FIT MEASUREMENT CONTRACT：host 禁止 padding」。
+- **cwd 信息条删除**：`TerminalPanel.tsx` 删除本地会话激活时的 cwd 信息条（tab 栏与终端之间）；完整路径以终端 shell prompt 为准，会话标签仍为 basename。「终端头部常驻完整工作路径」的旧产品决策同步作废（见上文划线记录）。
+
+### 回归
+
+- 终端链路 15 个测试文件 83 项全绿（含 terminal-interaction 的树身份契约、tab-switch 几何守卫用例，均不依赖 host 类名与 cwd 条 DOM）；`tsc -p web/tsconfig.build.json` 0 error。
+- 既有测试无 `[data-terminal-host]` 类名断言，padding 迁移零测试改动。

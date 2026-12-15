@@ -31,6 +31,10 @@ vi.mock('@/components/conversation/ProjectMemorySheet', () => ({ ProjectMemorySh
 
 vi.mock('@/components/workspace/RightWorkspaceDock', () => ({
   RightWorkspaceDock: () => <aside data-testid="right-workspace-dock" />,
+  RightWorkspaceIconRail: ({ expanded }: { expanded?: boolean }) => (
+    <aside data-testid="right-workspace-icon-rail" data-state={expanded ? 'open' : 'closed'} />
+  ),
+  RIGHT_WORKSPACE_ICON_RAIL_WIDTH: 48,
 }));
 
 vi.mock('@/components/ui/resizable', async () => {

@@ -20,7 +20,8 @@ vi.mock('@/components/workspace/AgentConversationPanel', () => ({
 
 import { ACPMessageList, buildAcpTimelineProjection } from '@/components/acp/ACPChatDialog';
 import { AvatarPreferencesProvider } from '@/components/avatar/AvatarPreferencesContext';
-import { RightWorkspaceDock } from '@/components/workspace/RightWorkspaceDock';
+import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspace/RightWorkspaceDock';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import {
   agentTranscriptResourceKey,
   conversationDirectoryWorkspaceResourceKey,
@@ -427,11 +428,10 @@ describe('right workspace DOM lifecycle', () => {
         );
       });
       expect(container.querySelector('[data-right-workspace-empty="true"]')).not.toBeNull();
+      expect(container.querySelector('[data-right-workspace-empty="true"]')?.textContent).toContain('图标栏');
       expect(container.querySelector('[data-right-workspace-tab-strip="true"]')).toBeNull();
-      const workspaceOption = container.querySelector<HTMLElement>('[data-right-workspace-empty-option="file-browser"]');
-      expect(workspaceOption?.className).toContain('w-full');
-      expect(workspaceOption?.textContent).toContain('工作空间');
-      expect(container.querySelector('[data-right-workspace-empty-option="conversation-directory"]')).toBeNull();
+      expect(container.querySelector('[data-right-workspace-empty-option]')).toBeNull();
+      expect(container.querySelector('[data-right-workspace-new-tab-menu]')).toBeNull();
     } finally {
       await act(async () => root.unmount());
     }
@@ -448,27 +448,33 @@ describe('right workspace DOM lifecycle', () => {
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider scope={scope}>
-            <OpenEmptyWorkspace />
-            <ConversationDirectoryEntry />
-            <RightWorkspaceDock />
-            <WorkspaceProbe />
-          </RightWorkspaceProvider>,
+          <TooltipProvider>
+            <RightWorkspaceProvider scope={scope}>
+              <OpenEmptyWorkspace />
+              <ConversationDirectoryEntry />
+              <RightWorkspaceDock />
+              <RightWorkspaceIconRail expanded={false} />
+              <WorkspaceProbe />
+            </RightWorkspaceProvider>
+          </TooltipProvider>,
         );
       });
-      const emptyOption = container.querySelector<HTMLButtonElement>('[data-right-workspace-empty-option="conversation-directory"]');
-      expect(emptyOption).not.toBeNull();
-      await act(async () => emptyOption?.click());
+      const railOption = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-option="conversation-directory"]');
+      expect(railOption).not.toBeNull();
+      await act(async () => railOption?.click());
       expect(container.querySelector('output')?.getAttribute('data-workspace-active-tab')).toBe(expectedKey);
 
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider scope={scope}>
-            <OpenEmptyWorkspace />
-            <ConversationDirectoryEntry attemptId="attempt-2" />
-            <RightWorkspaceDock />
-            <WorkspaceProbe />
-          </RightWorkspaceProvider>,
+          <TooltipProvider>
+            <RightWorkspaceProvider scope={scope}>
+              <OpenEmptyWorkspace />
+              <ConversationDirectoryEntry attemptId="attempt-2" />
+              <RightWorkspaceDock />
+              <RightWorkspaceIconRail expanded={false} />
+              <WorkspaceProbe />
+            </RightWorkspaceProvider>
+          </TooltipProvider>,
         );
       });
       const probe = container.querySelector('output');
@@ -476,11 +482,6 @@ describe('right workspace DOM lifecycle', () => {
       expect(probe?.getAttribute('data-workspace-active-tab')).toBe(expectedKey);
       expect(probe?.getAttribute('data-workspace-run-directory-attempt')).toBe('attempt-2');
 
-      const newTabMenu = container.querySelector<HTMLButtonElement>('[data-right-workspace-new-tab-menu="true"]');
-      await act(async () => {
-        newTabMenu?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
-      });
-      expect(document.querySelector('[data-right-workspace-entry-option="conversation-directory"]')).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
     }
@@ -496,29 +497,36 @@ describe('right workspace DOM lifecycle', () => {
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider scope={scope} workLocation={{ kind: 'worktree', path: firstPath, branch: null }}>
-            <OpenEmptyWorkspace />
-            <RightWorkspaceDock />
-            <WorkspaceProbe />
-          </RightWorkspaceProvider>,
+          <TooltipProvider>
+            <RightWorkspaceProvider scope={scope} workLocation={{ kind: 'worktree', path: firstPath, branch: null }}>
+              <OpenEmptyWorkspace />
+              <RightWorkspaceDock />
+              <RightWorkspaceIconRail expanded={false} />
+              <WorkspaceProbe />
+            </RightWorkspaceProvider>
+          </TooltipProvider>,
         );
       });
-      const emptyOption = container.querySelector<HTMLButtonElement>('[data-right-workspace-empty-option="source-control"]');
-      await act(async () => emptyOption?.click());
+      const railOption = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-option="source-control"]');
+      expect(railOption).not.toBeNull();
+      await act(async () => railOption?.click());
       expect(container.querySelector('output')?.dataset).toMatchObject({
         workspaceActiveTab: sourceControlWorkspaceResourceKey('project-1'),
         workspaceSourceControlPath: firstPath,
       });
-      expect(container.querySelector('[data-right-workspace-tab][data-state="active"]')?.getAttribute('data-right-workspace-resource-key'))
-        .toBe(sourceControlWorkspaceResourceKey('project-1'));
+      expect(container.querySelector('[data-right-workspace-dock="true"]')?.getAttribute('data-right-workspace-active-source-control-path'))
+        .toBe(firstPath);
 
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider scope={scope} workLocation={{ kind: 'worktree', path: secondPath, branch: null }}>
-            <OpenEmptyWorkspace />
-            <RightWorkspaceDock />
-            <WorkspaceProbe />
-          </RightWorkspaceProvider>,
+          <TooltipProvider>
+            <RightWorkspaceProvider scope={scope} workLocation={{ kind: 'worktree', path: secondPath, branch: null }}>
+              <OpenEmptyWorkspace />
+              <RightWorkspaceDock />
+              <RightWorkspaceIconRail expanded={false} />
+              <WorkspaceProbe />
+            </RightWorkspaceProvider>
+          </TooltipProvider>,
         );
       });
       expect(container.querySelector('output')?.dataset).toMatchObject({
@@ -528,20 +536,15 @@ describe('right workspace DOM lifecycle', () => {
       });
       expect(container.querySelector('[data-right-workspace-dock="true"]')?.getAttribute('data-right-workspace-active-source-control-path'))
         .toBe(secondPath);
-      const newTabMenu = container.querySelector<HTMLButtonElement>('[data-right-workspace-new-tab-menu="true"]');
-      await act(async () => {
-        newTabMenu?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
-      });
-      const sourceControlOption = document.querySelector<HTMLElement>('[data-right-workspace-entry-option="source-control"]');
-      await act(async () => sourceControlOption?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const railAgain = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-option="source-control"]');
+      await act(async () => railAgain?.click());
+      // Clicking the active rail icon toggles the resource closed; the drawer
+      // falls back to its empty state instead of keeping a tab strip.
       expect(container.querySelector('output')?.dataset).toMatchObject({
-        workspaceTabCount: '1',
-        workspaceActiveTab: sourceControlWorkspaceResourceKey('project-1'),
-        workspaceSourceControlPath: secondPath,
-        workspaceSourceControlPaths: secondPath,
+        workspaceTabCount: '0',
+        workspaceActiveTab: '',
       });
-      expect(container.querySelector('[data-right-workspace-tab][data-state="active"]')?.getAttribute('data-right-workspace-resource-key'))
-        .toBe(sourceControlWorkspaceResourceKey('project-1'));
+      expect(container.querySelector('[data-right-workspace-empty="true"]')).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
     }
@@ -588,85 +591,73 @@ describe('right workspace DOM lifecycle', () => {
     }
   });
 
-  it('shows the compact Tab list only when the native Tab strip overflows', async () => {
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => (
-      window.setTimeout(() => callback(performance.now()), 0)
-    ));
-    vi.stubGlobal('cancelAnimationFrame', (frameId: number) => window.clearTimeout(frameId));
+  it('navigates concurrent transient resources through dynamic rail icons without a tab strip', async () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider>
-            <SeedTabs branches={['agent-a', 'agent-b']} />
-            <RightWorkspaceDock />
-          </RightWorkspaceProvider>,
+          <TooltipProvider>
+            <RightWorkspaceProvider>
+              <SeedTabs branches={['agent-a', 'agent-b']} />
+              <RightWorkspaceDock />
+              <RightWorkspaceIconRail expanded />
+            </RightWorkspaceProvider>
+          </TooltipProvider>,
         );
       });
-      const tabStrip = container.querySelector<HTMLElement>('[data-right-workspace-tab-strip="true"]');
-      expect(tabStrip).not.toBeNull();
+      // No tab strip is mounted at all: navigation lives on the rail.
+      expect(container.querySelector('[data-right-workspace-tab-strip="true"]')).toBeNull();
       expect(container.querySelector('[data-right-workspace-overflow-menu="true"]')).toBeNull();
-      const tabStripObserver = ControlledResizeObserver.instances.at(-1);
+      const dynamicIcons = container.querySelectorAll<HTMLElement>('[data-right-workspace-rail-dynamic]');
+      expect(dynamicIcons).toHaveLength(2);
+      const iconFor = (branchId: string) => container.querySelector<HTMLElement>(`[data-right-workspace-rail-dynamic="${agentTranscriptResourceKey(locator(branchId))}"]`);
+      expect(iconFor('agent-b')?.getAttribute('aria-pressed')).toBe('true');
 
-      Object.defineProperties(tabStrip!, {
-        clientWidth: { configurable: true, value: 180 },
-        scrollWidth: { configurable: true, value: 320 },
-      });
-      await act(async () => {
-        tabStripObserver?.flush(tabStrip!);
-        await new Promise((resolve) => window.setTimeout(resolve, 0));
-      });
-      const overflowMenu = container.querySelector<HTMLButtonElement>('[data-right-workspace-overflow-menu="true"]');
-      expect(overflowMenu).not.toBeNull();
-      await act(async () => {
-        overflowMenu?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
-      });
-      const overflowList = document.querySelector<HTMLElement>('[data-right-workspace-overflow-list="true"]');
-      const overflowOptions = document.querySelectorAll<HTMLElement>('[data-right-workspace-overflow-option]');
-      expect(overflowList).not.toBeNull();
-      expect(overflowOptions).toHaveLength(2);
-      expect(overflowOptions[0]?.className).toContain('h-8');
-      expect(document.querySelectorAll('[data-right-workspace-overflow-option][aria-current="page"]')).toHaveLength(1);
+      // Switching resources happens by clicking the dynamic rail icons.
+      await act(async () => iconFor('agent-a')?.click());
+      expect(container.querySelector('[data-rendered-agent-branch="agent-a"]')).not.toBeNull();
+      expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).toBeNull();
+      expect(iconFor('agent-a')?.getAttribute('aria-pressed')).toBe('true');
 
-      Object.defineProperty(tabStrip!, 'scrollWidth', { configurable: true, value: 160 });
-      await act(async () => {
-        tabStripObserver?.flush(tabStrip!);
-        await new Promise((resolve) => window.setTimeout(resolve, 0));
-      });
-      expect(container.querySelector('[data-right-workspace-overflow-menu="true"]')).toBeNull();
+      // Clicking the active icon closes the resource; focus falls back to the
+      // remaining open resource instead of showing an empty drawer.
+      await act(async () => iconFor('agent-a')?.click());
+      expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(1);
+      expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).not.toBeNull();
+      // Closing the last open resource empties the drawer.
+      await act(async () => iconFor('agent-b')?.click());
+      expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(0);
+      expect(container.querySelector('[data-right-workspace-empty="true"]')).not.toBeNull();
       await act(async () => root.unmount());
-      expect(ControlledResizeObserver.instances.every((observer) => observer.disconnected)).toBe(true);
     } finally {
       await act(async () => root.unmount());
     }
   });
 
-  it('opens the same resource choices from the fixed new Tab menu and focuses the resulting Tab', async () => {
+  it('opens the same resource choices from the fixed icon rail and focuses the resulting Tab', async () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider>
-            <SeedTabs branches={['agent-a']} />
-            <RightWorkspaceDock />
-            <WorkspaceProbe />
-          </RightWorkspaceProvider>,
+          <TooltipProvider>
+            <RightWorkspaceProvider>
+              <SeedTabs branches={['agent-a']} />
+              <RightWorkspaceDock />
+              <RightWorkspaceIconRail expanded={false} />
+              <WorkspaceProbe />
+            </RightWorkspaceProvider>
+          </TooltipProvider>,
         );
       });
-      const newTabMenu = container.querySelector<HTMLButtonElement>('[data-right-workspace-new-tab-menu="true"]');
-      expect(newTabMenu).not.toBeNull();
-      expect(newTabMenu?.nextElementSibling?.getAttribute('data-right-workspace-tab-strip')).toBe('true');
+      const railOption = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-option="file-browser"]');
+      expect(railOption).not.toBeNull();
+      expect(container.querySelector('[data-right-workspace-new-tab-menu]')).toBeNull();
 
-      await act(async () => {
-        newTabMenu?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
-      });
-      const filesOption = document.querySelector<HTMLElement>('[data-right-workspace-entry-option="file-browser"]');
-      expect(filesOption).not.toBeNull();
-      await act(async () => filesOption?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      await act(async () => railOption?.click());
 
       const probe = container.querySelector('output');
       expect(probe?.getAttribute('data-workspace-tab-count')).toBe('2');
@@ -684,30 +675,26 @@ describe('right workspace DOM lifecycle', () => {
     try {
       await act(async () => {
         root.render(
-          <RightWorkspaceProvider>
-            <SeedTabs branches={branches} />
-            <RightWorkspaceDock />
-          </RightWorkspaceProvider>,
+          <TooltipProvider>
+            <RightWorkspaceProvider>
+              <SeedTabs branches={branches} />
+              <RightWorkspaceDock />
+              <RightWorkspaceIconRail expanded />
+            </RightWorkspaceProvider>
+          </TooltipProvider>,
         );
       });
       expect(container.querySelectorAll('[data-conversation-viewport="true"]')).toHaveLength(1);
       expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).not.toBeNull();
-      const activeTab = container.querySelector('[data-right-workspace-tab][data-state="active"]');
-      expect(activeTab?.textContent).toContain('agent-b');
-      expect(activeTab?.className).toContain('rounded-xl');
-      expect(activeTab?.className).toContain('bg-muted/70');
-      expect(activeTab?.className).not.toContain('border-r');
-      expect(activeTab?.className).not.toContain('after:');
+      const iconFor = (branchId: string) => container.querySelector<HTMLElement>(`[data-right-workspace-rail-dynamic="${agentTranscriptResourceKey(locator(branchId))}"]`);
+      expect(iconFor('agent-b')?.getAttribute('aria-pressed')).toBe('true');
+      expect(iconFor('agent-a')?.getAttribute('aria-pressed')).toBe('false');
 
-      const agentATab = Array.from(container.querySelectorAll('button'))
-        .find((button) => button.textContent?.includes('agent-a'));
-      await act(async () => {
-        agentATab?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      });
+      await act(async () => iconFor('agent-a')?.click());
       expect(container.querySelectorAll('[data-conversation-viewport="true"]')).toHaveLength(1);
       expect(container.querySelector('[data-rendered-agent-branch="agent-a"]')).not.toBeNull();
       expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).toBeNull();
-      expect(container.querySelector('[data-right-workspace-tab][data-state="active"]')?.textContent).toContain('agent-a');
+      expect(iconFor('agent-a')?.getAttribute('aria-pressed')).toBe('true');
     } finally {
       await act(async () => root.unmount());
     }

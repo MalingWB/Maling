@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
   type Ref,
+  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -489,6 +490,9 @@ interface ACPChatDialogProps {
   /** Direct 会话入口 A 变体(§5.1):消息操作区"从此处铸造",入参为该消息
    *  时间戳(后端据此截断其后上下文)。 */
   onForgeFromHere?: (session: import('@/types').ForgeSourceSessionVm) => void;
+  /** Conversation-level connection refs shown beside the composer draft box
+   *  (chips for bound connections + the attach menu). */
+  connectionRefs?: ReactNode;
 }
 
 type AcpCanvasMode = "chat" | "raw";
@@ -1535,6 +1539,7 @@ export function ACPChatDialog(
     managedWorktreeBranch,
     roleSelectionEnabled = false,
     onForgeFromHere,
+    connectionRefs,
     ref,
   }: ACPChatDialogProps,
 ) {
@@ -7749,6 +7754,7 @@ export function ACPChatDialog(
                     onPendingChange={changeComposerDraftStoragePending}
                   />
                 )}
+                connectionRefs={connectionRefs}
                 supersededSession={supersededSession}
               />
             )}

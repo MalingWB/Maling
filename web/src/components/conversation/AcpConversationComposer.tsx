@@ -100,6 +100,8 @@ export interface AcpConversationComposerProps {
   queueSubmit: boolean;
   /** Composer draft box entry, rendered beside the attachment button. */
   draftBox?: ReactNode;
+  /** Conversation connection refs (chips + attach menu), rendered beside the draft box. */
+  connectionRefs?: ReactNode;
   supersededSession?: {
     label: string;
     href: string;
@@ -217,6 +219,7 @@ function AcpConversationComposerContent({
   integratedInfoTab,
   queueSubmit,
   draftBox,
+  connectionRefs,
   supersededSession,
 }: AcpConversationComposerProps) {
   const { t } = useTranslation();
@@ -402,6 +405,7 @@ function AcpConversationComposerContent({
                 </Button>
               </PromptInputAction>
               {draftBox}
+              {connectionRefs}
               <div className="min-w-0 flex-1">{configBar}</div>
             </div>
             <PromptInputActions className={ACP_SESSION_COMPOSER_LAYOUT.trailingActionsClassName}>

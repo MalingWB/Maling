@@ -312,16 +312,22 @@ export function TerminalView({
   }, [active, sessionId]);
 
   return (
-    <div className="relative h-full w-full">
+    <div className="relative h-full w-full px-3 py-2">
       <TerminalContextMenu
         termRef={termRef}
         selectedText={selectedText}
         onQuoteToConversation={onSelectionQuote}
       >
+        {/* FIT MEASUREMENT CONTRACT: the host div (`data-terminal-host`) must
+            carry NO padding. FitAddon proposes cols from the host's parent
+            computed width minus the `.xterm` element's own padding only —
+            host padding would be counted as usable columns and the last 2-3
+            cells of every pty line would clip past the right edge. The
+            visual inset therefore lives on this wrapper. */}
         <div
           data-terminal-host
           ref={hostRef}
-          className="h-full w-full overflow-hidden bg-transparent px-3 py-2"
+          className="h-full w-full overflow-hidden bg-transparent"
         />
       </TerminalContextMenu>
       {/* 选区引用（连接→对话）：选中文本后浮出，点击进入会话输入框。 */}

@@ -15,9 +15,11 @@ module.exports = {
     }
   },
   back: async (page) => {
-    const closeSelector = '[aria-label="关闭标签页"]';
-    await page.click(closeSelector);
-    await page.click(closeSelector);
+    // The tab strip is gone; the icon rail hosts navigation. The dynamic
+    // icons for the version/diff resources toggle closed on click.
+    const dynamicIconSelector = '[data-right-workspace-rail-dynamic]';
+    await page.click(dynamicIconSelector);
+    await page.click(dynamicIconSelector);
     await page.waitForSelector('[data-right-workspace-empty="true"]');
     await page.click('[aria-label="收起右侧工作区"]');
     await page.waitForSelector('[aria-label="展开右侧工作区"]');

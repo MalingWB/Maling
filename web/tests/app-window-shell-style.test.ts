@@ -74,7 +74,7 @@ describe('App window shell style', () => {
 
     expect(conversationShell).toContain(elevation);
     expect(workbenchShell).toContain(elevation);
-    expect(conversationShell).toContain('className="min-h-0 flex-1 bg-sidebar !overflow-x-clip !overflow-y-visible"');
+    expect(conversationShell).toContain('className="min-h-0 min-w-0 flex-1 bg-sidebar !overflow-x-clip !overflow-y-visible"');
     expect(conversationShell).toContain("'relative z-10 min-w-0 [box-shadow:var(--workspace-main-surface-shadow)]'");
     expect(conversationShell).toContain("'relative z-10 border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]'");
     expect(conversationShell).toContain('data-theme-wallpaper-slot="workspace"');

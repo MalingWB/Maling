@@ -33,7 +33,7 @@ import { getRuntimeApi } from '@/api/client';
 import i18n from '@/i18n';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RightWorkspaceProvider, useRightWorkspace } from '@/components/workspace/right-workspace-context';
-import { RightWorkspaceDock } from '@/components/workspace/RightWorkspaceDock';
+import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspace/RightWorkspaceDock';
 import { ConversationAssetWorkspacePanel } from '@/components/workspace/files/ConversationAssetWorkspacePanel';
 import { DraftAttachmentWorkspacePanel } from '@/components/workspace/files/DraftAttachmentWorkspacePanel';
 import type {
@@ -316,7 +316,13 @@ async function renderPausedDialog(options: {
           onSubmitManualCheck={options.onSubmitManualCheck}
           onOptimisticEventsChange={options.onOptimisticEventsChange}
         />
-        {options.showAttachmentWorkspace ? <><AttachmentWorkspaceProbe /><RightWorkspaceDock /></> : null}
+        {options.showAttachmentWorkspace ? (
+          <>
+            <AttachmentWorkspaceProbe />
+            <RightWorkspaceDock />
+            <RightWorkspaceIconRail expanded />
+          </>
+        ) : null}
       </TestProviders>,
     );
   });
@@ -762,7 +768,8 @@ describe('ACP runtime continue submission', () => {
         await flushInteraction(() => thumbnail.click());
         expect(container.querySelector('[data-attachment-workspace-path]')?.getAttribute('data-attachment-workspace-path')).toBe(paths[index]);
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
-        expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(index + 1);
+        expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe(String(index + 1));
+        expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(index + 1);
         expect(apiMocks.showConversationMessageAttachment).toHaveBeenLastCalledWith(
           `project-${id}`, `task-${id}`, `run-${id}`, session.roundId, session.nodeId, session.attemptId,
           'image.png', paths[index], undefined, undefined,
@@ -770,21 +777,21 @@ describe('ACP runtime continue submission', () => {
       }
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenCalledTimes(3);
       await flushInteraction(() => thumbnails[0]!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(3);
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenCalledTimes(4);
-      const tabs = Array.from(container.querySelectorAll<HTMLElement>('[data-right-workspace-tab]'));
+      const dynamicIcons = Array.from(container.querySelectorAll<HTMLElement>('[data-right-workspace-rail-dynamic]'));
       for (const index of [2, 1, 0]) {
-        await flushInteraction(() => tabs[index]!.querySelector('button')!.click());
+        await flushInteraction(() => dynamicIcons[index]!.click());
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
-        expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(3);
+        expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       }
       // The same canonical relative path in another attempt or branch is a
       // different workspace resource, never an alias of the original tab.
       const otherAttempt = { ...session, attemptId: `${session.attemptId}-other` };
       await render(pausedLifecycle(), otherAttempt, otherAttempt);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(4);
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('4');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[1]);
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenLastCalledWith(
         `project-${id}`, `task-${id}`, `run-${id}`, session.roundId, session.nodeId, otherAttempt.attemptId,
@@ -793,12 +800,13 @@ describe('ACP runtime continue submission', () => {
       const otherBranch = { ...session, branchId: 'branch-other' };
       await render(pausedLifecycle(), otherBranch);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(5);
-      expect(container.querySelector('[data-right-workspace-tab][data-state="active"]')?.getAttribute('data-right-workspace-resource-key')).toContain(':branch-other:');
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('5');
+      const activeIcon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic][aria-pressed="true"]');
+      expect(activeIcon?.getAttribute('data-right-workspace-rail-dynamic')).toContain(':branch-other:');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       await render(pausedLifecycle(), session);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(5);
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('5');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
     } finally { await unmount(root); }
   });
@@ -847,8 +855,8 @@ describe('ACP runtime continue submission', () => {
       expect(container.querySelector('[data-attachment-workspace-kind]')?.getAttribute('data-attachment-workspace-kind')).toBe('conversation-asset');
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('2');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe('data:image/png;base64,AQIDBA==');
-      const draftTab = container.querySelector<HTMLElement>('[data-right-workspace-resource-key^="draft-attachment:"]')!;
-      await flushInteraction(() => draftTab.querySelector('button')!.click());
+      const draftTabIcon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic^="draft-attachment:"]')!;
+      await flushInteraction(() => draftTabIcon.click());
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe('blob:detached-draft');
       expect(revoke).not.toHaveBeenCalledWith('blob:detached-draft');
     } finally { await unmount(root); }

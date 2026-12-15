@@ -20,7 +20,7 @@ vi.mock('@/api', () => ({
   listServerConnections: vi.fn().mockResolvedValue([]),
 }));
 
-import { ConversationConnectionRefs, ConversationConnectionRefsRow, ConversationHomeAttach } from '../src/components/conversation/ConversationConnectionRefs';
+import { ConversationConnectionRefs, ConversationComposerConnectionRefs, ConversationHomeAttach } from '../src/components/conversation/ConversationConnectionRefs';
 import { TooltipProvider } from '../src/components/ui/tooltip';
 import type { ConnectionRefVm, ServerConnectionVm } from '../src/types';
 
@@ -241,37 +241,75 @@ describe('conversation connection reference card', () => {
     expect(document.body.textContent).toContain('connections.reference.attachFailed');
   });
 
-  // ── ConversationConnectionRefsRow (page-level wrapper) ──
+  // ── ConversationComposerConnectionRefs (composer-level wrapper) ──
 
-  it('row renders nothing without any handler (feature hidden)', async () => {
+  it('composer refs render nothing when nothing is bound and attach is unavailable', async () => {
     await act(async () => {
       root.render(
         <TooltipProvider>
-          <ConversationConnectionRefsRow connections={[connection]} />
+          <ConversationComposerConnectionRefs
+            connections={[]}
+            onRemove={vi.fn().mockResolvedValue(undefined)}
+          />
         </TooltipProvider>,
       );
     });
     expect(container.querySelector('[data-conversation-connection-refs="true"]')).toBeNull();
   });
 
-  it('row renders the attach entry in Direct conversations too (no bound connections)', async () => {
-    // Direct sessions swap the run header for their own title; the page-level
-    // row is what keeps the attach entry visible there.
-    await act(async () => {
-      root.render(
-        <TooltipProvider>
-          <ConversationConnectionRefsRow
-            connections={[]}
-            onAttach={vi.fn().mockResolvedValue(undefined)}
-          />
-        </TooltipProvider>,
+  it('composer refs render the attach entry and load available connections', async () => {
+    const { listServerConnections } = await import('../src/api');
+    vi.mocked(listServerConnections).mockResolvedValue([available]);
+    try {
+      const onAttach = vi.fn().mockResolvedValue(undefined);
+      const onRemove = vi.fn().mockResolvedValue(undefined);
+      await act(async () => {
+        root.render(
+          <TooltipProvider>
+            <ConversationComposerConnectionRefs
+              connections={[]}
+              onRemove={onRemove}
+              onAttach={onAttach}
+            />
+          </TooltipProvider>,
+        );
+      });
+      await act(async () => {});
+      // Nothing is bound and `edge` is attachable → the card renders the entry.
+      expect(container.querySelector('[data-conversation-connection-refs="true"]')).not.toBeNull();
+      const attachButton = Array.from(container.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('connections.reference.attach'),
       );
-    });
-    await act(async () => {});
-    // No connections exist in the (unmocked) list → the row itself renders but
-    // the card hides when there is nothing attachable; the wrapper must still
-    // be present so the entry appears once a connection exists.
-    expect(container.querySelector('.bg-content-header')).not.toBeNull();
+      expect(attachButton).toBeDefined();
+    } finally {
+      vi.mocked(listServerConnections).mockResolvedValue([]);
+    }
+  });
+
+  it('composer refs hide the attach entry while disabled', async () => {
+    const { listServerConnections } = await import('../src/api');
+    vi.mocked(listServerConnections).mockResolvedValue([available]);
+    try {
+      const onAttach = vi.fn().mockResolvedValue(undefined);
+      await act(async () => {
+        root.render(
+          <TooltipProvider>
+            <ConversationComposerConnectionRefs
+              connections={[]}
+              onRemove={vi.fn().mockResolvedValue(undefined)}
+              onAttach={onAttach}
+              disabled
+            />
+          </TooltipProvider>,
+        );
+      });
+      await act(async () => {});
+      // Disabled: no attachable connections are passed → the card hides entirely.
+      expect(container.querySelector('[data-conversation-connection-refs="true"]')).toBeNull();
+      expect(onAttach).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(listServerConnections).mockResolvedValue([]);
+    }
   });
 
   // ── ConversationHomeAttach (home-composer pre-first-turn picker) ──

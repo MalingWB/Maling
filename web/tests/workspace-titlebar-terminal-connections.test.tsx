@@ -1,11 +1,15 @@
 /** @vitest-environment jsdom */
 // Fix 16 (PR-46 review): on the connections management page
-// (`connections-terminal`), the title bar terminal button rendered but never
-// responded. Root cause: that page has no workspace scope
+// (`connections-terminal`), the workspace has no scope
 // (`rightWorkspaceScope === null` → `workspace.scopeKey === null`), so
 // `openTerminalResource` bailed out at its `if (!scopeKey) return` guard and
-// the button's callback silently did nothing. The shell now provisions a draft
-// scope for that page, and the terminal button must open the terminal dock tab.
+// the entry silently did nothing. The shell now provisions a draft scope for
+// that page.
+//
+// The title bar terminal button was removed (connections entry moved beside
+// the composer draft box; the terminal opens from the workspace icon rail).
+// The shell must still expose the open-terminal callback for the global
+// Cmd/Ctrl+T shortcut, and it must open the terminal dock tab.
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,7 +21,8 @@ vi.mock('@/api', async () => {
   return { ...actual, saveConversationPreference: vi.fn().mockResolvedValue(undefined) };
 });
 
-// Capture the onOpenTerminal callback the shell passes to the title bar.
+// Capture the onOpenTerminal callback the shell passes to the title bar; the
+// shell still owns the Cmd/Ctrl+T wiring that opens the terminal resource.
 vi.mock('@/components/AppTitleBar', () => ({
   AppTitleBar: (props: { onOpenTerminal?: () => void }) => {
     titleBarProbe.onOpenTerminal = props.onOpenTerminal ?? null;
@@ -33,6 +38,8 @@ vi.mock('@/components/conversation/ProjectMemorySheet', () => ({
 }));
 vi.mock('@/components/workspace/RightWorkspaceDock', () => ({
   RightWorkspaceDock: () => <aside data-testid="right-workspace-dock" />,
+  RightWorkspaceIconRail: () => <aside data-testid="right-workspace-icon-rail" />,
+  RIGHT_WORKSPACE_ICON_RAIL_WIDTH: 48,
 }));
 vi.mock('@/components/ui/sheet', () => ({
   Sheet: () => null,
@@ -44,6 +51,11 @@ import { WorkspaceShell } from '@/components/workspace/WorkspaceShell';
 import { FALLBACK_WORKSPACE_LAYOUT } from '@/components/workspace/workspace-layout';
 import { ConversationWorkspaceStore } from '@/components/workspace/right-workspace-context';
 
+
+declare global {
+  // eslint-disable-next-line no-var
+  var IS_REACT_ACT_ENVIRONMENT: boolean;
+}
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const browserPreferences = {
@@ -83,7 +95,14 @@ const commonProps = {
   sidebarCollapsed: false,
   onSelect: () => {},
   onToggleSidebar: () => {},
+  onOpenPersonalAnalytics: () => {},
   onNewConversation: () => {},
+  onNewConversationInWorkspace: () => {},
+  onRetryBootstrap: () => {},
+  onRequestWorkspaceTasks: () => {},
+  onRequestPinnedTasks: () => {},
+  onRequestRecentTasks: () => {},
+  onRequestTaskRuns: () => {},
   onSearch: () => {},
   onPinTask: () => {},
   onUnpinTask: () => {},
@@ -91,8 +110,8 @@ const commonProps = {
   onDeleteTask: () => {},
 };
 
-describe('WorkspaceShell title bar terminal button (fix 16)', () => {
-  it('opens the terminal dock tab when clicked on the connections management page', async () => {
+describe('WorkspaceShell terminal entry on the connections management page', () => {
+  it('stops passing a title bar terminal callback (button removed)', async () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root: Root = createRoot(container);
@@ -102,17 +121,62 @@ describe('WorkspaceShell title bar terminal button (fix 16)', () => {
           <WorkspaceShell
             {...commonProps}
             active={{ kind: 'connections-terminal' }}
-            vm={{ workspaces: [], pinnedTasks: [], tasksByWorkspace: {}, preferences: null }}
+            vm={{
+      loadStatus: 'ready' as const,
+      workspaces: [],
+      pinRefs: [],
+      pinnedTasks: [],
+      pinnedTaskPage: { status: 'ready' as const, nextCursor: null },
+      tasksByWorkspace: {},
+      workspaceTaskPages: {},
+      lastActiveWorkspaceId: null,
+      recentTasks: [],
+      recentTaskPage: { status: 'ready' as const, nextCursor: null },
+      preferences: null,
+    }}
           >
             <div />
           </WorkspaceShell>,
         );
       });
+      expect(titleBarProbe.onOpenTerminal).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
 
-      // The shell passes a callback (not undefined) for the title bar button.
-      expect(titleBarProbe.onOpenTerminal).toBeTypeOf('function');
-      // Clicking it opens the terminal resource in the right dock.
-      await act(async () => { titleBarProbe.onOpenTerminal?.(); });
+  it('still opens the terminal dock tab via the Cmd/Ctrl+T shortcut', async () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root: Root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <WorkspaceShell
+            {...commonProps}
+            active={{ kind: 'connections-terminal' }}
+            vm={{
+      loadStatus: 'ready' as const,
+      workspaces: [],
+      pinRefs: [],
+      pinnedTasks: [],
+      pinnedTaskPage: { status: 'ready' as const, nextCursor: null },
+      tasksByWorkspace: {},
+      workspaceTaskPages: {},
+      lastActiveWorkspaceId: null,
+      recentTasks: [],
+      recentTaskPage: { status: 'ready' as const, nextCursor: null },
+      preferences: null,
+    }}
+          >
+            <div />
+          </WorkspaceShell>,
+        );
+      });
+      // Global shortcut: (metaKey||ctrlKey)+'t' outside a text field.
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', metaKey: true, bubbles: true }));
+      });
       await act(async () => { await Promise.resolve(); });
       expect(container.querySelector('[data-testid="right-workspace-dock"]')).not.toBeNull();
     } finally {

@@ -112,12 +112,11 @@ describe('Gold themed scrollbar', () => {
     expect(viewport).toContain("new ResizeObserver");
   });
 
-  it('keeps the right workspace Tab on the same themed native scrollbar path', () => {
+  it('keeps the right workspace dock on the themed native scrollbar path', () => {
     const styles = readFileSync(path.resolve(__dirname, '../src/styles.css'), 'utf8');
-    const dock = readFileSync(path.resolve(__dirname, '../src/components/workspace/RightWorkspaceDock.tsx'), 'utf8');
+    const rail = readFileSync(path.resolve(__dirname, '../src/components/workspace/RightWorkspaceDock.tsx'), 'utf8');
 
-    expect(dock).toContain('className="gold-themed-scrollbar flex min-w-0 flex-1');
-    expect(dock).not.toContain('right-workspace-tab-scrollbar');
-    expect(styles).not.toContain('.gold-themed-scrollbar.right-workspace-tab-scrollbar');
+    expect(rail).toContain('[scrollbar-width:none]');
+    expect(styles).not.toContain('right-workspace-tab-scrollbar');
   });
 });

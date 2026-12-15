@@ -516,19 +516,6 @@ export function TerminalPanel(
       ) : null}
 
       <div className="flex min-h-0 flex-1 flex-col">
-        {activeSession?.kind === 'local' && activeSession.cwd && effectiveActiveSessionId ? (
-          <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5">
-            <Terminal className="size-3 shrink-0 text-muted-foreground" />
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
-                  {activeSession.cwd}
-                </span>
-              </TooltipTrigger>
-              <TooltipContent>{activeSession.cwd}</TooltipContent>
-            </Tooltip>
-          </div>
-        ) : null}
         {scopedAuth && effectiveActiveSessionId ? (
           <div data-terminal-auth-prompt className="flex shrink-0 flex-col gap-2 border-b border-border/60 px-3 py-2">
             {/* 修复02：UI 明确显示哪个会话/连接在等待，避免多会话时错投；

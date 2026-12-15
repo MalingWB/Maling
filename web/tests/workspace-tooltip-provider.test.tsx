@@ -10,11 +10,7 @@ vi.mock('@/api', async () => {
 });
 
 vi.mock('@/components/AppTitleBar', () => ({
-  AppTitleBar: ({ onToggleRightWorkspace }: { onToggleRightWorkspace?: () => void }) => (
-    <header data-testid="app-title-bar">
-      {onToggleRightWorkspace ? <button type="button" data-titlebar-sidebar-toggle="right" onClick={onToggleRightWorkspace} /> : null}
-    </header>
-  ),
+  AppTitleBar: () => <header data-testid="app-title-bar" />,
 }));
 
 vi.mock('@/components/conversation/ConversationSidebar', () => ({
@@ -29,8 +25,8 @@ vi.mock('@/components/ui/resizable', () => ({
 
 vi.mock('@/components/ui/sheet', () => ({
   Sheet: () => null,
-  SheetContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-  SheetTitle: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  SheetContent: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
+  SheetTitle: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
 }));
 
 vi.mock('@/lib/conversation-event-router', async () => {
@@ -114,7 +110,7 @@ afterEach(() => {
 });
 
 describe('WorkspaceShell tooltip boundary', () => {
-  it('covers an Agent conversation opened in the right workspace', async () => {
+  it('covers an Agent conversation opened in the right workspace drawer', async () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
@@ -154,7 +150,8 @@ describe('WorkspaceShell tooltip boundary', () => {
       });
 
       expect(container.querySelector('[data-right-workspace-dock="true"]')).not.toBeNull();
-      expect(container.querySelector('[data-titlebar-sidebar-toggle="right"]')).not.toBeNull();
+      // The drawer stays open (the seeded openResource restored the explicit
+      // open intent) and the Agent conversation tooltip content is reachable.
       expect(container.querySelector('[data-slot="tooltip-trigger"]')?.textContent)
         .toBe('Agent conversation action');
     } finally {
@@ -162,7 +159,7 @@ describe('WorkspaceShell tooltip boundary', () => {
     }
   });
 
-  it('hides the right workspace entry outside quick chat and conversation detail pages', async () => {
+  it('keeps the workspace surfaces outside quick chat and conversation detail pages', async () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
@@ -199,8 +196,9 @@ describe('WorkspaceShell tooltip boundary', () => {
           </WorkspaceShell>,
         );
       });
-      expect(container.querySelector('[data-titlebar-sidebar-toggle="right"]')).toBeNull();
+      // No workspace scope on settings → neither drawer nor icon rail mounts.
       expect(container.querySelector('[data-right-workspace-dock="true"]')).toBeNull();
+      expect(container.querySelector('[data-right-workspace-icon-rail="true"]')).toBeNull();
     } finally {
       await act(async () => root.unmount());
     }

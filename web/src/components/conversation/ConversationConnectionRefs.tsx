@@ -70,47 +70,48 @@ export function ConversationConnectionRefs({
 }
 
 /**
- * Page-level wrapper: owns the available-connections list (the only consumer
- * boundary) and renders the refs row whenever attach/remove handlers are
- * provided. Rendered directly by the run page so Direct conversations — which
- * replace the run header with their own title — keep the entry too.
+ * Compact composer-level attach picker: the same bind-a-connection dropdown as
+ * the page-level refs row, but presented inline in the composer command bar
+ * next to the draft box (the page-level row was removed in favor of this
+ * entry). Shows one chip per already-bound conversation connection plus the
+ * "+ attach connection" menu for the remaining available ones.
+ *
+ * State is intentionally local: opening a chip menu or attaching never
+ * re-renders the conversation body.
  */
-export function ConversationConnectionRefsRow({
+export function ConversationComposerConnectionRefs({
   connections,
   onRemove,
   onAttach,
+  disabled,
 }: {
   connections: ConnectionRefVm[];
-  onRemove?: (connectionId: string) => Promise<void>;
+  onRemove: (connectionId: string) => Promise<void>;
   onAttach?: (connectionId: string) => Promise<void>;
+  disabled?: boolean;
 }) {
   const [availableConnections, setAvailableConnections] = useState<ServerConnectionVm[]>([]);
-  const loadConnections = onAttach !== undefined;
   useEffect(() => {
-    if (!loadConnections) return;
+    if (!onAttach) return;
     let cancelled = false;
     listServerConnections()
-      .then((connections) => {
-        if (!cancelled) setAvailableConnections(connections);
+      .then((list) => {
+        if (!cancelled) setAvailableConnections(list);
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [loadConnections]);
+  }, [onAttach]);
 
-  if (!onRemove && !onAttach) {
-    return null;
-  }
+  if (connections.length === 0 && !onAttach) return null;
   return (
-    <div className="shrink-0 border-b border-border/60 bg-content-header px-5 py-1">
-      <ConversationConnectionRefs
-        connections={connections}
-        onRemove={onRemove ?? (() => Promise.resolve())}
-        onAttach={onAttach}
-        availableConnections={availableConnections}
-      />
-    </div>
+    <ConversationConnectionRefs
+      connections={connections}
+      onRemove={onRemove}
+      onAttach={disabled ? undefined : onAttach}
+      availableConnections={onAttach && !disabled ? availableConnections : []}
+    />
   );
 }
 

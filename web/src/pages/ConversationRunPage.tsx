@@ -16,7 +16,7 @@ import {
 } from '@/components/acp/ACPChatDialog';
 import { BrandLoadingState } from '@/components/BrandLoadingState';
 import { ConversationRunHeader } from '@/components/conversation/ConversationRunHeader';
-import { ConversationConnectionRefsRow } from '@/components/conversation/ConversationConnectionRefs';
+import { ConversationComposerConnectionRefs } from '@/components/conversation/ConversationConnectionRefs';
 import { ConversationSessionSwitcher } from '@/components/conversation/ConversationSessionSwitcher';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
 import { confirmCloseConversationRunWorkspaceResource, ConversationRunWorkspaceResourcePanel } from '@/components/workspace/ConversationRunWorkspaceResourcePanel';
@@ -726,17 +726,6 @@ export function ConversationRunPage({
           /> : null}
         </div>
 
-      {/* Connection references bound to this conversation (agent-visible specs).
-          Page-level so Direct conversations — which swap the run header for
-          their own title — keep the attach/remove entry too. */}
-      {(onRemoveConnection || onAttachConnection) ? (
-        <ConversationConnectionRefsRow
-          connections={run.connections ?? []}
-          onRemove={onRemoveConnection}
-          onAttach={onAttachConnection}
-        />
-      ) : null}
-
       {/* Active sessions indicator */}
       {!isDirect && run.activeSessions.length > 1 ? (
         <div
@@ -838,6 +827,14 @@ export function ConversationRunPage({
             onForgeFromHere={!run.origin && !readOnly && onForgeWorkflow ? onForgeWorkflow : undefined}
             usageCompact
             cacheNamespace={run.taskUuid ?? `${run.projectId}:${run.taskId}`}
+            connectionRefs={(onRemoveConnection || onAttachConnection) ? (
+              <ConversationComposerConnectionRefs
+                connections={run.connections ?? []}
+                onRemove={onRemoveConnection ?? (() => Promise.resolve())}
+                onAttach={onAttachConnection}
+                disabled={sessionReadOnly}
+              />
+            ) : undefined}
           />
         ) : (
           <ConversationEmptySessionState
