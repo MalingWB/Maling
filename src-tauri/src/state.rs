@@ -81,14 +81,14 @@ fn project_manifest_io_error(error: &anyhow::Error) -> Option<&std::io::Error> {
 }
 
 impl DesktopContext {
-    pub fn from_current_dir() -> Result<Self> {
+    pub fn from_current_dir() -> Result<(Self, StateConfig)> {
         let cwd = std::env::current_dir().context("failed to read current directory")?;
         let cwd = Utf8PathBuf::from_path_buf(cwd)
             .map_err(|_| anyhow::anyhow!("working directory is not valid UTF-8"))?;
         Self::from_workspace(resolve_initial_workspace(&cwd))
     }
 
-    pub fn from_workspace(repo_root: Utf8PathBuf) -> Result<Self> {
+    fn from_workspace(repo_root: Utf8PathBuf) -> Result<(Self, StateConfig)> {
         let resolved_repo_root = find_workspace_root(&repo_root);
         let needs_workspace = resolved_repo_root.is_none();
         let repo_root = resolved_repo_root.unwrap_or(repo_root);
@@ -108,13 +108,16 @@ impl DesktopContext {
         if needs_workspace {
             recent_workspaces.retain(|w| w != repo_root.as_str());
         }
-        Ok(Self {
-            repo_root,
-            config,
-            recent_workspaces,
-            needs_workspace,
-            connection_mcp_endpoint: None,
-        })
+        Ok((
+            Self {
+                repo_root,
+                config,
+                recent_workspaces,
+                needs_workspace,
+                connection_mcp_endpoint: None,
+            },
+            state,
+        ))
     }
 
     pub fn app(&self) -> App {
@@ -2016,9 +2019,9 @@ mod tests {
                     assert!(!paths.user_settings_file().exists(), "clean channel home");
                 }
                 let load = || {
-                    DesktopContext::from_workspace(paths.repo_root.clone())
-                        .unwrap()
-                        .config
+                    let (context, _) =
+                        DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+                    context.config
                 };
                 let first = load();
                 let id = crate::multica::config::get_daemon_id(&first)
@@ -2039,7 +2042,7 @@ mod tests {
             let id = "  legacy-id  ";
             seed_daemon_settings(paths, Some(id), Some("fixture"));
             let before = std::fs::read(paths.user_settings_file()).unwrap();
-            let context = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
             assert_eq!(
                 crate::multica::config::get_daemon_id(&context.config).as_deref(),
                 Some(id)
@@ -2056,9 +2059,8 @@ mod tests {
             let mut expected: serde_json::Value = read_json(&file).unwrap();
             expected["otherBuildSetting"] = serde_json::json!({"mode": 2});
             write_json(&file, &expected).unwrap();
-            let config = DesktopContext::from_workspace(paths.repo_root.clone())
-                .unwrap()
-                .config;
+            let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            let config = context.config;
             let mut actual: serde_json::Value = read_json(&file).unwrap();
             let key = "desktopMulticaDaemonId";
             assert_eq!(
@@ -2085,7 +2087,7 @@ mod tests {
                 .share_mode(1)
                 .open(paths.user_settings_file())
                 .unwrap();
-            let context = DesktopContext::from_workspace(paths.repo_root.clone())
+            let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone())
                 .expect("identity failure must not block desktop startup");
             assert_eq!(crate::multica::config::get_daemon_id(&context.config), None);
             assert_eq!(
@@ -2100,7 +2102,7 @@ mod tests {
                 Some(" \t")
             );
             drop(held);
-            let recovered = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            let (recovered, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
             assert!(
                 uuid::Uuid::parse_str(&recovered.config.desktop_multica_daemon_id.unwrap()).is_ok()
             );
@@ -2145,11 +2147,8 @@ mod tests {
             let barrier = std::sync::Barrier::new(2);
             let start = || {
                 barrier.wait();
-                DesktopContext::from_workspace(paths.repo_root.clone())
-                    .unwrap()
-                    .config
-                    .desktop_multica_daemon_id
-                    .unwrap()
+                let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+                context.config.desktop_multica_daemon_id.unwrap()
             };
             let id = std::thread::scope(|s| {
                 let other = s.spawn(start);

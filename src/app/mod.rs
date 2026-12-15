@@ -24,6 +24,7 @@ mod terminal_history;
 mod terminal_sessions;
 mod transition_context;
 pub mod upstream;
+mod workflow_install;
 mod workflow_share;
 
 pub use self::conversation_run::{
@@ -198,8 +199,8 @@ pub use self::connection_mcp_http::{
 pub use self::known_hosts::{HostKeyTrust, KnownHostsError, KnownHostsStore};
 pub use self::profiles::{
     ImportProfileFilesInput, ImportProfilesInput, ImportProfilesResult, MulticaInstallOutcome,
-    MulticaRoleExchange, ProfileCommandError, ProfileEntry, ProfileInput, ProfileList,
-    ProfileScope, multica_exchange_to_profile_input, profile_to_multica_exchange,
+    MulticaRoleExchange, ProfileCommandError, ProfileEntry, ProfileInput, ProfileInventoryEntry,
+    ProfileList, ProfileScope, multica_exchange_to_profile_input, profile_to_multica_exchange,
 };
 pub use self::server_connections::{
     ConnectionAuthMethod, ConnectionEnvironment, ConnectionSpec, RecentConnectionSummary,
@@ -213,7 +214,9 @@ pub use self::terminal_sessions::{
     TerminalSessionCommandError, TerminalSessionKind, TerminalSessionManager,
     TerminalSessionStatus, TerminalSessionView,
 };
-pub use self::workflow_share::{MulticaWorkflowExchange, workflow_template_to_multica_exchange};
+pub use self::workflow_install::MulticaWorkflowInstall;
+pub(crate) use self::workflow_install::workflow_bundle_existing_ids;
+pub use self::workflow_share::MulticaWorkflowExchange;
 
 fn tail_text(text: &str, limit: usize) -> String {
     if limit == 0 {
@@ -1496,6 +1499,7 @@ pub struct AcpLiveEventContext {
 pub enum AcpPromptLifecycleEvent {
     Accepted {
         prompt_id: String,
+        native_operation_seq: Option<u64>,
     },
     Finished {
         prompt_id: Option<String>,
@@ -1665,10 +1669,7 @@ fn validate_ai_dynamic_allowed_workflows(
 }
 
 fn workflow_uses_profile(workflow: &WorkflowDsl, profile_id: &str) -> bool {
-    workflow.nodes.iter().any(|node| match node {
-        NodeDsl::Worker(worker) => worker.profile.as_deref() == Some(profile_id),
-        NodeDsl::AiDynamic(_) | NodeDsl::ParallelGroup(_) => false,
-    })
+    workflow_share::workflow_role_refs(workflow).any(|(_, id)| id == profile_id)
 }
 
 fn providers_for_node(node: &NodeDsl) -> Vec<String> {
@@ -2181,12 +2182,13 @@ impl App {
     pub fn acp_prompt_accepted_for<'a>(
         &'a self,
         context: AcpLiveEventContext,
-    ) -> Option<impl Fn(&str) -> Result<()> + 'a> {
+    ) -> Option<impl Fn(&str, Option<u64>) -> Result<()> + 'a> {
         let prompt_turn_lifecycle = self.prompt_turn_lifecycle.as_ref()?.clone();
-        Some(move |prompt_id: &str| {
+        Some(move |prompt_id: &str, native_operation_seq| {
             prompt_turn_lifecycle(
                 context.clone(),
                 AcpPromptLifecycleEvent::Accepted {
+                    native_operation_seq,
                     prompt_id: prompt_id.to_string(),
                 },
             )
@@ -4012,6 +4014,10 @@ impl App {
         list_profiles(&self.paths, self.config.desktop_language)
     }
 
+    pub fn profile_inventory(&self) -> Result<Vec<ProfileInventoryEntry>> {
+        profiles::profile_inventory(&self.paths, self.config.desktop_language)
+    }
+
     pub fn profile_show(&self, id: &str) -> Result<ProfileEntry> {
         show_profile(&self.paths, id, self.config.desktop_language)
     }
@@ -4039,21 +4045,21 @@ impl App {
     }
 
     pub fn delete_profile(&self, id: &str, force: bool) -> Result<ProfileList> {
-        let profile = show_profile(&self.paths, id, self.config.desktop_language)?;
-        if profile.is_built_in {
+        if self.profile_show(id)?.is_built_in {
             return Err(ProfileCommandError::ReadonlyBuiltIn.into());
         }
-        let usage = self.profile_usage_counts(id)?;
-        if !force && (usage.template_count > 0 || usage.task_count > 0 || usage.run_count > 0) {
-            return Err(ProfileCommandError::DeleteConfirmationRequired {
-                template_count: usage.template_count,
-                task_count: usage.task_count,
-                run_count: usage.run_count,
+        self.with_profile_usage_counts(id, |usage| {
+            if !force && (usage.template_count > 0 || usage.task_count > 0 || usage.run_count > 0) {
+                return Err(ProfileCommandError::DeleteConfirmationRequired {
+                    template_count: usage.template_count,
+                    task_count: usage.task_count,
+                    run_count: usage.run_count,
+                }
+                .into());
             }
-            .into());
-        }
-        delete_profile_file(&self.paths, id)?;
-        list_profiles(&self.paths, self.config.desktop_language)
+            delete_profile_file(&self.paths, id)
+        })?;
+        self.profiles()
     }
 
     pub fn save_workflow_template(
@@ -4062,87 +4068,6 @@ impl App {
         workflow: WorkflowDsl,
     ) -> Result<WorkflowTemplateStore> {
         self.save_workflow_template_with_bindings(name, workflow, WorkflowModelBindings::default())
-    }
-
-    /// multica push-install 工单落库（工作流共享通道 B；wire envelope 在 `workflow_share`）。
-    ///
-    /// 语义（multica 工作流对接 §4.4/§5.4，`conflict_strategy:"skip"` 由本侧执行）：
-    /// - 同 id 既有**用户**模板 → 跳过不覆盖，返回既有条目（重装幂等，回报现有名）；
-    /// - 同 id 是**内置**模板（只读）→ 物化用户副本（ADR-0008 D6：内置随版本演进不覆盖，
-    ///   共享副本可能是更新的编排）；
-    /// - 无冲突 → 新模板**保留 payload id**：本地 id 空间与 multica asset key 对齐，
-    ///   「同 key 跳过」的重装去重才成立。
-    ///
-    /// 与 [`App::save_workflow_template_with_bindings`] 的刻意差异：
-    /// - inner `workflow.id` 恒重新生成——外来 inner id 是他机事实，撞本地 `DuplicateWorkflowId`
-    ///   不应拒装；asset 身份在模板 id（payload id），inner id 只是本机编排事实；
-    /// - 不做 `resolve_workflow_profiles` / `validate_ai_dynamic_allowed_workflows`（§5.5 角色
-    ///   依赖首版不处理：引用缺失不阻断安装，客户端打开/运行时既有提示兜底）；
-    /// - 不动 `last_used_template_id`（后台被动安装不改变用户本地默认选中）。
-    ///
-    /// [`App::save_workflow_template_with_bindings`]: App::save_workflow_template_with_bindings
-    pub fn install_workflow_template_from_multica(
-        &self,
-        exchange: &MulticaWorkflowExchange,
-    ) -> Result<(WorkflowTemplate, MulticaInstallOutcome)> {
-        let name = exchange.name.trim();
-        if name.is_empty() {
-            bail!("workflow template name cannot be empty");
-        }
-        let mut store = self.load_workflow_template_store()?;
-        if let Some(existing) = store
-            .templates
-            .iter()
-            .find(|template| template.id == exchange.id)
-        {
-            if !existing.is_built_in {
-                tracing::info!(
-                    template_id = %existing.id,
-                    name = %existing.name,
-                    "multica workflow install skipped: same-key user template exists"
-                );
-                // #6 安装回报：同 key 既有用户模板 → 复用（非新装），与全新落库可区分。
-                return Ok((existing.clone(), MulticaInstallOutcome::ReusedExisting));
-            }
-            // builtin 只读：继续走物化用户副本（返回的是本次安装产物，不是既有内置）。
-        }
-        validate_unique_workflow_template_name(&store, name, None)?;
-        let mut workflow = exchange.workflow.clone();
-        workflow.id = next_workflow_id();
-        let mut model_bindings = WorkflowModelBindings::default();
-        reconcile_authoring_workflow_for_save(&mut workflow, &mut model_bindings, None, None)?;
-        let validated = validate_authoring_workflow(workflow)?;
-        // payload id 保留为本地模板 id；被占（builtin 撞 id / payload id 空）时按名字派生唯一 id。
-        let id = if !exchange.id.trim().is_empty()
-            && store
-                .templates
-                .iter()
-                .all(|template| template.id != exchange.id)
-        {
-            exchange.id.clone()
-        } else {
-            next_workflow_template_id()
-        };
-        let now = now_rfc3339_like();
-        let template = WorkflowTemplate {
-            id,
-            name: name.to_string(),
-            is_built_in: false,
-            source: Some(TemplateSource::Imported),
-            optional_entry_stage: None,
-            workflow: validated.raw,
-            model_bindings,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-        store.templates.push(template.clone());
-        self.save_workflow_template_store(&mut store)?;
-        tracing::info!(
-            template_id = %template.id,
-            name = %template.name,
-            "multica workflow template installed"
-        );
-        Ok((template, MulticaInstallOutcome::Created))
     }
 
     pub fn save_workflow_template_with_bindings(
@@ -4863,8 +4788,12 @@ impl App {
             self.config.acp_session_title_refresh_enabled,
             self.config.acp_raw_max_size_bytes,
             self.config.acp_raw_target_size_bytes,
-            acp_client::AcpRuntimePolicy::from(&self.config)
-                .with_external_session_sync_enabled(config.external_session_sync_enabled),
+            acp_client::AcpRuntimePolicy {
+                local_only_transcript: self.lifecycle_bus.transcript_delivery()
+                    == observability::TranscriptDelivery::LocalOnly,
+                ..acp_client::AcpRuntimePolicy::from(&self.config)
+                    .with_external_session_sync_enabled(config.external_session_sync_enabled)
+            },
         )?))
     }
 
@@ -6741,6 +6670,47 @@ impl App {
         )
     }
 
+    /// Attempts that a continuation can reuse (including the last terminal-event
+    /// fallback). Resolve the current graph only; never enumerate historical runs.
+    pub fn resume_usage_attempt_dirs(&self, task: &str, run_id: &str) -> Result<Vec<Utf8PathBuf>> {
+        let run = self.run_status(task, run_id)?;
+        let loc = run
+            .current_execution_locator()
+            .context("missing current attempt locator")?;
+        let (r, n, a) = (&loc.round_id, &loc.node_id, &loc.attempt_id);
+        let mut dirs = vec![self.paths.attempt_dir(task, run_id, r, n, a)];
+        if let Some(last) = run.last_executed_node.and_then(|node| node.attempt_dir) {
+            dirs.push(last.into());
+        }
+        let owner: NodeState = read_json(&self.paths.node_file(task, run_id, r, n, a))?;
+        if owner.node_type == crate::domain::NodeType::AiDynamic {
+            // Accounting needs only graph membership. Do not migrate the graph,
+            // hydrate proposals/workspaces or open every leaf's node.json.
+            #[derive(serde::Deserialize)]
+            struct Member {
+                id: String,
+            }
+            #[derive(serde::Deserialize)]
+            struct Membership {
+                nodes: Vec<Member>,
+            }
+            let graph: Membership =
+                read_json(&self.paths.dynamic_graph_file(task, run_id, r, n, a))?;
+            dirs.extend(graph.nodes.iter().map(|leaf| {
+                self.paths.dynamic_node_attempt_dir(
+                    task,
+                    run_id,
+                    r,
+                    n,
+                    a,
+                    &leaf.id,
+                    orchestrator::DYNAMIC_NODE_ATTEMPT_ID,
+                )
+            }));
+        }
+        Ok(dirs)
+    }
+
     pub fn run_continue_background(
         &self,
         task_id: &str,
@@ -7101,14 +7071,17 @@ impl App {
     }
 
     fn profile_usage_counts(&self, profile_id: &str) -> Result<ProfileUsageCounts> {
-        let mut counts = ProfileUsageCounts::default();
-        let store = self.load_workflow_template_store()?;
-        counts.template_count = store
-            .templates
-            .iter()
-            .filter(|template| workflow_uses_profile(&template.workflow, profile_id))
-            .count();
+        self.with_profile_usage_counts(profile_id, Ok)
+    }
 
+    /// Scan user-wide task/run history without the configuration lock, then check the current
+    /// templates and apply the decision under the same lock as bundle installation.
+    fn with_profile_usage_counts<T>(
+        &self,
+        profile_id: &str,
+        apply: impl FnOnce(ProfileUsageCounts) -> Result<T>,
+    ) -> Result<T> {
+        let mut counts = ProfileUsageCounts::default();
         // Profiles and templates are user-wide; tasks in inactive workspaces still own references.
         self.count_project_profile_references(profile_id, &mut counts)?;
         let projects = self.paths.projects_dir();
@@ -7132,7 +7105,15 @@ impl App {
                 other.count_project_profile_references(profile_id, &mut counts)?;
             }
         }
-        Ok(counts)
+        crate::storage::configuration::with_configuration(&self.paths.user_gold_band_dir(), || {
+            let store = self.load_workflow_template_store()?;
+            counts.template_count = store
+                .templates
+                .iter()
+                .filter(|template| workflow_uses_profile(&template.workflow, profile_id))
+                .count();
+            apply(counts)
+        })
     }
 
     fn count_project_profile_references(
@@ -7140,6 +7121,10 @@ impl App {
         profile_id: &str,
         counts: &mut ProfileUsageCounts,
     ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = tests::DURING_PROFILE_HISTORY_SCAN.take() {
+            hook(self, profile_id);
+        }
         let tasks_dir = self.paths.tasks_dir();
         if !tasks_dir.try_exists()? {
             return Ok(());
@@ -8048,6 +8033,41 @@ mod tests {
             assert_eq!(std::fs::read(&node_path).unwrap(), before_node);
             assert_eq!(admission.committed_revision(), None);
         }
+    }
+
+    #[test]
+    fn resume_usage_attempt_dirs_resolves_only_members_of_current_graph() {
+        let temp = tempdir().unwrap();
+        let app = dynamic_pause_test_app(&temp);
+        write_dynamic_pause_fixture(
+            &app,
+            vec![
+                dynamic_pause_node("leaf-a", DynamicNodeStatus::Running),
+                dynamic_pause_node("leaf-b", DynamicNodeStatus::Paused),
+            ],
+        );
+        let (t, r, round, node, a) = (
+            "task-001",
+            "run-001",
+            "round-001",
+            "ai-dynamic",
+            "attempt-001",
+        );
+        let unrelated = app
+            .paths
+            .dynamic_node_attempt_dir(t, r, round, node, a, "not-in-graph", a);
+        std::fs::create_dir_all(&unrelated).unwrap();
+        let dirs = app.resume_usage_attempt_dirs(t, r).unwrap();
+        assert!(dirs.contains(&app.paths.attempt_dir(t, r, round, node, a)));
+        for id in ["leaf-a", "leaf-b"] {
+            assert!(
+                dirs.contains(
+                    &app.paths
+                        .dynamic_node_attempt_dir(t, r, round, node, a, id, a)
+                )
+            );
+        }
+        assert!(!dirs.contains(&unrelated));
     }
 
     #[test]
@@ -9603,44 +9623,64 @@ mod tests {
         );
     }
 
+    fn installation_exchange(
+        id: &str,
+        name: &str,
+        role_id: &str,
+        roles: serde_json::Value,
+    ) -> super::MulticaWorkflowExchange {
+        use super::*;
+        let workflow = WorkflowDsl {
+            version: "0.1".to_string(),
+            id: "workflow-foreign-inner".to_string(),
+            entry: "dev".to_string(),
+            control: Default::default(),
+            nodes: vec![NodeDsl::Worker(WorkerNode {
+                id: "dev".to_string(),
+                execution_slot_id: Some("slot-dev".to_string()),
+                provider: Some("claude-acp".to_string()),
+                model: None,
+                profile: Some(role_id.to_owned()),
+                goal: Some("实现需求".to_string()),
+                output: None,
+                success_condition: None,
+                permission_mode: None,
+                auto_accept: false,
+                config_options: Default::default(),
+                manual_check: None,
+                prompt_envelope: Default::default(),
+            })],
+            edges: vec![EdgeDsl {
+                from: "dev".to_string(),
+                to: crate::dsl::END_NODE.to_string(),
+                on: crate::dsl::EdgeOutcome::Success,
+                session: None,
+                new_round_entry: None,
+            }],
+        };
+        serde_json::from_value(
+            serde_json::json!({"id":id,"name":name,"workflow":workflow,"roles":roles}),
+        )
+        .unwrap()
+    }
+
+    fn installation_role(id: &str) -> serde_json::Value {
+        serde_json::json!({"name":id,"description":"summary","content":format!("---
+id: {id}
+name: {id}
+title: Shared Role
+---
+body")})
+    }
+
     #[test]
     fn multica_workflow_install_skip_builtin_copy_and_id_preservation() {
         use super::*;
         let temp = tempdir().unwrap();
         let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
 
-        let exchange_for = |id: &str, name: &str| MulticaWorkflowExchange {
-            id: id.to_string(),
-            name: name.to_string(),
-            is_built_in: false,
-            workflow: WorkflowDsl {
-                version: "0.1".to_string(),
-                id: "workflow-foreign-inner".to_string(),
-                entry: "dev".to_string(),
-                control: Default::default(),
-                nodes: vec![NodeDsl::Worker(WorkerNode {
-                    id: "dev".to_string(),
-                    execution_slot_id: Some("slot-dev".to_string()),
-                    provider: Some("claude-acp".to_string()),
-                    model: None,
-                    profile: Some("pf-builtin-dev".to_string()),
-                    goal: Some("实现需求".to_string()),
-                    output: None,
-                    success_condition: None,
-                    permission_mode: None,
-                    auto_accept: false,
-                    config_options: Default::default(),
-                    manual_check: None,
-                    prompt_envelope: Default::default(),
-                })],
-                edges: vec![EdgeDsl {
-                    from: "dev".to_string(),
-                    to: crate::dsl::END_NODE.to_string(),
-                    on: crate::dsl::EdgeOutcome::Success,
-                    session: None,
-                    new_round_entry: None,
-                }],
-            },
+        let exchange_for = |id: &str, name: &str| {
+            installation_exchange(id, name, "pf-builtin-dev", serde_json::json!([]))
         };
 
         // 新装：保留 payload id 作本地模板 id；inner workflow.id 重新生成（外来 inner id 不进本地）；
@@ -9720,69 +9760,594 @@ mod tests {
     }
 
     #[test]
-    fn multica_workflow_install_tolerates_missing_role_references() {
-        use super::*;
-        // §5.5：引用非 builtin 角色缺失不阻断安装（客户端打开/运行时既有提示兜底）——
-        // save_workflow_template 的 resolve_workflow_profiles 硬校验不适用于安装路径。
+    fn multica_workflow_install_missing_dependency_reports_node_and_role() {
         let temp = tempdir().unwrap();
         let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
-        let mut exchange = MulticaWorkflowExchange {
-            id: "needs-roles".to_string(),
-            name: "依赖角色".to_string(),
-            is_built_in: false,
-            workflow: WorkflowDsl {
-                version: "0.1".to_string(),
-                id: "workflow-x".to_string(),
-                entry: "dev".to_string(),
-                control: Default::default(),
-                nodes: vec![NodeDsl::Worker(WorkerNode {
-                    id: "dev".to_string(),
-                    execution_slot_id: None,
-                    provider: Some("claude-acp".to_string()),
-                    model: None,
-                    profile: Some("pf-not-installed".to_string()),
-                    goal: None,
-                    output: None,
-                    success_condition: None,
-                    permission_mode: None,
-                    auto_accept: false,
-                    config_options: Default::default(),
-                    manual_check: None,
-                    prompt_envelope: Default::default(),
-                })],
-                edges: vec![EdgeDsl {
-                    from: "dev".to_string(),
-                    to: crate::dsl::END_NODE.to_string(),
-                    on: crate::dsl::EdgeOutcome::Success,
-                    session: None,
-                    new_round_entry: None,
-                }],
-            },
-        };
-        // 对照：同一 workflow 走 save_workflow_template 会被角色解析拒绝。
-        assert!(
-            app.save_workflow_template("依赖角色".to_string(), exchange.workflow.clone())
-                .is_err()
+        let exchange = installation_exchange(
+            "needs-roles",
+            "Needs Roles",
+            "pf-not-installed",
+            serde_json::json!([]),
         );
-        let (installed, _) = app
+        let error = app
+            .install_workflow_template_from_multica(&exchange)
+            .expect_err("missing role must block installation")
+            .to_string();
+        assert!(
+            error.contains("dev") && error.contains("pf-not-installed"),
+            "{error}"
+        );
+        assert!(
+            !app.workflow_templates()
+                .unwrap()
+                .templates
+                .iter()
+                .any(|t| t.id == exchange.id)
+        );
+    }
+
+    #[test]
+    fn multica_workflow_install_creates_roles_by_source_id() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let exchange = installation_exchange(
+            "needs-roles",
+            "Needs Roles",
+            "pf-custom",
+            serde_json::json!([installation_role("pf-custom")]),
+        );
+        let (template, _) = app
             .install_workflow_template_from_multica(&exchange)
             .unwrap();
-        assert_eq!(installed.id, "needs-roles");
+        assert_eq!(
+            app.profile_show("pf-custom")
+                .expect("installed role must resolve by source id")
+                .content,
+            "body"
+        );
+        assert_eq!(template.id, exchange.id);
+    }
 
-        // 结构非法仍拒绝（entry 引用未声明节点 → 与 multica INVALID_TEMPLATE 同族校验）。
-        // 用新 id：同 key 已存在时 skip 先于校验（幂等不覆盖，不重验旧 payload）。
-        exchange.id = "needs-roles-invalid".to_string();
-        exchange.workflow.entry = "ghost".to_string();
+    #[test]
+    fn multica_workflow_install_rechecks_the_kept_template_on_replay() {
+        use super::*;
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let local = app
+            .create_profile(ProfileInput {
+                name: "Shared Role".into(),
+                summary: "local".into(),
+                content: "edited".into(),
+                dynamic_template: false,
+            })
+            .unwrap();
+        let original = installation_exchange(
+            "kept",
+            "Local",
+            &local.id,
+            serde_json::json!([installation_role(&local.id)]),
+        );
+        let (kept, _) = app
+            .install_workflow_template_from_multica(&original)
+            .unwrap();
+        assert_eq!(app.profile_show(&local.id).unwrap().content, "edited");
+        std::fs::remove_file(&local.path).unwrap();
+        let changed = installation_exchange(
+            "kept",
+            "Remote",
+            "pf-remote",
+            serde_json::json!([installation_role("pf-remote")]),
+        );
+        let err = app
+            .install_workflow_template_from_multica(&changed)
+            .expect_err("local dependency is missing");
+        assert!(err.to_string().contains(&local.id));
+        assert!(app.profile_show("pf-remote").is_err());
+        let (restored, outcome) = app
+            .install_workflow_template_from_multica(&original)
+            .unwrap();
+        assert_eq!(outcome, MulticaInstallOutcome::ReusedExisting);
+        assert_eq!(restored.updated_at, kept.updated_at);
+        assert_eq!(app.profile_show(&local.id).unwrap().content, "body");
+    }
+
+    fn dynamic_installation_exchange() -> super::MulticaWorkflowExchange {
+        let mut bundle = installation_exchange(
+            "two-roles",
+            "Two Roles",
+            "pf-author",
+            serde_json::json!([
+                installation_role("pf-author"),
+                installation_role("pf-review")
+            ]),
+        );
+        bundle.workflow.nodes.push(serde_json::from_value(serde_json::json!({"type":"ai-dynamic","id":"route","provider":"claude-acp","allowedProfiles":["pf-author","pf-review"]})).unwrap());
+        let mut last = bundle.workflow.edges[0].clone();
+        bundle.workflow.edges[0].to = "route".into();
+        last.from = "route".into();
+        bundle.workflow.edges.push(last);
+        bundle
+    }
+
+    thread_local! {
+        pub(super) static DURING_PROFILE_HISTORY_SCAN: std::cell::Cell<Option<fn(&App, &str)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn assert_template_blocks_profile_delete(app: &App, id: &str) {
+        let Err(err) = app.delete_profile(id, false) else {
+            panic!("referenced role {id} was deleted");
+        };
         assert!(
-            app.install_workflow_template_from_multica(&exchange)
+            matches!(
+                err.downcast_ref::<super::ProfileCommandError>(),
+                Some(super::ProfileCommandError::DeleteConfirmationRequired {
+                    template_count: 1,
+                    task_count: 0,
+                    run_count: 0
+                })
+            ),
+            "{err}"
+        );
+        assert!(app.profile_show(id).is_ok());
+    }
+
+    #[test]
+    fn delete_profile_guards_dynamic_only_reference() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
+        app.install_workflow_template_from_multica(&dynamic_installation_exchange())
+            .unwrap();
+        assert_template_blocks_profile_delete(&app, "pf-review");
+        app.delete_profile("pf-review", true).unwrap();
+    }
+
+    #[test]
+    fn delete_profile_guards_template_installed_during_history_scan() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
+        let role = app
+            .create_profile(super::ProfileInput {
+                name: "Concurrent role".into(),
+                summary: "Installed while checking history".into(),
+                content: "role body".into(),
+                dynamic_template: false,
+            })
+            .unwrap();
+        DURING_PROFILE_HISTORY_SCAN.set(Some(|app, id| {
+            let installer = app.clone_for_background();
+            let bundle = installation_exchange("late", "Late template", id, serde_json::json!([]));
+            let (done, installed) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let result = installer.install_workflow_template_from_multica(&bundle);
+                let _ = done.send(result);
+            });
+            installed
+                .recv_timeout(Duration::from_secs(10))
+                .expect("history scan must not hold the configuration lock")
+                .unwrap();
+            thread.join().unwrap();
+        }));
+        assert_template_blocks_profile_delete(&app, &role.id);
+    }
+
+    #[test]
+    fn multica_workflow_install_dynamic_only_dependency_is_required_before_any_write() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let mut bundle = dynamic_installation_exchange();
+        bundle.roles.pop();
+        let err = app
+            .install_workflow_template_from_multica(&bundle)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("route") && err.contains("pf-review"), "{err}");
+        assert!(app.profile_show("pf-author").is_err());
+    }
+
+    #[test]
+    fn multica_role_inventory_projects_only_header_fields() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let path = app.paths.user_context_profiles_dir().join("custom.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut data = b"---\nid: pf-test\nname: Example\nsummary: Description\nupdatedAt: '2026-10-31 00:00:00'\n---\n".to_vec();
+        data.extend_from_slice(&[0xff; 1024]); // Body need not even decode to inventory the header.
+        std::fs::write(&path, data).unwrap();
+        let list = app.profile_inventory().unwrap();
+        let role = list.iter().find(|role| role.id == "pf-test").unwrap();
+        assert_eq!(
+            (&*role.name, &*role.summary, &*role.updated_at),
+            ("Example", "Description", "2026-10-31 00:00:00")
+        );
+        assert!(!role.is_built_in);
+        assert!(list.iter().any(|r| r.is_built_in));
+    }
+
+    #[test]
+    fn multica_role_identity_inventory_never_creates_against_an_unknown_local_identity() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let dir = app.paths.user_context_profiles_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("local.md"),
+            format!(
+                "---\n# {}\nid: pf-author\n---\nbody",
+                "x".repeat(1024 * 1024)
+            ),
+        )
+        .unwrap();
+        let error = app
+            .install_workflow_bundle_from_multica(&dynamic_installation_exchange())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("local-role-identity-undetermined"),
+            "{error}"
+        );
+        assert!(!dir.join("shared-pf-author.md").exists());
+        assert!(!dir.join("shared-pf-review.md").exists());
+    }
+
+    #[test]
+    fn multica_role_identity_inventory_reuses_large_local_body_without_wire_limits() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let path = app.paths.user_context_profiles_dir().join("edited.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "---\nid: pf-author\nname: Edited\n---\nbody").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(9 * 1024 * 1024)
+            .unwrap();
+        let result = app
+            .install_workflow_bundle_from_multica(&dynamic_installation_exchange())
+            .unwrap();
+        assert_eq!(result.roles_created, 1);
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 9 * 1024 * 1024);
+    }
+
+    #[test]
+    fn multica_role_identity_inventory_recovers_long_header_under_unrelated_filename() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let app = App::new(root.clone());
+        let bundle = dynamic_installation_exchange();
+        crate::storage::configuration::interrupt_next_bundle_after_roles(1);
+        assert!(
+            app.install_workflow_bundle_from_multica(&bundle)
+                .unwrap_err()
+                .to_string()
+                .contains("injected")
+        );
+        let dir = app.paths.user_context_profiles_dir();
+        let original = dir.join("shared-pf-author.md");
+        let moved = dir.join("edited.md");
+        std::fs::rename(&original, &moved).unwrap();
+        let text = format!(
+            "---\n# {}\nid: pf-author\nname: Edited\n---\nlocal edit",
+            "a".repeat(20 * 1024)
+        );
+        std::fs::write(&moved, &text).unwrap();
+        App::new(root)
+            .install_workflow_bundle_from_multica(&bundle)
+            .unwrap();
+        assert!(
+            !original.exists(),
+            "recovery duplicated a moved role whose id occurs after 16 KiB"
+        );
+        assert_eq!(std::fs::read_to_string(moved).unwrap(), text);
+    }
+
+    #[test]
+    fn multica_role_reads_use_committed_membership_before_loading_bodies() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let app = App::new(root.clone());
+        let seed = installation_exchange(
+            "seed",
+            "Seed",
+            "pf-seed",
+            serde_json::json!([installation_role("pf-seed")]),
+        );
+        app.install_workflow_bundle_from_multica(&seed).unwrap();
+        super::profiles::BEFORE_BODY_READ.set(Some(Box::new(move || {
+            App::new(root)
+                .install_workflow_bundle_from_multica(&dynamic_installation_exchange())
+                .unwrap();
+        })));
+        let first = app.profiles().unwrap();
+        assert_eq!(first.profiles.iter().filter(|r| !r.is_built_in).count(), 1);
+        assert_eq!(
+            app.profiles()
+                .unwrap()
+                .profiles
+                .iter()
+                .filter(|r| !r.is_built_in)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn multica_role_reads_release_configuration_lock_before_body_io() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        app.install_workflow_bundle_from_multica(&dynamic_installation_exchange())
+            .unwrap();
+        for detail in [false, true] {
+            let path = app.paths.user_gold_band_dir().join(".configuration.lock");
+            super::profiles::BEFORE_BODY_READ.set(Some(Box::new(move || {
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap();
+                fs2::FileExt::try_lock_exclusive(&lock)
+                    .expect("role body I/O holds the configuration write lock");
+            })));
+            if detail {
+                app.profile_show("pf-author").unwrap();
+            } else {
+                app.profiles().unwrap();
+            }
+            assert!(
+                super::profiles::BEFORE_BODY_READ.take().is_none(),
+                "no body read observed"
+            );
+        }
+    }
+
+    #[test]
+    fn multica_workflow_install_recovers_interrupted_roles_before_exposing_template() {
+        for stage in [1, 2] {
+            let temp = tempdir().unwrap();
+            let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+            let app = App::new(root.clone());
+            let bundle = dynamic_installation_exchange();
+            crate::storage::configuration::interrupt_next_bundle_after_roles(stage);
+            let err = app
+                .install_workflow_bundle_from_multica(&bundle)
+                .unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            let raw = std::fs::read_to_string(app.paths.workflow_templates_file()).unwrap();
+            assert!(!raw.contains("two-roles"));
+            let reopened = App::new(root);
+            let roles = reopened.profiles().unwrap().profiles;
+            assert_eq!(roles.iter().filter(|p| !p.is_built_in).count(), 2);
+            let recovered = reopened
+                .install_workflow_bundle_from_multica(&bundle)
+                .unwrap();
+            assert_eq!(
+                recovered.outcome,
+                super::MulticaInstallOutcome::ReusedExisting
+            );
+            assert_eq!(recovered.roles_created, 0);
+            assert_eq!(recovered.template.id, "two-roles");
+        }
+    }
+
+    #[test]
+    fn multica_workflow_install_recovery_reuses_renamed_edited_role_by_id() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let app = App::new(root.clone());
+        let bundle = dynamic_installation_exchange();
+        crate::storage::configuration::interrupt_next_bundle_after_roles(1);
+        assert!(
+            app.install_workflow_bundle_from_multica(&bundle)
+                .unwrap_err()
+                .to_string()
+                .contains("injected")
+        );
+        let dir = app.paths.user_context_profiles_dir();
+        let original = dir.join("shared-pf-author.md");
+        let moved = dir.join("local-name.md");
+        std::fs::rename(&original, &moved).unwrap();
+        let edited = std::fs::read_to_string(&moved)
+            .unwrap()
+            .replace("\nbody", "\nlocal-edit");
+        std::fs::write(&moved, &edited).unwrap();
+        let reopened = App::new(root);
+        let result = reopened
+            .install_workflow_bundle_from_multica(&bundle)
+            .unwrap();
+        assert_eq!(result.roles_created, 0);
+        assert!(
+            !original.exists(),
+            "recovery created a second file with the same canonical ID"
+        );
+        assert_eq!(
+            reopened.profile_show("pf-author").unwrap().content,
+            "local-edit"
+        );
+    }
+
+    #[test]
+    fn multica_workflow_install_recovery_does_not_publish_after_reused_dependency_removed() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let app = App::new(root.clone());
+        let seed = installation_exchange(
+            "seed",
+            "Seed",
+            "pf-author",
+            serde_json::json!([installation_role("pf-author")]),
+        );
+        app.install_workflow_bundle_from_multica(&seed).unwrap();
+        let existing = app.profile_show("pf-author").unwrap();
+        let mut bundle = dynamic_installation_exchange();
+        bundle.roles.retain(|r| r.name != "pf-author");
+        crate::storage::configuration::interrupt_next_bundle_after_roles(1);
+        assert!(
+            app.install_workflow_bundle_from_multica(&bundle)
+                .unwrap_err()
+                .to_string()
+                .contains("injected")
+        );
+        std::fs::remove_file(&existing.path).unwrap();
+        let reopened = App::new(root);
+        assert!(
+            reopened
+                .install_workflow_bundle_from_multica(&bundle)
                 .is_err()
         );
+        assert!(
+            !std::fs::read_to_string(reopened.paths.workflow_templates_file())
+                .unwrap()
+                .contains("two-roles"),
+            "recovery published a broken template"
+        );
+        // A new complete request must repair without manual filesystem access.
+        let complete = dynamic_installation_exchange();
+        let installed = reopened
+            .install_workflow_bundle_from_multica(&complete)
+            .unwrap();
+        assert_eq!(installed.outcome, super::MulticaInstallOutcome::Created);
+        assert_eq!(installed.roles_created, 1);
+        assert_eq!(reopened.profile_show("pf-author").unwrap().content, "body");
+    }
 
-        // 名字空白拒绝（envelope 名是落库名的唯一来源）。
-        let mut blank = exchange.clone();
-        blank.name = "   ".to_string();
-        blank.workflow.entry = "dev".to_string();
-        assert!(app.install_workflow_template_from_multica(&blank).is_err());
+    #[test]
+    fn multica_workflow_install_recovery_missing_role_after_publication_does_not_roll_back_or_mask_conflicts()
+     {
+        for conflict in [false, true] {
+            let temp = tempdir().unwrap();
+            let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+            let app = App::new(root.clone());
+            let complete = dynamic_installation_exchange();
+            let seed = installation_exchange(
+                "seed",
+                "Seed",
+                "pf-author",
+                serde_json::json!([installation_role("pf-author")]),
+            );
+            app.install_workflow_bundle_from_multica(&seed).unwrap();
+            let author = app.profile_show("pf-author").unwrap();
+            crate::storage::configuration::interrupt_next_bundle_after_roles(1);
+            assert!(
+                app.install_workflow_bundle_from_multica(&complete)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected")
+            );
+            let journal = app
+                .paths
+                .user_gold_band_dir()
+                .join(".onboarding-commit.json");
+            let raw = std::fs::read(&journal).unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            let after = record["workflows"]["Publish"]["after"].as_str().unwrap();
+            let observed = if conflict {
+                format!("{after}\n")
+            } else {
+                after.to_owned()
+            };
+            let store = app.paths.workflow_templates_file();
+            std::fs::write(&store, &observed).unwrap();
+            std::fs::remove_file(author.path).unwrap();
+            let result = App::new(root).install_workflow_bundle_from_multica(&complete);
+            if conflict {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(journal).unwrap(), raw);
+            } else {
+                let installed = result.unwrap();
+                assert_eq!(
+                    installed.outcome,
+                    super::MulticaInstallOutcome::ReusedExisting
+                );
+                assert_eq!(installed.roles_created, 1);
+                assert!(!journal.exists());
+            }
+            assert_eq!(std::fs::read_to_string(store).unwrap(), observed);
+        }
+    }
+
+    #[test]
+    fn multica_workflow_install_concurrent_replays_publish_once() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let bundle = dynamic_installation_exchange();
+        let start = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let go = || {
+                start.wait();
+                app.install_workflow_bundle_from_multica(&bundle).unwrap()
+            };
+            let a = s.spawn(go);
+            let b = s.spawn(go);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.outcome, b.outcome);
+        assert_eq!(a.template.workflow.id, b.template.workflow.id);
+        assert_eq!(a.roles_created + b.roles_created, 2);
+        assert_eq!(
+            app.profiles()
+                .unwrap()
+                .profiles
+                .iter()
+                .filter(|p| !p.is_built_in)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn multica_workflow_install_rejects_invalid_bundle_without_writes() {
+        let temp = tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        let mut forged = installation_role("pf-user");
+        forged["is_builtin"] = true.into();
+        let mut mismatched = installation_role("pf-other");
+        mismatched["name"] = "pf-user".into();
+        for (id, roles) in [
+            ("pf-user", serde_json::json!([forged])),
+            ("pf-user", serde_json::json!([mismatched])),
+            (
+                "pf-user",
+                serde_json::json!([
+                    installation_role("pf-user"),
+                    installation_role("pf-unreferenced")
+                ]),
+            ),
+            (
+                "pf-user",
+                serde_json::json!([installation_role("pf-user"), installation_role("pf-user")]),
+            ),
+            (
+                "../outside",
+                serde_json::json!([installation_role("../outside")]),
+            ),
+            (
+                "pf-builtin-unknown",
+                serde_json::json!([installation_role("pf-builtin-unknown")]),
+            ),
+        ] {
+            let exchange = installation_exchange("invalid-bundle", "Invalid", id, roles);
+            assert!(
+                app.install_workflow_template_from_multica(&exchange)
+                    .is_err(),
+                "{id}"
+            );
+            assert!(
+                !app.workflow_templates()
+                    .unwrap()
+                    .templates
+                    .iter()
+                    .any(|t| t.id == exchange.id)
+            );
+            assert!(
+                !app.profiles()
+                    .unwrap()
+                    .profiles
+                    .iter()
+                    .any(|p| !p.is_built_in)
+            );
+        }
     }
 
     #[test]
@@ -10708,7 +11273,7 @@ mod tests {
             outer_attempt_id: None,
         };
 
-        app.acp_prompt_accepted_for(context.clone()).unwrap()("turn-queued-001").unwrap();
+        app.acp_prompt_accepted_for(context.clone()).unwrap()("turn-queued-001", Some(11)).unwrap();
         app.notify_prompt_turn_finished(
             context,
             Some("turn-queued-001".to_string()),
@@ -10722,6 +11287,7 @@ mod tests {
         assert_eq!(
             calls[0].1,
             AcpPromptLifecycleEvent::Accepted {
+                native_operation_seq: Some(11),
                 prompt_id: "turn-queued-001".to_string(),
             }
         );

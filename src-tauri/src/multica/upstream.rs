@@ -548,6 +548,7 @@ mod tests {
                 .register_active_run(
                     "remote-1",
                     crate::multica::state::ActiveRemoteRun {
+                        transcript_delivery: Default::default(),
                         workspace_id: "ws-1".into(),
                         local_project_id: "proj-1".into(),
                         local_task_id: "task-1".into(),

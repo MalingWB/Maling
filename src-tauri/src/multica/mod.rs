@@ -32,6 +32,7 @@ pub mod markdown_source;
 pub mod runtime_assets;
 pub mod skill_pull;
 pub mod state;
+pub mod transcript;
 pub mod upstream;
 pub mod vm;
 
