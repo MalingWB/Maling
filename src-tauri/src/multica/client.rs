@@ -185,11 +185,8 @@ pub struct RemoteTask {
     /// 仅 serde key 对齐 server（下游 `task.title` 消费点 / VM 输出 camelCase 不受影响）。
     #[serde(default, rename = "thread_name")]
     pub title: Option<String>,
-    /// 首轮需求文本——来源字段（镜像 server `AgentTaskResponse` 的来源互斥分支，仅 claim 响应携带）。
-    ///
-    /// pending 列表只有 `thread_name`，无这些字段。供 [`RemoteTask::requirement_text`] 取「最佳可用」
-    /// 预填文本：quick-create/chat/comment/autopilot/handoff 任一非空取之；皆空即无正文（title 不进
-    /// 正文槽，M5-ca 起由 vm 任务名称块承载）。
+    /// 首轮需求正文来源（任务详情 / claim 响应）。预填时由 [`RemoteTask::requirement_text`]
+    /// 按优先级选取，标题和指派说明由 VM 独立呈现。
     #[serde(default)]
     pub quick_create_prompt: Option<String>,
     #[serde(default)]
@@ -198,12 +195,10 @@ pub struct RemoteTask {
     pub trigger_comment_content: Option<String>,
     #[serde(default)]
     pub autopilot_description: Option<String>,
+    /// 指派说明限定本次执行范围，与任务正文并存，不参与正文来源选择。
     #[serde(default)]
     pub handoff_note: Option<String>,
-    /// issue 正文（webank `AgentTaskResponse.IssueDescription`，仅 issue 任务 + 仅 claim 响应携带）。
-    ///
-    /// issue 任务无 quick_create/chat/comment/autopilot/handoff 来源时，正本是 issue 自身的 body；
-    /// `requirement_text()` 把它排在 handoff_note 之后（末位正文来源）——比「具体指令」次之。
+    /// issue 正文（`AgentTaskResponse.IssueDescription`），无其他正文来源时使用。
     #[serde(default)]
     pub issue_description: Option<String>,
     #[serde(default)]
@@ -320,11 +315,8 @@ impl IssueAttachment {
 }
 
 impl RemoteTask {
-    /// 预填用「最佳可用需求文本」（镜像 server `computeTaskKind` 来源互斥优先级）。
-    ///
-    /// quick-create → chat → comment → autopilot → handoff → issue_description 任一非空取之；
-    /// 皆空即无正文（M5-ca 起不回退 title——任务名称由 vm 预填的专属名称块承载，回退只会让
-    /// 无正文任务把标题重复一遍）。issue 正文排在 handoff 之后——比「具体指令/交接」次之。
+    /// 预填用需求正文：quick-create → chat → comment → autopilot → issue_description。
+    /// 皆空即无正文，不回退标题或指派说明，避免与 VM 的独立预填块重复。
     /// 空白值视为缺失跳过——按来源**逐个**过滤后再短路，保证纯空白的上游来源不会吞掉下游
     /// （如空白 quick_create 仍会落到 chat）。
     ///
@@ -337,7 +329,6 @@ impl RemoteTask {
             self.chat_message.as_deref(),
             self.trigger_comment_content.as_deref(),
             self.autopilot_description.as_deref(),
-            self.handoff_note.as_deref(),
             self.issue_description.as_deref(),
         ]
         .into_iter()
@@ -3091,9 +3082,8 @@ pub(crate) mod tests {
 
     #[test]
     fn remote_task_requirement_text_picks_source_by_priority() {
-        // 镜像 server computeTaskKind 来源互斥优先级：
-        // quick-create > chat > comment > autopilot > handoff > issue_description
-        // （M5-ca 起皆空即无正文——title 不进正文槽，由 vm 任务名称块承载）。
+        // 正文来源：quick-create > chat > comment > autopilot > issue_description。
+        // 标题与指派说明由 VM 单独预填。
         let qc: RemoteTask = serde_json::from_str(
             r#"{"id":"t","thread_name":"T","quick_create_prompt":"qc-prompt"}"#,
         )
@@ -3127,22 +3117,24 @@ pub(crate) mod tests {
             serde_json::from_str(r#"{"id":"t","thread_name":"Login bug"}"#).unwrap();
         assert_eq!(issue.requirement_text(), None);
 
-        // issue_description 排在 handoff 之后：handoff 非空时压过正文。
-        let handoff_over_body: RemoteTask = serde_json::from_str(
-            r#"{"id":"t","thread_name":"T","handoff_note":"handoff here","issue_description":"body"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            handoff_over_body.requirement_text().as_deref(),
-            Some("handoff here")
-        );
-
-        // 优先级：多来源同时存在取最高优先级（quick_create 压过 chat）。
-        let multi: RemoteTask = serde_json::from_str(
-            r#"{"id":"t","thread_name":"T","quick_create_prompt":"qc","chat_message":"chat"}"#,
-        )
+        // 指派说明既不覆盖正文，也不在正文为空时充当正文。
+        let mut multi: RemoteTask = serde_json::from_value(serde_json::json!({
+            "id": "t", "handoff_note": "scope", "quick_create_prompt": "qc",
+            "chat_message": "chat", "trigger_comment_content": "comment",
+            "autopilot_description": "auto", "issue_description": "body"
+        }))
         .unwrap();
         assert_eq!(multi.requirement_text().as_deref(), Some("qc"));
+        multi.quick_create_prompt = Some("  ".into());
+        assert_eq!(multi.requirement_text().as_deref(), Some("chat"));
+        multi.chat_message = None;
+        assert_eq!(multi.requirement_text().as_deref(), Some("comment"));
+        multi.trigger_comment_content = None;
+        assert_eq!(multi.requirement_text().as_deref(), Some("auto"));
+        multi.autopilot_description = None;
+        assert_eq!(multi.requirement_text().as_deref(), Some("body"));
+        multi.issue_description = None;
+        assert_eq!(multi.requirement_text(), None);
 
         // 空白来源视为缺失，逐个跳过；全部来源缺席 → None（名称块承载标题，见上）。
         let blank: RemoteTask =

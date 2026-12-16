@@ -177,8 +177,8 @@ export interface RemoteTaskVm {
   status: string;
   workspaceId: string;
   title: string;
-  /// claim 响应里解析出的需求正文（quick-create/chat/comment/autopilot/handoff 来源优先级取首个非空，无则 null）。
-  /// 仅 claim 后回填；pending 列表（看板读取）该字段恒为 null——预填 composer 必须先 claim。
+  /// 后端组装的完整预填文本。待执行摘要为 null；只读详情中此字段为 null 时，composer 才回退到标题。
+  /// 用户可编辑预填内容，发送时才 claim。
   requirement: string | null;
   lastActivityAt: string | null;
   /// 终态行（completed/failed）才回填：本地 run 链接，供整行点击 onSelectRun(projectId, taskId, runId) 直达会话。

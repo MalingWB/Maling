@@ -592,7 +592,8 @@ pub enum MulticaError {
 - `register(req) -> RegisterResponse`（幂等）
 - `recover_orphans(runtime_id) -> ()`
 - `list_pending_tasks(runtime_id) -> Vec<RemoteTask>`（只读）
-- `claim_specific_task(runtime_id, task_id, prior_session_id?) -> RemoteTask`（断点续跑：命中本地 `task_conversations` 时带 prior_session_id）。`RemoteTask` claim 响应携带需求来源字段（quick_create_prompt / chat_message / trigger_comment_content / autopilot_description / handoff_note / **issue_description**——改动四新增，webank `buildClaimedTaskResponse` issue 分支回填 `issue.Description.String`，pgtype.Text NULL→""）；`requirement_text(&self) -> Option<String>` 按来源互斥优先级取首个非空（issue 型取 issue_description 正文，无正文才回退 title），供 claim VM 回填 `requirement` 预填 composer
+- `get_task_requirement(runtime_id, task_id) -> RemoteTask`：只读详情。`requirement_text()` 按 `quick_create_prompt` → `chat_message` → `trigger_comment_content` → `autopilot_description` → `issue_description` 取首个非空正文；`handoff_note` 是独立的指派说明，不参与正文选择。`detail_prefill` 将各块组装为可编辑的 `requirement`（§12.111）。
+- `claim_specific_task(runtime_id, task_id) -> RemoteTask`：发送时认领。续跑指针由响应返回；新建执行使用用户提交的 `input.content`，不以认领响应重建草稿。
 - `start_task(task_id, force_fresh_session) / heartbeat / get_task_status`（本期状态只基础：start/complete/fail + 心跳，不接入 step/total 进度上报）。`heartbeat` 的 ack 含 `pending_readiness_changes: Option<Vec<ReadinessChange{task_id, is_ready}>>`（§12.40；仅作**刷新信号**，不本地改状态——事实源仍是 pending 列表）
 - `RemoteTask::executable_ready(&self) -> bool`（**统一准入谓词**，§12.40）：`issue_kind != Some("test") || is_ready.unwrap_or(false)`——非 test 恒可执行、test 需显式 `is_ready==true`、旧 server（两字段皆 None）行为与拆分前逐字节一致。看板置灰 / claim 拦截 / 前端 `isTaskExecutable` 三处同源
 - `pin_task_session(task_id, session_id, work_dir) -> ()`（写 task 行的 session_id/work_dir，断点续跑依据，对应接入方案 C8）
@@ -769,9 +770,8 @@ pub struct ActiveRemoteRun { pub local_task_uuid: String, pub local_project_id: 
 | `remove_multica_workspace` | sync | `workspace_id` | `MulticaSettingsVm` | 移除（不触发 server 操作） |
 | `set_active_multica_workspace` | sync | `workspace_id` | — | **纯视图切换，不 register** |
 | `get_multica_tasks` | async | — | `RemoteConversationSidebarVm` | 返回**按 workspace 分组**、对齐 `ConversationSidebarVm` 形状的 VM（`workspaces` / `tasksByWorkspace` / `pinnedTasks` / `recentlyCompleted` 键名一致），供远程任务管理页（`MulticaTaskManagementPage`）镜像渲染。每组下 queued + 失败可重试混排（失败任务带 `retryable` 标记）；`recentlyCompleted` 来自 `state.multica_completed_tasks`，**M5-z：终态行的 `projectId` 直接取自 `MulticaCompletedTask.local_project_id`**（不再按 `workspace_id→local_project_id` 解析）供前端 `onSelectRun` 直达（M5-o）。**保留全部 pending 任务**（含每个 workspace 的 quick-create 初始任务，可作连接测试；M5-p 初版过滤方案已应用户反馈回退）。数据源：远程 queued + 本地 `multica_pending_issues` 未完成 issue（失败回显）+ 本地 `multica_completed_tasks`（完成回看） |
-| `claim_multica_task` | async | `task_id, workspace_id` | `RemoteTaskVm`（**含 `requirement`**） | selective claim（命中 `task_conversations.session_id` 带 `prior_session_id` 续跑）；需 `workspace_id` 解析 runtime_id；**claim 响应回填 `requirement`**（来源优先级取首个非空，镜像 server `computeTaskKind`：quick_create_prompt→chat_message→trigger_comment_content→autopilot_description→handoff_note→title）；**claim 成功后写入 `prepare_leases[task_id]`**（让常驻循环续期 45s lease）；**不写 pending_issues**（失败回显改由 M4 fail 写入，见 §2.2.3/§4.3）。**claim 不再立即 start**（Req D：claim-at-click）——返回 requirement 供前端预填 composer；**M5-z：预填的 multica 绑定只含 `{remoteTaskId, workspaceId}`，不含 localProjectId**（本地目录由 composer 下拉选） |
-| `start_multica_conversation_run` | async | `input: ConversationCreateInputVm, remote_task_id, workspace_id`（**M5-z：input 内的本地工作区 `projectId` 即任务级 `local_project_id`**） | `ConversationRunVm` | **Req D 新增**（替代已删除的原子 `start_multica_remote_task`）：用户在预填好的 composer 点「发送」后调用。① 解析 `runtime_id`；② 用 composer 下拉选中的 `projectId` 作为任务级 `local_project_id` → `workspace_entry_for_project` 解析 `workspace_path` → 建 workspace `App`（镜像本地 `create_conversation_run`）；③ `validate_conversation_create_vm`（与本地同一校验）；④ **复用 `create_conversation_run_vm(&app, &input)`**（建工作流 + 建任务 + 写 conversation.json + 拷附件 + 启动 run，全部复用本地链路）；⑤ multica 叠加：`register_active_run`（**写入 `ActiveRemoteRun.local_project_id = composer 选中的 projectId`**）+ 落 `multica_task_conversations` + `client.start_task(remote_task_id)`（dispatched→running，lease 不再需要）+ 从 `prepare_leases` 移除；⑥ 返回 `ConversationRunVm`（前端按本地会话同一回调导航 conversation-run） |
-| `cancel_multica_prepare_lease` | sync | `remote_task_id` | `—` | **Req D 新增**：从 `prepare_leases` 移除（用户放弃 compose 时调用；兜底是 45s 自然过期回收）。`pub fn`（纯配置/状态读写，无 HTTP） |
+| `get_remote_task_requirement` | async | `task_id, workspace_id, binding_generation, expected_issue_id, expected_runtime_id` | `RemoteTaskVm`（含 `requirement`） | 核对待办归属并只读拉取单条任务详情，不认领。`requirement` 预填 composer，指派说明与正文分别呈现（§12.111）；发送时才认领。 |
+| `start_remote_conversation_run` | async | `input: ConversationCreateInputVm, remote_task_id, workspace_id, binding_generation, expected_issue_id, expected_runtime_id, excluded_attachment_ids` | `RemoteConversationStartVm` | 点【发送】时校验本地项目与输入、认领指定远程任务；新建执行时以 `input.content` 为需求，保留用户编辑，复用本地创建链路。放弃草稿不需要释放认领（§12.23、§12.111）。 |
 | `cancel_multica_task` | async | `task_id` | — | 中断本地 run（复用 gold-band stop session） |
 | `rerun_multica_task` | async | `issue_id` | — | 用户手动重试：`POST /api/issues/{id}/rerun` |
 
@@ -816,8 +816,8 @@ export interface MulticaSettingsVm {
   connected: boolean;
 }
 export interface MulticaWorkspaceRef { id: string; name: string; slug: string; provider: string }  // M5-z：移除 localProjectId（绑定下沉到任务级）
-export interface RemoteTaskVm { id: string; issueId: string | null; status: 'queued'|'running'|'completed'|'failed'; retryable: boolean; workspaceId: string; title: string; requirement: string | null /* Req D：claim 响应回填的需求正文，供预填 composer；pending 列表只有 title，正文仅 claim 后有。改动四：issue 型 claim 响应带 issue_description（issue 正文），requirement_text 优先级取首个非空来源，issue 型不再回退 title 而是正文（无正文才回退） */; lastActivityAt: string | null; localTaskId: string | null; runId: string | null; projectId: string | null /* 改动六：仅终态行（completed/failed，来自 multica_completed_tasks）回填，供整行点击 onSelectRun(projectId, localTaskId, runId) 直达本地会话；active 行（queued/running）恒 null。M5-z：终态行 projectId 直接来自 MulticaCompletedTask.local_project_id（任务级） */ }
-// Req D：已删除 `MulticaRemoteTaskStartedVm`（原原子 claim+start 命令的返回类型）。执行改为 claim-at-click → 预填 composer → 发送复用本地链路，发送命令返回标准 `ConversationRunVm`。
+export interface RemoteTaskVm { id: string; issueId: string | null; status: 'queued'|'running'|'completed'|'failed'; retryable: boolean; workspaceId: string; title: string; requirement: string | null /* pending 不预填；只读详情返回含指派说明和正文的可编辑文本，见 §12.111 */; lastActivityAt: string | null; localTaskId: string | null; runId: string | null; projectId: string | null /* 改动六：仅终态行（completed/failed，来自 multica_completed_tasks）回填，供整行点击 onSelectRun(projectId, localTaskId, runId) 直达本地会话；active 行（queued/running）恒 null。M5-z：终态行 projectId 直接来自 MulticaCompletedTask.local_project_id（任务级） */ }
+// 执行：只读详情 → 预填 composer → 发送时 claim，复用本地创建链路。
 // 远程列表复用 ConversationSidebar 同一骨架：键名与 ConversationSidebarVm 一致，TaskRow 零改复用
 export interface RemoteConversationSidebarVm {
   workspaces: MulticaWorkspaceRef[];
@@ -1333,7 +1333,7 @@ if let Err(start_err) = client.start_task(&remote_task_id, false).await {
 
 **修复**：
 - **Layer 1（multica-webank）**：`AgentTaskResponse` 加 `IssueDescription string`（与 `ProjectDescription` 对称的 issue 级 durable 正文，`json:"issue_description,omitempty"`）；`buildClaimedTaskResponse` issue 分支回填 `resp.IssueDescription = issue.Description.String`（pgtype.Text → "" when NULL）。
-- **Layer 2（码灵 client）**：`RemoteTask` 加 `issue_description: Option<String>`（`#[serde(default)]`）；`requirement_text()` 优先级在 `handoff_note` 后、`title` 前插入 `issue_description`（issue 型取正文，无正文才回退 title）。
+- **Layer 2（码灵 client）**：`RemoteTask` 加 `issue_description: Option<String>`（`#[serde(default)]`）。当时的 `handoff_over_body` 规则已由 §12.111 取代；标题自 §12.69 起独立展示。
 
 **验证**：webank 新增 `TestClaimTaskByRuntime_IssueDescription`（建 runtime+agent+issue → UPDATE description 为多行正文 → seed queued issue task → claim → 解码 `task.issue_description == 正文` 且 `thread_name` 不变）过；码灵 `remote_task_requirement_text_picks_source_by_priority` 扩 issue_body / handoff_over_body 两用例过。**需 rebuild + 重启 webank server**（Layer 1 是 server 改动）。
 
@@ -4054,6 +4054,15 @@ pub struct RemoteIssueVm {
 **他端重跑边界**：只在有权威关联时移除旧终态记录。本机重跑成功或读取到带来源的新待办时可收敛；其他端在非当前工作区重跑，若后继在切回前已离开待办，现有状态接口不返回其血缘，旧终态可能保留。不后台扫描未选中空间，不按标题或状态猜测血缘。
 
 不为各工作区预取整板，不引入跨账号的离线看板缓存，也不为部分安装增加事务备份。公共修复先在正式线验收，再单向同步到试验线。
+
+### 12.111 指派说明不替代 Issue 正文（2026-12-16）
+
+**契约**：`issue_description` 是 Issue 的需求正文，`handoff_note` 是本次任务的范围说明。二者可同时存在。不能以有无说明推断任务类型，也不改变 quick-create、聊天、评论和 autopilot 的正文来源优先级。
+
+- 列表不取正文。`get_remote_task_requirement` 读取所选任务详情，`RemoteTaskVm::from_detail` 按标题 → DPMS 溯源 → 上游交付说明 → 指派说明 → 需求正文组装 `requirement`，缺失的块跳过。仅有说明时不把它当正文；说明缺失或纯空白时沿用原格式。
+- 使用中英文 `remote_task_*` 模板区分指派范围与任务内容。输入框只编辑这一份文本；发送时 `start_remote_conversation_run` 新建任务使用 `input.content`，不根据 claim 再拼装或向隐藏区段重复注入。
+- **回归验收**：pending 没有正文，详情返回正文 `测试`、说明 `111` 时，两段均保留且各出现一次。覆盖仅说明、空白说明、特殊字符、已有上下文和其他正文来源。前端从待办点入，核对预填和直接发送内容一致，编辑后发送不恢复原值。
+- **本地验证**：`remote_draft_prefill_checks_binding_after_detail_without_claiming` 在修复前只得到 `测试指派\n\n111`，修复后同一接口断言通过。`app-remote-run-start.test.tsx` 使用相同的详情文本验证预填和发送；浏览器使用模拟接口验证未编辑、追加和整段替换，不代表内网联调。
 
 ## 附录 A：CLAUDE.md 合规自检
 

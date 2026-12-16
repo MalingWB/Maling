@@ -1276,9 +1276,9 @@ fn seed_dpms_story_memory(app: &App, project_id: &str, task_id: &str, story_id: 
 /// 与本地工作空间「+」号进入的是**同一创建链路**：解析 workspace 绑定目录 → 构造 workspace-bound App
 /// （注入与 `create_conversation_run` 同款的 ACP emitter，NodeCompleted/RunCompleted 流向前端）→
 /// `validate_conversation_create_vm` → **复用** `create_conversation_run_vm`（建工作流 + 建任务 +
-/// 写 conversation.json + 拷附件 + 启动 run）。远程任务预填的需求即 `input.requirement`（由
-/// [`get_remote_task_requirement`] 组装为「DPMS 溯源块 + 上游交付说明块 + 需求正文」，用户发送前可核对
-/// 目标环境与父任务交付内容），用户在 composer 已选好模型/模式（与本地完全一致）。完成输出协议**不进
+/// 写 conversation.json + 拷附件 + 启动 run）。[`get_remote_task_requirement`] 将标题、DPMS 溯源、
+/// 上游交付说明、指派说明和需求正文预填到 composer。发送时以用户编辑后的 `input.content`
+/// 为准，不用 claim 响应重建预填。用户在 composer 已选好模型/模式（与本地完全一致）。完成输出协议**不进
 /// composer**：claim 响应构建隐藏区段经 `input.first_prompt_hidden_sections` 随首条 prompt 隐式下发
 /// （改动四十八 + 二次修正 + 三次调整）。
 ///
@@ -1344,8 +1344,8 @@ pub async fn start_remote_conversation_run(
     let mut input = input;
     input.project_id = resolved_project_id.clone();
     // 远程任务上下文隐式注入（改动四十八 + 二次修正 + 三次调整）在 Fresh 分支（⑥ 之后）执行：
-    // 区段现含「完成输出协议 + 附件软失败清单」两块，后者依赖下方附件中转下载结果；续跑不发首条
-    // prompt、不消费该字段。DPMS 溯源块、上游交付说明块与需求正文都在可见预填侧
+    // 完成输出协议、DPMS 创建门和附件软失败清单依赖 claim 及附件中转结果；续跑不发首条
+    // prompt、不消费该字段。DPMS 溯源、上游交付说明、指派说明与需求正文都在可见预填侧
     // （`get_remote_task_requirement` → `detail_prefill`），不重复进区段。
     // The producer callbacks inherit the policy selected at admission, before launch.
     let app = workspace_app;
@@ -2683,6 +2683,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = gold_band::config::RuntimeConfig::default();
+        config.desktop_language = gold_band::config::DesktopLanguage::ZhCn;
         config.desktop_multica_pat = Some("A".into());
         config.desktop_multica_base_url =
             Some(format!("http://{}", listener.local_addr().unwrap()));
@@ -2764,7 +2765,7 @@ mod tests {
                     &listener,
                     "GET",
                     "pending",
-                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    r#"[{"id":"t","status":"queued","issue_id":"i","handoff_note":"旧说明"}]"#,
                     || {},
                 )
                 .await;
@@ -2772,7 +2773,7 @@ mod tests {
                     &listener,
                     "GET",
                     "t",
-                    r#"{"id":"t","status":"queued","issue_id":"i"}"#,
+                    r#"{"id":"t","status":"queued","issue_id":"i","thread_name":"测试指派","issue_description":"测试","handoff_note":"111"}"#,
                     || {},
                 )
                 .await;
@@ -2791,7 +2792,14 @@ mod tests {
                 _ = serve => panic!("prefill must not claim"),
             };
             if allowed {
-                assert_eq!(result.unwrap().id, "t");
+                let draft = result.unwrap();
+                assert_eq!(draft.id, "t");
+                assert_eq!(
+                    draft.requirement.as_deref(),
+                    Some(
+                        "测试指派\n\n【指派说明】\n请优先按以下范围执行：\n111\n\n【任务内容】\n测试"
+                    )
+                );
             } else {
                 assert_eq!(result.unwrap_err().code, MulticaError::ClaimConflict.code());
             }
