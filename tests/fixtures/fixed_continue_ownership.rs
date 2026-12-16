@@ -599,6 +599,228 @@ fn interrupted_continue_is_recoverable_after_host_exit() {
 #[path = "acp_incident.rs"]
 mod acp_incident;
 
+mod manual_check_admission {
+    use super::*;
+    use camino::Utf8Path;
+    use gold_band::acp::{
+        branches::{ROOT_BRANCH_ID, branch_timeline_path},
+        evidence::collect,
+        ownership::AttemptLease,
+        timeline::maintenance::{self, LogKind, LogTarget, MaintenanceError},
+    };
+    use gold_band::app::intervention::{
+        InterventionAction, InterventionCommand, InterventionCommandService, InterventionErrorCode,
+        InterventionLocator, InterventionRequestIdentity,
+    };
+    use gold_band::domain::NodeOutcome;
+    use std::{fs, io::Write, sync::atomic::AtomicBool};
+
+    const BRANCH: &str = "agent-abcdef0123456789abcdef0123456789";
+
+    fn repair(app: &App, dir: &Utf8Path, branch: &str) -> anyhow::Result<bool> {
+        let run = app.read_run_status(TASK, RUN)?;
+        let scope = gold_band::acp::ownership::scope_digest(
+            &app.paths.project_id,
+            run.task_uuid.as_deref(),
+            dir,
+            branch,
+        )?;
+        let lease = AttemptLease::try_maintenance(dir)?;
+        let target = LogTarget {
+            lease: &lease,
+            branch_id: branch,
+            scope_digest: &scope,
+            kind: LogKind::Timeline,
+        };
+        let evidence = |cancel: &AtomicBool| collect(&lease, LogKind::Timeline, cancel);
+        let view = maintenance::inspect(&target, evidence, &AtomicBool::new(false))?;
+        assert!(view.can_repair, "{branch}: {view:?}");
+        Ok(maintenance::repair(&target, &view.token.unwrap(), evidence)?.history_only)
+    }
+
+    fn check_denied<T>(expected: MaintenanceError, inject: impl FnOnce(&App, &Utf8Path) -> T) {
+        isolated(|repo| {
+            let provider = RecordingProvider::default();
+            let app = app_with_provider(repo, Box::new(provider.clone()));
+            app.paths.provision_project_manifest().unwrap();
+            write_dev_only_workflow(&app, TASK);
+            pause_for_manual_check(&app);
+            let node = app
+                .paths
+                .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+            let dir = node.parent().unwrap();
+            let service = InterventionCommandService::new(&app);
+            let locator = InterventionLocator {
+                project_id: app.paths.project_id.clone(),
+                task_id: TASK.into(),
+                run_id: RUN.into(),
+                round_id: "round-001".into(),
+                node_id: "dev".into(),
+                attempt_id: "attempt-001".into(),
+                outer_node_id: None,
+                outer_attempt_id: None,
+            };
+            let snapshot = service
+                .inspect(locator.clone(), InterventionRequestIdentity::ManualCheck)
+                .unwrap();
+            let _fault = inject(&app, dir);
+            // Keep deferred publication recovery outside the assertions.
+            let _writer = AttemptLease::try_write(dir).unwrap();
+            let files = [
+                app.paths.run_file(TASK, RUN),
+                app.paths.round_file(TASK, RUN, "round-001"),
+                node.clone(),
+                app.paths.run_events_file(TASK, RUN),
+                app.paths.run_progress_file(TASK, RUN),
+                dir.join("acp.snapshot.json"),
+                dir.join("acp.timeline.jsonl"),
+                dir.join("acp.timeline.index.json"),
+                branch_timeline_path(dir, BRANCH),
+                branch_timeline_path(dir, BRANCH).with_extension("index.json"),
+                dir.join("acp.turn-file-mutations.jsonl"),
+                dir.join("acp.timeline.maintenance.json"),
+            ];
+            let bytes = || files.each_ref().map(|file| fs::read(file).ok());
+            let before = bytes();
+            let reserved = app
+                .reserve_manual_check_submission(TASK, RUN, "round-001", "dev", "attempt-001")
+                .map(drop);
+            let prepared = service
+                .prepare_manual_check(InterventionCommand {
+                    locator,
+                    request: snapshot.request,
+                    expected_state: snapshot.expected_state,
+                    action: InterventionAction::ManualCheck {
+                        outcome: NodeOutcome::Failure,
+                    },
+                    expires_at_ms: snapshot.expires_at_ms,
+                })
+                .map(drop);
+            let submitted = app
+                .submit_manual_check(
+                    TASK,
+                    RUN,
+                    "round-001",
+                    "dev",
+                    "attempt-001",
+                    NodeOutcome::Success,
+                )
+                .map(|run| run.status);
+            assert!(
+                before == bytes(),
+                "manual check changed state despite {expected}: {reserved:?}, {prepared:?}, {submitted:?}"
+            );
+            let error = prepared.unwrap_err();
+            assert_eq!(
+                error.code,
+                InterventionErrorCode::InterventionRuntimeStateMismatch,
+                "reservation: {reserved:?}, submission: {submitted:?}, intervention: {error:?}"
+            );
+            assert_eq!(error.details["commandCode"], expected.code());
+            let cause = reserved.unwrap_err();
+            assert_eq!(cause.downcast_ref(), Some(&expected));
+            if expected == MaintenanceError::IoFailed {
+                assert!(cause.downcast_ref::<std::io::Error>().is_some());
+            }
+            assert_eq!(submitted.unwrap_err().downcast_ref(), Some(&expected));
+            assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn history_only_incident() {
+        check_denied(MaintenanceError::HistoryOnly, |app, dir| {
+            let (prompt, _) = acp_incident::seed(dir);
+            acp_incident::record_mutation(dir, &prompt);
+            assert!(repair(app, dir, ROOT_BRANCH_ID).unwrap());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_index_publication() {
+        use std::os::windows::fs::OpenOptionsExt;
+        check_denied(MaintenanceError::MaintenancePending, |app, dir| {
+            acp_incident::seed(dir);
+            let _held = fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(dir.join("acp.timeline.index.json"))
+                .unwrap();
+            assert!(repair(app, dir, ROOT_BRANCH_ID).is_err());
+            assert!(
+                maintenance::status(dir, ROOT_BRANCH_ID, LogKind::Timeline)
+                    .unwrap()
+                    .pending
+            );
+        });
+    }
+
+    #[test]
+    fn repaired_root_rollback() {
+        check_denied(MaintenanceError::HistoryOnly, |app, dir| {
+            acp_incident::seed(dir);
+            assert!(!repair(app, dir, ROOT_BRANCH_ID).unwrap());
+            let path = branch_timeline_path(dir, ROOT_BRANCH_ID);
+            let bytes = fs::read(&path).unwrap();
+            let first = bytes.iter().position(|byte| *byte == b'\n').unwrap();
+            fs::write(path, &bytes[..=first]).unwrap();
+        });
+    }
+
+    fn repair_branch_then_root(app: &App, dir: &Utf8Path) -> (Utf8PathBuf, Vec<u8>) {
+        let branch = branch_timeline_path(dir, BRANCH);
+        let root = branch_timeline_path(dir, ROOT_BRANCH_ID);
+        let mut row = acp_incident::sample_patch(1, "first");
+        row.item.raw =
+            Some(serde_json::json!({"_meta":{"goldBandConversation":{"branchId":BRANCH}}}));
+        gold_band::storage::append_jsonl(&branch, &row).unwrap();
+        let first = fs::read(&branch).unwrap();
+        let mut next = acp_incident::sample_patch(2, "second");
+        next.item.raw = row.item.raw;
+        gold_band::storage::append_jsonl(&branch, &next).unwrap();
+        gold_band::storage::append_jsonl(&root, &acp_incident::sample_patch(3, "root")).unwrap();
+        for (id, path) in [(BRANCH, &branch), (ROOT_BRANCH_ID, &root)] {
+            gold_band::acp::timeline::read_indexed_runtime_restore(path).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(&[0; 64])
+                .unwrap();
+            assert!(!repair(app, dir, id).unwrap());
+        }
+        // Intact repairs still permit a reservation.
+        drop(
+            app.reserve_manual_check_submission(TASK, RUN, "round-001", "dev", "attempt-001")
+                .unwrap(),
+        );
+        (branch, first)
+    }
+
+    #[test]
+    fn older_repaired_branch_rollback() {
+        check_denied(MaintenanceError::HistoryOnly, |app, dir| {
+            let (branch, first) = repair_branch_then_root(app, dir);
+            fs::write(branch, first).unwrap();
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_repaired_branch_index() {
+        use std::os::windows::fs::OpenOptionsExt;
+        check_denied(MaintenanceError::IoFailed, |app, dir| {
+            let (branch, _) = repair_branch_then_root(app, dir);
+            fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(branch.with_extension("index.json"))
+                .unwrap()
+        });
+    }
+}
+
 #[test]
 fn history_only_incident_rejects_cli_continue() {
     use gold_band::acp::{

@@ -20,6 +20,7 @@ use crate::acp::elicitation::cancel_pending_elicitation_requests;
 use crate::acp::events::annotate_runtime_control_output;
 use crate::acp::ownership::AttemptLease;
 use crate::acp::permission::cancel_pending_permission_requests;
+use crate::acp::timeline::maintenance::{MaintenanceError, verify_repaired_execution};
 use crate::artifacts::parse_json_artifact;
 use crate::config::DesktopLanguage;
 use crate::control::{ControlDecision, decide_next_step};
@@ -4253,10 +4254,20 @@ pub(crate) fn reserve_manual_check_submission(
         &app.paths
             .attempt_dir(task_id, run_id, round_id, node_id, attempt_id),
     )?;
-    Ok(ManualCheckSubmissionLease {
+    let reservation = ManualCheckSubmissionLease {
         _continue_lease: continue_lease,
         writer: Arc::new(writer),
-    })
+    };
+    // Reject before scheduling or publishing a decision. Dropping a refused
+    // reservation clears the startup marker before releasing the last writer.
+    verify_repaired_execution(&reservation.writer).map_err(|err| {
+        if err.is::<MaintenanceError>() {
+            err
+        } else {
+            err.context(MaintenanceError::IoFailed)
+        }
+    })?;
+    Ok(reservation)
 }
 
 pub(crate) fn submit_manual_check_background(

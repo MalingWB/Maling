@@ -5,6 +5,7 @@ use gold_band::acp::{
     branches::{self, ROOT_BRANCH_ID},
     events::{self, AcpLifecycleOwner, AcpLiveTurnActivity},
     ownership::AttemptLease,
+    prompt_queue,
     timeline::maintenance::{self as logs, LogKind, MaintenanceError},
 };
 use gold_band::runtime::{self, RoundState, TaskState};
@@ -123,6 +124,7 @@ struct Scope {
     dir: Utf8PathBuf,
     task_uuid: Option<String>,
     controlled: bool,
+    has_queue: bool,
 }
 
 impl<T> Input<T> {
@@ -153,12 +155,10 @@ impl<T> Input<T> {
             l.runtime_node_id(),
             l.runtime_attempt_id(),
         );
-        for path in [
-            acp_lifecycle_path(&dir),
-            gold_band::acp::prompt_queue::queue_path(&dir),
-        ] {
-            logs::open_evidence(&dir, &path).map_err(maintenance_error)?;
-        }
+        logs::open_evidence(&dir, &acp_lifecycle_path(&dir)).map_err(maintenance_error)?;
+        let has_queue = logs::open_evidence(&dir, &prompt_queue::queue_path(&dir))
+            .map_err(maintenance_error)?
+            .is_some();
         if self.branch_id != ROOT_BRANCH_ID {
             let path = branches::branch_timeline_path(&dir, &self.branch_id);
             logs::open_evidence(&dir, &path)
@@ -252,6 +252,7 @@ impl<T> Input<T> {
             dir,
             task_uuid: task.uuid,
             controlled,
+            has_queue,
         })
     }
 
@@ -278,8 +279,7 @@ impl<T> Input<T> {
         if current.controlled
             || client::prompt_activity(&scope.dir).is_some()
             || client::direct_background_control(&scope.dir).is_some()
-            || gold_band::acp::prompt_queue::has_dispatch_in_progress(&scope.dir)
-                .map_err(maintenance_error)?
+            || prompt_queue::has_dispatch_in_progress(&scope.dir).map_err(maintenance_error)?
         {
             return Err(error("acp.attempt-busy"));
         }
@@ -327,6 +327,36 @@ pub(super) fn check_prompt_write(app: &App, locator: &AttemptLocator) -> Command
         logs::check_write_under_lease(&lease, kind).map_err(maintenance_error)?;
     }
     Err(maintenance_error(cause))
+}
+
+fn reconcile_idle_dispatches(
+    app: &App,
+    input: &ReentryInput,
+    scope: &Scope,
+) -> CommandResult<bool> {
+    let observed =
+        prompt_queue::read_prompt_queue_snapshot(&scope.dir).map_err(maintenance_error)?;
+    if !observed
+        .items
+        .iter()
+        .any(|item| item.state == prompt_queue::QueuedPromptState::Dispatching)
+    {
+        return Ok(false);
+    }
+    // A live dispatch retains the writer across the claim-to-admission gap.
+    // Only the exclusive owner can conclude that the claim was abandoned.
+    let (lease, _run_guard) = match input.exclusive(app, scope) {
+        Err(e) if e.code == "acp.attempt-busy" => return Ok(false),
+        result => result?,
+    };
+    if events::read_lifecycle_header_snapshot(&acp_lifecycle_path(&scope.dir))
+        .map_err(maintenance_error)?
+        .is_some_and(|header| header.live_turn_activity != AcpLiveTurnActivity::Idle)
+    {
+        return Ok(false);
+    }
+    prompt_queue::reconcile_idle_dispatches_under_lease(&lease, observed.revision)
+        .map_err(maintenance_error)
 }
 
 fn reenter_inner(app: &App, input: &ReentryInput) -> CommandResult<ReentryResult> {
@@ -401,6 +431,19 @@ fn reenter_inner(app: &App, input: &ReentryInput) -> CommandResult<ReentryResult
         Err(e) => {
             result.maintenance_pending = true;
             result.warning.get_or_insert(maintenance_error(e).code);
+        }
+    }
+    if input.branch_id == ROOT_BRANCH_ID
+        && scope.has_queue
+        && !scope.controlled
+        && !result.history_only
+        && !result.maintenance_pending
+        && result.warning.is_none()
+        && (input.operation.expected.is_none() || result.changed)
+    {
+        match reconcile_idle_dispatches(app, input, &scope) {
+            Ok(changed) => result.changed |= changed,
+            Err(e) => result.warning = Some(e.code),
         }
     }
     if result.changed {

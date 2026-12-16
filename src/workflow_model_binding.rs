@@ -260,7 +260,7 @@ impl CheckedDiagnostics {
                 );
                 continue;
             }
-            let Ok(launch) = config.resolve_launch_in(
+            let Ok(resolution) = config.resolve_selection_in(
                 &id,
                 use_local_claude,
                 require_local_claude_executable,
@@ -268,20 +268,20 @@ impl CheckedDiagnostics {
             ) else {
                 continue;
             };
-            let version = launch.version();
-            if let Some(diagnostic) = snapshots.remove(&provider)
+            if let Ok(launch) = &resolution
+                && let Some(diagnostic) = snapshots.remove(&provider)
                 && launch.owns_diagnostic(&diagnostic)
                 && crate::config::agent_launch_is_current(
                     &id,
                     &launch.fingerprint,
-                    version.generation,
+                    launch.version().generation,
                 )
             {
-                generations.insert(id.clone(), version.generation);
+                generations.insert(id.clone(), launch.version().generation);
                 current.insert(provider, diagnostic);
             }
             if let Some(on_selected) = on_selected {
-                on_selected(id, launch);
+                on_selected(id, resolution);
             }
         }
         let snapshots = current;

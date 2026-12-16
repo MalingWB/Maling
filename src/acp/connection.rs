@@ -719,14 +719,20 @@ impl AdapterConnectionKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AdapterConfigSignature {
-    command: String,
-    args: Vec<String>,
-    launch_fingerprint: Option<String>,
-    launch_generation: u64,
-    env: BTreeMap<String, String>,
-    mode: AdapterLaunchMode,
+#[derive(Debug, PartialEq, Eq)]
+enum AdapterConfigSignature {
+    // Resolution accounts for configured environment and executable selections.
+    // The expanded child PATH can also contain unrelated inherited directories.
+    Versioned {
+        fingerprint: String,
+        generation: u64,
+    },
+    Unversioned {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        mode: AdapterLaunchMode,
+    },
 }
 
 impl AdapterConfigSignature {
@@ -735,20 +741,34 @@ impl AdapterConfigSignature {
         mode: AdapterLaunchMode,
         version: Option<crate::config::AgentLaunchVersion>,
     ) -> Self {
-        Self {
-            command: config.command.clone(),
-            args: config.args.clone(),
-            launch_fingerprint: version.map(|v| v.digest.to_hex().to_string()),
-            launch_generation: version.map_or(0, |v| v.generation),
-            env: config.env.clone(),
-            mode,
+        match version {
+            Some(version) => Self::Versioned {
+                fingerprint: version.digest.to_hex().to_string(),
+                generation: version.generation,
+            },
+            None => Self::Unversioned {
+                command: config.command.clone(),
+                args: config.args.clone(),
+                env: config.env.clone(),
+                mode,
+            },
+        }
+    }
+
+    fn launch_version(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::Versioned {
+                fingerprint,
+                generation,
+            } => Some((fingerprint, *generation)),
+            Self::Unversioned { .. } => None,
         }
     }
 
     fn ensure_current(&self, provider: &str) -> Result<()> {
-        if let Some(fingerprint) = &self.launch_fingerprint {
+        if let Some((fingerprint, generation)) = self.launch_version() {
             let id = provider.parse()?;
-            if !crate::config::agent_launch_is_current(&id, fingerprint, self.launch_generation) {
+            if !crate::config::agent_launch_is_current(&id, fingerprint, generation) {
                 return Err(anyhow!("ACP launch configuration changed"));
             }
         }
@@ -1354,11 +1374,15 @@ impl SessionConfigTransaction {
 
 impl AdapterConnection {
     pub fn launch_fingerprint(&self) -> Option<&str> {
-        self.signature.launch_fingerprint.as_deref()
+        self.signature
+            .launch_version()
+            .map(|(fingerprint, _)| fingerprint)
     }
 
     pub fn launch_generation(&self) -> u64 {
-        self.signature.launch_generation
+        self.signature
+            .launch_version()
+            .map_or(0, |(_, generation)| generation)
     }
 
     pub fn spawn_standalone(

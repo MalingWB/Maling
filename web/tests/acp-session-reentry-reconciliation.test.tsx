@@ -7448,6 +7448,14 @@ describe('ACP maintenance', () => {
     latestSeq: 11317, lastTrustedAt: '2026-12-14T02:34:03Z', canRepair: true, historyOnly: true, token: 'opaque-test',
   };
 
+  const interruptionPlaceholder = {
+    code: { domain: 'internal', code: 'acp.turn-execution-failed' },
+    domain: 'internal',
+    recovery: 'manual' as const,
+    params: {},
+    diagnostic: 'ACP session turn was interrupted before a terminal result was recorded',
+  };
+
   function completedRun(active: boolean) {
     const value = terminalLifecycle('followup');
     value.runtime = { ...value.runtime, status: 'completed', resumable: false, pauseReason: null };
@@ -7455,6 +7463,7 @@ describe('ACP maintenance', () => {
       ...value.acp, operationId: 'op', revision: active ? 12 : 13,
       liveTurnActivity: active ? 'running' : 'idle', latestTurnStatus: active ? 'none' : 'failed',
       stopReason: active ? null : 'process-interrupted',
+      turnError: active ? null : interruptionPlaceholder,
     };
     value.composer = { ...value.composer, mode: active ? 'runtime-active' : 'normal', canStop: active, lockInput: active };
     return value;
@@ -7500,7 +7509,9 @@ describe('ACP maintenance', () => {
           expect(getAcpSession).toHaveBeenCalledOnce();
           expect(container.querySelector('svg.lucide-circle-stop, [data-acp-session-info-item="processing"]')).toBeNull();
           expect(container.textContent).toContain('本次会话回合已中断');
+          expect(container.textContent).toContain(i18n.t('acp.turnInterrupted'));
           expect(container.textContent).not.toContain(i18n.t('errors.acp.turn-execution-failed'));
+          expect(container.textContent).not.toContain(interruptionPlaceholder.diagnostic);
         }
         expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
         expect(submitConversationPrompt).not.toHaveBeenCalled();

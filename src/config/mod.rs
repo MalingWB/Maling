@@ -8,9 +8,9 @@ mod language;
 mod launch;
 pub(crate) use launch::agent_launch_is_current;
 pub use launch::{
-    AgentLaunchProbe, AgentLaunchVersion, ResolvedAgentLaunch, activate_agent_launch,
-    agent_launch_projection, current_agent_launch_generation, invalidate_changed_agent_launch,
-    register_desktop_launches,
+    AgentLaunchProbe, AgentLaunchRequest, AgentLaunchResolution, AgentLaunchVersion,
+    ResolvedAgentLaunch, activate_agent_launch, agent_launch_projection,
+    current_agent_launch_generation, invalidate_changed_agent_launch, register_desktop_launches,
 };
 mod managed_agents;
 

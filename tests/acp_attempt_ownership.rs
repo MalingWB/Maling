@@ -551,7 +551,7 @@ fn failed_duplicate_claim_cannot_release_an_accepted_executor() {
     drop(AttemptLease::try_maintenance(dir).unwrap());
 }
 
-fn claim_one(dir: &Utf8Path) -> queue::QueuedPrompt {
+fn claim_one(dir: &Utf8Path) -> queue::ClaimedPrompt {
     let item = queue::enqueue_prompt(dir, prompt(dir).input, vec![]).unwrap();
     let claimed = queue::claim_queued_prompt(dir, &item.id).unwrap();
     assert_eq!(claimed.prompt_id, item.prompt_id);
@@ -615,7 +615,7 @@ fn queue_terminal_recovery_cannot_assign_a_new_id_when_the_old_receipt_is_uncert
     let path = queue::queue_path(dir);
     let bytes = fs::read(&path).unwrap();
     fs::create_dir(dir.join("acp.timeline.jsonl")).unwrap();
-    let recovery = queue::recover_terminal_dispatch(dir, &item.id);
+    let recovery = queue::recover_terminal_dispatch(dir, &item);
     assert!(
         recovery.is_err(),
         "reclaimed a prompt with unverified receipt"

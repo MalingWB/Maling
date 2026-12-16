@@ -40,6 +40,14 @@ function leafKeys(value: unknown, prefix = ''): string[] {
 describe('UI locale loading contract', () => {
   afterEach(restoreTestCatalogs);
 
+  it('renders the model discovery failure with the matching ACP translation in all seven locales', async () => {
+    for (const locale of catalogLocales) {
+      await loadI18nLanguage(locale);
+      const message = displayAppError(i18n.getFixedT(locale), { code: 'acp.model-config-unavailable', params: {} });
+      expect(message, locale).toBe(localeCatalogs[locale].errors.acp['model-config-unavailable']);
+    }
+  });
+
   it('explains ACP ownership, evidence, publication and continuation errors in every locale', async () => {
     for (const locale of catalogLocales) {
       await loadI18nLanguage(locale);

@@ -10,7 +10,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::acp::timeline::read_indexed_latest_root_agent_output;
+use crate::acp::timeline::{maintenance::MaintenanceError, read_indexed_latest_root_agent_output};
 use crate::{
     acp::{
         elicitation::{
@@ -424,6 +424,13 @@ pub struct InterventionError {
 }
 
 impl InterventionError {
+    fn manual_check(error: anyhow::Error, fallback: InterventionErrorCode) -> Self {
+        match error.downcast_ref::<MaintenanceError>() {
+            Some(cause) => Self::from_command_error(cause.code(), Value::Null),
+            None => Self::new(fallback),
+        }
+    }
+
     pub(crate) fn new(code: InterventionErrorCode) -> Self {
         Self {
             code,
@@ -710,8 +717,11 @@ impl<'a> InterventionCommandService<'a> {
                 &command.locator.node_id,
                 &command.locator.attempt_id,
             )
-            .map_err(|_| {
-                InterventionError::new(InterventionErrorCode::InterventionAlreadyHandled)
+            .map_err(|err| {
+                InterventionError::manual_check(
+                    err,
+                    InterventionErrorCode::InterventionAlreadyHandled,
+                )
             })?;
         Ok(PreparedManualCheck {
             lease,
@@ -888,8 +898,11 @@ impl<'a> InterventionCommandService<'a> {
             &locator.attempt_id,
         );
         let latest_output = read_indexed_latest_root_agent_output(&timeline_path)
-            .map_err(|_| {
-                InterventionError::new(InterventionErrorCode::InterventionStorageUnavailable)
+            .map_err(|err| {
+                InterventionError::manual_check(
+                    err,
+                    InterventionErrorCode::InterventionStorageUnavailable,
+                )
             })?
             .filter(|output| !output.trim().is_empty());
         let allowed_actions = vec![

@@ -1,6 +1,7 @@
 //! Exercise process ownership independently of Doctor scheduling. Each adapter
 //! is a copy of this test binary, confined to a fresh temporary working tree.
 use super::*;
+use crate::config::{ManagedAgentConfig, ResolvedAgentLaunch, activate_agent_launch};
 use std::fs;
 use std::sync::Weak;
 
@@ -165,6 +166,141 @@ fn bind(
 
 fn verify_released(connection: Weak<AdapterConnection>) {
     until(|| connection.strong_count() == 0);
+}
+
+fn resolved_pool_launch(provider: &str, config: &ManagedAgentConfig) -> ResolvedAgentLaunch {
+    let id = provider.parse().unwrap();
+    let mut launch = config.resolve_launch(&id, false, false).unwrap();
+    launch.bind_active_generation(activate_agent_launch(&id, Some(&launch.fingerprint)));
+    assert_ne!(launch.version().generation, 0);
+    launch
+}
+
+fn check_resolved_pool_inherited_path(provider: &str, active: bool) {
+    let (_dir, cwd) = root();
+    let manager = AdapterConnectionManager::default();
+    let config = ManagedAgentConfig::new(config("normal"), ".fixture", vec![]);
+    let original = resolved_pool_launch(provider, &config);
+    let mut refreshed = resolved_pool_launch(provider, &config);
+    // Simulate an unrelated directory added by the OS to the merged child PATH.
+    // Never edit the user's registry, the test runner's PATH or the agent config.
+    let extra = cwd.join("unrelated");
+    fs::create_dir(&extra).unwrap();
+    let path = refreshed.adapter.env.entry("PATH".into()).or_default();
+    *path = std::env::join_paths(std::env::split_paths(path).chain([extra.into_std_path_buf()]))
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert_eq!(original.version(), refreshed.version());
+    assert!(original.adapter.env != refreshed.adapter.env);
+    let borrow = |launch: &ResolvedAgentLaunch| {
+        manager.get_or_spawn_for_launch(
+            provider,
+            &launch.adapter,
+            cwd.clone(),
+            false,
+            false,
+            Some(launch.version()),
+        )
+    };
+    let first = borrow(&original).unwrap().connection;
+    let generation = first.generation();
+    let owner = active.then_some(first);
+    let next = borrow(&refreshed);
+    drop(owner);
+    manager
+        .close_all_connections_bounded(CLOSE_BUDGET)
+        .unwrap()
+        .require_confirmation()
+        .unwrap();
+    activate_agent_launch(&original.agent_id, None);
+    let next = next.unwrap();
+    assert_eq!(next.outcome, AdapterConnectionOutcome::Reused);
+    assert_eq!(next.connection.generation(), generation);
+}
+
+#[test]
+fn resolved_pool_reuses_active_connection_after_inherited_path_change() {
+    check_resolved_pool_inherited_path("test-path-active", true);
+}
+
+#[test]
+fn resolved_pool_reuses_idle_connection_after_inherited_path_change() {
+    check_resolved_pool_inherited_path("test-path-idle", false);
+}
+
+#[test]
+fn resolved_pool_explicit_path_change_and_aba_preserve_version_fences() {
+    let (_dir, cwd) = root();
+    let manager = AdapterConnectionManager::default();
+    let provider = "test-path-aba";
+    let mut config = ManagedAgentConfig::new(config("normal"), ".fixture", vec![]);
+    let borrow = |launch: &ResolvedAgentLaunch| {
+        manager.get_or_spawn_for_launch(
+            provider,
+            &launch.adapter,
+            cwd.clone(),
+            false,
+            false,
+            Some(launch.version()),
+        )
+    };
+    let original = resolved_pool_launch(provider, &config);
+    let first = borrow(&original).unwrap().connection;
+    let generation = first.generation();
+    config.adapter.env.insert("PATH".into(), cwd.to_string());
+    let edited = resolved_pool_launch(provider, &config);
+    let busy = borrow(&edited);
+    config.adapter.env.remove("PATH");
+    let restored = resolved_pool_launch(provider, &config);
+    drop(first);
+    let stale = borrow(&original);
+    let replacement = borrow(&restored);
+    manager
+        .close_all_connections_bounded(CLOSE_BUDGET)
+        .unwrap()
+        .require_confirmation()
+        .unwrap();
+    activate_agent_launch(&original.agent_id, None);
+    assert_ne!(edited.fingerprint, original.fingerprint);
+    assert_eq!(restored.fingerprint, original.fingerprint);
+    assert_ne!(restored.version(), original.version());
+    assert_eq!(
+        crate::runtime_error::normalize_runtime_error(&busy.err().unwrap()).code_str(),
+        "acp.prompt-session-busy"
+    );
+    assert!(stale.is_err());
+    let replacement = replacement.unwrap();
+    assert_eq!(replacement.outcome, AdapterConnectionOutcome::ReplacedStale);
+    assert_ne!(replacement.connection.generation(), generation);
+}
+
+#[test]
+fn resolved_pool_unversioned_adapter_still_compares_configured_path() {
+    let (_dir, cwd) = root();
+    let manager = AdapterConnectionManager::default();
+    let borrow = |config: &AcpAdapterConfig| {
+        manager.get_or_spawn_with_outcome("test-path-raw", config, cwd.clone(), false, false)
+    };
+    let mut config = config("normal");
+    let first = borrow(&config).unwrap().connection;
+    let generation = first.generation();
+    config.env.insert("PATH".into(), cwd.to_string());
+    let busy = borrow(&config);
+    drop(first);
+    let replacement = borrow(&config);
+    manager
+        .close_all_connections_bounded(CLOSE_BUDGET)
+        .unwrap()
+        .require_confirmation()
+        .unwrap();
+    assert_eq!(
+        crate::runtime_error::normalize_runtime_error(&busy.err().unwrap()).code_str(),
+        "acp.prompt-session-busy"
+    );
+    let replacement = replacement.unwrap();
+    assert_eq!(replacement.outcome, AdapterConnectionOutcome::ReplacedStale);
+    assert_ne!(replacement.connection.generation(), generation);
 }
 
 #[test]

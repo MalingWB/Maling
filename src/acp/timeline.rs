@@ -1405,7 +1405,7 @@ fn index_from_checkpoint_unlocked(
     let lazy_images = checkpoint
         .as_ref()
         .is_some_and(|index| index.format_version == 10 || index.image_projection_pending);
-    let rebuild = |generation, previous| {
+    let rebuild = |generation, previous, intent| {
         Ok((
             rebuild_index_unlocked(
                 path,
@@ -1424,24 +1424,46 @@ fn index_from_checkpoint_unlocked(
     // Rebuild from the actual rows, never promote a stale locator set.
     let floor = maintenance::published_floor(path)?;
     let Some(mut index) = checkpoint else {
-        return rebuild(known_generation.max(floor.generation), None);
+        return rebuild(known_generation.max(floor.generation), None, intent);
     };
     if index.generation < floor.generation {
-        return rebuild(known_generation.max(floor.generation), None);
+        return rebuild(known_generation.max(floor.generation), None, intent);
     }
     let len = journal_len(path)?;
+    // A history page can be opened between failed reentry and the next
+    // queue action. Never overwrite a longer receipt checkpoint in that gap.
+    if (index.covered_offset > len || index.observed_length > len)
+        && let Some(dir) = path.parent()
+        && crate::acp::prompt_queue::read_prompt_queue_snapshot(dir)?
+            .items
+            .iter()
+            .any(|item| item.state == crate::acp::prompt_queue::QueuedPromptState::Dispatching)
+    {
+        ensure!(
+            matches!(
+                intent,
+                JournalRead::ReadableHistory | JournalRead::InspectHistory
+            ),
+            maintenance::MaintenanceError::InvalidEvidence
+        );
+        return rebuild(
+            index.generation.saturating_add(1),
+            None,
+            JournalRead::InspectHistory,
+        );
+    }
     if index.format_version != TIMELINE_INDEX_FORMAT_VERSION || index.covered_offset > len {
-        return rebuild(index.generation.saturating_add(1), None);
+        return rebuild(index.generation.saturating_add(1), None, intent);
     }
     let (fingerprint, last_byte) = timeline_prefix_sample(path, index.covered_offset)?;
     if fingerprint != index.covered_prefix_fingerprint {
-        return rebuild(index.generation.saturating_add(1), None);
+        return rebuild(index.generation.saturating_add(1), None, intent);
     }
     let mut prefix_bytes = u64::MAX;
     if last_byte.is_some_and(|b| b != b'\n')
         && !journal::prefix_ends_with_record(path, index.covered_offset, &mut prefix_bytes)?
     {
-        return rebuild(index.generation, Some(index.reclassified_turns));
+        return rebuild(index.generation, Some(index.reclassified_turns), intent);
     }
     let previous = (index.covered_offset, index.observed_length);
     let replayed = match scan_index_records(
@@ -1453,12 +1475,12 @@ fn index_from_checkpoint_unlocked(
         None,
     ) {
         Err(error) if error.is::<locator::InvalidLocator>() => {
-            return rebuild(index.generation, Some(index.reclassified_turns));
+            return rebuild(index.generation, Some(index.reclassified_turns), intent);
         }
         result => result?,
     };
     if replayed == FULL_REBUILD_RESULT_MARKER || index.runtime_projection.latest_seq < floor.seq {
-        return rebuild(index.generation, Some(index.reclassified_turns));
+        return rebuild(index.generation, Some(index.reclassified_turns), intent);
     }
     if index.verified_prefix.is_some() || previous != (index.covered_offset, index.observed_length)
     {

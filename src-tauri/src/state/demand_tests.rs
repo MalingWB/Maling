@@ -307,6 +307,295 @@ fn demand_cancel_before_async_dispatch_prevents_provider_start() {
     });
 }
 
+enum SelectionInterleave {
+    None,
+    Replace(fn(&ManagedAgentId)),
+    Refresh,
+    EarlierDoctor,
+    WaitersFull,
+    ResetStagingFailure,
+}
+
+fn check_selection_launch(interleave: SelectionInterleave) {
+    use gold_band::workflow_model_binding::WorkflowModelBindingError;
+    use tauri::Manager;
+
+    super::tests::with_isolated_home(|paths| {
+        let root = paths.repo_root.as_path();
+        let id: ManagedAgentId = "fixture-selection".parse().unwrap();
+        let executable = root.join("fixture-selection.exe");
+        std::fs::write(&executable, b"synthetic").unwrap();
+        let mut agent = fixture(root, "empty");
+        agent.adapter.command = executable.to_string();
+        let mut context = test_state(root).context().unwrap();
+        context.config.agents = BTreeMap::from([(id.clone(), agent)]);
+        let launch = context.app().resolve_agent_launch(id.as_str()).unwrap();
+        let fingerprint = launch.fingerprint;
+        let original = activate_agent_launch(&id, Some(&fingerprint));
+        let health =
+            crate::onboarding::setup_diagnostic(fingerprint.clone(), serde_json::json!({}));
+        let models = AgentModelCatalogs {
+            config_fingerprint: fingerprint.clone(),
+            catalogs: Default::default(),
+        };
+        let commands = AcpCommandCatalog {
+            agent_type: id.as_str().into(),
+            project_id: project_id(root),
+            cwd_scope: Scope::new(&project_id(root), root).cwd,
+            config_fingerprint: fingerprint.clone(),
+            acp_commands: vec![],
+            updated_at: current_timestamp(),
+        };
+        let files = [
+            paths.agent_diagnostics_file(),
+            paths.agent_model_catalogs_file(),
+            paths.agent_command_catalogs_file(),
+        ];
+        assert!(files.iter().all(|file| file.starts_with(root)));
+        write_json(&files[0], &BTreeMap::from([(id.clone(), health)])).unwrap();
+        write_json(&files[1], &BTreeMap::from([(id.clone(), models)])).unwrap();
+        write_json(&files[2], &[commands]).unwrap();
+        let bytes = || files.each_ref().map(|file| std::fs::read(file).unwrap());
+        let mut before = bytes();
+        let desktop = tauri::test::mock_app();
+        desktop.manage(DesktopState::new(context));
+        let state = desktop.state::<DesktopState>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = state
+            .app()
+            .unwrap()
+            .with_agent_selection(Arc::new(move |agent, result| {
+                tx.send((agent, result)).unwrap();
+            }));
+        let task = "task-007";
+        write_json(
+            &app.paths.workflow_file(task),
+            &serde_json::json!({
+                "workflow": {
+                    "version": gold_band::domain::VERSION, "id": "test", "entry": "dev",
+                    "nodes": [{"type": "worker", "id": "dev", "executionSlotId": "slot"}],
+                    "edges": []
+                },
+                "modelBindings": {"bindings": [{"executionSlotId": "slot", "agentId": id.as_str()}]}
+            }),
+        )
+        .unwrap();
+        app.executable_task_workflow(task).unwrap();
+        assert_eq!(rx.try_recv().unwrap().0, id);
+        let uninstall_and_select = || {
+            std::fs::remove_file(&executable).unwrap();
+            assert!(app.provider_diagnostics()[id.as_str()].available);
+            app.task_authoring_workflow(task).unwrap();
+            assert!(
+                rx.try_recv().is_err(),
+                "ordinary reads triggered a selection"
+            );
+            let error = app.executable_task_workflow(task).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<WorkflowModelBindingError>(),
+                Some(WorkflowModelBindingError::AgentUnavailable { agent_id, .. }) if agent_id == id.as_str()
+            ));
+        };
+        let earlier_doctor = matches!(interleave, SelectionInterleave::EarlierDoctor);
+        if earlier_doctor {
+            // Doctor has already resolved the old executable. Its successful
+            // reply arrives after the next workflow detects the uninstall.
+            let reply = state
+                .refresh_agent_diagnostic_with_probe(&id, |_, _| {
+                    uninstall_and_select();
+                    Ok(ProviderDoctorProbe {
+                        doctor: DoctorResult {
+                            available: true,
+                            error: None,
+                            capabilities: Some(serde_json::json!({"source": "earlier-doctor"})),
+                        },
+                        config_fingerprint: None,
+                        commands: Ok(None),
+                    })
+                })
+                .unwrap();
+            assert!(reply.available);
+            assert!(!executable.exists());
+        } else {
+            uninstall_and_select();
+        }
+        let (selected, result) = rx.try_recv().expect("lost failed launch selection");
+        assert_eq!(selected, id);
+        assert!(rx.try_recv().is_err());
+        // The callback must use the result it received, even if a later
+        // resolution would now succeed at the same path.
+        if !earlier_doctor {
+            std::fs::write(&executable, b"restored").unwrap();
+        }
+        let mut reservations = Vec::new();
+        let mut blocked = None;
+        let generation = match interleave {
+            SelectionInterleave::None | SelectionInterleave::EarlierDoctor => None,
+            SelectionInterleave::WaitersFull => {
+                // Saturate pending demand without dispatching a single process.
+                let other = "fixture-unrelated".parse().unwrap();
+                let reserve = |n| {
+                    state
+                        .agent_diagnostic_runs
+                        .reserve(&other, format!("pending-{n}"), false)
+                };
+                reservations.extend((0..256).map(|n| reserve(n).unwrap()));
+                assert!(matches!(reserve(256), Err(Outcome::Skipped)));
+                None
+            }
+            SelectionInterleave::ResetStagingFailure => {
+                // Obstruct the staging directory after loading the old observations.
+                // All three original files stay intact in this child's temporary home.
+                state.ensure_agent_command_catalogs_loaded();
+                let parent = files[0].parent().unwrap();
+                assert!(parent.starts_with(root) && parent != root);
+                let saved = root.join("saved-observations");
+                std::fs::rename(parent, &saved).unwrap();
+                std::fs::write(parent, b"prevent temporary file creation").unwrap();
+                blocked = Some((parent, saved));
+                None
+            }
+            SelectionInterleave::Replace(replace) => {
+                replace(&id);
+                let generation = activate_agent_launch(&id, Some(&fingerprint));
+                assert_ne!(generation, original);
+                Some(generation)
+            }
+            SelectionInterleave::Refresh => {
+                assert!(result.is_err());
+                let fresh = state
+                    .refresh_agent_diagnostic_with_probe(&id, |_, _| {
+                        Ok(ProviderDoctorProbe {
+                            doctor: DoctorResult {
+                                available: true,
+                                error: None,
+                                capabilities: Some(serde_json::json!({
+                                    "configOptions": [
+                                        { "id": "model", "category": "model", "currentValue": "sample",
+                                          "options": [{ "value": "sample" }] },
+                                        { "id": "context", "category": "model_config",
+                                          "options": [{ "value": "1m" }] }
+                                    ]
+                                })),
+                            },
+                            config_fingerprint: None,
+                            commands: Ok(Some(vec![AcpCommandItem {
+                                name: "fresh".into(),
+                                description: "Synthetic".into(),
+                                input_hint: None,
+                            }])),
+                        })
+                    })
+                    .unwrap();
+                assert!(fresh.available);
+                assert_eq!(
+                    fresh.config_fingerprint.as_deref(),
+                    Some(fingerprint.as_str())
+                );
+                assert_eq!(
+                    current_agent_launch_generation(&id, &fingerprint),
+                    Some(original)
+                );
+                let published = bytes();
+                assert!(before.iter().zip(&published).all(|(old, new)| old != new));
+                before = published;
+                Some(original)
+            }
+        };
+        let outcome = tauri::async_runtime::block_on(DesktopState::probe(
+            desktop.handle().clone(),
+            selected,
+            Reason::Selection,
+            "selection-launch".into(),
+            None,
+            None,
+            None,
+            Some(result),
+        ));
+        drop(reservations);
+        if let Some((parent, saved)) = blocked {
+            std::fs::remove_file(parent).unwrap();
+            std::fs::rename(saved, parent).unwrap();
+            assert!(before == bytes(), "failed staging changed the originals");
+            assert!(
+                matches!(&outcome, Outcome::Failed { error } if error.code == "agent.observation-write-failed"),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(
+            current_agent_launch_generation(&id, &fingerprint),
+            generation,
+            "{outcome:?}"
+        );
+        assert!(!root.join("counter.jsonl").exists());
+        if matches!(interleave, SelectionInterleave::ResetStagingFailure) {
+            assert!(!app.provider_diagnostics().contains_key(id.as_str()));
+            assert!(
+                state
+                    .read_agent_catalog(&id, &Scope::new(&project_id(root), root), false)
+                    .unwrap()
+                    .acp_commands
+                    .is_none()
+            );
+            return;
+        }
+        let health = state.agent_diagnostics().unwrap();
+        if generation.is_some() {
+            assert!(matches!(outcome, Outcome::Superseded), "{outcome:?}");
+            assert!(health[&id].available);
+            assert!(
+                before == bytes(),
+                "late failure replaced newer observations"
+            );
+        } else {
+            assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+            assert!(!health[&id].available);
+            assert!(health[&id].config_fingerprint.is_none());
+            assert!(health[&id].error.is_some());
+            assert!(!app.provider_diagnostics().contains_key(id.as_str()));
+            assert!(
+                !read_json::<BTreeMap<ManagedAgentId, AgentDiagnosticState>>(&files[0]).unwrap()
+                    [&id]
+                    .available
+            );
+            assert!(
+                read_json::<BTreeMap<ManagedAgentId, AgentModelCatalogs>>(&files[1])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                read_json::<Vec<AcpCommandCatalog>>(&files[2])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    });
+}
+
+#[test]
+fn selection_launch_uninstalled_agent_invalidates_only_on_execution() {
+    check_selection_launch(SelectionInterleave::None);
+}
+
+#[test]
+fn selection_launch_same_generation_newer_success() {
+    check_selection_launch(SelectionInterleave::Refresh);
+}
+
+#[test]
+fn selection_launch_late_failure_cannot_replace_a_new_generation() {
+    check_selection_launch(SelectionInterleave::Replace(|id| {
+        activate_agent_launch(id, Some("another-launch"));
+    }));
+}
+
+#[test]
+fn selection_launch_late_failure_cannot_replace_a_recreated_agent() {
+    check_selection_launch(SelectionInterleave::Replace(|id| {
+        activate_agent_launch(id, None);
+    }));
+}
+
 #[test]
 fn demand_registry_events_require_an_actual_publication() {
     use tauri::{Listener, Manager};
@@ -906,4 +1195,58 @@ fn demand_command_persist_failure_does_not_erase_health() {
         assert!(matches!(request.wait().await, Outcome::Updated));
         assert_eq!(counts(root), (3, 3));
     });
+}
+
+#[test]
+fn model_unavailable_before_diagnosis_returns_the_localized_acp_code() {
+    with_async_test_state(async |root, state| {
+        let id: ManagedAgentId = "fixture-empty".parse().unwrap();
+        let outcome = state.start_test_probe(
+            &id,
+            Reason::Model,
+            Target::Model("missing".into()),
+            "model-unavailable",
+        );
+        let Err(Outcome::Failed { error }) = outcome else {
+            panic!("a model request without a healthy launch must terminate before execution")
+        };
+        assert_eq!(error.code, "acp.model-config-unavailable");
+        assert!(!root.join("counter.jsonl").exists());
+    });
+}
+
+#[test]
+fn model_unavailable_from_a_healthy_adapter_preserves_the_acp_code() {
+    with_async_test_state(async |root, state| {
+        let id: ManagedAgentId = "fixture-empty".parse().unwrap();
+        let health = state
+            .start_test_probe(&id, Reason::Manual, Target::Health, "health")
+            .unwrap();
+        assert!(matches!(health.wait().await, Outcome::Updated));
+        let model = state
+            .start_test_probe(&id, Reason::Model, Target::Model("missing".into()), "model")
+            .unwrap();
+        let outcome = model.wait().await;
+        let Outcome::Failed { error } = outcome else {
+            panic!("expected a model discovery error, got {outcome:?}");
+        };
+        assert_eq!(error.code, "acp.model-config-unavailable");
+        assert!(state.agent_diagnostics().unwrap()[&id].available);
+        assert_eq!(counts(root), (2, 2));
+    });
+}
+
+#[test]
+fn selection_launch_failure_revokes_health_when_diagnostic_waiters_are_full() {
+    check_selection_launch(SelectionInterleave::WaitersFull);
+}
+
+#[test]
+fn selection_launch_failure_revokes_health_when_reset_staging_fails() {
+    check_selection_launch(SelectionInterleave::ResetStagingFailure);
+}
+
+#[test]
+fn selection_launch_uninstall_outweighs_late_success_from_an_earlier_doctor() {
+    check_selection_launch(SelectionInterleave::EarlierDoctor);
 }

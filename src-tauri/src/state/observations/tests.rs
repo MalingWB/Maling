@@ -151,8 +151,12 @@ fn observation_publication_reset_stages_all_domains_and_rebases_without_losing_u
 
 #[test]
 fn observation_publication_prepares_health_and_models_without_commit_lock_then_merges() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(dir.path()).unwrap();
+    crate::state::tests::with_isolated_home(|paths| {
+        check_prepares_health_and_models_without_commit_lock_then_merges(&paths.repo_root)
+    });
+}
+
+fn check_prepares_health_and_models_without_commit_lock_then_merges(root: &Utf8Path) {
     let (state, first) = fixture(root, "publication-health-a");
     let second: ManagedAgentId = "publication-health-b".parse().unwrap();
     {
@@ -223,8 +227,12 @@ fn observation_publication_prepares_health_and_models_without_commit_lock_then_m
 
 #[test]
 fn observation_publication_model_failure_preserves_saved_health() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(dir.path()).unwrap();
+    crate::state::tests::with_isolated_home(|paths| {
+        check_model_failure_preserves_saved_health(&paths.repo_root)
+    });
+}
+
+fn check_model_failure_preserves_saved_health(root: &Utf8Path) {
     let (state, key) = fixture(root, "publication-model-failure");
     state
         .context
@@ -271,8 +279,12 @@ fn live(items: Vec<AcpCommandItem>) -> Candidate {
 
 #[test]
 fn observation_publication_atomic_against_admission() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(dir.path()).unwrap();
+    crate::state::tests::with_isolated_home(|paths| {
+        check_atomic_against_admission(&paths.repo_root)
+    });
+}
+
+fn check_atomic_against_admission(root: &Utf8Path) {
     let (state, key) = fixture(root, "publication-race");
     let Target::Commands(scope) = &key.2 else {
         unreachable!()
@@ -299,10 +311,16 @@ fn observation_publication_atomic_against_admission() {
     assert!(state.live_observations.try_lock().is_ok());
 }
 
-#[tokio::test]
-async fn observation_publication_same_and_empty_displace_doctor_without_cancelling_health() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(dir.path()).unwrap();
+#[test]
+fn observation_publication_same_and_empty_displace_doctor_without_cancelling_health() {
+    crate::state::tests::with_isolated_home(|paths| {
+        tauri::async_runtime::block_on(
+            check_same_and_empty_displace_doctor_without_cancelling_health(&paths.repo_root),
+        )
+    });
+}
+
+async fn check_same_and_empty_displace_doctor_without_cancelling_health(root: &Utf8Path) {
     let (state, key) = fixture(root, "publication-doctor");
     let Target::Commands(scope) = &key.2 else {
         unreachable!()
@@ -377,8 +395,12 @@ async fn observation_publication_same_and_empty_displace_doctor_without_cancelli
 
 #[test]
 fn observation_publication_discards_stale_generation_and_out_of_order_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(dir.path()).unwrap();
+    crate::state::tests::with_isolated_home(|paths| {
+        check_discards_stale_generation_and_out_of_order_session(&paths.repo_root)
+    });
+}
+
+fn check_discards_stale_generation_and_out_of_order_session(root: &Utf8Path) {
     let (state, key) = fixture(root, "publication-stale");
     let Target::Commands(scope) = &key.2 else {
         unreachable!()
@@ -441,8 +463,12 @@ fn observation_publication_discards_stale_generation_and_out_of_order_session() 
 
 #[test]
 fn observation_publication_reconfiguration_releases_full_capacity() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = Utf8Path::from_path(dir.path()).unwrap();
+    crate::state::tests::with_isolated_home(|paths| {
+        check_reconfiguration_releases_full_capacity(&paths.repo_root)
+    });
+}
+
+fn check_reconfiguration_releases_full_capacity(root: &Utf8Path) {
     let (state, key) = fixture(root, "publication-capacity");
     let other = LiveKey("unrelated".parse().unwrap(), key.1, key.2.clone());
     let in_flight = {

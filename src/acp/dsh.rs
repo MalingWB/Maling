@@ -1,4 +1,8 @@
-use std::{ffi::OsStr, path::Path, process::Command};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use crate::config::DiagnosticError;
 use crate::process::{background_command, find_executable_in_paths};
@@ -54,12 +58,29 @@ const HOST: &str = concat!(
     "\nlaunch(process.argv[1]).catch(() => { report('dsh.start-failed', {}); process.exitCode = 1; });"
 );
 
-pub(super) fn launch(
+pub(super) struct Backend {
+    pub node: PathBuf,
+    pub manifest: PathBuf,
+}
+
+impl Backend {
+    pub fn args(&self) -> Vec<String> {
+        vec![
+            "--input-type=commonjs".into(),
+            "-e".into(),
+            HOST.into(),
+            "--".into(),
+            self.manifest.to_string_lossy().into_owned(),
+        ]
+    }
+}
+
+pub(super) fn resolve(
     agent: &str,
     executable: &Path,
     args: &[String],
     path: Option<&str>,
-) -> Option<Command> {
+) -> Option<Backend> {
     if agent != AGENT || args != ["--profile", "acp"] {
         return None;
     }
@@ -71,10 +92,21 @@ pub(super) fn launch(
     } else {
         find_executable_in_paths(node_name, path.map(OsStr::new))?
     };
-    let mut command = background_command(node);
-    command
-        .args(["--input-type=commonjs", "-e", HOST, "--"])
-        .arg(installation.manifest);
+    Some(Backend {
+        node,
+        manifest: installation.manifest,
+    })
+}
+
+pub(super) fn launch(
+    agent: &str,
+    executable: &Path,
+    args: &[String],
+    path: Option<&str>,
+) -> Option<Command> {
+    let backend = resolve(agent, executable, args, path)?;
+    let mut command = background_command(&backend.node);
+    command.args(backend.args());
     Some(command)
 }
 

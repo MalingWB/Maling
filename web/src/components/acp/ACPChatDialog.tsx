@@ -11781,11 +11781,13 @@ function selectAcpBannerError(
   const failed = latestTurnStatus === 'failed'
     || (latestTurnStatus == null && session.status === 'failed');
   const error = canonicalTurnError === undefined ? session.turnError : canonicalTurnError;
+  // Use the same turn's cause. Recovery can persist a generic failure alongside it.
+  const cause = latestTurnStatus === undefined ? session.stopReason : stopReason;
+  if (failed && cause === 'process-interrupted' && (!error || error.code.code === 'acp.turn-execution-failed')) {
+    return { source: 'turn', reason: i18n.t('acp.turnInterrupted') };
+  }
   if (failed && error) {
     return { source: 'turn', reason: acpRuntimeErrorBannerCopy(i18n.t, error) ?? i18n.t('errors.acp.turn-execution-failed') };
-  }
-  if (failed && stopReason === 'process-interrupted') {
-    return { source: 'turn', reason: i18n.t('acp.turnInterrupted') };
   }
   if (failed && canonicalTurnError !== undefined) {
     return { source: 'turn', reason: runtimeErrorFallback ?? i18n.t('errors.acp.turn-execution-failed') };

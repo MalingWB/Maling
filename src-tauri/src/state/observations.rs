@@ -510,6 +510,17 @@ impl DesktopState {
         self.clear_observations(id, paths, reset)
     }
 
+    // A confirmed resolution failure revokes access even on a read-only
+    // volume. Do not resurrect stale catalogs if the same path returns.
+    pub(super) fn discard_failed_launch_observations(&self, id: &ManagedAgentId) {
+        self.live_observations.lock().unwrap().revoke(id);
+        self.agent_diagnostic_runs.revoke(id);
+        self.agent_diagnostics.lock().unwrap().remove(id);
+        self.agent_model_catalogs.lock().unwrap().remove(id);
+        Arc::make_mut(&mut *self.agent_command_catalogs.lock().unwrap())
+            .retain(|_, row| row.agent_type != id.as_str());
+    }
+
     pub(crate) fn clear_observations(
         &self,
         id: &ManagedAgentId,

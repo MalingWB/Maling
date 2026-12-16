@@ -156,6 +156,17 @@ impl Control {
             .is_ok()
     }
 
+    fn cancel_preparing(&self) -> bool {
+        self.execution
+            .compare_exchange(
+                Self::PREPARING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     fn cancel(&self) -> bool {
         self.execution.swap(Self::CANCELLED, Ordering::AcqRel) == Self::EXECUTING
     }
@@ -241,6 +252,54 @@ impl Job {
         let manual = self.waiters.iter().any(|w| w.manual);
         let commands_only = self.waiters.iter().all(|w| w.commands);
         self.control.set_demand(manual, commands_only);
+    }
+
+    fn refresh_remaining_demand(&mut self, cooldowns: &BTreeMap<Key, Instant>) {
+        self.refresh_demand();
+        // Queued jobs recheck when dispatched. A worker already validating
+        // its workspace will not pass through dispatch again.
+        if self.execute.is_none() {
+            self.skip_cooling_waiters(cooldowns);
+        }
+    }
+
+    // An earlier probe can cool this target while the job is queued. A live
+    // manual request permits the shared probe. Once it leaves, check
+    // health and menu demand separately, even for a job created as Health.
+    fn skip_cooling_waiters(&mut self, cooldowns: &BTreeMap<Key, Instant>) {
+        if self.control.manual()
+            || cooldowns.is_empty()
+            || self.control.execution.load(Ordering::Acquire) != Control::PREPARING
+        {
+            return;
+        }
+        let Some(scope) = self.scope.workspace() else {
+            return;
+        };
+        let cooling = |key: &Key| cooldowns.get(key).is_some_and(|at| at.elapsed() < COOLDOWN);
+        let primary = cooling(&self.key);
+        let commands = match self.key.target {
+            Target::Health => {
+                self.waiters.iter().any(|w| w.commands) && cooling(&self.key.commands(scope))
+            }
+            Target::Commands(_) => primary,
+            Target::Model(_) => return,
+        };
+        if primary || commands {
+            let cooled = |w: &Waiter| if w.commands { commands } else { primary };
+            // A dispatched worker may have finished validation while the
+            // manual request was withdrawing. Preserve a probe already started.
+            if self.execute.is_none()
+                && self.waiters.iter().all(cooled)
+                && !self.control.cancel_preparing()
+            {
+                return;
+            }
+            for w in self.waiters.extract_if(.., |w| cooled(w)) {
+                let _ = w.tx.send(Outcome::Skipped);
+            }
+            self.refresh_demand();
+        }
     }
 }
 
@@ -662,17 +721,30 @@ impl AgentDiagnosticRuns {
             if book.closed {
                 return;
             }
-            let Book { active, jobs, .. } = &mut *book;
+            let Book {
+                active,
+                jobs,
+                cooldowns,
+                ..
+            } = &mut *book;
             if active.len() >= MAX_CONCURRENT_AGENT_DIAGNOSTICS {
                 return;
             }
-            let Some(job) = jobs
+            let Some((index, job)) = jobs
                 .iter_mut()
-                .filter(|j| j.execute.is_some() && !active.contains(&j.key.agent))
-                .min_by_key(|j| !j.control.manual())
+                .enumerate()
+                .filter(|(_, j)| j.execute.is_some() && !active.contains(&j.key.agent))
+                .min_by_key(|(_, j)| !j.control.manual())
             else {
                 return;
             };
+            job.skip_cooling_waiters(cooldowns);
+            if job.waiters.is_empty() {
+                let skipped = jobs.remove(index);
+                drop(book);
+                drop(skipped);
+                continue;
+            }
             let key = job.key.clone();
             let reason = job.reason;
             let control = job.control.clone();
@@ -772,7 +844,10 @@ impl AgentDiagnosticRuns {
         }
         let mut expired = None;
         let mut found = false;
-        book.jobs.retain_mut(|j| {
+        let Book {
+            jobs, cooldowns, ..
+        } = &mut *book;
+        jobs.retain_mut(|j| {
             let Some(pos) = j.waiters.iter().position(|w| matches(&w.id)) else {
                 return true;
             };
@@ -780,7 +855,10 @@ impl AgentDiagnosticRuns {
             let waiter = j.waiters.remove(pos);
             let _ = waiter.tx.send(Outcome::Cancelled);
             if !j.waiters.is_empty() {
-                j.refresh_demand();
+                j.refresh_remaining_demand(cooldowns);
+                if j.waiters.is_empty() {
+                    return false;
+                }
                 // A command waiter keeps the worker alive but no longer
                 // authorizes the worker to publish the expired health result.
                 if timed_out
@@ -852,7 +930,10 @@ impl AgentDiagnosticRuns {
             generation,
             target: Target::Commands(scope.clone()),
         });
-        book.jobs.retain_mut(|j| {
+        let Book {
+            jobs, cooldowns, ..
+        } = &mut *book;
+        jobs.retain_mut(|j| {
             if j.key.agent != *id
                 || j.scope.workspace() != Some(scope)
                 || j.key.generation != generation
@@ -873,8 +954,8 @@ impl AgentDiagnosticRuns {
                 j.control.cancel();
                 return false;
             }
-            j.refresh_demand();
-            true
+            j.refresh_remaining_demand(cooldowns);
+            !j.waiters.is_empty()
         });
     }
 }
@@ -1206,6 +1287,308 @@ mod tests {
             false,
             |_| done(),
         )
+    }
+
+    #[tokio::test]
+    async fn dispatch_cooldown_rechecks_queued_commands_after_priority_health() {
+        let runs = Arc::new(AgentDiagnosticRuns::default());
+        let mut held = ["one", "two", "three", "four"]
+            .map(|name| runs.acquire(&name.parse().unwrap()).unwrap())
+            .into_iter()
+            .collect::<Vec<_>>();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = calls.clone();
+        let target = key("a", Target::Commands(scope()));
+        let menu = runs.request(target.clone(), scope(), "menu".into(), false, move |c| {
+            assert!(c.begin_execution());
+            started.fetch_add(1, Ordering::SeqCst);
+            done()
+        });
+        let other_project = Scope {
+            project: "other".into(),
+            ..scope()
+        };
+        let other_cwd = Scope {
+            cwd: "D:/second".into(),
+            ..scope()
+        };
+        let mut fresh = target.clone();
+        fresh.generation += 1;
+        let independent = [
+            (target.commands(&other_project), other_project),
+            (target.commands(&other_cwd), other_cwd),
+            (fresh, scope()),
+            (key("b", Target::Commands(scope())), scope()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (k, s))| runs.request(k, s, format!("other-{i}"), false, |_| done()))
+        .collect::<Vec<_>>();
+        let health = runs.request(
+            key("a", Target::Health),
+            scope(),
+            "health".into(),
+            true,
+            |c| {
+                assert!(c.begin_execution());
+                Report {
+                    primary: Outcome::Updated,
+                    commands: Outcome::Missing,
+                }
+            },
+        );
+        // Only one permit is free. Health runs first and cools the earlier menu.
+        held.pop();
+        assert!(matches!(health.wait().await, Outcome::Updated));
+        let outcome = menu.wait().await;
+        for ticket in independent {
+            assert!(matches!(ticket.wait().await, Outcome::Unchanged));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "extra Doctor after missing commands"
+        );
+        assert!(matches!(outcome, Outcome::Skipped));
+        let book = runs.book.lock().unwrap();
+        assert!(book.jobs.is_empty());
+        assert!(book.cooldowns.contains_key(&target));
+    }
+
+    #[tokio::test]
+    async fn dispatch_cooldown_uses_only_manual_retries_still_waiting() {
+        for cancel_retry in [false, true] {
+            let runs = Arc::new(AgentDiagnosticRuns::default());
+            let target = key("a", Target::Commands(scope()));
+            let held = runs.acquire(&target.agent).unwrap();
+            let menu = open_menu(&runs, "menu");
+            let (entered, running) = std::sync::mpsc::channel();
+            let (resume, blocked) = std::sync::mpsc::channel();
+            let health = runs.request(
+                key("a", Target::Health),
+                scope(),
+                "health".into(),
+                true,
+                move |c| {
+                    assert!(c.begin_execution());
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Report {
+                        primary: Outcome::Unchanged,
+                        commands: Outcome::failed("agent.probe-failed"),
+                    }
+                },
+            );
+            drop(held);
+            running.recv_timeout(Duration::from_secs(5)).unwrap();
+            let retry = runs.reserve(&target.agent, "retry".into(), true).unwrap();
+            runs.submit(target, scope(), retry.reservation(), Reason::Retry, |_| {
+                panic!("retry must join the queued menu")
+            });
+            if cancel_retry {
+                runs.cancel("retry");
+            }
+            resume.send(()).unwrap();
+            assert!(matches!(health.wait().await, Outcome::Unchanged));
+            if cancel_retry {
+                assert!(matches!(retry.wait().await, Outcome::Cancelled));
+                assert!(matches!(menu.wait().await, Outcome::Skipped));
+            } else {
+                assert!(matches!(retry.wait().await, Outcome::Unchanged));
+                assert!(matches!(menu.wait().await, Outcome::Unchanged));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_cooldown_manual_cancellation_before_provider() {
+        check_retry_withdrawal_before_provider(false).await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_cooldown_manual_supersession_before_provider() {
+        check_retry_withdrawal_before_provider(true).await;
+    }
+
+    async fn check_retry_withdrawal_before_provider(supersede: bool) {
+        let runs = Arc::new(AgentDiagnosticRuns::default());
+        let target = key(
+            "a",
+            if supersede {
+                Target::Health
+            } else {
+                Target::Commands(scope())
+            },
+        );
+        let held = runs.acquire(&target.agent).unwrap();
+        runs.book.lock().unwrap().cool(target.clone());
+        let retry = runs.reserve(&target.agent, "retry".into(), true).unwrap();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let (observed, started) = std::sync::mpsc::channel();
+        let worker = move |control: Arc<Control>| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            let admitted = control.begin_execution();
+            observed.send(admitted).unwrap();
+            if admitted {
+                done()
+            } else {
+                Report::both(Outcome::Cancelled)
+            }
+        };
+        let automatic = if supersede {
+            let manual = runs.request(target.clone(), scope(), "manual".into(), true, worker);
+            let health = runs.request(
+                target.clone(),
+                scope(),
+                "health".into(),
+                false,
+                |_| panic!(),
+            );
+            runs.submit(
+                target.commands(&scope()),
+                scope(),
+                retry.reservation(),
+                Reason::Retry,
+                |_| panic!(),
+            );
+            runs.cancel("manual");
+            assert!(matches!(manual.wait().await, Outcome::Cancelled));
+            health
+        } else {
+            runs.submit(
+                target.clone(),
+                scope(),
+                retry.reservation(),
+                Reason::Retry,
+                worker,
+            );
+            open_menu(&runs, "menu")
+        };
+        assert_eq!(runs.book.lock().unwrap().jobs[0].waiters.len(), 2);
+        drop(held);
+        let dispatched = ready.recv_timeout(Duration::from_secs(5));
+        if supersede {
+            runs.supersede(&target.agent, target.generation, &scope());
+        } else {
+            runs.cancel("retry");
+        }
+        let released = resume.send(());
+        dispatched.unwrap();
+        released.unwrap();
+        // The automatic request may finish before the worker leaves validation.
+        let admitted = started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let manual = retry.wait().await;
+        let automatic = automatic.wait().await;
+        assert!(
+            !admitted,
+            "cooled target started the provider without retry"
+        );
+        if supersede {
+            assert!(matches!(manual, Outcome::Superseded));
+        } else {
+            assert!(matches!(manual, Outcome::Cancelled));
+        }
+        assert!(matches!(automatic, Outcome::Skipped));
+        assert!(runs.book.lock().unwrap().cooldowns.contains_key(&target));
+    }
+
+    #[tokio::test]
+    async fn dispatch_cooldown_filters_only_cooled_waiters_and_honors_full_cancellation() {
+        for (cool_health, cancel_all) in [(true, false), (false, false), (false, true)] {
+            let runs = Arc::new(AgentDiagnosticRuns::default());
+            let health_key = key("a", Target::Health);
+            let held = runs.acquire(&health_key.agent).unwrap();
+            runs.book.lock().unwrap().cool(if cool_health {
+                health_key.clone()
+            } else {
+                health_key.commands(&scope())
+            });
+            let manual = runs.request(
+                health_key.clone(),
+                scope(),
+                "manual".into(),
+                true,
+                move |control| {
+                    assert!(!control.manual());
+                    assert_eq!(control.primary_current(), !cool_health);
+                    assert!(control.begin_execution());
+                    done()
+                },
+            );
+            let health = runs.request(health_key, scope(), "automatic".into(), false, |_| panic!());
+            let menu = open_menu(&runs, "menu");
+            runs.cancel("manual");
+            assert!(matches!(manual.wait().await, Outcome::Cancelled));
+            if cancel_all {
+                runs.cancel("automatic");
+                runs.cancel("menu");
+                assert!(runs.book.lock().unwrap().jobs.is_empty());
+            }
+            drop(held);
+            if cancel_all {
+                assert!(matches!(health.wait().await, Outcome::Cancelled));
+                assert!(matches!(menu.wait().await, Outcome::Cancelled));
+                assert!(runs.book.lock().unwrap().active.is_empty());
+            } else {
+                let outcomes = (health.wait().await, menu.wait().await);
+                if cool_health {
+                    assert!(matches!(outcomes, (Outcome::Skipped, Outcome::Unchanged)));
+                } else {
+                    assert!(matches!(outcomes, (Outcome::Unchanged, Outcome::Skipped)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_cooldown_uses_the_remaining_menu_scope_until_second_300() {
+        for (i, (health, seconds)) in [(false, 300), (true, 300), (false, 299), (true, 299)]
+            .into_iter()
+            .enumerate()
+        {
+            if i != 0 {
+                tokio::time::pause();
+            }
+            let runs = Arc::new(AgentDiagnosticRuns::default());
+            let menu_key = key("a", Target::Commands(scope()));
+            // Age the cooldown before reserving either ticket. Ticket deadlines
+            // remain the real 180 seconds throughout this dispatch.
+            runs.book.lock().unwrap().cool(menu_key.clone());
+            tokio::time::advance(Duration::from_secs(299)).await;
+            let held = runs.acquire(&menu_key.agent).unwrap();
+            let target = if health {
+                key("a", Target::Health)
+            } else {
+                menu_key
+            };
+            let manual = runs.request(target, scope(), "manual".into(), true, |c| {
+                assert!(!c.manual() && !c.primary_current());
+                assert!(c.begin_execution());
+                done()
+            });
+            let menu = open_menu(&runs, "remaining");
+            runs.cancel("manual");
+            assert!(matches!(manual.wait().await, Outcome::Cancelled));
+            if seconds == 300 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            drop(held);
+            tokio::time::resume();
+            let result = menu.wait().await;
+            if seconds == 299 {
+                assert!(
+                    matches!(result, Outcome::Skipped),
+                    "health={health}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Outcome::Unchanged),
+                    "health={health}: {result:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

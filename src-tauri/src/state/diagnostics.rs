@@ -1,5 +1,6 @@
 use super::*;
-use gold_band::acp::client::doctor_diagnostic_error;
+use gold_band::acp::client::{ModelConfigUnavailable, doctor_diagnostic_error};
+use gold_band::config::AgentLaunchResolution;
 #[cfg(test)]
 use probes::Ticket;
 use probes::{Control, Key, Report};
@@ -62,9 +63,27 @@ impl DesktopState {
         model: Option<String>,
         project: Option<String>,
         workspace: Option<String>,
-        resolved: Option<ResolvedAgentLaunch>,
+        resolved: Option<AgentLaunchResolution>,
     ) -> Outcome {
         let started = tokio::time::Instant::now();
+        // Resolution has already failed. Publishing that fact requires no
+        // Doctor slot and cannot be dropped when the probe queue is full.
+        if matches!(resolved, Some(Err(_))) {
+            return tauri::async_runtime::spawn_blocking(move || {
+                let state = handle.state::<DesktopState>();
+                let mut change = PreparationChange::None;
+                let result =
+                    state.prepare_probe(&id, reason, Target::Health, resolved, None, &mut change);
+                if matches!(change, PreparationChange::Invalidated) {
+                    crate::commands::emit_agent_observations_invalidated(&handle, &id);
+                }
+                result
+                    .err()
+                    .unwrap_or_else(|| Outcome::failed("agent.probe-failed"))
+            })
+            .await
+            .unwrap_or_else(|_| Outcome::failed("agent.probe-failed"));
+        }
         let runs = handle.state::<DesktopState>().agent_diagnostic_runs.clone();
         let reservation = if resolved.is_some() {
             // Already-resolved callers carry a specific effective version.
@@ -184,7 +203,7 @@ impl DesktopState {
         id: &ManagedAgentId,
         reason: Reason,
         target: Target,
-        resolved: Option<ResolvedAgentLaunch>,
+        resolved: Option<AgentLaunchResolution>,
         request: Option<&Arc<str>>,
         change: &mut PreparationChange,
     ) -> std::result::Result<Prepared, Outcome> {
@@ -214,51 +233,82 @@ impl DesktopState {
             _ => Scope::new(&project_id(&ctx.repo_root), &ctx.repo_root),
         };
 
-        let launch = resolved.map(Ok).unwrap_or_else(|| {
-            old.resolve_launch_in(
-                id,
-                ctx.config.use_local_claude,
-                ctx.config.require_local_claude_executable,
-                std::path::Path::new(&scope.cwd),
-            )
-        });
+        let (launch, failed_selection) = match resolved {
+            Some(Err((selection, error))) => (Err(error), Some(selection)),
+            Some(Ok(launch)) => (Ok(launch), None),
+            None => (
+                old.resolve_launch_in(
+                    id,
+                    ctx.config.use_local_claude,
+                    ctx.config.require_local_claude_executable,
+                    std::path::Path::new(&scope.cwd),
+                ),
+                None,
+            ),
+        };
+        let failure_is_current = || {
+            failed_selection.is_none_or(|selection| {
+                selection.is_current(
+                    id,
+                    old,
+                    ctx.config.use_local_claude,
+                    ctx.config.require_local_claude_executable,
+                    None,
+                )
+            })
+        };
+        if !failure_is_current() {
+            return Err(Outcome::Superseded);
+        }
         self.ensure_agent_command_catalogs_loaded();
         let paths = GoldBandPaths::new(ctx.repo_root.clone());
-        let (_guard, reset) = self
-            .observation_change_guard(id, &paths, || {
-                let Ok(launch) = &launch else {
-                    return reason.manual()
-                        || !self
-                            .agent_diagnostics
-                            .lock()
-                            .unwrap()
-                            .get(id)
-                            .is_some_and(|d| {
-                                d.config_fingerprint.is_none()
-                                    && !d.available
-                                    && probes::reusable(d, now_secs())
-                            });
-                };
-                let fingerprint = launch.fingerprint.as_str();
-                self.agent_diagnostics
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .is_some_and(|d| d.config_fingerprint.as_deref() != Some(fingerprint))
-                    || self
-                        .agent_model_catalogs
+        let reset = self.observation_change_guard(id, &paths, || {
+            let Ok(launch) = &launch else {
+                if !failure_is_current() {
+                    return false;
+                }
+                return reason.manual()
+                    || !self
+                        .agent_diagnostics
                         .lock()
                         .unwrap()
                         .get(id)
-                        .is_some_and(|m| m.config_fingerprint != fingerprint)
-                    || self
-                        .agent_command_catalogs
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .any(|c| c.agent_type == id.as_str() && c.config_fingerprint != fingerprint)
-            })
-            .map_err(|_| Outcome::failed("agent.observation-write-failed"))?;
+                        .is_some_and(|d| {
+                            d.config_fingerprint.is_none()
+                                && !d.available
+                                && probes::reusable(d, now_secs())
+                        });
+            };
+            let fingerprint = launch.fingerprint.as_str();
+            self.agent_diagnostics
+                .lock()
+                .unwrap()
+                .get(id)
+                .is_some_and(|d| d.config_fingerprint.as_deref() != Some(fingerprint))
+                || self
+                    .agent_model_catalogs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|m| m.config_fingerprint != fingerprint)
+                || self
+                    .agent_command_catalogs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|c| c.agent_type == id.as_str() && c.config_fingerprint != fingerprint)
+        });
+        // A failed staging write must not leave an uninstalled Agent eligible
+        // for execution. Recheck the same request under the publication lock.
+        let (_guard, reset) = match reset {
+            Ok((guard, reset)) => (guard, reset.map(Ok)),
+            Err(error) if failed_selection.is_some() => (
+                self.agent_config_diagnostic_commit_guard()
+                    .map_err(|_| Outcome::failed("agent.probe-failed"))?,
+                Some(Err(error)),
+            ),
+            Err(_) => return Err(Outcome::failed("agent.observation-write-failed")),
+        };
         if request.is_some_and(|r| !self.agent_diagnostic_runs.preparing(r)) {
             return Err(Outcome::Cancelled);
         }
@@ -287,6 +337,9 @@ impl DesktopState {
         {
             return Err(Outcome::Superseded);
         }
+        if !failure_is_current() {
+            return Err(Outcome::Superseded);
+        }
         if let Ok(launch) = &launch
             && probe.is_none()
             && !launch.is_current_request(
@@ -307,8 +360,13 @@ impl DesktopState {
                     .map(|resolved| resolved.fingerprint.as_str()),
             )
             .map_err(|_| Outcome::failed("agent.probe-failed"))?;
-            self.clear_observations(id, &paths, reset)
-                .map_err(|_| Outcome::failed("agent.observation-write-failed"))?;
+            if let Err(error) = reset.and_then(|value| self.clear_observations(id, &paths, value)) {
+                tracing::warn!(agent_type=id.as_str(), %error, "agent observation reset failed");
+                if failed_selection.is_some() {
+                    self.discard_failed_launch_observations(id);
+                }
+                return Err(Outcome::failed("agent.observation-write-failed"));
+            }
         } else if launch.is_err() {
             return Err(Outcome::Skipped);
         }
@@ -402,7 +460,7 @@ impl DesktopState {
             }
             Target::Model(model) => {
                 if !known.is_some_and(|v| v.available) {
-                    return Err(Outcome::failed("agent.model-config-unavailable"));
+                    return Err(Outcome::failed(ModelConfigUnavailable::CODE));
                 }
                 if self.model_known(id, f, model) {
                     return Err(Outcome::Unchanged);
@@ -483,7 +541,7 @@ impl DesktopState {
             return Report::both(
                 match self.publish_model_bound_observation(id, f, &options, published) {
                     Ok(_) if self.model_known(id, f, model) => Outcome::Updated,
-                    Ok(_) => Outcome::failed("agent.model-config-unavailable"),
+                    Ok(_) => Outcome::failed(ModelConfigUnavailable::CODE),
                     Err(_) => Outcome::failed("agent.observation-write-failed"),
                 },
             );
@@ -607,10 +665,14 @@ impl DesktopState {
                 return Ok(Outcome::Superseded);
             }
             let changed = health.is_some() || models.is_some();
+            let healthy = diagnostic.available;
             if let Some(temp) = health {
                 temp.persist(&health_path)?;
                 current.insert(id.clone(), diagnostic);
                 *published = true;
+            }
+            if healthy {
+                job.launch.confirm_health()?;
             }
             if let Some((_, row, temp)) = models {
                 temp?.persist(&model_path)?;

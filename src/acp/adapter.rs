@@ -142,6 +142,10 @@ pub struct ResolvedAcpAdapter {
 }
 
 pub fn resolve_adapter(config: &AcpAdapterConfig) -> Result<ResolvedAcpAdapter> {
+    adapter_with_args(config, normalize_args(&config.args))
+}
+
+fn adapter_with_args(config: &AcpAdapterConfig, args: Vec<String>) -> Result<ResolvedAcpAdapter> {
     ensure!(
         !config.command.trim().is_empty(),
         "ACP adapter command cannot be empty"
@@ -150,8 +154,27 @@ pub fn resolve_adapter(config: &AcpAdapterConfig) -> Result<ResolvedAcpAdapter> 
         adapter_id: config.command.clone(),
         display_name: config.display_name.clone(),
         command: config.command.clone(),
-        args: normalize_args(&config.args),
+        args,
     })
+}
+
+/// The npm shim may use a different Node even when the shim itself is unchanged.
+pub(crate) fn pin_dsh_backend(
+    provider_id: &str,
+    config: &mut AcpAdapterConfig,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let Some(backend) = super::dsh::resolve(
+        provider_id,
+        Path::new(&config.command),
+        &config.args,
+        config.env.get("PATH").map(String::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let node = dunce::canonicalize(&backend.node)?;
+    config.command = node.to_string_lossy().into_owned();
+    config.args = backend.args();
+    Ok(Some((node, backend.manifest)))
 }
 
 /// A prepared launch already owns all backend selections, including the
@@ -188,7 +211,12 @@ pub(super) fn spawn_adapter_for_provider(
     cwd: &std::path::Path,
     mode: AdapterLaunchMode,
 ) -> Result<(ResolvedAcpAdapter, ManagedProcessGroup)> {
-    let adapter = resolve_adapter(config)?;
+    // Prepared argv already contains individual arguments, including scripts
+    // and absolute paths with spaces. Never split them a second time.
+    let adapter = match mode {
+        AdapterLaunchMode::Raw { .. } => resolve_adapter(config)?,
+        AdapterLaunchMode::Prepared => adapter_with_args(config, config.args.clone())?,
+    };
     let executable = platform_adapter_command(&adapter.command);
     let (use_local_claude, require_local_claude_executable, resolved_env) = match mode {
         AdapterLaunchMode::Raw {
@@ -216,12 +244,17 @@ pub(super) fn spawn_adapter_for_provider(
         None => {
             let path = resolved_env.get("PATH").map(String::as_str);
             let resolved = resolve_command_with_path(&executable, path);
-            super::dsh::launch(provider_id, Path::new(&resolved), &adapter.args, path)
-                .unwrap_or_else(|| {
-                    let mut command = background_command(resolved);
-                    command.args(&adapter.args);
-                    command
-                })
+            let dsh = match mode {
+                AdapterLaunchMode::Raw { .. } => {
+                    super::dsh::launch(provider_id, Path::new(&resolved), &adapter.args, path)
+                }
+                AdapterLaunchMode::Prepared => None,
+            };
+            dsh.unwrap_or_else(|| {
+                let mut command = background_command(resolved);
+                command.args(&adapter.args);
+                command
+            })
         }
     };
     command
@@ -858,6 +891,46 @@ CALL :find_dp0
         let resolved = resolve_local_claude_executable(path.to_str());
 
         assert_eq!(resolved, Some(temp.path().join("claude")));
+    }
+
+    #[test]
+    fn prepared_adapter_preserves_script_and_argv_with_spaces() {
+        let temp = tempdir().unwrap();
+        let node = crate::process::find_executable_in_paths(
+            if cfg!(windows) { "node.exe" } else { "node" },
+            std::env::var_os("PATH").as_deref(),
+        )
+        .expect("Node is required for the ACP fixture");
+        let manifest = temp.path().join("npm prefix/package.json");
+        let config = AcpAdapterConfig {
+            command: node.to_str().unwrap().to_owned(),
+            args: vec![
+                "--input-type=commonjs".into(),
+                "-e".into(),
+                "const fs = require('node:fs'); fs.writeFileSync('argv.json', JSON.stringify(process.argv.slice(1)))".into(),
+                "--".into(),
+                manifest.to_str().unwrap().to_owned(),
+                "two  spaces".into(),
+                String::new(),
+            ],
+            display_name: "Synthetic".into(),
+            env: BTreeMap::from([("NODE_OPTIONS".into(), String::new())]),
+        };
+        let (_, mut child) = super::spawn_adapter_for_provider(
+            "deepseek-harness",
+            &config,
+            temp.path(),
+            super::AdapterLaunchMode::Prepared,
+        )
+        .unwrap();
+        let status = child
+            .wait_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .expect("synthetic argv recorder did not exit");
+        assert!(status.success(), "argv recorder exited with {status}");
+        let received: Vec<String> =
+            serde_json::from_slice(&fs::read(temp.path().join("argv.json")).unwrap()).unwrap();
+        assert_eq!(received, &config.args[4..]);
     }
 
     #[test]

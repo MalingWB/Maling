@@ -580,39 +580,95 @@ pub(super) fn with_read_access<T>(
 
 /// Called under the single-file lock at execution admission. Do not publish a
 /// recovered checkpoint from an ownership check.
-fn verify_timeline_unlocked(path: &Utf8Path) -> Result<()> {
+fn verify_timeline_unlocked(path: &Utf8Path) -> Result<HashSet<String>> {
     if journal_len(path)? != 0 || published_floor(path)?.seq != 0 {
-        index_from_checkpoint_unlocked(
-            path,
-            read_timeline_checkpoint(&timeline_index_path(path))?,
-            Default::default(),
-            1,
-            JournalRead::Inspect,
-        )?;
+        let (index, _) =
+            read_current_index_unlocked(path, Default::default(), JournalRead::Inspect)?;
+        return Ok(index.accepted_prompt_ids);
     }
-    Ok(())
+    Ok(HashSet::new())
 }
 
 pub(crate) fn verify_execution(lease: &AttemptLease) -> Result<()> {
     let state = admitted_under_lease(lease, LogKind::Timeline)?;
-    verify_execution_branches(lease, state)
+    verify_execution_branches(lease, state, verify_timeline_unlocked).map(drop)
 }
 
-// Queuing must not turn a secondary rollback into an automatic delivery.
-// Healthy attempts without maintenance retain their lightweight queue path.
-pub(crate) fn verify_queue_admission(lease: &AttemptLease) -> Result<()> {
+/// Reuse the verified root index for the receipts. A missing checkpoint
+/// must not cause two complete replays during one orphan reconciliation.
+pub(in crate::acp) fn verified_dispatch_receipts(lease: &AttemptLease) -> Result<HashSet<String>> {
+    ensure!(lease.is_maintenance(), MaintenanceError::InvalidScope);
+    let dir = lease.attempt_dir();
+    let state = admitted(dir, LogKind::Timeline)?;
+    verify_execution_branches(lease, state, |path| dispatch_receipts_unlocked(dir, path))
+}
+
+/// The queue writer already holds the attempt lease. Use the same evidence
+/// rules as exclusive reentry without obtaining another lease or publishing.
+pub(in crate::acp) fn dispatch_receipts_under_writer(dir: &Utf8Path) -> Result<HashSet<String>> {
+    let root = crate::acp::branches::branch_timeline_path(dir, ROOT_BRANCH_ID);
+    with_jsonl_file_lock(&root, || dispatch_receipts_unlocked(dir, &root))
+}
+
+fn dispatch_receipts_unlocked(dir: &Utf8Path, path: &Utf8Path) -> Result<HashSet<String>> {
+    let log = open_evidence(dir, path)?;
+    let Some(index) = open_evidence(dir, &timeline_index_path(path))? else {
+        return verify_timeline_unlocked(path);
+    };
+    // Ordinary history can rebuild a shorter journal. A lost suffix may
+    // contain the very receipt that would prevent a second submission.
+    // Opening a brand-new history page can publish an empty checkpoint
+    // before the first journal is created. A missing file contributes no
+    // bytes, but can never satisfy a checkpoint with evidence of a record.
+    let len = match log {
+        Some(file) => file.metadata()?.len(),
+        None => 0,
+    };
+    let checkpoint: TimelineMaterializedIndex = serde_json::from_reader(BufReader::new(index))
+        .context(MaintenanceError::InvalidEvidence)?;
+    ensure!(
+        checkpoint.covered_offset <= len && checkpoint.observed_length <= len,
+        MaintenanceError::InvalidEvidence
+    );
+    if len == 0 {
+        ensure!(
+            checkpoint.covered_revision == 0
+                && checkpoint.event_count == 0
+                && checkpoint.patch_count == 0
+                && checkpoint.runtime_projection.latest_seq == 0
+                && checkpoint.item_locators.is_empty()
+                && checkpoint.accepted_prompt_ids.is_empty(),
+            MaintenanceError::InvalidEvidence
+        );
+        return verify_timeline_unlocked(path);
+    }
+    let (verified, _) = index_from_checkpoint_unlocked(
+        path,
+        Some(checkpoint),
+        Default::default(),
+        1,
+        JournalRead::Inspect,
+    )?;
+    Ok(verified.accepted_prompt_ids)
+}
+
+// A queue action or manual decision can advance a workflow without opening
+// its Timeline. Recheck every repaired branch here, but keep untouched
+// attempts on the lightweight path.
+pub(crate) fn verify_repaired_execution(lease: &AttemptLease) -> Result<()> {
     if let Some(state) = admitted_under_lease(lease, LogKind::Timeline)? {
-        verify_execution_branches(lease, Some(state))?;
+        verify_execution_branches(lease, Some(state), verify_timeline_unlocked)?;
     }
     Ok(())
 }
 
-fn verify_execution_branches(lease: &AttemptLease, state: Option<MaintenanceRecord>) -> Result<()> {
-    let verify = |id: &str| {
-        let path = crate::acp::branches::branch_timeline_path(lease.attempt_dir(), id);
-        with_jsonl_file_lock(&path, || verify_timeline_unlocked(&path))
-    };
-    verify(ROOT_BRANCH_ID)?;
+fn verify_execution_branches(
+    lease: &AttemptLease,
+    state: Option<MaintenanceRecord>,
+    verify_root: impl FnOnce(&Utf8Path) -> Result<HashSet<String>>,
+) -> Result<HashSet<String>> {
+    let root = crate::acp::branches::branch_timeline_path(lease.attempt_dir(), ROOT_BRANCH_ID);
+    let accepted = with_jsonl_file_lock(&root, || verify_root(&root))?;
     if let Some(op) = state {
         for branch in publication::witnessed_branches(lease.attempt_dir(), &op)? {
             if branch != ROOT_BRANCH_ID {
@@ -625,11 +681,11 @@ fn verify_execution_branches(lease: &AttemptLease, state: Option<MaintenanceReco
                     )?,
                     MaintenanceError::HistoryOnly
                 );
-                verify(&branch)?;
+                with_jsonl_file_lock(&path, || verify_timeline_unlocked(&path))?;
             }
         }
     }
-    Ok(())
+    Ok(accepted)
 }
 
 /// A whole-file rewrite must account for superseded rows and uncommitted bytes.

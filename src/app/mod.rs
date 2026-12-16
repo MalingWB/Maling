@@ -1417,7 +1417,8 @@ impl RuntimeLifecycleEvent {
     }
 }
 
-pub type AgentSelection = dyn Fn(ManagedAgentId, crate::config::ResolvedAgentLaunch) + Send + Sync;
+pub type AgentSelection =
+    dyn Fn(ManagedAgentId, crate::config::AgentLaunchResolution) + Send + Sync;
 
 pub struct App {
     agent_selection: Option<Arc<AgentSelection>>,

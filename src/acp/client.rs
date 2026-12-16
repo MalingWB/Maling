@@ -486,6 +486,13 @@ impl DoctorDeadline {
 }
 
 pub fn doctor_diagnostic_error(error: &anyhow::Error) -> DiagnosticError {
+    if error.is::<ModelConfigUnavailable>() {
+        return DiagnosticError {
+            code: ModelConfigUnavailable::CODE.to_owned(),
+            params: json!({}),
+            raw: None,
+        };
+    }
     if let Some(setup) = error.downcast_ref::<crate::onboarding::model::SetupError>() {
         return DiagnosticError {
             code: setup.code.to_string(),
@@ -3111,8 +3118,12 @@ fn doctor_in_dir(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("acp.model-config-unavailable")]
+#[error("{}", ModelConfigUnavailable::CODE)]
 pub struct ModelConfigUnavailable;
+
+impl ModelConfigUnavailable {
+    pub const CODE: &'static str = "acp.model-config-unavailable";
+}
 
 /// Discovers exactly one model without sending session/prompt or borrowing a catalog.
 pub fn probe_model_config(

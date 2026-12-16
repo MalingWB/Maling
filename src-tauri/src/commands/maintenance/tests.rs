@@ -61,6 +61,202 @@ fn admit_with_id(dir: &camino::Utf8Path, id: &str) -> AcpLifecycleOwner {
 }
 
 #[test]
+fn manual_check_maintenance_error_survives_desktop_and_im_bridges() {
+    for cause in [
+        MaintenanceError::HistoryOnly,
+        MaintenanceError::MaintenancePending,
+        MaintenanceError::IoFailed,
+    ] {
+        let shared = InterventionError::from_command_error(cause.code(), Value::Null);
+        let desktop = intervention_command_error(shared);
+        assert_eq!(desktop.code, cause.code());
+        let im = InterventionError::from_command_error(desktop.code, desktop.params);
+        assert_eq!(im.details["commandCode"], cause.code());
+    }
+}
+
+#[test]
+fn reentry_recovers_an_idle_orphan_dispatch_without_resending() {
+    let (_tmp, app, target, dir) = project();
+    let item = prompt_queue::enqueue_prompt(&dir, "not admitted".to_string(), vec![]).unwrap();
+    let path = prompt_queue::queue_path(&dir);
+    // Crash just after the claim was published, before turn admission.
+    let mut claimed = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    claimed.items[0].state = prompt_queue::QueuedPromptState::Dispatching;
+    claimed.revision += 1;
+    write_json(&path, &claimed).unwrap();
+    let before = fs::read(&path).unwrap();
+    let run = app.paths.run_file("task-046", "run-060");
+    let run_bytes = fs::read(&run).unwrap();
+    assert_eq!(
+        prompt_queue::read_prompt_queue_snapshot(&dir).unwrap(),
+        claimed
+    );
+    let writer = AttemptLease::try_write(&dir).unwrap();
+    assert!(!entered(&app, target.clone()).unwrap().changed);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    drop(writer);
+
+    let result = entered(&app, target.clone()).unwrap();
+    assert!(
+        result.changed,
+        "idle reentry must reconcile a stranded dispatch"
+    );
+    let response = serde_json::to_value(result.lifecycle.unwrap()).unwrap();
+    assert_eq!(response["promptQueue"]["items"][0]["state"], "queued");
+    assert_eq!(response["promptQueue"]["autoDispatchSuspended"], true);
+    let restored = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    assert_eq!(restored.items, vec![item]);
+    assert!(restored.auto_dispatch_suspended);
+    assert_eq!(restored.revision, claimed.revision + 1);
+    assert_eq!(
+        prompt_queue::claim_next_for_auto_dispatch(&dir, restored.revision).unwrap(),
+        prompt_queue::AutoClaimResult::Suspended,
+    );
+    assert!(!entered(&app, target).unwrap().changed);
+    assert_eq!(
+        prompt_queue::read_prompt_queue_snapshot(&dir).unwrap(),
+        restored
+    );
+    assert_eq!(fs::read(&run).unwrap(), run_bytes);
+}
+
+#[test]
+fn reentry_skips_live_claims_and_unsettled_turns_and_preserves_manual_mode() {
+    let (_tmp, app, target, dir) = project();
+    let item = prompt_queue::enqueue_prompt(&dir, "manual".to_string(), vec![]).unwrap();
+    prompt_queue::claim_queued_prompt(&dir, &item.id).unwrap();
+    let path = prompt_queue::queue_path(&dir);
+    let active = fs::read(&path).unwrap();
+    assert!(!entered(&app, target.clone()).unwrap().changed);
+    assert_eq!(fs::read(&path).unwrap(), active);
+    prompt_queue::release_queued_prompt(&dir, &item.id).unwrap();
+
+    let owner = admit(&dir);
+    events::release_session_execution(&dir.join("acp.snapshot.json"), &owner);
+    let mut queue = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    queue.items[0].state = prompt_queue::QueuedPromptState::Dispatching;
+    queue.dispatch_mode = prompt_queue::DispatchMode::Manual;
+    queue.revision += 1;
+    write_json(&path, &queue).unwrap();
+    assert!(!entered(&app, target.clone()).unwrap().changed);
+    assert_eq!(
+        prompt_queue::read_prompt_queue_snapshot(&dir).unwrap(),
+        queue
+    );
+    let mut expected = target;
+    expected["expected"] = json!(owner);
+    assert!(entered(&app, expected).unwrap().changed);
+    let restored = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    assert_eq!(restored.items, vec![item]);
+    assert_eq!(restored.dispatch_mode, prompt_queue::DispatchMode::Manual);
+    assert!(!restored.auto_dispatch_suspended);
+}
+
+#[test]
+fn reentry_checks_the_prompt_receipt_and_keeps_unverifiable_dispatches() {
+    enum Journal {
+        Healthy,
+        ZeroTail,
+        Truncated,
+        EarlierPrefix,
+    }
+    for journal in [
+        Journal::Healthy,
+        Journal::ZeroTail,
+        Journal::Truncated,
+        Journal::EarlierPrefix,
+    ] {
+        let (_tmp, app, target, dir) = project();
+        let sent = prompt_queue::enqueue_prompt(&dir, "sent".to_string(), vec![]).unwrap();
+        let waiting = prompt_queue::enqueue_prompt(&dir, "waiting".to_string(), vec![]).unwrap();
+        let queue_path = prompt_queue::queue_path(&dir);
+        let mut queue = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+        queue.items[0].state = prompt_queue::QueuedPromptState::Dispatching;
+        queue.revision += 1;
+        write_json(&queue_path, &queue).unwrap();
+        let log = dir.join("acp.timeline.jsonl");
+        let prior = events::user_prompt_event(
+            1,
+            "session-001".into(),
+            "prior".into(),
+            Some("prior-prompt".into()),
+            false,
+            vec![],
+        );
+        events::append_timeline_patch(&log, prior.id.clone(), prior.seq, &prior).unwrap();
+        let prefix = fs::read(&log).unwrap();
+        let event = events::user_prompt_event(
+            2,
+            "session-001".into(),
+            sent.content,
+            Some(sent.prompt_id.clone()),
+            false,
+            vec![],
+        );
+        events::append_timeline_patch(&log, event.id.clone(), event.seq, &event).unwrap();
+        assert!(
+            gold_band::acp::timeline::read_indexed_accepted_prompt_ids(&log)
+                .unwrap()
+                .contains(&sent.prompt_id)
+        );
+        let index = log.with_extension("index.json");
+        let checkpoint = fs::read(&index).unwrap();
+        match journal {
+            Journal::Healthy => {}
+            Journal::Truncated => fs::write(&log, []).unwrap(),
+            Journal::EarlierPrefix => fs::write(&log, prefix).unwrap(),
+            Journal::ZeroTail => fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .unwrap()
+                .write_all(&[0; 32])
+                .unwrap(),
+        }
+        let original = fs::read(&log).unwrap();
+        let result = entered(&app, target.clone()).unwrap();
+        let after = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+        if !matches!(journal, Journal::Healthy) {
+            assert!(result.warning.is_some());
+            if matches!(journal, Journal::Truncated | Journal::EarlierPrefix) {
+                assert_eq!(
+                    result.warning.as_deref(),
+                    Some(MaintenanceError::InvalidEvidence.code())
+                );
+                // Browsing a shorter history and a later queue write must both
+                // preserve the evidence that this prompt may have been accepted.
+                let history = gold_band::acp::timeline::read_indexed_timeline_page(
+                    &log, None, None, None, 10,
+                )
+                .unwrap();
+                assert_eq!(
+                    history.events.len(),
+                    usize::from(matches!(journal, Journal::EarlierPrefix))
+                );
+                let preserved = fs::read(&index).unwrap() == checkpoint;
+                let write = prompt_queue::enqueue_prompt(&dir, "another".to_string(), vec![]);
+                assert_eq!(
+                    prompt_queue::read_prompt_queue_snapshot(&dir).unwrap(),
+                    queue,
+                    "enqueue after unverified reentry changed the dispatch: {write:?}, history preserved evidence: {preserved}"
+                );
+                assert!(preserved, "history replaced the longer checkpoint");
+                assert!(write.is_err());
+            }
+            assert!(!result.changed);
+            assert_eq!(after, queue);
+            assert_eq!(fs::read(&index).unwrap(), checkpoint);
+        } else {
+            assert!(result.changed);
+            assert_eq!(after.items, vec![waiting]);
+            assert!(after.auto_dispatch_suspended);
+            assert!(!entered(&app, target).unwrap().changed);
+        }
+        assert_eq!(fs::read(&log).unwrap(), original);
+    }
+}
+
+#[test]
 fn reentry_only_settles_the_matching_orphan_and_never_dispatches_the_queue() {
     for damaged in [false, true] {
         for stopping in [false, true] {
@@ -325,6 +521,26 @@ fn damaged_project() -> (tempfile::TempDir, App, Value, Utf8PathBuf) {
         .write_all(&[0; 123])
         .unwrap();
     (tmp, app, target, dir)
+}
+
+#[test]
+fn reentry_preserves_a_stranded_claim_after_a_repaired_timeline_rolls_back() {
+    let (_tmp, app, target, dir) = damaged_project();
+    let input = log_command("timeline", &target);
+    let token = inspect_damage(&app, input.clone()).unwrap().token.unwrap();
+    assert!(!confirm(&app, input, &token).unwrap().history_only);
+    prompt_queue::enqueue_prompt(&dir, "unverified".to_string(), vec![]).unwrap();
+    let path = prompt_queue::queue_path(&dir);
+    let mut queue = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    queue.items[0].state = prompt_queue::QueuedPromptState::Dispatching;
+    queue.revision += 1;
+    write_json(&path, &queue).unwrap();
+    let before = fs::read(&path).unwrap();
+    fs::write(dir.join("acp.timeline.jsonl"), []).unwrap();
+    let result = entered(&app, target).unwrap();
+    assert!(!result.changed);
+    assert!(result.warning.is_some());
+    assert_eq!(fs::read(&path).unwrap(), before);
 }
 
 #[test]

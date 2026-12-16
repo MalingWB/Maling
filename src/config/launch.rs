@@ -14,12 +14,16 @@ use anyhow::Result;
 #[derive(Default)]
 struct ActiveLaunches {
     last_generation: u64,
+    last_resolution: u64,
     desktop: bool,
     agents: BTreeMap<ManagedAgentId, LaunchSlot>,
 }
 
 struct LaunchSlot {
     generation: u64,
+    // Order by the original executable lookup, not by response arrival.
+    // This watermark never changes the generation or pool key.
+    healthy_resolution: u64,
     // A pending probe for a new candidate cannot grant execution rights.
     configured: bool,
     fingerprint: Option<String>,
@@ -29,13 +33,41 @@ impl LaunchSlot {
     // A request that started before first activation can join the winner
     // only for the same target. A fresh resolution after activation can
     // legitimately discover that PATH now selects another executable.
-    fn accepts(&self, generation: u64, was_active: bool, resolved: Option<&str>) -> bool {
+    fn accepts(
+        &self,
+        generation: u64,
+        active_resolution: Option<u64>,
+        resolved: Option<&str>,
+    ) -> bool {
         self.generation == generation
-            && (was_active || self.fingerprint.is_none() || self.fingerprint.as_deref() == resolved)
+            && match resolved {
+                None => match active_resolution {
+                    None => self.fingerprint.is_none(),
+                    Some(order) => order > self.healthy_resolution,
+                },
+                Some(f) => {
+                    active_resolution.is_some()
+                        || self
+                            .fingerprint
+                            .as_deref()
+                            .is_none_or(|current| current == f)
+                }
+            }
     }
 }
 
 impl ActiveLaunches {
+    fn begin_resolution(&mut self, id: &ManagedAgentId) -> Option<(u64, Option<u64>)> {
+        let Some(slot) = self.agents.get(id) else {
+            return Some((0, None));
+        };
+        if slot.fingerprint.is_none() {
+            return Some((slot.generation, None));
+        }
+        self.last_resolution = self.last_resolution.checked_add(1)?;
+        Some((slot.generation, Some(self.last_resolution)))
+    }
+
     fn replace(
         &mut self,
         id: &ManagedAgentId,
@@ -48,6 +80,7 @@ impl ActiveLaunches {
             id.clone(),
             LaunchSlot {
                 generation: self.last_generation,
+                healthy_resolution: 0,
                 configured,
                 fingerprint,
             },
@@ -83,20 +116,20 @@ pub fn register_desktop_launches<'a>(
 pub struct AgentLaunchProbe<'a> {
     id: &'a ManagedAgentId,
     generation: u64,
-    was_active: bool,
+    active_resolution: Option<u64>,
 }
 
 impl<'a> AgentLaunchProbe<'a> {
     pub fn begin(id: &'a ManagedAgentId) -> Option<Self> {
         let mut active = ACTIVE.lock().ok()?;
-        let (generation, was_active) = match active.agents.get(id) {
-            Some(slot) => (slot.generation, slot.fingerprint.is_some()),
-            None => (active.replace(id, false, None)?, false),
-        };
+        if !active.agents.contains_key(id) {
+            active.replace(id, false, None)?;
+        }
+        let (generation, active_resolution) = active.begin_resolution(id)?;
         Some(Self {
             id,
             generation,
-            was_active,
+            active_resolution,
         })
     }
 
@@ -107,7 +140,7 @@ impl<'a> AgentLaunchProbe<'a> {
         let Some(slot) = active.agents.get(self.id) else {
             return false;
         };
-        slot.accepts(self.generation, self.was_active, resolved)
+        slot.accepts(self.generation, self.active_resolution, resolved)
     }
 }
 
@@ -201,24 +234,74 @@ pub struct AgentLaunchVersion {
     pub(crate) generation: u64,
 }
 
+/// A selection has an input identity even when no executable was resolved.
+/// Keep the original error and never retry PATH resolution in the callback.
+pub type AgentLaunchResolution = Result<ResolvedAgentLaunch, (AgentLaunchRequest, anyhow::Error)>;
+
+#[derive(Clone, Copy)]
+pub struct AgentLaunchRequest {
+    generation: u64,
+    active_resolution: Option<u64>,
+    inputs: blake3::Hash,
+}
+
+impl AgentLaunchRequest {
+    pub fn is_current(
+        &self,
+        id: &ManagedAgentId,
+        config: &ManagedAgentConfig,
+        use_local: bool,
+        require_local: bool,
+        fingerprint: Option<&str>,
+    ) -> bool {
+        ACTIVE
+            .lock()
+            .is_ok_and(|launches| match launches.agents.get(id) {
+                Some(slot) => slot.accepts(self.generation, self.active_resolution, fingerprint),
+                None => self.generation == 0 && !launches.desktop,
+            })
+            && config
+                .request_inputs(use_local, require_local)
+                .is_ok_and(|digest| digest == self.inputs)
+    }
+}
+
 /// Never serialize this object. Its adapter includes the actual child environment.
 #[derive(Clone)]
 pub struct ResolvedAgentLaunch {
     pub adapter: AcpAdapterConfig,
     pub fingerprint: String,
     pub(crate) agent_id: ManagedAgentId,
-    request_inputs: blake3::Hash,
-    was_active: bool,
-    version: AgentLaunchVersion,
+    request: AgentLaunchRequest,
+    digest: blake3::Hash,
 }
 
 impl ResolvedAgentLaunch {
+    /// Called under the desktop publication lock, even for an unchanged healthy result.
+    pub fn confirm_health(&self) -> Result<()> {
+        let Some(order) = self.request.active_resolution else {
+            return Ok(());
+        };
+        let mut launches = ACTIVE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("agent.probe-failed"))?;
+        if let Some(slot) = launches.agents.get_mut(&self.agent_id)
+            && slot.generation == self.request.generation
+        {
+            slot.healthy_resolution = slot.healthy_resolution.max(order);
+        }
+        Ok(())
+    }
+
     pub fn owns_diagnostic(&self, diagnostic: &super::ProviderDiagnosticSnapshot) -> bool {
         diagnostic.config_fingerprint.as_deref() == Some(self.fingerprint.as_str())
     }
 
     pub(crate) fn version(&self) -> AgentLaunchVersion {
-        self.version
+        AgentLaunchVersion {
+            digest: self.digest,
+            generation: self.request.generation,
+        }
     }
 
     /// The requested launch can still be admitted even when PATH selected a
@@ -229,21 +312,13 @@ impl ResolvedAgentLaunch {
         use_local_claude: bool,
         require_local_claude_executable: bool,
     ) -> bool {
-        let current =
-            ACTIVE
-                .lock()
-                .is_ok_and(|launches| match launches.agents.get(&self.agent_id) {
-                    Some(slot) => slot.accepts(
-                        self.version.generation,
-                        self.was_active,
-                        Some(&self.fingerprint),
-                    ),
-                    None => self.version.generation == 0 && !launches.desktop,
-                });
-        current
-            && config
-                .request_inputs(use_local_claude, require_local_claude_executable)
-                .is_ok_and(|digest| digest == self.request_inputs)
+        self.request.is_current(
+            &self.agent_id,
+            config,
+            use_local_claude,
+            require_local_claude_executable,
+            Some(&self.fingerprint),
+        )
     }
 
     /// Only the configuration writer which just activated this launch may
@@ -253,7 +328,7 @@ impl ResolvedAgentLaunch {
             && current_agent_launch_generation(&self.agent_id, &self.fingerprint)
                 == Some(generation)
         {
-            self.version.generation = generation;
+            self.request.generation = generation;
         }
     }
 }
@@ -301,16 +376,50 @@ impl ManagedAgentConfig {
         id: &ManagedAgentId,
         use_local_claude: bool,
         require_local_claude_executable: bool,
-        _cwd: &Path,
+        cwd: &Path,
     ) -> Result<ResolvedAgentLaunch> {
-        let (generation, was_active) = ACTIVE
+        self.resolve_selection_in(id, use_local_claude, require_local_claude_executable, cwd)?
+            .map_err(|(_, error)| error)
+    }
+
+    /// Only a failure to capture a trustworthy request prevents reporting a
+    /// selection. Adapter errors belong to that request and travel with it.
+    pub(crate) fn resolve_selection_in(
+        &self,
+        id: &ManagedAgentId,
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+        cwd: &Path,
+    ) -> Result<AgentLaunchResolution> {
+        let (generation, active_resolution) = ACTIVE
             .lock()
             .map_err(|_| anyhow::anyhow!("agent.probe-failed"))?
-            .agents
-            .get(id)
-            .map_or((0, false), |slot| {
-                (slot.generation, slot.fingerprint.is_some())
-            });
+            .begin_resolution(id)
+            .ok_or_else(|| anyhow::anyhow!("agent.probe-failed"))?;
+        let request = AgentLaunchRequest {
+            generation,
+            active_resolution,
+            inputs: self.request_inputs(use_local_claude, require_local_claude_executable)?,
+        };
+        Ok(self
+            .resolve_request_in(
+                id,
+                use_local_claude,
+                require_local_claude_executable,
+                cwd,
+                request,
+            )
+            .map_err(|error| (request, error)))
+    }
+
+    fn resolve_request_in(
+        &self,
+        id: &ManagedAgentId,
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+        _cwd: &Path,
+        request: AgentLaunchRequest,
+    ) -> Result<ResolvedAgentLaunch> {
         let mut adapter = self.executable_adapter(id)?;
         adapter.args = resolve_adapter(&adapter)?.args;
         adapter.env = resolved_adapter_env(&adapter.env);
@@ -358,6 +467,9 @@ impl ManagedAgentConfig {
             claude,
             required,
         ))?);
+        if let Some(backend) = crate::acp::adapter::pin_dsh_backend(id.as_str(), &mut adapter)? {
+            identity.update(&serde_json::to_vec(&backend)?);
+        }
         #[cfg(windows)]
         if let Some(backend) =
             crate::acp::adapter::pin_zcode_backend(id.as_str(), _cwd, &mut adapter.env)?
@@ -369,10 +481,8 @@ impl ManagedAgentConfig {
             agent_id: id.clone(),
             adapter,
             fingerprint: digest.to_hex().to_string(),
-            request_inputs: self
-                .request_inputs(use_local_claude, require_local_claude_executable)?,
-            was_active,
-            version: AgentLaunchVersion { digest, generation },
+            request,
+            digest,
         })
     }
 }
@@ -383,6 +493,73 @@ mod zcode_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_identity_dsh_tracks_only_the_selected_node() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("npm prefix");
+        let package = prefix.join("node_modules/@deepseek-ai/dsh");
+        fs::create_dir_all(package.join("lib")).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@deepseek-ai/dsh","bin":{"dsh":"lib/bin.js"}}"#,
+        )
+        .unwrap();
+        fs::write(package.join("lib/bin.js"), "// synthetic").unwrap();
+        let shim = prefix.join("dsh.cmd");
+        fs::write(
+            &shim,
+            r#""%dp0%\node_modules\@deepseek-ai\dsh\lib\bin.js" %*"#,
+        )
+        .unwrap();
+
+        let node = if cfg!(windows) { "node.exe" } else { "node" };
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join(node), b"second").unwrap();
+        let id: ManagedAgentId = "deepseek-harness".parse().unwrap();
+        let mut config = crate::config::catalog_agent_default_config(id.as_str()).unwrap();
+        config.executable_path = Some(shim.to_str().unwrap().to_owned());
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        config
+            .adapter
+            .env
+            .insert("PATH".into(), path.into_string().unwrap());
+        let resolve = || {
+            config
+                .resolve_launch(&id, false, false)
+                .unwrap()
+                .fingerprint
+        };
+
+        // Keep the configured PATH and shim fixed. Only PATH contents vary.
+        let original = config.resolve_launch(&id, false, false).unwrap();
+        let baseline = original.fingerprint;
+        fs::write(first.join("unrelated-tool"), b"other").unwrap();
+        assert_eq!(resolve(), baseline);
+        fs::write(first.join(node), b"first").unwrap();
+        let preferred = resolve();
+        assert_ne!(preferred, baseline, "DSH now launches the first PATH node");
+        assert_eq!(
+            Path::new(&original.adapter.command),
+            dunce::canonicalize(second.join(node)).unwrap()
+        );
+        assert_eq!(original.adapter.args.len(), 5);
+        assert_eq!(
+            Path::new(&original.adapter.args[4]),
+            dunce::canonicalize(package.join("package.json")).unwrap()
+        );
+
+        fs::write(prefix.join(node), b"adjacent").unwrap();
+        let adjacent = resolve();
+        assert_ne!(adjacent, preferred);
+        fs::remove_file(first.join(node)).unwrap();
+        assert_eq!(resolve(), adjacent, "adjacent node still wins over PATH");
+    }
 
     #[test]
     fn launch_identity_concurrent_bootstrap_can_join_but_late_failures_cannot_clear_success() {
