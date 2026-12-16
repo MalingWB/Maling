@@ -549,7 +549,7 @@ export interface RuntimeApi {
   listRecentConnections(): Promise<RecentConnectionVm[]>;
   listTerminalSessions(): Promise<TerminalSessionVm[]>;
   pickDirectory(): Promise<string | null>;
-  openLocalTerminal(cwd?: string | null): Promise<TerminalSessionVm>;
+  openLocalTerminal(cwd?: string | null, scopeKey?: string | null): Promise<TerminalSessionVm>;
   openRemoteTerminal(connectionId: string): Promise<TerminalSessionVm>;
   provideTerminalAuth(sessionId: string, answers: string[]): Promise<void>;
   openDetachedWindow(kind: import('../types').DetachedWindowKind, sessionId?: string | null): Promise<import('../types').DetachedWindowVm>;

@@ -1,7 +1,7 @@
 import { AlarmClock, Bot, Braces, FileCode2, FileDiff, FileText, FolderOpen, GitBranch, Globe, Hammer, PanelRightClose, PencilLine, Settings2, SquareTerminal, TriangleAlert, Workflow } from 'lucide-react';
 
 import { memo, type ReactNode, useMemo } from 'react';
-import { ExternalLink, LoaderCircle } from 'lucide-react';
+import { ExternalLink, LoaderCircle, X } from 'lucide-react';
 import { isTauriRuntime } from '@/api/shared';
 import { isPanelResource, useWorkspaceWindow } from '@/lib/workspace-detached';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
@@ -35,7 +35,7 @@ export const RightWorkspaceDock = memo(function RightWorkspaceDock({
 
   return (
     <section
-      className="flex h-full min-h-0 min-w-0 flex-col bg-background"
+      className="flex h-full min-h-0 min-w-0 flex-col bg-card text-card-foreground"
       aria-label={t('workspace.rightWorkspace')}
       data-right-workspace-active-source-control-path={active?.kind === 'source-control' ? active.root.workspacePath ?? 'main' : undefined}
       data-right-workspace-dock="true"
@@ -206,7 +206,7 @@ function useWorkspaceEntryOptions(): WorkspaceEntryOption[] {
  * always shown; transient resources without a fixed entry (agent transcripts,
  * workflow views, files, diffs...) appear as dynamic icons while open.
  * Clicking an icon opens or focuses its resource; clicking the icon of the
- * active resource closes that resource (the drawer follows the empty state).
+ * visible resource collapses the drawer without releasing any resources.
  * The rail has a fixed width and never resizes — dragging only affects the
  * drawer content area.
  */
@@ -218,17 +218,20 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
   onToggleExpanded?: () => void;
 }) {
   const { t } = useTranslation();
-  const { tabs, activeTabKey, activateTab, closeTab } = useRightWorkspace();
+  const { tabs, activeTabKey, activateTab, closeTab, closeWorkspace } = useRightWorkspace();
   const options = useWorkspaceEntryOptions();
+  const activeResource = expanded ? tabs.find(tab => tab.key === activeTabKey) : undefined;
+  const closeLabel = `${t('common.close')} ${activeResource?.title ?? ''}`;
+  const iconClass = 'workspace-rail-icon relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring';
   const dynamicTabs = tabs.filter(tab => !options.some(option => option.key === tab.key));
   const selectTab = (key: string) => {
-    if (expanded && activeTabKey === key) void closeTab(key);
+    if (expanded && activeTabKey === key) void closeWorkspace();
     else void activateTab(key);
   };
 
   return (
     <div
-      className="flex h-full min-h-0 shrink-0 flex-col items-center gap-1 overflow-y-auto border-l border-sidebar-border bg-sidebar py-2 [scrollbar-width:none]"
+      className="flex h-full min-h-0 shrink-0 flex-col items-center gap-1 overflow-y-auto bg-sidebar py-3 [scrollbar-width:none]"
       style={{ width: RIGHT_WORKSPACE_ICON_RAIL_WIDTH }}
       aria-label={t('workspace.rightWorkspace')}
       data-right-workspace-icon-rail="true"
@@ -243,10 +246,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
             <TooltipTrigger asChild>
               <button
                 type="button"
-                className={cn(
-                  'relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                  active && expanded && 'bg-primary text-primary-foreground shadow-sm hover:bg-primary hover:text-primary-foreground',
-                )}
+                className={iconClass}
                 onClick={() => tabs.some(tab => tab.key === option.key) ? selectTab(option.key) : option.open()}
                 aria-label={option.label}
                 aria-pressed={active && expanded}
@@ -267,10 +267,7 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
               <TooltipTrigger asChild>
                 <button
                   type="button"
-                  className={cn(
-                    'relative grid size-9 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-                    active && expanded && 'bg-primary text-primary-foreground shadow-sm hover:bg-primary hover:text-primary-foreground',
-                  )}
+                  className={iconClass}
                   onClick={() => selectTab(tab.key)}
                   aria-label={tab.title}
                   aria-pressed={active && expanded}
@@ -284,13 +281,26 @@ export const RightWorkspaceIconRail = memo(function RightWorkspaceIconRail({
           </Tooltip>
         );
       })}
+      <div className="mt-auto" />
+      {activeResource && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="icon" className="size-9 shrink-0 text-muted-foreground"
+              data-right-workspace-rail-close="true" aria-label={closeLabel}
+              onClick={() => void closeTab(activeResource.key)}>
+              <X className="size-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="left">{closeLabel}</TooltipContent>
+        </Tooltip>
+      )}
       {onToggleExpanded ? (
         <Tooltip>
           <TooltipTrigger asChild>
             <button
               type="button"
               className={cn(
-                'mt-auto grid size-9 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+                'grid size-9 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
                 expanded && 'bg-sidebar-accent text-foreground',
               )}
               onClick={onToggleExpanded}

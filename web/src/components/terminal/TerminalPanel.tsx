@@ -33,34 +33,35 @@ import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { ServerConnectionInput, ServerConnectionVm, TerminalAuthPromptVm, TerminalEventVm, TerminalSessionVm } from '@/types';
 
-/**
- * The live terminal panel: a session tab bar (local + remote), shared with the
- * backend session model. This is the single terminal surface; it is mounted both
- * as a `terminal` resource in the workspace right dock and (historically) on the
- * standalone connections page. Sessions are always global and shared.
- *
- * Local terminal cwd follows a Q10 fallback: the active workspace path, then the
- * workspace/repo root, then an explicit directory picker.
- */
-export function TerminalPanel(
-  {
-    workspaceRoot,
-    activeWorkspacePath,
-    activeWorkspaceUnavailable = false,
-  }: {
-    workspaceRoot?: string | null;
-    activeWorkspacePath?: string | null;
-    /** 修复06：会话工作位置不可用（worktree 已释放/未解析）时为 true，
-     * 此时不允许把主仓库根目录作为本地终端 cwd 预设，必须由用户显式选目录。 */
-    activeWorkspaceUnavailable?: boolean;
-  },
-) {
+type TerminalPanelProps = {
+  scopeKey?: string | null;
+  workspaceName?: string;
+  workspaceRoot?: string | null;
+  activeWorkspacePath?: string | null;
+  activeWorkspaceUnavailable?: boolean;
+};
+
+// Only tab IDs survive a dock remount. PTYs and bounded history belong to Rust.
+const lastLocalTab = new Map<string, string>();
+const localOpened = new EventTarget();
+
+export function TerminalPanel(props: TerminalPanelProps) {
+  return <ScopedTerminalPanel key={props.scopeKey ?? 'global'} {...props} />;
+}
+
+function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   const [sessions, setSessions] = useState<TerminalSessionVm[]>([]);
   const [connections, setConnections] = useState<ServerConnectionVm[]>([]);
   const [detachedIds, setDetachedIds] = useState<Set<string>>(new Set());
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => scopeKey ? lastLocalTab.get(scopeKey) ?? null : null);
+  const listVersion = useRef(0);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; listVersion.current++; };
+  }, []);
   const [terminalErrorCode, setTerminalErrorCode] = useState<string | null>(null);
   const [terminalLoading, setTerminalLoading] = useState(false);
   // 修复02：待认证状态按 sessionId 作用域化——多会话并行等待认证时各自持有
@@ -84,15 +85,27 @@ export function TerminalPanel(
   const unknownSessionRefreshInflightRef = useRef(false);
 
   const loadSessions = useCallback(() => {
+    const version = ++listVersion.current;
     return listTerminalSessions()
       .then((next) => {
+        if (version !== listVersion.current) return;
         setSessions(next);
-        setActiveSessionId((current) => current && next.some((session) => session.sessionId === current)
-          ? current
-          : next.find((session) => session.status !== 'Closed')?.sessionId ?? null);
+        setActiveSessionId(current => current && next.some(item => item.sessionId === current) ? current
+          : next.find(item => item.kind === 'local' && (item.scopeKey ?? null) === scopeKey && item.status !== 'Closed')?.sessionId
+            ?? next.find(item => item.kind === 'remote' && item.status !== 'Closed')?.sessionId ?? null);
+        for (const [key, id] of lastLocalTab) {
+          if (!next.some(item => item.sessionId === id && item.scopeKey === key)) lastLocalTab.delete(key);
+        }
       })
-      .catch(() => setTerminalErrorCode('terminal.io'));
-  }, []);
+      .catch(() => { if (version === listVersion.current) setTerminalErrorCode('terminal.io'); });
+  }, [scopeKey]);
+
+  // A previous panel may finish opening a PTY after a rapid A → B → A.
+  useEffect(() => {
+    const refresh = () => { void loadSessions(); };
+    localOpened.addEventListener('opened', refresh);
+    return () => localOpened.removeEventListener('opened', refresh);
+  }, [loadSessions]);
 
   const refreshIfUnknownSession = useCallback((sessionId: string) => {
     if (sessionsRef.current.some((session) => session.sessionId === sessionId)) return;
@@ -136,8 +149,14 @@ export function TerminalPanel(
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void subscribeTerminalEvents((event: TerminalEventVm) => {
-      refreshIfUnknownSession(event.sessionId);
+      if (disposed) return;
+      if (event.event === 'failed' || event.event === 'exited') {
+        if (sessionsRef.current.length) listVersion.current++;
+      } else {
+        refreshIfUnknownSession(event.sessionId);
+      }
       if (event.event === 'output') {
+        if (sessionsRef.current.some(item => item.sessionId === event.sessionId && item.kind === 'local' && item.status === 'Connected')) return;
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: session.status === 'Connected' || session.status === 'Closed' ? session.status : 'Connected' }
           : session));
@@ -193,7 +212,8 @@ export function TerminalPanel(
           });
         }
       } else if (event.event === 'failed') {
-        setTerminalErrorCode(event.code);
+        const failed = sessionsRef.current.find(item => item.sessionId === event.sessionId);
+        if (failed?.kind !== 'local' || (failed.scopeKey ?? null) === scopeKey) setTerminalErrorCode(event.code);
         setSessions((current) => current.filter((session) => session.sessionId !== event.sessionId));
         setActiveSessionId((current) => current === event.sessionId ? null : current);
         setAuthPrompts((current) => {
@@ -224,7 +244,7 @@ export function TerminalPanel(
       disposed = true;
       unlisten?.();
     };
-  }, [refreshIfUnknownSession]);
+  }, [refreshIfUnknownSession, scopeKey]);
 
   // Re-attach when a detached window closes: refresh the detached set + session
   // list so the session's tab reappears (it never ended, just came back).
@@ -244,24 +264,32 @@ export function TerminalPanel(
     };
   }, [refreshDetached, loadSessions]);
 
+  const [invalidPath, setInvalidPath] = useState<string | null>(null);
   const openLocalSession = async () => {
     if (terminalLoading || isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS)) return;
     setTerminalLoading(true);
     setTerminalErrorCode(null);
     try {
-      // Q10: active workspace path → global repo root → explicit picker.
+      // A rejected preset requires an explicit directory on the next attempt.
       // 修复06：工作位置不可用（worktree 已释放/未解析）时两条预设路径都被
       // 跳过——主仓库根目录绝不自动充当 cwd，否则 shell 会作用于主仓库文件；
       // 仅允许用户通过目录选择器显式指定。
       const { activeWorkspacePath, workspaceRoot, activeWorkspaceUnavailable } = pathRef.current;
       const preset = activeWorkspaceUnavailable ? null : (activeWorkspacePath || workspaceRoot);
-      const cwd = preset ?? (await pickDirectory());
-      if (!cwd) return;
-      const session = await openLocalTerminal(cwd);
-      setSessions((current) => [...current, session]);
+      const cwd = preset && preset !== invalidPath ? preset : await pickDirectory();
+      if (!cwd || !mounted.current) return;
+      const session = await openLocalTerminal(cwd, scopeKey);
+      if (!mounted.current) {
+        localOpened.dispatchEvent(new Event('opened'));
+        return;
+      }
+      setSessions(current => current.some(item => item.sessionId === session.sessionId) ? current : [...current, session]);
+      void loadSessions();
       setActiveSessionId(session.sessionId);
-    } catch {
-      setTerminalErrorCode('terminal.local-start-failed');
+    } catch (error) {
+      const invalid = error && typeof error === 'object' && 'code' in error && error.code === 'terminal.invalid-cwd';
+      setTerminalErrorCode(invalid ? 'terminal.invalid-cwd' : 'terminal.local-start-failed');
+      if (invalid) setInvalidPath(activeWorkspacePath || workspaceRoot || null);
     } finally {
       setTerminalLoading(false);
     }
@@ -409,10 +437,15 @@ export function TerminalPanel(
 
   // Sessions currently popped out to their own window are hidden here; they are
   // still live in the backend and reappear when the detached window closes.
-  const visibleSessions = sessions.filter((session) => !detachedIds.has(session.sessionId));
+  const visibleSessions = sessions.filter(session => !detachedIds.has(session.sessionId)
+    && (session.kind === 'remote' || (session.scopeKey ?? null) === scopeKey));
   const visibleSessionIds = new Set(visibleSessions.map((session) => session.sessionId));
-  const effectiveActiveSessionId = activeSessionId && visibleSessionIds.has(activeSessionId) ? activeSessionId : null;
+  const effectiveActiveSessionId = activeSessionId && visibleSessionIds.has(activeSessionId) ? activeSessionId
+    : visibleSessions.find(item => item.kind === 'local' && item.status !== 'Closed')?.sessionId ?? null;
   const activeSession = visibleSessions.find((session) => session.sessionId === effectiveActiveSessionId) ?? null;
+  useLayoutEffect(() => {
+    if (scopeKey && activeSession?.kind === 'local') lastLocalTab.set(scopeKey, activeSession.sessionId);
+  }, [scopeKey, activeSession?.kind, activeSession?.sessionId]);
   const limitReached = isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS);
 
   // 修复02：面板只在激活会话的作用域内渲染其提示行；提示必须属于可见会话。
@@ -470,6 +503,7 @@ export function TerminalPanel(
       <button
         key={session.sessionId}
         type="button"
+        aria-pressed={active}
         onClick={() => setActiveSessionId(session.sessionId)}
         style={{ width: tabWidth }}
         title={sessionLabel(t, session, index)}
@@ -512,6 +546,7 @@ export function TerminalPanel(
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {workspaceName && <div className="truncate px-3 pt-1 text-xs text-muted-foreground" title={activeWorkspacePath ?? undefined}>{workspaceName}</div>}
       {/* Session tab bar + compact actions in one row. The dock's own tab already
           labels the panel, so there is no separate heading. Tabs beyond the row
           width collapse into the overflow dropdown instead of scrolling. */}
@@ -595,7 +630,7 @@ export function TerminalPanel(
                 <SquareTerminal className="size-3.5" />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{t('terminal.newLocal')}</TooltipContent>
+            <TooltipContent>{t('terminal.newLocal')}{!activeWorkspaceUnavailable && activeWorkspacePath && activeWorkspacePath !== invalidPath ? ` · ${activeWorkspacePath}` : ''}</TooltipContent>
           </Tooltip>
           {remoteConnectionsEnabled ? (
             <DropdownMenu>

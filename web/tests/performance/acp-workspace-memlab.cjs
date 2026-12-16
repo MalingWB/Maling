@@ -15,11 +15,11 @@ module.exports = {
     }
   },
   back: async (page) => {
-    // The tab strip is gone; the icon rail hosts navigation. The dynamic
-    // icons for the version/diff resources toggle closed on click.
-    const dynamicIconSelector = '[data-right-workspace-rail-dynamic]';
-    await page.click(dynamicIconSelector);
-    await page.click(dynamicIconSelector);
+    // Release both resources explicitly; selecting the active icon only hides the dock.
+    for (const remaining of [1, 0]) {
+      await page.click('[data-right-workspace-rail-close]');
+      await page.waitForFunction(count => document.querySelectorAll('[data-right-workspace-rail-dynamic]').length === count, {}, remaining);
+    }
     await page.waitForSelector('[data-right-workspace-empty="true"]');
     await page.click('[aria-label="收起右侧工作区"]');
     await page.waitForSelector('[aria-label="展开右侧工作区"]');

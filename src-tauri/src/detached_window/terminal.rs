@@ -75,6 +75,10 @@ pub struct DetachedWindowRegistry {
 }
 
 impl DetachedWindowRegistry {
+    pub(crate) fn contains(&self, label: &str) -> bool {
+        self.shared.lock().is_ok_and(|set| set.contains(label))
+    }
+
     fn insert(&self, label: &str) {
         if let Ok(mut set) = self.shared.lock() {
             set.insert(label.to_string());
@@ -326,7 +330,10 @@ mod tests {
         registry.insert("detached-terminal-a");
         registry.insert("detached-connections");
         assert_eq!(registry.open_labels().len(), 2);
+        assert!(registry.contains("detached-terminal-a"));
+        assert!(!registry.contains("detached-terminal-unregistered"));
         registry.remove("detached-terminal-a");
+        assert!(!registry.contains("detached-terminal-a"));
         assert_eq!(
             registry.open_labels(),
             vec!["detached-connections".to_string()]

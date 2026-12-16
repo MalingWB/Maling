@@ -35,7 +35,7 @@ import { BrowserNativeLifecycle, notifyBrowserLayoutFrame, resolveBrowserResourc
 import { revokeAttachmentPreviewUrls } from '@/lib/attachment-service';
 import { fileContentStore } from './files/file-content-store';
 import { fileExplorerStore } from './files/file-explorer-store';
-import { isWorkLocationUnavailable, worktreePathOfLocation } from '@/lib/workspace-root';
+import { terminalWorkspace } from '@/lib/workspace-root';
 import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { WorkspaceFileReferencePresentationProvider } from './workspace-file-reference-bridge';
 import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen';
@@ -370,13 +370,12 @@ function WorkspaceShellLayout({
   onResetWorkspaceTaskPage,
   onResetRecentTaskPage,
   onRequestTaskRuns,
-  activeWorkspaceId: _activeWorkspaceId,
+  activeWorkspaceId,
   defaultExpandedWorkspaceId,
   workspaceRevealRequest,
   onRetryReveal,
   onRevealHandled,
   workLocation,
-  repoRoot: repoRootProp,
   children,
 }: WorkspaceShellProps) {
   const { t } = useTranslation();
@@ -400,16 +399,12 @@ function WorkspaceShellLayout({
   const sidebarWidthTouchedRef = useRef(false);
   const resizeFrameRef = useRef<number | null>(null);
   const diagnosticContextRef = useRef<Record<string, unknown>>({});
-  // Concrete project root for a local terminal: the session worktree path when
-  // the session works in one, else the global repo root (Q10/A1 fallback). The
-  // terminal tab is a self-contained dock resource that owns the shared session
-  // model.
-  const repoRoot = repoRootProp ?? null;
-  // 修复06：worktree 已释放/未解析时不可回退主仓库根目录——unavailable 状态
-  // 一直传递到终端创建入口，用户显式选目录之前不在主仓库自动创建 shell。
-  // C-11：判定复用 workspace-root 的 helper（此前与导出的 helper 重复内联）。
-  const activeWorkspaceUnavailable = isWorkLocationUnavailable(workLocation);
-  const activeWorkspacePath = worktreePathOfLocation(workLocation) ?? repoRoot;
+  const terminalProjectId = active.kind === 'conversation-run' ? active.projectId
+    : conversationPageHasDraftWorkspaceScope(active) ? activeWorkspaceId : null;
+  const terminalPending = active.kind === 'conversation-run' && !workLocation;
+  const { scopeKey: terminalScope, activeWorkspacePath, workspaceName } = terminalWorkspace(
+    vm.workspaces, terminalProjectId, workLocation,
+  );
   const openTerminalResource = useCallback(() => {
     const scopeKey = workspace.scopeKey;
     if (!scopeKey) return;
@@ -422,11 +417,11 @@ function WorkspaceShellLayout({
     });
   }, [workspace, t]);
 
-  useEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
+  useLayoutEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
     resource.kind === 'terminal'
-      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}><LazyTerminalPanel workspaceRoot={repoRoot} activeWorkspacePath={activeWorkspacePath} activeWorkspaceUnavailable={activeWorkspaceUnavailable} /></Suspense>
+      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <LazyTerminalPanel scopeKey={terminalScope} workspaceName={workspaceName} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
       : null
-  )), [workspace.registerResourceRenderer, repoRoot, activeWorkspacePath, activeWorkspaceUnavailable]);
+  )), [workspace.registerResourceRenderer, terminalScope, workspaceName, activeWorkspacePath, terminalPending]);
 
   // Global Cmd/Ctrl+T opens the terminal dock tab (Q6), unless focus is in a
   // text field where the browser/terminal owns the keystroke.
@@ -799,6 +794,9 @@ function WorkspaceShellLayout({
     }
     workspace.openWorkspace();
   }, [rightWorkspacePresented, workspace.closeWorkspace, workspace.openWorkspace]);
+  const rightRail = rightWorkspaceAvailable ? (
+    <RightWorkspaceIconRail expanded={rightWorkspacePresented} onToggleExpanded={toggleRightWorkspace} />
+  ) : null;
   const workspaceFileReferencePresentation = useMemo(
     () => ({ isDocked: showRightDock }),
     [showRightDock],
@@ -928,6 +926,7 @@ function WorkspaceShellLayout({
             className={cn(
               'relative z-10 min-w-0 [box-shadow:var(--workspace-main-surface-shadow)]',
               showLeft && 'rounded-tl-2xl',
+              rightWorkspaceAvailable && !showRightDock && 'rounded-tr-2xl',
             )}
             groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-pixel-size' : 'preserve-relative-size'}
           >
@@ -935,7 +934,7 @@ function WorkspaceShellLayout({
               ref={setConversationCollisionBoundary}
               data-overlay-collision-boundary={conversationOverlayCollisionBoundary}
               data-theme-wallpaper-slot="workspace"
-              className={cn('relative flex h-full min-w-0 flex-col overflow-hidden border-t border-sidebar-border bg-gold-workspace', showLeft && 'rounded-tl-2xl border-l')}
+              className={cn('relative flex h-full min-w-0 flex-col overflow-hidden border-t border-sidebar-border bg-gold-workspace', showLeft && 'rounded-tl-2xl border-l', rightWorkspaceAvailable && !showRightDock && 'rounded-tr-2xl')}
             >
               <CollisionBoundaryContext.Provider value={conversationCollisionBoundary}>
                 {children}
@@ -962,7 +961,7 @@ function WorkspaceShellLayout({
             collapsible
             groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-relative-size' : 'preserve-pixel-size'}
             className={cn(
-              'relative z-10 border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
+              'relative z-10 overflow-hidden rounded-tr-2xl border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
               !showRightDock && 'pointer-events-none overflow-hidden',
             )}
           >
@@ -974,12 +973,9 @@ function WorkspaceShellLayout({
             ) : null}
           </ResizablePanel>
         </ResizablePanelGroup>
-        {rightWorkspaceAvailable ? (
-          <RightWorkspaceIconRail
-            expanded={rightWorkspacePresented}
-            onToggleExpanded={toggleRightWorkspace}
-          />
-        ) : null}
+        {compactSheetOpen ? (
+          <div aria-hidden="true" className="shrink-0 bg-sidebar" style={{ width: RIGHT_WORKSPACE_ICON_RAIL_WIDTH }} />
+        ) : rightRail}
       </div>
       {!showLeft && navigationSheetOpen && !memoryWorkspace && <Sheet open onOpenChange={open => { if (!open) closeNavigation(); }}>
         <SheetContent side="left" className="w-[min(92%,22rem)] gap-0 bg-sidebar p-0" onOpenAutoFocus={event => event.preventDefault()}>
@@ -997,7 +993,8 @@ function WorkspaceShellLayout({
           ref={compactSheetContentRef}
           side="right"
           tabIndex={-1}
-          className="flex w-[min(92%,44rem)] flex-col gap-0 p-0 focus:outline-none sm:max-w-none"
+          showCloseButton={false}
+          className="flex w-[min(92%,44rem)] flex-row gap-0 p-0 focus:outline-none sm:max-w-none"
           overlayProps={{ [overlayOwnerAttribute]: rightWorkspaceOverlayOwner }}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
@@ -1006,12 +1003,15 @@ function WorkspaceShellLayout({
         >
           <SheetTitle className="sr-only">{t('workspace.rightWorkspace')}</SheetTitle>
           {compactSheetOpen ? (
-            <div className="flex min-h-0 flex-1 flex-col" data-right-workspace-presentation="sheet">
-              <RightWorkspaceDock
-                acpChatEventPageSize={appConfig.acpChatEventPageSize}
-                acpChatEventWindowPageCount={appConfig.acpChatEventWindowPageCount}
-              />
-            </div>
+            <>
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-right-workspace-presentation="sheet">
+                <RightWorkspaceDock
+                  acpChatEventPageSize={appConfig.acpChatEventPageSize}
+                  acpChatEventWindowPageCount={appConfig.acpChatEventWindowPageCount}
+                />
+              </div>
+              {rightRail}
+            </>
           ) : null}
         </SheetContent>
       </Sheet>

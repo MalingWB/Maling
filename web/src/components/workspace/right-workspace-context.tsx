@@ -433,9 +433,12 @@ export class ConversationWorkspaceStore {
     });
   }
 
-  closeWorkspace(scope: ConversationWorkspaceScope) {
+  closeWorkspace(scope: ConversationWorkspaceScope, expected?: { activeTabKey: string; openRevision: number }) {
     const stored = this.entries.peek(scope.key);
     if (!stored?.presentation.requestedOpen) return false;
+    // Returning to the same resource can still represent a newer open intent.
+    if (expected && (stored.state.activeTabKey !== expected.activeTabKey
+      || stored.presentation.openRevision !== expected.openRevision)) return false;
     this.put(scope.key, {
       scope,
       state: cloneRightWorkspaceState(stored.state),
@@ -830,9 +833,10 @@ export function RightWorkspaceProvider({
     if (!scope) return;
     const current = peekProjectedState(scope);
     const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
-    if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'workspace-close') === false) return;
-    effectiveStore.closeWorkspace(scope);
-    render();
+    const expected = active && { activeTabKey: active.key, openRevision: effectiveStore.peekShellState(scope).openRevision };
+    const resolve = active && closeResolverRegistryRef.current.get(active.kind);
+    if (active && resolve && await resolve(active, 'workspace-close') === false) return;
+    if (scopeRef.current?.key === scope.key && effectiveStore.closeWorkspace(scope, expected)) render();
   }, [effectiveStore, peekProjectedState, scope]);
   const setWidth = useCallback((nextWidth: number) => {
     if (effectiveStore.setWidth(nextWidth)) render();

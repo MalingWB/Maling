@@ -315,7 +315,7 @@ describe('source control session store', () => {
     await vi.waitFor(() => expect(store.session('project-1', 'D:/repo').remotesLoading).toBe(false));
     const repositorySnapshotStatus = repositorySnapshot('D:/repo').status;
     statistics.resolve(repositorySnapshotStatus);
-    await vi.waitFor(() => expect(store.session('project-1', 'D:/repo').snapshot?.status).toBe(repositorySnapshotStatus));
+    await vi.waitFor(() => expect(store.session('project-1', 'D:/repo').snapshot?.status.unstaged).toBe(repositorySnapshotStatus.unstaged));
     expect(store.session('project-1', 'D:/repo').snapshot?.repository.remotes[0]?.name).toBe('origin');
   });
 

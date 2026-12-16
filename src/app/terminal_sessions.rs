@@ -90,6 +90,9 @@ pub struct TerminalSessionView {
     pub kind: TerminalSessionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Immutable local workspace identity, independent of the shell's live cwd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_key: Option<String>,
     /// Free-form tab title override (used by remote sessions: `连接名 (host:port)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -191,6 +194,7 @@ impl TerminalSessionCommandError {
 struct LocalTerminalEntry {
     session_id: String,
     cwd: Option<String>,
+    scope_key: Option<String>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Option<Box<dyn portable_pty::Child + Send>>,
@@ -257,6 +261,7 @@ impl TerminalSessionManager {
                         session_id: entry.session_id.clone(),
                         kind: TerminalSessionKind::Local,
                         cwd: entry.cwd.clone(),
+                        scope_key: entry.scope_key.clone(),
                         label: None,
                         status: entry.status,
                         origin: None,
@@ -272,6 +277,14 @@ impl TerminalSessionManager {
     /// Opens a new local shell session. `cwd` defaults to the user's home when
     /// `None`.
     pub fn open_local(&self, cwd: Option<String>) -> Result<TerminalSessionView> {
+        self.open_local_scoped(cwd, None)
+    }
+
+    pub fn open_local_scoped(
+        &self,
+        cwd: Option<String>,
+        scope_key: Option<String>,
+    ) -> Result<TerminalSessionView> {
         if !try_reserve_session_slot(&self.session_count) {
             return Err(TerminalSessionCommandError::SessionLimit.into());
         }
@@ -409,6 +422,7 @@ impl TerminalSessionManager {
         let entry = LocalTerminalEntry {
             session_id: session_id.clone(),
             cwd: cwd.clone(),
+            scope_key: scope_key.clone(),
             master,
             writer,
             child: Some(child),
@@ -444,6 +458,7 @@ impl TerminalSessionManager {
             session_id,
             kind: TerminalSessionKind::Local,
             cwd,
+            scope_key,
             label: None,
             status: TerminalSessionStatus::Connected,
             origin: None,
@@ -823,6 +838,7 @@ mod tests {
         let view = TerminalSessionView {
             session_id: "sess-x".to_string(),
             kind: TerminalSessionKind::Remote,
+            scope_key: None,
             cwd: None,
             label: None,
             status: TerminalSessionStatus::AwaitingAuth,
@@ -856,6 +872,28 @@ mod tests {
         assert!(ok, "expected the shell to print its TERM value");
 
         assert_eq!(manager.len(), 0);
+    }
+
+    #[test]
+    fn local_scope_survives_listing_independently_of_cwd() {
+        let (sink, _rx) = channel_sink();
+        let manager = manager(sink);
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let view = manager
+            .open_local_scoped(Some(cwd.clone()), Some("project-b".into()))
+            .unwrap();
+        let listed = manager.list();
+        manager.close(&view.session_id).unwrap();
+        assert_eq!(view.scope_key.as_deref(), Some("project-b"));
+        assert_eq!(listed[0].scope_key, view.scope_key);
+        assert_eq!(listed[0].cwd.as_ref(), Some(&cwd));
+        assert_eq!(
+            serde_json::to_value(&listed[0]).unwrap()["scopeKey"],
+            "project-b"
+        );
     }
 
     #[test]

@@ -1124,6 +1124,7 @@ export interface GitBranchStatusVm {
 
 export interface GitWorkspaceStatusVm {
   snapshotRevision: string;
+  statisticsRevision?: string;
   branch: GitBranchStatusVm;
   conflicts: GitFileChangeVm[];
   staged: GitFileChangeVm[];
@@ -2774,6 +2775,7 @@ export interface ConnectionRunLocatorVm {
 /** Read model of a live terminal session for the tab bar. */
 export interface TerminalSessionVm {
   sessionId: string;
+  scopeKey?: string | null;
   kind: TerminalSessionKind;
   cwd?: string | null;
   /** Free-form tab title override (remote sessions: `连接名 (host:port)`). */

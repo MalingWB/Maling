@@ -331,6 +331,13 @@ describe('WorkspaceShell sidebar width hydration', () => {
         expect(container.querySelector('[role="dialog"]')).toBeNull();
         await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="right-workspace-icon-rail"]')!.click());
         expect(container.querySelector('[role="dialog"] [data-testid="right-workspace-dock"]')).not.toBeNull();
+        const rail = '[data-testid="right-workspace-icon-rail"]';
+        expect(container.querySelectorAll(rail)).toHaveLength(1);
+        const compactRail = container.querySelector<HTMLButtonElement>(`[role="dialog"] ${rail}`);
+        expect(compactRail).not.toBeNull();
+        await act(async () => compactRail!.click());
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(container.querySelector(rail)?.getAttribute('data-state')).toBe('closed');
         return;
       }
       expect(container.querySelector('[data-testid="conversation-sidebar"]')).not.toBeNull();

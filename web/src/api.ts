@@ -996,8 +996,8 @@ export function listRecentConnections(): Promise<RecentConnectionVm[]> {
   return getRuntimeApi().listRecentConnections();
 }
 
-export function openLocalTerminal(cwd?: string | null): Promise<TerminalSessionVm> {
-  return getRuntimeApi().openLocalTerminal(cwd);
+export function openLocalTerminal(cwd?: string | null, scopeKey?: string | null): Promise<TerminalSessionVm> {
+  return getRuntimeApi().openLocalTerminal(cwd, scopeKey);
 }
 
 export function openRemoteTerminal(connectionId: string): Promise<TerminalSessionVm> {

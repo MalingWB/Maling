@@ -130,6 +130,25 @@ afterEach(() => {
 });
 
 describe('source control history cache presentation', () => {
+  it.each([256, 53267, 100000])('bounds mounted file rows for %i changes', async count => {
+    const session = sourceControlSession();
+    const untracked = Array.from({ length: count - 2 }, (_, i) => ({ path: `deps/${i}.js`, kind: 'untracked', binary: false, submodule: false }));
+    sessionRuntime.session = { ...session, snapshot: { ...session.snapshot, status: { ...session.snapshot.status, untracked } } };
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<RightWorkspaceProvider><SourceControlWorkspacePanel resource={{
+        kind: 'source-control', key: 'source-control:project-1:main', scopeKey: 'draft:default', title: 'Source control', attention: false, projectId: 'project-1', root: { kind: 'available', workspacePath: 'D:/repo' }, browseMain: false,
+      }} /></RightWorkspaceProvider>));
+      const rows = container.querySelectorAll('[data-source-control-diff-file-row]');
+      expect(rows.length).toBeLessThan(80);
+      expect(container.textContent).toContain('deps/0.js');
+      expect(container.textContent).toContain(String(count - 2));
+      expect(container.textContent).not.toContain(`deps/${count - 3}.js`);
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="sourceControl.stage: deps/0.js"]')!.click());
+      expect(sourceControlStore.mutate).toHaveBeenCalledWith('project-1', 'D:/repo', { kind: 'stage-paths', paths: ['deps/0.js'] });
+    } finally { await act(async () => root.unmount()); }
+  });
   it('shows a reclaimed session worktree as unavailable without loading the project root', async () => {
     const container = document.createElement('div');
     document.body.append(container);

@@ -199,7 +199,7 @@ afterEach(() => {
 function LifecycleRail() {
   const w = useRightWorkspace();
   return <><RightWorkspaceIconRail expanded={w.requestedOpen} onToggleExpanded={() => void w.closeWorkspace()} />
-    {w.requestedOpen && !w.tabs.length && <RightWorkspaceDock />}<WorkspaceProbe /></>;
+    {w.requestedOpen && <RightWorkspaceDock />}<WorkspaceProbe /></>;
 }
 
 describe('right workspace DOM lifecycle', () => {
@@ -221,10 +221,48 @@ describe('right workspace DOM lifecycle', () => {
         expect(container.querySelector('output')?.dataset.workspaceOpen).toBe('true');
         expect(resolve).not.toHaveBeenCalledWith(expect.anything(), 'close');
       }
+      if (kind === 'browser') {
+        await click('option="terminal"');
+        await click(selector);
+      }
+      const before = container.querySelector('output')!.dataset;
+      const retained = { workspaceActiveTab: before.workspaceActiveTab, workspaceTabCount: before.workspaceTabCount };
       await click(selector);
-      expect(container.querySelector('[data-right-workspace-empty]')).not.toBeNull();
+      expect(container.querySelector('output')?.dataset).toMatchObject({ ...retained, workspaceOpen: 'false' });
+      expect(container.querySelector('[data-right-workspace-icon-rail] [aria-pressed="true"]')).toBeNull();
+      await click(selector);
+      expect(container.querySelector('output')?.dataset).toMatchObject({ ...retained, workspaceOpen: 'true' });
+      if (kind === 'dynamic') {
+        expect(resolve).toHaveBeenCalledWith(expect.anything(), 'workspace-close');
+        resolve.mockResolvedValueOnce(false);
+        await click(selector);
+        expect(resolve).toHaveBeenLastCalledWith(expect.anything(), 'workspace-close');
+        expect(container.querySelector('output')?.dataset).toMatchObject({ ...retained, workspaceOpen: 'true' });
+      }
     } finally { await act(async () => root.unmount()); }
   });
+  it.each(['switch', 'reopen'])('ignores a delayed collapse after a newer %s', async action => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    let release!: (allowed: boolean) => void;
+    const pending = new Promise<boolean>(done => { release = done; });
+    const resolve = vi.fn((_, reason) => reason === 'workspace-close' ? pending : Promise.resolve(true));
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider>
+        <TransitionGuardProbe resolve={resolve} /><LifecycleRail />
+      </RightWorkspaceProvider></TooltipProvider>));
+      const click = (selector: string) => act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
+      await click('[data-right-workspace-rail-dynamic]');
+      expect(resolve).toHaveBeenCalledWith(expect.anything(), 'workspace-close');
+      await click('[data-open-second]');
+      if (action === 'reopen') await click('[data-right-workspace-rail-dynamic="first"]');
+      await act(async () => release(true));
+      expect(container.querySelector('output')?.dataset).toMatchObject({
+        workspaceActiveTab: action === 'switch' ? 'second' : 'first', workspaceOpen: 'true', workspaceTabCount: '2',
+      });
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('honors transition guards and reports deactivation separately from actual close', async () => {
     const container = document.createElement('div');
     document.body.append(container);
@@ -566,13 +604,11 @@ describe('right workspace DOM lifecycle', () => {
         .toBe(secondPath);
       const railAgain = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-option="source-control"]');
       await act(async () => railAgain?.click());
-      // Clicking the active rail icon toggles the resource closed; the drawer
-      // falls back to its empty state instead of keeping a tab strip.
       expect(container.querySelector('output')?.dataset).toMatchObject({
-        workspaceTabCount: '0',
-        workspaceActiveTab: '',
+        workspaceTabCount: '1', workspaceOpen: 'false',
+        workspaceActiveTab: sourceControlWorkspaceResourceKey('project-1'),
+        workspaceSourceControlPath: secondPath,
       });
-      expect(container.querySelector('[data-right-workspace-empty="true"]')).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
     }
@@ -587,14 +623,13 @@ describe('right workspace DOM lifecycle', () => {
         root.render(
           <RightWorkspaceProvider>
             <SeedWorkflowResource guarded />
-            <RightWorkspaceDock />
-            <WorkspaceProbe />
+            <TooltipProvider><LifecycleRail /></TooltipProvider>
           </RightWorkspaceProvider>,
         );
       });
       expect(container.querySelector('[data-rendered-resource="workflow-view"]')?.textContent).toBe('Workflow');
-      const closeButton = container.querySelector<HTMLButtonElement>('[aria-label="Close tab"], [aria-label="关闭标签页"]');
-      await act(async () => closeButton?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const closeButton = container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-close]');
+      await act(async () => closeButton!.click());
       expect(container.querySelector('output')?.getAttribute('data-workspace-tab-count')).toBe('1');
     } finally {
       await act(async () => root.unmount());
@@ -629,8 +664,7 @@ describe('right workspace DOM lifecycle', () => {
           <TooltipProvider>
             <RightWorkspaceProvider>
               <SeedTabs branches={['agent-a', 'agent-b']} />
-              <RightWorkspaceDock />
-              <RightWorkspaceIconRail expanded />
+              <LifecycleRail />
             </RightWorkspaceProvider>
           </TooltipProvider>,
         );
@@ -650,13 +684,17 @@ describe('right workspace DOM lifecycle', () => {
       expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).toBeNull();
       expect(iconFor('agent-a')?.getAttribute('aria-pressed')).toBe('true');
 
-      // Clicking the active icon closes the resource; focus falls back to the
-      // remaining open resource instead of showing an empty drawer.
-      await act(async () => iconFor('agent-a')?.click());
+      await act(async () => iconFor('agent-a')!.click());
+      expect(container.querySelector('[data-right-workspace-dock]')).toBeNull();
+      expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(2);
+      await act(async () => iconFor('agent-a')!.click());
+      expect(container.querySelector('[data-rendered-agent-branch="agent-a"]')).not.toBeNull();
+      const closeActive = () => act(async () => container.querySelector<HTMLButtonElement>('[data-right-workspace-rail-close]')!.click());
+      await closeActive();
       expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(1);
       expect(container.querySelector('[data-rendered-agent-branch="agent-b"]')).not.toBeNull();
       // Closing the last open resource empties the drawer.
-      await act(async () => iconFor('agent-b')?.click());
+      await closeActive();
       expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(0);
       expect(container.querySelector('[data-right-workspace-empty="true"]')).not.toBeNull();
       await act(async () => root.unmount());

@@ -36,6 +36,7 @@ mod remote_image_trust;
 mod scheduled_runtime;
 mod scheduled_service;
 mod state;
+mod terminal_clipboard;
 mod updater;
 mod view_models;
 mod view_models_conversation;
@@ -659,6 +660,8 @@ fn run() -> anyhow::Result<()> {
             open_remote_terminal,
             provide_terminal_auth,
             write_terminal_input,
+            terminal_clipboard::read_terminal_clipboard,
+            terminal_clipboard::write_terminal_clipboard,
             resize_terminal,
             close_terminal_session,
             get_run_detail,

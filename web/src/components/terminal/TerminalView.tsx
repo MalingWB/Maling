@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { getTerminalHistory, resizeTerminal, subscribeTerminalEvents, writeTerminalInput } from '@/api';
 import type { TerminalEventVm } from '@/types';
-import { attachTerminalClipboardKeys } from '@/components/terminal/xterm-keyboard-clipboard';
+import { attachTerminalClipboardKeys, type ClipboardAction } from '@/components/terminal/xterm-keyboard-clipboard';
 import { attachTerminalDragScroll } from '@/components/terminal/xterm-drag-scroll';
 import { TerminalContextMenu } from '@/components/terminal/TerminalContextMenu';
 
@@ -60,8 +60,9 @@ export function TerminalView({
   // reads a 0×0 box and corrupts the geometry (see the observer comment), so
   // the observer consults this ref instead of the stale mount-time prop.
   const activeRef = useRef(active);
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeRef.current = active;
+    return () => { activeRef.current = false; };
   }, [active]);
 
   useEffect(() => {
@@ -220,6 +221,7 @@ export function TerminalView({
       });
 
     const dataDisposable = term.onData((data) => {
+      if (disposed || !activeRef.current) return;
       // Surface an input write failure inline rather than silently dropping it
       // (fire-and-forget would hide a pty-write error behind a rejected promise).
       writeTerminalInput(sessionId, encode(data)).catch(() => {
@@ -227,10 +229,6 @@ export function TerminalView({
       });
     });
 
-    // Clipboard keys: Ctrl+C copies when a selection exists (no selection
-    // keeps the SIGINT convention), Ctrl+V pastes. macOS Cmd+C/V keep using
-    // xterm's native copy/paste event path.
-    const clipboardKeysDisposable = attachTerminalClipboardKeys(term);
     // Drag-scroll-to-select: wheel during a drag extends the selection, and
     // holding the pointer past the top/bottom edge auto-scrolls (falls back
     // when xterm's native drag-scroll is not engaging). Attached against the
@@ -272,7 +270,6 @@ export function TerminalView({
       disposed = true;
       observer.disconnect();
       dataDisposable.dispose();
-      clipboardKeysDisposable();
       dragScrollDisposable();
       resizeDisposable.dispose();
       selectionDisposable?.dispose();
@@ -291,6 +288,19 @@ export function TerminalView({
       window.setTimeout(() => deferred.dispose(), 0);
     };
   }, [sessionId]);
+
+  const clipboard = useRef<ReturnType<typeof attachTerminalClipboardKeys> | null>(null);
+  const [clipboardError, setClipboardError] = useState<ClipboardAction | null>(null);
+  useEffect(() => {
+    setClipboardError(null);
+    if (!active || !termRef.current) return;
+    const binding = attachTerminalClipboardKeys(termRef.current, setClipboardError);
+    clipboard.current = binding;
+    return () => {
+      clipboard.current = null;
+      binding.dispose();
+    };
+  }, [active, sessionId]);
 
   // Refit + focus only while this terminal is the active tab. Every session stays
   // mounted (switching tabs toggles visibility, not remount), so a terminal that
@@ -315,6 +325,7 @@ export function TerminalView({
     <div className="relative h-full w-full px-3 py-2">
       <TerminalContextMenu
         termRef={termRef}
+        onClipboard={action => void clipboard.current?.run(action)}
         selectedText={selectedText}
         onQuoteToConversation={onSelectionQuote}
       >
@@ -330,6 +341,11 @@ export function TerminalView({
           className="h-full w-full overflow-hidden bg-transparent"
         />
       </TerminalContextMenu>
+      {clipboardError && (
+        <div role="alert" className="pointer-events-none absolute right-3 top-2 rounded bg-background px-2 py-1 text-xs text-destructive">
+          {clipboardError === 'paste' ? t('terminal.contextMenu.pasteDenied') : t('turnFiles.copySelectionFailed')}
+        </div>
+      )}
       {/* 选区引用（连接→对话）：选中文本后浮出，点击进入会话输入框。 */}
       {onSelectionQuote && selectedText ? (
         <button

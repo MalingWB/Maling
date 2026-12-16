@@ -44,9 +44,9 @@ describe('Gold themed scrollbar', () => {
     expect(styles).toContain(`.${GOLD_THEMED_SCROLLBAR_CLASS}::-webkit-scrollbar-thumb`);
     expect(styles).toContain(`.${GOLD_THEMED_SCROLLBAR_CLASS}::-webkit-scrollbar-button`);
     expect(styles).toContain('@supports not (scrollbar-width: thin)');
-    expect(styles).not.toContain('scrollbar-width: auto');
-    expect(styles).not.toContain('scrollbar-color: auto');
-    expect(styles).not.toContain('@supports selector(::-webkit-scrollbar)');
+    // Only the conversation opts into transparent WebKit painting on hybrid engines.
+    expect(styles.match(/[^{}]+\{[^{}]*scrollbar-(?:width|color): auto;[^{}]*\}/gu)?.map(rule => rule.trim().split(' {')[0])).toEqual(['.gold-themed-scrollbar.gold-conversation-scrollbar']);
+    expect(styles).toContain('.gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-track-piece');
   });
 
   it('keeps each theme scrollbar low contrast with neutral or foreground colors', () => {

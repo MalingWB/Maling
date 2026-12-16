@@ -488,8 +488,8 @@ export const desktopApi: RuntimeApi = {
     const { open } = await import('@tauri-apps/plugin-dialog');
     return await open({ directory: true }) ?? null;
   },
-  openLocalTerminal(cwd?: string | null) {
-    return invokeCommand('open_local_terminal', { cwd: cwd ?? null });
+  openLocalTerminal(cwd?: string | null, scopeKey?: string | null) {
+    return invokeCommand('open_local_terminal', { cwd: cwd ?? null, scopeKey: scopeKey ?? null });
   },
   openRemoteTerminal(connectionId: string) {
     return invokeCommand('open_remote_terminal', { connectionId });

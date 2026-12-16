@@ -390,6 +390,7 @@ impl SshSessionManager {
             .map(|entry| TerminalSessionView {
                 session_id: entry.session_id.clone(),
                 kind: TerminalSessionKind::Remote,
+                scope_key: None,
                 cwd: None,
                 label: Some(remote_label(
                     &entry.connection_name,
@@ -445,6 +446,7 @@ impl SshSessionManager {
         Ok(TerminalSessionView {
             session_id,
             kind: TerminalSessionKind::Remote,
+            scope_key: None,
             cwd: None,
             label: Some(label),
             status: TerminalSessionStatus::Connecting,

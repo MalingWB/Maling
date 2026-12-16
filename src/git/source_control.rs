@@ -690,6 +690,8 @@ pub enum GitInProgressOperationKind {
 #[serde(rename_all = "camelCase")]
 pub struct GitWorkspaceStatus {
     pub snapshot_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statistics_revision: Option<String>,
     pub branch: GitBranchStatus,
     pub conflicts: Vec<GitFileChange>,
     pub staged: Vec<GitFileChange>,
@@ -1658,7 +1660,7 @@ impl GitSourceControlService {
     ) -> GitSourceControlOverview {
         let revision = workspace_snapshot_revision(&status, &[]);
         let sync_revision = history_revision(&status.branch);
-        status.snapshot_revision.clone_from(&revision);
+        set_workspace_revisions(&mut status, &revision);
         let current_branch = status
             .branch
             .head
@@ -1690,7 +1692,8 @@ impl GitSourceControlService {
     }
 
     pub fn statistics(&self, cwd: &Utf8Path) -> Result<GitWorkspaceStatus> {
-        let mut status = self.status(cwd)?;
+        // numstat covers tracked paths only. Do not enumerate or serialize untracked trees twice.
+        let mut status = self.with_workspace_stats(cwd, self.status_with_untracked(cwd, "no")?)?;
         status.snapshot_revision = workspace_snapshot_revision(&status, &[]);
         Ok(status)
     }
@@ -1845,7 +1848,14 @@ impl GitSourceControlService {
     }
 
     pub fn status(&self, cwd: &Utf8Path) -> Result<GitWorkspaceStatus> {
-        let mut status = self.status_without_stats(cwd)?;
+        self.with_workspace_stats(cwd, self.status_without_stats(cwd)?)
+    }
+
+    fn with_workspace_stats(
+        &self,
+        cwd: &Utf8Path,
+        mut status: GitWorkspaceStatus,
+    ) -> Result<GitWorkspaceStatus> {
         let (staged_stats, unstaged_stats) = std::thread::scope(|scope| {
             let staged_trace = super::diagnostics::GitReadTrace::current();
             let unstaged_trace = staged_trace.clone();
@@ -2889,7 +2899,7 @@ impl GitSourceControlService {
                     }
                     let mut status = self.status(cwd)?;
                     let repository_revision = workspace_snapshot_revision(&status, &[]);
-                    status.snapshot_revision.clone_from(&repository_revision);
+                    set_workspace_revisions(&mut status, &repository_revision);
                     Ok(GitMutationResult::Workspace {
                         status,
                         repository_revision,
@@ -4679,6 +4689,7 @@ fn parse_porcelain_v2(bytes: &[u8]) -> Result<GitWorkspaceStatus> {
     }
     Ok(GitWorkspaceStatus {
         snapshot_revision: String::new(),
+        statistics_revision: None,
         branch,
         conflicts,
         staged,
@@ -5359,13 +5370,27 @@ fn repository_revision(branch: &GitBranchStatus, refs: &[GitRef]) -> String {
 }
 
 fn workspace_snapshot_revision(status: &GitWorkspaceStatus, refs: &[GitRef]) -> String {
+    status_revision(status, refs, &status.untracked)
+}
+
+fn set_workspace_revisions(status: &mut GitWorkspaceStatus, revision: &str) {
+    status.snapshot_revision = revision.to_owned();
+    status.statistics_revision =
+        (!status.untracked.is_empty()).then(|| status_revision(status, &[], &[]));
+}
+
+fn status_revision(
+    status: &GitWorkspaceStatus,
+    refs: &[GitRef],
+    untracked: &[GitFileChange],
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(repository_revision(&status.branch, refs).as_bytes());
     for (area, changes) in [
-        ("conflicts", &status.conflicts),
-        ("staged", &status.staged),
-        ("unstaged", &status.unstaged),
-        ("untracked", &status.untracked),
+        ("conflicts", status.conflicts.as_slice()),
+        ("staged", status.staged.as_slice()),
+        ("unstaged", status.unstaged.as_slice()),
+        ("untracked", untracked),
     ] {
         hasher.update(area.as_bytes());
         for change in changes {
@@ -5791,6 +5816,29 @@ mod tests {
         );
         trace.scope(|| service.repository_identity(&root)).unwrap();
         assert_eq!(trace.command_count(), 3, "identity must be batched");
+    }
+
+    #[test]
+    fn statistics_skip_untracked_enumeration_but_keep_tracked_changes() {
+        let (_temp, root) = initialized_repository();
+        commit_file(&root, "tracked.txt", "one\n", "base");
+        std::fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
+        let service = GitSourceControlService::default();
+        let baseline = service.statistics(&root).unwrap();
+        std::fs::write(root.join("new.txt"), "untracked").unwrap();
+        let stats = service.statistics(&root).unwrap();
+        assert!(stats.untracked.is_empty());
+        assert_eq!(stats.snapshot_revision, baseline.snapshot_revision);
+        assert_eq!(stats.unstaged[0].added_lines, Some(1));
+        let overview = service
+            .overview_with_identity("test", &service.repository_identity(&root).unwrap())
+            .unwrap();
+        assert_eq!(overview.status.untracked.len(), 1);
+        assert_ne!(overview.repository.revision, stats.snapshot_revision);
+        assert_eq!(
+            overview.status.statistics_revision,
+            Some(stats.snapshot_revision)
+        );
     }
 
     #[test]

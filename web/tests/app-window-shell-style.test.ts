@@ -76,8 +76,11 @@ describe('App window shell style', () => {
     expect(workbenchShell).toContain(elevation);
     expect(conversationShell).toContain('className="min-h-0 min-w-0 flex-1 bg-sidebar !overflow-x-clip !overflow-y-visible"');
     expect(conversationShell).toContain("'relative z-10 min-w-0 [box-shadow:var(--workspace-main-surface-shadow)]'");
-    expect(conversationShell).toContain("'relative z-10 border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]'");
+    expect(conversationShell).toContain("'relative z-10 overflow-hidden rounded-tr-2xl border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]'");
+    expect(conversationShell.match(/rightWorkspaceAvailable && !showRightDock && 'rounded-tr-2xl'/g)).toHaveLength(2);
     expect(conversationShell).toContain('data-theme-wallpaper-slot="workspace"');
+    const railStyles = readFileSync(path.resolve(__dirname, '../src/styles.css'), 'utf8');
+    expect(railStyles).toMatch(/\.workspace-rail-icon\[aria-pressed='true'\] \{[^}]*background: var\(--card\);[^}]*color: var\(--card-foreground\);/u);
     expect(conversationShell).toContain("className={cn('relative flex h-full min-w-0 flex-col overflow-hidden border-t border-sidebar-border bg-gold-workspace'");
     expect(conversationShell).not.toContain("<main className={cn('relative z-10");
     expect(conversationShell).not.toContain('bg-gold-workspace [box-shadow:var(--workspace-main-surface-shadow)]');

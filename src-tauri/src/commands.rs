@@ -3944,12 +3944,15 @@ pub async fn list_terminal_sessions(
 pub async fn open_local_terminal(
     state: State<'_, TerminalSessionState>,
     cwd: Option<String>,
+    scope_key: Option<String>,
 ) -> CommandResult<TerminalSessionView> {
     let manager = Arc::clone(&state.0);
     spawn_blocking_command(move || {
         // R3-1: no outer manager lock — the manager is interior-mutable
         // (`&self` methods), so opens run concurrently with other commands.
-        manager.open_local(cwd).map_err(command_error)
+        manager
+            .open_local_scoped(cwd, scope_key)
+            .map_err(command_error)
     })
     .await
 }
@@ -4454,66 +4457,64 @@ pub async fn bootstrap_source_control(
         let project_root = app.paths.repo_root;
         let debounce_ms = app.config.workspace_files.watch_debounce_ms;
         let worker_trace = trace.clone();
-        let preparation = spawn_blocking_command(move || {
-            worker_trace.stage("prepare", || {
+        let file_runtime = file_runtime.inner().clone();
+        let watch_runtime = watch_runtime.inner().clone();
+        let monitor_runtime = monitor_runtime.inner().clone();
+        spawn_blocking_command(move || {
+            let preparation = worker_trace.stage("prepare", || {
                 gold_band::git::GitSourceControlService::default()
                     .prepare_bootstrap(
                         &project_root,
                         workspace_path.as_deref().map(camino::Utf8Path::new),
                     )
                     .map_err(command_error)
-            })
-        })
-        .await?;
-        let Some(identity) = preparation.identity.clone() else {
-            return gold_band::git::GitSourceControlService::default()
-                .complete_bootstrap(&project_id, preparation)
-                .map_err(command_error);
-        };
-        let workspace_scope_path = preparation
-            .workspace_scope_path
-            .clone()
-            .map(camino::Utf8PathBuf::into_string);
-        trace.stage("workspace-watch", || {
-            watch_runtime.start_workspace(
-                app_handle.clone(),
-                file_runtime.inner().clone(),
-                project_id.clone(),
-                identity.workspace_path.as_std_path().to_path_buf(),
-                workspace_scope_path,
-                debounce_ms,
-            )
-        })?;
-        if let Err(error) = trace.stage("metadata-watch", || {
-            monitor_runtime.start(
-                app_handle,
-                project_id.clone(),
-                &identity.common_dir,
-                &identity.workspace_path,
-                preparation.watch_targets.clone(),
-                debounce_ms,
-            )
-        }) {
-            let _ =
-                watch_runtime.stop_workspace(&project_id, identity.workspace_path.as_std_path());
-            return Err(error);
-        }
-        let worker_trace = trace.clone();
-        let status_project_id = project_id.clone();
-        let result = spawn_blocking_command(move || {
-            worker_trace.stage("status", || {
+            })?;
+            let Some(identity) = preparation.identity.clone() else {
+                return gold_band::git::GitSourceControlService::default()
+                    .complete_bootstrap(&project_id, preparation)
+                    .map_err(command_error);
+            };
+            let workspace_scope_path = preparation
+                .workspace_scope_path
+                .clone()
+                .map(camino::Utf8PathBuf::into_string);
+            trace.stage("workspace-watch", || {
+                watch_runtime.start_workspace(
+                    app_handle.clone(),
+                    file_runtime,
+                    project_id.clone(),
+                    identity.workspace_path.as_std_path().to_path_buf(),
+                    workspace_scope_path,
+                    debounce_ms,
+                )
+            })?;
+            if let Err(error) = trace.stage("metadata-watch", || {
+                monitor_runtime.start(
+                    app_handle,
+                    project_id.clone(),
+                    &identity.common_dir,
+                    &identity.workspace_path,
+                    preparation.watch_targets.clone(),
+                    debounce_ms,
+                )
+            }) {
+                let _ = watch_runtime
+                    .stop_workspace(&project_id, identity.workspace_path.as_std_path());
+                return Err(error);
+            }
+            let result = worker_trace.stage("status", || {
                 gold_band::git::GitSourceControlService::default()
-                    .complete_bootstrap(&status_project_id, preparation)
+                    .complete_bootstrap(&project_id, preparation)
                     .map_err(command_error)
-            })
+            });
+            if result.is_err() {
+                let _ = monitor_runtime.stop(&project_id, identity.workspace_path.as_std_path());
+                let _ = watch_runtime
+                    .stop_workspace(&project_id, identity.workspace_path.as_std_path());
+            }
+            result
         })
-        .await;
-        if result.is_err() {
-            let _ = monitor_runtime.stop(&project_id, identity.workspace_path.as_std_path());
-            let _ =
-                watch_runtime.stop_workspace(&project_id, identity.workspace_path.as_std_path());
-        }
-        result
+        .await
     }
     .await;
     diagnostic.finish(&result);
@@ -5060,51 +5061,55 @@ pub async fn start_git_state_monitor(
         })?;
         let project_root = app.paths.repo_root;
         let debounce_ms = app.config.workspace_files.watch_debounce_ms;
-        let (identity, workspace_scope_path, targets) = spawn_blocking_command(move || {
-            worker_trace.stage("blocking-work", || {
-                let service = gold_band::git::GitSourceControlService::default();
-                let scoped = service
-                    .resolve_scoped_workspace_identity(
-                        &project_root,
-                        workspace_path.as_deref().map(camino::Utf8Path::new),
-                    )
-                    .map_err(command_error)?;
-                let targets = service
-                    .metadata_watch_targets(&scoped.repository.workspace_path)
-                    .map_err(command_error)?;
-                Ok((
-                    scoped.repository,
-                    scoped.scope_path.map(camino::Utf8PathBuf::into_string),
+        let file_runtime = file_runtime.inner().clone();
+        let watch_runtime = watch_runtime.inner().clone();
+        let monitor_runtime = monitor_runtime.inner().clone();
+        spawn_blocking_command(move || {
+            let (identity, workspace_scope_path, targets) =
+                worker_trace.stage("blocking-work", || {
+                    let service = gold_band::git::GitSourceControlService::default();
+                    let scoped = service
+                        .resolve_scoped_workspace_identity(
+                            &project_root,
+                            workspace_path.as_deref().map(camino::Utf8Path::new),
+                        )
+                        .map_err(command_error)?;
+                    let targets = service
+                        .metadata_watch_targets(&scoped.repository.workspace_path)
+                        .map_err(command_error)?;
+                    Ok::<_, CommandErrorVm>((
+                        scoped.repository,
+                        scoped.scope_path.map(camino::Utf8PathBuf::into_string),
+                        targets,
+                    ))
+                })?;
+            trace.stage("workspace-watch", || {
+                watch_runtime.start_workspace(
+                    app_handle.clone(),
+                    file_runtime,
+                    project_id.clone(),
+                    identity.workspace_path.as_std_path().to_path_buf(),
+                    workspace_scope_path,
+                    debounce_ms,
+                )
+            })?;
+            if let Err(error) = trace.stage("metadata-watch", || {
+                monitor_runtime.start(
+                    app_handle,
+                    project_id.clone(),
+                    &identity.common_dir,
+                    &identity.workspace_path,
                     targets,
-                ))
-            })
+                    debounce_ms,
+                )
+            }) {
+                let _ = watch_runtime
+                    .stop_workspace(&project_id, identity.workspace_path.as_std_path());
+                return Err(error);
+            }
+            Ok(())
         })
-        .await?;
-        trace.stage("workspace-watch", || {
-            watch_runtime.start_workspace(
-                app_handle.clone(),
-                file_runtime.inner().clone(),
-                project_id.clone(),
-                identity.workspace_path.as_std_path().to_path_buf(),
-                workspace_scope_path,
-                debounce_ms,
-            )
-        })?;
-        if let Err(error) = trace.stage("metadata-watch", || {
-            monitor_runtime.start(
-                app_handle,
-                project_id.clone(),
-                &identity.common_dir,
-                &identity.workspace_path,
-                targets,
-                debounce_ms,
-            )
-        }) {
-            let _ =
-                watch_runtime.stop_workspace(&project_id, identity.workspace_path.as_std_path());
-            return Err(error);
-        }
-        Ok(())
+        .await
     }
     .await;
     diagnostic.finish(&result);
@@ -5139,8 +5144,13 @@ pub async fn stop_git_state_monitor(
             .into_std_path_buf()
         }
     };
-    monitor_runtime.stop(&project_id, &workspace)?;
-    watch_runtime.stop_workspace(&project_id, &workspace)
+    let monitor = monitor_runtime.inner().clone();
+    let watches = watch_runtime.inner().clone();
+    spawn_blocking_command(move || {
+        monitor.stop(&project_id, &workspace)?;
+        watches.stop_workspace(&project_id, &workspace)
+    })
+    .await
 }
 
 #[tauri::command]

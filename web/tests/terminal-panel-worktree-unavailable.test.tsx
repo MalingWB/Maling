@@ -20,6 +20,7 @@ const h = vi.hoisted(() => {
   } = { listeners: [], sessionList: [], openLocalCalls: [], pickCalls: 0, pickResult: null };
   return {
     state,
+    beforeOpen: vi.fn<() => Promise<void>>(),
     emit(event: Record<string, unknown>) {
       for (const listener of state.listeners) listener(event);
     },
@@ -38,9 +39,12 @@ vi.mock('@/api', () => ({
       if (index >= 0) h.state.listeners.splice(index, 1);
     });
   },
-  openLocalTerminal: (cwd: string) => {
+  openLocalTerminal: async (cwd: string, scopeKey?: string) => {
+    await h.beforeOpen();
     h.state.openLocalCalls.push(cwd);
-    return Promise.resolve({ sessionId: `local-${h.state.openLocalCalls.length}`, kind: 'local', status: 'Connected', cwd, label: 'local' });
+    const session = { sessionId: `local-${h.state.openLocalCalls.length}`, kind: 'local', status: 'Connected', cwd, scopeKey };
+    h.setSessionList([...h.state.sessionList, session]);
+    return Promise.resolve(session);
   },
   openRemoteTerminal: () => Promise.reject(new Error('not used')),
   closeTerminalSession: () => Promise.resolve(),
@@ -88,7 +92,7 @@ vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { loadAddon() {} fit() {} d
 
 import { TerminalPanel } from '@/components/terminal/TerminalPanel';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { isWorkLocationUnavailable } from '@/lib/workspace-root';
+import { isWorkLocationUnavailable, terminalWorkspace } from '@/lib/workspace-root';
 import type { SessionWorkLocationVm } from '@/types';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -108,14 +112,14 @@ beforeEach(() => {
   h.state.pickResult = null;
 });
 
-const render = async (props: { workspaceRoot?: string | null; activeWorkspacePath?: string | null; activeWorkspaceUnavailable?: boolean }) => {
+const render = async (props: { scopeKey?: string; workspaceRoot?: string | null; activeWorkspacePath?: string | null; activeWorkspaceUnavailable?: boolean }) => {
   Object.assign(globalThis, {
     ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
   });
   await act(async () => {
     root.render(
       <TooltipProvider>
-        <TerminalPanel workspaceRoot={props.workspaceRoot} activeWorkspacePath={props.activeWorkspacePath} activeWorkspaceUnavailable={props.activeWorkspaceUnavailable} />
+        <TerminalPanel {...props} />
       </TooltipProvider>,
     );
   });
@@ -131,6 +135,61 @@ const newLocalButton = () =>
   host.querySelector('[aria-label="terminal.newLocal"]') as HTMLButtonElement;
 
 describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
+  it('uses the exact sidebar project and isolates worktrees without borrowing the first root', () => {
+    const projects = ['A', 'B'].map(projectId => ({ projectId, name: projectId, workspacePath: `/${projectId}` }));
+    const resolve = (location?: SessionWorkLocationVm) => terminalWorkspace(projects, 'B', location);
+    expect(resolve().activeWorkspacePath).toBe('/B');
+    expect(resolve({ kind: 'main' }).scopeKey).toBe(resolve().scopeKey);
+    const tree = resolve({ kind: 'worktree', path: 'D:/Repo/Tree' });
+    expect(tree.activeWorkspacePath).toBe('D:/Repo/Tree');
+    expect(tree.scopeKey).not.toBe(resolve().scopeKey);
+    expect(resolve({ kind: 'worktree', path: 'd:\\repo\\tree\\' }).scopeKey).toBe(tree.scopeKey);
+    expect(resolve({ kind: 'unavailable', reason: 'released', path: '/old' }).activeWorkspacePath).toBeNull();
+    expect(terminalWorkspace(projects, 'missing', null).activeWorkspacePath).toBeNull();
+    expect(terminalWorkspace(projects, null, null).activeWorkspacePath).toBeNull();
+  });
+
+  it('isolates local sessions and restores the selected tab after A → B → A', async () => {
+    const show = (id: string) => render({ scopeKey: id, activeWorkspacePath: `/${id}` });
+    const create = () => act(async () => { newLocalButton().click(); });
+    await show('alpha');
+    await create();
+    await create();
+    await show('beta');
+    expect(host.querySelector('[title="alpha"]')).toBeNull();
+    await create();
+    expect(h.state.openLocalCalls).toEqual(['/alpha', '/alpha', '/beta']);
+    expect(h.state.sessionList.map(s => s.scopeKey)).toEqual(['alpha', 'alpha', 'beta']);
+    await show('alpha');
+    expect(host.querySelector('[title="beta"]')).toBeNull();
+    expect(host.querySelectorAll('button[title="alpha"]')).toHaveLength(2);
+    expect(host.querySelectorAll('button[title="alpha"]')[1].getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('keeps a late A creation out of B and recovers it on return', async () => {
+    let release!: () => void;
+    h.beforeOpen.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    await render({ scopeKey: 'a', activeWorkspacePath: '/first' });
+    await act(async () => { newLocalButton().click(); });
+    await render({ scopeKey: 'b', activeWorkspacePath: '/second' });
+    await act(async () => { newLocalButton().click(); });
+    await act(async () => { release(); });
+    expect(host.querySelector('button[title="first"]')).toBeNull();
+    expect(host.querySelector('button[title="second"]')?.getAttribute('aria-pressed')).toBe('true');
+    await render({ scopeKey: 'a', activeWorkspacePath: '/first' });
+    expect(host.querySelector('button[title="first"]')).not.toBeNull();
+  });
+
+  it('requires an explicit selection after the backend rejects a missing path', async () => {
+    h.beforeOpen.mockRejectedValueOnce({ code: 'terminal.invalid-cwd' });
+    await render({ scopeKey: 'deleted', activeWorkspacePath: '/deleted' });
+    await act(async () => { newLocalButton().click(); });
+    h.state.pickResult = '/picked';
+    await act(async () => { newLocalButton().click(); });
+    expect(h.state.openLocalCalls).toEqual(['/picked']);
+    expect(h.state.sessionList[0].scopeKey).toBe('deleted');
+  });
+
   it('does not auto-create a shell in the repo root when the worktree is released', async () => {
     // WorkspaceShell passes the repo root as the path fallback for an
     // unavailable location; the panel must refuse to preset it.

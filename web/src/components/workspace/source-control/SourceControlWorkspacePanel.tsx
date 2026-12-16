@@ -20,6 +20,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Virtuoso } from 'react-virtuoso';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -257,53 +258,24 @@ function SourceControlRootPanel({ resource, workspacePath }: { resource: SourceC
               {t('sourceControl.clean')}
             </div>
           ) : (
-            <ScrollArea className="min-h-0 flex-1">
-              <div className="py-1">
-                <ChangeGroup title={t('sourceControl.conflicts')} changes={snapshot.status.conflicts} tone="conflict" onOpen={(change) => void openConflictFile(change)} />
-                <ChangeGroup
-                  title={t('sourceControl.staged')}
-                  changes={snapshot.status.staged}
-                  tone="staged"
-                  key={`staged:${resource.projectId}:${workspacePath}`}
-                  onDiscard={(change) => mutate({ kind: 'discard-path', path: change.path })}
-                  discardPendingPath={pendingAction?.kind === 'discard-path' ? pendingAction.path : null}
-                  onOpen={(change) => openDiff(change, 'staged')}
-                  actionLabel={t('sourceControl.unstage')}
-                  actionIcon={<Undo2 className="size-3" />}
-                  pendingPath={pendingAction?.kind === 'unstage-paths' ? pendingAction.path : null}
-                  disabled={writeLocked || busy}
-                  onAction={(change) => mutate({ kind: 'unstage-paths', paths: [change.path] })}
-                />
-                <ChangeGroup
-                  title={t('sourceControl.unstaged')}
-                  changes={snapshot.status.unstaged}
-                  tone="unstaged"
-                  key={`unstaged:${resource.projectId}:${workspacePath}`}
-                  onDiscard={(change) => mutate({ kind: 'discard-path', path: change.path })}
-                  discardPendingPath={pendingAction?.kind === 'discard-path' ? pendingAction.path : null}
-                  onOpen={(change) => openDiff(change, 'unstaged')}
-                  actionLabel={t('sourceControl.stage')}
-                  actionIcon={<Check className="size-3" />}
-                  pendingPath={pendingAction?.kind === 'stage-paths' ? pendingAction.path : null}
-                  disabled={writeLocked || busy}
-                  onAction={(change) => mutate({ kind: 'stage-paths', paths: [change.path] })}
-                />
-                <ChangeGroup
-                  title={t('sourceControl.untracked')}
-                  changes={snapshot.status.untracked}
-                  tone="untracked"
-                  key={`untracked:${resource.projectId}:${workspacePath}`}
-                  onDiscard={(change) => mutate({ kind: 'discard-path', path: change.path })}
-                  discardPendingPath={pendingAction?.kind === 'discard-path' ? pendingAction.path : null}
-                  onOpen={(change) => openDiff(change, 'unstaged')}
-                  actionLabel={t('sourceControl.stage')}
-                  actionIcon={<Check className="size-3" />}
-                  pendingPath={pendingAction?.kind === 'stage-paths' ? pendingAction.path : null}
-                  disabled={writeLocked || busy}
-                  onAction={(change) => mutate({ kind: 'stage-paths', paths: [change.path] })}
-                />
-              </div>
-            </ScrollArea>
+            <ChangeList key={`${resource.projectId}:${workspacePath}`} groups={[
+              { title: t('sourceControl.conflicts'), changes: snapshot.status.conflicts, tone: 'conflict', onOpen: change => void openConflictFile(change) },
+              ...(['staged', 'unstaged', 'untracked'] as const).map((tone): ChangeGroup => {
+                const staged = tone === 'staged';
+                const kind = staged ? 'unstage-paths' : 'stage-paths';
+                return {
+                  title: t(`sourceControl.${tone}`), changes: snapshot.status[tone], tone,
+                  onDiscard: change => mutate({ kind: 'discard-path', path: change.path }),
+                  discardPendingPath: pendingAction?.kind === 'discard-path' ? pendingAction.path : null,
+                  onOpen: change => openDiff(change, staged ? 'staged' : 'unstaged'),
+                  actionLabel: staged ? t('sourceControl.unstage') : t('sourceControl.stage'),
+                  actionIcon: staged ? <Undo2 className="size-3" /> : <Check className="size-3" />,
+                  pendingPath: pendingAction?.kind === kind ? pendingAction.path : null,
+                  disabled: writeLocked || busy,
+                  onAction: change => mutate({ kind, paths: [change.path] }),
+                };
+              }),
+            ]} />
           )}
           <div className="shrink-0 border-t border-border/60 p-2.5">
             <Input
@@ -471,19 +443,7 @@ function SourceControlError({ error }: { error: GitOperationErrorVm }) {
   );
 }
 
-function ChangeGroup({
-  title,
-  changes,
-  tone,
-  onOpen,
-  actionLabel,
-  actionIcon,
-  pendingPath,
-  disabled,
-  onAction,
-  onDiscard,
-  discardPendingPath,
-}: {
+interface ChangeGroup {
   title: string;
   changes: GitFileChangeVm[];
   tone: 'conflict' | 'staged' | 'unstaged' | 'untracked';
@@ -495,47 +455,77 @@ function ChangeGroup({
   onAction?: (change: GitFileChangeVm) => void;
   onDiscard?: (change: GitFileChangeVm) => void;
   discardPendingPath?: string | null;
-}) {
-  const { t } = useTranslation();
-  if (changes.length === 0) return null;
-  return (
-    <TooltipProvider>
-    <section data-source-control-group={tone}>
-      <div className="flex h-7 items-center gap-2 px-3 text-ui-caption font-medium uppercase tracking-wide text-muted-foreground">
-        <span>{title}</span><span className="tabular-nums">{changes.length}</span>
+}
+
+const INITIAL_ROWS = 24;
+
+function ChangeList({ groups }: { groups: ChangeGroup[] }) {
+  // Resolve only the visible indices across at most four groups. Never flatten the file arrays.
+  const visible = groups.filter(group => group.changes.length);
+  const total = visible.reduce((sum, group) => sum + 1 + group.changes.length, 0);
+  const locate = (index: number) => {
+    for (const group of visible) {
+      if (index <= group.changes.length) return { group, change: group.changes[index - 1] };
+      index -= group.changes.length + 1;
+    }
+  };
+  const key = (index: number) => {
+    const item = locate(index);
+    return item ? `${item.group.tone}:${item.change?.path ?? ''}` : index;
+  };
+  const render = (index: number) => {
+    const item = locate(index);
+    if (!item) return null;
+    const { group, change } = item;
+    return change ? <ChangeRow group={group} change={change} /> : (
+      <div data-source-control-group={group.tone} className="flex h-9 items-center gap-2 px-3 text-ui-caption font-medium uppercase tracking-wide text-muted-foreground">
+        <span>{group.title}</span><span className="tabular-nums">{group.changes.length}</span>
       </div>
-      {changes.map((change) => {
-        const actionPending = pendingPath === change.path;
-        const row = (
-          <SourceControlDiffFileRow
-            key={`${change.path}:${change.indexStatus ?? ''}:${change.worktreeStatus ?? ''}`}
-            path={change.path}
-            oldPath={change.oldPath}
-            kind={change.kind}
-            addedLines={change.addedLines}
-            deletedLines={change.deletedLines}
-            onClick={() => onOpen(change)}
-            trailing={discardPendingPath === change.path ? (
-              <span className="flex size-6 shrink-0 items-center justify-center" data-source-control-row-progress="true">
-                <LoaderCircle className="size-3 animate-spin" aria-label={t('sourceControl.discarding')} />
-              </span>
-            ) : onAction && (!disabled || actionPending) ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button type="button" size="icon-xs" variant="ghost" className={cn('opacity-0 group-hover:opacity-100 focus-visible:opacity-100', actionPending && 'opacity-100 disabled:opacity-100')} disabled={disabled} aria-busy={actionPending} aria-label={`${actionLabel}: ${change.path}`} onClick={() => onAction(change)}>
-                    {actionPending ? <LoaderCircle className="size-3 animate-spin" /> : actionIcon}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{actionLabel}</TooltipContent>
-              </Tooltip>
-            ) : null}
-          />
-        );
-        return onDiscard ? <SourceControlDiscardMenu key={change.path} change={change} disabled={Boolean(disabled)} pending={discardPendingPath === change.path} onDiscard={() => onDiscard(change)}>{row}</SourceControlDiscardMenu> : row;
-      })}
-    </section>
-    </TooltipProvider>
+    );
+  };
+  return <TooltipProvider>
+    {total <= INITIAL_ROWS * 2 ? (
+      <ScrollArea className="min-h-0 flex-1">
+        {Array.from({ length: total }, (_, i) => <div key={key(i)}>{render(i)}</div>)}
+      </ScrollArea>
+    ) : (
+      <div className="min-h-0 flex-1" data-source-control-window="true">
+        <Virtuoso totalCount={total} initialItemCount={INITIAL_ROWS} defaultItemHeight={36}
+          computeItemKey={key} itemContent={render} className="gold-themed-scrollbar" />
+      </div>
+    )}
+  </TooltipProvider>;
+}
+
+function ChangeRow({ group, change }: { group: ChangeGroup; change: GitFileChangeVm }) {
+  const { onOpen, actionLabel, actionIcon, pendingPath, disabled, onAction, onDiscard, discardPendingPath } = group;
+  const { t } = useTranslation();
+  const actionPending = pendingPath === change.path;
+  const row = (
+    <SourceControlDiffFileRow
+      path={change.path}
+      oldPath={change.oldPath}
+      kind={change.kind}
+      addedLines={change.addedLines}
+      deletedLines={change.deletedLines}
+      onClick={() => onOpen(change)}
+      trailing={discardPendingPath === change.path ? (
+        <span className="flex size-6 shrink-0 items-center justify-center" data-source-control-row-progress="true">
+          <LoaderCircle className="size-3 animate-spin" aria-label={t('sourceControl.discarding')} />
+        </span>
+      ) : onAction && (!disabled || actionPending) ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" size="icon-xs" variant="ghost" className={cn('opacity-0 group-hover:opacity-100 focus-visible:opacity-100', actionPending && 'opacity-100 disabled:opacity-100')} disabled={disabled} aria-busy={actionPending} aria-label={`${actionLabel}: ${change.path}`} onClick={() => onAction(change)}>
+              {actionPending ? <LoaderCircle className="size-3 animate-spin" /> : actionIcon}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{actionLabel}</TooltipContent>
+        </Tooltip>
+      ) : null}
+    />
   );
+  return onDiscard ? <SourceControlDiscardMenu change={change} disabled={Boolean(disabled)} pending={discardPendingPath === change.path} onDiscard={() => onDiscard(change)}>{row}</SourceControlDiscardMenu> : row;
 }
 
 function PanelState({ icon, text, description, action }: { icon?: ReactNode; text: string; description?: string; action?: ReactNode }) {
