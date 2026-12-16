@@ -1,5 +1,17 @@
 # 任务编排：任务工作流页
 
+## Agent 诊断与绑定生效条件（2026-12-14）
+
+普通草稿可以保存未绑定节点。只有本次启动身份一致且健康的能力记录可以归一化选项。缺失、失败或过期配置的观测不能改写已选模型、参数和模型偏好。
+
+检查 Continue 边的声明能力和 AI-DYNAMIC 提案中的 Agent 是否存在时，只读取已配置的 Agent。缺少可执行文件不会把已配置的 Agent 误报为未知。实际执行仍须通过启动配置和有效指纹校验。
+
+内置模板绑定保存、执行计划生成、从任务或编辑结果启动以及失败节点重跑，均要求每个待注入的 Agent 已配置，健康且具有匹配的非空有效启动指纹。模型目录须独立证明归属于同一指纹。桌面实时来源即便返回空或读取失败也不回填旧记录。校验失败时保留原选择并返回对应绑定错误。
+
+执行时按 Agent 去重。仅检查时间超过复用期的匹配成功记录仍可通过，同时向后台提出按需复查请求。业务启动不等待另一次 Doctor。启动版本在准备与提交之间发生变化时拒绝旧结果，配置改回原值也不能恢复旧请求的资格。
+
+普通追问和 AI-DYNAMIC 内层追问在受理时固定 Agent、解析后的启动参数和配置代次。执行前复核节点仍引用同一个 Agent，连接池按受理版本校验，目录观察沿用该连接的启动版本。显示偏好和未生效的本地 Claude 选项不会触发工作区连接关闭。
+
 ## 1. 一句话定义
 任务工作流页用于展示单个 task 的工作流生命周期入口，以及该 task 下按 run -> round 展开的执行历史。
 
@@ -169,6 +181,7 @@
 - 新建 Run 前，runtime 按 `executionSlotId` 严格校验并把 Task 绑定注入普通 Worker 的 provider、model、permission 与 config options，然后发布 execution plan revision 1。Workflow Run 保存可执行工作流；AUTO Run 保存本次提交的 AUTO 配置。`workflow.snapshot.json` 只留下创建时的迁移副本。校验失败不得产生部分 Run。
 - 创建 Run 的结构化绑定错误携带 `workflowTemplateId`、`nodeId` 和 `executionSlotId`；修复入口打开对应模板并聚焦第一个失效普通 Worker，不自动重试原启动动作。
 - workflow snapshot 中的 `AI-DYNAMIC` allowed workflows 会在进入节点时冻结为 `allowed-workflow-snapshots.json`；内部 workflow invocation 只引用本次冻结快照，不读取 live 模板。
+- 冻结前汇总候选模板实际绑定的 Agent，按当前启动身份逐个核对。可执行文件已移除或有效指纹发生变化时，保留原模板并拒绝生成快照。仅作为候选不会调度 Doctor。
 - 已存在 Run / Round 的展示和继续执行只读取运行时快照，不被后续模板、Task、Agent 能力或应用升级回写。ACP session 建立后的模型与权限 override 只属于当前 session，不反向修改 Task 或模板绑定。
 - 删除仍被引用的 Managed Agent 时允许二次确认删除，并展示受影响的模板、Task 与定时任务数量；模板按用户级 store 统计一次，Task 与定时任务必须聚合全部 `conversation_workspaces` 以及当前 Workbench workspace，并按稳定 `projectId` 去重。统计属于按需文件/数据库扫描，必须在 blocking pool 执行；单个 Task authoring、定时定义或 Workflow 快照损坏时继续统计其他实体，并分别返回“无法确认的 Task / 定时任务”数量，确认框必须明确提示这些 unknown 引用，用户仍可显式确认删除。只有任务目录或数据库整体无法枚举/查询时才返回命令级错误；统计整体失败或尚未完成时删除动作保持禁用，并在弹窗原位提供重新统计入口。绑定保留失效 Agent ID。已建立的活动 session 可继续，尚未启动的 Worker、停止后恢复和未来定时触发在无法解析 Agent 时进入结构化 `error-blocked`。运行快照不复制 Agent 环境变量等敏感启动配置。
 

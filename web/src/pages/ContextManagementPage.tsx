@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { Dispatch, ReactNode, SetStateAction } from 'react';
 import type { TFunction } from 'i18next';
 import { ArrowLeft, ChevronsUpDown, CircleHelp, CloudDownload, Edit, Eye, FolderOpen, Library, Loader2, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { useForm } from 'react-hook-form';
@@ -14,6 +14,7 @@ import {
 } from '../api';
 import { displayAppError } from '../i18n';
 import { agentDiagnosticShortReason } from '@/lib/agent-diagnostic';
+import { applyAgentDiagnosticUpdate } from '@/lib/agent-diagnostic-update';
 import type {
   AppErrorVm, ImportedProfileRecord, ImportProfilesResult, ProfileFieldFallback, ProfileInput, ProfileListVm, ProfileScope, ProfileVm,
   McpServerVm, SkillListVm, SkillMetaVm, SkillContentVm, AgentRegistryVm, ToolInfo, ForgeSourceItemVm, ConversationWorkspaceVm,
@@ -74,7 +75,7 @@ type SkillTab = 'global' | 'project' | 'plugins';
 interface ContextManagementPageProps {
   initialTab?: 'profiles' | 'mcp' | 'skills';
   agentRegistry: AgentRegistryVm | null;
-  onAgentRegistryChange: (registry: AgentRegistryVm) => void;
+  onAgentRegistryChange: Dispatch<SetStateAction<AgentRegistryVm | null>>;
   /// Return true only once the anchored draft or direct run has accepted the materials.
   onForgeItems?: (items: ForgeSourceItemVm[], anchorProjectId: string) => Promise<boolean>;
 }
@@ -174,7 +175,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   const [skillDeleting, setSkillDeleting] = useState(false);
   const [skillSyncPendingKey, setSkillSyncPendingKey] = useState<string | null>(null);
   const [skillEditWsPath, setSkillEditWsPath] = useState<string | null>(null);
-  const [mcpDiagnosingAgent, setMcpDiagnosingAgent] = useState<string | null>(null);
+  const [mcpDiagnosingAgents, setMcpDiagnosingAgents] = useState<ReadonlySet<string>>(() => new Set());
 
   const [skillTab, setSkillTab] = useState<SkillTab>('global');
   const skillLoading = skillTab === 'global' ? globalSkillLoading : projectSkillLoading;
@@ -1010,17 +1011,23 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
                       ? agentDiagnosticShortReason(t, a.diagnostic)
                       : null,
                   }))}
-                  diagnosingAgentType={mcpDiagnosingAgent}
+                  diagnosingAgentTypes={mcpDiagnosingAgents}
                   onDiagnoseAgent={async (agentType) => {
-                    if (mcpDiagnosingAgent) return;
-                    setMcpDiagnosingAgent(agentType);
+                    if (mcpDiagnosingAgents.has(agentType)) return;
+                    setMcpDiagnosingAgents(current => new Set(current).add(agentType));
+                    setMcpError(null);
                     try {
                       const registry = await doctorAgent(agentType);
-                      onAgentRegistryChange(registry);
-                    } catch {
-                      // 忽略诊断错误；用户可重试
+                      const checked = registry.agents.find(agent => agent.agentType === agentType);
+                      if (checked) onAgentRegistryChange(current => applyAgentDiagnosticUpdate(current, checked));
+                    } catch (err) {
+                      setMcpError(displayAppError(t, err));
                     } finally {
-                      setMcpDiagnosingAgent(null);
+                      setMcpDiagnosingAgents(current => {
+                        const pending = new Set(current);
+                        pending.delete(agentType);
+                        return pending;
+                      });
                     }
                   }}
                 />

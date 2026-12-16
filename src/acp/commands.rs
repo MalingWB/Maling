@@ -31,16 +31,23 @@ pub struct AcpCommandItem {
 pub struct AcpCommandCatalog {
     pub agent_type: String,
     pub project_id: String,
-    /// 原始 ACP 命令。`None` 仅用于兼容尚未保存该字段的旧目录文件；
-    /// `Some(Vec::new())` 表示 Agent 已明确返回空列表。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_commands: Option<Vec<AcpCommandItem>>,
-    /// 查询时返回的瞬时 Skill 投影；持久目录不保存该字段。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skill_commands: Option<Vec<AcpCommandItem>>,
-    pub commands: Vec<AcpCommandItem>,
+    pub cwd_scope: String,
+    pub config_fingerprint: String,
+    pub acp_commands: Vec<AcpCommandItem>,
     pub updated_at: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCommandCatalogVm {
+    pub agent_type: String,
+    pub project_id: String,
+    pub acp_commands: Option<Vec<AcpCommandItem>>,
+    pub skill_commands: Vec<AcpCommandItem>,
+    pub updated_at: Option<String>,
+}
+
+pub type CommandObservation = Result<Option<Vec<AcpCommandItem>>, crate::config::DiagnosticError>;
 
 #[derive(Debug)]
 struct NativeSkillRoot {
@@ -68,19 +75,43 @@ pub fn catalog_key(agent_type: &str, project_id: &str) -> String {
     format!("{}\n{}", agent_type.trim(), project_id.trim())
 }
 
-pub fn parse_available_commands(update: &Value) -> Option<Vec<AcpCommandItem>> {
+pub fn parse_available_commands(update: &Value) -> CommandObservation {
+    project_command_rows(update, |_, parsed| parsed)
+}
+
+/// Keep wire-format rows in Timeline while applying the same filtering,
+/// duplicate and empty-observation rules as Doctor and live catalogs.
+pub(crate) fn project_command_rows<T>(
+    update: &Value,
+    project: impl Fn(&Value, AcpCommandItem) -> T,
+) -> Result<Option<Vec<T>>, crate::config::DiagnosticError> {
     if update.get("sessionUpdate").and_then(Value::as_str) != Some("available_commands_update") {
-        return None;
+        return Ok(None);
     }
-    let commands = update.get("availableCommands")?.as_array()?;
+    let invalid = || crate::config::DiagnosticError {
+        code: "acp.invalid-commands".into(),
+        params: serde_json::json!({}),
+        raw: None,
+    };
+    let commands = update
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
     let mut names = BTreeSet::new();
-    let parsed = commands
+    let parsed: Vec<_> = commands
         .iter()
-        .filter_map(parse_command)
-        .filter(|command| names.insert(command.name.to_ascii_lowercase()))
+        .filter_map(|raw| {
+            let parsed = parse_command(raw)?;
+            names
+                .insert(parsed.name.to_ascii_lowercase())
+                .then(|| project(raw, parsed))
+        })
         .take(MAX_COMMANDS_PER_CATALOG)
         .collect();
-    Some(parsed)
+    if !commands.is_empty() && parsed.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Some(parsed))
 }
 
 pub fn scan_native_skill_commands(
@@ -381,6 +412,7 @@ mod tests {
                 }
             ]
         }))
+        .unwrap()
         .unwrap();
 
         assert_eq!(commands.len(), 3);
@@ -398,7 +430,29 @@ mod tests {
                 "sessionUpdate": "usage_update",
                 "availableCommands": []
             }))
+            .unwrap()
             .is_none()
+        );
+    }
+
+    #[test]
+    fn only_an_explicit_empty_array_clears_commands() {
+        for commands in [json!(null), json!(false), json!([{"name":"two words"}])] {
+            let result = parse_available_commands(
+                &json!({"sessionUpdate":"available_commands_update","availableCommands":commands}),
+            );
+            assert_eq!(result.unwrap_err().code, "acp.invalid-commands");
+        }
+        assert!(
+            parse_available_commands(&json!({"sessionUpdate":"available_commands_update"}))
+                .is_err()
+        );
+        assert_eq!(
+            parse_available_commands(
+                &json!({"sessionUpdate":"available_commands_update","availableCommands":[]})
+            )
+            .unwrap(),
+            Some(vec![])
         );
     }
 

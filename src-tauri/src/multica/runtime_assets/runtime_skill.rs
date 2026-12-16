@@ -388,39 +388,6 @@ fn execute<G>(
     ))
 }
 
-// Discovery can outlast the heartbeat interval. Coalesce a burst of remote writes to one
-// current pass + one pending pass without blocking a result or building a queue of probes.
-fn request_command_refresh<R: Runtime>(app: &AppHandle<R>) {
-    use std::sync::OnceLock;
-    use tokio::sync::mpsc;
-    static REFRESH: OnceLock<mpsc::Sender<()>> = OnceLock::new();
-    let tx = REFRESH.get_or_init(|| {
-        let (tx, mut rx) = mpsc::channel(1);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            while rx.recv().await.is_some() {
-                let app = app.clone();
-                let result = tauri::async_runtime::spawn_blocking(move || -> Result<()> {
-                    let state = app
-                        .try_state::<DesktopState>()
-                        .ok_or_else(|| anyhow!("app state unavailable"))?;
-                    let current = state.context().and_then(|ctx| {
-                        state.refresh_all_agent_command_catalogs_for_workspace(ctx.repo_root)
-                    });
-                    let active = state.refresh_agent_command_catalogs_for_active_workspaces();
-                    current.and(active)
-                })
-                .await;
-                if !matches!(result, Ok(Ok(()))) {
-                    tracing::warn!(?result, "runtime Skill command catalog refresh failed");
-                }
-            }
-        });
-        tx
-    });
-    let _ = tx.try_send(()); // full = the next discovery pass is already scheduled
-}
-
 async fn run_mutation_before<T: Send + 'static>(
     until: std::time::Instant,
     mutate: impl FnOnce() -> Result<T> + Send + 'static,
@@ -500,7 +467,7 @@ pub(super) async fn handle<R: Runtime>(
                         emit_runtime_asset_uninstalled(app, request_id, ASSET_TYPE_SKILL, &key)
                     }
                 }
-                request_command_refresh(app);
+                crate::commands::notify_skills_changed(app, None, None);
             }
             report
         }

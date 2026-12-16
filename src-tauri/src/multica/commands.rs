@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use crate::commands::{
     CommandErrorVm, CommandResult, acp_live_update_emitter_for_app, acp_session_update_emitter,
-    command_error, schedule_agent_command_catalog_refresh,
+    command_error, notify_skills_changed,
 };
 use crate::conversation_workspace::workspace_entry_for_project;
 use crate::multica::board::build_issue_board;
@@ -2084,7 +2084,7 @@ pub async fn pull_remote_skills(
         .iter()
         .any(|item| matches!(item.outcome, "created" | "overwritten"))
     {
-        schedule_agent_command_catalog_refresh(app_handle, context.app().paths.repo_root.clone());
+        notify_skills_changed(&app_handle, None, None);
     }
     Ok(report)
 }

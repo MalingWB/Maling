@@ -15,9 +15,10 @@ use crate::view_models::{
     round_detail_vm, runtime_display_vm, session_work_location, workflow_graph_vm,
 };
 use gold_band::acp::client::{PromptActivity, prompt_activity, prompt_activity_under};
-use gold_band::acp::control::load_runtime_control_cursor;
+use gold_band::acp::control::read_runtime_control_cursor;
 use gold_band::acp::prompt_queue::{
-    DispatchMode, MAX_QUEUED_PROMPTS, QueuedPromptState, SuspensionReason, load_prompt_queue,
+    DispatchMode, MAX_QUEUED_PROMPTS, QueuedPromptState, SuspensionReason,
+    read_prompt_queue_snapshot,
 };
 use gold_band::app::{
     App, DEFAULT_WORKFLOW_TEMPLATE_ID, apply_optional_entry_preference, is_run_continuable,
@@ -1246,7 +1247,7 @@ fn direct_prompt_queue_vm(
     if conversation_run_mode(app, task_id) != Some(ConversationRunMode::Direct) {
         return None;
     }
-    let queue = match load_prompt_queue(attempt_dir) {
+    let queue = match read_prompt_queue_snapshot(attempt_dir) {
         Ok(queue) => queue,
         Err(_) => {
             // An unreadable queue file is a storage failure the panel must
@@ -2352,7 +2353,7 @@ fn asset_item_vm(
     }
 }
 
-fn default_dynamic_attempt_id() -> String {
+pub(crate) fn default_dynamic_attempt_id() -> String {
     "attempt-001".to_string()
 }
 
@@ -2950,7 +2951,7 @@ fn attempt_control_projection(
     attempt_dir: &Utf8Path,
     is_orchestrated: bool,
 ) -> AttemptControlProjection {
-    load_runtime_control_cursor(attempt_dir)
+    read_runtime_control_cursor(attempt_dir)
         .ok()
         .flatten()
         .map(|cursor| AttemptControlProjection {
@@ -3353,7 +3354,7 @@ pub fn conversation_attempt_lifecycle_vm(
     outer_node_id: Option<&str>,
     outer_attempt_id: Option<&str>,
 ) -> anyhow::Result<ConversationAttemptLifecycleVm> {
-    let run = app.run_status(task_id, run_id)?;
+    let run = app.read_run_status(task_id, run_id)?;
     let run_pause_reason = run.pause_reason.as_ref().map(enum_label);
     let runtime_resumable = is_run_continuable(&run);
     let is_orchestrated = conversation_is_orchestrated(app, task_id);
@@ -3376,7 +3377,12 @@ pub fn conversation_attempt_lifecycle_vm(
             outer_node_id,
             outer_attempt_id,
         );
-        let dynamic_graph = load_dynamic_graph(&dynamic_path, &app.paths.repo_root)?;
+        // This projection also serves ACP re-entry. Keep legacy migration in
+        // memory so the query cannot rewrite graph or node projections.
+        let (dynamic_graph, _) = gold_band::dynamic_store::dynamic_graph_from_value_with_migration(
+            read_json(&dynamic_path)?,
+            &app.paths.repo_root,
+        )?;
         let dynamic_node = dynamic_graph
             .nodes
             .iter()
@@ -5412,7 +5418,7 @@ fn conversation_run_worktree_vm(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::view_models::SessionWorkLocationVm;
     use std::{
         collections::HashMap,
@@ -7839,7 +7845,12 @@ mod tests {
             Ok(std::collections::BTreeMap::from([(
                 "claude-acp".to_string(),
                 ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
+                    config_fingerprint: Some(
+                        gold_band::config::catalog_agent_default_config("claude-acp")
+                            .unwrap()
+                            .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                            .unwrap(),
+                    ),
                     available: true,
                     error: None,
                     checked_at: "2026-08-18T00:00:00Z".to_string(),
@@ -9133,6 +9144,30 @@ mod tests {
     }
 
     #[test]
+    fn direct_prompt_queue_vm_does_not_reconcile_a_foreign_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = App::new(camino::Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap());
+        write_sidebar_conversation_metadata_fixture(
+            &app,
+            "task-046",
+            "direct",
+            "2026-08-07T00:00:00Z",
+        );
+        let dir = app
+            .paths
+            .attempt_dir("task-046", "run-060", "round-001", "测试", "attempt-002");
+        enqueue_prompt(&dir, "pending".to_owned(), vec![]).unwrap();
+        let path = gold_band::acp::prompt_queue::queue_path(&dir);
+        let mut stored: serde_json::Value = gold_band::storage::read_json(&path).unwrap();
+        stored["items"][0]["state"] = json!("dispatching");
+        gold_band::storage::write_json(&path, &stored).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let queue = super::direct_prompt_queue_vm(&app, "task-046", &dir).unwrap();
+        assert_eq!(queue.items[0].state, "dispatching");
+        assert_eq!(original, std::fs::read(&path).unwrap());
+    }
+
+    #[test]
     fn direct_prompt_queue_vm_projects_mode_and_suspension() {
         let repo_root = temp_repo_root();
         let app = App::new(repo_root);
@@ -9963,7 +9998,7 @@ mod tests {
         .unwrap();
     }
 
-    fn write_sidebar_conversation_metadata_fixture(
+    pub(crate) fn write_sidebar_conversation_metadata_fixture(
         app: &App,
         task_id: &str,
         run_mode: &str,
@@ -10017,7 +10052,7 @@ mod tests {
         .unwrap();
     }
 
-    fn write_dynamic_lifecycle_fixture(
+    pub(crate) fn write_dynamic_lifecycle_fixture(
         app: &App,
         run_status: &str,
         run_pause_reason: serde_json::Value,
@@ -10048,6 +10083,8 @@ mod tests {
         let outer_node_id = "ai-dynamic";
         let outer_attempt_id = "attempt-001";
         let dynamic_node_id = "good-morning";
+        let completed = run_status == "completed";
+        let outcome = completed.then_some("success");
         gold_band::storage::write_json(
             &app.paths
                 .task_dir(task_id)
@@ -10075,7 +10112,7 @@ mod tests {
                 "task_uuid": "task-dynamic-uuid",
                 "uuid": "run-dynamic-uuid",
                 "status": run_status,
-                "outcome": null,
+                "outcome": outcome,
                 "started_at": "2026-06-15T00:00:00Z",
                 "updated_at": "2026-06-15T00:00:02Z",
                 "workflow_snapshot": "workflow.snapshot.json",
@@ -10086,7 +10123,7 @@ mod tests {
                 "pause_reason": run_pause_reason.clone(),
                 "execution": {
                     "revision": 1,
-                    "phase": if run_status == "paused" { "paused" } else { "starting-node" },
+                    "phase": if completed { "terminal" } else if run_status == "paused" { "paused" } else { "starting-node" },
                     "locator": {
                         "roundId": round_id,
                         "nodeId": outer_node_id,
@@ -10105,7 +10142,7 @@ mod tests {
                 "run_id": run_id,
                 "index": 1,
                 "status": run_status,
-                "outcome": null,
+                "outcome": outcome,
                 "trigger": "initial",
                 "started_at": "2026-06-15T00:00:00Z",
                 "trace": [{
@@ -10130,9 +10167,9 @@ mod tests {
                 "round_id": round_id,
                 "attempt_id": outer_attempt_id,
                 "status": run_status,
-                "outcome": null,
+                "outcome": outcome,
                 "started_at": "2026-06-15T00:00:00Z",
-                "finished_at": null,
+                "finished_at": completed.then_some("2026-06-15T00:00:02Z"),
                 "manual_check_pending": false,
                 "resolved_config": {}
             }),
@@ -10147,7 +10184,7 @@ mod tests {
             "parentAttemptId": outer_attempt_id,
             "status": run_status,
             "phase": "executing",
-            "outcome": null,
+            "outcome": outcome,
             "pauseReason": run_pause_reason.clone(),
             "startedAt": "2026-06-15T00:00:00Z",
             "updatedAt": "2026-06-15T00:00:02Z",
@@ -10297,7 +10334,7 @@ mod tests {
         gold_band::storage::write_json(&graph_path, &graph).unwrap();
     }
 
-    fn write_conversation_assets_fixture(app: &App) {
+    pub(crate) fn write_conversation_assets_fixture(app: &App) {
         let task_id = "task-046";
         let run_id = "run-060";
         let round_id = "round-001";

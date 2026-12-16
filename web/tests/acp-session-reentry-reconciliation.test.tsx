@@ -9,6 +9,13 @@ const runtime = vi.hoisted(() => ({
   listener: null as ((event: unknown) => void) | null,
 }));
 
+const maintenance = vi.hoisted(() => ({
+  reenterAcpSession: vi.fn(),
+  inspectAcpLogDamage: vi.fn(),
+  repairAcpLogTail: vi.fn(),
+  cancelAcpLogInspection: vi.fn(),
+}));
+
 const streamingDiagnostics = vi.hoisted(() => ({
   enabled: false,
   records: [] as Array<{
@@ -60,6 +67,7 @@ vi.mock('@/api', async () => {
   const actual = await vi.importActual<typeof import('@/api')>('@/api');
   return {
     ...actual,
+    ...maintenance,
     getAcpActivityDetail: vi.fn(),
     getAcpSession: vi.fn(),
     submitConversationPrompt: vi.fn(),
@@ -76,6 +84,7 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
 
 import { getAcpActivityDetail, getAcpSession, submitConversationPrompt, submitManualCheck } from '@/api';
 import { ConversationRunPage } from '@/pages/ConversationRunPage';
+import { useAcpSessionReentry } from '@/components/acp/use-acp-session-reentry';
 import { RightWorkspaceProvider } from '@/components/workspace/right-workspace-context';
 import { GitBranchPickerSnapshotProvider } from '@/components/git/GitBranchPickerSnapshotContext';
 import { mockBootstrap } from '@/mockData';
@@ -419,6 +428,10 @@ async function setTextareaValue(textarea: HTMLTextAreaElement, value: string) {
 
 beforeEach(() => {
   runtime.tauri = true;
+  maintenance.reenterAcpSession.mockReset().mockResolvedValue({ changed: false, historyOnly: false, maintenancePending: false });
+  maintenance.inspectAcpLogDamage.mockReset();
+  maintenance.repairAcpLogTail.mockReset();
+  maintenance.cancelAcpLogInspection.mockReset().mockResolvedValue(undefined);
   streamingDiagnostics.enabled = false;
   streamingDiagnostics.records = [];
   resetAcpResourceCache();
@@ -7426,6 +7439,486 @@ it('shows a memory-only execution error before persistence and after reentry', a
   expect(second.container.textContent).toContain('TEST_DISK_FULL');
   expect(second.container.textContent).toContain('Preserved reply');
   await unmount(second.root);
+});
+
+describe('ACP maintenance', () => {
+  const target = { ...locator, outerNodeId: 'outer', outerAttemptId: 'outer-attempt' };
+  const inspection = {
+    kind: 'timeline', retainedRecords: 510, damageOffset: 2300802, damageBytes: 48501,
+    latestSeq: 11317, lastTrustedAt: '2026-12-14T02:34:03Z', canRepair: true, historyOnly: true, token: 'opaque-test',
+  };
+
+  function completedRun(active: boolean) {
+    const value = terminalLifecycle('followup');
+    value.runtime = { ...value.runtime, status: 'completed', resumable: false, pauseReason: null };
+    value.acp = {
+      ...value.acp, operationId: 'op', revision: active ? 12 : 13,
+      liveTurnActivity: active ? 'running' : 'idle', latestTurnStatus: active ? 'none' : 'failed',
+      stopReason: active ? null : 'process-interrupted',
+    };
+    value.composer = { ...value.composer, mode: active ? 'runtime-active' : 'normal', canStop: active, lockInput: active };
+    return value;
+  }
+
+  function history(damaged: boolean, dynamic = true) {
+    const value = session([event('prefix', 11317, 'textDelta', 'Verified conversation')], 'completed');
+    if (dynamic) {
+      value.outerNodeId = target.outerNodeId;
+      value.outerAttemptId = target.outerAttemptId;
+    }
+    if (damaged) {
+      value.readOnly = true;
+      value.eventPage.diagnostic = { code: 'acp.timeline-record-corrupt', offset: inspection.damageOffset, count: 1 };
+    }
+    return value;
+  }
+
+  it.each([[true, true], [false, true], [true, false], [false, false]])(
+    'reenters once without blocking the visible conversation (damaged=%s, followup=%s)',
+    async (damaged, active) => {
+      const selection = active ? target : locator;
+      const value = history(damaged, active);
+      vi.mocked(getAcpSession).mockResolvedValue(value);
+      let finish!: (result: unknown) => void;
+      maintenance.reenterAcpSession.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+      const received = vi.fn();
+      const { container, root } = await renderDialog(value, 'root', undefined, undefined, selection, undefined, completedRun(active), true, undefined, received);
+      try {
+        expect(container.textContent).toContain('Verified conversation');
+        expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+        const request = maintenance.reenterAcpSession.mock.calls[0][0];
+        expect(request).toMatchObject({ ...selection, branchId: 'root' });
+        expect(request.expected).toEqual(active ? { turnId: 'followup', operationId: 'op', revision: 12 } : undefined);
+        expect(maintenance.inspectAcpLogDamage).not.toHaveBeenCalled();
+        expect(maintenance.repairAcpLogTail).not.toHaveBeenCalled();
+        if (damaged) expect(container.querySelector('textarea')).toBeNull();
+        if (active) expect(container.querySelector('svg.lucide-circle-stop')).not.toBeNull();
+        vi.mocked(getAcpSession).mockClear();
+        await act(async () => finish({ changed: active, lifecycle: active ? completedRun(false) : null }));
+        if (active) {
+          expect(received).toHaveBeenCalledWith(expect.objectContaining({ lifecycle: completedRun(false) }));
+          expect(getAcpSession).toHaveBeenCalledOnce();
+          expect(container.querySelector('svg.lucide-circle-stop, [data-acp-session-info-item="processing"]')).toBeNull();
+          expect(container.textContent).toContain('本次会话回合已中断');
+          expect(container.textContent).not.toContain(i18n.t('errors.acp.turn-execution-failed'));
+        }
+        expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+        expect(submitConversationPrompt).not.toHaveBeenCalled();
+        if (damaged) expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+      } finally { await unmount(root); }
+    },
+  );
+
+  it('does not commit another view render for an unchanged healthy reentry', async () => {
+    const location = { ...target, branchId: 'root' };
+    const lifecycle = { current: completedRun(false) };
+    const onRefresh = vi.fn();
+    const onLifecycle = vi.fn();
+    const commits = vi.fn();
+    function Session() {
+      const { notice } = useAcpSessionReentry(location, lifecycle, onLifecycle, onRefresh);
+      return <span>{notice?.historyOnly ? 'locked' : 'ready'}</span>;
+    }
+    let complete!: (result: unknown) => void;
+    maintenance.reenterAcpSession.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const root = createRoot(document.createElement('div'));
+    try {
+      await act(async () => root.render(<React.Profiler id="reentry" onRender={commits}><Session /></React.Profiler>));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      expect(commits).toHaveBeenCalledOnce();
+      await act(async () => complete({ changed: false, historyOnly: false, maintenancePending: false }));
+      expect(commits).toHaveBeenCalledOnce();
+      expect(onLifecycle).not.toHaveBeenCalled();
+      expect(onRefresh).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('checks an idle child for pending maintenance without reclaiming its parent turn', async () => {
+    const branch = { ...history(false), branchId: 'child', parentBranchId: 'root', readOnly: true };
+    vi.mocked(getAcpSession).mockResolvedValue(branch);
+    const { root } = await renderDialog(branch, 'child', undefined, undefined, target, undefined, completedRun(true));
+    try {
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      const request = maintenance.reenterAcpSession.mock.calls[0][0];
+      expect(request).toMatchObject({ ...target, branchId: 'child' });
+      expect(request.expected).toBeUndefined();
+    } finally { await unmount(root); }
+  });
+
+  it('fetches a missing lifecycle once before comparing a root turn and never resends it', async () => {
+    const value = history(false, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    maintenance.reenterAcpSession.mockResolvedValueOnce({ changed: false, lifecycle: completedRun(true) })
+      .mockResolvedValueOnce({ changed: true, lifecycle: completedRun(false) });
+    const received = vi.fn();
+    const { container, root } = await renderDialog(value, 'root', undefined, undefined, locator, undefined, undefined, true, undefined, received);
+    try {
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      const [lookup, check] = maintenance.reenterAcpSession.mock.calls.map(args => args[0]);
+      expect(lookup).toMatchObject({ ...locator, branchId: 'root', refreshLifecycle: true });
+      expect(lookup.expected).toBeUndefined();
+      expect(check).toMatchObject({
+        ...locator, branchId: 'root', expected: { turnId: 'followup', operationId: 'op', revision: 12 },
+      });
+      expect(received).toHaveBeenLastCalledWith(expect.objectContaining({ lifecycle: completedRun(false) }));
+      expect(container.querySelector('svg.lucide-circle-stop')).toBeNull();
+      expect(submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it.each([true, false])('accepts a concurrently hydrated lifecycle only if the lookup reports the same turn (same=%s)', async same => {
+    const value = history(false, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    let finish!: (result: unknown) => void;
+    maintenance.reenterAcpSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ changed: true, lifecycle: completedRun(false) });
+    const received = vi.fn();
+    const { container, root } = await renderDialog(value, 'root', undefined, undefined, locator, undefined, undefined, true, undefined, received);
+    try {
+      expect(maintenance.reenterAcpSession.mock.calls[0][0].refreshLifecycle).toBe(true);
+      const incoming = completedRun(true);
+      if (!same) incoming.acp = { ...incoming.acp, operationId: 'new', revision: 15, turnId: 'followup-2' };
+      await act(async () => root.render(<TestProviders><ACPChatDialog
+        {...locator} session={value} branchId="root" onLifecycleSnapshot={received}
+        showSystemPromptAction={false} showRawFramesAction={false} usageCompact
+        runtimeComposerContext={{ isOrchestrated: true, lifecycle: incoming, workflowValid: true, runtimeStatus: 'completed' }}
+      /></TestProviders>));
+      await act(async () => finish({ changed: false, lifecycle: completedRun(true) }));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(same ? 2 : 1);
+      if (same) {
+        expect(maintenance.reenterAcpSession.mock.calls[1][0].expected).toEqual({
+          turnId: 'followup', operationId: 'op', revision: 12,
+        });
+        expect(received).toHaveBeenLastCalledWith(expect.objectContaining({ lifecycle: completedRun(false) }));
+        expect(container.querySelector('svg.lucide-circle-stop')).toBeNull();
+      } else {
+        expect(received).not.toHaveBeenCalled();
+        expect(container.querySelector('svg.lucide-circle-stop')).not.toBeNull();
+      }
+      expect(submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('keeps the discovered live turn when the owner check has no lifecycle delta', async () => {
+    const value = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    maintenance.reenterAcpSession.mockResolvedValueOnce({ changed: false, lifecycle: completedRun(true) })
+      .mockResolvedValueOnce({ changed: false, lifecycle: null });
+    const received = vi.fn();
+    const { container, root } = await renderDialog(value, 'root', undefined, undefined, locator, undefined, undefined, true, undefined, received);
+    try {
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      expect(received).toHaveBeenLastCalledWith(expect.objectContaining({ lifecycle: completedRun(true) }));
+      expect(container.querySelector('svg.lucide-circle-stop')).not.toBeNull();
+      expect(container.querySelector('textarea')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it('compares a discovered active turn once even with pending publication and independent Raw failure', async () => {
+    const value = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    maintenance.reenterAcpSession.mockResolvedValueOnce({
+      changed: false, lifecycle: completedRun(true), maintenancePending: true, warning: 'acp.attempt-busy',
+    }).mockResolvedValueOnce({
+      changed: true, lifecycle: completedRun(false), maintenancePending: false,
+      rawMaintenancePending: true, rawWarning: 'acp.log-io-failed',
+    });
+    const { container, root } = await renderDialog(value);
+    try {
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      expect(maintenance.reenterAcpSession.mock.calls[1][0].expected).toEqual({
+        turnId: 'followup', operationId: 'op', revision: 12,
+      });
+      expect(container.querySelector('svg.lucide-circle-stop, [data-acp-reentry-retry]')).toBeNull();
+      expect(container.querySelector('[data-acp-inspect="timeline"]')).not.toBeNull();
+      expect(submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('does not decide the fate of an unverified turn and permits an explicit recheck', async () => {
+    const value = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    maintenance.reenterAcpSession.mockResolvedValueOnce({
+      changed: false, warning: 'acp.attempt-owner-unverified', maintenancePending: false, historyOnly: false,
+    }).mockResolvedValueOnce({ changed: true, lifecycle: completedRun(false) });
+    const { container, root } = await renderDialog(value, 'root', undefined, undefined, locator, undefined, completedRun(true));
+    try {
+      const retry = container.querySelector<HTMLButtonElement>('[data-acp-reentry-retry]');
+      expect(retry).not.toBeNull();
+      expect(container.querySelector('svg.lucide-circle-stop')).not.toBeNull();
+      expect(container.querySelector('textarea')).toBeNull();
+      await act(async () => { retry!.click(); retry!.click(); });
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      expect(maintenance.reenterAcpSession.mock.calls[1][0].expected).toEqual({
+        turnId: 'followup', operationId: 'op', revision: 12,
+      });
+      expect(container.querySelector('[data-acp-reentry-retry], svg.lucide-circle-stop')).toBeNull();
+      expect(container.querySelector('[data-acp-history-diagnostic]')).not.toBeNull();
+      expect(submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('keeps the live Stop and ownership recheck available when history cannot be loaded', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(getAcpSession).mockRejectedValue(new Error('Unavailable history'));
+    maintenance.reenterAcpSession.mockResolvedValueOnce({ changed: false, warning: 'acp.attempt-owner-unverified' });
+    const { container, root } = await renderDialog(null, 'root', undefined, undefined, locator, undefined, completedRun(true));
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(40_000); });
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      expect(container.textContent).toContain('Unavailable history');
+      expect(container.querySelector('[data-acp-reentry-retry]')).not.toBeNull();
+      expect(container.querySelector('svg.lucide-circle-stop')).not.toBeNull();
+      expect(container.querySelector('textarea, [data-acp-send]')).toBeNull();
+    } finally { await unmount(root); vi.useRealTimers(); }
+  });
+
+  it('keeps interrupted publication locked until full history refresh even when the first query fails', async () => {
+    vi.mocked(getAcpSession).mockRejectedValueOnce(new Error('unavailable history'));
+    let finish!: (result: unknown) => void;
+    maintenance.reenterAcpSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { container, root } = await renderDialog(null);
+    try {
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      const onlyHistory = { ...history(false, false), historyOnly: true, readOnly: true };
+      vi.mocked(getAcpSession).mockClear().mockResolvedValue(onlyHistory);
+      await act(async () => finish({ changed: true, historyOnly: true, maintenancePending: false }));
+      expect(getAcpSession).toHaveBeenCalledOnce();
+      expect(container.textContent).toContain('Verified conversation');
+      expect(container.querySelector('[data-acp-history-only]')).not.toBeNull();
+      expect(container.querySelector('textarea, [data-acp-send]')).toBeNull();
+      expect(maintenance.repairAcpLogTail).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('ignores a late lifecycle after the live turn advances under the same locator', async () => {
+    const value = history(false, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    let finish!: (result: unknown) => void;
+    maintenance.reenterAcpSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const received = vi.fn();
+    const { container, root } = await renderDialog(value, 'root', undefined, undefined, locator, undefined, completedRun(true), true, undefined, received);
+    try {
+      const next = completedRun(true);
+      next.acp = { ...next.acp, operationId: 'new', revision: 15, turnId: 'followup-2' };
+      await act(async () => root.render(<TestProviders><ACPChatDialog
+        {...locator} session={value} branchId="root" onLifecycleSnapshot={received}
+        showSystemPromptAction={false} showRawFramesAction={false} usageCompact
+        runtimeComposerContext={{ isOrchestrated: true, lifecycle: next, workflowValid: true, runtimeStatus: 'completed' }}
+      /></TestProviders>));
+      vi.mocked(getAcpSession).mockClear();
+      await act(async () => finish({ changed: true, lifecycle: completedRun(false), historyOnly: true }));
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      expect(container.querySelector('svg.lucide-circle-stop')).not.toBeNull();
+      expect(received).not.toHaveBeenCalled();
+      expect(container.querySelector('[data-acp-history-only]')).toBeNull();
+      expect(getAcpSession).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('keeps local previews without project ownership out of the repairable lifecycle', async () => {
+    const value = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    const { root, container } = await renderDialog(value, 'root', undefined, undefined, { ...locator, projectId: '' });
+    try {
+      expect(maintenance.reenterAcpSession).not.toHaveBeenCalled();
+      expect(container.querySelector('[data-acp-inspect], textarea')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it('accepts an authoritative attempt without a task UUID but emits no unowned lifecycle snapshot', async () => {
+    const value = history(false, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    maintenance.reenterAcpSession.mockResolvedValueOnce({ changed: true, lifecycle: completedRun(false) });
+    const received = vi.fn();
+    const { root, container } = await renderDialog(value, 'root', undefined, undefined, { ...locator, taskUuid: '' }, undefined, completedRun(true), true, undefined, received);
+    try {
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledOnce();
+      expect(maintenance.reenterAcpSession.mock.calls[0][0].taskUuid).toBeUndefined();
+      expect(received).not.toHaveBeenCalled();
+      expect(container.querySelector('svg.lucide-circle-stop')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it('rechecks a pending repair completed elsewhere and clears the cached lock only after the full read', async () => {
+    const pending = { ...history(false, false), maintenancePending: true, readOnly: true };
+    const key = createAcpEventWindowCacheKey({ ...locator, branchId: 'root' });
+    maintenance.reenterAcpSession.mockResolvedValueOnce({ changed: false, maintenancePending: true })
+      .mockResolvedValueOnce({ changed: false, maintenancePending: false });
+    vi.mocked(getAcpSession).mockResolvedValue(pending);
+    const { container, root } = await renderDialog(pending);
+    try {
+      expect(restoreAcpSession(key)?.maintenancePending).toBe(true);
+      const retry = container.querySelector<HTMLButtonElement>('[data-acp-reentry-retry]');
+      expect(retry).not.toBeNull();
+      let complete!: (value: AcpSessionVm) => void;
+      vi.mocked(getAcpSession).mockClear().mockReturnValue(new Promise(resolve => { complete = resolve; }));
+      await act(async () => retry!.click());
+      expect(getAcpSession).toHaveBeenCalledOnce();
+      expect(container.querySelector('textarea, [data-acp-send]')).toBeNull();
+      await act(async () => complete({ ...history(false, false), maintenancePending: false }));
+      expect(restoreAcpSession(key)?.maintenancePending).toBe(false);
+      expect(container.querySelector('[data-acp-reentry-retry]')).toBeNull();
+      expect(container.querySelector('textarea')).not.toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it.each(['inspect', 'repair'])('rechecks a pending publication after %s without resubmitting the repair', async stage => {
+    const value = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    const failure = { code: 'acp.log-maintenance-pending', params: {} };
+    if (stage === 'repair') {
+      maintenance.inspectAcpLogDamage.mockResolvedValueOnce(inspection);
+      maintenance.repairAcpLogTail.mockRejectedValueOnce(failure);
+    } else {
+      maintenance.inspectAcpLogDamage.mockRejectedValueOnce(failure);
+    }
+    const { container, root } = await renderDialog(value);
+    try {
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-acp-inspect="timeline"]')!.click());
+      if (stage === 'repair') {
+        await act(async () => document.querySelector<HTMLButtonElement>('[data-acp-repair="timeline"]')!.click());
+      }
+      const retry = container.querySelector<HTMLButtonElement>('[data-acp-reentry-retry]');
+      expect(retry).not.toBeNull();
+      expect(container.querySelector('[data-acp-inspect], textarea')).toBeNull();
+      vi.mocked(getAcpSession).mockClear().mockResolvedValue({ ...history(false, false), readOnly: true, historyOnly: true });
+      maintenance.reenterAcpSession.mockResolvedValueOnce({ changed: false, historyOnly: true, maintenancePending: false });
+      await act(async () => retry!.click());
+      expect(getAcpSession).toHaveBeenCalledOnce();
+      expect(container.querySelector('[data-acp-history-only]')).not.toBeNull();
+      expect(container.querySelector('[data-acp-inspect], [data-acp-reentry-retry], textarea')).toBeNull();
+      expect(maintenance.repairAcpLogTail).toHaveBeenCalledTimes(stage === 'repair' ? 1 : 0);
+      expect(maintenance.inspectAcpLogDamage).toHaveBeenCalledOnce();
+      expect(submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('does not accept a stale reentry or inspection across project switches', async () => {
+    const original = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(original);
+    let endCheck!: (result: unknown) => void;
+    let endEntry!: (result: unknown) => void;
+    maintenance.inspectAcpLogDamage.mockReturnValueOnce(new Promise(resolve => { endCheck = resolve; }));
+    maintenance.reenterAcpSession.mockReturnValueOnce(new Promise(resolve => { endEntry = resolve; }));
+    const { container, root } = await renderDialog(original);
+    try {
+      const inspect = container.querySelector<HTMLButtonElement>('[data-acp-inspect="timeline"]');
+      expect(inspect).not.toBeNull();
+      await act(async () => inspect!.click());
+      const requestId = maintenance.inspectAcpLogDamage.mock.calls[0][0].requestId;
+      const next = session([event('fresh', 1, 'textDelta', 'New conversation')], 'completed');
+      vi.mocked(getAcpSession).mockResolvedValue(next);
+      await act(async () => root.render(<TestProviders><ACPChatDialog
+        {...locator} projectId="project-other" taskUuid="task-other" session={next} branchId="root"
+        showSystemPromptAction={false} showRawFramesAction={false} usageCompact
+      /></TestProviders>));
+      expect(maintenance.cancelAcpLogInspection).toHaveBeenCalledWith(requestId);
+      expect(maintenance.reenterAcpSession).toHaveBeenCalledTimes(2);
+      vi.mocked(getAcpSession).mockClear();
+      await act(async () => {
+        endCheck(inspection);
+        endEntry({ changed: true, lifecycle: completedRun(false), historyOnly: true, maintenancePending: true });
+      });
+      expect(getAcpSession).not.toHaveBeenCalled();
+      expect(container.textContent).toContain('New conversation');
+      expect(document.querySelector('[data-acp-repair], [data-acp-history-only]')).toBeNull();
+      expect(maintenance.repairAcpLogTail).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('discards expired confirmation and requires a fresh inspection', async () => {
+    const value = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    maintenance.inspectAcpLogDamage.mockResolvedValueOnce(inspection)
+      .mockResolvedValueOnce({ ...inspection, canRepair: false, token: null });
+    maintenance.repairAcpLogTail.mockRejectedValueOnce({ code: 'acp.log-recheck-required', params: {} });
+    const { container, root } = await renderDialog(value);
+    try {
+      const inspect = container.querySelector<HTMLButtonElement>('[data-acp-inspect="timeline"]');
+      expect(inspect).not.toBeNull();
+      await act(async () => inspect!.click());
+      const repair = document.querySelector<HTMLButtonElement>('[data-acp-repair="timeline"]');
+      expect(repair).not.toBeNull();
+      await act(async () => repair!.click());
+      expect(document.querySelector('[data-acp-repair]')).toBeNull();
+      expect(maintenance.repairAcpLogTail).toHaveBeenCalledOnce();
+      expect(maintenance.inspectAcpLogDamage).toHaveBeenCalledOnce();
+      expect(container.querySelector('[data-acp-maintenance-error]')).not.toBeNull();
+      await act(async () => inspect!.click());
+      expect(maintenance.inspectAcpLogDamage).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('[data-acp-repair]')).toBeNull();
+      expect(container.querySelector('textarea')).toBeNull();
+    } finally { await unmount(root); }
+  });
+
+  it('requires separate inspection and confirmation, refreshes the full snapshot and keeps history-only attempts locked', async () => {
+    const value = history(true);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    maintenance.inspectAcpLogDamage.mockResolvedValue(inspection);
+    maintenance.repairAcpLogTail.mockResolvedValue({ state: 'repaired', generation: 2, historyOnly: true });
+    const { container, root } = await renderDialog(value, 'root', undefined, undefined, target, undefined, completedRun(false));
+    const inspect = () => container.querySelector<HTMLButtonElement>('[data-acp-inspect="timeline"]');
+    const confirm = () => document.querySelector<HTMLButtonElement>('[data-acp-repair="timeline"]');
+    try {
+      expect(inspect()).not.toBeNull();
+      await act(async () => { inspect()!.click(); inspect()!.click(); });
+      expect(maintenance.inspectAcpLogDamage).toHaveBeenCalledOnce();
+      expect(maintenance.inspectAcpLogDamage).toHaveBeenCalledWith(expect.objectContaining({
+        ...target, branchId: 'root', kind: 'timeline', requestId: expect.any(String),
+      }));
+      const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+      expect(dialog?.textContent).toContain('510');
+      expect(dialog?.textContent).toContain('备份');
+      expect(dialog?.textContent).toContain('无法继续发送');
+      expect(maintenance.repairAcpLogTail).not.toHaveBeenCalled();
+      await act(async () => dialog!.querySelector<HTMLButtonElement>('[data-acp-repair-cancel]')!.click());
+      expect(maintenance.repairAcpLogTail).not.toHaveBeenCalled();
+      expect(container.querySelector('textarea')).toBeNull();
+      await act(async () => inspect()!.click());
+      let refresh!: (snapshot: AcpSessionVm) => void;
+      vi.mocked(getAcpSession).mockClear().mockReturnValue(new Promise(resolve => { refresh = resolve; }));
+      await act(async () => { confirm()!.click(); confirm()!.click(); });
+      expect(maintenance.repairAcpLogTail).toHaveBeenCalledOnce();
+      expect(maintenance.repairAcpLogTail).toHaveBeenCalledWith(expect.objectContaining({
+        ...target, branchId: 'root', kind: 'timeline', token: inspection.token,
+      }));
+      const command = maintenance.repairAcpLogTail.mock.calls[0][0];
+      expect(command).not.toHaveProperty('damageOffset');
+      expect(command).not.toHaveProperty('path');
+      expect(container.querySelector('textarea')).toBeNull();
+      expect(getAcpSession).toHaveBeenCalledOnce();
+      const repaired = { ...history(false), historyOnly: true, readOnly: true };
+      repaired.eventPage.generation = 2;
+      await act(async () => refresh(repaired));
+      expect(container.querySelector('[data-acp-history-diagnostic]')).toBeNull();
+      expect(container.querySelector('[data-acp-history-only]')).not.toBeNull();
+      expect(container.querySelector('textarea, [data-acp-send]')).toBeNull();
+      expect(submitConversationPrompt).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
+  it('cancels an active inspection and discards its late repair token', async () => {
+    const value = history(true, false);
+    vi.mocked(getAcpSession).mockResolvedValue(value);
+    let complete!: (result: unknown) => void;
+    maintenance.inspectAcpLogDamage.mockReturnValue(new Promise(resolve => { complete = resolve; }));
+    const { container, root } = await renderDialog(value);
+    try {
+      const inspect = container.querySelector<HTMLButtonElement>('[data-acp-inspect="timeline"]');
+      expect(inspect).not.toBeNull();
+      await act(async () => inspect!.click());
+      const requestId = maintenance.inspectAcpLogDamage.mock.calls[0][0].requestId;
+      const cancel = container.querySelector<HTMLButtonElement>('[data-acp-inspection-cancel]');
+      expect(cancel).not.toBeNull();
+      await act(async () => cancel!.click());
+      expect(maintenance.cancelAcpLogInspection).toHaveBeenCalledWith(requestId);
+      await act(async () => complete(inspection));
+      expect(document.querySelector('[data-acp-repair]')).toBeNull();
+      expect(container.querySelector('textarea')).toBeNull();
+      expect(maintenance.repairAcpLogTail).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
 });
 
 it('keeps both sides of damaged history readable without exposing session actions until repair', async () => {

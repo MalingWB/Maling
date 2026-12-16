@@ -229,7 +229,10 @@ fn trial_receipt_refuses_replacement_during_launch_preflight_and_before_retry() 
                         (
                             id.as_str().to_owned(),
                             gold_band::config::ProviderDiagnosticSnapshot {
-                                config_fingerprint: None,
+                                config_fingerprint: other
+                                    .resolve_agent_launch(id.as_str())
+                                    .ok()
+                                    .map(|launch| launch.fingerprint),
                                 available: true,
                                 error: None,
                                 checked_at: "2026-11-30T00:00:00Z".into(),

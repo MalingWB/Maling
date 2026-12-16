@@ -293,6 +293,32 @@ pub struct ProviderCapabilities {
     pub supports_raw_stream: bool,
 }
 
+impl ProviderCapabilities {
+    fn acp(supports_system_prompt: bool) -> Self {
+        Self {
+            supports_open_session: true,
+            supports_continue_session: true,
+            supports_system_prompt,
+            supports_raw_stream: false,
+        }
+    }
+}
+
+impl ProviderInfo {
+    pub(crate) fn acp(
+        provider_id: &str,
+        adapter: &AcpAdapterConfig,
+        supports_system_prompt: bool,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.to_owned(),
+            display_name: adapter.display_name.clone(),
+            capabilities: ProviderCapabilities::acp(supports_system_prompt),
+            is_default: provider_id == DEFAULT_PROVIDER,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpModeOption {
     pub id: String,
@@ -1362,6 +1388,8 @@ impl Default for PromptVisibility {
 pub struct AcpLiveTimelinePosition {
     pub generation: u64,
     pub revision: Option<u64>,
+    /// Process-local provenance of an admitted root command update. Never persisted.
+    pub catalog_source: Option<crate::acp::connection::LiveCatalogStamp>,
 }
 
 impl AcpLiveTimelinePosition {
@@ -1369,6 +1397,7 @@ impl AcpLiveTimelinePosition {
         Self {
             generation,
             revision: None,
+            catalog_source: None,
         }
     }
 
@@ -1376,6 +1405,7 @@ impl AcpLiveTimelinePosition {
         Self {
             generation,
             revision: Some(revision),
+            catalog_source: None,
         }
     }
 }
@@ -2093,17 +2123,11 @@ fn interrupted_acp_provider_run_result() -> ProviderRunResult {
 
 impl ProviderAdapter for AcpProvider {
     fn describe_provider(&self) -> ProviderInfo {
-        ProviderInfo {
-            provider_id: self.provider_id.clone(),
-            display_name: self.adapter_config.display_name.clone(),
-            capabilities: ProviderCapabilities {
-                supports_open_session: true,
-                supports_continue_session: true,
-                supports_system_prompt: self.supports_system_prompt,
-                supports_raw_stream: false,
-            },
-            is_default: self.provider_id == DEFAULT_PROVIDER,
-        }
+        ProviderInfo::acp(
+            &self.provider_id,
+            &self.adapter_config,
+            self.supports_system_prompt,
+        )
     }
 
     fn doctor(&self) -> DoctorResult {
@@ -2115,13 +2139,19 @@ impl ProviderAdapter for AcpProvider {
             Ok(agent_id) => agent_id,
             Err(err) => return DoctorResult::from_anyhow(&err),
         };
-        match client::doctor(
-            &agent_id,
-            &self.adapter_config,
-            cwd,
-            self.use_local_claude,
-            self.require_local_claude_executable,
-        ) {
+        let probe = if self.runtime_policy.launch_version.is_some() {
+            let dir = crate::storage::GoldBandPaths::new(cwd.clone()).doctor_acp_dir(&agent_id);
+            client::doctor_prepared_with_control(&agent_id, &self.adapter_config, cwd, dir, None)
+        } else {
+            client::doctor(
+                &agent_id,
+                &self.adapter_config,
+                cwd,
+                self.use_local_claude,
+                self.require_local_claude_executable,
+            )
+        };
+        match probe {
             Ok(probe) => DoctorResult {
                 available: true,
                 error: None,
@@ -3360,31 +3390,10 @@ pub fn provider_capabilities(provider_id: &str) -> Result<ProviderCapabilities> 
 }
 
 pub fn provider_capabilities_for_id(agent_id: &ManagedAgentId) -> Result<ProviderCapabilities> {
-    let config = catalog_agent_default_config(agent_id.as_str()).unwrap_or_else(|| {
-        ManagedAgentConfig::new(
-            AcpAdapterConfig {
-                command: String::new(),
-                args: Vec::new(),
-                display_name: agent_id.as_str().to_string(),
-                env: BTreeMap::new(),
-            },
-            ".agent",
-            Vec::new(),
-        )
-    });
-    let supports_system_prompt = config.supports_system_prompt();
-    Ok(AcpProvider::new(
-        agent_id.as_str(),
-        config.adapter,
-        false,
-        false,
-        false,
-        5 * 1024 * 1024,
-        4 * 1024 * 1024,
-    )
-    .with_system_prompt_support(supports_system_prompt)
-    .describe_provider()
-    .capabilities)
+    Ok(ProviderCapabilities::acp(
+        catalog_agent_default_config(agent_id.as_str())
+            .is_some_and(|config| config.supports_system_prompt()),
+    ))
 }
 
 pub fn supports_continue_session(provider_id: &str) -> Result<bool> {
@@ -3398,20 +3407,27 @@ pub fn supports_system_prompt(provider_id: &str) -> Result<bool> {
 pub fn provider_from_agent(
     agent_id: &ManagedAgentId,
     config: &ManagedAgentConfig,
+    cwd: &std::path::Path,
     use_local_claude: bool,
     require_local_claude_executable: bool,
     acp_session_title_refresh_enabled: bool,
     acp_raw_max_size_bytes: u64,
     acp_raw_target_size_bytes: u64,
-    runtime_policy: client::AcpRuntimePolicy,
+    mut runtime_policy: client::AcpRuntimePolicy,
 ) -> Result<Box<dyn ProviderAdapter>> {
-    let adapter = config.executable_adapter(agent_id)?;
+    let launch = config.resolve_launch_in(
+        agent_id,
+        use_local_claude,
+        require_local_claude_executable,
+        cwd,
+    )?;
+    runtime_policy.launch_version = Some(launch.version());
     Ok(Box::new(
         AcpProvider::new(
             agent_id.as_str(),
-            adapter,
-            use_local_claude,
-            require_local_claude_executable,
+            launch.adapter,
+            false,
+            false,
             acp_session_title_refresh_enabled,
             acp_raw_max_size_bytes,
             acp_raw_target_size_bytes,
@@ -3437,6 +3453,7 @@ pub fn provider_from_id(
     provider_from_agent(
         &agent_id,
         &config,
+        std::path::Path::new("."),
         use_local_claude,
         require_local_claude_executable,
         acp_session_title_refresh_enabled,

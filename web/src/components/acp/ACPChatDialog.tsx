@@ -1,6 +1,9 @@
 import { createAcpPromptId } from "@/lib/acp-event-normalization";
 import { AcpActivityImageStrip, AcpImageStrip, useAcpToolImageReadiness } from './AcpImageStrip';
 import { MessageAttachmentPreviewButton } from './MessageAttachmentPreviewButton';
+import { useAcpSessionReentry } from './use-acp-session-reentry';
+import { AcpLogMaintenance } from './AcpLogMaintenance';
+import { useAcpRawFrames } from './use-acp-raw-frames';
 export { MessageAttachmentPreviewButton } from './MessageAttachmentPreviewButton';
 import { acpImagesFromRaw, acpActivityImages } from '@/lib/acp-image-cache';
 import {
@@ -280,7 +283,6 @@ import { formatAgentMessageDetailedTime, formatLocalDateTime } from "@/lib/datet
 import {
   getAcpActivityDetail,
   getAcpToolDetail,
-  getAcpRawFrames,
   getAcpSession,
   getProfiles,
   deleteConversationQueuedPrompt,
@@ -909,7 +911,12 @@ export function restoreAcpSession(sessionKey: string) {
 // The cached session only carries metadata. Timeline events live solely in the
 // cached event window, which live updates keep current; caching a second copy
 // here would let an older snapshot shadow the window on remount.
-type AcpHistoryDiagnostic = AcpSessionVm["eventPage"]["diagnostic"];
+type AcpHistoryDiagnostic = AcpSessionVm["eventPage"]["diagnostic"] | AcpSessionVm["eventPage"];
+
+function historyReadGuard(session: AcpSessionVm | null | undefined) {
+  // The metadata cache omits events, but shares the immutable page with the visible session.
+  return session?.maintenancePending ? session.eventPage : session?.eventPage.diagnostic;
+}
 
 export function storeAcpSession(sessionKey: string, session: AcpSessionVm, repairFrom?: AcpHistoryDiagnostic) {
   const previous = acpResourceStore.peek(sessionKey)?.session;
@@ -1344,8 +1351,12 @@ function pendingAcpInteractionAdvancesCanonicalTimeline(
     && eventPosition > canonicalWatermark.coveredSeq;
 }
 
+function hasRestrictedAcpHistory(session: AcpSessionVm | null | undefined) {
+  return Boolean(session?.eventPage.diagnostic || session?.historyOnly || session?.maintenancePending);
+}
+
 function acpSessionHasPendingInteractionSignal(session: AcpSessionVm) {
-  if (session.eventPage.diagnostic) return false;
+  if (hasRestrictedAcpHistory(session)) return false;
   return session.pendingInteractions.length > 0
     || session.events.some((event) => (
       (event.kind === "permissionRequest" || event.kind === "elicitationRequest")
@@ -1395,7 +1406,9 @@ function acpHistoryIntegrityChanged(
   incoming: AcpSessionVm | null | undefined,
 ) {
   return Boolean(previous && incoming
-    && Boolean(previous.eventPage.diagnostic) !== Boolean(incoming.eventPage.diagnostic));
+    && (Boolean(previous.eventPage.diagnostic) !== Boolean(incoming.eventPage.diagnostic)
+      || Boolean(previous.historyOnly) !== Boolean(incoming.historyOnly)
+      || Boolean(previous.maintenancePending) !== Boolean(incoming.maintenancePending)));
 }
 
 function hasOlderAcpTimelineProjection(
@@ -1404,10 +1417,12 @@ function hasOlderAcpTimelineProjection(
   repairFrom?: AcpHistoryDiagnostic,
 ) {
   if (!previous || !next) return false;
+  if (previous.historyOnly && !next.historyOnly) return true;
+  if (previous.maintenancePending && !next.maintenancePending && previous.eventPage !== repairFrom) return true;
   // A complete disk read started under the current diagnostic owns repair.
   // A truncated file can legitimately have a lower generation and revision.
   if (previous.eventPage.diagnostic && !next.eventPage.diagnostic) {
-    return previous.eventPage.diagnostic !== repairFrom;
+    return historyReadGuard(previous) !== repairFrom;
   }
   if (!isSameAcpSessionForMetadata(previous, next)) return false;
   const previousGeneration = previous.eventPage.generation;
@@ -1540,8 +1555,9 @@ export function ACPChatDialog(
 ) {
   const { t } = useTranslation();
   const mountedRef = useRef(true);
-  useEffect(() => () => {
-    mountedRef.current = false;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
   }, []);
   const [roleProfiles, setRoleProfiles] = useState<ProfileVm[]>([]);
   useEffect(() => {
@@ -1773,13 +1789,8 @@ export function ACPChatDialog(
   const [runtimeContinueError, setRuntimeContinueError] = useState<string | null>(null);
   const [canvasMode, setCanvasMode] = useState<AcpCanvasMode>("chat");
   const [systemPromptOpen, setSystemPromptOpen] = useState(false);
-  const [rawPage, setRawPage] = useState<AcpRawFramePageVm | null>(null);
-  const [rawQuery, setRawQuery] = useState<AcpRawFrameQueryInput>({
-    page: 0,
-    pageSize: 100,
-    order: "desc",
-  });
-  const [rawLoading, setRawLoading] = useState(false);
+  const { page: rawPage, query: rawQuery, error: rawError, loading: rawLoading, load: loadRawFrames, refresh: refreshRawFrames }
+    = useAcpRawFrames(attemptWorkspaceLocator);
   const [initialSessionQueryState, setInitialSessionQueryState] = useState<
     AcpInitialSessionQueryState
   >(() => (
@@ -2072,7 +2083,7 @@ export function ACPChatDialog(
     canonicalHeadRecoveryAutoHandoffRef.current = false;
   }, [clearCanonicalHeadRecoveryRetry]);
   const discardDamagedReplayAfterRepair = useCallback((previous: AcpSessionVm | null | undefined, next: AcpSessionVm | null) => {
-    if (previous?.eventPage.diagnostic && next && !next.eventPage.diagnostic) {
+    if (previous && historyReadGuard(previous) && next && !historyReadGuard(next)) {
       discardDamagedConversationReplay(attemptWorkspaceLocator, previous);
       pendingLiveEventsRef.current.clear();
       pendingLiveEventsSinceRef.current = null;
@@ -2360,13 +2371,13 @@ export function ACPChatDialog(
     lifecycleProjectionRef.current = null;
     setQueueSubmitPending(false);
     setQueueSendingItemId(null);
-  }, [attemptId, manualCheckPending, nodeId, roundId, runId, taskId]);
+  }, [attemptWorkspaceLocator, manualCheckPending]);
 
   useEffect(() => {
     const incoming = runtimeComposerContext?.lifecycle;
     if (!incoming) return;
     applyLifecycleProjection(incoming, "context");
-  }, [applyLifecycleProjection, runtimeComposerContext?.lifecycle]);
+  }, [applyLifecycleProjection, attemptWorkspaceLocator, manualCheckPending, runtimeComposerContext?.lifecycle]);
 
   useLayoutEffect(() => {
     const identityChanged = sessionPropSyncIdentityRef.current !== eventWindowKey;
@@ -2381,7 +2392,7 @@ export function ACPChatDialog(
       !identityChanged
       && hasOlderAcpTimelineProjection(previousCanonicalSession, sessionSeed)
     ) {
-      if (receivedSnapshot && previousCanonicalSession?.eventPage.diagnostic && sessionSeed && !sessionSeed.eventPage.diagnostic) {
+      if (receivedSnapshot && historyReadGuard(previousCanonicalSession) && sessionSeed && !historyReadGuard(sessionSeed)) {
         setSessionQueryRetry(value => value + 1);
       }
       return;
@@ -2535,8 +2546,7 @@ export function ACPChatDialog(
     setActiveTurnPrompt(storedPromptEvent?.content?.trim() || null);
     setActiveTurnPromptId(promptIdFromEvent(storedPromptEvent));
     setActiveTurnStartedAt(null);
-    setRawPage(null);
-    setRawQuery({ page: 0, pageSize: 100, order: "desc" });
+    setCanvasMode("chat");
     resetTimelinePagination();
     setHasOlderEvents(
       storedBranchViewState?.hasOlder ?? cachedSession?.eventPage.hasOlder ?? false,
@@ -2732,12 +2742,26 @@ export function ACPChatDialog(
     [visibleSession, optimisticEvents],
   );
   const experienceReadOnly = useReadOnlyExperience();
-  const historyDamaged = Boolean(effective?.eventPage.diagnostic);
+  const { notice: reentry, recheck, deferPublication } = useAcpSessionReentry(
+    experienceReadOnly ? null : attemptWorkspaceLocator,
+    lifecycleProjectionRef,
+    lifecycle => {
+      applyLifecycleProjection(lifecycle);
+      emitLifecycleSnapshot(lifecycle);
+    },
+    () => {
+      sessionRefreshSeqRef.current += 1;
+      setSessionQueryRetry(value => value + 1);
+    },
+  );
+  const historyOnly = Boolean(effective?.historyOnly || reentry?.historyOnly);
+  const historyDamaged = hasRestrictedAcpHistory(effective) || historyOnly || Boolean(reentry?.maintenancePending);
   const readOnly = panelReadOnly || Boolean(effective?.readOnly) || historyDamaged;
   const agentCommands = useAgentCommands(
     historyDamaged ? null : effective?.provider,
     effective?.providerCwd ?? effective?.cwd,
     historyDamaged ? null : effective?.availableCommands,
+    projectId,
   );
   const slashCatalog = useMemo(
     () => buildSlashCatalog(
@@ -2764,6 +2788,7 @@ export function ACPChatDialog(
   const slashCommands = useSlashCommandController({
     input: prompt,
     groups: slashCatalog,
+    agentCommands: readOnly || experienceReadOnly ? undefined : agentCommands,
     contextKey: agentCommands.catalogKey,
     onInputChange: setPrompt,
     textareaRef: composerTextareaRef,
@@ -2800,6 +2825,10 @@ export function ACPChatDialog(
   }, [composerDraft.draft.role, parsedCommittedSlashCommand, prompt]);
   const providerCatalog = useMemo(
     () => acpProviderConfigCatalog(agentRegistry, effective?.provider),
+    [agentRegistry, effective?.provider],
+  );
+  const launchGeneration = useMemo(
+    () => agentRegistry?.agents.find(agent => agent.agentType === effective?.provider)?.launchGeneration,
     [agentRegistry, effective?.provider],
   );
   const authoringModelBoundCatalogs = useMemo(
@@ -2901,6 +2930,33 @@ export function ACPChatDialog(
   const backgroundControl = backgroundControlUpdate?.scope === eventWindowKey
     ? backgroundControlUpdate.control
     : projectionLifecycle?.composer.backgroundControl;
+  const stopOwner = useRef<{
+    locator: AcpAttemptWorkspaceLocator;
+    turnId?: string | null;
+    background?: import('@/types').DirectBackgroundControl | null;
+  } | null>(null);
+  useLayoutEffect(() => () => { stopOwner.current = null; }, []);
+  useLayoutEffect(() => {
+    const owner = stopOwner.current;
+    if (!owner) return;
+    // Stop itself can change the operation and revision within the same turn.
+    const sameTurn = !owner.turnId || owner.turnId === projectionLifecycle?.acp.turnId;
+    const sameConnection = !owner.background || (
+      owner.background.sessionId === backgroundControl?.sessionId
+      && owner.background.connectionGeneration === backgroundControl?.connectionGeneration
+    );
+    if (owner.locator === attemptWorkspaceLocator && sameTurn && sameConnection) return;
+    stopOwner.current = null;
+    if (owner.background) {
+      setBackgroundCancelPending(false);
+    } else {
+      cancelRequestedRef.current = false;
+      awaitTerminalStopRef.current = false;
+      setStopCommandPending(false);
+      setCancelling(false);
+      setAwaitingResponse(false);
+    }
+  }, [attemptWorkspaceLocator, projectionLifecycle?.acp.turnId, backgroundControl?.sessionId, backgroundControl?.connectionGeneration]);
   // One projection drives both the background Stop control and the open activity group.
   const backgroundActive = useDirectBackgroundActive(backgroundControl, eventWindowKey);
   const timelineProjection = useMemo(
@@ -4421,7 +4477,7 @@ export function ACPChatDialog(
       branchRefreshRequestSeq += 1;
       const requestSeq = branchRefreshRequestSeq;
       const ownerKey = eventWindowKey;
-      const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
+      const diagnosticAtRequest = historyReadGuard(latestSessionRef.current);
       void getAcpSession(
         projectId,
         taskId,
@@ -4444,7 +4500,7 @@ export function ACPChatDialog(
         ) {
           return;
         }
-        if ((diagnosticAtRequest ?? null) !== (latestSessionRef.current?.eventPage.diagnostic ?? null)) return;
+        if ((diagnosticAtRequest ?? null) !== (historyReadGuard(latestSessionRef.current) ?? null)) return;
         if (applySessionUpdate(updated, 'subscription-branch-refresh', 'replace', diagnosticAtRequest)) {
           reconcileCanonicalQueryWatermark(updated.eventPage);
         }
@@ -4566,7 +4622,7 @@ export function ACPChatDialog(
             && !dynamicTerminalContentRefreshRequested
           ) {
             dynamicTerminalContentRefreshRequested = true;
-            const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
+            const diagnosticAtRequest = historyReadGuard(latestSessionRef.current);
             void getAcpSession(
               projectId,
               taskId,
@@ -4586,7 +4642,7 @@ export function ACPChatDialog(
               ) {
                 return;
               }
-              if ((diagnosticAtRequest ?? null) !== (latestSessionRef.current?.eventPage.diagnostic ?? null)) return;
+              if ((diagnosticAtRequest ?? null) !== (historyReadGuard(latestSessionRef.current) ?? null)) return;
               if (applySessionUpdate(updated, 'subscription-dynamic-terminal-refresh', 'replace', diagnosticAtRequest)) {
                 reconcileCanonicalQueryWatermark(updated.eventPage);
               }
@@ -4657,7 +4713,8 @@ export function ACPChatDialog(
           ) {
             return;
           }
-          if (current?.eventPage.diagnostic && !incoming.eventPage.diagnostic) {
+          if ((current?.eventPage.diagnostic && !incoming.eventPage.diagnostic)
+            || (current?.maintenancePending && !incoming.maintenancePending)) {
             requestSelectedBranchRefresh();
             return;
           }
@@ -4681,7 +4738,7 @@ export function ACPChatDialog(
         refreshSeq,
       });
       while (active && sessionRefreshSeqRef.current === refreshSeq) {
-        const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
+        const diagnosticAtRequest = historyReadGuard(latestSessionRef.current);
         const requestTraceId = `${effectTraceId}:request-${retryAttempt + 1}`;
         const requestStartedAt = performance.now();
         logAcpSessionQueryTiming("request-start", requestTraceId, sessionIdentity, {
@@ -4724,11 +4781,11 @@ export function ACPChatDialog(
           });
           if (updated && active && sessionRefreshSeqRef.current === refreshSeq) {
             const updatedGeneration = updated.eventPage.generation;
-            const currentDiagnostic = latestSessionRef.current?.eventPage.diagnostic;
-            const repairing = diagnosticAtRequest && diagnosticAtRequest === currentDiagnostic && !updated.eventPage.diagnostic;
+            const currentDiagnostic = historyReadGuard(latestSessionRef.current);
+            const repairing = diagnosticAtRequest && diagnosticAtRequest === currentDiagnostic && !historyReadGuard(updated);
             if (
               (diagnosticAtRequest && diagnosticAtRequest !== currentDiagnostic)
-              || (!diagnosticAtRequest && currentDiagnostic && !updated.eventPage.diagnostic)
+              || (!diagnosticAtRequest && currentDiagnostic && !historyReadGuard(updated))
               || (initialFetchSucceeded && !isAcpSessionReadyForInitialDisplay(updated))
               || (
                 !repairing && updatedGeneration != null
@@ -5326,7 +5383,7 @@ export function ACPChatDialog(
     liveAnimationReadyRef.current = false;
     settleLiveStreamingMarkdown();
     // A damaged page can be read, but its suffix cannot acknowledge retained replay.
-    if (headSession.eventPage.diagnostic) return applySessionUpdate(headSession, "damaged-head");
+    if (hasRestrictedAcpHistory(headSession)) return applySessionUpdate(headSession, "damaged-head");
 
     const observedDisplaySession = latestSessionRef.current;
     const preferObservedCanonicalSession = Boolean(
@@ -5360,7 +5417,7 @@ export function ACPChatDialog(
     const canonicalOwnerWasOvertaken = () => {
       const observed = latestSessionRef.current;
       if (!observed) return false;
-      if (observed.eventPage.diagnostic) return true;
+      if (hasRestrictedAcpHistory(observed)) return true;
       const observedSessionId = observed.sessionId?.trim() || null;
       if (
         canonicalSessionId !== null
@@ -5794,7 +5851,7 @@ export function ACPChatDialog(
   const handlePageIntegrityChange = (page: AcpSessionVm) => {
     if (!acpSessionMatchesLocator(page, attemptWorkspaceLocator)
       || !acpHistoryIntegrityChanged(latestSessionRef.current, page)) return false;
-    if (page.eventPage.diagnostic) applySessionUpdate(page, "damaged-head");
+    if (hasRestrictedAcpHistory(page)) applySessionUpdate(page, "damaged-head");
     else setSessionQueryRetry(value => value + 1);
     return true;
   };
@@ -6021,7 +6078,7 @@ export function ACPChatDialog(
         )
       : null;
     const requestToken = beginPaginationRequest("newer");
-    const diagnosticAtRequest = latestSessionRef.current?.eventPage.diagnostic;
+    const diagnosticAtRequest = historyReadGuard(latestSessionRef.current);
     liveAnimationReadyRef.current = false;
     settleLiveStreamingMarkdown();
     if (intent !== "recovery" || viewportManualIntentRef.current) {
@@ -6043,8 +6100,8 @@ export function ACPChatDialog(
       if (!ownsPaginationRequest(requestToken)) return false;
       const updated = normalizeSessionUpdate(response);
       if (!updated) return false;
-      if ((diagnosticAtRequest ?? null) !== (latestSessionRef.current?.eventPage.diagnostic ?? null)) return false;
-      if (diagnosticAtRequest && !updated.eventPage.diagnostic) {
+      if ((diagnosticAtRequest ?? null) !== (historyReadGuard(latestSessionRef.current) ?? null)) return false;
+      if (diagnosticAtRequest && !historyReadGuard(updated)) {
         return applySessionUpdate(updated, "repaired-head", "replace", diagnosticAtRequest);
       }
       const rejoined = await rejoinLatestHead(
@@ -6820,8 +6877,15 @@ export function ACPChatDialog(
   }, [rightWorkspace, t]);
 
   const stopSession = async () => {
-    if (!canStopSession || stopCommandInFlight || backgroundCancelPending) return;
-    if (routesAcpStopToBackgroundControl(composerState, backgroundControl)) {
+    if (!canStopSession || stopCommandInFlight || backgroundCancelPending || stopOwner.current) return;
+    const background = routesAcpStopToBackgroundControl(composerState, backgroundControl);
+    const owner = {
+      locator: attemptWorkspaceLocator,
+      turnId: projectionLifecycle?.acp.turnId,
+      background: background ? backgroundControl : null,
+    };
+    stopOwner.current = owner;
+    if (background) {
       const scope = eventWindowKey;
       setBackgroundCancelPending(true);
       setCancelError(null);
@@ -6830,13 +6894,16 @@ export function ACPChatDialog(
           outerNodeId, outerAttemptId, backgroundControl, projectionLifecycle?.acp.turnId);
         // Accepted cancel ends the backend background episode; later events carry no control
         // until the Agent starts new activity.
-        if (result.status === 'accepted' && sessionIdentityRef.current === scope) {
+        if (result.status === 'accepted' && stopOwner.current === owner) {
           setBackgroundControlUpdate({scope, control: null});
         }
       } catch (error) {
-        if (sessionIdentityRef.current === scope) setCancelError(displayAppError(t, error));
+        if (stopOwner.current === owner) setCancelError(displayAppError(t, error));
       } finally {
-        setBackgroundCancelPending(false);
+        if (stopOwner.current === owner) {
+          stopOwner.current = null;
+          setBackgroundCancelPending(false);
+        }
       }
       return;
     }
@@ -6857,6 +6924,7 @@ export function ACPChatDialog(
         outerNodeId,
         outerAttemptId,
       );
+      if (stopOwner.current !== owner) return;
       const stopPlan = planAcpStopResponse(result);
       const awaitTerminalStop = stopPlan.awaitTerminal;
       awaitTerminalStopRef.current = awaitTerminalStop;
@@ -6884,10 +6952,13 @@ export function ACPChatDialog(
       restoreUndeliveredPromptDrafts();
       updateOptimisticEvents(clearPendingOptimisticPromptsAfterStop);
     } catch (error) {
+      if (stopOwner.current !== owner) return;
       setCancelError(displayAppError(t, error));
       setCancelling(false);
       setStopCommandPending(false);
       cancelRequestedRef.current = false;
+    } finally {
+      if (stopOwner.current === owner) stopOwner.current = null;
     }
   };
 
@@ -7102,35 +7173,7 @@ export function ACPChatDialog(
     }
   };
 
-  const loadRawFrames = async (query: AcpRawFrameQueryInput) => {
-    setRawLoading(true);
-    try {
-      const next = await getAcpRawFrames(
-        projectId,
-        taskId,
-        runId,
-        roundId,
-        nodeId,
-        attemptId,
-        query,
-        outerNodeId,
-        outerAttemptId,
-      );
-      setRawPage(next);
-      setRawQuery({
-        page: next.page,
-        pageSize: next.pageSize,
-        search: next.search ?? undefined,
-        kind: next.kind ?? undefined,
-        direction: next.direction ?? undefined,
-        order: next.order,
-      });
-    } finally {
-      setRawLoading(false);
-    }
-  };
-
-  const toggleRawFrames = async () => {
+  const toggleRawFrames = () => {
     if (rightWorkspace?.scopeKey) {
       rightWorkspace.openResource({
         kind: 'raw-frames',
@@ -7147,8 +7190,8 @@ export function ACPChatDialog(
       setCanvasMode("chat");
       return;
     }
-    if (rawPage == null) await loadRawFrames(rawQuery);
     setCanvasMode("raw");
+    if (rawPage == null) void loadRawFrames(rawQuery);
   };
 
   const openSystemPrompt = () => {
@@ -7241,6 +7284,26 @@ export function ACPChatDialog(
     showInitializingShell: initializationLifecycleActive,
   });
 
+  const reentryNotice = !experienceReadOnly && (reentry?.warning || effective?.maintenancePending) ? (
+    <div role="status" className="flex shrink-0 items-center gap-2 px-5 py-2 text-sm text-muted-foreground">
+      <span>{reentry?.warning ? displayAppError(t, reentry.warning) : t('errors.acp.log-maintenance-pending')}</span>
+      <Button size="sm" variant="outline" data-acp-reentry-retry
+        onClick={() => void recheck(Boolean(reentry?.maintenancePending || effective?.maintenancePending))}>
+        {t('common.retry')}
+      </Button>
+    </div>
+  ) : null;
+
+  const sessionStop = canStopSession ? (
+    <div className="flex justify-end">
+      <AcpStopButton
+        onStop={stopSession}
+        stopInProgress={stopInProgress}
+        stopCommandInFlight={stopCommandInFlight || backgroundCancelPending}
+      />
+    </div>
+  ) : null;
+
   if (sessionShellState === 'error') {
     return (
       <AcpErrorState
@@ -7253,7 +7316,11 @@ export function ACPChatDialog(
           )
         }
         transparent={wallpaperSurface}
-      />
+      >
+        {reentryNotice}
+        {cancelError && <AcpErrorBanner title={t('acp.stopFailed')} reason={cancelError} />}
+        {sessionStop}
+      </AcpErrorState>
     );
   }
 
@@ -7305,6 +7372,7 @@ export function ACPChatDialog(
       bannerRuntimeErrorFallback,
       localLifecycle?.acp.latestTurnStatus,
       localLifecycle ? localLifecycle.acp.turnError ?? null : undefined,
+      localLifecycle?.acp.stopReason,
     );
 
   return (
@@ -7359,14 +7427,22 @@ export function ACPChatDialog(
         identity={acpBannerErrorIdentity(visibleError, localLifecycle, effective)}
         title={visibleError?.source === 'runtime' ? runtimeComposerContext?.runtimeErrorTitle ?? undefined : undefined}
       >
-        {effective.eventPage.diagnostic && (
-          <p
-            role="status"
-            data-acp-history-diagnostic={effective.eventPage.diagnostic.code}
-            className="shrink-0 px-5 py-2 text-sm text-muted-foreground"
-          >
-            {t("acp.damagedHistory", effective.eventPage.diagnostic)}
+        {reentryNotice}
+        {historyOnly && (
+          <p role="status" data-acp-history-only className="shrink-0 px-5 py-2 text-sm text-muted-foreground">
+            {t('errors.acp.log-history-only')}
           </p>
+        )}
+        {effective.eventPage.diagnostic && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2 px-5 py-2 text-sm text-muted-foreground">
+            <p role="status" data-acp-history-diagnostic={effective.eventPage.diagnostic.code}>
+              {t("acp.damagedHistory", effective.eventPage.diagnostic)}
+            </p>
+            {!reentry?.maintenancePending && !effective.maintenancePending && (
+              <AcpLogMaintenance locator={attemptWorkspaceLocator} kind="timeline" onPending={deferPublication}
+                onRepaired={result => recheck(false, result)} />
+            )}
+          </div>
         )}
       </AcpSessionNotices>
       <div className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
@@ -7392,7 +7468,9 @@ export function ACPChatDialog(
         ) : null}
         {canvasMode === "raw" ? (
           <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden p-5">
+            {rawError != null && <p role="alert" className="mb-2 text-sm text-destructive">{displayAppError(t, rawError)}</p>}
             <RawFrameViewer
+              maintenance={<AcpLogMaintenance locator={attemptWorkspaceLocator} kind="raw" onRepaired={refreshRawFrames} />}
               loading={rawLoading}
               page={rawPage}
               query={rawQuery}
@@ -7646,15 +7724,7 @@ export function ACPChatDialog(
                 onDismiss={dismissTerminalOtpRequest}
               />
             ) : null}
-            {historyDamaged && canStopSession ? (
-              <div className="flex justify-end">
-                <AcpStopButton
-                  onStop={stopSession}
-                  stopInProgress={stopInProgress}
-                  stopCommandInFlight={stopCommandInFlight || backgroundCancelPending}
-                />
-              </div>
-            ) : null}
+            {historyDamaged && sessionStop}
             {historyDamaged || (readOnly && !showDisabledComposer) ? null : composerState.externalKind && !showDisabledComposer ? (
               <AcpExternalComposerState
                 kind={composerState.externalKind}
@@ -7670,7 +7740,7 @@ export function ACPChatDialog(
               <AcpConversationComposer
                 historyLocator={projectId ? { projectId, taskId, runId, roundId, nodeId, attemptId, outerNodeId, outerAttemptId } : null}
                 prompt={prompt}
-                onPromptChange={setPrompt}
+                onPromptChange={slashCommands.onUserInput}
                 onSubmit={send}
                 onHistoryTextCommit={adoptHistoryText}
                 sending={sending}
@@ -7726,6 +7796,7 @@ export function ACPChatDialog(
                   <AcpSessionConfigBar
                     scopeKey={sessionIdentity}
                     agentType={effective?.provider}
+                    launchGeneration={launchGeneration}
                     viewModel={sessionConfigViewModel}
                     onModelChange={handleAcpSessionModelChange}
                     onConfigOptionChange={handleAcpSessionConfigOptionChange}
@@ -7768,10 +7839,13 @@ export function ACPChatDialog(
   );
 }
 
-function AcpErrorState({ reason, transparent = false }: { reason: string; transparent?: boolean }) {
+function AcpErrorState({ reason, transparent = false, children }: {
+  reason: string; transparent?: boolean; children?: React.ReactNode;
+}) {
   return (
     <div className={cn("flex h-full min-h-0 flex-col", transparent ? "bg-transparent" : "bg-background")}>
       <AcpErrorBanner reason={reason} />
+      {children}
       <div className="flex-1" />
     </div>
   );
@@ -8176,6 +8250,7 @@ function AcpErrorBanner({ reason, title, onDismiss }: {
 type AcpSessionConfigBarProps = {
   scopeKey: string;
   agentType?: string;
+  launchGeneration?: number;
   viewModel: AcpSessionConfigViewModel;
   onModelChange?: (modelId: string | null) => void;
   onPermissionModeChange?: (permissionModeId: string | null) => void;
@@ -8185,6 +8260,7 @@ type AcpSessionConfigBarProps = {
 
 const AcpSessionConfigBar = memo(function AcpSessionConfigBar({
   agentType,
+  launchGeneration,
   viewModel,
   onModelChange,
   onConfigOptionChange,
@@ -8248,6 +8324,7 @@ const AcpSessionConfigBar = memo(function AcpSessionConfigBar({
         align="start"
         triggerClassName={ACP_SESSION_COMPOSER_LAYOUT.configTriggerClassName}
         agentType={agentType}
+        launchGeneration={launchGeneration}
         modelConfigObserved={selectedModelConfigObserved}
         models={availableModels}
         modelValue={modelOverrideId}
@@ -8286,6 +8363,7 @@ function areAcpSessionConfigBarPropsEqual(
   return (
     previous.scopeKey === next.scopeKey &&
     previous.agentType === next.agentType &&
+    previous.launchGeneration === next.launchGeneration &&
     previous.viewModel.signature === next.viewModel.signature &&
     previous.onModelChange === next.onModelChange &&
     previous.onConfigOptionChange === next.onConfigOptionChange &&
@@ -10899,12 +10977,14 @@ export function RawFrameViewer({
   page,
   query,
   loading,
+  maintenance,
   onQueryChange,
   onLayoutChange,
 }: {
   page: AcpRawFramePageVm | null;
   query: AcpRawFrameQueryInput;
   loading: boolean;
+  maintenance?: React.ReactNode;
   onQueryChange: (query: AcpRawFrameQueryInput) => void;
   onLayoutChange?: () => void;
 }) {
@@ -10933,7 +11013,7 @@ export function RawFrameViewer({
     });
   };
 
-  if (loading && !page) {
+  if (loading && !page && !maintenance) {
     return (
       <div className="flex items-center gap-2 rounded-2xl border bg-card/70 p-4 text-sm text-muted-foreground">
         <Loader2 className="size-4 animate-spin" />
@@ -11024,6 +11104,7 @@ export function RawFrameViewer({
               {rawFramePageSummary(t, page)}
             </span>
             <div className="flex flex-wrap items-center gap-2">
+              {maintenance}
               {loading ? (
                 <Loader2 className="size-3.5 animate-spin text-primary" />
               ) : null}
@@ -11691,6 +11772,7 @@ function selectAcpBannerError(
   runtimeErrorFallback?: string | null,
   latestTurnStatus?: ConversationAttemptLifecycleVm['acp']['latestTurnStatus'],
   canonicalTurnError?: AcpSessionVm['turnError'],
+  stopReason?: string | null,
 ): AcpBannerError | null {
   if (runtimeError) return { source: 'runtime', reason: runtimeError };
   if (latestTurnStatus === 'completed') return null;
@@ -11701,6 +11783,9 @@ function selectAcpBannerError(
   const error = canonicalTurnError === undefined ? session.turnError : canonicalTurnError;
   if (failed && error) {
     return { source: 'turn', reason: acpRuntimeErrorBannerCopy(i18n.t, error) ?? i18n.t('errors.acp.turn-execution-failed') };
+  }
+  if (failed && stopReason === 'process-interrupted') {
+    return { source: 'turn', reason: i18n.t('acp.turnInterrupted') };
   }
   if (failed && canonicalTurnError !== undefined) {
     return { source: 'turn', reason: runtimeErrorFallback ?? i18n.t('errors.acp.turn-execution-failed') };
@@ -12842,7 +12927,7 @@ function preserveAcpSessionMetadataForDisplay(
   if (!next || !previous || !isSameAcpSessionForMetadata(previous, next)) {
     return next;
   }
-  if (previous.eventPage.diagnostic || next.eventPage.diagnostic) return next;
+  if (hasRestrictedAcpHistory(previous) || hasRestrictedAcpHistory(next)) return next;
 
   const preserveSystemPrompt =
     !next.systemPromptAppend?.trim() && Boolean(previous.systemPromptAppend?.trim());
@@ -13102,7 +13187,7 @@ function hasAcpSessionCanonicalContentForInitialShell(
     session &&
     (
       (session.branchId !== 'root' && Boolean(session.branchExecution)) ||
-      Boolean(session.eventPage.diagnostic) ||
+      hasRestrictedAcpHistory(session) ||
       isAcpInitialSessionReady(session) ||
       isAcpSessionDisplayableDuringInitialLoad(session) ||
       isAcpSessionCanonicalHistoryReady(session) ||
@@ -13281,6 +13366,8 @@ function acpSessionMetadataSignature(session: AcpSessionVm) {
   return JSON.stringify({
     readOnly: session.readOnly,
     diagnostic: session.eventPage.diagnostic,
+    historyOnly: session.historyOnly,
+    maintenancePending: session.maintenancePending,
     sessionId: session.sessionId ?? null,
     title: session.title ?? null,
     adapterId: session.adapterId ?? null,

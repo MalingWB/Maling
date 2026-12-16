@@ -86,8 +86,21 @@ fn dynamic_graph_load_lock(path: &Utf8Path) -> Result<Arc<Mutex<()>>> {
 }
 
 pub fn dynamic_graph_from_value_with_migration(
-    mut value: Value,
+    value: Value,
     repo_root: &Utf8Path,
+) -> Result<(DynamicGraphState, bool)> {
+    decode_graph(value, Some(repo_root))
+}
+
+/// Maintenance may normalize legacy fields in memory but cannot infer
+/// historic workspace identity by probing the current Git checkout.
+pub fn dynamic_graph_from_snapshot(value: Value) -> Result<DynamicGraphState> {
+    decode_graph(value, None).map(|(graph, _)| graph)
+}
+
+fn decode_graph(
+    mut value: Value,
+    repo_root: Option<&Utf8Path>,
 ) -> Result<(DynamicGraphState, bool)> {
     let version = value
         .get("version")
@@ -117,7 +130,10 @@ pub fn dynamic_graph_from_value_with_migration(
                 value["version"] =
                     Value::String(WORKSPACE_CATALOG_DYNAMIC_GRAPH_VERSION.to_string());
             } else {
-                migrate_v01_workspace_policy_to_catalog(&mut value, repo_root)?;
+                migrate_v01_workspace_policy_to_catalog(
+                    &mut value,
+                    repo_root.ok_or_else(|| anyhow!("dynamic workspace requires migration"))?,
+                )?;
             }
             migrate_v02_leaf_runtime_lifecycle(&mut value)?;
             migrate_v03_leaf_runtime_lifecycle_revision(&mut value)?;

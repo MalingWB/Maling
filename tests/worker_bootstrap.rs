@@ -2,6 +2,8 @@
 mod forge_delivery_case;
 include!("support/forge_parallel_parent_inputs.rs");
 mod support;
+#[path = "fixtures/fixed_continue_ownership.rs"]
+mod fixed_continue_ownership;
 
 use camino::Utf8PathBuf;
 use gold_band::app::forge_service::ForgeCompileOutcome;

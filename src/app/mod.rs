@@ -32,7 +32,7 @@ pub use self::conversation_run::{
     ConversationRunLaunch, ConversationWorkLocation, CreateConversationTaskCommand,
     CreatedConversationRun, PreparedConversationTask, conversation_auto_title,
 };
-pub use self::failed_node_rerun::RunWriteAdmissionGuard;
+pub use self::failed_node_rerun::{RunWriteAdmissionGuard, try_begin_attempt_maintenance};
 pub use self::notification::{
     INITIAL_DIRECT_TURN_ID, InterventionNotification, InterventionType, NotificationDedup,
     direct_conversation_agent_label, make_completion_dedup_key, make_dedup_key,
@@ -44,10 +44,9 @@ pub use self::runtime_recovery::{
 };
 
 use crate::acp::client as acp_client;
-use crate::acp::commands::AcpCommandItem;
 use crate::config::{
-    AcpAdapterConfig, AppearancePreference, ConversationAutoConfig, DesktopAvailableUpdate,
-    DesktopLanguage, DesktopUpdateBadgeState, ManagedAgentConfig, ManagedAgentId, McpServerConfig,
+    AppearancePreference, ConversationAutoConfig, DesktopAvailableUpdate, DesktopLanguage,
+    DesktopUpdateBadgeState, ManagedAgentConfig, ManagedAgentId, McpServerConfig,
     McpServerHealthResult, PersonalizationPreference, ProviderDiagnosticSnapshot, RuntimeConfig,
     RuntimeLogLevel, SettingsConfig, SkillMeta, SkillSource, StateConfig,
 };
@@ -63,7 +62,6 @@ use crate::dsl::{
 use crate::dynamic::dynamic_leaf_is_active;
 use crate::dynamic_store::load_dynamic_graph;
 use crate::mcp::McpManager;
-use crate::process::recover_persisted_process_group;
 use crate::prompts::{CICD_GOAL, LocalizedText};
 use crate::provider::{
     AcpLiveTimelinePosition, ConversationPromptInput, DoctorResult, PromptBundle, PromptVisibility,
@@ -97,8 +95,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use self::credentials::CredentialStore;
 use self::ids::{generate_uuid, next_workflow_id, now_rfc3339_like, reserve_next_task_dir};
 pub use self::orchestrator::ManualCheckSubmissionLease;
+pub(crate) use self::orchestrator::{
+    dynamic_attempt_id, dynamic_resume_target_is_active, fixed_run_continue_is_starting,
+};
 use self::orchestrator::{
-    dynamic_resume_target_is_active, dynamic_state_lock_for,
+    dynamic_state_lock_for,
     launch_prepared_run_background as orchestrator_launch_prepared_run_background,
     pause_dynamic_leaf_runtime_state, pause_dynamic_leaf_runtime_state_if_active_execution,
     prepare_auto_run as orchestrator_prepare_auto_run,
@@ -123,7 +124,8 @@ use self::orchestrator::{
 #[derive(Debug, Clone)]
 pub struct ProviderDoctorProbe {
     pub doctor: DoctorResult,
-    pub commands: Vec<AcpCommandItem>,
+    pub config_fingerprint: Option<String>,
+    pub commands: crate::acp::commands::CommandObservation,
 }
 use self::profile_resolver::resolve_workflow_profiles;
 
@@ -1415,7 +1417,10 @@ impl RuntimeLifecycleEvent {
     }
 }
 
+pub type AgentSelection = dyn Fn(ManagedAgentId, crate::config::ResolvedAgentLaunch) + Send + Sync;
+
 pub struct App {
+    agent_selection: Option<Arc<AgentSelection>>,
     pub paths: GoldBandPaths,
     pub config: RuntimeConfig,
     credential_store: Arc<dyn CredentialStore>,
@@ -1801,6 +1806,7 @@ impl App {
             upstream_output_resolver: self.upstream_output_resolver.clone(),
             completion_protocol_section_resolver: self.completion_protocol_section_resolver.clone(),
             provider_diagnostics: self.provider_diagnostics.clone(),
+            agent_selection: self.agent_selection.clone(),
             acp_live_update: self.acp_live_update.clone(),
             acp_session_update: self.acp_session_update.clone(),
             prompt_turn_lifecycle: self.prompt_turn_lifecycle.clone(),
@@ -1850,6 +1856,11 @@ impl App {
             .map(|endpoint| endpoint.task_revocation(&self.paths.project_id, task_id))
     }
 
+    pub fn with_agent_selection(mut self, on_selected: Arc<AgentSelection>) -> Self {
+        self.agent_selection = Some(on_selected);
+        self
+    }
+
     pub fn with_provider_diagnostics_source(
         mut self,
         provider_diagnostics: Arc<
@@ -1860,34 +1871,65 @@ impl App {
         self
     }
 
-    pub fn provider_diagnostics(&self) -> BTreeMap<String, ProviderDiagnosticSnapshot> {
-        if let Some(provider_diagnostics) = self
-            .provider_diagnostics
-            .as_ref()
-            .and_then(|provider_diagnostics| provider_diagnostics().ok())
-            .filter(|diagnostics| !diagnostics.is_empty())
-        {
-            return provider_diagnostics;
+    pub fn provider_diagnostics(&self) -> crate::workflow_model_binding::CheckedDiagnostics {
+        self.read_provider_diagnostics(&self.config.agents, None)
+    }
+
+    // Only ordinary projections can reuse an active version without resolving
+    // it. An explicit binding operation rechecks each referenced Agent once.
+    pub(crate) fn provider_diagnostics_for<'a>(
+        &self,
+        agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+        ids: impl IntoIterator<Item = &'a str>,
+        selected: bool,
+    ) -> crate::workflow_model_binding::CheckedDiagnostics {
+        let targets = ids.into_iter().map(str::to_owned).collect();
+        let on_selected = self.agent_selection.as_deref().filter(|_| selected);
+        self.read_provider_diagnostics(agents, Some((targets, on_selected)))
+    }
+
+    fn authoring_diagnostics(
+        &self,
+        bindings: &WorkflowModelBindings,
+    ) -> crate::workflow_model_binding::CheckedDiagnostics {
+        self.provider_diagnostics_for(&self.config.agents, bindings.agent_ids(), false)
+    }
+
+    fn execution_diagnostics(
+        &self,
+        bindings: &WorkflowModelBindings,
+    ) -> crate::workflow_model_binding::CheckedDiagnostics {
+        self.provider_diagnostics_for(&self.config.agents, bindings.agent_ids(), true)
+    }
+
+    fn read_provider_diagnostics(
+        &self,
+        agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+        selection: Option<(std::collections::BTreeSet<String>, Option<&AgentSelection>)>,
+    ) -> crate::workflow_model_binding::CheckedDiagnostics {
+        // Authority is chosen before filtering. An empty, failed or stale live
+        // source must never resurrect a previous success from disk.
+        let path = self.paths.agent_diagnostics_file();
+        let (source, persisted) = if let Some(live) = &self.provider_diagnostics {
+            (live().unwrap_or_default(), false)
+        } else if matches!(path.try_exists(), Ok(false)) {
+            (self.config.provider_diagnostics.clone(), false)
+        } else {
+            (read_json(&path).unwrap_or_default(), true)
+        };
+        let mut diagnostics = crate::workflow_model_binding::CheckedDiagnostics::for_agents(
+            agents,
+            source,
+            self.paths.repo_root.as_std_path(),
+            self.config.use_local_claude,
+            self.config.require_local_claude_executable,
+            selection,
+        );
+        if persisted && !diagnostics.is_empty() {
+            let catalogs = read_json(&self.paths.agent_model_catalogs_file()).unwrap_or_default();
+            diagnostics.project_catalogs(&catalogs);
         }
-        if let Ok(mut provider_diagnostics) = read_json::<
-            BTreeMap<String, ProviderDiagnosticSnapshot>,
-        >(&self.paths.agent_diagnostics_file())
-            && !provider_diagnostics.is_empty()
-        {
-            let catalogs = read_json::<
-                BTreeMap<String, crate::acp::session_config::ModelBoundCatalogs>,
-            >(&self.paths.agent_model_catalogs_file())
-            .unwrap_or_default();
-            for (agent_id, diagnostic) in &mut provider_diagnostics {
-                diagnostic.capabilities =
-                    crate::acp::session_config::project_authoring_capabilities(
-                        diagnostic.capabilities.take(),
-                        catalogs.get(agent_id),
-                    );
-            }
-            return provider_diagnostics;
-        }
-        self.config.provider_diagnostics.clone()
+        diagnostics
     }
 
     pub fn with_repo_root(&self, repo_root: Utf8PathBuf, config: RuntimeConfig) -> Self {
@@ -1903,6 +1945,7 @@ impl App {
             upstream_output_resolver: self.upstream_output_resolver.clone(),
             completion_protocol_section_resolver: self.completion_protocol_section_resolver.clone(),
             provider_diagnostics: self.provider_diagnostics.clone(),
+            agent_selection: self.agent_selection.clone(),
             acp_live_update: self.acp_live_update.clone(),
             acp_session_update: self.acp_session_update.clone(),
             prompt_turn_lifecycle: self.prompt_turn_lifecycle.clone(),
@@ -3805,23 +3848,31 @@ impl App {
         })
     }
 
-    pub fn set_user_agents(
-        &self,
-        mut agents: std::collections::BTreeMap<ManagedAgentId, ManagedAgentConfig>,
-    ) -> Result<SettingsConfig> {
-        for (id, config) in &mut agents {
-            config.adapter.apply_catalog_launch(id);
-        }
-        let mut settings = self.load_settings()?;
-        settings.agents = Some(agents);
-        self.save_settings(&settings)?;
-        Ok(settings)
-    }
-
     pub fn managed_agents(
         &self,
     ) -> &std::collections::BTreeMap<ManagedAgentId, ManagedAgentConfig> {
         &self.config.agents
+    }
+
+    // Caller holds the configuration lock. Include presentation and Skills fields
+    // in the edit check so a concurrent non-launch edit cannot be silently lost.
+    fn check_agent_edit(&self, settings: &SettingsConfig, agent_id: &ManagedAgentId) -> Result<()> {
+        let mut stored = match &settings.agents {
+            Some(agents) => agents.get(agent_id).cloned(),
+            None => RuntimeConfig::default().agents.remove(agent_id),
+        };
+        if let Some(agent) = &mut stored {
+            agent.adapter.apply_catalog_launch(agent_id);
+        }
+        if stored.as_ref() != self.config.agents.get(agent_id) {
+            return Err(
+                crate::storage::configuration::ConfigurationError::Conflict {
+                    file: "settings.json".into(),
+                }
+                .into(),
+            );
+        }
+        Ok(())
     }
 
     pub fn save_managed_agent(
@@ -3829,25 +3880,51 @@ impl App {
         agent_id: ManagedAgentId,
         config: ManagedAgentConfig,
     ) -> Result<SettingsConfig> {
+        self.save_managed_agent_with_precommit(agent_id, config, || Ok(()))
+    }
+
+    /// Invalidate observations only after validation and the edit conflict check.
+    /// The callback holds the settings lock and must not acquire desktop context.
+    pub fn save_managed_agent_with_precommit(
+        &self,
+        agent_id: ManagedAgentId,
+        config: ManagedAgentConfig,
+        precommit: impl FnOnce() -> Result<()>,
+    ) -> Result<SettingsConfig> {
         config.executable_adapter(&agent_id)?;
-        crate::storage::configuration::with_configuration(&self.paths.user_gold_band_dir(), || {
-            let mut settings = self.load_settings()?;
-            settings
-                .agents
-                .get_or_insert_with(|| self.config.agents.clone())
-                .insert(agent_id, config);
-            self.save_settings(&settings)?;
-            self.load_settings()
-        })
+        self.edit_managed_agent(agent_id, Some(config), precommit)
     }
 
     pub fn remove_managed_agent(&self, agent_id: &ManagedAgentId) -> Result<SettingsConfig> {
+        self.remove_managed_agent_with_precommit(agent_id, || Ok(()))
+    }
+
+    /// Same invalidation boundary as [Self::save_managed_agent_with_precommit].
+    pub fn remove_managed_agent_with_precommit(
+        &self,
+        agent_id: &ManagedAgentId,
+        precommit: impl FnOnce() -> Result<()>,
+    ) -> Result<SettingsConfig> {
+        self.edit_managed_agent(agent_id.clone(), None, precommit)
+    }
+
+    fn edit_managed_agent(
+        &self,
+        agent_id: ManagedAgentId,
+        config: Option<ManagedAgentConfig>,
+        precommit: impl FnOnce() -> Result<()>,
+    ) -> Result<SettingsConfig> {
         crate::storage::configuration::with_configuration(&self.paths.user_gold_band_dir(), || {
             let mut settings = self.load_settings()?;
-            settings
+            self.check_agent_edit(&settings, &agent_id)?;
+            let agents = settings
                 .agents
-                .get_or_insert_with(|| self.config.agents.clone())
-                .remove(agent_id);
+                .get_or_insert_with(|| self.config.agents.clone());
+            match config {
+                Some(config) => agents.insert(agent_id, config),
+                None => agents.remove(&agent_id),
+            };
+            precommit()?;
             self.save_settings(&settings)?;
             self.load_settings()
         })
@@ -4203,9 +4280,10 @@ impl App {
                 bail!("failed to generate a unique workflow id after 3 attempts");
             }
         }
+        let diagnostics = self.authoring_diagnostics(&model_bindings);
         crate::workflow_model_binding::normalize_authoring_bindings(
             &mut model_bindings,
-            &self.provider_diagnostics(),
+            &diagnostics,
         );
         reconcile_authoring_workflow_for_save(&mut workflow, &mut model_bindings, None, None)?;
         let validated = validate_authoring_workflow(workflow)?;
@@ -4317,9 +4395,10 @@ impl App {
             workflow: persisted_template.workflow.clone(),
             model_bindings: persisted_template.model_bindings.clone(),
         };
+        let diagnostics = self.authoring_diagnostics(&model_bindings);
         crate::workflow_model_binding::normalize_authoring_bindings(
             &mut model_bindings,
-            &self.provider_diagnostics(),
+            &diagnostics,
         );
         reconcile_authoring_workflow_for_save(
             &mut workflow,
@@ -4377,9 +4456,10 @@ impl App {
             model_bindings: store.templates[template_index].model_bindings.clone(),
         };
         let mut workflow = persisted.workflow.clone();
+        let diagnostics = self.authoring_diagnostics(&model_bindings);
         crate::workflow_model_binding::normalize_authoring_bindings(
             &mut model_bindings,
-            &self.provider_diagnostics(),
+            &diagnostics,
         );
         reconcile_authoring_workflow_for_save(
             &mut workflow,
@@ -4391,7 +4471,7 @@ impl App {
             &workflow,
             &model_bindings,
             &self.config.agents,
-            &self.provider_diagnostics(),
+            &diagnostics,
         )?;
         let template = &mut store.templates[template_index];
         template.workflow = workflow;
@@ -4761,7 +4841,7 @@ impl App {
             &authoring.workflow,
             &authoring.model_bindings,
             &self.config.agents,
-            &self.provider_diagnostics(),
+            &self.execution_diagnostics(&authoring.model_bindings),
         )?)
     }
 
@@ -4788,9 +4868,10 @@ impl App {
         } else {
             None
         };
+        let diagnostics = self.authoring_diagnostics(&authoring.model_bindings);
         crate::workflow_model_binding::normalize_authoring_bindings(
             &mut authoring.model_bindings,
-            &self.provider_diagnostics(),
+            &diagnostics,
         );
         reconcile_authoring_workflow_for_save(
             &mut authoring.workflow,
@@ -4845,9 +4926,20 @@ impl App {
         Ok((agent_id, config))
     }
 
-    pub fn executable_agent_adapter(&self, provider: &str) -> Result<AcpAdapterConfig> {
-        let (agent_id, config) = self.managed_agent(provider)?;
-        config.executable_adapter(&agent_id)
+    /// Follow-ups may execute after the active configuration changes. Preserve
+    /// the admitted version so pool admission can reject a superseded launch.
+    pub fn acp_prompt_policy(
+        &self,
+        provider: &str,
+        launch: &crate::config::ResolvedAgentLaunch,
+    ) -> Result<acp_client::AcpRuntimePolicy> {
+        let (id, config) = self.managed_agent(provider)?;
+        anyhow::ensure!(id == launch.agent_id, "ACP launch identity mismatch");
+        let mut policy = acp_client::AcpRuntimePolicy::from(&self.config)
+            .with_external_session_sync_enabled(config.external_session_sync_enabled)
+            .with_system_prompt_support(config.supports_system_prompt());
+        policy.launch_version = Some(launch.version());
+        Ok(policy)
     }
 
     pub fn provider_for_id(&self, provider: &str) -> Result<Arc<dyn ProviderAdapter>> {
@@ -4858,6 +4950,7 @@ impl App {
         Ok(Arc::from(provider_from_agent(
             &agent_id,
             config,
+            self.paths.repo_root.as_std_path(),
             self.config.use_local_claude,
             self.config.require_local_claude_executable,
             self.config.acp_session_title_refresh_enabled,
@@ -4869,7 +4962,38 @@ impl App {
     }
 
     pub fn provider_info(&self, provider: &str) -> Result<ProviderInfo> {
-        Ok(self.provider_for_id(provider)?.describe_provider())
+        if let Some(provider_override) = &self.provider_override {
+            return Ok(provider_override.describe_provider());
+        }
+        // Authoring checks run per edge and proposed node. They only need
+        // declared capabilities. Actual execution resolves the launch separately.
+        let (id, config) = self.managed_agent(provider)?;
+        Ok(ProviderInfo::acp(
+            id.as_str(),
+            &config.adapter,
+            config.supports_system_prompt(),
+        ))
+    }
+
+    pub fn resolve_agent_launch(
+        &self,
+        provider: &str,
+    ) -> Result<crate::config::ResolvedAgentLaunch> {
+        self.resolve_agent_launch_in(provider, &self.paths.repo_root)
+    }
+
+    pub fn resolve_agent_launch_in(
+        &self,
+        provider: &str,
+        cwd: &Utf8Path,
+    ) -> Result<crate::config::ResolvedAgentLaunch> {
+        let (id, config) = self.managed_agent(provider)?;
+        config.resolve_launch_in(
+            &id,
+            self.config.use_local_claude,
+            self.config.require_local_claude_executable,
+            cwd.as_std_path(),
+        )
     }
 
     pub fn provider_doctor(&self, provider: &str) -> Result<DoctorResult> {
@@ -4885,25 +5009,38 @@ impl App {
         provider: &str,
         deadline: acp_client::DoctorDeadline,
     ) -> Result<ProviderDoctorProbe> {
-        let (agent_id, config) = self.managed_agent(provider)?;
-        let adapter = match config.executable_adapter(&agent_id) {
-            Ok(adapter) => adapter,
-            Err(err) => {
-                return Ok(ProviderDoctorProbe {
-                    doctor: DoctorResult::from_anyhow(&err),
-                    commands: Vec::new(),
-                });
-            }
-        };
-        match acp_client::doctor_with_deadline(
+        match self.resolve_agent_launch(provider) {
+            Ok(launch) => self.provider_doctor_probe_resolved(provider, &launch, deadline, None),
+            Err(err) => Ok(ProviderDoctorProbe {
+                config_fingerprint: None,
+                doctor: DoctorResult::from_anyhow(&err),
+                commands: Err(acp_client::doctor_diagnostic_error(&err)),
+            }),
+        }
+    }
+
+    pub fn provider_doctor_probe_resolved(
+        &self,
+        provider: &str,
+        launch: &crate::config::ResolvedAgentLaunch,
+        deadline: acp_client::DoctorDeadline,
+        cancelled: Option<acp_client::DoctorCancellation<'_>>,
+    ) -> Result<ProviderDoctorProbe> {
+        let (agent_id, _) = self.managed_agent(provider)?;
+        anyhow::ensure!(agent_id == launch.agent_id, "ACP launch identity mismatch");
+        let config_fingerprint = Some(launch.fingerprint.clone());
+        match acp_client::probe_in_dir_with_control(
             &agent_id,
-            &adapter,
+            &launch.adapter,
             self.paths.repo_root.clone(),
-            self.config.use_local_claude,
-            self.config.require_local_claude_executable,
+            crate::acp::adapter::AdapterLaunchMode::Prepared,
+            self.paths.doctor_acp_dir(&agent_id),
             deadline,
+            None,
+            cancelled,
         ) {
             Ok(probe) => Ok(ProviderDoctorProbe {
+                config_fingerprint,
                 doctor: DoctorResult {
                     available: true,
                     error: None,
@@ -4912,8 +5049,9 @@ impl App {
                 commands: probe.commands,
             }),
             Err(err) => Ok(ProviderDoctorProbe {
+                config_fingerprint,
                 doctor: DoctorResult::from_anyhow(&err),
-                commands: Vec::new(),
+                commands: Err(acp_client::doctor_diagnostic_error(&err)),
             }),
         }
     }
@@ -4923,14 +5061,30 @@ impl App {
     }
 
     pub fn provider_model_config(&self, provider: &str, model: &str) -> Result<serde_json::Value> {
-        let (agent_id, config) = self.managed_agent(provider)?;
-        acp_client::probe_model_config(
-            &agent_id,
-            &config.executable_adapter(&agent_id)?,
-            self.paths.repo_root.clone(),
-            self.config.use_local_claude,
-            self.config.require_local_claude_executable,
+        self.provider_model_config_resolved(
+            provider,
+            &self.resolve_agent_launch(provider)?,
             model,
+            None,
+        )
+    }
+
+    pub fn provider_model_config_resolved(
+        &self,
+        provider: &str,
+        launch: &crate::config::ResolvedAgentLaunch,
+        model: &str,
+        cancelled: Option<acp_client::DoctorCancellation<'_>>,
+    ) -> Result<serde_json::Value> {
+        let (agent_id, _) = self.managed_agent(provider)?;
+        anyhow::ensure!(agent_id == launch.agent_id, "ACP launch identity mismatch");
+        acp_client::probe_prepared_model_with_control(
+            &agent_id,
+            &launch.adapter,
+            self.paths.repo_root.clone(),
+            self.paths.doctor_acp_dir(&agent_id),
+            model,
+            cancelled,
         )
     }
 
@@ -4959,6 +5113,7 @@ impl App {
             upstream_output_resolver: None,
             completion_protocol_section_resolver: None,
             provider_diagnostics: None,
+            agent_selection: None,
             acp_live_update: None,
             acp_session_update: None,
             prompt_turn_lifecycle: None,
@@ -5705,13 +5860,24 @@ impl App {
         Ok(names)
     }
 
+    fn run_projection(path: &Utf8Path) -> Result<(RunState, bool)> {
+        let mut run: RunState = read_json(path)?;
+        let migrated = run.reconcile_legacy_execution();
+        validate_run_state(&run)?;
+        Ok((run, migrated))
+    }
+
+    /// A lifecycle query can project a legacy Run but cannot publish Runtime state.
+    pub fn read_run_status(&self, task_id: &str, run_id: &str) -> Result<RunState> {
+        Self::run_projection(&self.paths.run_file(task_id, run_id)).map(|(run, _)| run)
+    }
+
     pub fn run_status(&self, task_id: &str, run_id: &str) -> Result<RunState> {
         let path = self.paths.run_file(task_id, run_id);
-        let mut run: RunState = read_json(&path)?;
-        if run.reconcile_legacy_execution() {
+        let (run, migrated) = Self::run_projection(&path)?;
+        if migrated {
             write_json(&path, &run)?;
         }
-        validate_run_state(&run)?;
         Ok(run)
     }
 
@@ -5896,7 +6062,7 @@ impl App {
     }
 
     pub fn run_pause(&self, task_id: &str, run_id: &str, reason: PauseReason) -> Result<RunState> {
-        self.run_pause_with_descendants(task_id, run_id, reason, true)
+        self.run_pause_with_descendants(task_id, run_id, reason, true, false)
     }
 
     /// Commits this Run's stop fence. Bounded tree traversal owns descendant
@@ -5907,7 +6073,73 @@ impl App {
         run_id: &str,
         reason: PauseReason,
     ) -> Result<RunState> {
-        self.run_pause_with_descendants(task_id, run_id, reason, false)
+        self.run_pause_with_descendants(task_id, run_id, reason, false, false)
+    }
+
+    // Claim the exact existing directories before publishing an interrupted Run.
+    // An unrelated process cannot lend us a writer, even if our local registry
+    // is empty. A local Stop may share its executor's writer and never needs
+    // healthy history. Recover-and-continue also needs permission to resume.
+    fn interrupted_writers(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        round_id: &str,
+        node_id: &str,
+        attempt_id: &str,
+        resume: bool,
+    ) -> Result<Vec<crate::acp::ownership::AttemptLease>> {
+        use crate::acp::ownership::{AttemptLease, valid_component};
+        anyhow::ensure!(
+            [task_id, run_id, round_id, node_id, attempt_id]
+                .into_iter()
+                .all(valid_component),
+            crate::acp::timeline::maintenance::MaintenanceError::InvalidScope
+        );
+        let mut leases = Vec::new();
+        let mut claim = |dir: Utf8PathBuf| -> Result<()> {
+            if dir.try_exists()? {
+                let lease = AttemptLease::try_write(&dir)?;
+                if resume {
+                    crate::acp::timeline::maintenance::check_write_under_lease(
+                        &lease,
+                        crate::acp::timeline::maintenance::LogKind::Timeline,
+                    )?;
+                }
+                leases.push(lease);
+            }
+            Ok(())
+        };
+        claim(
+            self.paths
+                .attempt_dir(task_id, run_id, round_id, node_id, attempt_id),
+        )?;
+        let graph = self
+            .paths
+            .dynamic_graph_file(task_id, run_id, round_id, node_id, attempt_id);
+        if graph.try_exists()? {
+            let graph = crate::dynamic_store::dynamic_graph_from_snapshot(read_json(&graph)?)?;
+            for leaf in graph
+                .nodes
+                .iter()
+                .filter(|node| dynamic_leaf_is_active(node.status))
+            {
+                anyhow::ensure!(
+                    valid_component(&leaf.id),
+                    crate::acp::timeline::maintenance::MaintenanceError::InvalidScope
+                );
+                claim(self.paths.dynamic_node_attempt_dir(
+                    task_id,
+                    run_id,
+                    round_id,
+                    node_id,
+                    attempt_id,
+                    &leaf.id,
+                    &orchestrator::dynamic_attempt_id(leaf),
+                ))?;
+            }
+        }
+        Ok(leases)
     }
 
     fn run_pause_with_descendants(
@@ -5916,9 +6148,10 @@ impl App {
         run_id: &str,
         reason: PauseReason,
         interrupt_descendants: bool,
+        resume: bool,
     ) -> Result<RunState> {
         loop {
-            let observed = self.run_status(task_id, run_id)?;
+            let observed = self.read_run_status(task_id, run_id)?;
             if observed.status != RunStatus::Running {
                 self.finish_runtime_candidate_best_effort(
                     task_id,
@@ -5934,12 +6167,24 @@ impl App {
             ) else {
                 return Err(anyhow!("running run has no current attempt locator"));
             };
+            let _writers = (reason == PauseReason::ProcessInterrupted)
+                .then(|| {
+                    self.interrupted_writers(
+                        task_id,
+                        run_id,
+                        &round_id,
+                        &node_id,
+                        &attempt_id,
+                        resume,
+                    )
+                })
+                .transpose()?;
             let state_lock =
                 attempt_runtime_state_lock(self, task_id, run_id, &round_id, &node_id, &attempt_id);
             let guard = state_lock
                 .lock()
                 .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
-            let mut run = self.run_status(task_id, run_id)?;
+            let mut run = self.read_run_status(task_id, run_id)?;
             if run.status != RunStatus::Running {
                 drop(guard);
                 self.finish_runtime_candidate_best_effort(
@@ -6354,6 +6599,10 @@ impl App {
         )
     }
 
+    pub fn fixed_resume_is_starting(&self, task_id: &str, run_id: &str) -> bool {
+        orchestrator::fixed_run_continue_is_starting(&self.paths.runtime_root, task_id, run_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn dynamic_resume_target_is_active(
         &self,
@@ -6406,17 +6655,6 @@ impl App {
         if let Err(error) = acp_client::cancel_attempt_prompt(attempt_dir) {
             tracing::warn!(code = "ACP_PROMPT_CANCEL_FAILED", error = %error, attempt_dir = %attempt_dir, "paused attempt prompt cleanup failed");
         }
-    }
-
-    pub fn kill_provider_pid_file_best_effort(&self, pid_path: &Utf8Path) {
-        let Ok(pid_text) = fs::read_to_string(pid_path.as_std_path()) else {
-            return;
-        };
-        let Ok(pid) = pid_text.trim().parse::<u32>() else {
-            return;
-        };
-        let _ = recover_persisted_process_group(pid);
-        let _ = fs::remove_file(pid_path.as_std_path());
     }
 
     pub fn persist_cancelled_session_snapshot_best_effort(&self, attempt_dir: &Utf8Path) {
@@ -6530,7 +6768,7 @@ impl App {
             .into_iter()
             .map(|name| attempt_dir.join(name))
             .find(|path| path.exists());
-        path.and_then(|path| crate::acp::events::load_session_metadata_value(&path, None).ok())
+        path.and_then(|path| crate::acp::events::read_session_metadata_value(&path, None).ok())
             .is_some_and(|metadata| {
                 metadata
                     .get("sessionId")
@@ -7031,7 +7269,14 @@ impl App {
     }
 
     pub fn validate_workflow_node_agent_options(&self, node: &NodeDsl) -> Result<()> {
-        let provider_diagnostics = self.provider_diagnostics();
+        self.validate_node_options_with_diagnostics(node, &self.provider_diagnostics())
+    }
+
+    fn validate_node_options_with_diagnostics(
+        &self,
+        node: &NodeDsl,
+        provider_diagnostics: &crate::workflow_model_binding::CheckedDiagnostics,
+    ) -> Result<()> {
         for (provider, permission_mode) in configured_permission_modes_for_node(node) {
             if let Some(permission_mode) = permission_mode {
                 let permission_mode = permission_mode.trim();
@@ -7060,13 +7305,21 @@ impl App {
     }
 
     pub fn validate_workflow_agents(&self, workflow: &ValidatedWorkflow) -> Result<()> {
+        self.validate_agents_with_diagnostics(workflow, &self.provider_diagnostics())
+    }
+
+    fn validate_agents_with_diagnostics(
+        &self,
+        workflow: &ValidatedWorkflow,
+        diagnostics: &crate::workflow_model_binding::CheckedDiagnostics,
+    ) -> Result<()> {
         for node in workflow.nodes_by_id.values() {
             for provider in providers_for_node(node) {
                 self.managed_agent(&provider)?;
             }
         }
         for node in workflow.nodes_by_id.values() {
-            self.validate_workflow_node_agent_options(node)?;
+            self.validate_node_options_with_diagnostics(node, diagnostics)?;
         }
         for edge in &workflow.raw.edges {
             if matches!(edge.session, Some(crate::domain::SessionMode::Continue)) {
@@ -7507,7 +7760,33 @@ mod tests {
     }
 
     #[test]
-    fn executable_agent_adapter_resolves_catalog_launch_consistently() {
+    fn launch_identity_static_capabilities_do_not_resolve_an_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let id: ManagedAgentId = "static-info-fixture".parse().unwrap();
+        let mut agent = catalog_agent_default_config("claude-acp").unwrap();
+        agent.adapter.display_name = "Configured Agent".to_owned();
+        agent.executable_path = Some(temp.path().join("missing").to_string_lossy().into_owned());
+        let mut config = RuntimeConfig::default();
+        config.agents.insert(id.clone(), agent);
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let app = App::with_config(root, config);
+
+        let info = app.provider_info(id.as_str()).expect("static capabilities");
+        assert_eq!(info.provider_id, id.as_str());
+        assert_eq!(info.display_name, "Configured Agent");
+        assert!(info.capabilities.supports_system_prompt);
+        assert!(
+            app.provider_capabilities(id.as_str())
+                .unwrap()
+                .supports_continue_session
+        );
+        assert!(app.provider_info("unknown-info-fixture").is_err());
+        assert!(app.provider_for_id(id.as_str()).is_err());
+        assert!(app.resolve_agent_launch(id.as_str()).is_err());
+    }
+
+    #[test]
+    fn launch_identity_resolves_catalog_for_repeated_prompt_admission() {
         let temp = tempdir().unwrap();
         let repo_root = Utf8PathBuf::from_path_buf(temp.path().join("workspace")).unwrap();
         std::fs::create_dir_all(repo_root.as_std_path()).unwrap();
@@ -7521,18 +7800,49 @@ mod tests {
             Some(executable.to_string_lossy().into_owned());
         let app = App::with_config(repo_root, config);
 
-        let first = app.executable_agent_adapter(agent_id.as_str()).unwrap();
-        let second = app.executable_agent_adapter(agent_id.as_str()).unwrap();
+        let first = app.resolve_agent_launch(agent_id.as_str()).unwrap();
+        let second = app.resolve_agent_launch(agent_id.as_str()).unwrap();
         let catalog_adapter = &app.managed_agent(agent_id.as_str()).unwrap().1.adapter;
 
         assert_eq!(
-            std::path::Path::new(&first.command),
+            std::path::Path::new(&first.adapter.command),
             dunce::canonicalize(&executable).unwrap()
         );
-        assert_ne!(first.command, catalog_adapter.command);
-        assert_eq!(second.command, first.command);
-        assert_eq!(second.args, first.args);
-        assert_eq!(second.env, first.env);
+        assert_ne!(first.adapter.command, catalog_adapter.command);
+        assert_eq!(second.adapter.command, first.adapter.command);
+        assert_eq!(second.adapter.args, first.adapter.args);
+        assert_eq!(second.adapter.env, first.adapter.env);
+        assert_eq!(second.fingerprint, first.fingerprint);
+    }
+
+    #[test]
+    fn launch_identity_prompt_policy_preserves_admission_until_pool_validation() {
+        use crate::config::activate_agent_launch;
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let id = ManagedAgentId::from_str("prompt-launch-fixture").unwrap();
+        let mut agent = catalog_agent_default_config("codebuddy-code").unwrap();
+        agent.adapter.command = std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        agent.external_session_sync_enabled = true;
+        let mut config = RuntimeConfig::default();
+        config.agents.insert(id.clone(), agent);
+        let app = App::with_config(root, config);
+        let key = app.resolve_agent_launch(id.as_str()).unwrap().fingerprint;
+        let first = activate_agent_launch(&id, Some(&key));
+        let admitted = app.resolve_agent_launch(id.as_str()).unwrap();
+        assert_ne!(first, 0);
+        activate_agent_launch(&id, Some("different"));
+        assert_ne!(activate_agent_launch(&id, Some(&key)), first);
+
+        let policy = app.acp_prompt_policy(id.as_str(), &admitted).unwrap();
+        assert_eq!(policy.launch_version.unwrap().generation, first);
+        assert!(policy.external_session_sync_enabled);
+        assert!(app.acp_prompt_policy("claude-acp", &admitted).is_err());
+        activate_agent_launch(&id, None);
     }
 
     fn write_fixed_attempt_fixture(
@@ -7772,6 +8082,42 @@ mod tests {
         let mut locator = resume_test_locator();
         locator.project_id = app.paths.project_id.clone();
         (app, locator)
+    }
+
+    #[test]
+    fn runtime_resume_checks_maintenance_even_without_an_offer_before_state_changes() {
+        let temp = tempdir().unwrap();
+        let (app, locator) = resume_test_app(&temp);
+        let dir = app.runtime_resume_attempt_dir(&locator);
+        std::fs::write(dir.join("acp.raw.maintenance.json"), b"{").unwrap();
+        let offer = app.inspect_runtime_resume(locator.clone()).unwrap().offer;
+        let run = app.paths.run_file("task-001", "run-001");
+        let round = app.paths.round_file("task-001", "run-001", "round-001");
+        let node = app
+            .paths
+            .node_file("task-001", "run-001", "round-001", "worker", "attempt-001");
+        let state = || [&run, &round, &node].map(|path| std::fs::read(path).unwrap());
+        let before = state();
+        std::fs::write(dir.join("acp.timeline.maintenance.json"), b"{").unwrap();
+        assert!(app.inspect_runtime_resume(locator).is_err());
+        assert!(
+            app.execute_runtime_resume(offer, Default::default())
+                .is_err()
+        );
+        assert_eq!(state(), before);
+        let round_state: RoundState = read_json(&round).unwrap();
+        let mut node_state: NodeState = read_json(&node).unwrap();
+        let result = super::orchestrator::commit_fixed_run_continue(
+            &app,
+            "task-001",
+            "run-001",
+            &round_state,
+            &mut node_state,
+            "exec",
+            None,
+        );
+        assert!(result.is_err(), "direct continue bypassed maintenance");
+        assert_eq!(state(), before);
     }
 
     #[test]
@@ -8048,6 +8394,139 @@ mod tests {
             assert_eq!(std::fs::read(&node_path).unwrap(), before_node);
             assert_eq!(admission.committed_revision(), None);
         }
+    }
+
+    #[test]
+    fn interrupted_recovery_checks_all_live_leaves_before_pausing_the_parent() {
+        use crate::acp::ownership::{AttemptLease, is_busy};
+        let temp = tempdir().unwrap();
+        let app = dynamic_pause_test_app(&temp);
+        write_dynamic_pause_fixture(
+            &app,
+            vec![
+                dynamic_pause_node("leaf-a", DynamicNodeStatus::Running),
+                dynamic_pause_node("leaf-b", DynamicNodeStatus::Running),
+            ],
+        );
+        let (task, run, round, outer, attempt) = (
+            "task-001",
+            "run-001",
+            "round-001",
+            "ai-dynamic",
+            "attempt-001",
+        );
+        let leaf = app
+            .paths
+            .dynamic_node_attempt_dir(task, run, round, outer, attempt, "leaf-b", attempt);
+        std::fs::create_dir_all(&leaf).unwrap();
+        let files = [
+            app.paths.run_file(task, run),
+            app.paths.round_file(task, run, round),
+            app.paths.node_file(task, run, round, outer, attempt),
+            app.paths
+                .dynamic_graph_file(task, run, round, outer, attempt),
+        ];
+        let snapshot = || files.each_ref().map(|path| std::fs::read(path).unwrap());
+        let original = snapshot();
+        let guard = AttemptLease::try_maintenance(&leaf).unwrap();
+        for error in [
+            app.run_continue_foreground(task, run, true).unwrap_err(),
+            app.run_pause(task, run, PauseReason::ProcessInterrupted)
+                .unwrap_err(),
+        ] {
+            assert!(is_busy(&error), "{error:#}");
+            assert_eq!(snapshot(), original);
+        }
+        drop(guard);
+        // A continuation cannot use a torn maintenance record. A plain pause
+        // must still be able to stop the running node under that condition.
+        std::fs::write(leaf.join("acp.timeline.maintenance.json"), b"{").unwrap();
+        assert!(app.run_continue_foreground(task, run, true).is_err());
+        assert_eq!(snapshot(), original);
+        let stopped = app
+            .run_pause(task, run, PauseReason::ProcessInterrupted)
+            .unwrap();
+        assert_eq!(stopped.status, RunStatus::Paused);
+    }
+
+    #[test]
+    fn runtime_resume_dynamic_leaf_checks_maintenance_before_reserving_the_driver() {
+        let temp = tempdir().unwrap();
+        let app = dynamic_pause_test_app(&temp);
+        write_dynamic_pause_fixture(
+            &app,
+            vec![
+                dynamic_pause_node("leaf-a", DynamicNodeStatus::Running),
+                dynamic_pause_node("leaf-b", DynamicNodeStatus::Running),
+            ],
+        );
+        bind_resume_test_identity(&app);
+        let locator = super::intervention::InterventionLocator {
+            project_id: app.paths.project_id.clone(),
+            node_id: "leaf-a".into(),
+            outer_node_id: Some("ai-dynamic".into()),
+            outer_attempt_id: Some("attempt-001".into()),
+            ..resume_test_locator()
+        };
+        write_json(
+            &app.runtime_resume_attempt_dir(&locator)
+                .join("acp.snapshot.json"),
+            &serde_json::json!({"latestTurnStatus":"cancelled", "stopReason":"cancelled"}),
+        )
+        .unwrap();
+        let error = app.inspect_runtime_resume(locator.clone()).unwrap_err();
+        assert_eq!(error.details.get("reason").unwrap(), "leaf-not-resumable");
+        app.pause_dynamic_attempt_runtime_state(
+            "task-001",
+            "run-001",
+            "round-001",
+            "ai-dynamic",
+            "attempt-001",
+            "leaf-a",
+            "attempt-001",
+            PauseReason::ProcessInterrupted,
+        )
+        .unwrap();
+        assert_eq!(
+            app.run_status("task-001", "run-001").unwrap().status,
+            RunStatus::Running
+        );
+        app.inspect_runtime_resume(locator.clone()).unwrap();
+        let dir = app.runtime_resume_attempt_dir(&locator);
+        std::fs::write(dir.join("acp.timeline.maintenance.json"), b"{").unwrap();
+        assert!(app.inspect_runtime_resume(locator).is_err());
+        let graph = app.paths.dynamic_graph_file(
+            "task-001",
+            "run-001",
+            "round-001",
+            "ai-dynamic",
+            "attempt-001",
+        );
+        let run = app.paths.run_file("task-001", "run-001");
+        let state = || [&run, &graph].map(|path| std::fs::read(path).unwrap());
+        let before = state();
+        let err = super::orchestrator::run_continue_dynamic_inner_background(
+            &app,
+            "task-001",
+            "run-001",
+            "round-001",
+            "ai-dynamic",
+            "attempt-001",
+            "leaf-a",
+            "attempt-001",
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::acp::timeline::maintenance::MaintenanceError>()
+                .is_some(),
+            "leaf bypassed maintenance: {err}"
+        );
+        assert_eq!(state(), before);
     }
 
     #[test]
@@ -8728,7 +9207,18 @@ mod tests {
         )
         .unwrap();
 
+        let hint = app.paths.provider_pid_file(
+            "task-001",
+            "run-001",
+            "round-001",
+            "worker",
+            "attempt-001",
+        );
+        std::fs::create_dir_all(hint.parent().unwrap()).unwrap();
+        std::fs::write(&hint, u32::MAX.to_string()).unwrap();
         let recovered = app.recover_interrupted_running_sessions().unwrap();
+        assert_eq!(std::fs::read_to_string(hint).unwrap(), u32::MAX.to_string());
+        assert!(crate::process::take_fixture_termination_requests().is_empty());
 
         assert_eq!(recovered.len(), 1);
         let run = app.run_status("task-001", "run-001").unwrap();
@@ -8921,17 +9411,23 @@ mod tests {
     ) -> App {
         set_test_home(&repo_root);
         let mut config = RuntimeConfig::default();
-        if let Some(agent_config) = catalog_agent_default_config(provider) {
-            config
-                .agents
-                .insert(provider.parse().unwrap(), agent_config);
+        let id: crate::config::ManagedAgentId = provider.parse().unwrap();
+        if let Some(mut agent_config) = catalog_agent_default_config(provider) {
+            agent_config.executable_path = Some(
+                std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            config.agents.insert(id.clone(), agent_config);
         }
+        let fingerprint = config.agents[&id].diagnostic_fingerprint(&id).unwrap();
         App::with_config_and_path_config(
             repo_root,
             config.with_provider_diagnostics(std::collections::BTreeMap::from([(
                 provider.to_string(),
                 ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
+                    config_fingerprint: Some(fingerprint),
                     available: true,
                     error: None,
                     checked_at: "2026-06-24T00:00:00Z".to_string(),
@@ -9207,18 +9703,226 @@ mod tests {
     }
 
     #[test]
-    fn provider_diagnostics_fallback_reads_persisted_agent_diagnostics() {
+    fn launch_identity_live_empty_or_error_never_revives_disk_success() {
         let _guard = env_guard();
         let temp = tempdir().unwrap();
         let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let app = test_app(repo_root)
-            .with_provider_diagnostics_source(Arc::new(|| Ok(std::collections::BTreeMap::new())));
+        let app = test_app(repo_root);
+        let (_, config) = app.managed_agent("claude-acp").unwrap();
+        write_json(
+            &app.paths.agent_diagnostics_file(),
+            &std::collections::BTreeMap::from([(
+                "claude-acp",
+                ProviderDiagnosticSnapshot {
+                    config_fingerprint: Some(
+                        config
+                            .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                            .unwrap(),
+                    ),
+                    available: true,
+                    error: None,
+                    checked_at: "2026-06-24T00:00:00Z".into(),
+                    capabilities: None,
+                },
+            )]),
+        )
+        .unwrap();
+        assert!(app.provider_diagnostics()["claude-acp"].available);
+        let empty = app.with_provider_diagnostics_source(Arc::new(|| Ok(Default::default())));
+        let revived = !empty.provider_diagnostics().is_empty();
+        let failed = empty.with_provider_diagnostics_source(Arc::new(|| anyhow::bail!("offline")));
+        assert_eq!(
+            (revived, !failed.provider_diagnostics().is_empty()),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn launch_identity_save_and_delete_recheck_the_entire_edit_snapshot() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let app = test_app(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
+        let (id, original) = app.managed_agent("claude-acp").unwrap();
+        let mut renamed = original.clone();
+        renamed.adapter.display_name = "Renamed".into();
+        app.save_managed_agent(id.clone(), renamed.clone()).unwrap();
+        let mut edited = original.clone();
+        edited.icon = "custom".into();
+        let edit = app.save_managed_agent(id.clone(), edited);
+        let delete = app.remove_managed_agent(&id);
+        assert!(edit.is_err() && delete.is_err());
+        assert_eq!(
+            app.load_settings().unwrap().agents.unwrap()[&id]
+                .adapter
+                .display_name,
+            "Renamed"
+        );
+    }
+
+    #[test]
+    fn launch_identity_precommit_runs_only_for_a_valid_current_edit_and_can_abort() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let app = test_app(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
+        let (id, original) = app.managed_agent("claude-acp").unwrap();
+        let mut invalid = original.clone();
+        invalid.executable_path = Some("not-an-absolute-path".into());
+        let unexpected =
+            || -> anyhow::Result<()> { panic!("invalid or conflicting edit revoked observations") };
+        assert!(
+            app.save_managed_agent_with_precommit(id.clone(), invalid, unexpected)
+                .is_err()
+        );
+
+        let mut new = original.clone();
+        new.adapter.display_name = "renamed".into();
+        let before = app.load_settings().unwrap().storage_revision;
+        let reject = || -> anyhow::Result<()> { anyhow::bail!("injected invalidation failure") };
+        let save = app.save_managed_agent_with_precommit(id.clone(), new.clone(), reject);
+        assert_eq!(
+            save.unwrap_err().to_string(),
+            "injected invalidation failure"
+        );
+        let delete = app.remove_managed_agent_with_precommit(&id, reject);
+        assert_eq!(
+            delete.unwrap_err().to_string(),
+            "injected invalidation failure"
+        );
+        assert_eq!(app.load_settings().unwrap().storage_revision, before);
+
+        let mut called = false;
+        app.save_managed_agent_with_precommit(id.clone(), new.clone(), || {
+            called = true;
+            assert_eq!(app.load_settings()?.storage_revision, before);
+            Ok(())
+        })
+        .unwrap();
+        assert!(called);
+        assert!(
+            app.save_managed_agent_with_precommit(id.clone(), original.clone(), unexpected)
+                .is_err()
+        );
+        assert!(
+            app.remove_managed_agent_with_precommit(&id, unexpected)
+                .is_err()
+        );
+        assert_eq!(app.load_settings().unwrap().agents.unwrap()[&id], new);
+    }
+
+    #[test]
+    fn launch_identity_stale_observations_cannot_rewrite_or_execute_a_draft() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let app = test_app(root).with_provider_diagnostics_source(Arc::new(|| {
+            Ok(BTreeMap::from([(
+                "claude-acp".into(),
+                ProviderDiagnosticSnapshot {
+                    config_fingerprint: Some("replaced".into()),
+                    available: true,
+                    checked_at: "2026-10-08T00:00:00Z".into(),
+                    error: None,
+                    capabilities: Some(serde_json::json!({"configOptions": [
+                        {"id":"model","category":"model","currentValue":"observed","options":[{"value":"observed"}]},
+                        {"id":"effort","category":"thought_level","options":[{"value":"xhigh"}]}
+                    ]})),
+                },
+            )]))
+        }));
+        let mut workflow = worker_workflow(Some("observed"), None);
+        if let NodeDsl::Worker(worker) = &mut workflow.nodes[0] {
+            worker.prompt_envelope = crate::dsl::PromptEnvelopeMode::RawAgent;
+        }
+        let mut bindings = WorkflowModelBindings::default();
+        crate::workflow_model_binding::migrate_authoring_workflow(
+            &mut workflow,
+            &mut bindings,
+            None,
+        )
+        .unwrap();
+        let requested = BTreeMap::from([("reasoning_effort".to_string(), "xhigh".to_string())]);
+        bindings.bindings[0].config_options = requested.clone();
+        let saved = app
+            .save_workflow_template_with_bindings("Draft".into(), workflow, bindings)
+            .unwrap();
+        let draft = saved
+            .templates
+            .iter()
+            .find(|t| Some(&t.id) == saved.last_used_template_id.as_ref())
+            .unwrap();
+        assert_eq!(draft.model_bindings.bindings[0].config_options, requested);
+        let mut built_in = saved
+            .templates
+            .iter()
+            .find(|t| t.is_built_in)
+            .unwrap()
+            .clone();
+        built_in.model_bindings.bindings.clear();
+        for node in &built_in.workflow.nodes {
+            if let NodeDsl::Worker(worker) = node {
+                let mut binding = draft.model_bindings.bindings[0].clone();
+                binding.execution_slot_id = worker.execution_slot_id.clone().unwrap();
+                built_in.model_bindings.bindings.push(binding);
+            }
+        }
+        let error = app
+            .update_built_in_workflow_template_bindings(&built_in.id, built_in.model_bindings)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WorkflowModelBindingError>(),
+            Some(WorkflowModelBindingError::AgentUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn launch_identity_unowned_model_rows_do_not_inherit_health_identity() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let app = test_app(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
+        let (_, config) = app.managed_agent("claude-acp").unwrap();
+        write_json(
+            &app.paths.agent_diagnostics_file(),
+            &BTreeMap::from([(
+                "claude-acp",
+                ProviderDiagnosticSnapshot {
+                    config_fingerprint: Some(
+                        config
+                            .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                            .unwrap(),
+                    ),
+                    available: true,
+                    checked_at: "2026-10-08T00:00:00Z".into(),
+                    error: None,
+                    capabilities: Some(serde_json::json!({})),
+                },
+            )]),
+        )
+        .unwrap();
+        write_json(
+            &app.paths.agent_model_catalogs_file(),
+            &serde_json::json!({
+                "claude-acp": { "sonnet": [{"id":"effort","category":"thought_level"}] }
+            }),
+        )
+        .unwrap();
+        let health = app.provider_diagnostics();
+        let capabilities = health["claude-acp"].capabilities.as_ref().unwrap();
+        assert!(capabilities.get("modelBoundCatalogs").is_none());
+    }
+
+    #[test]
+    fn provider_diagnostics_reads_owned_persisted_agent_diagnostics() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let app = test_app(repo_root);
+        let fingerprint = app.resolve_agent_launch("claude-acp").unwrap().fingerprint;
         write_json(
             &app.paths.agent_diagnostics_file(),
             &std::collections::BTreeMap::from([(
                 "claude-acp".to_string(),
                 ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
+                    config_fingerprint: Some(fingerprint.clone()),
                     available: true,
                     error: None,
                     checked_at: "2026-06-24T00:00:00Z".to_string(),
@@ -9237,7 +9941,10 @@ mod tests {
         write_json(
             &app.paths.agent_model_catalogs_file(),
             &serde_json::json!({
-                "claude-acp": { "sonnet": [{ "id": "effort", "category": "thought_level" }] }
+                "claude-acp": {
+                    "configFingerprint": fingerprint,
+                    "catalogs": { "sonnet": [{ "id": "effort", "category": "thought_level" }] }
+                }
             }),
         )
         .unwrap();

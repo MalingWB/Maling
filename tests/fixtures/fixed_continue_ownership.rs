@@ -1,0 +1,696 @@
+use super::*;
+use gold_band::app::RuntimeLifecycleEvent;
+use gold_band::process::background_command;
+use gold_band::storage::{GoldBandPaths, load_settings_file, read_json, save_settings_file};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const TASK: &str = "task-continue-ownership";
+const RUN: &str = "run-001";
+const OBSERVER: &str = "GOLD_BAND_FIXED_CONTINUE_OBSERVER";
+const EXITED_DURING_HANDOFF: i32 = 71;
+
+fn child_repo() -> Option<Utf8PathBuf> {
+    let repo = Utf8PathBuf::from(std::env::var(OBSERVER).ok()?);
+    assert_eq!(repo.as_std_path(), std::env::current_dir().unwrap());
+    assert!(std::env::var_os("GOLD_BAND_HOME").is_none());
+    assert!(
+        GoldBandPaths::new(repo.clone())
+            .user_gold_band_dir()
+            .starts_with(&repo)
+    );
+    Some(repo)
+}
+
+fn isolated(test: impl FnOnce(Utf8PathBuf)) {
+    // Never mutate the process-wide environment of other tests.
+    if std::env::var_os("GOLD_BAND_HOME").is_some() {
+        let thread = std::thread::current();
+        let child = background_command(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap(), "--nocapture"])
+            .env_remove("GOLD_BAND_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+        return;
+    }
+    let temp = tempdir().unwrap();
+    let repo = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+    assert!(
+        GoldBandPaths::new(repo.clone())
+            .user_gold_band_dir()
+            .starts_with(&repo)
+    );
+    test(repo);
+}
+
+// Same entry as CLI continue --recover-interrupted. Keep a synthetic provider
+// even if the regression allows this second process to execute the workflow.
+#[test]
+#[ignore = "child of the fixed continue ownership tests"]
+fn foreign_recovery() {
+    let Some(repo) = child_repo() else {
+        return;
+    };
+    let app = app_with_provider(repo.clone(), Box::new(RecordingProvider::default()));
+    app.paths.validate_project_manifest().unwrap();
+    let result = app.run_continue_foreground(TASK, RUN, true);
+    assert!(
+        matches!(&result, Err(e) if gold_band::acp::ownership::is_busy(e)),
+        "{result:?}"
+    );
+    // Exercise the actual binary as well. Its private settings contain zero
+    // configured Agents, so even a regression cannot launch a real adapter.
+    let path = app.paths.user_settings_file();
+    let mut settings = load_settings_file(&path).unwrap();
+    settings.agents = Some(Default::default());
+    save_settings_file(&path, &settings).unwrap();
+    let cli = background_command(env!("CARGO_BIN_EXE_gold-band"))
+        .current_dir(&repo)
+        .env(
+            "GOLD_BAND_HOME",
+            app.paths.user_gold_band_dir().parent().unwrap(),
+        )
+        .args([
+            "continue",
+            "--task-id",
+            TASK,
+            "--run-id",
+            RUN,
+            "--recover-interrupted",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !cli.status.success() && String::from_utf8_lossy(&cli.stderr).contains("acp.attempt-busy"),
+        "{cli:?}"
+    );
+    println!("foreign recovery rejected as busy");
+}
+
+fn probe_foreign_recovery(
+    repo: &Utf8PathBuf,
+    files: [&Utf8PathBuf; 4],
+) -> std::io::Result<(std::process::Output, bool)> {
+    let bytes = || files.map(|p| std::fs::read(p).ok());
+    let before = bytes();
+    assert!(
+        before[..3].iter().all(Option::is_some),
+        "missing running state"
+    );
+    let child = background_command(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "fixed_continue_ownership::foreign_recovery",
+            "--nocapture",
+        ])
+        .env(OBSERVER, repo.as_str())
+        .current_dir(repo)
+        .output()?;
+    Ok((child, before == bytes()))
+}
+
+fn verify_exclusion(repo: Utf8PathBuf, stage: RunStatus, background: bool) {
+    let provider = InterruptedThenContinueProvider::default();
+    let app = app_with_provider(repo.clone(), Box::new(provider.clone()));
+    app.paths.provision_project_manifest().unwrap();
+    write_dev_only_workflow(&app, TASK);
+    assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+    let run_path = app.paths.run_file(TASK, RUN);
+    let round = app.paths.round_file(TASK, RUN, "round-001");
+    let node = app
+        .paths
+        .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+    let dir = node.parent().unwrap().to_owned();
+    let snapshot = dir.join("acp.snapshot.json");
+    let diagnostics = (*app.provider_diagnostics()).clone();
+    let (checked, result) = mpsc::channel();
+    let (done, settled) = mpsc::channel();
+    let once = Mutex::new(Some(checked));
+    // The actual driver checks diagnostics before launch (the node is
+    // paused), then again after persisting Running and before Provider entry.
+    let app = app
+        .with_provider_diagnostics_source(Arc::new(move || {
+            if read_json::<RunState>(&run_path)?.status == RunStatus::Running
+                && read_json::<NodeState>(&node)?.status == stage
+                && let Some(sender) = once.lock().unwrap().take()
+            {
+                sender
+                    .send(probe_foreign_recovery(
+                        &repo,
+                        [&run_path, &round, &node, &snapshot],
+                    )?)
+                    .unwrap();
+            }
+            Ok(diagnostics.clone())
+        }))
+        .with_inline_lifecycle_subscriber(Arc::new(move |event| {
+            if matches!(
+                event,
+                RuntimeLifecycleEvent::RunCompleted { .. }
+                    | RuntimeLifecycleEvent::RunPaused { .. }
+            ) {
+                let _ = done.send(());
+            }
+        }));
+    let launch = if background {
+        app.run_continue_background(TASK, RUN, None, None)
+    } else {
+        app.run_continue_foreground(TASK, RUN, false)
+    };
+    let (child, unchanged) = result
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|e| panic!("missed {stage:?} boundary: {e}, launch={launch:?}"));
+    assert!(
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("foreign recovery rejected as busy"),
+        "foreign recovery at {stage:?}, unchanged={unchanged}: {child:?}"
+    );
+    assert!(unchanged, "recovery changed active snapshots");
+    launch.unwrap();
+    settled.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        app.read_run_status(TASK, RUN).unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(provider.invocations.lock().unwrap().len(), 2);
+    if !background {
+        let _released = gold_band::acp::ownership::AttemptLease::try_maintenance(&dir).unwrap();
+    }
+}
+
+#[test]
+fn background_launch_keeps_writer_after_commit() {
+    isolated(|repo| verify_exclusion(repo, RunStatus::Paused, true));
+}
+
+#[test]
+fn background_driver_keeps_writer_before_provider() {
+    isolated(|repo| verify_exclusion(repo, RunStatus::Running, true));
+}
+
+#[test]
+fn foreground_continue_owns_attempt_before_first_progress_publication() {
+    isolated(|repo| {
+        use gold_band::acp::ownership::{AttemptLease, is_busy};
+        let app = app_with_provider(repo, Box::new(InterruptedThenContinueProvider::default()));
+        app.paths.provision_project_manifest().unwrap();
+        write_dev_only_workflow(&app, TASK);
+        assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+        let events = app.paths.run_events_file(TASK, RUN);
+        let progress = app.paths.run_progress_file(TASK, RUN);
+        let dir = app
+            .paths
+            .attempt_dir(TASK, RUN, "round-001", "dev", "attempt-001");
+        // Hold the next event publication after the public progress snapshot.
+        // No second writer should be able to change the resolved attempt here.
+        let (driver, busy) = gold_band::storage::with_jsonl_file_lock(&events, || {
+            let driver = std::thread::spawn(move || app.run_continue_foreground(TASK, RUN, false));
+            let start = std::time::Instant::now();
+            while !std::fs::read_to_string(&progress)
+                .unwrap_or_default()
+                .contains("continuing run")
+            {
+                assert!(start.elapsed() < Duration::from_secs(10) && !driver.is_finished());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let busy = matches!(AttemptLease::try_maintenance(&dir), Err(ref err) if is_busy(err));
+            Ok((driver, busy))
+        })
+        .unwrap();
+        assert_eq!(driver.join().unwrap().unwrap().status, RunStatus::Completed);
+        assert!(
+            busy,
+            "maintenance admitted during the foreground continue publication"
+        );
+    });
+}
+
+#[test]
+fn foreground_driver_keeps_writer_before_provider() {
+    isolated(|repo| verify_exclusion(repo, RunStatus::Running, false));
+}
+
+fn verify_successor(repo: Utf8PathBuf, new_round: bool) {
+    let interrupted = app_with_provider(
+        repo.clone(),
+        Box::new(InterruptedThenContinueProvider::default()),
+    );
+    interrupted.paths.provision_project_manifest().unwrap();
+    write_dev_only_workflow(&interrupted, TASK);
+    let path = interrupted.paths.workflow_file(TASK);
+    let mut workflow: serde_json::Value = read_json(&path).unwrap();
+    let profile = interrupted
+        .profiles()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.name == "验收")
+        .unwrap()
+        .id;
+    workflow["entry"] = serde_json::json!("accept");
+    workflow["nodes"].as_array_mut().unwrap().push(serde_json::json!({
+        "id":"accept", "type":"worker", "provider":"claude-acp", "profile":profile,
+        "output":{"kind":"json","artifact":"accept-result","schema":{"result":"boolean","reason":"String"}},
+        "success_condition":{"expression":"$.result == true"}
+    }));
+    workflow["nodes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("output");
+    let edges = workflow["edges"].as_array_mut().unwrap();
+    edges.push(serde_json::json!({"from":"accept","to":"$end","on":"success"}));
+    edges.push(if new_round {
+        serde_json::json!({"from":"accept","to":"$new-round","on":"failure","new_round_entry":"dev"})
+    } else {
+        serde_json::json!({"from":"accept","to":"dev","on":"failure"})
+    });
+    std::fs::write(&path, serde_json::to_vec(&workflow).unwrap()).unwrap();
+    assert_eq!(
+        interrupted.run_start(TASK, None).unwrap().status,
+        RunStatus::Paused
+    );
+    let provider = NewRoundScopedContextProvider::default();
+    let app = app_with_provider(repo.clone(), Box::new(provider.clone()));
+    let round_id = if new_round { "round-002" } else { "round-001" };
+    let run = app.paths.run_file(TASK, RUN);
+    let round = app.paths.round_file(TASK, RUN, round_id);
+    let node = app
+        .paths
+        .node_file(TASK, RUN, round_id, "dev", "attempt-001");
+    let dir = node.parent().unwrap().to_owned();
+    let snapshot = dir.join("acp.snapshot.json");
+    let (checked, result) = mpsc::channel();
+    let app = app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
+        if matches!(event, RuntimeLifecycleEvent::NodeStarted {node_id, ..} if node_id == "dev") {
+            checked
+                .send(probe_foreign_recovery(
+                    &repo,
+                    [&run, &round, &node, &snapshot],
+                ))
+                .unwrap();
+        }
+    }));
+    let launch = app.run_continue_foreground(TASK, RUN, false);
+    let (child, unchanged) = result
+        .try_recv()
+        .unwrap_or_else(|_| panic!("missed successor: {launch:?}"))
+        .unwrap();
+    assert!(
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("foreign recovery rejected as busy"),
+        "foreign recovery in {round_id}/dev, unchanged={unchanged}: {child:?}"
+    );
+    assert!(unchanged, "foreign recovery mutated active successor");
+    assert_eq!(launch.unwrap().status, RunStatus::Completed);
+    assert_eq!(provider.invocations.lock().unwrap().len(), 2);
+    let _released = gold_band::acp::ownership::AttemptLease::try_maintenance(&dir).unwrap();
+}
+
+#[test]
+fn successor_same_round_is_exclusive_before_provider() {
+    isolated(|repo| verify_successor(repo, false));
+}
+
+#[test]
+fn successor_new_round_is_exclusive_before_provider() {
+    isolated(|repo| verify_successor(repo, true));
+}
+
+#[test]
+fn first_start_is_exclusive_before_provider() {
+    isolated(|repo| verify_initial_ownership(repo, false));
+}
+
+#[test]
+fn manual_check_owns_the_attempt_until_transition() {
+    isolated(|repo| verify_initial_ownership(repo, true));
+}
+
+fn pause_for_manual_check(app: &App) {
+    let path = app.paths.workflow_file(TASK);
+    let mut workflow: serde_json::Value = read_json(&path).unwrap();
+    let dev = workflow["nodes"][0].as_object_mut().unwrap();
+    dev.remove("output");
+    dev.insert("manual_check".to_owned(), true.into());
+    std::fs::write(&path, serde_json::to_vec(&workflow).unwrap()).unwrap();
+    assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+}
+
+#[test]
+fn manual_check_background_reservation_excludes_maintenance_before_dispatch() {
+    use gold_band::acp::ownership::{AttemptLease, is_busy};
+    use gold_band::domain::NodeOutcome;
+    isolated(|repo| {
+        let provider = RecordingProvider::default();
+        let app = app_with_provider(repo, Box::new(provider.clone()));
+        app.paths.provision_project_manifest().unwrap();
+        write_dev_only_workflow(&app, TASK);
+        pause_for_manual_check(&app);
+        let run = app.paths.run_file(TASK, RUN);
+        let round = app.paths.round_file(TASK, RUN, "round-001");
+        let node = app
+            .paths
+            .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+        let dir = node.parent().unwrap();
+        let snapshot = dir.join("acp.snapshot.json");
+        let snapshots = || [&run, &round, &node, &snapshot].map(|path| std::fs::read(path).ok());
+        let reserve =
+            || app.reserve_manual_check_submission(TASK, RUN, "round-001", "dev", "attempt-001");
+        let submit = |lease| {
+            app.submit_manual_check_background(
+                TASK,
+                RUN,
+                "round-001",
+                "dev",
+                "attempt-001",
+                NodeOutcome::Success,
+                lease,
+            )
+        };
+        let maintenance = AttemptLease::try_maintenance(dir).unwrap();
+        let before = snapshots();
+        let blocked = reserve().and_then(submit);
+        assert!(
+            before == snapshots(),
+            "blocked background manual check mutated state: {blocked:?}"
+        );
+        assert!(
+            blocked.as_ref().is_err_and(|err| is_busy(err)),
+            "{blocked:?}"
+        );
+        drop(maintenance);
+        let submission = reserve().unwrap();
+        assert!(AttemptLease::try_maintenance(dir).is_err_and(|err| is_busy(&err)));
+        assert_eq!(submit(submission).unwrap().status, RunStatus::Completed);
+        assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+        drop(AttemptLease::try_maintenance(dir).unwrap());
+    });
+}
+
+fn verify_initial_ownership(repo: Utf8PathBuf, manual: bool) {
+    use gold_band::domain::NodeOutcome;
+    let provider = RecordingProvider::default();
+    let app = app_with_provider(repo.clone(), Box::new(provider.clone()));
+    app.paths.provision_project_manifest().unwrap();
+    write_dev_only_workflow(&app, TASK);
+    let run = app.paths.run_file(TASK, RUN);
+    let round = app.paths.round_file(TASK, RUN, "round-001");
+    let node = app
+        .paths
+        .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+    let dir = node.parent().unwrap().to_owned();
+    let snapshot = dir.join("acp.snapshot.json");
+    if manual {
+        pause_for_manual_check(&app);
+        assert!(read_json::<NodeState>(&node).unwrap().manual_check_pending);
+        let maintenance = gold_band::acp::ownership::AttemptLease::try_maintenance(&dir).unwrap();
+        let before = [&run, &round, &node, &snapshot].map(|path| std::fs::read(path).ok());
+        let blocked = app.submit_manual_check(
+            TASK,
+            RUN,
+            "round-001",
+            "dev",
+            "attempt-001",
+            NodeOutcome::Success,
+        );
+        assert!(
+            blocked
+                .as_ref()
+                .is_err_and(|err| gold_band::acp::ownership::is_busy(err)),
+            "manual submission during maintenance: {blocked:?}"
+        );
+        assert_eq!(
+            before,
+            [&run, &round, &node, &snapshot].map(|path| std::fs::read(path).ok()),
+            "blocked manual submission must not change the current attempt"
+        );
+        drop(maintenance);
+    }
+    let (checked, result) = mpsc::channel();
+    let app = app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
+        if matches!(
+            (manual, event),
+            (false, RuntimeLifecycleEvent::NodeStarted { .. })
+                | (true, RuntimeLifecycleEvent::NodeCompleted { .. })
+        ) {
+            checked
+                .send(probe_foreign_recovery(
+                    &repo,
+                    [&run, &round, &node, &snapshot],
+                ))
+                .unwrap();
+        }
+    }));
+    let launch = if manual {
+        app.submit_manual_check(
+            TASK,
+            RUN,
+            "round-001",
+            "dev",
+            "attempt-001",
+            NodeOutcome::Success,
+        )
+    } else {
+        app.run_start(TASK, None)
+    };
+    let (child, unchanged) = result
+        .try_recv()
+        .unwrap_or_else(|_| panic!("missed start: {launch:?}"))
+        .unwrap();
+    assert!(
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("foreign recovery rejected as busy"),
+        "foreign recovery in initial dev, manual={manual}, unchanged={unchanged}: {child:?}"
+    );
+    assert!(unchanged, "foreign recovery mutated active first attempt");
+    assert_eq!(launch.unwrap().status, RunStatus::Completed);
+    assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+    let _released = gold_band::acp::ownership::AttemptLease::try_maintenance(&dir).unwrap();
+}
+
+#[test]
+fn prepared_run_owns_the_attempt_until_abort() {
+    isolated(|repo| {
+        let app = app_with_provider(repo.clone(), Box::new(RecordingProvider::default()));
+        app.paths.provision_project_manifest().unwrap();
+        write_dev_only_workflow(&app, TASK);
+        let prepared = app.prepare_run(TASK, None).unwrap();
+        let run = app.paths.run_file(TASK, RUN);
+        let round = app.paths.round_file(TASK, RUN, "round-001");
+        let node = app
+            .paths
+            .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+        let snapshot = node.parent().unwrap().join("acp.snapshot.json");
+        let (child, unchanged) =
+            probe_foreign_recovery(&repo, [&run, &round, &node, &snapshot]).unwrap();
+        assert!(
+            child.status.success()
+                && String::from_utf8_lossy(&child.stdout)
+                    .contains("foreign recovery rejected as busy"),
+            "foreign recovery during prepare, unchanged={unchanged}: {child:?}"
+        );
+        assert!(unchanged, "foreign recovery mutated the prepared Run");
+        drop(prepared);
+        assert!(!app.paths.run_dir(TASK, RUN).try_exists().unwrap());
+    });
+}
+
+#[test]
+fn local_stop_can_share_writer_and_supersede_a_committed_continue() {
+    isolated(verify_local_stop);
+}
+
+fn verify_local_stop(repo: Utf8PathBuf) {
+    use gold_band::acp::ownership::{AttemptLease, is_busy};
+    let provider = InterruptedThenContinueProvider::default();
+    let app = app_with_provider(repo, Box::new(provider.clone()));
+    write_dev_only_workflow(&app, TASK);
+    assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+    let stop = app.clone_for_background();
+    let dir = app
+        .paths
+        .attempt_dir(TASK, RUN, "round-001", "dev", "attempt-001");
+    let diagnostics = (*app.provider_diagnostics()).clone();
+    let (sent, received) = mpsc::channel();
+    let once = Mutex::new(Some(sent));
+    let app = app.with_provider_diagnostics_source(Arc::new(move || {
+        if stop.read_run_status(TASK, RUN)?.status == RunStatus::Running
+            && let Some(report) = once.lock().unwrap().take()
+        {
+            assert!(matches!(AttemptLease::try_maintenance(&dir), Err(e) if is_busy(&e)));
+            // This stop takes another local writer through interrupted_writers.
+            report
+                .send(stop.run_pause(TASK, RUN, PauseReason::ProcessInterrupted))
+                .unwrap();
+        }
+        Ok(diagnostics.clone())
+    }));
+    assert!(app.run_continue_background(TASK, RUN, None, None).is_err());
+    let paused = received
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.status, RunStatus::Paused);
+    let current = app.read_run_status(TASK, RUN).unwrap();
+    assert_eq!(current.pause_reason, Some(PauseReason::ProcessInterrupted));
+    assert_eq!(current.execution.revision, paused.execution.revision);
+    assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "child host that exits before Provider entry"]
+fn exit_after_commit() {
+    let Some(repo) = child_repo() else {
+        return;
+    };
+    let app = app_with_provider(repo, Box::new(RecordingProvider::default()));
+    app.paths.validate_project_manifest().unwrap();
+    let path = app.paths.run_file(TASK, RUN);
+    let diagnostics = (*app.provider_diagnostics()).clone();
+    let app = app.with_provider_diagnostics_source(Arc::new(move || {
+        if read_json::<RunState>(&path)?.status == RunStatus::Running {
+            std::process::exit(EXITED_DURING_HANDOFF);
+        }
+        Ok(diagnostics.clone())
+    }));
+    let result = app.run_continue_background(TASK, RUN, None, None);
+    panic!("missed handoff: {result:?}");
+}
+
+#[test]
+fn interrupted_continue_is_recoverable_after_host_exit() {
+    isolated(|repo| {
+        let provider = InterruptedThenContinueProvider::default();
+        let app = app_with_provider(repo.clone(), Box::new(provider.clone()));
+        app.paths.provision_project_manifest().unwrap();
+        write_dev_only_workflow(&app, TASK);
+        assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+        let child = background_command(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "fixed_continue_ownership::exit_after_commit",
+                "--nocapture",
+            ])
+            .env(OBSERVER, repo.as_str())
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(EXITED_DURING_HANDOFF),
+            "{child:?}"
+        );
+        assert_eq!(
+            app.read_run_status(TASK, RUN).unwrap().status,
+            RunStatus::Running
+        );
+        let run = app.run_continue_foreground(TASK, RUN, true).unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+        assert_eq!(provider.invocations.lock().unwrap().len(), 2);
+    });
+}
+
+#[path = "acp_incident.rs"]
+mod acp_incident;
+
+#[test]
+fn history_only_incident_rejects_cli_continue() {
+    use gold_band::acp::{
+        evidence::collect,
+        ownership::AttemptLease,
+        timeline::maintenance::{
+            LogKind, LogTarget, MaintenanceError, RepairState, inspect, repair,
+        },
+    };
+    use std::{fs, sync::atomic::AtomicBool};
+
+    isolated(|repo| {
+        let provider = InterruptedThenContinueProvider::default();
+        let app = app_with_provider(repo.clone(), Box::new(provider.clone()));
+        app.paths.provision_project_manifest().unwrap();
+        write_dev_only_workflow(&app, TASK);
+        assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+        let node = app
+            .paths
+            .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+        let dir = node.parent().unwrap();
+        let (prompt, _) = acp_incident::seed(dir);
+        acp_incident::record_mutation(dir, &prompt);
+        let journal = dir.join("acp.turn-file-mutations.jsonl");
+        let log = dir.join("acp.timeline.jsonl");
+        let original = fs::read(&log).unwrap();
+        {
+            let lease = AttemptLease::try_maintenance(dir).unwrap();
+            let target = LogTarget {
+                lease: &lease,
+                branch_id: "root",
+                scope_digest: "8798db48f2d1749f945a887c20219a537b7d6d93fd25b5a49549cc5863223cad",
+                kind: LogKind::Timeline,
+            };
+            let evidence = |cancel: &AtomicBool| collect(&lease, LogKind::Timeline, cancel);
+            let checked = inspect(&target, evidence, &AtomicBool::new(false)).unwrap();
+            assert_eq!(
+                (checked.retained_records, checked.latest_seq),
+                (510, 11_317)
+            );
+            assert!(checked.history_only && checked.can_repair);
+            let token = checked.token.unwrap();
+            for state in [RepairState::Repaired, RepairState::AlreadyCompleted] {
+                let result = repair(&target, &token, evidence).unwrap();
+                assert_eq!(result.state, state);
+                assert!(result.history_only);
+            }
+        }
+        assert!(fs::read(&log).unwrap() == original[..2_300_802]);
+        let files = [
+            app.paths.run_file(TASK, RUN),
+            app.paths.round_file(TASK, RUN, "round-001"),
+            node.clone(),
+            dir.join("acp.snapshot.json"),
+            log,
+            journal,
+        ];
+        let bytes = || files.each_ref().map(|file| fs::read(file).ok());
+        let before = bytes();
+        let err = app.run_continue_foreground(TASK, RUN, false).unwrap_err();
+        assert_eq!(
+            err.downcast_ref(),
+            Some(&MaintenanceError::HistoryOnly),
+            "{err:?}"
+        );
+        assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+        assert!(bytes() == before);
+
+        // A real CLI restart sees only a non-executable synthetic adapter,
+        // even if a regression lets the request reach provider launch.
+        let path = app.paths.user_settings_file();
+        let mut settings = load_settings_file(&path).unwrap();
+        let mut agent = gold_band::config::catalog_agent_default_config("claude-acp").unwrap();
+        let fake = repo.join("disabled-adapter.exe");
+        fs::write(&fake, b"not executable").unwrap();
+        agent.executable_path = Some(fake.to_string());
+        settings.agents = Some([("claude-acp".parse().unwrap(), agent)].into());
+        save_settings_file(&path, &settings).unwrap();
+        let cli = background_command(env!("CARGO_BIN_EXE_gold-band"))
+            .current_dir(&repo)
+            .env(
+                "GOLD_BAND_HOME",
+                app.paths.user_gold_band_dir().parent().unwrap(),
+            )
+            .args(["continue", "--task-id", TASK, "--run-id", RUN])
+            .output()
+            .unwrap();
+        assert_eq!(cli.status.code(), Some(3), "{cli:?}");
+        assert!(
+            String::from_utf8_lossy(&cli.stderr).contains("acp.log-history-only"),
+            "{cli:?}"
+        );
+        assert!(bytes() == before);
+    });
+}

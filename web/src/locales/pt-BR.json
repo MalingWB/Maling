@@ -963,9 +963,30 @@
       "unsupported-platform": "O Agent {{agentType}} não suporta a plataforma atual ({{os}}/{{arch}}).",
       "not-configured": "Agent {{agentType}} não está configurado.",
       "display-name-required": "Informe um nome de Agent.",
-      "command-required": "Informe um comando de inicialização do Agent."
+      "command-required": "Informe um comando de inicialização do Agent.",
+      "probe-busy": "Há muitas verificações de Agent em andamento. Tente novamente em breve.",
+      "probe-failed": "Não foi possível verificar o Agent. Tente novamente.",
+      "probe-cancelled": "A verificação do Agent foi cancelada.",
+      "observation-write-failed": "Não foi possível salvar os resultados da verificação do Agent.",
+      "invalid-request": "A solicitação de verificação do Agent é inválida.",
+      "command-scope-mismatch": "A lista de comandos pertence a outro Agent ou projeto. Abra o menu novamente."
     },
     "acp": {
+      "attempt-busy": "A sessão ainda está em execução. Tente novamente quando terminar.",
+      "attempt-owner-unverified": "Não foi possível confirmar se o turno terminou. Verifique de novo.",
+      "control-unavailable": "Os controles da sessão estão indisponíveis. Tente novamente.",
+      "log-invalid-scope": "Sessão ou log não encontrado. Reabra a sessão.",
+      "log-invalid-evidence": "Não foi possível validar o resultado. Inspecione o log novamente.",
+      "log-unsupported-damage": "Os danos excedem o limite de reparo seguro.",
+      "log-index-conflict": "O log e o índice divergem. Não é seguro reparar o log.",
+      "log-recheck-required": "O log mudou ou a confirmação expirou. Inspecione o log novamente.",
+      "log-maintenance-pending": "O reparo do log está incompleto. Tente de novo para recuperar o histórico.",
+      "log-history-only": "Esta sessão permite apenas consultar o histórico. Não é possível enviar mais mensagens.",
+      "log-backup-failed": "O reparo foi interrompido porque não foi possível fazer e verificar o backup do log original.",
+      "log-insufficient-space": "Espaço em disco insuficiente. Libere espaço e inspecione o log novamente.",
+      "log-publish-failed": "Não foi possível concluir o reparo. Reabra a sessão para conferir o resultado.",
+      "log-io-failed": "O log está inacessível. Confira o uso do arquivo e as permissões.",
+      "log-cancelled": "A inspeção do log foi cancelada.",
       "model-config-unavailable": "Não foi possível obter a configuração deste modelo. Você pode continuar com as configurações atuais.",
       "composer-history-stale": "O histórico de entrada mudou. Limpe a entrada e tente novamente.",
       "composer-history-not-found": "Esta entrada do histórico não está mais disponível.",
@@ -985,6 +1006,7 @@
       "adapter-exited": "O processo Agent encerrou durante {{method}}. Verifique comando, argumentos, variáveis de ambiente, rede e autenticação.",
       "adapter-exited-with-code": "O processo Agent encerrou durante {{method}} (código de saída {{exitCode}}). Verifique comando, argumentos, variáveis de ambiente, rede e autenticação.",
       "adapter-start-failed": "Não foi possível iniciar {{command}}: {{osError}}",
+      "invalid-commands": "O Agent retornou uma lista de comandos ACP inválida.",
       "doctor-timeout": "A verificação de ambiente do Agent expirou durante {{method}}."
     },
     "app": {
@@ -1407,7 +1429,7 @@
     "entries": "entradas",
     "diagnose": "Diagnosticar",
     "diagnosing": "Diagnosticando",
-    "savedAndDiagnosing": "Configuração salva. Diagnosticando em segundo plano.",
+    "saved": "Configuração salva.",
     "diagnosticComplete": "Verificação de ambiente concluída e o processo de diagnóstico encerrou.",
     "connectionGuide": {
       "title": "Requisitos de conexão",
@@ -2428,6 +2450,25 @@
     "noChangedFiles": "Nenhum arquivo alterado disponível"
   },
   "acp": {
+    "logMaintenance": {
+      "inspect": {
+        "timeline": "Verificar log da sessão",
+        "raw": "Verificar quadros brutos"
+      },
+      "title": {
+        "timeline": "Reparar o log da sessão?",
+        "raw": "Reparar o log de quadros brutos?"
+      },
+      "inspecting": "Verificando…",
+      "repairing": "Reparando…",
+      "summary": "O reparo manterá {{records}} registros completos e removerá {{bytes}} bytes de valor zero a partir da posição {{offset}}.",
+      "lastTrusted": "Último registro verificado em {{time}}.",
+      "backup": "Primeiro será salva uma cópia de segurança completa. O resultado da última ação pode estar ausente. Nenhuma mensagem será reenviada e nenhuma ferramenta será executada novamente.",
+      "rawOnly": "Apenas os quadros brutos serão reparados. O histórico da sessão e as permissões de envio não serão alterados.",
+      "recheck": "As permissões de envio serão verificadas novamente após o reparo.",
+      "confirm": "Fazer backup e reparar"
+    },
+    "turnInterrupted": "Este turno foi interrompido. O resultado da última ação pode estar ausente. Confira o espaço de trabalho antes de continuar.",
     "modelConfigNotFetched": "A configuração deste modelo ainda não foi obtida",
     "fetchModelConfig": "Obter configuração do modelo",
     "fetchingModelConfig": "Obtendo…",
@@ -2539,6 +2580,9 @@
     "autoAccept": "Aceitar automaticamente",
     "autoAcceptGroup": "{{appName}} vai ajudá-lo…",
     "slashAgentGroup": "Agent",
+    "commandChecking": "Verificando comandos do Agent…",
+    "commandMissing": "O Agent não enviou comandos",
+    "commandFailed": "Falha ao carregar comandos do Agent",
     "mentionFiles": "Arquivos",
     "mentionRoles": "Papéis",
     "mentionWorkspaceRoot": "Espaço de trabalho",

@@ -118,7 +118,12 @@ fn acceptance_loop_creates_new_round_and_commands_work() {
             Ok(std::collections::BTreeMap::from([(
                 "claude-acp".to_string(),
                 ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
+                    config_fingerprint: Some(
+                        gold_band::config::catalog_agent_default_config("claude-acp")
+                            .unwrap()
+                            .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                            .unwrap(),
+                    ),
                     available: true,
                     error: None,
                     checked_at: "2026-08-16T00:00:00Z".to_string(),

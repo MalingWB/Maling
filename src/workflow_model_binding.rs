@@ -24,6 +24,14 @@ pub struct WorkflowModelBindings {
     pub bindings: Vec<WorkerModelBinding>,
 }
 
+impl WorkflowModelBindings {
+    pub(crate) fn agent_ids(&self) -> impl Iterator<Item = &str> {
+        self.bindings
+            .iter()
+            .map(|binding| binding.agent_id.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskAuthoringWorkflow {
@@ -207,13 +215,155 @@ pub fn new_execution_slot_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// An operation-scoped, read-only view. Only current launches may supply
+/// authoring capabilities, and execution rechecks their captured generation.
+#[derive(Default)]
+pub struct CheckedDiagnostics {
+    snapshots: BTreeMap<String, ProviderDiagnosticSnapshot>,
+    generations: BTreeMap<ManagedAgentId, u64>,
+}
+
+impl CheckedDiagnostics {
+    pub(crate) fn for_agents(
+        agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+        mut snapshots: BTreeMap<String, ProviderDiagnosticSnapshot>,
+        cwd: &std::path::Path,
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+        selection: Option<(BTreeSet<String>, Option<&crate::app::AgentSelection>)>,
+    ) -> Self {
+        let mut generations = BTreeMap::new();
+        let ordinary_read = selection.is_none();
+        let (targets, on_selected) =
+            selection.unwrap_or_else(|| (snapshots.keys().cloned().collect(), None));
+        let mut current = BTreeMap::new();
+        for provider in targets {
+            let Ok(id) = provider.parse::<ManagedAgentId>() else {
+                continue;
+            };
+            let Some(config) = agents.get(&id) else {
+                continue;
+            };
+            // Ordinary desktop reads reuse the registered version; only explicit
+            // usage/authoring boundaries may re-resolve PATH for an active launch.
+            if ordinary_read
+                && !config.launch_depends_on_cwd(&id)
+                && let Some(diagnostic) = snapshots.get(&provider)
+                && let Some(fingerprint) = diagnostic.config_fingerprint.as_deref()
+                && let Some(generation) =
+                    crate::config::current_agent_launch_generation(&id, fingerprint)
+            {
+                generations.insert(id, generation);
+                current.insert(
+                    provider.clone(),
+                    snapshots.remove(&provider).expect("observed above"),
+                );
+                continue;
+            }
+            let Ok(launch) = config.resolve_launch_in(
+                &id,
+                use_local_claude,
+                require_local_claude_executable,
+                cwd,
+            ) else {
+                continue;
+            };
+            let version = launch.version();
+            if let Some(diagnostic) = snapshots.remove(&provider)
+                && launch.owns_diagnostic(&diagnostic)
+                && crate::config::agent_launch_is_current(
+                    &id,
+                    &launch.fingerprint,
+                    version.generation,
+                )
+            {
+                generations.insert(id.clone(), version.generation);
+                current.insert(provider, diagnostic);
+            }
+            if let Some(on_selected) = on_selected {
+                on_selected(id, launch);
+            }
+        }
+        let snapshots = current;
+        Self {
+            snapshots,
+            generations,
+        }
+    }
+
+    pub(crate) fn project_catalogs(
+        &mut self,
+        catalogs: &BTreeMap<String, crate::acp::session_config::AgentModelCatalogs>,
+    ) {
+        for (agent_id, diagnostic) in &mut self.snapshots {
+            let owned = catalogs
+                .get(agent_id)
+                .filter(|catalog| {
+                    Some(catalog.config_fingerprint.as_str())
+                        == diagnostic.config_fingerprint.as_deref()
+                })
+                .map(|catalog| &catalog.catalogs);
+            diagnostic.capabilities = crate::acp::session_config::project_authoring_capabilities(
+                diagnostic.capabilities.take(),
+                owned,
+            );
+        }
+    }
+
+    pub(crate) fn ensure_current(
+        &self,
+        bindings: &WorkflowModelBindings,
+    ) -> Result<(), WorkflowModelBindingError> {
+        let mut checked = BTreeSet::new();
+        for binding in &bindings.bindings {
+            if !checked.insert(&binding.agent_id) {
+                continue;
+            }
+            let current = binding
+                .agent_id
+                .parse::<ManagedAgentId>()
+                .ok()
+                .is_some_and(|id| {
+                    self.generations.get(&id).is_some_and(|generation| {
+                        self.snapshots
+                            .get(&binding.agent_id)
+                            .filter(|diagnostic| diagnostic.available)
+                            .and_then(|diagnostic| diagnostic.config_fingerprint.as_deref())
+                            .is_some_and(|fingerprint| {
+                                crate::config::agent_launch_is_current(
+                                    &id,
+                                    fingerprint,
+                                    *generation,
+                                )
+                            })
+                    })
+                });
+            if !current {
+                return Err(WorkflowModelBindingError::AgentUnavailable {
+                    execution_slot_id: binding.execution_slot_id.clone(),
+                    agent_id: binding.agent_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for CheckedDiagnostics {
+    type Target = BTreeMap<String, ProviderDiagnosticSnapshot>;
+    fn deref(&self) -> &Self::Target {
+        &self.snapshots
+    }
+}
+
 pub fn normalize_authoring_bindings(
     bindings: &mut WorkflowModelBindings,
-    diagnostics: &BTreeMap<String, ProviderDiagnosticSnapshot>,
+    diagnostics: &CheckedDiagnostics,
 ) {
     for binding in &mut bindings.bindings {
         let capabilities = diagnostics
             .get(&binding.agent_id)
+            .filter(|item| item.available)
             .and_then(|item| item.capabilities.as_ref());
         crate::acp::session_config::normalize_authoring_config_overrides(
             &mut binding.config_options,
@@ -417,7 +567,7 @@ pub fn validate_and_inject(
     authoring: &WorkflowDsl,
     model_bindings: &WorkflowModelBindings,
     managed_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
-    diagnostics: &BTreeMap<String, ProviderDiagnosticSnapshot>,
+    diagnostics: &CheckedDiagnostics,
 ) -> Result<WorkflowDsl, WorkflowModelBindingError> {
     validate_unique_bindings(model_bindings)?;
     let mut nodes_by_slot = BTreeMap::<String, Vec<String>>::new();
@@ -536,6 +686,7 @@ pub fn validate_and_inject(
         worker.auto_accept = binding.auto_accept;
         worker.config_options = binding.config_options.clone();
     }
+    diagnostics.ensure_current(model_bindings)?;
     Ok(executable)
 }
 
@@ -675,8 +826,13 @@ mod tests {
             bindings: vec![duplicate.clone(), duplicate],
         };
 
-        let error = validate_and_inject(&workflow, &bindings, &BTreeMap::new(), &BTreeMap::new())
-            .unwrap_err();
+        let error = validate_and_inject(
+            &workflow,
+            &bindings,
+            &BTreeMap::new(),
+            &CheckedDiagnostics::default(),
+        )
+        .unwrap_err();
 
         assert_eq!(
             error,
@@ -708,10 +864,14 @@ mod tests {
 
     fn cursor_agents() -> BTreeMap<ManagedAgentId, ManagedAgentConfig> {
         let agent_id = ManagedAgentId::from_str("cursor").expect("cursor id");
-        BTreeMap::from([(
-            agent_id,
-            catalog_agent_default_config("cursor").expect("cursor catalog"),
-        )])
+        let mut config = catalog_agent_default_config("cursor").expect("cursor catalog");
+        config.executable_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        BTreeMap::from([(agent_id, config)])
     }
 
     fn grok_live_luna_cached_capabilities() -> Value {
@@ -796,16 +956,29 @@ mod tests {
     }
 
     fn cursor_diagnostics(capabilities: Value) -> BTreeMap<String, ProviderDiagnosticSnapshot> {
+        let id: ManagedAgentId = "cursor".parse().unwrap();
+        let agents = cursor_agents();
         BTreeMap::from([(
             "cursor".to_string(),
             ProviderDiagnosticSnapshot {
-                config_fingerprint: None,
+                config_fingerprint: Some(agents[&id].diagnostic_fingerprint(&id).unwrap()),
                 available: true,
                 error: None,
                 checked_at: "2026-09-19T00:00:00Z".to_string(),
                 capabilities: Some(capabilities),
             },
         )])
+    }
+
+    fn current_cursor_diagnostics() -> CheckedDiagnostics {
+        CheckedDiagnostics::for_agents(
+            &cursor_agents(),
+            cursor_diagnostics(grok_live_luna_cached_capabilities()),
+            std::path::Path::new("."),
+            false,
+            false,
+            None,
+        )
     }
 
     fn bound_workflow(
@@ -835,6 +1008,32 @@ mod tests {
     }
 
     #[test]
+    fn launch_identity_rejects_success_without_the_current_fingerprint() {
+        let (workflow, bindings) = bound_workflow("grok-4.6", BTreeMap::new());
+        let agents = cursor_agents();
+        let mut diagnostics = cursor_diagnostics(grok_live_luna_cached_capabilities());
+        for fingerprint in [None, Some(String::new()), Some("old-launch".into())] {
+            diagnostics.get_mut("cursor").unwrap().config_fingerprint = fingerprint;
+            assert!(matches!(
+                validate_and_inject(
+                    &workflow,
+                    &bindings,
+                    &agents,
+                    &CheckedDiagnostics::for_agents(
+                        &agents,
+                        diagnostics.clone(),
+                        std::path::Path::new("."),
+                        false,
+                        false,
+                        None
+                    )
+                ),
+                Err(WorkflowModelBindingError::AgentUnavailable { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn inject_does_not_block_model_bound_options_when_doctor_live_table_belongs_to_another_model() {
         let (workflow, bindings) = bound_workflow(
             "gpt-5.6-luna",
@@ -848,7 +1047,7 @@ mod tests {
             &workflow,
             &bindings,
             &cursor_agents(),
-            &cursor_diagnostics(grok_live_luna_cached_capabilities()),
+            &current_cursor_diagnostics(),
         )
         .expect("session/new remaps or unspecifies thought_level and model_config");
 
@@ -876,7 +1075,7 @@ mod tests {
             &workflow,
             &bindings,
             &cursor_agents(),
-            &cursor_diagnostics(grok_live_luna_cached_capabilities()),
+            &current_cursor_diagnostics(),
         )
         .expect("first contact carries the current Doctor table");
     }
@@ -892,7 +1091,7 @@ mod tests {
             &workflow,
             &bindings,
             &cursor_agents(),
-            &cursor_diagnostics(grok_live_luna_cached_capabilities()),
+            &current_cursor_diagnostics(),
         )
         .expect("unsupported model_config is unspecified at session/new, not at inject");
 

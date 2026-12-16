@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use gold_band::acp::branches::initialize_standalone_agent_timeline_storage;
-use gold_band::acp::client::{self, AcpRuntimePolicy};
+use gold_band::acp::client;
 use gold_band::acp::events::{
     AcpLifecycleOwner, AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
 };
 use gold_band::artifacts::json_artifact_text;
-use gold_band::config::ManagedAgentId;
+use gold_band::config::{ManagedAgentId, ResolvedAgentLaunch};
 use gold_band::domain::{SessionMode, TurnControlMode};
 use gold_band::personal_analytics::{
     AgentInsightOperation, AgentInsightOperationStatus, AgentInsightProgress,
@@ -627,6 +627,23 @@ pub async fn start_personal_analytics_insights(
             json!({ "agentType": input.agent_type }),
         )
     })?;
+    let root = analytics_root(&app.paths.user_gold_band_dir());
+    let operation_id = Uuid::new_v4().to_string();
+    let operation_dir = root.join("operations").join(&operation_id);
+    let cwd = operation_dir.clone();
+    let (app, agent_id, launch) = tauri::async_runtime::spawn_blocking(move || {
+        let launch = app
+            .resolve_agent_launch_in(agent_id.as_str(), &cwd)
+            .map_err(|_| {
+                analytics_error(
+                    "analytics.agent-unavailable",
+                    json!({ "agentType": agent_id.as_str() }),
+                )
+            })?;
+        Ok::<_, PersonalAnalyticsError>((app, agent_id, launch))
+    })
+    .await
+    .map_err(|_| analytics_error("analytics.task-join-failed", json!({})))??;
     let diagnostics = state.agent_diagnostics().map_err(|error| {
         analytics_error(
             "analytics.agent-unavailable",
@@ -635,7 +652,7 @@ pub async fn start_personal_analytics_insights(
     })?;
     let Some(diagnostic) = diagnostics
         .get(&agent_id)
-        .filter(|diagnostic| diagnostic.available)
+        .filter(|diagnostic| diagnostic.available && launch.owns_diagnostic(diagnostic))
     else {
         return Err(analytics_error(
             "analytics.agent-unavailable",
@@ -662,14 +679,6 @@ pub async fn start_personal_analytics_insights(
         input.thought_level_option_id.as_deref(),
         input.thought_level_value.as_deref(),
     )?;
-    let (_, agent_config) = app.managed_agent(&input.agent_type).map_err(|_| {
-        analytics_error(
-            "analytics.agent-unavailable",
-            json!({ "agentType": input.agent_type }),
-        )
-    })?;
-    let agent_config = agent_config.clone();
-    let root = analytics_root(&app.paths.user_gold_band_dir());
     let database_path = app.paths.sqlite_db_path();
     let report_range = input.range.clone();
     let report_database_path = database_path.clone();
@@ -691,8 +700,6 @@ pub async fn start_personal_analytics_insights(
     })
     .await
     .map_err(|_| analytics_error("analytics.task-join-failed", json!({})))??;
-    let operation_id = Uuid::new_v4().to_string();
-    let operation_dir = root.join("operations").join(&operation_id);
     let now = timestamp();
     let operation = AgentInsightOperation {
         operation_id: operation_id.clone(),
@@ -739,7 +746,7 @@ pub async fn start_personal_analytics_insights(
             &handle,
             &PersonalAnalyticsInsightRuntime { inner: runtime },
             &app,
-            &agent_config,
+            &launch,
             &root,
             &operation_dir,
             &worker_operation,
@@ -916,7 +923,7 @@ fn run_insight_operation(
     app_handle: &AppHandle,
     runtime: &PersonalAnalyticsInsightRuntime,
     app: &gold_band::app::App,
-    agent_config: &gold_band::config::ManagedAgentConfig,
+    launch: &ResolvedAgentLaunch,
     analytics_root: &Utf8Path,
     operation_dir: &Utf8Path,
     operation: &AgentInsightOperation,
@@ -928,7 +935,7 @@ fn run_insight_operation(
         app_handle,
         runtime,
         app,
-        agent_config,
+        launch,
         analytics_root,
         operation_dir,
         operation,
@@ -959,7 +966,7 @@ fn run_insight_operation_inner(
     app_handle: &AppHandle,
     runtime: &PersonalAnalyticsInsightRuntime,
     app: &gold_band::app::App,
-    agent_config: &gold_band::config::ManagedAgentConfig,
+    launch: &ResolvedAgentLaunch,
     analytics_root: &Utf8Path,
     operation_dir: &Utf8Path,
     operation: &AgentInsightOperation,
@@ -1028,7 +1035,7 @@ fn run_insight_operation_inner(
             ensure_not_cancelled(cancellation)?;
             let candidate = invoke_agent(
                 app,
-                agent_config,
+                launch,
                 &operation.agent_type,
                 operation.model_id.as_deref(),
                 operation.thought_level_option_id.as_deref(),
@@ -1073,7 +1080,7 @@ fn run_insight_operation_inner(
                     )?;
                     let repaired = invoke_agent(
                         app,
-                        agent_config,
+                        launch,
                         &operation.agent_type,
                         operation.model_id.as_deref(),
                         operation.thought_level_option_id.as_deref(),
@@ -1188,7 +1195,7 @@ fn finish_insight_cancelled(
 #[allow(clippy::too_many_arguments)]
 fn invoke_agent(
     app: &gold_band::app::App,
-    agent_config: &gold_band::config::ManagedAgentConfig,
+    launch: &ResolvedAgentLaunch,
     agent_type: &str,
     model_id: Option<&str>,
     thought_level_option_id: Option<&str>,
@@ -1286,23 +1293,26 @@ fn invoke_agent(
         language,
     };
     let attempt_dir = operation_dir.join(attempt_name);
-    let executable_adapter = app.executable_agent_adapter(agent_type).map_err(|error| {
+    let launch_error = |error: anyhow::Error| {
         analytics_error(
             "analytics.execution-failed",
             json!({ "reason": error.to_string() }),
         )
-    })?;
+    };
+    let runtime_policy = app
+        .acp_prompt_policy(agent_type, launch)
+        .map_err(launch_error)?;
     let lifecycle_owner = claim_agent_prompt_lifecycle(
         &attempt_dir,
         &turn_id,
         agent_type,
-        &agent_config.adapter.display_name,
+        &launch.adapter.display_name,
         &prompt.user_prompt,
         &attachments,
     )?;
     let run = client::run_prompt(
         agent_type,
-        &executable_adapter,
+        &launch.adapter,
         operation_dir.to_path_buf(),
         operation_dir.to_path_buf(),
         attempt_dir,
@@ -1313,14 +1323,12 @@ fn invoke_agent(
         model_id.map(str::to_string),
         insight_config_options(thought_level_option_id, thought_level_value),
         None,
-        app.config.use_local_claude,
-        app.config.require_local_claude_executable,
+        false,
+        false,
         app.config.acp_session_title_refresh_enabled,
         app.config.acp_raw_max_size_bytes,
         app.config.acp_raw_target_size_bytes,
-        AcpRuntimePolicy::from(&app.config)
-            .with_external_session_sync_enabled(agent_config.external_session_sync_enabled)
-            .with_system_prompt_support(agent_config.supports_system_prompt()),
+        runtime_policy,
         lifecycle_owner,
         None,
         &[],

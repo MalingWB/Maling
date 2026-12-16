@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 import { LoaderCircle, Wrench } from 'lucide-react';
 import { previewAgentCacheRepair, repairAgentCache, doctorAgent } from '@/api';
 import { displayAppError } from '@/i18n';
+import { applyAgentDiagnosticUpdate } from '@/lib/agent-diagnostic-update';
 import type { AgentRegistryVm } from '@/types';
 import { Button } from '@/components/ui/button';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -10,7 +11,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 type Flow = { phase: 'loading' | 'confirm' | 'repairing' | 'diagnosing' | 'result'; token?: string; paths?: string[]; message?: string; error?: string };
 
 export function AgentCacheRepair({ agentType, disabled, onRegistryChange, onBusyChange }: {
-  agentType: string; disabled: boolean; onRegistryChange: (vm: AgentRegistryVm) => void; onBusyChange: (busy: boolean) => void;
+  agentType: string; disabled: boolean; onRegistryChange: Dispatch<SetStateAction<AgentRegistryVm | null>>; onBusyChange: (busy: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [flow, setFlow] = useState<Flow | null>(null);
@@ -38,9 +39,10 @@ export function AgentCacheRepair({ agentType, disabled, onRegistryChange, onBusy
       setFlow({ ...flow, phase: 'diagnosing' });
       try {
         const next = await doctorAgent(agentType);
-        const healthy = next.agents.find((a) => a.agentType === agentType)?.diagnostic?.available;
+        const checked = next.agents.find((a) => a.agentType === agentType);
+        const healthy = checked?.diagnostic?.available;
         setFlow({ ...flow, phase: 'result', message: t(healthy ? 'agentManagement.cacheRepair.complete' : 'agentManagement.cacheRepair.stillFailed') });
-        onRegistryChange(next);
+        if (checked) onRegistryChange(current => applyAgentDiagnosticUpdate(current, checked));
       } catch (error) {
         setFlow({ ...flow, phase: 'result', error: `${t('agentManagement.cacheRepair.stillFailed')}\n${displayAppError(t, error)}` });
       }

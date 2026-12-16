@@ -654,6 +654,8 @@ export interface AppInfoVm {
 }
 
 export interface AgentRegistryVm {
+  /** Desktop snapshot order. Only a full snapshot establishes which IDs were absent. */
+  observationRevision?: number;
   agents: ManagedAgentVm[];
   catalog: AgentCatalogEntryVm[];
 }
@@ -668,6 +670,8 @@ export interface AcpActivityImagesPage {
 }
 
 export interface ManagedAgentVm {
+  observationRevision?: number;
+  launchGeneration?: number;
   cacheRepairAvailable?: boolean;
   agentType: string;
   displayName: string;
@@ -728,10 +732,17 @@ export interface AcpCommandItemVm {
 export interface AcpCommandCatalogVm {
   agentType: string;
   projectId: string;
-  acpCommands?: AcpCommandItemVm[] | null;
-  skillCommands?: AcpCommandItemVm[] | null;
-  commands: AcpCommandItemVm[];
-  updatedAt: string;
+  /** null means unobserved, [] is an explicit empty list from ACP. */
+  acpCommands: AcpCommandItemVm[] | null;
+  skillCommands: AcpCommandItemVm[];
+  updatedAt: string | null;
+}
+
+export type AgentProbeReason = 'menu' | 'selection' | 'management' | 'retry';
+
+export interface AgentProbeOutcome {
+  status: 'updated' | 'unchanged' | 'missing' | 'skipped' | 'superseded' | 'cancelled' | 'failed';
+  error?: AppErrorVm | null;
 }
 
 export interface AcpUsageVm {
@@ -2087,10 +2098,63 @@ export interface AcpAttemptSessionVm {
   acpSession?: AcpSessionVm | null;
 }
 
+export interface AcpAttemptWorkspaceLocator {
+  projectId: string;
+  taskId: string;
+  taskUuid?: string | null;
+  runId: string;
+  roundId: string;
+  nodeId: string;
+  attemptId: string;
+  outerNodeId?: string | null;
+  outerAttemptId?: string | null;
+  branchId: string;
+}
+
+export interface AcpReentryInput extends AcpAttemptWorkspaceLocator {
+  expected?: { turnId: string; operationId: string; revision: number };
+  refreshLifecycle?: boolean;
+}
+
+export interface AcpReentryVm {
+  changed: boolean;
+  historyOnly: boolean;
+  maintenancePending: boolean;
+  warning?: string | null;
+  rawChanged: boolean;
+  rawMaintenancePending: boolean;
+  rawWarning?: string | null;
+  lifecycle?: ConversationAttemptLifecycleVm | null;
+}
+
+export type AcpLogKind = 'timeline' | 'raw';
+export type AcpLogInspectionInput = AcpAttemptWorkspaceLocator & { kind: AcpLogKind; requestId: string };
+export type AcpLogRepairInput = AcpAttemptWorkspaceLocator & { kind: AcpLogKind; token: string };
+
+export interface AcpLogInspectionVm {
+  kind: AcpLogKind;
+  retainedRecords: number;
+  damageOffset: number;
+  damageBytes: number;
+  lastTrustedAt?: string | null;
+  latestSeq?: number | null;
+  canRepair: boolean;
+  historyOnly: boolean;
+  token?: string | null;
+}
+
+export interface AcpLogRepairVm {
+  state: 'repaired' | 'alreadyCompleted' | 'unpublished' | 'noPending';
+  historyOnly: boolean;
+  generation?: number | null;
+}
+
 export interface AcpSessionVm {
   branchId: string;
   parentBranchId?: string | null;
   readOnly: boolean;
+  historyOnly?: boolean;
+  maintenancePending?: boolean;
   branchExecution?: AcpAgentExecutionVm | null;
   sessionId?: string | null;
   title?: string | null;

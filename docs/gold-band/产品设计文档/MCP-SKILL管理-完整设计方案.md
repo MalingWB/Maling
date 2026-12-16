@@ -283,7 +283,7 @@ pub fn check_health(&self, id: &str) -> Result<McpServerHealthResult>;
 - 诊断按钮：每个服务器卡片的"MCP 服务诊断"按钮
 - 进入 Tab 或点击刷新只读取列表与最近诊断，不批量检查；保存、重新启用和诊断按钮可显式触发单项检查
 - MCP 卡片的 per-Agent transport 兼容性统一读取 App 级 `AgentRegistryVm`；该 Registry 在应用启动时从持久化的 `agent-diagnostics.json` 恢复，MCP 页面不得维护第二份局部 Registry，也不得因页面重新挂载把已有兼容性退回 loading。
-- Agent doctor 采用 stale-while-refresh 展示语义：检查期间继续展示上一次已知的 `mcpCapabilities`，doctor 完成并发布 `agent-registry-updated` 后一次性替换为新状态；只有从未获得过能力快照的 Agent 才显示诊断 loading。
+- 检查期间保留已知的 `mcpCapabilities`。未知态按 Agent 显示检查进度，同一 Agent 的卡片和溢出列表共享等待状态，其他 Agent 仍可检查。请求结束即释放对应等待，IPC 失败展示错误并允许重试。事件和请求结果只向当前 Registry 合并对应 Agent，避免用旧整表覆盖并发更新。
 - Agent 健康状态优先于 MCP transport capability。不健康 Agent 展示不可用状态与 doctor 失败原因，不触发 MCP 兼容性检查，也不能把“当前不可用”误判为“不支持某 transport”。健康但未声明 `mcpCapabilities` 的 Agent 才展示未知态并允许手动重新诊断。
 
 ### 2.8 Zed 对标达成度
@@ -448,9 +448,9 @@ You have access to the following Skills — modular capabilities...
 `write_skill` 不直接分散执行创建、覆盖、rename 和同步。Tauri command 只解析入参并委托 `SkillManager::write_instance`，由后端统一执行“预检 → 文件系统变更 → 同步链接 reconcile → 失败回滚”。
 `update_skill_sync_targets` 只处理已有 SKILL 实例的同步链接 reconcile，用于卡片上的快速同步/取消同步，不应修改 `SKILL.md` 内容或触发 rename。
 
-SKILL 写入、删除或同步链接 reconcile 成功后，Tauri command 需要异步触发当前 workspace 的命令目录刷新。每个 `ManagedAgentConfig` 直接保存主 Agent 目录与兼容 Agent 目录，并由此生成 `AgentSkillDirectoryPolicy`：写列表只包含主 Agent 目录，是 SKILL 管理同步目标；读列表包含主目录和去重后的兼容目录，是 Agent 实际发现来源。所有路径解析统一在 Agent 目录后追加 `skills`，不允许调用方分散硬编码。Claude preset 默认主目录 `.claude`、无兼容目录；Codex/Cursor/Gemini/OpenCode 分别使用自己的主目录，并配置 `.agents` 为只读兼容目录。
+SKILL 写入、删除或同步链接 reconcile 成功后，Tauri 通过 `gold-band://agent-commands-updated` 发送 `skillsOnly: true`，只通知已配置相应读取来源的 Agent。全局来源跨 workspace 生效，项目来源还须匹配物理 `workspacePath`。策略变化仅通知该 Agent，包括删除最后一个来源。每个 `ManagedAgentConfig` 直接保存主 Agent 目录与兼容 Agent 目录，并由此生成 `AgentSkillDirectoryPolicy`：写列表只包含主 Agent 目录，是 SKILL 管理同步目标；读列表包含主目录和去重后的兼容目录，是 Agent 实际发现来源。所有路径解析统一在 Agent 目录后追加 `skills`，不允许调用方分散硬编码。Claude preset 默认主目录 `.claude`、无兼容目录；Codex/Cursor/Gemini/OpenCode 分别使用自己的主目录，并配置 `.agents` 为只读兼容目录。
 
-刷新先通过 Doctor 捕获 Agent 的 ACP `available_commands_update`，再扫描读列表下用户级与 workspace 级 `skills/*/SKILL.md` 的 `name / description` frontmatter，最终按“ACP 原生命令优先、SKILL 补充、命令名不区分大小写去重”生成目录。扫描不读取或注入 `SKILL.md` 正文；用户选择条目后只向 Agent 发送普通 `/${name} ` 文本。刷新失败保留上一次成功目录，且不能阻塞 SKILL 管理操作返回。
+已挂载的命令菜单按作用域合并读取，先取得已确认的 ACP 原生命令，再从用户级和当前工作目录的 `skills/*/SKILL.md` 有界读取 `name / description`，以 ACP 优先、命令名不区分大小写去重。单独的 SKILL 变化不会触发 Doctor，不改 ACP 目录文件及时间。未挂载的菜单等到实际使用时读取。读取失败保留同作用域最近成功结果。菜单只发送普通 `/${name} `，不读取或注入正文。
 
 ### 3.8 UI 特性
 

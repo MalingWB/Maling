@@ -28,6 +28,7 @@ import {
   forgeItemsDigest,
   forgeFromWorkflow,
   getAgentRegistry,
+  startAgentDiagnostics,
   getConversationRun,
   getConversationRunMode,
   unbindConversationConnection,
@@ -1167,6 +1168,8 @@ export function App() {
   );
   const conversationRunMode = conversationRunModeForWorkspace(conversationRunModesByWorkspace, defaultProjectId);
   const [agentRegistry, setAgentRegistry] = useState<AgentRegistryVm | null>(null);
+  const [managementIntent, setManagementIntent] = useState<number>();
+  const diagnosticsStarted = useRef(false);
   const [profiles, setProfiles] = useState<ProfileVm[]>([]);
   const [taskList, setTaskList] = useState<TaskListVm | null>(null);
   const [createTaskDraft, setCreateTaskDraft] = useState<CreateTaskDraftState>(() => createInitialCreateTaskDraft());
@@ -1593,6 +1596,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       const nextRoute = routeFromPath(window.location.pathname);
       setUiMode(nextRoute.uiMode);
       setPrimaryModule(nextRoute.module);
+      setManagementIntent(undefined);
       setTaskPage(nextRoute.taskPage);
       if (nextRoute.conversationPage.kind === 'conversation-home') composerDraftRef.current?.detachSendingRemote();
       conversationPageRef.current = nextRoute.conversationPage;
@@ -1809,8 +1813,19 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
 
   useEffect(() => {
     if (!appSessionReady) return;
-    getAgentRegistry().then(setAgentRegistry).catch(() => {});
+    let active = true;
+    void getAgentRegistry().then(registry => {
+      if (active) setAgentRegistry(previous => previous ?? registry);
+    }).catch(() => console.warn('Failed to load the Agent registry'));
+    return () => { active = false; };
   }, [appSessionReady]);
+
+  const agentSummaryReady = agentRegistry !== null;
+  useEffect(() => {
+    if (!appSessionReady || !agentSummaryReady || diagnosticsStarted.current || !isTauriRuntime()) return;
+    diagnosticsStarted.current = true;
+    void startAgentDiagnostics().catch(() => console.warn('Agent startup diagnostics interrupted'));
+  }, [appSessionReady, agentSummaryReady]);
 
   useEffect(() => {
     if (!conversationShellReady) return;
@@ -2246,7 +2261,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     let active = true;
     let unlisten: (() => void) | undefined;
     void listen<ManagedAgentVm>(AGENT_REGISTRY_UPDATED_EVENT, ({ payload }) => {
-      if (active) setAgentRegistry(current => applyAgentDiagnosticUpdate(current, payload));
+      if (active) setAgentRegistry(current => applyAgentDiagnosticUpdate(current, payload, 'registry'));
     }).then((dispose) => {
       if (active) {
         unlisten = dispose;
@@ -2320,7 +2335,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
 
   const resetWorkspaceViews = () => {
     setTaskPage({ kind: 'task-list' });
-    setAgentRegistry(null);
+    // The registry belongs to the app session and survives workspace changes.
     setTaskList(null);
     setCreateTaskDraft(createInitialCreateTaskDraft());
     setWorkflow(null);
@@ -2328,8 +2343,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     setWorkspacePickerOpen(false);
   };
 
-  const hasPageData = primaryModule === 'agent-management'
-    ? agentRegistry !== null
+  const isAgentManagement = primaryModule === 'agent-management';
+  const managementRegistry = isAgentManagement ? agentRegistry : null;
+  const hasPageData = isAgentManagement
+    ? managementRegistry !== null
     : primaryModule === 'knowledge-base'
       ? true
       : taskPage.kind === 'task-list'
@@ -2337,7 +2354,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       : workflow !== null;
 
   const refresh = useCallback(async (mode: RefreshMode = 'manual') => {
-    if (!bootstrap) return;
+    if (!bootstrap || (isAgentManagement && mode !== 'manual')) return;
     if (mode === 'background' && backgroundRefreshInFlightRef.current) return;
     if (mode === 'background') {
       backgroundRefreshInFlightRef.current = true;
@@ -2346,8 +2363,10 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     }
     setError(null);
     try {
-      if (primaryModule === 'agent-management') {
-        setAgentRegistry(await getAgentRegistry());
+      if (isAgentManagement) {
+        const snapshot = await getAgentRegistry();
+        // A diagnostic event or edit may have changed the registry during the read.
+        setAgentRegistry(current => current === managementRegistry ? snapshot : current);
       } else if (primaryModule === 'knowledge-base') {
         return;
       } else if (taskPage.kind === 'task-list') {
@@ -2364,15 +2383,15 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         setLoading(null);
       }
     }
-  }, [bootstrap, primaryModule, t, taskPage]);
+  }, [bootstrap, isAgentManagement, managementRegistry, primaryModule, t, taskPage]);
 
   useEffect(() => {
-    if (uiMode !== 'workbench') return;
+    if (uiMode !== 'workbench' || isAgentManagement) return;
     void refresh(hasPageData ? 'background' : 'initial');
-  }, [hasPageData, refresh, uiMode]);
+  }, [hasPageData, isAgentManagement, refresh, uiMode]);
 
   useEffect(() => {
-    if (!shouldRunWorkbenchBackgroundRefresh({
+    if (isAgentManagement || !shouldRunWorkbenchBackgroundRefresh({
       uiMode,
       bootstrapReady: Boolean(bootstrap),
       hasPageData,
@@ -2391,7 +2410,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [bootstrap, hasPageData, refresh, uiMode]);
+  }, [bootstrap, hasPageData, isAgentManagement, refresh, uiMode]);
 
   const openProfileManagement = () => {
     setWorkspacePickerOpen(false);
@@ -2974,6 +2993,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     conversationPageRef.current = page;
     setConversationPage(page);
     if (page.kind === 'agents') {
+      setManagementIntent(current => restoreWindow ? undefined : (current ?? 0) + 1);
       setPrimaryModule('agent-management');
     } else if (page.kind === 'contexts') {
       setPrimaryModule('knowledge-base');
@@ -3110,7 +3130,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         />
       )
       : primaryModule === 'agent-management'
-        ? <AgentManagementPage vm={agentRegistry} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />
+        ? <AgentManagementPage vm={agentRegistry} managementIntent={managementIntent} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />
         : primaryModule === 'knowledge-base'
           ? <ContextManagementPage agentRegistry={agentRegistry} onAgentRegistryChange={setAgentRegistry} />
           : renderTaskContent();
@@ -3119,6 +3139,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const shellCommands = useStableCallbacks<ShellCommands>({
     onSelect: (module) => {
       const nextTaskPage = module === 'task-orchestration' ? taskListPage : taskPage;
+      if (module === 'agent-management') setManagementIntent(current => (current ?? 0) + 1);
       setWorkspacePickerOpen(false);
       setPrimaryModule(module);
       setTaskPage(nextTaskPage);
@@ -3496,7 +3517,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       />;
     }
     if (conversationPage.kind === 'agents') {
-      return <AgentManagementPage vm={agentRegistry} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />;
+      return <AgentManagementPage vm={agentRegistry} managementIntent={managementIntent} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />;
     }
     if (conversationPage.kind === 'contexts') {
       return <ContextManagementPage agentRegistry={agentRegistry} onAgentRegistryChange={setAgentRegistry} onForgeItems={handleForgeItems} />;

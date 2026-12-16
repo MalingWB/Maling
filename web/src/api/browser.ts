@@ -1439,6 +1439,17 @@ function emitBrowserTerminalEvent(event: TerminalEventVm) {
   browserTerminalEventListeners.forEach((listener) => listener(event));
 }
 
+// Keep preview observations separate from the shared immutable test fixtures.
+let previewAgentRegistry = mockAgentRegistry;
+function previewAgentSnapshot(): AgentRegistryVm {
+  const observationRevision = previewAgentRegistry.observationRevision! + 1;
+  previewAgentRegistry = {
+    ...previewAgentRegistry, observationRevision,
+    agents: previewAgentRegistry.agents.map(agent => ({ ...agent, observationRevision })),
+  };
+  return previewAgentRegistry;
+}
+
 export const browserApi: RuntimeApi = {
   resolveRightWorkspaceFileTarget: async () => { throw { code: 'conversation.workspace-file-project-unavailable', params: {} }; },
   revealRightWorkspaceFile: async () => { throw { code: 'conversation.workspace-file-project-unavailable', params: {} }; },
@@ -2050,7 +2061,7 @@ export const browserApi: RuntimeApi = {
     return normalizeFontCatalogFamilies(browserFontCandidates);
   },
   getAgentRegistry() {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   getPersonalAnalytics() {
     return Promise.resolve(browserPersonalAnalytics);
@@ -2083,7 +2094,7 @@ export const browserApi: RuntimeApi = {
   subscribePersonalAnalyticsUpdates(_listener) {
     return Promise.resolve(() => {});
   },
-  getAgentCommandCatalog(agentType: string, workspacePath: string) {
+  getAgentCommandCatalog(agentType, workspacePath, projectId) {
     const commands = agentType === 'codex-acp'
       ? [
         { name: 'review', description: 'Review my current changes and find issues' },
@@ -2107,19 +2118,23 @@ export const browserApi: RuntimeApi = {
       ];
     return Promise.resolve({
       agentType,
-      projectId: workspacePath === '/default' ? 'default' : 'browser-preview',
+      projectId: projectId ?? (workspacePath === '/default' ? 'default' : 'browser-preview'),
       updatedAt: localTimestamp(),
-      commands,
+      acpCommands: commands,
+      skillCommands: [],
     });
   },
+  async probeAgent() { return { status: 'unchanged' }; },
+  async cancelAgentProbe() {},
+  async startAgentDiagnostics() {},
   createAgent(_agentType: string, _input: ManagedAgentInput) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   updateAgent(_agentType: string, _input: ManagedAgentInput) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   deleteAgent(_agentType: string) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   getAgentBindingUsage(_agentType: string) {
     return Promise.resolve({
@@ -2133,16 +2148,17 @@ export const browserApi: RuntimeApi = {
   previewAgentCacheRepair(_agentType: string): Promise<{ token: string; paths: string[] }> { return Promise.reject({ code: 'npx-cache.unavailable', params: {} }); },
   repairAgentCache(_agentType: string, _token: string): Promise<{ path: string; errorCode: string | null }[]> { return Promise.reject({ code: 'npx-cache.unavailable', params: {} }); },
   doctorAgent(_agentType: string) {
-    return Promise.resolve(mockAgentRegistry);
+    return Promise.resolve(previewAgentSnapshot());
   },
   async fetchAgentModelConfig(agentType: string, modelId: string) {
-    const agent = mockAgentRegistry.agents.find((item) => item.agentType === agentType);
+    const agent = previewAgentSnapshot().agents.find((item) => item.agentType === agentType);
     if (!agent || !agent.supportedModels?.some((model) => model.id === modelId)) {
       throw { code: 'acp.model-config-unavailable', params: {} };
     }
     // Browser preview only: the fixture acts as the Agent's returned model catalog.
     const bound = (agent.configOptions ?? []).filter((option) => option.category === 'thought_level' || option.category === 'model_config');
-    return { ...agent, modelBoundCatalogs: { ...agent.modelBoundCatalogs, [modelId]: bound } };
+    agent.modelBoundCatalogs = { ...agent.modelBoundCatalogs, [modelId]: bound };
+    return agent;
   },
   getTaskList() {
     return Promise.resolve(mockTaskList);
@@ -2754,6 +2770,21 @@ export const browserApi: RuntimeApi = {
       });
     }
     return Promise.resolve(entries);
+  },
+  reenterAcpSession() {
+    return Promise.resolve({
+      changed: false, historyOnly: false, maintenancePending: false,
+      rawChanged: false, rawMaintenancePending: false,
+    });
+  },
+  inspectAcpLogDamage() {
+    return Promise.reject({ code: 'acp.log-invalid-scope', params: {} });
+  },
+  cancelAcpLogInspection() {
+    return Promise.resolve();
+  },
+  repairAcpLogTail() {
+    return Promise.reject({ code: 'acp.log-invalid-scope', params: {} });
   },
   getAcpSession(_projectId, _taskId, runId, _roundId, _nodeId, _attemptId, query, fallback, _outerNodeId, _outerAttemptId) {
     const rerunPreview = runId === 'run-056' ? browserFailedWorkflowFixture() : browserConversationRuns.get(previewConversationKey(_projectId, _taskId, runId));
@@ -4663,7 +4694,6 @@ function quoteFontFamily(family: string) {
 void toRoundSelectionInput;
 void mockBootstrap;
 void mockContent;
-void mockAgentRegistry;
 void mockTaskDetail;
 void mockWorkflow;
 void mockRoundDetail;

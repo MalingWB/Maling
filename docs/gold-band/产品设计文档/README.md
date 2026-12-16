@@ -26,6 +26,12 @@ Gold Band 当前文档按目录式结构整理为 6 个主板块：
 - [Worker Ref 规范](provider/worker-ref.md)
 - [Claude Code Provider 实现](provider/implementations/claude-code.md)
 
+ACP 专项按下列方案分别验证。Agent 管理采用[按需诊断与目录投影](interaction/app/agent-management.md)，[应用退出与重启](runtime/core-state-and-recovery.md)只清理当前受管实例。各项生效范围和实测限制见对应方案。
+
+- [Agent 按需诊断与命令目录刷新](../开发计划/acp接入/Agent按需诊断与命令目录刷新技术方案.md)
+- [ACP 进程树回收与桌面退出](../开发计划/生命周期整理/ACP进程树回收与桌面退出技术方案.md)
+- [ACP 日志尾部损坏与中断回合恢复](../开发计划/异常处理机制/ACP日志尾部损坏与中断回合恢复技术方案.md)
+
 ## 4. DSL
 - [DSL 概览](dsl/overview.md)
 - [Control DSL](dsl/control.md)

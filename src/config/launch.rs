@@ -1,0 +1,513 @@
+//! One launch identity for execution, capability observations and the ACP pool.
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
+
+use super::{AcpAdapterConfig, ManagedAgentConfig, ManagedAgentId};
+use crate::acp::adapter::{
+    AcpAdapterStartFailed, local_claude_executable_for_env, platform_adapter_command,
+    resolve_adapter, resolve_command_with_path, resolved_adapter_env,
+    should_require_local_claude_resolution,
+};
+use anyhow::Result;
+
+/// Process-local: equal fingerprints separated by an edit or deletion must
+/// still produce distinct versions. The desktop activates under its commit lock.
+#[derive(Default)]
+struct ActiveLaunches {
+    last_generation: u64,
+    desktop: bool,
+    agents: BTreeMap<ManagedAgentId, LaunchSlot>,
+}
+
+struct LaunchSlot {
+    generation: u64,
+    // A pending probe for a new candidate cannot grant execution rights.
+    configured: bool,
+    fingerprint: Option<String>,
+}
+
+impl LaunchSlot {
+    // A request that started before first activation can join the winner
+    // only for the same target. A fresh resolution after activation can
+    // legitimately discover that PATH now selects another executable.
+    fn accepts(&self, generation: u64, was_active: bool, resolved: Option<&str>) -> bool {
+        self.generation == generation
+            && (was_active || self.fingerprint.is_none() || self.fingerprint.as_deref() == resolved)
+    }
+}
+
+impl ActiveLaunches {
+    fn replace(
+        &mut self,
+        id: &ManagedAgentId,
+        configured: bool,
+        fingerprint: Option<String>,
+    ) -> Option<u64> {
+        self.agents.remove(id);
+        self.last_generation = self.last_generation.checked_add(1)?;
+        self.agents.insert(
+            id.clone(),
+            LaunchSlot {
+                generation: self.last_generation,
+                configured,
+                fingerprint,
+            },
+        );
+        Some(self.last_generation)
+    }
+}
+
+/// Install the desktop's configured identities before publishing the first App.
+/// This does no path resolution, and grants no access to cached observations.
+/// A standalone CLI has no concurrent configuration publisher in its process.
+pub fn register_desktop_launches<'a>(
+    ids: impl IntoIterator<Item = &'a ManagedAgentId>,
+) -> Result<()> {
+    let mut active = ACTIVE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("agent.probe-failed"))?;
+    active.desktop = true;
+    for id in ids {
+        if let Some(slot) = active.agents.get_mut(id) {
+            slot.configured = true;
+        } else {
+            active
+                .replace(id, true, None)
+                .ok_or_else(|| anyhow::anyhow!("agent.probe-failed"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Captured with the configuration snapshot. Failed resolutions also need
+/// an identity so that a late failure cannot clear a newer success.
+pub struct AgentLaunchProbe<'a> {
+    id: &'a ManagedAgentId,
+    generation: u64,
+    was_active: bool,
+}
+
+impl<'a> AgentLaunchProbe<'a> {
+    pub fn begin(id: &'a ManagedAgentId) -> Option<Self> {
+        let mut active = ACTIVE.lock().ok()?;
+        let (generation, was_active) = match active.agents.get(id) {
+            Some(slot) => (slot.generation, slot.fingerprint.is_some()),
+            None => (active.replace(id, false, None)?, false),
+        };
+        Some(Self {
+            id,
+            generation,
+            was_active,
+        })
+    }
+
+    pub fn is_current(&self, resolved: Option<&str>) -> bool {
+        let Ok(active) = ACTIVE.lock() else {
+            return false;
+        };
+        let Some(slot) = active.agents.get(self.id) else {
+            return false;
+        };
+        slot.accepts(self.generation, self.was_active, resolved)
+    }
+}
+
+static ACTIVE: std::sync::LazyLock<Mutex<ActiveLaunches>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub fn activate_agent_launch(id: &ManagedAgentId, fingerprint: Option<&str>) -> u64 {
+    let Ok(mut launches) = ACTIVE.lock() else {
+        return 0;
+    };
+    let Some(fingerprint) = fingerprint.filter(|s| !s.is_empty()) else {
+        launches.agents.remove(id);
+        return 0;
+    };
+    if let Some(slot) = launches.agents.get_mut(id) {
+        if slot.fingerprint.is_none() {
+            slot.fingerprint = Some(fingerprint.into());
+            slot.configured = true;
+        }
+        if slot.fingerprint.as_deref() == Some(fingerprint) {
+            return slot.generation;
+        }
+    }
+    launches
+        .replace(id, true, Some(fingerprint.into()))
+        .unwrap_or(0)
+}
+
+/// Discarding observations from a previous process must not revoke a launch
+/// already admitted in this process. A changed executable still fences it.
+pub fn invalidate_changed_agent_launch(id: &ManagedAgentId, resolved: Option<&str>) -> Result<()> {
+    let mut active = ACTIVE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("agent.probe-failed"))?;
+    if let Some(slot) = active.agents.get(id)
+        && slot.fingerprint.is_some()
+        && slot.fingerprint.as_deref() != resolved
+    {
+        active
+            .replace(id, false, None)
+            .ok_or_else(|| anyhow::anyhow!("agent.probe-failed"))?;
+    }
+    Ok(())
+}
+
+/// A cleared observation needs a lower bound too. The next generation is
+/// strictly newer than every revoked request, without retaining deleted IDs.
+pub fn agent_launch_projection(id: &ManagedAgentId, fingerprint: Option<&str>) -> (u64, bool) {
+    let Ok(active) = ACTIVE.lock() else {
+        return (0, false);
+    };
+    match active.agents.get(id) {
+        Some(slot) => (
+            slot.generation,
+            slot.fingerprint.is_some() && slot.fingerprint.as_deref() == fingerprint,
+        ),
+        None => (active.last_generation.saturating_add(1), false),
+    }
+}
+
+pub fn current_agent_launch_generation(id: &ManagedAgentId, fingerprint: &str) -> Option<u64> {
+    let launches = ACTIVE.lock().ok()?;
+    let slot = launches.agents.get(id)?;
+    (slot.fingerprint.as_deref() == Some(fingerprint)).then_some(slot.generation)
+}
+
+pub(crate) fn agent_launch_is_current(
+    id: &ManagedAgentId,
+    fingerprint: &str,
+    generation: u64,
+) -> bool {
+    let Ok(launches) = ACTIVE.lock() else {
+        return false;
+    };
+    match launches.agents.get(id) {
+        Some(slot) => {
+            slot.generation == generation
+                && slot.configured
+                && slot
+                    .fingerprint
+                    .as_deref()
+                    .is_none_or(|current| current == fingerprint)
+        }
+        None => !launches.desktop && generation == 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentLaunchVersion {
+    pub(crate) digest: blake3::Hash,
+    pub(crate) generation: u64,
+}
+
+/// Never serialize this object. Its adapter includes the actual child environment.
+#[derive(Clone)]
+pub struct ResolvedAgentLaunch {
+    pub adapter: AcpAdapterConfig,
+    pub fingerprint: String,
+    pub(crate) agent_id: ManagedAgentId,
+    request_inputs: blake3::Hash,
+    was_active: bool,
+    version: AgentLaunchVersion,
+}
+
+impl ResolvedAgentLaunch {
+    pub fn owns_diagnostic(&self, diagnostic: &super::ProviderDiagnosticSnapshot) -> bool {
+        diagnostic.config_fingerprint.as_deref() == Some(self.fingerprint.as_str())
+    }
+
+    pub(crate) fn version(&self) -> AgentLaunchVersion {
+        self.version
+    }
+
+    /// The requested launch can still be admitted even when PATH selected a
+    /// different binary. A concurrent edit, including A → B → A, supersedes it.
+    pub fn is_current_request(
+        &self,
+        config: &ManagedAgentConfig,
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+    ) -> bool {
+        let current =
+            ACTIVE
+                .lock()
+                .is_ok_and(|launches| match launches.agents.get(&self.agent_id) {
+                    Some(slot) => slot.accepts(
+                        self.version.generation,
+                        self.was_active,
+                        Some(&self.fingerprint),
+                    ),
+                    None => self.version.generation == 0 && !launches.desktop,
+                });
+        current
+            && config
+                .request_inputs(use_local_claude, require_local_claude_executable)
+                .is_ok_and(|digest| digest == self.request_inputs)
+    }
+
+    /// Only the configuration writer which just activated this launch may
+    /// move the prepared request from the old generation to its committed one.
+    pub fn bind_active_generation(&mut self, generation: u64) {
+        if generation != 0
+            && current_agent_launch_generation(&self.agent_id, &self.fingerprint)
+                == Some(generation)
+        {
+            self.version.generation = generation;
+        }
+    }
+}
+
+impl ManagedAgentConfig {
+    // This is an in-memory optimistic concurrency check. The durable identity
+    // below only includes options which actually alter execution.
+    fn request_inputs(&self, use_local: bool, require_local: bool) -> Result<blake3::Hash> {
+        Ok(blake3::hash(&serde_json::to_vec(&(
+            &self.adapter.command,
+            &self.adapter.args,
+            &self.adapter.env,
+            &self.executable_path,
+            use_local,
+            use_local && require_local,
+        ))?))
+    }
+
+    pub fn launch_depends_on_cwd(&self, id: &ManagedAgentId) -> bool {
+        #[cfg(windows)]
+        return crate::acp::adapter::has_relative_zcode_backend(id.as_str(), &self.adapter.env);
+        #[cfg(not(windows))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    pub fn resolve_launch(
+        &self,
+        id: &ManagedAgentId,
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+    ) -> Result<ResolvedAgentLaunch> {
+        self.resolve_launch_in(
+            id,
+            use_local_claude,
+            require_local_claude_executable,
+            Path::new("."),
+        )
+    }
+
+    pub fn resolve_launch_in(
+        &self,
+        id: &ManagedAgentId,
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+        _cwd: &Path,
+    ) -> Result<ResolvedAgentLaunch> {
+        let (generation, was_active) = ACTIVE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("agent.probe-failed"))?
+            .agents
+            .get(id)
+            .map_or((0, false), |slot| {
+                (slot.generation, slot.fingerprint.is_some())
+            });
+        let mut adapter = self.executable_adapter(id)?;
+        adapter.args = resolve_adapter(&adapter)?.args;
+        adapter.env = resolved_adapter_env(&adapter.env);
+        let command = platform_adapter_command(&adapter.command);
+        let executable =
+            resolve_command_with_path(&command, adapter.env.get("PATH").map(String::as_str));
+        let executable = Path::new(&executable);
+        if !executable.is_absolute() || !executable.is_file() {
+            return Err(AcpAdapterStartFailed {
+                command,
+                source: std::io::ErrorKind::NotFound.into(),
+            }
+            .into());
+        }
+        // Preserve the selected shim name for npx and npm package resolution.
+        adapter.command = executable.to_string_lossy().into_owned();
+        let required = should_require_local_claude_resolution(
+            use_local_claude,
+            require_local_claude_executable,
+            &adapter.env,
+        );
+        let claude = local_claude_executable_for_env(use_local_claude, &adapter.env);
+        if let Some(path) = &claude {
+            adapter.env.insert(
+                "CLAUDE_CODE_EXECUTABLE".into(),
+                path.to_string_lossy().into_owned(),
+            );
+        } else if required {
+            return Err(AcpAdapterStartFailed {
+                command: "claude".into(),
+                source: std::io::ErrorKind::NotFound.into(),
+            }
+            .into());
+        }
+        // Only configured environment entries, actual selections and effective constraints
+        // are durable. Inherited PATH can contain ephemeral shell-specific directories.
+        let executable = dunce::canonicalize(executable)?;
+        let mut identity = blake3::Hasher::new();
+        identity.update(&serde_json::to_vec(&(
+            id,
+            &executable,
+            &adapter.args,
+            &self.adapter.env,
+            self.executable_path.is_some(),
+            claude,
+            required,
+        ))?);
+        #[cfg(windows)]
+        if let Some(backend) =
+            crate::acp::adapter::pin_zcode_backend(id.as_str(), _cwd, &mut adapter.env)?
+        {
+            identity.update(&serde_json::to_vec(&backend)?);
+        }
+        let digest = identity.finalize();
+        Ok(ResolvedAgentLaunch {
+            agent_id: id.clone(),
+            adapter,
+            fingerprint: digest.to_hex().to_string(),
+            request_inputs: self
+                .request_inputs(use_local_claude, require_local_claude_executable)?,
+            was_active,
+            version: AgentLaunchVersion { digest, generation },
+        })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod zcode_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_identity_concurrent_bootstrap_can_join_but_late_failures_cannot_clear_success() {
+        let id = "test-version-concurrent-bootstrap".parse().unwrap();
+        std::thread::scope(|scope| {
+            let (admitted, started) = std::sync::mpsc::channel();
+            let (finish, done) = std::sync::mpsc::channel();
+            let id = &id;
+            let waiter = scope.spawn(move || {
+                let concurrent = AgentLaunchProbe::begin(id).unwrap();
+                admitted.send(()).unwrap();
+                done.recv().unwrap();
+                assert!(concurrent.is_current(Some("a")));
+                assert!(!concurrent.is_current(Some("b")));
+                assert!(!concurrent.is_current(None));
+                activate_agent_launch(id, Some("a"))
+            });
+            started.recv().unwrap();
+            assert_eq!(current_agent_launch_generation(id, "a"), None);
+            let first = AgentLaunchProbe::begin(id).unwrap();
+            assert!(first.is_current(Some("a")));
+            let generation = activate_agent_launch(id, Some("a"));
+            finish.send(()).unwrap();
+            assert_eq!(waiter.join().unwrap(), generation);
+        });
+        activate_agent_launch(&id, None);
+    }
+
+    #[test]
+    fn launch_identity_preparation_rejects_aba_for_success_and_error() {
+        let id = "test-version-late-prepare".parse().unwrap();
+        let pending = AgentLaunchProbe::begin(&id).unwrap();
+        let first = activate_agent_launch(&id, Some("a"));
+        let initial = AgentLaunchProbe::begin(&id).unwrap();
+        assert!(initial.is_current(None));
+        assert!(initial.is_current(Some("b")));
+        activate_agent_launch(&id, Some("b"));
+        let last = activate_agent_launch(&id, Some("a"));
+        assert_ne!(first, last);
+        for request in [pending, initial] {
+            assert!(!request.is_current(Some("a")));
+            assert!(!request.is_current(None));
+        }
+        activate_agent_launch(&id, None);
+        let deleted = AgentLaunchProbe::begin(&id).unwrap();
+        activate_agent_launch(&id, None);
+        let replacement = AgentLaunchProbe::begin(&id).unwrap();
+        assert!(replacement.is_current(None));
+        assert!(!deleted.is_current(None));
+        assert!(!deleted.is_current(Some("a")));
+        activate_agent_launch(&id, None);
+    }
+
+    #[test]
+    fn launch_identity_request_cannot_be_resigned_after_an_aba_edit() {
+        let id = "test-request-aba".parse().unwrap();
+        let mut config = ManagedAgentConfig::new(AcpAdapterConfig::default(), ".test", vec![]);
+        config.executable_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let mut launch = config.resolve_launch(&id, false, false).unwrap();
+        assert!(launch.is_current_request(&config, false, false));
+        let first = activate_agent_launch(&id, Some(&launch.fingerprint));
+        assert!(!launch.is_current_request(&config, false, false));
+        launch.bind_active_generation(first);
+        config.adapter.display_name = "Updated".into();
+        assert!(launch.is_current_request(&config, false, true));
+        config.adapter.args.push("changed".into());
+        assert!(!launch.is_current_request(&config, false, false));
+        config.adapter.args.pop();
+        activate_agent_launch(&id, Some("other"));
+        let last = activate_agent_launch(&id, Some(&launch.fingerprint));
+        assert_ne!(first, last);
+        assert_eq!(launch.version().generation, first);
+        assert!(!launch.is_current_request(&config, false, false));
+        activate_agent_launch(&id, None);
+    }
+
+    #[test]
+    fn launch_identity_generation_rejects_aba_and_delete_recreate() {
+        let id = "test-version-aba".parse().unwrap();
+        let a = activate_agent_launch(&id, Some("a"));
+        assert_ne!(a, 0);
+        assert_eq!(activate_agent_launch(&id, Some("a")), a);
+        let b = activate_agent_launch(&id, Some("b"));
+        assert!(b > a);
+        assert!(current_agent_launch_generation(&id, "a").is_none());
+        let again = activate_agent_launch(&id, Some("a"));
+        assert!(again > b);
+        activate_agent_launch(&id, None);
+        assert!(current_agent_launch_generation(&id, "a").is_none());
+        assert!(activate_agent_launch(&id, Some("a")) > again);
+        activate_agent_launch(&id, None);
+    }
+
+    #[test]
+    fn launch_identity_ignores_display_skills_and_ineffective_options() {
+        let id = "test-version-display".parse().unwrap();
+        let mut config = ManagedAgentConfig::new(AcpAdapterConfig::default(), ".local", vec![]);
+        config.executable_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let baseline = config
+            .resolve_launch(&id, false, false)
+            .unwrap()
+            .fingerprint;
+        config.adapter.display_name = "New".into();
+        config.icon = "new-icon".into();
+        config.primary_agent_dir = Some(".other".into());
+        assert_eq!(
+            config.resolve_launch(&id, false, true).unwrap().fingerprint,
+            baseline
+        );
+        config
+            .adapter
+            .env
+            .insert("CUSTOM".into(), "new-value".into());
+        assert_ne!(config.diagnostic_fingerprint(&id).unwrap(), baseline);
+        config.executable_path = Some("does-not-exist".into());
+        assert!(config.resolve_launch(&id, false, false).is_err());
+    }
+}

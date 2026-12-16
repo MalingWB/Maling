@@ -2,26 +2,30 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ChildStdin;
 use std::sync::{
-    Arc, Condvar, LazyLock, Mutex, MutexGuard,
+    Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Error, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
-use crate::acp::adapter::{ResolvedAcpAdapter, spawn_adapter_for_provider};
-use crate::acp::elicitation::cancel_pending_elicitation_requests;
+use crate::acp::adapter::{AdapterLaunchMode, ResolvedAcpAdapter, spawn_adapter_for_provider};
+use crate::acp::elicitation::cancel_pending_elicitation_requests_if;
 use crate::acp::events::{
-    AcpLatestTurnStatus, append_raw_frame, current_timestamp, persist_session_terminal,
+    AcpLatestTurnStatus, AcpLifecycleHeader, append_raw_frame, current_timestamp,
+    persist_session_terminal_if_current, read_lifecycle_header_snapshot,
 };
-use crate::acp::permission::cancel_pending_permission_requests;
+mod shutdown;
+use crate::acp::interaction::AcpPromptInteractionIdentity;
+use crate::acp::permission::cancel_pending_permission_requests_if;
 use crate::config::AcpAdapterConfig;
 use crate::process::{ManagedProcessGroup, PROCESS_GROUP_TERMINATION_GRACE};
+pub use shutdown::ConnectionCloseOutcome;
 
 const CLOSE_RAW_MAX_SIZE: u64 = 5 * 1024 * 1024;
 const CLOSE_RAW_TARGET_SIZE: u64 = 4 * 1024 * 1024;
@@ -210,6 +214,7 @@ impl EarlySessionFrames {
 #[derive(Debug, Default)]
 struct SessionRouteState {
     queue: VecDeque<SessionRouteFrame>,
+    pending_model_options: Option<Value>,
     queued_bytes: usize,
     last_enqueued_sequence: u64,
     high_water_bytes: usize,
@@ -221,6 +226,7 @@ struct SessionRouteState {
 #[derive(Debug)]
 struct SessionRouteInner {
     generation: u64,
+    session_cwd: OnceLock<Utf8PathBuf>,
     state: Mutex<SessionRouteState>,
     not_full: Condvar,
     not_empty: Condvar,
@@ -230,6 +236,7 @@ impl SessionRouteInner {
     fn new() -> Self {
         Self {
             generation: NEXT_SESSION_ROUTE_GENERATION.fetch_add(1, Ordering::Relaxed),
+            session_cwd: OnceLock::new(),
             state: Mutex::new(SessionRouteState {
                 receiver_alive: true,
                 ..SessionRouteState::default()
@@ -432,6 +439,24 @@ pub struct SessionEventPump {
 }
 
 impl SessionEventPump {
+    pub(crate) fn bind_session_cwd(&self, cwd: &Utf8Path) {
+        self.route_inner.session_cwd.get_or_init(|| cwd.to_owned());
+    }
+
+    // Keep one fresh server response until the next session notification. A
+    // metadata read or a locally projected model selection cannot manufacture it.
+    pub(crate) fn observe_model_options(&self, options: Value) {
+        if crate::acp::session_config::live_catalog_model_id(Some(&options)).is_none() {
+            return;
+        }
+        if let Ok(mut state) = self.route_inner.state.lock()
+            && !state.closed
+            && state.receiver_alive
+        {
+            state.pending_model_options = Some(options);
+        }
+    }
+
     fn start(receiver: SessionRouteReceiver) -> Arc<Self> {
         let inner = Arc::new(SessionEventPumpInner {
             state: Mutex::new(SessionEventPumpState::default()),
@@ -698,26 +723,36 @@ impl AdapterConnectionKey {
 struct AdapterConfigSignature {
     command: String,
     args: Vec<String>,
-    display_name: String,
+    launch_fingerprint: Option<String>,
+    launch_generation: u64,
     env: BTreeMap<String, String>,
-    use_local_claude: bool,
-    require_local_claude_executable: bool,
+    mode: AdapterLaunchMode,
 }
 
 impl AdapterConfigSignature {
     fn new(
         config: &AcpAdapterConfig,
-        use_local_claude: bool,
-        require_local_claude_executable: bool,
+        mode: AdapterLaunchMode,
+        version: Option<crate::config::AgentLaunchVersion>,
     ) -> Self {
         Self {
             command: config.command.clone(),
             args: config.args.clone(),
-            display_name: config.display_name.clone(),
+            launch_fingerprint: version.map(|v| v.digest.to_hex().to_string()),
+            launch_generation: version.map_or(0, |v| v.generation),
             env: config.env.clone(),
-            use_local_claude,
-            require_local_claude_executable,
+            mode,
         }
+    }
+
+    fn ensure_current(&self, provider: &str) -> Result<()> {
+        if let Some(fingerprint) = &self.launch_fingerprint {
+            let id = provider.parse()?;
+            if !crate::config::agent_launch_is_current(&id, fingerprint, self.launch_generation) {
+                return Err(anyhow!("ACP launch configuration changed"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -735,6 +770,21 @@ impl LiveAcpSession {
             && self.connection_generation == other.connection_generation
             && self.session_id == other.session_id
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveCatalogStamp {
+    pub(crate) connection_generation: u64,
+    pub(crate) route_generation: u64,
+}
+
+/// A catalog writer may outlive the callback, but must not retain the transport.
+pub struct LiveCatalogSource {
+    pub provider_id: String,
+    pub cwd: Utf8PathBuf,
+    pub launch_fingerprint: String,
+    pub launch_generation: u64,
+    pub valid: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -916,14 +966,39 @@ pub struct AdapterConnectionResolution {
 #[must_use]
 pub struct AdapterConnectionUse {
     connection: Arc<AdapterConnection>,
+    retained: bool,
+    // A new adapter has a single owner until it is published to the pool.
+    // Reader Arcs are deliberately not counted as business owners.
+    release: Option<AdapterShutdownReason>,
 }
 
 impl AdapterConnectionUse {
     // Managed connections must acquire this under the manager map lock, or
     // before publication. A bare Arc held by readers/caches is not usage.
-    pub(crate) fn new(connection: Arc<AdapterConnection>) -> Self {
+    fn new(connection: Arc<AdapterConnection>) -> Self {
         connection.active_users.fetch_add(1, Ordering::AcqRel);
-        Self { connection }
+        Self {
+            connection,
+            retained: false,
+            release: None,
+        }
+    }
+
+    // A retained Direct reader protects against idle eviction. Unlike a
+    // foreground turn it can be stopped by an explicit provider change.
+    pub(crate) fn retained(connection: Arc<AdapterConnection>) -> Self {
+        connection.retained_readers.fetch_add(1, Ordering::AcqRel);
+        Self {
+            connection,
+            retained: true,
+            release: None,
+        }
+    }
+
+    pub(crate) fn release_exclusive(&mut self) {
+        if let Some(reason) = self.release.take() {
+            self.connection.shutdown(reason);
+        }
     }
 }
 
@@ -937,7 +1012,13 @@ impl std::ops::Deref for AdapterConnectionUse {
 
 impl Drop for AdapterConnectionUse {
     fn drop(&mut self) {
-        self.connection.active_users.fetch_sub(1, Ordering::AcqRel);
+        self.release_exclusive();
+        let counter = if self.retained {
+            &self.connection.retained_readers
+        } else {
+            &self.connection.active_users
+        };
+        counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1004,7 +1085,9 @@ pub struct AdapterConnection {
     signature: AdapterConfigSignature,
     child: Mutex<ManagedProcessGroup>,
     pid: u32,
-    stdin: Mutex<ChildStdin>,
+    stdin: parking_lot::Mutex<Option<ChildStdin>>,
+    stdin_available: parking_lot::Condvar,
+    write_owner: std::sync::Weak<Self>,
     next_id: Mutex<u64>,
     pending: Mutex<HashMap<u64, PendingRequestSender>>,
     session_routes: Mutex<HashMap<String, SessionRouteSender>>,
@@ -1013,6 +1096,7 @@ pub struct AdapterConnection {
     initialization: ConnectionInitialization,
     active_prompts: ActivePromptTracker,
     active_users: AtomicUsize,
+    retained_readers: AtomicUsize,
     generation: u64,
     last_activity_at: Mutex<Instant>,
     session_config_transaction: SessionConfigTransaction,
@@ -1269,21 +1353,44 @@ impl SessionConfigTransaction {
 }
 
 impl AdapterConnection {
+    pub fn launch_fingerprint(&self) -> Option<&str> {
+        self.signature.launch_fingerprint.as_deref()
+    }
+
+    pub fn launch_generation(&self) -> u64 {
+        self.signature.launch_generation
+    }
+
     pub fn spawn_standalone(
         provider_id: &str,
         config: &AcpAdapterConfig,
         cwd: &Utf8Path,
         use_local_claude: bool,
         require_local_claude_executable: bool,
-    ) -> Result<Arc<Self>> {
-        Self::spawn(
-            None,
+    ) -> Result<AdapterConnectionUse> {
+        Self::spawn_standalone_with_mode(
             provider_id,
             config,
             cwd,
-            use_local_claude,
-            require_local_claude_executable,
+            AdapterLaunchMode::Raw {
+                use_local_claude,
+                require_local_claude_executable,
+            },
         )
+    }
+
+    pub(super) fn spawn_standalone_with_mode(
+        provider_id: &str,
+        config: &AcpAdapterConfig,
+        cwd: &Utf8Path,
+        mode: AdapterLaunchMode,
+    ) -> Result<AdapterConnectionUse> {
+        let gate = &AdapterConnectionManager::shared().creation_gate;
+        gate.ensure_open()?;
+        let mut connection = Self::spawn(None, provider_id, config, cwd, mode, None)?;
+        gate.ensure_open()?;
+        connection.release = Some(AdapterShutdownReason::StandaloneRelease);
+        Ok(connection)
     }
 
     fn spawn(
@@ -1291,16 +1398,11 @@ impl AdapterConnection {
         provider_id: &str,
         config: &AcpAdapterConfig,
         cwd: &Utf8Path,
-        use_local_claude: bool,
-        require_local_claude_executable: bool,
-    ) -> Result<Arc<Self>> {
-        let (adapter, mut child) = spawn_adapter_for_provider(
-            provider_id,
-            config,
-            cwd.as_std_path(),
-            use_local_claude,
-            require_local_claude_executable,
-        )?;
+        mode: AdapterLaunchMode,
+        version: Option<crate::config::AgentLaunchVersion>,
+    ) -> Result<AdapterConnectionUse> {
+        let (adapter, mut child) =
+            spawn_adapter_for_provider(provider_id, config, cwd.as_std_path(), mode)?;
         let stdin = child
             .take_stdin()
             .ok_or_else(|| anyhow!("failed to capture ACP adapter stdin"))?;
@@ -1317,18 +1419,16 @@ impl AdapterConnection {
         } else {
             provider_id.to_string()
         };
-        let connection = Arc::new(Self {
+        let connection = Arc::new_cyclic(|owner| Self {
             key,
             provider_id,
             adapter,
-            signature: AdapterConfigSignature::new(
-                config,
-                use_local_claude,
-                require_local_claude_executable,
-            ),
+            signature: AdapterConfigSignature::new(config, mode, version),
             pid: child.id(),
             child: Mutex::new(child),
-            stdin: Mutex::new(stdin),
+            stdin: parking_lot::Mutex::new(Some(stdin)),
+            stdin_available: parking_lot::Condvar::new(),
+            write_owner: owner.clone(),
             next_id: Mutex::new(1),
             pending: Mutex::new(HashMap::new()),
             session_routes: Mutex::new(HashMap::new()),
@@ -1337,6 +1437,7 @@ impl AdapterConnection {
             initialization: ConnectionInitialization::default(),
             active_prompts: ActivePromptTracker::default(),
             active_users: AtomicUsize::new(0),
+            retained_readers: AtomicUsize::new(0),
             generation: NEXT_CONNECTION_GENERATION.fetch_add(1, Ordering::Relaxed),
             last_activity_at: Mutex::new(Instant::now()),
             session_config_transaction: SessionConfigTransaction::default(),
@@ -1349,11 +1450,15 @@ impl AdapterConnection {
             stderr_failures_changed: Condvar::new(),
         });
 
+        let mut connection = AdapterConnectionUse::new(connection);
+        connection.release = Some(AdapterShutdownReason::InitializationFailed);
         let stdout_connection = Arc::clone(&connection);
-        thread::spawn(move || read_stdout(stdout_connection, stdout));
+        thread::Builder::new().spawn(move || read_stdout(stdout_connection, stdout))?;
 
+        #[cfg(test)]
+        lifecycle_tests::before_stderr(&connection)?;
         let stderr_connection = Arc::clone(&connection);
-        thread::spawn(move || {
+        thread::Builder::new().spawn(move || {
             let read_result = read_stderr(stderr, |line| {
                 log_stderr_line(&stderr_connection, line);
             });
@@ -1367,8 +1472,10 @@ impl AdapterConnection {
                     "failed reading ACP adapter stderr"
                 );
             }
-        });
+        })?;
 
+        #[cfg(test)]
+        lifecycle_tests::observe_handoff(&connection);
         Ok(connection)
     }
 
@@ -1490,7 +1597,7 @@ impl AdapterConnection {
     }
 
     pub fn begin_request(&self, method: &str, params: Value) -> Result<PendingRequest> {
-        self.begin_request_with_policy(method, params, false, false)
+        self.begin_request_with_policy(method, params, false, false, None)
     }
 
     pub(crate) fn begin_direct_request(
@@ -1498,11 +1605,29 @@ impl AdapterConnection {
         method: &str,
         params: Value,
     ) -> Result<PendingRequest> {
-        self.begin_request_with_policy(method, params, false, true)
+        self.begin_request_with_policy(method, params, false, true, None)
     }
 
-    fn begin_shutdown_request(&self, method: &str, params: Value) -> Result<PendingRequest> {
-        self.begin_request_with_policy(method, params, true, false)
+    /// The retained reader must drain the close watermark before the caller
+    /// can unregister this route. Bound the write without closing its peers.
+    pub(crate) fn begin_retained_close(
+        &self,
+        session_id: &str,
+        generation: u64,
+        deadline: Instant,
+    ) -> Result<PendingRequest> {
+        self.begin_request_with_policy(
+            "session/close",
+            json!({"sessionId": session_id}),
+            false,
+            true,
+            Some(SessionControl {
+                session_id,
+                generation: Some(generation),
+                deadline,
+                group_watchdog: false,
+            }),
+        )
     }
 
     fn begin_request_with_policy(
@@ -1511,6 +1636,7 @@ impl AdapterConnection {
         mut params: Value,
         allow_draining: bool,
         allow_background: bool,
+        control: Option<SessionControl<'_>>,
     ) -> Result<PendingRequest> {
         self.touch();
         if let Err(error) = self.ensure_request_allowed(allow_draining) {
@@ -1572,7 +1698,7 @@ impl AdapterConnection {
                     method: method.to_string(),
                 },
             );
-        if let Err(error) = self.send_raw_frame(&frame) {
+        if let Err(error) = self.write_frame(&frame, control) {
             self.cancel_pending(id);
             return Err(error);
         }
@@ -1615,34 +1741,57 @@ impl AdapterConnection {
     }
 
     pub fn send_raw_frame(&self, frame: &Value) -> Result<()> {
+        self.write_frame(frame, None)
+    }
+
+    fn write_frame(&self, frame: &Value, control: Option<SessionControl<'_>>) -> Result<()> {
         if self.is_transport_closed() {
             return Err(anyhow!(AcpConnectionUnavailable::Closed));
         }
-        let mut stdin = self
-            .stdin
-            .lock()
-            .map_err(|_| anyhow!("ACP adapter stdin lock poisoned"))?;
-        let line = serde_json::to_string(frame)?;
-        let write_result = stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush());
-        if let Err(error) = write_result {
-            drop(stdin);
-            warn!(
-                event = "acp_connection_write_failed",
-                provider = %self.provider_id,
-                pid = self.pid,
-                connection_generation = self.generation,
-                error_kind = ?error.kind(),
-                os_error = error.raw_os_error(),
-                "ACP transport write failed"
-            );
-            self.mark_transport_closed(TransportCloseReason::StdinWriteError);
-            return Err(anyhow!(AcpConnectionUnavailable::Closed)
-                .context(format!("failed to write ACP adapter frame: {error}")));
+        let mut slot = self.stdin.lock();
+        if let Some(control) = control {
+            self.stdin_available
+                .wait_while_until(&mut slot, |s| s.is_none(), control.deadline);
+        } else {
+            self.stdin_available.wait_while(&mut slot, |s| s.is_none());
         }
-        Ok(())
+        let writer = StdinWriter {
+            owner: self.write_owner.clone(),
+            stream: Some(
+                slot.take()
+                    .ok_or_else(|| anyhow!("ACP session control expired waiting for stdin"))?,
+            ),
+        };
+        drop(slot);
+        let line = serde_json::to_string(frame)?;
+        let Some(control) = control else {
+            return writer.write(&line, None);
+        };
+        // A control frame may itself fill the pipe. Hand off the only writer
+        // before entering blocking I/O. No worker is queued behind another one.
+        control.validate(self)?;
+        if control.group_watchdog {
+            return writer.write(&line, Some(control));
+        }
+        let SessionControl {
+            session_id,
+            generation,
+            deadline,
+            ..
+        } = control;
+        let session_id = session_id.to_owned();
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new().spawn(move || {
+            let control = SessionControl {
+                session_id: &session_id,
+                generation,
+                deadline,
+                group_watchdog: false,
+            };
+            let _ = tx.send(writer.write(&line, Some(control)));
+        })?;
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| anyhow!("ACP session control write unconfirmed: {error}"))?
     }
 
     pub fn register_session_route(&self, session_id: &str) -> SessionRouteReceiver {
@@ -1695,6 +1844,10 @@ impl AdapterConnection {
             }
             Some(error) => Err(anyhow!(error)),
         }
+    }
+
+    fn user_count(&self) -> usize {
+        self.active_users.load(Ordering::Acquire) + self.retained_readers.load(Ordering::Acquire)
     }
 
     pub fn active_prompt_count(&self) -> usize {
@@ -1807,7 +1960,7 @@ impl AdapterConnection {
                 connection_generation = self.generation,
                 state = ?self.state.try_lock().ok().map(|state| *state),
                 active_prompts,
-                active_connection_users = self.active_users.load(Ordering::Acquire),
+                active_connection_users = self.user_count(),
                 pending_requests = pending.as_ref().map(|(count, _)| *count),
                 pending_methods = ?pending.as_ref().map(|(_, methods)| methods),
                 pending_methods_truncated = pending.as_ref().map(|(count, _)| *count > CONNECTION_DIAGNOSTIC_REQUEST_LIMIT),
@@ -1827,7 +1980,7 @@ impl AdapterConnection {
                 connection_generation = self.generation,
                 state = ?self.state.try_lock().ok().map(|state| *state),
                 active_prompts,
-                active_connection_users = self.active_users.load(Ordering::Acquire),
+                active_connection_users = self.user_count(),
                 pending_requests = pending.as_ref().map(|(count, _)| *count),
                 pending_methods = ?pending.as_ref().map(|(_, methods)| methods),
                 pending_methods_truncated = pending.as_ref().map(|(count, _)| *count > CONNECTION_DIAGNOSTIC_REQUEST_LIMIT),
@@ -1909,6 +2062,44 @@ impl AdapterConnection {
         timeout: Duration,
         raw_path: Option<&Utf8Path>,
     ) -> Result<()> {
+        let generation = self
+            .session_route_watermark(session_id)
+            .map(SessionRouteWatermark::route_generation);
+        self.close_session_until(session_id, generation, Instant::now() + timeout, raw_path)
+    }
+
+    #[track_caller]
+    pub(crate) fn close_session_until(
+        &self,
+        session_id: &str,
+        generation: Option<u64>,
+        deadline: Instant,
+        raw_path: Option<&Utf8Path>,
+    ) -> Result<()> {
+        self.close_controlled(
+            SessionControl {
+                session_id,
+                generation,
+                deadline,
+                group_watchdog: false,
+            },
+            raw_path,
+        )
+    }
+
+    #[track_caller]
+    fn close_controlled(
+        &self,
+        control: SessionControl<'_>,
+        raw_path: Option<&Utf8Path>,
+    ) -> Result<()> {
+        let SessionControl {
+            session_id,
+            generation,
+            deadline,
+            ..
+        } = control;
+        control.validate(self)?;
         info!(
             event = "acp_session_close_requested",
             provider = %self.provider_id,
@@ -1918,13 +2109,18 @@ impl AdapterConnection {
             caller = %std::panic::Location::caller(),
             "ACP provider session close requested"
         );
-        let request = self.begin_shutdown_request(
+        let request = self.begin_request_with_policy(
             "session/close",
             json!({
                 "sessionId": session_id,
             }),
+            true,
+            false,
+            Some(control),
         )?;
-        if let Some(raw_path) = raw_path {
+        if let Some(raw_path) = raw_path
+            && control.validate(self).is_ok()
+        {
             let _ = append_raw_frame(
                 raw_path,
                 "outbound",
@@ -1933,9 +2129,11 @@ impl AdapterConnection {
                 CLOSE_RAW_TARGET_SIZE,
             );
         }
-        match request.recv_timeout(timeout) {
+        match request.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(value) => {
-                if let Some(raw_path) = raw_path {
+                if let Some(raw_path) = raw_path
+                    && control.validate(self).is_ok()
+                {
                     let _ = append_raw_frame(
                         raw_path,
                         "inbound",
@@ -1947,15 +2145,14 @@ impl AdapterConnection {
                 if let Some(error) = value.get("error") {
                     bail!("ACP `session/close` failed: {error}");
                 }
-                self.unregister_session_route(session_id);
+                if let Some(generation) = generation {
+                    self.unregister_session_route_if_generation(session_id, generation);
+                }
                 Ok(())
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.cancel_pending(request.id);
-                bail!(
-                    "ACP `session/close` timed out after {} seconds",
-                    timeout.as_secs()
-                )
+                bail!("ACP `session/close` timed out")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.cancel_pending(request.id);
@@ -1965,35 +2162,71 @@ impl AdapterConnection {
     }
 
     pub fn delete_session_bounded(&self, session_id: &str, timeout: Duration) -> Result<()> {
+        let route = self.session_route_watermark(session_id);
+        let control = SessionControl {
+            group_watchdog: false,
+            session_id,
+            generation: route.map(SessionRouteWatermark::route_generation),
+            deadline: Instant::now() + timeout,
+        };
         self.request_bounded(
             "session/delete",
             json!({
                 "sessionId": session_id,
             }),
-            timeout,
+            control,
         )?;
-        self.unregister_session_route(session_id);
+        if let Some(route) = route {
+            self.unregister_session_route_if_generation(session_id, route.route_generation());
+        }
         Ok(())
     }
 
     pub fn send_cancel_notification(&self, session_id: &str) -> Result<Value> {
+        let generation = self
+            .session_route_watermark(session_id)
+            .map(SessionRouteWatermark::route_generation);
+        self.cancel_route(
+            session_id,
+            generation,
+            Instant::now() + super::client::SESSION_CLOSE_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn cancel_route(
+        &self,
+        session_id: &str,
+        generation: Option<u64>,
+        deadline: Instant,
+    ) -> Result<Value> {
+        self.cancel_controlled(SessionControl {
+            session_id,
+            generation,
+            deadline,
+            group_watchdog: false,
+        })
+    }
+
+    fn cancel_controlled(&self, control: SessionControl<'_>) -> Result<Value> {
         let frame = json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
-            "params": {
-                "sessionId": session_id,
-            },
+            "params": { "sessionId": control.session_id },
         });
-        self.send_notification(
-            "session/cancel",
-            frame.get("params").cloned().unwrap_or_else(|| json!({})),
-        )?;
+        self.touch();
+        self.write_frame(&frame, Some(control))?;
         Ok(frame)
     }
 
-    fn request_bounded(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        let request = self.begin_request(method, params)?;
-        match request.recv_timeout(timeout) {
+    fn request_bounded(
+        &self,
+        method: &str,
+        params: Value,
+        control: SessionControl<'_>,
+    ) -> Result<Value> {
+        let request =
+            self.begin_request_with_policy(method, params, false, false, Some(control))?;
+        match request.recv_timeout(control.deadline.saturating_duration_since(Instant::now())) {
             Ok(value) => {
                 if let Some(error) = value.get("error") {
                     bail!("ACP `{method}` failed: {error}");
@@ -2002,10 +2235,7 @@ impl AdapterConnection {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.cancel_pending(request.id);
-                bail!(
-                    "ACP `{method}` timed out after {} seconds",
-                    timeout.as_secs()
-                )
+                bail!("ACP `{method}` timed out")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.cancel_pending(request.id);
@@ -2015,7 +2245,7 @@ impl AdapterConnection {
     }
 
     #[track_caller]
-    pub fn shutdown(&self, reason: AdapterShutdownReason) {
+    fn close_transport(&self, reason: AdapterShutdownReason) {
         if self.logs_lifecycle_at_info() {
             info!(
                 event = "acp_connection_shutdown_requested",
@@ -2036,9 +2266,13 @@ impl AdapterConnection {
             );
         }
         self.mark_transport_closed(TransportCloseReason::Shutdown(reason));
-        if let Ok(mut stdin) = self.stdin.lock() {
-            let _ = stdin.flush();
-        }
+    }
+
+    #[track_caller]
+    pub fn shutdown(&self, reason: AdapterShutdownReason) {
+        self.close_transport(reason);
+        // Each frame flushes at send time. A peer can stop reading mid-frame.
+        // Killing the owned group releases those writes, never take stdin here.
         if let Ok(mut child) = self.child.lock() {
             if let Err(error) = child.terminate(PROCESS_GROUP_TERMINATION_GRACE) {
                 warn!(
@@ -2051,6 +2285,86 @@ impl AdapterConnection {
             }
         }
         log_adapter_exit(self, true);
+    }
+}
+
+// Transferring the actual stream bounds the connection to one in-flight
+// writer. Dropping the closure on thread creation failure returns it as well.
+// A blocked write never keeps the process owner alive.
+struct StdinWriter {
+    owner: std::sync::Weak<AdapterConnection>,
+    stream: Option<ChildStdin>,
+}
+
+impl StdinWriter {
+    fn write(mut self, line: &str, control: Option<SessionControl<'_>>) -> Result<()> {
+        {
+            let connection = self
+                .owner
+                .upgrade()
+                .ok_or(AcpConnectionUnavailable::Closed)?;
+            if connection.is_transport_closed() {
+                return Err(anyhow!(AcpConnectionUnavailable::Closed));
+            }
+            if let Some(control) = control {
+                control.validate(&connection)?;
+            }
+        }
+        let stdin = self.stream.as_mut().expect("leased stdin");
+        let result = stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush());
+        if let Err(error) = result {
+            if let Some(connection) = self.owner.upgrade() {
+                warn!(
+                    event = "acp_connection_write_failed",
+                    provider = %connection.provider_id,
+                    pid = connection.pid,
+                    connection_generation = connection.generation,
+                    error_kind = ?error.kind(),
+                    os_error = error.raw_os_error(),
+                    "ACP transport write failed"
+                );
+                connection.mark_transport_closed(TransportCloseReason::StdinWriteError);
+            }
+            return Err(anyhow!(AcpConnectionUnavailable::Closed)
+                .context(format!("failed to write ACP adapter frame: {error}")));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StdinWriter {
+    fn drop(&mut self) {
+        if let Some(connection) = self.owner.upgrade() {
+            *connection.stdin.lock() = self.stream.take();
+            connection.stdin_available.notify_all();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SessionControl<'a> {
+    group_watchdog: bool,
+    session_id: &'a str,
+    generation: Option<u64>,
+    deadline: Instant,
+}
+
+impl SessionControl<'_> {
+    fn validate(self, connection: &AdapterConnection) -> Result<()> {
+        let routes = connection
+            .session_routes
+            .lock()
+            .map_err(|_| anyhow!("ACP route lock poisoned"))?;
+        let generation = routes
+            .get(self.session_id)
+            .map(|route| route.inner.generation);
+        if generation != self.generation || Instant::now() >= self.deadline {
+            bail!("ACP session control expired or route replaced");
+        }
+        Ok(())
     }
 }
 
@@ -2623,9 +2937,37 @@ fn session_id_from_frame(value: &Value) -> Option<&str> {
 }
 
 #[derive(Default)]
+struct ConnectionCreationState {
+    // Only the guard can remove its key. A concurrent drain revokes the
+    // right to publish without releasing the single-flight slot early.
+    in_flight: HashMap<AdapterConnectionKey, bool>,
+    changing_providers: HashSet<String>,
+}
+
+#[derive(Default)]
 struct ConnectionCreationGate {
-    in_flight: Mutex<HashSet<AdapterConnectionKey>>,
+    state: Mutex<ConnectionCreationState>,
+    stopped: AtomicBool,
     changed: Condvar,
+}
+
+/// Keeps just this provider closed to business acquisitions across the
+/// settings transaction. No mutex is held while closing processes or writing.
+#[must_use]
+pub struct ProviderChangeGuard<'a> {
+    gate: &'a ConnectionCreationGate,
+    provider: &'a str,
+}
+
+impl Drop for ProviderChangeGuard<'_> {
+    fn drop(&mut self) {
+        self.gate
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .changing_providers
+            .remove(self.provider);
+    }
 }
 
 struct ConnectionCreationGuard<'a> {
@@ -2634,18 +2976,40 @@ struct ConnectionCreationGuard<'a> {
 }
 
 impl ConnectionCreationGate {
-    fn enter(&self, key: &AdapterConnectionKey) -> Result<ConnectionCreationGuard<'_>> {
-        let mut in_flight = self
-            .in_flight
+    fn ensure_open(&self) -> Result<()> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(anyhow!(AcpConnectionUnavailable::Draining));
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, ConnectionCreationState>> {
+        self.state
             .lock()
-            .map_err(|_| anyhow!("ACP connection creation gate lock poisoned"))?;
-        while in_flight.contains(key) {
-            in_flight = self
+            .map_err(|_| anyhow!("ACP connection creation gate lock poisoned"))
+    }
+
+    fn check_provider(&self, state: &ConnectionCreationState, provider: &str) -> Result<()> {
+        self.ensure_open()?;
+        if state.changing_providers.contains(provider) {
+            return Err(anyhow!(AcpConnectionUnavailable::Draining));
+        }
+        Ok(())
+    }
+
+    fn enter(&self, key: &AdapterConnectionKey) -> Result<ConnectionCreationGuard<'_>> {
+        let mut state = self.lock()?;
+        loop {
+            self.check_provider(&state, &key.provider_id)?;
+            if !state.in_flight.contains_key(key) {
+                break;
+            }
+            state = self
                 .changed
-                .wait(in_flight)
+                .wait(state)
                 .map_err(|_| anyhow!("ACP connection creation gate lock poisoned"))?;
         }
-        in_flight.insert(key.clone());
+        state.in_flight.insert(key.clone(), true);
         Ok(ConnectionCreationGuard {
             gate: self,
             key: key.clone(),
@@ -2653,10 +3017,21 @@ impl ConnectionCreationGate {
     }
 }
 
+impl ConnectionCreationGuard<'_> {
+    fn permit(&self) -> Result<MutexGuard<'_, ConnectionCreationState>> {
+        let entries = self.gate.lock()?;
+        self.gate.check_provider(&entries, &self.key.provider_id)?;
+        if entries.in_flight.get(&self.key) != Some(&true) {
+            return Err(anyhow!(AcpConnectionUnavailable::Draining));
+        }
+        Ok(entries)
+    }
+}
+
 impl Drop for ConnectionCreationGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut in_flight) = self.gate.in_flight.lock() {
-            in_flight.remove(&self.key);
+        if let Ok(mut state) = self.gate.state.lock() {
+            state.in_flight.remove(&self.key);
         }
         self.gate.changed.notify_all();
     }
@@ -2665,11 +3040,43 @@ impl Drop for ConnectionCreationGuard<'_> {
 #[derive(Default)]
 pub struct AdapterConnectionManager {
     connections: Mutex<HashMap<AdapterConnectionKey, Arc<AdapterConnection>>>,
-    attempt_sessions: Mutex<HashMap<String, LiveAcpSession>>,
+    attempt_sessions: Arc<Mutex<HashMap<String, LiveAcpSession>>>,
     creation_gate: ConnectionCreationGate,
 }
 
 impl AdapterConnectionManager {
+    /// Same lock order as publication and shutdown. A connection is either
+    /// still being created, already borrowed, or excluded by this guard.
+    pub fn try_begin_provider_change<'a>(
+        &'a self,
+        provider: &'a str,
+    ) -> Result<Option<ProviderChangeGuard<'a>>> {
+        let gate = &self.creation_gate;
+        let mut state = gate.lock()?;
+        gate.ensure_open()?;
+        if state.changing_providers.contains(provider)
+            || state
+                .in_flight
+                .keys()
+                .any(|key| key.provider_id == provider)
+        {
+            return Ok(None);
+        }
+        let connections = self
+            .connections
+            .lock()
+            .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?;
+        if connections.iter().any(|(key, connection)| {
+            key.provider_id == provider
+                && (connection.active_users.load(Ordering::Acquire) != 0
+                    || connection.active_prompt_count() != 0)
+        }) {
+            return Ok(None);
+        }
+        state.changing_providers.insert(provider.to_owned());
+        Ok(Some(ProviderChangeGuard { gate, provider }))
+    }
+
     /// A retained Direct reader is the sole scoped user. Recheck under the
     /// acquisition lock so a concurrent session/new cannot lose its process.
     pub(crate) fn release_unshared_retained_connection(
@@ -2685,7 +3092,8 @@ impl AdapterConnectionManager {
             return Ok(false);
         };
         if connection.generation() != binding.connection_generation
-            || connection.active_users.load(Ordering::Acquire) != retained_readers
+            || connection.active_users.load(Ordering::Acquire) != 0
+            || connection.retained_readers.load(Ordering::Acquire) != retained_readers
         {
             return Ok(false);
         }
@@ -2741,29 +3149,79 @@ impl AdapterConnectionManager {
         use_local_claude: bool,
         require_local_claude_executable: bool,
     ) -> Result<AdapterConnectionResolution> {
+        self.get_or_spawn_for_launch(
+            provider_id,
+            config,
+            workspace_root,
+            use_local_claude,
+            require_local_claude_executable,
+            None,
+        )
+    }
+
+    pub(crate) fn get_or_spawn_for_launch(
+        &self,
+        provider_id: &str,
+        config: &AcpAdapterConfig,
+        workspace_root: Utf8PathBuf,
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+        version: Option<crate::config::AgentLaunchVersion>,
+    ) -> Result<AdapterConnectionResolution> {
         let key = AdapterConnectionKey::new(provider_id, workspace_root);
-        let signature =
-            AdapterConfigSignature::new(config, use_local_claude, require_local_claude_executable);
-        if let Some(existing) = self.existing_ready_connection(&key, &signature) {
+        self.creation_gate.ensure_open()?;
+        let mode = if version.is_some() {
+            AdapterLaunchMode::Prepared
+        } else {
+            AdapterLaunchMode::Raw {
+                use_local_claude,
+                require_local_claude_executable,
+            }
+        };
+        let signature = AdapterConfigSignature::new(config, mode, version);
+        signature.ensure_current(provider_id)?;
+        if let Some(existing) = self.existing_ready_connection(&key, &signature)? {
             return Ok(AdapterConnectionResolution {
                 connection: existing,
                 outcome: AdapterConnectionOutcome::Reused,
             });
         }
 
-        let _creation_guard = self.creation_gate.enter(&key)?;
-        if let Some(existing) = self.existing_ready_connection(&key, &signature) {
+        let creation = self.creation_gate.enter(&key)?;
+        signature.ensure_current(provider_id)?;
+        if let Some(existing) = self.existing_ready_connection(&key, &signature)? {
             return Ok(AdapterConnectionResolution {
                 connection: existing,
                 outcome: AdapterConnectionOutcome::Reused,
             });
         }
 
-        let stale = self
-            .connections
-            .lock()
-            .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?
-            .remove(&key);
+        let stale = {
+            let mut connections = self
+                .connections
+                .lock()
+                .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?;
+            // A changed executable can race an already admitted foreground
+            // turn. Borrowing and removal share this lock. Explicit closes
+            // and transport failures still own their normal teardown paths.
+            if let Some(current) = connections.get(&key)
+                && current.signature != signature
+                && (current.user_count() != 0 || current.active_prompt_count() != 0)
+                && !current.is_transport_closed()
+            {
+                use crate::runtime_error::{
+                    RuntimeErrorDomain, manual_runtime_error_info, runtime_error,
+                };
+                const BUSY: &str = "acp.prompt-session-busy";
+                return Err(runtime_error(manual_runtime_error_info(
+                    RuntimeErrorDomain::RuntimeIo,
+                    BUSY,
+                    BUSY,
+                    serde_json::json!({}),
+                )));
+            }
+            connections.remove(&key)
+        };
         let outcome = if let Some(stale) = stale {
             let reason = if stale.signature != signature {
                 AdapterShutdownReason::ConfigChanged
@@ -2778,19 +3236,25 @@ impl AdapterConnectionManager {
             AdapterConnectionOutcome::Spawned
         };
 
-        let connection = AdapterConnection::spawn(
+        drop(creation.permit()?);
+        let mut connection = AdapterConnection::spawn(
             Some(key.clone()),
             provider_id,
             config,
             &key.workspace_root,
-            use_local_claude,
-            require_local_claude_executable,
+            mode,
+            version,
         )?;
-        let connection = AdapterConnectionUse::new(connection);
+        if let Err(error) = signature.ensure_current(provider_id) {
+            connection.release = Some(AdapterShutdownReason::ConfigChanged);
+            return Err(error);
+        }
+        let _permit = creation.permit()?;
         self.connections
             .lock()
             .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?
             .insert(key, Arc::clone(&connection));
+        connection.release = None;
         Ok(AdapterConnectionResolution {
             connection,
             outcome,
@@ -2826,22 +3290,34 @@ impl AdapterConnectionManager {
         &self,
         key: &AdapterConnectionKey,
         signature: &AdapterConfigSignature,
-    ) -> Option<AdapterConnectionUse> {
-        let connection = self.connections.lock().ok()?.get(key).cloned()?;
+    ) -> Result<Option<AdapterConnectionUse>> {
+        let lock_pool = || {
+            self.connections
+                .lock()
+                .map_err(|_| anyhow!("ACP connection manager lock poisoned"))
+        };
+        let Some(connection) = lock_pool()?.get(key).cloned() else {
+            return Ok(None);
+        };
         if connection.signature != *signature
             || connection.is_exited()
             || connection.is_transport_closed()
         {
-            return None;
+            return Ok(None);
         }
         // Health checks may touch the child lock; do not hold the pool lock
         // across them. Revalidate membership before atomically borrowing.
-        let connections = self.connections.lock().ok()?;
-        let current = connections.get(key)?;
-        if !Arc::ptr_eq(current, &connection) {
-            return None;
+        let state = self.creation_gate.lock()?;
+        self.creation_gate
+            .check_provider(&state, &key.provider_id)?;
+        let connections = lock_pool()?;
+        if !connections
+            .get(key)
+            .is_some_and(|c| Arc::ptr_eq(c, &connection))
+        {
+            return Ok(None);
         }
-        Some(AdapterConnectionUse::new(connection))
+        Ok(Some(AdapterConnectionUse::new(connection)))
     }
 
     pub fn register_attempt_session(
@@ -2951,7 +3427,7 @@ impl AdapterConnectionManager {
                 .iter()
                 .filter(|(key, connection)| {
                     !attached_connections.contains(&((*key).clone(), connection.generation()))
-                        && connection.active_users.load(Ordering::Acquire) == 0
+                        && connection.user_count() == 0
                         && connection.active_prompt_count() == 0
                 })
                 .map(|(key, connection)| (key.clone(), connection.last_activity_at()))
@@ -2994,244 +3470,87 @@ impl AdapterConnectionManager {
             .and_then(|attempts| attempts.get(attempt_dir.as_str()).cloned())
     }
 
-    pub fn cancel_attempt_prompt(&self, attempt_dir: &Utf8Path) -> Result<bool> {
-        let Some(session) = self.attempt_session(attempt_dir) else {
-            return Ok(false);
-        };
-        let Some(connection) = self
-            .connections
-            .lock()
-            .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?
-            .get(&session.key)
-            .cloned()
-        else {
-            self.unregister_attempt_session(attempt_dir);
-            return Ok(false);
-        };
-        if connection.generation() != session.connection_generation {
-            self.unregister_attempt_session_if_matches(attempt_dir, &session);
-            return Ok(false);
-        }
-        let frame = connection.send_cancel_notification(&session.session_id)?;
-        let raw_path = attempt_dir.join("acp.raw.jsonl");
-        let _ = append_raw_frame(
-            raw_path.as_path(),
-            "outbound",
-            frame,
-            CLOSE_RAW_MAX_SIZE,
-            CLOSE_RAW_TARGET_SIZE,
-        );
-        Ok(true)
-    }
-
-    pub fn close_attempt_session_bounded(
+    fn catalog_route(
         &self,
-        attempt_dir: &Utf8Path,
-        timeout: Duration,
-    ) -> Result<bool> {
-        let Some(session) = self.attempt_session(attempt_dir) else {
-            return Ok(false);
-        };
-        let Some(connection) = self
-            .connections
+        attempt: &Utf8Path,
+        binding: &LiveAcpSession,
+    ) -> Option<(Arc<AdapterConnection>, SessionRouteSender)> {
+        let connection = self.connections.lock().ok()?.get(&binding.key).cloned()?;
+        if connection.generation() != binding.connection_generation
+            || *connection.state.lock().ok()? != AdapterConnectionState::Open
+        {
+            return None;
+        }
+        let route = connection
+            .session_routes
             .lock()
-            .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?
-            .get(&session.key)
-            .cloned()
-        else {
-            self.unregister_attempt_session(attempt_dir);
-            return Ok(false);
-        };
-        if connection.generation() != session.connection_generation {
-            self.unregister_attempt_session_if_matches(attempt_dir, &session);
-            return Ok(false);
+            .ok()?
+            .get(&binding.session_id)
+            .cloned()?;
+        let watermark = route.watermark()?;
+        if route.session_id != binding.session_id
+            || watermark.is_closed()
+            || watermark.route_generation() != binding.route_generation
+            || self.attempt_session(attempt).as_ref() != Some(binding)
+        {
+            return None;
         }
-        match self.begin_attempt_session_detach_if_matches(attempt_dir, &session) {
-            AttemptSessionUnregisterOutcome::NotRegistered => return Ok(false),
-            AttemptSessionUnregisterOutcome::ProviderSessionStillReferenced => {
-                settle_attempt_for_session_close(attempt_dir);
-                persist_cancelled_session_snapshot(attempt_dir);
-                return Ok(true);
-            }
-            AttemptSessionUnregisterOutcome::LastProviderSessionReference => {}
-        }
-        let close_result = (|| -> Result<()> {
-            let has_active_prompt =
-                connection.active_prompt_count_for_session(&session.session_id) > 0;
-            if has_active_prompt {
-                if let Err(error) = connection.send_cancel_notification(&session.session_id) {
-                    warn!(%attempt_dir, %error, "failed to cancel ACP prompt before session close");
-                }
-            }
-            settle_attempt_for_session_close(attempt_dir);
-            if has_active_prompt {
-                let drained = connection
-                    .wait_for_prompt_drain(std::slice::from_ref(&session.session_id), timeout)?;
-                if !drained {
-                    warn!(
-                        %attempt_dir,
-                        session_id = %session.session_id,
-                        active_prompts = connection.active_prompt_count_for_session(&session.session_id),
-                        "ACP prompt drain timed out before session close"
-                    );
-                }
-            }
-            connection.close_session_bounded(&session.session_id, timeout)
-        })();
-        if let Err(error) = close_result {
-            return Err(error);
-        }
-        persist_cancelled_session_snapshot(attempt_dir);
-        self.unregister_attempt_session_if_matches(attempt_dir, &session);
-        Ok(true)
+        Some((connection, route))
     }
 
-    pub fn close_workspace_connections_bounded(
-        &self,
-        workspace_root: &Utf8Path,
-        timeout: Duration,
-    ) -> Result<()> {
-        let keys = self
-            .connections
-            .lock()
-            .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?
-            .keys()
-            .filter(|key| key.workspace_root == workspace_root)
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in keys {
-            self.close_connection_bounded(&key, timeout, AdapterShutdownReason::WorkspaceClose)?;
+    fn catalog_source(
+        &'static self,
+        attempt: &Utf8Path,
+        binding: LiveAcpSession,
+        connection: &AdapterConnection,
+        route: &SessionRouteSender,
+    ) -> Option<LiveCatalogSource> {
+        let launch_generation = connection.launch_generation();
+        if launch_generation == 0 {
+            return None;
         }
-        Ok(())
+        let attempt = attempt.to_owned();
+        Some(LiveCatalogSource {
+            provider_id: binding.key.provider_id.clone(),
+            cwd: route.inner.session_cwd.get()?.clone(),
+            launch_fingerprint: connection.launch_fingerprint()?.to_owned(),
+            launch_generation,
+            valid: Arc::new(move || self.catalog_route(&attempt, &binding).is_some()),
+        })
     }
 
-    pub fn close_provider_connections_bounded(
-        &self,
-        provider_id: &str,
-        timeout: Duration,
-    ) -> Result<()> {
-        let connections = self
-            .connections
-            .lock()
-            .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?;
-        let keys = select_provider_connection_keys(connections.keys(), provider_id);
-        drop(connections);
-        for key in keys {
-            self.close_connection_bounded(&key, timeout, AdapterShutdownReason::ProviderClose)?;
+    pub fn live_command_source(
+        &'static self,
+        attempt: &Utf8Path,
+        session_id: &str,
+        stamp: LiveCatalogStamp,
+    ) -> Option<LiveCatalogSource> {
+        let binding = self.attempt_session(attempt)?;
+        if binding.session_id != session_id
+            || binding.connection_generation != stamp.connection_generation
+            || binding.route_generation != stamp.route_generation
+        {
+            return None;
         }
-        Ok(())
+        let (connection, route) = self.catalog_route(attempt, &binding)?;
+        self.catalog_source(attempt, binding, &connection, &route)
     }
 
-    pub fn close_all_connections_bounded(&self, timeout: Duration) -> Result<()> {
-        let keys = self
-            .connections
+    pub fn take_live_model(
+        &'static self,
+        attempt: &Utf8Path,
+    ) -> Option<(LiveCatalogSource, Value)> {
+        let binding = self.attempt_session(attempt)?;
+        let (connection, route) = self.catalog_route(attempt, &binding)?;
+        let options = route
+            .inner
+            .state
             .lock()
-            .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in keys {
-            self.close_connection_bounded(
-                &key,
-                timeout,
-                AdapterShutdownReason::AllConnectionsClose,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn close_connection_bounded(
-        &self,
-        key: &AdapterConnectionKey,
-        timeout: Duration,
-        reason: AdapterShutdownReason,
-    ) -> Result<()> {
-        let connection = {
-            let mut connections = self
-                .connections
-                .lock()
-                .map_err(|_| anyhow!("ACP connection manager lock poisoned"))?;
-            let Some(connection) = connections.get(key).cloned() else {
-                return Ok(());
-            };
-            connection.begin_draining()?;
-            connections.remove(key);
-            connection
-        };
-        connection.log_lifecycle("acp_connection_draining", reason.as_str());
-        let sessions = self
-            .attempt_sessions
-            .lock()
-            .map_err(|_| anyhow!("ACP attempt session lock poisoned"))?
-            .iter()
-            .filter(|(_, session)| &session.key == key)
-            .map(|(attempt_dir, session)| (attempt_dir.clone(), session.clone()))
-            .collect::<Vec<_>>();
-        let current_generation = connection.generation();
-        let session_attempts = sessions
-            .iter()
-            .filter(|(_, session)| session.connection_generation == current_generation)
-            .fold(
-                BTreeMap::<String, String>::new(),
-                |mut unique, (attempt_dir, session)| {
-                    unique
-                        .entry(session.session_id.clone())
-                        .or_insert_with(|| attempt_dir.clone());
-                    unique
-                },
-            );
-        let session_ids = session_attempts.keys().cloned().collect::<Vec<_>>();
-        let mut closed_attempts = Vec::new();
-        let mut close_errors = Vec::new();
-        for (session_id, attempt_dir) in &session_attempts {
-            if connection.active_prompt_count_for_session(session_id) > 0
-                && let Err(error) = connection.send_cancel_notification(session_id)
-            {
-                warn!(%attempt_dir, %session_id, %error, "failed to cancel ACP prompt while draining connection");
-            }
-        }
-        for (attempt_dir, _) in &sessions {
-            let attempt_path = Utf8PathBuf::from(attempt_dir);
-            settle_attempt_for_session_close(attempt_path.as_path());
-        }
-        if !connection.wait_for_prompt_drain(&session_ids, timeout)? {
-            warn!(
-                provider = %key.provider_id,
-                workspace = %key.workspace_root,
-                active_prompts = connection.active_prompt_count(),
-                "ACP prompt drain timed out before adapter shutdown"
-            );
-        }
-        for (session_id, attempt_dir) in session_attempts {
-            let attempt_path = Utf8PathBuf::from(&attempt_dir);
-            let raw_path = attempt_path.join("acp.raw.jsonl");
-            if let Err(error) = connection.close_session_bounded_with_raw_log(
-                &session_id,
-                timeout,
-                Some(raw_path.as_path()),
-            ) {
-                close_errors.push(format!("{attempt_dir}: {error}"));
-            }
-        }
-        for (attempt_dir, _) in sessions {
-            let attempt_path = Utf8PathBuf::from(&attempt_dir);
-            persist_cancelled_session_snapshot(attempt_path.as_path());
-            closed_attempts.push(attempt_dir);
-        }
-        if let Ok(mut attempts) = self.attempt_sessions.lock() {
-            for attempt_dir in closed_attempts {
-                attempts.remove(&attempt_dir);
-            }
-        }
-        connection.shutdown(reason);
-        if close_errors.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::msg(format!(
-                "failed to close ACP sessions: {}",
-                close_errors.join("; ")
-            )))
-        }
+            .ok()?
+            .pending_model_options
+            .take()?;
+        let source = self.catalog_source(attempt, binding, &connection, &route)?;
+        Some((source, options))
     }
 
     pub fn has_active_prompts_in_workspace(&self, workspace_root: &Utf8Path) -> bool {
@@ -3257,6 +3576,7 @@ impl AdapterConnectionManager {
     }
 }
 
+#[cfg(test)]
 fn select_provider_connection_keys<'a>(
     keys: impl Iterator<Item = &'a AdapterConnectionKey>,
     provider_id: &str,
@@ -3266,31 +3586,63 @@ fn select_provider_connection_keys<'a>(
         .collect()
 }
 
-fn settle_attempt_for_session_close(attempt_dir: &Utf8Path) {
+fn settle_attempt_for_session_close(
+    attempt_dir: &Utf8Path,
+    session_id: &str,
+    header: Option<&AcpLifecycleHeader>,
+    current: impl Fn() -> bool,
+) {
+    // Direct requests may be scoped to a session without a turn. Check
+    // every available owner key both during selection and at reservation.
+    let owns = |request: &AcpPromptInteractionIdentity| {
+        request
+            .session_id
+            .as_deref()
+            .is_none_or(|id| id == session_id)
+            && request
+                .turn_id
+                .as_ref()
+                .zip(header.and_then(|h| h.turn_id.as_ref()))
+                .is_none_or(|(actual, expected)| actual == expected)
+            && request
+                .prompt_event_id
+                .as_ref()
+                .zip(header.and_then(|h| h.prompt_event_id.as_ref()))
+                .is_none_or(|(actual, expected)| actual == expected)
+            && current()
+    };
     let decided_at = current_timestamp();
-    if let Err(error) = cancel_pending_permission_requests(attempt_dir, decided_at.clone()) {
+    if let Err(error) =
+        cancel_pending_permission_requests_if(attempt_dir, decided_at.clone(), &owns)
+    {
         warn!(%attempt_dir, %error, "failed to cancel pending ACP permission requests before session close");
     }
-    if let Err(error) = cancel_pending_elicitation_requests(attempt_dir, decided_at) {
+    if let Err(error) = cancel_pending_elicitation_requests_if(attempt_dir, decided_at, &owns) {
         warn!(%attempt_dir, %error, "failed to cancel pending ACP elicitation requests before session close");
     }
 }
 
-fn persist_cancelled_session_snapshot(attempt_dir: &Utf8Path) {
-    let path = attempt_dir.join("acp.snapshot.json");
-    if let Err(error) = persist_cancelled_session_file(&path) {
-        warn!(%path, %error, "failed to persist cancelled ACP session metadata after session close");
+fn persist_cancelled_session_snapshot(
+    attempt_dir: &Utf8Path,
+    expected: Option<&AcpLifecycleHeader>,
+) -> Result<()> {
+    if let Some(expected) = expected {
+        persist_session_terminal_if_current(
+            &attempt_dir.join("acp.snapshot.json"),
+            Some(expected),
+            AcpLatestTurnStatus::Cancelled,
+            "cancelled",
+            &current_timestamp(),
+        )?;
     }
-}
-
-fn persist_cancelled_session_file(path: &Utf8Path) -> Result<()> {
-    let now = current_timestamp();
-    persist_session_terminal(path, AcpLatestTurnStatus::Cancelled, "cancelled", &now)?;
     Ok(())
 }
 
 static ADAPTER_CONNECTION_MANAGER: LazyLock<AdapterConnectionManager> =
     LazyLock::new(AdapterConnectionManager::default);
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3974,7 +4326,7 @@ mod tests {
             response
         });
 
-        settle_attempt_for_session_close(&attempt_dir);
+        settle_attempt_for_session_close(&attempt_dir, &session_id, None, || true);
         assert!(
             prompts
                 .wait_for_sessions(std::slice::from_ref(&session_id), Duration::from_secs(1))
@@ -4654,8 +5006,12 @@ mod tests {
         )
         .unwrap();
 
-        settle_attempt_for_session_close(&attempt_dir);
-        persist_cancelled_session_snapshot(&attempt_dir);
+        settle_attempt_for_session_close(&attempt_dir, "session-1", None, || true);
+        let header = crate::acp::events::read_lifecycle_header_snapshot(
+            &attempt_dir.join("acp.snapshot.json"),
+        )
+        .unwrap();
+        persist_cancelled_session_snapshot(&attempt_dir, header.as_ref()).unwrap();
 
         assert!(!pending_permission_file(&attempt_dir, request_id).exists());
         let items = load_timeline_items(&attempt_dir.join("acp.timeline.jsonl")).unwrap();

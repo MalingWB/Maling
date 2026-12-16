@@ -12,6 +12,7 @@ use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::acp::control::AcpRuntimeControlCursor;
+use crate::acp::ownership::{self, AttemptLease};
 use crate::provider::{ConversationPromptInput, UserPromptQuote};
 use crate::runtime_error::{
     RuntimeErrorDomain, RuntimeErrorInfo, manual_runtime_error_info, normalize_runtime_error,
@@ -1589,6 +1590,58 @@ struct BorrowedAcpRawFrame<'a> {
     frame: &'a Value,
 }
 
+#[cfg(test)]
+thread_local! {
+    static RAW_ROLL_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RAW_ROLL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// The rotation threshold is normally 5 MiB. Allow a larger atomic handshake
+// but never grow an untrimmable diagnostic prefix without a storage bound.
+const RAW_HANDSHAKE_LIMIT: u64 = 32 << 20;
+
+// Only oversized journals need a hint. It never authorizes discarding a
+// byte: a real roll always validates the entire candidate again.
+#[derive(PartialEq, Eq)]
+struct RawFileStamp {
+    identity: String,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+impl RawFileStamp {
+    fn read(path: &Utf8Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        Some(Self {
+            identity: ownership::regular_file_id(&file).ok()?,
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RawPrefix {
+    Pinned,
+    RolledToHandshake,
+    OversizedMixed { pinned: u64 },
+    Damaged,
+}
+
+type RawRollHints = indexmap::IndexMap<Utf8PathBuf, (RawFileStamp, RawPrefix)>;
+static RAW_ROLL_HINTS: LazyLock<parking_lot::Mutex<RawRollHints>> = LazyLock::new(Default::default);
+
+fn remember_raw_prefix(path: &Utf8Path, stamp: Option<RawFileStamp>, state: RawPrefix) {
+    const LIMIT: usize = 64;
+    let Some(stamp) = stamp else { return };
+    let mut hints = RAW_ROLL_HINTS.lock();
+    if hints.len() >= LIMIT && !hints.contains_key(path) {
+        hints.shift_remove_index(0);
+    }
+    hints.insert(path.to_owned(), (stamp, state));
+}
+
 pub(crate) fn append_raw_frames_observed<'a>(
     path: &Utf8Path,
     direction: &str,
@@ -1598,9 +1651,16 @@ pub(crate) fn append_raw_frames_observed<'a>(
 ) -> Result<RawFrameAppendOutcome> {
     let started_at = Instant::now();
     let timestamp = current_timestamp();
+    let mut first_update = None;
     let encoded = frames
         .into_iter()
-        .map(|frame| {
+        .enumerate()
+        .map(|(position, frame)| {
+            if first_update.is_none()
+                && frame.get("method").and_then(Value::as_str) == Some("session/update")
+            {
+                first_update = Some(position);
+            }
             serde_json::to_vec(&BorrowedAcpRawFrame {
                 timestamp: &timestamp,
                 direction,
@@ -1614,13 +1674,143 @@ pub(crate) fn append_raw_frames_observed<'a>(
             roll: None,
         });
     }
-    with_jsonl_file_lock(path, || {
-        append_jsonl_lines_flushed_unlocked(path, &encoded)?;
-        let roll = roll_raw_log(path, max_size, target_size).unwrap_or(None);
-        Ok(RawFrameAppendOutcome {
-            elapsed: started_at.elapsed(),
-            roll,
+    use super::timeline::maintenance::{self, LogKind};
+    // Raw diagnostics are best-effort. Preserve the error for the recorder,
+    // but never log a frame, filesystem path or a warning per packet.
+    (|| -> Result<_> {
+        let _lease = maintenance::begin_write(path, LogKind::Raw)?;
+        with_jsonl_file_lock(path, || {
+            let offset = maintenance::verify_raw_tail_unlocked(path)?;
+            let estimated = encoded.iter().fold(offset, |bytes, line| {
+                bytes.saturating_add(line.len() as u64 + 1)
+            });
+            // A caller can set a target larger than the roll trigger. Honor
+            // it for updates, but never let it bypass the handshake bound.
+            let handshake_limit = max_size.max(RAW_HANDSHAKE_LIMIT);
+            let oversized = estimated > max_size && estimated > target_size.min(handshake_limit);
+            let previous = RAW_ROLL_HINTS.lock().shift_remove(path);
+            let stamp = if oversized || previous.is_some() {
+                RawFileStamp::read(path)
+            } else {
+                None
+            };
+            let known =
+                previous.and_then(|(old, state)| (stamp.as_ref() == Some(&old)).then_some(state));
+            if matches!(known, Some(RawPrefix::Damaged)) {
+                remember_raw_prefix(path, stamp, RawPrefix::Damaged);
+                return Err(maintenance::MaintenanceError::UnsupportedDamage.into());
+            }
+            if let Some(state @ RawPrefix::OversizedMixed { pinned }) = known
+                && pinned > handshake_limit
+            {
+                remember_raw_prefix(path, stamp, state);
+                return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge).into());
+            }
+            // If even the existing prefix exceeds the budget, trimming every
+            // incoming update still cannot make a valid candidate.
+            let unchanged_prefix = matches!(
+                known,
+                Some(RawPrefix::Pinned | RawPrefix::RolledToHandshake)
+            ) && (first_update.is_none() || offset > handshake_limit);
+            // An earlier verified roll left only the handshake. With no space
+            // for any updates the whole incoming batch would be trimmed, so
+            // there is no write to perform. Never skip a new handshake frame.
+            if oversized
+                && first_update == Some(0)
+                && matches!(known, Some(RawPrefix::RolledToHandshake))
+                && (target_size..=handshake_limit).contains(&offset)
+            {
+                remember_raw_prefix(path, stamp, RawPrefix::RolledToHandshake);
+                return Ok(RawFrameAppendOutcome {
+                    elapsed: started_at.elapsed(),
+                    roll: None,
+                });
+            }
+            if unchanged_prefix && estimated > handshake_limit {
+                remember_raw_prefix(path, stamp, RawPrefix::Pinned);
+                return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge).into());
+            }
+            let roll = if oversized && !unchanged_prefix {
+                // Validate the bytes we might discard before even appending.
+                // The ordinary append path only verifies the terminal frame.
+                #[cfg(test)]
+                RAW_ROLL_BYTES.set(RAW_ROLL_BYTES.get() + offset);
+                #[cfg(test)]
+                RAW_ROLL_SCANS.set(RAW_ROLL_SCANS.get() + 1);
+                let mut candidate = if offset == 0 {
+                    Vec::new()
+                } else {
+                    std::fs::read(path)?
+                };
+                // Mirror the append protocol in memory for an unterminated
+                // record or an incomplete final fragment.
+                candidate.resize(usize::try_from(offset)?, b'\n');
+                let mut pinned = 0;
+                let mut updating = false;
+                for line in candidate.split_inclusive(|byte| *byte == b'\n') {
+                    let frame = match maintenance::raw_frame(line) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            remember_raw_prefix(path, stamp, RawPrefix::Damaged);
+                            return Err(error);
+                        }
+                    };
+                    updating |=
+                        frame.frame.get("method").and_then(Value::as_str) == Some("session/update");
+                    if !updating {
+                        pinned += line.len();
+                    }
+                }
+                let existing_prefix_only = !updating;
+                for (position, line) in encoded.iter().enumerate() {
+                    updating |= first_update == Some(position);
+                    if !updating {
+                        pinned += line.len() + 1;
+                    }
+                    candidate.extend_from_slice(line);
+                    candidate.push(b'\n');
+                }
+                if pinned as u64 > handshake_limit {
+                    if existing_prefix_only {
+                        remember_raw_prefix(path, stamp, RawPrefix::Pinned);
+                    } else {
+                        // The first update was already on disk, so the measured
+                        // prefix excludes every byte of the rejected batch.
+                        let state = RawPrefix::OversizedMixed {
+                            pinned: pinned as u64,
+                        };
+                        remember_raw_prefix(path, stamp, state);
+                    }
+                    return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge).into());
+                }
+                let result = roll_raw_log(path, &candidate, pinned, target_size)?;
+                if result
+                    .as_ref()
+                    .is_some_and(|stats| stats.after_bytes == pinned as u64)
+                {
+                    let after = RawFileStamp::read(path).filter(|file| file.len == pinned as u64);
+                    remember_raw_prefix(path, after, RawPrefix::RolledToHandshake);
+                }
+                result
+            } else {
+                None
+            };
+            if roll.is_none() {
+                append_jsonl_lines_flushed_unlocked(path, &encoded)?;
+                if oversized && estimated > target_size {
+                    let after = RawFileStamp::read(path).filter(|file| file.len == estimated);
+                    remember_raw_prefix(path, after, RawPrefix::Pinned);
+                }
+            }
+            Ok(RawFrameAppendOutcome {
+                elapsed: started_at.elapsed(),
+                roll,
+            })
         })
+    })()
+    .inspect_err(|_| {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| tracing::warn!(code = "acp.raw-write-unavailable"));
     })
 }
 
@@ -1628,32 +1818,14 @@ pub(crate) fn append_raw_frames_observed<'a>(
 /// `session/update`) and only trimming the streaming update section.
 fn roll_raw_log(
     path: &Utf8Path,
-    max_size: u64,
+    content: &[u8],
+    pinned_bytes: usize,
     target_size: u64,
 ) -> Result<Option<RawLogRollStats>> {
     use std::io::Write;
-    let meta = match std::fs::metadata(path.as_std_path()) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
-    };
-    let before_bytes = meta.len();
-    if meta.len() <= max_size {
-        return Ok(None);
-    }
-    let content = std::fs::read(path.as_std_path())?;
+    let before_bytes = content.len() as u64;
 
-    // Find byte offset of the first session/update line — only trim from there onward.
-    let mut pinned_bytes = 0usize;
-    let marker = br#""method":"session/update""#;
-    let mut found_updatable = false;
-    for line in content.split_inclusive(|byte| *byte == b'\n') {
-        if line.windows(marker.len()).any(|window| window == marker) {
-            found_updatable = true;
-            break;
-        }
-        pinned_bytes += line.len();
-    }
-    if !found_updatable {
+    if pinned_bytes == content.len() {
         return Ok(None);
     }
 
@@ -1679,10 +1851,11 @@ fn roll_raw_log(
     let drop_bytes = drop_bytes.min(updatable.len());
 
     let roll_started_at = Instant::now();
-    let mut file = std::fs::File::create(path.as_std_path())?;
-    file.write_all(&content[..updatable_start])?;
-    file.write_all(&updatable[drop_bytes..])?;
-    file.flush()?;
+    atomic_write_file(path.as_std_path(), |file| -> Result<()> {
+        file.write_all(&content[..updatable_start])?;
+        file.write_all(&updatable[drop_bytes..])?;
+        Ok(())
+    })?;
     let after_bytes = std::fs::metadata(path.as_std_path())
         .map(|metadata| metadata.len())
         .unwrap_or_else(|_| before_bytes.saturating_sub(drop_bytes as u64));
@@ -1735,7 +1908,10 @@ pub fn append_ui_event(path: &Utf8Path, event: &AcpUiEvent) -> Result<()> {
 }
 
 pub fn write_timeline_items(path: &Utf8Path, items: &[AcpUiEvent]) -> Result<()> {
+    use super::timeline::maintenance::{self, LogKind};
+    let _lease = maintenance::begin_write(path, LogKind::Timeline)?;
     with_jsonl_file_lock(path, || {
+        maintenance::verify_replacement_unlocked(path)?;
         ensure_parent_dir(path)?;
         atomic_write_file(path.as_std_path(), |file| -> Result<()> {
             for item in items {
@@ -2205,9 +2381,17 @@ static SESSION_METADATA_LOCKS: LazyLock<Vec<Mutex<()>>> = LazyLock::new(|| {
 });
 const MAX_EXECUTION_ERRORS: usize = 128;
 const MAX_EXECUTION_ERROR_DETAIL_BYTES: usize = 16 * 1024;
+struct ActiveExecution {
+    owner: AcpLifecycleOwner,
+    // Whether this lease is still transferable by a claim. A duplicate
+    // request must not consume a running executor, even on snapshot failure.
+    claimable: bool,
+    _lease: AttemptLease,
+}
+
 #[derive(Default)]
 struct SessionExecutions {
-    active: HashMap<String, AcpLifecycleOwner>,
+    active: HashMap<String, ActiveExecution>,
     errors: indexmap::IndexMap<String, AcpExecutionError>,
 }
 static SESSION_EXECUTIONS: LazyLock<Mutex<SessionExecutions>> =
@@ -2236,9 +2420,11 @@ pub fn observe_session_execution_error(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let key = execution_scope(path);
-    if !registry.active.get(&key).is_some_and(|active| {
-        active.turn_id == owner.turn_id && active.operation_id == owner.operation_id
-    }) {
+    if !registry
+        .active
+        .get(&key)
+        .is_some_and(|active| active.owner == *owner)
+    {
         return false;
     }
     if registry
@@ -2274,15 +2460,37 @@ pub fn observe_session_execution_error(
     true
 }
 
+/// Release an admission only if the executor has not claimed it yet.
+pub fn release_session_admission(path: &Utf8Path, owner: &AcpLifecycleOwner) -> bool {
+    release_matching_execution(path, owner, true)
+}
+
 pub fn release_session_execution(path: &Utf8Path, owner: &AcpLifecycleOwner) {
-    let mut registry = SESSION_EXECUTIONS
+    release_matching_execution(path, owner, false);
+}
+
+fn release_matching_execution(
+    path: &Utf8Path,
+    owner: &AcpLifecycleOwner,
+    admission_only: bool,
+) -> bool {
+    // Claim changes the registered generation under this same metadata lock.
+    let _guard = session_metadata_lock(path)
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(|e| e.into_inner());
+    let mut registry = SESSION_EXECUTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let key = execution_scope(path);
-    if registry.active.get(&key).is_some_and(|active| {
-        active.turn_id == owner.turn_id && active.operation_id == owner.operation_id
-    }) {
-        registry.active.remove(&key);
+    if registry
+        .active
+        .get(&key)
+        .is_some_and(|active| active.owner == *owner && (!admission_only || active.claimable))
+    {
+        let previous = registry.active.remove(&key);
+        drop(registry);
+        drop(previous);
+        true
+    } else {
+        false
     }
 }
 
@@ -2299,27 +2507,31 @@ fn admission_metadata_base(path: &Utf8Path) -> Result<Option<Value>> {
     Ok(None)
 }
 
-fn mark_session_turn_active(path: &Utf8Path, owner: AcpLifecycleOwner) -> Result<()> {
-    let mut registry = SESSION_EXECUTIONS
-        .lock()
-        .map_err(|_| anyhow::anyhow!("ACP active session turn registry poisoned"))?;
+fn mark_session_turn_active(path: &Utf8Path, owner: AcpLifecycleOwner, lease: AttemptLease) {
     let key = execution_scope(path);
+    let mut registry = SESSION_EXECUTIONS.lock().unwrap_or_else(|e| e.into_inner());
     registry.errors.shift_remove(&key);
-    registry.active.insert(key, owner);
-    Ok(())
+    let previous = registry.active.insert(
+        key,
+        ActiveExecution {
+            owner,
+            claimable: true,
+            _lease: lease,
+        },
+    );
+    drop(registry);
+    drop(previous);
 }
 
 fn clear_session_turn_active(path: &Utf8Path, turn_id: Option<&str>) {
     let Some(turn_id) = turn_id else { return };
     if let Ok(mut registry) = SESSION_EXECUTIONS.lock() {
         let key = execution_scope(path);
-        if registry
+        let previous = registry
             .active
             .get(&key)
-            .is_some_and(|owner| owner.turn_id == turn_id)
-        {
-            registry.active.remove(&key);
-        }
+            .is_some_and(|active| active.owner.turn_id == turn_id)
+            .then(|| registry.active.remove(&key));
         if registry
             .errors
             .get(&key)
@@ -2327,6 +2539,8 @@ fn clear_session_turn_active(path: &Utf8Path, turn_id: Option<&str>) {
         {
             registry.errors.shift_remove(&key);
         }
+        drop(registry);
+        drop(previous);
     }
 }
 
@@ -2336,13 +2550,64 @@ fn session_turn_is_active(path: &Utf8Path, turn_id: Option<&str>) -> bool {
         registry
             .active
             .get(&execution_scope(path))
-            .is_some_and(|owner| owner.turn_id == turn_id)
+            .is_some_and(|active| active.owner.turn_id == turn_id)
     })
 }
 
-fn session_metadata_lock(path: &Utf8Path) -> &Mutex<()> {
+/// Only a locally claimed turn can consume its own response. A foreign
+/// or unverified executor is unavailable here, not proof of cancellation.
+/// Hold the same lock as release/settlement through the signal write only.
+pub(super) fn with_interaction_turn(
+    attempt_dir: &Utf8Path,
+    turn_id: &str,
+    respond: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let path = attempt_dir.join("acp.snapshot.json");
+    let _guard = session_metadata_lock(&path)
+        .lock()
+        .map_err(|_| ownership::unverified())?;
+    // A bare signal may predate lifecycle metadata. A managed operation
+    // still needs proof of ownership if its submission has been lost.
+    if let Some(value) = admission_metadata_base(&path)?
+        && (value.get("promptSubmission").is_some() || value.get("lifecycleOperationId").is_some())
+    {
+        let submission = value
+            .get("promptSubmission")
+            .ok_or_else(ownership::unverified)?;
+        let header = lifecycle_header_from_value(&value);
+        if header.turn_id.as_deref() != Some(turn_id)
+            || lifecycle_is_terminal(&header)
+            || lifecycle_is_stopping(&header)
+        {
+            return Ok(false);
+        }
+        let registry = SESSION_EXECUTIONS
+            .lock()
+            .map_err(|_| ownership::unverified())?;
+        let active = registry
+            .active
+            .get(&execution_scope(&path))
+            .filter(|active| !active.claimable && active.owner.turn_id == turn_id)
+            .ok_or_else(ownership::control_unavailable)?;
+        if submission.get("executionLock").and_then(Value::as_str) != Some(active._lease.proof())
+            || submission.get("turnId").and_then(Value::as_str) != Some(turn_id)
+            || submission.get("operationId").and_then(Value::as_str)
+                != header.operation_id.as_deref()
+            || header.operation_id.as_deref() != Some(active.owner.operation_id.as_str())
+        {
+            return Err(ownership::unverified());
+        }
+    }
+    respond()
+}
+
+fn metadata_writer(path: &Utf8Path) -> Result<AttemptLease> {
+    AttemptLease::try_write(path.parent().ok_or_else(ownership::unverified)?)
+}
+
+fn session_metadata_lock(path: &Utf8Path) -> &'static Mutex<()> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
+    path.parent().unwrap_or(path).hash(&mut hasher);
     &SESSION_METADATA_LOCKS[(hasher.finish() as usize) % SESSION_METADATA_LOCK_STRIPES]
 }
 
@@ -2623,6 +2888,7 @@ pub fn patch_session_metadata<F>(path: &Utf8Path, patch: F) -> Result<Value>
 where
     F: FnOnce(&mut Value) -> Result<()>,
 {
+    let _lease = metadata_writer(path)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     let mut value = if let Some(value) = admission_metadata_base(path)? {
         value
@@ -2678,9 +2944,7 @@ pub fn inspect_session_turn(
     path: &Utf8Path,
     submission: &AcpPromptSubmission,
 ) -> Result<Option<AcpTurnAdmission>> {
-    // Admission must not preserve a non-terminal turn from a prior process.
-    // The active registry is intentionally process-local, so reconcile before
-    // classifying a retried request as an in-flight duplicate.
+    // Only explicit admission/Stop/re-entry may reconcile a prior executor.
     let _ = reconcile_orphaned_session_turn(path)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     admission_metadata_base(path)?
@@ -2716,7 +2980,26 @@ pub fn claim_session_turn_for_execution(
         return Ok(AcpTurnExecutionClaim::Stale);
     }
     let _guard = session_metadata_lock(path).lock().unwrap();
-    if !path.exists() {
+    let key = execution_scope(path);
+    // The existing admission already holds the file lock. Move its lease
+    // into this transaction so every failed read, stale Stop or failed write
+    // releases just this starter, and success transfers it without a gap.
+    let pending = {
+        let mut registry = SESSION_EXECUTIONS
+            .lock()
+            .map_err(|_| ownership::unverified())?;
+        if registry.active.get(&key).is_some_and(|active| {
+            active.claimable
+                && active.owner.turn_id == turn_id
+                && active.owner.operation_id == expected_operation_id
+                && active.owner.revision == expected_revision
+        }) {
+            registry.active.remove(&key)
+        } else {
+            None
+        }
+    };
+    if !path.try_exists()? {
         return Ok(AcpTurnExecutionClaim::Stale);
     }
     let mut value = read_json::<Value>(path)?;
@@ -2735,16 +3018,23 @@ pub fn claim_session_turn_for_execution(
     {
         return Ok(AcpTurnExecutionClaim::Stale);
     }
+    let Some(mut execution) = pending else {
+        return Ok(AcpTurnExecutionClaim::Stale);
+    };
     let accepted =
         reduce_lifecycle_header(&value, current, AcpLifecycleTransition::ExecutionClaimed)?;
     apply_lifecycle_header(&mut value, &accepted);
     value["updatedAt"] = Value::String(current_timestamp());
     write_json(path, &value)?;
-    Ok(AcpTurnExecutionClaim::Claimed(AcpLifecycleOwner {
-        turn_id: turn_id.to_string(),
-        operation_id: expected_operation_id.to_string(),
-        revision: accepted.revision,
-    }))
+    execution.owner.revision = accepted.revision;
+    execution.claimable = false;
+    let owner = execution.owner.clone();
+    SESSION_EXECUTIONS
+        .lock()
+        .map_err(|_| ownership::unverified())?
+        .active
+        .insert(key, execution);
+    Ok(AcpTurnExecutionClaim::Claimed(owner))
 }
 
 /// Admits and claims an orchestrated ACP prompt at the provider boundary.
@@ -2826,28 +3116,88 @@ pub fn admit_session_turn_for_execution(
 }
 
 pub fn reconcile_orphaned_session_turn(path: &Utf8Path) -> Result<Option<AcpLifecycleHeader>> {
-    let _guard = session_metadata_lock(path).lock().unwrap();
-    if !path.exists() {
+    let Some(current) = read_lifecycle_header_snapshot(path)? else {
+        return Ok(None);
+    };
+    if current.live_turn_activity == AcpLiveTurnActivity::Idle
+        || session_turn_is_active(path, current.turn_id.as_deref())
+    {
+        return Ok(None);
+    }
+    let owner = AcpLifecycleOwner {
+        turn_id: current.turn_id.ok_or_else(ownership::unverified)?,
+        operation_id: current.operation_id.ok_or_else(ownership::unverified)?,
+        revision: current.revision,
+    };
+    let dir = path.parent().ok_or_else(ownership::unverified)?;
+    let lease = AttemptLease::try_maintenance(dir)?;
+    reconcile_orphaned_session_turn_under_lease(&lease, path, &owner)
+}
+
+/// The command layer checks the caller's locator, branch and workflow owner.
+/// Re-read the exact metadata generation after fencing all local and foreign
+/// writers. In particular, a free file lock alone says nothing about a turn
+/// that predates this protocol or a lock file that has since been replaced.
+pub fn reconcile_orphaned_session_turn_under_lease(
+    lease: &AttemptLease,
+    path: &Utf8Path,
+    expected: &AcpLifecycleOwner,
+) -> Result<Option<AcpLifecycleHeader>> {
+    let dir = path.parent().ok_or_else(ownership::unverified)?;
+    if !lease.is_maintenance()
+        || !lease.covers(dir)
+        || !matches!(
+            path.file_name(),
+            Some("acp.snapshot.json" | "acp.session.json")
+        )
+    {
+        return Err(ownership::unverified());
+    }
+    if super::client::prompt_activity(dir).is_some()
+        || super::client::direct_background_control(dir).is_some()
+        || super::prompt_queue::has_dispatch_in_progress(dir)?
+    {
+        return Ok(None);
+    }
+    let _guard = session_metadata_lock(path)
+        .lock()
+        .map_err(|_| ownership::unverified())?;
+    if !path.try_exists()? {
         return Ok(None);
     }
     let mut value = read_json::<Value>(path)?;
-    if value.get("promptSubmission").is_none() {
+    let current = lifecycle_header_from_value(&value);
+    if current.live_turn_activity == AcpLiveTurnActivity::Idle
+        || current.turn_id.as_deref() != Some(&expected.turn_id)
+        || current.operation_id.as_deref() != Some(&expected.operation_id)
+        || current.revision != expected.revision
+    {
         return Ok(None);
     }
-    let current = lifecycle_header_from_value(&value);
+    let submission = prompt_submission_from_value(&value)
+        .map_err(|_| ownership::unverified())?
+        .ok_or_else(ownership::unverified)?;
+    if !(1..u64::MAX).contains(&current.revision)
+        || expected.turn_id.trim().is_empty()
+        || expected.operation_id.trim().is_empty()
+        || submission.turn_id != expected.turn_id
+        || submission.operation_id.trim().is_empty()
+        || (!lifecycle_is_stopping(&current) && submission.operation_id != expected.operation_id)
+        || value
+            .pointer("/promptSubmission/executionLock")
+            .and_then(Value::as_str)
+            != Some(lease.proof())
+    {
+        return Err(ownership::unverified());
+    }
     let persisted_error = persisted_turn_error(&value).or_else(|| {
-        session_execution_error(path.parent().unwrap_or(path))
+        session_execution_error(dir)
             .filter(|failure| {
                 current.turn_id.as_deref() == Some(&failure.owner.turn_id)
                     && current.operation_id.as_deref() == Some(&failure.owner.operation_id)
             })
             .map(|failure| failure.error)
     });
-    if current.live_turn_activity == AcpLiveTurnActivity::Idle
-        || session_turn_is_active(path, current.turn_id.as_deref())
-    {
-        return Ok(None);
-    }
     let was_stopping = lifecycle_is_stopping(&current);
     let has_structured_error = !turn_error_is_placeholder(persisted_error.as_ref());
     let (latest_turn_status, stop_reason) = if was_stopping {
@@ -2879,6 +3229,8 @@ pub fn reconcile_orphaned_session_turn(path: &Utf8Path) -> Result<Option<AcpLife
     }
     apply_lifecycle_header(&mut value, &terminal);
     value["updatedAt"] = Value::String(current_timestamp());
+    // A failed second write must leave queued work paused, never replayable.
+    super::prompt_queue::suspend_interrupted_turn_under_lease(lease)?;
     write_json(path, &value)?;
     clear_session_turn_active(path, terminal.turn_id.as_deref());
     Ok(Some(terminal))
@@ -3004,6 +3356,7 @@ fn merge_session_lifecycle(current: Option<&Value>, incoming: &mut Value) {
 }
 
 pub fn write_session_metadata(path: &Utf8Path, metadata: &AcpSessionMetadata) -> Result<()> {
+    let _lease = metadata_writer(path)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     let current = path
         .exists()
@@ -3028,6 +3381,7 @@ pub fn write_session_metadata_owned(
     metadata: &AcpSessionMetadata,
     owner: &AcpLifecycleOwner,
 ) -> Result<Option<AcpLifecycleHeader>> {
+    let _lease = metadata_writer(path)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     if !path.exists() {
         return Ok(None);
@@ -3056,6 +3410,12 @@ pub fn write_session_metadata_owned(
     Ok(Some(updated))
 }
 
+/// Admission and the provider boundary both verify the protected timeline.
+/// No metadata/registry lock may be held across the tail check.
+pub(super) fn verify_prompt_timeline(lease: &AttemptLease) -> Result<()> {
+    super::timeline::maintenance::verify_execution(lease)
+}
+
 /// Reliably accepts one logical prompt turn before provider initialization.
 /// The durable header is the admission record used by UI projection and stop;
 /// provider work must not start until this write succeeds.
@@ -3063,6 +3423,8 @@ pub fn begin_session_turn(
     path: &Utf8Path,
     submission: &AcpPromptSubmission,
 ) -> Result<AcpTurnAdmission> {
+    let lease = metadata_writer(path)?;
+    verify_prompt_timeline(&lease)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     let mut value = admission_metadata_base(path)?.unwrap_or_else(|| {
         serde_json::json!({
@@ -3091,6 +3453,7 @@ pub fn begin_session_turn(
     )?;
     apply_lifecycle_header(&mut value, &starting);
     value["promptSubmission"] = serde_json::to_value(submission)?;
+    value["promptSubmission"]["executionLock"] = Value::String(lease.proof().into());
     value["updatedAt"] = Value::String(submission.admitted_at.clone());
     write_json(path, &value)?;
     mark_session_turn_active(
@@ -3100,7 +3463,8 @@ pub fn begin_session_turn(
             operation_id: submission.operation_id.clone(),
             revision: starting.revision,
         },
-    )?;
+        lease,
+    );
     Ok(AcpTurnAdmission::Started(starting))
 }
 
@@ -3192,6 +3556,7 @@ fn persist_session_turn_terminal_with_error_owned(
     decided_at: &str,
     error: Option<&RuntimeErrorInfo>,
 ) -> Result<Option<AcpLifecycleHeader>> {
+    let _lease = metadata_writer(path)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     if !path.exists() {
         return Ok(None);
@@ -3266,6 +3631,7 @@ pub fn request_session_stop_outcome(
     operation_id: &str,
     decided_at: &str,
 ) -> Result<AcpStopRequestOutcome> {
+    let _lease = metadata_writer(path).map_err(|_| ownership::control_unavailable())?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     let mut value = if let Some(value) = admission_metadata_base(path)? {
         value
@@ -3345,6 +3711,7 @@ fn persist_session_terminal_matching(
     decided_at: &str,
     matches: impl FnOnce(Option<&AcpLifecycleHeader>) -> bool,
 ) -> Result<Option<AcpLifecycleHeader>> {
+    let _lease = metadata_writer(path)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     let persisted = admission_metadata_base(path)?;
     let observed = persisted.as_ref().map(lifecycle_header_from_value);
@@ -3380,14 +3747,7 @@ fn persist_session_terminal_matching(
 }
 
 pub fn read_lifecycle_header(path: &Utf8Path) -> Result<Option<AcpLifecycleHeader>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let _ = reconcile_orphaned_session_turn(path)?;
-    let _guard = session_metadata_lock(path).lock().unwrap();
-    Ok(Some(lifecycle_header_from_value(&read_json::<Value>(
-        path,
-    )?)))
+    read_lifecycle_header_snapshot(path)
 }
 
 /// Reads the durable lifecycle projection without performing orphan recovery
@@ -3441,15 +3801,16 @@ pub fn load_session_metadata_value(
     path: &Utf8Path,
     established_session_id: Option<String>,
 ) -> Result<Value> {
-    let _ = reconcile_orphaned_session_turn(path)?;
+    let _lease = metadata_writer(path)?;
     let _guard = session_metadata_lock(path).lock().unwrap();
     let mut value: Value = read_json(path)?;
-    normalize_loaded_session_metadata(&mut value, established_session_id);
     let before_canonical = value.clone();
-    let mut header = lifecycle_header_from_value(&value);
-    normalize_lifecycle_header(&value, &mut header);
+    normalize_loaded_session_metadata(&mut value, established_session_id);
+    let header = lifecycle_header_from_value(&value);
     apply_lifecycle_header(&mut value, &header);
-    if value != before_canonical {
+    // Normalization is a read projection for live turns. A specific failure
+    // can still be waiting for explicit interrupted-turn reconciliation.
+    if header.live_turn_activity == AcpLiveTurnActivity::Idle && value != before_canonical {
         write_json(path, &value)?;
     }
     Ok(value)
@@ -4853,13 +5214,13 @@ mod tests {
             operation_id: "op-new".into(),
             revision: 4,
         };
-        super::mark_session_turn_active(&path, old.clone()).unwrap();
+        super::mark_session_turn_active(&path, old.clone(), super::metadata_writer(&path).unwrap());
         assert!(super::observe_session_execution_error(
             &path,
             &old,
             &session_config_unavailable_error()
         ));
-        super::mark_session_turn_active(&path, new.clone()).unwrap();
+        super::mark_session_turn_active(&path, new.clone(), super::metadata_writer(&path).unwrap());
         assert!(!super::observe_session_execution_error(
             &path,
             &old,
@@ -4969,19 +5330,20 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = Utf8PathBuf::from_path_buf(temp.path().join("acp.snapshot.json")).unwrap();
         let error = session_config_unavailable_error();
-        crate::storage::write_json(
-            &path,
-            &serde_json::json!({
-                "acpRevision": 2, "turnId": "turn-orphan-error",
-                "lifecycleOperationId": "operation-orphan-error",
-                "availability": "established", "sessionId": "session-a",
-                "liveTurnActivity": "accepted", "latestTurnStatus": "none",
-                "turnError": error,
-                "promptSubmission": prompt_submission("turn-orphan-error", "operation-orphan-error"),
-            }),
-        )
-        .unwrap();
-        super::clear_session_turn_active(&path, Some("turn-orphan-error"));
+        let submission = prompt_submission("turn-orphan-error", "operation-orphan-error");
+        let super::AcpTurnExecutionClaim::Claimed(owner) =
+            super::admit_session_turn_for_execution(&path, &submission).unwrap()
+        else {
+            panic!("missing admission")
+        };
+        let mut value: Value = read_json(&path).unwrap();
+        value["availability"] = json!("established");
+        value["sessionId"] = json!("session-a");
+        value["turnError"] = json!(error);
+        write_json(&path, &value).unwrap();
+        super::release_session_execution(&path, &owner);
+        super::load_session_metadata_value(&path, None).unwrap();
+        assert_eq!(read_json::<Value>(&path).unwrap(), value);
         let header = super::reconcile_orphaned_session_turn(&path)
             .unwrap()
             .expect("in-flight orphan must settle");
@@ -5208,6 +5570,41 @@ mod tests {
         assert_eq!(current.revision, 3);
         assert_eq!(current.turn_id.as_deref(), Some("turn-b"));
         assert_eq!(current.live_turn_activity, AcpLiveTurnActivity::Starting);
+    }
+
+    #[test]
+    fn acp_maintenance_foreign_owner_prevents_orphan_settlement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(temp.path().join("acp.snapshot.json")).unwrap();
+        let submission = prompt_submission("follow-up", "operation");
+        begin_session_turn(&path, &submission).unwrap();
+        super::clear_session_turn_active(&path, Some(&submission.turn_id));
+        let before = std::fs::read(&path).unwrap();
+        // A different handle models a writer that has no local registry entry.
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(temp.path().join("acp.maintenance.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&other).unwrap();
+        let result = super::reconcile_orphaned_session_turn(&path);
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "a foreign writer owns this follow-up, got {result:?}"
+        );
+        assert!(!matches!(result, Ok(Some(_))));
+        drop(other);
+        let settled = super::reconcile_orphaned_session_turn(&path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.stop_reason.as_deref(), Some("process-interrupted"));
+        assert!(
+            super::reconcile_orphaned_session_turn(&path)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -8104,12 +8501,258 @@ mod tests {
         )
         .unwrap();
 
-        super::roll_raw_log(&path, 1, (pinned.len() + 1 + update_two.len()) as u64).unwrap();
+        let content = std::fs::read(&path).unwrap();
+        super::roll_raw_log(
+            &path,
+            &content,
+            pinned.len() + 1,
+            (pinned.len() + 1 + update_two.len()) as u64,
+        )
+        .unwrap();
 
         let rolled = std::fs::read_to_string(path.as_std_path()).unwrap();
         assert!(rolled.contains(pinned));
         assert!(rolled.contains(update_two));
         assert!(!rolled.contains(update_one));
+    }
+
+    #[test]
+    fn raw_roll_keeps_nested_method_text_in_the_handshake() {
+        let dir = TempDir::new().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("acp.raw.jsonl");
+        let handshake = json!({"method":"initialize","example":{"method":"session/update"}});
+        append_raw_frame(&path, "in", handshake, 4096, 2048).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        let outcome = super::append_raw_frame_observed(
+            &path,
+            "in",
+            json!({"method":"session/update"}),
+            32,
+            16,
+        )
+        .unwrap();
+        assert!(outcome.roll.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn raw_roll_rechecks_only_changed_evidence_or_first_update() {
+        let dir = TempDir::new().unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let path = root.join("acp.raw.jsonl");
+        let frame = json!({"method":"initialize","text":"x".repeat(256)});
+        let push = || append_raw_frame(&path, "in", frame.clone(), 512, 384);
+        push().unwrap();
+        push().unwrap();
+        let before = super::RAW_ROLL_BYTES.get();
+        for _ in 0..10 {
+            push().unwrap();
+        }
+        assert_eq!(
+            super::RAW_ROLL_BYTES.get(),
+            before,
+            "reparsed an untrimmable prefix"
+        );
+        let pinned = std::fs::read(&path).unwrap();
+        let result = super::append_raw_frame_observed(
+            &path,
+            "in",
+            json!({"method":"session/update"}),
+            512,
+            384,
+        )
+        .unwrap();
+        assert!(result.roll.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), pinned);
+        let mut corrupt = pinned.clone();
+        corrupt[1] = 0;
+        crate::storage::atomic_write_file(path.as_std_path(), |file| {
+            std::io::Write::write_all(file, &corrupt)
+        })
+        .unwrap();
+        assert!(push().is_err());
+        let checked = super::RAW_ROLL_BYTES.get();
+        assert!(push().is_err());
+        assert!(append_raw_frame(&path, "in", frame.clone(), 64 << 20, 48 << 20).is_err());
+        assert_eq!(
+            super::RAW_ROLL_BYTES.get(),
+            checked,
+            "reparsed known damage"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        std::fs::write(&path, pinned).unwrap();
+        push().unwrap();
+    }
+
+    #[test]
+    fn raw_roll_does_not_rewrite_the_same_oversized_handshake_on_every_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("acp.raw.jsonl");
+        let update = || append_raw_frame(&path, "in", json!({"method":"session/update"}), 512, 384);
+        append_raw_frame(
+            &path,
+            "in",
+            json!({"method":"initialize","text":"x".repeat(1024)}),
+            512,
+            384,
+        )
+        .unwrap();
+        let pinned = std::fs::read(&path).unwrap();
+        update().unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        let identity = super::ownership::regular_file_id(&original).unwrap();
+        let checks = super::RAW_ROLL_SCANS.get();
+        for _ in 0..20 {
+            update().unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), pinned);
+        assert_eq!(super::RAW_ROLL_SCANS.get(), checks);
+        assert_eq!(
+            super::ownership::regular_file_id(&std::fs::File::open(&path).unwrap()).unwrap(),
+            identity
+        );
+        // A batch that adds more handshake data before the first update must still persist it.
+        let batch = [json!({"method":"ping"}), json!({"method":"session/update"})];
+        super::append_raw_frames_observed(&path, "in", &batch, 512, 384).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ping"));
+    }
+
+    #[test]
+    fn raw_roll_rejects_unbounded_handshakes_without_destroying_existing_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path())
+            .unwrap()
+            .join("acp.raw.jsonl");
+        let row = format!(
+            "{}\n",
+            serde_json::json!({"timestamp":"1","direction":"in","frame":{"method":"initialize","text":"x".repeat(4096)}})
+        );
+        let bytes = row.as_bytes().repeat((32 << 20) / row.len());
+        std::fs::write(&path, &bytes).unwrap();
+        let next = serde_json::json!({"method":"initialize","params":"x".repeat(row.len())});
+        assert!(append_raw_frame(&path, "in", next.clone(), 5 << 20, 64 << 20).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        for _ in 0..2 {
+            let error = append_raw_frame(&path, "in", next.clone(), 5 << 20, 4 << 20).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::FileTooLarge
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        // A real update is still trimmable, and raising the configured budget is allowed.
+        append_raw_frame(
+            &path,
+            "in",
+            serde_json::json!({"method":"session/update"}),
+            5 << 20,
+            4 << 20,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        append_raw_frame(&path, "in", next, 40 << 20, 39 << 20).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 32 << 20);
+
+        // Lowering the budget can leave an already oversized pure handshake.
+        // The first rejected update establishes the proof for subsequent ones.
+        let oversized = std::fs::read(&path).unwrap();
+        let update = || {
+            let error = append_raw_frame(
+                &path,
+                "in",
+                json!({"method":"session/update"}),
+                5 << 20,
+                4 << 20,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::FileTooLarge
+            );
+        };
+        update();
+        let checks = super::RAW_ROLL_SCANS.get();
+        for _ in 0..3 {
+            update();
+        }
+        assert_eq!(super::RAW_ROLL_SCANS.get(), checks);
+        assert_eq!(std::fs::read(&path).unwrap(), oversized);
+
+        // A previously accepted update changes the file from a pure handshake
+        // to a mixed log. Rejecting a smaller budget must remain bounded too.
+        let send = || {
+            append_raw_frame(
+                &path,
+                "in",
+                json!({"method":"session/update"}),
+                40 << 20,
+                4 << 20,
+            )
+            .unwrap();
+        };
+        send();
+        let mixed = std::fs::read(&path).unwrap();
+        assert!(mixed.len() > oversized.len());
+        update();
+        let checks = super::RAW_ROLL_SCANS.get();
+        for _ in 0..3 {
+            update();
+        }
+        assert_eq!(super::RAW_ROLL_SCANS.get(), checks);
+        assert_eq!(std::fs::read(&path).unwrap(), mixed);
+        send();
+        assert!(std::fs::metadata(&path).unwrap().len() > mixed.len() as u64);
+    }
+
+    #[test]
+    #[ignore = "release measurement of oversized Raw journals"]
+    fn raw_roll_oversize_benchmark() {
+        for mib in [6u64, 12, 24] {
+            for damaged in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let path = camino::Utf8Path::from_path(dir.path())
+                    .unwrap()
+                    .join("acp.raw.jsonl");
+                let row = format!(
+                    "{}\n",
+                    json!({"timestamp":"1","direction":"in","frame":{"method":"initialize","text":"x".repeat(4096)}})
+                );
+                let mut bytes = row.as_bytes().repeat((mib as usize) * 256);
+                if damaged {
+                    bytes[row.len() * 128 + 1] = 0;
+                }
+                std::fs::write(&path, &bytes).unwrap();
+                let mut samples = vec![];
+                for i in 0..22 {
+                    if i == 2 {
+                        super::RAW_ROLL_BYTES.set(0);
+                        super::RAW_ROLL_SCANS.set(0);
+                    }
+                    let start = std::time::Instant::now();
+                    let result =
+                        append_raw_frame(&path, "in", json!({"method":"ping"}), 5 << 20, 4 << 20);
+                    assert_eq!(result.is_err(), damaged);
+                    if i >= 2 {
+                        samples.push(start.elapsed());
+                    }
+                }
+                samples.sort();
+                eprintln!(
+                    "raw-roll bytes={} damaged={damaged} scans={} rescanned={} median={:?} p95={:?}",
+                    bytes.len(),
+                    super::RAW_ROLL_SCANS.get(),
+                    super::RAW_ROLL_BYTES.get(),
+                    samples[9],
+                    samples[18]
+                );
+                assert_eq!(super::RAW_ROLL_SCANS.get(), 0);
+                assert_eq!(super::RAW_ROLL_BYTES.get(), 0);
+            }
+        }
     }
 
     #[test]

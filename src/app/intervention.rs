@@ -767,6 +767,13 @@ impl<'a> InterventionCommandService<'a> {
         if pending.identity.interaction_id != request_id
             || pending.identity.kind != AcpPromptInteractionKind::Permission
             || permission_response_file(&attempt_dir, request_id).exists()
+            || pending
+                .identity
+                .pending_settlement(&attempt_dir)
+                .map_err(|_| {
+                    InterventionError::new(InterventionErrorCode::InterventionStorageUnavailable)
+                })?
+                != AcpInteractionSettlement::Pending
         {
             return Err(InterventionError::new(
                 InterventionErrorCode::InterventionAlreadyHandled,
@@ -799,6 +806,13 @@ impl<'a> InterventionCommandService<'a> {
         if pending.identity.interaction_id != elicitation_id
             || pending.identity.kind != AcpPromptInteractionKind::Elicitation
             || elicitation_response_file(&attempt_dir, elicitation_id).exists()
+            || pending
+                .identity
+                .pending_settlement(&attempt_dir)
+                .map_err(|_| {
+                    InterventionError::new(InterventionErrorCode::InterventionStorageUnavailable)
+                })?
+                != AcpInteractionSettlement::Pending
         {
             return Err(InterventionError::new(
                 InterventionErrorCode::InterventionAlreadyHandled,

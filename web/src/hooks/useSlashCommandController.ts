@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import type { AcpCommandItemVm, WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
 import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
+import { useCommandMenuProbe, type useAgentCommands } from '@/hooks/useAgentCommands';
 import {
   type MentionMenuLabels,
   type MentionView,
@@ -30,6 +31,7 @@ interface UseSlashCommandControllerOptions {
   input: string;
   groups?: readonly SlashCatalogGroup[];
   commands?: readonly AcpCommandItemVm[];
+  agentCommands?: ReturnType<typeof useAgentCommands>;
   contextKey?: string | null;
   onInputChange: (value: string) => void;
   /**
@@ -58,6 +60,7 @@ export function useSlashCommandController({
   input,
   groups,
   commands,
+  agentCommands,
   contextKey,
   onInputChange,
   textareaRef,
@@ -73,6 +76,7 @@ export function useSlashCommandController({
     return textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
   }, [input, textareaRef]);
   const [caret, setCaret] = useState<number | null>(input.length);
+  const [menuIntent, setMenuIntent] = useState<string | null>(null);
   const pendingCaretRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const textarea = textareaRef?.current;
@@ -87,19 +91,31 @@ export function useSlashCommandController({
     const textarea = textareaRef?.current;
     if (!textarea) return undefined;
     const sync = () => setCaret(readCaret());
+    const requestMenu = () => {
+      const token = matchComposerMenuQueryAt(textarea.value, textarea.selectionStart);
+      setMenuIntent(token?.trigger === '/' ? contextKey ?? null : null);
+    };
     const onDocumentSelection = () => {
       if (document.activeElement === textarea) sync();
     };
     document.addEventListener('selectionchange', onDocumentSelection);
+    textarea.addEventListener('pointerup', requestMenu);
     textarea.addEventListener('keyup', sync);
     textarea.addEventListener('pointerup', sync);
     return () => {
       document.removeEventListener('selectionchange', onDocumentSelection);
+      textarea.removeEventListener('pointerup', requestMenu);
       textarea.removeEventListener('keyup', sync);
       textarea.removeEventListener('pointerup', sync);
     };
-  }, [readCaret, textareaRef]);
+  }, [contextKey, readCaret, textareaRef]);
   const menuQuery = useMemo(() => matchComposerMenuQueryAt(input, caret), [caret, input]);
+  // The textarea can mount after its session loads. Record intent at the
+  // controlled input boundary, independently of draft restoration and mount.
+  const onUserInput = useCallback((value: string) => {
+    setMenuIntent(value.startsWith('/') ? contextKey ?? null : null);
+    onInputChange(value);
+  }, [contextKey, onInputChange]);
 
   /** Commits the next input and puts the caret (and focus) at `nextCaret`. */
   const applyInput = useCallback((next: string, nextCaret: number) => {
@@ -126,6 +142,8 @@ export function useSlashCommandController({
   ));
   const previousContextKey = useRef(contextKey);
   const [mentionView, setMentionView] = useState<MentionView>(MENTION_ROOT_VIEW);
+  const wantsCommands = Boolean(menuIntent && menuIntent === contextKey && menuQuery?.trigger === '/' && !dismissed);
+  useCommandMenuProbe(agentCommands, wantsCommands);
   const mentionQuery = mention && menuQuery?.trigger === '@' && !dismissed ? menuQuery.query : null;
   const mentionFiles = useMentionWorkspaceFiles(
     mention?.root,
@@ -137,6 +155,7 @@ export function useSlashCommandController({
     if (menuQuery?.trigger !== '@') setMentionView(MENTION_ROOT_VIEW);
     if (previousContextKey.current !== contextKey) {
       previousContextKey.current = contextKey;
+      setMenuIntent(null);
       clearSlashCommandDismissal(contextKey);
       setDismissed(false);
       setSelectedIdentity(null);
@@ -147,6 +166,11 @@ export function useSlashCommandController({
 
   const mentionLabels = mention?.labels;
   const filesAvailable = Boolean(mention?.root);
+  const agentStatus = !wantsCommands || !agentCommands ? undefined
+    : agentCommands.status === 'failed' ? 'error'
+      : agentCommands.status === 'checking' || (agentCommands.loadingSkills && !agentCommands.commands.length) ? 'loading'
+        : agentCommands.missing ? 'empty' : undefined;
+  const retry = agentCommands?.retry;
   const filteredGroups = useMemo(() => {
     if (!menuQuery) return [];
     const triggerGroups = groupsForComposerMenuTrigger(catalog, menuQuery.trigger);
@@ -160,8 +184,15 @@ export function useSlashCommandController({
         labels: mentionLabels,
       });
     }
-    return filterSlashCatalog(triggerGroups, menuQuery.query);
-  }, [catalog, filesAvailable, menuQuery, mentionFiles, mentionLabels, mentionView]);
+    const filtered = filterSlashCatalog(triggerGroups, menuQuery.query);
+    if (agentStatus) {
+      const agent = filtered.find(group => group.id === 'agent');
+      const status = { status: agentStatus, onRetry: agentStatus === 'loading' ? undefined : retry } as const;
+      if (agent) Object.assign(agent, status);
+      else filtered.push({ id: 'agent', heading: '', items: [], ...status });
+    }
+    return filtered;
+  }, [agentStatus, catalog, filesAvailable, menuQuery, mentionFiles, mentionLabels, mentionView, retry]);
   const filteredItems = useMemo(() => flattenSlashCatalog(filteredGroups), [filteredGroups]);
   const isOpen = menuQuery !== null && !dismissed && slashCatalogGroupsHaveContent(filteredGroups);
   // Asynchronous file results can shrink the list under the highlighted row.
@@ -273,6 +304,7 @@ export function useSlashCommandController({
 
   return {
     activeIndex: activeItemIndex,
+    onUserInput,
     filteredGroups,
     filteredItems,
     filteredCommands: filteredItems,

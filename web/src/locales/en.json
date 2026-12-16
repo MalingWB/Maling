@@ -963,9 +963,30 @@
       "unsupported-platform": "Agent {{agentType}} does not support the current platform ({{os}}/{{arch}}).",
       "not-configured": "Agent {{agentType}} is not configured.",
       "display-name-required": "Enter an Agent name.",
-      "command-required": "Enter an Agent launch command."
+      "command-required": "Enter an Agent launch command.",
+      "probe-busy": "Agent checks are busy. Try again shortly.",
+      "probe-failed": "Could not check the Agent. Try again.",
+      "probe-cancelled": "The Agent check was cancelled.",
+      "observation-write-failed": "Could not save the Agent check results.",
+      "invalid-request": "The Agent check request is invalid.",
+      "command-scope-mismatch": "The command list belongs to another Agent or project. Reopen the menu."
     },
     "acp": {
+      "attempt-busy": "This session is still running. Try again when it finishes.",
+      "attempt-owner-unverified": "We couldn’t confirm whether the turn ended. Check again.",
+      "control-unavailable": "Session controls are unavailable. Try again.",
+      "log-invalid-scope": "The session or log could not be found. Reopen the session.",
+      "log-invalid-evidence": "The inspection result could not be verified. Inspect the log again.",
+      "log-unsupported-damage": "The damage extends beyond what can be safely repaired.",
+      "log-index-conflict": "The log and index disagree. Repair is unsafe.",
+      "log-recheck-required": "The log changed or confirmation expired. Inspect the log again.",
+      "log-maintenance-pending": "Log repair is incomplete. Retry to recover the history.",
+      "log-history-only": "You can read this session’s history, but you can’t send more messages.",
+      "log-backup-failed": "Repair stopped because the original log could not be backed up and verified.",
+      "log-insufficient-space": "Disk space is low. Free up space and inspect the log again.",
+      "log-publish-failed": "The repair could not finish. Reopen the session to check the result.",
+      "log-io-failed": "The log is inaccessible. Check file access and permissions.",
+      "log-cancelled": "Log inspection was canceled.",
       "model-config-unavailable": "Could not fetch this model’s configuration. You can continue with the current settings.",
       "composer-history-stale": "Input history has changed. Clear the input and try again.",
       "composer-history-not-found": "This history entry is no longer available.",
@@ -985,6 +1006,7 @@
       "adapter-exited": "The Agent process exited during {{method}}. Check the command, arguments, environment variables, network, and authentication.",
       "adapter-exited-with-code": "The Agent process exited during {{method}} (exit code {{exitCode}}). Check the command, arguments, environment variables, network, and authentication.",
       "adapter-start-failed": "Could not start {{command}}: {{osError}}",
+      "invalid-commands": "The Agent returned an invalid ACP command list.",
       "doctor-timeout": "Agent environment check timed out during {{method}}."
     },
     "app": {
@@ -1407,7 +1429,7 @@
     "entries": "entries",
     "diagnose": "Diagnose",
     "diagnosing": "Diagnosing",
-    "savedAndDiagnosing": "Configuration saved. Diagnosing in the background.",
+    "saved": "Configuration saved.",
     "diagnosticComplete": "Environment check completed and the diagnostic process has exited.",
     "connectionGuide": {
       "title": "Connection requirements",
@@ -2428,6 +2450,25 @@
     "noChangedFiles": "No changed files are available"
   },
   "acp": {
+    "logMaintenance": {
+      "inspect": {
+        "timeline": "Check session log",
+        "raw": "Check raw frames"
+      },
+      "title": {
+        "timeline": "Repair the session log?",
+        "raw": "Repair the raw frame log?"
+      },
+      "inspecting": "Checking…",
+      "repairing": "Repairing…",
+      "summary": "The repair will keep {{records}} complete records and remove {{bytes}} zero bytes starting at offset {{offset}}.",
+      "lastTrusted": "Last verified record at {{time}}.",
+      "backup": "A complete backup will be saved first. The last action’s result may be missing. No messages will be resent or tools run again.",
+      "rawOnly": "Only raw frames will be repaired. Session history and sending permissions will stay the same.",
+      "recheck": "Sending permissions will be checked again after the repair.",
+      "confirm": "Back up and repair"
+    },
+    "turnInterrupted": "This turn was interrupted. The last action’s result may be missing. Check the workspace before continuing.",
     "modelConfigNotFetched": "Configuration for this model has not been fetched",
     "fetchModelConfig": "Fetch model configuration",
     "fetchingModelConfig": "Fetching…",
@@ -2539,6 +2580,9 @@
     "autoAccept": "Auto Accept",
     "autoAcceptGroup": "{{appName}} will help you…",
     "slashAgentGroup": "Agent",
+    "commandChecking": "Checking Agent commands…",
+    "commandMissing": "No commands received from the Agent",
+    "commandFailed": "Couldn’t load Agent commands",
     "mentionFiles": "Files",
     "mentionRoles": "Roles",
     "mentionWorkspaceRoot": "Workspace",

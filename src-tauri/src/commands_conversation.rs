@@ -204,10 +204,29 @@ fn validate_direct_capabilities(
     let Ok(agent_id) = gold_band::config::ManagedAgentId::from_str(&config.agent_type) else {
         return Ok(());
     };
-    let diagnostics = state.agent_diagnostics().map_err(command_error)?;
-    let Some(diagnostic) = diagnostics.get(&agent_id) else {
+    let Some((_, Some(diagnostic))) = state.agent_observation(&agent_id).map_err(command_error)?
+    else {
         return Ok(());
     };
+    validate_direct_observation(&agent_id, config, &diagnostic, result);
+    Ok(())
+}
+
+fn validate_direct_observation(
+    agent_id: &gold_band::config::ManagedAgentId,
+    config: &ConversationDirectConfig,
+    diagnostic: &gold_band::config::ProviderDiagnosticSnapshot,
+    result: &mut crate::view_models_conversation::ConversationValidationResultVm,
+) {
+    // This is the same advisory projection as the Agent picker. Executable
+    // bindings still require current launch validation at plan admission.
+    let (_, current) = gold_band::config::agent_launch_projection(
+        agent_id,
+        diagnostic.config_fingerprint.as_deref(),
+    );
+    if !current {
+        return;
+    }
     if !diagnostic.available {
         result
             .missing_items
@@ -255,7 +274,6 @@ fn validate_direct_capabilities(
             });
     }
     result.valid = result.missing_items.is_empty();
-    Ok(())
 }
 
 #[tauri::command]
@@ -3045,6 +3063,37 @@ mod tests {
     use gold_band::scheduler::occurrence::ScheduledErrorCode;
     use gold_band::storage::{GoldBandPaths, sqlite::SearchIndex, write_json};
     use uuid::Uuid;
+
+    #[test]
+    fn demand_direct_ignores_a_failed_observation_for_a_replaced_launch() {
+        use crate::view_models_conversation::ConversationValidationResultVm;
+        use gold_band::config::{
+            ConversationDirectConfig, ProviderDiagnosticSnapshot, activate_agent_launch,
+        };
+        let id = "fixture-direct-observation".parse().unwrap();
+        let config: ConversationDirectConfig = serde_json::from_value(serde_json::json!({
+            "agentType": "fixture-direct-observation"
+        }))
+        .unwrap();
+        activate_agent_launch(&id, Some("current"));
+        for fingerprint in [Some("previous"), None, Some("current")] {
+            let diagnostic = ProviderDiagnosticSnapshot {
+                checked_at: "100Z".into(),
+                available: false,
+                config_fingerprint: fingerprint.map(str::to_owned),
+                capabilities: None,
+                error: None,
+            };
+            let mut result = ConversationValidationResultVm {
+                valid: true,
+                missing_items: vec![],
+            };
+            super::validate_direct_observation(&id, &config, &diagnostic, &mut result);
+            assert_eq!(result.valid, fingerprint != Some("current"));
+            assert_eq!(result.missing_items.len(), usize::from(!result.valid));
+        }
+        activate_agent_launch(&id, None);
+    }
 
     #[test]
     fn onboarding_profile_projects_alongside_a_saved_workspace_mode() {

@@ -38,8 +38,9 @@ export interface SlashCatalogGroup {
   id: 'roles' | 'agent' | 'mention-categories' | 'workspace-files';
   heading: string;
   items: SlashCatalogItem[];
-  /** Shown in place of items while a group's entries are loading, empty or failed. */
+  /** Loading and error feedback can accompany previously available commands. */
   status?: SlashCatalogGroupStatus;
+  onRetry?: () => void;
 }
 
 export type MentionCategory = 'files' | 'roles';

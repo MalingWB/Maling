@@ -25,11 +25,14 @@ use super::App;
 
 const OPERATION_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StagedCurrent {
     run_mode: ExecutionPlanRunMode,
     payload: ExecutionPlanPayload,
+    // Process-local only. A recovered stage is revalidated from the original request.
+    #[serde(skip)]
+    diagnostics: Option<crate::workflow_model_binding::CheckedDiagnostics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +61,7 @@ impl App {
         let run = self.ensure_plan_command_locator(command)?;
         let snapshot = load_current(&self.paths, &command.task_id, &command.run_id)?;
         self.preflight_for(&run, &snapshot, command)
+            .map(|(view, _)| view)
     }
 
     pub fn save_conversation_execution_plan(
@@ -80,11 +84,10 @@ impl App {
         }
         let run = self.ensure_plan_command_locator(command)?;
         let snapshot = load_current(&self.paths, &command.task_id, &command.run_id)?;
-        let preflight = self.preflight_for(&run, &snapshot, command)?;
+        let (preflight, staged_current) = self.preflight_for(&run, &snapshot, command)?;
         if let Some(blocking) = preflight.blocking.first() {
             return Err(blocking.clone());
         }
-        let staged_current = self.staged_current(command, &snapshot)?;
         let staged_next = self.staged_next(command)?;
         if let Some(operation_id) = command.operation_id.as_deref() {
             self.write_operation_stage(command, operation_id, &staged_current, &staged_next)?;
@@ -238,7 +241,22 @@ impl App {
                     serde_json::json!({ "operationId": operation_id, "reason": "plan-moved" }),
                 ));
             }
-            let published = self.commit_current(&command, staged_current.as_ref())?;
+            // Only an unpublished stage needs fresh admission. An already
+            // published operation remains idempotent even after Agent edits.
+            let current = self.staged_current(&command, &snapshot)?;
+            if !current
+                .as_ref()
+                .zip(staged_current.as_ref())
+                .is_some_and(|(new, saved)| {
+                    new.run_mode == saved.run_mode && payload_eq(&new.payload, &saved.payload)
+                })
+            {
+                return Err(ExecutionPlanError::new(
+                    crate::execution_plan::error::RECOVERY_REQUIRED,
+                    serde_json::json!({ "operationId": operation_id, "reason": "staged-workflow-changed" }),
+                ));
+            }
+            let published = self.commit_current(&command, current.as_ref())?;
             self.mark_operation(
                 &command,
                 "current-published",
@@ -324,7 +342,8 @@ impl App {
         run: &RunState,
         snapshot: &ExecutionPlanSnapshot,
         command: &ExecutionPlanSaveCommand,
-    ) -> PlanResult<ExecutionPlanPreflight> {
+    ) -> PlanResult<(ExecutionPlanPreflight, Option<StagedCurrent>)> {
+        let mut staged_current = None;
         self.recheck_command_expectations(run, snapshot, command, false)?;
         let run_mode = self.effective_run_mode(&run.task_id, snapshot);
         let mut blocking = Vec::new();
@@ -355,6 +374,7 @@ impl App {
                         }
                         blocking.push(issue);
                     }
+                    staged_current = Some(staged);
                 }
                 Ok(None) => blocking.push(missing_draft(run_mode)),
                 Err(error) => blocking.push(error),
@@ -389,27 +409,30 @@ impl App {
         }
         let (next_workflow, next_bindings, next_auto, _) =
             self.next_authoring(run_mode, &run.task_id)?;
-        Ok(ExecutionPlanPreflight {
-            plan_revision: snapshot.plan_revision,
-            authoring_revision,
-            execution_revision: run.execution.revision,
-            run_status: status_label(run.status).to_string(),
-            run_outcome: run.outcome.map(outcome_label).map(str::to_string),
-            current_round: run.current_round.clone(),
-            current_node: run.current_node.clone(),
-            current_attempt: run.current_attempt.clone(),
-            current_editable: !run.is_sealed() && current_run_editable(run.status, run.outcome),
-            diverged: self.plans_diverged(
-                run_mode,
-                snapshot,
-                next_workflow.as_ref(),
-                &next_bindings,
-                next_auto.as_ref(),
-            ),
-            blocking,
-            affected_node_ids: affected,
-            resume_identity_risks,
-        })
+        Ok((
+            ExecutionPlanPreflight {
+                plan_revision: snapshot.plan_revision,
+                authoring_revision,
+                execution_revision: run.execution.revision,
+                run_status: status_label(run.status).to_string(),
+                run_outcome: run.outcome.map(outcome_label).map(str::to_string),
+                current_round: run.current_round.clone(),
+                current_node: run.current_node.clone(),
+                current_attempt: run.current_attempt.clone(),
+                current_editable: !run.is_sealed() && current_run_editable(run.status, run.outcome),
+                diverged: self.plans_diverged(
+                    run_mode,
+                    snapshot,
+                    next_workflow.as_ref(),
+                    &next_bindings,
+                    next_auto.as_ref(),
+                ),
+                blocking,
+                affected_node_ids: affected,
+                resume_identity_risks,
+            },
+            staged_current,
+        ))
     }
 
     fn commit_current(
@@ -446,6 +469,14 @@ impl App {
                 );
                 if let Some(issue) = issues.into_iter().next() {
                     return Err(issue);
+                }
+                if let ExecutionPlanPayload::Workflow { model_bindings, .. } = &staged.payload {
+                    staged
+                        .diagnostics
+                        .as_ref()
+                        .ok_or_else(|| missing_draft(staged.run_mode))?
+                        .ensure_current(model_bindings)
+                        .map_err(binding_error)?;
                 }
                 Ok(())
             },
@@ -570,8 +601,10 @@ impl App {
                     return Ok(None);
                 };
                 let prepared = prepare_workflow_draft(&draft)?;
-                let executable = self.inject_workflow(&prepared)?;
+                let diagnostics = self.execution_diagnostics(&prepared.model_bindings);
+                let executable = self.inject_workflow(&prepared, &diagnostics)?;
                 Ok(Some(StagedCurrent {
+                    diagnostics: Some(diagnostics),
                     run_mode: ExecutionPlanRunMode::Workflow,
                     payload: ExecutionPlanPayload::Workflow {
                         workflow: executable,
@@ -592,6 +625,7 @@ impl App {
                 super::validate_ai_dynamic_allowed_workflows(&workflow, &template_store)
                     .map_err(plan_anyhow)?;
                 Ok(Some(StagedCurrent {
+                    diagnostics: None,
                     run_mode: ExecutionPlanRunMode::Auto,
                     payload: ExecutionPlanPayload::Auto { config },
                 }))
@@ -619,16 +653,22 @@ impl App {
         Ok(None)
     }
 
-    fn inject_workflow(&self, draft: &WorkflowAuthoringDraft) -> PlanResult<WorkflowDsl> {
-        let diagnostics = self.provider_diagnostics();
+    fn inject_workflow(
+        &self,
+        draft: &WorkflowAuthoringDraft,
+        diagnostics: &crate::workflow_model_binding::CheckedDiagnostics,
+    ) -> PlanResult<WorkflowDsl> {
         let executable = validate_and_inject(
             &draft.workflow,
             &draft.model_bindings,
             &self.config.agents,
-            &diagnostics,
+            diagnostics,
         )
         .map_err(binding_error)?;
         validate_workflow_snapshot(executable.clone()).map_err(plan_anyhow)?;
+        diagnostics
+            .ensure_current(&draft.model_bindings)
+            .map_err(binding_error)?;
         Ok(executable)
     }
 
@@ -826,10 +866,13 @@ impl App {
                 let Some(next_workflow) = next_workflow else {
                     return true;
                 };
-                let Ok(executable) = self.inject_workflow(&WorkflowAuthoringDraft {
-                    workflow: next_workflow.clone(),
-                    model_bindings: next_bindings.clone(),
-                }) else {
+                let Ok(executable) = self.inject_workflow(
+                    &WorkflowAuthoringDraft {
+                        workflow: next_workflow.clone(),
+                        model_bindings: next_bindings.clone(),
+                    },
+                    &self.provider_diagnostics(),
+                ) else {
                     return false;
                 };
                 !json_eq(&workflow_from_snapshot(snapshot), &executable)
@@ -1531,6 +1574,58 @@ mod tests {
                 .unwrap()
                 .complete
         );
+    }
+
+    #[test]
+    fn launch_identity_plan_reads_do_not_schedule_and_invalid_saves_do_not_publish() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let _guard = env_guard();
+        let (_temp, app, task_id) = fixture();
+        let run_id = app
+            .prepare_run(&task_id, None)
+            .unwrap()
+            .accept()
+            .run()
+            .id
+            .clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let app = app.with_agent_selection(Arc::new(move |id, _| {
+            assert_eq!(id.as_str(), "claude-acp");
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let initial = view(&app, &task_id, &run_id);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let mut update = command(&initial, ExecutionPlanTarget::Current);
+        update.workflow = Some(workflow_draft(&initial, "verified"));
+        assert!(
+            app.save_conversation_execution_plan(&update)
+                .unwrap()
+                .complete
+        );
+        let published = view(&app, &task_id, &run_id);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let app = app.with_provider_diagnostics_source(Arc::new(|| Ok(Default::default())));
+        let mut rejected = command(&published, ExecutionPlanTarget::Current);
+        rejected.workflow = Some(workflow_draft(&published, "must not be published"));
+        assert_eq!(
+            app.save_conversation_execution_plan(&rejected)
+                .unwrap_err()
+                .code(),
+            error::VALIDATION_FAILED
+        );
+        let retained = view(&app, &task_id, &run_id);
+        assert_eq!(retained.plan_revision, published.plan_revision);
+        assert_eq!(
+            worker_goal(&app.current_run_workflow(&task_id, &run_id).unwrap()).as_deref(),
+            Some("verified")
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[test]

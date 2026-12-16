@@ -1,10 +1,13 @@
 use crate::{
     commands::{CommandResult, command_error, emit_agent_registry_updated},
-    state::{DesktopState, for_each_diagnostic_agent},
+    state::{DesktopState, Outcome, for_each_diagnostic_agent},
     view_models::{ManagedAgentVm, managed_agent_vm},
 };
 use gold_band::{
-    config::{ManagedAgentId, ProviderDiagnosticSnapshot},
+    config::{
+        AgentLaunchProbe, ManagedAgentId, ProviderDiagnosticSnapshot, ResolvedAgentLaunch,
+        activate_agent_launch, current_agent_launch_generation,
+    },
     onboarding::{
         defaults::{ApplyDefaultSetup, DefaultSetupPreview, DefaultSetupSelection},
         discovery::{
@@ -44,6 +47,7 @@ struct SetupEnvironment {
 pub struct SetupRun {
     pub generation: String,
     pub cancelled: Arc<AtomicBool>,
+    aborted: tokio::sync::Notify,
     npx_launchable: bool,
     suppressed: Mutex<BTreeSet<ManagedAgentId>>,
     channel: Channel<SetupEvent>,
@@ -70,7 +74,7 @@ impl SetupController {
             .map_err(|_| SetupError::new("setup.probe-failed"))?
             .as_ref()
         {
-            run.cancelled.store(true, Ordering::Release);
+            run.cancel();
         }
         Ok(cancelled)
     }
@@ -152,7 +156,7 @@ impl SetupController {
         if let Ok(mut active) = self.active.lock()
             && let Some(run) = active.take()
         {
-            run.cancelled.store(true, Ordering::Release);
+            run.cancel();
         }
         if let Ok(mut environment) = self.environment.lock()
             && let Some(current) = environment.take()
@@ -163,6 +167,11 @@ impl SetupController {
 }
 
 impl SetupRun {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.aborted.notify_waiters();
+    }
+
     fn allows(&self, id: &ManagedAgentId) -> bool {
         !self.cancelled.load(Ordering::Acquire)
             && self
@@ -253,7 +262,7 @@ pub enum SetupEvent {
 
 fn publish(run: &SetupRun, channel: &Channel<SetupEvent>, event: SetupEvent) {
     if !run.cancelled.load(Ordering::Acquire) && channel.send(event).is_err() {
-        run.cancelled.store(true, Ordering::Release);
+        run.cancel();
     }
 }
 
@@ -287,9 +296,17 @@ pub async fn check_setup_environment(
         let _commit = state
             .agent_config_diagnostic_commit_guard()
             .map_err(command_error)?;
-        controller
+        state.ensure_diagnostic_admission().map_err(command_error)?;
+        let cancelled = controller
             .begin_environment(request_id.clone())
-            .map_err(command_error)?
+            .map_err(command_error)?;
+        if let Err(error) = state.ensure_diagnostic_admission() {
+            controller
+                .cancel_environment(&request_id)
+                .map_err(command_error)?;
+            return Err(command_error(error));
+        }
+        cancelled
     };
     let report = tauri::async_runtime::spawn_blocking(move || {
         check_environment(
@@ -362,16 +379,138 @@ mod tests {
     };
 
     #[test]
+    fn withdrawing_setup_model_ends_its_blocked_probe_without_cancelling_setup() {
+        use gold_band::{
+            config::{
+                AcpAdapterConfig, ManagedAgentConfig, RuntimeConfig, register_desktop_launches,
+            },
+            storage::{load_settings_file, save_settings_file, write_json},
+        };
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        crate::state::tests::with_isolated_home(|paths| {
+            let root = paths.repo_root.as_path();
+            let counter = root.join("setup.jsonl");
+            let id: ManagedAgentId = "setup-pressure".parse().unwrap();
+            register_desktop_launches([&id]).unwrap();
+            let agent = ManagedAgentConfig::new(
+                AcpAdapterConfig {
+                    command: "node".into(),
+                    args: vec![
+                        concat!(
+                            env!("CARGO_MANIFEST_DIR"),
+                            "/../tests/fixtures/acp-demand.mjs"
+                        )
+                        .into(),
+                        counter.to_string(),
+                        "backpressure".into(),
+                    ],
+                    display_name: "Synthetic".into(),
+                    env: BTreeMap::new(),
+                },
+                ".synthetic",
+                vec![],
+            );
+            let file = paths.user_settings_file();
+            assert!(file.starts_with(root));
+            let mut settings = load_settings_file(&file).unwrap();
+            settings.agents = Some([(id.clone(), agent.clone())].into());
+            save_settings_file(&file, &settings).unwrap();
+            let config = RuntimeConfig::default().apply_settings(&settings);
+            let launch = agent
+                .resolve_launch(
+                    &id,
+                    config.use_local_claude,
+                    config.require_local_claude_executable,
+                )
+                .unwrap();
+            let generation = activate_agent_launch(&id, Some(&launch.fingerprint));
+            let diagnostic = setup_diagnostic(launch.fingerprint, serde_json::json!({}));
+            write_json(
+                &paths.agent_diagnostics_file(),
+                &BTreeMap::from([(id.clone(), diagnostic)]),
+            )
+            .unwrap();
+            let state = DesktopState::new(crate::state::DesktopContext {
+                repo_root: root.to_owned(),
+                config,
+                recent_workspaces: vec![],
+                needs_workspace: false,
+                connection_mcp_endpoint: None,
+            });
+            let run = SetupRun {
+                generation: "isolated".into(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                aborted: tokio::sync::Notify::new(),
+                npx_launchable: false,
+                suppressed: Mutex::default(),
+                channel: Channel::new(|_| Ok(())),
+            };
+            let current = AtomicBool::new(true);
+            let (tx, rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    tx.send(execute_setup_model(
+                        &state,
+                        &run,
+                        id.clone(),
+                        generation,
+                        "target".into(),
+                        &|| current.load(Ordering::Acquire),
+                    ))
+                    .unwrap();
+                });
+                let start = Instant::now();
+                while !std::fs::read_to_string(&counter).is_ok_and(|s| s.contains("\"blocked\"")) {
+                    assert!(
+                        Instant::now().duration_since(start) < Duration::from_secs(10),
+                        "setup did not reach adapter write: {:?}",
+                        rx.try_recv()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                current.store(false, Ordering::Release);
+                let result = rx.recv_timeout(Duration::from_secs(3));
+                std::fs::write(root.join("setup.jsonl.release"), []).unwrap();
+                assert!(run.allows(&id));
+                assert_eq!(
+                    result
+                        .expect("setup model still owns its slot")
+                        .unwrap_err()
+                        .code,
+                    "setup.probe-cancelled"
+                );
+            });
+        });
+    }
+
+    #[test]
     fn legacy_doctor_models_do_not_become_setup_model_choices() {
-        let agent_id = "claude-acp".parse().unwrap();
+        let agent_id: ManagedAgentId = "setup-legacy-doctor".parse().unwrap();
         let config = gold_band::config::ManagedAgentConfig::from_catalog(
             gold_band::agent_catalog::builtin_agent("claude-acp").unwrap(),
         );
+        let runtime = gold_band::config::RuntimeConfig::default();
+        let candidate = SetupCandidate {
+            id: agent_id.clone(),
+            expected_fingerprint: Some(fingerprint(&config).unwrap()),
+            config,
+        };
+        let launch = candidate
+            .config
+            .resolve_launch(
+                &agent_id,
+                runtime.use_local_claude,
+                runtime.require_local_claude_executable,
+            )
+            .unwrap();
         let diagnostic = ProviderDiagnosticSnapshot {
             available: true,
             checked_at: "2026-11-02T00:00:00Z".into(),
             error: None,
-            config_fingerprint: Some(config.diagnostic_fingerprint().unwrap()),
+            config_fingerprint: Some(launch.fingerprint.clone()),
             capabilities: Some(serde_json::json!({
                 "models": {
                     "currentModelId": "legacy-model",
@@ -383,7 +522,36 @@ mod tests {
                 }
             })),
         };
-        let agent = SetupAgentVm::from(managed_agent_vm(&agent_id, &config, Some(&diagnostic)));
+        assert!(matches!(
+            candidate_detection(&candidate, Some(&launch), Some(&diagnostic)),
+            CandidateDetection::Reuse(_)
+        ));
+        let root = tempfile::tempdir().unwrap();
+        let mut changed = runtime.clone();
+        changed.use_local_claude = !runtime.use_local_claude;
+        let state = DesktopState::new(crate::state::DesktopContext {
+            repo_root: camino::Utf8PathBuf::from_path_buf(root.path().into()).unwrap(),
+            config: changed,
+            recent_workspaces: Vec::new(),
+            needs_workspace: false,
+            connection_mcp_endpoint: None,
+        });
+        let current = state.agent_launch_options().unwrap();
+        assert_eq!(
+            current,
+            (
+                !runtime.use_local_claude,
+                runtime.require_local_claude_executable
+            )
+        );
+        assert!(reuse_setup_agent(&candidate, current, &launch, &diagnostic).is_err());
+        assert!(current_agent_launch_generation(&agent_id, &launch.fingerprint).is_none());
+        let options = (
+            runtime.use_local_claude,
+            runtime.require_local_claude_executable,
+        );
+        let agent = reuse_setup_agent(&candidate, options, &launch, &diagnostic).unwrap();
+        activate_agent_launch(&agent_id, None);
         let payload = serde_json::to_value(agent).unwrap();
         assert!(payload["supportedModels"].is_null());
         assert!(payload["configOptions"].is_null());
@@ -596,15 +764,37 @@ fn probe_candidate(
     handle: &AppHandle,
     run: &Arc<SetupRun>,
     candidate: &SetupCandidate,
+    isolated: Option<IsolatedProbeDirectory>,
     on_event: &Channel<SetupEvent>,
+    launch: anyhow::Result<ResolvedAgentLaunch>,
+    probe_version: AgentLaunchProbe<'_>,
+    current: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<()> {
     let state = handle.state::<DesktopState>();
-    let _run_guard = state.setup_diagnostic_guard(&candidate.id, &run.cancelled)?;
-    if !run.allows(&candidate.id) {
+    let active = || current() && run.allows(&candidate.id);
+    if !active() {
         return Err(SetupError::new("setup.probe-cancelled").into());
     }
-    let cwd = IsolatedProbeDirectory::new()?;
-    let adapter = match prepared_adapter(candidate, cwd.0.as_std_path(), run.npx_launchable)? {
+    let cwd = match isolated {
+        Some(directory) => directory,
+        None => IsolatedProbeDirectory::new()?,
+    };
+    let app = state.app()?;
+    // Keep the discovery reason (missing runtime vs missing installation) when
+    // the candidate cannot be resolved. Never publish a result without ownership.
+    let prepared = match &launch {
+        Ok(launch) => gold_band::onboarding::discovery::prepare_adapter(
+            candidate,
+            launch.adapter.clone(),
+            cwd.0.as_std_path(),
+            run.npx_launchable,
+        ),
+        Err(_) => prepared_adapter(candidate, cwd.0.as_std_path(), run.npx_launchable),
+    }?;
+    if !active() {
+        return Err(SetupError::new("setup.probe-cancelled").into());
+    }
+    let adapter = match prepared {
         PreparedAdapter::Ready(adapter) => adapter,
         PreparedAdapter::Unavailable(reason) => {
             publish_candidate_unavailable(run, candidate, on_event, reason);
@@ -620,44 +810,71 @@ fn probe_candidate(
             label: candidate.config.adapter.display_name.clone(),
         },
     );
-    let app = state.app()?;
+    let launch = launch?;
+    if !active() {
+        return Err(SetupError::new("setup.probe-cancelled").into());
+    }
+    if !probe_version.is_current(Some(&launch.fingerprint))
+        || !launch.is_current_request(
+            &candidate.config,
+            app.config.use_local_claude,
+            app.config.require_local_claude_executable,
+        )
+    {
+        return Err(SetupError::new("setup.configuration-conflict").into());
+    }
+    tracing::debug!(
+        agent_type = candidate.id.as_str(),
+        reason = "Setup",
+        "agent probe started"
+    );
     let result = gold_band::acp::client::doctor_prepared_with_control(
         &candidate.id,
         &adapter,
         cwd.0.clone(),
         app.paths.doctor_acp_dir(&candidate.id),
-        run.cancelled.clone(),
+        Some(&|| !active()),
     );
     let _commit = state.agent_config_diagnostic_commit_guard()?;
-    if !run.allows(&candidate.id) {
+    if !active() {
         return Err(SetupError::new("setup.probe-cancelled").into());
     }
     let probe = result?;
-    let diagnostic = ProviderDiagnosticSnapshot {
-        config_fingerprint: Some(candidate.config.diagnostic_fingerprint()?),
-        available: true,
-        error: None,
-        checked_at: chrono::Utc::now().to_rfc3339(),
-        capabilities: Some(probe.capabilities),
-    };
-    state.persist_setup_success(candidate, diagnostic, &run.cancelled)?;
-    let app = state.app()?;
-    let diagnostics = state.agent_diagnostics()?;
-    let config = app
-        .managed_agents()
-        .get(&candidate.id)
+    if !probe_version.is_current(Some(&launch.fingerprint)) {
+        return Err(SetupError::new("setup.configuration-conflict").into());
+    }
+    let diagnostic = setup_diagnostic(launch.fingerprint.clone(), probe.capabilities);
+    state.persist_setup_success(candidate, &launch, diagnostic, &run.cancelled)?;
+    let (config, diagnostic) = state
+        .agent_observation_locked(&candidate.id)?
         .ok_or_else(|| SetupError::new("setup.agent-unavailable"))?;
-    publish(
-        run,
-        on_event,
-        SetupEvent::Ready {
-            generation: run.generation.clone(),
-            agent: managed_agent_vm(&candidate.id, config, diagnostics.get(&candidate.id)).into(),
-        },
-    );
+    if active() {
+        publish(
+            run,
+            on_event,
+            SetupEvent::Ready {
+                generation: run.generation.clone(),
+                agent: managed_agent_vm(&candidate.id, &config, diagnostic.as_ref(), *_commit)
+                    .into(),
+            },
+        );
+    }
     drop(_commit);
     emit_agent_registry_updated(handle, &candidate.id);
     Ok(())
+}
+
+pub(crate) fn setup_diagnostic(
+    fingerprint: String,
+    capabilities: serde_json::Value,
+) -> ProviderDiagnosticSnapshot {
+    ProviderDiagnosticSnapshot {
+        config_fingerprint: Some(fingerprint),
+        available: true,
+        error: None,
+        checked_at: gold_band::acp::events::current_timestamp(),
+        capabilities: Some(capabilities),
+    }
 }
 
 fn publish_candidate_unavailable(
@@ -692,21 +909,6 @@ fn doctor_failed(
     }
 }
 
-fn publish_candidate_failure(
-    run: &SetupRun,
-    candidate: &SetupCandidate,
-    channel: &Channel<SetupEvent>,
-    error: &anyhow::Error,
-) {
-    let error = gold_band::acp::client::doctor_diagnostic_error(error);
-    publish_candidate_unavailable(
-        run,
-        candidate,
-        channel,
-        doctor_failed(candidate, Some(error)),
-    );
-}
-
 fn publish_candidate_withdrawn(
     run: &SetupRun,
     candidate: &SetupCandidate,
@@ -724,55 +926,159 @@ fn publish_candidate_withdrawn(
     }
 }
 
-fn publish_configured_candidate(
+// Setup owns startup reconciliation until it releases the desktop. Activate
+// a verified, stored launch before projecting its modes and model choices.
+fn reuse_setup_agent(
+    candidate: &SetupCandidate,
+    (use_local_claude, require_local_claude_executable): (bool, bool),
+    launch: &ResolvedAgentLaunch,
+    diagnostic: &ProviderDiagnosticSnapshot,
+) -> anyhow::Result<SetupAgentVm> {
+    if !launch.is_current_request(
+        &candidate.config,
+        use_local_claude,
+        require_local_claude_executable,
+    ) || !launch.owns_diagnostic(diagnostic)
+        || !diagnostic.available
+        || activate_agent_launch(&candidate.id, Some(&launch.fingerprint)) == 0
+    {
+        return Err(SetupError::new("setup.configuration-conflict").into());
+    }
+    // An uncommitted setup preview is never emitted to the Agent registry.
+    Ok(managed_agent_vm(&candidate.id, &candidate.config, Some(diagnostic), 0).into())
+}
+
+fn detect_candidate(
     handle: &AppHandle,
-    run: &SetupRun,
+    run: &Arc<SetupRun>,
     candidate: &SetupCandidate,
     channel: &Channel<SetupEvent>,
+    current_request: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<bool> {
-    if candidate.expected_fingerprint.is_none() {
-        return Ok(false);
-    }
     let state = handle.state::<DesktopState>();
-    let _commit = state.agent_config_diagnostic_commit_guard()?;
-    if !run.allows(&candidate.id) {
-        return Ok(true);
-    }
-    let app = state.app()?;
-    let diagnostics = state.agent_diagnostics()?;
-    let current = app.managed_agents().get(&candidate.id);
-    let current_matches = current.map(fingerprint).transpose()?.as_deref()
-        == candidate.expected_fingerprint.as_deref();
-    if !current_matches {
-        publish_candidate_withdrawn(run, candidate, channel);
-        return Ok(true);
-    }
-    match candidate_detection(candidate, &diagnostics) {
-        CandidateDetection::Reuse(diagnostic) => {
-            let Some(config) = current else {
-                publish_candidate_withdrawn(run, candidate, channel);
+    let ((use_local_claude, require_local_claude_executable), probe_version) = {
+        let _commit = state.agent_config_diagnostic_commit_guard()?;
+        if !current_request() || !run.allows(&candidate.id) {
+            return Ok(true);
+        }
+        (
+            state.agent_launch_options()?,
+            AgentLaunchProbe::begin(&candidate.id)
+                .ok_or_else(|| SetupError::new("setup.configuration-conflict"))?,
+        )
+    };
+    // Relative backends must resolve inside this same isolated probe. A
+    // cache hit for a workspace-independent candidate needs no directory.
+    let isolated = candidate
+        .config
+        .launch_depends_on_cwd(&candidate.id)
+        .then(IsolatedProbeDirectory::new)
+        .transpose()?;
+    let launch = candidate.config.resolve_launch_in(
+        &candidate.id,
+        use_local_claude,
+        require_local_claude_executable,
+        isolated
+            .as_ref()
+            .map_or(std::path::Path::new("."), |dir| dir.0.as_std_path()),
+    );
+    if candidate.expected_fingerprint.is_some() {
+        let _commit = state.agent_config_diagnostic_commit_guard()?;
+        if !current_request() || !run.allows(&candidate.id) {
+            return Ok(true);
+        }
+        let Some((config, diagnostic)) = state.agent_observation_locked(&candidate.id)? else {
+            publish_candidate_withdrawn(run, candidate, channel);
+            return Ok(true);
+        };
+        let current = state.agent_launch_options()?;
+        let resolved = launch.as_ref().ok();
+        let matches = match resolved {
+            Some(launch) => launch.is_current_request(&config, current.0, current.1),
+            None => Some(fingerprint(&config)?) == candidate.expected_fingerprint,
+        };
+        if !matches || !probe_version.is_current(resolved.map(|l| l.fingerprint.as_str())) {
+            publish_candidate_withdrawn(run, candidate, channel);
+            return Ok(true);
+        }
+        match candidate_detection(candidate, resolved, diagnostic.as_ref()) {
+            CandidateDetection::Reuse(diagnostic) => {
+                let live = SetupCandidate {
+                    config,
+                    ..candidate.clone()
+                };
+                let agent = reuse_setup_agent(&live, current, &launch?, diagnostic)?;
+                publish(
+                    run,
+                    channel,
+                    SetupEvent::Ready {
+                        generation: run.generation.clone(),
+                        agent,
+                    },
+                );
                 return Ok(true);
-            };
-            publish(
-                run,
-                channel,
-                SetupEvent::Ready {
-                    generation: run.generation.clone(),
-                    agent: managed_agent_vm(&candidate.id, config, Some(diagnostic)).into(),
-                },
-            );
-            Ok(true)
+            }
+            CandidateDetection::Probe => {}
+            CandidateDetection::Unavailable(diagnostic) => {
+                publish_candidate_unavailable(
+                    run,
+                    candidate,
+                    channel,
+                    doctor_failed(candidate, diagnostic.and_then(|d| d.error.clone())),
+                );
+                return Ok(true);
+            }
         }
-        CandidateDetection::Probe => Ok(false),
-        CandidateDetection::Unavailable(diagnostic) => {
-            publish_candidate_unavailable(
-                run,
-                candidate,
-                channel,
-                doctor_failed(candidate, diagnostic.and_then(|d| d.error.clone())),
-            );
-            Ok(true)
-        }
+    }
+    probe_candidate(
+        handle,
+        run,
+        candidate,
+        isolated,
+        channel,
+        launch,
+        probe_version,
+        current_request,
+    )?;
+    Ok(false)
+}
+
+async fn wait_for_setup_candidate(
+    handle: &AppHandle,
+    run: &Arc<SetupRun>,
+    candidate: &SetupCandidate,
+) -> Outcome {
+    let aborted = run.aborted.notified();
+    if !run.allows(&candidate.id) {
+        return Outcome::Cancelled;
+    }
+    let worker = handle.clone();
+    let active = run.clone();
+    let candidate = candidate.clone();
+    let generation = gold_band::config::agent_launch_projection(&candidate.id, None).0;
+    let state = handle.state::<DesktopState>();
+    let request = state.request_setup_candidate(
+        candidate.id.clone(),
+        generation,
+        &run.generation,
+        move |current| match detect_candidate(
+            &worker,
+            &active,
+            &candidate,
+            &active.channel,
+            current,
+        ) {
+            Ok(true) => Outcome::Skipped,
+            Ok(false) => Outcome::Updated,
+            Err(error) => Outcome::Failed {
+                error: gold_band::acp::client::doctor_diagnostic_error(&error),
+            },
+        },
+    );
+    tokio::select! {
+        biased;
+        _ = aborted => Outcome::Cancelled,
+        result = request => result,
     }
 }
 
@@ -792,6 +1098,7 @@ pub fn start_setup_agent_detection(
         let run = Arc::new(SetupRun {
             generation: uuid::Uuid::new_v4().to_string(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            aborted: tokio::sync::Notify::new(),
             npx_launchable: environment.npx_launchable,
             suppressed: Mutex::new(BTreeSet::new()),
             channel: on_event.clone(),
@@ -800,8 +1107,9 @@ pub fn start_setup_agent_detection(
             .active
             .lock()
             .map_err(|_| command_error(SetupError::new("setup.probe-failed").into()))?;
+        state.ensure_diagnostic_admission().map_err(command_error)?;
         if let Some(previous) = active.replace(run.clone()) {
-            previous.cancelled.store(true, Ordering::Release);
+            previous.cancel();
         }
         state.setup_active.store(true, Ordering::Release);
         run
@@ -825,15 +1133,26 @@ pub fn start_setup_agent_detection(
                 let ids: Vec<_> = batch.keys().cloned().collect();
                 for_each_diagnostic_agent(&ids, |id| {
                     let candidate = &batch[id];
-                    match publish_configured_candidate(&handle, &run, candidate, &on_event) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            if let Err(error) = probe_candidate(&handle, &run, candidate, &on_event)
-                            {
-                                publish_candidate_failure(&run, candidate, &on_event, &error);
-                            }
-                        }
-                        Err(error) => publish_candidate_failure(&run, candidate, &on_event, &error),
+                    let started = std::time::Instant::now();
+                    let result = tauri::async_runtime::block_on(wait_for_setup_candidate(
+                        &handle, &run, candidate,
+                    ));
+                    tracing::debug!(
+                        agent_type = id.as_str(),
+                        reason = "Setup",
+                        elapsed_ms = started.elapsed().as_millis(),
+                        failed = matches!(result, Outcome::Failed { .. }),
+                        skipped = matches!(result, Outcome::Skipped),
+                        cancelled = matches!(result, Outcome::Cancelled | Outcome::Superseded),
+                        "agent probe request completed"
+                    );
+                    if let Outcome::Failed { error } = result {
+                        publish_candidate_unavailable(
+                            &run,
+                            candidate,
+                            &on_event,
+                            doctor_failed(candidate, Some(error)),
+                        );
                     }
                 });
                 publish(
@@ -857,7 +1176,7 @@ pub fn start_setup_agent_detection(
                         params: error.params,
                     },
                 );
-                run.cancelled.store(true, Ordering::Release);
+                run.cancel();
             }
             if run.cancelled.load(Ordering::Acquire) {
                 let controller = handle.state::<SetupController>();
@@ -890,7 +1209,7 @@ pub fn cancel_setup_detection(
         .is_some_and(|run| run.generation == generation)
     {
         if let Some(run) = active.take() {
-            run.cancelled.store(true, Ordering::Release);
+            run.cancel();
         }
         state.setup_active.store(false, Ordering::Release);
     }
@@ -904,83 +1223,215 @@ pub async fn probe_setup_model(
     agent_id: String,
     model_id: String,
 ) -> CommandResult<SetupAgentVm> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let run = handle
-            .state::<SetupController>()
-            .current(&generation)
-            .map_err(command_error)?;
-        let state = handle.state::<DesktopState>();
-        let id: ManagedAgentId = agent_id.parse().map_err(command_error)?;
-        let _guard = state
-            .setup_diagnostic_guard(&id, &run.cancelled)
-            .map_err(command_error)?;
-        let app = state.app().map_err(command_error)?;
-        let settings = app.load_settings().map_err(command_error)?;
-        let config = settings
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.get(&id))
-            .cloned()
-            .ok_or_else(|| command_error(SetupError::new("setup.agent-unavailable").into()))?;
-        let expected = fingerprint(&config).map_err(command_error)?;
-        let diagnostic_fingerprint = config.diagnostic_fingerprint().map_err(command_error)?;
-        let diagnostics = state.agent_diagnostics().map_err(command_error)?;
-        if !diagnostics.get(&id).is_some_and(|d| {
-            d.available && d.config_fingerprint.as_deref() == Some(&diagnostic_fingerprint)
-        }) {
-            return Err(command_error(
-                SetupError::new("setup.agent-unavailable").into(),
-            ));
-        }
-        let candidate = SetupCandidate {
-            id: id.clone(),
-            config,
-            expected_fingerprint: Some(expected.clone()),
-        };
-        let cwd = IsolatedProbeDirectory::new().map_err(command_error)?;
-        let PreparedAdapter::Ready(adapter) =
-            prepared_adapter(&candidate, cwd.0.as_std_path(), run.npx_launchable)
-                .map_err(command_error)?
-        else {
-            return Err(command_error(
-                SetupError::new("setup.agent-preparation-required").into(),
-            ));
-        };
-        let options = gold_band::acp::client::probe_prepared_model_with_control(
-            &id,
-            &adapter,
-            cwd.0.clone(),
-            app.paths.doctor_acp_dir(&id),
-            &model_id,
-            run.cancelled.clone(),
-        )
+    let started = std::time::Instant::now();
+    let id: ManagedAgentId = agent_id.parse().map_err(command_error)?;
+    let agent = id.clone();
+    let result = wait_for_setup_model(handle, generation, id, model_id).await;
+    tracing::debug!(
+        agent_type = agent.as_str(),
+        reason = "SetupModel",
+        elapsed_ms = started.elapsed().as_millis(),
+        failed = result.is_err(),
+        "agent probe request completed"
+    );
+    result
+}
+
+async fn wait_for_setup_model(
+    handle: AppHandle,
+    generation: String,
+    id: ManagedAgentId,
+    model: String,
+) -> CommandResult<SetupAgentVm> {
+    let run = handle
+        .state::<SetupController>()
+        .current(&generation)
         .map_err(command_error)?;
-        let _commit = state
-            .agent_config_diagnostic_commit_guard()
-            .map_err(command_error)?;
-        if !run.allows(&id) {
-            return Err(command_error(
-                SetupError::new("setup.probe-cancelled").into(),
-            ));
+    let cancelled = || command_error(SetupError::new("setup.probe-cancelled").into());
+    let aborted = run.aborted.notified();
+    if !run.allows(&id) {
+        return Err(cancelled());
+    }
+    let version = gold_band::config::agent_launch_projection(&id, None).0;
+    let state = handle.state::<DesktopState>();
+    let worker = handle.clone();
+    let selected = id.clone();
+    let target = model.clone();
+    let active = run.clone();
+    let request =
+        state.request_setup_model(id.clone(), version, &generation, &model, move |current| {
+            let state = worker.state::<DesktopState>();
+            match execute_setup_model(&state, &active, selected, version, target, current) {
+                Ok(()) => Outcome::Updated,
+                Err(error) => Outcome::error_with(&error.code, error.params),
+            }
+        });
+    let outcome = tokio::select! {
+        biased;
+        _ = aborted => return Err(cancelled()),
+        outcome = request => outcome,
+    };
+    match outcome {
+        Outcome::Updated | Outcome::Unchanged => {}
+        Outcome::Failed { error } => {
+            return Err(crate::commands::CommandErrorVm {
+                code: error.code,
+                params: error.params,
+            });
         }
-        let app = state.app().map_err(command_error)?;
-        let config = app
-            .managed_agents()
-            .get(&id)
-            .ok_or_else(|| command_error(SetupError::new("setup.agent-unavailable").into()))?;
-        if fingerprint(config).map_err(command_error)? != expected {
+        Outcome::Superseded => {
             return Err(command_error(
                 SetupError::new("setup.configuration-conflict").into(),
             ));
         }
-        state
-            .record_setup_model(&id, &options)
-            .map_err(command_error)?;
-        let diagnostics = state.agent_diagnostics().map_err(command_error)?;
-        Ok(managed_agent_vm(&id, config, diagnostics.get(&id)).into())
+        _ => return Err(cancelled()),
+    }
+    // Project the committed observation, never the candidate supplied by an
+    // earlier setup generation. No launch resolution or disk reads per waiter.
+    let view_handle = handle.clone();
+    let view_run = run.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = view_handle.state::<DesktopState>();
+        let (config, diagnostic) = state
+            .agent_observation(&id)
+            .map_err(command_error)?
+            .ok_or_else(|| command_error(SetupError::new("setup.agent-unavailable").into()))?;
+        let latest = diagnostic
+            .as_ref()
+            .filter(|d| d.available)
+            .and_then(|d| d.config_fingerprint.as_deref())
+            .and_then(|f| current_agent_launch_generation(&id, f));
+        if !view_run.allows(&id) || latest != Some(version) {
+            return Err(command_error(
+                SetupError::new("setup.configuration-conflict").into(),
+            ));
+        }
+        Ok(managed_agent_vm(&id, &config, diagnostic.as_ref(), 0).into())
     })
     .await
     .map_err(|error| command_error(error.into()))?
+}
+
+fn execute_setup_model(
+    state: &DesktopState,
+    run: &SetupRun,
+    id: ManagedAgentId,
+    expected_generation: u64,
+    model_id: String,
+    current: &(dyn Fn() -> bool + Sync),
+) -> CommandResult<()> {
+    if !current() || !run.allows(&id) {
+        return Err(command_error(
+            SetupError::new("setup.probe-cancelled").into(),
+        ));
+    }
+    let app = state.app().map_err(command_error)?;
+    let settings = app.load_settings().map_err(command_error)?;
+    let config = settings
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.get(&id))
+        .cloned()
+        .ok_or_else(|| command_error(SetupError::new("setup.agent-unavailable").into()))?;
+    let isolated = config
+        .launch_depends_on_cwd(&id)
+        .then(IsolatedProbeDirectory::new)
+        .transpose()
+        .map_err(command_error)?;
+    let launch = config
+        .resolve_launch_in(
+            &id,
+            app.config.use_local_claude,
+            app.config.require_local_claude_executable,
+            isolated
+                .as_ref()
+                .map_or(std::path::Path::new("."), |dir| dir.0.as_std_path()),
+        )
+        .map_err(command_error)?;
+    let launch_generation = current_agent_launch_generation(&id, &launch.fingerprint);
+    let diagnostic = state
+        .agent_observation(&id)
+        .map_err(command_error)?
+        .and_then(|(_, d)| d);
+    if launch_generation != Some(expected_generation)
+        || !diagnostic.is_some_and(|d| d.available && launch.owns_diagnostic(&d))
+        || !launch.is_current_request(
+            &config,
+            app.config.use_local_claude,
+            app.config.require_local_claude_executable,
+        )
+    {
+        return Err(command_error(
+            SetupError::new("setup.agent-unavailable").into(),
+        ));
+    }
+    let candidate = SetupCandidate {
+        id: id.clone(),
+        config,
+        expected_fingerprint: None,
+    };
+    let cwd = match isolated {
+        Some(directory) => directory,
+        None => IsolatedProbeDirectory::new().map_err(command_error)?,
+    };
+    let PreparedAdapter::Ready(adapter) = gold_band::onboarding::discovery::prepare_adapter(
+        &candidate,
+        launch.adapter.clone(),
+        cwd.0.as_std_path(),
+        run.npx_launchable,
+    )
+    .map_err(command_error)?
+    else {
+        return Err(command_error(
+            SetupError::new("setup.agent-preparation-required").into(),
+        ));
+    };
+    if !current() || !run.allows(&id) {
+        return Err(command_error(
+            SetupError::new("setup.probe-cancelled").into(),
+        ));
+    }
+    tracing::debug!(
+        agent_type = id.as_str(),
+        reason = "SetupModel",
+        "agent probe started"
+    );
+    let options = gold_band::acp::client::probe_prepared_model_with_control(
+        &id,
+        &adapter,
+        cwd.0.clone(),
+        app.paths.doctor_acp_dir(&id),
+        &model_id,
+        Some(&|| !current() || !run.allows(&id)),
+    )
+    .map_err(command_error)?;
+    let _commit = state
+        .agent_config_diagnostic_commit_guard()
+        .map_err(command_error)?;
+    if !current() || !run.allows(&id) {
+        return Err(command_error(
+            SetupError::new("setup.probe-cancelled").into(),
+        ));
+    }
+    let app = state.app().map_err(command_error)?;
+    let config = app
+        .managed_agents()
+        .get(&id)
+        .ok_or_else(|| command_error(SetupError::new("setup.agent-unavailable").into()))?;
+    if !launch.is_current_request(
+        config,
+        app.config.use_local_claude,
+        app.config.require_local_claude_executable,
+    ) || current_agent_launch_generation(&id, &launch.fingerprint) != launch_generation
+    {
+        return Err(command_error(
+            SetupError::new("setup.configuration-conflict").into(),
+        ));
+    }
+    state
+        .record_setup_model(&id, &options)
+        .map_err(command_error)?;
+    Ok(())
 }
 
 #[tauri::command]

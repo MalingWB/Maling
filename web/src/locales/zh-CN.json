@@ -963,9 +963,30 @@
       "unsupported-platform": "Agent {{agentType}} 不支持当前平台（{{os}}/{{arch}}）。",
       "not-configured": "Agent {{agentType}} 尚未配置。",
       "display-name-required": "请填写 Agent 名称。",
-      "command-required": "请填写 Agent 启动命令。"
+      "command-required": "请填写 Agent 启动命令。",
+      "probe-busy": "Agent 检查繁忙，请稍后重试。",
+      "probe-failed": "无法检查 Agent，请重试。",
+      "probe-cancelled": "已取消检查 Agent。",
+      "observation-write-failed": "无法保存 Agent 检查结果。",
+      "invalid-request": "Agent 检查请求无效。",
+      "command-scope-mismatch": "命令列表与当前 Agent 或项目不匹配，请重新打开菜单。"
     },
     "acp": {
+      "attempt-busy": "此会话仍在执行，请在执行结束后重试。",
+      "attempt-owner-unverified": "暂时无法确认回合是否已结束，请重新核对。",
+      "control-unavailable": "当前无法读取会话控制信息，请重试。",
+      "log-invalid-scope": "找不到对应的会话或日志，请重新打开会话。",
+      "log-invalid-evidence": "无法验证日志检查结果，请重新检查。",
+      "log-unsupported-damage": "日志损坏超出了可安全修复的范围。",
+      "log-index-conflict": "日志和索引记录不一致，无法安全修复。",
+      "log-recheck-required": "日志已变更或确认已过期，请重新检查。",
+      "log-maintenance-pending": "日志修复尚未完成，请重试以恢复历史记录。",
+      "log-history-only": "此会话仅供浏览，无法继续发送。",
+      "log-backup-failed": "无法完整备份并验证原始日志，已停止修复。",
+      "log-insufficient-space": "磁盘空间不足，请释放空间后重新检查。",
+      "log-publish-failed": "日志修复未能完成，请重新打开会话核对结果。",
+      "log-io-failed": "无法读写日志，请检查文件占用和访问权限。",
+      "log-cancelled": "已取消日志检查。",
       "model-config-unavailable": "未能获取此模型的配置，可以继续使用当前设置。",
       "composer-history-stale": "输入历史已更新，请清空输入后重试。",
       "composer-history-not-found": "该条输入历史已不可用。",
@@ -985,6 +1006,7 @@
       "adapter-exited": "Agent 进程在 {{method}} 阶段退出。请检查命令、参数、环境变量、网络和认证状态。",
       "adapter-exited-with-code": "Agent 进程在 {{method}} 阶段退出（退出码 {{exitCode}}）。请检查命令、参数、环境变量、网络和认证状态。",
       "adapter-start-failed": "无法启动 {{command}}：{{osError}}",
+      "invalid-commands": "Agent 返回的 ACP 命令列表无效。",
       "doctor-timeout": "Agent 环境诊断在 {{method}} 阶段超时。"
     },
     "app": {
@@ -1407,7 +1429,7 @@
     "entries": "项",
     "diagnose": "环境诊断",
     "diagnosing": "诊断中",
-    "savedAndDiagnosing": "配置已保存，正在后台诊断。",
+    "saved": "配置已保存。",
     "diagnosticComplete": "环境诊断完成，诊断进程已退出。",
     "connectionGuide": {
       "title": "接入条件",
@@ -2428,6 +2450,25 @@
     "noChangedFiles": "没有可查看的变更文件"
   },
   "acp": {
+    "logMaintenance": {
+      "inspect": {
+        "timeline": "检查会话日志",
+        "raw": "检查原始帧"
+      },
+      "title": {
+        "timeline": "修复会话日志？",
+        "raw": "修复原始帧日志？"
+      },
+      "inspecting": "正在检查…",
+      "repairing": "正在修复…",
+      "summary": "可保留 {{records}} 条完整记录。将移除从偏移量 {{offset}} 开始的 {{bytes}} 个零字节。",
+      "lastTrusted": "最后一条可信记录时间为 {{time}}。",
+      "backup": "修复前会完整备份原件。最后一次操作的结果可能缺失，不会自动重发消息或重新执行工具。",
+      "rawOnly": "仅修复原始帧，不改变会话历史或发送权限。",
+      "recheck": "修复后将重新核对是否可以继续发送。",
+      "confirm": "备份并修复"
+    },
+    "turnInterrupted": "本次会话回合已中断。最后一次操作的结果可能缺失，请先核对工作区。",
     "modelConfigNotFetched": "尚未获取此模型的配置",
     "fetchModelConfig": "获取模型配置",
     "fetchingModelConfig": "正在获取…",
@@ -2539,6 +2580,9 @@
     "autoAccept": "自动批准",
     "autoAcceptGroup": "{{appName}}来帮你…",
     "slashAgentGroup": "Agent",
+    "commandChecking": "正在检查 Agent 命令…",
+    "commandMissing": "未收到 Agent 命令",
+    "commandFailed": "无法加载 Agent 命令",
     "mentionFiles": "文件",
     "mentionRoles": "角色",
     "mentionWorkspaceRoot": "工作空间",

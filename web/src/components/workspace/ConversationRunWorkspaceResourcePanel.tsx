@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { getAcpRawFrames, getAcpSession, getAgentRegistry, getConversationExecutionPlan, getWorkflowTemplates, preflightConversationExecutionPlanSave, recoverConversationExecutionPlanOperation, saveConversationExecutionPlan } from '@/api';
+import { getAcpSession, getAgentRegistry, getConversationExecutionPlan, getWorkflowTemplates, preflightConversationExecutionPlanSave, recoverConversationExecutionPlanOperation, saveConversationExecutionPlan } from '@/api';
+import { AcpLogMaintenance } from '@/components/acp/AcpLogMaintenance';
+import { useAcpRawFrames } from '@/components/acp/use-acp-raw-frames';
 import { RawFrameViewer, SystemPromptPanel } from '@/components/acp/ACPChatDialog';
 import type { AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
 import { CompactionSummaryWorkspacePanel } from './CompactionSummaryWorkspacePanel';
@@ -43,8 +45,6 @@ import { readExecutionPlanDraft, writeExecutionPlanDraft } from '@/lib/execution
 import { readExecutionPlanSaveTarget, writeExecutionPlanSaveTarget } from '@/lib/execution-plan-preferences';
 import { useWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
 import type {
-  AcpRawFramePageVm,
-  AcpRawFrameQueryInput,
   AgentRegistryVm,
   ConversationRunVm,
   ExecutionPlanSaveResultVm,
@@ -190,7 +190,7 @@ function ConversationRunWorkspaceResourcePanelComponent({
       />
     );
   }
-  return <RawFramesWorkspacePanel resource={resource} />;
+  return <RawFramesWorkspacePanel key={resource.key} resource={resource} />;
 }
 
 export const ConversationRunWorkspaceResourcePanel = memo(
@@ -765,46 +765,18 @@ function HiddenPromptSectionWorkspacePanel({
 
 function RawFramesWorkspacePanel({ resource }: { resource: RawFramesWorkspaceResource }) {
   const { t } = useTranslation();
-  const [page, setPage] = useState<AcpRawFramePageVm | null>(null);
-  const [query, setQuery] = useState<AcpRawFrameQueryInput>({ page: 0, pageSize: 100, order: 'desc' });
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const load = useCallback(async (nextQuery: AcpRawFrameQueryInput) => {
-    const locator = resource.locator;
-    setLoading(true);
-    setError(null);
-    try {
-      const nextPage = await getAcpRawFrames(
-        locator.projectId,
-        locator.taskId,
-        locator.runId,
-        locator.roundId,
-        locator.nodeId,
-        locator.attemptId,
-        nextQuery,
-        locator.outerNodeId,
-        locator.outerAttemptId,
-      );
-      setPage(nextPage);
-      setQuery({
-        page: nextPage.page,
-        pageSize: nextPage.pageSize,
-        search: nextPage.search ?? undefined,
-        kind: nextPage.kind ?? undefined,
-        direction: nextPage.direction ?? undefined,
-        order: nextPage.order,
-      });
-    } catch (reason) {
-      setError(displayAppError(t, reason));
-    } finally {
-      setLoading(false);
-    }
-  }, [resource.key, t]);
-  useEffect(() => { void load({ page: 0, pageSize: 100, order: 'desc' }); }, [load]);
+  const locator = { ...resource.locator, branchId: resource.locator.branchId ?? 'root' };
+  const { loading, page, query, error, load, refresh } = useAcpRawFrames(locator);
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => { if (active) void load(); });
+    return () => { active = false; };
+  }, [load]);
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-3" data-right-workspace-resource="raw-frames">
-      {error ? <WorkspaceErrorState message={error} compact /> : null}
-      <RawFrameViewer loading={loading} page={page} query={query} onQueryChange={(next) => void load(next)} />
+      {error != null && <WorkspaceErrorState message={displayAppError(t, error)} compact />}
+      <RawFrameViewer loading={loading} page={page} query={query} onQueryChange={load}
+        maintenance={<AcpLogMaintenance locator={locator} kind="raw" onRepaired={refresh} />} />
     </div>
   );
 }

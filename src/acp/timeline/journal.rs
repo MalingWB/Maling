@@ -13,8 +13,15 @@ pub struct TimelineRecordCorruption {
 /// final record is outside the verified boundary.
 pub(crate) fn visit_verified_timeline_records_unlocked(
     path: &Utf8Path,
-    mut visit: impl FnMut(u64, AcpUiEvent, bool),
+    visit: impl FnMut(u64, AcpUiEvent, bool),
 ) -> Result<u64> {
+    visit_verified_records(path, visit).map(|(offset, _)| offset)
+}
+
+pub(super) fn visit_verified_records(
+    path: &Utf8Path,
+    mut visit: impl FnMut(u64, AcpUiEvent, bool),
+) -> Result<(u64, u64)> {
     let mut reader = match JournalReader::open(path, 0) {
         Ok(reader) => reader,
         Err(error)
@@ -22,14 +29,16 @@ pub(crate) fn visit_verified_timeline_records_unlocked(
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
         {
-            return Ok(0);
+            return Ok((0, 0));
         }
         Err(error) => return Err(error),
     };
+    let mut highest = 0;
     while let Some(record) = reader.next_record()? {
+        highest = highest.max(record.event_seq);
         visit(record.revision, record.item, record.is_patch);
     }
-    Ok(reader.offset)
+    Ok((reader.offset, highest))
 }
 
 /// Older checkpoints may have included an unterminated fragment in their
@@ -73,8 +82,17 @@ pub(super) struct JournalRecord {
     pub(super) offset: u64,
     pub(super) length: u64,
     pub(super) revision: u64,
+    pub(super) event_seq: u64,
     pub(super) item: AcpUiEvent,
     pub(super) is_patch: bool,
+}
+
+pub(super) fn is_interrupted_row(bytes: &[u8]) -> bool {
+    !bytes.contains(&0)
+        && std::str::from_utf8(bytes)
+            .err()
+            .is_none_or(|error| error.error_len().is_none())
+        && serde_json::from_slice::<Value>(bytes).is_err_and(|error| error.is_eof())
 }
 
 /// Advances over each complete physical row, including a corrupt row reported
@@ -117,22 +135,23 @@ impl<'a> JournalReader<'a> {
                 continue;
             }
             let offset = self.offset;
-            if let Some((revision, item, is_patch)) = text.ok().and_then(parse_timeline_record) {
+            if let Some((revision, item, is_patch, event_seq)) = text
+                .ok()
+                .and_then(|line| parse_timeline_record_at(line, offset))
+            {
                 self.offset += length;
                 return Ok(Some(JournalRecord {
                     offset,
                     length,
                     revision,
+                    event_seq,
                     item,
                     is_patch,
                 }));
             }
             // A complete but unrecognized JSON value is a bad historical record even
             // without LF. Only a parse stopped by EOF may be completed by the writer.
-            if !terminated
-                && text.err().is_none_or(|error| error.error_len().is_none())
-                && serde_json::from_slice::<Value>(&self.line).is_err_and(|error| error.is_eof())
-            {
+            if !terminated && is_interrupted_row(&self.line) {
                 return Ok(None);
             }
             self.offset += length;

@@ -8,6 +8,7 @@ mod interaction_response;
 mod item_reader;
 mod journal;
 mod locator;
+pub mod maintenance;
 pub(super) use interaction_response::{
     commit_interaction_response, elicitation_response_item, permission_response_item,
 };
@@ -16,6 +17,7 @@ use journal::JournalReader;
 pub use journal::TimelineRecordCorruption;
 pub(crate) use journal::visit_verified_timeline_records_unlocked;
 use locator::{RecordReader, with_locator_recovery};
+use maintenance::{begin_timeline_write, with_read_access};
 
 use anyhow::{Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -822,7 +824,16 @@ impl TimelineStore {
     /// Read one canonical item using the resident index, refreshing only after external writes.
     pub fn read_item(&mut self, item_id: &str) -> Result<Option<AcpUiEvent>> {
         let path = self.path.clone();
-        with_locator_recovery(&path, |recovery| {
+        with_read_recovery(&path, |access, recovery| {
+            if !access.can_publish() {
+                let (index, _) =
+                    read_current_index_unlocked(&path, self.checkpoint_policy, access)?;
+                return index
+                    .item_locators
+                    .get(item_id)
+                    .map(|locator| read_event_at_locator(&path, index.generation, item_id, locator))
+                    .transpose();
+            }
             self.refresh_index_unlocked(recovery.is_some(), false)?;
             self.index
                 .item_locators
@@ -846,6 +857,7 @@ impl TimelineStore {
     }
 
     pub fn open(path: Utf8PathBuf, policy: TimelineCompactionPolicy) -> Result<Self> {
+        let _lease = begin_timeline_write(&path)?;
         let checkpoint_policy = TimelineCheckpointPolicy::default();
         let index_path = timeline_index_path(&path);
         let (index, replayed, file_signature, checkpoint_signature) =
@@ -897,11 +909,16 @@ impl TimelineStore {
     /// `open`. Startup callers use this for the root timeline so the index is
     /// not parsed a second time before the provider session reuse decision.
     pub fn runtime_restore(&self) -> Result<TimelineRuntimeRestore> {
-        with_locator_recovery(&self.path, |recovery| {
-            if recovery.is_none() && timeline_file_signature(&self.path) == self.file_signature {
+        with_read_recovery(&self.path, |access, recovery| {
+            if access.can_publish()
+                && recovery.is_none()
+                && timeline_file_signature(&self.path) == self.file_signature
+                && timeline_file_signature(&timeline_index_path(&self.path))
+                    == self.checkpoint_signature
+            {
                 return runtime_restore_from_index(&self.path, &self.index, 0, self.restore_mode);
             }
-            read_runtime_restore_unlocked(&self.path, self.checkpoint_policy, recovery)
+            read_runtime_restore_unlocked(&self.path, self.checkpoint_policy, recovery, access)
         })
     }
 
@@ -933,6 +950,7 @@ impl TimelineStore {
         if updates.is_empty() {
             return Ok(Vec::new());
         }
+        let (_lease, repaired) = maintenance::begin_store_write(&self.path, self.index.generation)?;
         let mut identities = HashSet::with_capacity(updates.len());
         let mut storage_updates = Vec::with_capacity(updates.len());
         for (revision, item) in updates {
@@ -960,7 +978,7 @@ impl TimelineStore {
                                 .and_then(|l| l.history_turn.as_ref())
                                 .is_some_and(HistoryTurnMember::can_match_prompt))
                 });
-            self.refresh_index_unlocked(recovery.is_some(), may_checkpoint)?;
+            self.refresh_index_unlocked(repaired || recovery.is_some(), may_checkpoint)?;
             let mut outcomes = vec![TimelineUpsertOutcome::Unchanged; storage_updates.len()];
             let mut covered_revision = self.index.covered_revision;
             let mut prepared = Vec::with_capacity(storage_updates.len());
@@ -1064,6 +1082,7 @@ impl TimelineStore {
     }
 
     pub fn compact_if_needed(&mut self) -> Result<bool> {
+        let _lease = begin_timeline_write(&self.path)?;
         match self.compact_journal_if_needed()? {
             CompactionOutcome::Skipped => Ok(false),
             CompactionOutcome::Compacted => Ok(true),
@@ -1085,8 +1104,8 @@ impl TimelineStore {
         with_locator_recovery(&path, |_| {
             // A checkpoint can still match after a superseded row is damaged.
             // Validate before loading an index that might publish a checkpoint.
-            let verified_offset =
-                match visit_verified_timeline_records_unlocked(&path, |_, _, _| {}) {
+            let (verified_offset, highest_event_seq) =
+                match journal::visit_verified_records(&path, |_, _, _| {}) {
                     Ok(offset) => offset,
                     Err(error) => {
                         return match error.downcast::<TimelineRecordCorruption>() {
@@ -1118,7 +1137,13 @@ impl TimelineStore {
 
             let items =
                 load_indexed_timeline_items_for_storage_unlocked(&self.path, &current_index)?;
-            write_canonical_timeline_unlocked(&self.path, &self.blob_store, &items)?;
+            // A discarded echo still consumed an event number. Preserve
+            // that fact even if the derived sidecar disappears, without
+            // changing the retained event's content or visible position.
+            let compacted_seq = (items.iter().map(event_watermark).max().unwrap_or_default()
+                < highest_event_seq)
+                .then_some(highest_event_seq);
+            write_canonical_timeline_unlocked(&self.path, &self.blob_store, &items, compacted_seq)?;
             let index = rebuild_checkpoint_unlocked(
                 &self.path,
                 current_index.generation.saturating_add(1),
@@ -1129,10 +1154,11 @@ impl TimelineStore {
     }
 
     pub fn force_checkpoint(&mut self) -> Result<()> {
+        let (_lease, repaired) = maintenance::begin_store_write(&self.path, self.index.generation)?;
         let path = self.path.clone();
         let index_path = timeline_index_path(&path);
         with_jsonl_file_lock(&path, || {
-            self.refresh_index_unlocked(false, true)?;
+            self.refresh_index_unlocked(repaired, true)?;
             checkpoint_index_unlocked(&path, &mut self.index)?;
             self.checkpoint_signature = timeline_file_signature(&index_path);
             self.dirty_patch_count = 0;
@@ -1251,40 +1277,93 @@ fn load_or_rebuild_index_unlocked(
 enum JournalRead {
     RequireComplete,
     ReadableHistory,
+    Inspect,
+    InspectHistory,
+}
+
+impl JournalRead {
+    fn can_publish(self) -> bool {
+        matches!(self, Self::RequireComplete | Self::ReadableHistory)
+    }
+}
+
+fn with_read_recovery<T>(
+    path: &Utf8Path,
+    mut operation: impl FnMut(JournalRead, Option<TimelineRestoreMode>) -> Result<T>,
+) -> Result<T> {
+    with_read_access(path, |access| {
+        if access.can_publish() {
+            with_locator_recovery(path, |mode| operation(access, mode))
+        } else {
+            // A transient view must not invoke the locator repair writer.
+            with_jsonl_file_lock(path, || operation(access, None))
+        }
+    })
+}
+
+fn read_current_index_unlocked(
+    path: &Utf8Path,
+    policy: TimelineCheckpointPolicy,
+    access: JournalRead,
+) -> Result<(TimelineMaterializedIndex, usize)> {
+    index_from_checkpoint_unlocked(
+        path,
+        read_timeline_checkpoint(&timeline_index_path(path))?,
+        policy,
+        1,
+        access,
+    )
+}
+
+fn with_complete_index<T>(
+    path: &Utf8Path,
+    mut read: impl FnMut(TimelineMaterializedIndex) -> Result<T>,
+) -> Result<T> {
+    with_read_recovery(path, |access, _| {
+        let (index, _) = read_current_index_unlocked(path, Default::default(), access)?;
+        read(index)
+    })
 }
 
 fn with_history_index<T>(
     path: &Utf8Path,
     mut read: impl FnMut(TimelineMaterializedIndex, usize) -> Result<T>,
 ) -> Result<T> {
-    with_jsonl_file_lock(path, || {
-        let (index, processed) = index_from_checkpoint_unlocked(
-            path,
-            read_timeline_checkpoint(&timeline_index_path(path))?,
-            Default::default(),
-            1,
-            JournalRead::ReadableHistory,
-        )?;
-        let generation = index.generation;
-        match read(index.with_visible_pending_interactions(), processed) {
-            Err(error) if error.is::<locator::InvalidLocator>() => {
-                let index = rebuild_index_unlocked(
-                    path,
-                    TimelineMaterializedIndex {
-                        generation,
-                        ..Default::default()
-                    },
-                    JournalRead::ReadableHistory,
-                    None,
-                )?;
-                item_reader::invalidate(path);
-                read(
-                    index.with_visible_pending_interactions(),
-                    FULL_REBUILD_RESULT_MARKER,
-                )
+    with_read_access(path, |access| {
+        with_jsonl_file_lock(path, || {
+            let intent = if access.can_publish() {
+                JournalRead::ReadableHistory
+            } else {
+                JournalRead::InspectHistory
+            };
+            let (index, processed) = index_from_checkpoint_unlocked(
+                path,
+                read_timeline_checkpoint(&timeline_index_path(path))?,
+                Default::default(),
+                1,
+                intent,
+            )?;
+            let generation = index.generation;
+            match read(index.with_visible_pending_interactions(), processed) {
+                Err(error) if error.is::<locator::InvalidLocator>() => {
+                    let index = rebuild_index_unlocked(
+                        path,
+                        TimelineMaterializedIndex {
+                            generation,
+                            ..Default::default()
+                        },
+                        intent,
+                        None,
+                    )?;
+                    item_reader::invalidate(path);
+                    read(
+                        index.with_visible_pending_interactions(),
+                        FULL_REBUILD_RESULT_MARKER,
+                    )
+                }
+                result => result,
             }
-            result => result,
-        }
+        })
     })
 }
 
@@ -1341,9 +1420,15 @@ fn index_from_checkpoint_unlocked(
             FULL_REBUILD_RESULT_MARKER,
         ))
     };
+    // The per-branch receipt survives loss or rollback of a derived sidecar.
+    // Rebuild from the actual rows, never promote a stale locator set.
+    let floor = maintenance::published_floor(path)?;
     let Some(mut index) = checkpoint else {
-        return rebuild(known_generation, None);
+        return rebuild(known_generation.max(floor.generation), None);
     };
+    if index.generation < floor.generation {
+        return rebuild(known_generation.max(floor.generation), None);
+    }
     let len = journal_len(path)?;
     if index.format_version != TIMELINE_INDEX_FORMAT_VERSION || index.covered_offset > len {
         return rebuild(index.generation.saturating_add(1), None);
@@ -1372,12 +1457,16 @@ fn index_from_checkpoint_unlocked(
         }
         result => result?,
     };
-    if replayed == FULL_REBUILD_RESULT_MARKER {
+    if replayed == FULL_REBUILD_RESULT_MARKER || index.runtime_projection.latest_seq < floor.seq {
         return rebuild(index.generation, Some(index.reclassified_turns));
     }
     if index.verified_prefix.is_some() || previous != (index.covered_offset, index.observed_length)
     {
-        checkpoint_index_unlocked(path, &mut index)?;
+        if intent.can_publish() {
+            checkpoint_index_unlocked(path, &mut index)?;
+        } else {
+            rebuild_semantic_blocks(&mut index);
+        }
     }
     Ok((index, replayed))
 }
@@ -1408,7 +1497,24 @@ fn rebuild_index_unlocked(
     if index.verified_prefix.is_none() {
         rebuild_runtime_projection(&mut index);
     }
-    publish_semantic_checkpoint(path, &mut index, previous)?;
+    // Never turn a valid but truncated prefix into a fresh writable index.
+    // History can still render the verified rows without publishing anything.
+    let floor = maintenance::published_floor(path)?;
+    index.generation = index.generation.max(floor.generation);
+    let missing = index.runtime_projection.latest_seq < floor.seq;
+    ensure!(
+        !missing
+            || matches!(
+                intent,
+                JournalRead::ReadableHistory | JournalRead::InspectHistory
+            ),
+        maintenance::MaintenanceError::HistoryOnly
+    );
+    if !missing && intent.can_publish() {
+        publish_semantic_checkpoint(path, &mut index, previous)?;
+    } else {
+        rebuild_semantic_blocks(&mut index);
+    }
     Ok(index)
 }
 
@@ -1438,11 +1544,13 @@ fn scan_index_records(
             return Ok(FULL_REBUILD_RESULT_MARKER);
         }
         rows += 1;
-        let mut record = match row {
+        let record = match row {
             Ok(Some(record)) => record,
             Err(error) => {
-                if intent == JournalRead::ReadableHistory
-                    && let Some(bad) = error.downcast_ref::<TimelineRecordCorruption>()
+                if matches!(
+                    intent,
+                    JournalRead::ReadableHistory | JournalRead::InspectHistory
+                ) && let Some(bad) = error.downcast_ref::<TimelineRecordCorruption>()
                 {
                     if let Some(prefix) = &mut index.verified_prefix {
                         prefix.diagnostic.count += 1;
@@ -1459,50 +1567,17 @@ fn scan_index_records(
             }
             Ok(None) => unreachable!(),
         };
-        let placement = if let Some(previous) = index.item_locators.get(&record.item.id)
-            && record.revision >= previous.revision
-        {
-            let prior = match last_fragment.take() {
-                Some((offset, item)) if offset == previous.offset => item,
-                _ => {
-                    if let Some(left) = prior_bytes.as_deref_mut()
-                        && !take_read_bytes(left, previous.read_bytes())
-                    {
-                        return Ok(FULL_REBUILD_RESULT_MARKER);
-                    }
-                    prior_reader.read_locator(&record.item.id, previous)?
-                }
-            };
-            let (item, placement) = locator::ReplayPlacement::merge(
-                previous.into(),
-                previous.replay_placement.as_deref(),
-                &prior,
-                record.item,
-            );
-            record.item = item;
-            placement
-        } else {
-            None
-        };
-        apply_index_event_inner(
+        if !replay_index_record(
             index,
-            &record.item,
-            record.revision,
-            record.offset,
-            record.length,
+            record,
+            &mut prior_reader,
+            &mut last_fragment,
             tail_limit.is_some(),
-        )?;
-        if let Some(locator) = index.item_locators.get_mut(&record.item.id)
-            && locator.offset == record.offset
-        {
-            locator.replay_placement = placement;
-            last_fragment = Some((record.offset, record.item));
+            prior_bytes.as_deref_mut(),
+        )? {
+            return Ok(FULL_REBUILD_RESULT_MARKER);
         }
         processed += 1;
-        if record.is_patch {
-            index.patch_count = index.patch_count.saturating_add(1);
-            index.patch_bytes = index.patch_bytes.saturating_add(record.length);
-        }
     }
     index.event_count = index.event_count.saturating_add(processed);
     index.covered_offset = index
@@ -1513,9 +1588,78 @@ fn scan_index_records(
     Ok(processed)
 }
 
+fn event_watermark(item: &AcpUiEvent) -> u64 {
+    item.seq.max(item.ended_seq.unwrap_or_default())
+}
+
+/// Shared by ordinary replay and the bounded, read-only maintenance scanner.
+fn replay_index_record(
+    index: &mut TimelineMaterializedIndex,
+    mut record: journal::JournalRecord,
+    prior_reader: &mut RecordReader<'_>,
+    last_fragment: &mut Option<(u64, AcpUiEvent)>,
+    rebuild_late_runtime_projection: bool,
+    prior_bytes: Option<&mut u64>,
+) -> Result<bool> {
+    // Allocate future events after actual persisted event sequences, never
+    // after a patch revision or the visible placement of a repeated payload.
+    let physical_seq = record.event_seq;
+    let placement = if let Some(previous) = index.item_locators.get(&record.item.id)
+        && record.revision >= previous.revision
+    {
+        let prior = match last_fragment.take() {
+            Some((offset, item)) if offset == previous.offset => item,
+            _ => {
+                if let Some(left) = prior_bytes
+                    && !take_read_bytes(left, previous.read_bytes())
+                {
+                    return Ok(false);
+                }
+                prior_reader.read_locator(&record.item.id, previous)?
+            }
+        };
+        let (item, placement) = locator::ReplayPlacement::merge(
+            previous.into(),
+            previous.replay_placement.as_deref(),
+            &prior,
+            record.item,
+        );
+        record.item = item;
+        placement
+    } else {
+        None
+    };
+    apply_index_event_inner(
+        index,
+        &record.item,
+        record.revision,
+        record.offset,
+        record.length,
+        rebuild_late_runtime_projection,
+    )?;
+    if index.verified_prefix.is_none() {
+        index.runtime_projection.latest_seq = index.runtime_projection.latest_seq.max(physical_seq);
+    }
+    if let Some(locator) = index.item_locators.get_mut(&record.item.id)
+        && locator.offset == record.offset
+    {
+        locator.replay_placement = placement;
+        *last_fragment = Some((record.offset, record.item));
+    }
+    if record.is_patch {
+        index.patch_count = index.patch_count.saturating_add(1);
+        index.patch_bytes = index.patch_bytes.saturating_add(record.length);
+    }
+    Ok(true)
+}
+
 /// Decode the envelope and its body once. A present patch field must be typed,
 /// including when its JSON value is null. Only a plain item can infer a revision.
 pub(super) fn parse_timeline_record(line: &str) -> Option<(u64, AcpUiEvent, bool)> {
+    parse_timeline_record_at(line, 0).map(|(revision, item, patch, _)| (revision, item, patch))
+}
+
+fn parse_timeline_record_at(line: &str, offset: u64) -> Option<(u64, AcpUiEvent, bool, u64)> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Envelope {
@@ -1528,6 +1672,8 @@ pub(super) fn parse_timeline_record(line: &str) -> Option<(u64, AcpUiEvent, bool
         op: Option<String>,
         #[serde(default, deserialize_with = "present")]
         revision: Option<u64>,
+        #[serde(default, deserialize_with = "present")]
+        compacted_seq: Option<u64>,
     }
     fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -1536,6 +1682,16 @@ pub(super) fn parse_timeline_record(line: &str) -> Option<(u64, AcpUiEvent, bool
     }
     let record: Envelope = serde_json::from_str(line).ok()?;
     let item = record.item;
+    let event_seq = event_watermark(&item);
+    let watermark = match record.compacted_seq {
+        None => event_seq,
+        Some(seq)
+            if offset == 0 && record.patch_type.is_none() && seq > event_seq && seq < u64::MAX =>
+        {
+            seq
+        }
+        _ => return None,
+    };
     match (
         record.patch_type.as_deref(),
         record.op.as_deref(),
@@ -1546,9 +1702,10 @@ pub(super) fn parse_timeline_record(line: &str) -> Option<(u64, AcpUiEvent, bool
             item.ended_seq.or(item.started_seq).unwrap_or(item.seq),
             item,
             false,
+            watermark,
         )),
         (Some("timelinePatch"), Some("upsert"), Some(id), Some(revision)) if id == item.id => {
-            Some((revision, item, true))
+            Some((revision, item, true, watermark))
         }
         _ => None,
     }
@@ -1847,7 +2004,10 @@ fn reduce_runtime_stream_projection(
 }
 
 fn rebuild_runtime_projection(index: &mut TimelineMaterializedIndex) {
-    let mut projection = TimelineRuntimeProjection::default();
+    let mut projection = TimelineRuntimeProjection {
+        latest_seq: index.runtime_projection.latest_seq,
+        ..Default::default()
+    };
     let mut ordered = Vec::with_capacity(index.item_locators.len());
     for (item_id, locator) in &index.item_locators {
         projection.latest_seq = projection
@@ -2298,10 +2458,11 @@ fn apply_lightweight_projection(index: &mut TimelineMaterializedIndex, item: &Ac
     if let Some(raw) = item.raw.as_ref() {
         match raw.get("sessionUpdate").and_then(Value::as_str) {
             Some("available_commands_update") => {
-                index.available_commands = raw
-                    .get("availableCommands")
-                    .and_then(Value::as_array)
-                    .cloned();
+                if let Ok(Some(commands)) =
+                    crate::acp::commands::project_command_rows(raw, |row, _| row.clone())
+                {
+                    index.available_commands = Some(commands);
+                }
             }
             Some("usage_update") => {
                 let (used, size, cost_amount_usd) = extract_usage_fields(raw);
@@ -2928,10 +3089,7 @@ pub fn timeline_has_agent_launches(path: &Utf8Path) -> Result<bool> {
 /// timeline index. Manual-check IM delivery only needs this presentation
 /// snapshot, so it must not hydrate the complete attempt history.
 pub fn read_indexed_latest_root_agent_output(path: &Utf8Path) -> Result<Option<String>> {
-    let policy = TimelineCheckpointPolicy::default();
-    let index_path = timeline_index_path(path);
-    with_locator_recovery(path, |_| {
-        let (index, _) = load_or_rebuild_index_unlocked(path, &index_path, policy)?;
+    with_complete_index(path, |index| {
         let mut candidates = index
             .item_locators
             .iter()
@@ -2968,19 +3126,11 @@ pub fn read_indexed_latest_root_agent_output(path: &Utf8Path) -> Result<Option<S
 }
 
 pub fn read_indexed_accepted_prompt_ids(path: &Utf8Path) -> Result<HashSet<String>> {
-    let policy = TimelineCheckpointPolicy::default();
-    let index_path = timeline_index_path(path);
-    with_jsonl_file_lock(path, || {
-        let (index, _) = load_or_rebuild_index_unlocked(path, &index_path, policy)?;
-        Ok(index.accepted_prompt_ids)
-    })
+    with_complete_index(path, |index| Ok(index.accepted_prompt_ids))
 }
 
 pub fn read_indexed_metric_follow_up_prompt_ids(path: &Utf8Path) -> Result<Vec<String>> {
-    let policy = TimelineCheckpointPolicy::default();
-    let index_path = timeline_index_path(path);
-    with_jsonl_file_lock(path, || {
-        let (index, _) = load_or_rebuild_index_unlocked(path, &index_path, policy)?;
+    with_complete_index(path, |index| {
         let mut prompt_ids = index
             .metric_follow_up_prompt_ids
             .into_iter()
@@ -2995,8 +3145,8 @@ pub fn read_indexed_metric_follow_up_prompt_ids(path: &Utf8Path) -> Result<Vec<S
 /// does not call `load_timeline_items` and therefore never hydrates timeline
 /// Blob values.
 pub fn read_indexed_runtime_restore(path: &Utf8Path) -> Result<TimelineRuntimeRestore> {
-    with_locator_recovery(path, |recovery| {
-        read_runtime_restore_unlocked(path, Default::default(), recovery)
+    with_read_recovery(path, |access, recovery| {
+        read_runtime_restore_unlocked(path, Default::default(), recovery, access)
     })
 }
 
@@ -3004,9 +3154,9 @@ fn read_runtime_restore_unlocked(
     path: &Utf8Path,
     policy: TimelineCheckpointPolicy,
     recovery: Option<TimelineRestoreMode>,
+    access: JournalRead,
 ) -> Result<TimelineRuntimeRestore> {
-    let (index, replayed) =
-        load_or_rebuild_index_unlocked(path, &timeline_index_path(path), policy)?;
+    let (index, replayed) = read_current_index_unlocked(path, policy, access)?;
     let mode = recovery.unwrap_or_else(|| timeline_restore_mode(replayed));
     let tail = if replayed == FULL_REBUILD_RESULT_MARKER {
         0
@@ -3194,10 +3344,7 @@ pub struct IndexedPromptStart {
 }
 
 pub fn read_indexed_prompt_starts(path: &Utf8Path) -> Result<Vec<IndexedPromptStart>> {
-    let policy = TimelineCheckpointPolicy::default();
-    let index_path = timeline_index_path(path);
-    with_jsonl_file_lock(path, || {
-        let (index, _) = load_or_rebuild_index_unlocked(path, &index_path, policy)?;
+    with_complete_index(path, |index| {
         let mut starts = index
             .item_locators
             .iter()
@@ -3223,10 +3370,7 @@ pub fn read_indexed_prompt_starts(path: &Utf8Path) -> Result<Vec<IndexedPromptSt
 /// synchronization, while attached reuse and `session/resume` must not read
 /// historical prompt bodies.
 pub fn read_indexed_prompt_anchor_events(path: &Utf8Path) -> Result<Vec<AcpUiEvent>> {
-    let policy = TimelineCheckpointPolicy::default();
-    let index_path = timeline_index_path(path);
-    with_locator_recovery(path, |_| {
-        let (index, _) = load_or_rebuild_index_unlocked(path, &index_path, policy)?;
+    with_complete_index(path, |index| {
         let mut locators = index
             .item_locators
             .iter()
@@ -3241,7 +3385,7 @@ pub fn read_indexed_prompt_anchor_events(path: &Utf8Path) -> Result<Vec<AcpUiEve
     })
 }
 
-fn timeline_tool_is_terminal(status: Option<&str>) -> bool {
+pub(super) fn timeline_tool_is_terminal(status: Option<&str>) -> bool {
     matches!(
         status.unwrap_or_default().to_ascii_lowercase().as_str(),
         "completed" | "success" | "succeeded" | "failed" | "error" | "cancelled" | "canceled"
@@ -3448,6 +3592,7 @@ pub fn annotate_runtime_control_output(
     kind: &str,
     span: &JsonArtifactSpan,
 ) -> Result<bool> {
+    let _lease = begin_timeline_write(path)?;
     with_locator_recovery(path, |_| {
         let policy = TimelineCheckpointPolicy::default();
         let index_path = timeline_index_path(path);
@@ -3510,6 +3655,7 @@ pub fn settle_timeline_item_status(
     terminal_status: &str,
     decided_at: String,
 ) -> Result<TimelineSettleOutcome> {
+    let _lease = begin_timeline_write(path)?;
     with_locator_recovery(path, |_| {
         let policy = TimelineCheckpointPolicy::default();
         let index_path = timeline_index_path(path);
@@ -3534,6 +3680,16 @@ pub fn settle_latest_processing_retry_prompt(
     metadata_prompt_event_id: Option<&str>,
     decided_at: String,
 ) -> Result<TimelineSettleOutcome> {
+    settle_processing_retry_prompt(path, metadata_prompt_event_id, None, decided_at)
+}
+
+pub(super) fn settle_processing_retry_prompt(
+    path: &Utf8Path,
+    metadata_prompt_event_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+    decided_at: String,
+) -> Result<TimelineSettleOutcome> {
+    let _lease = begin_timeline_write(path)?;
     with_locator_recovery(path, |_| {
         let policy = TimelineCheckpointPolicy::default();
         let index_path = timeline_index_path(path);
@@ -3548,6 +3704,14 @@ pub fn settle_latest_processing_retry_prompt(
         let Some(locator) = index.item_locators.get(&item_id) else {
             return Ok(TimelineSettleOutcome::IdentityMissing);
         };
+        // A foreground Stop can finish after the next prompt is admitted.
+        // Its metadata and the indexed logical prompt must still agree.
+        if let Some(turn_id) = expected_turn_id
+            && (locator.prompt_id.as_deref() != Some(turn_id)
+                || metadata_prompt_event_id.is_some_and(|id| id != item_id))
+        {
+            return Ok(TimelineSettleOutcome::IdentityMissing);
+        }
         if !locator.retry_prompt || locator.status.as_deref() != Some("processing") {
             return Ok(TimelineSettleOutcome::AlreadyTerminal);
         }
@@ -3604,6 +3768,7 @@ pub fn settle_permission_item(
     cancelled: bool,
     decided_at: String,
 ) -> Result<TimelineSettleOutcome> {
+    let _lease = begin_timeline_write(path)?;
     with_locator_recovery(path, |_| {
         let policy = TimelineCheckpointPolicy::default();
         let index_path = timeline_index_path(path);
@@ -3646,6 +3811,7 @@ pub fn append_elicitation_response_item(
     content: Option<Value>,
     decided_at: String,
 ) -> Result<TimelineSettleOutcome> {
+    let _lease = begin_timeline_write(path)?;
     with_locator_recovery(path, |_| {
         let policy = TimelineCheckpointPolicy::default();
         let index_path = timeline_index_path(path);
@@ -3736,14 +3902,32 @@ fn write_canonical_timeline_unlocked(
     path: &Utf8Path,
     blob_store: &TurnFileStore,
     items: &[AcpUiEvent],
+    compacted_seq: Option<u64>,
 ) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CompactedHead {
+        item: AcpUiEvent,
+        compacted_seq: u64,
+    }
+    ensure!(compacted_seq.is_none_or(|seq| !items.is_empty() && seq < u64::MAX));
     ensure_parent_dir(path)?;
     atomic_write_file(path.as_std_path(), |file| -> Result<()> {
         let mut writer = BufWriter::new(file);
-        for item in items {
+        for (position, item) in items.iter().enumerate() {
             let mut item = item.clone();
             externalize_timeline_event(blob_store, &mut item)?;
-            serde_json::to_writer(&mut writer, &AcpTimelineItem { item })?;
+            if let Some(seq) = compacted_seq.filter(|_| position == 0) {
+                serde_json::to_writer(
+                    &mut writer,
+                    &CompactedHead {
+                        item,
+                        compacted_seq: seq,
+                    },
+                )?;
+            } else {
+                serde_json::to_writer(&mut writer, &AcpTimelineItem { item })?;
+            }
             writer.write_all(b"\n")?;
         }
         writer.flush()?;
@@ -3760,18 +3944,15 @@ struct TimelineFileStats {
 
 pub(crate) fn timeline_attempt_dir(path: &Utf8Path) -> Utf8PathBuf {
     if path.file_name() == Some("timeline.jsonl")
-        && path
-            .parent()
-            .and_then(Utf8Path::parent)
-            .and_then(Utf8Path::parent)
-            .is_some()
+        && let Some(branch) = path.parent()
+        && let Some(id) = branch.file_name()
+        && id != crate::acp::branches::ROOT_BRANCH_ID
+        && crate::acp::branches::validate_conversation_branch_id(id).is_ok()
+        && let Some(agents) = branch.parent()
+        && agents.file_name() == Some("agents")
+        && let Some(attempt) = agents.parent()
     {
-        return path
-            .parent()
-            .and_then(Utf8Path::parent)
-            .and_then(Utf8Path::parent)
-            .expect("checked branch timeline ancestors")
-            .to_path_buf();
+        return attempt.to_path_buf();
     }
     path.parent().unwrap_or(path).to_path_buf()
 }
@@ -3960,6 +4141,7 @@ mod tests {
     }
 
     mod locator_recovery;
+    mod maintenance;
 
     #[test]
     fn metric_follow_up_projection_uses_canonical_prompt_identity_and_filters_sources() {
@@ -4307,6 +4489,7 @@ mod tests {
                 &path,
                 &super::timeline_blob_store(&path),
                 &items,
+                None,
             )
             .unwrap();
             super::rebuild_checkpoint_unlocked(&path, 1).unwrap();

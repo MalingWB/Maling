@@ -1,13 +1,16 @@
-use anyhow::{Result, bail};
-use command_group::{CommandGroup, GroupChild};
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
-use std::process::{
-    ChildStderr, ChildStdin, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio,
+use parking_lot::Mutex;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    io,
+    path::{Path, PathBuf},
+    process::{ChildStderr, ChildStdin, ChildStdout, Command as ProcessCommand, ExitStatus},
+    sync::{Arc, LazyLock, Weak},
+    thread,
+    time::{Duration, Instant},
 };
-use std::thread;
-use std::time::{Duration, Instant};
-use std::{collections::BTreeSet, sync::LazyLock};
 
 #[cfg(unix)]
 use std::io::{Read, Seek};
@@ -23,8 +26,6 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub const PROCESS_GROUP_TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const PROCESS_GROUP_WAIT_INTERVAL: Duration = Duration::from_millis(20);
-static LIVE_PROCESS_GROUPS: LazyLock<std::sync::Mutex<BTreeSet<u32>>> =
-    LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
 
 #[cfg(unix)]
 const LOGIN_SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -486,102 +487,317 @@ pub fn apply_background_process_flags(_command: &mut ProcessCommand) {
     _command.creation_flags(CREATE_NO_WINDOW);
 }
 
-/// Owns a complete child process group (Unix) or Job Object (Windows).
-///
-/// All long-lived or piped background processes must use this wrapper so
-/// descendants cannot survive an error return while keeping stdio open.
+#[cfg(windows)]
+mod windows_job;
+#[cfg(windows)]
+use windows_job::ProcessTree;
+#[cfg(unix)]
+mod unix_group;
+#[cfg(unix)]
+use unix_group::ProcessTree;
+
+type Registry = Arc<Mutex<RegistryState>>;
+static LIVE_PROCESS_GROUPS: LazyLock<Registry> = LazyLock::new(Registry::default);
+
+#[derive(Debug, Default)]
+struct RegistryState {
+    closed: bool,
+    shutdown_deadline: Option<Instant>,
+    serial: u64,
+    starting: usize,
+    live: HashMap<u64, TerminationHandle>,
+    peak: usize,
+    unconfirmed: usize,
+}
+
+/// A reservation covers admission through group publication or rollback.
+/// Synchronous output calls retain it through completion instead. No OS
+/// operation runs under the registry lock.
+struct Reservation<'a> {
+    id: u64,
+    registry: &'a Registry,
+}
+
+fn admission_closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "managed process admission closed",
+    )
+}
+
+impl<'a> Reservation<'a> {
+    fn begin(registry: &'a Registry) -> io::Result<Self> {
+        let mut state = registry.lock();
+        if state.closed {
+            return Err(admission_closed());
+        }
+        state.serial = state
+            .serial
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("process identity exhausted"))?;
+        state.starting += 1;
+        Ok(Self {
+            id: state.serial,
+            registry,
+        })
+    }
+
+    fn spawn(self, command: &mut ProcessCommand) -> io::Result<ManagedProcessGroup> {
+        if self.registry.lock().closed {
+            return Err(admission_closed());
+        }
+        #[cfg(windows)]
+        let mut tree = ProcessTree::spawn(command, self.registry)?;
+        #[cfg(unix)]
+        let mut tree = ProcessTree::spawn(command)?;
+        let child = tree.child();
+        let (pid, stdin, stdout, stderr) = (
+            child.id(),
+            child.stdin.take(),
+            child.stdout.take(),
+            child.stderr.take(),
+        );
+        let control = Arc::new(Mutex::new(GroupState::Running {
+            tree,
+            force_deadline: None,
+            #[cfg(unix)]
+            graceful: false,
+        }));
+        let handle = TerminationHandle {
+            id: self.id,
+            control: Arc::downgrade(&control),
+        };
+        let mut group = ManagedProcessGroup {
+            pid,
+            stdin,
+            stdout,
+            stderr,
+            control,
+            handle,
+            registry: self.registry.clone(),
+        };
+        #[cfg(test)]
+        lifecycle_tests::before_publication(self.registry);
+        let mut state = self.registry.lock();
+        if state.closed {
+            drop(state);
+            // Still counted as starting, never made visible to the caller.
+            let deadline = group.cleanup_deadline();
+            group.force_before(deadline, false)?;
+            return Err(admission_closed());
+        }
+        state.live.insert(self.id, group.handle.clone());
+        let live = state.live.len();
+        state.peak = state.peak.max(live);
+        drop(state);
+        tracing::debug!(
+            instance = self.id,
+            pid,
+            live,
+            "managed process group published"
+        );
+        Ok(group)
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.registry.lock().starting -= 1;
+    }
+}
+
+/// Preserve Command::output's pipe handling and normal completion semantics
+/// for synchronous Git commands, including repository writes. Closing admission
+/// rejects new calls and counts outstanding ones against the shared deadline.
+pub(crate) fn admitted_output(command: &mut ProcessCommand) -> io::Result<std::process::Output> {
+    let _reservation = Reservation::begin(&LIVE_PROCESS_GROUPS)?;
+    command.output()
+}
+
+#[derive(Debug)]
+enum GroupState {
+    Running {
+        tree: ProcessTree,
+        force_deadline: Option<Instant>,
+        #[cfg(unix)]
+        graceful: bool,
+    },
+    Complete(ExitStatus),
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug)]
+struct TerminationHandle {
+    id: u64,
+    // Neither the registry nor a pending snapshot keeps the Job, child or pipes alive.
+    control: Weak<Mutex<GroupState>>,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum ForceDisposition {
+    Submitted,
+    AlreadyRequested,
+    Revoked,
+}
+
+impl TerminationHandle {
+    fn request_force(&self, deadline: Instant) -> io::Result<ForceDisposition> {
+        let Some(control) = self.control.upgrade() else {
+            return Ok(ForceDisposition::Revoked);
+        };
+        let mut guard = control.lock();
+        let GroupState::Running {
+            tree,
+            force_deadline,
+            ..
+        } = &mut *guard
+        else {
+            return Ok(ForceDisposition::Revoked);
+        };
+        if let Some(previous) = force_deadline {
+            *previous = (*previous).min(deadline);
+            return Ok(ForceDisposition::AlreadyRequested);
+        }
+        #[cfg(test)]
+        lifecycle_tests::record_request(tree.child().id())?;
+        tree.kill()?;
+        *force_deadline = Some(deadline);
+        Ok(ForceDisposition::Submitted)
+    }
+
+    fn unregister(&self, registry: &Registry) {
+        let mut state = registry.lock();
+        if state
+            .live
+            .get(&self.id)
+            .is_some_and(|entry| Weak::ptr_eq(&entry.control, &self.control))
+        {
+            state.live.remove(&self.id);
+        }
+    }
+
+    fn poll(&self, registry: &Registry) -> io::Result<Option<ExitStatus>> {
+        let Some(control) = self.control.upgrade() else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
+        let mut guard = control.lock();
+        #[cfg(unix)]
+        if let GroupState::Running { tree, .. } = &mut *guard {
+            if !tree.leader_exited()? {
+                return Ok(None);
+            }
+            let group = tree.child().id();
+            // A /proc enumeration can be slow. Never block a termination
+            // request behind it. Re-check the very same control before reaping.
+            drop(guard);
+            let descendants = unix_group::has_descendants(group);
+            guard = control.lock();
+            if matches!(*guard, GroupState::Running { .. }) && descendants? {
+                return Ok(None);
+            }
+        }
+        let status = match &mut *guard {
+            GroupState::Complete(status) => return Ok(Some(*status)),
+            GroupState::Unconfirmed => return Err(io::ErrorKind::NotConnected.into()),
+            GroupState::Running { tree, .. } => {
+                let Some(status) = tree.try_wait()? else {
+                    return Ok(None);
+                };
+                status
+            }
+        };
+        *guard = GroupState::Complete(status);
+        self.unregister(registry);
+        drop(guard);
+        tracing::debug!(instance = self.id, ?status, "managed process group exited");
+        Ok(Some(status))
+    }
+}
+
+/// The sole owner of a child process group and its unclaimed pipes. A snapshot
+/// can request termination, but cannot keep any of these resources alive.
 #[derive(Debug)]
 pub struct ManagedProcessGroup {
-    child: Option<GroupChild>,
+    pid: u32,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    control: Arc<Mutex<GroupState>>,
+    handle: TerminationHandle,
+    registry: Registry,
 }
 
 impl ManagedProcessGroup {
-    pub fn spawn(command: &mut ProcessCommand) -> std::io::Result<Self> {
-        #[cfg(windows)]
-        let child = command
-            .group()
-            .kill_on_drop(true)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        #[cfg(not(windows))]
-        let child = command.group().spawn()?;
-
-        let id = child.id();
-        if let Ok(mut live) = LIVE_PROCESS_GROUPS.lock() {
-            live.insert(id);
-        }
-        Ok(Self { child: Some(child) })
+    pub fn spawn(command: &mut ProcessCommand) -> io::Result<Self> {
+        Self::spawn_in(command, &LIVE_PROCESS_GROUPS)
     }
 
-    fn child(&self) -> std::io::Result<&GroupChild> {
-        self.child.as_ref().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "process group was consumed",
-            )
-        })
-    }
-
-    fn child_mut(&mut self) -> std::io::Result<&mut GroupChild> {
-        self.child.as_mut().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "process group was consumed",
-            )
-        })
+    fn spawn_in(command: &mut ProcessCommand, registry: &Registry) -> io::Result<Self> {
+        Reservation::begin(registry)?.spawn(command)
     }
 
     pub fn id(&self) -> u32 {
-        self.child().map(GroupChild::id).unwrap_or_default()
+        self.pid
     }
-
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child_mut().ok()?.inner().stdin.take()
+        self.stdin.take()
     }
-
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child_mut().ok()?.inner().stdout.take()
+        self.stdout.take()
     }
-
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child_mut().ok()?.inner().stderr.take()
+        self.stderr.take()
     }
 
-    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        let status = self.child_mut()?.try_wait()?;
-        #[cfg(unix)]
-        if process_group_is_alive(self.id()) {
-            return Ok(None);
+    #[cfg(all(windows, test))]
+    pub(crate) fn fixture_leader_exited(&mut self) -> bool {
+        match &mut *self.control.lock() {
+            GroupState::Running { tree, .. } => tree.child().try_wait().unwrap().is_some(),
+            GroupState::Complete(_) => true,
+            GroupState::Unconfirmed => false,
         }
-        if status.is_some() {
-            self.unregister();
-        }
-        Ok(status)
     }
 
-    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        #[cfg(unix)]
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(status);
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(test)]
+        if FIXTURE_OBSERVATION_ERRORS.get() > 0 {
+            FIXTURE_OBSERVATION_ERRORS.set(FIXTURE_OBSERVATION_ERRORS.get() - 1);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.handle.poll(&self.registry)
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        drop(self.stdin.take());
+        self.wait_until(None)?
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+
+    pub fn wait_timeout(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        self.wait_until(Some(Instant::now() + timeout))
+    }
+
+    fn wait_until(&mut self, deadline: Option<Instant>) -> io::Result<Option<ExitStatus>> {
+        #[cfg(windows)]
+        if deadline.is_none_or(|until| until > Instant::now()) {
+            let leader = match &*self.control.lock() {
+                GroupState::Running { tree, .. } => Some(tree.leader()?),
+                _ => None,
+            };
+            if let Some(leader) = leader {
+                ProcessTree::wait_leader(
+                    leader,
+                    deadline.map(|until| until.saturating_duration_since(Instant::now())),
+                )?;
             }
-            thread::sleep(PROCESS_GROUP_WAIT_INTERVAL);
         }
-        #[cfg(not(unix))]
-        {
-            let status = self.child_mut()?.wait()?;
-            self.unregister();
-            Ok(status)
-        }
-    }
-
-    pub fn wait_timeout(&mut self, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
-        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.try_wait()? {
                 return Ok(Some(status));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline
+                .map(|until| until.saturating_duration_since(Instant::now()))
+                .unwrap_or(PROCESS_GROUP_WAIT_INTERVAL);
             if remaining.is_zero() {
                 return Ok(None);
             }
@@ -589,138 +805,208 @@ impl ManagedProcessGroup {
         }
     }
 
-    pub fn terminate(&mut self, _grace: Duration) -> std::io::Result<()> {
+    pub fn terminate(&mut self, grace: Duration) -> io::Result<()> {
+        let started = Instant::now();
         #[cfg(unix)]
-        {
-            use command_group::{Signal, UnixChildExt};
-            let _ = self.child()?.signal(Signal::SIGTERM);
-            if self.wait_timeout(_grace)?.is_some() {
+        if !grace.is_zero() {
+            {
+                let mut guard = self.control.lock();
+                if let GroupState::Running {
+                    tree,
+                    force_deadline: None,
+                    graceful,
+                } = &mut *guard
+                    && !*graceful
+                {
+                    tree.terminate()?;
+                    *graceful = true;
+                }
+            }
+            // Leave part of the caller's budget for SIGKILL and confirmation.
+            if self.wait_until(Some(started + grace / 2))?.is_some() {
                 return Ok(());
             }
         }
-
-        self.force_kill()
+        // Zero requests immediate submission and one nonblocking observation.
+        // Reserve a single existing grace interval for the final owner in case
+        // the caller drops its last reference before the next confirmation.
+        let submit_only = grace.is_zero();
+        let deadline = started
+            + if submit_only {
+                PROCESS_GROUP_TERMINATION_GRACE
+            } else {
+                grace
+            };
+        self.force_before(deadline, submit_only)
     }
 
-    pub fn force_kill(&mut self) -> std::io::Result<()> {
-        if let Err(error) = self.child_mut()?.kill()
-            && !matches!(
-                error.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
-            )
-        {
-            return Err(error);
+    fn force_before(&mut self, deadline: Instant, submit_only: bool) -> io::Result<()> {
+        let started = Instant::now();
+        let disposition = self.handle.request_force(deadline)?;
+        let submitted = started.elapsed();
+        let confirmed = self
+            .wait_until(Some(if submit_only { started } else { deadline }))?
+            .is_some();
+        tracing::debug!(instance=self.handle.id, ?disposition, ?submitted, elapsed=?started.elapsed(), confirmed, "managed process termination");
+        if !confirmed {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        self.wait().map(|_| ())
+        Ok(())
     }
 
-    fn unregister(&self) {
-        let id = self.id();
-        if id != 0
-            && let Ok(mut live) = LIVE_PROCESS_GROUPS.lock()
-        {
-            live.remove(&id);
-        }
+    pub fn force_kill(&mut self) -> io::Result<()> {
+        self.force_before(self.cleanup_deadline(), false)
+    }
+
+    fn cleanup_deadline(&self) -> Instant {
+        let deadline = Instant::now() + PROCESS_GROUP_TERMINATION_GRACE;
+        self.registry
+            .lock()
+            .shutdown_deadline
+            .map_or(deadline, |limit| deadline.min(limit))
     }
 }
 
 impl Drop for ManagedProcessGroup {
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let previous = match &*self.control.lock() {
+            GroupState::Running { force_deadline, .. } => *force_deadline,
+            _ => return,
+        };
+        let limit = self.cleanup_deadline();
+        let deadline = previous.map_or(limit, |previous| previous.min(limit));
+        if let Err(error) = self.force_before(deadline, false) {
+            let mut guard = self.control.lock();
+            if matches!(*guard, GroupState::Running { .. }) {
+                *guard = GroupState::Unconfirmed;
+                drop(guard);
+                self.registry.lock().unconfirmed += 1;
+                self.handle.unregister(&self.registry);
+                tracing::warn!(instance=self.handle.id, %error, "managed process exit unconfirmed");
+            }
         }
-        self.unregister();
     }
 }
 
-#[cfg(unix)]
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIXTURE_OBSERVATION_ERRORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) use lifecycle_tests::take_fixture_termination_requests;
+
+pub fn close_managed_process_admission() {
+    LIVE_PROCESS_GROUPS.lock().closed = true;
+}
+
+/// Force every current instance before checking any of them. All confirmations
+/// and all earlier reservations share the same caller-owned deadline.
+pub fn force_terminate_all_managed_process_groups(deadline: Instant) -> io::Result<()> {
+    force_all(&LIVE_PROCESS_GROUPS, deadline)
+}
+
+fn force_all(registry: &Registry, deadline: Instant) -> io::Result<()> {
+    let started = Instant::now();
+    let mut handles = {
+        let mut state = registry.lock();
+        state.closed = true;
+        state.shutdown_deadline = Some(deadline);
+        state.live.values().cloned().collect::<Vec<_>>()
+    };
+    let mut failed = None;
+    let mut refused = 0;
+    handles.retain(|handle| match handle.request_force(deadline) {
+        Ok(ForceDisposition::Revoked) => false,
+        Ok(_) => true,
+        Err(error) => {
+            refused += 1;
+            failed.get_or_insert(error);
+            false
+        }
+    });
+    let submitted = started.elapsed();
+    loop {
+        handles.retain(|handle| match handle.poll(registry) {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(error) => {
+                // The owner may have completed and revoked the snapshot.
+                if registry.lock().live.contains_key(&handle.id) {
+                    failed.get_or_insert(error);
+                }
+                false
+            }
+        });
+        let state = registry.lock();
+        let (live, peak, starting, unconfirmed) = (
+            state.live.len(),
+            state.peak,
+            state.starting,
+            state.unconfirmed,
+        );
+        drop(state);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if (handles.is_empty() && starting == 0) || remaining.is_zero() {
+            let unconfirmed = unconfirmed + live + starting;
+            tracing::info!(live, peak, starting, refused, unconfirmed, ?submitted, elapsed=?started.elapsed(), "managed process shutdown summary");
+            return match failed {
+                Some(error) => Err(error),
+                None if unconfirmed != 0 => Err(io::ErrorKind::TimedOut.into()),
+                None => Ok(()),
+            };
+        }
+        thread::sleep(PROCESS_GROUP_WAIT_INTERVAL.min(remaining));
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
 fn process_group_is_alive(group_id: u32) -> bool {
-    let Ok(group_id) = i32::try_from(group_id) else {
-        return false;
-    };
-    // Signal 0 performs existence/permission checking without changing process state.
-    let result = unsafe { libc::kill(-group_id, 0) };
-    let exists = result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    #[cfg(target_os = "linux")]
-    return exists && process_group_has_running_member(group_id);
-    #[cfg(not(target_os = "linux"))]
-    exists
+    process_group_has_running_member(Path::new("/proc"), group_id as i32).unwrap()
 }
 
-/// `kill(-group, 0)` also finds zombies. A killed descendant whose new parent
-/// never reaps it (a container whose PID 1 is not an init) stays a zombie for
-/// good; it holds no stdio or other resources, so it does not keep the group
-/// alive. The leader is checked first; the `/proc` scan only runs once it is gone.
-#[cfg(target_os = "linux")]
-fn process_group_has_running_member(group_id: i32) -> bool {
-    let running_member = |pid: &str| {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| proc_stat_state_and_group(&stat))
-            .is_some_and(|(state, group)| group == group_id && !matches!(state, 'Z' | 'X'))
-    };
-    if running_member(&group_id.to_string()) {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return true;
-    };
-    entries.flatten().any(|entry| {
-        entry
+/// A zombie holds no pipes. Consider every other member live. A task may
+/// disappear between readdir and stat; other I/O errors or malformed records
+/// cannot prove that the group is empty. Linux comm is not necessarily UTF-8.
+#[cfg(any(target_os = "linux", test))]
+fn process_group_has_running_member(proc_root: &Path, group_id: i32) -> io::Result<bool> {
+    let mut saw_leader = false;
+    for entry in std::fs::read_dir(proc_root)? {
+        let entry = entry?;
+        let Some(pid) = entry
             .file_name()
             .to_str()
-            .is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit()) && running_member(pid))
-    })
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let bytes = match std::fs::read(entry.path().join("stat")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && pid != group_id => continue,
+            Err(error) => return Err(error),
+        };
+        let (state, group) = proc_stat_state_and_group(&String::from_utf8_lossy(&bytes))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        saw_leader |= pid == group_id && group == group_id;
+        if group == group_id && !matches!(state, 'Z' | 'X') {
+            return Ok(true);
+        }
+    }
+    if !saw_leader {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    Ok(false)
 }
 
 /// State and process group of a `/proc/<pid>/stat` line: `pid (comm) state ppid pgrp ...`,
 /// where `comm` may itself contain spaces and parentheses.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn proc_stat_state_and_group(stat: &str) -> Option<(char, i32)> {
     let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
     let state = fields.next()?.chars().next()?;
     let group = fields.nth(1)?.parse().ok()?;
     Some((state, group))
-}
-
-/// Best-effort cleanup for a process-group id persisted before an app crash.
-/// Live children must be stopped through `ManagedProcessGroup` instead.
-pub fn recover_persisted_process_group(pid: u32) -> Result<()> {
-    #[cfg(windows)]
-    {
-        let status = background_command("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            bail!("failed to kill provider process tree for pid {pid}");
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let status = background_command("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            bail!("failed to recover provider process group for pgid {pid}");
-        }
-    }
-    Ok(())
-}
-
-/// Emergency fallback used only after the bounded application cleanup expires.
-pub fn force_terminate_all_managed_process_groups() {
-    let ids = LIVE_PROCESS_GROUPS
-        .lock()
-        .map(|live| live.iter().copied().collect::<Vec<_>>())
-        .unwrap_or_default();
-    for id in ids {
-        let _ = recover_persisted_process_group(id);
-    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ pub use store::{
 pub(crate) use guard::{affected_node_ids, current_run_editable, evaluate_current_workflow};
 pub(crate) use lock::{
     DispatchReadGuard, acquire_dispatch_read, acquire_plan_write_wait, authoring_lock_key,
-    try_acquire_plan_write, with_dispatch_read,
+    try_acquire_dispatch_read, try_acquire_plan_write, with_dispatch_read,
 };
 pub(crate) use store::{
     ai_dynamic_node_for_dispatch_under_lock, current_guard, lock_key, outcome_label, payload_eq,

@@ -207,7 +207,11 @@ fn execute(cli: Cli) -> Result<CliExitStatus> {
     let repo_root = Utf8PathBuf::from_path_buf(cwd)
         .map_err(|_| anyhow::anyhow!("working directory is not valid UTF-8"))?;
     let paths = GoldBandPaths::new(repo_root.clone());
-    let settings = load_settings_file(&paths.user_settings_file()).unwrap_or_default();
+    // Missing settings are already represented by the storage layer. Do not
+    // authorize default Agents when a configured launch cannot be read.
+    let settings_path = paths.user_settings_file();
+    let settings = load_settings_file(&settings_path)
+        .with_context(|| format!("failed to read `{settings_path}`"))?;
     let state: StateConfig = read_json(&paths.user_state_file()).unwrap_or_default();
     let mut config = RuntimeConfig::default()
         .apply_settings(&settings)
@@ -292,12 +296,13 @@ fn probe_agent_diagnostics(
     agent_ids
         .into_iter()
         .map(|agent_id| {
-            let doctor = app.provider_doctor(agent_id)?;
+            let probe = app.provider_doctor_probe(agent_id)?;
+            let doctor = probe.doctor;
             let capabilities = doctor.capabilities.map(doctor_authoring_capabilities);
             Ok((
                 agent_id.to_string(),
                 ProviderDiagnosticSnapshot {
-                    config_fingerprint: None,
+                    config_fingerprint: probe.config_fingerprint,
                     available: doctor.available,
                     error: doctor.error,
                     checked_at: chrono::Utc::now().to_rfc3339(),
@@ -402,6 +407,107 @@ mod tests {
             "permission_mode": "bypassPermissions", "auto_accept": true,
             "config_options": { "effort": "max" }
         })
+    }
+
+    #[test]
+    fn launch_identity_cli_probes_each_agent_once_and_rejects_broken_settings() {
+        // Isolate both the diagnostic artifacts and the malformed configuration
+        // from the user's profile and from concurrently running Rust tests.
+        let dir = tempfile::tempdir().unwrap();
+        let output = crate::process::background_command(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "cli::tests::cli_diagnostic_fixture",
+                "--nocapture",
+            ])
+            .env("GOLD_BAND_HOME", dir.path())
+            .env("GOLD_BAND_CLI_FIXTURE", "1")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let methods = std::fs::read_to_string(dir.path().join("fixture-methods")).unwrap();
+        assert_eq!(methods.lines().filter(|m| *m == "initialize").count(), 1);
+        assert_eq!(methods.lines().filter(|m| *m == "session/new").count(), 1);
+        assert!(!methods.contains("session/prompt"));
+    }
+
+    #[test]
+    #[ignore]
+    fn cli_diagnostic_fixture() {
+        use crate::config::{ManagedAgentConfig, RuntimeConfig};
+        use crate::workflow_model_binding::validate_and_inject;
+        use std::sync::Arc;
+
+        if std::env::var_os("GOLD_BAND_CLI_FIXTURE").is_none() {
+            return;
+        }
+        let root = Utf8PathBuf::from_path_buf(std::env::current_dir().unwrap()).unwrap();
+        let paths = super::GoldBandPaths::new(root.clone());
+        assert!(paths.user_gold_band_dir().starts_with(&root));
+        let mut config = RuntimeConfig::default();
+        let agent = "cli-fixture";
+        config.agents.insert(
+            agent.parse().unwrap(),
+            ManagedAgentConfig::new(
+                crate::acp::client::doctor_fixture_config("model-config-ok"),
+                ".cli-fixture",
+                vec![],
+            ),
+        );
+        let app = super::App::with_config(root, config);
+        let dir = tempfile::tempdir().unwrap();
+        let worker = |id: &str| {
+            serde_json::json!({
+                "type": "worker", "id": id, "provider": agent,
+                "profile": "pf-builtin-dev-test", "goal": "Implement it."
+            })
+        };
+        let path = write_workflow(
+            &dir,
+            serde_json::json!({
+                "version": "0.1", "id": "flow", "entry": "one",
+                "nodes": [worker("one"), worker("two")],
+                "edges": [
+                    {"from": "one", "to": "two", "on": "success", "session": null},
+                    {"from": "two", "to": "$end", "on": "success", "session": null}
+                ]
+            }),
+        );
+        let authoring = read_workflow_authoring(&path).unwrap();
+        assert_eq!(authoring.model_bindings.bindings.len(), 2);
+        let mut snapshots = super::probe_agent_diagnostics(&app, &authoring).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        let launch = app.resolve_agent_launch(agent).unwrap();
+        assert_eq!(
+            snapshots[agent].config_fingerprint.as_ref(),
+            Some(&launch.fingerprint)
+        );
+        let inject = |app: &super::App| {
+            validate_and_inject(
+                &authoring.workflow,
+                &authoring.model_bindings,
+                &app.config.agents,
+                &app.provider_diagnostics(),
+            )
+        };
+        let observed = snapshots.clone();
+        let app = app.with_provider_diagnostics_source(Arc::new(move || Ok(observed.clone())));
+        inject(&app).unwrap();
+        snapshots.get_mut(agent).unwrap().config_fingerprint = Some("wrong".into());
+        let stale = app.with_provider_diagnostics_source(Arc::new(move || Ok(snapshots.clone())));
+        assert!(inject(&stale).is_err());
+
+        std::fs::create_dir_all(paths.user_gold_band_dir()).unwrap();
+        std::fs::write(paths.user_settings_file(), "{bad").unwrap();
+        let error = super::execute(parse_run(&["--workflow", "test.json"]).unwrap()).unwrap_err();
+        assert!(format!("{error:#}").contains("settings.json"), "{error:#}");
     }
 
     #[test]

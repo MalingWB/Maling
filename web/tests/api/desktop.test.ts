@@ -35,6 +35,28 @@ import { desktopApi } from '../../src/api/desktop';
 import { invokeCommand } from '../../src/api/shared';
 
 describe('desktopApi', () => {
+  describe('ACP maintenance', () => {
+    const target = {
+      projectId: 'project-a', taskId: 'task-1', taskUuid: 'uuid-1', runId: 'run-1',
+      roundId: 'round-1', nodeId: 'dynamic', attemptId: 'inner-1',
+      outerNodeId: 'outer', outerAttemptId: 'outer-1', branchId: 'root',
+    };
+    it('sends the complete turn owner and maintenance locator in one request', async () => {
+      const input = { ...target, expected: { turnId: 't', operationId: 'o', revision: 19 } };
+      await desktopApi.reenterAcpSession(input);
+      expect(invokeCommand).toHaveBeenCalledWith('reenter_acp_session', { input });
+    });
+    it.each(['timeline', 'raw'] as const)('keeps %s inspection separate from explicit confirmation', async kind => {
+      const input = { ...target, kind, requestId: 'operation' };
+      await desktopApi.inspectAcpLogDamage(input);
+      expect(invokeCommand).toHaveBeenCalledWith('inspect_acp_log_damage', { input });
+      await desktopApi.cancelAcpLogInspection(input.requestId);
+      expect(invokeCommand).toHaveBeenCalledWith('cancel_acp_log_inspection', { requestId: input.requestId });
+      const confirmed = { ...target, kind, token: 'proof' };
+      await desktopApi.repairAcpLogTail(confirmed);
+      expect(invokeCommand).toHaveBeenCalledWith('repair_acp_log_tail', { input: confirmed });
+    });
+  });
   it('submits a failed-node rerun with its complete historical locator', async () => {
     const request = { projectId: 'project-1', taskId: 'task-1', runId: 'run-1', expectedRoundId: 'round-1', expectedNodeId: 'worker', expectedAttemptId: 'attempt-001' };
     await desktopApi.rerunFailedNode(request);

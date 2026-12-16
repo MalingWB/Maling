@@ -1,10 +1,28 @@
 /** @vitest-environment jsdom */
-import { expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from '@/lib/agent-diagnostic-update';
 import type { ManagedAgentVm } from '@/types';
 const fetchConfig = vi.hoisted(() => vi.fn());
 vi.mock('@/api/client', () => ({ getRuntimeApi: () => ({ fetchAgentModelConfig: fetchConfig }) }));
 import { fetchAgentModelConfig } from '@/api';
+
+beforeEach(() => { fetchConfig.mockReset(); });
+
+it('shares a model request only within the matching Agent launch', async () => {
+  const agent = { agentType: 'cursor', modelBoundCatalogs: { model: [] } };
+  let finish!: (result: typeof agent & { launchGeneration: number }) => void;
+  fetchConfig.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce({ ...agent, launchGeneration: 4 });
+  const old = fetchAgentModelConfig('cursor', 'model', 3);
+  const next = fetchAgentModelConfig('cursor', 'model', 4);
+  const duplicate = fetchAgentModelConfig('cursor', 'model', 4);
+  finish({ ...agent, launchGeneration: 3 });
+  await Promise.all([old, next, duplicate]);
+  expect(next).not.toBe(old);
+  expect(duplicate).toBe(next);
+  expect(fetchConfig).toHaveBeenCalledTimes(2);
+  await expect(next).resolves.toMatchObject({ launchGeneration: 4 });
+});
 
 it('coalesces duplicate discovery, publishes the matching model once, and releases failed requests', async () => {
   const listener = vi.fn();

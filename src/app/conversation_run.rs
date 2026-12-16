@@ -1031,7 +1031,12 @@ mod tests {
                 (
                     "claude-acp".to_string(),
                     crate::config::ProviderDiagnosticSnapshot {
-                        config_fingerprint: None,
+                        config_fingerprint: Some(
+                            crate::config::catalog_agent_default_config("claude-acp")
+                                .unwrap()
+                                .diagnostic_fingerprint(&"claude-acp".parse().unwrap())
+                                .unwrap(),
+                        ),
                         available: true,
                         error: None,
                         checked_at: "2026-11-30T00:00:00Z".to_string(),

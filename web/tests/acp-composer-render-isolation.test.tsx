@@ -263,11 +263,10 @@ beforeEach(() => {
   vi.mocked(getAcpSession).mockReset().mockResolvedValue(completedSession());
   getAgentCommandCatalog.mockResolvedValue({
     agentType: 'test',
-    projectId: 'worktree-project',
+    projectId: 'project-render',
     skillCommands: [{ name: 'worktree-skill', description: 'Scanned from the worktree' }],
-    commands: [
+    acpCommands: [
       { name: 'stale-native', description: 'Cached from an older session update' },
-      { name: 'worktree-skill', description: 'Scanned from the worktree' },
     ],
     updatedAt: '2026-08-25T00:00:00Z',
   });
@@ -758,7 +757,7 @@ describe('ACP composer render isolation', () => {
         await Promise.resolve();
       });
 
-      expect(getAgentCommandCatalog).toHaveBeenCalledWith('test', session.providerCwd);
+      expect(getAgentCommandCatalog).toHaveBeenCalledWith('test', session.providerCwd, 'project-render', false);
       const textarea = container.querySelector<HTMLTextAreaElement>('textarea');
       const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
       await act(async () => {
@@ -767,6 +766,7 @@ describe('ACP composer render isolation', () => {
       });
 
       const menu = document.querySelector('[data-slot="slash-command-menu"]');
+      expect(getAgentCommandCatalog).toHaveBeenCalledWith('test', session.providerCwd, 'project-render', true);
       expect(menu).not.toBeNull();
       expect(menu?.textContent).toContain('/native-status');
       expect(menu?.textContent).toContain('/worktree-skill');

@@ -75,6 +75,7 @@ struct PreviousSuccessor {
 /// share the same boundary. Never keep this guard over a provider call.
 pub struct RunWriteAdmissionGuard {
     _guard: execution_plan::DispatchReadGuard,
+    _source: Option<execution_plan::DispatchReadGuard>,
 }
 
 fn failure(code: &'static str, task_id: &str, run_id: &str) -> anyhow::Error {
@@ -858,6 +859,10 @@ fn materialize(app: &App, task_id: &str, operation: &RerunOperation) -> Result<P
     )?;
     run.updated_at = now_rfc3339_like();
     validate_run_state(&run)?;
+    let writer = std::sync::Arc::new(crate::acp::ownership::AttemptLease::try_write(
+        &app.paths
+            .attempt_dir(task_id, &run.id, &round.id, &node.node_id, &node.attempt_id),
+    )?);
     // Readers cannot see a partially inherited Run: this is the publish point.
     write_json(&app.paths.run_file(task_id, &run.id), &run)?;
     Ok(PreparedRunData {
@@ -866,6 +871,7 @@ fn materialize(app: &App, task_id: &str, operation: &RerunOperation) -> Result<P
         run,
         round,
         node,
+        writer,
     })
 }
 
@@ -974,14 +980,26 @@ fn seal_matches_operation(run: &RunState, operation: &RerunOperation) -> bool {
 }
 
 fn ensure_current_successor_owner(app: &App, task_id: &str, run: &RunState) -> Result<()> {
+    verify_successor_owner(task_id, run, |id| {
+        app.read_run_status(task_id, id)
+            .map_err(|_| failure("workflow.retry.stale-locator", task_id, &run.id))
+    })
+}
+
+fn verify_successor_owner(
+    task_id: &str,
+    run: &RunState,
+    source_run: impl FnOnce(&str) -> Result<RunState>,
+) -> Result<()> {
     let Some(origin) = run.rerun.as_ref().and_then(|rerun| rerun.origin.as_ref()) else {
         return Ok(());
     };
-    let source = app
-        .run_status(task_id, &origin.source_run_id)
-        .map_err(|_| failure("workflow.retry.stale-locator", task_id, &run.id))?;
+    validate_locator(task_id, &run.id, &[&origin.source_run_id])?;
+    let source = source_run(&origin.source_run_id)?;
     ensure!(
-        source.uuid == origin.source_run_uuid,
+        source.id == origin.source_run_id
+            && source.task_id == task_id
+            && source.uuid == origin.source_run_uuid,
         failure("workflow.retry.stale-locator", task_id, &run.id)
     );
     let seal = source
@@ -1261,6 +1279,7 @@ fn launch_committed_operation(
         let background = app.clone_for_background();
         let background_task = task_id.to_string();
         let fallback = data.run.clone();
+        let _spawn_writer = data.writer.clone();
         if let Err(error) = thread::Builder::new()
             .name("gold-band-node-rerun".to_string())
             .spawn(move || drive_committed_run(&background, &background_task, data))
@@ -1269,6 +1288,95 @@ fn launch_committed_operation(
             tracing::error!(%error, "failed to launch node rerun driver");
         }
         Ok(result)
+    })
+}
+
+/// The same seal and inheritance test applies to interactive writes and
+/// finishing an interrupted publication. Only a successor needs a source read.
+fn verify_attempt_owner(
+    task_id: &str,
+    run: &RunState,
+    node_id: &str,
+    attempt_id: &str,
+    source: impl FnOnce(&str) -> Result<RunState>,
+    round: impl FnOnce() -> Result<RoundState>,
+) -> Result<()> {
+    verify_successor_owner(task_id, run, source)?;
+    let run_id = &run.id;
+    ensure!(
+        !run.is_sealed(),
+        failure("workflow.retry.source-sealed", task_id, run_id)
+    );
+    if run.rerun.as_ref().and_then(|r| r.origin.as_ref()).is_some() {
+        let round = round()?;
+        let step = round
+            .trace
+            .iter()
+            .find(|step| step.node_id == node_id && step.attempt_id == attempt_id)
+            .ok_or_else(|| failure("workflow.retry.stale-locator", task_id, run_id))?;
+        ensure!(
+            !run.is_inherited_step(&round, step),
+            failure("workflow.retry.inherited-attempt", task_id, run_id)
+        );
+    }
+    Ok(())
+}
+
+/// Maintenance already owns the physical attempt. Never wait on a concurrent
+/// seal. Hold both the target and its source stable until publication finishes.
+pub fn try_begin_attempt_maintenance(
+    paths: &crate::storage::GoldBandPaths,
+    task_id: &str,
+    run_id: &str,
+    round_id: &str,
+    node_id: &str,
+    attempt_id: &str,
+) -> Result<RunWriteAdmissionGuard> {
+    use crate::acp::ownership::read_local;
+    validate_locator(
+        task_id,
+        run_id,
+        &[task_id, run_id, round_id, node_id, attempt_id],
+    )?;
+    let home = &paths.user_gold_band_root;
+    let lock = |id: &str| {
+        execution_plan::try_acquire_dispatch_read(&execution_plan::lock_key(paths, task_id, id))
+    };
+    let read_run = |id: &str| -> Result<RunState> {
+        let mut run: RunState = read_local(home, &paths.run_file(task_id, id))?;
+        run.reconcile_legacy_execution();
+        validate_run_state(&run)?;
+        ensure!(
+            run.id == id && run.task_id == task_id,
+            failure("workflow.retry.stale-locator", task_id, id)
+        );
+        Ok(run)
+    };
+    let guard = lock(run_id)?;
+    let run = read_run(run_id)?;
+    let mut source = None;
+    verify_attempt_owner(
+        task_id,
+        &run,
+        node_id,
+        attempt_id,
+        |id| {
+            source = Some(lock(id)?);
+            read_run(id)
+        },
+        || {
+            let round: RoundState = read_local(home, &paths.round_file(task_id, run_id, round_id))?;
+            validate_round_state(&round)?;
+            ensure!(
+                round.run_id == run_id && round.id == round_id,
+                failure("workflow.retry.stale-locator", task_id, run_id)
+            );
+            Ok(round)
+        },
+    )?;
+    Ok(RunWriteAdmissionGuard {
+        _guard: guard,
+        _source: source,
     })
 }
 
@@ -1284,7 +1392,10 @@ impl App {
             run_id,
         ))?;
         self.ensure_run_writable(task_id, run_id)?;
-        Ok(RunWriteAdmissionGuard { _guard: guard })
+        Ok(RunWriteAdmissionGuard {
+            _guard: guard,
+            _source: None,
+        })
     }
 
     pub fn ensure_run_writable(&self, task_id: &str, run_id: &str) -> Result<()> {
@@ -1305,30 +1416,18 @@ impl App {
         node_id: &str,
         attempt_id: &str,
     ) -> Result<()> {
-        let run = self.run_status(task_id, run_id)?;
-        ensure_current_successor_owner(self, task_id, &run)?;
-        ensure!(
-            !run.is_sealed(),
-            failure("workflow.retry.source-sealed", task_id, run_id)
-        );
-        if run
-            .rerun
-            .as_ref()
-            .and_then(|rerun| rerun.origin.as_ref())
-            .is_some()
-        {
-            let round: RoundState = read_json(&self.paths.round_file(task_id, run_id, round_id))?;
-            let step = round
-                .trace
-                .iter()
-                .find(|step| step.node_id == node_id && step.attempt_id == attempt_id)
-                .ok_or_else(|| failure("workflow.retry.stale-locator", task_id, run_id))?;
-            ensure!(
-                !run.is_inherited_step(&round, step),
-                failure("workflow.retry.inherited-attempt", task_id, run_id)
-            );
-        }
-        Ok(())
+        let run = self.read_run_status(task_id, run_id)?;
+        verify_attempt_owner(
+            task_id,
+            &run,
+            node_id,
+            attempt_id,
+            |id| {
+                self.read_run_status(task_id, id)
+                    .map_err(|_| failure("workflow.retry.stale-locator", task_id, run_id))
+            },
+            || read_json(&self.paths.round_file(task_id, run_id, round_id)),
+        )
     }
 
     /// Complete a committed handoff without invoking a provider. Called only
@@ -1378,7 +1477,7 @@ impl App {
         );
         crate::storage::with_file_lock(&operation_path, || {
             if !self.paths.run_file(task_id, run_id).exists() {
-                materialize(self, task_id, &operation)?;
+                let _writer = materialize(self, task_id, &operation)?.writer;
                 self.run_pause(task_id, run_id, PauseReason::ProcessInterrupted)?;
             }
             Ok(true)
@@ -1451,14 +1550,15 @@ impl App {
                 execution_plan::read_authoring_revision(&self.paths, task_id),
             )
         };
+        let diagnostics = self.execution_diagnostics(&authoring.model_bindings);
         let workflow = validate_and_inject(
             &authoring.workflow,
             &authoring.model_bindings,
             &self.config.agents,
-            &self.provider_diagnostics(),
+            &diagnostics,
         )?;
         let validated = validate_workflow_snapshot(workflow.clone())?;
-        self.validate_workflow_agents(&validated)?;
+        self.validate_agents_with_diagnostics(&validated, &diagnostics)?;
         resolve_workflow_profiles(&self.paths, &validated.raw, self.config.desktop_language)?;
         let target = validated
             .get_node(node_id)
@@ -1500,6 +1600,7 @@ impl App {
                     return accepted(self, &operation);
                 }
             } else {
+                diagnostics.ensure_current(&authoring.model_bindings)?;
                 ensure!(
                     execution_plan::read_authoring_revision(&self.paths, task_id) == revision,
                     failure("workflow.retry.plan-changed", task_id, run_id)

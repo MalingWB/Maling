@@ -216,7 +216,7 @@ impl App {
             .map_err(|error| read_failure("lease-unavailable", error))?
         } else {
             super::orchestrator::fixed_run_continue_is_starting(
-                self,
+                &self.paths.runtime_root,
                 &locator.task_id,
                 &locator.run_id,
             )
@@ -457,6 +457,12 @@ impl App {
                 }
             }
         }
+        // Both the offer and its commit-time revalidation use the same durable restriction.
+        crate::acp::timeline::maintenance::check_write(
+            &self.runtime_resume_attempt_dir(locator),
+            crate::acp::timeline::maintenance::LogKind::Timeline,
+        )
+        .map_err(|_| unavailable("history-read-only"))?;
         Ok((
             RuntimeResumeOffer {
                 locator: locator.clone(),

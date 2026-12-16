@@ -300,7 +300,11 @@ fn public_task_management_lifecycle() {
             .config
             .agents
             .keys()
-            .map(|id| id.as_str().to_owned())
+            .filter_map(|id| {
+                app.resolve_agent_launch(id.as_str())
+                    .ok()
+                    .map(|launch| (id.as_str().to_owned(), launch.fingerprint))
+            })
             .collect();
         let prepared_app = owner
             .app()
@@ -308,11 +312,11 @@ fn public_task_management_lifecycle() {
                 Ok(ids
                     .iter()
                     .cloned()
-                    .map(|id| {
+                    .map(|(id, fingerprint)| {
                         (
                             id,
                             gold_band::config::ProviderDiagnosticSnapshot {
-                                config_fingerprint: None,
+                                config_fingerprint: Some(fingerprint),
                                 available: true,
                                 error: None,
                                 checked_at: "2026-01-01T00:00:00Z".into(),

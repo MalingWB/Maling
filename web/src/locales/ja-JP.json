@@ -963,9 +963,30 @@
       "unsupported-platform": "Agent {{agentType}} は現在のプラットフォーム（{{os}}/{{arch}}）に対応していません。",
       "not-configured": "Agent {{agentType}} は設定されていません。",
       "display-name-required": "Agent 名を入力してください。",
-      "command-required": "Agent の起動コマンドを入力してください。"
+      "command-required": "Agent の起動コマンドを入力してください。",
+      "probe-busy": "Agent のチェックが混み合っています。しばらくしてから再試行してください。",
+      "probe-failed": "Agent をチェックできません。もう一度お試しください。",
+      "probe-cancelled": "Agent のチェックをキャンセルしました。",
+      "observation-write-failed": "Agent のチェック結果を保存できません。",
+      "invalid-request": "Agent のチェック要求が無効です。",
+      "command-scope-mismatch": "コマンド一覧が現在の Agent またはプロジェクトと一致しません。メニューを開き直してください。"
     },
     "acp": {
+      "attempt-busy": "このセッションはまだ実行中です。終了後にもう一度お試しください。",
+      "attempt-owner-unverified": "ターンが終了したかどうか確認できません。もう一度確認してください。",
+      "control-unavailable": "セッションの制御情報を取得できません。もう一度お試しください。",
+      "log-invalid-scope": "セッションまたはログが見つかりません。セッションを開き直してください。",
+      "log-invalid-evidence": "検査結果を検証できません。ログをもう一度検査してください。",
+      "log-unsupported-damage": "ログの破損が安全に修復できる範囲を超えています。",
+      "log-index-conflict": "ログとインデックスが一致しないため、安全に修復できません。",
+      "log-recheck-required": "ログが変更されたか、確認の有効期限が切れました。再検査してください。",
+      "log-maintenance-pending": "ログの修復が完了していません。再試行して履歴を復元してください。",
+      "log-history-only": "このセッションは履歴の閲覧専用です。メッセージを送信できません。",
+      "log-backup-failed": "元のログのバックアップと検証ができないため、修復を停止しました。",
+      "log-insufficient-space": "ディスクの空き容量が不足しています。空き容量を増やしてから再検査してください。",
+      "log-publish-failed": "修復を完了できません。セッションを開き直して結果を確認してください。",
+      "log-io-failed": "ログにアクセスできません。ファイルの使用状況とアクセス権を確認してください。",
+      "log-cancelled": "ログの検査をキャンセルしました。",
       "model-config-unavailable": "このモデルの設定を取得できませんでした。現在の設定で続行できます。",
       "composer-history-stale": "入力履歴が変更されました。入力をクリアして、再試行してください。",
       "composer-history-not-found": "この履歴エントリは利用できなくなりました。",
@@ -985,6 +1006,7 @@
       "adapter-exited": "Agent プロセスは {{method}} 中に終了しました。コマンド、引数、環境変数、ネットワーク、認証を確認してください。",
       "adapter-exited-with-code": "Agent プロセスは {{method}} 中に終了しました (終了コード {{exitCode}})。コマンド、引数、環境変数、ネットワーク、認証を確認してください。",
       "adapter-start-failed": "{{command}} を起動できませんでした: {{osError}}",
+      "invalid-commands": "Agent が返した ACP コマンド一覧が無効です。",
       "doctor-timeout": "Agent環境のチェックが {{method}} 中にタイムアウトしました。"
     },
     "app": {
@@ -1407,7 +1429,7 @@
     "entries": "エントリ",
     "diagnose": "診断",
     "diagnosing": "診断中",
-    "savedAndDiagnosing": "設定が保存されました。バックグラウンドで診断しています。",
+    "saved": "設定を保存しました。",
     "diagnosticComplete": "環境チェックが完了し、診断プロセスが終了しました。",
     "connectionGuide": {
       "title": "接続要件",
@@ -2428,6 +2450,25 @@
     "noChangedFiles": "変更されたファイルは利用できません"
   },
   "acp": {
+    "logMaintenance": {
+      "inspect": {
+        "timeline": "セッションログを確認",
+        "raw": "生フレームを確認"
+      },
+      "title": {
+        "timeline": "セッションログを修復しますか？",
+        "raw": "生フレームログを修復しますか？"
+      },
+      "inspecting": "確認中…",
+      "repairing": "修復中…",
+      "summary": "完全な記録を {{records}} 件残し、オフセット {{offset}} から {{bytes}} バイト分のゼロを削除します。",
+      "lastTrusted": "最後に確認できた記録の時刻は {{time}} です。",
+      "backup": "修復前に元のファイル全体をバックアップします。最後の操作結果が欠けている可能性があります。メッセージの再送やツールの再実行は行いません。",
+      "rawOnly": "修復の対象は生フレームのみです。セッション履歴や送信権限は変わりません。",
+      "recheck": "修復後に送信を続けられるか再確認します。",
+      "confirm": "バックアップして修復"
+    },
+    "turnInterrupted": "このターンは中断されました。最後の操作結果が失われた可能性があります。先にワークスペースを確認してください。",
     "modelConfigNotFetched": "このモデルの設定は未取得です",
     "fetchModelConfig": "モデル設定を取得",
     "fetchingModelConfig": "取得中…",
@@ -2539,6 +2580,9 @@
     "autoAccept": "自動承認",
     "autoAcceptGroup": "{{appName}} がお手伝いします…",
     "slashAgentGroup": "Agent",
+    "commandChecking": "Agent コマンドを確認中…",
+    "commandMissing": "Agent からコマンドが届きませんでした",
+    "commandFailed": "Agent コマンドを読み込めませんでした",
     "mentionFiles": "ファイル",
     "mentionRoles": "ロール",
     "mentionWorkspaceRoot": "ワークスペース",

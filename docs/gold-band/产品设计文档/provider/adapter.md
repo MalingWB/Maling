@@ -57,7 +57,27 @@ provider adapter 是 provider-specific 差异的隔离层。
 - 当前环境是否满足最小运行条件
 - 失败时给出明确原因
 
-桌面端持久化的 doctor 结果是 `~/.gold-band/desktop/agent-diagnostics.json`。各模型已观测的 `thought_level` / `model_config` 目录单独存放在 `~/.gold-band/desktop/agent-model-catalogs.json`，读取时投影为 capabilities 的 `modelBoundCatalogs`：Doctor 成功时写入当前模型并剪枝模型列表中已消失的模型，Doctor 失败不改动；正式会话观测与「获取模型配置」写入对应模型；Agent 新建、修改或删除时清空。每个 Agent 的 doctor 使用独立的 `~/.gold-band/doctor/acp/<agent-id>` 作为一次性 ACP 诊断 attempt 目录，并在目录内独立维护 `provider.pid`；每次运行前只清理本 Agent 的旧目录，成功后删除该目录，失败时只保留该 Agent 最近一次有界 raw/timeline/diagnostics JSONL bundle，并移除对应 `provider.pid`。因此全量周期诊断可以并行检查不同 Agent，但同一 Agent 仍必须 singleflight。手动诊断只执行一次，后台周期诊断首次失败后重试一次，第二次失败才成为最终结果。这些文件只用于诊断，不参与 runtime、UI 状态、业务 session 判断，也不作为 `supports_system_prompt` 等静态 provider capability 的事实来源。
+桌面端将健康结果写入 `~/.gold-band/desktop/agent-diagnostics.json`，各模型的 `thought_level` 和 `model_config` 观测写入 `~/.gold-band/desktop/agent-model-catalogs.json`，读取时按有效启动指纹投影到 `modelBoundCatalogs`。Doctor 成功时写入当前模型并剪枝模型列表中已消失的模型，失败保留同指纹下已有的模型观测。正式会话和「获取模型配置」只更新对应模型。新增、删除或实际启动身份改变使旧观测失效，改名、图标和 Skills 策略不会使在途诊断失效。
+
+桌面发布第一个应用上下文前只为已配置的 Agent ID 预留启动代次，首次解析有效启动身份沿用该代次。磁盘观测须经指纹核实才可复用。引导预检不能单独授予执行权。删除或实际启动身份变化撤销旧代次，即使重新配置为原目标，旧代次也不能发布结果。
+
+同一工作区与 Agent 的连接仍被借用或有活跃回合时，借用新启动目标返回 `acp.prompt-session-busy`，保留原会话。待旧使用者释放后可由用户再次发起。保留连接的 Direct 会话可能需要先关闭。不自动重发或把新请求交给旧目标。显式关闭与传输故障按各自的生命周期处理。
+
+保存启动配置或删除 Agent 时，通过连接创建门同时复核该 Provider 的创建、前台借用及活动 prompt。任何一项仍在进行都阻止变更。变更期间拒绝旧连接复用和新建，直到配置提交或回滚完成。Direct 保留读者单独计数，允许有界清理。进程 I/O 在池锁之外进行。
+
+独占 Doctor 的截止和取消覆盖同步写入、等待响应、命令发现和清理。单会话 Direct 关闭的写入、响应与排空共享两秒期限，保留绑定代次和其他会话。整 Provider 关闭先撤销读者再回收进程，避免等待阻塞写入的消费者。
+
+同一 Direct 会话再次发起 prompt 时，先在两秒内等待原保留消费者移交。阻塞应答仍未释放时返回 `acp.attempt-busy`，原读者、绑定和租约继续有效。该请求不排队、不自动重发，原消费者结束后由用户重新发起。
+
+桌面向界面提供 `launchGeneration` 和 `observationRevision`。前者校验实际启动对象，后者来自配置和诊断共用的提交锁，标记一致快照的先后。健康和模型在同一行完整投影，注册表、单行通知与保存响应按身份和版本合并。系统时间回拨不改变先后，`checkedAt` 用于展示和判断复用期限。迟到的旧响应不能抹去新建、改名、删除或其他 Agent 的新结果。
+
+Windows ZCode 启动解析将选中的后端绝对路径同时用于指纹和桥接器环境。显式相对路径按实际执行目录解析，引导和独立分析使用各自隔离目录。没有可指定的后端时保留桥接器原有的发现逻辑。
+
+准备启动时未选中 CLI，排队期间新增了可选 CLI，也属于有效身份变化。诊断、模型发现和首次连接都在创建前拒绝该次旧请求并返回 `setup.configuration-conflict`。外部桥接器自行选中的桌面安装和相同路径下文件内容的变更不在路径指纹的证明范围内。
+
+首屏可用后只补齐缺失或启动身份不符的健康记录。手动诊断、配置生效及实际使用按[按需诊断规则](../interaction/app/agent-management.md)调度，同一目标的并发调用合并，同一 Agent 互斥，全局至多 4 个并发。空闲期间没有定时探测，单次请求失败即返回结果。命令目录按项目和工作位置独立观测，持久化的 ACP 原始命令不包含本地 Skills 投影。
+
+每个 Agent 的 Doctor 使用独立的 `~/.gold-band/doctor/acp/<agent-id>` 临时目录。成功时释放诊断会话和临时文件，失败时保留有界 Raw、Timeline 和诊断记录。`provider.pid` 仅用于排障，不能授权终止进程。诊断文件不参与业务会话状态判断，`supports_system_prompt` 等静态能力也不依赖探测。
 
 ### `runWorker()`
 运行一次 AI worker attempt。

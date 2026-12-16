@@ -972,10 +972,19 @@ fn fetch_stdio_tools(
         parse_tools_list_response(&tools_response)
     })();
 
-    let _ = child.terminate(PROCESS_GROUP_TERMINATION_GRACE);
-    let _ = stdout_reader.join();
-
-    result
+    // An unconfirmed shutdown may leave stdout open. The managed owner
+    // performs its bounded finalization before we return the primary error.
+    let shutdown = child.terminate(PROCESS_GROUP_TERMINATION_GRACE);
+    drop(child);
+    drop(rx);
+    let cleanup = shutdown.and_then(|()| {
+        stdout_reader
+            .join()
+            .map_err(|_| std::io::Error::other("MCP stdout reader panicked"))
+    });
+    let tools = result?;
+    cleanup?;
+    Ok(tools)
 }
 
 fn fetch_http_tools(
@@ -1709,6 +1718,23 @@ mod tests {
         assert_eq!(
             servers[0]["command"],
             "gold-band-command-that-does-not-exist"
+        );
+    }
+
+    #[test]
+    fn stdio_tools_list_reports_an_unconfirmed_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let (command, args) = stdio_fixture_command(&temp);
+        crate::process::FIXTURE_OBSERVATION_ERRORS.set(1);
+        let result = fetch_stdio_tools(&command, &args, &BTreeMap::new());
+        assert_eq!(crate::process::FIXTURE_OBSERVATION_ERRORS.take(), 0);
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
         );
     }
 

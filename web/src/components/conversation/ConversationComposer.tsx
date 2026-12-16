@@ -21,6 +21,7 @@ import { shouldBackspaceClearRemoteBinding } from '@/lib/conversation-composer-r
 import { AgentIcon, AgentIdentityLabel } from '@/components/AgentIdentityLabel';
 import { ConversationHomeAttach } from '@/components/conversation/ConversationConnectionRefs';
 import { useAgentCommands } from '@/hooks/useAgentCommands';
+import { useProbeSelectedAgent } from '@/hooks/useAgentHealth';
 import { useSlashCommandController } from '@/hooks/useSlashCommandController';
 import { useMentionMenuLabels } from '@/hooks/useMentionWorkspaceFiles';
 import { SlashCommandMenu } from '@/components/conversation/SlashCommandMenu';
@@ -806,7 +807,7 @@ export function ConversationComposer({
     : isAuto && !isDynamicAuto
       ? selectedAgent
       : null;
-  const agentCommands = useAgentCommands(commandAgentType, workspacePath);
+  const agentCommands = useAgentCommands(commandAgentType, workspacePath, null, projectId);
   const slashCatalog = useMemo(
     () => buildSlashCatalog(
       t('acp.slashAgentGroup'),
@@ -821,6 +822,7 @@ export function ConversationComposer({
   const slashCommands = useSlashCommandController({
     input: content,
     groups: slashCatalog,
+    agentCommands: readOnly ? undefined : agentCommands,
     contextKey: agentCommands.catalogKey,
     onInputChange: setContent,
     textareaRef: composerTextareaRef,
@@ -891,7 +893,9 @@ export function ConversationComposer({
     }, projectId);
   };
 
+  const probeSelection = useProbeSelectedAgent(projectId);
   const selectDirectAgent = (agentType: string) => {
+    probeSelection(agentType);
     const remembered = directConfigForAgent(runMode, agentType);
     updateDirectConfig(remembered);
   };
@@ -1213,7 +1217,7 @@ export function ConversationComposer({
               chip / slash tag scroll away with the first content line instead of floating. */}
           <PromptInput
           value={visibleContent}
-          onValueChange={(value) => setContent(`${committedSlashCommand?.prefix ?? ''}${value}`)}
+          onValueChange={(value) => slashCommands.onUserInput(`${committedSlashCommand?.prefix ?? ''}${value}`)}
           maxHeight={null}
           onSubmit={() => { void handleSubmit(); }}
           disabled={readOnly || busy || submittingAttachments || branchMutationPending}
@@ -1333,6 +1337,7 @@ export function ConversationComposer({
                     modelValue={selectedDirectModel}
                     unspecifiedModelLabel={modelFallback === 'provider-default' ? t('conversation.home.providerDefaultModel') : undefined}
                     agentType={selectedDirectAgentObj?.agentType}
+                    launchGeneration={selectedDirectAgentObj?.launchGeneration}
                     configOptions={selectedDirectAgentObj?.configOptions}
                     modelBoundCatalogs={selectedDirectAgentObj?.modelBoundCatalogs}
                     configOptionValues={selectedDirectConfigOptions}
@@ -1505,7 +1510,7 @@ export function ConversationComposer({
                     <span className="truncate">{t('conversation.home.dynamicAgent')}</span>
                   </div>
                 ) : (
-                  <Select value={selectedAgent} onValueChange={(v) => { setSelectedAgent(v); setSelectedModel(''); setSelectedConfigOptions({}); setSelectedModelBoundOverrides({}); updateAutoSession({ agentType: v, modelId: undefined, configOptions: {}, modelBoundOverrides: {} }); }}>
+                  <Select value={selectedAgent} onValueChange={(v) => { probeSelection(v); setSelectedAgent(v); setSelectedModel(''); setSelectedConfigOptions({}); setSelectedModelBoundOverrides({}); updateAutoSession({ agentType: v, modelId: undefined, configOptions: {}, modelBoundOverrides: {} }); }}>
                     <SelectTrigger className={`${CONVERSATION_HOME_COMPOSER_LAYOUT.modeControlHeightClassName} w-[180px] min-w-0 text-xs`}>
                       <SelectValue placeholder={t('conversation.home.selectAgent')} />
                     </SelectTrigger>
@@ -1529,6 +1534,7 @@ export function ConversationComposer({
                     models={models}
                     modelValue={selectedModel}
                     agentType={selectedAgentObj?.agentType}
+                    launchGeneration={selectedAgentObj?.launchGeneration}
                     configOptions={selectedAgentObj?.configOptions}
                     modelBoundCatalogs={selectedAgentObj?.modelBoundCatalogs}
                     configOptionValues={selectedConfigOptions}

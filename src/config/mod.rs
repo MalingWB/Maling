@@ -5,6 +5,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tracing::Level;
 
 mod language;
+mod launch;
+pub(crate) use launch::agent_launch_is_current;
+pub use launch::{
+    AgentLaunchProbe, AgentLaunchVersion, ResolvedAgentLaunch, activate_agent_launch,
+    agent_launch_projection, current_agent_launch_generation, invalidate_changed_agent_launch,
+    register_desktop_launches,
+};
 mod managed_agents;
 
 fn embedded_project_app_config() -> &'static ProjectAppConfig {
@@ -578,7 +585,7 @@ pub fn catalog_agent_default_config(agent_id: &str) -> Option<ManagedAgentConfig
     crate::agent_catalog::builtin_agent(agent_id).map(ManagedAgentConfig::from_catalog)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpAdapterConfig {
     #[serde(default)]
@@ -624,7 +631,7 @@ impl FromStr for DesktopLanguage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedAgentConfig {
     pub adapter: AcpAdapterConfig,
@@ -678,13 +685,10 @@ impl AgentSkillDirectoryPolicy {
 }
 
 impl ManagedAgentConfig {
-    pub fn diagnostic_fingerprint(&self) -> anyhow::Result<String> {
-        crate::onboarding::model::fingerprint(&serde_json::json!({
-            "command": self.adapter.command,
-            "args": self.adapter.args,
-            "env": self.adapter.env,
-            "executablePath": self.executable_path,
-        }))
+    pub fn diagnostic_fingerprint(&self, id: &ManagedAgentId) -> Result<String> {
+        Ok(self
+            .resolve_launch(id, USE_LOCAL_CLAUDE, false)?
+            .fingerprint)
     }
 
     pub fn new(
@@ -1112,6 +1116,12 @@ impl Default for SettingsSchemaVersion {
 }
 
 impl SettingsConfig {
+    /// Desktop currently keeps local Claude discovery disabled regardless of
+    /// the saved preference. The UI and runtime must expose the same value.
+    pub fn effective_use_local_claude(&self) -> bool {
+        USE_LOCAL_CLAUDE
+    }
+
     pub fn from_json_value_with_migration(mut value: serde_json::Value) -> Result<(Self, bool)> {
         let settings = value
             .as_object_mut()
@@ -2049,7 +2059,7 @@ fn default_diagnostic_error_params() -> serde_json::Value {
     serde_json::json!({})
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderDiagnosticSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_fingerprint: Option<String>,
@@ -2243,7 +2253,7 @@ impl RuntimeConfig {
                 config.adapter.apply_catalog_launch(id);
             }
         }
-        self.use_local_claude = USE_LOCAL_CLAUDE;
+        self.use_local_claude = settings.effective_use_local_claude();
         if let Some(desktop_metrics_enabled) = settings.desktop_metrics_enabled {
             self.desktop_metrics_enabled = desktop_metrics_enabled;
         }
@@ -2542,6 +2552,23 @@ mod tests {
         assert!(RuntimeLogLevel::Info.allows(&Level::INFO));
         assert!(!RuntimeLogLevel::Info.allows(&Level::DEBUG));
         assert!(RuntimeLogLevel::Debug.allows(&Level::DEBUG));
+    }
+
+    #[test]
+    fn launch_identity_inactive_desktop_preference_cannot_change_effective_launch() {
+        let configured = SettingsConfig {
+            use_local_claude: Some(true),
+            ..SettingsConfig::default()
+        };
+        let active = RuntimeConfig::default().apply_settings(&configured);
+        assert_eq!(
+            configured.effective_use_local_claude(),
+            active.use_local_claude
+        );
+        assert_eq!(
+            active.use_local_claude,
+            RuntimeConfig::default().use_local_claude
+        );
     }
 
     #[test]
@@ -4092,6 +4119,46 @@ mod tests {
             }
             assert_eq!(policy.project.read_dir_names, expected_project_reads);
         }
+    }
+
+    #[test]
+    fn launch_identity_follows_path_selection_without_configuration_edits() {
+        let temp = tempdir().unwrap();
+        let id = ManagedAgentId::from_str("gemini").unwrap();
+        let entry = builtin_agent(id.as_str()).unwrap();
+        let mut config = ManagedAgentConfig::from_catalog(entry);
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let executable = format!(
+            "{}{}",
+            entry.local_launch.as_ref().unwrap().command,
+            std::env::consts::EXE_SUFFIX
+        );
+        let install = |path: &std::path::Path| {
+            std::fs::write(path.join(&executable), b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    path.join(&executable),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+        };
+        install(&second);
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        config
+            .adapter
+            .env
+            .insert("PATH".into(), path.to_string_lossy().into_owned());
+        let old = config.diagnostic_fingerprint(&id).unwrap();
+        let before = config.executable_adapter(&id).unwrap().command;
+        install(&first);
+        assert_ne!(before, config.executable_adapter(&id).unwrap().command);
+        assert_ne!(old, config.diagnostic_fingerprint(&id).unwrap());
     }
 
     #[test]

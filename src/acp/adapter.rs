@@ -16,6 +16,8 @@ use crate::process::{
 const REQUIRE_LOCAL_CLAUDE_ENV: &str = "GOLD_BAND_REQUIRE_LOCAL_CLAUDE";
 #[cfg(windows)]
 const ZCODE_BIN: &str = "ZCODE_BIN";
+#[cfg(windows)]
+const ZCODE_PROVIDER: &str = "zcode-acp";
 const CLAUDE_CODE_META_KEY: &str = "claudeCode";
 const DISABLE_BACKGROUND_TASKS_ENV: &str = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS";
 const MONITOR_TOOL: &str = "Monitor";
@@ -152,6 +154,17 @@ pub fn resolve_adapter(config: &AcpAdapterConfig) -> Result<ResolvedAcpAdapter> 
     })
 }
 
+/// A prepared launch already owns all backend selections, including the
+/// absence of a CLI. Only raw adapters may make a selection during spawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdapterLaunchMode {
+    Raw {
+        use_local_claude: bool,
+        require_local_claude_executable: bool,
+    },
+    Prepared,
+}
+
 pub fn spawn_adapter(
     config: &AcpAdapterConfig,
     cwd: &Path,
@@ -162,8 +175,10 @@ pub fn spawn_adapter(
         "",
         config,
         cwd,
-        use_local_claude,
-        require_local_claude_executable,
+        AdapterLaunchMode::Raw {
+            use_local_claude,
+            require_local_claude_executable,
+        },
     )
 }
 
@@ -171,12 +186,21 @@ pub(super) fn spawn_adapter_for_provider(
     provider_id: &str,
     config: &AcpAdapterConfig,
     cwd: &std::path::Path,
-    use_local_claude: bool,
-    require_local_claude_executable: bool,
+    mode: AdapterLaunchMode,
 ) -> Result<(ResolvedAcpAdapter, ManagedProcessGroup)> {
     let adapter = resolve_adapter(config)?;
     let executable = platform_adapter_command(&adapter.command);
-    let resolved_env = resolved_adapter_env(&config.env);
+    let (use_local_claude, require_local_claude_executable, resolved_env) = match mode {
+        AdapterLaunchMode::Raw {
+            use_local_claude,
+            require_local_claude_executable,
+        } => (
+            use_local_claude,
+            require_local_claude_executable,
+            std::borrow::Cow::Owned(resolved_adapter_env(&config.env)),
+        ),
+        AdapterLaunchMode::Prepared => (false, false, std::borrow::Cow::Borrowed(&config.env)),
+    };
     let mut command = match crate::npx_cache::cached_launch(
         config,
         &adapter.args,
@@ -205,14 +229,28 @@ pub(super) fn spawn_adapter_for_provider(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in &resolved_env {
+    for (key, value) in resolved_env.iter() {
         command.env(key, value);
     }
     #[cfg(windows)]
-    if provider_id == "zcode-acp"
+    if provider_id == ZCODE_PROVIDER
         && let Some(backend) = zcode_backend_for_env(cwd, &resolved_env)
     {
-        command.env(ZCODE_BIN, backend);
+        match mode {
+            AdapterLaunchMode::Raw { .. } => {
+                command.env(ZCODE_BIN, backend);
+            }
+            AdapterLaunchMode::Prepared => {
+                // A CLI may have appeared while this desktop-only request
+                // was queued. Never run it under the old launch fingerprint.
+                if resolved_env.get(ZCODE_BIN).map(Path::new) != Some(backend.as_path()) {
+                    return Err(crate::onboarding::model::SetupError::new(
+                        "setup.configuration-conflict",
+                    )
+                    .into());
+                }
+            }
+        }
     }
     match local_claude_executable_for_env(use_local_claude, &resolved_env) {
         Some(claude_path) => {
@@ -281,16 +319,63 @@ pub(crate) fn platform_adapter_command(command: &str) -> String {
     command.to_string()
 }
 
+#[cfg(windows)]
+fn configured_zcode_bin(env: &BTreeMap<String, String>) -> Option<std::ffi::OsString> {
+    env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(ZCODE_BIN))
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os(ZCODE_BIN))
+}
+
+#[cfg(windows)]
+pub(crate) fn has_relative_zcode_backend(
+    provider_id: &str,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    provider_id == ZCODE_PROVIDER
+        && configured_zcode_bin(env).is_some_and(|value| {
+            let path = Path::new(&value);
+            path.is_relative() && path.components().count() > 1
+        })
+}
+
+// Prepared launches carry one absolute selection to both Doctor and the
+// pool. No selection means the bridge keeps its own desktop discovery.
+#[cfg(windows)]
+pub(crate) fn pin_zcode_backend(
+    provider_id: &str,
+    cwd: &Path,
+    env: &mut BTreeMap<String, String>,
+) -> Result<Option<PathBuf>> {
+    if provider_id != ZCODE_PROVIDER {
+        return Ok(None);
+    }
+    let path = zcode_backend_for_env(cwd, env).or_else(|| {
+        // Explicit JS paths and custom backends are consumed by the bridge.
+        // Preserve that choice without resolving arbitrary commands on PATH.
+        let configured = configured_zcode_bin(env)?;
+        let path = Path::new(&configured);
+        (path.is_absolute() || path.components().count() > 1).then(|| cwd.join(path))
+    });
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    // Canonicalize existing files so the normalized desktop scope and the
+    // original repository path agree. Leave a configured missing binary to
+    // the bridge, as with the raw-adapter invocation.
+    let path = dunce::canonicalize(&path).or_else(|_| std::path::absolute(path))?;
+    let value = path.to_str().ok_or_else(|| anyhow!("agent.probe-failed"))?;
+    env.retain(|key, _| !key.eq_ignore_ascii_case(ZCODE_BIN));
+    env.insert(ZCODE_BIN.to_owned(), value.to_owned());
+    Ok(Some(path))
+}
+
 // The ZCode bridge spawns the backend without a shell. On Windows an npm
 // launcher is a script, while the package's JS bin is a supported ZCODE_BIN.
 #[cfg(windows)]
 fn zcode_backend_for_env(cwd: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf> {
     const CLI_NAME: &str = "zcode";
-    let configured = env
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(ZCODE_BIN))
-        .map(|(_, value)| std::ffi::OsString::from(value))
-        .or_else(|| std::env::var_os(ZCODE_BIN));
+    let configured = configured_zcode_bin(env);
     let selected = Path::new(
         configured
             .as_deref()
@@ -363,7 +448,7 @@ pub(crate) fn resolve_command_with_path(command: &str, path: Option<&str>) -> St
         .unwrap_or_else(|| command.to_string())
 }
 
-fn local_claude_executable_for_env(
+pub(crate) fn local_claude_executable_for_env(
     use_local_claude: bool,
     resolved_env: &BTreeMap<String, String>,
 ) -> Option<PathBuf> {
@@ -373,7 +458,7 @@ fn local_claude_executable_for_env(
     resolve_local_claude_executable(resolved_env.get("PATH").map(String::as_str))
 }
 
-fn should_require_local_claude_resolution(
+pub(crate) fn should_require_local_claude_resolution(
     use_local_claude: bool,
     require_local_claude_executable: bool,
     resolved_env: &BTreeMap<String, String>,
@@ -845,9 +930,16 @@ CALL :find_dp0
             config
                 .env
                 .insert("EXPECTED_BACKEND".into(), expected.display().to_string());
-            let (_, mut child) =
-                super::spawn_adapter_for_provider("zcode-acp", &config, temp.path(), false, false)
-                    .unwrap();
+            let (_, mut child) = super::spawn_adapter_for_provider(
+                "zcode-acp",
+                &config,
+                temp.path(),
+                super::AdapterLaunchMode::Raw {
+                    use_local_claude: false,
+                    require_local_claude_executable: false,
+                },
+            )
+            .unwrap();
             assert!(
                 child.wait().unwrap().success(),
                 "backend configured as {configured}"

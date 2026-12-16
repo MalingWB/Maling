@@ -85,6 +85,8 @@ pub enum UpdaterError {
     InvalidUrl,
     #[error("updater.context-unavailable")]
     ContextUnavailable,
+    #[error("updater.installation-deferred")]
+    InstallationDeferred,
     #[error("updater.no-update")]
     NoUpdate,
     #[error("update package signature is invalid")]
@@ -117,7 +119,9 @@ impl UpdaterError {
     pub fn phase(&self) -> UpdatePhase {
         match self {
             Self::InvalidUrl | Self::ContextUnavailable | Self::NoUpdate => UpdatePhase::Check,
-            Self::InvalidSignature | Self::StalePackage => UpdatePhase::Install,
+            Self::InvalidSignature | Self::StalePackage | Self::InstallationDeferred => {
+                UpdatePhase::Install
+            }
             Self::Plugin { phase, .. } | Self::Io { phase, .. } => *phase,
         }
     }
@@ -128,6 +132,7 @@ impl UpdaterError {
             Self::InvalidUrl => "updater.invalid-url",
             Self::ContextUnavailable => "updater.context-unavailable",
             Self::NoUpdate => "updater.no-update",
+            Self::InstallationDeferred => "updater.installation-deferred",
             Self::InvalidSignature => "updater.signature-invalid",
             Self::StalePackage => "updater.stale-package",
             Self::Io { .. } => "updater.io",
@@ -177,8 +182,8 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 }
 
 /// A verified-at-download package waiting for the exit lifecycle to install it. The package and
-/// its signature are persisted so a crash cannot lose a critical update; `update` is only
-/// available when the package was downloaded by the running process.
+/// its signature are persisted so a crash cannot lose a critical update. The running
+/// process resolves the installer on download or during startup verification.
 #[derive(Clone)]
 pub struct PendingUpdate {
     pub version: String,
@@ -192,6 +197,22 @@ pub struct PendingUpdate {
 struct PendingUpdateManifest {
     version: String,
     signature: String,
+    #[serde(default)]
+    startup_restart_requested: bool,
+}
+
+// A successor can inspect a deferred download while another task stages a
+// replacement. Lock outside the package directory, which is itself replaced.
+// Never wait for a writer during the final exit decision.
+fn try_pending_commit(dir: &Utf8Path) -> std::io::Result<std::fs::File> {
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(format!("{dir}.lock"))?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    Ok(lock)
 }
 
 struct UpdateCheckOutcome {
@@ -253,10 +274,14 @@ pub fn normalize_updater_url_override(value: Option<String>) -> Result<Option<St
 }
 
 pub fn validate_updater_url(value: &str) -> Result<(), UpdaterError> {
+    parse_updater_url(value, current_channel_config().allow_http_updater).map(drop)
+}
+
+fn parse_updater_url(value: &str, allow_http: bool) -> Result<Url, UpdaterError> {
     let parsed = Url::parse(value).map_err(|_| UpdaterError::InvalidUrl)?;
     match parsed.scheme() {
-        "https" => Ok(()),
-        "http" if current_channel_config().allow_http_updater || cfg!(debug_assertions) => Ok(()),
+        "https" => Ok(parsed),
+        "http" if allow_http || cfg!(debug_assertions) => Ok(parsed),
         _ => Err(UpdaterError::InvalidUrl),
     }
 }
@@ -609,6 +634,10 @@ fn build_updater<R: Runtime>(
         .map_err(|_| UpdaterError::ContextUnavailable)?
         .config;
     let channel_config = current_channel_config();
+    #[cfg(test)]
+    let channel_config = app
+        .try_state::<crate::channel::DesktopChannelConfig>()
+        .map_or(channel_config, |config| *config);
     let endpoints = updater_endpoint_strings(
         channel_config.channel,
         channel_config.updater_endpoint,
@@ -616,12 +645,19 @@ fn build_updater<R: Runtime>(
         config.desktop_language,
     )
     .into_iter()
-    .map(|endpoint| {
-        validate_updater_url(&endpoint)?;
-        Url::parse(&endpoint).map_err(|_| UpdaterError::InvalidUrl)
-    })
+    .map(|endpoint| parse_updater_url(&endpoint, channel_config.allow_http_updater))
     .collect::<Result<Vec<_>, _>>()?;
-    app.updater_builder()
+    let builder = app.updater_builder();
+    #[cfg(test)]
+    let builder = if app
+        .try_state::<crate::channel::DesktopChannelConfig>()
+        .is_some()
+    {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    builder
         .pubkey(channel_config.updater_public_key)
         .endpoints(endpoints)
         .map_err(|_| UpdaterError::InvalidUrl)?
@@ -711,24 +747,43 @@ fn write_pending_update(
     signature: &str,
     bytes: &[u8],
 ) -> std::io::Result<Utf8PathBuf> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _commit = try_pending_commit(dir)?;
+    let startup_restart_requested = read_manifest(dir).is_some_and(|old| {
+        old.version == version && old.signature == signature && old.startup_restart_requested
+    });
     clear_pending_dir(dir);
     std::fs::create_dir_all(dir.as_std_path())?;
     let package = pending_package_path(dir, version);
     atomic_write_file(package.as_std_path(), |file| file.write_all(bytes))?;
-    let manifest = serde_json::to_vec(&PendingUpdateManifest {
-        version: version.to_string(),
-        signature: signature.to_string(),
-    })
-    .map_err(std::io::Error::other)?;
-    atomic_write_file(pending_manifest_path(dir).as_std_path(), |file| {
-        file.write_all(&manifest)
-    })?;
+    write_manifest(
+        dir,
+        &PendingUpdateManifest {
+            version: version.to_string(),
+            signature: signature.to_string(),
+            startup_restart_requested,
+        },
+    )?;
     Ok(package)
 }
 
-fn read_pending_update(dir: &Utf8Path) -> Option<PendingUpdate> {
+fn write_manifest(dir: &Utf8Path, value: &PendingUpdateManifest) -> std::io::Result<()> {
+    let manifest = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    atomic_write_file(pending_manifest_path(dir).as_std_path(), |file| {
+        file.write_all(&manifest)
+    })
+}
+
+fn read_manifest(dir: &Utf8Path) -> Option<PendingUpdateManifest> {
     let manifest = std::fs::read(pending_manifest_path(dir).as_std_path()).ok()?;
-    let manifest: PendingUpdateManifest = serde_json::from_slice(&manifest).ok()?;
+    serde_json::from_slice(&manifest).ok()
+}
+
+fn read_pending_update(dir: &Utf8Path) -> Option<PendingUpdate> {
+    let manifest = read_manifest(dir)?;
+    semver::Version::parse(&manifest.version).ok()?;
     let package = pending_package_path(dir, &manifest.version);
     package.is_file().then_some(PendingUpdate {
         version: manifest.version,
@@ -740,6 +795,33 @@ fn read_pending_update(dir: &Utf8Path) -> Option<PendingUpdate> {
 
 fn clear_pending_dir(dir: &Utf8Path) {
     let _ = std::fs::remove_dir_all(dir.as_std_path());
+}
+
+impl PendingUpdate {
+    fn current_manifest(
+        &self,
+    ) -> Result<(std::fs::File, &Utf8Path, PendingUpdateManifest), UpdaterError> {
+        let dir = self.package.parent().ok_or(UpdaterError::StalePackage)?;
+        let commit = try_pending_commit(dir).map_err(UpdaterError::io(UpdatePhase::Install))?;
+        let current = read_manifest(dir).ok_or(UpdaterError::StalePackage)?;
+        if current.version != self.version
+            || current.signature != self.signature
+            || pending_package_path(dir, &current.version) != self.package
+            || !self.package.is_file()
+        {
+            return Err(UpdaterError::StalePackage);
+        }
+        Ok((commit, dir, current))
+    }
+
+    fn clear_current(&self, deadline: Option<tokio::time::Instant>) -> Result<(), UpdaterError> {
+        let (_commit, dir, _) = self.current_manifest()?;
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            return Err(UpdaterError::InstallationDeferred);
+        }
+        clear_pending_dir(dir);
+        Ok(())
+    }
 }
 
 fn verify_package_signature(
@@ -773,61 +855,357 @@ fn is_newer_version(candidate: &str, running: &str) -> bool {
     }
 }
 
-/// Final step of the exit cleanup and the crash-recovery path at startup. The package is
-/// re-verified against the channel key and the running version before the installer takes over.
-pub async fn install_pending_update<R: Runtime>(
-    app: &AppHandle<R>,
+/// The exit owner may drop a late result. Until it consumes this value the
+/// verified package remains staged and the installer has no side effects.
+pub(crate) struct PreparedUpdate {
+    deadline: Option<tokio::time::Instant>,
     pending: PendingUpdate,
-) -> Result<(), UpdaterError> {
-    let dir = pending_update_dir();
+    install: Box<dyn FnOnce() -> Result<(), UpdaterError> + Send>,
+}
+
+pub(crate) async fn prepare_pending_update<R: Runtime>(
+    app: &AppHandle<R>,
+    mut pending: PendingUpdate,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<PreparedUpdate, UpdaterError> {
+    // The staged package survives a deferred installation. Startup does not
+    // share the shutdown deadline.
+    let deferred = || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+    if deferred() {
+        return Err(UpdaterError::InstallationDeferred);
+    }
     let running_version = app.package_info().version.to_string();
     if !is_newer_version(&pending.version, &running_version) {
-        clear_pending_dir(&dir);
+        pending.clear_current(deadline)?;
         return Err(UpdaterError::StalePackage);
     }
-    let bytes = std::fs::read(pending.package.as_std_path())
-        .map_err(UpdaterError::io(UpdatePhase::Install))?;
-    if let Err(error) = verify_package_signature(
-        &bytes,
-        &pending.signature,
-        current_channel_config().updater_public_key,
-    ) {
-        clear_pending_dir(&dir);
-        return Err(error);
+    // File I/O and signature verification can outlive the cleanup future.
+    // The blocking worker cannot remove the package or start an installation.
+    let package = pending.package.clone();
+    let signature = pending.signature.clone();
+    let verification = tokio::task::spawn_blocking(move || {
+        let bytes =
+            std::fs::read(package.as_std_path()).map_err(UpdaterError::io(UpdatePhase::Install))?;
+        verify_package_signature(
+            &bytes,
+            &signature,
+            current_channel_config().updater_public_key,
+        )?;
+        Ok::<_, UpdaterError>(bytes)
+    })
+    .await
+    .map_err(|error| UpdaterError::Io {
+        phase: UpdatePhase::Install,
+        source: std::io::Error::other(error),
+    })?;
+    if deferred() {
+        return Err(UpdaterError::InstallationDeferred);
     }
-    let update = match pending.update {
+    let bytes = verification.inspect_err(|error| {
+        if matches!(error, UpdaterError::InvalidSignature)
+            && let Err(err) = pending.clear_current(deadline)
+        {
+            warn!(
+                code = err.code(),
+                "obsolete pending package cleanup deferred"
+            );
+        }
+    })?;
+    let update = match pending.update.clone() {
         Some(update) => update,
         None => match check_remote_update(app).await? {
-            Some(update) if update.version == pending.version => update,
+            _ if deferred() => return Err(UpdaterError::InstallationDeferred),
+            Some(update)
+                if update.version == pending.version && update.signature == pending.signature =>
+            {
+                pending.update = Some(update.clone());
+                update
+            }
             _ => {
-                clear_pending_dir(&dir);
+                pending.clear_current(deadline)?;
                 return Err(UpdaterError::StalePackage);
             }
         },
     };
-    // Windows installers terminate this process; drop the package first so it cannot loop.
-    clear_pending_dir(&dir);
-    update
-        .install(bytes)
-        .map_err(UpdaterError::plugin(UpdatePhase::Install))
+    if deferred() {
+        tracing::warn!("pending installation deferred until startup");
+        return Err(UpdaterError::InstallationDeferred);
+    }
+    Ok(PreparedUpdate {
+        deadline,
+        pending,
+        install: Box::new(move || {
+            update
+                .install(bytes)
+                .map_err(UpdaterError::plugin(UpdatePhase::Install))
+        }),
+    })
 }
 
-/// A package that survived a crash is installed before any session starts, so no cleanup is
-/// needed; everything else waits for the exit lifecycle.
-pub fn retry_pending_startup_install<R: Runtime>(app: &AppHandle<R>) {
+pub(crate) fn install_prepared_update(prepared: PreparedUpdate) -> Result<(), UpdaterError> {
+    if prepared
+        .deadline
+        .is_some_and(|at| tokio::time::Instant::now() >= at)
+    {
+        return Err(UpdaterError::InstallationDeferred);
+    }
+    // The Windows plugin exits the process inside install(). Only the owner
+    // of the final exit decision can cross this boundary during shutdown.
+    prepared.pending.clear_current(prepared.deadline)?;
+    (prepared.install)()
+}
+
+/// Retry a package left by a crash or deferred during orderly shutdown.
+pub fn retry_pending_startup_install(app: &AppHandle) {
     let Some(pending) = read_pending_update(&pending_update_dir()) else {
         return;
     };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = install_pending_update(&handle, pending).await {
+        if let Err(error) = finish_startup_retry(
+            &handle.state::<DesktopState>(),
+            prepare_pending_update(&handle, pending, None),
+            || request_install_restart(&handle),
+        )
+        .await
+        {
             warn!(code = error.code(), detail = %error_chain(&error), "pending update was not installed");
         }
     });
 }
 
+async fn finish_startup_retry(
+    state: &DesktopState,
+    prepare: impl std::future::Future<Output = Result<PreparedUpdate, UpdaterError>>,
+    request_exit: impl FnOnce(),
+) -> Result<(), UpdaterError> {
+    // Keep only the resolved release. Never retain an installer or a whole
+    // package if saving work is cancelled. Cleanup verifies the bytes again.
+    let PreparedUpdate { pending, .. } = prepare.await?;
+    {
+        let (_commit, dir, mut manifest) = pending.current_manifest()?;
+        if !state
+            .restore_pending_update(pending.clone())
+            .map_err(|_| UpdaterError::ContextUnavailable)?
+        {
+            return Ok(());
+        }
+        // The successor still installs on a later normal exit. It must not
+        // reissue an automatic restart when the previous cleanup was deferred.
+        if manifest.startup_restart_requested {
+            return Ok(());
+        }
+        manifest.startup_restart_requested = true;
+        write_manifest(dir, &manifest).map_err(UpdaterError::io(UpdatePhase::Install))?;
+    }
+    request_exit();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn lifecycle_tests_startup_retry_never_installs_before_exit_decision() {
+        let (app, root) = mock_app("https://unused.invalid".into());
+        let state = app.state::<DesktopState>();
+        let dir = camino::Utf8PathBuf::from_path_buf(root.path().join("staged")).unwrap();
+        let package =
+            write_pending_update(&dir, "999.0.0", FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
+        let pending = read_pending_update(&dir).unwrap();
+        let installed = Arc::new(AtomicUsize::new(0));
+        let calls = installed.clone();
+        let requested = AtomicUsize::new(0);
+        let (ready, check) = tokio::sync::oneshot::channel();
+        let retry = super::finish_startup_retry(&state, async { check.await.unwrap() }, || {
+            assert!(state.has_pending_update());
+            requested.fetch_add(1, Ordering::SeqCst);
+        });
+        tokio::pin!(retry);
+        tokio::select! {
+            biased;
+            _ = &mut retry => panic!("installation decision before verification"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(requested.load(Ordering::SeqCst), 0);
+        ready
+            .send(Ok(super::PreparedUpdate {
+                deadline: None,
+                pending,
+                install: Box::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            }))
+            .ok()
+            .unwrap();
+        retry.await.unwrap();
+        assert_eq!(
+            installed.load(Ordering::SeqCst),
+            0,
+            "startup installed while application is still active"
+        );
+        assert_eq!(requested.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&package).unwrap(), FIXTURE_PACKAGE);
+        assert_eq!(state.take_pending_update().unwrap().package, package);
+        assert!(state.take_pending_update().is_none());
+    }
+    #[test]
+    fn lifecycle_tests_staging_lock_preserves_verified_package_and_restart_intent() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(root.path().join("staging").join("package"))
+            .unwrap();
+        let path =
+            write_pending_update(&dir, "999.0.0", FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
+        let pending = read_pending_update(&dir).unwrap();
+        {
+            let (_lock, _, mut manifest) = pending.current_manifest().unwrap();
+            manifest.startup_restart_requested = true;
+            super::write_manifest(&dir, &manifest).unwrap();
+            assert!(write_pending_update(&dir, "1000.0.0", "new", b"new").is_err());
+            assert!(pending.clear_current(None).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), FIXTURE_PACKAGE);
+        }
+        write_pending_update(&dir, "999.0.0", FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
+        assert!(
+            super::read_manifest(&dir)
+                .unwrap()
+                .startup_restart_requested
+        );
+        write_pending_update(&dir, "999.0.0", "different", b"new").unwrap();
+        assert!(
+            !super::read_manifest(&dir)
+                .unwrap()
+                .startup_restart_requested
+        );
+        assert!(pending.clear_current(None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_tests_startup_retry_does_not_restart_forever_after_an_unconfirmed_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(root.path().join("staged")).unwrap();
+        let requests = AtomicUsize::new(0);
+        for (i, version) in ["998.0.0", "999.0.0"].into_iter().enumerate() {
+            let package =
+                write_pending_update(&dir, version, FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
+            for _ in 0..2 {
+                let (app, _home) = mock_app("https://unused.invalid".into());
+                let state = app.state::<DesktopState>();
+                let pending = read_pending_update(&dir).unwrap();
+                super::finish_startup_retry(
+                    &state,
+                    async {
+                        Ok(super::PreparedUpdate {
+                            deadline: None,
+                            pending,
+                            install: Box::new(|| panic!("startup cannot install")),
+                        })
+                    },
+                    || {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await
+                .unwrap();
+                // The exit owner consumes the in-memory slot, but an unconfirmed
+                // cleanup leaves the package on disk for the successor.
+                assert_eq!(state.take_pending_update().unwrap().package, package);
+                assert_eq!(std::fs::read(&package).unwrap(), FIXTURE_PACKAGE);
+                assert_eq!(requests.load(Ordering::SeqCst), i + 1, "restart loop");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_tests_startup_retry_drops_replaced_and_duplicate_candidates() {
+        let (app, root) = mock_app("https://unused.invalid".into());
+        let state = app.state::<DesktopState>();
+        let dir = camino::Utf8PathBuf::from_path_buf(root.path().join("staged")).unwrap();
+        let prepare = |version| {
+            write_pending_update(&dir, version, FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
+            super::PreparedUpdate {
+                deadline: None,
+                pending: read_pending_update(&dir).unwrap(),
+                install: Box::new(|| panic!("startup must never launch the installer")),
+            }
+        };
+        let old = prepare("998.0.0");
+        let current = prepare("999.0.0");
+        let unexpected = || -> () { panic!("must not request exit") };
+        let result = super::finish_startup_retry(&state, async { Ok(old) }, unexpected).await;
+        assert!(matches!(result, Err(UpdaterError::StalePackage)));
+        assert!(!state.has_pending_update());
+        state.store_pending_update(current.pending.clone()).unwrap();
+        super::finish_startup_retry(&state, async { Ok(current) }, unexpected)
+            .await
+            .unwrap();
+        assert_eq!(state.take_pending_update().unwrap().version, "999.0.0");
+        assert_eq!(read_pending_update(&dir).unwrap().version, "999.0.0");
+        let result = super::finish_startup_retry(
+            &state,
+            async { Err(UpdaterError::InvalidSignature) },
+            unexpected,
+        )
+        .await;
+        assert!(matches!(result, Err(UpdaterError::InvalidSignature)));
+        assert!(!state.has_pending_update());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_tests_deferred_installer_never_opens_package() {
+        use super::{PendingUpdate, prepare_pending_update};
+        use camino::Utf8PathBuf;
+        let temp = tempfile::tempdir().unwrap();
+        let pending = PendingUpdate {
+            version: "999.0.0".into(),
+            package: Utf8PathBuf::from_path_buf(temp.path().join("absent.pkg")).unwrap(),
+            signature: String::new(),
+            update: None,
+        };
+        let app = tauri::test::mock_app();
+        let result =
+            prepare_pending_update(app.handle(), pending, Some(tokio::time::Instant::now())).await;
+        assert!(matches!(result, Err(UpdaterError::InstallationDeferred)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_tests_prepared_install_waits_for_the_exit_owner_and_keeps_late_packages() {
+        use super::{PreparedUpdate, install_prepared_update};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(root.path().join("app-update")).unwrap();
+        let package =
+            write_pending_update(&dir, "0.17.4", FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prepared = |deadline| {
+            let calls = Arc::clone(&calls);
+            PreparedUpdate {
+                deadline,
+                pending: read_pending_update(&dir).unwrap(),
+                install: Box::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            }
+        };
+        let remaining = Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + remaining;
+        drop(prepared(Some(deadline)));
+        let delayed = prepared(Some(deadline));
+        tokio::time::advance(remaining).await;
+        assert!(matches!(
+            install_prepared_update(delayed),
+            Err(UpdaterError::InstallationDeferred)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(read_pending_update(&dir).unwrap().package, package);
+        assert_eq!(std::fs::read(&package).unwrap(), FIXTURE_PACKAGE);
+        install_prepared_update(prepared(None)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(read_pending_update(&dir).is_none());
+    }
+
     use super::{
         DownloadProgress, PROGRESS_EMIT_INTERVAL, UpdateCheckStatus, UpdateInfoVm, UpdatePhase,
         UpdaterError, checked_status, is_newer_version, localized_default_updater_endpoint,
@@ -837,15 +1215,14 @@ mod tests {
     use crate::state::{DesktopContext, DesktopState};
     use gold_band::config::DesktopLanguage;
     use gold_band::config::RuntimeConfig;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use std::thread;
     use std::time::{Duration, Instant};
     use tauri::Manager;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
 
     // Throwaway key pair generated with `tauri signer generate`; the private key was discarded.
     const FIXTURE_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFGMDM3ODNCRDA2ODY2RUQKUldUdFptalFPM2dEcjdJc1BheDZUVHR4MHIraXU1ZTBEZTdmM0hPNXhnM2UxV0xyYS9SQ01qR2IK";
@@ -854,6 +1231,8 @@ mod tests {
 
     fn mock_app(endpoint: String) -> (tauri::App<tauri::test::MockRuntime>, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
+        let fixture = url::Url::parse(&endpoint).unwrap();
+        let local_http = fixture.scheme() == "http" && fixture.host_str() == Some("127.0.0.1");
         let repo_root = camino::Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
         let mut config = RuntimeConfig::default();
         config.desktop_updater_url_override = Some(endpoint);
@@ -870,6 +1249,7 @@ mod tests {
             serde_json::json!({
                 "pubkey": crate::channel::current_channel_config().updater_public_key,
                 "endpoints": [],
+                "dangerousInsecureTransportProtocol": local_http,
                 "windows": null,
             }),
         );
@@ -877,29 +1257,30 @@ mod tests {
             .plugin(tauri_plugin_updater::Builder::new().build())
             .build(tauri_context)
             .unwrap();
+        if local_http {
+            app.manage(crate::channel::DesktopChannelConfig {
+                allow_http_updater: true,
+                ..crate::channel::current_channel_config()
+            });
+        }
         app.manage(DesktopState::new(context));
         (app, root)
     }
 
-    fn update_server(response: String) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let endpoint = format!("http://{}/latest.json", listener.local_addr().unwrap());
-        let requests = Arc::new(AtomicUsize::new(0));
-        let requests_for_thread = requests.clone();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 4096];
-            let _ = stream.read(&mut request);
-            requests_for_thread.fetch_add(1, Ordering::SeqCst);
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response.len(),
-                response
-            )
-            .unwrap();
-        });
-        (endpoint, requests, handle)
+    async fn serve_manifest(listener: TcpListener, response: String, requests: &mut usize) {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        );
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = BufReader::new(&mut stream).lines();
+            let first = headers.next_line().await.unwrap().unwrap();
+            assert!(first.starts_with("GET /latest.json "), "{first}");
+            while !headers.next_line().await.unwrap().unwrap().is_empty() {}
+            *requests += 1;
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
     }
 
     fn known_update() -> UpdateInfoVm {
@@ -1144,25 +1525,44 @@ mod tests {
 
     #[test]
     fn polling_reuses_one_manifest_check_for_silent_channel() {
-        let (endpoint, requests, server) = update_server(
-            serde_json::json!({
-                "version": "999.0.0",
-                "notes": "test",
-                "pub_date": "2025-01-01T00:00:00Z",
-                "url": "http://127.0.0.1/package",
-                "signature": "test-signature",
-                "critical": false,
-            })
-            .to_string(),
-        );
+        crate::state::tests::with_isolated_home(|paths| {
+            assert!(paths.user_state_file().starts_with(&paths.repo_root));
+            tauri::async_runtime::block_on(check_silent_channel());
+            assert!(paths.user_state_file().is_file());
+        });
+    }
+
+    async fn check_silent_channel() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = format!("{origin}/latest.json");
+        if !cfg!(debug_assertions) && !crate::channel::current_channel_config().allow_http_updater {
+            assert!(matches!(
+                validate_updater_url(&endpoint),
+                Err(UpdaterError::InvalidUrl)
+            ));
+        }
+        let response = serde_json::json!({
+            "version": "999.0.0",
+            "notes": "test",
+            "pub_date": "2025-01-01T00:00:00Z",
+            "url": format!("{origin}/package"),
+            "signature": "test-signature",
+            "critical": false,
+        })
+        .to_string();
         let (app, _root) = mock_app(endpoint);
-
-        tauri::async_runtime::block_on(poll_update_once(&app.handle(), true));
-        server.join().unwrap();
-
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let mut requests = 0;
+        // Dropping the server when polling finishes also handles preflight
+        // rejection without waiting forever for a request that cannot arrive.
+        tokio::select! {
+            () = poll_update_once(app.handle(), true) => {}
+            () = serve_manifest(listener, response, &mut requests) => unreachable!(),
+        }
+        assert_eq!(requests, 1);
         let status = app.state::<DesktopState>().update_status().unwrap();
         assert_eq!(status.status, UpdateCheckStatus::Available);
+        assert!(status.error.is_none());
         assert_eq!(status.update.unwrap().version, "999.0.0");
     }
 }

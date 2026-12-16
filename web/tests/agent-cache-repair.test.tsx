@@ -1,11 +1,13 @@
 /** @vitest-environment jsdom */
-import { act } from 'react';
+import { act, type SetStateAction } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 const api = vi.hoisted(() => ({ previewAgentCacheRepair: vi.fn(), repairAgentCache: vi.fn(), doctorAgent: vi.fn() }));
 vi.mock('../src/api', () => api);
 import i18n from '../src/i18n';
 import { AgentCacheRepair } from '../src/components/AgentCacheRepair';
+import { mockAgentRegistry } from '../src/mockData';
+import type { AgentRegistryVm } from '../src/types';
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
 let root: Root;
 let container: HTMLDivElement;
@@ -36,6 +38,30 @@ it('requires confirmation, submits identity and token only, and diagnoses after 
   expect(api.doctorAgent).toHaveBeenCalledExactlyOnceWith('claude-acp');
   expect(changed).toHaveBeenCalledTimes(1);
   expect(document.body.textContent).toContain('Agent 检测通过');
+});
+it('merges a repair check into the latest registry without reverting a concurrent Agent', async () => {
+  const stale = structuredClone(mockAgentRegistry);
+  const target = stale.agents.find(agent => agent.agentType === 'claude-acp')!;
+  const peer = { ...target, agentType: 'other-agent' };
+  target.diagnostic = { status: 'healthy', available: true, checkedAt: '101Z' };
+  target.cacheRepairAvailable = false;
+  stale.agents = [target, peer];
+  const current = structuredClone(stale);
+  stale.observationRevision = target.observationRevision = peer.observationRevision = 2;
+  current.agents[1].observationRevision = 3;
+  current.agents[0].diagnostic = { status: 'unhealthy', available: false, checkedAt: '100Z' };
+  current.agents[0].cacheRepairAvailable = true;
+  current.agents[1].diagnostic = { status: 'healthy', available: true, checkedAt: '102Z' };
+  let result: AgentRegistryVm | null = current;
+  changed.mockImplementationOnce((update: SetStateAction<AgentRegistryVm | null>) => {
+    result = typeof update === 'function' ? update(current) : update;
+  });
+  api.doctorAgent.mockResolvedValueOnce(stale);
+  await click('修复缓存');
+  await click('清理并重新检测');
+  expect(result?.agents[0]).toBe(target);
+  expect(result?.agents[1]).toBe(current.agents[1]);
+  expect(result?.catalog).toBe(current.catalog);
 });
 it('shows loading immediately and cancellation never deletes', async () => {
   let resolve!: (value: { token: string; paths: string[] }) => void;

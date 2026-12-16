@@ -36,8 +36,9 @@ fn fixture() -> (
         expected_fingerprint: None,
     };
     let settings = register_success(
-        &app.paths,
+        &app,
         &candidate,
+        &resolve_fixture(&candidate),
         &diagnostic(&candidate),
         &AtomicBool::new(false),
     )
@@ -62,9 +63,21 @@ fn fixture() -> (
     (temp, app, candidate, selection)
 }
 
+fn resolve_fixture(candidate: &SetupCandidate) -> crate::config::ResolvedAgentLaunch {
+    candidate
+        .config
+        .resolve_launch(&candidate.id, false, false)
+        .unwrap()
+}
+
 fn diagnostic(candidate: &SetupCandidate) -> ProviderDiagnosticSnapshot {
     ProviderDiagnosticSnapshot {
-        config_fingerprint: Some(candidate.config.diagnostic_fingerprint().unwrap()),
+        config_fingerprint: Some(
+            candidate
+                .config
+                .diagnostic_fingerprint(&candidate.id)
+                .unwrap(),
+        ),
         available: true,
         error: None,
         checked_at: "2026-10-21T00:00:00Z".into(),
@@ -162,6 +175,51 @@ fn setup_preview_is_read_only_apply_updates_all_slots_and_is_idempotent() {
 }
 
 #[test]
+fn launch_identity_setup_rechecks_active_agent_before_binding_defaults() {
+    use crate::config::activate_agent_launch;
+
+    let (temp, app, mut candidate, mut selection) = fixture();
+    let executable = temp.path().join("setup-binding.exe");
+    std::fs::write(&executable, b"not launched").unwrap();
+    candidate.id = "setup-binding-local".parse().unwrap();
+    candidate.config.executable_path = Some(executable.to_string_lossy().into_owned());
+    selection.profile.agent_id = candidate.id.clone();
+    let snapshot = diagnostic(&candidate);
+    register_success(
+        &app,
+        &candidate,
+        &resolve_fixture(&candidate),
+        &snapshot,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    activate_agent_launch(&candidate.id, snapshot.config_fingerprint.as_deref());
+    let request = request(&app, selection);
+    let settings = std::fs::read(app.paths.user_settings_file()).unwrap();
+    let templates = std::fs::read(app.paths.workflow_templates_file()).unwrap();
+    std::fs::remove_file(executable).unwrap();
+    let stale_preview = preview(&app, &request.selection);
+    let stale_apply = apply(&app, &request, &ready());
+    activate_agent_launch(&candidate.id, None);
+    for error in [stale_preview.err(), stale_apply.err()] {
+        assert_eq!(
+            error
+                .expect("an absent executable cannot supply default bindings")
+                .to_string(),
+            "setup.agent-unavailable"
+        );
+    }
+    assert_eq!(
+        std::fs::read(app.paths.user_settings_file()).unwrap(),
+        settings
+    );
+    assert_eq!(
+        std::fs::read(app.paths.workflow_templates_file()).unwrap(),
+        templates
+    );
+}
+
+#[test]
 fn setup_stale_preview_does_not_write() {
     let (_temp, app, _, selection) = fixture();
     let mut request = request(&app, selection);
@@ -234,8 +292,9 @@ fn setup_registration_preserves_other_agents_and_rejects_late_results() {
         expected_fingerprint: None,
     };
     register_success(
-        &app.paths,
+        &app,
         &other,
+        &resolve_fixture(&other),
         &diagnostic(&other),
         &AtomicBool::new(false),
     )
@@ -246,8 +305,9 @@ fn setup_registration_preserves_other_agents_and_rejects_late_results() {
     let mut retry = other.clone();
     retry.expected_fingerprint = Some(fingerprint(&other.config).unwrap());
     register_success(
-        &app.paths,
+        &app,
         &retry,
+        &resolve_fixture(&retry),
         &diagnostic(&retry),
         &AtomicBool::new(false),
     )
@@ -257,8 +317,9 @@ fn setup_registration_preserves_other_agents_and_rejects_late_results() {
     save_settings_file(&app.paths.user_settings_file(), &settings).unwrap();
     assert!(
         register_success(
-            &app.paths,
+            &app,
             &retry,
+            &resolve_fixture(&retry),
             &diagnostic(&retry),
             &AtomicBool::new(false)
         )
@@ -266,8 +327,9 @@ fn setup_registration_preserves_other_agents_and_rejects_late_results() {
     );
     assert!(
         register_success(
-            &app.paths,
+            &app,
             &other,
+            &resolve_fixture(&other),
             &diagnostic(&other),
             &AtomicBool::new(true)
         )
@@ -304,8 +366,9 @@ fn setup_requires_matching_diagnostics_and_failed_persistence_never_returns_read
     std::fs::create_dir(app.paths.agent_diagnostics_file()).unwrap();
     assert!(
         register_success(
-            &app.paths,
+            &app,
             &other,
+            &resolve_fixture(&other),
             &diagnostic(&other),
             &AtomicBool::new(false)
         )
@@ -376,7 +439,14 @@ fn setup_legacy_catalog_without_a_standard_selector_accepts_provider_default() {
         }
         legacy.capabilities = Some(capabilities);
         candidate.expected_fingerprint = Some(fingerprint(&candidate.config).unwrap());
-        register_success(&app.paths, &candidate, &legacy, &AtomicBool::new(false)).unwrap();
+        register_success(
+            &app,
+            &candidate,
+            &resolve_fixture(&candidate),
+            &legacy,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
 
         selection.profile.model_selection = ModelSelection::Explicit {
             model_id: "invented".into(),
@@ -424,8 +494,9 @@ fn setup_switches_agents_with_safe_permissions_and_keeps_existing_slot_choices_o
         expected_fingerprint: None,
     };
     register_success(
-        &app.paths,
+        &app,
         &target,
+        &resolve_fixture(&target),
         &diagnostic(&target),
         &AtomicBool::new(false),
     )
@@ -502,8 +573,9 @@ fn setup_path_repair_preserves_instance_and_failed_diagnostic_save_can_retry() {
     repair.expected_fingerprint = Some(fingerprint(&candidate.config).unwrap());
     repair.config.executable_path = Some(std::env::current_exe().unwrap().to_string_lossy().into());
     let settings = register_success(
-        &app.paths,
+        &app,
         &repair,
+        &resolve_fixture(&repair),
         &diagnostic(&repair),
         &AtomicBool::new(false),
     )
@@ -514,8 +586,9 @@ fn setup_path_repair_preserves_instance_and_failed_diagnostic_save_can_retry() {
     );
     assert!(
         register_success(
-            &app.paths,
+            &app,
             &repair,
+            &resolve_fixture(&repair),
             &diagnostic(&repair),
             &AtomicBool::new(false)
         )
@@ -531,11 +604,24 @@ fn setup_path_repair_preserves_instance_and_failed_diagnostic_save_can_retry() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert!(
-        register_success(&app.paths, &new, &diagnostic(&new), &AtomicBool::new(false)).is_err()
+        register_success(
+            &app,
+            &new,
+            &resolve_fixture(&new),
+            &diagnostic(&new),
+            &AtomicBool::new(false)
+        )
+        .is_err()
     );
     std::fs::remove_dir(&path).unwrap();
-    let settings =
-        register_success(&app.paths, &new, &diagnostic(&new), &AtomicBool::new(false)).unwrap();
+    let settings = register_success(
+        &app,
+        &new,
+        &resolve_fixture(&new),
+        &diagnostic(&new),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(settings.agents.unwrap().len(), 2);
 }
 
@@ -608,18 +694,19 @@ fn setup_reuses_only_matching_healthy_configured_agent_diagnostics() {
     let configured = batch.iter().find(|item| item.id == candidate.id).unwrap();
     let path = app.paths.agent_diagnostics_file();
     let persisted_before = std::fs::read(&path).unwrap();
+    let launch = resolve_fixture(configured);
     let mut diagnostics: BTreeMap<crate::config::ManagedAgentId, ProviderDiagnosticSnapshot> =
         read_json(&path).unwrap();
 
     assert!(matches!(
-        candidate_detection(configured, &diagnostics),
+        candidate_detection(configured, Some(&launch), diagnostics.get(&configured.id)),
         CandidateDetection::Reuse(_)
     ));
     assert_eq!(std::fs::read(&path).unwrap(), persisted_before);
 
     diagnostics.get_mut(&candidate.id).unwrap().available = false;
     assert!(matches!(
-        candidate_detection(configured, &diagnostics),
+        candidate_detection(configured, Some(&launch), diagnostics.get(&configured.id)),
         CandidateDetection::Unavailable(_)
     ));
     diagnostics.get_mut(&candidate.id).unwrap().available = true;
@@ -628,21 +715,137 @@ fn setup_reuses_only_matching_healthy_configured_agent_diagnostics() {
         .unwrap()
         .config_fingerprint = Some("stale".into());
     assert!(matches!(
-        candidate_detection(configured, &diagnostics),
+        candidate_detection(configured, Some(&launch), diagnostics.get(&configured.id)),
         CandidateDetection::Probe
     ));
     diagnostics.remove(&candidate.id);
     assert!(matches!(
-        candidate_detection(configured, &diagnostics),
+        candidate_detection(configured, Some(&launch), diagnostics.get(&configured.id)),
         CandidateDetection::Unavailable(_)
     ));
 
     let (fresh, _) = candidates(&crate::config::SettingsConfig::default(), None).unwrap();
     let unconfigured = fresh.iter().find(|item| item.id == candidate.id).unwrap();
     assert!(matches!(
-        candidate_detection(unconfigured, &BTreeMap::new()),
+        candidate_detection(unconfigured, None, None),
         CandidateDetection::Probe
     ));
+}
+
+#[test]
+fn setup_uses_the_effective_launch_for_registration_and_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+    let paths = crate::storage::GoldBandPaths::new_with_path_config(root.clone(), PATH_CONFIG);
+    initialization::initialize(&paths).unwrap();
+    assert!(paths.user_settings_file().starts_with(&root));
+    #[cfg(windows)]
+    std::fs::write(temp.path().join("claude.exe"), b"fixture").unwrap();
+    #[cfg(unix)]
+    local_program(temp.path(), "claude");
+    let mut candidate = SetupCandidate {
+        id: "setup-local-launch".parse().unwrap(),
+        config: ManagedAgentConfig::from_catalog(
+            crate::agent_catalog::builtin_agent("claude-acp").unwrap(),
+        ),
+        expected_fingerprint: None,
+    };
+    candidate.config.executable_path =
+        Some(std::env::current_exe().unwrap().to_string_lossy().into());
+    candidate
+        .config
+        .adapter
+        .env
+        .insert("PATH".into(), root.to_string());
+    let launch = candidate
+        .config
+        .resolve_launch(&candidate.id, true, true)
+        .unwrap();
+    let mut actual = diagnostic(&candidate);
+    assert_ne!(
+        actual.config_fingerprint.as_deref(),
+        Some(launch.fingerprint.as_str())
+    );
+    actual.config_fingerprint = Some(launch.fingerprint.clone());
+    let configured = SetupCandidate {
+        expected_fingerprint: Some(fingerprint(&candidate.config).unwrap()),
+        ..candidate.clone()
+    };
+    let diagnostics = BTreeMap::from([(candidate.id.clone(), actual.clone())]);
+    let reuse = matches!(
+        candidate_detection(&configured, Some(&launch), diagnostics.get(&configured.id)),
+        CandidateDetection::Reuse(_)
+    );
+    let app = App::with_config_and_path_config(
+        root,
+        RuntimeConfig {
+            use_local_claude: true,
+            require_local_claude_executable: true,
+            ..Default::default()
+        },
+        PATH_CONFIG,
+    );
+    let registration =
+        register_success(&app, &candidate, &launch, &actual, &AtomicBool::new(false));
+    assert!(
+        reuse && registration.is_ok(),
+        "reuse={reuse}, error={:?}",
+        registration.err()
+    );
+}
+
+#[test]
+fn setup_late_probe_preserves_display_and_skills_but_rejects_a_new_generation() {
+    use crate::config::activate_agent_launch;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+    let paths = crate::storage::GoldBandPaths::new_with_path_config(root.clone(), PATH_CONFIG);
+    let mut settings = initialization::initialize(&paths).unwrap();
+    assert!(paths.user_settings_file().starts_with(&root));
+    let mut config = ManagedAgentConfig::from_catalog(
+        crate::agent_catalog::builtin_agent("claude-acp").unwrap(),
+    );
+    config.executable_path = Some(std::env::current_exe().unwrap().to_string_lossy().into());
+    let candidate = SetupCandidate {
+        id: "setup-late-visibility".parse().unwrap(),
+        expected_fingerprint: Some(fingerprint(&config).unwrap()),
+        config,
+    };
+    let cancelled = AtomicBool::new(false);
+    let actual = diagnostic(&candidate);
+    let first = activate_agent_launch(&candidate.id, actual.config_fingerprint.as_deref());
+    let launch = resolve_fixture(&candidate);
+    let mut modified = candidate.config.clone();
+    modified.adapter.display_name = "New display name".into();
+    modified.primary_agent_dir = Some(".moved-skills".into());
+    settings.agents = Some(BTreeMap::from([(candidate.id.clone(), modified.clone())]));
+    save_settings_file(&paths.user_settings_file(), &settings).unwrap();
+    let app = App::with_config_and_path_config(
+        root,
+        RuntimeConfig::default().apply_settings(&settings),
+        PATH_CONFIG,
+    );
+    let saved = register_success(&app, &candidate, &launch, &actual, &cancelled).unwrap();
+    assert_eq!(
+        fingerprint(&saved.agents.unwrap()[&candidate.id]).unwrap(),
+        fingerprint(&modified).unwrap()
+    );
+
+    let before = std::fs::read(paths.agent_diagnostics_file()).unwrap();
+    activate_agent_launch(&candidate.id, Some("changed"));
+    assert_ne!(
+        first,
+        activate_agent_launch(&candidate.id, actual.config_fingerprint.as_deref())
+    );
+    let mut late = actual;
+    late.checked_at = "new-time".into();
+    assert!(register_success(&app, &candidate, &launch, &late, &cancelled).is_err());
+    assert_eq!(
+        std::fs::read(paths.agent_diagnostics_file()).unwrap(),
+        before
+    );
+    activate_agent_launch(&candidate.id, None);
 }
 
 fn local_program(directory: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -853,6 +1056,11 @@ fn setup_fresh_install_registers_all_detected_agents_before_selecting_a_default(
     let paths = crate::storage::GoldBandPaths::new_with_path_config(root.clone(), PATH_CONFIG);
     let settings = initialization::initialize(&paths).unwrap();
     assert!(settings.agents.as_ref().unwrap().is_empty());
+    let setup_app = App::with_config_and_path_config(
+        root.clone(),
+        RuntimeConfig::default().apply_settings(&settings),
+        PATH_CONFIG,
+    );
     let (batch, _) = candidates(&settings, None).unwrap();
     let executable = std::env::current_exe().unwrap();
     for command in ["opencode", "kimi"] {
@@ -891,15 +1099,23 @@ fn setup_fresh_install_registers_all_detected_agents_before_selecting_a_default(
             &adapter,
             cwd.0.clone(),
             diagnostic_dir.clone(),
-            std::sync::Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         let snapshot = ProviderDiagnosticSnapshot {
             capabilities: Some(probe.capabilities),
             ..diagnostic(&candidate)
         };
+        let launch = resolve_fixture(&candidate);
         for _ in 0..2 {
-            register_success(&paths, &candidate, &snapshot, &AtomicBool::new(false)).unwrap();
+            register_success(
+                &setup_app,
+                &candidate,
+                &launch,
+                &snapshot,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
         }
         assert!(!diagnostic_dir.join("provider.pid").exists());
         let methods = std::fs::read_to_string(cwd.0.join("fixture-methods")).unwrap();
@@ -949,6 +1165,11 @@ fn setup_installed_agents_acceptance() {
     let paths = crate::storage::GoldBandPaths::new_with_path_config(root.clone(), PATH_CONFIG);
     let settings = initialization::initialize(&paths).unwrap();
     assert!(settings.agents.as_ref().unwrap().is_empty());
+    let setup_app = App::with_config_and_path_config(
+        root.clone(),
+        RuntimeConfig::default().apply_settings(&settings),
+        PATH_CONFIG,
+    );
     let (batch, _) = candidates(&settings, None).unwrap();
     let batch: Vec<_> = batch
         .into_iter()
@@ -975,7 +1196,7 @@ fn setup_installed_agents_acceptance() {
             &adapter,
             cwd.0.clone(),
             diagnostic_dir.clone(),
-            std::sync::Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap_or_else(|error| {
             panic!(
@@ -985,14 +1206,27 @@ fn setup_installed_agents_acceptance() {
             )
         });
         let snapshot = ProviderDiagnosticSnapshot {
-            config_fingerprint: Some(candidate.config.diagnostic_fingerprint().unwrap()),
+            config_fingerprint: Some(
+                candidate
+                    .config
+                    .diagnostic_fingerprint(&candidate.id)
+                    .unwrap(),
+            ),
             available: true,
             error: None,
             checked_at: chrono::Utc::now().to_rfc3339(),
             capabilities: Some(probe.capabilities),
         };
+        let launch = resolve_fixture(&candidate);
         for _ in 0..2 {
-            register_success(&paths, &candidate, &snapshot, &AtomicBool::new(false)).unwrap();
+            register_success(
+                &setup_app,
+                &candidate,
+                &launch,
+                &snapshot,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
         }
         assert!(!diagnostic_dir.join("provider.pid").exists());
         println!(
@@ -1046,8 +1280,9 @@ fn clean_setup_preview_builds_templates_in_memory_without_writing_them() {
         expected_fingerprint: None,
     };
     let settings = register_success(
-        &app.paths,
+        &app,
         &candidate,
+        &resolve_fixture(&candidate),
         &diagnostic(&candidate),
         &AtomicBool::new(false),
     )

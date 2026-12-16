@@ -973,6 +973,8 @@ resume/load 请求都携带 `sessionId`、`cwd`、过滤后的 `mcpServers` 与�
 - 已有连接先在池锁外做健康检查，再持池锁验证相同连接仍在池内并登记使用；与闲置清理的选择和移除互斥。新连接在入池前取得 guard，保持原有进程创建 single-flight，不持全局池锁执行 spawn、RPC 或进程等待。
 - TTL 与容量回收均额外排除使用计数非零的连接。错误返回、取消和正常收尾自动释放 guard；初始化失败后的 replacement 必须携带新 guard，旧 guard 只影响旧 generation。
 - `ActivePromptGuard` 及其 session 取消、drain 和 active owner 语义保持不变；显式 workspace/provider/all 关闭与初始化失败淘汰不受闲置使用保护阻止。standalone 不在全局池中，但在 runtime 中使用同一作用域持有方式。
+- 独占 `AdapterConnectionUse` 自首个读线程创建前开始承担原进程组的释放责任，直到发布给连接池或独立运行时结束。提前失败不会留下仅由读线程持有的活动进程。原生管道写入受阻时，终止不等待 stdin 锁。
+- 连接池只摘除被选中的实例，按 connection generation 匹配 attempt 并按 session 去重。Provider 断开消息泵后的协议关闭仍由原连接承担。匹配 route generation 后才可解除路由，旧响应在绑定或回合换代后不得写回新快照。普通批量关闭后仍可重新获取连接，只有桌面退出关闭后续准入。
 - 保留既有懒清理入口、TTL/LRU 配置和恢复协议；不增加后台调度、凭证 ID、数据库字段或自动重试。此变更修复已证明的 transport 被误回收，不将所有 Provider 恢复失败归为同一原因，也不修改前端消息投影。
 
 ### 验证与自评审
