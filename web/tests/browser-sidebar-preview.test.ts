@@ -33,6 +33,22 @@ it('leaves the ordinary browser workspace and its existing examples alone', asyn
   expect(await browserApi.searchConversationTasks('超长标题')).toHaveLength(0);
 });
 
+it('reopens a Direct chat with the role from the first turn, then retains an explicit clear', async () => {
+  history.replaceState(null, '', '/chat?sidebar=preview');
+  const { browserApi: api } = await import('@/api/browser');
+  const role = { profileId: 'profile-a', name: 'Architect', content: 'Role definition' };
+  const {run} = await api.createConversationRun({ projectId: 'default', runMode: 'direct', content: 'first', role });
+  const locator = [run.projectId, run.taskId, run.runId, 'round-001', 'dev', 'attempt-001'] as const;
+  const session = await api.getAcpSession(...locator);
+  expect(session?.activeRole).toEqual(role);
+  expect(session?.cwd).toBe('/default');
+  expect((await api.getAgentCommandCatalog(session!.provider, session!.cwd!))?.skillCommands?.length).toBeGreaterThan(0);
+  await api.submitConversationPrompt(...locator, { displayText: 'next', role: null, quotes: [] });
+  const reopened = await api.getAcpSession(...locator);
+  expect(reopened?.activeRole).toBeNull();
+  expect(reopened?.events.at(-1)?.content).toBe('next');
+});
+
 it('returns saved connection names in run snapshots only after an explicit binding', async () => {
   history.replaceState(null, '', '/chat?sidebar=preview');
   const { browserApi: api } = await import('@/api/browser');

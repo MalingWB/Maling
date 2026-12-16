@@ -118,6 +118,8 @@ impl From<String> for ConversationPromptInput {
 #[serde(rename_all = "camelCase")]
 pub struct TaskPromptInput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<UserPromptQuote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<UserPromptRole>,
@@ -127,7 +129,10 @@ pub struct TaskPromptInput {
 
 impl TaskPromptInput {
     pub fn is_empty(&self) -> bool {
-        self.quotes.is_empty() && self.role.is_none() && self.workspace_files.is_empty()
+        self.quotes.is_empty()
+            && self.role.is_none()
+            && self.workspace_files.is_empty()
+            && self.inline_skills.is_empty()
     }
 }
 
@@ -148,7 +153,7 @@ pub fn conversation_agent_prompt_text(
     )
 }
 
-fn agent_prompt_text(
+pub(crate) fn agent_prompt_text(
     display_text: &str,
     quotes: &[UserPromptQuote],
     role: Option<&UserPromptRole>,
@@ -2485,11 +2490,21 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
             },
         ),
     };
-    if req.turn_control_mode == TurnControlMode::NonRuntimeControlled
-        && req.user_prompt_render_mode == UserPromptRenderMode::UserMessage
-        && !req.extra_hidden_sections.is_empty()
+    if matches!(
+        req.user_prompt_render_mode,
+        UserPromptRenderMode::UserMessage | UserPromptRenderMode::RuntimeResume
+    ) && !req.extra_hidden_sections.is_empty()
     {
-        user_prompt = append_extra_hidden_sections(&user_prompt, &req.extra_hidden_sections);
+        let manual = req.turn_control_mode == TurnControlMode::NonRuntimeControlled
+            && req.user_prompt_render_mode == UserPromptRenderMode::UserMessage;
+        user_prompt = append_extra_hidden_sections(
+            &user_prompt,
+            req.extra_hidden_sections.iter().filter(|s| {
+                manual
+                    || s.title
+                        .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
+            }),
+        );
     }
     // RawAgent 信封（直接对话等）的首条 prompt：隐式隐藏区段（远程任务上下文等）以独立标题
     // `<hidden>` 块追加在可见正文之后（改动四十八）。RequirementTask 即首条 prompt（追问为
@@ -2707,9 +2722,12 @@ fn render_user_prompt(req: &WorkerInvocation, requirement_text: &str) -> String 
     }
 }
 
-fn append_extra_hidden_sections(prompt: &str, sections: &[PromptHiddenSection]) -> String {
+fn append_extra_hidden_sections<'a>(
+    prompt: &str,
+    sections: impl IntoIterator<Item = &'a PromptHiddenSection>,
+) -> String {
     let content = sections
-        .iter()
+        .into_iter()
         .map(|section| section.content.trim())
         .filter(|content| !content.is_empty())
         .collect::<Vec<_>>()
@@ -3584,6 +3602,97 @@ mod tests {
             .write_to(&mut output, image::ImageFormat::Png)
             .unwrap();
         output.into_inner()
+    }
+
+    #[test]
+    fn composer_context_two_real_skill_documents_reach_a_single_turn_with_the_role() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let id: crate::config::ManagedAgentId = "claude-acp".parse().unwrap();
+        let config = crate::config::catalog_agent_default_config(id.as_str()).unwrap();
+        let agents = BTreeMap::from([(id, config)]);
+        for (name, body) in [
+            ("trial-review", "FIRST_SKILL_MARKER"),
+            ("trial-plan", "SECOND_SKILL_MARKER"),
+        ] {
+            let dir = root.join(".claude/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Test fixture\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let text =
+            "Inspect 〔✦trial-review〕 then plan 〔✦trial-plan〕 and check 〔✦trial-review〕.";
+        let mut req = test_worker_invocation(root.clone());
+        req.requirement_text = Some(text.into());
+        req.prompt_envelope = crate::dsl::PromptEnvelopeMode::RawAgent;
+        req.user_prompt_render_mode = UserPromptRenderMode::RequirementTask;
+        req.session_mode = SessionMode::New;
+        req.task_prompt_input.role = Some(UserPromptRole {
+            profile_id: "review".into(),
+            name: "review".into(),
+            content: "ROLE_MARKER".into(),
+        });
+        let names = crate::acp::commands::inline_skill_names(text);
+        assert_eq!(names, ["trial-review", "trial-plan"]);
+        req.task_prompt_input.inline_skills = names;
+        req.extra_hidden_sections = crate::acp::commands::turn_skill_sections(
+            req.user_prompt_render_mode,
+            &req.task_prompt_input,
+            None,
+            Some("claude-acp"),
+            &root,
+            &agents,
+        )
+        .unwrap();
+        let bundle = render_prompt_bundle(&req).unwrap();
+        assert!(bundle.user_prompt.contains("ROLE_MARKER"));
+        assert!(bundle.user_prompt.contains(text));
+        assert_eq!(bundle.user_prompt.matches("FIRST_SKILL_MARKER").count(), 1);
+        assert_eq!(bundle.user_prompt.matches("SECOND_SKILL_MARKER").count(), 1);
+        let follow_up: ConversationPromptInput = text.to_owned().into();
+        req.session_mode = SessionMode::Continue;
+        req.user_prompt_render_mode = UserPromptRenderMode::UserMessage;
+        req.resume_prompt = Some(text.into());
+        req.extra_hidden_sections = crate::acp::commands::turn_skill_sections(
+            req.user_prompt_render_mode,
+            &req.task_prompt_input,
+            Some(&follow_up),
+            Some("claude-acp"),
+            &root,
+            &agents,
+        )
+        .unwrap();
+        let next = render_prompt_bundle(&req).unwrap();
+        assert_eq!(next.user_prompt.matches("SECOND_SKILL_MARKER").count(), 1);
+        assert!(
+            next.user_prompt.find("FIRST_SKILL_MARKER").unwrap()
+                < next.user_prompt.find("SECOND_SKILL_MARKER").unwrap()
+        );
+        assert!(
+            crate::acp::commands::turn_skill_sections(
+                req.user_prompt_render_mode,
+                &req.task_prompt_input,
+                Some(&"plain follow up".to_owned().into()),
+                None,
+                &root,
+                &agents
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            crate::acp::commands::inline_skill_sections(
+                &["nonexistent-trial-skill".into()],
+                Some("claude-acp"),
+                &root,
+                &agents
+            )
+            .is_err()
+        );
+        assert!(crate::acp::commands::inline_skill_names("A/B /trial-review").is_empty());
     }
 
     fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {

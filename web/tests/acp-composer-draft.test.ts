@@ -53,7 +53,7 @@ describe('ACP follow-up composer draft store', () => {
       attachmentPaths: [],
       role,
     });
-    expect(restored.content).toBe('@开发 ');
+    expect(restored.content).toBe('');
     expect(restored.role).toEqual(role);
 
     const spacedRole = { profileId: 'pf-data', name: 'Data Scientist', content: 'saved snapshot' };
@@ -64,7 +64,7 @@ describe('ACP follow-up composer draft store', () => {
       role: spacedRole,
     });
     expect(spaced.role).toEqual(spacedRole);
-    expect(spaced.content).toBe('@Data-Scientist 爱仕达');
+    expect(spaced.content).toBe('爱仕达');
   });
 
   it('restores source identity immediately and enriches a turn file without exposing its internal ID', () => {

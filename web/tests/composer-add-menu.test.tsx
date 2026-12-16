@@ -3,10 +3,13 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ComposerAddMenu } from '@/components/conversation/ComposerAddMenu';
+import { ComposerRoleChip } from '@/components/conversation/ComposerRoleChip';
 import type { ComposerConnectionBinding, ConnectionLabel } from '@/components/conversation/ComposerConnectionMenu';
 import { useComposerConnectionContext } from '@/components/conversation/ComposerConnectionContext';
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { useSlashCommandController } from '@/hooks/useSlashCommandController';
+import { inlineSkill } from '@/lib/inline-skill';
 import { createServerConnection, listServerConnections, listWorkspaceDirectory, searchWorkspaceFiles } from '@/api';
 import type { ServerConnectionVm } from '@/types';
 import type { SlashCatalogItem } from '@/lib/slash-command';
@@ -18,7 +21,7 @@ const textareaRef: { current: HTMLTextAreaElement | null } = { current: null };
 const server = { id: 'connection-a', name: 'Remote', host: 'server', port: 22, username: 'ops', env: 'prod',
   keyPath: 'private-key-path', authMethod: 'publicKey', jumpRef: null } as ServerConnectionVm;
 const role: SlashCatalogItem = { id: 'reviewer', name: 'review', kind: 'role', description: '质量审查' };
-const skill: SlashCatalogItem = { id: 'build', name: 'build', kind: 'command', description: 'Build artifacts' };
+const skill: SlashCatalogItem = { id: 'build', name: 'build', kind: 'command', description: 'Build artifacts', skill: true };
 const onChoose = vi.fn();
 const onFile = vi.fn();
 const onManage = vi.fn();
@@ -87,6 +90,82 @@ it('returns keyboard focus to the trigger after Escape', async () => {
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   expect(trigger.getAttribute('aria-expanded')).toBe('false');
   expect(document.activeElement).toBe(trigger);
+});
+it.each([false, true])('hides unavailable categories even with management links (docked=%s)', async docked => {
+  const renderMenu = async (items: SlashCatalogItem[]) => act(async () => root.render(
+    <TooltipProvider><ComposerAddMenu groups={[{ id: 'agent', heading: '', items }]}
+      docked={docked} disabled={false} root={{ projectId: 'p', workspacePath: null }}
+      textareaRef={textareaRef} onChoose={onChoose} onManage={onManage} onFile={onFile} /></TooltipProvider>,
+  ));
+  await renderMenu([]);
+  await key(document.querySelector('button')!, 'ArrowDown');
+  expect(find('acp.addWorkspaceFile')).toBeDefined();
+  expect(find('acp.mentionRoles')).toBeUndefined();
+  expect(find('acp.addSkill')).toBeUndefined();
+  const native = { ...skill, id: 'compact', name: 'compact', skill: false };
+  await renderMenu([native]);
+  expect(find('acp.addSkill')).toBeUndefined();
+  await renderMenu([native, skill]);
+  await key(find('acp.addSkill'), 'ArrowRight');
+  expect(find(native.name)).toBeUndefined();
+  expect(find(skill.name)).toBeDefined();
+  expect(find('acp.manageSkills')).toBeDefined();
+  await renderMenu([]);
+  expect(find('acp.addSkill')).toBeUndefined();
+  expect(find(skill.name)).toBeUndefined();
+});
+it('shows the wand on the skill entry but keeps search results text-only', async () => {
+  await render();
+  await open('acp.addSkill');
+  expect(find('acp.addSkill').querySelector('.lucide-wand-sparkles')).not.toBeNull();
+  await search('build');
+  expect(find(skill.name).querySelector('svg, img')).toBeNull();
+  expect(find(skill.name).textContent).toContain(skill.description);
+});
+it('opens the role search directly from the existing role chip', async () => {
+  const picker = { current: null as { open: () => void } | null };
+  await act(async () => root.render(<TooltipProvider><ComposerAddMenu groups={[{ id: 'roles', heading: '', items: [role] }]}
+    root={null} disabled={false} textareaRef={textareaRef} rolePickerRef={picker} onChoose={onChoose} onFile={onFile}/>
+    <ComposerRoleChip role={{profileId:'test', name:'Test', content:'Test'}} onReplace={() => picker.current!.open()} onRemove={vi.fn()}/>
+  </TooltipProvider>));
+  expect(document.querySelector('[data-composer-role] img')?.getAttribute('src')).toMatch(/\/logo\.svg$/);
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-composer-role] button')!.click());
+  expect(document.querySelector('[role=menu] [type=search]')).not.toBeNull();
+  expect(find(role.name).querySelector('img')).toBeNull();
+  expect(document.querySelector('[data-role-avatar]')).toBeNull();
+  await key(await search('审查'), 'Enter');
+  expect(onChoose).toHaveBeenCalledExactlyOnceWith(role);
+});
+it.each([false, true])('inserts one skill immediately per menu opening at the caret (docked=%s)', async docked => {
+  const plan = { ...skill, name: 'test-plan', id: 'test-plan' };
+  const groups = [{ id: 'agent' as const, heading: '', items: [skill, plan] }];
+  function Draft() {
+    const [input, setInput] = useState('beforeafter');
+    const slash = useSlashCommandController({ input, groups, textareaRef, onInputChange: setInput });
+    return <>
+      <textarea ref={textareaRef} value={input} onChange={event => setInput(event.target.value)} />
+      <ComposerAddMenu groups={groups} root={null} docked={docked} disabled={false} textareaRef={textareaRef}
+        onChoose={item => slash.selectCatalogItem(item, input)} onFile={onFile} />
+    </>;
+  }
+  await act(async () => root.render(<TooltipProvider><Draft /></TooltipProvider>));
+  const textarea = textareaRef.current!;
+  textarea.setSelectionRange(6, 6);
+  const checkInserted = (prefix: string) => {
+    expect(textarea.value).toBe(`${prefix}after`);
+    expect(document.querySelector('[role=menu]')).toBeNull();
+    expect(document.activeElement).toBe(textarea);
+    expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([prefix.length, prefix.length]);
+  };
+  await open('acp.addSkill');
+  await act(async () => find(plan.name).click());
+  const first = `before${inlineSkill(plan.name)}`;
+  checkInserted(first);
+  await open('acp.addSkill');
+  expect(find('common.confirm')).toBeUndefined();
+  expect(find(skill.name).getAttribute('role')).toBe('menuitem');
+  await key(await search(skill.name), 'Enter');
+  checkInserted(first + inlineSkill(skill.name));
 });
 it.each([['acp.mentionRoles', 'workflowEditor.manageProfiles', 'profiles'], ['acp.addSkill', 'acp.manageSkills', 'skills']])(
   'keeps %s management outside the filtered scroll area', async (sub, label, tab) => {

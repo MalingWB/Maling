@@ -4,7 +4,6 @@ import {
   revokeAttachmentPreviewUrls,
   type AttachmentItem,
 } from './attachment-service';
-import { committedRoleSnapshot, composerTextFromPromptRole, type CommittedSlashItem } from './slash-command';
 import type { ComposerQuote, ComposerWorkspaceFileRef } from './composer-context';
 import type { AttachmentFileRef } from '@/api/client';
 import type { ConversationQueuedPromptDraftVm, RightWorkspaceFileTargetVm, UserPromptRole } from '@/types';
@@ -15,6 +14,8 @@ import { createUserPromptSubmission } from './composer-context';
 export interface AcpComposerDraft {
   content: string;
   role?: UserPromptRole | null;
+  /** The previous send consumed the message, not its role selection. */
+  roleCarried?: boolean;
   attachments: AttachmentItem[];
   quotes: ComposerQuote[];
   workspaceFiles: ComposerWorkspaceFileRef[];
@@ -31,7 +32,7 @@ export function queuedPromptToAcpComposerDraft(
   const unresolvedAttachments = new Set(unresolvedAttachmentPaths);
   const unresolvedSources = new Set(unresolvedSourceIds);
   return {
-    content: composerTextFromPromptRole(item.role, item.content),
+    content: item.content,
     role: item.role ?? null,
     attachments: attachmentItemsFromPaths(item.attachmentPaths, fileRefs).map((attachment, index) => (
       unresolvedAttachments.has(item.attachmentPaths[index])
@@ -60,24 +61,14 @@ export function queuedPromptToAcpComposerDraft(
 export const MAX_ACP_COMPOSER_DRAFTS = 64;
 export const MAX_ACP_COMPOSER_DRAFT_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
-export function acpComposerDraftRolePrefix(role: UserPromptRole) {
-  return composerTextFromPromptRole(role, '');
-}
-
 export function acpComposerDraftToPromptSubmission(
   draft: AcpComposerDraft,
-  committed: CommittedSlashItem | null,
+  inheritedRole?: UserPromptRole | null,
 ) {
-  let content = draft.content;
-  const role = draft.role ?? null;
-  if (role) {
-    const prefix = acpComposerDraftRolePrefix(role);
-    if (content.startsWith(prefix)) content = content.slice(prefix.length);
-  }
   return createUserPromptSubmission(
-    content,
+    draft.content,
     draft.quotes,
-    role ?? committedRoleSnapshot(committed),
+    draft.role !== undefined ? draft.role : inheritedRole,
     draft.workspaceFiles,
   );
 }
@@ -88,7 +79,7 @@ function emptyDraft(): AcpComposerDraft {
 
 function hasDraftContent(draft: AcpComposerDraft) {
   return draft.content.length > 0
-    || draft.role != null
+    || (draft.role !== undefined && !draft.roleCarried)
     || draft.attachments.length > 0
     || draft.quotes.length > 0
     || draft.workspaceFiles.length > 0;
@@ -121,7 +112,7 @@ export class AcpComposerDraftStore {
 
   write(key: string, draft: AcpComposerDraft) {
     this.entries.delete(key);
-    if (hasDraftContent(draft)) this.entries.set(key, draft);
+    if (hasDraftContent(draft) || draft.roleCarried) this.entries.set(key, draft);
     this.evictOverflow(key);
   }
 
@@ -169,11 +160,12 @@ export function disposeAcpComposerDrafts() {
 
 export interface AcpComposerDraftController {
   draft: AcpComposerDraft;
+  setRole: (role: UserPromptRole | null) => void;
   setContent: Dispatch<SetStateAction<string>>;
   setAttachments: Dispatch<SetStateAction<AttachmentItem[]>>;
   setQuotes: Dispatch<SetStateAction<ComposerQuote[]>>;
   setWorkspaceFiles: Dispatch<SetStateAction<ComposerWorkspaceFileRef[]>>;
-  clearIfUnchanged: (expected: AcpComposerDraft) => boolean;
+  clearIfUnchanged: (expected: AcpComposerDraft, carryRole?: boolean) => boolean;
   restoreIfEmpty: (draft: AcpComposerDraft) => boolean;
   replaceIfUnchanged: (expected: AcpComposerDraft, next: AcpComposerDraft) => boolean;
 }
@@ -188,6 +180,13 @@ export function useAcpComposerDraft(key: string): AcpComposerDraftController {
     draftRef.current = acpComposerDraftStore.read(key);
   }
 
+  const setRole = useCallback((role: UserPromptRole | null) => {
+    const current = draftRef.current ?? emptyDraft();
+    const updated = { ...current, role, roleCarried: false };
+    draftRef.current = updated;
+    acpComposerDraftStore.write(key, updated);
+    renderCurrentDraft();
+  }, [key]);
   const setContent = useCallback<Dispatch<SetStateAction<string>>>((next) => {
     const current = draftRef.current ?? emptyDraft();
     const content = typeof next === 'function' ? next(current.content) : next;
@@ -228,9 +227,13 @@ export function useAcpComposerDraft(key: string): AcpComposerDraftController {
     renderCurrentDraft();
   }, [key]);
 
-  const clearIfUnchanged = useCallback((expected: AcpComposerDraft) => {
+  const clearIfUnchanged = useCallback((expected: AcpComposerDraft, carryRole = false) => {
     if (draftRef.current !== expected) return false;
     const cleared = emptyDraft();
+    if (carryRole && expected.role !== undefined) {
+      cleared.role = expected.role;
+      cleared.roleCarried = true;
+    }
     draftRef.current = cleared;
     acpComposerDraftStore.write(key, cleared);
     renderCurrentDraft();
@@ -256,6 +259,7 @@ export function useAcpComposerDraft(key: string): AcpComposerDraftController {
 
   return {
     draft: draftRef.current ?? emptyDraft(),
+    setRole,
     setContent,
     setAttachments,
     setQuotes,

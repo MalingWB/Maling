@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import type { AcpCommandItemVm, WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
 import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
+import { inlineSkill, insertSkill, skillRanges } from '@/lib/inline-skill';
 import {
   type MentionMenuLabels,
   type MentionView,
@@ -32,6 +33,7 @@ interface UseSlashCommandControllerOptions {
   commands?: readonly AcpCommandItemVm[];
   contextKey?: string | null;
   onInputChange: (value: string) => void;
+  onRole?: (item: SlashCatalogItem) => void;
   /**
    * The composer textarea. The menu query ends at its caret, and choosing an
    * item restores focus and the caret after the inserted text.
@@ -60,6 +62,7 @@ export function useSlashCommandController({
   commands,
   contextKey,
   onInputChange,
+  onRole,
   textareaRef,
   mention,
 }: UseSlashCommandControllerOptions) {
@@ -175,11 +178,25 @@ export function useSlashCommandController({
   }, [replaceQuery]);
 
   const selectCatalogItem = (item: SlashCatalogItem, body: string) => {
+    setDismissed(true);
+    if (item.kind === 'role' && onRole) {
+      onRole(item);
+      textareaRef?.current?.focus();
+      return;
+    }
+    if (item.skill) {
+      const textarea = textareaRef?.current;
+      const offset = textarea && input.endsWith(textarea.value) ? input.length - textarea.value.length : 0;
+      const from = textarea ? textarea.selectionStart + offset : input.length;
+      const to = textarea ? textarea.selectionEnd + offset : input.length;
+      const next = insertSkill(input, from, to, item.name);
+      applyInput(next.input, next.caret);
+      return;
+    }
     setSelectedIdentity({ kind: item.kind, id: item.id });
     const token = composerTokenText(item);
     const next = replaceComposerMenuQuery(body, 0, token);
     applyInput(next.input, next.input.length);
-    setDismissed(true);
   };
 
   const selectByIndex = useCallback((index: number) => {
@@ -200,10 +217,15 @@ export function useSlashCommandController({
       return true;
     }
     setSelectedIdentity({ kind: item.kind, id: item.id });
-    replaceQuery(composerTokenText(item));
+    if (item.kind === 'role' && onRole) {
+      onRole(item);
+      replaceQuery('');
+    } else {
+      replaceQuery(item.skill ? inlineSkill(item.name) : composerTokenText(item));
+    }
     setDismissed(true);
     return true;
-  }, [filteredItems, mention, navigateMention, replaceQuery]);
+  }, [filteredItems, mention, navigateMention, onRole, replaceQuery]);
 
   const dismiss = useCallback(() => {
     rememberSlashCommandDismissal(contextKey, input);
@@ -212,6 +234,21 @@ export function useSlashCommandController({
   }, [contextKey, input]);
 
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return false;
+    if ((event.key === 'Delete' || event.key === 'Backspace') && !event.nativeEvent.isComposing) {
+      const el = event.currentTarget;
+      const offset = input.length - el.value.length;
+      const start = el.selectionStart + offset, end = el.selectionEnd + offset;
+      const hits = skillRanges(input).filter(r => start === end
+        ? event.key === 'Backspace' ? start > r.from && start <= r.to : start >= r.from && start < r.to
+        : r.from < end && r.to > start);
+      if (hits.length) {
+        event.preventDefault();
+        const from = Math.min(start, hits[0].from);
+        applyInput(input.slice(0, from) + input.slice(Math.max(end, hits[hits.length - 1].to)), from);
+        return true;
+      }
+    }
     if (event.key === 'Backspace' && !event.nativeEvent.isComposing) {
       const unwrappedInput = unwrapSelectedSlashItem(
         input,

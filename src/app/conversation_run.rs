@@ -240,16 +240,12 @@ impl Drop for PreparedConversationTask {
 
 pub fn conversation_auto_title(content: &str, max_chars: usize) -> String {
     if content.is_empty() {
-        CONVERSATION_DEFAULT_TITLE.to_string()
-    } else {
-        content
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(max_chars.max(1))
-            .collect()
+        return CONVERSATION_DEFAULT_TITLE.to_string();
     }
+    crate::acp::commands::inline_skill_label_text(content.lines().next().unwrap_or(""))
+        .chars()
+        .take(max_chars.max(1))
+        .collect()
 }
 
 impl App {
@@ -428,6 +424,7 @@ impl App {
             write_json(&self.paths.task_auto_config_file(&task_id), &config)?;
         }
         let task_prompt_input = TaskPromptInput {
+            inline_skills: crate::acp::commands::inline_skill_names(&command.content),
             quotes: command.quotes.clone(),
             role: command.role.clone(),
             workspace_files: command.workspace_files.clone(),

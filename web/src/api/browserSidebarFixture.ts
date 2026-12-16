@@ -75,7 +75,9 @@ export function sidebarPreviewSession(task: ConversationTaskRowVm, template: Acp
   const run = task.latestRun!;
   const sessionId = `${run.runId}-session`;
   const status = run.status === 'paused' ? 'cancelled' : run.status;
-  return { ...structuredClone(template), sessionId, title: task.title, status, stopReason: status === 'running' ? null : status === 'cancelled' ? 'cancelled' : 'end_turn',
+  return { ...structuredClone(template), sessionId, title: task.title, cwd: `/${task.projectId}`,
+    provider: task.agentIdentity?.agentType ?? template.provider,
+    status, stopReason: status === 'running' ? null : status === 'cancelled' ? 'cancelled' : 'end_turn',
     roundId: 'round-001', nodeId: 'dev', attemptId: 'attempt-001', sessionStartedAt: run.startedAt, sessionUpdatedAt: run.updatedAt,
     events: [
       { id: `${sessionId}-request`, seq: 1, timestamp: run.startedAt, kind: 'userTextDelta', content: task.title, raw: {} },

@@ -98,6 +98,25 @@ describe('AcpConversationComposer', () => {
     await act(async () => root.render(<AcpConversationComposer {...baseProps(props)} />));
   }
 
+  it('keeps the native caret above both inline skills and uses the skill menu icon', async () => {
+    await renderComposer({ prompt: '〔✦pretext〕niha〔✦pretext〕', agentIconSrc: '/agent-icons/claude.svg' });
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    expect(input.style.caretColor).toBe('var(--foreground)');
+    expect(input.classList.contains('relative')).toBe(true);
+    expect(input.classList.contains('z-[1]')).toBe(true);
+    expect(input.classList.contains('selection:text-transparent')).toBe(true);
+    expect(input.classList.contains('selection:bg-primary/20')).toBe(true);
+    expect(input.classList.contains('transition-shadow')).toBe(true);
+    expect(input.classList.contains('transition-[color,box-shadow]')).toBe(false);
+    expect(host.querySelectorAll('[data-inline-skill] .lucide-wand-sparkles')).toHaveLength(2);
+    expect(host.querySelector('[data-inline-skill] img')).toBeNull();
+    expect(host.querySelector('[data-inline-skill]')?.parentElement?.classList.contains('pointer-events-none')).toBe(true);
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); });
+    expect(input.selectionStart).toBe(input.value.lastIndexOf('〔'));
+  });
+
   it.each(['failed', 'cancelled'] as const)(
     'restores send after an ACP %s terminal notification despite stale local busy flags',
     async (terminalStatus) => {
@@ -228,7 +247,7 @@ describe('AcpConversationComposer', () => {
   });
 
   it('renders config, workflow continuation, and send in one bottom command bar', async () => {
-    await renderComposer({ showRuntimeContinue: true, configBar: <span data-test-config="true">config</span> });
+    await renderComposer({ showRuntimeContinue: true, roleChip: <span data-test-role>role</span>, configBar: <span data-test-config="true">config</span> });
 
     const commandBar = host.querySelector('[data-acp-composer-command-bar="true"]');
     const continueButton = host.querySelector('[data-acp-continue-workflow="true"]');
@@ -240,6 +259,8 @@ describe('AcpConversationComposer', () => {
     expect(commandBar?.contains(continueButton)).toBe(true);
     expect(commandBar?.contains(sendButton)).toBe(true);
     expect(commandBar?.contains(config)).toBe(true);
+    expect(commandBar?.lastElementChild?.contains(config)).toBe(true);
+    expect(commandBar?.firstElementChild?.querySelector('[data-test-role]')).toBeTruthy();
     expect(commandBar?.className).toBe(ACP_SESSION_COMPOSER_LAYOUT.commandBarClassName);
     expect(sendButton?.className).toContain(ACP_SESSION_COMPOSER_LAYOUT.actionButtonClassName);
   });

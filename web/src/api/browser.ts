@@ -4,6 +4,7 @@ import type { AcpSessionUpdatedEventVm, ImageActionInput, RuntimeApi, ScheduledO
 import type { GitCommitVm, GitHubOperationVm, GitOperationVm, ImChannelCapabilitiesVm } from '../types';
 import { browserPreviewState } from './browserState';
 import { sidebarPreviewData, sidebarPreviewRun, sidebarPreviewSession } from './browserSidebarFixture';
+import { skillLabelText } from '@/lib/inline-skill';
 import { clampInterfaceZoomPercent } from '@/lib/desktop-zoom';
 import { localTimestamp, toRoundSelectionInput } from './shared';
 import { scheduledScheduleSpecFromInput } from '@/lib/scheduled-task-authoring';
@@ -34,6 +35,7 @@ const browserConversationRuns = new Map<string, ConversationRunVm>();
 /** In-memory connection bindings per run for the browser preview. */
 const browserRunConnections = new Map<string, ConnectionRefVm[]>();
 const browserConversationTasks = new Map<string, ConversationTaskRowVm>();
+const previewDirectSessions = new WeakMap<ConversationTaskRowVm, AcpSessionVm>();
 const sidebarPreview = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('sidebar') === 'preview'
   ? sidebarPreviewData(Date.now()) : null;
 const previewWorkspaces: ConversationWorkspaceVm[] = sidebarPreview?.workspaces ?? [{ projectId: 'default', workspacePath: '/default', name: 'Default Workspace' }];
@@ -2121,11 +2123,15 @@ export const browserApi: RuntimeApi = {
         { name: 'security-review', description: 'Perform a security review of the pending changes' },
         { name: 'reload-skills', description: 'Reload skills added or changed on disk' },
       ];
+    const skillCommands = agentType === 'codex-acp'
+      ? [{ name: 'code-review', description: 'Review code changes' }, { name: 'test-plan', description: 'Plan regression tests' }]
+      : commands.filter(command => ['pretext', 'deep-research', 'code-review', 'design-sync'].includes(command.name));
     return Promise.resolve({
       agentType,
       projectId: workspacePath === '/default' ? 'default' : 'browser-preview',
       updatedAt: localTimestamp(),
-      commands,
+      skillCommands,
+      commands: agentType === 'codex-acp' ? [...commands, ...skillCommands] : commands,
     });
   },
   createAgent(_agentType: string, _input: ManagedAgentInput) {
@@ -2772,6 +2778,10 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(entries);
   },
   getAcpSession(_projectId, _taskId, runId, _roundId, _nodeId, _attemptId, query, fallback, _outerNodeId, _outerAttemptId) {
+    const task = browserConversationTasks.get(previewConversationKey(_projectId, _taskId));
+    const direct = task && task.latestRun?.runId === runId ? previewDirectSessions.get(task) : undefined;
+    if (direct && _roundId === direct.roundId && _nodeId === direct.nodeId && _attemptId === direct.attemptId
+      && !_outerNodeId && !_outerAttemptId && (!query?.branchId || query.branchId === 'root')) return Promise.resolve(structuredClone(direct));
     const preview = sidebarTaskForRun(_projectId, _taskId, runId);
     if (preview && _roundId === 'round-001' && _nodeId === 'dev' && _attemptId === 'attempt-001' && !_outerNodeId && !_outerAttemptId && (!query?.branchId || query.branchId === 'root')) {
       return Promise.resolve(sidebarPreviewSession(preview, mockErrorBlockedConversationSession));
@@ -2921,6 +2931,19 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(() => {});
   },
   submitConversationPrompt(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, input, _promptId, fallback, _outerNodeId, _outerAttemptId, _attachmentPaths) {
+    const task = sidebarPreview && browserConversationTasks.get(previewConversationKey(_projectId, _taskId));
+    if (task?.runMode === 'direct' && task.latestRun?.runId === _runId && !_outerNodeId && !_outerAttemptId
+      && _roundId === 'round-001' && _nodeId === 'dev' && _attemptId === 'attempt-001') {
+      const session = structuredClone(previewDirectSessions.get(task) ?? sidebarPreviewSession(task, mockErrorBlockedConversationSession));
+      const seq = (session.eventPage.newestSeq ?? 0) + 1;
+      session.activeRole = input.role ?? null;
+      session.events = [...session.events.slice(-63), { id: crypto.randomUUID(), seq, timestamp: localTimestamp(),
+        kind: 'userTextDelta' as const, content: input.displayText, raw: { role: session.activeRole, promptId: _promptId } }];
+      session.eventPage = { ...session.eventPage, newestSeq: seq, oldestSeq: session.events[0].seq,
+        total: seq, loadedCount: session.events.length };
+      previewDirectSessions.set(task, session);
+      return Promise.resolve({ kind: 'acp-session' as const, session: structuredClone(session), run: null });
+    }
     if (isBrowserPausedWorkflowSession(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, _outerNodeId, _outerAttemptId)) {
       return Promise.resolve(submitBrowserPausedWorkflowPrompt(input, _promptId));
     }
@@ -4095,7 +4118,7 @@ export const browserApi: RuntimeApi = {
       taskId: run.taskId,
       taskUuid: run.taskUuid,
       origin: input.forgeSourceTaskId || input.forgeSourceTemplateId || input.forgeSourceItems?.length ? 'forge' : null,
-      title: input.content.slice(0, 12) || 'New Task',
+      title: skillLabelText(input.content).slice(0, 12) || 'New Task',
       autoTitle: true,
       runMode: input.runMode,
       agentIdentity: run.agentIdentity,
@@ -4114,6 +4137,20 @@ export const browserApi: RuntimeApi = {
       pinned: false,
       pinnedOrder: null,
     };
+    if (sidebarPreview && input.runMode === 'direct' && task.latestRun) {
+      task.latestRun.status = 'completed';
+      task.latestRun.outcome = 'success';
+      const preview = sidebarPreviewRun(task, mockErrorBlockedConversationRun);
+      Object.assign(run, { sessionTree: preview.sessionTree, workflowGraph: preview.workflowGraph,
+        runStatus: preview.runStatus, runOutcome: preview.runOutcome });
+      const session = sidebarPreviewSession(task, mockErrorBlockedConversationSession);
+      session.activeRole = input.role ?? null;
+      session.provider = input.directConfig?.agentType ?? session.provider;
+      session.adapterIconKey = run.agentIdentity?.iconKey ?? session.adapterIconKey;
+      session.events = [{ ...session.events[0], content: input.content, raw: { role: session.activeRole } }];
+      session.eventPage = { ...session.eventPage, total: 1, newestSeq: 1, loadedCount: 1 };
+      previewDirectSessions.set(task, session);
+    }
     browserConversationRuns.set(previewConversationKey(run.projectId, run.taskId, run.runId), run);
     browserConversationTasks.set(previewConversationKey(task.projectId, task.taskId), task);
     return Promise.resolve({ task, run });

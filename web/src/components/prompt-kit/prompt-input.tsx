@@ -10,6 +10,8 @@ import {
 import { cn } from "@/lib/utils"
 import { COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME } from "@/lib/conversation-composer-layout"
 import { useLeadingAdornmentTextIndent } from "@/hooks/useLeadingAdornmentTextIndent"
+import { InlineSkillText } from "@/components/conversation/InlineSkillText"
+import { skillRanges } from "@/lib/inline-skill"
 import React, {
   useCallback,
   createContext,
@@ -191,6 +193,7 @@ function PromptInputTextarea({
   ref: externalRef,
   onKeyDown,
   onScroll,
+  onSelect,
   disableAutosize = false,
   textareaDisabled,
   valuePrefix = "",
@@ -204,6 +207,8 @@ function PromptInputTextarea({
   const effectiveDisabled = textareaDisabled ?? disabled
   const effectiveValuePrefix = valuePrefix && value.startsWith(valuePrefix) ? valuePrefix : ""
   const textareaValue = effectiveValuePrefix ? value.slice(effectiveValuePrefix.length) : value
+  const skills = React.useMemo(() => skillRanges(textareaValue), [textareaValue])
+  const mirrorRef = useRef<HTMLDivElement>(null)
   const hasLeadingAdornment = Boolean(leadingAdornment && effectiveValuePrefix)
   const leadingAdornmentLayout = useLeadingAdornmentTextIndent(hasLeadingAdornment)
   const measurementRef = useRef<HTMLTextAreaElement>(null)
@@ -253,6 +258,7 @@ function PromptInputTextarea({
 
   const handleScroll = useCallback((event: React.UIEvent<HTMLTextAreaElement>) => {
     rememberScrollState(event.currentTarget)
+    if (mirrorRef.current) mirrorRef.current.scrollTop = event.currentTarget.scrollTop
     onScroll?.(event)
   }, [onScroll, rememberScrollState])
 
@@ -281,6 +287,18 @@ function PromptInputTextarea({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     onKeyDown?.(e)
     if (e.defaultPrevented) return
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (!e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      const el = e.currentTarget, left = e.key === "ArrowLeft"
+      const at = el.selectionStart
+      const token = el.selectionEnd === at && skills.find(r => left ? at > r.from && at <= r.to : at >= r.from && at < r.to)
+      if (token) {
+        e.preventDefault()
+        const edge = left ? token.from : token.to
+        el.setSelectionRange(edge, edge)
+        return
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault()
       onSubmit?.()
@@ -299,7 +317,7 @@ function PromptInputTextarea({
     <div
       data-slot="prompt-input-textarea-field"
       data-leading-adornment={hasLeadingAdornment ? "true" : undefined}
-      className={cn("relative min-w-0", hasLeadingAdornment && "px-2.5", containerClassName)}
+      className={cn("relative min-w-0", skills.length && "isolate", hasLeadingAdornment && "px-2.5", containerClassName)}
     >
       {hasLeadingAdornment ? (
         <span
@@ -315,15 +333,40 @@ function PromptInputTextarea({
         style={{
           ...style,
           ...leadingAdornmentLayout.textareaStyle,
+          ...(skills.length ? { color: "transparent", caretColor: "var(--foreground)" } : {}),
         }}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
         onScroll={handleScroll}
-        className={textareaClassName}
+        onSelect={(event) => {
+          const el = event.currentTarget
+          let from = el.selectionStart, to = el.selectionEnd
+          for (const r of skills) {
+            if (from === to && r.from < from && from < r.to) {
+              from = to = from - r.from < r.to - from ? r.from : r.to
+              break
+            }
+            if (r.from < from && from < r.to) from = r.from
+            if (r.from < to && to < r.to) to = r.to
+          }
+          if (from !== el.selectionStart || to !== el.selectionEnd) el.setSelectionRange(from, to, el.selectionDirection)
+          onSelect?.(event)
+        }}
+        className={cn(
+          textareaClassName,
+          // Keep raw skill delimiters hidden even when the theme colors selected text.
+          skills.length && "relative z-[1] bg-transparent dark:bg-transparent selection:text-transparent selection:bg-primary/20"
+        )}
         rows={1}
         disabled={effectiveDisabled}
         {...props}
       />
+      {/* The native selection and caret must paint above the skill backgrounds. */}
+      {skills.length > 0 && <div ref={mirrorRef} aria-hidden="true"
+        className={cn("pointer-events-none absolute inset-0 z-0 overflow-hidden whitespace-pre-wrap break-words px-3 py-2 text-base md:text-sm", textareaClassName, "block overflow-hidden text-foreground", hasLeadingAdornment && "inset-x-2.5 w-auto")}
+        style={{ ...style, ...leadingAdornmentLayout.textareaStyle }}>
+        <InlineSkillText text={textareaValue} />
+      </div>}
       {!disableAutosize ? (
         <Textarea
           ref={measurementRef}

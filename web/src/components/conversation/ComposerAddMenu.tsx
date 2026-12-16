@@ -1,5 +1,5 @@
 import { ArrowLeft, File, Folder, FolderOpen, Plus, Settings2, UserRound, WandSparkles } from 'lucide-react';
-import { useRef, useState, type RefObject } from 'react';
+import { useImperativeHandle, useMemo, useRef, useState, type Ref, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
@@ -8,13 +8,13 @@ import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
 import type { SlashCatalogGroup, SlashCatalogItem } from '@/lib/slash-command';
 import type { WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
 
-import { ComposerSearchSubContent, matchesComposerQuery } from './ComposerMenuSearch';
+import { ComposerSearchBody, ComposerSearchSubContent, matchesComposerQuery } from './ComposerMenuSearch';
 import { ComposerConnectionMenu, ConnectionChoices, type ComposerConnectionBinding, type ConnectionLabel, type SavedConnectionList } from './ComposerConnectionMenu';
 import { ComposerCreateConnectionDialog } from './ComposerCreateConnectionDialog';
 import type { ConversationPage, ServerConnectionVm } from '@/types';
 
 export type OpenComposerManagement = (page: Extract<ConversationPage, { kind: 'contexts' }>) => void;
-type MenuView = { kind: 'closed' | 'menu' }
+type MenuView = { kind: 'closed' | 'menu' | 'roles' }
   | { kind: 'create'; rows: ServerConnectionVm[] }
   | { kind: 'saved'; list: SavedConnectionList };
 
@@ -41,11 +41,13 @@ function WorkspaceFiles({ root, choose, query }: { root: WorkspaceRootRef; choos
   </>;
 }
 
-export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, onChoose, onFile, onManage, connection, onConnectionSaved }: {
+export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, rolePickerRef, skillScope, onChoose, onFile, onManage, connection, onConnectionSaved }: {
   groups: readonly SlashCatalogGroup[];
   root: WorkspaceRootRef | null;
   disabled: boolean;
   docked?: boolean;
+  rolePickerRef?: Ref<{ open: () => void }>;
+  skillScope?: string | null;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   onChoose: (item: SlashCatalogItem) => void;
   onFile: (entry: WorkspaceDirectoryEntryVm) => void;
@@ -57,6 +59,11 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, o
   const closeFocus = useRef<'default' | 'handled' | 'composer'>('default');
   const trigger = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState<MenuView>({ kind: 'closed' });
+  const roles = groups.find(group => group.id === 'roles')?.items;
+  const skills = useMemo(() => groups.find(group => group.id === 'agent')?.items.filter(item => item.skill), [groups]);
+  useImperativeHandle(rolePickerRef, () => ({ open: () => {
+    if (roles?.length) setView({ kind: 'roles' });
+  } }), [roles]);
   const menuBinding = connection?.kind === 'draft' ? {
     ...connection,
     onSelect: (row: ConnectionLabel | null) => {
@@ -68,7 +75,29 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, o
     closeFocus.current = 'handled';
     setView({ kind: 'create', rows });
   };
-  return <><DropdownMenu modal={false} open={view.kind === 'menu' || view.kind === 'saved'}
+  const pickItem = (item: SlashCatalogItem) => {
+    closeFocus.current = 'handled';
+    onChoose(item);
+  };
+  const catalogSearch = (items: readonly SlashCatalogItem[] | undefined, tab: 'profiles' | 'skills') => ({
+    searchLabel: t(tab === 'profiles' ? 'workflowEditor.searchProfiles' : 'acp.searchSkills'),
+    footer: onManage && <DropdownMenuItem onSelect={() => onManage({ kind: 'contexts', tab })}>
+      <Settings2 />{t(tab === 'profiles' ? 'workflowEditor.manageProfiles' : 'acp.manageSkills')}
+    </DropdownMenuItem>,
+    children: (query: string) => {
+      const needle = query.toLocaleLowerCase();
+      const matches = items?.filter(item => matchesComposerQuery(needle, item.name, item.profileName, item.description));
+      return matches?.length ? matches.map(item => <DropdownMenuItem key={item.id} onSelect={() => pickItem(item)}>
+        <span className="min-w-0">
+          <span className="block truncate">{item.profileName ?? item.name}</span>
+          {item.description && <span className="block truncate text-xs text-muted-foreground">{item.description}</span>}
+        </span>
+      </DropdownMenuItem>) : <DropdownMenuItem disabled>{t('common.noResults')}</DropdownMenuItem>;
+    },
+  });
+  const roleSearch = catalogSearch(roles, 'profiles');
+  const replacingRole = view.kind === 'roles' && Boolean(roles?.length);
+  return <><DropdownMenu modal={false} open={view.kind === 'menu' || view.kind === 'saved' || view.kind === 'roles'}
     onOpenChange={open => setView(current => current.kind === 'create' ? current : { kind: open ? 'menu' : 'closed' })}>
     <Tooltip><TooltipTrigger asChild><DropdownMenuTrigger asChild>
       <Button ref={trigger} variant="ghost" size="icon" className="size-7 shrink-0" disabled={disabled} aria-label={t('acp.addMenu')}>
@@ -76,7 +105,7 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, o
       </Button>
     </DropdownMenuTrigger></TooltipTrigger><TooltipContent>{t('acp.addMenu')}</TooltipContent></Tooltip>
     <DropdownMenuContent side="top" align="start" data-composer-saved-list={view.kind === 'saved' || undefined}
-      className={view.kind === 'saved' ? 'flex max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] w-72 flex-col overflow-hidden' : undefined}
+      className={view.kind === 'saved' || replacingRole ? 'flex max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] w-72 flex-col overflow-hidden' : undefined}
       onCloseAutoFocus={event => {
       const target = closeFocus.current;
       closeFocus.current = 'default';
@@ -86,44 +115,28 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, o
         textareaRef.current.focus({ preventScroll: true });
       }
     }}>
-      {view.kind === 'saved' && menuBinding ? <>
+      {replacingRole ? <ComposerSearchBody {...roleSearch} /> : view.kind === 'saved' && menuBinding ? <>
         <DropdownMenuItem className="shrink-0" aria-label={t('common.back')}
           onSelect={event => { event.preventDefault(); setView({ kind: 'menu' }); }}>
           <ArrowLeft />{t('connections.reference.attach')}
         </DropdownMenuItem>
         <ConnectionChoices binding={menuBinding} saved={view.list} onCreate={createConnection} />
       </> : <>
-      {(['roles', 'workspace-files', 'agent'] as const).map(kind => {
-        if (kind === 'workspace-files') return <DropdownMenuSub key={kind}>
+      {Boolean(roles?.length) && <DropdownMenuSub>
+        <DropdownMenuSubTrigger><UserRound />{t('acp.mentionRoles')}</DropdownMenuSubTrigger>
+        <ComposerSearchSubContent docked={docked} {...roleSearch} />
+      </DropdownMenuSub>}
+      <DropdownMenuSub>
           <DropdownMenuSubTrigger disabled={!root}><FolderOpen />{t('acp.addWorkspaceFile')}</DropdownMenuSubTrigger>
           <ComposerSearchSubContent docked={docked}>{query => root && <WorkspaceFiles root={root} choose={entry => {
             closeFocus.current = 'composer';
             onFile(entry);
           }} query={query} />}</ComposerSearchSubContent>
-        </DropdownMenuSub>;
-        const items = groups.find(group => group.id === kind)?.items;
-        return <DropdownMenuSub key={kind}>
-          <DropdownMenuSubTrigger disabled={!items?.length && !onManage}>
-            {kind === 'roles' ? <UserRound /> : <WandSparkles />}
-            {t(kind === 'roles' ? 'acp.mentionRoles' : 'acp.addSkill')}
-          </DropdownMenuSubTrigger>
-          <ComposerSearchSubContent docked={docked} searchLabel={t(kind === 'roles' ? 'workflowEditor.searchProfiles' : 'acp.searchSkills')}
-            footer={onManage && <DropdownMenuItem onSelect={() => onManage({ kind: 'contexts', tab: kind === 'roles' ? 'profiles' : 'skills' })}>
-              <Settings2 />{t(kind === 'roles' ? 'workflowEditor.manageProfiles' : 'acp.manageSkills')}
-            </DropdownMenuItem>}>{query => {
-            const needle = query.toLocaleLowerCase();
-            const matches = items?.filter(item => matchesComposerQuery(needle, item.name, item.profileName, item.description));
-            return matches?.length ? matches.map(item => <DropdownMenuItem key={item.id} onSelect={() => {
-              closeFocus.current = 'handled';
-              onChoose(item);
-            }}><span className="min-w-0">
-              <span className="block truncate">{item.profileName ?? item.name}</span>
-              {item.description && <span className="block truncate text-xs text-muted-foreground">{item.description}</span>}
-            </span></DropdownMenuItem>)
-              : <DropdownMenuItem disabled>{t('common.noResults')}</DropdownMenuItem>;
-          }}</ComposerSearchSubContent>
-        </DropdownMenuSub>;
-      })}
+      </DropdownMenuSub>
+      {skills?.length ? <DropdownMenuSub key={skillScope}>
+        <DropdownMenuSubTrigger><WandSparkles />{t('acp.addSkill')}</DropdownMenuSubTrigger>
+        <ComposerSearchSubContent docked={docked} {...catalogSearch(skills, 'skills')} />
+      </DropdownMenuSub> : null}
       {menuBinding && <ComposerConnectionMenu docked={docked} binding={menuBinding} onCreate={createConnection} />}
       </>}
     </DropdownMenuContent>

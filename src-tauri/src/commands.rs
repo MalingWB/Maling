@@ -75,9 +75,9 @@ use gold_band::observability::set_runtime_log_level;
 use gold_band::provider::{
     AcpLiveTimelinePosition, ConversationPromptInput, MAX_USER_PROMPT_ROLE_CONTENT_CHARS,
     MAX_USER_PROMPT_ROLE_ID_BYTES, MAX_USER_PROMPT_ROLE_NAME_BYTES, MAX_USER_PROMPT_TEXT_CHARS,
-    UserPromptQuote, UserPromptRole, conversation_agent_prompt_text,
-    conversation_prompt_has_payload, select_config_options_from_capabilities,
-    supported_models_from_capabilities, supported_modes_from_capabilities,
+    UserPromptQuote, UserPromptRole, conversation_prompt_has_payload,
+    select_config_options_from_capabilities, supported_models_from_capabilities,
+    supported_modes_from_capabilities,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -9541,16 +9541,14 @@ async fn execute_admitted_acp_prompt_with_configured_app(
             workspace_files,
             ..
         } = input;
-        let prompt = conversation_agent_prompt_text(
-            &ConversationPromptInput {
-                display_text: display_text.clone(),
-                quotes: quotes.clone(),
-                role: role.clone(),
-                workspace_files: workspace_files.clone(),
-                context_connections: Vec::new(),
-            },
-            app.config.desktop_language,
-        );
+        let prompt = ConversationPromptInput {
+            display_text: display_text.clone(),
+            quotes: quotes.clone(),
+            role: role.clone(),
+            // Files are resolved below against the admitted session workspace.
+            workspace_files: Vec::new(),
+            context_connections: Vec::new(),
+        };
         if let (Some(outer_node_id), Some(outer_attempt_id)) =
             (outer_node_id.as_deref(), outer_attempt_id.as_deref())
         {
@@ -11419,6 +11417,18 @@ fn providers_for_node(node: &NodeDsl) -> Vec<String> {
 }
 
 pub fn command_error(error: anyhow::Error) -> CommandErrorVm {
+    if let Some(error) = error.downcast_ref::<gold_band::acp::commands::InlineSkillError>() {
+        use gold_band::acp::commands::InlineSkillError;
+        return match error {
+            InlineSkillError::Unavailable(name) => CommandErrorVm::new(
+                "conversation.skill-unavailable",
+                serde_json::json!({ "name": name }),
+            ),
+            InlineSkillError::LimitExceeded => {
+                CommandErrorVm::new("conversation.skill-limit-exceeded", serde_json::json!({}))
+            }
+        };
+    }
     if error.is::<gold_band::app::ConversationTaskNotFound>() {
         return CommandErrorVm::new("conversation.task-not-found", serde_json::json!({}));
     }

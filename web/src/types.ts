@@ -2088,6 +2088,7 @@ export interface AcpAttemptSessionVm {
 }
 
 export interface AcpSessionVm {
+  activeRole?: UserPromptRole | null;
   branchId: string;
   parentBranchId?: string | null;
   readOnly: boolean;

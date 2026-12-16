@@ -22,6 +22,7 @@ export type SlashCatalogItemKind =
 
 export interface SlashCatalogItem {
   kind: SlashCatalogItemKind;
+  skill?: boolean;
   id: string;
   name: string;
   description: string;
@@ -213,13 +214,15 @@ export function buildSlashCatalog(
   agentHeading: string,
   profiles: readonly { id: string; name: string; summary: string; content: string }[],
   commands: readonly AcpCommandItemVm[],
+  skills: readonly AcpCommandItemVm[] = [],
 ): SlashCatalogGroup[] {
   const groups: SlashCatalogGroup[] = [];
   const roles = roleSlashItems(profiles);
   if (roles.length > 0) {
     groups.push({ id: 'roles', heading: '', items: roles });
   }
-  const commandItems = commandSlashItems(commands);
+  const names = new Set(skills.map(skill => skill.name));
+  const commandItems = commandSlashItems(commands).map(item => names.has(item.name) ? { ...item, skill: true } : item);
   if (commandItems.length > 0) {
     groups.push({ id: 'agent', heading: agentHeading, items: commandItems });
   }
@@ -228,6 +231,13 @@ export function buildSlashCatalog(
 
 export function flattenSlashCatalog(groups: readonly SlashCatalogGroup[]): SlashCatalogItem[] {
   return groups.flatMap((group) => group.items);
+}
+
+export function composerShortcutKey(groups: readonly SlashCatalogGroup[]) {
+  const roles = groups.some(group => group.id === 'roles' && group.items.length);
+  const skills = groups.some(group => group.id === 'agent' && group.items.some(item => item.skill));
+  if (skills) return roles ? 'acp.shortcutsWithRole' : 'acp.shortcuts';
+  return roles ? 'acp.mentionFilesAndRoles' : 'acp.mentionFilesOnly';
 }
 
 export function filterSlashCatalog(
@@ -291,16 +301,25 @@ export function committedRoleSnapshot(committed: CommittedSlashItem | null): {
   name: string;
   content: string;
 } | null {
-  if (committed?.item.kind !== 'role' || !committed.item.content?.trim()) return null;
+  return committed ? catalogRoleSnapshot(committed.item) : null;
+}
+
+export function catalogRoleSnapshot(item: SlashCatalogItem) {
+  if (item.kind !== 'role' || !item.content?.trim()) return null;
   return {
-    profileId: committed.item.id,
-    name: committed.item.profileName ?? committed.item.name,
-    content: committed.item.content,
+    profileId: item.id,
+    name: item.profileName ?? item.name,
+    content: item.content,
   };
 }
 
 export function slashSendableText(input: string, committed: CommittedSlashItem | null): string {
   return committed?.item.kind === 'role' ? committed.suffix : input;
+}
+
+export function leadingNativeCommand(input: string, items: readonly SlashCatalogItem[], selected: SlashItemIdentity | null) {
+  const match = parseCommittedSlashItem(input, items, selected);
+  return match?.item.kind === 'command' && !match.item.skill ? match : null;
 }
 
 export function composerTokenText(item: Pick<SlashCatalogItem, 'kind' | 'name'>): string {

@@ -54,6 +54,7 @@ struct NativeSkillRoot {
 #[derive(Debug)]
 struct NativeSkillCommandCandidate {
     command: AcpCommandItem,
+    file: PathBuf,
     directory_priority: usize,
     link_priority: usize,
     root_priority: usize,
@@ -116,6 +117,19 @@ fn merge_native_skill_commands_at_home(
     commands: Vec<AcpCommandItem>,
     configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
 ) -> Vec<AcpCommandItem> {
+    let candidates = native_skill_candidates(policy, workspace, home, configured_agents);
+    merge_command_sources(
+        commands,
+        candidates.into_iter().map(|item| item.command).collect(),
+    )
+}
+
+fn native_skill_candidates(
+    policy: &AgentSkillDirectoryPolicy,
+    workspace: &Utf8Path,
+    home: &Path,
+    configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+) -> Vec<NativeSkillCommandCandidate> {
     // Enumerate only the receiver's roots. An explicit sync can target an inventory leaf
     // owned by *another* configured agent, but does not expose that agent's other Skills.
     let roots = native_skill_roots(policy, workspace.as_std_path(), home);
@@ -152,13 +166,146 @@ fn merge_native_skill_commands_at_home(
         scan_native_skill_root(root, &root.path, &allows_link, true, &mut skill_commands);
     }
     skill_commands.sort_by(native_skill_candidate_order);
-    merge_command_sources(
-        commands,
-        skill_commands
-            .into_iter()
-            .map(|candidate| candidate.command)
-            .collect(),
+    skill_commands
+}
+
+pub(crate) const INLINE_SKILL_TITLE: &str = "Skill: ";
+const MAX_INLINE_SKILLS: usize = 32;
+
+#[derive(Debug)]
+pub enum InlineSkillError {
+    Unavailable(String),
+    LimitExceeded,
+}
+
+impl std::fmt::Display for InlineSkillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(name) => write!(f, "conversation.skill-unavailable: {name}"),
+            Self::LimitExceeded => f.write_str("conversation.skill-limit-exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for InlineSkillError {}
+
+pub(crate) fn turn_skill_sections(
+    mode: crate::provider::UserPromptRenderMode,
+    task: &crate::provider::TaskPromptInput,
+    input: Option<&crate::provider::ConversationPromptInput>,
+    provider: Option<&str>,
+    workspace: &Utf8Path,
+    agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+) -> anyhow::Result<Vec<crate::provider::PromptHiddenSection>> {
+    if mode == crate::provider::UserPromptRenderMode::RequirementTask {
+        return inline_skill_sections(&task.inline_skills, provider, workspace, agents);
+    }
+    let names = input
+        .map(|i| inline_skill_names(&i.display_text))
+        .unwrap_or_default();
+    inline_skill_sections(&names, provider, workspace, agents)
+}
+
+pub(crate) fn inline_skill_names(text: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    for tail in text.split("〔✦").skip(1) {
+        if let Some((name, _)) = tail.split_once('〕')
+            && !name.is_empty()
+            && name.chars().all(is_command_char)
+            && seen.insert(name)
+        {
+            names.push(name.to_owned());
+            if names.len() > MAX_INLINE_SKILLS {
+                break;
+            }
+        }
+    }
+    names
+}
+
+pub(crate) fn inline_skill_label_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut parts = text.split("〔✦");
+    let first = parts.next().unwrap_or_default();
+    if first.len() == text.len() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut label = first.to_owned();
+    for tail in parts {
+        if let Some((name, rest)) = tail.split_once('〕')
+            && !name.is_empty()
+            && name.chars().all(is_command_char)
+        {
+            label.push_str(name);
+            label.push_str(rest);
+        } else {
+            label.push_str("〔✦");
+            label.push_str(tail);
+        }
+    }
+    std::borrow::Cow::Owned(label)
+}
+
+/// Resolve explicit inline references through the receiving agent's own catalog, never a client path.
+pub(crate) fn inline_skill_sections(
+    names: &[String],
+    provider: Option<&str>,
+    workspace: &Utf8Path,
+    agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+) -> anyhow::Result<Vec<crate::provider::PromptHiddenSection>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(
+        names.len() <= MAX_INLINE_SKILLS,
+        InlineSkillError::LimitExceeded
+    );
+    let unavailable = || InlineSkillError::Unavailable(names[0].clone());
+    let id = provider
+        .and_then(|value| value.parse::<ManagedAgentId>().ok())
+        .ok_or_else(unavailable)?;
+    let config = agents.get(&id).ok_or_else(unavailable)?;
+    let home = dirs::home_dir().ok_or_else(unavailable)?;
+    resolve_inline_skill_sections(
+        names,
+        native_skill_candidates(&config.skill_directory_policy(), workspace, &home, agents),
     )
+}
+
+fn resolve_inline_skill_sections(
+    names: &[String],
+    candidates: Vec<NativeSkillCommandCandidate>,
+) -> anyhow::Result<Vec<crate::provider::PromptHiddenSection>> {
+    use std::io::Read;
+    const MAX_SKILL_CONTEXT_BYTES: u64 = 128 * 1024;
+    let mut budget = MAX_SKILL_CONTEXT_BYTES;
+    let mut by_name = BTreeMap::new();
+    for candidate in &candidates {
+        by_name
+            .entry(candidate.command.name.as_str())
+            .or_insert(&candidate.file);
+    }
+    names
+        .iter()
+        .map(|name| {
+            let unavailable = || InlineSkillError::Unavailable(name.clone());
+            let file = by_name.get(name.as_str()).ok_or_else(unavailable)?;
+            let mut bytes = Vec::new();
+            fs::File::open(file)
+                .map_err(|_| unavailable())?
+                .take(budget + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| unavailable())?;
+            budget = budget
+                .checked_sub(bytes.len() as u64)
+                .ok_or(InlineSkillError::LimitExceeded)?;
+            let content = String::from_utf8(bytes).map_err(|_| unavailable())?;
+            Ok(crate::provider::PromptHiddenSection {
+                title: format!("{INLINE_SKILL_TITLE}{name}"),
+                content: format!("〔✦{name}〕\n{content}"),
+            })
+        })
+        .collect()
 }
 
 fn native_skill_roots(
@@ -255,6 +402,7 @@ fn scan_native_skill_root(
         let name = meta.name.trim().trim_start_matches('/').trim();
         if !name.is_empty() && name.chars().all(is_command_char) {
             commands.push(NativeSkillCommandCandidate {
+                file,
                 command: AcpCommandItem {
                     name: name.to_owned(),
                     description: meta.description,
@@ -566,6 +714,7 @@ mod tests {
     fn duplicate_skill_menu_priority_is_directory_then_entity() {
         let candidate =
             |directory_priority, link_priority, path: &str| NativeSkillCommandCandidate {
+                file: std::path::PathBuf::from(path).join(crate::config::SKILL_FILE_NAME),
                 command: AcpCommandItem {
                     name: "duplicate-skill".to_string(),
                     description: path.to_string(),

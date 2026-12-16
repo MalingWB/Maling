@@ -295,6 +295,7 @@ async function renderPausedDialog(options: {
       <TestProviders>
         <ACPChatDialog
           ref={options.dialogRef}
+          roleSelectionEnabled={options.isOrchestrated === false}
           session={nextSession}
           projectId={`project-${id}`}
           taskId={`task-${id}`}
@@ -553,7 +554,8 @@ describe('ACP runtime continue submission', () => {
       items: [],
     });
     const { container, root } = await renderPausedDialog({
-      initialDraft: { content: '@Data-Scientist saved text', role, attachments: [], quotes: [], workspaceFiles: [] },
+      isOrchestrated: false,
+      initialDraft: { content: 'saved text', role, attachments: [], quotes: [], workspaceFiles: [] },
     });
     try {
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-composer-draft-box-trigger]')!.click());
