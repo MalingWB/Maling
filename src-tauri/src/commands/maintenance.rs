@@ -329,22 +329,13 @@ pub(super) fn check_prompt_write(app: &App, locator: &AttemptLocator) -> Command
     Err(maintenance_error(cause))
 }
 
-fn reconcile_idle_dispatches(
-    app: &App,
-    input: &ReentryInput,
-    scope: &Scope,
-) -> CommandResult<bool> {
-    let observed =
-        prompt_queue::read_prompt_queue_snapshot(&scope.dir).map_err(maintenance_error)?;
-    if !observed
-        .items
-        .iter()
-        .any(|item| item.state == prompt_queue::QueuedPromptState::Dispatching)
-    {
+fn reconcile_idle_queue(app: &App, input: &ReentryInput, scope: &Scope) -> CommandResult<bool> {
+    let Some(revision) =
+        prompt_queue::idle_queue_recovery_revision(&scope.dir).map_err(maintenance_error)?
+    else {
         return Ok(false);
-    }
-    // A live dispatch retains the writer across the claim-to-admission gap.
-    // Only the exclusive owner can conclude that the claim was abandoned.
+    };
+    // Both editing and dispatch retain a writer across their IPC handoffs.
     let (lease, _run_guard) = match input.exclusive(app, scope) {
         Err(e) if e.code == "acp.attempt-busy" => return Ok(false),
         result => result?,
@@ -355,8 +346,7 @@ fn reconcile_idle_dispatches(
     {
         return Ok(false);
     }
-    prompt_queue::reconcile_idle_dispatches_under_lease(&lease, observed.revision)
-        .map_err(maintenance_error)
+    prompt_queue::reconcile_idle_queue_under_lease(&lease, revision).map_err(maintenance_error)
 }
 
 fn reenter_inner(app: &App, input: &ReentryInput) -> CommandResult<ReentryResult> {
@@ -441,7 +431,7 @@ fn reenter_inner(app: &App, input: &ReentryInput) -> CommandResult<ReentryResult
         && result.warning.is_none()
         && (input.operation.expected.is_none() || result.changed)
     {
-        match reconcile_idle_dispatches(app, input, &scope) {
+        match reconcile_idle_queue(app, input, &scope) {
             Ok(changed) => result.changed |= changed,
             Err(e) => result.warning = Some(e.code),
         }

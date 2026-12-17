@@ -486,6 +486,20 @@ fn late_selection_cannot_replace_first_activation_after_path_change() {
     let fresh = resolve();
     assert_eq!(fresh.fingerprint, delayed.fingerprint);
     assert!(fresh.is_current_request(&config, false, false));
+
+    // Within one active generation, a newer healthy lookup of the original
+    // executable supersedes the intermediate PATH change, even on success.
+    let intermediate_probe = AgentLaunchProbe::begin(id).unwrap();
+    fs::write(preferred.join(name), b"preferred").unwrap();
+    let healthy = resolve();
+    assert_eq!(healthy.fingerprint, startup.fingerprint);
+    healthy.confirm_health().unwrap();
+    assert!(!fresh.is_current_request(&config, false, false));
+    assert!(!intermediate_probe.is_current(Some(&fresh.fingerprint)));
+    assert!(intermediate_probe.is_current(Some(&healthy.fingerprint)));
+    assert!(startup.is_current_request(&config, false, false));
+    fs::remove_file(preferred.join(name)).unwrap();
+    assert!(resolve().is_current_request(&config, false, false));
 }
 
 #[test]

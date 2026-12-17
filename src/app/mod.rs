@@ -1677,27 +1677,17 @@ fn workflow_uses_profile(workflow: &WorkflowDsl, profile_id: &str) -> bool {
     })
 }
 
-fn providers_for_node(node: &NodeDsl) -> Vec<String> {
-    match node {
-        NodeDsl::Worker(worker) => worker.provider.iter().cloned().collect(),
-        NodeDsl::ParallelGroup(_) => Vec::new(),
+fn candidate_providers(node: &NodeDsl) -> impl Iterator<Item = &str> {
+    let candidates = match node {
         NodeDsl::AiDynamic(dynamic) => match &dynamic.agent_strategy {
-            AiDynamicAgentStrategy::Fixed { provider, .. } => vec![provider.clone()],
             AiDynamicAgentStrategy::Dynamic {
-                bootstrap_provider,
-                available_agents,
-                ..
-            } => {
-                let mut providers = vec![bootstrap_provider.clone()];
-                for agent_ref in available_agents {
-                    if !providers.contains(&agent_ref.provider) {
-                        providers.push(agent_ref.provider.clone());
-                    }
-                }
-                providers
-            }
+                available_agents, ..
+            } => available_agents.as_slice(),
+            AiDynamicAgentStrategy::Fixed { .. } => &[],
         },
-    }
+        _ => &[],
+    };
+    candidates.iter().map(|agent| agent.provider.as_str())
 }
 
 fn configured_permission_modes_for_node(node: &NodeDsl) -> Vec<(String, Option<String>)> {
@@ -1882,31 +1872,46 @@ impl App {
         &self,
         agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
         ids: impl IntoIterator<Item = &'a str>,
-        selected: bool,
     ) -> crate::workflow_model_binding::CheckedDiagnostics {
-        let targets = ids.into_iter().map(str::to_owned).collect();
-        let on_selected = self.agent_selection.as_deref().filter(|_| selected);
-        self.read_provider_diagnostics(agents, Some((targets, on_selected)))
+        let targets = ids.into_iter().map(|id| (id.to_owned(), None)).collect();
+        self.read_provider_diagnostics(agents, Some(targets))
     }
 
     fn authoring_diagnostics(
         &self,
         bindings: &WorkflowModelBindings,
     ) -> crate::workflow_model_binding::CheckedDiagnostics {
-        self.provider_diagnostics_for(&self.config.agents, bindings.agent_ids(), false)
+        self.provider_diagnostics_for(&self.config.agents, bindings.agent_ids())
     }
 
-    fn execution_diagnostics(
+    // Worker selections live in bindings. AI-DYNAMIC keeps its own fixed,
+    // bootstrap and candidate references even in a binding-free AUTO workflow.
+    // One lookup per ID, with selection taking precedence over inspection.
+    fn workflow_diagnostics<'a>(
         &self,
-        bindings: &WorkflowModelBindings,
+        workflows: impl IntoIterator<Item = (&'a WorkflowDsl, &'a WorkflowModelBindings)>,
+        executing: bool,
     ) -> crate::workflow_model_binding::CheckedDiagnostics {
-        self.provider_diagnostics_for(&self.config.agents, bindings.agent_ids(), true)
+        let selected = self.agent_selection.as_deref().filter(|_| executing);
+        let mut targets = BTreeMap::new();
+        for (workflow, bindings) in workflows {
+            for id in bindings
+                .agent_ids()
+                .chain(workflow.nodes.iter().filter_map(NodeDsl::provider))
+            {
+                targets.insert(id.to_owned(), selected);
+            }
+            for id in workflow.nodes.iter().flat_map(candidate_providers) {
+                targets.entry(id.to_owned()).or_insert(None);
+            }
+        }
+        self.read_provider_diagnostics(&self.config.agents, Some(targets))
     }
 
     fn read_provider_diagnostics(
         &self,
         agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
-        selection: Option<(std::collections::BTreeSet<String>, Option<&AgentSelection>)>,
+        selection: Option<BTreeMap<String, Option<&AgentSelection>>>,
     ) -> crate::workflow_model_binding::CheckedDiagnostics {
         // Authority is chosen before filtering. An empty, failed or stale live
         // source must never resurrect a previous success from disk.
@@ -4842,7 +4847,7 @@ impl App {
             &authoring.workflow,
             &authoring.model_bindings,
             &self.config.agents,
-            &self.execution_diagnostics(&authoring.model_bindings),
+            &self.workflow_diagnostics([(&authoring.workflow, &authoring.model_bindings)], true),
         )?)
     }
 
@@ -4981,6 +4986,42 @@ impl App {
         provider: &str,
     ) -> Result<crate::config::ResolvedAgentLaunch> {
         self.resolve_agent_launch_in(provider, &self.paths.repo_root)
+    }
+
+    /// A real follow-up selects the executable exactly once. The desktop may
+    /// activate a new generation asynchronously. Never rebind this request.
+    pub fn resolve_selected_agent_launch(
+        &self,
+        provider: &str,
+    ) -> Result<crate::config::ResolvedAgentLaunch> {
+        let Some(report) = &self.agent_selection else {
+            return self.resolve_agent_launch(provider);
+        };
+        let (id, config) = self.managed_agent(provider)?;
+        let resolution = config.resolve_selection_in(
+            &id,
+            self.config.use_local_claude,
+            self.config.require_local_claude_executable,
+            self.paths.repo_root.as_std_path(),
+        )?;
+        let result = match &resolution {
+            Ok(launch) => Ok(launch.clone()),
+            Err((_, error)) => {
+                // The diagnostic writer owns the original error. Preserve the
+                // same structured code and parameters for the submitting IPC.
+                let diagnostic = acp_client::doctor_diagnostic_error(error);
+                Err(crate::runtime_error::runtime_error(
+                    crate::runtime_error::manual_runtime_error_info(
+                        crate::runtime_error::RuntimeErrorDomain::Provider,
+                        diagnostic.code,
+                        error.to_string(),
+                        diagnostic.params,
+                    ),
+                ))
+            }
+        };
+        report(id, resolution);
+        result
     }
 
     pub fn resolve_agent_launch_in(
@@ -7315,8 +7356,8 @@ impl App {
         diagnostics: &crate::workflow_model_binding::CheckedDiagnostics,
     ) -> Result<()> {
         for node in workflow.nodes_by_id.values() {
-            for provider in providers_for_node(node) {
-                self.managed_agent(&provider)?;
+            for provider in node.provider().into_iter().chain(candidate_providers(node)) {
+                self.managed_agent(provider)?;
             }
         }
         for node in workflow.nodes_by_id.values() {
@@ -7814,6 +7855,38 @@ mod tests {
         assert_eq!(second.adapter.args, first.adapter.args);
         assert_eq!(second.adapter.env, first.adapter.env);
         assert_eq!(second.fingerprint, first.fingerprint);
+    }
+
+    #[test]
+    fn launch_identity_prompt_selection_reports_both_lookup_outcomes() {
+        let temp = tempdir().unwrap();
+        let id: ManagedAgentId = "prompt-selection-test".parse().unwrap();
+        let path = temp.path().join("adapter.exe");
+        std::fs::write(&path, b"fixture").unwrap();
+        let mut agent = catalog_agent_default_config("codebuddy-code").unwrap();
+        agent.adapter.command = path.to_string_lossy().into_owned();
+        let mut config = RuntimeConfig::default();
+        config.agents.insert(id.clone(), agent);
+        let (tx, rx) = mpsc::channel();
+        let app = App::with_config(
+            Utf8PathBuf::from_path_buf(temp.path().into()).unwrap(),
+            config,
+        )
+        .with_agent_selection(Arc::new(move |agent, resolution| {
+            tx.send((agent, resolution.map(|launch| launch.fingerprint).ok()))
+                .unwrap();
+        }));
+        app.resolve_agent_launch(id.as_str()).unwrap();
+        assert!(rx.try_recv().is_err());
+        let launch = app.resolve_selected_agent_launch(id.as_str()).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (id.clone(), Some(launch.fingerprint))
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(app.resolve_selected_agent_launch(id.as_str()).is_err());
+        assert_eq!(rx.try_recv().unwrap(), (id, None));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -9996,6 +10069,95 @@ mod tests {
         assert!(app.validate_workflow_agents(&accepted).is_ok());
         assert!(app.validate_workflow_agents(&rejected_model).is_ok());
         assert!(app.validate_workflow_agents(&rejected_mode).is_err());
+    }
+
+    fn auto_permission_app(temp: &tempfile::TempDir) -> App {
+        test_app_with_named_provider_capabilities(
+            Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap(),
+            "codex-acp",
+            serde_json::json!({
+                "configOptions": [{"id":"mode","category":"mode",
+                    "options":[{"value":"read-only","name":"Read-only"}]}]
+            }),
+        )
+    }
+
+    // The draft predates capability discovery. Execution must use current facts.
+    fn author_auto_without_capabilities(
+        app: &App,
+        auto: &crate::config::ConversationAutoConfig,
+    ) -> String {
+        let mut unknown = app.clone_for_background();
+        unknown.config.provider_diagnostics.clear();
+        let task = unknown
+            .create_task_from_requirement(CreateTaskInput {
+                title: Some("AUTO".into()),
+                description: None,
+                requirement_file_name: None,
+                requirement_content: "verify permissions".into(),
+                workflow: crate::execution_plan::compile_auto_workflow(Some(auto)),
+                workflow_template_id: None,
+                origin: None,
+            })
+            .unwrap();
+        task.task.id
+    }
+
+    #[test]
+    fn auto_preparation_checks_current_permission_modes_without_worker_bindings() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let app = auto_permission_app(&temp);
+        for mode in ["obsolete-mode", "read-only"] {
+            let auto = serde_json::from_value(serde_json::json!({
+                "agentType": "codex-acp", "permissionMode": mode
+            }))
+            .unwrap();
+            let task_id = author_auto_without_capabilities(&app, &auto);
+            let result = app.prepare_auto_run_in_worktree_at(&task_id, auto, "a".repeat(40));
+            if mode == "read-only" {
+                result.unwrap();
+            } else {
+                let error = result.err().expect("AUTO accepted obsolete-mode");
+                assert!(error.to_string().contains(mode), "{error:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_preparation_checks_dynamic_candidates_but_selects_only_bootstrap() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let mut app = auto_permission_app(&temp);
+        let mut bootstrap = catalog_agent_default_config("claude-acp").unwrap();
+        bootstrap.executable_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        app.config
+            .agents
+            .insert("claude-acp".parse().unwrap(), bootstrap);
+        let auto = serde_json::from_value(serde_json::json!({
+            "agentStrategy": "dynamic", "agentType": "claude-acp", "routingPrompt": "route",
+            "availableAgents": [
+                {"provider": "claude-acp"},
+                {"provider": "codex-acp", "permissionMode": "obsolete-candidate-mode"}
+            ]
+        }))
+        .unwrap();
+        let task_id = author_auto_without_capabilities(&app, &auto);
+        let (tx, rx) = mpsc::channel();
+        let app = app.with_agent_selection(Arc::new(move |id, _| tx.send(id).unwrap()));
+        let result = app.prepare_auto_run_in_worktree_at(&task_id, auto, "a".repeat(40));
+        let error = result.err().expect("invalid candidate accepted");
+        assert!(
+            error.to_string().contains("obsolete-candidate-mode"),
+            "{error:#}"
+        );
+        assert_eq!(rx.try_recv().unwrap().as_str(), "claude-acp");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

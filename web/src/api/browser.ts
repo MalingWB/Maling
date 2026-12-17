@@ -3573,7 +3573,7 @@ export const browserApi: RuntimeApi = {
       status: 'error',
       checkedAt: localTimestamp(),
       update: null,
-      error: { code: 'updater.check-failed', params: { message: 'Browser preview cannot check desktop updates.' } },
+      error: { code: 'updater.check-failed', params: { phase: 'check', detail: 'Browser preview cannot check desktop updates.' } },
       background: false,
     }));
   },

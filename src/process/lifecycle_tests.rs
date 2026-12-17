@@ -9,6 +9,7 @@ thread_local! {
     #[cfg(windows)]
     static FAIL_BEFORE_RESUME: Cell<bool> = const { Cell::new(false) };
     static REJECT_NEXT: Cell<bool> = const { Cell::new(false) };
+    pub(super) static REAPED_LEADER: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 pub(super) fn record_request(pid: u32) -> io::Result<()> {
@@ -136,8 +137,9 @@ pub(super) fn observe_fixture_group(group: u32) -> Option<io::Result<bool>> {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "Linux process-group fault injection, run in an isolated test process"]
 fn persistent_observation_error_revokes_group_and_reaps_exited_leader() {
+    // Both the registry and the child belong to this test. Only this thread
+    // observes the fake /proc, even when other tests run concurrently.
     let registry = Registry::default();
     let mut child = waiting_group(&registry);
     let handle = child.handle.clone();
@@ -177,6 +179,55 @@ fn persistent_observation_error_revokes_group_and_reaps_exited_leader() {
     );
     assert_eq!(leftover, -1, "unreaped fixture leader");
     assert_eq!(errno, Some(libc::ECHILD));
+}
+
+#[test]
+fn failed_group_observation_reaps_only_the_exited_leader_after_revocation() {
+    let registry = Registry::default();
+    let mut child = waiting_group(&registry);
+    let handle = child.handle.clone();
+    let control = child.control.clone();
+    let pid = child.id();
+    writeln!(child.take_stdin().unwrap(), "ok").unwrap();
+    // Observe the leader without consuming the exit status. Force group
+    // observation to fail both for the caller and for the final owner.
+    {
+        let mut guard = control.lock();
+        let GroupState::Running { tree, .. } = &mut *guard else {
+            unreachable!()
+        };
+        #[cfg(windows)]
+        ProcessTree::wait_leader(
+            tree.leader().unwrap(),
+            Some(PROCESS_GROUP_TERMINATION_GRACE),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + PROCESS_GROUP_TERMINATION_GRACE;
+            while !tree.leader_exited().unwrap() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
+    }
+    REAPED_LEADER.set(None);
+    FIXTURE_OBSERVATION_ERRORS.set(2);
+    assert_eq!(
+        child.try_wait().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    drop(child);
+    assert_eq!(FIXTURE_OBSERVATION_ERRORS.take(), 0);
+    assert_eq!(registry.lock().unconfirmed, 1);
+    assert!(registry.lock().live.is_empty());
+    assert!(matches!(*control.lock(), GroupState::Unconfirmed));
+    assert_eq!(
+        handle.request_force(Instant::now()).unwrap(),
+        ForceDisposition::Revoked
+    );
+    assert_eq!(take_fixture_termination_requests(), [pid]);
+    assert_eq!(REAPED_LEADER.take(), Some(pid));
 }
 
 #[test]

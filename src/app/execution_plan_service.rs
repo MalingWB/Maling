@@ -601,7 +601,8 @@ impl App {
                     return Ok(None);
                 };
                 let prepared = prepare_workflow_draft(&draft)?;
-                let diagnostics = self.execution_diagnostics(&prepared.model_bindings);
+                let diagnostics = self
+                    .workflow_diagnostics([(&prepared.workflow, &prepared.model_bindings)], true);
                 let executable = self.inject_workflow(&prepared, &diagnostics)?;
                 Ok(Some(StagedCurrent {
                     diagnostics: Some(diagnostics),
@@ -619,7 +620,9 @@ impl App {
                 let workflow = compile_auto_workflow(Some(&config));
                 let validated =
                     validate_workflow_snapshot(workflow.clone()).map_err(plan_anyhow)?;
-                self.validate_workflow_agents(&validated)
+                let diagnostics = self
+                    .workflow_diagnostics([(&workflow, &WorkflowModelBindings::default())], true);
+                self.validate_agents_with_diagnostics(&validated, &diagnostics)
                     .map_err(plan_anyhow)?;
                 let template_store = self.load_workflow_template_store().map_err(plan_anyhow)?;
                 super::validate_ai_dynamic_allowed_workflows(&workflow, &template_store)
@@ -665,7 +668,9 @@ impl App {
             diagnostics,
         )
         .map_err(binding_error)?;
-        validate_workflow_snapshot(executable.clone()).map_err(plan_anyhow)?;
+        let validated = validate_workflow_snapshot(executable.clone()).map_err(plan_anyhow)?;
+        self.validate_agents_with_diagnostics(&validated, diagnostics)
+            .map_err(plan_anyhow)?;
         diagnostics
             .ensure_current(&draft.model_bindings)
             .map_err(binding_error)?;

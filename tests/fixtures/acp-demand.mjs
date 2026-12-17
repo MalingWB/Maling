@@ -10,6 +10,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   if (request.id == null) continue;
   mark(request.method);
+  if (mode === 'cwd' && request.method === 'session/new') mark(request.params.cwd);
   if (mode === 'failure') {
     send({ id: request.id, error: { code: -32603, message: 'synthetic' } });
     continue;

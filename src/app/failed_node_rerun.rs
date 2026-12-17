@@ -1550,7 +1550,8 @@ impl App {
                 execution_plan::read_authoring_revision(&self.paths, task_id),
             )
         };
-        let diagnostics = self.execution_diagnostics(&authoring.model_bindings);
+        let diagnostics =
+            self.workflow_diagnostics([(&authoring.workflow, &authoring.model_bindings)], true);
         let workflow = validate_and_inject(
             &authoring.workflow,
             &authoring.model_bindings,

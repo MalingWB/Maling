@@ -10,6 +10,7 @@ use gold_band::acp::{commands::AcpCommandCatalogVm, session_config::AgentModelCa
 use gold_band::config::{
     ResolvedAgentLaunch, activate_agent_launch, current_agent_launch_generation,
 };
+pub(crate) use observations::AgentCommandUpdate;
 use observations::{CommandCatalogs, LiveQueue};
 pub(crate) use probes::{Outcome, Reason, Scope, Target};
 use std::{
@@ -48,7 +49,10 @@ use tracing::{debug, warn};
 
 use crate::avatar::{complete_legacy_avatar_personalization, legacy_avatar_personalization};
 use crate::conversation_workspace::WorkspaceIdentityMigrator;
-use crate::updater::{PendingUpdate, UpdateInfoVm, UpdateStatusVm, initial_update_status};
+use crate::updater::{
+    PendingUpdate, PendingUpdateSource, UpdateCheckStatus, UpdateInfoVm, UpdateStatusVm,
+    initial_update_status,
+};
 use crate::wallpaper::reconcile_wallpaper_personalization;
 use crate::window_chrome::MainWindowPresence;
 
@@ -365,6 +369,13 @@ pub struct TerminalHistoryStore(
     pub Arc<Mutex<std::collections::HashMap<String, gold_band::app::BoundedTerminalHistory>>>,
 );
 
+struct DesktopUpdateState {
+    // Retaining the snapshot lets a check compare its exact starting state
+    // after network I/O, even across another Checking → Downloading → Checking.
+    status: Arc<UpdateStatusVm>,
+    pending: Option<PendingUpdate>,
+}
+
 pub struct DesktopState {
     pub(crate) agent_selection: std::sync::OnceLock<Arc<gold_band::app::AgentSelection>>,
     pub(crate) setup_active: AtomicBool,
@@ -396,9 +407,8 @@ pub struct DesktopState {
     diagnostics_started: AtomicBool,
     live_observations: Mutex<LiveQueue>,
     agent_command_catalogs: CommandCatalogs,
-    agent_command_update: Mutex<Option<Arc<dyn Fn(&AcpCommandCatalog) + Send + Sync>>>,
-    update_status: Mutex<UpdateStatusVm>,
-    pending_update: Mutex<Option<PendingUpdate>>,
+    agent_command_update: Mutex<Option<Arc<dyn Fn(AgentCommandUpdate<'_>) + Send + Sync>>>,
+    updater: Mutex<DesktopUpdateState>,
     notification_attention: Mutex<NotificationAttentionState>,
     conversation_attention_write_lock: Arc<Mutex<()>>,
     /// 干预通知去重表（弹窗层统一管理，路径 A/B 共享同一实例）。
@@ -447,8 +457,10 @@ impl DesktopState {
             live_observations: Mutex::default(),
             agent_command_catalogs,
             agent_command_update: Mutex::new(None),
-            update_status: Mutex::new(initial_update_status(updater_last_checked_at)),
-            pending_update: Mutex::new(None),
+            updater: Mutex::new(DesktopUpdateState {
+                status: Arc::new(initial_update_status(updater_last_checked_at)),
+                pending: None,
+            }),
             notification_attention: Mutex::new(NotificationAttentionState::default()),
             conversation_attention_write_lock: Arc::new(Mutex::new(())),
             notification_dedup: Arc::new(NotificationDedup::new()),
@@ -1044,61 +1056,78 @@ impl DesktopState {
     }
 
     pub fn update_status(&self) -> Result<UpdateStatusVm> {
+        Ok(self.update_snapshot()?.as_ref().clone())
+    }
+
+    pub(crate) fn update_snapshot(&self) -> Result<Arc<UpdateStatusVm>> {
         Ok(self
-            .update_status
+            .updater
             .lock()
             .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
+            .status
             .clone())
     }
 
-    pub fn set_update_status(&self, status: UpdateStatusVm) -> Result<()> {
-        *self
-            .update_status
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))? = status;
-        Ok(())
-    }
-
-    /// Applies a status transition atomically; `None` from `next` leaves the status untouched.
-    pub fn transition_update_status(
+    /// Ready and the corresponding package can only be committed together.
+    pub(crate) fn transition_update_status(
         &self,
-        next: impl FnOnce(&UpdateStatusVm) -> Option<UpdateStatusVm>,
-    ) -> Option<UpdateStatusVm> {
-        let mut guard = self.update_status.lock().ok()?;
-        let status = next(&guard)?;
-        *guard = status.clone();
-        Some(status)
-    }
-
-    pub fn store_pending_update(&self, pending: PendingUpdate) -> Result<()> {
-        self.pending_update
-            .lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?
-            .replace(pending);
-        Ok(())
-    }
-
-    pub(crate) fn restore_pending_update(&self, pending: PendingUpdate) -> Result<bool> {
-        let mut slot = self.pending_update.lock()
-            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
-        if slot.is_some() {
-            return Ok(false);
+        next: impl FnOnce(&Arc<UpdateStatusVm>) -> Option<UpdateStatusVm>,
+    ) -> Option<Arc<UpdateStatusVm>> {
+        let mut guard = self.updater.lock().ok()?;
+        if guard.status.status == UpdateCheckStatus::Ready {
+            return None;
         }
-        *slot = Some(pending);
-        Ok(true)
+        let status = next(&guard.status)?;
+        if status.status == UpdateCheckStatus::Ready {
+            return None;
+        }
+        guard.status = Arc::new(status);
+        Some(guard.status.clone())
+    }
+
+    pub(crate) fn commit_pending_update(
+        &self,
+        pending: PendingUpdate,
+        running_version: &str,
+        source: PendingUpdateSource,
+    ) -> Result<Option<Arc<UpdateStatusVm>>> {
+        let mut guard = self
+            .updater
+            .lock()
+            .map_err(|_| anyhow::anyhow!("desktop state lock poisoned"))?;
+        let current = &guard.status;
+        let allowed = match source {
+            PendingUpdateSource::Startup => !matches!(
+                current.status,
+                UpdateCheckStatus::Downloading | UpdateCheckStatus::Ready
+            ),
+            PendingUpdateSource::Download => current.status == UpdateCheckStatus::Downloading,
+        };
+        if !allowed {
+            return Ok(None);
+        }
+        guard.status = Arc::new(UpdateStatusVm {
+            status: UpdateCheckStatus::Ready,
+            checked_at: current.checked_at.clone(),
+            update: Some(pending.info(running_version)),
+            error: None,
+            background: matches!(source, PendingUpdateSource::Startup) || current.background,
+        });
+        guard.pending = Some(pending);
+        Ok(Some(guard.status.clone()))
     }
 
     pub fn has_pending_update(&self) -> bool {
-        self.pending_update
+        self.updater
             .lock()
-            .is_ok_and(|guard| guard.is_some())
+            .is_ok_and(|guard| guard.pending.is_some())
     }
 
     pub fn take_pending_update(&self) -> Option<PendingUpdate> {
-        self.pending_update
+        self.updater
             .lock()
             .ok()
-            .and_then(|mut guard| guard.take())
+            .and_then(|mut guard| guard.pending.take())
     }
 
     pub fn persist_updater_last_checked_at(&self, checked_at: Option<String>) -> Result<()> {
@@ -1726,12 +1755,17 @@ pub(crate) mod tests {
     fn pending_update_is_installed_at_most_once() {
         let (_root, state) = desktop_state();
         state
-            .store_pending_update(crate::updater::PendingUpdate {
-                version: "0.13.2".to_string(),
-                package: Utf8PathBuf::from("D:/Temp/gold-band-update/update-0.13.2.pkg"),
-                signature: "signature".to_string(),
-                update: None,
-            })
+            .commit_pending_update(
+                crate::updater::PendingUpdate {
+                    version: "0.13.2".to_string(),
+                    package: Utf8PathBuf::from("D:/Temp/gold-band-update/update-0.13.2.pkg"),
+                    signature: "signature".to_string(),
+                    update: None,
+                },
+                "0.13.1",
+                PendingUpdateSource::Startup,
+            )
+            .unwrap()
             .unwrap();
 
         assert!(state.has_pending_update());
@@ -1744,10 +1778,10 @@ pub(crate) mod tests {
     fn update_status_transitions_are_single_flight() {
         use crate::updater::UpdateCheckStatus;
         let (_root, state) = desktop_state();
-        let downloading = |current: &UpdateStatusVm| {
+        let downloading = |current: &Arc<UpdateStatusVm>| {
             (current.status != UpdateCheckStatus::Downloading).then(|| UpdateStatusVm {
                 status: UpdateCheckStatus::Downloading,
-                ..current.clone()
+                ..current.as_ref().clone()
             })
         };
 
@@ -1865,7 +1899,7 @@ pub(crate) mod tests {
                 received
                     .lock()
                     .unwrap()
-                    .push((catalog.agent_type.clone(), catalog.project_id.clone()));
+                    .push((catalog.agent_type.to_owned(), catalog.project_id.to_owned()));
             });
             let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
             let first = state

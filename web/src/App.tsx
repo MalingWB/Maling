@@ -45,6 +45,7 @@ import {
   markSettingsAdvancedUpdateSeen,
   markSettingsUpdateSeen,
   getAppBootstrap,
+  getUpdateStatus,
   getTaskList,
   getWorkflow,
   clearDesktopAvatar,
@@ -1607,6 +1608,20 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  // DesktopState keeps the staged package until process exit, across workspace changes.
+  const applyBootstrap = useCallback((snapshot: AppBootstrapVm) => {
+    configureAcpResourceCacheSessionCount(snapshot.appConfig.acpChatResourceCacheSessionCount);
+    setBootstrap(current => current?.updateStatus.status === 'ready'
+      ? { ...snapshot, updateStatus: current.updateStatus }
+      : snapshot);
+  }, []);
+
+  const applyUpdateStatus = useCallback((status: UpdateStatusVm) => {
+    setBootstrap(current => !current || current.updateStatus.status === 'ready'
+      ? current
+      : { ...current, updateStatus: status });
+  }, []);
+
   useEffect(() => {
     let active = true;
     void getAppBootstrap()
@@ -1614,11 +1629,8 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         const tag = await loadI18nLanguage(bootstrap.preferences.language);
         if (!active) return;
         document.documentElement.lang = tag;
-        configureAcpResourceCacheSessionCount(
-          bootstrap.appConfig.acpChatResourceCacheSessionCount,
-        );
         seedRemoteImageTrust(bootstrap.remoteImageTrust);
-        setBootstrap(bootstrap);
+        applyBootstrap(bootstrap);
         // 静默预取设置页运行时区块，让首次进入「通用」也免加载闪烁。
         void prefetchScheduledRuntimeSettings();
         void prefetchImSettings();
@@ -1632,7 +1644,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => {
       active = false;
     };
-  }, []);
+  }, [applyBootstrap]);
 
   const appSessionReady = bootstrap != null;
   const conversationShellReady = appSessionReady && uiMode === 'conversation';
@@ -1811,16 +1823,21 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     };
   }, [applyConversationLifecycleSnapshotToSidebar, applyConversationTaskActivity, markConversationWorkspaceUsed, conversationShellReady]);
 
+  const agentSummaryReady = agentRegistry !== null;
+  const [agentSummaryFailed, setAgentSummaryFailed] = useState(false);
   useEffect(() => {
-    if (!appSessionReady) return;
+    if (!appSessionReady || agentSummaryReady || agentSummaryFailed) return;
     let active = true;
     void getAgentRegistry().then(registry => {
       if (active) setAgentRegistry(previous => previous ?? registry);
-    }).catch(() => console.warn('Failed to load the Agent registry'));
+    }).catch(() => {
+      if (!active) return;
+      setAgentSummaryFailed(true);
+      console.warn('Failed to load the Agent registry');
+    });
     return () => { active = false; };
-  }, [appSessionReady]);
+  }, [appSessionReady, agentSummaryReady, agentSummaryFailed]);
 
-  const agentSummaryReady = agentRegistry !== null;
   useEffect(() => {
     if (!appSessionReady || !agentSummaryReady || diagnosticsStarted.current || !isTauriRuntime()) return;
     diagnosticsStarted.current = true;
@@ -2293,25 +2310,29 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   );
 
   useEffect(() => {
-    if (!isTauriRuntime()) return undefined;
+    if (!appSessionReady || !isTauriRuntime()) return undefined;
     let active = true;
     let unlisten: (() => void) | undefined;
-    void listen<UpdateStatusVm>(UPDATE_STATUS_EVENT, (event) => {
+    let receivedEvent = false;
+    void listen<UpdateStatusVm>(UPDATE_STATUS_EVENT, ({ payload }) => {
       if (!active) return;
-      if (event.payload.status !== 'downloading') setUpdateDownloadProgress(null);
-      setBootstrap((current) => current ? { ...current, updateStatus: event.payload } : current);
-    }).then((dispose) => {
-      if (active) {
-        unlisten = dispose;
-      } else {
-        dispose();
+      receivedEvent = true;
+      if (payload.status !== 'downloading') setUpdateDownloadProgress(null);
+      applyUpdateStatus(payload);
+    }).then(async (dispose) => {
+      if (!active) return dispose();
+      unlisten = dispose;
+      // Close the bootstrap/listen gap. Idle lacks bootstrap's persisted release.
+      const status = await getUpdateStatus();
+      if (active && status.status !== 'idle' && (!receivedEvent || status.status === 'ready')) {
+        applyUpdateStatus(status);
       }
-    });
+    }).catch(() => console.warn('Failed to synchronize the desktop update status'));
     return () => {
       active = false;
       unlisten?.();
     };
-  }, []);
+  }, [appSessionReady, applyUpdateStatus]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return undefined;
@@ -2356,6 +2377,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const refresh = useCallback(async (mode: RefreshMode = 'manual') => {
     if (!bootstrap || (isAgentManagement && mode !== 'manual')) return;
     if (mode === 'background' && backgroundRefreshInFlightRef.current) return;
+    if (mode === 'manual' && primaryModule === 'task-orchestration') setAgentSummaryFailed(false);
     if (mode === 'background') {
       backgroundRefreshInFlightRef.current = true;
     } else {
@@ -2367,6 +2389,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         const snapshot = await getAgentRegistry();
         // A diagnostic event or edit may have changed the registry during the read.
         setAgentRegistry(current => current === managementRegistry ? snapshot : current);
+        setAgentSummaryFailed(false);
       } else if (primaryModule === 'knowledge-base') {
         return;
       } else if (taskPage.kind === 'task-list') {
@@ -2555,10 +2578,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   };
 
   const applyWorkspace = (nextBootstrap: AppBootstrapVm) => {
-    configureAcpResourceCacheSessionCount(
-      nextBootstrap.appConfig.acpChatResourceCacheSessionCount,
-    );
-    setBootstrap(nextBootstrap);
+    applyBootstrap(nextBootstrap);
     resetWorkspaceViews();
     replaceRoute('task-orchestration', { kind: 'task-list' });
   };
@@ -2594,11 +2614,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     setBusy(true);
     setError(null);
     try {
-      const nextBootstrap = await removeRecentWorkspace(workspace);
-      configureAcpResourceCacheSessionCount(
-        nextBootstrap.appConfig.acpChatResourceCacheSessionCount,
-      );
-      setBootstrap(nextBootstrap);
+      applyBootstrap(await removeRecentWorkspace(workspace));
     } catch (err) {
       setError(displayAppError(t, err));
     } finally {
@@ -2843,7 +2859,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     setBusy(true);
     try {
       const status = await checkUpdateManual();
-      setBootstrap((current) => current ? { ...current, updateStatus: status } : current);
+      applyUpdateStatus(status);
       return status;
     } catch (err) {
       setError(displayAppError(t, err));
@@ -3931,6 +3947,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       return (
         <TaskListPage
           vm={taskList}
+          agentRegistry={agentRegistry}
           loading={loading}
           breadcrumbs={pageBreadcrumbs}
           onNavigate={navigate}
@@ -3946,6 +3963,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         <>
         <WorkflowPage
           vm={workflow}
+          agentRegistry={agentRegistry}
           busy={busy}
           refreshing={loading === 'manual'}
           breadcrumbs={pageBreadcrumbs}

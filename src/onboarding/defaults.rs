@@ -176,8 +176,7 @@ fn project(
         .agents
         .as_ref()
         .ok_or_else(|| SetupError::new("setup.agent-unavailable"))?;
-    let diagnostics =
-        app.provider_diagnostics_for(agents, [selection.profile.agent_id.as_str()], false);
+    let diagnostics = app.provider_diagnostics_for(agents, [selection.profile.agent_id.as_str()]);
     let diagnostic = diagnostics
         .get(selection.profile.agent_id.as_str())
         .ok_or_else(|| SetupError::new("setup.agent-unavailable"))?;

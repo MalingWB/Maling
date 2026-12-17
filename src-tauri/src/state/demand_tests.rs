@@ -200,7 +200,7 @@ fn demand_catalog_reads_once_at_first_use_after_desktop_creation() {
         let mut row = AcpCommandCatalog {
             agent_type: id.as_str().into(),
             project_id: scope.project.clone(),
-            cwd_scope: scope.cwd.clone(),
+            cwd_scope: scope.cwd_key.clone(),
             config_fingerprint: "test-first-read".into(),
             acp_commands: vec![],
             updated_at: "1Z".into(),
@@ -230,7 +230,7 @@ fn demand_catalog_creation_benchmark() {
         let row = AcpCommandCatalog {
             agent_type: id.as_str().into(),
             project_id: scope.project.clone(),
-            cwd_scope: scope.cwd.clone(),
+            cwd_scope: scope.cwd_key.clone(),
             config_fingerprint: "test-creation".into(),
             acp_commands: (0..512)
                 .map(|n| AcpCommandItem {
@@ -341,7 +341,7 @@ fn check_selection_launch(interleave: SelectionInterleave) {
         let commands = AcpCommandCatalog {
             agent_type: id.as_str().into(),
             project_id: project_id(root),
-            cwd_scope: Scope::new(&project_id(root), root).cwd,
+            cwd_scope: Scope::new(&project_id(root), root).cwd_key,
             config_fingerprint: fingerprint.clone(),
             acp_commands: vec![],
             updated_at: current_timestamp(),
@@ -1057,6 +1057,82 @@ fn demand_catalog_contention_benchmark() {
             }
         }
         eprintln!("contention_end");
+    });
+}
+
+#[test]
+fn selection_scope_sends_the_absolute_workspace_path_to_the_adapter() {
+    use tauri::{Listener, Manager};
+
+    with_test_state(|root, state| {
+        let id: ManagedAgentId = "fixture-probe-cwd".parse().unwrap();
+        let directory = root.join("MixedCase");
+        std::fs::create_dir(&directory).unwrap();
+        let cwd = directory.join("..");
+        state
+            .context
+            .lock()
+            .unwrap()
+            .config
+            .agents
+            .insert(id.clone(), fixture(root, "cwd"));
+        let launch = state
+            .app()
+            .unwrap()
+            .resolve_agent_launch(id.as_str())
+            .unwrap();
+        activate_agent_launch(&id, Some(&launch.fingerprint));
+        state.agent_diagnostics.lock().unwrap().insert(
+            id.clone(),
+            crate::onboarding::setup_diagnostic(launch.fingerprint, serde_json::json!({})),
+        );
+        let app = tauri::test::mock_app();
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        app.listen(
+            crate::commands::AGENT_COMMANDS_UPDATED_EVENT,
+            move |event| {
+                tx.send(serde_json::from_str(event.payload()).unwrap())
+                    .unwrap();
+            },
+        );
+        let handle = app.handle().clone();
+        state.set_agent_command_update(move |update| {
+            crate::commands::emit_agent_commands_updated(&handle, update);
+        });
+        app.manage(state);
+        let outcome = tauri::async_runtime::block_on(DesktopState::probe(
+            app.handle().clone(),
+            id.clone(),
+            Reason::Menu,
+            "command-cwd".into(),
+            None,
+            Some(project_id(root)),
+            Some(cwd.to_string()),
+            None,
+        ));
+        let state = app.state::<DesktopState>();
+        // Release the mock handle captured by the desktop's callback.
+        state.agent_command_update.lock().unwrap().take();
+        assert!(matches!(outcome, Outcome::Updated), "{outcome:?}");
+        let trace = std::fs::read_to_string(root.join("counter.jsonl")).unwrap();
+        assert!(
+            trace.contains(&serde_json::to_string(cwd.as_str()).unwrap()),
+            "{trace}"
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            serde_json::json!({
+                "agentType": id.as_str(), "projectId": project_id(root), "workspacePath": cwd
+            })
+        );
+        let scope = state.command_scope(Some(&project_id(root)), root).unwrap();
+        assert_eq!(
+            state
+                .read_agent_catalog(&id, &scope, false)
+                .unwrap()
+                .acp_commands,
+            Some(vec![])
+        );
     });
 }
 

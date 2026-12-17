@@ -1345,7 +1345,8 @@ fn prepare_run_snapshot(
     };
     let (workflow, model_bindings, diagnostics) = match input {
         RunWorkflowInput::Authoring(authoring) => {
-            let diagnostics = app.execution_diagnostics(&authoring.model_bindings);
+            let diagnostics =
+                app.workflow_diagnostics([(&authoring.workflow, &authoring.model_bindings)], true);
             let workflow = validate_and_inject(
                 &authoring.workflow,
                 &authoring.model_bindings,
@@ -6627,11 +6628,10 @@ fn freeze_allowed_workflow_snapshots(
     }
     // A candidate may never be dispatched. Validate its bindings now without
     // scheduling one Doctor per candidate or resolving PATH for every slot.
-    let diagnostics = app.provider_diagnostics_for(
-        &app.config.agents,
+    let diagnostics = app.workflow_diagnostics(
         templates
             .iter()
-            .flat_map(|(_, template)| template.model_bindings.agent_ids()),
+            .map(|(_, template)| (&template.workflow, &template.model_bindings)),
         false,
     );
     let mut snapshots = Vec::with_capacity(templates.len());

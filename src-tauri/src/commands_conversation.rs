@@ -2064,8 +2064,8 @@ fn conversation_project_app(
 }
 
 fn execution_plan_app(state: &DesktopState, project_id: &str) -> CommandResult<(App, String)> {
-    let context = state.context().map_err(command_error)?;
-    conversation_project_app(&context.app(), context.config, project_id)
+    let app = state.app().map_err(command_error)?;
+    conversation_project_app(&app, app.config.clone(), project_id)
 }
 
 #[tauri::command]
@@ -3933,6 +3933,84 @@ mod tests {
         assert_eq!(state.conversation_pins[0].project_id, "ws-b");
         assert!(state.conversation_run_modes.get("ws-a").is_none());
         assert_eq!(state.last_conversation_workspace.as_deref(), Some("ws-b"));
+    }
+
+    #[test]
+    fn selection_execution_plan_uses_desktop_diagnostics_and_selection() {
+        use crate::state::{DesktopContext, DesktopState};
+        use gold_band::config::{ManagedAgentId, RuntimeConfig, activate_agent_launch};
+
+        crate::state::tests::with_isolated_home(|paths| {
+            let id: ManagedAgentId = "fixture-plan-selection".parse().unwrap();
+            let mut agent =
+                gold_band::config::catalog_agent_default_config("codebuddy-code").unwrap();
+            agent.adapter.command = std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let mut config = RuntimeConfig::default();
+            config.agents.insert(id.clone(), agent);
+            let context = DesktopContext {
+                repo_root: paths.repo_root.clone(),
+                config,
+                recent_workspaces: vec![],
+                needs_workspace: false,
+                connection_mcp_endpoint: None,
+            };
+            let app = context.app();
+            let fingerprint = app.resolve_agent_launch(id.as_str()).unwrap().fingerprint;
+            activate_agent_launch(&id, Some(&fingerprint));
+            let health = crate::onboarding::setup_diagnostic(fingerprint, serde_json::json!({}));
+            write_json(
+                &paths.agent_diagnostics_file(),
+                &std::collections::BTreeMap::from([(id.clone(), health)]),
+            )
+            .unwrap();
+            app.with_state(|settings| {
+                settings
+                    .conversation_workspaces
+                    .push(ConversationWorkspaceEntry {
+                        project_id: paths.project_id.clone(),
+                        workspace_path: paths.repo_root.to_string(),
+                        name: "Fixture".into(),
+                        added_at: "1Z".into(),
+                    });
+                (true, ())
+            })
+            .unwrap();
+            let state = DesktopState::new(context);
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.agent_selection.get_or_init(|| {
+                std::sync::Arc::new(move |id, result| {
+                    tx.send((id, result.is_ok())).unwrap();
+                })
+            });
+            // Keep a live snapshot while the disk projection is unavailable.
+            std::fs::remove_file(paths.agent_diagnostics_file()).unwrap();
+            let (workspace, _) = super::execution_plan_app(&state, &paths.project_id).unwrap();
+            assert!(
+                workspace
+                    .provider_diagnostics()
+                    .get(id.as_str())
+                    .is_some_and(|d| d.available)
+            );
+            assert!(rx.try_recv().is_err());
+            let task = "task-007";
+            write_json(
+                &workspace.paths.workflow_file(task),
+                &serde_json::json!({
+                    "workflow": {
+                        "version": VERSION, "id": "test", "entry": "dev",
+                        "nodes": [{"type": "worker", "id": "dev", "executionSlotId": "slot"}],
+                        "edges": []
+                    },
+                    "modelBindings": {"bindings": [{"executionSlotId": "slot", "agentId": id.as_str()}]}
+                }),
+            ).unwrap();
+            workspace.executable_task_workflow(task).unwrap();
+            assert_eq!(rx.try_recv().unwrap(), (id, true));
+            assert!(rx.try_recv().is_err());
+        });
     }
 
     #[test]

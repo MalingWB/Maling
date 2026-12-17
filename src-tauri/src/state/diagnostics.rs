@@ -241,7 +241,7 @@ impl DesktopState {
                     id,
                     ctx.config.use_local_claude,
                     ctx.config.require_local_claude_executable,
-                    std::path::Path::new(&scope.cwd),
+                    scope.cwd.as_std_path(),
                 ),
                 None,
             ),
@@ -499,7 +499,7 @@ impl DesktopState {
         let Ok(mut ctx) = self.context() else {
             return Report::both(Outcome::failed("agent.probe-failed"));
         };
-        ctx.repo_root = Utf8PathBuf::from(&job.scope.cwd);
+        ctx.repo_root = job.scope.cwd.clone();
         let app = ctx.app();
         // Workspace validation may block on Git. Recheck admission after it.
         if !control.current() {

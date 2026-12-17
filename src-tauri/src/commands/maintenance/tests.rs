@@ -76,6 +76,51 @@ fn manual_check_maintenance_error_survives_desktop_and_im_bridges() {
 }
 
 #[test]
+fn reentry_recovers_only_abandoned_edits_without_resending() {
+    let (_tmp, app, target, dir) = project();
+    let item = prompt_queue::enqueue_prompt(&dir, "draft".to_owned(), vec![]).unwrap();
+    let (_, active) = prompt_queue::read_queued_prompt(&dir, &item.id).unwrap();
+    assert!(!entered(&app, target.clone()).unwrap().changed);
+    assert_eq!(
+        prompt_queue::read_prompt_queue_snapshot(&dir).unwrap(),
+        active
+    );
+    prompt_queue::release_queued_prompt_edit(&dir, &item.id).unwrap();
+    let mut abandoned = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    abandoned.items[0].state = prompt_queue::QueuedPromptState::Editing;
+    abandoned.revision += 1;
+    write_json(&prompt_queue::queue_path(&dir), &abandoned).unwrap();
+    let result = entered(&app, target.clone()).unwrap();
+    assert!(
+        result.changed,
+        "idle reentry must reconcile a stranded edit"
+    );
+    let response = serde_json::to_value(result.lifecycle.unwrap()).unwrap();
+    assert_eq!(response["promptQueue"]["items"][0]["state"], "queued");
+    let restored = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    assert_eq!(restored.items, vec![item]);
+    assert_eq!(restored.revision, abandoned.revision + 1);
+    assert!(restored.auto_dispatch_suspended);
+    assert!(!entered(&app, target).unwrap().changed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reentry_expires_an_edit_even_if_its_runtime_is_gone() {
+    let (_tmp, app, target, dir) = project();
+    let item = prompt_queue::enqueue_prompt(&dir, "handoff".to_owned(), vec![]).unwrap();
+    // The synchronous library caller has no running Tokio timer.
+    std::thread::scope(|scope| {
+        scope.spawn(|| prompt_queue::read_queued_prompt(&dir, &item.id).unwrap());
+    });
+    assert!(!entered(&app, target.clone()).unwrap().changed);
+    tokio::time::advance(std::time::Duration::from_secs(121)).await;
+    assert!(entered(&app, target).unwrap().changed);
+    let restored = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
+    assert_eq!(restored.items, vec![item]);
+    assert!(restored.auto_dispatch_suspended);
+}
+
+#[test]
 fn reentry_recovers_an_idle_orphan_dispatch_without_resending() {
     let (_tmp, app, target, dir) = project();
     let item = prompt_queue::enqueue_prompt(&dir, "not admitted".to_string(), vec![]).unwrap();

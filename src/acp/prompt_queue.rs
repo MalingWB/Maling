@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -87,12 +87,18 @@ pub enum QueuedPromptState {
 /// instead of hiding it until an app restart.
 const EDIT_RESERVATION_TTL: Duration = Duration::from_secs(120);
 
-#[derive(Debug)]
-enum EditReservation {
-    Active(Instant),
-    /// Test-only marker that simulates an owner whose TTL already elapsed.
-    #[cfg(test)]
-    Expired,
+struct EditReservation {
+    _lease: AttemptLease,
+    deadline: tokio::time::Instant,
+    expiry: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for EditReservation {
+    fn drop(&mut self) {
+        if let Some(task) = &self.expiry {
+            task.abort();
+        }
+    }
 }
 
 /// User's durable choice of how queued prompts leave the queue.
@@ -244,9 +250,26 @@ pub fn read_prompt_queue_snapshot(attempt_dir: &Utf8Path) -> Result<PromptQueue>
     load_queue_unlocked(attempt_dir)
 }
 
+/// Explicit reentry only. Expire local edit owners before attempting the
+/// exclusive lease, including when the original runtime no longer exists.
+/// The durable snapshot stays untouched until the caller owns that lease.
+pub fn idle_queue_recovery_revision(attempt_dir: &Utf8Path) -> Result<Option<u64>> {
+    let queue = read_prompt_queue_snapshot(attempt_dir)?;
+    let mut needs_recovery = false;
+    for item in &queue.items {
+        match item.state {
+            QueuedPromptState::Editing if edit_is_active(attempt_dir, &item.id) => return Ok(None),
+            QueuedPromptState::Editing | QueuedPromptState::Dispatching => needs_recovery = true,
+            QueuedPromptState::Queued => {}
+        }
+    }
+    Ok(needs_recovery.then_some(queue.revision))
+}
+
 /// Explicit reentry only. The caller fences the workflow and verifies idle
-/// under this same exclusive lease. Never release edits or start a drain.
-pub fn reconcile_idle_dispatches_under_lease(
+/// under this same exclusive lease. Both kinds of active handoff retain a
+/// writer, so the exclusive owner can only encounter abandoned reservations.
+pub fn reconcile_idle_queue_under_lease(
     lease: &AttemptLease,
     observed_revision: u64,
 ) -> Result<bool> {
@@ -255,20 +278,30 @@ pub fn reconcile_idle_dispatches_under_lease(
     }
     let dir = lease.attempt_dir();
     let mut queue = load_queue_unlocked(dir)?;
-    if queue.revision != observed_revision
-        || !queue
-            .items
-            .iter()
-            .any(|item| item.state == QueuedPromptState::Dispatching)
-        || has_dispatch_in_progress(dir)?
-    {
+    if queue.revision != observed_revision || has_dispatch_in_progress(dir)? {
         return Ok(false);
     }
-    let accepted = maintenance::verified_dispatch_receipts(lease)?;
-    queue.items.retain_mut(|item| {
-        item.state != QueuedPromptState::Dispatching
-            || item.restore_if_unaccepted(accepted.contains(&item.prompt_id))
-    });
+    let dispatching = queue
+        .items
+        .iter()
+        .any(|item| item.state == QueuedPromptState::Dispatching);
+    if dispatching {
+        let accepted = maintenance::verified_dispatch_receipts(lease)?;
+        queue.items.retain_mut(|item| {
+            item.state != QueuedPromptState::Dispatching
+                || item.restore_if_unaccepted(accepted.contains(&item.prompt_id))
+        });
+    }
+    let mut changed = dispatching;
+    for item in &mut queue.items {
+        if item.state == QueuedPromptState::Editing {
+            item.state = QueuedPromptState::Queued;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
     suspend_interrupted_queue(&mut queue);
     persist_mutation_unlocked(dir, &mut queue)?;
     Ok(true)
@@ -425,7 +458,7 @@ pub fn delete_queued_prompt(
     attempt_dir: &Utf8Path,
     item_id: &str,
 ) -> Result<PromptQueue, PromptQueueError> {
-    let result = with_typed_queue_lock(attempt_dir, |_| {
+    with_typed_queue_lock(attempt_dir, |_| {
         let mut queue =
             load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         let index = queue
@@ -439,12 +472,9 @@ pub fn delete_queued_prompt(
         queue.items.remove(index);
         persist_mutation_unlocked(attempt_dir, &mut queue)
             .map_err(|_| PromptQueueError::Storage)?;
-        Ok(queue)
-    });
-    if result.is_ok() {
         clear_edit_active(attempt_dir, item_id).map_err(|_| PromptQueueError::Storage)?;
-    }
-    result
+        Ok(queue)
+    })
 }
 
 pub fn take_queued_prompt(
@@ -481,7 +511,7 @@ pub fn read_queued_prompt(
     attempt_dir: &Utf8Path,
     item_id: &str,
 ) -> Result<(QueuedPrompt, PromptQueue), PromptQueueError> {
-    let result = with_typed_queue_lock(attempt_dir, |_| {
+    with_typed_queue_lock(attempt_dir, |lease| {
         let mut queue =
             load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         let item = queue
@@ -500,14 +530,13 @@ pub fn read_queued_prompt(
         // Otherwise a concurrent lifecycle read could see an apparently
         // orphaned `editing` item and restore it to `queued` before the
         // handoff owns it.
-        mark_edit_active(attempt_dir, &read.id).map_err(|_| PromptQueueError::Storage)?;
+        mark_edit_active(lease, attempt_dir, &read.id).map_err(|_| PromptQueueError::Storage)?;
         if persist_mutation_unlocked(attempt_dir, &mut queue).is_err() {
             let _ = clear_edit_active(attempt_dir, &read.id);
             return Err(PromptQueueError::Storage);
         }
         Ok((read, queue))
-    });
-    result
+    })
 }
 
 /// Releases an edit reservation without consuming the queued item.
@@ -516,7 +545,7 @@ pub fn release_queued_prompt_edit(
     attempt_dir: &Utf8Path,
     item_id: &str,
 ) -> Result<PromptQueue, PromptQueueError> {
-    let result = with_typed_queue_lock(attempt_dir, |_| {
+    with_typed_queue_lock(attempt_dir, |_| {
         let mut queue =
             load_and_reconcile_unlocked(attempt_dir).map_err(|_| PromptQueueError::Storage)?;
         let Some(item) = queue.items.iter_mut().find(|item| item.id == item_id) else {
@@ -528,12 +557,10 @@ pub fn release_queued_prompt_edit(
         item.state = QueuedPromptState::Queued;
         persist_mutation_unlocked(attempt_dir, &mut queue)
             .map_err(|_| PromptQueueError::Storage)?;
-        Ok(queue)
-    });
-    if result.is_ok() {
+        // A new editor may reserve this same ID as soon as the mutex opens.
         clear_edit_active(attempt_dir, item_id).map_err(|_| PromptQueueError::Storage)?;
-    }
-    result
+        Ok(queue)
+    })
 }
 
 /// Records a real user submission so a pending automatic claim can observe
@@ -1128,46 +1155,63 @@ fn clear_dispatch_active(attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn mark_edit_active(attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
-    ACTIVE_EDIT_RESERVATIONS
+fn mark_edit_active(lease: &AttemptLease, attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
+    let key = edit_item_key(attempt_dir, item_id);
+    let deadline = tokio::time::Instant::now() + EDIT_RESERVATION_TTL;
+    // Desktop IPC runs on the existing Tokio runtime. Release a lost handoff
+    // even if no more IPC calls arrive. Never mutate the queue from a timer.
+    let expiry = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+        let key = key.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            edit_active_by_key(&key);
+        })
+    });
+    let previous = ACTIVE_EDIT_RESERVATIONS
         .lock()
         .map_err(|_| anyhow!("active prompt edit registry poisoned"))?
         .insert(
-            edit_item_key(attempt_dir, item_id),
-            EditReservation::Active(Instant::now()),
+            key,
+            EditReservation {
+                _lease: lease.share_writer(),
+                deadline,
+                expiry,
+            },
         );
+    drop(previous);
     Ok(())
 }
 
 fn clear_edit_active(attempt_dir: &Utf8Path, item_id: &str) -> Result<()> {
-    ACTIVE_EDIT_RESERVATIONS
+    let removed = ACTIVE_EDIT_RESERVATIONS
         .lock()
         .map_err(|_| anyhow!("active prompt edit registry poisoned"))?
         .remove(&edit_item_key(attempt_dir, item_id));
+    drop(removed);
     Ok(())
 }
 
 fn edit_is_active(attempt_dir: &Utf8Path, item_id: &str) -> bool {
-    let key = edit_item_key(attempt_dir, item_id);
-    let Ok(reservations) = ACTIVE_EDIT_RESERVATIONS.lock() else {
-        return false;
-    };
-    match reservations.get(&key) {
-        Some(EditReservation::Active(reserved_at)) => reserved_at.elapsed() < EDIT_RESERVATION_TTL,
-        #[cfg(test)]
-        Some(EditReservation::Expired) => false,
-        _ => false,
-    }
+    edit_active_by_key(&edit_item_key(attempt_dir, item_id))
 }
 
-#[cfg(test)]
-fn force_expire_edit_reservation(attempt_dir: &Utf8Path, item_id: &str) {
-    if let Ok(mut reservations) = ACTIVE_EDIT_RESERVATIONS.lock() {
-        reservations.insert(
-            edit_item_key(attempt_dir, item_id),
-            EditReservation::Expired,
-        );
+// Recheck the current reservation: an earlier timer must never release a
+// newer handoff of the same item. Synchronous queue users also expire lazily.
+fn edit_active_by_key(key: &str) -> bool {
+    let Ok(mut reservations) = ACTIVE_EDIT_RESERVATIONS.lock() else {
+        return true;
+    };
+    if reservations
+        .get(key)
+        .is_some_and(|edit| edit.deadline > tokio::time::Instant::now())
+    {
+        return true;
     }
+    // Closing the last writer may schedule pending maintenance.
+    let expired = reservations.remove(key);
+    drop(reservations);
+    drop(expired);
+    false
 }
 
 fn edit_item_key(attempt_dir: &Utf8Path, item_id: &str) -> String {
@@ -1535,15 +1579,41 @@ mod tests {
 
         assert_eq!(queue.items[0].state, QueuedPromptState::Editing);
         assert!(edit_is_active(&dir, &queued.id));
+        release_queued_prompt_edit(&dir, &queued.id).unwrap();
     }
 
-    #[test]
-    fn an_expired_edit_reservation_is_reconciled_back_to_queued() {
+    #[tokio::test(start_paused = true)]
+    async fn active_edit_holds_ownership_until_release_or_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = attempt_dir(&temp);
+        let queued = enqueue_prompt(&dir, "handoff".to_owned(), vec![]).unwrap();
+        let (_, active) = read_queued_prompt(&dir, &queued.id).unwrap();
+        assert!(AttemptLease::try_maintenance(&dir).is_err());
+        release_queued_prompt_edit(&dir, &queued.id).unwrap();
+        assert!(AttemptLease::try_maintenance(&dir).is_ok());
+        let (_, later) = read_queued_prompt(&dir, &queued.id).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(EDIT_RESERVATION_TTL).await;
+        tokio::task::yield_now().await;
+        let lease = AttemptLease::try_maintenance(&dir).unwrap();
+        assert!(!reconcile_idle_queue_under_lease(&lease, active.revision).unwrap());
+        assert_eq!(read_prompt_queue_snapshot(&dir).unwrap(), later);
+        // An edit needs no proof of delivery. Even unreadable timeline bytes
+        // must not turn this into a history repair or an automatic send.
+        std::fs::write(dir.join("acp.timeline.jsonl"), b"{").unwrap();
+        assert!(reconcile_idle_queue_under_lease(&lease, later.revision).unwrap());
+        let restored = read_prompt_queue_snapshot(&dir).unwrap();
+        assert_eq!(restored.items, vec![queued]);
+        assert!(restored.auto_dispatch_suspended);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_edit_reservation_is_reconciled_back_to_queued() {
         let temp = tempfile::tempdir().unwrap();
         let dir = attempt_dir(&temp);
         let queued = enqueue_prompt(&dir, "orphaned handoff".to_string(), Vec::new()).unwrap();
         read_queued_prompt(&dir, &queued.id).unwrap();
-        force_expire_edit_reservation(&dir, &queued.id);
+        tokio::time::advance(EDIT_RESERVATION_TTL).await;
 
         let queue = load_prompt_queue(&dir).unwrap();
 
@@ -1923,7 +1993,7 @@ mod tests {
             assert!(!log.exists());
             let before = read_prompt_queue_snapshot(&dir).unwrap();
             let lease = AttemptLease::try_maintenance(&dir).unwrap();
-            let result = reconcile_idle_dispatches_under_lease(&lease, before.revision);
+            let result = reconcile_idle_queue_under_lease(&lease, before.revision);
             let after = read_prompt_queue_snapshot(&dir).unwrap();
             if accepted {
                 assert_eq!(

@@ -230,14 +230,24 @@ impl CheckedDiagnostics {
         cwd: &std::path::Path,
         use_local_claude: bool,
         require_local_claude_executable: bool,
-        selection: Option<(BTreeSet<String>, Option<&crate::app::AgentSelection>)>,
+        selection: Option<BTreeMap<String, Option<&crate::app::AgentSelection>>>,
     ) -> Self {
         let mut generations = BTreeMap::new();
         let ordinary_read = selection.is_none();
-        let (targets, on_selected) =
-            selection.unwrap_or_else(|| (snapshots.keys().cloned().collect(), None));
+        let targets =
+            selection.unwrap_or_else(|| snapshots.keys().map(|id| (id.clone(), None)).collect());
         let mut current = BTreeMap::new();
-        for provider in targets {
+        for (provider, on_selected) in targets {
+            // Without an owning fingerprint there is nothing to validate.
+            // Explicit selections must still report missing executables.
+            if on_selected.is_none()
+                && snapshots
+                    .get(&provider)
+                    .and_then(|snapshot| snapshot.config_fingerprint.as_deref())
+                    .is_none_or(str::is_empty)
+            {
+                continue;
+            }
             let Ok(id) = provider.parse::<ManagedAgentId>() else {
                 continue;
             };

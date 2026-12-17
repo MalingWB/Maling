@@ -32,7 +32,8 @@ struct LaunchSlot {
 impl LaunchSlot {
     // A request that started before first activation can join the winner
     // only for the same target. A fresh resolution after activation can
-    // legitimately discover that PATH now selects another executable.
+    // legitimately discover that PATH now selects another executable, unless
+    // a subsequent lookup already confirmed the active target is healthy.
     fn accepts(
         &self,
         generation: u64,
@@ -46,11 +47,10 @@ impl LaunchSlot {
                     Some(order) => order > self.healthy_resolution,
                 },
                 Some(f) => {
-                    active_resolution.is_some()
-                        || self
-                            .fingerprint
-                            .as_deref()
-                            .is_none_or(|current| current == f)
+                    self.fingerprint
+                        .as_deref()
+                        .is_none_or(|current| current == f)
+                        || active_resolution.is_some_and(|order| order > self.healthy_resolution)
                 }
             }
     }

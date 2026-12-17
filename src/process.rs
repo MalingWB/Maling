@@ -877,13 +877,28 @@ impl Drop for ManagedProcessGroup {
         let deadline = previous.map_or(limit, |previous| previous.min(limit));
         if let Err(error) = self.force_before(deadline, false) {
             let mut guard = self.control.lock();
-            if matches!(*guard, GroupState::Running { .. }) {
-                *guard = GroupState::Unconfirmed;
-                drop(guard);
-                self.registry.lock().unconfirmed += 1;
-                self.handle.unregister(&self.registry);
-                tracing::warn!(instance=self.handle.id, %error, "managed process exit unconfirmed");
+            // A group observation failure says nothing about the direct child.
+            // Revoke every snapshot's signal authority before releasing a Unix
+            // leader's PID, even if a concurrent poll is still scanning /proc.
+            let mut tree = match std::mem::replace(&mut *guard, GroupState::Unconfirmed) {
+                GroupState::Running { tree, .. } => tree,
+                finished => {
+                    *guard = finished;
+                    return;
+                }
+            };
+            drop(guard);
+            self.registry.lock().unconfirmed += 1;
+            self.handle.unregister(&self.registry);
+
+            // Never wait past the shutdown deadline or infer group completion
+            // from reaping the leader. No group operations are legal from here.
+            let leader = tree.child().try_wait();
+            #[cfg(test)]
+            if matches!(leader, Ok(Some(_))) {
+                lifecycle_tests::REAPED_LEADER.set(Some(self.pid));
             }
+            tracing::warn!(instance=self.handle.id, %error, ?leader, "managed process exit unconfirmed");
         }
     }
 }

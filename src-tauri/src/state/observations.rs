@@ -11,6 +11,14 @@ const DIRECTORY_LIMIT: usize = 256;
 type CatalogMap = BTreeMap<String, Arc<AcpCommandCatalog>>;
 type CatalogSnapshot = Arc<CatalogMap>;
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentCommandUpdate<'a> {
+    pub agent_type: &'a str,
+    pub project_id: &'a str,
+    pub workspace_path: &'a Utf8Path,
+}
+
 pub(crate) struct ObservationReset {
     health: BTreeMap<ManagedAgentId, ProviderDiagnosticSnapshot>,
     models: BTreeMap<ManagedAgentId, AgentModelCatalogs>,
@@ -62,11 +70,8 @@ fn load_persisted_agent_command_catalogs(
                 {
                     return None;
                 }
-                let scope = Scope {
-                    project: row.project_id.clone(),
-                    cwd: row.cwd_scope.clone(),
-                };
-                Some((scope.catalog_key(&agent), Arc::new(row)))
+                let key = Scope::catalog_key_for(&agent, &row.project_id, &row.cwd_scope);
+                Some((key, Arc::new(row)))
             })
             .take(DIRECTORY_LIMIT)
             .collect(),
@@ -209,12 +214,13 @@ impl DesktopState {
         }
         Ok(Scope {
             project,
-            cwd: location,
+            cwd: cwd.to_owned(),
+            cwd_key: location,
         })
     }
 
     pub(super) fn scope_current(&self, scope: &Scope) -> bool {
-        self.command_scope(Some(&scope.project), Utf8Path::new(&scope.cwd))
+        self.command_scope(Some(&scope.project), &scope.cwd)
             .as_ref()
             .ok()
             == Some(scope)
@@ -236,11 +242,7 @@ impl DesktopState {
             .cloned()
             .filter(|c| current_agent_launch_generation(id, &c.config_fingerprint).is_some());
         let skills = if include_skills {
-            scan_native_skill_commands(
-                &config.skill_directory_policy(),
-                Utf8Path::new(&scope.cwd),
-                &agents,
-            )
+            scan_native_skill_commands(&config.skill_directory_policy(), &scope.cwd, &agents)
         } else {
             vec![]
         };
@@ -255,7 +257,7 @@ impl DesktopState {
 
     pub fn set_agent_command_update(
         &self,
-        callback: impl Fn(&AcpCommandCatalog) + Send + Sync + 'static,
+        callback: impl Fn(AgentCommandUpdate<'_>) + Send + Sync + 'static,
     ) {
         *self.agent_command_update.lock().unwrap() = Some(Arc::new(callback));
     }
@@ -271,12 +273,12 @@ impl DesktopState {
         publish: impl FnOnce() -> Result<Option<Outcome>>,
     ) -> Result<Option<Outcome>> {
         let context = self.context.lock().unwrap();
-        let cwd = Utf8Path::new(&scope.cwd);
+        let cwd = &scope.cwd;
         if !context.config.agents.contains_key(id)
             || context.repo_root != paths.repo_root
             || !cwd.is_absolute()
             || !cwd.is_dir()
-            || normalize_workspace_path(cwd) != scope.cwd
+            || normalize_workspace_path(cwd) != scope.cwd_key
         {
             return Ok(Some(Outcome::Superseded));
         }
@@ -318,7 +320,7 @@ impl DesktopState {
         let row = Arc::new(AcpCommandCatalog {
             agent_type: id.as_str().to_string(),
             project_id: scope.project.clone(),
-            cwd_scope: scope.cwd.clone(),
+            cwd_scope: scope.cwd_key.clone(),
             config_fingerprint: fingerprint.into(),
             acp_commands: items,
             updated_at: current_timestamp(),
@@ -358,8 +360,7 @@ impl DesktopState {
             let prepared_bytes = prepared
                 .as_ref()
                 .map(|(file, _)| file.as_file().metadata().unwrap().len());
-            if project_id(Utf8Path::new(&scope.cwd)) != scope.project && !self.scope_current(scope)
-            {
+            if project_id(&scope.cwd) != scope.project && !self.scope_current(scope) {
                 return Ok(Outcome::Superseded);
             }
             let guard = self.agent_config_diagnostic_commit_guard()?;
@@ -405,7 +406,11 @@ impl DesktopState {
             );
             let callback = self.agent_command_update.lock().unwrap().clone();
             if let Some(callback) = callback {
-                callback(&row);
+                callback(AgentCommandUpdate {
+                    agent_type: id.as_str(),
+                    project_id: &scope.project,
+                    workspace_path: &scope.cwd,
+                });
             }
             return Ok(Outcome::Updated);
         }

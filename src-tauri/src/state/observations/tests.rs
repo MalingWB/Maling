@@ -474,10 +474,7 @@ fn check_reconfiguration_releases_full_capacity(root: &Utf8Path) {
     let in_flight = {
         let mut queue = state.live_observations.lock().unwrap();
         for index in 0..DIRECTORY_LIMIT - 1 {
-            let scope = Scope {
-                project: format!("project-{index}"),
-                cwd: root.to_string(),
-            };
+            let scope = Scope::new(&format!("project-{index}"), root);
             let old = LiveKey(key.0.clone(), key.1, Target::Commands(scope));
             queue.push(old, live(vec![])).unwrap();
         }

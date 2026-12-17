@@ -152,7 +152,7 @@ const TERMINAL_EXITED_EVENT: &str = "gold-band://terminal-exited";
 const TERMINAL_AUTH_PROMPT_EVENT: &str = "gold-band://terminal-auth-prompt";
 const TERMINAL_FAILED_EVENT: &str = "gold-band://terminal-failed";
 const AGENT_REGISTRY_UPDATED_EVENT: &str = "gold-band://agent-registry-updated";
-const AGENT_COMMANDS_UPDATED_EVENT: &str = "gold-band://agent-commands-updated";
+pub(crate) const AGENT_COMMANDS_UPDATED_EVENT: &str = "gold-band://agent-commands-updated";
 const CONVERSATION_RUN_STATE_EVENT: &str = "gold-band://conversation-run-state-updated";
 const CONVERSATION_TERMINAL_RESULT_EVENT: &str = "gold-band://conversation-terminal-result-updated";
 const PERMISSION_REQUESTED_DEDUP_SUFFIX: &str = "permission-requested";
@@ -786,7 +786,8 @@ fn resolve_conversation_prompt_launch(
 ) -> CommandResult<ResolvedAgentLaunch> {
     let provider = acp_turn_provider_id(app, locator)
         .ok_or_else(|| CommandErrorVm::new("acp.missing-provider", serde_json::json!({})))?;
-    app.resolve_agent_launch(&provider).map_err(command_error)
+    app.resolve_selected_agent_launch(&provider)
+        .map_err(command_error)
 }
 
 fn emit_acp_turn_finished(
@@ -3700,15 +3701,11 @@ pub(crate) fn emit_agent_observations_invalidated<R: tauri::Runtime>(
     emit_agent_registry_updated(handle, id);
 }
 
-pub(crate) fn emit_agent_commands_updated(
-    app_handle: &AppHandle,
-    catalog: &gold_band::acp::commands::AcpCommandCatalog,
+pub(crate) fn emit_agent_commands_updated<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    update: crate::state::AgentCommandUpdate<'_>,
 ) {
-    let _ = app_handle.emit(
-        AGENT_COMMANDS_UPDATED_EVENT,
-        serde_json::json!({"agentType":catalog.agent_type,
-        "projectId":catalog.project_id,"workspacePath":catalog.cwd_scope}),
-    );
+    let _ = app_handle.emit(AGENT_COMMANDS_UPDATED_EVENT, update);
 }
 
 pub(crate) fn emit_agent_registry_updated<R: tauri::Runtime>(
@@ -9613,22 +9610,22 @@ async fn submit_conversation_prompt_inner(
         )
     );
     if direct_mode && (live_prompt_active || run.status == RunStatus::Running) {
-        resolve_conversation_prompt_launch(&app, &locator)?;
-        // Publishing attachment bytes is bounded file I/O; keep it off the
-        // async runtime together with the durable queue write.
-        let enqueue_attempt_dir = attempt_dir.clone();
+        // Adapter resolution and attachment publication both access the file
+        // system. Keep them with the queue write off the async runtime.
         let source = if pending.is_some() {
             PromptSubmissionSource::Queue
         } else {
             PromptSubmissionSource::Composer
         };
-        let queued = spawn_blocking_command(move || {
-            enqueue_busy_conversation_prompt(
-                &enqueue_attempt_dir,
+        let (app, locator, queued) = spawn_blocking_command(move || {
+            resolve_conversation_prompt_launch(&app, &locator)?;
+            let queued = enqueue_busy_conversation_prompt(
+                &attempt_dir,
                 input,
                 attachment_paths.unwrap_or_default(),
                 source,
-            )
+            )?;
+            Ok((app, locator, queued))
         })
         .await?;
         touch_task_activity_at_best_effort(
@@ -14833,10 +14830,72 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
         );
+        let (tx, rx) = std::sync::mpsc::channel();
         let app = App::with_config(
             Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap(),
             config,
+        )
+        .with_agent_selection(std::sync::Arc::new(move |id, resolution| {
+            tx.send((id, resolution.is_err())).unwrap();
+        }));
+        let locator = prompt_selection_locator(&app, &agent_id);
+        let Err(error) = resolve_conversation_prompt_launch(&app, &locator) else {
+            panic!("invalid path admitted");
+        };
+
+        assert_eq!(error.code, "setup.executable-path-invalid");
+        assert!(!acp_lifecycle_path(&locator.attempt_dir(&app)).exists());
+        assert_eq!(
+            rx.try_recv().expect("missing failed selection"),
+            (agent_id, true)
         );
+    }
+
+    #[test]
+    fn selection_prompt_replacement_is_reported_without_resigning_the_current_turn() {
+        use gold_band::config::activate_agent_launch;
+        let temp = tempfile::tempdir().unwrap();
+        let agent_id: ManagedAgentId = "fixture-prompt-replacement".parse().unwrap();
+        let mut agent = gold_band::config::catalog_agent_default_config("codebuddy-code").unwrap();
+        agent.adapter.command = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut config = gold_band::config::RuntimeConfig::default();
+        config.agents.insert(agent_id.clone(), agent);
+        activate_agent_launch(&agent_id, Some("previous"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = App::with_config(
+            Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap(),
+            config,
+        )
+        .with_agent_selection(std::sync::Arc::new(move |id, resolution| {
+            let launch = resolution.map_err(|(_, error)| error).unwrap();
+            activate_agent_launch(&id, Some(&launch.fingerprint));
+            tx.send((id, launch.fingerprint)).unwrap();
+        }));
+        let locator = prompt_selection_locator(&app, &agent_id);
+        let first = resolve_conversation_prompt_launch(&app, &locator).unwrap();
+        assert_eq!(
+            rx.try_recv().expect("missing replacement selection"),
+            (agent_id.clone(), first.fingerprint.clone())
+        );
+        let current = |launch: &ResolvedAgentLaunch| {
+            launch.is_current_request(
+                &app.config.agents[&agent_id],
+                app.config.use_local_claude,
+                app.config.require_local_claude_executable,
+            )
+        };
+        assert!(!current(&first));
+        let retry = resolve_conversation_prompt_launch(&app, &locator).unwrap();
+        assert!(current(&retry));
+        assert_eq!(retry.fingerprint, first.fingerprint);
+        assert_eq!(rx.try_recv().unwrap(), (agent_id, retry.fingerprint));
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn prompt_selection_locator(app: &App, agent_id: &ManagedAgentId) -> AttemptLocator {
         let locator = AttemptLocator::new(
             "task-1".to_string(),
             "run-1".to_string(),
@@ -14846,7 +14905,7 @@ mod tests {
             None,
             None,
         );
-        let attempt_dir = locator.attempt_dir(&app);
+        let attempt_dir = locator.attempt_dir(app);
         std::fs::create_dir_all(attempt_dir.as_std_path()).unwrap();
         let mut resolved_config = gold_band::domain::ResolvedConfig::new();
         resolved_config.insert("provider".to_string(), serde_json::json!(agent_id.as_str()));
@@ -14878,12 +14937,7 @@ mod tests {
         )
         .unwrap();
 
-        let Err(error) = resolve_conversation_prompt_launch(&app, &locator) else {
-            panic!("invalid path admitted");
-        };
-
-        assert_eq!(error.code, "setup.executable-path-invalid");
-        assert!(!acp_lifecycle_path(&attempt_dir).exists());
+        locator
     }
 
     #[test]

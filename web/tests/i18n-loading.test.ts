@@ -116,7 +116,7 @@ describe('UI locale loading contract', () => {
     const bootstrapLoad = source.indexOf(
       'const tag = await loadI18nLanguage(bootstrap.preferences.language);',
     );
-    const bootstrapPublish = source.indexOf('setBootstrap(bootstrap);', bootstrapLoad);
+    const bootstrapPublish = source.indexOf('applyBootstrap(bootstrap);', bootstrapLoad);
     const savedLoad = source.indexOf(
       'const tag = await loadI18nLanguage(saved.language);',
       bootstrapPublish,

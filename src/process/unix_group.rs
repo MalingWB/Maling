@@ -1,6 +1,7 @@
-//! Keep the leader unreaped until we can establish that the other members
-//! have gone. Only this module can signal the group or reap the leader, and
-//! both operations run under the same per-instance lock.
+//! Keep the leader unreaped while the group can still be signalled. During
+//! normal shutdown, confirm that other members have gone before reaping it.
+//! If that check fails, the final owner must revoke group control under the
+//! instance lock before attempting to reap the direct child independently.
 use command_group::{CommandGroup, GroupChild, Signal, UnixChildExt};
 use std::{
     io,

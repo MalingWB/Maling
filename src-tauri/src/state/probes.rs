@@ -23,20 +23,43 @@ pub(super) fn reusable(value: &ProviderDiagnosticSnapshot, now: u64) -> bool {
         .is_some_and(|age| age < ttl.as_secs())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq)]
 pub(crate) struct Scope {
     pub project: String,
-    pub cwd: String,
+    pub cwd: Utf8PathBuf,
+    // A normalized UNC key can start with "unc/" and is not a filesystem path.
+    pub(super) cwd_key: String,
 }
+
+impl Ord for Scope {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.project, &self.cwd_key).cmp(&(&other.project, &other.cwd_key))
+    }
+}
+impl PartialOrd for Scope {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
 impl Scope {
     pub fn new(project: &str, cwd: &Utf8Path) -> Self {
         Self {
             project: project.to_owned(),
-            cwd: gold_band::storage::normalize_workspace_path(cwd),
+            cwd: cwd.to_owned(),
+            cwd_key: gold_band::storage::normalize_workspace_path(cwd),
         }
     }
     pub(super) fn catalog_key(&self, id: &ManagedAgentId) -> String {
-        format!("{}\n{}", catalog_key(id.as_str(), &self.project), self.cwd)
+        Self::catalog_key_for(id, &self.project, &self.cwd_key)
+    }
+    pub(super) fn catalog_key_for(id: &ManagedAgentId, project: &str, cwd_key: &str) -> String {
+        format!("{}\n{}", catalog_key(id.as_str(), project), cwd_key)
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -973,11 +996,22 @@ mod tests {
         }
     }
     fn scope() -> Scope {
-        Scope {
-            project: "project".into(),
-            cwd: "D:/workspace".into(),
-        }
+        Scope::new("project", Utf8Path::new("D:/workspace"))
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn selection_scope_preserves_absolute_unc_paths_and_deduplicates_aliases() {
+        let cwd = Utf8Path::new(r"\\?\UNC\localhost\synthetic\Project");
+        let alias = Utf8Path::new(r"\\?\UNC\LOCALHOST\SYNTHETIC\project");
+        let first = Scope::new("project", cwd);
+        let second = Scope::new("project", alias);
+        assert_eq!(first, second);
+        assert_eq!(BTreeSet::from([first.clone(), second]).len(), 1);
+        assert_eq!(first.cwd, cwd);
+        assert!(first.cwd.is_absolute());
+    }
+
     fn done() -> Report {
         Report::both(Outcome::Unchanged)
     }
@@ -1308,10 +1342,7 @@ mod tests {
             project: "other".into(),
             ..scope()
         };
-        let other_cwd = Scope {
-            cwd: "D:/second".into(),
-            ..scope()
-        };
+        let other_cwd = Scope::new("project", Utf8Path::new("D:/second"));
         let mut fresh = target.clone();
         fresh.generation += 1;
         let independent = [
@@ -2115,10 +2146,7 @@ mod admission_tests {
                 generation: 1,
                 target: Target::Health,
             },
-            Scope {
-                project: "fixture".into(),
-                cwd: "fixture".into(),
-            },
+            Scope::new("fixture", Utf8Path::new("fixture")),
             ticket.reservation(),
             Reason::Menu,
             |_| panic!("cancelled demand ran"),

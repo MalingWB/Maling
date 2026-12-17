@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import { act, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { App } from '@/App';
 import { browserApi } from '@/api/browser';
 import { AppProviders } from '@/components/AppProviders';
@@ -10,6 +10,17 @@ import { AGENT_MODEL_CONFIG_UPDATED_EVENT } from '@/lib/agent-diagnostic-update'
 import type { AgentRegistryVm } from '@/types';
 
 vi.mock('@/components/GraphView', () => ({ GraphView: () => null }));
+// Drive the real inspector through the canvas selection event without measuring SVG in jsdom.
+vi.mock('@/hooks/useWorkflowLayout', () => ({
+  useWorkflowLayout: () => ({ layout: null, pending: true, failed: false }),
+}));
+vi.mock('@xyflow/react', async load => ({
+  ...await load<typeof import('@xyflow/react')>(),
+  ReactFlow: ({ onNodeClick }: import('@xyflow/react').ReactFlowProps) =>
+    <button data-select-worker onClick={event => onNodeClick?.(event, {
+      id: 'plan', position: { x: 0, y: 0 }, data: {},
+    })}>Plan</button>,
+}));
 
 let previous: string;
 let host: HTMLDivElement;
@@ -69,6 +80,51 @@ async function setupRegistry(needsWorkspace = false) {
   return { bootstrap, agent, registry, read };
 }
 
+it.each([
+  ['/tasks', 'taskList.createTask'],
+  ['/tasks/task-001/workflow', 'workflow.editWorkflow'],
+])('keeps the open editor on %s synchronized with App diagnostics', async (path, action) => {
+  if (!HTMLElement.prototype.scrollIntoView) {
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    onTestFinished(() => { Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView'); });
+  }
+  vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1120);
+  const { agent, read } = await setupRegistry();
+  const templates = vi.spyOn(browserApi, 'getWorkflowTemplates');
+  await openApp(path);
+  await act(async () => button(action).click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-select-worker]')!.click());
+  const goal = document.querySelector<HTMLTextAreaElement>('[data-slot="worker-inspector"] textarea')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(goal, 'Unsaved goal');
+    goal.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const trigger = document.querySelector<HTMLButtonElement>('[data-slot="worker-model-config"] [role="combobox"]')!;
+  await act(async () => trigger.click());
+  const option = document.querySelector('[role="option"]')!;
+  expect(option.textContent).toContain(agent.displayName);
+  expect(option.hasAttribute('data-disabled')).toBe(true);
+  const update = (revision: number, available: boolean) => act(async () => {
+    window.dispatchEvent(new CustomEvent(AGENT_MODEL_CONFIG_UPDATED_EVENT, { detail: {
+      modelId: 'default',
+      agent: {
+        ...agent, observationRevision: agent.observationRevision! + revision, modelBoundCatalogs: { default: [] },
+        diagnostic: { status: available ? 'healthy' : 'unhealthy', available, checkedAt: '2026-12-01T00:00:00Z' },
+      },
+    } }));
+  });
+  await update(1, true);
+  expect.soft(option.hasAttribute('data-disabled')).toBe(false);
+  await update(2, false);
+  await update(1, true);
+  expect(option.hasAttribute('data-disabled')).toBe(true);
+  expect(document.querySelector('[role="option"]')).toBe(option);
+  expect(goal.isConnected).toBe(true);
+  expect(goal.value).toBe('Unsaved goal');
+  expect.soft(read).toHaveBeenCalledTimes(1);
+  expect(templates).toHaveBeenCalledTimes(1);
+}, 20_000);
+
 it.each([false, true])('keeps the global Agent registry when opening chat after workbench workspace selection (%s)', async select => {
   const { agent, read, bootstrap } = await setupRegistry(true);
   const choose = vi.spyOn(browserApi, 'chooseWorkspace').mockResolvedValue({ ...bootstrap, needsWorkspace: false, repoRoot: 'C:/isolated/workspace' });
@@ -100,16 +156,23 @@ it('refreshes the global registry once on demand in the workbench', async () => 
   expect(host.textContent).toContain('Manually refreshed Agent');
 });
 
-it('allows manual recovery after a failed workbench registry load', async () => {
+it.each(['/agents', '/tasks', '/tasks/task-001/workflow'])('allows manual recovery after a failed workbench registry load on %s', async path => {
   const { read, agent } = await setupRegistry();
   read.mockRejectedValueOnce(new Error('synthetic unavailable'));
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  await openApp('/agents');
+  await openApp(path);
   expect(warn).toHaveBeenCalledWith('Failed to load the Agent registry');
   expect(host.textContent).not.toContain(agent.displayName);
   await act(async () => button('common.refresh').click());
   expect(read).toHaveBeenCalledTimes(2);
+  if (path !== '/agents') {
+    await act(async () => {
+      history.pushState(null, '', '/agents');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+  }
   expect(host.textContent).toContain(agent.displayName);
+  expect(read).toHaveBeenCalledTimes(2);
 });
 
 it.each(['/agents', '/chat/agents'])('keeps a newer diagnostic when an old manual refresh completes on %s', async path => {
