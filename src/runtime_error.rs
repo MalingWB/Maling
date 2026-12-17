@@ -162,6 +162,14 @@ pub fn auto_runtime_error_info(
 
 pub fn normalize_runtime_error(error: &anyhow::Error) -> RuntimeErrorInfo {
     let diagnostic = format!("{error:#}");
+    if let Some(skill) = error.downcast_ref::<crate::acp::commands::InlineSkillError>() {
+        return manual_runtime_error_info(
+            RuntimeErrorDomain::Workspace,
+            skill.code(),
+            diagnostic,
+            skill.params(),
+        );
+    }
     if let Some(memory) = error.downcast_ref::<crate::memory::MemoryError>() {
         return manual_runtime_error_info(
             RuntimeErrorDomain::RuntimeIo,

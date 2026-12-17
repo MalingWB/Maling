@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import type { AcpCommandItemVm, WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
 import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
-import { inlineSkill, insertSkill, skillRanges } from '@/lib/inline-skill';
+import { inlineSkill, insertSkill } from '@/lib/inline-skill';
 import {
   type MentionMenuLabels,
   type MentionView,
@@ -80,9 +80,10 @@ export function useSlashCommandController({
   useLayoutEffect(() => {
     const textarea = textareaRef?.current;
     const pending = pendingCaretRef.current;
-    if (textarea && pending !== null && textarea.value === input) {
+    if (textarea && pending !== null && input.endsWith(textarea.value)) {
       pendingCaretRef.current = null;
-      textarea.setSelectionRange(pending, pending);
+      const position = Math.max(0, pending - (input.length - textarea.value.length));
+      textarea.setSelectionRange(position, position);
     }
     setCaret(readCaret());
   }, [input, readCaret, textareaRef]);
@@ -105,11 +106,11 @@ export function useSlashCommandController({
   const menuQuery = useMemo(() => matchComposerMenuQueryAt(input, caret), [caret, input]);
 
   /** Commits the next input and puts the caret (and focus) at `nextCaret`. */
-  const applyInput = useCallback((next: string, nextCaret: number) => {
+  const applyInput = useCallback((next: string, nextCaret: number, editor = { value: input, onChange: onInputChange }) => {
     const textarea = textareaRef?.current;
-    if (next !== input) {
+    if (next !== editor.value || editor.value !== input) {
       pendingCaretRef.current = nextCaret;
-      onInputChange(next);
+      editor.onChange(next);
     } else if (textarea) {
       textarea.setSelectionRange(nextCaret, nextCaret);
       setCaret(nextCaret);
@@ -177,7 +178,7 @@ export function useSlashCommandController({
     replaceQuery('@');
   }, [replaceQuery]);
 
-  const selectCatalogItem = (item: SlashCatalogItem, body: string) => {
+  const selectCatalogItem = (item: SlashCatalogItem, body: string, editor = { value: input, onChange: onInputChange }) => {
     setDismissed(true);
     if (item.kind === 'role' && onRole) {
       onRole(item);
@@ -186,11 +187,12 @@ export function useSlashCommandController({
     }
     if (item.skill) {
       const textarea = textareaRef?.current;
-      const offset = textarea && input.endsWith(textarea.value) ? input.length - textarea.value.length : 0;
-      const from = textarea ? textarea.selectionStart + offset : input.length;
-      const to = textarea ? textarea.selectionEnd + offset : input.length;
-      const next = insertSkill(input, from, to, item.name);
-      applyInput(next.input, next.caret);
+      const { value } = editor;
+      const offset = textarea && value.endsWith(textarea.value) ? value.length - textarea.value.length : 0;
+      const from = textarea ? textarea.selectionStart + offset : value.length;
+      const to = textarea ? textarea.selectionEnd + offset : value.length;
+      const next = insertSkill(value, from, to, item.name);
+      applyInput(next.input, next.caret, editor);
       return;
     }
     setSelectedIdentity({ kind: item.kind, id: item.id });
@@ -235,20 +237,6 @@ export function useSlashCommandController({
 
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return false;
-    if ((event.key === 'Delete' || event.key === 'Backspace') && !event.nativeEvent.isComposing) {
-      const el = event.currentTarget;
-      const offset = input.length - el.value.length;
-      const start = el.selectionStart + offset, end = el.selectionEnd + offset;
-      const hits = skillRanges(input).filter(r => start === end
-        ? event.key === 'Backspace' ? start > r.from && start <= r.to : start >= r.from && start < r.to
-        : r.from < end && r.to > start);
-      if (hits.length) {
-        event.preventDefault();
-        const from = Math.min(start, hits[0].from);
-        applyInput(input.slice(0, from) + input.slice(Math.max(end, hits[hits.length - 1].to)), from);
-        return true;
-      }
-    }
     if (event.key === 'Backspace' && !event.nativeEvent.isComposing) {
       const unwrappedInput = unwrapSelectedSlashItem(
         input,

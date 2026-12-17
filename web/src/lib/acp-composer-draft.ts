@@ -77,9 +77,9 @@ function emptyDraft(): AcpComposerDraft {
   return { content: '', attachments: [], quotes: [], workspaceFiles: [] };
 }
 
-function hasDraftContent(draft: AcpComposerDraft) {
+export function hasDraftContent(draft: AcpComposerDraft) {
   return draft.content.length > 0
-    || (draft.role !== undefined && !draft.roleCarried)
+    || (draft.role != null && !draft.roleCarried)
     || draft.attachments.length > 0
     || draft.quotes.length > 0
     || draft.workspaceFiles.length > 0;
@@ -112,7 +112,8 @@ export class AcpComposerDraftStore {
 
   write(key: string, draft: AcpComposerDraft) {
     this.entries.delete(key);
-    if (hasDraftContent(draft) || draft.roleCarried) this.entries.set(key, draft);
+    // An explicit removal suppresses inheritance across navigation, but can be replaced.
+    if (hasDraftContent(draft) || draft.role !== undefined) this.entries.set(key, draft);
     this.evictOverflow(key);
   }
 

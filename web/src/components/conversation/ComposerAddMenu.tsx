@@ -1,5 +1,5 @@
 import { ArrowLeft, File, Folder, FolderOpen, Plus, Settings2, UserRound, WandSparkles } from 'lucide-react';
-import { useImperativeHandle, useMemo, useRef, useState, type Ref, type RefObject } from 'react';
+import { useImperativeHandle, useRef, useState, type Ref, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
@@ -60,7 +60,7 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
   const trigger = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState<MenuView>({ kind: 'closed' });
   const roles = groups.find(group => group.id === 'roles')?.items;
-  const skills = useMemo(() => groups.find(group => group.id === 'agent')?.items.filter(item => item.skill), [groups]);
+  const skills = groups.find(group => group.id === 'agent')?.skills;
   useImperativeHandle(rolePickerRef, () => ({ open: () => {
     if (roles?.length) setView({ kind: 'roles' });
   } }), [roles]);
@@ -70,7 +70,7 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
       closeFocus.current = 'composer';
       connection.onSelect(row);
     },
-  } : connection;
+  } : connection?.onAttach ? connection : undefined;
   const createConnection = (rows: ServerConnectionVm[]) => {
     closeFocus.current = 'handled';
     setView({ kind: 'create', rows });

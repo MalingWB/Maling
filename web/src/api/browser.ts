@@ -2130,6 +2130,7 @@ export const browserApi: RuntimeApi = {
       agentType,
       projectId: workspacePath === '/default' ? 'default' : 'browser-preview',
       updatedAt: localTimestamp(),
+      acpCommands: commands.filter(command => !skillCommands.some(skill => skill.name === command.name)),
       skillCommands,
       commands: agentType === 'codex-acp' ? [...commands, ...skillCommands] : commands,
     });

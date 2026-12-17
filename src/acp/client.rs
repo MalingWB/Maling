@@ -6252,6 +6252,13 @@ impl<'a> AcpRuntime<'a> {
         }
         if let Some(raw) = user_event.raw.as_mut() {
             raw["originalUserText"] = Value::Bool(prompt.display_text.is_some());
+            if !prompt.display_audit.is_empty()
+                && let Some(text) = user_event.content.as_mut()
+            {
+                raw["originalUserTextBytes"] = Value::from(text.len());
+                text.push_str("\n\n");
+                text.push_str(&prompt.display_audit);
+            }
             raw["turnControlMode"] = serde_json::to_value(prompt.turn_control_mode)?;
             if let (Some(transition_id), Some(transition_cause)) = (
                 prompt.runtime_control_transition_id.as_deref(),
@@ -12268,6 +12275,7 @@ mod tests {
             system_prompt: String::new(),
             user_prompt: "clarify".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some(prompt_id.to_string()),
@@ -18096,6 +18104,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some("prompt-001".to_string()),
@@ -18138,6 +18147,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "follow up".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some("prompt-002".to_string()),
@@ -18206,6 +18216,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: None,

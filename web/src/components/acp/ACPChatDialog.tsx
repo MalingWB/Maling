@@ -172,6 +172,7 @@ import {
 } from "@/lib/attachment-service";
 import {
   acpComposerDraftToPromptSubmission,
+  hasDraftContent,
   queuedPromptToAcpComposerDraft,
   useAcpComposerDraft,
   type AcpComposerDraft,
@@ -3158,10 +3159,7 @@ export function ACPChatDialog(
   // The queue surface hides entirely when nothing is pending; the durable
   // mode and suspension resurface with the panel once items exist again.
   const promptQueueVisible = Boolean(promptQueue?.items.length);
-  const composerDraftOccupied = prompt.length > 0 || (composerDraft.draft.role !== undefined && !composerDraft.draft.roleCarried)
-    || pendingAttachments.length > 0
-    || quotes.length > 0
-    || workspaceFiles.length > 0;
+  const composerDraftOccupied = hasDraftContent(composerDraft.draft);
   const showBranchInfo = Boolean(showBranchControl && projectId);
   const showComposerInfoPanel = showComposerStatus
     || composerSessionSeconds != null
@@ -6142,7 +6140,7 @@ export function ACPChatDialog(
 
   const adoptHistoryText = (content: string): AcpComposerDraft | null => {
     const previous = composerDraft.draft;
-    const next = { content, role: previous.role, attachments: [], quotes: [], workspaceFiles: [] };
+    const next = { content, role: previous.role, roleCarried: previous.roleCarried, attachments: [], quotes: [], workspaceFiles: [] };
     if (!composerDraft.clearIfUnchanged(previous)) return null;
     composerDraft.restoreIfEmpty(next);
     previous.attachments.forEach(closeComposerAttachmentPreview);
@@ -7689,10 +7687,10 @@ export function ACPChatDialog(
                     composerTextareaRef.current?.focus();
                   }} />}
                 connectionContext={connectionContext.content}
-                addMenu={<ComposerAddMenu docked groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement}
+                addMenu={editor => <ComposerAddMenu docked groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement}
                   textareaRef={composerTextareaRef} connection={connectionBinding} onConnectionSaved={connectionContext.onSaved} disabled={composerInputDisabled || queueRestorePending}
                   rolePickerRef={rolePicker} skillScope={agentCommands.catalogKey}
-                  onChoose={item => slashCommands.selectCatalogItem(item, committedSlashCommand?.suffix ?? prompt)}
+                  onChoose={item => slashCommands.selectCatalogItem(item, committedSlashCommand?.suffix ?? prompt, editor)}
                   onFile={entry => { if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false); }} />}
                 historyLocator={projectId ? { projectId, taskId, runId, roundId, nodeId, attemptId, outerNodeId, outerAttemptId } : null}
                 prompt={prompt}

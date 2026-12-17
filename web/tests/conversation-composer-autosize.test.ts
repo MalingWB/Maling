@@ -19,7 +19,7 @@ describe('conversation composer autosize contract', () => {
       contentMaxWidthClassName: 'max-w-3xl',
       opticalBottomPaddingClassName: 'pb-[clamp(4rem,8vh,5rem)]',
       promptInputClassName: 'relative rounded-2xl border-border bg-card/60 px-2.5 py-2 shadow-sm',
-      textareaClassName: 'min-h-12 py-2 text-sm leading-6 text-foreground placeholder:text-muted-foreground w-full overflow-y-hidden px-0',
+      textareaClassName: 'min-h-12 py-2 text-sm leading-6 text-foreground placeholder:text-muted-foreground transition-shadow w-full overflow-y-hidden px-0',
       // 滚动收口在包装层（max-h-80 = 320px），不在 textarea 自身。
       inputScrollContainerClassName: 'relative min-w-0 max-h-80 overflow-y-auto',
     });

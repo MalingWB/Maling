@@ -117,6 +117,105 @@ describe('AcpConversationComposer', () => {
     expect(input.selectionStart).toBe(input.value.lastIndexOf('〔'));
   });
 
+  it('removes only the clicked skill and keeps the native command, surrounding text and caret', async () => {
+    const onSubmit = vi.fn();
+    const update = vi.fn();
+    const before = ' 甲〔✦build〕 🐈 ';
+    const after = ' 乙〔✦test〕';
+    function Draft() {
+      const [prompt, setPrompt] = React.useState('/review' + before + '〔✦build〕' + after);
+      return <AcpConversationComposer {...baseProps({ prompt, onSubmit,
+        committedSlashCommand: { prefix: '/review', description: 'Review' },
+        onPromptChange: next => { update(next); setPrompt(next); },
+      })} />;
+    }
+    await act(async () => root.render(<Draft />));
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    const buttons = host.querySelectorAll<HTMLButtonElement>('[data-inline-skill="build"] button');
+    expect(buttons).toHaveLength(2);
+    expect(buttons[1].getAttribute('aria-label')).toBe('移除: build');
+    expect(buttons[1].closest('[aria-hidden="true"]')).toBeNull();
+    expect(buttons[1].querySelector('.lucide-x')).not.toBeNull();
+    input.setSelectionRange(0, input.value.length);
+    await act(async () => buttons[1].click());
+    expect(update).toHaveBeenCalledExactlyOnceWith('/review' + before + after);
+    expect(input.value).toBe(before + after);
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([before.length, before.length]);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('deletes a selection across skills as one edit and retains the hidden command prefix', async () => {
+    const update = vi.fn();
+    const text = ' 前〔✦build〕 and 〔✦test〕尾';
+    await renderComposer({
+      prompt: '/review' + text, onPromptChange: update,
+      committedSlashCommand: { prefix: '/review', description: 'Review' },
+    });
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    input.setSelectionRange(text.indexOf('build'), text.indexOf('test') + 1);
+    const press = async (isComposing: boolean) => {
+      const event = new KeyboardEvent('keydown', { key: 'Delete', isComposing, bubbles: true, cancelable: true });
+      await act(async () => { input.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(await press(true)).toBe(false);
+    expect(update).not.toHaveBeenCalled();
+    expect(await press(false)).toBe(true);
+    expect(update).toHaveBeenCalledExactlyOnceWith('/review 前尾');
+  });
+
+  it('accepts pasting the same skill back immediately after removing it', async () => {
+    const initial = '前〔✦build〕尾';
+    function Draft() {
+      const [prompt, setPrompt] = React.useState(initial);
+      return <AcpConversationComposer {...baseProps({ prompt, onPromptChange: setPrompt })} />;
+    }
+    await act(async () => root.render(<Draft />));
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-inline-skill] button')!.click());
+    expect(input.value).toBe('前尾');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, initial);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+    });
+    expect(input.value).toBe(initial);
+    expect(host.querySelector('[data-inline-skill="build"] button')).not.toBeNull();
+  });
+
+  it('tracks hover through the textarea once per frame without capturing clicks on skill names', async () => {
+    const onPromptChange = vi.fn();
+    await renderComposer({ prompt: '〔✦build〕 and 〔✦build〕', onPromptChange });
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    const [first, second] = host.querySelectorAll<HTMLElement>('[data-inline-skill]');
+    const hit = vi.fn((x: number) => [input, x < 50 ? first : second]);
+    Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: hit });
+    const move = (clientX: number) => input.dispatchEvent(new MouseEvent('pointermove', { clientX }));
+    try {
+      move(10);
+      move(80);
+      await new Promise(requestAnimationFrame);
+      expect(hit).toHaveBeenCalledTimes(1);
+      expect(first.hasAttribute('data-hovered')).toBe(false);
+      expect(second.hasAttribute('data-hovered')).toBe(true);
+      input.dispatchEvent(new MouseEvent('pointerleave'));
+      expect(second.hasAttribute('data-hovered')).toBe(false);
+      move(80);
+      await renderComposer({ prompt: 'plain' });
+      await new Promise(requestAnimationFrame);
+      expect(hit).toHaveBeenCalledTimes(1);
+      expect(onPromptChange).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(document, 'elementsFromPoint');
+    }
+  });
+
+  it('omits skill removal buttons while the composer is disabled', async () => {
+    await renderComposer({ prompt: '〔✦build〕', inputDisabled: true });
+    expect(host.querySelector('[data-inline-skill] .lucide-wand-sparkles')).not.toBeNull();
+    expect(host.querySelector('[data-inline-skill] button')).toBeNull();
+  });
+
   it.each(['failed', 'cancelled'] as const)(
     'restores send after an ACP %s terminal notification despite stale local busy flags',
     async (terminalStatus) => {

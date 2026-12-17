@@ -95,12 +95,11 @@ export function useAgentCommands(
   }, [requestKey, agentType, workspacePath]);
 
   const catalog = snapshot?.key === requestKey ? snapshot?.catalog : null;
-  const cachedCommands = catalog?.commands ?? EMPTY_AGENT_COMMANDS;
+  const nativeCommands = sessionCommands ?? catalog?.acpCommands ?? catalog?.commands ?? EMPTY_AGENT_COMMANDS;
   const scannedSkillCommands = catalog?.skillCommands ?? EMPTY_AGENT_COMMANDS;
-  const fallbackCommands = sessionCommands == null ? cachedCommands : scannedSkillCommands;
   const commands = useMemo(
-    () => mergeSlashCommandSources(sessionCommands, fallbackCommands),
-    [fallbackCommands, sessionCommands],
+    () => mergeSlashCommandSources(nativeCommands, []),
+    [nativeCommands],
   );
 
   return {

@@ -523,6 +523,13 @@ pub struct PromptHiddenSection {
     pub content: String,
 }
 
+impl PromptHiddenSection {
+    fn is_inline_skill(&self) -> bool {
+        self.title
+            .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
+    }
+}
+
 /// Builds the hidden-context section carrying the non-secret connection specs
 /// attached to a conversation. Empty when there are none, so the agent's
 /// per-turn context only mentions connections that were actually bound. The
@@ -841,6 +848,8 @@ pub struct PromptBundle {
     pub system_prompt: String,
     pub user_prompt: String,
     pub display_text: Option<String>,
+    /// Auditable runtime blocks appended to the visible event, outside the original text.
+    pub display_audit: String,
     pub quotes: Vec<UserPromptQuote>,
     pub role: Option<UserPromptRole>,
     pub prompt_id: Option<String>,
@@ -2499,11 +2508,9 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
             && req.user_prompt_render_mode == UserPromptRenderMode::UserMessage;
         user_prompt = append_extra_hidden_sections(
             &user_prompt,
-            req.extra_hidden_sections.iter().filter(|s| {
-                manual
-                    || s.title
-                        .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
-            }),
+            req.extra_hidden_sections
+                .iter()
+                .filter(|s| manual || s.is_inline_skill()),
         );
     }
     // RawAgent 信封（直接对话等）的首条 prompt：隐式隐藏区段（远程任务上下文等）以独立标题
@@ -2566,24 +2573,37 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
         ));
     }
 
+    let direct_first = req.prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent
+        && req.session_mode == SessionMode::New
+        && req.user_prompt_render_mode == UserPromptRenderMode::RequirementTask;
+    // Keep the existing full projection for runtime-only prompts (e.g. remote tasks).
+    // A composer turn must never project the rendered role or inline skill documents.
+    let composer_first = direct_first
+        && (req.extra_hidden_sections.is_empty()
+            || turn_context.role.is_some()
+            || req
+                .extra_hidden_sections
+                .iter()
+                .any(PromptHiddenSection::is_inline_skill));
     let display_text = req
         .prompt_display
         .as_ref()
         .map(|input| input.display_text.clone())
-        .or_else(|| {
-            // A new RawAgent turn receives the requirement verbatim, before any runtime assembly.
-            // 仅当 prompt 未被 runtime 追加隐式隐藏区段时才回退为需求原文：含区段的 prompt
-            // 必须以完整 user_prompt 作为气泡投影，否则前端解析不到 <hidden> 块、审计入口丢失。
-            (req.prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent
-                && req.session_mode == SessionMode::New
-                && req.user_prompt_render_mode == UserPromptRenderMode::RequirementTask
-                && req.extra_hidden_sections.is_empty())
-            .then(|| requirement_text.clone())
-        });
+        .or_else(|| composer_first.then(|| requirement_text.clone()));
+    let display_audit = if composer_first {
+        titled_hidden_blocks(
+            req.extra_hidden_sections
+                .iter()
+                .filter(|s| !s.is_inline_skill()),
+        )
+    } else {
+        String::new()
+    };
     Ok(PromptBundle {
         system_prompt,
         user_prompt,
         display_text,
+        display_audit,
         quotes: turn_context.quotes.to_vec(),
         role: turn_context.role.cloned(),
         // Prompt identity is an orchestration concern, independent of ACP
@@ -2746,15 +2766,19 @@ fn append_extra_hidden_sections<'a>(
 /// "Gold Band runtime context" 块不同，这里每个区段保留自身标题渲染为独立 `<hidden>` 块
 /// （前端按标题折叠展示，区段边界可审计）。
 fn append_titled_hidden_sections(prompt: &str, sections: &[PromptHiddenSection]) -> String {
-    let blocks = sections
-        .iter()
-        .filter(|section| !section.content.trim().is_empty())
-        .map(|section| gold_band_hidden_block(&section.title, &section.content))
-        .collect::<Vec<_>>();
+    let blocks = titled_hidden_blocks(sections.iter());
     if blocks.is_empty() {
         return prompt.to_string();
     }
-    format!("{}\n\n{}", prompt.trim(), blocks.join("\n\n"))
+    format!("{}\n\n{blocks}", prompt.trim())
+}
+
+fn titled_hidden_blocks<'a>(sections: impl Iterator<Item = &'a PromptHiddenSection>) -> String {
+    sections
+        .filter(|section| !section.content.trim().is_empty())
+        .map(|section| gold_band_hidden_block(&section.title, &section.content))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn project_scheduled_execution(
@@ -3652,6 +3676,17 @@ mod tests {
         assert!(bundle.user_prompt.contains(text));
         assert_eq!(bundle.user_prompt.matches("FIRST_SKILL_MARKER").count(), 1);
         assert_eq!(bundle.user_prompt.matches("SECOND_SKILL_MARKER").count(), 1);
+        assert_eq!(bundle.display_text.as_deref(), Some(text));
+        req.extra_hidden_sections.push(PromptHiddenSection {
+            title: "Connections".into(),
+            content: "AUDIT_MARKER".into(),
+        });
+        let mixed = render_prompt_bundle(&req).unwrap();
+        assert_eq!(mixed.display_text.as_deref(), Some(text));
+        assert!(mixed.user_prompt.contains("AUDIT_MARKER"));
+        assert!(mixed.display_audit.contains("AUDIT_MARKER"));
+        assert!(!mixed.display_audit.contains("SKILL_MARKER"));
+        assert!(!mixed.display_audit.contains("ROLE_MARKER"));
         let follow_up: ConversationPromptInput = text.to_owned().into();
         req.session_mode = SessionMode::Continue;
         req.user_prompt_render_mode = UserPromptRenderMode::UserMessage;

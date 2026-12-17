@@ -11418,16 +11418,7 @@ fn providers_for_node(node: &NodeDsl) -> Vec<String> {
 
 pub fn command_error(error: anyhow::Error) -> CommandErrorVm {
     if let Some(error) = error.downcast_ref::<gold_band::acp::commands::InlineSkillError>() {
-        use gold_band::acp::commands::InlineSkillError;
-        return match error {
-            InlineSkillError::Unavailable(name) => CommandErrorVm::new(
-                "conversation.skill-unavailable",
-                serde_json::json!({ "name": name }),
-            ),
-            InlineSkillError::LimitExceeded => {
-                CommandErrorVm::new("conversation.skill-limit-exceeded", serde_json::json!({}))
-            }
-        };
+        return CommandErrorVm::new(error.code(), error.params());
     }
     if error.is::<gold_band::app::ConversationTaskNotFound>() {
         return CommandErrorVm::new("conversation.task-not-found", serde_json::json!({}));

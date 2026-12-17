@@ -35,7 +35,7 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 async function render(binding: ComposerConnectionBinding = { kind: 'draft', selected: null, onSelect: vi.fn() }, docked = false) {
   await act(async () => root.render(<TooltipProvider><ComposerAddMenu docked={docked} textareaRef={textareaRef} disabled={false} root={{ projectId: 'project', workspacePath: null }}
-    groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'agent', heading: '', items: [skill] }]}
+    groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'agent', heading: '', items: [skill], skills: [skill] }]}
     onChoose={onChoose} onFile={onFile} onManage={onManage} connection={binding} /></TooltipProvider>));
 }
 function find(text: string) { return [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find(el => el.textContent?.includes(text))!; }
@@ -66,6 +66,13 @@ it.each([false, true])('uses the correct space for each submenu (docked=%s)', as
     await key(document.activeElement as HTMLElement, 'Escape');
   }
 });
+it('omits the attach action when a run can only remove existing connections', async () => {
+  await render({ kind: 'run', connections: [], onRemove: vi.fn() }, true);
+  await key(document.querySelector('button')!, 'ArrowDown');
+  expect(find('acp.addSkill')).toBeDefined();
+  expect(find('connections.reference.attach')).toBeUndefined();
+  expect(listServerConnections).not.toHaveBeenCalled();
+});
 it('does not reclaim focus when a pointer dismisses the menu outside', async () => {
   await render();
   const trigger = document.querySelector('button')!;
@@ -93,7 +100,7 @@ it('returns keyboard focus to the trigger after Escape', async () => {
 });
 it.each([false, true])('hides unavailable categories even with management links (docked=%s)', async docked => {
   const renderMenu = async (items: SlashCatalogItem[]) => act(async () => root.render(
-    <TooltipProvider><ComposerAddMenu groups={[{ id: 'agent', heading: '', items }]}
+    <TooltipProvider><ComposerAddMenu groups={[{ id: 'agent', heading: '', items, skills: items.filter(item => item.skill) }]}
       docked={docked} disabled={false} root={{ projectId: 'p', workspacePath: null }}
       textareaRef={textareaRef} onChoose={onChoose} onManage={onManage} onFile={onFile} /></TooltipProvider>,
   ));
@@ -122,6 +129,27 @@ it('shows the wand on the skill entry but keeps search results text-only', async
   expect(find(skill.name).querySelector('svg, img')).toBeNull();
   expect(find(skill.name).textContent).toContain(skill.description);
 });
+it('uses the leading role icon for removal and keeps replacement on the name', async () => {
+  const onReplace = vi.fn();
+  const onRemove = vi.fn();
+  const show = async (disabled: boolean) => act(async () => root.render(<TooltipProvider>
+    <ComposerRoleChip role={{ profileId: 'test', name: 'Test', content: 'Test' }}
+      disabled={disabled} onReplace={onReplace} onRemove={onRemove} />
+  </TooltipProvider>));
+  await show(false);
+  const [remove, replace] = document.querySelectorAll<HTMLButtonElement>('[data-composer-role] button');
+  expect(remove.getAttribute('aria-label')).toBe('common.remove: Test');
+  expect(remove.querySelector('img')).not.toBeNull();
+  expect(remove.querySelector('.lucide-x')).not.toBeNull();
+  expect(replace.textContent).toBe('Test');
+  await act(async () => remove.click());
+  expect(onRemove).toHaveBeenCalledTimes(1);
+  expect(onReplace).not.toHaveBeenCalled();
+  await show(true);
+  await act(async () => { remove.click(); replace.click(); });
+  expect(onRemove).toHaveBeenCalledTimes(1);
+  expect(onReplace).not.toHaveBeenCalled();
+});
 it('opens the role search directly from the existing role chip', async () => {
   const picker = { current: null as { open: () => void } | null };
   await act(async () => root.render(<TooltipProvider><ComposerAddMenu groups={[{ id: 'roles', heading: '', items: [role] }]}
@@ -129,7 +157,7 @@ it('opens the role search directly from the existing role chip', async () => {
     <ComposerRoleChip role={{profileId:'test', name:'Test', content:'Test'}} onReplace={() => picker.current!.open()} onRemove={vi.fn()}/>
   </TooltipProvider>));
   expect(document.querySelector('[data-composer-role] img')?.getAttribute('src')).toMatch(/\/logo\.svg$/);
-  await act(async () => document.querySelector<HTMLButtonElement>('[data-composer-role] button')!.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-composer-role] button:not([aria-label])')!.click());
   expect(document.querySelector('[role=menu] [type=search]')).not.toBeNull();
   expect(find(role.name).querySelector('img')).toBeNull();
   expect(document.querySelector('[data-role-avatar]')).toBeNull();
@@ -138,7 +166,7 @@ it('opens the role search directly from the existing role chip', async () => {
 });
 it.each([false, true])('inserts one skill immediately per menu opening at the caret (docked=%s)', async docked => {
   const plan = { ...skill, name: 'test-plan', id: 'test-plan' };
-  const groups = [{ id: 'agent' as const, heading: '', items: [skill, plan] }];
+  const groups = [{ id: 'agent' as const, heading: '', items: [skill, plan], skills: [skill, plan] }];
   function Draft() {
     const [input, setInput] = useState('beforeafter');
     const slash = useSlashCommandController({ input, groups, textareaRef, onInputChange: setInput });

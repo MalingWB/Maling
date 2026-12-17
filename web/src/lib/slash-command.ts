@@ -39,6 +39,8 @@ export interface SlashCatalogGroup {
   id: 'roles' | 'agent' | 'mention-categories' | 'workspace-files';
   heading: string;
   items: SlashCatalogItem[];
+  /** Local choices remain accessible through + even when an ACP command owns the slash token. */
+  skills?: SlashCatalogItem[];
   /** Shown in place of items while a group's entries are loading, empty or failed. */
   status?: SlashCatalogGroupStatus;
 }
@@ -221,10 +223,14 @@ export function buildSlashCatalog(
   if (roles.length > 0) {
     groups.push({ id: 'roles', heading: '', items: roles });
   }
-  const names = new Set(skills.map(skill => skill.name));
-  const commandItems = commandSlashItems(commands).map(item => names.has(item.name) ? { ...item, skill: true } : item);
+  const nativeNames = new Set(commands.map(command => command.name.toLocaleLowerCase()));
+  const local = commandSlashItems(skills).map(item => ({ ...item, skill: true }));
+  const commandItems = [
+    ...commandSlashItems(commands),
+    ...local.filter(item => !nativeNames.has(item.name.toLocaleLowerCase())),
+  ].slice(0, MAX_VISIBLE_SLASH_COMMANDS);
   if (commandItems.length > 0) {
-    groups.push({ id: 'agent', heading: agentHeading, items: commandItems });
+    groups.push({ id: 'agent', heading: agentHeading, items: commandItems, skills: local });
   }
   return groups;
 }
@@ -235,7 +241,7 @@ export function flattenSlashCatalog(groups: readonly SlashCatalogGroup[]): Slash
 
 export function composerShortcutKey(groups: readonly SlashCatalogGroup[]) {
   const roles = groups.some(group => group.id === 'roles' && group.items.length);
-  const skills = groups.some(group => group.id === 'agent' && group.items.some(item => item.skill));
+  const skills = groups.some(group => group.id === 'agent' && group.skills?.length);
   if (skills) return roles ? 'acp.shortcutsWithRole' : 'acp.shortcuts';
   return roles ? 'acp.mentionFilesAndRoles' : 'acp.mentionFilesOnly';
 }

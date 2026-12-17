@@ -542,6 +542,24 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('allows taking a saved draft after removing the last role from an empty composer', async () => {
+    apiMocks.listConversationComposerDrafts.mockResolvedValue({
+      revision: 1, maxItems: 20, items: [{ id: 'saved', contentPreview: 'saved', attachmentCount: 0, quoteCount: 0,
+        workspaceFileCount: 0, createdAt: '2026-12-01T00:00:00Z' }],
+    });
+    const role = { profileId: 'review', name: 'Reviewer', content: 'Review' };
+    const { container, root } = await renderPausedDialog({ isOrchestrated: false, session: { activeRole: role } });
+    try {
+      await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-composer-role] button[aria-label]')!.click());
+      expect(container.querySelector('[data-composer-role]')).toBeNull();
+      await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-composer-draft-box-trigger]')!.click());
+      const take = document.querySelector<HTMLButtonElement>(`[data-composer-draft-id] button[aria-label="${i18n.t('acp.composerDrafts.take')}"]`);
+      expect(take?.disabled).toBe(false);
+    } finally {
+      await unmount(root);
+    }
+  });
+
   it('saves a restored role snapshot without resolving it by display name', async () => {
     const role = {
       profileId: 'pf-data',
@@ -623,12 +641,12 @@ describe('ACP runtime continue submission', () => {
     quotes: [{ id: 'quote', source: { kind: 'agentMessage', messageKey: 'original-message' }, text: 'quoted message' }],
     workspaceFiles: [],
   });
-  function mockHistory() {
+  function mockHistory(text = 'history text') {
     const cursor = { generation: 1, position: 1, messageId: 'history' };
     vi.spyOn(getRuntimeApi(), 'listComposerHistory').mockImplementation(async (_, query) => ({
-      items: query.direction === 'newer' ? [] : [{ cursor, textBytes: 12 }], head: cursor, nextCursor: null,
+      items: query.direction === 'newer' ? [] : [{ cursor, textBytes: new TextEncoder().encode(text).length }], head: cursor, nextCursor: null,
     }));
-    vi.spyOn(getRuntimeApi(), 'getComposerHistoryText').mockResolvedValue({ cursor, text: 'history text' });
+    vi.spyOn(getRuntimeApi(), 'getComposerHistoryText').mockResolvedValue({ cursor, text });
   }
   async function press(textarea: HTMLTextAreaElement, key: string) {
     await flushInteraction(() => textarea.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
@@ -701,6 +719,67 @@ describe('ACP runtime continue submission', () => {
       expect(revoke).not.toHaveBeenCalled();
     } finally {
       await act(async () => resolveStop({ kind: 'stopped', session: null, lifecycle: pausedLifecycle() }));
+      await unmount(root);
+    }
+  });
+
+  it.each(['click', 'Backspace', 'Delete'])('removes a skill from recalled text via %s without bringing back hidden draft context', async (action) => {
+    mockHistory('history〔✦review〕 text');
+    const { container, root } = await renderPausedDialog({ initialDraft: contextDraft() });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await press(textarea, 'ArrowUp');
+      expect(textarea.value).toBe('history〔✦review〕 text');
+      const remove = container.querySelector<HTMLButtonElement>('[data-conversation-composer] [data-inline-skill] button');
+      expect(remove).not.toBeNull();
+      if (action === 'click') {
+        await flushInteraction(() => remove!.click());
+      } else {
+        const caret = action === 'Backspace' ? 'history〔✦review〕'.length : 'history'.length;
+        textarea.setSelectionRange(caret, caret);
+        await press(textarea, action);
+      }
+      expect(textarea.value).toBe('history text');
+      expect(textarea.selectionStart).toBe('history'.length);
+      expectContext(container, false);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6]).toEqual({
+        displayText: 'history text', quotes: [], workspaceFiles: [],
+      });
+    } finally {
+      await unmount(root);
+    }
+  });
+
+  it('inserts a skill into the recalled selection and submits without hidden draft context', async () => {
+    mockHistory();
+    const skill = { name: 'review', description: 'Local review' };
+    const native = { name: 'review', description: 'Native review' };
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
+      projectId: 'project', agentType: 'test', updatedAt: '', commands: [native], acpCommands: [native], skillCommands: [skill],
+    });
+    const { container, root } = await renderPausedDialog({ initialDraft: contextDraft(), session: { cwd: '/project' } });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await press(textarea, 'ArrowUp');
+      expect(textarea.value).toBe('history text');
+      textarea.setSelectionRange(8, 12);
+      const trigger = container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('acp.addMenu')}"]`)!;
+      const key = (el: HTMLElement, key: string) => flushInteraction(() =>
+        el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+      const item = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent?.includes(text))!;
+      await key(trigger, 'ArrowDown');
+      await key(item(i18n.t('acp.addSkill')), 'ArrowRight');
+      const choice = item('review');
+      await flushInteraction(() => choice.click());
+      expect(textarea.value).toBe('history 〔✦review〕');
+      expect(choice.textContent).toContain('Local review');
+      expectContext(container, false);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6]).toEqual({
+        displayText: 'history 〔✦review〕', quotes: [], workspaceFiles: [],
+      });
+    } finally {
       await unmount(root);
     }
   });

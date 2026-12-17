@@ -21,6 +21,16 @@ function attachment(id: string, size = 1, preview = false): AttachmentItem {
 describe('ACP follow-up composer draft store', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it('remembers a removed role without blocking a draft or queue handoff', () => {
+    const store = new AcpComposerDraftStore();
+    const empty = { ...store.read('session'), role: null };
+    store.write('session', empty);
+    expect(store.read('session').role).toBeNull();
+    expect(store.restoreIfEmpty('session', { ...empty, content: 'queued' })).toBe(true);
+    expect(store.read('session').content).toBe('queued');
+    expect(store.restoreIfEmpty('session', empty)).toBe(false);
+  });
+
   it('restores queued content, attachment paths, and structured quotes as one composer draft', () => {
     const draft = queuedPromptToAcpComposerDraft({
       content: '继续处理',

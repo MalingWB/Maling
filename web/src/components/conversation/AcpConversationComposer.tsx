@@ -100,7 +100,7 @@ export interface AcpConversationComposerProps {
   queueSubmit: boolean;
   /** Composer draft box entry, rendered beside the attachment button. */
   draftBox?: ReactNode;
-  addMenu?: ReactNode;
+  addMenu?: ((editor: { value: string; onChange: (value: string) => void }) => ReactNode) | null;
   roleChip?: ReactNode;
   connectionContext?: ReactNode;
   supersededSession?: {
@@ -396,7 +396,7 @@ function AcpConversationComposerContent({
                 className="hidden"
                 onChange={onFilesChange}
               />
-              {addMenu}
+              {addMenu?.(history)}
               <PromptInputAction tooltip={t('acp.attachHint')}>
                 <Button
                   className="size-7 rounded-full"

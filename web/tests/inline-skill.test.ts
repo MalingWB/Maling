@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { inlineSkill, insertSkill, skillRanges, unavailableSkill } from '@/lib/inline-skill';
-import { buildSlashCatalog, composerShortcutKey, matchComposerMenuQueryAt } from '@/lib/slash-command';
+import { buildSlashCatalog, composerShortcutKey, flattenSlashCatalog, leadingNativeCommand, matchComposerMenuQueryAt } from '@/lib/slash-command';
 import { acpComposerDraftToPromptSubmission, queuedPromptToAcpComposerDraft } from '@/lib/acp-composer-draft';
 
 it('preserves both sides of the caret and transmits two references alongside one role', () => {
@@ -19,6 +19,14 @@ it('only opens slash suggestions at the beginning, and never splits an existing 
   expect(matchComposerMenuQueryAt('/re',3)).toEqual({trigger:'/',query:'re'});
   const text = inlineSkill('a');
   expect(insertSkill(text,2,2,'b').input).toBe(text+inlineSkill('b'));
+});
+
+it('keeps a native slash command when a local skill has the same name', () => {
+  const native = { name: 'review', description: 'Agent review' };
+  const local = { name: 'review', description: 'Local review' };
+  const items = flattenSlashCatalog(buildSlashCatalog('', [], [native], [local]));
+  expect(leadingNativeCommand('/review foo', items, null)?.item.description).toBe('Agent review');
+  expect(items).toHaveLength(1);
 });
 
 it('does not advertise unsupported skills or roles in the input hint', () => {
