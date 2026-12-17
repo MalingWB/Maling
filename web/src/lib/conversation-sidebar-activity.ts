@@ -6,6 +6,7 @@ import type {
   ConversationTerminalResultVm,
 } from '@/types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm } from '@/api/client';
+import { isTerminalConversationRunStatus } from '@/lib/conversation-sidebar-page-runtime';
 import { parseTimestamp } from '@/lib/datetime';
 import { findConversationTask } from '@/lib/conversation-task-state';
 import { mapConversationRecentTasks, promoteConversationRecentTasks, promoteConversationLocatedTask } from '@/lib/conversation-sidebar-loading';
@@ -34,10 +35,6 @@ export function conversationSidebarRunStateRefreshTarget(
   const runIsLoaded = task.latestRun?.runId === event.runId
     || task.runs.some((run) => run.runId === event.runId);
   return runIsLoaded ? null : { kind: 'task-runs', task };
-}
-
-function isTerminalConversationRunStatus(status: string) {
-  return ['completed', 'failed', 'cancelled', 'killed'].includes(status.trim().toLowerCase());
 }
 
 /** Background facts are kept as-is; whether they are still busy is decided at render time. */

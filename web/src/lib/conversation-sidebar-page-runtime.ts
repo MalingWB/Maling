@@ -1,3 +1,4 @@
+import { parseTimestamp } from '@/lib/datetime';
 import { dequal } from 'dequal/lite';
 import type { ConversationSidebarVm, ConversationTaskRowVm } from '@/types';
 
@@ -21,6 +22,28 @@ function mapChanged<T>(rows: T[], project: (row: T) => T): T[] {
   return next;
 }
 
+export function isTerminalConversationRunStatus(status: string) {
+  return ['completed', 'failed', 'cancelled', 'killed'].includes(status.trim().toLowerCase());
+}
+
+// Parallel pages can discover the same task before any list has a baseline.
+// Only advance an intervening projection when the incoming run proves progress.
+function advancesRun(current: ConversationTaskRowVm, incoming: ConversationTaskRowVm) {
+  const a = current.latestRun;
+  const b = incoming.latestRun;
+  if (!a || !b) return Boolean(b);
+  if (a.runId !== b.runId) {
+    const start = parseTimestamp(a.startedAt);
+    const nextStart = parseTimestamp(b.startedAt);
+    return Boolean(start && nextStart && nextStart > start);
+  }
+  const terminal = isTerminalConversationRunStatus(a.status);
+  if (terminal !== isTerminalConversationRunStatus(b.status)) return !terminal;
+  const updated = parseTimestamp(a.updatedAt);
+  const nextUpdated = parseTimestamp(b.updatedAt);
+  return Boolean(updated && nextUpdated && nextUpdated > updated);
+}
+
 /** Page membership, ordering and history belong to each list. Activity and latest run do not. */
 export function reconcileSidebarPageRuntime(
   current: ConversationSidebarVm, next: ConversationSidebarVm, incoming: ConversationTaskRowVm[], atRequest?: ConversationSidebarVm,
@@ -32,10 +55,17 @@ export function reconcileSidebarPageRuntime(
     if (atRequest && atRequest !== current) {
       const now = findConversationTask(current, row.projectId, row.taskId, row.taskUuid);
       const before = findConversationTask(atRequest, row.projectId, row.taskId, row.taskUuid);
-      // An immutable projection changed while this read was in flight. Preserve
-      // the intervening runtime facts instead of using response arrival order.
-      if (now && (!before || !dequal(now.activity ?? null, before.activity ?? null)
-        || !dequal(now.latestRun ?? null, before.latestRun ?? null))) facts = now;
+      if (now) {
+        const activityChanged = before && !dequal(now.activity ?? null, before.activity ?? null);
+        const runChanged = !before || !dequal(now.latestRun ?? null, before.latestRun ?? null);
+        if ((runChanged || activityChanged) && !advancesRun(now, row)) {
+          facts = now;
+        } else if (activityChanged && now.latestRun?.runId === row.latestRun?.runId
+          && now.latestRun?.status === row.latestRun?.status) {
+          // A newer node or timestamp does not order independent live activity.
+          facts = { ...row, activity: now.activity };
+        }
+      }
     }
     let project = byProject.get(row.projectId);
     if (!project) byProject.set(row.projectId, project = new Map());

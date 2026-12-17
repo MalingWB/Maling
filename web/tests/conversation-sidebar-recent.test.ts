@@ -42,6 +42,47 @@ function sidebarWithRecent(recentTasks: ReturnType<typeof recentRow>[]) {
 }
 
 describe('conversation sidebar recent tasks', () => {
+  it.each([true, false])('reconciles parallel first pages by run progress (running first %s)', runningFirst => {
+    const baseline = sidebarWithRecent([]);
+    const run = { runId: 'r', status: 'running', startedAt: '2026-06-01T00:00:00Z', resumable: false, updatedAt: '2026-06-01T01:00:00Z' };
+    const running = recentRow({ latestRun: run, activity: { phase: 'running', stopping: false } });
+    const done = recentRow({ latestRun: { ...run, status: 'completed', updatedAt: '2026-06-01T01:00:01Z' }, activity: null });
+    const first = applyConversationTaskPage(baseline, { projectId: 'a', tasks: [runningFirst ? running : done], errors: [] }, false, baseline);
+    const next = applyConversationRecentTaskPage(first, { tasks: [runningFirst ? done : running], errors: [] }, false, baseline);
+    for (const row of [next.tasksByWorkspace.a[0], next.recentTasks[0]]) {
+      expect(row.latestRun?.status).toBe('completed');
+      expect(row.activity).toBeNull();
+    }
+  });
+  it('accepts a newer run across concurrent pages and ignores an older run updated later', () => {
+    const baseline = sidebarWithRecent([]);
+    const old = { runId: 'run-01', startedAt: '100Z', updatedAt: '400Z', status: 'completed', resumable: false };
+    const current = { ...old, runId: 'run-02', startedAt: '1970-01-01T00:03:20Z', updatedAt: '200Z', status: 'running' };
+    for (const [first, second] of [[old, current], [current, old]]) {
+      const workspace = applyConversationTaskPage(baseline, {
+        projectId: 'a', tasks: [recentRow({ latestRun: first })], errors: [],
+      }, false, baseline);
+      const next = applyConversationRecentTaskPage(workspace, {
+        tasks: [recentRow({ latestRun: second })], errors: [],
+      }, false, baseline);
+      expect(next.tasksByWorkspace.a[0].latestRun).toEqual(current);
+      expect(next.recentTasks[0].latestRun).toEqual(current);
+    }
+  });
+
+  it('keeps live activity changes when a delayed page carries newer run metadata', () => {
+    const run = { runId: 'r', status: 'running', startedAt: '100Z', updatedAt: '100Z', resumable: false };
+    const row = recentRow({ latestRun: run, activity: { phase: 'running', stopping: false } });
+    const baseline = { ...sidebarWithRecent([row]), tasksByWorkspace: { a: [row] } };
+    const settled = applyConversationSidebarTaskActivity(baseline, 'a', row.taskId, null);
+    const snapshot = { ...row, latestRun: { ...run, updatedAt: '110Z', currentNode: 'testing' } };
+    const next = applyConversationRecentTaskPage(settled, { tasks: [snapshot], errors: [] }, false, baseline);
+    for (const projection of [next.tasksByWorkspace.a[0], next.recentTasks[0]]) {
+      expect(projection.activity).toBeNull();
+      expect(projection.latestRun?.currentNode).toBe('testing');
+    }
+  });
+
   it('drops the running-summary fallback when its own run pauses', () => {
     const row = recentRow({ activity: { phase: 'runtime-active', stopping: false },
       latestRun: { runId: 'run-1', status: 'running', outcome: null } as never });
