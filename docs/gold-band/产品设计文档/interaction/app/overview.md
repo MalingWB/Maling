@@ -145,6 +145,14 @@ UI 不应根据日志直接推断 workflow 终局，终局状态以 canonical st
 
 ## 6. Tauri 2.x MVP 实现说明
 
+开发者和 PR 使用 `npm run test:scripts` 运行脚本与主题 SDK 回归。在仓库根目录执行一次 `npm ci` 安装 Node 依赖。Agent Catalog 的增量构建测试还会调用 Cargo，PR 的 Web 检查任务会先配置稳定版 Rust。Claude capture 测试使用根包开发依赖 `split2`，实际运行诊断工具时再按其说明安装独立依赖。测试自动发现新增脚本，文件清单可通过 `npm run --silent test:scripts -- --list` 查看。PR 并行运行 Linux Rust 与 Web 检查，两者均成功时汇总检查 `verify` 通过。[全量回归提速实施方案](../../../开发计划/全量回归提速实施方案.md)
+
+`npm run web:test` 和 `npm run web:test:coverage` 均覆盖两个 Vitest 项目。`web/tests/logic/` 下的纯逻辑测试使用 Node 环境；应用测试在原有环境中初始化翻译。可用 `npm run web:test -- --project=logic` 单独验证纯逻辑文件。
+
+日常修改输入框高度交互，可执行 `npm run web:test -- web/tests/composer-resize.test.tsx` 验证真实手柄。修改 Rust 集成用例时，`cargo test -p gold-band --test ai_dynamic_node ai_dynamic_acceptance_continues` 只运行该目标下名称匹配的用例。完整 PR 工作流仍通过各自的全量入口验证两个模块。
+
+修改可滚动 Tooltip 时，`npm run web:test -- web/tests/ui-tooltip-pointer-events-contract.test.ts` 会检查所有产品 JSX 文件。需要滚动的内容仍须显式开启指针事件，嵌套 Tooltip 分别验收。
+
 桌面端 MVP 使用 Tauri 2.x + Vite + React + TypeScript 实现：
 - Tauri 后端位于 `src-tauri/`，通过 path dependency 复用 Rust core 的 `App`、runtime、storage 与 config。
 - 前端位于 `web/`，只负责桌面应用壳、页面栈、图形展示与直接操作。
@@ -152,6 +160,10 @@ UI 不应根据日志直接推断 workflow 终局，终局状态以 canonical st
 - 桌面端 workspace 不依赖 Tauri 进程启动目录：启动时恢复用户记忆，或向上查找 `.gold-band/` 作为项目根；用户可通过原生目录选择器切换 workspace。
 - 开发热加载启动命令为 `npm run dev`；需要固定当前源码快照、且不随前端或 Rust 文件修改热加载/重启时，使用默认渠道静态开发启动命令 `npm run dev:static`。该命令先将一次性 `web:build` 直接输出到本次进程独占的 `src-tauri/target/static-dev/<channel>/<snapshot>/frontend`，再让 Tauri `frontendDist` 只服务该不可变目录；退出后清理本次前端快照。后续其他进程改写 `web/dist` 不会触发当前客户端刷新，深层会话路由也不会在并行构建的清空窗口内落入临时 404。该模式同时关闭 Tauri source watcher，使用独立 Cargo target，并关闭 static dev 专用 Cargo dev profile 的 Rust debug symbols，避免与普通构建争用 Windows PDB 或触发容量限制；普通 `npm run dev` 的源码级调试能力不受影响。默认渠道构建命令为 `npm run build` / `npm run build:default`，wb 内网渠道本地临时构建命令为 `npm run build:wb`。本地渠道构建收集签名安装包和 `latest.json` 时，使用 Cargo 解析后的 target 目录（`cargo metadata` 的 `target_directory`，覆盖本机 `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` 与用户或项目 `build.target-dir`），并回退仓库内 `target/` 与 `src-tauri/target/`；不得写死某台机器的绝对路径。渠道 Tauri overlay 把 `bundle.publisher` 固定为该渠道 `productName`，Windows 应用 exe 的 `ProductName` 与 `CompanyName`（厂商）使用同一产品名：`default` 为 `Gold Band`，`wb` 为 `MALING`；不得回退 identifier 第二段，也不另维护独立厂商字段。需要复现生产 WebView 问题时，在任一渠道构建命令后追加 `-- --devtools`；该参数保持 Cargo release profile，只启用项目 `support-devtools` feature，并在本次 Tauri overlay 中关闭 updater artifacts。诊断包可通过 macOS `Cmd+Option+I` 或 Windows/Linux `Ctrl+Shift+I` 打开 WebView DevTools；不得生成或覆盖渠道 `latest.json`、不得进入正式更新发布链路。普通本地构建和 GitHub 正式发布默认不携带该能力。
 - wb 渠道因开启 metrics，`npm run build:wb` 在进入前端或 Tauri 构建前要求 `GOLD_BAND_METRICS_API_KEY`、有效的 `GOLD_BAND_WB_BASE_URL` 和有效的 `GOLD_BAND_WB_MULTICA_URL`；default 渠道不要求这些 WB 配置，`dev:wb` 不要求 metrics key，但必须配置 WB 服务基础地址与 Multica 地址。
+- `web:build` 通过 TypeScript 原生增量检查复用本工作区的 `target/web-build.tsbuildinfo`。每次构建仍运行类型检查和 Vite 生产构建。内置主题 JSON 内容相同时保留原文件，减少 Cargo 对 Rust core 的无效重编。
+- Windows 本地 `npm run build:wb`（含 `--critical`）仅对 `gold-band-desktop` 开启 Cargo release 增量编译。WB 版本号随构建时间变化，保留 Cargo 的 `target` 目录可复用未变化的桌面代码。首次建立缓存会增加编译时间和磁盘占用。Rust 核心库、其他渠道、非 Windows 平台、`--devtools` 诊断包和 GitHub 正式发布沿用原有编译配置。
+- Windows 本地 `npm run build:wb` 的 NSIS 使用 ZLIB 压缩。版本、签名和更新清单由原渠道构建入口生成。GitHub 正式发布的压缩方式由基础 Tauri 打包配置决定。同一 EXE 的对照样本中，签名安装包生成由 67 秒降到 20 秒，体积由 36.7 MiB 增到 45.2 MiB。
+
 - WB 渠道的本地开发与构建配置通过仓库根 `.env` 提供（`.env.example` 为字段模板，`.env` 已在 `.gitignore` 中忽略）。`dev-channel.mjs`、`dev-static-channel.mjs` 与 `build-channel.mjs` 三个入口统一用 `scripts/local-env.mjs` 加载它：已存在的环境变量优先，因此命令行显式导出和 CI Secret 不会被文件覆盖；`.env` 缺失时静默跳过，default 渠道无需任何配置即可启动。该机制存在的根因是 WB origin 与签名私钥只能来自 CI Secret 或团队口口相传，且 `check-wb-domain.mjs` 禁止真实 WB 域名进入仓库，导致本地新人无法自助启动。签名私钥必须区分两个 Tauri 变量：`TAURI_SIGNING_PRIVATE_KEY` 接收密钥内容本身，`TAURI_SIGNING_PRIVATE_KEY_PATH` 接收密钥文件路径；把路径写入前者会因 base64 解码失败而构建中断，且 `build-channel.mjs` 的 `${CHANNEL}_TAURI_SIGNING_PRIVATE_KEY` 兜底会把该值复制给前者，因此本地推荐只使用 `TAURI_SIGNING_PRIVATE_KEY_PATH`。
 - 只有 Windows 开发环境时，可从 GitHub Actions 手动运行 `Build Intel macOS DevTools DMG`，由固定 `macos-15-intel` runner 执行 `npm run build -- --devtools`。工作流只上传保留 7 天的 Intel DMG Artifact，并校验 `.app` 的严格 codesign 完整性、主二进制包含 `x86_64` 且只生成一个 DMG；它不创建 tag、GitHub Release、`latest.json` 或 updater 资产。Apple Secrets 完整时复用正式 macOS 签名与公证配置，全部缺失时沿用 ad-hoc identity，部分缺失时直接失败，避免产出签名状态不明确的诊断包。
 - Windows 应用图标使用单一多分辨率 `icon.ico` 同时服务开发窗口和生产 EXE；图层顺序固定为 `32 / 16 / 24 / 48 / 64 / 256`，且全部使用 32 位 RGBA。Tauri 在 Windows 下只解码 ICO 首层作为实时窗口图标，因此 32px 必须位于首层，避免 Windows 在常见任务栏 DPI 下把 16px 位图放大；其余图层继续供 EXE、资源管理器、开始菜单和安装包按目标尺寸选择。

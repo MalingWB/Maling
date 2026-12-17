@@ -26,17 +26,27 @@ export function parseChannelBuildArgs(args) {
 
 export function channelBuildPlan(overlayPath, { channel = 'default', devtools = false } = {}, platform = process.platform) {
   const tauriArgs = ['tauri', 'build', '--config', overlayPath];
+  let tauriConfigBuildOptions;
   // Local channel versions contain a timestamp and Git SHA, which WiX cannot
   // represent. Official GitHub releases use tag versions and native targets.
   if (channel !== 'default' && platform === 'win32') {
     tauriArgs.push('--bundles', 'nsis');
+    if (channel === 'wb') {
+      tauriConfigBuildOptions = { nsisCompression: 'zlib' };
+      if (!devtools) {
+        // The WB timestamp changes on each build. Pass the package override
+        // after -- so Cargo can reuse desktop code without changing the core.
+        tauriArgs.push('--', '--config', 'profile.release.package.gold-band-desktop.incremental=true');
+      }
+    }
   }
   if (devtools) {
     tauriArgs.push('--features', SUPPORT_DEVTOOLS_FEATURE);
+    tauriConfigBuildOptions = { ...tauriConfigBuildOptions, createUpdaterArtifacts: false };
   }
   return {
     tauriArgs,
-    tauriConfigBuildOptions: devtools ? { createUpdaterArtifacts: false } : undefined,
+    tauriConfigBuildOptions,
     shouldCollectReleaseArtifacts: !devtools,
   };
 }

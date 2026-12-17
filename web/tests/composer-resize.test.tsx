@@ -138,7 +138,9 @@ describe('composer manual resize', () => {
     setViewportHeight(1000);
     mount(() => 96);
     expect(probe.matches('[role="separator"][data-slot="tooltip-trigger"]')).toBe(true);
-    expect(probe.getAttribute('aria-label')).toBe(i18n.t('errors.composer.resizeHandle'));
+    expect(probe.getAttribute('aria-label')).toBe(i18n.t('conversation.composer.resizeHandle'));
+    expect(probe.getAttribute('aria-label')).toBe('拖动调整输入框高度');
+    expect(probe.hasAttribute('title')).toBe(false);
     expect(controller.read().manualHeight).toBeNull();
     expect(controller.read().promptInputMaxHeight).toBeUndefined();
     expect(controller.read().inputContainerStyle).toBeNull();

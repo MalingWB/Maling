@@ -404,7 +404,7 @@ async fn runtime_skill_rejects_revoked_claims_from_the_work_order_entrypoint() {
             let result: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(result["status"], "failed", "{reason}: {result}");
             assert_eq!(
-                result["error"], "runtime Skill claim no longer authorized",
+                result["error"], "runtime asset claim no longer authorized",
                 "{reason}"
             );
         };

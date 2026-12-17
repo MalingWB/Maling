@@ -13,7 +13,7 @@ export function ComposerResizeHandle({ resize, className }: {
   className?: string;
 }) {
   const { t } = useTranslation();
-  const label = t('errors.composer.resizeHandle');
+  const label = t('conversation.composer.resizeHandle');
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -41,7 +41,7 @@ export function ComposerResizeHandle({ resize, className }: {
           />
         </div>
       </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
+      <TooltipContent side="top" sideOffset={6}>{label}</TooltipContent>
     </Tooltip>
   );
 }

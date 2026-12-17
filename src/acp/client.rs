@@ -40,7 +40,9 @@ struct AcpPromptTurnIdentity {
     id: String,
     prompt_event_id: String,
     usage_transaction_id: String,
-    usage_transaction_seq: u64,
+    // Only a durable journal start can attest this RPC to a remote usage consumer.
+    usage_transaction_seq: Option<u64>,
+    local_only: bool,
     started_at: String,
     /// The durable user event for this logical prompt. Completed user events
     /// deliberately leave `timeline_items`, so terminal settlement must not
@@ -150,8 +152,17 @@ struct AcpContextUsageGauge {
     window_size: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum UsageJournalBaseline {
+    #[default]
+    Unchecked,
+    Ready,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AcpUsageState {
+    journal_baseline: UsageJournalBaseline,
     context: AcpContextUsageGauge,
     total_cost_usd: Option<f64>,
     latest_prompt: AcpPromptTokenUsage,
@@ -161,6 +172,67 @@ struct AcpUsageState {
     /// only accumulate prompt responses, so they no longer cover all work.
     /// Durable stickiness lives in the timeline usage projection.
     background_work_observed: bool,
+    /// 流式用量通道：本 turn 已见的逐次模型调用样本。结算通道（prompt 响应自带
+    /// `usage`）优先，缺失时才用它求和（见 `finish_stream_turn`）。
+    stream_turn: AcpStreamUsageTurn,
+}
+
+/// 流式用量样本的 turn 级收集器。按样本 `id` 去重；无 id 与超出上限的样本丢弃并计数。
+#[derive(Debug, Clone, Default)]
+struct AcpStreamUsageTurn {
+    seen_ids: HashSet<String>,
+    accepted: u32,
+    dropped_without_id: u32,
+    overflowed: u32,
+    totals: AcpPromptTokenUsage,
+}
+
+/// `finish_stream_turn` 的结论：求和结果 + 收集统计（用于「无用量来源」诊断）。
+#[derive(Debug, Clone, Default)]
+struct AcpStreamUsageTurnResult {
+    usage: Option<AcpPromptTokenUsage>,
+    accepted: u32,
+    dropped_without_id: u32,
+    overflowed: u32,
+}
+
+/// 单个 turn 保留的流式样本个数上限：正常的模型调用次数远低于此，超过说明 id 不稳定。
+const MAX_STREAM_USAGE_SAMPLES_PER_TURN: usize = 4_096;
+
+impl AcpStreamUsageTurn {
+    fn add(&mut self, usage: &AcpPromptTokenUsage) {
+        accumulate_stream_token(&mut self.totals.input_tokens, usage.input_tokens);
+        accumulate_stream_token(&mut self.totals.output_tokens, usage.output_tokens);
+        accumulate_stream_token(
+            &mut self.totals.cached_read_tokens,
+            usage.cached_read_tokens,
+        );
+        accumulate_stream_token(
+            &mut self.totals.cached_write_tokens,
+            usage.cached_write_tokens,
+        );
+        // 样本间 total 口径可能不一致，不累加；由分量求和推导。
+        self.accepted = self.accepted.saturating_add(1);
+    }
+
+    fn finish(self) -> AcpStreamUsageTurnResult {
+        let has_usage = self.totals.input_tokens.is_some()
+            || self.totals.output_tokens.is_some()
+            || self.totals.cached_read_tokens.is_some()
+            || self.totals.cached_write_tokens.is_some();
+        AcpStreamUsageTurnResult {
+            usage: has_usage.then_some(self.totals),
+            accepted: self.accepted,
+            dropped_without_id: self.dropped_without_id,
+            overflowed: self.overflowed,
+        }
+    }
+}
+
+fn accumulate_stream_token(total: &mut Option<u64>, delta: Option<u64>) {
+    if let Some(delta) = delta {
+        *total = Some(total.unwrap_or(0).saturating_add(delta));
+    }
 }
 
 impl AcpUsageState {
@@ -169,6 +241,7 @@ impl AcpUsageState {
         compaction: Option<AcpContextCompactionState>,
     ) -> Self {
         Self {
+            journal_baseline: UsageJournalBaseline::Unchecked,
             context: AcpContextUsageGauge {
                 confirmed_used: prior.used_tokens.filter(|used| *used > 0),
                 window_size: prior.context_window_size.filter(|size| *size > 0),
@@ -190,7 +263,39 @@ impl AcpUsageState {
             },
             compaction,
             background_work_observed: false,
+            stream_turn: AcpStreamUsageTurn::default(),
         }
+    }
+
+    /// prompt turn 开始：丢弃上一 turn 的流式样本。
+    fn begin_stream_turn(&mut self) {
+        self.stream_turn = AcpStreamUsageTurn::default();
+    }
+
+    /// 收集一帧内识别出的流式用量样本：同一 `id` 的重复通知只记一次。
+    fn observe_stream_usage(&mut self, samples: Vec<AcpStreamUsageSample>) {
+        for sample in samples {
+            let Some(id) = sample.id else {
+                // 无稳定 id：重复推送无法去重，宁可丢弃也不重复计费。
+                self.stream_turn.dropped_without_id =
+                    self.stream_turn.dropped_without_id.saturating_add(1);
+                continue;
+            };
+            if self.stream_turn.seen_ids.contains(&id) {
+                continue;
+            }
+            if self.stream_turn.seen_ids.len() >= MAX_STREAM_USAGE_SAMPLES_PER_TURN {
+                self.stream_turn.overflowed = self.stream_turn.overflowed.saturating_add(1);
+                continue;
+            }
+            self.stream_turn.seen_ids.insert(id);
+            self.stream_turn.add(&sample.usage);
+        }
+    }
+
+    /// 取走本 turn 的流式样本合计并重置。结算通道缺失时由调用方写入用量 journal。
+    fn finish_stream_turn(&mut self) -> AcpStreamUsageTurnResult {
+        std::mem::take(&mut self.stream_turn).finish()
     }
 
     /// Fold one provider sample into the canonical session usage state.
@@ -346,16 +451,22 @@ impl AcpUsageState {
 
 fn prepare_attempt_usage_after_reuse_decision(
     usage: &mut AcpUsageState,
-    attempt_usage_ready: &mut bool,
     continue_ref: Option<&Value>,
     recover: impl FnOnce() -> Result<AcpAttemptUsageRecovery>,
-) -> Result<()> {
-    if !*attempt_usage_ready {
-        usage.apply_recovered_attempt_usage(recover()?);
-        *attempt_usage_ready = true;
+) {
+    if usage.journal_baseline == UsageJournalBaseline::Unchecked {
+        usage.journal_baseline = match recover() {
+            Ok(recovered) => {
+                usage.apply_recovered_attempt_usage(recovered);
+                UsageJournalBaseline::Ready
+            }
+            Err(error) => {
+                tracing::warn!(%error, "ACP usage recovery unavailable; retaining snapshot totals");
+                UsageJournalBaseline::Unavailable
+            }
+        };
     }
     usage.inherit_continued_session_context(continue_ref);
-    Ok(())
 }
 
 use crate::acp::branches::{
@@ -411,8 +522,9 @@ use crate::acp::timeline::{
     TimelineCompactionPolicy, TimelineStore, read_indexed_prompt_anchor_events,
 };
 use crate::acp::usage::{
-    AcpAttemptTokenTotals, AcpAttemptUsageRecovery, AcpPromptTokenUsage, append_prompt_completed,
-    append_prompt_started, prompt_usage_transaction_id, repair_attempt_usage,
+    AcpAttemptTokenTotals, AcpAttemptUsageRecovery, AcpPromptTokenUsage, AcpStreamUsageSample,
+    append_prompt_completed_scoped, append_prompt_started_scoped, prompt_usage_transaction_id,
+    repair_attempt_usage,
 };
 use crate::config::{
     AcpAdapterConfig, DEFAULT_ACP_PROMPT_TERMINAL_ROUTE_TIMEOUT_MS, DiagnosticError,
@@ -1943,6 +2055,7 @@ fn acp_prompt_rpc_failure(error: &Value) -> anyhow::Error {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpRuntimePolicy {
+    pub local_only_transcript: bool,
     pub foreground_lease_ttl: Duration,
     pub foreground_lease_renew_interval: Duration,
     pub prompt_terminal_route_timeout: Duration,
@@ -1962,6 +2075,7 @@ pub struct AcpRuntimePolicy {
 impl Default for AcpRuntimePolicy {
     fn default() -> Self {
         Self {
+            local_only_transcript: false,
             foreground_lease_ttl: Duration::from_secs(90),
             foreground_lease_renew_interval: Duration::from_secs(30),
             prompt_terminal_route_timeout: Duration::from_millis(
@@ -1985,6 +2099,7 @@ impl Default for AcpRuntimePolicy {
 impl From<&RuntimeConfig> for AcpRuntimePolicy {
     fn from(config: &RuntimeConfig) -> Self {
         Self {
+            local_only_transcript: false,
             foreground_lease_ttl: Duration::from_secs(config.acp_session_foreground_lease_ttl_secs),
             foreground_lease_renew_interval: Duration::from_secs(
                 config.acp_session_foreground_lease_renew_interval_secs,
@@ -2685,7 +2800,6 @@ struct AcpRuntime<'a> {
     system_prompt_append: Option<String>,
     session_title: Option<String>,
     usage: AcpUsageState,
-    attempt_usage_ready: bool,
     active_timeline_streams: HashMap<String, AcpBranchTimelineStreams>,
     timing_state: AcpTimingState,
     live_update: Option<&'a dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
@@ -3347,7 +3461,7 @@ pub fn run_prompt(
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
     mcp_servers: &[Value],
     session_update: Option<&dyn Fn() -> Result<()>>,
-    prompt_accepted: Option<&dyn Fn(&str) -> Result<()>>,
+    prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
 ) -> Result<AcpPromptRun> {
     let mut lifecycle_terminal_guard = AcpLifecycleTerminalGuard::new(
@@ -3414,7 +3528,7 @@ fn run_prompt_inner(
     live_update: Option<&dyn Fn(&AcpUiEvent, AcpLiveTimelinePosition) -> Result<()>>,
     mcp_servers: &[Value],
     session_update: Option<&dyn Fn() -> Result<()>>,
-    prompt_accepted: Option<&dyn Fn(&str) -> Result<()>>,
+    prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     stop_probe: Option<RuntimeStopProbe>,
 ) -> Result<AcpPromptRun> {
     let run_prompt_started_at = Instant::now();
@@ -3582,10 +3696,19 @@ fn run_prompt_inner(
             .insert(runtime.paths.attempt_dir.to_string(), entry);
     }
     runtime.write_worker_ref(provider_id, &workspace_dir, session_mode, restored, None)?;
-    let prompt_turn = runtime.record_user_prompt_event(provider_id, prompt, restored)?;
+    let prompt_turn = runtime.record_user_prompt_event(
+        provider_id,
+        prompt,
+        restored,
+        runtime_policy.local_only_transcript,
+    )?;
     commit_runtime_control_prompt(&runtime.paths.attempt_dir, prompt)?;
     runtime.control.mark_accepted();
-    publish_prompt_accepted(prompt_accepted, &prompt_turn.id)?;
+    publish_prompt_accepted(
+        prompt_accepted,
+        &prompt_turn.id,
+        prompt_turn.usage_transaction_seq,
+    )?;
     runtime.write_session("running", restored, None, capabilities.clone(), None)?;
     if acp_session_title_refresh_enabled {
         runtime.refresh_session_title_and_persist(
@@ -3866,11 +3989,12 @@ fn run_prompt_inner(
 }
 
 fn publish_prompt_accepted(
-    prompt_accepted: Option<&dyn Fn(&str) -> Result<()>>,
+    prompt_accepted: Option<crate::provider::AcpPromptAccepted<'_>>,
     prompt_id: &str,
+    journaled_operation_seq: Option<u64>,
 ) -> Result<()> {
     if let Some(prompt_accepted) = prompt_accepted {
-        prompt_accepted(prompt_id)?;
+        prompt_accepted(prompt_id, journaled_operation_seq)?;
     }
     Ok(())
 }
@@ -4842,7 +4966,6 @@ impl<'a> AcpRuntime<'a> {
             system_prompt_append: None,
             session_title: None,
             usage,
-            attempt_usage_ready: false,
             active_timeline_streams,
             timing_state,
             live_update,
@@ -5090,7 +5213,7 @@ impl<'a> AcpRuntime<'a> {
             )? {
                 return Ok(true);
             }
-            self.recover_attempt_usage_after_reuse_miss(continue_ref.as_ref())?;
+            self.recover_attempt_usage_after_reuse_miss(continue_ref.as_ref());
             let restore_capabilities =
                 SessionRestoreCapabilities::from_agent_capabilities(agent_capabilities);
             let restore_intent = if self.runtime_policy.external_session_sync_enabled {
@@ -5214,7 +5337,7 @@ impl<'a> AcpRuntime<'a> {
             bail!("ACP continue requires an existing session id");
         }
 
-        self.recover_attempt_usage_after_reuse_miss(continue_ref.as_ref())?;
+        self.recover_attempt_usage_after_reuse_miss(continue_ref.as_ref());
 
         if !skipped_mcp_diagnostic_recorded {
             self.record_skipped_mcp_servers(provider_id, skipped_mcp_servers);
@@ -5230,24 +5353,16 @@ impl<'a> AcpRuntime<'a> {
         )
     }
 
-    fn recover_attempt_usage_after_reuse_miss(
-        &mut self,
-        continue_ref: Option<&Value>,
-    ) -> Result<()> {
-        prepare_attempt_usage_after_reuse_decision(
-            &mut self.usage,
-            &mut self.attempt_usage_ready,
-            continue_ref,
-            || {
-                repair_attempt_usage(
-                    &self.paths.snapshot,
-                    &self.paths.timeline,
-                    &self.paths.raw,
-                    &self.paths.prompt_usage,
-                    true,
-                )
-            },
-        )
+    fn recover_attempt_usage_after_reuse_miss(&mut self, continue_ref: Option<&Value>) {
+        prepare_attempt_usage_after_reuse_decision(&mut self.usage, continue_ref, || {
+            repair_attempt_usage(
+                &self.paths.snapshot,
+                &self.paths.timeline,
+                &self.paths.raw,
+                &self.paths.prompt_usage,
+                true,
+            )
+        })
     }
 
     fn start_new_session(
@@ -5385,7 +5500,6 @@ impl<'a> AcpRuntime<'a> {
         self.config_catalog_observed_at = entry.config_catalog_observed_at.clone();
         self.usage = entry.usage.clone();
         self.native_subagents = entry.native_subagents.clone();
-        self.attempt_usage_ready = true;
         self.provider_freshness = entry.provider_freshness.clone();
         self.sync_required = attached_sync_required(
             entry.external_session_sync_enabled,
@@ -6176,6 +6290,7 @@ impl<'a> AcpRuntime<'a> {
         provider_id: &str,
         prompt: &PromptBundle,
         restored: bool,
+        local_only: bool,
     ) -> Result<AcpPromptTurnIdentity> {
         let session_id = self
             .session_id
@@ -6295,20 +6410,33 @@ impl<'a> AcpRuntime<'a> {
         self.record_pending_config_rollbacks(hidden_from_chat)?;
         let usage_transaction_id =
             prompt_usage_transaction_id(&prompt_event_id, retry_attempt, operation_seq);
-        append_prompt_started(
-            &self.paths.prompt_usage,
-            &usage_transaction_id,
-            operation_seq,
-            &operation_timestamp,
-            Some(provider_id),
-            self.model_override.as_deref(),
-        )?;
+        // Without an established baseline the snapshot already includes this RPC;
+        // writing a delta as well would count it again on the next cold recovery.
+        let usage_transaction_seq = if self.usage.journal_baseline == UsageJournalBaseline::Ready {
+            append_prompt_started_scoped(
+                &self.paths.prompt_usage,
+                &usage_transaction_id,
+                operation_seq,
+                &operation_timestamp,
+                Some(provider_id),
+                self.model_override.as_deref(),
+                local_only,
+            )
+            .inspect_err(|error| {
+                tracing::warn!(%error, turn_id = %prompt_id, "ACP usage journal start unavailable");
+            })
+            .ok()
+            .map(|()| operation_seq)
+        } else {
+            None
+        };
         let turn_id = prompt_id;
         let identity = AcpPromptTurnIdentity {
             id: turn_id,
             prompt_event_id: user_event.id.clone(),
             usage_transaction_id,
-            usage_transaction_seq: operation_seq,
+            usage_transaction_seq,
+            local_only,
             started_at: user_event.timestamp.clone(),
             event: user_event,
         };
@@ -6340,8 +6468,65 @@ impl<'a> AcpRuntime<'a> {
             identity.started_at.clone(),
         )?);
         self.pending_retry_prompt_event = None;
+        // 新 turn：结算通道与流式通道都从零开始。
+        self.usage.begin_stream_turn();
         self.active_prompt_turn = Some(identity.clone());
         Ok(identity)
+    }
+
+    /// 结算通道缺失时的流式回退：把本 turn 收集的逐次模型调用样本求和后写成
+    /// `PromptCompleted`（与结算通道同一条 journal 记录，下游（擅长/快照/多重上报）
+    /// 无需感知来源差异）。两条通道都没有用量时记诊断——这是按 adapter 排查 token
+    /// 来源的唯一入口。
+    fn journal_stream_turn_usage(
+        &mut self,
+        prompt_turn: &AcpPromptTurnIdentity,
+        provider_id: &str,
+        settlement_without_usage: Option<&AcpPromptTokenUsage>,
+    ) {
+        let outcome = self.usage.finish_stream_turn();
+        let usage = outcome.usage.or_else(|| settlement_without_usage.cloned());
+        let Some(usage) = usage else {
+            append_structured_diagnostic_best_effort(
+                &self.paths.diagnostics,
+                "warn",
+                "acp.usage.source-missing",
+                Some(json!({
+                    "turnId": prompt_turn.id,
+                    "adapter": self.connection.adapter().adapter_id,
+                    "usageSamples": outcome.accepted,
+                    "samplesWithoutId": outcome.dropped_without_id,
+                    "samplesOverflowed": outcome.overflowed,
+                })),
+            );
+            return;
+        };
+        self.record_turn_usage(prompt_turn, provider_id, None, usage);
+    }
+
+    fn record_turn_usage(
+        &mut self,
+        prompt_turn: &AcpPromptTurnIdentity,
+        provider_id: &str,
+        request_id: Option<Value>,
+        usage: AcpPromptTokenUsage,
+    ) {
+        if let Some(seq) = prompt_turn.usage_transaction_seq
+            && let Err(error) = append_prompt_completed_scoped(
+                &self.paths.prompt_usage,
+                &prompt_turn.usage_transaction_id,
+                seq,
+                &current_timestamp(),
+                request_id,
+                &usage,
+                Some(provider_id),
+                self.model_override.as_deref(),
+                prompt_turn.local_only,
+            )
+        {
+            tracing::warn!(%error, turn_id = %prompt_turn.id, "ACP usage journal completion unavailable");
+        }
+        self.usage.record_prompt_usage(usage);
     }
 
     fn mark_prompt_terminal_failure(
@@ -6758,22 +6943,27 @@ impl<'a> AcpRuntime<'a> {
                         let value = response.frame;
                         self.append_inbound_frame(&value);
                         let result = value.get("result").cloned().unwrap_or_else(|| json!({}));
+                        // 结算通道：prompt 响应自带 usage 时优先作为权威值；
+                        // 但全零 usage 只表示适配器「未上报」，此时让位给流式通道。
+                        let settlement_usage = value
+                            .get("error")
+                            .is_none()
+                            .then(|| AcpPromptTokenUsage::from_prompt_result(&result))
+                            .flatten();
+                        let settlement_authoritative = settlement_usage
+                            .as_ref()
+                            .is_some_and(AcpPromptTokenUsage::has_positive_tokens);
                         let response_failure = prompt_result_failure(&result);
-                        if value.get("error").is_none()
-                            && let Some(prompt_usage) =
-                                AcpPromptTokenUsage::from_prompt_result(&result)
+                        if let Some(prompt_usage) = settlement_usage
+                            .as_ref()
+                            .filter(|_| settlement_authoritative)
                         {
-                            append_prompt_completed(
-                                &self.paths.prompt_usage,
-                                &prompt_turn.usage_transaction_id,
-                                prompt_turn.usage_transaction_seq,
-                                &current_timestamp(),
+                            self.record_turn_usage(
+                                prompt_turn,
+                                provider_id,
                                 Some(Value::from(request.id)),
-                                &prompt_usage,
-                                Some(provider_id),
-                                self.model_override.as_deref(),
-                            )?;
-                            self.usage.record_prompt_usage(prompt_usage);
+                                prompt_usage.clone(),
+                            );
                         }
                         if value.get("error").is_some() {
                             self.drain_available_inbound_bounded()?;
@@ -6808,6 +6998,17 @@ impl<'a> AcpRuntime<'a> {
                                     converged: false,
                                 });
                             }
+                        }
+                        // 结算通道缺失或未上报（适配器不在 prompt 响应里带有效 usage）时，
+                        // 用本 turn 收集的流式样本求和作为该 turn 的用量结算值。放在两类终态
+                        // 排空之后（成功：路由水位 + quiet drain；错误/取消：bounded drain）：
+                        // 尾部 usage_update 也算本 turn 的消费，取消的 turn 同样有账。
+                        if !settlement_authoritative {
+                            self.journal_stream_turn_usage(
+                                prompt_turn,
+                                provider_id,
+                                settlement_usage.as_ref(),
+                            );
                         }
                         self.maybe_emit_live_timing_update(Instant::now(), "tick")?;
                         if let Some(error) = value.get("error") {
@@ -7018,6 +7219,14 @@ impl<'a> AcpRuntime<'a> {
             } else {
                 None
             };
+
+        // 流式用量通道：只在前台 prompt turn 内收集（后台工作的用量不在 turn 结算口径内）。
+        // 识别器是通用的 token 字段识别，不认 agent：任何把逐次模型调用用量放进
+        // `usage`/`rawUsage`/`modelUsage`/`tokenUsage`（顶层或 `_meta` 下一层）的适配器都覆盖。
+        if self.active_prompt_turn.is_some() {
+            let samples = crate::acp::usage::stream_usage_samples(&update);
+            self.usage.observe_stream_usage(samples);
+        }
 
         if let Some(direct) = &self.direct {
             // Client-owned provenance: this describes delivery outside a user prompt,
@@ -10376,8 +10585,8 @@ mod tests {
         AcpAttemptUsageRecovery, AcpCancelDrainTimeout, AcpCancelled, AcpContextCompactionState,
         AcpPromptOutputAccumulator, AcpPromptRetryState, AcpPromptRouteDrainTimeout,
         AcpPromptRouteUnavailable, AcpPromptTerminalState, AcpPromptTokenUsage, AcpRuntime,
-        AcpRuntimePolicy, AcpUsageState, AttachedSessionReusePlan, CancelNotificationPhase,
-        DOCTOR_DIAGNOSTIC_TARGET_SIZE, NESTED_AGENT_TRANSCRIPT_CAPABILITY,
+        AcpRuntimePolicy, AcpStreamUsageSample, AcpUsageState, AttachedSessionReusePlan,
+        CancelNotificationPhase, DOCTOR_DIAGNOSTIC_TARGET_SIZE, NESTED_AGENT_TRANSCRIPT_CAPABILITY,
         PARAMETERIZED_MODEL_PICKER_CAPABILITY, PROMPT_CANCEL_DRAIN_FRAME_BUDGET,
         PROMPT_CANCEL_TIMEOUT, PriorAttemptMetrics, PromptActivity, PromptBundle, PromptVisibility,
         ProviderControlRegistration, ProviderFreshnessBaseline, RuntimeStopProbe,
@@ -11211,7 +11420,8 @@ mod tests {
             id: "turn".into(),
             prompt_event_id: "prompt".into(),
             usage_transaction_id: "usage".into(),
-            usage_transaction_seq: 1,
+            usage_transaction_seq: Some(1),
+            local_only: false,
             started_at: "1Z".into(),
             event: crate::acp::events::normalize_session_update(
                 1,
@@ -11764,8 +11974,18 @@ mod tests {
         .unwrap();
         println!();
         std::io::stdout().flush().unwrap();
+        let mut cancelling_prompt = None;
         for line in std::io::stdin().lock().lines() {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if frame["method"] == "session/cancel"
+                && let Some(id) = cancelling_prompt.take()
+            {
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"cancel acknowledged"}})
+                );
+                std::io::stdout().flush().unwrap();
+            }
             if frame.get("id").is_none() {
                 continue;
             }
@@ -11796,7 +12016,56 @@ mod tests {
                         .is_none()
                 );
             }
-            let response = if frame["method"] == "test/request" {
+            if stall_method.starts_with("journal-fault-") {
+                if stall_method == "journal-fault-recovery" && frame["method"] == "session/new" {
+                    std::fs::remove_dir("attempt/acp.prompt-usage.jsonl").unwrap();
+                }
+                let inject_at = match stall_method.as_str() {
+                    "journal-fault-recovery" => "initialize",
+                    "journal-fault-start" | "journal-fault-admission" => "session/new",
+                    _ => "session/prompt",
+                };
+                if frame["method"] == inject_at {
+                    let journal = std::path::Path::new("attempt/acp.prompt-usage.jsonl");
+                    if journal.is_file() {
+                        std::fs::remove_file(journal).unwrap();
+                    }
+                    std::fs::create_dir(journal).unwrap();
+                }
+            }
+            let response = if stall_method == "healthy-no-usage"
+                && frame["method"] == "session/prompt"
+            {
+                json!({"result":{"stopReason":"end_turn"}})
+            } else if stall_method.starts_with("journal-fault-")
+                && frame["method"] == "session/prompt"
+            {
+                let update = json!({"sessionUpdate":"usage_update", "usage":{"messageId":"sample-1", "input_tokens":7}});
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"doctor-fixture-session","update":update}})
+                );
+                match stall_method.as_str() {
+                    "journal-fault-rpc-error" => {
+                        json!({"error":{"code":-32603,"message":"ORIGINAL_PROMPT_FAILURE"}})
+                    }
+                    "journal-fault-cancel" => {
+                        cancelling_prompt = Some(frame["id"].clone());
+                        // A broken client must fail the test instead of hanging on fixture stdin.
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_secs(30));
+                            std::process::exit(1);
+                        });
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"doctor-fixture-session","update":{"sessionUpdate":"tool_call","toolCallId":"cancel-target","kind":"read","title":"Read","status":"in_progress"}}})
+                        );
+                        std::io::stdout().flush().unwrap();
+                        continue;
+                    }
+                    _ => json!({"result":{"stopReason":"end_turn", "usage":{"inputTokens":11}}}),
+                }
+            } else if frame["method"] == "test/request" {
                 println!("{}", frame["params"]["request"]);
                 json!({"result":{}})
             } else if frame["method"] == "test/wake" {
@@ -12263,9 +12532,12 @@ mod tests {
 
     #[test]
     fn canonical_prompt_accepted_error_is_not_downgraded_to_best_effort() {
-        let callback = |_prompt_id: &str| anyhow::bail!("canonical transition failed");
+        let callback = |_prompt_id: &str, op| {
+            assert_eq!(op, Some(9));
+            anyhow::bail!("canonical transition failed")
+        };
 
-        let error = super::publish_prompt_accepted(Some(&callback), "turn-1").unwrap_err();
+        let error = super::publish_prompt_accepted(Some(&callback), "turn-1", Some(9)).unwrap_err();
 
         assert!(error.to_string().contains("canonical transition failed"));
     }
@@ -12425,18 +12697,107 @@ mod tests {
         assert_prompt_execution_failure("prompt-failure-worker-ref");
     }
 
-    fn assert_prompt_execution_failure(fixture: &str) {
+    #[test]
+    fn journal_fault_recovery_preserves_prompt_success() {
+        assert_journal_fault_outcome("journal-fault-recovery", false);
+    }
+
+    #[test]
+    fn journal_fault_start_preserves_prompt_success() {
+        assert_journal_fault_outcome("journal-fault-start", false);
+    }
+
+    #[test]
+    fn journal_fault_settlement_preserves_prompt_success() {
+        assert_journal_fault_outcome("journal-fault-settlement", false);
+    }
+
+    #[test]
+    fn journal_fault_stream_preserves_provider_error() {
+        assert_prompt_execution_failure("journal-fault-rpc-error");
+    }
+
+    #[test]
+    fn journal_fault_stream_preserves_cancellation() {
+        assert_journal_fault_outcome("journal-fault-cancel", true);
+    }
+
+    #[test]
+    fn journal_fault_does_not_hide_required_admission_error() {
+        let (result, terminal, _) = run_terminal_fixture("journal-fault-admission");
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("required admission write failed"),
+            "{error:#}"
+        );
+        assert_eq!(terminal["latestTurnStatus"], "failed");
+    }
+
+    fn assert_journal_fault_outcome(fixture: &str, cancelled: bool) {
+        let (result, terminal, _) = run_terminal_fixture(fixture);
+        let run = result.unwrap();
+        let (outcome, reason, status, tokens) = if cancelled {
+            (
+                crate::app::AcpTurnOutcome::Cancelled,
+                "cancelled",
+                "cancelled",
+                7,
+            )
+        } else {
+            (
+                crate::app::AcpTurnOutcome::Completed,
+                "end_turn",
+                "completed",
+                11,
+            )
+        };
+        assert_eq!(run.turn_outcome, outcome);
+        assert_eq!(run.stop_reason.as_deref(), Some(reason));
+        assert_eq!(run.input_tokens, Some(tokens));
+        assert_eq!(terminal["latestTurnStatus"], status);
+        assert!(terminal["turnError"].is_null());
+    }
+
+    fn run_terminal_fixture(
+        fixture: &str,
+    ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join("attempt"))
+            .unwrap();
+        let first = run_terminal_fixture_turn(&cwd, fixture, "turn-fixture");
+        if fixture == "journal-fault-recovery" {
+            // A cold runtime must not count both the snapshot baseline and the same RPC.
+            assert_eq!(first.1["attemptInputTokens"], 11);
+            let (next, snapshot, _) =
+                run_terminal_fixture_turn(&cwd, "healthy-no-usage", "next-turn");
+            assert_eq!(
+                next.unwrap().turn_outcome,
+                crate::app::AcpTurnOutcome::Completed
+            );
+            assert_eq!(
+                snapshot["attemptInputTokens"], 11,
+                "cold recovery duplicated the first RPC"
+            );
+        }
+        first
+    }
+
+    fn run_terminal_fixture_turn(
+        cwd: &Utf8PathBuf,
+        fixture: &str,
+        turn_id: &str,
+    ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
         use crate::acp::events::{
             AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
         };
-        let root = tempfile::tempdir().unwrap();
-        let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
         let attempt = cwd.join("attempt");
         let snapshot = attempt.join("acp.snapshot.json");
-        crate::acp::branches::initialize_standalone_agent_timeline_storage(&attempt).unwrap();
         let submission = AcpPromptSubmission {
-            turn_id: "turn-fixture".into(),
-            operation_id: "operation-fixture".into(),
+            turn_id: turn_id.into(),
+            operation_id: format!("operation-{turn_id}"),
             adapter_id: "prompt-failure-fixture".into(),
             adapter_display_name: "Fixture".into(),
             cwd: cwd.to_string(),
@@ -12462,13 +12823,29 @@ mod tests {
                 .push(crate::storage::read_json::<Value>(&snapshot)?);
             Ok(())
         };
+        let on_live = |event: &AcpUiEvent, _: crate::provider::AcpLiveTimelinePosition| {
+            if fixture == "journal-fault-cancel"
+                && event.tool_call_id.as_deref() == Some("cancel-target")
+            {
+                super::request_prompt_cancel(&attempt);
+            }
+            Ok(())
+        };
+        let accepted = std::cell::Cell::new(None);
+        let on_accepted = |_: &str, seq| {
+            accepted.set(Some(seq));
+            if fixture == "journal-fault-admission" {
+                anyhow::bail!("required admission write failed");
+            }
+            Ok(())
+        };
         let result = super::run_prompt(
             "prompt-failure-fixture",
             &doctor_fixture_config(fixture),
             cwd.clone(),
             cwd.clone(),
             attempt.clone(),
-            &non_runtime_control_test_prompt("turn-fixture"),
+            &non_runtime_control_test_prompt(turn_id),
             SessionMode::New,
             None,
             false,
@@ -12482,15 +12859,38 @@ mod tests {
             500_000,
             AcpRuntimePolicy::default(),
             owner,
-            None,
+            Some(&on_live),
             &[],
             Some(&on_update),
-            None,
+            Some(&on_accepted),
             None,
         );
         super::AdapterConnectionManager::shared()
             .close_workspace_connections_bounded(&cwd, Duration::from_secs(2))
             .unwrap();
+        if fixture.starts_with("journal-fault-") {
+            let recovery_finished = fixture == "journal-fault-recovery" && result.is_ok();
+            assert_eq!(
+                attempt.join("acp.prompt-usage.jsonl").is_dir(),
+                !recovery_finished
+            );
+            if result.is_ok() || fixture == "journal-fault-rpc-error" {
+                // Business acceptance still runs, but cannot attest an unwritten journal start.
+                assert_eq!(
+                    accepted.get().expect("prompt admitted").is_some(),
+                    !matches!(fixture, "journal-fault-start" | "journal-fault-recovery")
+                );
+            }
+        }
+        (
+            result,
+            crate::storage::read_json(&snapshot).unwrap(),
+            published.into_inner(),
+        )
+    }
+
+    fn assert_prompt_execution_failure(fixture: &str) {
+        let (result, terminal, published) = run_terminal_fixture(fixture);
         let error = result
             .err()
             .expect("fixture must fail inside session/prompt");
@@ -12498,15 +12898,22 @@ mod tests {
             format!("{error:#}").contains("ORIGINAL_PROMPT_FAILURE"),
             "{error:#}"
         );
-        let terminal = crate::storage::read_json::<Value>(&snapshot).unwrap();
+        assert_eq!(
+            normalize_runtime_error(&error).code_str(),
+            "provider.acp-prompt-failed"
+        );
         assert_eq!(terminal["latestTurnStatus"], "failed");
+        assert_eq!(
+            terminal["turnError"]["code"]["code"],
+            "provider.acp-prompt-failed"
+        );
+        assert_eq!(terminal["turnError"]["raw"]["code"], -32603);
         assert!(
             terminal["turnError"]["diagnostic"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("ORIGINAL_PROMPT_FAILURE")
         );
-        let published = published.borrow();
         let failed: Vec<_> = published
             .iter()
             .filter(|value| value["latestTurnStatus"] == "failed")
@@ -13046,17 +13453,15 @@ mod tests {
             }))
             .unwrap(),
         );
-        let mut attempt_usage_ready = true;
+        usage.journal_baseline = super::UsageJournalBaseline::Ready;
 
         prepare_attempt_usage_after_reuse_decision(
             &mut usage,
-            &mut attempt_usage_ready,
             None,
             || -> anyhow::Result<AcpAttemptUsageRecovery> {
                 panic!("attached reuse must not read journal, Timeline prompt index, or raw log")
             },
-        )
-        .unwrap();
+        );
 
         assert_eq!(usage.latest_prompt.total_tokens, Some(366));
         assert_eq!(usage.attempt_totals.total_tokens, Some(366));
@@ -13168,6 +13573,194 @@ mod tests {
         );
 
         assert_eq!(state.attempt_totals.total_tokens, Some(460));
+    }
+
+    fn stream_sample(
+        id: Option<&str>,
+        input: Option<u64>,
+        output: Option<u64>,
+        cached_read: Option<u64>,
+    ) -> AcpStreamUsageSample {
+        AcpStreamUsageSample {
+            id: id.map(str::to_string),
+            usage: AcpPromptTokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                cached_read_tokens: cached_read,
+                cached_write_tokens: None,
+                total_tokens: None,
+            },
+        }
+    }
+
+    #[test]
+    fn stream_usage_turn_dedupes_repeated_sample_ids_and_sums_distinct_calls() {
+        let mut state = AcpUsageState::default();
+        state.begin_stream_turn();
+        // 同一 messageId 的用量会在多帧里重复推送，只能计一次。
+        state.observe_stream_usage(vec![
+            stream_sample(Some("msg-1"), Some(100), Some(20), Some(300)),
+            stream_sample(Some("msg-1"), Some(100), Some(20), Some(300)),
+        ]);
+        state.observe_stream_usage(vec![stream_sample(Some("msg-2"), Some(50), Some(10), None)]);
+
+        let outcome = state.finish_stream_turn();
+        assert_eq!(outcome.accepted, 2);
+        assert_eq!(outcome.dropped_without_id, 0);
+        let usage = outcome.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(150));
+        assert_eq!(usage.output_tokens, Some(30));
+        assert_eq!(usage.cached_read_tokens, Some(300));
+    }
+
+    #[test]
+    fn stream_usage_turn_drops_samples_without_a_stable_id() {
+        let mut state = AcpUsageState::default();
+        state.begin_stream_turn();
+        state.observe_stream_usage(vec![
+            stream_sample(None, Some(100), Some(20), None),
+            stream_sample(Some("msg-1"), Some(30), Some(5), None),
+        ]);
+
+        let outcome = state.finish_stream_turn();
+        assert_eq!(outcome.accepted, 1);
+        assert_eq!(outcome.dropped_without_id, 1);
+        assert_eq!(outcome.usage.unwrap().input_tokens, Some(30));
+
+        // 只收到无 id 样本时没有可上报的用量，必须保持 None 以便触发诊断。
+        let mut state = AcpUsageState::default();
+        state.begin_stream_turn();
+        state.observe_stream_usage(vec![stream_sample(None, Some(100), Some(20), None)]);
+        assert!(state.finish_stream_turn().usage.is_none());
+    }
+
+    #[test]
+    fn stream_usage_turn_resets_between_turns_and_bounds_sample_count() {
+        let mut state = AcpUsageState::default();
+        state.begin_stream_turn();
+        state.observe_stream_usage(vec![stream_sample(Some("stale"), Some(999), None, None)]);
+        // 新 turn 开始时上一 turn 的样本不得泄漏。
+        state.begin_stream_turn();
+        state.observe_stream_usage(vec![stream_sample(Some("fresh"), Some(10), None, None)]);
+        assert_eq!(
+            state.finish_stream_turn().usage.unwrap().input_tokens,
+            Some(10)
+        );
+
+        let mut state = AcpUsageState::default();
+        state.begin_stream_turn();
+        for index in 0..super::MAX_STREAM_USAGE_SAMPLES_PER_TURN {
+            state.observe_stream_usage(vec![stream_sample(
+                Some(&format!("id-{index}")),
+                Some(1),
+                None,
+                None,
+            )]);
+        }
+        state.observe_stream_usage(vec![stream_sample(
+            Some("id-overflow"),
+            Some(1),
+            None,
+            None,
+        )]);
+        let outcome = state.finish_stream_turn();
+        assert_eq!(outcome.overflowed, 1);
+        assert_eq!(
+            outcome.usage.unwrap().input_tokens,
+            Some(super::MAX_STREAM_USAGE_SAMPLES_PER_TURN as u64)
+        );
+    }
+
+    #[test]
+    fn stream_usage_fallback_settles_a_turn_when_provider_reports_no_tokens() {
+        let (_root, mut runtime) = native_subagent_fixture();
+        let identity = super::AcpPromptTurnIdentity {
+            id: "turn".into(),
+            prompt_event_id: "prompt".into(),
+            usage_transaction_id: "usage".into(),
+            usage_transaction_seq: Some(1),
+            local_only: false,
+            started_at: "1Z".into(),
+            event: crate::acp::events::normalize_session_update(
+                1,
+                Some("parent".into()),
+                &json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"prompt"}}),
+            ),
+        };
+        runtime.active_prompt_turn = Some(identity.clone());
+        runtime.usage.begin_stream_turn();
+        // codebuddy 形态：用量在 usage_update 的 _meta 里，按 messageId 去重。
+        let codebuddy_usage = |message_id: &str, input: u64, output: u64, cached: u64| {
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 1200,
+                "size": 200_000,
+                "_meta": {
+                    "codebuddy.ai/messageId": message_id,
+                    "usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_read_input_tokens": cached
+                    }
+                }
+            })
+        };
+        native_update(
+            &mut runtime,
+            "parent",
+            codebuddy_usage("msg-1", 100, 20, 300),
+        );
+        native_update(
+            &mut runtime,
+            "parent",
+            codebuddy_usage("msg-1", 100, 20, 300),
+        );
+        native_update(&mut runtime, "parent", codebuddy_usage("msg-2", 50, 10, 0));
+        runtime.active_prompt_turn = None;
+
+        runtime.journal_stream_turn_usage(&identity, "codebuddy", None);
+
+        let segments = crate::acp::usage::read_prompt_usage_segments(&runtime.paths.attempt_dir);
+        assert_eq!(segments.len(), 1, "one PromptCompleted per turn");
+        assert_eq!(segments[0].turn_id, "usage");
+        assert_eq!(segments[0].usage.input_tokens, Some(150));
+        assert_eq!(segments[0].usage.output_tokens, Some(30));
+        assert_eq!(segments[0].usage.cached_read_tokens, Some(300));
+        assert_eq!(runtime.usage.latest_prompt.input_tokens, Some(150));
+        assert_eq!(runtime.usage.attempt_totals.input_tokens, Some(150));
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn stream_usage_fallback_preserves_zero_settlement_without_samples() {
+        let (_root, mut runtime) = native_subagent_fixture();
+        let identity = super::AcpPromptTurnIdentity {
+            id: "turn".into(),
+            prompt_event_id: "prompt".into(),
+            usage_transaction_id: "usage".into(),
+            usage_transaction_seq: Some(1),
+            local_only: false,
+            started_at: "1Z".into(),
+            event: crate::acp::events::normalize_session_update(
+                1,
+                Some("parent".into()),
+                &json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"prompt"}}),
+            ),
+        };
+        let zero_settlement = AcpPromptTokenUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            cached_read_tokens: None,
+            cached_write_tokens: None,
+            total_tokens: None,
+        };
+        runtime.usage.begin_stream_turn();
+        runtime.journal_stream_turn_usage(&identity, "adapter", Some(&zero_settlement));
+
+        let segments = crate::acp::usage::read_prompt_usage_segments(&runtime.paths.attempt_dir);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].usage.input_tokens, Some(0));
+        runtime.shutdown();
     }
 
     #[test]

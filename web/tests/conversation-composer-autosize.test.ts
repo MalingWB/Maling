@@ -44,10 +44,11 @@ describe('conversation composer autosize contract', () => {
     // multica chip / 斜杠标签（绝对定位在包装层内）随正文首行滚出视野，不再悬浮遮挡。
     expect(composerSource).toContain('maxHeight={null}');
     expect(composerSource).not.toContain('textareaMaxHeightPx');
+    // The adornment must be inside the scroller. Its ref and resize style may
+    // appear on either side of className in the opening tag.
     expect(composerSource).toMatch(
-      /<div\s+[^>]*className=\{CONVERSATION_HOME_COMPOSER_LAYOUT\.inputScrollContainerClassName\}[^>]*>\s*<ComposerLeadingAdornment\b/u,
+      /<div\b[^>]*\bclassName=\{CONVERSATION_HOME_COMPOSER_LAYOUT\.inputScrollContainerClassName\}[^>]*>\s*<ComposerLeadingAdornment\b/u,
     );
-    // leading adornment 槽在滚动包装层内使用共享的绝对定位类。
     expect(adornmentSource).toContain(
       '${COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME} left-0 top-2 max-w-full',
     );

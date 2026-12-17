@@ -1058,7 +1058,6 @@
       "continue-launch-channel-closed": "工作流恢复未能启动，请重试。"
     },
     "composer": {
-      "resizeHandle": "拖动调整输入框高度",
       "context-limit-exceeded": "上下文最多包含 {{max}} 个引用和附件。",
       "referenceUnavailable": "引用已失效"
     },
@@ -3303,6 +3302,7 @@
       "connectionsTerminal": "连接"
     },
     "composer": {
+      "resizeHandle": "拖动调整输入框高度",
       "remoteNeedLocalWorkspace": "请先添加本地工作空间，再执行需求",
       "remoteBindingTag": "{{source}} · {{title}}",
       "removeRemoteBinding": "解除任务绑定",

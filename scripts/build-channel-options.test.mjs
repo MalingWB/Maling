@@ -58,11 +58,41 @@ test('local timestamped WB builds use NSIS on Windows and native bundles elsewhe
       if (platform === 'win32') {
         assert.ok(bundlesIndex >= 0, 'timestamped local versions cannot be packaged as MSI');
         assert.equal(plan.tauriArgs[bundlesIndex + 1], 'nsis');
+        assert.equal(plan.tauriConfigBuildOptions?.nsisCompression, 'zlib');
       } else {
         assert.equal(bundlesIndex, -1, 'use native bundle targets outside Windows');
+        assert.equal(plan.tauriConfigBuildOptions?.nsisCompression, undefined);
       }
       assert.equal(plan.shouldCollectReleaseArtifacts, !devtools);
     }
+  }
+});
+
+test('Windows WB builds pass the desktop-only release override through Tauri to Cargo', () => {
+  for (const args of [['wb'], ['wb', '--critical']]) {
+    const options = parseChannelBuildArgs(args);
+    assert.deepEqual(channelBuildPlan('tauri.wb.conf.json', options, 'win32'), {
+      tauriArgs: [
+        'tauri', 'build', '--config', 'tauri.wb.conf.json', '--bundles', 'nsis',
+        '--', '--config', 'profile.release.package.gold-band-desktop.incremental=true',
+      ],
+      tauriConfigBuildOptions: { nsisCompression: 'zlib' },
+      shouldCollectReleaseArtifacts: true,
+    });
+  }
+});
+
+test('diagnostics, non-Windows builds and other channels keep their existing Cargo settings', () => {
+  for (const [platform, args] of [
+    ['win32', ['wb', '--devtools']],
+    ['win32', ['wb', '--critical', '--devtools']],
+    ['win32', ['default']],
+    ['win32', ['other']],
+    ['darwin', ['wb']],
+    ['linux', ['wb']],
+  ]) {
+    const plan = channelBuildPlan('overlay.json', parseChannelBuildArgs(args), platform);
+    assert.equal(plan.tauriArgs.some(arg => arg.includes('incremental=')), false, `${platform} ${args.join(' ')}`);
   }
 });
 

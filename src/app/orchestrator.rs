@@ -133,6 +133,14 @@ impl PreparedRun {
         &self.data.as_ref().expect("prepared run data exists").run
     }
 
+    pub(super) fn set_connection_specs(&mut self, specs: Vec<crate::app::ConnectionSpec>) {
+        self.data
+            .as_mut()
+            .expect("prepared run data exists")
+            .run
+            .connection_specs = specs;
+    }
+
     pub fn accept(mut self) -> AcceptedRun {
         if let Some(runtime_candidate) = self.runtime_candidate.take() {
             runtime_candidate.commit();
@@ -161,13 +169,6 @@ pub struct AcceptedRun {
 impl AcceptedRun {
     pub fn run(&self) -> &RunState {
         &self.data.run
-    }
-
-    /// 生来自带连接绑定（连接→对话 阶段4/6）：必须在 launch **之前**调用——后台
-    /// 首轮线程会读 run.json 构建 prompt 与会话，launch 后再绑定既输掉首轮的隐藏
-    /// 上下文，也会被后台线程回写的 run 状态冲掉（两者都在现场发生过）。
-    pub fn set_connection_specs(&mut self, specs: Vec<crate::app::ConnectionSpec>) {
-        self.data.run.connection_specs = specs;
     }
 }
 
@@ -7254,8 +7255,10 @@ fn dynamic_output_contract_for_node(
         .map(|emission_mode| dynamic_output_contract(ctx, graph, node, emission_mode))
 }
 
+pub(super) const DYNAMIC_NODE_ATTEMPT_ID: &str = "attempt-001";
+
 pub(crate) fn dynamic_attempt_id(_node: &DynamicNodeState) -> String {
-    "attempt-001".to_string()
+    DYNAMIC_NODE_ATTEMPT_ID.to_owned()
 }
 
 fn dynamic_proposal_file_path(ctx: &DynamicExecutionContext<'_>, proposal_id: &str) -> Utf8PathBuf {
@@ -10559,7 +10562,7 @@ fn execute_dynamic_worker(
         let live_update = ctx.app.acp_live_update_for(live_update_context.clone());
         let session_update = ctx.app.acp_session_update_for(live_update_context.clone());
         let prompt_accepted = ctx.app.acp_prompt_accepted_for(live_update_context);
-        let runtime_prompt_accepted = |prompt_id: &str| {
+        let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
             transition_dynamic_leaf_runtime_phase(
                 ctx,
                 &node.id,
@@ -10568,7 +10571,7 @@ fn execute_dynamic_worker(
                 RuntimeExecutionPhase::RunningNode,
             )?;
             if let Some(callback) = prompt_accepted.as_ref() {
-                callback(prompt_id)?;
+                callback(prompt_id, native_operation_seq)?;
             }
             Ok(())
         };
@@ -11245,7 +11248,7 @@ fn execute_dynamic_agent_stage(
         .runtime_execution_id
         .clone()
         .ok_or_else(|| anyhow!("dynamic node `{}` has no active execution", node.id))?;
-    let runtime_prompt_accepted = |prompt_id: &str| {
+    let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
         transition_dynamic_leaf_runtime_phase(
             ctx,
             &node.id,
@@ -11254,7 +11257,7 @@ fn execute_dynamic_agent_stage(
             RuntimeExecutionPhase::RunningNode,
         )?;
         if let Some(callback) = prompt_accepted.as_ref() {
-            callback(prompt_id)?;
+            callback(prompt_id, native_operation_seq)?;
         }
         Ok(())
     };
@@ -18313,7 +18316,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(prompt_accepted) = prompt_accepted {
-                prompt_accepted("dispatch-plan-prompt")?;
+                prompt_accepted("dispatch-plan-prompt", None)?;
             }
             self.run_worker(req)
         }
@@ -20296,7 +20299,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(callback) = prompt_accepted {
-                callback("successor-panic-test")?;
+                callback("successor-panic-test", None)?;
             }
             self.run_worker(req)
         }
@@ -20354,7 +20357,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(callback) = prompt_accepted {
-                callback("retry-admission-test")?;
+                callback("retry-admission-test", None)?;
             }
             self.run_worker(req)
         }

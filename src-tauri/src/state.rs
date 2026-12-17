@@ -81,25 +81,22 @@ fn project_manifest_io_error(error: &anyhow::Error) -> Option<&std::io::Error> {
 }
 
 impl DesktopContext {
-    pub fn from_current_dir() -> Result<Self> {
+    pub fn from_current_dir() -> Result<(Self, StateConfig)> {
         let cwd = std::env::current_dir().context("failed to read current directory")?;
         let cwd = Utf8PathBuf::from_path_buf(cwd)
             .map_err(|_| anyhow::anyhow!("working directory is not valid UTF-8"))?;
         Self::from_workspace(resolve_initial_workspace(&cwd))
     }
 
-    pub fn from_workspace(repo_root: Utf8PathBuf) -> Result<Self> {
+    fn from_workspace(repo_root: Utf8PathBuf) -> Result<(Self, StateConfig)> {
         let resolved_repo_root = find_workspace_root(&repo_root);
         let needs_workspace = resolved_repo_root.is_none();
         let repo_root = resolved_repo_root.unwrap_or(repo_root);
         let paths = GoldBandPaths::new(repo_root.clone());
         gold_band::onboarding::initialization::initialize(&paths)?;
-        let (settings, mut state) = load_configs(&paths)?;
-        WorkspaceIdentityMigrator::new(&paths)
-            .execute(
-                (!needs_workspace).then_some(repo_root.as_path()),
-                &mut state,
-            )
+        let settings = load_desktop_settings(&paths)?;
+        let state = WorkspaceIdentityMigrator::new(&paths)
+            .load_state((!needs_workspace).then_some(repo_root.as_path()))
             .map_err(|error| anyhow::anyhow!("{}: {error}", error.code()))?;
         if !needs_workspace {
             provision_project_manifest_for_desktop(&paths)?;
@@ -111,13 +108,16 @@ impl DesktopContext {
         if needs_workspace {
             recent_workspaces.retain(|w| w != repo_root.as_str());
         }
-        Ok(Self {
-            repo_root,
-            config,
-            recent_workspaces,
-            needs_workspace,
-            connection_mcp_endpoint: None,
-        })
+        Ok((
+            Self {
+                repo_root,
+                config,
+                recent_workspaces,
+                needs_workspace,
+                connection_mcp_endpoint: None,
+            },
+            state,
+        ))
     }
 
     pub fn app(&self) -> App {
@@ -1900,7 +1900,7 @@ fn nearest_parent_containing(start: &Utf8Path, marker: &str) -> Option<Utf8PathB
     }
 }
 
-fn load_configs(paths: &GoldBandPaths) -> Result<(SettingsConfig, StateConfig)> {
+fn load_desktop_settings(paths: &GoldBandPaths) -> Result<SettingsConfig> {
     let mut settings = crate::multica::config::load_startup_settings(paths)?;
     let mut settings_changed = false;
     if settings.desktop_language.is_none() {
@@ -1928,8 +1928,7 @@ fn load_configs(paths: &GoldBandPaths) -> Result<(SettingsConfig, StateConfig)> 
         complete_legacy_avatar_personalization(&paths.user_gold_band_dir())
             .map_err(|error| anyhow::anyhow!(error.code))?;
     }
-    let state: StateConfig = read_json(&paths.user_state_file()).unwrap_or_default();
-    Ok((settings, state))
+    Ok(settings)
 }
 
 fn recent_workspaces(state: &StateConfig, repo_root: &Utf8Path) -> Vec<String> {
@@ -2020,9 +2019,9 @@ mod tests {
                     assert!(!paths.user_settings_file().exists(), "clean channel home");
                 }
                 let load = || {
-                    DesktopContext::from_workspace(paths.repo_root.clone())
-                        .unwrap()
-                        .config
+                    let (context, _) =
+                        DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+                    context.config
                 };
                 let first = load();
                 let id = crate::multica::config::get_daemon_id(&first)
@@ -2043,7 +2042,7 @@ mod tests {
             let id = "  legacy-id  ";
             seed_daemon_settings(paths, Some(id), Some("fixture"));
             let before = std::fs::read(paths.user_settings_file()).unwrap();
-            let context = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
             assert_eq!(
                 crate::multica::config::get_daemon_id(&context.config).as_deref(),
                 Some(id)
@@ -2060,9 +2059,8 @@ mod tests {
             let mut expected: serde_json::Value = read_json(&file).unwrap();
             expected["otherBuildSetting"] = serde_json::json!({"mode": 2});
             write_json(&file, &expected).unwrap();
-            let config = DesktopContext::from_workspace(paths.repo_root.clone())
-                .unwrap()
-                .config;
+            let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            let config = context.config;
             let mut actual: serde_json::Value = read_json(&file).unwrap();
             let key = "desktopMulticaDaemonId";
             assert_eq!(
@@ -2089,7 +2087,7 @@ mod tests {
                 .share_mode(1)
                 .open(paths.user_settings_file())
                 .unwrap();
-            let context = DesktopContext::from_workspace(paths.repo_root.clone())
+            let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone())
                 .expect("identity failure must not block desktop startup");
             assert_eq!(crate::multica::config::get_daemon_id(&context.config), None);
             assert_eq!(
@@ -2104,10 +2102,40 @@ mod tests {
                 Some(" \t")
             );
             drop(held);
-            let recovered = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+            let (recovered, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
             assert!(
                 uuid::Uuid::parse_str(&recovered.config.desktop_multica_daemon_id.unwrap()).is_ok()
             );
+        });
+    }
+
+    #[test]
+    fn concurrent_first_starts_observe_one_committed_workspace_identity() {
+        with_daemon_startup_home(|paths| {
+            let first = paths.repo_root.join("first");
+            let second = paths.repo_root.join("second");
+            for workspace in [&first, &second] {
+                std::fs::create_dir_all(workspace).unwrap();
+            }
+            let barrier = std::sync::Barrier::new(2);
+            let start = |workspace: &Utf8Path| {
+                let migrator = WorkspaceIdentityMigrator::new(paths);
+                barrier.wait();
+                migrator.load_state(Some(workspace)).unwrap()
+            };
+            let (left, right) = std::thread::scope(|scope| {
+                let other = scope.spawn(|| start(&second));
+                (start(&first), other.join().unwrap())
+            });
+            let persisted: StateConfig = read_json(&paths.user_state_file()).unwrap();
+            assert_eq!(persisted.conversation_workspaces.len(), 1);
+            for state in [left, right] {
+                assert_eq!(state.conversation_workspaces.len(), 1);
+                assert_eq!(
+                    state.conversation_workspaces[0].project_id,
+                    persisted.conversation_workspaces[0].project_id
+                );
+            }
         });
     }
 
@@ -2119,11 +2147,8 @@ mod tests {
             let barrier = std::sync::Barrier::new(2);
             let start = || {
                 barrier.wait();
-                DesktopContext::from_workspace(paths.repo_root.clone())
-                    .unwrap()
-                    .config
-                    .desktop_multica_daemon_id
-                    .unwrap()
+                let (context, _) = DesktopContext::from_workspace(paths.repo_root.clone()).unwrap();
+                context.config.desktop_multica_daemon_id.unwrap()
             };
             let id = std::thread::scope(|s| {
                 let other = s.spawn(start);

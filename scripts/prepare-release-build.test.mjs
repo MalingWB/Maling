@@ -43,6 +43,7 @@ test('release preparation uses WB identity and exact tag version without exposin
   assert.equal(overlay.identifier, wb.identifier);
   assert.equal(overlay.mainBinaryName, wb.mainBinaryName);
   assert.equal(overlay.bundle.targets, undefined, 'inherit native all-platform targets');
+  assert.equal(overlay.bundle.windows, undefined, 'inherit the official Windows bundle settings');
   assert.equal(overlay.plugins.updater.pubkey, wb.updaterPublicKey);
   assert.deepEqual(overlay.plugins.updater.endpoints, [wb.updaterEndpoint]);
   assert.equal(readFileSync(githubOutput, 'utf8'), 'release_name=MALING v1.2.3\n');

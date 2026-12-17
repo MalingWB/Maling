@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::multica::error::MulticaError;
 use crate::multica::markdown_source::markdown_source_to_plain_text;
+use crate::multica::transcript::{TranscriptMessage, UsageRow};
 
 /// PAT 创建请求（`POST /api/tokens` body）。serde 默认序列化为 snake_case 键。
 #[derive(Debug, Serialize)]
@@ -83,6 +84,13 @@ const NETWORK_RETRY_BASE_SECS: u64 = 1;
 /// 与取消检测的及时性。给这些调用更短的 per-request 上界，使退化网络下单 tick 也能快速失败、
 /// 下一 tick（3s）重试——而非一个 tick 阻塞数分钟。
 const LIVENESS_TIMEOUT_SECS: u64 = 10;
+
+/// 执行记录（messages/usage）单次上报超时（秒）。
+///
+/// 上报由独立的 500ms flush worker 驱动、失败即丢，不需要与心跳共享短超时语义；但也不能用
+/// client 级 30s 把一批消息吊太久（worker 串行、会推迟后续批次与终态排空）。10s 足以覆盖一次
+/// 正常批量写入。
+const TRANSCRIPT_REQUEST_TIMEOUT_SECS: u64 = 10;
 
 /// 单个 issue 附件下载超时（秒），覆盖 client 级 30s 默认值（M5-bu）。
 ///
@@ -762,6 +770,13 @@ pub struct RuntimeAssetSummary {
 pub enum RuntimeAssetPayload {
     Role(gold_band::app::MulticaRoleExchange),
     Workflow(gold_band::app::MulticaWorkflowExchange),
+    WorkflowLegacy {
+        id: String,
+        name: String,
+        #[serde(rename = "isBuiltIn")]
+        is_built_in: bool,
+        workflow: gold_band::dsl::WorkflowDsl,
+    },
     Skill(super::runtime_assets::runtime_skill::WireSkillBundle),
 }
 
@@ -825,7 +840,9 @@ fn daemon_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         "x-client-capabilities",
-        reqwest::header::HeaderValue::from_static("runtime-assets-skill-v1"),
+        reqwest::header::HeaderValue::from_static(
+            "runtime-assets-skill-v1, runtime-assets-workflow-roles-v1",
+        ),
     );
     headers
 }
@@ -946,6 +963,22 @@ impl MulticaClient {
         body: &T,
         per_request_timeout: Option<Duration>,
     ) -> Result<Response, MulticaError> {
+        let response = self
+            .json_send_raw(method, path, workspace_id, body, per_request_timeout)
+            .await?;
+        map_status(path, response.status())?;
+        Ok(response)
+    }
+
+    /// Preserve the HTTP status for endpoints with a specific rejection contract.
+    async fn json_send_raw<T: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        workspace_id: Option<&str>,
+        body: &T,
+        per_request_timeout: Option<Duration>,
+    ) -> Result<Response, MulticaError> {
         let mut req = self.http.request(method.clone(), self.url(path));
         if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
             req = req.bearer_auth(t);
@@ -956,13 +989,10 @@ impl MulticaClient {
         if let Some(d) = per_request_timeout {
             req = req.timeout(d);
         }
-        let resp = req
-            .json(body)
+        req.json(body)
             .send()
             .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("{method} {path} failed: {e}")))?;
-        map_status(path, resp.status())?;
-        Ok(resp)
+            .map_err(|e| MulticaError::NetworkFailed(format!("{method} {path} failed: {e}")))
     }
 
     /// 发送带 body 的已认证 POST 并按状态码映射错误，返回反序列化结果。
@@ -1303,12 +1333,40 @@ impl MulticaClient {
         request_id: &str,
         report: &RuntimeAssetsInstallReport,
     ) -> Result<(), MulticaError> {
+        let path = format!("/api/daemon/runtimes/{runtime_id}/assets/install/{request_id}/result");
+        let bundled = report.status == "completed"
+            && matches!(&report.payload, Some(RuntimeAssetPayload::Workflow(w)) if !w.roles.is_empty());
+        let status = self.send_asset_report(&path, report, bundled).await?;
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            // The gateway definitively rejected the bytes. Retry delivery only of the
+            // small terminal report, even if its response is subsequently lost.
+            let failure = RuntimeAssetsInstallReport {
+                status: "failed",
+                payload: None,
+                result: None,
+                error: Some("multica.workflow.export-payload-too-large".into()),
+            };
+            let status = self.send_asset_report(&path, &failure, true).await?;
+            map_status(&path, status)?;
+        }
+        Ok(())
+    }
+
+    async fn send_asset_report(
+        &self,
+        path: &str,
+        report: &RuntimeAssetsInstallReport,
+        distinguish_413: bool,
+    ) -> Result<StatusCode, MulticaError> {
         self.with_network_retry("report_runtime_assets_install", || async {
-            let path =
-                format!("/api/daemon/runtimes/{runtime_id}/assets/install/{request_id}/result");
-            self.json_send(Method::POST, &path, None, report, None)
-                .await?;
-            Ok(())
+            let status = self
+                .json_send_raw(Method::POST, path, None, report, None)
+                .await?
+                .status();
+            if !(distinguish_413 && status == StatusCode::PAYLOAD_TOO_LARGE) {
+                map_status(path, status)?;
+            }
+            Ok(status)
         })
         .await
     }
@@ -1630,7 +1688,7 @@ impl MulticaClient {
     ) -> Result<Vec<BoardIssue>, MulticaError> {
         let mut url = self.issue_route("/api/daemon/workspaces", workspace_id, "board")?;
         url.query_pairs_mut()
-            .append_pair("scope", "mine")
+            .append_pair("scope", "maling")
             .append_pair("limit", &ISSUE_BOARD_PAGE_LIMIT.to_string());
         let pat = self.issue_pat()?;
         let mut board = Vec::<BoardIssue>::new();
@@ -1839,6 +1897,53 @@ impl MulticaClient {
             Ok(())
         })
         .await
+    }
+
+    // ===== 执行记录（transcript）实时上报 =====
+
+    /// `POST /api/daemon/tasks/{tid}/messages` —— 执行记录批量上报。
+    ///
+    /// **单次尝试、不重试**：协议明确批次原子（整批成功或整批丢弃），且 seq 表上无唯一约束，
+    /// 重发同 seq 会产生重复行——失败只能丢，下一批用新 seq 继续。
+    /// daemon task 维度接口只用 PAT，不带 `X-Workspace-ID`；空批次由调用方跳过。
+    pub async fn post_task_messages(
+        &self,
+        task_id: &str,
+        messages: &[TranscriptMessage],
+    ) -> Result<(), MulticaError> {
+        let path = format!("/api/daemon/tasks/{task_id}/messages");
+        let body = serde_json::json!({ "messages": messages });
+        self.json_send(
+            Method::POST,
+            &path,
+            None,
+            &body,
+            Some(Duration::from_secs(TRANSCRIPT_REQUEST_TIMEOUT_SECS)),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `POST /api/daemon/tasks/{tid}/usage` —— token 用量上报。
+    ///
+    /// 服务端按 `(task_id, provider, model)` **整体替换**，所以 `usage` 必须是该任务截至当前的
+    /// 累计总量（可重复上报）。同样单次尝试、不重试，失败由调用方记日志后丢弃。
+    pub async fn post_task_usage(
+        &self,
+        task_id: &str,
+        usage: &[UsageRow],
+    ) -> Result<(), MulticaError> {
+        let path = format!("/api/daemon/tasks/{task_id}/usage");
+        let body = serde_json::json!({ "usage": usage });
+        self.json_send(
+            Method::POST,
+            &path,
+            None,
+            &body,
+            Some(Duration::from_secs(TRANSCRIPT_REQUEST_TIMEOUT_SECS)),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `POST /api/daemon/tasks/{tid}/session` —— PinTaskSession（接入方案 C8）。
@@ -2257,7 +2362,7 @@ pub(super) fn test_client(base_url: String) -> MulticaClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gold_band::dsl::WorkflowDsl;
     use serde_json::json;
@@ -2441,7 +2546,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_board_reads_mine_in_200_row_pages() {
+    async fn issue_board_reads_maling_in_200_row_pages() {
         for count in [0_usize, 1, 200, 201, 5000] {
             let pages = count.div_ceil(200).max(1);
             let responses = (0..pages)
@@ -2479,7 +2584,7 @@ mod tests {
                 assert_eq!(
                     request.lines().next().unwrap(),
                     format!(
-                        "GET /api/daemon/workspaces/team%2Fx/board?scope=mine&limit=200{cursor} HTTP/1.1"
+                        "GET /api/daemon/workspaces/team%2Fx/board?scope=maling&limit=200{cursor} HTTP/1.1"
                     )
                 );
                 assert!(
@@ -2518,7 +2623,7 @@ mod tests {
         assert_eq!(row.assignee_name.as_deref(), Some("Reviewer"));
         assert_eq!(row.issue_kind.as_deref(), Some("test"));
         assert!(server.join().unwrap()[1].starts_with(
-            "GET /api/daemon/workspaces/ws/board?scope=mine&limit=200&cursor=a%26b HTTP/1.1"
+            "GET /api/daemon/workspaces/ws/board?scope=maling&limit=200&cursor=a%26b HTTP/1.1"
         ));
     }
 
@@ -3264,7 +3369,7 @@ mod tests {
 
     /// 裸 TCP mock（`metrics/heartbeat.rs` 同款先例）：按序逐连接返回固定 (status, body)，
     /// `Connection: close` 强制每请求新连接；记录收到的请求原文（headers + body）供断言。
-    fn mock_http_responses(
+    pub(crate) fn mock_http_responses(
         responses: Vec<(u16, impl AsRef<str> + Send + 'static)>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         mock_http_with_stats(responses, |_, _| {})
@@ -3355,6 +3460,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_task_messages_sends_daemon_batch_without_workspace_header() {
+        // 契约：daemon task 维度接口、PAT、无 X-Workspace-ID；body 为 {"messages":[...]}，
+        // 消息字段按 multica 五种类型序列化（type 改名、None 字段省略）。
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"status":"ok"}"#)]);
+        let client = test_client(base);
+        let mut first = TranscriptMessage::body(
+            crate::multica::transcript::model::TYPE_TEXT,
+            "hello".to_string(),
+        );
+        first.seq = 1;
+        let mut second =
+            TranscriptMessage::tool_use("Bash".into(), serde_json::json!({"command": "ls"}));
+        second.seq = 2;
+        client
+            .post_task_messages("t-1", &[first, second])
+            .await
+            .expect("messages must be accepted");
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/daemon/tasks/t-1/messages"),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""messages":[{"seq":1,"type":"text","content":"hello"}"#),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""type":"tool_use","tool":"Bash","input":{"command":"ls"}"#),
+            "{request}"
+        );
+        assert!(
+            !request.to_ascii_lowercase().contains("x-workspace-id"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_task_usage_sends_cumulative_rows() {
+        // 契约：{"usage":[...]}，七字段（含恒为 0 的 cost_usd_ticks → 服务端按费率估算）。
+        let (base, handle) = mock_http_responses(vec![(200, r#"{"status":"ok"}"#)]);
+        let client = test_client(base);
+        let rows = vec![UsageRow {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-5-5".into(),
+            input_tokens: 30,
+            output_tokens: 12,
+            cache_read_tokens: 4,
+            cache_write_tokens: 2,
+            cost_usd_ticks: 0,
+        }];
+        client
+            .post_task_usage("t-1", &rows)
+            .await
+            .expect("usage must be accepted");
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("POST /api/daemon/tasks/t-1/usage"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains(
+                r#""usage":[{"provider":"anthropic","model":"claude-sonnet-5-5","input_tokens":30,"output_tokens":12,"cache_read_tokens":4,"cache_write_tokens":2,"cost_usd_ticks":0}]"#
+            ),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn post_task_messages_maps_404_to_task_not_found() {
+        // 404 = 任务已不可见/无权：由 reporter 据此停止继续上报（不再重试）。
+        let (base, handle) = mock_http_responses(vec![(404, r#"{"error":"not found"}"#)]);
+        let client = test_client(base);
+        let mut message =
+            TranscriptMessage::body(crate::multica::transcript::model::TYPE_TEXT, "x".into());
+        message.seq = 1;
+        let error = client
+            .post_task_messages("gone", &[message])
+            .await
+            .expect_err("404 must surface as TaskNotFound");
+        assert!(matches!(error, MulticaError::TaskNotFound), "{error:?}");
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
     async fn remote_draft_status_requires_a_complete_unique_fact() {
         let fact = r#"{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"todo","extra":true}"#;
         for (status, body, allowed) in [
@@ -3424,7 +3618,9 @@ mod tests {
                     headers.push_str(&line.to_ascii_lowercase());
                 }
                 assert!(headers.contains("authorization: bearer test-pat\r\n"));
-                assert!(headers.contains("x-client-capabilities: runtime-assets-skill-v1\r\n"));
+                assert!(headers.contains(
+                    "x-client-capabilities: runtime-assets-skill-v1, runtime-assets-workflow-roles-v1\r\n"
+                ));
                 let mut body = [0; 2];
                 stream.read_exact(&mut body).await.unwrap();
                 assert_eq!(&body, b"{}");
@@ -3825,7 +4021,7 @@ mod tests {
                 headers
                     .lines()
                     .find_map(|s| s.strip_prefix("x-client-capabilities: ")),
-                Some("runtime-assets-skill-v1")
+                Some("runtime-assets-skill-v1, runtime-assets-workflow-roles-v1")
             );
             assert!(headers.contains("authorization: bearer daemon-token"));
         }
@@ -3853,6 +4049,68 @@ mod tests {
         assert_eq!(
             body(4)["assets"][0],
             json!({"key":"k","name":"Display","description":"d","type":"skill","is_builtin":false})
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_role_export_replaces_only_definite_http_413_with_small_failure() {
+        let exchange = serde_json::from_value(json!({
+            "id":"w", "name":"w", "workflow":{"version":"0.1","id":"w","entry":"dev","nodes":[],"edges":[]},
+            "roles":[{"name":"r","description":"","content":"private role body","is_builtin":false}]
+        })).unwrap();
+        let mut report = RuntimeAssetsInstallReport {
+            status: "completed",
+            payload: Some(RuntimeAssetPayload::Workflow(exchange)),
+            result: None,
+            error: None,
+        };
+        // A lost response has no authoritative status: retry the original. After an
+        // explicit rejection, even a lost response to the small report must not replay it.
+        for (statuses, completed_count) in [(vec![413, 200], 1), (vec![0, 413, 0, 200], 2)] {
+            let (base, server) = mock_http_responses(
+                statuses
+                    .into_iter()
+                    .map(|s| (s, "private gateway diagnostic"))
+                    .collect(),
+            );
+            let client = MulticaClient::new(base, None).unwrap();
+            client
+                .report_runtime_assets_install_result("runtime", "order", &report)
+                .await
+                .unwrap();
+            for (index, call) in server.join().unwrap().iter().enumerate() {
+                assert!(
+                    call.starts_with(
+                        "POST /api/daemon/runtimes/runtime/assets/install/order/result"
+                    )
+                );
+                let body = serde_json::from_str::<serde_json::Value>(
+                    call.split_once("\r\n\r\n").unwrap().1,
+                )
+                .unwrap();
+                let expected = if index < completed_count {
+                    serde_json::to_value(&report).unwrap()
+                } else {
+                    json!({"status":"failed", "payload":null, "result":null,"error":"multica.workflow.export-payload-too-large"})
+                };
+                assert_eq!(body, expected);
+            }
+        }
+        // A role-free workflow remains on the pre-existing endpoint retry contract.
+        let Some(RuntimeAssetPayload::Workflow(workflow)) = report.payload.as_mut() else {
+            unreachable!()
+        };
+        workflow.roles.clear();
+        let (base, server) = mock_http_responses(vec![(413, ""), (200, "")]);
+        MulticaClient::new(base, None)
+            .unwrap()
+            .report_runtime_assets_install_result("runtime", "order", &report)
+            .await
+            .unwrap();
+        let calls = server.join().unwrap();
+        assert_eq!(
+            calls[0].split_once("\r\n\r\n").unwrap().1,
+            calls[1].split_once("\r\n\r\n").unwrap().1
         );
     }
 
@@ -3978,7 +4236,7 @@ mod tests {
         assert!(json["result"].is_null());
 
         // export completed（workflow）：payload 承载模板 envelope（isBuiltIn camelCase、
-        // 四键形状、绝不携带 modelBindings——multaca 发布校验 MODEL_BINDINGS_PRESENT 双保险）。
+        // 保留嵌套角色，绝不携带 modelBindings）。
         let export = RuntimeAssetsInstallReport {
             status: "completed",
             payload: Some(RuntimeAssetPayload::Workflow(
@@ -3986,6 +4244,12 @@ mod tests {
                     id: "my-pipeline".into(),
                     name: "我的流水线".into(),
                     is_built_in: true,
+                    roles: vec![gold_band::app::MulticaRoleExchange {
+                        name: "pf-worker".into(),
+                        description: "role".into(),
+                        content: "body".into(),
+                        is_builtin: false,
+                    }],
                     workflow: WorkflowDsl {
                         version: "0.1".into(),
                         id: "workflow-abc".into(),
@@ -4002,6 +4266,7 @@ mod tests {
         let json = serde_json::to_value(&export).unwrap();
         assert_eq!(json["payload"]["id"], "my-pipeline");
         assert_eq!(json["payload"]["isBuiltIn"], true);
+        assert_eq!(json["payload"]["roles"][0]["name"], "pf-worker");
         assert_eq!(json["payload"]["workflow"]["entry"], "dev");
         assert!(json["payload"].get("modelBindings").is_none());
         assert!(json["payload"].get("is_builtin").is_none());
