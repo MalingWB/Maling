@@ -151,6 +151,12 @@ pub struct RuntimeRow {
 pub struct RemoteTask {
     pub id: String,
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub force_fresh_session: Option<bool>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
     pub issue_id: Option<String>,
     #[serde(default)]
     pub status: String,
@@ -315,6 +321,17 @@ impl IssueAttachment {
 }
 
 impl RemoteTask {
+    /// 即使存在 parent_task_id，显式重跑或语义停滞也不得复用父任务会话。
+    pub fn requires_fresh_session(&self) -> bool {
+        self.force_fresh_session == Some(true)
+            || self.failure_reason.as_deref() == Some("codex_semantic_inactivity")
+            || self
+                .attribution
+                .as_ref()
+                .and_then(|a| a.rerun_of_task_id.as_deref())
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
     /// 预填用需求正文：quick-create → chat → comment → autopilot → issue_description。
     /// 皆空即无正文，不回退标题或指派说明，避免与 VM 的独立预填块重复。
     /// 空白值视为缺失跳过——按来源**逐个**过滤后再短路，保证纯空白的上游来源不会吞掉下游
@@ -2524,6 +2541,18 @@ pub(crate) mod tests {
         // 普通任务 / 旧 server 无 attribution 键 → None（徽标不渲染，行为与引入前一致）。
         let plain: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
         assert!(plain.attribution.is_none());
+        assert!(!plain.requires_fresh_session());
+        assert!(task.requires_fresh_session());
+        for wire in [
+            r#"{"id":"t","force_fresh_session":true}"#,
+            r#"{"id":"t","force_fresh_session":false,"failure_reason":"codex_semantic_inactivity"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RemoteTask>(wire)
+                    .unwrap()
+                    .requires_fresh_session()
+            );
+        }
     }
 
     fn issue_row(id: &str) -> serde_json::Value {

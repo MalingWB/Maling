@@ -7,12 +7,14 @@
 //!   再**复用**本地会话创建链路（`create_conversation_run_vm`：建工作流 + 建任务 + 写 conversation.json + 启动 run）
 //!   + start_task（dispatched→running）；claim 后、running 前任意失败由 release 回滚（dispatched→queued）。
 
+pub(crate) mod resume;
+
 use std::collections::{BTreeMap, HashSet};
 
 use camino::Utf8PathBuf;
 use gold_band::app::observability::TranscriptDelivery;
 use gold_band::app::{App, is_run_continuable};
-use gold_band::config::RemoteTaskConversation;
+use gold_band::config::{RemoteRetryOwner, RemoteTaskConversation};
 use gold_band::domain::{PauseReason, RunStatus};
 use gold_band::frontmatter::parse_optional_frontmatter_document;
 use tauri::{AppHandle, Manager, State};
@@ -473,6 +475,37 @@ fn checkpoint_matches_project(
         })
 }
 
+/// Bind the captured remote claim to the concrete local instances returned by launch.
+/// Missing identity is never inferred from the selected workspace, labels or session pin.
+pub(crate) fn retry_owner(
+    config: &gold_band::config::RuntimeConfig,
+    workspace: &str,
+    runtime: &str,
+    task: &RemoteTask,
+    project: &str,
+    task_uuid: Option<&str>,
+    run_uuid: Option<&str>,
+) -> Option<RemoteRetryOwner> {
+    let agent = task.agent_id.as_deref()?;
+    let (task_uuid, run_uuid) = (task_uuid?, run_uuid?);
+    if [workspace, runtime, agent, project, task_uuid, run_uuid]
+        .iter()
+        .any(|id| id.trim().is_empty())
+    {
+        return None;
+    }
+    Some(RemoteRetryOwner {
+        origin: crate::multica::transcript::origin(config)?,
+        workspace_id: workspace.into(),
+        runtime_id: runtime.into(),
+        agent_id: agent.into(),
+        issue_id: task.issue_id.clone(),
+        project_id: project.into(),
+        task_uuid: task_uuid.into(),
+        run_uuid: run_uuid.into(),
+    })
+}
+
 /// 断点续跑判定（start 续跑分支用，决定续既有 run vs 新建）。
 ///
 /// 读 home-repo `remote_task_conversations` → [`resolve_resume_checkpoint`] 两级解析出 checkpoint →
@@ -482,9 +515,15 @@ fn classify_resume(
     home_app: &App,
     workspace_app: &App,
     selected_work_dir: &str,
-    remote_task_id: &str,
-    parent_task_id: Option<&str>,
+    task: &RemoteTask,
+    workspace: &str,
+    runtime: &str,
 ) -> (ResumeDecision, bool, Option<String>) {
+    if task.requires_fresh_session() {
+        return (ResumeDecision::Fresh, false, None);
+    }
+    let remote_task_id = task.id.as_str();
+    let parent_task_id = task.parent_task_id.as_deref();
     let map = home_app
         .load_state()
         .ok()
@@ -514,9 +553,31 @@ fn classify_resume(
         .is_some_and(|s| !s.trim().is_empty());
     let conv = conv.filter(|c| checkpoint_matches_project(c, selected_work_dir));
     let run = conv.as_ref().and_then(|conv| {
-        workspace_app
+        let run = workspace_app
             .run_status(&conv.local_task_id, &conv.local_run_id)
-            .ok()
+            .ok()?;
+        if run.execution.remote_managed == Some(false) {
+            return None;
+        }
+        // Old unscoped direct tasks have no issue or Agent. Never lend an unproven
+        // checkpoint to an issue task, even when the parent id is an exact match.
+        let matches = match &conv.owner {
+            Some(owner) => {
+                retry_owner(
+                    &home_app.config,
+                    workspace,
+                    runtime,
+                    task,
+                    &workspace_app.paths.project_id,
+                    run.task_uuid.as_deref(),
+                    run.uuid.as_deref(),
+                )
+                .as_ref()
+                    == Some(owner)
+            }
+            None => task.issue_id.is_none() && task.agent_id.is_none(),
+        };
+        (matches && run.task_id == conv.local_task_id && run.id == conv.local_run_id).then_some(run)
     });
     let continuable = run.as_ref().is_some_and(is_run_continuable);
     let decision = classify_resume_from(conv.as_ref(), run.as_ref());
@@ -584,81 +645,32 @@ pub(crate) fn resume_transcript_source<'a>(
     ))
 }
 
-/// 纯逻辑（可单测）：把续跑索引从父任务迁移到子任务（断点续跑方案 §3.3，返回新 map 不原地改）。
-///
-/// 插入 `child_task_id` 条目（继承父条目的 `session_id`/`work_dir`，`local_task_id`/`local_run_id`
-/// 用本次续跑的实际 run）；移除被取代的 `parent_task_id` 条目。父条目缺失时仍插入 child
-/// （local ids 已知，session/work_dir 置 None 待 bridge 回填），保证多次重试 T→T'→T'' 链式可续。
-fn migrate_resume_index_map(
-    mut map: std::collections::HashMap<String, RemoteTaskConversation>,
-    child_task_id: &str,
-    parent_task_id: &str,
-    local_task_id: &str,
-    local_run_id: &str,
-) -> std::collections::HashMap<String, RemoteTaskConversation> {
-    let (session_id, work_dir) = map
-        .get(parent_task_id)
-        .map(|p| (p.session_id.clone(), p.work_dir.clone()))
-        .unwrap_or((None, None));
-    map.insert(
-        child_task_id.into(),
-        RemoteTaskConversation {
-            local_task_id: local_task_id.into(),
-            local_run_id: local_run_id.into(),
-            session_id,
-            work_dir,
-        },
-    );
-    map.remove(parent_task_id);
-    map
+/// A pin may change independently, but a relabelled local run must not inherit an old claim.
+fn same_checkpoint(live: &RemoteTaskConversation, expected: &RemoteTaskConversation) -> bool {
+    live.local_task_id == expected.local_task_id
+        && live.local_run_id == expected.local_run_id
+        && live.owner == expected.owner
+        && checkpoint_matches_project(live, expected.work_dir.as_deref().unwrap_or_default())
 }
 
-/// 续跑成功后把续跑索引从父任务迁到子任务（断点续跑方案 §3.3）。
-///
-/// auto-retry 子任务 T' 续的是父 T 的本地 run/session，索引原挂 T 名下；迁到 T' 后后续再次重试
-/// （T'→T''）仍能链式反查。**best-effort**：续跑已成功（run 正在继续），迁移失败（盘 I/O）仅 `warn!`
-/// 不阻断——退化为本轮可续、下次崩溃落 Fresh（与修复前等价，不劣化）。
-fn migrate_resume_index(
-    home_app: &App,
-    selected_work_dir: &str,
-    child_task_id: &str,
-    parent_task_id: &str,
-    local_task_id: &str,
-    local_run_id: &str,
-) {
-    // RMW 经 with_state 原子化：迁移 task_conversations 与终态/取消收尾并发 save 互不覆盖（lost-update）。
-    if let Err(error) = home_app.with_state(|state| {
-        let Some(map) = state.remote_task_conversations.as_ref() else {
-            return (false, ());
-        };
-        // Literal hit already belongs to the child. Only migrate the actual resumed parent.
-        if map.contains_key(child_task_id)
-            || !map.get(parent_task_id).is_some_and(|c| {
-                checkpoint_matches_project(c, selected_work_dir)
-                    && c.local_task_id == local_task_id
-                    && c.local_run_id == local_run_id
-            })
-        {
-            return (false, ());
-        }
-        let conversations = state.remote_task_conversations.take().unwrap_or_default();
-        let migrated = migrate_resume_index_map(
-            conversations,
-            child_task_id,
-            parent_task_id,
-            local_task_id,
-            local_run_id,
-        );
-        state.remote_task_conversations = Some(migrated);
-        (true, ())
-    }) {
-        warn!(
-            child = child_task_id,
-            parent = parent_task_id,
-            %error,
-            "multica migrate_resume_index: state rmw failed (resume continues; next crash falls back to fresh)"
-        );
+/// Move the original checkpoint atomically, preserving its pin, root and owner. A missing
+/// parent may already have moved to another child; never manufacture a second mapping.
+fn migrate_resume_index_map(
+    map: &mut std::collections::HashMap<String, RemoteTaskConversation>,
+    from: &str,
+    to: &str,
+    expected: &RemoteTaskConversation,
+) -> bool {
+    if map.contains_key(to)
+        || !map
+            .get(from)
+            .is_some_and(|live| same_checkpoint(live, expected))
+    {
+        return false;
     }
+    let checkpoint = map.remove(from).expect("checked source");
+    map.insert(to.into(), checkpoint);
+    true
 }
 
 /// 纯逻辑（可单测）：从续跑索引汇总需要启动自愈的 work_dir 集合。
@@ -778,16 +790,43 @@ struct TaskExecutionScope<'a> {
     runtime: String,
 }
 
+/// Squad siblings share a parent and issue; only a unique queued child for the original
+/// Agent may resume. Never interpolate an untrusted path or query into the claim URL.
+fn retry_child_id<'a>(
+    rows: &'a [RemoteTask],
+    parent: &str,
+    owner: &RemoteRetryOwner,
+) -> Result<&'a str, MulticaError> {
+    let mut candidates = rows.iter().filter(|t| {
+        t.status == "queued"
+            && t.parent_task_id.as_deref() == Some(parent)
+            && t.agent_id.as_deref() == Some(owner.agent_id.as_str())
+            && !owner.agent_id.trim().is_empty()
+    });
+    let child = candidates.next().ok_or(MulticaError::TaskNotFound)?;
+    if candidates.next().is_some()
+        || child.id == parent
+        || child.id.is_empty()
+        || !child
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || child.requires_fresh_session()
+    {
+        return Err(MulticaError::ClaimConflict);
+    }
+    Ok(&child.id)
+}
+
 fn queued_issue<'a>(
     rows: &'a [RemoteTask],
     task_id: &str,
-) -> Result<Option<&'a str>, MulticaError> {
-    let row = rows
-        .iter()
-        .find(|t| t.id == task_id)
-        .ok_or(MulticaError::TaskNotFound)?;
+) -> Result<(usize, Option<&'a str>), MulticaError> {
+    let mut matches = rows.iter().enumerate().filter(|(_, t)| t.id == task_id);
+    let (index, row) = matches.next().ok_or(MulticaError::TaskNotFound)?;
     let issue = normalized_issue_ref(row.issue_id.as_deref());
-    if row.status != "queued"
+    if matches.next().is_some()
+        || row.status != "queued"
         || rows.iter().any(|t| {
             (t.id == task_id
                 || (issue.is_some() && issue == normalized_issue_ref(t.issue_id.as_deref())))
@@ -796,7 +835,7 @@ fn queued_issue<'a>(
     {
         return Err(MulticaError::ClaimConflict);
     }
-    Ok(issue)
+    Ok((index, issue))
 }
 
 #[derive(Clone, Copy)]
@@ -839,12 +878,12 @@ impl Drop for LocalStartReservation {
     }
 }
 
-struct LaunchReservation<'a> {
-    shared: &'a SharedMulticaState,
+struct LaunchReservation {
+    shared: SharedMulticaState,
     key: (u64, String, String),
 }
 
-impl Drop for LaunchReservation<'_> {
+impl Drop for LaunchReservation {
     fn drop(&mut self) {
         if let Ok(mut state) = self.shared.lock() {
             state.launching_tasks.remove(&self.key);
@@ -997,7 +1036,7 @@ impl<'a> TaskExecutionScope<'a> {
         launch()
     }
 
-    fn reserve(&self, issue: Option<&str>) -> Result<LaunchReservation<'a>, MulticaError> {
+    fn reserve(&self, issue: Option<&str>) -> Result<LaunchReservation, MulticaError> {
         let _binding = self.sync.current_binding(self.generation)?;
         let mut state = self.checked_state(TaskRunCheck::Unoccupied(issue))?;
         let key = (
@@ -1009,36 +1048,71 @@ impl<'a> TaskExecutionScope<'a> {
             .launching_tasks
             .insert(key.clone(), normalized_issue_ref(issue).map(str::to_owned));
         Ok(LaunchReservation {
-            shared: self.shared,
+            shared: self.shared.clone(),
             key,
         })
     }
 
-    async fn queued(
-        &self,
-        client: &MulticaClient,
-        expected_issue: Option<&str>,
-    ) -> Result<Option<String>, MulticaError> {
+    async fn pending(&self, client: &MulticaClient) -> Result<Vec<RemoteTask>, MulticaError> {
         self.check(TaskRunCheck::Unoccupied(None))?;
         let rows = client.list_pending_tasks(&self.runtime).await;
         self.check(TaskRunCheck::Unoccupied(None))?;
-        let rows = rows?;
-        let issue = queued_issue(&rows, self.task)?;
+        rows
+    }
+
+    fn queued(
+        &self,
+        mut rows: Vec<RemoteTask>,
+        expected_issue: Option<&str>,
+    ) -> Result<RemoteTask, MulticaError> {
+        let (index, issue) = queued_issue(&rows, self.task)?;
         if issue != expected_issue {
             return Err(MulticaError::ClaimConflict);
         }
         self.check(TaskRunCheck::Unoccupied(issue))?;
-        Ok(issue.map(str::to_owned))
+        let mut pending = rows.swap_remove(index);
+        pending.issue_id = expected_issue.map(str::to_owned);
+        Ok(pending)
     }
 
     async fn claim_queued(
         &self,
         client: &MulticaClient,
         expected_issue: Option<&str>,
-    ) -> Result<(RemoteTask, LaunchReservation<'a>), MulticaError> {
-        let issue = self.queued(client, expected_issue).await?;
-        let reservation = self.reserve(issue.as_deref())?;
-        if let Some(id) = issue.as_deref() {
+    ) -> Result<(RemoteTask, LaunchReservation), MulticaError> {
+        let pending = self.queued(self.pending(client).await?, expected_issue)?;
+        self.claim_pending(client, pending, None).await
+    }
+
+    async fn claim_retry(
+        &self,
+        client: &MulticaClient,
+        owner: &RemoteRetryOwner,
+    ) -> Result<(RemoteTask, LaunchReservation), MulticaError> {
+        // Chat and quick-create have no unique retry guarantee. Never search for
+        // such a child, even if there is only one pending row at the moment.
+        let issue =
+            normalized_issue_ref(owner.issue_id.as_deref()).ok_or(MulticaError::TaskNotFound)?;
+        let rows = self.pending(client).await?;
+        let id = retry_child_id(&rows, self.task, owner)?.to_owned();
+        let child = TaskExecutionScope {
+            task: &id,
+            runtime: self.runtime.clone(),
+            ..*self
+        };
+        let pending = child.queued(rows, Some(issue))?;
+        child.claim_pending(client, pending, Some(self.task)).await
+    }
+
+    async fn claim_pending(
+        &self,
+        client: &MulticaClient,
+        pending: RemoteTask,
+        retry_parent: Option<&str>,
+    ) -> Result<(RemoteTask, LaunchReservation), MulticaError> {
+        let issue = pending.issue_id.as_deref();
+        let reservation = self.reserve(issue)?;
+        if let Some(id) = issue {
             // Hold the local launch reservation (not the state lock) across the final targeted
             // check and claim. Cross-client races still require a server-side atomic claim guard.
             let status = client.check_queued_issue_task(self.task, id).await;
@@ -1058,13 +1132,24 @@ impl<'a> TaskExecutionScope<'a> {
         }
         let mut task = result?;
         if task.id != self.task
-            || normalized_issue_ref(task.issue_id.as_deref()) != issue.as_deref()
+            || normalized_issue_ref(task.issue_id.as_deref()) != issue
+            || matches!((&pending.agent_id, &task.agent_id), (Some(a), Some(b)) if a != b)
+            || matches!((&pending.parent_task_id, &task.parent_task_id), (Some(a), Some(b)) if a != b)
+            || retry_parent.is_some_and(|parent| {
+                task.parent_task_id.as_deref() != Some(parent)
+                    || !matches!(task.status.as_str(), "" | "dispatched")
+                    || task.requires_fresh_session()
+            })
         {
             release_after_run_start_failure(client, &self.runtime, self.task).await;
             return Err(MulticaError::ClaimConflict);
         }
-        // Normalize once at claim acceptance; registration and bridge writes inherit this identity.
-        task.issue_id = issue;
+        // The claim can omit the Agent or the fresh-session directive returned by pending.
+        if pending.requires_fresh_session() {
+            task.force_fresh_session = Some(true);
+        }
+        task.agent_id = task.agent_id.or(pending.agent_id);
+        task.issue_id = pending.issue_id;
         Ok((task, reservation))
     }
 }
@@ -1099,8 +1184,11 @@ pub async fn get_remote_task_requirement<R: tauri::Runtime>(
     .map_err(command_error)?;
     let read = async {
         let issue = scope
-            .queued(&client, expected_issue_id.0.as_deref())
-            .await?;
+            .queued(
+                scope.pending(&client).await?,
+                expected_issue_id.0.as_deref(),
+            )?
+            .issue_id;
         let result = client.get_task_requirement(&scope.runtime, &task_id).await;
         scope.check(TaskRunCheck::Unoccupied(issue.as_deref()))?;
         let task = result?;
@@ -1191,16 +1279,14 @@ fn decide_start_failure_action(status: Option<&str>) -> StartFailureAction {
     }
 }
 
-/// start 后无法确认任务状态时的兜底终结（与 [`release_after_run_start_failure`] 对称的最佳努力上报）。
-///
-/// `get_task_status` 查询失败（无法区分 running vs dispatched）时调用：`fail_task`（reason=`timeout`，
-/// resume-safe、可 auto-retry）保证 server 侧任务终结，杜绝「start 已成功但码灵以为失败」导致的永久卡 running。
-/// 走 `fail_task` 自带的终态严格重试；最终仍失败仅 `warn!`（dispatched 子情形仍有 5min backstop 兜底）。
+/// 远端可能已 running、但本地无法接管时的最佳努力终结。既包括 start 结果未知，
+/// 也包括已确认 start 后换绑或启动失败；不能把所有情况都诊断为 ACK 丢失。
+/// 保持既有 timeout 补偿策略，由 Multica 决定是否仍可重试。
 async fn fail_after_run_start_failure(client: &MulticaClient, task_id: &str) {
     if let Err(e) = client
         .fail_task(
             task_id,
-            "start ack lost; terminated to avoid orphan run",
+            "execution handoff not confirmed; terminated to avoid orphan run",
             "timeout",
         )
         .await
@@ -1414,7 +1500,7 @@ pub async fn start_remote_conversation_run(
     };
     let local_result: CommandResult<_> = async {
         if let (ResumeDecision::Resume { local_task_id, local_run_id }, from_parent, checkpoint_project) =
-            classify_resume(&global_app, &app, &workspace_path, &remote_task_id, task.parent_task_id.as_deref())
+            classify_resume(&global_app, &app, &workspace_path, &task, &workspace_id, &runtime_id)
         {
             let run_mode = resumed_run_mode(&app.paths.task_dir(&local_task_id), &input.run_mode);
             let resume_app = app.clone_for_background();
@@ -1448,17 +1534,21 @@ pub async fn start_remote_conversation_run(
                 let sync = transcript_app.state::<crate::multica::loop_::WorkspaceSync>();
                 let shared = transcript_app.state::<SharedMulticaState>();
                 let claim = TaskExecutionScope { sync: &sync, shared: &shared, generation: binding_generation, workspace: &workspace, task: &remote, runtime };
+                let delivery = producer.lifecycle_bus.transcript_delivery();
                 let (run, reporter) = claim.launch_reserved(issue.as_deref(), || {
                     crate::multica::transcript::launch_pending_start(admission, || {
-                        producer.run_continue_background(&local_task_id, &local_run_id, None, None)
+                        producer.with_remote_execution().run_continue_background(&local_task_id, &local_run_id, None, None)
                     })
                 })?;
                 Ok((ConversationRunLocatorVm {
                     project_id, task_id: local_task_id, task_uuid: run.task_uuid, run_id: local_run_id,
-                }, producer.lifecycle_bus.transcript_delivery(), reporter, local_owner))
+                }, run.uuid, delivery, reporter, local_owner))
             }).await.map_err(joined_error)?;
             match resumed {
-                Ok((locator, delivery, reporter, local_owner)) => return Ok((locator, run_mode, true, delivery, reporter, Some(local_owner))),
+                Ok((locator, run_uuid, delivery, reporter, local_owner)) => {
+                    let source = if from_parent { task.parent_task_id.clone() } else { Some(task.id.clone()) };
+                    return Ok((locator, run_uuid, run_mode, source, delivery, reporter, Some(local_owner)));
+                }
                 Err(error) if error.downcast_ref::<MulticaError>().is_some() => return Err(command_error(error)),
                 Err(error) => warn!(task = %remote_task_id, %error, "multica resume failed; falling back to fresh"),
             }
@@ -1510,7 +1600,7 @@ pub async fn start_remote_conversation_run(
 
 
         let run_mode = input.run_mode.clone();
-        let fresh_app = app.clone_for_background();
+        let fresh_app = app.clone_for_background().with_remote_execution();
         let transcript_app = app_handle.clone();
         let (workspace, remote, runtime, issue) = worker_authority();
         let launch = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<_> {
@@ -1540,21 +1630,44 @@ pub async fn start_remote_conversation_run(
             Ok((ConversationRunLocatorVm {
                 project_id: input.project_id, task_id: created.task_id,
                 task_uuid: created.task_uuid, run_id: created.run.id,
-            }, delivery, reporter, local_owner))
+            }, created.run.uuid, delivery, reporter, local_owner))
         }).await;
         cleanup_staging();
-        let (locator, delivery, reporter, local_owner) = launch.map_err(joined_error)?.map_err(command_error)?;
-        Ok((locator, run_mode, false, delivery, reporter, local_owner))
+        let (locator, run_uuid, delivery, reporter, local_owner) = launch.map_err(joined_error)?.map_err(command_error)?;
+        Ok((locator, run_uuid, run_mode, None, delivery, reporter, local_owner))
     }.await;
-    let (locator, run_mode, resumed, transcript_delivery, mut reporter, _local_owner) =
-        match local_result {
-            Ok(value) => value,
-            Err(error) => {
-                release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
-                return Err(error);
-            }
-        };
+    let (
+        locator,
+        run_uuid,
+        run_mode,
+        resume_source,
+        transcript_delivery,
+        mut reporter,
+        _local_owner,
+    ) = match local_result {
+        Ok(value) => value,
+        Err(error) => {
+            release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
+            return Err(error);
+        }
+    };
     let (local_task, local_run) = (&locator.task_id, &locator.run_id);
+    let resumed = resume_source.is_some();
+    let expected = RemoteTaskConversation {
+        local_task_id: local_task.clone(),
+        local_run_id: local_run.clone(),
+        session_id: None,
+        work_dir: Some(workspace_path.clone()),
+        owner: retry_owner(
+            &context.config,
+            &workspace_id,
+            &runtime_id,
+            &task,
+            &locator.project_id,
+            locator.task_uuid.as_deref(),
+            run_uuid.as_deref(),
+        ),
+    };
     let register = || -> anyhow::Result<()> {
         let _binding = sync.current_binding(binding_generation)?;
         scope.checked_state(free)?.register_active_run(
@@ -1579,7 +1692,7 @@ pub async fn start_remote_conversation_run(
         Ok(())
     };
     // A late cleanup may stop only its concrete local run, never a new binding's same-ID task.
-    let teardown = |reporter: Option<crate::multica::transcript::ClaimAdmission>| {
+    let stop_local = |reporter: Option<crate::multica::transcript::ClaimAdmission>| {
         if let Ok(mut guard) = shared.lock() {
             if guard.active_runs.get(&remote_task_id).is_some_and(|r| {
                 r.workspace_id == workspace_id
@@ -1596,24 +1709,9 @@ pub async fn start_remote_conversation_run(
         }
         let _ = app.run_pause(local_task, local_run, PauseReason::ProcessInterrupted);
         app.cancel_active_acp_attempts_for_run_best_effort(local_task, local_run);
-        let _ = global_app.with_state(|state| {
-            let removed = state.remote_task_conversations.as_mut().is_some_and(|map| {
-                if map.get(&remote_task_id).is_some_and(|c| {
-                    &c.local_task_id == local_task
-                        && &c.local_run_id == local_run
-                        && checkpoint_matches_project(c, &workspace_path)
-                }) {
-                    map.remove(&remote_task_id);
-                    true
-                } else {
-                    false
-                }
-            });
-            (removed, ())
-        });
     };
     if let Err(error) = register() {
-        teardown(reporter);
+        stop_local(reporter);
         release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
         return Err(command_error(error));
     }
@@ -1624,42 +1722,37 @@ pub async fn start_remote_conversation_run(
         let global_app = global_app.clone_for_background();
         let workspace_app = app.clone_for_background();
         let project_id = resolved_project_id.clone();
-        let parent_task_id = task.parent_task_id.clone();
+        let source = resume_source.clone();
+        let checkpoint = expected.clone();
         let story_id = task.system_story_id;
-        let workspace_path = workspace_path.clone();
         let remote_task_id = remote_task_id.clone();
         let local_task = local_task.clone();
-        let local_run = local_run.clone();
         tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
             let sync = app_handle.state::<crate::multica::loop_::WorkspaceSync>();
             let _binding = sync.current_binding(binding_generation)?;
-            if resumed {
-                if let Some(parent) = parent_task_id.as_deref().filter(|p| *p != remote_task_id) {
-                    migrate_resume_index(
-                        &global_app,
-                        &workspace_path,
-                        &remote_task_id,
-                        parent,
-                        &local_task,
-                        &local_run,
-                    );
+            let saved = global_app.with_state(|state| {
+                let map = state
+                    .remote_task_conversations
+                    .get_or_insert_with(Default::default);
+                match source {
+                    None => {
+                        map.insert(remote_task_id, checkpoint);
+                        (true, true)
+                    }
+                    Some(id) if id == remote_task_id => (
+                        false,
+                        map.get(&id)
+                            .is_some_and(|live| same_checkpoint(live, &checkpoint)),
+                    ),
+                    Some(parent) => {
+                        let moved =
+                            migrate_resume_index_map(map, &parent, &remote_task_id, &checkpoint);
+                        (moved, moved)
+                    }
                 }
-            } else {
-                global_app.with_state(|state| {
-                    state
-                        .remote_task_conversations
-                        .get_or_insert_with(Default::default)
-                        .insert(
-                            remote_task_id.clone(),
-                            RemoteTaskConversation {
-                                local_task_id: local_task.clone(),
-                                local_run_id: local_run.clone(),
-                                session_id: None,
-                                work_dir: Some(workspace_path.clone()),
-                            },
-                        );
-                    (true, ())
-                })?;
+            })?;
+            if !saved {
+                return Err(MulticaError::ClaimConflict.into());
             }
             drop(_binding);
             if !resumed && let Some(story_id) = story_id {
@@ -1672,10 +1765,33 @@ pub async fn start_remote_conversation_run(
         .and_then(|result| result.map_err(command_error))
     };
     if let Err(error) = checkpoint {
-        teardown(reporter);
+        stop_local(reporter);
         release_after_run_start_failure(&client, &runtime_id, &remote_task_id).await;
         return Err(error);
     }
+    // Undo only the checkpoint mutation committed by this launch. Literal resumes made none.
+    let teardown = |reporter| {
+        stop_local(reporter);
+        if resume_source.as_deref() == Some(remote_task_id.as_str()) {
+            return;
+        }
+        let _ = global_app.with_state(|state| {
+            let changed = state.remote_task_conversations.as_mut().is_some_and(|map| {
+                if let Some(source) = &resume_source {
+                    return migrate_resume_index_map(map, &remote_task_id, source, &expected);
+                }
+                if map
+                    .get(&remote_task_id)
+                    .is_some_and(|c| same_checkpoint(c, &expected))
+                {
+                    map.remove(&remote_task_id);
+                    return true;
+                }
+                false
+            });
+            (changed, ())
+        });
+    };
     info!(task = %remote_task_id, issue = task.issue_id.as_deref().unwrap_or(""), resumed, dpms_required = task.dpms_required == Some(true), system_story_id = ?task.system_story_id, "multica claim snapshot: DPMS write-back conditions fixed at claim");
     if let Err(error) = scope.check(TaskRunCheck::Registered {
         local_task,
@@ -2317,8 +2433,13 @@ fn failed_result(id: &str, name: &str, reason: &str) -> MulticaPullItemResultVm 
 /// 不换模式）。读不到（极老任务/元数据损坏）时回退本次请求选定的模式并告警。词表同
 /// [`crate::multica::state::REMOTE_RUN_MODE_DIRECT`]（`ConversationRunMode::as_str`）。
 fn resumed_run_mode(task_dir: &camino::Utf8Path, fallback: &str) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RunMode {
+        run_mode: String,
+    }
     let path = task_dir.join("authoring/conversation.json");
-    match gold_band::storage::read_json::<gold_band::app::ConversationMetadata>(&path) {
+    match gold_band::storage::read_json::<RunMode>(&path) {
         Ok(metadata) => metadata.run_mode,
         Err(error) => {
             warn!(
@@ -2566,7 +2687,7 @@ mod tests {
         };
         let queued = row("t", "queued", Some(" issue "));
         assert_eq!(
-            queued_issue(std::slice::from_ref(&queued), "t").unwrap(),
+            queued_issue(std::slice::from_ref(&queued), "t").unwrap().1,
             Some("issue")
         );
         for status in ["dispatched", "running", "done", "", "pending"] {
@@ -2587,7 +2708,9 @@ mod tests {
             Err(MulticaError::ClaimConflict)
         ));
         assert_eq!(
-            queued_issue(&[queued, row("other", "running", Some("other-issue"))], "t").unwrap(),
+            queued_issue(&[queued, row("other", "running", Some("other-issue"))], "t")
+                .unwrap()
+                .1,
             Some("issue")
         );
         assert_eq!(
@@ -2595,7 +2718,8 @@ mod tests {
                 &[row("t", "queued", None), row("other", "dispatched", None)],
                 "t"
             )
-            .unwrap(),
+            .unwrap()
+            .1,
             None
         );
     }
@@ -2927,7 +3051,7 @@ mod tests {
                     &listener,
                     "GET",
                     "pending",
-                    r#"[{"id":"t","status":"queued","issue_id":"i"}]"#,
+                    r#"[{"id":"t","status":"queued","issue_id":"i","agent_id":"a"}]"#,
                     || {},
                 )
                 .await;
@@ -2943,7 +3067,7 @@ mod tests {
                     &listener,
                     "POST",
                     "t/claim",
-                    r#"{"task":{"id":"t","status":"dispatched","issue_id":"i"}}"#,
+                    r#"{"task":{"id":"t","status":"dispatched","issue_id":"i","auth_token":"mat_test"}}"#,
                     || {},
                 )
                 .await;
@@ -2953,7 +3077,141 @@ mod tests {
                 r = scope.claim_queued(&client, Some("i")) => r,
                 _ = serve => panic!("claiming the exact task needs no other request"),
             };
-            assert_eq!(claimed.unwrap().0.id, "t");
+            let (task, _reservation) = claimed.unwrap();
+            assert_eq!(task.id, "t");
+            assert_eq!(task.agent_id.as_deref(), Some("a"));
+            let mut saved = checkpoint(None, Some("/workspace"));
+            saved.owner = Some(claimed_owner(&task));
+            let json = serde_json::to_value(&saved).unwrap();
+            assert_eq!(
+                json["owner"],
+                serde_json::json!({
+                    "origin": {"server":"https://example.invalid", "account":"a@example.invalid"},
+                    "workspaceId":"ws", "runtimeId":"rid", "agentId":"a", "issueId":"i",
+                    "projectId":"project", "taskUuid":"task-uuid", "runUuid":"run-uuid"
+                })
+            );
+            assert_eq!(
+                serde_json::from_value::<RemoteTaskConversation>(json).unwrap(),
+                saved
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_retry_claim_checks_agent_and_lineage_before_reusing_session() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = MulticaClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("A".into()),
+        )
+        .unwrap();
+        let sync = crate::multica::loop_::WorkspaceSync::default();
+        let shared = crate::multica::shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "rid");
+        let scope = TaskExecutionScope {
+            sync: &sync,
+            shared: &shared,
+            generation: 0,
+            workspace: "ws",
+            task: "parent",
+            runtime: "rid".into(),
+        };
+        let owner = claimed_owner(&RemoteTask {
+            agent_id: Some("a".into()),
+            issue_id: Some("i".into()),
+            ..Default::default()
+        });
+        use serde_json::json;
+        let child = json!({"id":"t","parent_task_id":"parent","agent_id":"a","issue_id":"i","status":"queued"});
+        let sibling = json!({"id":"sibling","parent_task_id":"parent","agent_id":"b","issue_id":"i","status":"queued"});
+        let modified = |key: &str, value: serde_json::Value| {
+            let mut row = child.clone();
+            row[key] = value;
+            row
+        };
+        for (rows, not_found) in [
+            (json!([]), true),
+            (json!([sibling]), true),
+            (json!([modified("agent_id", json!(null))]), true),
+            (
+                json!([modified("parent_task_id", json!("different"))]),
+                true,
+            ),
+            (json!([modified("id", json!(""))]), false),
+            (json!([modified("id", json!("parent"))]), false),
+            (json!([modified("id", json!("../other"))]), false),
+            (json!([modified("issue_id", json!("other"))]), false),
+            (json!([modified("force_fresh_session", json!(true))]), false),
+            (json!([child, modified("id", json!("second"))]), false),
+            (
+                json!([child, {"id":"other","status":"running","issue_id":"i"}]),
+                false,
+            ),
+        ] {
+            let result = tokio::select! {
+                r = scope.claim_retry(&client, &owner) => r,
+                _ = async {
+                    draft_fixture_reply(&listener, "GET", "pending", &rows.to_string(), || {}).await;
+                    listener.accept().await.unwrap()
+                } => panic!("no unique available retry; must not batch or claim"),
+            };
+            if not_found {
+                assert!(matches!(result, Err(MulticaError::TaskNotFound)));
+            } else {
+                assert!(matches!(result, Err(MulticaError::ClaimConflict)));
+            }
+        }
+        let pending = json!([sibling, child]).to_string();
+        let facts = r#"[{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"todo"}]"#;
+        for mismatch in [
+            None,
+            Some(("agent_id", json!("b"))),
+            Some(("id", json!("sibling"))),
+            Some(("parent_task_id", json!("different"))),
+            Some(("parent_task_id", json!(null))),
+            Some(("status", json!("failed"))),
+            Some(("status", json!("cancelled"))),
+            Some(("status", json!("completed"))),
+            Some(("issue_id", json!("different"))),
+            Some(("force_fresh_session", json!(true))),
+        ] {
+            let mut claim = json!({"task":{"id":"t", "status":"dispatched", "parent_task_id":"parent", "issue_id":"i"}});
+            let conflict = mismatch.is_some();
+            if let Some((key, value)) = mismatch {
+                claim["task"][key] = value;
+            }
+            let mut released = false;
+            let serve = async {
+                draft_fixture_reply(&listener, "GET", "pending", &pending, || {}).await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "/api/daemon/tasks/batch-status",
+                    facts,
+                    || {},
+                )
+                .await;
+                draft_fixture_reply(&listener, "POST", "t/claim", &claim.to_string(), || {}).await;
+                if conflict {
+                    draft_fixture_reply(&listener, "POST", "t/release", "{}", || released = true)
+                        .await;
+                }
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = scope.claim_retry(&client, &owner) => r,
+                _ = serve => panic!("unexpected extra request"),
+            };
+            assert_eq!(released, conflict);
+            if conflict {
+                assert!(matches!(result, Err(MulticaError::ClaimConflict)));
+            } else {
+                let (task, reservation) = result.unwrap();
+                assert_eq!(claimed_owner(&task), owner);
+                assert_eq!(reservation.key.2, "t");
+            }
+            assert!(shared.lock().unwrap().launching_tasks.is_empty());
         }
     }
 
@@ -3182,6 +3440,7 @@ mod tests {
             local_run_id: "local-run".into(),
             session_id: session_id.map(String::from),
             work_dir: work_dir.map(String::from),
+            owner: None,
         }
     }
 
@@ -3328,14 +3587,7 @@ mod tests {
         std::fs::create_dir_all(task_dir.join("authoring").as_std_path()).unwrap();
         std::fs::write(
             task_dir.join("authoring/conversation.json").as_std_path(),
-            serde_json::json!({
-                "version": "1",
-                "source": "desktop",
-                "runMode": "workflow",
-                "titleAutoGenerated": false,
-                "createdAt": "2026-01-01T00:00:00Z"
-            })
-            .to_string(),
+            r#"{"runMode":"workflow"}"#,
         )
         .unwrap();
 
@@ -3384,42 +3636,53 @@ mod tests {
         assert!(resolve_resume_checkpoint(&map, "t-unknown", None).is_none());
     }
 
-    #[test]
-    fn migrate_resume_index_map_moves_parent_entry_to_child() {
-        // 子任务 T' 续父 T 的 run：索引从 T 迁到 T'（继承 session/work_dir，local ids 用本次 run）。
-        let mut map = std::collections::HashMap::new();
-        map.insert(
-            "t-parent".into(),
-            RemoteTaskConversation {
-                local_task_id: "old-task".into(),
-                local_run_id: "old-run".into(),
-                session_id: Some("acp-sess".into()),
-                work_dir: Some("/ws".into()),
-            },
-        );
-        let migrated = migrate_resume_index_map(map, "t-child", "t-parent", "new-task", "new-run");
+    fn claim_config() -> RuntimeConfig {
+        RuntimeConfig {
+            desktop_multica_base_url: Some("https://example.invalid".into()),
+            desktop_multica_account: Some(gold_band::config::MulticaAccountRef {
+                name: None,
+                email: Some("A@example.invalid".into()),
+            }),
+            desktop_multica_pat: Some("not-persisted".into()),
+            ..Default::default()
+        }
+    }
 
-        // 子条目：继承父 session/work_dir，local ids 为本次续跑 run。
-        let child = migrated.get("t-child").expect("子条目应存在");
-        assert_eq!(child.local_task_id, "new-task");
-        assert_eq!(child.local_run_id, "new-run");
-        assert_eq!(child.session_id.as_deref(), Some("acp-sess"));
-        assert_eq!(child.work_dir.as_deref(), Some("/ws"));
-        // 父条目已清（被取代）。
-        assert!(!migrated.contains_key("t-parent"), "父条目应被移除");
+    fn claimed_owner(task: &RemoteTask) -> RemoteRetryOwner {
+        retry_owner(
+            &claim_config(),
+            "ws",
+            "rid",
+            task,
+            "project",
+            Some("task-uuid"),
+            Some("run-uuid"),
+        )
+        .unwrap()
     }
 
     #[test]
-    fn migrate_resume_index_map_inserts_child_even_if_parent_missing() {
-        // 兜底：父 entry 已被 finalize 清掉但续跑仍成功 → 插入 child（local ids 已知，
-        // session/work_dir 置 None 待 bridge 回填），保证下次重试仍可链式续。
-        let map = std::collections::HashMap::new();
-        let migrated = migrate_resume_index_map(map, "t-child", "t-parent", "task-1", "run-1");
-        let child = migrated.get("t-child").expect("子条目应插入");
-        assert_eq!(child.local_task_id, "task-1");
-        assert_eq!(child.local_run_id, "run-1");
-        assert!(child.session_id.is_none());
-        assert!(child.work_dir.is_none());
+    fn migrate_resume_index_map_moves_only_the_original_owner_once() {
+        let mut original = checkpoint(Some("acp-sess"), Some("/ws"));
+        original.owner = Some(claimed_owner(&RemoteTask {
+            agent_id: Some("agent".into()),
+            issue_id: Some("i".into()),
+            ..Default::default()
+        }));
+        let mut map = std::collections::HashMap::from([("parent".into(), original.clone())]);
+        let mut other = original.clone();
+        other.owner.as_mut().unwrap().agent_id = "sibling".into();
+        assert!(!migrate_resume_index_map(
+            &mut map, "parent", "child", &other
+        ));
+        assert!(migrate_resume_index_map(
+            &mut map, "parent", "child", &original
+        ));
+        assert_eq!(map["child"], original);
+        assert!(!migrate_resume_index_map(
+            &mut map, "parent", "late", &original
+        ));
+        assert_eq!(map.len(), 1);
     }
 
     // ---- 启动定点自愈（P2：按 checkpoint 的 (work_dir, task, run) 收敛，不扫全量历史）----
@@ -3528,7 +3791,8 @@ mod tests {
     #[test]
     fn remote_draft_checkpoint_only_resumes_its_selected_local_project() {
         let directory = tempdir().unwrap();
-        let home = recovery_test_home_app(&directory);
+        let mut home = recovery_test_home_app(&directory);
+        home.config = claim_config();
         let dir = |name: &str| Utf8PathBuf::from_path_buf(directory.path().join(name)).unwrap();
         let (a, b) = (dir("A"), dir("B"));
         for root in [&a, &b] {
@@ -3552,8 +3816,17 @@ mod tests {
         recover_remote_work_dir_sessions(&home);
         let app_a = home.with_repo_root(a.clone(), home.config.clone());
         let app_b = home.with_repo_root(b.clone(), home.config.clone());
+        let remote = RemoteTask {
+            id: "remote".into(),
+            ..Default::default()
+        };
+        let child = RemoteTask {
+            id: "child".into(),
+            parent_task_id: Some(remote.id.clone()),
+            ..Default::default()
+        };
         assert!(matches!(
-            classify_resume(&home, &app_a, a.as_str(), "remote", None),
+            classify_resume(&home, &app_a, a.as_str(), &remote, "ws", "rid"),
             (ResumeDecision::Resume { .. }, false, Some(id)) if id == app_a.paths.project_id
         ));
         // The picker and the saved checkpoint can spell the same existing directory differently.
@@ -3561,19 +3834,55 @@ mod tests {
         let alias = alias.as_str().replace('\\', "/");
         assert!(
             matches!(
-                classify_resume(&home, &app_a, &alias, "child", Some("remote")),
+                classify_resume(&home, &app_a, &alias, &child, "ws", "rid"),
                 (ResumeDecision::Resume { .. }, true, Some(id)) if id == app_a.paths.project_id
             ),
             "the selected directory is the checkpoint's directory"
         );
         assert!(matches!(
-            classify_resume(&home, &app_b, b.as_str(), "remote", None),
+            classify_resume(&home, &app_b, b.as_str(), &remote, "ws", "rid"),
             (ResumeDecision::Fresh, false, None)
         ));
         assert!(matches!(
-            classify_resume(&home, &app_b, b.as_str(), "child", Some("remote")),
+            classify_resume(&home, &app_b, b.as_str(), &child, "ws", "rid"),
             (ResumeDecision::Fresh, true, None)
         ));
+        let mut retry = RemoteTask {
+            issue_id: Some("i".into()),
+            agent_id: Some("agent".into()),
+            ..child
+        };
+        let classify =
+            |task: &RemoteTask| classify_resume(&home, &app_a, &alias, task, "ws", "rid").0;
+        assert!(matches!(classify(&retry), ResumeDecision::Fresh));
+        let mut run = app_a.run_status("local-task", "local-run").unwrap();
+        run.task_uuid = Some("task-uuid".into());
+        run.uuid = Some("run-uuid".into());
+        run.execution.remote_managed = Some(true);
+        let path = app_a.paths.run_file(&run.task_id, &run.id);
+        write_json(&path, &run).unwrap();
+        let mut owner = claimed_owner(&retry);
+        owner.project_id = app_a.paths.project_id.clone();
+        home.with_state(|s| {
+            s.remote_task_conversations
+                .as_mut()
+                .unwrap()
+                .get_mut("remote")
+                .unwrap()
+                .owner = Some(owner);
+            (true, ())
+        })
+        .unwrap();
+        assert!(matches!(classify(&retry), ResumeDecision::Resume { .. }));
+        retry.force_fresh_session = Some(true);
+        assert!(matches!(classify(&retry), ResumeDecision::Fresh));
+        retry.force_fresh_session = None;
+        retry.agent_id = Some("sibling".into());
+        assert!(matches!(classify(&retry), ResumeDecision::Fresh));
+        retry.agent_id = Some("agent".into());
+        run.uuid = Some("replacement".into());
+        write_json(&path, &run).unwrap();
+        assert!(matches!(classify(&retry), ResumeDecision::Fresh));
     }
 
     #[test]
@@ -3610,6 +3919,7 @@ mod tests {
                         local_run_id: "run-ckpt".to_string(),
                         session_id: Some("acp-sess".to_string()),
                         work_dir: Some(work_dir_str.clone()),
+                        owner: None,
                     },
                 )]));
                 (true, ())
@@ -3660,6 +3970,7 @@ mod tests {
                             local_run_id: "run-paused".to_string(),
                             session_id: None,
                             work_dir: Some(work_dir_str.clone()),
+                            owner: None,
                         },
                     ),
                     (
@@ -3669,6 +3980,7 @@ mod tests {
                             local_run_id: "run-deleted".to_string(),
                             session_id: None,
                             work_dir: Some(work_dir_str.clone()),
+                            owner: None,
                         },
                     ),
                 ]));

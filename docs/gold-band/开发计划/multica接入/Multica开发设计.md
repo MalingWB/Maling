@@ -4064,6 +4064,20 @@ pub struct RemoteIssueVm {
 - **回归验收**：pending 没有正文，详情返回正文 `测试`、说明 `111` 时，两段均保留且各出现一次。覆盖仅说明、空白说明、特殊字符、已有上下文和其他正文来源。前端从待办点入，核对预填和直接发送内容一致，编辑后发送不恢复原值。
 - **本地验证**：`remote_draft_prefill_checks_binding_after_detail_without_claiming` 在修复前只得到 `测试指派\n\n111`，修复后同一接口断言通过。`app-remote-run-start.test.tsx` 使用相同的详情文本验证预填和发送；浏览器使用模拟接口验证未编辑、追加和整段替换，不代表内网联调。
 
+### 12.112 原会话领取已有自动重试子任务（WS-78455，2026-12-17）
+
+**根因与范围**：重启丢失进程内 `ActiveRemoteRun` 和 Reporter；旧桌面继续入口只执行本地 `RuntimeResumeOffer`。此时 `recover-orphans` 已把 T 置为 `failed`，可重试时在同一事务创建 T′。修复入口衔接，不修改 Multica、PAT、注册、重试策略或上报协议。
+
+1. **身份**：`Run.execution.remote_managed` 区分远程受管与本地执行，防止断开账号清除索引之后当作普通本地 Run。`remote_task_conversations[T].owner` 持久化现有连接来源（服务、账号）、workspace、runtime、Issue、Multica Agent、`project_id` 与 Task/Run UUID。原索引中的末级 ID、路径和可选 session 无法区分账号、同名实例或同一父任务下的不同 Agent。Agent 身份来自同一 runtime 的待领行和领取回执，不使用本地 provider，不存凭据。
+2. **继续入口**：继续、带输入继续与已完成节点恢复共用桌面准入。已有有效在飞执行与 Reporter 时沿用原归属，不要求存在 Issue；无 Issue 不反查重试任务。重启后按完整 locator、实例、原始 offer 与实际断点复验，领取前先检查工作流快照、Agent 和角色，提交时再次校验。ACP Worker 要有可恢复的 `continue_ref`，静态并行父组不要求自己的 ACP 引用。旧断点缺少可信身份时不得猜测。受管 Run 的人工检查、当前节点重试只复用有效在飞执行，不触发自动领取；在核心实际提交点复核原连接代次、运行实例和 Reporter，避免准备期间撤销后仍推进原 Run。
+3. **领取**：`GET /api/daemon/runtimes/{runtimeId}/tasks/pending` 按父任务、同一 Agent、`queued` 唯一选取，并核对 Issue 和新会话限制。Multica 确认每对 Issue/Agent 至多一条 queued/dispatched；不把该保证推广至无 Issue 任务。复用本地启动占位、`batch-status`、指定 `claim`、回执复核及原连接代次校验。无候选可手动重试（`runtime_offline` 可能短暂 deferred），网络错误不当作空列表。领取未确认不重复发写请求。
+4. **交接**：原会话继续为 T′ 使用 `UsageClaim::Reused` 和原 Run 的用量日志边界，Reporter 不注入父任务初始需求。确认 `start` 后才能启动本地执行；启动响应不明时核实状态。条件迁移断点、登记在飞映射，沿用原 `RuntimeResumeOffer` 和 `RuntimeResumeInput`，由原生命周期桥处理消息、session 和终态。提交交接时核实原连接与上报关系，已被撤销不能返回成功。领取后明确未启动走 `release`；已确认远程启动但本地不能接管时使用原连接补偿 `fail`，不清除其他执行的断点。不静默 Fresh。
+5. **回归验收**：修复前桌面继续入口两次均恢复原 ACP、传入本次输入并完成，但 HTTP 请求为 `[]`。修复后同一入口在 MockRuntime、模拟 ACP 和回环 HTTP 下依次发送 `pending → batch-status → T′/claim → T′/start → T′/messages → T′/usage → T′/complete`。原 Task、Run、Attempt 与 `continue_ref` 不变。首条新增输出为 seq 1；节点结束、终态排空两次 `/usage` 均为本次新增 20/40，未包含父任务 100/200（累计值覆盖，不是两次增量）。在飞继续不重领；同机双击只查一次，领取冲突不改变原 offer。浏览器模拟冲突后长草稿可重试，无普通发送降级。
+6. **本地验证范围**：桌面接口及 Multica 回归 468 项（含 `ws78455_` 8 项），核心 91 项，CLI 1 项，静态并行组 2 项，Web 交互与 IPC 128 项。覆盖工作流缺失时不领取、启动交接中撤销 Reporter 不返回成功，以及同一 Run 的人工检查与当前节点重试准入。前端生产构建下继续按钮进入中间态的 DOM 变更耗时 13–28 ms；Chrome Event Timing 为 104–256 ms，不能据此保证实际呈现始终在 100 ms 内。
+7. **内网复验**：新版本首次领取 Issue 后中断客户端，再从原会话继续。核对原 runtime 的 Agent 和血缘、强制新会话例外的真实响应、T 保持失败且无新增记录、T′ 收到新消息和终态；仅在 provider 提供用量时核对增量。旧版没有身份依据的历史断点不作为自动续跑成功用例。
+
+**过度设计评审**：沿用远程 task ID 区分两次执行，不建立同一任务的恢复协议、独立授权状态机或新凭证。**性能影响评审**：pending 无分页、无截断、无数量上限；正常继续仅一次列表请求，按单 runtime 待办数 O(n) 筛选，不逐条读详情，不新增启动扫描、后台轮询或历史回放。
+
 ## 附录 A：CLAUDE.md 合规自检
 
 - ✅ 先定数据（2.2）→ 再定接口（2.8/第 7 章）→ 再补实现（2.3–2.7/第 4 章）

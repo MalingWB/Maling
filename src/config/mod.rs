@@ -4253,6 +4253,7 @@ mod tests {
             local_run_id: "run-1".to_string(),
             session_id: Some("acp-session-1".to_string()),
             work_dir: Some("/repo".to_string()),
+            owner: None,
         };
         let json = serde_json::to_value(&conversation).unwrap();
         assert_eq!(json["localTaskId"], "task-1");
@@ -4396,6 +4397,7 @@ mod tests {
                     local_run_id: "run-1".to_string(),
                     session_id: Some("acp-session-1".to_string()),
                     work_dir: Some("/repo".to_string()),
+                    owner: None,
                 },
             )])),
             ..StateConfig::default()
@@ -4653,13 +4655,32 @@ pub struct MulticaAccountRef {
 /// 远程任务 ↔ 本地会话的断点续跑索引（StateConfig.remote_task_conversations 条目，
 /// 键 = remote_task_id）。续跑判定按「字面 id → parent_task_id」两级反查（断点续跑方案 §3.3）；
 /// 续跑成功后索引迁移到子任务 id；complete 后清条目。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteTaskConversation {
     pub local_task_id: String,
     pub local_run_id: String,
     pub session_id: Option<String>,
     pub work_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RemoteRetryOwner>,
+}
+
+/// 远程重试归属：父任务 ID 不能区分同一 issue 的多个 Agent，本地编号也可能被复用。
+/// 只保存领取作用域和实际运行实例，不保存执行凭证。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRetryOwner {
+    pub origin: RemoteTranscriptOrigin,
+    pub workspace_id: String,
+    pub runtime_id: String,
+    pub agent_id: String,
+    /// In-process continuation can reuse an active claim without an Issue.
+    /// Only Issue tasks have the server's unique retry guarantee after restart.
+    pub issue_id: Option<String>,
+    pub project_id: String,
+    pub task_uuid: String,
+    pub run_uuid: String,
 }
 
 /// 远程任务完成历史（StateConfig.remote_completed_tasks，Issue 3C「最近完成」回看）。

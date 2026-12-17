@@ -553,32 +553,8 @@ mod tests {
     fn fixture_task(id: &str) -> RemoteTask {
         RemoteTask {
             id: id.into(),
-            issue_id: None,
             status: "queued".into(),
-            auth_token: None,
-            prior_session_id: None,
-            parent_task_id: None,
-            title: None,
-            quick_create_prompt: None,
-            chat_message: None,
-            trigger_comment_content: None,
-            autopilot_description: None,
-            handoff_note: None,
-            issue_description: None,
-            last_activity_at: None,
-            issue_kind: None,
-            is_ready: None,
-            release_plan_id: None,
-            dev_user: None,
-            test_user: None,
-            business_story_id: None,
-            origin_url: None,
-            parent_output: None,
-            issue_attachments: Vec::new(),
-            attribution: None,
-            dpms_required: None,
-            system_story_id: None,
-            dpms_product_id: None,
+            ..Default::default()
         }
     }
 
@@ -690,6 +666,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_pending(&task, "ws-1");
         assert_eq!(vm.id, "t-1");
@@ -736,6 +713,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_pending(&task, "ws-1");
         assert_eq!(vm.kind.as_deref(), Some("test"));
@@ -810,6 +788,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         let requirement = vm.requirement.expect("requirement prefilled");
@@ -849,6 +828,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         assert_eq!(
             RemoteTaskVm::from_detail(&issue, "ws-1", DesktopLanguage::ZhCn)
@@ -886,6 +866,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm_body = RemoteTaskVm::from_detail(&issue_body, "ws-1", DesktopLanguage::ZhCn);
         // 无 DPMS 字段 → 名称行 + 空行 + 正文（issue_description 优先级不变；协议块走隐式注入）。
@@ -1010,6 +991,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         let requirement = vm.requirement.expect("requirement prefilled");
@@ -1076,6 +1058,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         assert_eq!(
             RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn).requirement,
@@ -1141,6 +1124,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let section = remote_task_hidden_section(&task, DesktopLanguage::ZhCn, &[], "direct")
             .expect("hidden section assembled");
@@ -1191,6 +1175,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         for mode in ["workflow", "auto"] {
             assert!(
@@ -1248,6 +1233,7 @@ mod tests {
             dpms_required: Some(true),
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         // direct：协议块 + 门块同区段（门块承载写记忆契约，不与溯源预填重复）。
         let direct = remote_task_hidden_section(&task, DesktopLanguage::ZhCn, &[], "direct")
@@ -1330,6 +1316,7 @@ mod tests {
             dpms_required: Some(false),
             system_story_id: Some(889001),
             dpms_product_id: Some(100943),
+            ..Default::default()
         };
         let requirement = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn)
             .requirement
@@ -1398,6 +1385,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         let requirement = vm.requirement.as_deref().expect("requirement prefilled");
@@ -1476,6 +1464,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         assert_eq!(vm.requirement.as_deref(), Some("Fix login\n\nSteps..."));
@@ -1526,6 +1515,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         assert_eq!(vm.requirement, None);
@@ -1599,6 +1589,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let failures = vec![
             AttachmentFailure {
@@ -1690,6 +1681,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         assert_eq!(RemoteTaskVm::from_pending(&task, "ws-1").title, "t-7");
 
