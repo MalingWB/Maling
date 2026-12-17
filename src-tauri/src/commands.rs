@@ -35,7 +35,7 @@ use gold_band::app::{
     DirectTurnLifecycleEvent, DirectTurnLifecycleTransition, ImportProfileFilesInput,
     ImportProfilesInput, ImportProfilesResult, MAX_TERMINAL_HISTORY_BYTES,
     MetricsInterventionSourceEvent, ProfileCommandError, ProfileEntry, ProfileInput, ProfileList,
-    RecentConnectionSummary, RuntimeInterventionKind, RuntimeLifecycleEvent, ServerConnection,
+    RecentConnectionSummary, RuntimeInterventionKind, RuntimeLifecycleEvent,
     ServerConnectionCommandError, ServerConnectionInput, ServerConnectionSummary,
     SshSessionCommandError, TerminalEvent, TerminalEventSink, TerminalSessionCommandError,
     TerminalSessionManager, TerminalSessionView, WorkflowTemplateStore,
@@ -3567,17 +3567,17 @@ pub fn list_server_connections(
 pub fn get_server_connection(
     state: State<'_, DesktopState>,
     id: String,
-) -> CommandResult<ServerConnection> {
+) -> CommandResult<ServerConnectionSummary> {
     ensure_remote_connections_enabled()?;
     let app = state.app().map_err(command_error)?;
-    app.get_server_connection(&id).map_err(command_error)
+    app.server_connection_summary(&id).map_err(command_error)
 }
 
 #[tauri::command]
 pub fn create_server_connection(
     state: State<'_, DesktopState>,
     input: ServerConnectionInput,
-) -> CommandResult<ServerConnection> {
+) -> CommandResult<ServerConnectionSummary> {
     ensure_remote_connections_enabled()?;
     let app = state.app().map_err(command_error)?;
     app.create_server_connection(input).map_err(command_error)
@@ -3588,7 +3588,7 @@ pub fn update_server_connection(
     state: State<'_, DesktopState>,
     id: String,
     input: ServerConnectionInput,
-) -> CommandResult<ServerConnection> {
+) -> CommandResult<ServerConnectionSummary> {
     ensure_remote_connections_enabled()?;
     let app = state.app().map_err(command_error)?;
     app.update_server_connection(&id, input)
@@ -4593,6 +4593,32 @@ pub async fn get_source_control_overview(
     .await;
     diagnostic.finish(&result);
     result
+}
+
+#[tauri::command]
+pub async fn get_git_discard_revision(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    workspace_path: Option<String>,
+    path: String,
+    old_path: Option<String>,
+) -> CommandResult<String> {
+    let project_root = resolve_command_app(state.inner(), Some(&project_id))?
+        .paths
+        .repo_root;
+    spawn_blocking_command(move || {
+        let service = gold_band::git::GitSourceControlService::default();
+        let workspace = service
+            .resolve_scoped_workspace(
+                &project_root,
+                workspace_path.as_deref().map(camino::Utf8Path::new),
+            )
+            .map_err(command_error)?;
+        service
+            .discard_revision(&workspace.workspace_path, &path, old_path.as_deref())
+            .map_err(command_error)
+    })
+    .await
 }
 
 #[tauri::command]

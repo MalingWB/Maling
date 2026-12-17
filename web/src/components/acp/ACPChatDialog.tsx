@@ -7246,8 +7246,15 @@ export function ACPChatDialog(
     showInitializingShell: initializationLifecycleActive,
   });
 
+  const sessionSurface = (content: ReactNode) => connectionRefs ? (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1">{content}</div>
+      {connectionRefs}
+    </div>
+  ) : content;
+
   if (sessionShellState === 'error') {
-    return (
+    return sessionSurface(
       <AcpErrorState
         reason={
           acpSessionLoadErrorReason(
@@ -7263,11 +7270,11 @@ export function ACPChatDialog(
   }
 
   if (sessionShellState === 'interrupted') {
-    return <AcpInterruptedState label={t("acp.sessionInterrupted")} transparent={wallpaperSurface} />;
+    return sessionSurface(<AcpInterruptedState label={t("acp.sessionInterrupted")} transparent={wallpaperSurface} />);
   }
 
   if (isAcpSessionLoadingSurfaceState(sessionShellState)) {
-    return (
+    return sessionSurface(
       <AcpLoadingState
         label={t("common.loading")}
         transparent={wallpaperSurface}
@@ -7276,7 +7283,7 @@ export function ACPChatDialog(
   }
 
   if (!effective) {
-    return (
+    return sessionSurface(
       <AcpErrorState
         reason={
           runtimeComposerContext?.runtimeError

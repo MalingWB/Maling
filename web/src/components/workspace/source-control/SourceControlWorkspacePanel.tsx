@@ -19,7 +19,6 @@ import { Button } from '@/components/ui/button';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
-import { ScrollArea } from '@/components/ui/scroll-area';
 import { Virtuoso } from 'react-virtuoso';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
@@ -40,7 +39,7 @@ import {
   type SourceControlWorkspaceResource,
 } from '../right-workspace-context';
 import { SourceControlRepositoryView } from './SourceControlRepositoryView';
-import { SourceControlDiscardMenu } from './SourceControlDiscardMenu';
+import { DiscardConfirmation, SourceControlDiscardMenu } from './SourceControlDiscardMenu';
 import { SourceControlDiffFileRow } from './SourceControlDiffFileRow';
 import { SourceControlChangesToolbar, SourceControlSyncActions } from './SourceControlChangesToolbar';
 import { SourceControlGitHubView } from './SourceControlGitHubView';
@@ -124,14 +123,12 @@ function SourceControlRootPanel({ resource, workspacePath }: { resource: SourceC
 
   const openDiff = useCallback((change: GitFileChangeVm, area: 'staged' | 'unstaged') => {
     if (!workspace.scopeKey || !snapshot) return;
-    const changes = area === 'staged'
-      ? snapshot.status.staged
-      : [...snapshot.status.unstaged, ...snapshot.status.untracked];
-    const items = workspaceReviewItems(workspacePath, area, changes);
-    const item = items.find((candidate) => candidate.path === change.path);
-    if (!item) return;
     const reviewSessionId = `${resource.projectId}:workspace:${workspacePath ?? 'main'}:${area}:${snapshot.repository.revision}`;
-    diffReviewStore.save({
+    const cached = diffReviewStore.get(reviewSessionId);
+    const items = cached?.items ?? workspaceReviewItems(workspacePath, area, area === 'staged'
+      ? snapshot.status.staged : [...snapshot.status.unstaged, ...snapshot.status.untracked]);
+    const [item] = workspaceReviewItems(workspacePath, area, [change]);
+    if (!cached) diffReviewStore.save({
       id: reviewSessionId,
       projectId: resource.projectId,
       revision: snapshot.repository.revision,
@@ -258,14 +255,14 @@ function SourceControlRootPanel({ resource, workspacePath }: { resource: SourceC
               {t('sourceControl.clean')}
             </div>
           ) : (
-            <ChangeList key={`${resource.projectId}:${workspacePath}`} groups={[
+            <ChangeList projectId={resource.projectId} workspacePath={workspacePath} key={`${resource.projectId}:${workspacePath}`} groups={[
               { title: t('sourceControl.conflicts'), changes: snapshot.status.conflicts, tone: 'conflict', onOpen: change => void openConflictFile(change) },
               ...(['staged', 'unstaged', 'untracked'] as const).map((tone): ChangeGroup => {
                 const staged = tone === 'staged';
                 const kind = staged ? 'unstage-paths' : 'stage-paths';
                 return {
                   title: t(`sourceControl.${tone}`), changes: snapshot.status[tone], tone,
-                  onDiscard: change => mutate({ kind: 'discard-path', path: change.path }),
+                  onDiscard: (change, contentRevision) => mutate({ kind: 'discard-path', path: change.path, contentRevision }),
                   discardPendingPath: pendingAction?.kind === 'discard-path' ? pendingAction.path : null,
                   onOpen: change => openDiff(change, staged ? 'staged' : 'unstaged'),
                   actionLabel: staged ? t('sourceControl.unstage') : t('sourceControl.stage'),
@@ -453,14 +450,19 @@ interface ChangeGroup {
   pendingPath?: string | null;
   disabled?: boolean;
   onAction?: (change: GitFileChangeVm) => void;
-  onDiscard?: (change: GitFileChangeVm) => void;
+  onDiscard?: (change: GitFileChangeVm, contentRevision: string) => void;
   discardPendingPath?: string | null;
 }
 
 const INITIAL_ROWS = 24;
 
-function ChangeList({ groups }: { groups: ChangeGroup[] }) {
+function ChangeList({ groups, projectId, workspacePath }: { groups: ChangeGroup[]; projectId: string; workspacePath?: string | null }) {
   // Resolve only the visible indices across at most four groups. Never flatten the file arrays.
+  const [target, setTarget] = useState<{ tone: ChangeGroup['tone']; path: string; oldPath?: string | null } | null>(null);
+  const owner = target && groups.find(group => group.tone === target.tone && !group.disabled && group.onDiscard);
+  const candidates = owner?.changes;
+  const changeToDiscard = useMemo(() => target && candidates?.find(row => row.path === target.path && row.oldPath === target.oldPath && !row.submodule), [target, candidates]);
+  useEffect(() => { if (target && !changeToDiscard) setTarget(null); }, [target, changeToDiscard]);
   const visible = groups.filter(group => group.changes.length);
   const total = visible.reduce((sum, group) => sum + 1 + group.changes.length, 0);
   const locate = (index: number) => {
@@ -477,27 +479,23 @@ function ChangeList({ groups }: { groups: ChangeGroup[] }) {
     const item = locate(index);
     if (!item) return null;
     const { group, change } = item;
-    return change ? <ChangeRow group={group} change={change} /> : (
+    return change ? <ChangeRow group={group} change={change} requestDiscard={() => setTarget({ tone: group.tone, path: change.path, oldPath: change.oldPath })} /> : (
       <div data-source-control-group={group.tone} className="flex h-9 items-center gap-2 px-3 text-ui-caption font-medium uppercase tracking-wide text-muted-foreground">
         <span>{group.title}</span><span className="tabular-nums">{group.changes.length}</span>
       </div>
     );
   };
   return <TooltipProvider>
-    {total <= INITIAL_ROWS * 2 ? (
-      <ScrollArea className="min-h-0 flex-1">
-        {Array.from({ length: total }, (_, i) => <div key={key(i)}>{render(i)}</div>)}
-      </ScrollArea>
-    ) : (
-      <div className="min-h-0 flex-1" data-source-control-window="true">
-        <Virtuoso totalCount={total} initialItemCount={INITIAL_ROWS} defaultItemHeight={36}
-          computeItemKey={key} itemContent={render} className="gold-themed-scrollbar" />
-      </div>
-    )}
+    <div className="min-h-0 flex-1" data-source-control-window="true">
+      <Virtuoso totalCount={total} initialItemCount={Math.min(total, INITIAL_ROWS)} defaultItemHeight={36}
+        computeItemKey={key} itemContent={render} className="gold-themed-scrollbar" />
+    </div>
+    {owner && changeToDiscard && <DiscardConfirmation key={changeToDiscard.path} projectId={projectId} workspacePath={workspacePath} change={changeToDiscard}
+      onCancel={() => setTarget(null)} onDiscard={revision => owner.onDiscard?.(changeToDiscard, revision)} />}
   </TooltipProvider>;
 }
 
-function ChangeRow({ group, change }: { group: ChangeGroup; change: GitFileChangeVm }) {
+function ChangeRow({ group, change, requestDiscard }: { group: ChangeGroup; change: GitFileChangeVm; requestDiscard: () => void }) {
   const { onOpen, actionLabel, actionIcon, pendingPath, disabled, onAction, onDiscard, discardPendingPath } = group;
   const { t } = useTranslation();
   const actionPending = pendingPath === change.path;
@@ -525,7 +523,7 @@ function ChangeRow({ group, change }: { group: ChangeGroup; change: GitFileChang
       ) : null}
     />
   );
-  return onDiscard ? <SourceControlDiscardMenu change={change} disabled={Boolean(disabled)} pending={discardPendingPath === change.path} onDiscard={() => onDiscard(change)}>{row}</SourceControlDiscardMenu> : row;
+  return onDiscard ? <SourceControlDiscardMenu change={change} disabled={Boolean(disabled)} pending={discardPendingPath === change.path} onDiscard={requestDiscard}>{row}</SourceControlDiscardMenu> : row;
 }
 
 function PanelState({ icon, text, description, action }: { icon?: ReactNode; text: string; description?: string; action?: ReactNode }) {

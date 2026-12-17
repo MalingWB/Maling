@@ -1504,7 +1504,7 @@ mod tests {
             secret: Some("s3cret".to_string()),
             clear_secret: false,
         };
-        let connection = app.create_server_connection(input).unwrap();
+        let connection = app.create_server_connection(input).unwrap().connection;
         let manager = Arc::new(TerminalSessionManager::new(
             Arc::new(|_| {}),
             temp.path().join("known_hosts"),

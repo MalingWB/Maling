@@ -459,6 +459,7 @@ export interface RuntimeApi {
   initializeGitRepository(projectId?: string | null): Promise<GitCapabilityVm>;
   getSourceControlBootstrap(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitSourceControlBootstrapVm>;
   getSourceControlOverview(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitSourceControlOverviewVm>;
+  getGitDiscardRevision(projectId: string, workspacePath: string | null | undefined, path: string, oldPath?: string | null): Promise<string>;
   getSourceControlStatistics(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitWorkspaceStatusVm>;
   getSourceControlRemotes(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitRemoteVm[]>;
   getSourceControlSnapshot(projectId: string, workspacePath?: string | null, loadId?: string): Promise<GitSourceControlSnapshotVm>;

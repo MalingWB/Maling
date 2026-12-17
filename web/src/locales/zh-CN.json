@@ -855,6 +855,7 @@
       "version-unsupported": "当前 Git 版本 {{installedVersion}} 过低，需要 Git {{minimumVersion}} 或更高版本。",
       "version-unavailable": "无法识别当前 Git 版本，请修复或重新安装 Git 后重试。",
       "workspace-outside-project": "所选 Worktree 不属于当前项目。",
+      "discard-changed": "文件或暂存内容已变化，未放弃更改。请检查后重新确认。",
       "ref-changed": "更改列表已更新，请再试一次。",
       "sync-ref-changed": "分支已变化，请再试一次。",
       "push-upstream-invalid": "无法解析此分支的上游，请检查上游配置后重试。",
@@ -2140,6 +2141,7 @@
   },
   "sourceControl": {
     "discardChange": "放弃更改",
+    "discardUnavailable": "无法核对文件内容，请重新打开确认框。",
     "discardDescription": "将此文件还原至 HEAD，放弃已暂存和未暂存的更改。新增文件将被删除。此操作无法撤销。",
     "discarding": "正在放弃更改…",
     "reviewStatisticsLoading": "正在统计行数…",
@@ -3859,6 +3861,9 @@
       "invalidCwd": "工作目录无效"
     },
     "moreSessions": "更多会话",
+    "stopProcess": "关闭后将终止此终端中的进程。确定继续吗？",
+    "unknownWorkspace": "工作区不可用",
+    "closeOtherLocal": "关闭其他工作区的本地终端",
     "quickCreateConnection": "新建连接…",
     "activeSession": "当前会话"
   },

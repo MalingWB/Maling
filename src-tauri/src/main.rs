@@ -708,6 +708,7 @@ fn run() -> anyhow::Result<()> {
             initialize_git_repository,
             get_source_control_snapshot,
             commands::get_source_control_overview,
+            commands::get_git_discard_revision,
             commands::get_source_control_statistics,
             commands::get_source_control_remotes,
             get_git_branch_picker_snapshot,

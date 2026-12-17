@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useLayoutEffect, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { workspaceWindowOwner, focusWorkspaceWindow } from '@/lib/workspace-detached';
 import { BoundedLruCache } from '@/lib/bounded-lru-cache';
 import { mermaidSourceDigest } from '@/lib/mermaid-diagram';
@@ -681,6 +681,9 @@ export function RightWorkspaceProvider({
   const internalStoreRef = useRef<ConversationWorkspaceStore | null>(null);
   if (!internalStoreRef.current) internalStoreRef.current = new ConversationWorkspaceStore();
   const effectiveStore = store ?? internalStoreRef.current;
+  // openRevision tracks committed presentation, not the order of still-pending user actions.
+  const intent = useRef(0);
+  useLayoutEffect(() => () => { intent.current++; }, [scope?.key, effectiveStore]);
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const sessionRoot = workspaceTabRootForLocation(workLocation);
@@ -759,8 +762,12 @@ export function RightWorkspaceProvider({
     return next;
   }, [effectiveStore, peekProjectedState]);
   const openResource = useCallback(async (resource: RightWorkspaceResource) => {
+    if (resource.scopeKey !== scopeRef.current?.key) return;
+    const request = ++intent.current;
     if (interceptOpen && await interceptOpen(resource)) return;
+    if (request !== intent.current) return;
     if (workspaceWindowOwner(resource) && await focusWorkspaceWindow(resource)) return;
+    if (request !== intent.current) return;
     const currentScope = scopeRef.current;
     if (!currentScope) return;
     const current = peekProjectedState(currentScope);
@@ -768,6 +775,7 @@ export function RightWorkspaceProvider({
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
     }
+    if (request !== intent.current) return;
     const fileTree = resource.kind === 'file' && current.tabs.find((tab) => tab.kind === 'file-browser' && tab.projectId === resource.projectId);
     const standaloneFile = Boolean(resource.kind === 'file' && (current.tabs.some((tab) => tab.key === resource.key) || (fileTree && workspaceWindowOwner(fileTree))));
     if (!commit({ type: 'open', resource, standaloneFile })) return;
@@ -789,31 +797,47 @@ export function RightWorkspaceProvider({
     return root.kind === 'available' ? workspaceRootRef(currentScope.projectId, root.workspacePath) : null;
   }, [peekProjectedState]);
   const openWorkspace = useCallback(() => {
+    intent.current++;
     const currentScope = scopeRef.current;
     if (!currentScope) return;
     effectiveStore.openWorkspace(currentScope, { explicit: true });
     render();
   }, [effectiveStore]);
   const activateTab = useCallback(async (key: string) => {
-    if (!scope) return;
+    if (!scope || scopeRef.current?.key !== scope.key) return;
+    const request = ++intent.current;
     const current = peekProjectedState(scope);
     const target = current.tabs.find((tab) => tab.key === key);
     if (target && workspaceWindowOwner(target) && await focusWorkspaceWindow(target)) return;
+    if (request !== intent.current) return;
     if (current.activeTabKey && current.activeTabKey !== key) {
       const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
       if (active && await closeResolverRegistryRef.current.get(active.kind)?.(active, 'deactivate') === false) return;
     }
-    if (!target || scopeRef.current?.key !== scope.key || !commit({ type: 'activate', key })) return;
+    if (request !== intent.current || !target || scopeRef.current?.key !== scope.key || !commit({ type: 'activate', key })) return;
     effectiveStore.openWorkspace(scope, { explicit: true });
     render();
   }, [commit, effectiveStore, peekProjectedState, scope]);
   const closeTab = useCallback(async (key: string) => {
-    if (!scope) return;
-    const resource = peekProjectedState(scope).tabs.find((tab) => tab.key === key);
-    if (resource && await closeResolverRegistryRef.current.get(resource.kind)?.(resource, 'close') === false) return;
-    if (!resource || scopeRef.current?.key !== scope.key || !commit({ type: 'close', key })) return;
+    if (!scope || scopeRef.current?.key !== scope.key) return;
+    const current = peekProjectedState(scope);
+    const resource = current.tabs.find((tab) => tab.key === key);
+    if (!resource) return;
+    // Closing independent draft tabs is not navigation. Only an active close supersedes a switch.
+    if (current.activeTabKey === key) intent.current++;
+    const request = intent.current;
+    const resolve = closeResolverRegistryRef.current.get(resource.kind);
+    if (resolve) {
+      // Projection can allocate a new tab when the worktree root changes.
+      const original = effectiveStore.peek(scope).tabs.find(tab => tab.key === key);
+      if (await resolve(resource, 'close') === false || scopeRef.current?.key !== scope.key) return;
+      const latest = effectiveStore.peek(scope);
+      if (latest.tabs.find(tab => tab.key === key) !== original
+        || (latest.activeTabKey === key && request !== intent.current)) return;
+    }
+    if (!commit({ type: 'close', key })) return;
     render();
-  }, [commit, peekProjectedState, scope]);
+  }, [commit, effectiveStore, peekProjectedState, scope]);
   const aliasOpenDraftAttachment = useCallback((attachmentId: string, previewAliasKey: string) => {
     const currentScope = scopeRef.current;
     if (!currentScope) return false;
@@ -824,19 +848,21 @@ export function RightWorkspaceProvider({
     if (!currentScope) return false;
     const tab = effectiveStore.draftAttachmentForPreviewAlias(currentScope.key, previewAliasKey);
     if (!tab) return false;
+    intent.current++;
     if (!commit({ type: 'activate', key: tab.key })) return true;
     effectiveStore.openWorkspace(currentScope, { explicit: false });
     render();
     return true;
   }, [commit, effectiveStore]);
   const closeWorkspace = useCallback(async () => {
-    if (!scope) return;
+    if (!scope || scopeRef.current?.key !== scope.key) return;
+    const request = ++intent.current;
     const current = peekProjectedState(scope);
     const active = current.tabs.find((tab) => tab.key === current.activeTabKey);
     const expected = active && { activeTabKey: active.key, openRevision: effectiveStore.peekShellState(scope).openRevision };
     const resolve = active && closeResolverRegistryRef.current.get(active.kind);
     if (active && resolve && await resolve(active, 'workspace-close') === false) return;
-    if (scopeRef.current?.key === scope.key && effectiveStore.closeWorkspace(scope, expected)) render();
+    if (request === intent.current && scopeRef.current?.key === scope.key && effectiveStore.closeWorkspace(scope, expected)) render();
   }, [effectiveStore, peekProjectedState, scope]);
   const setWidth = useCallback((nextWidth: number) => {
     if (effectiveStore.setWidth(nextWidth)) render();

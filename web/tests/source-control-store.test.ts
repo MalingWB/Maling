@@ -167,7 +167,7 @@ describe('source control session store', () => {
       const next = repositorySnapshot('D:/repo', 'after-discard');
       next.status.unstaged = [{ ...row }];
       events.api.executeMutation.mockResolvedValueOnce({ scope: 'workspace', status: next.status, repositoryRevision: 'after-discard' });
-      await store.mutate('project-1', 'D:/repo', { kind: 'discard-path', path: 'discard.ts' });
+      await store.mutate('project-1', 'D:/repo', { kind: 'discard-path', contentRevision: 'confirmed', path: 'discard.ts' });
       const lightweight = structuredClone(next);
       lightweight.status.unstaged[0].addedLines = null;
       lightweight.status.unstaged[0].deletedLines = null;
@@ -194,10 +194,10 @@ describe('source control session store', () => {
     await store.ensureLoaded('project-1', 'D:/repo');
     const result = deferred<GitMutationResultVm>();
     api.executeMutation.mockReturnValueOnce(result.promise);
-    const writing = store.mutate('project-1', 'D:/repo', { kind: 'discard-path', path: 'tracked.txt' });
+    const writing = store.mutate('project-1', 'D:/repo', { kind: 'discard-path', contentRevision: 'confirmed', path: 'tracked.txt' });
     expect(store.session('project-1', 'D:/repo').pendingAction).toEqual({ kind: 'discard-path', path: 'tracked.txt' });
-    await store.mutate('project-1', 'D:/repo', { kind: 'discard-path', path: 'tracked.txt' });
-    expect(api.executeMutation).toHaveBeenCalledExactlyOnceWith('project-1', 'D:/repo', { kind: 'discard-path', path: 'tracked.txt', expectedRevision: 'revision-1' });
+    await store.mutate('project-1', 'D:/repo', { kind: 'discard-path', contentRevision: 'confirmed', path: 'tracked.txt' });
+    expect(api.executeMutation).toHaveBeenCalledExactlyOnceWith('project-1', 'D:/repo', { kind: 'discard-path', contentRevision: 'confirmed', path: 'tracked.txt', expectedRevision: 'revision-1' });
     const status = repositorySnapshot('D:/repo').status;
     result.resolve({ scope: 'workspace', status, repositoryRevision: 'revision-2' });
     await writing;

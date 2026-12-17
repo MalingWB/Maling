@@ -1,8 +1,8 @@
 import { Cable, Loader2, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ConnectionRefVm, ServerConnectionVm } from '../../types';
-import { listServerConnections } from '@/api';
+import { useConnectionCandidates } from '@/lib/connection-candidates';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -90,20 +90,7 @@ export function ConversationComposerConnectionRefs({
   onAttach?: (connectionId: string) => Promise<void>;
   disabled?: boolean;
 }) {
-  const [availableConnections, setAvailableConnections] = useState<ServerConnectionVm[]>([]);
-  const canAttach = Boolean(onAttach) && !disabled;
-  useEffect(() => {
-    if (!canAttach) return;
-    let cancelled = false;
-    listServerConnections()
-      .then((list) => {
-        if (!cancelled) setAvailableConnections(list);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [canAttach]);
+  const availableConnections = useConnectionCandidates(Boolean(onAttach) && !disabled);
 
   if (connections.length === 0 && !onAttach) return null;
   return (
@@ -133,21 +120,7 @@ export function ConversationHomeAttach({
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const [connections, setConnections] = useState<ServerConnectionVm[] | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    listServerConnections()
-      .then((connections) => {
-        if (!cancelled) setConnections(connections);
-      })
-      .catch(() => {
-        if (!cancelled) setConnections([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const connections = useConnectionCandidates(!disabled || Boolean(selectedId));
 
   if (!connections || connections.length === 0) {
     return null;

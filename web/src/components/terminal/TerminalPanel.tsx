@@ -1,11 +1,11 @@
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ExternalLink, MoreHorizontal, Plug, Plus, Router, SquareTerminal, X } from 'lucide-react';
+import { ExternalLink, ListX, MoreHorizontal, Plug, Plus, Router, SquareTerminal, X } from 'lucide-react';
 import {
   closeTerminalSession,
   createServerConnection,
   listDetachedWindows,
-  listServerConnections,
   listTerminalSessions,
   openDetachedWindow,
   openLocalTerminal,
@@ -15,6 +15,8 @@ import {
   subscribeDetachedWindowClosed,
   subscribeTerminalEvents,
 } from '@/api';
+import { changeCandidate, useConnectionCandidates } from '@/lib/connection-candidates';
+import { useTerminalOtpRequests } from '@/lib/terminal-otp-bus';
 import { detachedTerminalSessionId } from '@/lib/detached';
 import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { emitTerminalQuote } from '@/lib/terminal-quote-bus';
@@ -36,6 +38,7 @@ import type { ServerConnectionInput, ServerConnectionVm, TerminalAuthPromptVm, T
 type TerminalPanelProps = {
   scopeKey?: string | null;
   workspaceName?: string;
+  workspaces?: readonly { projectId: string; name: string }[];
   workspaceRoot?: string | null;
   activeWorkspacePath?: string | null;
   activeWorkspaceUnavailable?: boolean;
@@ -45,15 +48,14 @@ type TerminalPanelProps = {
 const lastLocalTab = new Map<string, string>();
 const localOpened = new EventTarget();
 
-export function TerminalPanel(props: TerminalPanelProps) {
-  return <ScopedTerminalPanel key={props.scopeKey ?? 'global'} {...props} />;
-}
-
-function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
+export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, workspaceRoot, activeWorkspacePath, activeWorkspaceUnavailable = false }: TerminalPanelProps) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   const [sessions, setSessions] = useState<TerminalSessionVm[]>([]);
-  const [connections, setConnections] = useState<ServerConnectionVm[]>([]);
+  const connections = useConnectionCandidates(remoteConnectionsEnabled);
+  const otpRequests = useTerminalOtpRequests();
+  const localGeneration = useRef(0);
+  const currentScope = useRef(scopeKey);
   const [detachedIds, setDetachedIds] = useState<Set<string>>(new Set());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => scopeKey ? lastLocalTab.get(scopeKey) ?? null : null);
   const listVersion = useRef(0);
@@ -63,7 +65,9 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
     return () => { mounted.current = false; listVersion.current++; };
   }, []);
   const [terminalErrorCode, setTerminalErrorCode] = useState<string | null>(null);
-  const [terminalLoading, setTerminalLoading] = useState(false);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [localLoading, setLocalLoading] = useState(false);
+  const terminalLoading = remoteLoading || localLoading;
   // 修复02：待认证状态按 sessionId 作用域化——多会话并行等待认证时各自持有
   // 自己的提示与草稿，提交只发给对应会话，互不错投。
   const [authPrompts, setAuthPrompts] = useState<Record<string, {
@@ -116,18 +120,17 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
     });
   }, [loadSessions]);
 
-  useEffect(() => {
-    void loadSessions();
-    // Remote connections are intranet-only; on external channels skip loading
-    // them entirely (the backend rejects the calls anyway).
-    if (remoteConnectionsEnabled) {
-      let cancelled = false;
-      void listServerConnections().then(list => {
-        if (!cancelled) setConnections(current => [...list, ...current.filter(item => !list.some(row => row.id === item.id))]);
-      }).catch(() => {});
-      return () => { cancelled = true; };
-    }
-  }, [loadSessions, remoteConnectionsEnabled]);
+  useEffect(() => { void loadSessions(); }, [loadSessions]);
+  useLayoutEffect(() => {
+    if (currentScope.current === scopeKey) return;
+    currentScope.current = scopeKey;
+    localGeneration.current++;
+    setLocalLoading(false);
+    setInvalidPath(null);
+    setTerminalErrorCode(null);
+    setActiveSessionId(id => sessionsRef.current.some(s => s.sessionId === id && s.kind === 'remote')
+      ? id : (scopeKey && lastLocalTab.get(scopeKey)) || null);
+  }, [scopeKey]);
 
   // A session popped out to its own OS window is hidden from this panel (its tab
   // "disappears"); when that window closes it re-attaches and reappears.
@@ -168,14 +171,16 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
           return next;
         });
       } else if (event.event === 'authPrompt') {
+        const normalized = normalizeAuthPromptEvent(event);
+        const prompts = normalized.prompts;
+        if (!prompts.length) return;
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: 'AwaitingAuth' }
           : session));
         // 修复11前端 / C-2：负载归一抽到共享 lib（terminal-auth-prompt.ts），
         // 与 App 壳层订阅点共用同一解释——旧负载 {message}、新契约、prompts
         // 缺失（C-7）都在一处归一，防御不再不对称。
-        const normalized = normalizeAuthPromptEvent(event);
-        const prompts = normalized.prompts;
+
         setAuthPrompts((current) => ({
           ...current,
           [event.sessionId]: {
@@ -187,30 +192,6 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
           },
         }));
         setActiveSessionId(event.sessionId);
-        // 修复11前端 RFC 4256：0 提示的信息请求 → 立即发送空数组，无需用户输入。
-        // C-4/C-6：自动提交同样走 per-session 互斥守卫（ref 真源，事件闭包里
-        // 可同步读取），防止同一会话短时间两轮 0 提示事件并发两次调用。
-        if (prompts.length === 0 && !authSubmittingRef.current[event.sessionId]) {
-          markAuthSubmitting(event.sessionId, true);
-          void provideTerminalAuth(event.sessionId, []).then(() => {
-            // C-1：与 submitAuth 同款乐观状态——0 提示轮放行后把会话置
-            // Connected，否则兜底行（以 AwaitingAuth 为条件）会立即顶上。
-            // 真实结果由事件流纠正。
-            setSessions((current) => current.map((session) => session.sessionId === event.sessionId
-              ? { ...session, status: 'Connected' }
-              : session));
-            setAuthPrompts((current) => {
-              if (!(event.sessionId in current)) return current;
-              const next = { ...current };
-              delete next[event.sessionId];
-              return next;
-            });
-          }).catch(() => {
-            // 提交失败保留状态；会话将按超时失败（failed 事件也会清理）。
-          }).finally(() => {
-            markAuthSubmitting(event.sessionId, false);
-          });
-        }
       } else if (event.event === 'failed') {
         const failed = sessionsRef.current.find(item => item.sessionId === event.sessionId);
         if (failed?.kind !== 'local' || (failed.scopeKey ?? null) === scopeKey) setTerminalErrorCode(event.code);
@@ -267,7 +248,9 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
   const [invalidPath, setInvalidPath] = useState<string | null>(null);
   const openLocalSession = async () => {
     if (terminalLoading || isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS)) return;
-    setTerminalLoading(true);
+    const generation = localGeneration.current;
+    const current = () => mounted.current && generation === localGeneration.current;
+    setLocalLoading(true);
     setTerminalErrorCode(null);
     try {
       // A rejected preset requires an explicit directory on the next attempt.
@@ -277,9 +260,9 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
       const { activeWorkspacePath, workspaceRoot, activeWorkspaceUnavailable } = pathRef.current;
       const preset = activeWorkspaceUnavailable ? null : (activeWorkspacePath || workspaceRoot);
       const cwd = preset && preset !== invalidPath ? preset : await pickDirectory();
-      if (!cwd || !mounted.current) return;
+      if (!cwd || !current()) return;
       const session = await openLocalTerminal(cwd, scopeKey);
-      if (!mounted.current) {
+      if (!current()) {
         localOpened.dispatchEvent(new Event('opened'));
         return;
       }
@@ -287,17 +270,18 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
       void loadSessions();
       setActiveSessionId(session.sessionId);
     } catch (error) {
+      if (!current()) return;
       const invalid = error && typeof error === 'object' && 'code' in error && error.code === 'terminal.invalid-cwd';
       setTerminalErrorCode(invalid ? 'terminal.invalid-cwd' : 'terminal.local-start-failed');
       if (invalid) setInvalidPath(activeWorkspacePath || workspaceRoot || null);
     } finally {
-      setTerminalLoading(false);
+      if (current()) setLocalLoading(false);
     }
   };
 
   const openRemote = async (connection: ServerConnectionVm) => {
     if (terminalLoading || isTerminalSessionLimitReached(sessions.length, MAX_TERMINAL_SESSIONS)) return;
-    setTerminalLoading(true);
+    setRemoteLoading(true);
     setTerminalErrorCode(null);
     try {
       const session = await openRemoteTerminal(connection.id);
@@ -307,7 +291,7 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
       const code = (error as { code?: string } | null)?.code ?? 'terminal.connection-lost';
       setTerminalErrorCode(code);
     } finally {
-      setTerminalLoading(false);
+      setRemoteLoading(false);
     }
   };
 
@@ -324,7 +308,7 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
     setConnectionDialogError(null);
     try {
       const created = await createServerConnection(input);
-      setConnections(current => [...current.filter(item => item.id !== created.id), created]);
+      changeCandidate(created.id, created);
       setConnectionDialogOpen(false);
     } catch (error) {
       setConnectionDialogError(connectionActionErrorMessage(t, error));
@@ -334,6 +318,14 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
   };
 
   const closeSession = async (sessionId: string) => {
+    try {
+      await closeTerminalSession(sessionId);
+    } catch {
+      setTerminalErrorCode('terminal.io');
+      void loadSessions();
+      return;
+    }
+    listVersion.current++;
     setSessions((current) => current.filter((session) => session.sessionId !== sessionId));
     setActiveSessionId((current) => current === sessionId ? null : current);
     setAuthPrompts((current) => {
@@ -342,11 +334,6 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
       delete next[sessionId];
       return next;
     });
-    try {
-      await closeTerminalSession(sessionId);
-    } catch {
-      // Best-effort; the backend terminates the pty group on app teardown too.
-    }
   };
 
   // 修复02：提交严格绑定到该提示行所属的会话；answers 与 prompts 按序对应。
@@ -438,10 +425,18 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
   // Sessions currently popped out to their own window are hidden here; they are
   // still live in the backend and reappear when the detached window closes.
   const visibleSessions = sessions.filter(session => !detachedIds.has(session.sessionId)
-    && (session.kind === 'remote' || (session.scopeKey ?? null) === scopeKey));
+    && (scopeKey === null || session.kind === 'remote' || session.scopeKey === scopeKey));
+  const otherLocals = sessions.filter(s => scopeKey !== null && s.kind === 'local'
+    && s.scopeKey !== scopeKey && !detachedIds.has(s.sessionId));
+  const [closeTarget, setCloseTarget] = useState<string | null>(null);
+  const closing = otherLocals.find(session => session.sessionId === closeTarget);
+  const projectId = closing?.scopeKey?.split('\0', 1)[0];
+  useLayoutEffect(() => { setCloseTarget(null); }, [scopeKey]);
+  useEffect(() => { if (!closing) setCloseTarget(null); }, [closing]);
   const visibleSessionIds = new Set(visibleSessions.map((session) => session.sessionId));
   const effectiveActiveSessionId = activeSessionId && visibleSessionIds.has(activeSessionId) ? activeSessionId
-    : visibleSessions.find(item => item.kind === 'local' && item.status !== 'Closed')?.sessionId ?? null;
+    : (scopeKey && visibleSessionIds.has(lastLocalTab.get(scopeKey) ?? '') ? lastLocalTab.get(scopeKey)! : null)
+      ?? visibleSessions.find(item => item.kind === 'local' && item.status !== 'Closed')?.sessionId ?? null;
   const activeSession = visibleSessions.find((session) => session.sessionId === effectiveActiveSessionId) ?? null;
   useLayoutEffect(() => {
     if (scopeKey && activeSession?.kind === 'local') lastLocalTab.set(scopeKey, activeSession.sessionId);
@@ -456,6 +451,15 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
   // AwaitingAuth 且作用域提示缺失时，渲染单条通用提示行（覆盖最常见的
   // 堡垒机单提示 OTP 场景）；提交一条答案，后端按 RFC 4256 校验数量。
   const scopedAuth = effectiveActiveSessionId ? authPrompts[effectiveActiveSessionId] ?? null : null;
+  const request = otpRequests.find(item => item.sessionId === effectiveActiveSessionId);
+  useLayoutEffect(() => {
+    if (scopedAuth || activeSession?.status !== 'AwaitingAuth' || !request?.prompts?.length) return;
+    const { sessionId, prompts } = request;
+    setAuthPrompts(previous => previous[sessionId] ? previous : { ...previous, [sessionId]: {
+      name: request.label ?? null, instructions: request.message, prompts, answers: prompts.map(() => ''),
+    } });
+  }, [request, activeSession?.status, scopedAuth]);
+  useLayoutEffect(() => { setFallbackAuthAnswer(''); }, [effectiveActiveSessionId]);
   const showFallbackAuth = !scopedAuth
     && activeSession?.kind === 'remote'
     && activeSession.status === 'AwaitingAuth';
@@ -546,6 +550,22 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {closing && <AlertDialog open onOpenChange={open => { if (!open) setCloseTarget(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('terminal.closeOtherLocal')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('terminal.stopProcess')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="break-all text-sm">
+            <p>{workspaces?.find(item => item.projectId === projectId)?.name ?? t('terminal.unknownWorkspace')}</p>
+            <p>{closing.cwd || closing.label}</p><p>{closing.sessionId}</p>
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => void closeSession(closing.sessionId)}>{t('terminal.close')}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>}
       {workspaceName && <div className="truncate px-3 pt-1 text-xs text-muted-foreground" title={activeWorkspacePath ?? undefined}>{workspaceName}</div>}
       {/* Session tab bar + compact actions in one row. The dock's own tab already
           labels the panel, so there is no separate heading. Tabs beyond the row
@@ -617,6 +637,19 @@ function ScopedTerminalPanel({ scopeKey = null, workspaceName, workspaceRoot, ac
         )}
 
         <div className="flex shrink-0 items-center gap-1 pb-1.5">
+          {otherLocals.length > 0 && <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon" className="size-7" aria-label={t('terminal.closeOtherLocal')}>
+                <ListX className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="max-w-[80vw]">
+              {otherLocals.map(session => <DropdownMenuItem key={session.sessionId}
+                onSelect={() => setCloseTarget(session.sessionId)}>
+                <X className="size-4" />{t('terminal.close')} <span className="break-all">{session.cwd || session.label} · {session.sessionId.slice(-6)}</span>
+              </DropdownMenuItem>)}
+            </DropdownMenuContent>
+          </DropdownMenu>}
           <Tooltip>
             <TooltipTrigger asChild>
               <Button

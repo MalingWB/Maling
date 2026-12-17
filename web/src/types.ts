@@ -1314,7 +1314,7 @@ export type GitBranchChangeRequestVm = (
 ) & { expectedRevision: string };
 
 export type GitMutationVm =
-  | { kind: 'discard-path'; path: string }
+  | { kind: 'discard-path'; path: string; contentRevision: string }
   | { kind: 'stage-paths'; paths: string[] }
   | { kind: 'stage-all' }
   | { kind: 'unstage-paths'; paths: string[] }

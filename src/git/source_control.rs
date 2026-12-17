@@ -990,6 +990,7 @@ pub enum GitTagStyle {
 pub enum GitMutation {
     DiscardPath {
         path: String,
+        content_revision: String,
     },
     StagePaths {
         paths: Vec<String>,
@@ -1692,8 +1693,16 @@ impl GitSourceControlService {
     }
 
     pub fn statistics(&self, cwd: &Utf8Path) -> Result<GitWorkspaceStatus> {
-        // numstat covers tracked paths only. Do not enumerate or serialize untracked trees twice.
-        let mut status = self.with_workspace_stats(cwd, self.status_with_untracked(cwd, "no")?)?;
+        // -uno hides untracked-only changes inside submodules. Let Git honor its own
+        // ignore rules, but keep untracked parent directories collapsed in these repos.
+        let mode = if cwd.join(".gitmodules").try_exists()? {
+            "normal"
+        } else {
+            "no"
+        };
+        let mut status = self.status_with_untracked(cwd, mode)?;
+        status.untracked.clear();
+        let mut status = self.with_workspace_stats(cwd, status)?;
         status.snapshot_revision = workspace_snapshot_revision(&status, &[]);
         Ok(status)
     }
@@ -2885,8 +2894,11 @@ impl GitSourceControlService {
                         }
                     }
                     match &request.mutation {
-                        GitMutation::DiscardPath { path } => {
-                            self.discard_path(cwd, path, &current_status)?;
+                        GitMutation::DiscardPath {
+                            path,
+                            content_revision,
+                        } => {
+                            self.discard_path(cwd, path, &current_status, content_revision)?;
                         }
                         GitMutation::StagePaths { paths } => self.stage_paths(cwd, paths)?,
                         GitMutation::StageAll => {
@@ -3483,7 +3495,84 @@ impl GitSourceControlService {
         })
     }
 
-    fn discard_path(&self, cwd: &Utf8Path, path: &str, status: &GitWorkspaceStatus) -> Result<()> {
+    /// Bind confirmation to the exact paths, HEAD, index entries and raw worktree bytes.
+    /// No repository-wide status scan or content collection is required on dialog open.
+    pub fn discard_revision(
+        &self,
+        cwd: &Utf8Path,
+        path: &str,
+        old_path: Option<&str>,
+    ) -> Result<String> {
+        let root = std::fs::canonicalize(cwd)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(root.as_os_str().as_encoded_bytes());
+        let head = self.runner.run(cwd, &["rev-parse", "--verify", "HEAD"])?;
+        if head.success {
+            hash.update(&head.stdout);
+        }
+        let mut args = vec!["--literal-pathspecs", "ls-files", "--stage", "-z", "--"];
+        for relative in std::iter::once(path).chain(old_path) {
+            validate_repo_relative_path(relative)?;
+            let target = cwd.join(relative);
+            let mut parent = target.parent().unwrap();
+            while !parent.try_exists()? {
+                parent = parent.parent().ok_or_else(|| {
+                    GitServiceError::new("git.invalid-pathspec", serde_json::json!({}))
+                })?;
+            }
+            ensure!(
+                std::fs::canonicalize(parent)?.starts_with(&root),
+                GitServiceError::new(
+                    "git.invalid-pathspec",
+                    serde_json::json!({ "path": relative })
+                )
+            );
+            args.push(relative);
+            hash.update(relative.as_bytes());
+            hash.update(&[0]);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_symlink() => {
+                    hash.update(b"link");
+                    hash.update(
+                        blake3::hash(std::fs::read_link(&target)?.as_os_str().as_encoded_bytes())
+                            .as_bytes(),
+                    );
+                }
+                Ok(meta) if meta.is_file() => {
+                    hash.update(b"file");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        hash.update(&meta.permissions().mode().to_le_bytes());
+                    }
+                    let mut content = blake3::Hasher::new();
+                    std::io::copy(&mut std::fs::File::open(&target)?, &mut content)?;
+                    hash.update(content.finalize().as_bytes());
+                }
+                Ok(_) => {
+                    return Err(GitServiceError::new(
+                        "git.file-not-regular",
+                        serde_json::json!({ "path": relative }),
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    hash.update(b"missing");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        hash.update(&self.runner.require(cwd, &args, "git.status-failed")?.stdout);
+        Ok(hash.finalize().to_hex().to_string())
+    }
+
+    fn discard_path(
+        &self,
+        cwd: &Utf8Path,
+        path: &str,
+        status: &GitWorkspaceStatus,
+        expected: &str,
+    ) -> Result<()> {
         validate_repo_relative_path(path)?;
         ensure!(
             status.conflicts.is_empty() && status.operation_in_progress.is_none(),
@@ -3508,40 +3597,11 @@ impl GitSourceControlService {
         {
             paths.push(old_path.clone());
         }
-        // Only exact status entries may be discarded. Never recurse into directories
-        // (including submodules), or follow a parent symlink out of the worktree.
-        let root = std::fs::canonicalize(cwd)?;
-        for relative in &paths {
-            validate_repo_relative_path(relative)?;
-            let target = cwd.join(relative);
-            let mut parent = target.parent().unwrap();
-            while !parent.exists() {
-                parent = parent.parent().ok_or_else(|| {
-                    GitServiceError::new(
-                        "git.invalid-pathspec",
-                        serde_json::json!({ "path": relative }),
-                    )
-                })?;
-            }
-            ensure!(
-                std::fs::canonicalize(parent)?.starts_with(&root),
-                GitServiceError::new(
-                    "git.invalid-pathspec",
-                    serde_json::json!({ "path": relative })
-                )
-            );
-            match std::fs::symlink_metadata(&target) {
-                Ok(metadata) => ensure!(
-                    !metadata.is_dir(),
-                    GitServiceError::new(
-                        "git.file-not-regular",
-                        serde_json::json!({ "path": relative })
-                    )
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let actual = self.discard_revision(cwd, path, paths.get(1).map(String::as_str))?;
+        ensure!(
+            actual == expected,
+            GitServiceError::new("git.discard-changed", serde_json::json!({}))
+        );
         if change.kind == GitFileChangeKind::Untracked {
             self.runner.require(
                 cwd,
@@ -5819,6 +5879,71 @@ mod tests {
     }
 
     #[test]
+    fn statistics_match_overview_with_untracked_submodule_content() {
+        let (_parent, root) = initialized_repository();
+        let (_child, child) = initialized_repository();
+        commit_file(&child, "base", "one\n", "child");
+        commit_file(&root, "tracked.txt", "one\n", "base");
+        let git = GitCommandRunner;
+        assert!(
+            git.run(
+                &root,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    child.as_str(),
+                    "sub"
+                ]
+            )
+            .unwrap()
+            .success
+        );
+        assert!(
+            git.run(&root, &["commit", "-m", "add submodule"])
+                .unwrap()
+                .success
+        );
+        std::fs::write(root.join("sub/new"), "untracked").unwrap();
+        std::fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
+        let service = GitSourceControlService::default();
+        let overview = service
+            .overview_with_identity("test", &service.repository_identity(&root).unwrap())
+            .unwrap();
+        let stats = service.statistics(&root).unwrap();
+        assert!(overview.status.unstaged.iter().any(|row| row.path == "sub"));
+        assert!(
+            git.run(&root, &["config", "submodule.sub.ignore", "all"])
+                .unwrap()
+                .success
+        );
+        for status in [
+            service.status_without_stats(&root).unwrap(),
+            service.statistics(&root).unwrap(),
+        ] {
+            assert!(!status.unstaged.iter().any(|row| row.path == "sub"));
+        }
+        assert_eq!(
+            stats
+                .unstaged
+                .iter()
+                .find(|row| row.path == "tracked.txt")
+                .unwrap()
+                .added_lines,
+            Some(1)
+        );
+        assert_eq!(
+            overview
+                .status
+                .statistics_revision
+                .as_ref()
+                .unwrap_or(&overview.repository.revision),
+            &stats.snapshot_revision
+        );
+    }
+
+    #[test]
     fn statistics_skip_untracked_enumeration_but_keep_tracked_changes() {
         let (_temp, root) = initialized_repository();
         commit_file(&root, "tracked.txt", "one\n", "base");
@@ -7250,7 +7375,22 @@ mod tests {
                     &root,
                     &GitMutationRequest {
                         expected_revision: None,
-                        mutation: GitMutation::DiscardPath { path: path.into() },
+                        mutation: GitMutation::DiscardPath {
+                            path: path.into(),
+                            content_revision: service
+                                .discard_revision(
+                                    &root,
+                                    path,
+                                    service
+                                        .status_without_stats(&root)
+                                        .unwrap()
+                                        .staged
+                                        .iter()
+                                        .find(|row| row.path == path)
+                                        .and_then(|row| row.old_path.as_deref()),
+                                )
+                                .unwrap(),
+                        },
                     },
                 )
                 .unwrap()
@@ -7288,6 +7428,50 @@ mod tests {
     }
 
     #[test]
+    fn discard_rejects_index_change_with_identical_worktree() {
+        let (_temp, root) = initialized_repository();
+        let service = GitSourceControlService::default();
+        let path = "target";
+        commit_file(&root, path, "base", "base");
+        let stage = |text| {
+            std::fs::write(root.join(path), text).unwrap();
+            service.stage_paths(&root, &[path.into()]).unwrap();
+            std::fs::write(root.join(path), "working").unwrap();
+        };
+        stage("first");
+        let content_revision = service.discard_revision(&root, path, None).unwrap();
+        stage("second");
+        let request = GitMutationRequest {
+            expected_revision: None,
+            mutation: GitMutation::DiscardPath {
+                path: path.into(),
+                content_revision,
+            },
+        };
+        assert!(service.execute_mutation(&root, &request).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "working");
+    }
+
+    #[test]
+    fn discard_rejects_same_path_replacement() {
+        let (_temp, root) = initialized_repository();
+        let service = GitSourceControlService::default();
+        let path = "target";
+        std::fs::write(root.join(path), "before").unwrap();
+        let status = service.status_without_stats(&root).unwrap();
+        let request = GitMutationRequest {
+            expected_revision: Some(workspace_snapshot_revision(&status, &[])),
+            mutation: GitMutation::DiscardPath {
+                path: path.to_owned(),
+                content_revision: service.discard_revision(&root, path, None).unwrap(),
+            },
+        };
+        std::fs::write(root.join(path), "after!").unwrap();
+        assert!(service.execute_mutation(&root, &request).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "after!");
+    }
+
+    #[test]
     fn typed_discard_new_files_and_unborn_index_are_exact_and_revision_guarded() {
         for head in [false, true] {
             for staged in [false, true] {
@@ -7302,7 +7486,10 @@ mod tests {
                 if staged {
                     service.stage_paths(&root, &[path.into()]).unwrap();
                 }
-                let mutation = GitMutation::DiscardPath { path: path.into() };
+                let mutation = GitMutation::DiscardPath {
+                    path: path.into(),
+                    content_revision: service.discard_revision(&root, path, None).unwrap(),
+                };
                 assert!(
                     service
                         .execute_mutation(
@@ -7335,7 +7522,8 @@ mod tests {
                                 &GitMutationRequest {
                                     expected_revision: None,
                                     mutation: GitMutation::DiscardPath {
-                                        path: invalid.into()
+                                        path: invalid.into(),
+                                        content_revision: String::new()
                                     },
                                 }
                             )

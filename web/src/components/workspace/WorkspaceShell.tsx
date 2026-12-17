@@ -419,9 +419,9 @@ function WorkspaceShellLayout({
 
   useLayoutEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
     resource.kind === 'terminal'
-      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <LazyTerminalPanel scopeKey={terminalScope} workspaceName={workspaceName} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
+      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <LazyTerminalPanel workspaces={vm.workspaces} scopeKey={terminalScope} workspaceName={workspaceName} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
       : null
-  )), [workspace.registerResourceRenderer, terminalScope, workspaceName, activeWorkspacePath, terminalPending]);
+  )), [workspace.registerResourceRenderer, vm.workspaces, terminalScope, workspaceName, activeWorkspacePath, terminalPending]);
 
   // Global Cmd/Ctrl+T opens the terminal dock tab (Q6), unless focus is in a
   // text field where the browser/terminal owns the keystroke.

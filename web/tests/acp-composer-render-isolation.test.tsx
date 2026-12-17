@@ -779,6 +779,20 @@ describe('ACP composer render isolation', () => {
     }
   });
 
+  it('retains run connections on interrupted initialization', async () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const lifecycle = inactiveWithoutFailureLifecycle();
+    lifecycle.runtime.pauseReason = 'process-interrupted';
+    vi.mocked(getAcpSession).mockResolvedValue(null);
+    try {
+      await act(async () => root.render(<TestProviders><ACPChatDialog session={null} projectId="project-render" taskId="task-render" runId="run-render" roundId="round-render" nodeId="node-render" attemptId="attempt-render"
+        connectionRefs={<button data-run-connections />} runtimeComposerContext={{ isOrchestrated: true, lifecycle, runtimeStatus: 'paused', workflowValid: true }} /></TestProviders>));
+      expect(container.textContent).toContain('会话发起中断');
+      expect(container.querySelectorAll('[data-run-connections]')).toHaveLength(1);
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('uses the latest runtime active state when initial session retries are exhausted', async () => {
     vi.useFakeTimers();
     runtime.tauri = true;
@@ -790,6 +804,7 @@ describe('ACP composer render isolation', () => {
     const view = (active: boolean) => (
       <TestProviders>
           <ACPChatDialog
+            connectionRefs={<button data-run-connections />}
             session={null}
             projectId="project-render"
             taskId="task-render"
@@ -818,6 +833,7 @@ describe('ACP composer render isolation', () => {
       });
 
       expect(container.textContent).toContain('ACP 会话失败');
+      expect(container.querySelectorAll('[data-run-connections]')).toHaveLength(1);
     } finally {
       await act(async () => root.unmount());
       vi.useRealTimers();

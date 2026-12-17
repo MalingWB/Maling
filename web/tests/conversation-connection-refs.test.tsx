@@ -54,6 +54,30 @@ const available: ServerConnectionVm = {
   jumpMissing: false,
 };
 
+import { changeCandidate, useConnectionCandidates } from '../src/lib/connection-candidates';
+import { listServerConnections as readCandidates } from '@/api';
+
+it('updates gateway labels and reconciles other window invalidations', async () => {
+  const gateway = { ...available, id: 'gateway', name: 'old' };
+  const child = { ...available, jumpRef: gateway.id, jumpLabel: gateway.name };
+  vi.mocked(readCandidates).mockResolvedValueOnce([gateway, child]).mockResolvedValueOnce([]);
+  function Probe() {
+    return <span>{useConnectionCandidates(true).find(row => row.jumpRef)?.jumpLabel}</span>;
+  }
+  const peer = new BroadcastChannel('maling:connections');
+  try {
+    await act(async () => root.render(<Probe />));
+    expect(container.textContent).toBe('old');
+    await act(async () => changeCandidate(gateway.id, { ...gateway, name: 'new' }));
+    expect(container.textContent).toBe('new');
+    await act(async () => {
+      peer.postMessage('changed');
+      await vi.waitFor(() => expect(readCandidates).toHaveBeenCalledTimes(2));
+    });
+    expect(container.textContent).toBe('');
+  } finally { peer.close(); }
+});
+
 let container: HTMLDivElement;
 let root: Root;
 

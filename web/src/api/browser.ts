@@ -1610,6 +1610,10 @@ export const browserApi: RuntimeApi = {
     const { repository, status } = await browserApi.getSourceControlSnapshot(projectId, workspacePath);
     return { repository, status };
   },
+  async getGitDiscardRevision(projectId, workspacePath, path, oldPath) {
+    const { repository } = await browserApi.getSourceControlSnapshot(projectId, workspacePath);
+    return JSON.stringify([repository.revision, path, oldPath]);
+  },
   async getSourceControlStatistics(projectId, workspacePath) {
     return (await browserApi.getSourceControlSnapshot(projectId, workspacePath)).status;
   },

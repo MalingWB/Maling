@@ -29,7 +29,8 @@ const h = vi.hoisted(() => {
 
 vi.mock('@/api', () => ({
   listTerminalSessions: () => Promise.resolve(h.state.sessionList),
-  listServerConnections: () => Promise.resolve([]),
+  listServerConnections: vi.fn().mockResolvedValue([]),
+  createServerConnection: vi.fn().mockResolvedValue({ id: 'saved', name: 'Saved', host: 'example.invalid', port: 22 }),
   listDetachedWindows: () => Promise.resolve([]),
   subscribeDetachedWindowClosed: () => Promise.resolve(() => {}),
   subscribeTerminalEvents: (listener: (event: Record<string, unknown>) => void) => {
@@ -90,6 +91,11 @@ vi.mock('@xterm/xterm', () => ({
 
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { loadAddon() {} fit() {} dispose() {} } }));
 
+vi.mock('@/components/connections/ConnectionFormDialog', () => ({
+  ConnectionFormDialog: ({ onSave }: { onSave: (input: object) => void }) => <button data-save onClick={() => onSave({})} />,
+}));
+import { listServerConnections } from '@/api';
+import { ConversationHomeAttach, ConversationComposerConnectionRefs } from '@/components/conversation/ConversationConnectionRefs';
 import { TerminalPanel } from '@/components/terminal/TerminalPanel';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { isWorkLocationUnavailable, terminalWorkspace } from '@/lib/workspace-root';
@@ -135,6 +141,58 @@ const newLocalButton = () =>
   host.querySelector('[aria-label="terminal.newLocal"]') as HTMLButtonElement;
 
 describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
+  it('publishes quick creation to both composers before a stale initial list resolves', async () => {
+    let release!: () => void;
+    const pending = new Promise<[]>(resolve => { release = () => resolve([]); });
+    vi.mocked(listServerConnections).mockClear().mockReturnValue(pending);
+    await render({});
+    await act(async () => root.render(<TooltipProvider><TerminalPanel /><ConversationHomeAttach selectedId={null} onSelect={vi.fn()} /><ConversationComposerConnectionRefs connections={[]} onAttach={vi.fn()} /></TooltipProvider>));
+    await act(async () => { host.querySelector('[aria-label="terminal.connect"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await act(async () => document.querySelector<HTMLElement>('[data-testid="terminal-quick-create-connection"]')!.click());
+    await act(async () => host.querySelector<HTMLElement>('[data-save]')!.click());
+    const buttons = () => host.querySelectorAll('[aria-label="connections.reference.attach"]');
+    expect(buttons()).toHaveLength(2);
+    await act(async () => release());
+    expect(buttons()).toHaveLength(2);
+    expect(listServerConnections).toHaveBeenCalledTimes(1);
+    await act(async () => root.unmount());
+    vi.mocked(listServerConnections).mockResolvedValue([]);
+  });
+
+  it('can close a hidden local session without switching pages at the quota limit', async () => {
+    h.setSessionList(Array.from({ length: 8 }, (_, i) => ({ sessionId: `gone-${i}`, kind: 'local', status: 'Connected', scopeKey: 'removed', cwd: `/gone/${i}` })));
+    await render({ scopeKey: 'other' });
+    expect(newLocalButton().disabled).toBe(true);
+    await act(async () => { host.querySelector('[aria-label="terminal.closeOtherLocal"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    const item = document.querySelector<HTMLElement>('[role="menuitem"]')!;
+    expect(item.textContent).toContain('/gone/0');
+    await act(async () => item.click());
+    expect(newLocalButton().disabled).toBe(true);
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain('/gone/0');
+    expect(dialog.textContent).toContain('gone-0');
+    await act(async () => dialog.querySelector<HTMLElement>('[data-slot="alert-dialog-cancel"]')!.click());
+    expect(newLocalButton().disabled).toBe(true);
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    await act(async () => { host.querySelector('[aria-label="terminal.closeOtherLocal"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await act(async () => document.querySelector<HTMLElement>('[role="menuitem"]')!.click());
+    await act(async () => document.querySelector<HTMLElement>('[data-slot="alert-dialog-action"]')!.click());
+    expect(newLocalButton().disabled).toBe(false);
+    expect(host.querySelector('[aria-label="terminal.close"]')).toBeNull();
+  });
+
+  it('lets the global terminal recover all eight slots after workspace removal', async () => {
+    h.setSessionList(Array.from({ length: 8 }, (_, i) => ({ sessionId: `gone-${i}`, kind: 'local', status: 'Connected', scopeKey: 'removed', cwd: `/gone/${i}` })));
+    await render({ scopeKey: 'other' });
+    expect(host.querySelector('[aria-label="terminal.close"]')).toBeNull();
+    await render({});
+    expect(newLocalButton().disabled).toBe(true);
+    const close = host.querySelectorAll<HTMLElement>('[aria-label="terminal.close"]');
+    expect(close).toHaveLength(8);
+    await act(async () => close[0].click());
+    expect(newLocalButton().disabled).toBe(false);
+  });
+
   it('uses the exact sidebar project and isolates worktrees without borrowing the first root', () => {
     const projects = ['A', 'B'].map(projectId => ({ projectId, name: projectId, workspacePath: `/${projectId}` }));
     const resolve = (location?: SessionWorkLocationVm) => terminalWorkspace(projects, 'B', location);

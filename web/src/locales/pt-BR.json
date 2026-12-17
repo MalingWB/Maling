@@ -855,6 +855,7 @@
       "version-unsupported": "Git {{installedVersion}} é muito antigo. É necessário Git {{minimumVersion}} ou superior.",
       "version-unavailable": "A versão instalada do Git não pôde ser identificada. Repare ou reinstale o Git e tente novamente.",
       "workspace-outside-project": "O worktree selecionado não pertence a este projeto.",
+      "discard-changed": "O arquivo ou o índice mudou. Nada foi descartado. Revise e confirme novamente.",
       "ref-changed": "A lista de alterações foi atualizada. Tente novamente.",
       "sync-ref-changed": "O branch mudou. Tente novamente.",
       "push-upstream-invalid": "Não foi possível resolver o upstream do branch. Verifique a configuração de rastreamento e tente novamente.",
@@ -2140,6 +2141,7 @@
   },
   "sourceControl": {
     "discardChange": "Descartar alteração",
+    "discardUnavailable": "Não foi possível verificar o arquivo. Reabra esta janela.",
     "discardDescription": "Restaurar este arquivo para HEAD, descartando alterações preparadas e não preparadas. Novos arquivos serão excluídos. Esta ação não pode ser desfeita.",
     "discarding": "Descartando alterações…",
     "reviewStatisticsLoading": "Calculando linhas…",
@@ -3859,6 +3861,9 @@
       "invalidCwd": "Diretório de trabalho inválido"
     },
     "moreSessions": "Mais sessões",
+    "stopProcess": "Fechar este terminal encerrará os processos dele. Continuar?",
+    "unknownWorkspace": "Espaço de trabalho indisponível",
+    "closeOtherLocal": "Fechar terminais locais de outros espaços de trabalho",
     "quickCreateConnection": "Nova conexão…",
     "activeSession": "Sessão ativa"
   },

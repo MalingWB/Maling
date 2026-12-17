@@ -90,6 +90,9 @@ export const desktopApi: RuntimeApi = {
   getSourceControlOverview(projectId, workspacePath, loadId) {
     return invokeCommand('get_source_control_overview', { projectId, workspacePath, loadId });
   },
+  getGitDiscardRevision(projectId, workspacePath, path, oldPath) {
+    return invokeCommand('get_git_discard_revision', { projectId, workspacePath, path, oldPath });
+  },
   getSourceControlStatistics(projectId, workspacePath, loadId) {
     return invokeCommand('get_source_control_statistics', { projectId, workspacePath, loadId });
   },

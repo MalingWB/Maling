@@ -241,6 +241,24 @@ describe('right workspace DOM lifecycle', () => {
       }
     } finally { await act(async () => root.unmount()); }
   });
+  it('ignores a delayed open after the user collapses the drawer', async () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    let release!: (allowed: boolean) => void;
+    const pending = new Promise<boolean>(done => { release = done; });
+    const resolve = vi.fn((_, reason) => reason === 'deactivate' ? pending : Promise.resolve(true));
+    try {
+      await act(async () => root.render(<TooltipProvider><RightWorkspaceProvider>
+        <TransitionGuardProbe resolve={resolve} /><LifecycleRail />
+      </RightWorkspaceProvider></TooltipProvider>));
+      const click = (selector: string) => act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
+      await click('[data-open-second]');
+      expect(resolve).toHaveBeenCalledWith(expect.anything(), 'deactivate');
+      await click('[data-right-workspace-rail-dynamic]');
+      await act(async () => release(true));
+      expect(container.querySelector('output')?.dataset.workspaceOpen).toBe('false');
+    } finally { await act(async () => root.unmount()); }
+  });
   it.each(['switch', 'reopen'])('ignores a delayed collapse after a newer %s', async action => {
     const container = document.body.appendChild(document.createElement('div'));
     const root = createRoot(container);
