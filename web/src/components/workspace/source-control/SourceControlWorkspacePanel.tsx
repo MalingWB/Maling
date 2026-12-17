@@ -45,7 +45,7 @@ import { SourceControlChangesToolbar, SourceControlSyncActions } from './SourceC
 import { SourceControlGitHubView } from './SourceControlGitHubView';
 import { SourceControlHistoryView } from './SourceControlHistoryView';
 import { WorkspaceRootUnavailable } from '../WorkspaceRootUnavailable';
-import { workspaceRootRef } from '@/lib/workspace-root';
+import { sameWorkspacePath, workspaceRootKey, workspaceRootRef } from '@/lib/workspace-root';
 import { diffReviewStore, workspaceReviewItems } from './diff-review-store';
 import { sourceControlStore, useSourceControlSession, type SourceControlSessionSnapshot, type SourceControlTab } from './source-control-store';
 
@@ -255,7 +255,13 @@ function SourceControlRootPanel({ resource, workspacePath }: { resource: SourceC
               {t('sourceControl.clean')}
             </div>
           ) : (
-            <ChangeList projectId={resource.projectId} workspacePath={workspacePath} key={`${resource.projectId}:${workspacePath}`} groups={[
+            <ChangeList
+              key={JSON.stringify([
+                workspaceRootKey(resource.projectId, workspacePath),
+                workspaceRootKey(snapshot.repository.projectId, snapshot.repository.workspacePath),
+              ])}
+              scope={{ projectId: resource.projectId, workspacePath, resolvedPath: snapshot.repository.workspacePath }}
+              groups={[
               { title: t('sourceControl.conflicts'), changes: snapshot.status.conflicts, tone: 'conflict', onOpen: change => void openConflictFile(change) },
               ...(['staged', 'unstaged', 'untracked'] as const).map((tone): ChangeGroup => {
                 const staged = tone === 'staged';
@@ -456,12 +462,18 @@ interface ChangeGroup {
 
 const INITIAL_ROWS = 24;
 
-function ChangeList({ groups, projectId, workspacePath }: { groups: ChangeGroup[]; projectId: string; workspacePath?: string | null }) {
-  // Resolve only the visible indices across at most four groups. Never flatten the file arrays.
-  const [target, setTarget] = useState<{ tone: ChangeGroup['tone']; path: string; oldPath?: string | null } | null>(null);
-  const owner = target && groups.find(group => group.tone === target.tone && !group.disabled && group.onDiscard);
+type DiscardScope = { projectId: string; workspacePath: string | null; resolvedPath: string };
+type DiscardTarget = DiscardScope & Pick<GitFileChangeVm, 'path' | 'oldPath' | 'kind'> & { tone: ChangeGroup['tone'] };
+
+function ChangeList({ groups, scope }: { groups: ChangeGroup[]; scope: DiscardScope }) {
+  const [target, setTarget] = useState<DiscardTarget | null>(null);
+  const owner = target && target.projectId === scope.projectId
+    && sameWorkspacePath(target.workspacePath, scope.workspacePath)
+    && sameWorkspacePath(target.resolvedPath, scope.resolvedPath)
+    ? groups.find(group => group.tone === target.tone && !group.disabled && group.onDiscard)
+    : undefined;
   const candidates = owner?.changes;
-  const changeToDiscard = useMemo(() => target && candidates?.find(row => row.path === target.path && row.oldPath === target.oldPath && !row.submodule), [target, candidates]);
+  const changeToDiscard = useMemo(() => target && candidates?.find(row => row.path === target.path && row.oldPath === target.oldPath && row.kind === target.kind && !row.submodule), [target, candidates]);
   useEffect(() => { if (target && !changeToDiscard) setTarget(null); }, [target, changeToDiscard]);
   const visible = groups.filter(group => group.changes.length);
   const total = visible.reduce((sum, group) => sum + 1 + group.changes.length, 0);
@@ -479,7 +491,9 @@ function ChangeList({ groups, projectId, workspacePath }: { groups: ChangeGroup[
     const item = locate(index);
     if (!item) return null;
     const { group, change } = item;
-    return change ? <ChangeRow group={group} change={change} requestDiscard={() => setTarget({ tone: group.tone, path: change.path, oldPath: change.oldPath })} /> : (
+    return change ? <ChangeRow group={group} change={change} requestDiscard={() => setTarget({
+      ...scope, tone: group.tone, kind: change.kind, path: change.path, oldPath: change.oldPath,
+    })} /> : (
       <div data-source-control-group={group.tone} className="flex h-9 items-center gap-2 px-3 text-ui-caption font-medium uppercase tracking-wide text-muted-foreground">
         <span>{group.title}</span><span className="tabular-nums">{group.changes.length}</span>
       </div>
@@ -490,7 +504,9 @@ function ChangeList({ groups, projectId, workspacePath }: { groups: ChangeGroup[
       <Virtuoso totalCount={total} initialItemCount={Math.min(total, INITIAL_ROWS)} defaultItemHeight={36}
         computeItemKey={key} itemContent={render} className="gold-themed-scrollbar" />
     </div>
-    {owner && changeToDiscard && <DiscardConfirmation key={changeToDiscard.path} projectId={projectId} workspacePath={workspacePath} change={changeToDiscard}
+    {/* Pin revision reads to the displayed root, even when the main route is null. */}
+    {target && owner && changeToDiscard && <DiscardConfirmation
+      key={target.path} projectId={target.projectId} workspacePath={target.resolvedPath} change={changeToDiscard}
       onCancel={() => setTarget(null)} onDiscard={revision => owner.onDiscard?.(changeToDiscard, revision)} />}
   </TooltipProvider>;
 }

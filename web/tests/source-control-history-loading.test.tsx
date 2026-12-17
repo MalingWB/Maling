@@ -177,6 +177,62 @@ describe('source control history cache presentation', () => {
     } finally { await act(async () => root.unmount()); }
   });
 
+  it.each([
+    ['linked worktree', 'project-1', 'D:/linked', 'D:/linked'],
+    ['another project', 'project-2', null, 'D:/repo'],
+    ['a remapped main root', 'project-1', null, 'D:/other'],
+  ] as const)('cancels discard on switch to %s with the same cached file', async (_, nextProject, nextPath, nextRoot) => {
+    const { getGitDiscardRevision } = await import('@/api');
+    const read = vi.mocked(getGitDiscardRevision).mockClear();
+    let release!: (value: string) => void;
+    read.mockReturnValueOnce(new Promise<string>(resolve => { release = resolve; }));
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const show = async (projectId: string, workspacePath: string | null, resolved: string) => {
+      const session = sourceControlSession();
+      Object.assign(session.snapshot.repository, { projectId, workspacePath: resolved });
+      sessionRuntime.session = { ...session, projectId, requestedWorkspacePath: workspacePath };
+      await act(async () => root.render(<RightWorkspaceProvider><SourceControlWorkspacePanel resource={{
+        kind: 'source-control', key: `source-control:${projectId}`, scopeKey: 'draft:default', title: 'Git', attention: false,
+        projectId, root: { kind: 'available', workspacePath }, browseMain: false,
+      }} /></RightWorkspaceProvider>));
+    };
+    const open = async () => {
+      await act(async () => { container.querySelector('[data-source-control-diff-file-row]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+      await act(async () => document.querySelector<HTMLElement>('[role="menuitem"]')!.click());
+    };
+    try {
+      await show('project-1', null, 'D:/repo');
+      await open();
+      expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('src/app.ts');
+      expect(document.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-action"]')!.disabled).toBe(true);
+      await show(nextProject, nextPath, nextRoot);
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(read).toHaveBeenCalledExactlyOnceWith('project-1', 'D:/repo', 'src/app.ts', null);
+      expect(sourceControlStore.mutate).not.toHaveBeenCalled();
+      await open();
+      const action = () => document.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-action"]')!;
+      expect(action().disabled).toBe(false);
+      await act(async () => release('obsolete'));
+      expect(read).toHaveBeenLastCalledWith(nextProject, nextRoot, 'src/app.ts', null);
+      expect(sourceControlStore.mutate).not.toHaveBeenCalled();
+      await act(async () => action().click());
+      expect(sourceControlStore.mutate).toHaveBeenCalledExactlyOnceWith(nextProject, nextPath, {
+        kind: 'discard-path', path: 'src/app.ts', contentRevision: 'confirmed',
+      });
+      await open();
+      const ready = action();
+      expect(ready.disabled).toBe(false);
+      await show('project-1', null, 'D:/repo');
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      await act(async () => ready.click());
+      await show(nextProject, nextPath, nextRoot);
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(sourceControlStore.mutate).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('keeps discard confirmation across 48 to 49 rows and expires a removed target', async () => {
     const container = document.body.appendChild(document.createElement('div'));
     const root = createRoot(container);
