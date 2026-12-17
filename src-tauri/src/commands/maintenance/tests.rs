@@ -85,7 +85,7 @@ fn reentry_recovers_only_abandoned_edits_without_resending() {
         prompt_queue::read_prompt_queue_snapshot(&dir).unwrap(),
         active
     );
-    prompt_queue::release_queued_prompt_edit(&dir, &item.id).unwrap();
+    prompt_queue::release_queued_prompt_edit(&dir, &item.id, active.revision).unwrap();
     let mut abandoned = prompt_queue::read_prompt_queue_snapshot(&dir).unwrap();
     abandoned.items[0].state = prompt_queue::QueuedPromptState::Editing;
     abandoned.revision += 1;

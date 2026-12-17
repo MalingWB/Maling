@@ -2079,6 +2079,7 @@ describe('ACP Direct queue submission', () => {
       );
     });
     apiMocks.getConversationQueuedPrompt.mockResolvedValue({
+      editRevision: 9,
       draft: {
         content: '排队中的这条要完整回到输入框',
         quotes: [],
@@ -2104,6 +2105,7 @@ describe('ACP Direct queue submission', () => {
       // The composer accepted the payload, so the durable item is consumed now.
       expect(apiMocks.deleteConversationQueuedPrompt).toHaveBeenCalledTimes(1);
       expect(apiMocks.deleteConversationQueuedPrompt.mock.calls[0][6]).toBe('queue-item-1');
+      expect(apiMocks.deleteConversationQueuedPrompt.mock.calls[0][7]).toEqual({ confirmEdit: 9 });
       expect(apiMocks.releaseConversationQueuedPromptEdit).not.toHaveBeenCalled();
       const textarea = container.querySelector<HTMLTextAreaElement>('textarea');
       expect(textarea?.value).toBe('排队中的这条要完整回到输入框');
@@ -2183,6 +2185,7 @@ describe('ACP Direct queue submission', () => {
         seedRoot.render(<LateDraftSeeder />);
       });
       return {
+        editRevision: 11,
         draft: {
           content: '这条排队内容不能因为恢复冲突而丢失',
           quotes: [],
@@ -2201,6 +2204,7 @@ describe('ACP Direct queue submission', () => {
       // Read/consume separation: a rejected handoff must not consume the item.
       expect(apiMocks.getConversationQueuedPrompt).toHaveBeenCalledTimes(1);
       expect(apiMocks.releaseConversationQueuedPromptEdit).toHaveBeenCalledTimes(1);
+      expect(apiMocks.releaseConversationQueuedPromptEdit.mock.calls[0][7]).toBe(11);
       expect(apiMocks.deleteConversationQueuedPrompt).not.toHaveBeenCalled();
       expect(container.querySelector('[data-queue-item-id="queue-item-1"]')).toBeTruthy();
       expect(container.textContent).toContain('输入框状态已变化，无法恢复这条待发送内容。');

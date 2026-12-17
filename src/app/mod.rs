@@ -66,7 +66,7 @@ use crate::prompts::{CICD_GOAL, LocalizedText};
 use crate::provider::{
     AcpLiveTimelinePosition, ConversationPromptInput, DoctorResult, PromptBundle, PromptVisibility,
     ProviderAdapter, ProviderCapabilities, ProviderInfo, UserPromptRenderMode,
-    prepare_prompt_bundle, provider_from_agent, supported_modes_from_capabilities,
+    prepare_prompt_bundle, provider_from_launch, supported_modes_from_capabilities,
 };
 use crate::runtime::{
     NodeState, RoundState, RunState, RuntimeAttemptLocator, RuntimeExecutionPhase, TaskState,
@@ -102,8 +102,8 @@ use self::orchestrator::{
     dynamic_state_lock_for,
     launch_prepared_run_background as orchestrator_launch_prepared_run_background,
     pause_dynamic_leaf_runtime_state, pause_dynamic_leaf_runtime_state_if_active_execution,
+    prepare_auto_rerun as orchestrator_prepare_auto_rerun,
     prepare_auto_run as orchestrator_prepare_auto_run,
-    prepare_auto_run_in_worktree as orchestrator_prepare_auto_run_in_worktree,
     prepare_auto_run_in_worktree_at as orchestrator_prepare_auto_run_in_worktree_at,
     prepare_dynamic_acp_prompt, prepare_run as orchestrator_prepare_run,
     prepare_run_in_worktree as orchestrator_prepare_run_in_worktree,
@@ -4952,19 +4952,18 @@ impl App {
         if let Some(provider_override) = &self.provider_override {
             return Ok(provider_override.clone());
         }
-        let (agent_id, config) = self.managed_agent(provider)?;
-        Ok(Arc::from(provider_from_agent(
-            &agent_id,
+        // Dynamic workers and frozen child workflows become actual selections
+        // here. Use this dispatch's exact lookup for both the desktop and ACP.
+        let launch = self.resolve_selected_agent_launch(provider)?;
+        let config = &self.config.agents[&launch.agent_id];
+        Ok(Arc::from(provider_from_launch(
+            launch,
             config,
-            self.paths.repo_root.as_std_path(),
-            self.config.use_local_claude,
-            self.config.require_local_claude_executable,
             self.config.acp_session_title_refresh_enabled,
             self.config.acp_raw_max_size_bytes,
             self.config.acp_raw_target_size_bytes,
-            acp_client::AcpRuntimePolicy::from(&self.config)
-                .with_external_session_sync_enabled(config.external_session_sync_enabled),
-        )?))
+            acp_client::AcpRuntimePolicy::from(&self.config),
+        )))
     }
 
     pub fn provider_info(&self, provider: &str) -> Result<ProviderInfo> {
@@ -4988,7 +4987,7 @@ impl App {
         self.resolve_agent_launch_in(provider, &self.paths.repo_root)
     }
 
-    /// A real follow-up selects the executable exactly once. The desktop may
+    /// Dispatch and follow-ups select the executable once. The desktop may
     /// activate a new generation asynchronously. Never rebind this request.
     pub fn resolve_selected_agent_launch(
         &self,
@@ -7277,12 +7276,8 @@ impl App {
         orchestrator_prepare_auto_run(self, task_id, auto_config)
     }
 
-    pub fn prepare_auto_run_in_worktree(
-        &self,
-        task_id: &str,
-        auto_config: crate::config::ConversationAutoConfig,
-    ) -> Result<PreparedRun> {
-        orchestrator_prepare_auto_run_in_worktree(self, task_id, auto_config)
+    pub fn prepare_auto_rerun(&self, task_id: &str, worktree: bool) -> Result<PreparedRun> {
+        orchestrator_prepare_auto_rerun(self, task_id, worktree)
     }
 
     pub fn prepare_auto_run_in_worktree_at(
@@ -10122,6 +10117,175 @@ mod tests {
                 assert!(error.to_string().contains(mode), "{error:#}");
             }
         }
+    }
+
+    #[test]
+    fn auto_preparation_checks_the_config_that_will_be_published() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let app = auto_permission_app(&temp);
+        let mut config: crate::config::ConversationAutoConfig = serde_json::from_value(
+            serde_json::json!({"agentType": "codex-acp", "permissionMode": "read-only"}),
+        )
+        .unwrap();
+        let task_id = author_auto_without_capabilities(&app, &config);
+        config.permission_mode = Some("obsolete-mode".into());
+        write_json(&app.paths.task_auto_config_file(&task_id), &config).unwrap();
+        let actual = app.conversation_auto_config_for_task(&task_id).unwrap();
+        let error = app
+            .prepare_auto_run_in_worktree_at(&task_id, actual, "a".repeat(40))
+            .err()
+            .expect("published unchecked AUTO settings");
+        assert!(error.to_string().contains("obsolete-mode"), "{error:#}");
+    }
+
+    #[test]
+    fn auto_preparation_checks_rerun_plan_and_snapshot_match_the_task() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        // An AUTO run in the main checkout requires a real Git HEAD.
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            assert!(
+                crate::process::background_command("git")
+                    .current_dir(temp.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let app = auto_permission_app(&temp);
+        let mut auto: crate::config::ConversationAutoConfig =
+            serde_json::from_value(serde_json::json!({
+                "agentType": "codex-acp", "permissionMode": "obsolete-mode"
+            }))
+            .unwrap();
+        let task_id = author_auto_without_capabilities(&app, &auto);
+        auto.permission_mode = Some("read-only".to_owned());
+        write_json(&app.paths.task_auto_config_file(&task_id), &auto).unwrap();
+        let prepared = app.prepare_auto_rerun(&task_id, false).unwrap();
+        let run_id = &prepared.run().id;
+        let published = app.current_run_workflow(&task_id, run_id).unwrap();
+        let snapshot: WorkflowDsl =
+            read_json(&app.paths.workflow_snapshot_file(&task_id, run_id)).unwrap();
+        let expected =
+            serde_json::to_value(crate::execution_plan::compile_auto_workflow(Some(&auto)))
+                .unwrap();
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), expected);
+        assert_eq!(serde_json::to_value(published).unwrap(), expected);
+        let run_dir = app.paths.run_dir(&task_id, run_id);
+        drop(prepared);
+        assert!(!run_dir.exists());
+    }
+
+    #[test]
+    fn auto_preparation_checks_revision_across_agent_resolution() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let app = auto_permission_app(&temp);
+        let auto = serde_json::from_value(serde_json::json!({
+            "agentType": "codex-acp", "permissionMode": "read-only"
+        }))
+        .unwrap();
+        let task_id = author_auto_without_capabilities(&app, &auto);
+        let paths = app.paths.clone();
+        let task = task_id.clone();
+        let app = app.with_agent_selection(Arc::new(move |_, launch| {
+            assert!(launch.is_ok());
+            crate::execution_plan::bump_authoring_revision(&paths, &task).unwrap();
+        }));
+        let error = app
+            .prepare_auto_run_in_worktree_at(&task_id, auto, "a".repeat(40))
+            .err()
+            .expect("published against a newer authoring revision");
+        assert_eq!(
+            error.to_string(),
+            crate::execution_plan::error::AUTHORING_CONFLICT
+        );
+        assert!(!app.paths.run_file(&task_id, "run-001").exists());
+    }
+
+    #[test]
+    fn auto_preparation_checks_launch_generation_without_worker_bindings() {
+        let _guard = env_guard();
+        for has_diagnostic in [true, false] {
+            assert_auto_rejects_replaced_launch(has_diagnostic);
+        }
+    }
+
+    fn assert_auto_rejects_replaced_launch(has_diagnostic: bool) {
+        let temp = tempdir().unwrap();
+        let mut app = auto_permission_app(&temp);
+        if !has_diagnostic {
+            app.config.provider_diagnostics.clear();
+        }
+        let auto = serde_json::from_value(serde_json::json!({
+            "agentType": "codex-acp", "permissionMode": "read-only"
+        }))
+        .unwrap();
+        let task_id = author_auto_without_capabilities(&app, &auto);
+        let id = "codex-acp".parse().unwrap();
+        let fingerprint = app.resolve_agent_launch("codex-acp").unwrap().fingerprint;
+        crate::config::activate_agent_launch(&id, Some(&fingerprint));
+        let app = app.with_agent_selection(Arc::new(move |selected, launch| {
+            assert!(launch.is_ok());
+            crate::config::activate_agent_launch(&selected, Some("replaced"));
+        }));
+        let result = app.prepare_auto_run_in_worktree_at(&task_id, auto, "a".repeat(40));
+        crate::config::activate_agent_launch(&id, None);
+        let error = result.err().unwrap_or_else(|| {
+            panic!("stale generation published a run (has_diagnostic={has_diagnostic})")
+        });
+        assert_eq!(
+            error.to_string(),
+            crate::execution_plan::error::AGENT_IDENTITY_CHANGED
+        );
+        assert!(!app.paths.run_file(&task_id, "run-001").exists());
+    }
+
+    #[test]
+    fn auto_preparation_checks_task_config_corruption_and_removal() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let app = auto_permission_app(&temp);
+        let auto = serde_json::from_value(serde_json::json!({
+            "agentType": "codex-acp", "permissionMode": "read-only"
+        }))
+        .unwrap();
+        let task_id = author_auto_without_capabilities(&app, &auto);
+        let path = app.paths.task_auto_config_file(&task_id);
+        std::fs::write(&path, b"{").unwrap();
+        let error = app.conversation_auto_config_for_task(&task_id).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            crate::execution_plan::error::VALIDATION_FAILED
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        write_json(&path, &auto).unwrap();
+        let app = app.with_agent_selection(Arc::new(move |_, _| {
+            std::fs::remove_file(&path).unwrap();
+        }));
+        let error = app
+            .prepare_auto_run_in_worktree_at(&task_id, auto, "a".repeat(40))
+            .err()
+            .expect("published with a deleted task config");
+        assert_eq!(
+            error.to_string(),
+            crate::execution_plan::error::AUTHORING_CONFLICT
+        );
     }
 
     #[test]

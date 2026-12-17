@@ -3413,7 +3413,7 @@ pub fn provider_from_agent(
     acp_session_title_refresh_enabled: bool,
     acp_raw_max_size_bytes: u64,
     acp_raw_target_size_bytes: u64,
-    mut runtime_policy: client::AcpRuntimePolicy,
+    runtime_policy: client::AcpRuntimePolicy,
 ) -> Result<Box<dyn ProviderAdapter>> {
     let launch = config.resolve_launch_in(
         agent_id,
@@ -3421,10 +3421,28 @@ pub fn provider_from_agent(
         require_local_claude_executable,
         cwd,
     )?;
+    Ok(provider_from_launch(
+        launch,
+        config,
+        acp_session_title_refresh_enabled,
+        acp_raw_max_size_bytes,
+        acp_raw_target_size_bytes,
+        runtime_policy,
+    ))
+}
+
+pub(crate) fn provider_from_launch(
+    launch: crate::config::ResolvedAgentLaunch,
+    config: &ManagedAgentConfig,
+    acp_session_title_refresh_enabled: bool,
+    acp_raw_max_size_bytes: u64,
+    acp_raw_target_size_bytes: u64,
+    mut runtime_policy: client::AcpRuntimePolicy,
+) -> Box<dyn ProviderAdapter> {
     runtime_policy.launch_version = Some(launch.version());
-    Ok(Box::new(
+    Box::new(
         AcpProvider::new(
-            agent_id.as_str(),
+            launch.agent_id.as_str(),
             launch.adapter,
             false,
             false,
@@ -3436,7 +3454,7 @@ pub fn provider_from_agent(
             runtime_policy.with_external_session_sync_enabled(config.external_session_sync_enabled),
         )
         .with_system_prompt_support(config.supports_system_prompt()),
-    ))
+    )
 }
 
 pub fn provider_from_id(

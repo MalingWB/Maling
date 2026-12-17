@@ -220,7 +220,8 @@ pub fn new_execution_slot_id() -> String {
 #[derive(Default)]
 pub struct CheckedDiagnostics {
     snapshots: BTreeMap<String, ProviderDiagnosticSnapshot>,
-    generations: BTreeMap<ManagedAgentId, u64>,
+    // A successful selection has an identity even before its first Doctor.
+    launches: BTreeMap<ManagedAgentId, (u64, String)>,
 }
 
 impl CheckedDiagnostics {
@@ -232,7 +233,7 @@ impl CheckedDiagnostics {
         require_local_claude_executable: bool,
         selection: Option<BTreeMap<String, Option<&crate::app::AgentSelection>>>,
     ) -> Self {
-        let mut generations = BTreeMap::new();
+        let mut launches = BTreeMap::new();
         let ordinary_read = selection.is_none();
         let targets =
             selection.unwrap_or_else(|| snapshots.keys().map(|id| (id.clone(), None)).collect());
@@ -263,7 +264,7 @@ impl CheckedDiagnostics {
                 && let Some(generation) =
                     crate::config::current_agent_launch_generation(&id, fingerprint)
             {
-                generations.insert(id, generation);
+                launches.insert(id, (generation, fingerprint.to_owned()));
                 current.insert(
                     provider.clone(),
                     snapshots.remove(&provider).expect("observed above"),
@@ -278,17 +279,22 @@ impl CheckedDiagnostics {
             ) else {
                 continue;
             };
-            if let Ok(launch) = &resolution
-                && let Some(diagnostic) = snapshots.remove(&provider)
-                && launch.owns_diagnostic(&diagnostic)
-                && crate::config::agent_launch_is_current(
-                    &id,
-                    &launch.fingerprint,
-                    launch.version().generation,
-                )
-            {
-                generations.insert(id.clone(), launch.version().generation);
-                current.insert(provider, diagnostic);
+            if let Ok(launch) = &resolution {
+                let generation = launch.version().generation;
+                let owned = snapshots.remove(&provider).filter(|diagnostic| {
+                    launch.owns_diagnostic(diagnostic)
+                        && crate::config::agent_launch_is_current(
+                            &id,
+                            &launch.fingerprint,
+                            generation,
+                        )
+                });
+                if on_selected.is_some() || owned.is_some() {
+                    launches.insert(id.clone(), (generation, launch.fingerprint.clone()));
+                }
+                if let Some(diagnostic) = owned {
+                    current.insert(provider, diagnostic);
+                }
             }
             if let Some(on_selected) = on_selected {
                 on_selected(id, resolution);
@@ -297,7 +303,7 @@ impl CheckedDiagnostics {
         let snapshots = current;
         Self {
             snapshots,
-            generations,
+            launches,
         }
     }
 
@@ -320,6 +326,17 @@ impl CheckedDiagnostics {
         }
     }
 
+    /// Includes fixed, bootstrap and candidate launches, even when no Worker
+    /// binding exists. Unknown capabilities never grant a new binding.
+    pub(crate) fn stale_launch(&self) -> Option<&ManagedAgentId> {
+        self.launches
+            .iter()
+            .find_map(|(id, (generation, fingerprint))| {
+                (!crate::config::agent_launch_is_current(id, fingerprint, *generation))
+                    .then_some(id)
+            })
+    }
+
     pub(crate) fn ensure_current(
         &self,
         bindings: &WorkflowModelBindings,
@@ -334,19 +351,19 @@ impl CheckedDiagnostics {
                 .parse::<ManagedAgentId>()
                 .ok()
                 .is_some_and(|id| {
-                    self.generations.get(&id).is_some_and(|generation| {
-                        self.snapshots
-                            .get(&binding.agent_id)
-                            .filter(|diagnostic| diagnostic.available)
-                            .and_then(|diagnostic| diagnostic.config_fingerprint.as_deref())
-                            .is_some_and(|fingerprint| {
+                    self.snapshots
+                        .get(&binding.agent_id)
+                        .is_some_and(|d| d.available)
+                        && self
+                            .launches
+                            .get(&id)
+                            .is_some_and(|(generation, fingerprint)| {
                                 crate::config::agent_launch_is_current(
                                     &id,
                                     fingerprint,
                                     *generation,
                                 )
                             })
-                    })
                 });
             if !current {
                 return Err(WorkflowModelBindingError::AgentUnavailable {

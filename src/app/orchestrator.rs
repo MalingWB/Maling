@@ -127,7 +127,7 @@ pub(super) struct PreparedRunData {
 
 pub struct PreparedRun {
     data: Option<PreparedRunData>,
-    run_dir: Utf8PathBuf,
+    run_dir: Option<Utf8PathBuf>,
     runtime_candidate: Option<super::RuntimeCandidateRegistration>,
 }
 
@@ -140,6 +140,7 @@ impl PreparedRun {
         if let Some(runtime_candidate) = self.runtime_candidate.take() {
             runtime_candidate.commit();
         }
+        self.run_dir.take();
         AcceptedRun {
             data: self.data.take().expect("prepared run data exists"),
         }
@@ -152,8 +153,9 @@ impl Drop for PreparedRun {
             let _ = runtime_candidate.abort();
         }
         // Windows cannot remove a directory with our writer still open.
-        if self.data.take().is_some() {
-            let _ = std::fs::remove_dir_all(self.run_dir.as_std_path());
+        drop(self.data.take());
+        if let Some(dir) = self.run_dir.take() {
+            let _ = std::fs::remove_dir_all(dir.as_std_path());
         }
     }
 }
@@ -1190,6 +1192,9 @@ impl App {
 
 enum RunWorkflowInput {
     Authoring(TaskAuthoringWorkflow),
+    // New tasks supply an explicit config. Reruns read the authoritative task
+    // settings and revision together, after the optional Git preflight.
+    Auto(Option<crate::config::ConversationAutoConfig>),
     Snapshot(WorkflowDsl),
 }
 
@@ -1226,7 +1231,6 @@ fn prepare_task_run(
         task_id,
         workflow,
         None,
-        None,
         RunSnapshotScope::Task(trial_uuid),
     )
 }
@@ -1258,7 +1262,6 @@ pub(crate) fn prepare_run_in_worktree_at(
         task_id,
         workflow,
         Some(fork_commit),
-        None,
         RunSnapshotScope::Task(None),
     )
 }
@@ -1277,21 +1280,28 @@ pub(crate) fn prepare_run_with_authoring(
             model_bindings: authoring.model_bindings.clone(),
         }),
         None,
-        None,
         RunSnapshotScope::Task(None),
     )
 }
 
-pub(crate) fn prepare_auto_run_in_worktree(
-    app: &App,
-    task_id: &str,
-    auto_config: crate::config::ConversationAutoConfig,
-) -> Result<PreparedRun> {
-    let fork_commit = GitRepositoryService::default()
-        .require_worktree(&app.paths.repo_root)?
-        .head
-        .ok_or_else(|| anyhow!("Git preflight returned no HEAD"))?;
-    prepare_auto_run_in_worktree_at(app, task_id, auto_config, fork_commit)
+pub(crate) fn prepare_auto_rerun(app: &App, task_id: &str, worktree: bool) -> Result<PreparedRun> {
+    let fork_commit = if worktree {
+        Some(
+            GitRepositoryService::default()
+                .require_worktree(&app.paths.repo_root)?
+                .head
+                .ok_or_else(|| anyhow!("Git preflight returned no HEAD"))?,
+        )
+    } else {
+        None
+    };
+    prepare_run_snapshot(
+        app,
+        task_id,
+        RunWorkflowInput::Auto(None),
+        fork_commit,
+        RunSnapshotScope::Task(None),
+    )
 }
 
 pub(crate) fn prepare_auto_run(
@@ -1302,9 +1312,8 @@ pub(crate) fn prepare_auto_run(
     prepare_run_snapshot(
         app,
         task_id,
-        RunWorkflowInput::Authoring(app.task_authoring_workflow(task_id)?),
+        RunWorkflowInput::Auto(Some(auto_config)),
         None,
-        Some(auto_config),
         RunSnapshotScope::Task(None),
     )
 }
@@ -1318,9 +1327,8 @@ pub(crate) fn prepare_auto_run_in_worktree_at(
     prepare_run_snapshot(
         app,
         task_id,
-        RunWorkflowInput::Authoring(app.task_authoring_workflow(task_id)?),
+        RunWorkflowInput::Auto(Some(auto_config)),
         Some(fork_commit),
-        Some(auto_config),
         RunSnapshotScope::Task(None),
     )
 }
@@ -1336,30 +1344,45 @@ fn prepare_run_snapshot(
     task_id: &str,
     input: RunWorkflowInput,
     worktree_fork_commit: Option<String>,
-    auto_config: Option<crate::config::ConversationAutoConfig>,
     scope: RunSnapshotScope<'_>,
 ) -> Result<PreparedRun> {
+    let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
+    let auto_guard = matches!(&input, RunWorkflowInput::Auto(_))
+        .then(|| crate::execution_plan::acquire_dispatch_read(&key))
+        .transpose()?;
     let task_uuid = match &scope {
         RunSnapshotScope::Task(Some(uuid)) => Some((*uuid).to_owned()),
         _ => app.task_show(task_id)?.uuid,
     };
-    let (workflow, model_bindings, diagnostics) = match input {
+    let (workflow, model_bindings, auto) = match input {
         RunWorkflowInput::Authoring(authoring) => {
-            let diagnostics =
-                app.workflow_diagnostics([(&authoring.workflow, &authoring.model_bindings)], true);
-            let workflow = validate_and_inject(
-                &authoring.workflow,
-                &authoring.model_bindings,
-                &app.config.agents,
-                &diagnostics,
-            )?;
-            (workflow, authoring.model_bindings, diagnostics)
+            (authoring.workflow, Some(authoring.model_bindings), None)
         }
-        RunWorkflowInput::Snapshot(workflow) => (
-            workflow,
-            WorkflowModelBindings::default(),
-            app.provider_diagnostics(),
-        ),
+        RunWorkflowInput::Auto(config) => {
+            let config = match config {
+                Some(config) => config,
+                None => app.conversation_auto_config_for_task(task_id)?,
+            };
+            let revision = crate::execution_plan::read_authoring_revision(&app.paths, task_id);
+            let task_config_existed = app.paths.task_auto_config_file(task_id).try_exists()?;
+            let workflow = crate::execution_plan::compile_auto_workflow(Some(&config));
+            (
+                workflow,
+                None,
+                Some((config, revision, task_config_existed)),
+            )
+        }
+        RunWorkflowInput::Snapshot(workflow) => (workflow, None, None),
+    };
+    drop(auto_guard);
+    let bindings = model_bindings.as_ref();
+    let empty = WorkflowModelBindings::default();
+    let diagnostics = app.workflow_diagnostics([(&workflow, bindings.unwrap_or(&empty))], true);
+    let workflow = match bindings {
+        Some(bindings) => {
+            validate_and_inject(&workflow, bindings, &app.config.agents, &diagnostics)?
+        }
+        None => workflow,
     };
     let validated = validate_workflow_snapshot(workflow)?;
     if worktree_fork_commit.is_none()
@@ -1371,7 +1394,6 @@ fn prepare_run_snapshot(
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     // No deletion/replacement between the first write and publication of the running run.
-    let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
     let admission = crate::execution_plan::acquire_dispatch_read(&key)?;
     anyhow::ensure!(
         app.task_show(task_id)
@@ -1380,7 +1402,10 @@ fn prepare_run_snapshot(
             == task_uuid,
         super::ConversationTaskNotFound
     );
-    diagnostics.ensure_current(&model_bindings)?;
+    if let Some((config, revision, existed)) = &auto {
+        app.check_auto_authoring(task_id, config, *revision, *existed)?;
+    }
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
     if matches!(scope, RunSnapshotScope::Task(_)) {
         write_json(
             &app.paths.task_workflow_resolved_file(task_id),
@@ -1393,7 +1418,7 @@ fn prepare_run_snapshot(
     let run_uuid = generate_uuid();
     let mut prepared = PreparedRun {
         data: None,
-        run_dir,
+        run_dir: Some(run_dir),
         runtime_candidate: None,
     };
     let round_id = super::ids::round_id_for_index(1);
@@ -1462,11 +1487,8 @@ fn prepare_run_snapshot(
         &validated.raw.entry,
         &attempt_id,
     ))?);
-    diagnostics.ensure_current(&model_bindings)?;
-    write_json(&app.paths.run_file(task_id, &run_id), &run)?;
-    drop(admission);
     prepared.runtime_candidate = runtime_candidate;
-    if let Some(auto_config) = auto_config {
+    if let Some((auto_config, ..)) = auto {
         crate::execution_plan::publish_initial_auto(&app.paths, task_id, &run_id, auto_config)
             .map_err(|error| anyhow!(error))?;
     } else {
@@ -1475,7 +1497,7 @@ fn prepare_run_snapshot(
             task_id,
             &run_id,
             validated.raw.clone(),
-            model_bindings,
+            model_bindings.unwrap_or_default(),
         )
         .map_err(|error| anyhow!(error))?;
     }
@@ -1525,6 +1547,10 @@ fn prepare_run_snapshot(
             .node_file(task_id, &run_id, &round_id, &node.node_id, &node.attempt_id),
         &node,
     )?;
+    // Publish Running only after its executable plan, snapshot and entry exist.
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
+    write_json(&app.paths.run_file(task_id, &run_id), &run)?;
+    drop(admission);
     let ctx = ExecutionContext::for_run(task_id, &run.id)
         .with_round(round.id.clone())
         .with_node(node.node_id.clone())
@@ -4685,7 +4711,9 @@ pub(crate) fn retry_current_node(
             .require_worktree(&app.paths.repo_root)
             .map_err(|error| retry_state_error(task_id, run_id, &error))?;
     }
-    app.validate_workflow_agents(&validated)
+    let diagnostics =
+        app.workflow_diagnostics([(&validated.raw, &WorkflowModelBindings::default())], true);
+    app.validate_agents_with_diagnostics(&validated, &diagnostics)
         .map_err(|error| retry_state_error(task_id, run_id, &error))?;
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)
@@ -4734,6 +4762,7 @@ pub(crate) fn retry_current_node(
             .into());
         }
 
+        super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
         let node_dsl = validated.get_node(expected_node_id).ok_or_else(|| {
             retry_error(
                 "workflow.retry.unsupported-node",
@@ -6657,6 +6686,7 @@ fn freeze_allowed_workflow_snapshots(
             workflow: validated.raw,
         });
     }
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
     Ok(snapshots)
 }
 
@@ -11746,7 +11776,6 @@ fn execute_dynamic_workflow_invocation(
                 &child_app,
                 ctx.task_id,
                 RunWorkflowInput::Snapshot(child_workflow),
-                None,
                 None,
                 RunSnapshotScope::Branch(if ctx.ai.is_none() {
                     let workspace = dynamic_workspace(graph, &node.workspace_id)?;

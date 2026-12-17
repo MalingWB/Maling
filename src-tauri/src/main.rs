@@ -554,6 +554,7 @@ fn run() -> anyhow::Result<()> {
             im_runtime::reconnect_im_channel,
             im_runtime::delete_im_channel,
             desktop_lifecycle::complete_main_window_close,
+            desktop_lifecycle::get_pending_app_exit,
             desktop_lifecycle::update_app_exit_preparation,
             desktop_lifecycle::resolve_app_exit,
             detached_window::terminal::open_detached_window,

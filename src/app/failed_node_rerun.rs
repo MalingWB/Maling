@@ -1601,7 +1601,7 @@ impl App {
                     return accepted(self, &operation);
                 }
             } else {
-                diagnostics.ensure_current(&authoring.model_bindings)?;
+                super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
                 ensure!(
                     execution_plan::read_authoring_revision(&self.paths, task_id) == revision,
                     failure("workflow.retry.plan-changed", task_id, run_id)

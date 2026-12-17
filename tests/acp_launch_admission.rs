@@ -396,6 +396,28 @@ fn desktop_launch_before_probe_survives_first_observation_reset() {
 }
 
 #[test]
+fn selection_launch_failure_before_activation_fences_old_and_in_flight_requests() {
+    let fixture = Fixture::before_probe("launch-before-first-failure");
+    let app = fixture.app("original");
+    let id = &fixture.id;
+    let late = app.resolve_agent_launch(id.as_str()).unwrap();
+    let fingerprint = Some(late.fingerprint.as_str());
+    let (initial, observed) = agent_launch_projection(id, fingerprint);
+    assert!(!observed);
+    let admitted = fixture.submit(&app, "in-flight", || {
+        invalidate_changed_agent_launch(id, None).unwrap();
+    });
+    assert_eq!(fixture.count("started-"), 0, "revoked launch was executed");
+    assert!(admitted.is_err());
+    assert!(!late.is_current_request(&app.config.agents[id], false, false));
+    assert!(agent_launch_projection(id, fingerprint).0 > initial);
+    assert!(fixture.submit(&app, "pending", || {}).is_err());
+    assert_eq!(fixture.activate(&app), late.fingerprint);
+    completed(fixture.submit(&app, "recovered", || {}).unwrap());
+    assert_eq!(fixture.count("prompt-"), 1);
+}
+
+#[test]
 fn pending_setup_probe_does_not_readmit_deleted_app() {
     let fixture = Fixture::new("launch-pending-setup");
     let old = fixture.app("original");

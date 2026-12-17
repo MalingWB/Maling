@@ -5318,12 +5318,10 @@ pub fn rerun_conversation_task_vm(
         .map(|metadata| metadata.work_location)
         .unwrap_or_default();
     let prepared_run = if run_mode == Some(ConversationRunMode::Auto) {
-        let auto_config = app.conversation_auto_config_for_task(task_id)?;
-        if work_location == ConversationWorkLocationVm::Worktree {
-            app.prepare_auto_run_in_worktree(task_id, auto_config)?
-        } else {
-            app.prepare_auto_run(task_id, auto_config)?
-        }
+        app.prepare_auto_rerun(
+            task_id,
+            work_location == ConversationWorkLocationVm::Worktree,
+        )?
     } else if work_location == ConversationWorkLocationVm::Worktree {
         app.prepare_run_in_worktree(task_id, None)?
     } else {

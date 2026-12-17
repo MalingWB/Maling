@@ -35,6 +35,20 @@ import { desktopApi } from '../../src/api/desktop';
 import { invokeCommand } from '../../src/api/shared';
 
 describe('desktopApi', () => {
+  it('carries the reservation through edit confirmation and release, separate from user deletion', async () => {
+    const locator = ['project', 'task', 'run', 'round', 'node', 'attempt', 'item'] as const;
+    const target = {
+      projectId: 'project', taskId: 'task', runId: 'run', roundId: 'round',
+      nodeId: 'node', attemptId: 'attempt', itemId: 'item', outerNodeId: 'outer', outerAttemptId: 'outer-1',
+    };
+    await desktopApi.releaseConversationQueuedPromptEdit(...locator, 9, 'outer', 'outer-1');
+    expect(invokeCommand).toHaveBeenCalledWith('release_conversation_queued_prompt_edit', { ...target, editRevision: 9 });
+    await desktopApi.deleteConversationQueuedPrompt(...locator, { confirmEdit: 11 }, 'outer', 'outer-1');
+    expect(invokeCommand).toHaveBeenCalledWith('delete_conversation_queued_prompt', { ...target, intent: { confirmEdit: 11 } });
+    await desktopApi.deleteConversationQueuedPrompt(...locator, 'user', 'outer', 'outer-1');
+    expect(invokeCommand).toHaveBeenCalledWith('delete_conversation_queued_prompt', { ...target, intent: 'user' });
+  });
+
   describe('ACP maintenance', () => {
     const target = {
       projectId: 'project-a', taskId: 'task-1', taskUuid: 'uuid-1', runId: 'run-1',

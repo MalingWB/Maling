@@ -299,10 +299,12 @@ impl DesktopState {
                     .any(|c| c.agent_type == id.as_str() && c.config_fingerprint != fingerprint)
         });
         // A failed staging write must not leave an uninstalled Agent eligible
-        // for execution. Recheck the same request under the publication lock.
+        // for execution. Recheck the original selection or Doctor request
+        // under the publication lock before revoking its generation.
+        let failed_lookup = launch.is_err();
         let (_guard, reset) = match reset {
             Ok((guard, reset)) => (guard, reset.map(Ok)),
-            Err(error) if failed_selection.is_some() => (
+            Err(error) if failed_lookup => (
                 self.agent_config_diagnostic_commit_guard()
                     .map_err(|_| Outcome::failed("agent.probe-failed"))?,
                 Some(Err(error)),
@@ -350,8 +352,9 @@ impl DesktopState {
         {
             return Err(Outcome::Superseded);
         }
-        if let Some(reset) = reset {
-            *change = PreparationChange::Invalidated;
+        // A cached failure can suppress a redundant disk write, but cannot
+        // preserve requests admitted before this process observed the failure.
+        if reset.is_some() || failed_lookup {
             gold_band::config::invalidate_changed_agent_launch(
                 id,
                 launch
@@ -360,14 +363,17 @@ impl DesktopState {
                     .map(|resolved| resolved.fingerprint.as_str()),
             )
             .map_err(|_| Outcome::failed("agent.probe-failed"))?;
+        }
+        if let Some(reset) = reset {
+            *change = PreparationChange::Invalidated;
             if let Err(error) = reset.and_then(|value| self.clear_observations(id, &paths, value)) {
                 tracing::warn!(agent_type=id.as_str(), %error, "agent observation reset failed");
-                if failed_selection.is_some() {
+                if failed_lookup {
                     self.discard_failed_launch_observations(id);
                 }
                 return Err(Outcome::failed("agent.observation-write-failed"));
             }
-        } else if launch.is_err() {
+        } else if failed_lookup {
             return Err(Outcome::Skipped);
         }
         let mut launch = match launch {

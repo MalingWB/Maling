@@ -35,7 +35,7 @@ use crate::channel::current_channel_config;
 use crate::i18n::Translator;
 use crate::metrics::{MetricsSettingsVm, metrics_settings};
 use crate::state::AgentDiagnosticState;
-use crate::updater::{UpdateStatusVm, UpdaterSettingsVm, persisted_update_info, updater_settings};
+use crate::updater::{UpdateStatusVm, UpdaterSettingsVm, updater_settings};
 use crate::window_chrome::{DesktopWindowChromeVm, desktop_window_chrome_vm};
 use gold_band::platform::DesktopPlatform;
 use gold_band::storage::read_json;
@@ -1436,15 +1436,9 @@ pub fn bootstrap_vm(
         ),
         updater_settings: updater_settings(&app.config),
         metrics_settings: metrics_settings(&app.config),
-        update_status: UpdateStatusVm {
-            update: update_status.update.clone().or_else(|| {
-                persisted_update_info(
-                    app.config.desktop_available_update.as_ref(),
-                    &client_version_string,
-                )
-            }),
-            ..update_status
-        },
+        update_status: update_status.with_initial_release(&client_version_string, || {
+            app.config.desktop_available_update.clone()
+        }),
         update_badges: update_badge_state_vm(&app.config.desktop_update_badges),
         client_version: client_version_string,
         platform: DESKTOP_PLATFORM.to_string(),

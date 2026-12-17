@@ -4,6 +4,21 @@ use std::time::Duration;
 
 const FINGERPRINT: &str = "synthetic";
 
+// Pause only the publishing thread at filesystem resolution. A local project
+// can then reproduce the lock contention of a slow share without any network.
+thread_local! {
+    static DIRECTORY_CHECK: std::cell::RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn normalize_workspace_path(path: &Utf8Path) -> String {
+    if let Some((ready, release)) = DIRECTORY_CHECK.take() {
+        ready.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    gold_band::storage::normalize_workspace_path(path)
+}
+
 fn fixture(root: &Utf8Path, name: &str) -> (DesktopState, LiveKey) {
     assert!(
         GoldBandPaths::new(root.to_owned())
@@ -275,6 +290,35 @@ fn live(items: Vec<AcpCommandItem>) -> Candidate {
         value: Value::Commands(items),
         valid: Arc::new(|| true),
     }
+}
+
+#[test]
+fn selection_launch_workspace_io_does_not_block_other_agent_commits() {
+    crate::state::tests::with_isolated_home(|paths| {
+        let (state, key) = fixture(&paths.repo_root, "publication-slow-directory");
+        let Target::Commands(scope) = &key.2 else {
+            unreachable!()
+        };
+        std::thread::scope(|threads| {
+            let (ready, waiting) = mpsc::channel();
+            let (release, proceed) = mpsc::channel();
+            let state = &state;
+            let worker = threads.spawn(move || {
+                DIRECTORY_CHECK.set(Some((ready, proceed)));
+                state
+                    .publish_commands(&key.0, scope, FINGERPRINT, key.1, commands("ok"), |_| true)
+                    .unwrap()
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let locks = (
+                state.agent_config_diagnostic_commit_lock.try_lock().is_ok(),
+                state.context.try_lock().is_ok(),
+            );
+            release.send(()).unwrap();
+            assert!(matches!(worker.join().unwrap(), Outcome::Updated));
+            assert_eq!(locks, (true, true), "commit and context lock availability");
+        });
+    });
 }
 
 #[test]
@@ -618,11 +662,22 @@ fn observation_publication_merges_concurrent_projects_and_rechecks_registration(
                 Some(commands(name))
             );
         }
+        // The registration changes between the directory checks and the CAS.
+        // Publication must compare against the previously verified path.
+        let (_, checked) =
+            DesktopState::verify_command_scope(&state.context().unwrap(), Some(&secondary), &other)
+                .unwrap();
         app.with_state(|registry| {
             registry.conversation_workspaces[0].workspace_path = root.to_string();
             (true, ())
         })
         .unwrap();
+        let result = state
+            .publish_in_scope(&key.0, &second, paths, checked, || {
+                panic!("changed registration admitted")
+            })
+            .unwrap();
+        assert!(matches!(result, Some(Outcome::Superseded)));
         assert!(state.command_scope(Some(&secondary), root).is_err());
         let before = std::fs::read(&path).unwrap();
         let stale = state

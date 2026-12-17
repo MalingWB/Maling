@@ -6567,20 +6567,20 @@ export function ACPChatDialog(
     setQueueMutationPending(true);
     setQueueRestorePending(true);
     setSendError(null);
-    let editReserved = false;
+    let editRevision: number | undefined;
     const handoffIsCurrent = () => (
       mountedRef.current && sessionIdentityRef.current === sessionIdentity
     );
     const releaseEditReservation = async () => {
-      if (!editReserved) return;
+      if (editRevision === undefined) return;
       try {
         const released = await releaseConversationQueuedPromptEdit(
           projectId, taskId, runId, roundId, nodeId, attemptId,
-          itemId, outerNodeId, outerAttemptId,
+          itemId, editRevision, outerNodeId, outerAttemptId,
         );
         if (handoffIsCurrent()) applyQueueLifecycle(released.lifecycle);
       } finally {
-        editReserved = false;
+        editRevision = undefined;
       }
     };
     try {
@@ -6592,12 +6592,12 @@ export function ACPChatDialog(
         projectId, taskId, runId, roundId, nodeId, attemptId,
         itemId, outerNodeId, outerAttemptId,
       );
-      editReserved = true;
+      editRevision = result.editRevision;
       if (!handoffIsCurrent()) {
         try {
           await releaseEditReservation();
         } catch {
-          // The durable reservation will be recovered on the next queue read.
+          // Explicit reentry can recover this handoff once its lease expires.
         }
         return;
       }
@@ -6616,15 +6616,15 @@ export function ACPChatDialog(
         try {
           await releaseEditReservation();
         } catch {
-          // The durable reservation will be recovered on the next queue read.
+          // Explicit reentry can recover this handoff once its lease expires.
         }
         return;
       }
       const deleted = await deleteConversationQueuedPrompt(
         projectId, taskId, runId, roundId, nodeId, attemptId,
-        itemId, outerNodeId, outerAttemptId,
+        itemId, { confirmEdit: result.editRevision }, outerNodeId, outerAttemptId,
       );
-      editReserved = false;
+      editRevision = undefined;
       if (handoffIsCurrent()) applyQueueLifecycle(deleted.lifecycle);
     } catch (error) {
       try {
@@ -6666,7 +6666,7 @@ export function ACPChatDialog(
     try {
       const result = await deleteConversationQueuedPrompt(
         projectId, taskId, runId, roundId, nodeId, attemptId,
-        itemId, outerNodeId, outerAttemptId,
+        itemId, 'user', outerNodeId, outerAttemptId,
       );
       applyQueueLifecycle(result.lifecycle);
     } catch (error) {

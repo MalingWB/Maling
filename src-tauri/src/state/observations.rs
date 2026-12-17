@@ -1,8 +1,11 @@
 use super::*;
+#[cfg(not(test))]
 use gold_band::storage::normalize_workspace_path;
 use std::io::Write;
 use tauri::{AppHandle, Manager};
 use tempfile::NamedTempFile;
+#[cfg(test)]
+use tests::normalize_workspace_path;
 
 #[cfg(test)]
 mod tests;
@@ -164,20 +167,29 @@ impl DesktopState {
     }
 
     pub(crate) fn command_scope(&self, project: Option<&str>, cwd: &Utf8Path) -> Result<Scope> {
+        Self::verify_command_scope(&self.context()?, project, cwd).map(|(scope, _)| scope)
+    }
+
+    // A secondary project needs the exact registry entry that was checked.
+    // Retain the App so the final state transaction needs no workspace setup.
+    fn verify_command_scope(
+        ctx: &DesktopContext,
+        project: Option<&str>,
+        cwd: &Utf8Path,
+    ) -> Result<(Scope, Option<(App, Utf8PathBuf)>)> {
         anyhow::ensure!(
             cwd.is_absolute() && cwd.is_dir(),
             "workspace-file.workspace-unavailable"
         );
-        let ctx = self.context()?;
         let location = normalize_workspace_path(cwd);
-        let root = normalize_workspace_path(&ctx.repo_root);
-        let root_id = project_id(&ctx.repo_root);
-        let (registered, project) = if project == Some(&root_id)
-            || (project.is_none() && root == location)
+        let root = GoldBandPaths::new(ctx.repo_root.clone());
+        let (registered, registry) = if project == Some(&root.project_id)
+            || (project.is_none() && root.normalized_repo_root == location)
         {
-            (ctx.repo_root, root_id)
+            (root, None)
         } else {
-            let state = ctx.app().load_state()?;
+            let app = ctx.app();
+            let state = app.load_state()?;
             let entry = match project {
                 Some(p) => crate::conversation_workspace::workspace_entry_for_project(&state, p),
                 None => state
@@ -191,32 +203,40 @@ impl DesktopState {
             let (path, id) = entry.context("workspace-file.project-not-found")?;
             let path = Utf8PathBuf::from(path);
             anyhow::ensure!(
-                path.is_absolute() && path.is_dir() && project_id(&path) == id,
+                path.is_absolute() && path.is_dir(),
                 "workspace-file.workspace-outside-project"
             );
-            (path, id)
+            let registered = GoldBandPaths::new(path);
+            anyhow::ensure!(
+                registered.project_id == id,
+                "workspace-file.workspace-outside-project"
+            );
+            (registered, Some(app))
         };
-        if normalize_workspace_path(&registered) != location {
+        if registered.normalized_repo_root != location {
             let git = gold_band::git::GitSourceControlService::default();
             // Only the trusted project's inventory can establish membership.
             // A .git file in an unrelated directory can point at its common dir.
             anyhow::ensure!(
-                git.worktrees(&registered)?
+                git.worktrees(&registered.repo_root)?
                     .iter()
                     .any(|w| !w.prunable && normalize_workspace_path(&w.path) == location),
                 "workspace-file.workspace-outside-project"
             );
-            let actual = git.resolve_scoped_workspace(&registered, Some(cwd))?;
+            let actual = git.resolve_scoped_workspace(&registered.repo_root, Some(cwd))?;
             anyhow::ensure!(
                 normalize_workspace_path(&actual.workspace_path) == location,
                 "workspace-file.workspace-outside-project"
             );
         }
-        Ok(Scope {
-            project,
-            cwd: cwd.to_owned(),
-            cwd_key: location,
-        })
+        Ok((
+            Scope {
+                project: registered.project_id,
+                cwd: cwd.to_owned(),
+                cwd_key: location,
+            },
+            registry.map(|app| (app, registered.repo_root)),
+        ))
     }
 
     pub(super) fn scope_current(&self, scope: &Scope) -> bool {
@@ -270,28 +290,20 @@ impl DesktopState {
         id: &ManagedAgentId,
         scope: &Scope,
         paths: &GoldBandPaths,
+        registry: Option<(App, Utf8PathBuf)>,
         publish: impl FnOnce() -> Result<Option<Outcome>>,
     ) -> Result<Option<Outcome>> {
         let context = self.context.lock().unwrap();
-        let cwd = &scope.cwd;
-        if !context.config.agents.contains_key(id)
-            || context.repo_root != paths.repo_root
-            || !cwd.is_absolute()
-            || !cwd.is_dir()
-            || normalize_workspace_path(cwd) != scope.cwd_key
-        {
+        if !context.config.agents.contains_key(id) || context.repo_root != paths.repo_root {
             return Ok(Some(Outcome::Superseded));
         }
-        if paths.project_id == scope.project && project_id(&context.repo_root) == scope.project {
+        let Some((app, checked)) = registry else {
             return publish();
-        }
-        context.app().with_state(|state| {
+        };
+        app.with_state(|state| {
             let registered =
                 crate::conversation_workspace::workspace_entry_for_project(state, &scope.project)
-                    .is_some_and(|(path, id)| {
-                        let root = Utf8Path::new(&path);
-                        root.is_absolute() && root.is_dir() && project_id(root) == id
-                    });
+                    .is_some_and(|(path, _)| path == checked.as_str());
             (
                 false,
                 if registered {
@@ -314,7 +326,8 @@ impl DesktopState {
         items: Vec<AcpCommandItem>,
         valid: impl Fn(&LiveQueue) -> bool,
     ) -> Result<Outcome> {
-        let paths = GoldBandPaths::new(self.context()?.repo_root);
+        let ctx = self.context()?;
+        let paths = GoldBandPaths::new(ctx.repo_root.clone());
         let path = paths.agent_command_catalogs_file();
         let key = scope.catalog_key(id);
         let row = Arc::new(AcpCommandCatalog {
@@ -360,12 +373,18 @@ impl DesktopState {
             let prepared_bytes = prepared
                 .as_ref()
                 .map(|(file, _)| file.as_file().metadata().unwrap().len());
-            if project_id(&scope.cwd) != scope.project && !self.scope_current(scope) {
+            let Ok((checked, registry)) =
+                Self::verify_command_scope(&ctx, Some(&scope.project), &scope.cwd)
+            else {
+                return Ok(Outcome::Superseded);
+            };
+            let primary = paths.project_id == scope.project;
+            if &checked != scope || primary != registry.is_none() {
                 return Ok(Outcome::Superseded);
             }
             let guard = self.agent_config_diagnostic_commit_guard()?;
             let start = std::time::Instant::now();
-            let outcome = self.publish_in_scope(id, scope, &paths, || {
+            let outcome = self.publish_in_scope(id, scope, &paths, registry, || {
                 // Serialize acceptance (including displacement of a Doctor)
                 // with the compare + atomic replacement. No Git, serialization,
                 // sync or UI callbacks take place under the queue lock.

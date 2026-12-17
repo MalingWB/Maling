@@ -347,6 +347,8 @@ export interface UpdateInfoVm {
 }
 
 export interface UpdateStatusVm {
+  /** Monotonic within the desktop process, including workspace changes. */
+  revision: number;
   status: UpdateCheckStatus;
   checkedAt?: string | null;
   update?: UpdateInfoVm | null;

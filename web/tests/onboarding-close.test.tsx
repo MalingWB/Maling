@@ -117,6 +117,18 @@ async function decide(label: string) {
   await act(async () => button!.click());
 }
 
+it('ignores a pending exit snapshot that arrives after cancellation', async () => {
+  await render();
+  await cancelExit('expired');
+  await requestExit('expired');
+  expect(native.updateExitPreparation).not.toHaveBeenCalled();
+  expect(native.flushAll).not.toHaveBeenCalled();
+  native.flushAll.mockResolvedValue(true);
+  const next = await requestExit('next');
+  await next.completed;
+  expect(native.resolveExit).toHaveBeenCalledWith({ requestId: 'next', decision: 'proceed' });
+});
+
 it('preserves unsaved files and the active setup run when native close is cancelled', async () => {
   await render();
   const closing = await requestClose();

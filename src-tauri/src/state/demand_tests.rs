@@ -309,11 +309,12 @@ fn demand_cancel_before_async_dispatch_prevents_provider_start() {
 
 enum SelectionInterleave {
     None,
+    Dispatch,
     Replace(fn(&ManagedAgentId)),
     Refresh,
     EarlierDoctor,
     WaitersFull,
-    ResetStagingFailure,
+    ResetStagingFailure { manual: bool },
 }
 
 fn check_selection_launch(interleave: SelectionInterleave) {
@@ -380,8 +381,18 @@ fn check_selection_launch(interleave: SelectionInterleave) {
             }),
         )
         .unwrap();
-        app.executable_task_workflow(task).unwrap();
-        assert_eq!(rx.try_recv().unwrap().0, id);
+        if matches!(interleave, SelectionInterleave::Dispatch) {
+            // A dynamic worker first becomes a selection at provider dispatch.
+            app.provider_info(id.as_str()).unwrap();
+            assert!(rx.try_recv().is_err());
+            app.provider_for_id(id.as_str()).unwrap();
+        } else {
+            app.executable_task_workflow(task).unwrap();
+        }
+        let (first, resolved) = rx.try_recv().expect("lost successful launch selection");
+        assert_eq!(first, id);
+        let admitted = resolved.ok().unwrap();
+        assert_eq!(admitted.fingerprint, fingerprint);
         let uninstall_and_select = || {
             std::fs::remove_file(&executable).unwrap();
             assert!(app.provider_diagnostics()[id.as_str()].available);
@@ -390,6 +401,10 @@ fn check_selection_launch(interleave: SelectionInterleave) {
                 rx.try_recv().is_err(),
                 "ordinary reads triggered a selection"
             );
+            if matches!(interleave, SelectionInterleave::Dispatch) {
+                assert!(app.provider_for_id(id.as_str()).is_err());
+                return;
+            }
             let error = app.executable_task_workflow(task).unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<WorkflowModelBindingError>(),
@@ -397,6 +412,10 @@ fn check_selection_launch(interleave: SelectionInterleave) {
             ));
         };
         let earlier_doctor = matches!(interleave, SelectionInterleave::EarlierDoctor);
+        let manual = matches!(
+            interleave,
+            SelectionInterleave::ResetStagingFailure { manual: true }
+        );
         if earlier_doctor {
             // Doctor has already resolved the old executable. Its successful
             // reply arrives after the next workflow detects the uninstall.
@@ -424,13 +443,15 @@ fn check_selection_launch(interleave: SelectionInterleave) {
         assert!(rx.try_recv().is_err());
         // The callback must use the result it received, even if a later
         // resolution would now succeed at the same path.
-        if !earlier_doctor {
+        if !earlier_doctor && !manual {
             std::fs::write(&executable, b"restored").unwrap();
         }
         let mut reservations = Vec::new();
         let mut blocked = None;
         let generation = match interleave {
-            SelectionInterleave::None | SelectionInterleave::EarlierDoctor => None,
+            SelectionInterleave::None
+            | SelectionInterleave::Dispatch
+            | SelectionInterleave::EarlierDoctor => None,
             SelectionInterleave::WaitersFull => {
                 // Saturate pending demand without dispatching a single process.
                 let other = "fixture-unrelated".parse().unwrap();
@@ -443,7 +464,7 @@ fn check_selection_launch(interleave: SelectionInterleave) {
                 assert!(matches!(reserve(256), Err(Outcome::Skipped)));
                 None
             }
-            SelectionInterleave::ResetStagingFailure => {
+            SelectionInterleave::ResetStagingFailure { .. } => {
                 // Obstruct the staging directory after loading the old observations.
                 // All three original files stay intact in this child's temporary home.
                 state.ensure_agent_command_catalogs_loaded();
@@ -505,18 +526,25 @@ fn check_selection_launch(interleave: SelectionInterleave) {
         let outcome = tauri::async_runtime::block_on(DesktopState::probe(
             desktop.handle().clone(),
             selected,
-            Reason::Selection,
+            if manual {
+                Reason::Manual
+            } else {
+                Reason::Selection
+            },
             "selection-launch".into(),
             None,
             None,
             None,
-            Some(result),
+            // Manual Doctor resolves independently while the selection callback
+            // is still pending. Its confirmed uninstall must revoke admission.
+            (!manual).then_some(result),
         ));
         drop(reservations);
         if let Some((parent, saved)) = blocked {
             std::fs::remove_file(parent).unwrap();
             std::fs::rename(saved, parent).unwrap();
             assert!(before == bytes(), "failed staging changed the originals");
+            assert!(!admitted.is_current_request(&app.config.agents[&id], false, false));
             assert!(
                 matches!(&outcome, Outcome::Failed { error } if error.code == "agent.observation-write-failed"),
                 "{outcome:?}"
@@ -528,7 +556,7 @@ fn check_selection_launch(interleave: SelectionInterleave) {
             "{outcome:?}"
         );
         assert!(!root.join("counter.jsonl").exists());
-        if matches!(interleave, SelectionInterleave::ResetStagingFailure) {
+        if matches!(interleave, SelectionInterleave::ResetStagingFailure { .. }) {
             assert!(!app.provider_diagnostics().contains_key(id.as_str()));
             assert!(
                 state
@@ -570,6 +598,77 @@ fn check_selection_launch(interleave: SelectionInterleave) {
             );
         }
     });
+}
+
+#[test]
+fn selection_launch_cold_failure_fences_late_success_even_during_cooldown() {
+    use gold_band::config::{agent_launch_projection, register_desktop_launches};
+    use tauri::Manager;
+
+    with_test_state(|root, state| {
+        let id: ManagedAgentId = "fixture-cold-launch".parse().unwrap();
+        let executable = root.join("fixture-cold-launch.exe");
+        std::fs::write(&executable, b"synthetic").unwrap();
+        let mut agent = fixture(root, "empty");
+        agent.adapter.command = executable.to_string();
+        state
+            .context
+            .lock()
+            .unwrap()
+            .config
+            .agents
+            .insert(id.clone(), agent);
+        register_desktop_launches([&id]).unwrap();
+        // Last process also failed. Its cooling observation can suppress
+        // another write, but a confirmed uninstall must fence this process.
+        state.agent_diagnostics.lock().unwrap().insert(
+            id.clone(),
+            ProviderDiagnosticSnapshot {
+                config_fingerprint: None,
+                available: false,
+                error: None,
+                checked_at: current_timestamp(),
+                capabilities: None,
+            },
+        );
+        let desktop = tauri::test::mock_app();
+        desktop.manage(state);
+        let state = desktop.state::<DesktopState>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = state
+            .app()
+            .unwrap()
+            .with_agent_selection(Arc::new(move |_, result| {
+                tx.send(result).unwrap();
+            }));
+        let initial = agent_launch_projection(&id, None);
+        let late = app.resolve_selected_agent_launch(id.as_str()).unwrap();
+        assert!(rx.try_recv().unwrap().is_ok());
+        std::fs::remove_file(&executable).unwrap();
+        assert!(app.resolve_selected_agent_launch(id.as_str()).is_err());
+        let failure = rx.try_recv().unwrap();
+        assert!(failure.is_err());
+        let outcome = tauri::async_runtime::block_on(DesktopState::probe(
+            desktop.handle().clone(),
+            id.clone(),
+            Reason::Selection,
+            "cold-failure".into(),
+            None,
+            None,
+            None,
+            Some(failure),
+        ));
+        assert!(matches!(outcome, Outcome::Skipped), "{outcome:?}");
+        assert!(!late.is_current_request(&app.config.agents[&id], false, false));
+        assert!(agent_launch_projection(&id, None).0 > initial.0);
+        assert!(!app.paths.agent_diagnostics_file().exists());
+        assert!(!root.join("counter.jsonl").exists());
+    });
+}
+
+#[test]
+fn selection_launch_dynamic_dispatch_reports_the_resolved_agent_and_uninstall() {
+    check_selection_launch(SelectionInterleave::Dispatch);
 }
 
 #[test]
@@ -1319,7 +1418,12 @@ fn selection_launch_failure_revokes_health_when_diagnostic_waiters_are_full() {
 
 #[test]
 fn selection_launch_failure_revokes_health_when_reset_staging_fails() {
-    check_selection_launch(SelectionInterleave::ResetStagingFailure);
+    check_selection_launch(SelectionInterleave::ResetStagingFailure { manual: false });
+}
+
+#[test]
+fn selection_launch_manual_failure_revokes_health_when_reset_staging_fails() {
+    check_selection_launch(SelectionInterleave::ResetStagingFailure { manual: true });
 }
 
 #[test]

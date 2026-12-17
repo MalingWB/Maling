@@ -412,6 +412,7 @@ const defaultMetricsSettings: MetricsSettingsVm = {
   apiKeySet: false,
 };
 const defaultUpdateStatus: UpdateStatusVm = {
+  revision: 0,
   status: 'idle',
   checkedAt: null,
   update: null,
@@ -1608,16 +1609,16 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // DesktopState keeps the staged package until process exit, across workspace changes.
+  // Update transitions are process-wide. IPC replies and events can arrive in either order.
   const applyBootstrap = useCallback((snapshot: AppBootstrapVm) => {
     configureAcpResourceCacheSessionCount(snapshot.appConfig.acpChatResourceCacheSessionCount);
-    setBootstrap(current => current?.updateStatus.status === 'ready'
+    setBootstrap(current => current && current.updateStatus.revision >= snapshot.updateStatus.revision
       ? { ...snapshot, updateStatus: current.updateStatus }
       : snapshot);
   }, []);
 
   const applyUpdateStatus = useCallback((status: UpdateStatusVm) => {
-    setBootstrap(current => !current || current.updateStatus.status === 'ready'
+    setBootstrap(current => !current || current.updateStatus.revision >= status.revision
       ? current
       : { ...current, updateStatus: status });
   }, []);
@@ -2313,26 +2314,25 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     if (!appSessionReady || !isTauriRuntime()) return undefined;
     let active = true;
     let unlisten: (() => void) | undefined;
-    let receivedEvent = false;
     void listen<UpdateStatusVm>(UPDATE_STATUS_EVENT, ({ payload }) => {
       if (!active) return;
-      receivedEvent = true;
-      if (payload.status !== 'downloading') setUpdateDownloadProgress(null);
       applyUpdateStatus(payload);
     }).then(async (dispose) => {
       if (!active) return dispose();
       unlisten = dispose;
-      // Close the bootstrap/listen gap. Idle lacks bootstrap's persisted release.
+      // Equal revisions preserve the persisted release from the initial idle bootstrap.
       const status = await getUpdateStatus();
-      if (active && status.status !== 'idle' && (!receivedEvent || status.status === 'ready')) {
-        applyUpdateStatus(status);
-      }
+      if (active) applyUpdateStatus(status);
     }).catch(() => console.warn('Failed to synchronize the desktop update status'));
     return () => {
       active = false;
       unlisten?.();
     };
   }, [appSessionReady, applyUpdateStatus]);
+
+  useEffect(() => {
+    if (updateStatus.status !== 'downloading') setUpdateDownloadProgress(null);
+  }, [updateStatus.status]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return undefined;

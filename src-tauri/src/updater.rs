@@ -73,6 +73,8 @@ pub struct UpdateErrorVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatusVm {
+    /// One process-local sequence for events, IPC replies and bootstrap snapshots.
+    pub revision: u64,
     pub status: UpdateCheckStatus,
     pub checked_at: Option<String>,
     pub update: Option<UpdateInfoVm>,
@@ -221,13 +223,15 @@ fn try_pending_commit(dir: &Utf8Path) -> std::io::Result<std::fs::File> {
     Ok(lock)
 }
 
-struct UpdateCheckOutcome {
+#[derive(Clone)]
+pub(crate) struct UpdateCheckOutcome {
     status: UpdateStatusVm,
     update: Option<Update>,
 }
 
 pub fn initial_update_status(checked_at: Option<String>) -> UpdateStatusVm {
     UpdateStatusVm {
+        revision: 0,
         status: UpdateCheckStatus::Idle,
         checked_at,
         update: None,
@@ -236,22 +240,27 @@ pub fn initial_update_status(checked_at: Option<String>) -> UpdateStatusVm {
     }
 }
 
-/// The persisted release is only meaningful while the app still runs the version it was
-/// compared against; after an upgrade the record is stale.
-pub fn persisted_update_info(
-    update: Option<&DesktopAvailableUpdate>,
-    running_version: &str,
-) -> Option<UpdateInfoVm> {
-    let update = update?;
-    if update.current_version != running_version {
-        return None;
+impl UpdateStatusVm {
+    /// Only the initial status may inherit a persisted release. An empty result
+    /// after a check is authoritative, even if a workspace captured older settings.
+    pub(crate) fn with_initial_release(
+        mut self,
+        running_version: &str,
+        load: impl FnOnce() -> Option<DesktopAvailableUpdate>,
+    ) -> Self {
+        if self.status == UpdateCheckStatus::Idle
+            && self.update.is_none()
+            && let Some(update) = load().filter(|update| update.current_version == running_version)
+        {
+            self.update = Some(UpdateInfoVm {
+                version: update.version,
+                current_version: update.current_version,
+                notes: update.notes,
+                pub_date: update.pub_date,
+            });
+        }
+        self
     }
-    Some(UpdateInfoVm {
-        version: update.version.clone(),
-        current_version: update.current_version.clone(),
-        notes: update.notes.clone(),
-        pub_date: update.pub_date.clone(),
-    })
 }
 
 pub fn updater_settings(config: &RuntimeConfig) -> UpdaterSettingsVm {
@@ -311,7 +320,7 @@ async fn poll_update_once<R: Runtime>(app: &AppHandle<R>, silent_update_enabled:
     if silent_update_enabled
         && let Some(update) = outcome.update
         && is_critical(&update)
-        && begin_download(app, true).is_some()
+        && begin_download(app, Some(outcome.status.revision)).is_some()
     {
         finish_download(app, download_pending_update(app, Some(update)).await);
     }
@@ -342,14 +351,21 @@ async fn perform_update_check<R: Runtime>(
         update: None,
     };
     let known_update = known_update(app);
-    let started = state.transition_update_status(|current| {
-        if matches!(
-            current.status,
-            UpdateCheckStatus::Checking | UpdateCheckStatus::Downloading
-        ) {
+    let mut joined = None;
+    let started = state.transition_update_check(|current, poll| {
+        if current.status == UpdateCheckStatus::Checking {
+            if background && !current.background && poll.is_none() {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                *poll = Some(send);
+                joined = Some(receive);
+            }
+            return None;
+        }
+        if current.status == UpdateCheckStatus::Downloading {
             return None;
         }
         Some(UpdateStatusVm {
+            revision: current.revision,
             status: UpdateCheckStatus::Checking,
             checked_at: current.checked_at.clone(),
             update: known_update.clone(),
@@ -358,6 +374,9 @@ async fn perform_update_check<R: Runtime>(
         })
     });
     let Some(checking) = started else {
+        if let Some(joined) = joined {
+            return joined.await.unwrap_or_else(|_| current_outcome());
+        }
         return current_outcome();
     };
     let _ = app.emit(UPDATE_STATUS_EVENT, checking.as_ref());
@@ -368,9 +387,14 @@ async fn perform_update_check<R: Runtime>(
     let status = checked_status(result, known_update, checked_at.clone(), background);
     // Recovery or a user download may have won while the request was in flight.
     // A superseded check must neither persist its result nor trigger a download.
-    let Some(status) =
-        state.transition_update_status(|current| Arc::ptr_eq(current, &checking).then_some(status))
-    else {
+    let mut waiting_poll = None;
+    let Some(status) = state.transition_update_check(|current, poll| {
+        if !Arc::ptr_eq(current, &checking) {
+            return None;
+        }
+        waiting_poll = poll.take();
+        Some(status)
+    }) else {
         return current_outcome();
     };
     let _ = state.persist_updater_last_checked_at(checked_at);
@@ -384,10 +408,14 @@ async fn perform_update_check<R: Runtime>(
         return current_outcome();
     }
     let _ = app.emit(UPDATE_STATUS_EVENT, status.as_ref());
-    UpdateCheckOutcome {
+    let outcome = UpdateCheckOutcome {
         status: status.as_ref().clone(),
         update,
+    };
+    if let Some(waiter) = waiting_poll {
+        let _ = waiter.send(outcome.clone());
     }
+    outcome
 }
 
 /// Version comparison is the only source of truth: a failed check keeps the last known release.
@@ -414,6 +442,7 @@ fn checked_status(
         }
     };
     UpdateStatusVm {
+        revision: 0,
         status,
         checked_at,
         update,
@@ -424,14 +453,13 @@ fn checked_status(
 
 fn known_update<R: Runtime>(app: &AppHandle<R>) -> Option<UpdateInfoVm> {
     let state = app.try_state::<DesktopState>()?;
-    if let Some(update) = state.update_status().ok().and_then(|status| status.update) {
-        return Some(update);
-    }
-    let config = state.context().ok()?.config;
-    persisted_update_info(
-        config.desktop_available_update.as_ref(),
-        &app.package_info().version.to_string(),
-    )
+    state
+        .update_status()
+        .ok()?
+        .with_initial_release(&app.package_info().version.to_string(), || {
+            state.context().ok()?.config.desktop_available_update
+        })
+        .update
 }
 
 /// Starts the one app-wide install: an already downloaded package goes straight to the exit
@@ -439,7 +467,7 @@ fn known_update<R: Runtime>(app: &AppHandle<R>) -> Option<UpdateInfoVm> {
 /// it through status events.
 pub fn start_update_install(app: &AppHandle) -> Result<UpdateStatusVm, UpdaterError> {
     let state = app.state::<DesktopState>();
-    let Some(status) = begin_download(app, false) else {
+    let Some(status) = begin_download(app, None) else {
         if state.has_pending_update() {
             request_install_restart(app);
         }
@@ -463,19 +491,25 @@ fn request_install_restart(app: &AppHandle) {
     }
 }
 
-fn begin_download<R: Runtime>(app: &AppHandle<R>, background: bool) -> Option<UpdateStatusVm> {
+fn begin_download<R: Runtime>(
+    app: &AppHandle<R>,
+    poll_revision: Option<u64>,
+) -> Option<UpdateStatusVm> {
     let state = app.try_state::<DesktopState>()?;
     let known_update = known_update(app);
     let status = state.transition_update_status(|current| {
-        if current.status == UpdateCheckStatus::Downloading {
+        if current.status == UpdateCheckStatus::Downloading
+            || poll_revision.is_some_and(|revision| revision != current.revision)
+        {
             return None;
         }
         Some(UpdateStatusVm {
+            revision: current.revision,
             status: UpdateCheckStatus::Downloading,
             checked_at: current.checked_at.clone(),
             update: current.update.clone().or(known_update),
             error: None,
-            background,
+            background: poll_revision.is_some(),
         })
     })?;
     let _ = app.emit(UPDATE_STATUS_EVENT, status.as_ref());
@@ -560,7 +594,10 @@ async fn download_pending_update<R: Runtime>(
         .await
         .map_err(UpdaterError::plugin(UpdatePhase::Download))?;
 
+    #[cfg(not(test))]
     let dir = pending_update_dir();
+    #[cfg(test)]
+    let dir = app.state::<tests::TestUpdateDir>().0.clone();
     let version = update.version.clone();
     let signature = update.signature.clone();
     let package = tokio::task::spawn_blocking(move || {
@@ -973,10 +1010,28 @@ pub(crate) fn install_prepared_update(prepared: PreparedUpdate) -> Result<(), Up
     {
         return Err(UpdaterError::InstallationDeferred);
     }
-    // The Windows plugin exits the process inside install(). Only the owner
-    // of the final exit decision can cross this boundary during shutdown.
-    prepared.pending.clear_current(prepared.deadline)?;
-    (prepared.install)()
+    // Windows can exit inside install(), including when the installer never
+    // starts. Keep the verified bytes until success is known, but never let a
+    // failed handoff initiate an automatic restart loop on the next launch.
+    {
+        let (_commit, dir, mut manifest) = prepared.pending.current_manifest()?;
+        if !manifest.startup_restart_requested {
+            manifest.startup_restart_requested = true;
+            write_manifest(dir, &manifest).map_err(UpdaterError::io(UpdatePhase::Install))?;
+        }
+    }
+    if prepared
+        .deadline
+        .is_some_and(|at| tokio::time::Instant::now() >= at)
+    {
+        return Err(UpdaterError::InstallationDeferred);
+    }
+    (prepared.install)()?;
+    // On Windows a successful upgrade is detected by version on the next startup.
+    if let Err(error) = prepared.pending.clear_current(None) {
+        warn!(code = error.code(), "installed package cleanup deferred");
+    }
+    Ok(())
 }
 
 /// Retry a package left by a crash or deferred during orderly shutdown.
@@ -1040,6 +1095,152 @@ async fn finish_startup_retry<R: Runtime>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_bootstrap_only_inherits_a_persisted_release_while_idle() {
+        crate::state::tests::with_isolated_home(|_| {
+            let (app, _root) = mock_app("https://unused.invalid".into());
+            let state = app.state::<DesktopState>();
+            let running = app.package_info().version.to_string();
+            state
+                .persist_available_update(Some(UpdateInfoVm {
+                    current_version: running.clone(),
+                    ..known_update()
+                }))
+                .unwrap();
+            // A workspace request can capture its context before the latest check finishes.
+            let workspace = state.context().unwrap().app();
+            let snapshot = || {
+                crate::view_models::bootstrap_vm(
+                    &workspace,
+                    vec![],
+                    state.update_status().unwrap(),
+                    &running,
+                    false,
+                )
+                .update_status
+            };
+            assert!(snapshot().update.is_some());
+            state
+                .transition_update_status(|_| Some(checked_status(Ok(None), None, None, false)))
+                .unwrap();
+            let current = snapshot();
+            assert_eq!(current.status, UpdateCheckStatus::NotAvailable);
+            assert!(
+                current.update.is_none(),
+                "workspace restored a superseded version"
+            );
+            assert!(super::known_update(app.handle()).is_none());
+        });
+    }
+
+    pub(super) struct TestUpdateDir(pub(super) camino::Utf8PathBuf);
+
+    #[test]
+    fn polling_during_a_manual_check_downloads_critical_update_once() {
+        overlapping_critical_update(false);
+    }
+
+    #[test]
+    fn polling_during_a_manual_check_stages_a_signed_critical_package() {
+        overlapping_critical_update(true);
+    }
+
+    fn overlapping_critical_update(success: bool) {
+        crate::state::tests::with_isolated_home(|_| {
+            tauri::async_runtime::block_on(async {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let (app, _root) = mock_app(format!("{origin}/latest.json"));
+                let manifest = serde_json::json!({
+                    "version": "999.0.0",
+                    "url": format!("{origin}/package"),
+                    "signature": FIXTURE_SIGNATURE,
+                    "critical": true,
+                })
+                .to_string();
+                let mut requests = Vec::new();
+                let server = async {
+                    loop {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut headers = BufReader::new(&mut stream).lines();
+                        let path = headers.next_line().await.unwrap().unwrap();
+                        while !headers.next_line().await.unwrap().unwrap().is_empty() {}
+                        let (status, body) = if path.starts_with("GET /latest.json ") {
+                            ("200 OK", manifest.as_bytes())
+                        } else if success {
+                            ("200 OK", FIXTURE_PACKAGE)
+                        } else {
+                            ("503 Service Unavailable", &[][..])
+                        };
+                        requests.push(path);
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(reply.as_bytes()).await.unwrap();
+                        stream.write_all(body).await.unwrap();
+                    }
+                };
+                let check = super::check_update(app.handle(), false);
+                tokio::pin!(check);
+                tokio::select! {
+                    biased;
+                    _ = &mut check => panic!("manifest not served yet"),
+                    _ = std::future::ready(()) => {}
+                }
+                let state = app.state::<DesktopState>();
+                assert_eq!(
+                    state.update_status().unwrap().status,
+                    UpdateCheckStatus::Checking
+                );
+                let checks = async { tokio::join!(check, poll_update_once(app.handle(), true)) };
+                let (manual, ()) = tokio::select! {
+                    biased;
+                    result = checks => result,
+                    () = server => unreachable!(),
+                };
+                assert_eq!(
+                    requests,
+                    ["GET /latest.json HTTP/1.1", "GET /package HTTP/1.1"]
+                );
+                let status = state.update_status().unwrap();
+                assert_eq!(manual.status, UpdateCheckStatus::Available);
+                assert!(manual.revision < status.revision);
+                assert_eq!(status.update.unwrap().version, "999.0.0");
+                assert!(super::begin_download(app.handle(), Some(manual.revision)).is_none());
+                if success {
+                    assert_eq!(status.status, UpdateCheckStatus::Ready);
+                    let pending = state.take_pending_update().unwrap();
+                    assert!(pending.package.starts_with(&app.state::<TestUpdateDir>().0));
+                    assert_eq!(std::fs::read(pending.package).unwrap(), FIXTURE_PACKAGE);
+                } else {
+                    assert_eq!(status.status, UpdateCheckStatus::Available);
+                    assert!(status.error.is_some());
+                    assert!(!state.has_pending_update());
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn failed_installer_preserves_the_package_without_automatic_restart_loop() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8PathBuf::from_path_buf(root.path().join("staged")).unwrap();
+        let mut prepared = staged_retry(&dir);
+        prepared.install = Box::new(|| Err(UpdaterError::ContextUnavailable));
+        assert!(matches!(
+            super::install_prepared_update(prepared),
+            Err(UpdaterError::ContextUnavailable)
+        ));
+        let pending = read_pending_update(&dir).expect("installer failure must be retryable");
+        assert_eq!(std::fs::read(pending.package).unwrap(), FIXTURE_PACKAGE);
+        assert!(
+            super::read_manifest(&dir)
+                .unwrap()
+                .startup_restart_requested
+        );
+    }
+
     fn staged_retry(dir: &camino::Utf8Path) -> super::PreparedUpdate {
         write_pending_update(dir, "998.0.0", FIXTURE_SIGNATURE, FIXTURE_PACKAGE).unwrap();
         super::PreparedUpdate {
@@ -1075,8 +1276,11 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(super::begin_download(app.handle(), false).is_none());
-        assert!(super::begin_download(app.handle(), true).is_none());
+        assert!(super::begin_download(app.handle(), None).is_none());
+        assert!(
+            super::begin_download(app.handle(), Some(state.update_status().unwrap().revision))
+                .is_none()
+        );
         assert_eq!(state.take_pending_update().unwrap().version, "998.0.0");
     }
 
@@ -1086,7 +1290,7 @@ mod tests {
         let state = app.state::<DesktopState>();
         let dir = camino::Utf8PathBuf::from_path_buf(root.path().join("staged")).unwrap();
         let prepared = staged_retry(&dir);
-        super::begin_download(app.handle(), false).unwrap();
+        super::begin_download(app.handle(), None).unwrap();
         super::finish_startup_retry(app.handle(), async { Ok(prepared) }, || {
             panic!("unexpected restart")
         })
@@ -1113,7 +1317,7 @@ mod tests {
             let pending = staged_retry(&dir).pending;
             assert!(!super::finish_download(app.handle(), Ok(pending.clone())));
             assert!(!state.has_pending_update());
-            super::begin_download(app.handle(), false).unwrap();
+            super::begin_download(app.handle(), None).unwrap();
             assert!(super::finish_download(app.handle(), Ok(pending.clone())));
             assert!(!super::finish_download(app.handle(), Ok(pending)));
             let status = state.update_status().unwrap();
@@ -1444,9 +1648,11 @@ mod tests {
         if local_http {
             app.manage(crate::channel::DesktopChannelConfig {
                 allow_http_updater: true,
+                updater_public_key: FIXTURE_PUBLIC_KEY,
                 ..crate::channel::current_channel_config()
             });
         }
+        app.manage(TestUpdateDir(context.repo_root.join("staged")));
         app.manage(DesktopState::new(context));
         (app, root)
     }

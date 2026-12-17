@@ -677,6 +677,18 @@ impl TerminationHandle {
     }
 
     fn poll(&self, registry: &Registry) -> io::Result<Option<ExitStatus>> {
+        self.poll_with(
+            registry,
+            #[cfg(unix)]
+            unix_group::has_descendants,
+        )
+    }
+
+    fn poll_with(
+        &self,
+        registry: &Registry,
+        #[cfg(unix)] observe: impl FnOnce(u32) -> io::Result<bool>,
+    ) -> io::Result<Option<ExitStatus>> {
         let Some(control) = self.control.upgrade() else {
             return Err(io::ErrorKind::NotConnected.into());
         };
@@ -690,7 +702,7 @@ impl TerminationHandle {
             // A /proc enumeration can be slow. Never block a termination
             // request behind it. Re-check the very same control before reaping.
             drop(guard);
-            let descendants = unix_group::has_descendants(group);
+            let descendants = observe(group);
             guard = control.lock();
             if matches!(*guard, GroupState::Running { .. }) && descendants? {
                 return Ok(None);
@@ -943,15 +955,33 @@ fn force_all(registry: &Registry, deadline: Instant) -> io::Result<()> {
     });
     let submitted = started.elapsed();
     loop {
-        handles.retain(|handle| match handle.poll(registry) {
-            Ok(None) => true,
-            Ok(Some(_)) => false,
-            Err(error) => {
-                // The owner may have completed and revoked the snapshot.
-                if registry.lock().live.contains_key(&handle.id) {
-                    failed.get_or_insert(error);
+        // Only leaders already pinned by WNOWAIT before the scan may consume
+        // this round's observations. A later exit must wait for a fresh scan.
+        #[cfg(target_os = "linux")]
+        let observations = observe_exited_groups(&handles, deadline);
+        handles.retain(|handle| {
+            #[cfg(target_os = "linux")]
+            let poll = handle.poll_with(registry, |id| {
+                let groups = observations
+                    .as_ref()
+                    .map_err(|error| io::Error::from(error.kind()))?;
+                match groups.get(&(id as i32)) {
+                    Some(state) => state.has_running_member(),
+                    None => Ok(true),
                 }
-                false
+            });
+            #[cfg(not(target_os = "linux"))]
+            let poll = handle.poll(registry);
+            match poll {
+                Ok(None) => true,
+                Ok(Some(_)) => false,
+                Err(error) => {
+                    // The owner may have completed and revoked the snapshot.
+                    if registry.lock().live.contains_key(&handle.id) {
+                        failed.get_or_insert(error);
+                    }
+                    false
+                }
             }
         });
         let state = registry.lock();
@@ -981,13 +1011,71 @@ fn process_group_is_alive(group_id: u32) -> bool {
     process_group_has_running_member(Path::new("/proc"), group_id as i32).unwrap()
 }
 
-/// A zombie holds no pipes. Consider every other member live. A task may
-/// disappear between readdir and stat; other I/O errors or malformed records
-/// cannot prove that the group is empty. Linux comm is not necessarily UTF-8.
+#[cfg(target_os = "linux")]
+fn observe_exited_groups(
+    handles: &[TerminationHandle],
+    deadline: Instant,
+) -> io::Result<HashMap<i32, ProcGroup>> {
+    let mut groups = HashMap::new();
+    for handle in handles {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some(control) = handle.control.upgrade()
+            && let GroupState::Running { tree, .. } = &mut *control.lock()
+            && matches!(tree.leader_exited(), Ok(true))
+        {
+            groups.insert(tree.child().id() as i32, ProcGroup::default());
+        }
+    }
+    scan_process_groups(Path::new("/proc"), &mut groups, Some(deadline))?;
+    Ok(groups)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct ProcGroup {
+    saw_leader: bool,
+    running: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ProcGroup {
+    fn has_running_member(&self) -> io::Result<bool> {
+        if self.running || self.saw_leader {
+            Ok(self.running)
+        } else {
+            Err(io::ErrorKind::NotConnected.into())
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn process_group_has_running_member(proc_root: &Path, group_id: i32) -> io::Result<bool> {
-    let mut saw_leader = false;
+    let mut groups = HashMap::from([(group_id, ProcGroup::default())]);
+    scan_process_groups(proc_root, &mut groups, None)?;
+    groups[&group_id].has_running_member()
+}
+
+/// Inspect only the requested groups in one pass. Disappearing processes are
+/// normal, but an incomplete scan must never prove that a group has exited.
+#[cfg(any(target_os = "linux", test))]
+fn scan_process_groups(
+    proc_root: &Path,
+    groups: &mut HashMap<i32, ProcGroup>,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let mut remaining = groups.len();
+    if remaining == 0 {
+        return Ok(());
+    }
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     for entry in std::fs::read_dir(proc_root)? {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let entry = entry?;
         let Some(pid) = entry
             .file_name()
@@ -998,20 +1086,26 @@ fn process_group_has_running_member(proc_root: &Path, group_id: i32) -> io::Resu
         };
         let bytes = match std::fs::read(entry.path().join("stat")) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && pid != group_id => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         let (state, group) = proc_stat_state_and_group(&String::from_utf8_lossy(&bytes))
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        saw_leader |= pid == group_id && group == group_id;
-        if group == group_id && !matches!(state, 'Z' | 'X') {
-            return Ok(true);
+        if let Some(observed) = groups.get_mut(&group) {
+            observed.saw_leader |= pid == group;
+            if !observed.running && !matches!(state, 'Z' | 'X') {
+                observed.running = true;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
         }
     }
-    if !saw_leader {
-        return Err(io::ErrorKind::NotConnected.into());
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok(false)
+    Ok(())
 }
 
 /// State and process group of a `/proc/<pid>/stat` line: `pid (comm) state ppid pgrp ...`,

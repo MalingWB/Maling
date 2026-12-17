@@ -25,6 +25,18 @@ use super::App;
 
 const OPERATION_SCHEMA_VERSION: u32 = 1;
 
+pub(super) fn ensure_execution_launches(
+    diagnostics: &crate::workflow_model_binding::CheckedDiagnostics,
+) -> PlanResult<()> {
+    if let Some(id) = diagnostics.stale_launch() {
+        return Err(ExecutionPlanError::new(
+            crate::execution_plan::error::AGENT_IDENTITY_CHANGED,
+            serde_json::json!({ "agentId": id.as_str() }),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StagedCurrent {
@@ -470,15 +482,12 @@ impl App {
                 if let Some(issue) = issues.into_iter().next() {
                     return Err(issue);
                 }
-                if let ExecutionPlanPayload::Workflow { model_bindings, .. } = &staged.payload {
+                ensure_execution_launches(
                     staged
                         .diagnostics
                         .as_ref()
-                        .ok_or_else(|| missing_draft(staged.run_mode))?
-                        .ensure_current(model_bindings)
-                        .map_err(binding_error)?;
-                }
-                Ok(())
+                        .ok_or_else(|| missing_draft(staged.run_mode))?,
+                )
             },
         )
     }
@@ -628,7 +637,7 @@ impl App {
                 super::validate_ai_dynamic_allowed_workflows(&workflow, &template_store)
                     .map_err(plan_anyhow)?;
                 Ok(Some(StagedCurrent {
-                    diagnostics: None,
+                    diagnostics: Some(diagnostics),
                     run_mode: ExecutionPlanRunMode::Auto,
                     payload: ExecutionPlanPayload::Auto { config },
                 }))
@@ -796,13 +805,57 @@ impl App {
         }
     }
 
+    /// Called under the authoring read guard. A save writes the AUTO file
+    /// before its projection and revision, so the revision alone is insufficient.
+    pub(super) fn check_auto_authoring(
+        &self,
+        task_id: &str,
+        config: &ConversationAutoConfig,
+        expected_revision: u64,
+        task_config_existed: bool,
+    ) -> anyhow::Result<()> {
+        let revision = read_authoring_revision(&self.paths, task_id);
+        let matches = if let Some(stored) = self.read_task_auto_config(task_id)? {
+            // Template attribution is cleared when copying settings to a task.
+            let mut expected = config.clone();
+            expected.active_template_id = None;
+            expected.active_template_name = None;
+            task_config_existed && json_eq(&stored, &expected)
+        } else {
+            !task_config_existed
+        };
+        anyhow::ensure!(
+            revision == expected_revision && matches,
+            ExecutionPlanError::new(
+                crate::execution_plan::error::AUTHORING_CONFLICT,
+                serde_json::json!({
+                    "expectedAuthoringRevision": expected_revision,
+                    "authoringRevision": revision,
+                }),
+            )
+        );
+        Ok(())
+    }
+
+    fn read_task_auto_config(&self, task_id: &str) -> PlanResult<Option<ConversationAutoConfig>> {
+        let path = self.paths.task_auto_config_file(task_id);
+        let invalid = || {
+            ExecutionPlanError::new(
+                crate::execution_plan::error::VALIDATION_FAILED,
+                serde_json::json!({"cause": "auto-authoring-read"}),
+            )
+        };
+        if !path.try_exists().map_err(|_| invalid())? {
+            return Ok(None);
+        }
+        read_json(&path).map(Some).map_err(|_| invalid())
+    }
+
     pub fn conversation_auto_config_for_task(
         &self,
         task_id: &str,
     ) -> Result<ConversationAutoConfig, anyhow::Error> {
-        let (_, _, config, _) = self
-            .next_authoring(ExecutionPlanRunMode::Auto, task_id)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let (_, _, config, _) = self.next_authoring(ExecutionPlanRunMode::Auto, task_id)?;
         config.ok_or_else(|| anyhow::anyhow!("conversation.execution-plan.not-found"))
     }
 
@@ -828,11 +881,7 @@ impl App {
                 ))
             }
             ExecutionPlanRunMode::Auto => {
-                let path = self.paths.task_auto_config_file(task_id);
-                let stored = path
-                    .exists()
-                    .then(|| read_json::<ConversationAutoConfig>(&path).ok())
-                    .flatten();
+                let stored = self.read_task_auto_config(task_id)?;
                 let config = if stored.is_some() {
                     stored
                 } else {
@@ -1782,6 +1831,32 @@ mod tests {
             (true, ())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn auto_current_save_rejects_agent_replacement_before_publication() {
+        let _guard = env_guard();
+        let (_temp, app, task_id) = fixture();
+        let run_id = "run-auto";
+        fabricate_auto_run(&app, &task_id, run_id, &auto_config(2));
+        let initial = view(&app, &task_id, run_id);
+        let mut save = command(&initial, ExecutionPlanTarget::Current);
+        save.expected_current_node = Some("ai-dynamic".into());
+        save.auto_config = Some(auto_config(9));
+        let id = "claude-acp".parse().unwrap();
+        let fingerprint = app.resolve_agent_launch("claude-acp").unwrap().fingerprint;
+        crate::config::activate_agent_launch(&id, Some(&fingerprint));
+        let app = app.with_agent_selection(std::sync::Arc::new(move |agent, launch| {
+            assert!(launch.is_ok());
+            crate::config::activate_agent_launch(&agent, Some("replaced"));
+        }));
+        let saved = app.save_conversation_execution_plan(&save);
+        crate::config::activate_agent_launch(&id, None);
+        assert_eq!(saved.unwrap_err().code(), error::AGENT_IDENTITY_CHANGED);
+        assert_eq!(
+            view(&app, &task_id, run_id).plan_revision,
+            initial.plan_revision
+        );
     }
 
     #[test]

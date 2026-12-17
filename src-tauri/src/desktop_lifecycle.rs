@@ -391,6 +391,20 @@ impl DesktopLifecycleCoordinator {
         })
     }
 
+    fn pending_frontend_request(&self) -> CommandResult<Option<AppExitRequestPayload>> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| lifecycle_error("state-poisoned"))?;
+        Ok(inner
+            .pending_exit
+            .as_ref()
+            .filter(|request| request.close_id.is_none() && request.may_advance())
+            .map(|request| AppExitRequestPayload {
+                request_id: request.request_id.clone(),
+            }))
+    }
+
     fn cleanup_deadline(&self) -> Option<Instant> {
         self.inner
             .lock()
@@ -476,6 +490,18 @@ pub fn complete_main_window_close(
         }
         Ok(MainWindowCloseOutcome::AppExiting)
     }
+}
+
+/// Reconcile a request emitted before the main WebView attached its event listener.
+#[tauri::command]
+pub fn get_pending_app_exit(
+    webview: Webview,
+    lifecycle: tauri::State<'_, DesktopLifecycleCoordinator>,
+) -> CommandResult<Option<AppExitRequestPayload>> {
+    if webview.label() != MAIN_WINDOW_LABEL {
+        return Err(lifecycle_error("exit-request-stale"));
+    }
+    lifecycle.pending_frontend_request()
 }
 
 #[tauri::command]
@@ -852,6 +878,42 @@ fn finish_exit(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn late_subscription_only_recovers_an_unclaimed_current_exit_request() {
+        let lifecycle = DesktopLifecycleCoordinator::isolated();
+        let replay = || {
+            lifecycle
+                .pending_frontend_request()
+                .unwrap()
+                .map(|request| request.request_id)
+        };
+        assert_eq!(replay(), None);
+        let issue = || {
+            let ExitRequestedAction::RequestFrontend(request, _) =
+                lifecycle.on_exit_requested(true, ExitCompletionAction::Restart)
+            else {
+                panic!("expected frontend request");
+            };
+            request.request_id
+        };
+        let id = issue();
+        assert_eq!(replay().as_ref(), Some(&id));
+        lifecycle
+            .resolve_exit(&ResolveAppExitInput {
+                request_id: id,
+                decision: AppExitDecision::Cancel,
+            })
+            .unwrap();
+        assert_eq!(replay(), None);
+        let id = issue();
+        update_preparation(&lifecycle, &id, "saved", AppExitPreparationPhase::Saving).unwrap();
+        assert_eq!(replay(), None);
+        lifecycle.cancel_exit_if(|_| true).unwrap();
+        let _id = issue();
+        tokio::time::advance(APP_EXIT_SAVE_TIMEOUT).await;
+        assert_eq!(replay(), None);
+    }
+
     #[test]
     fn cleanup_closes_admission_before_returning_to_the_event_loop() {
         use std::sync::atomic::{AtomicUsize, Ordering};

@@ -210,6 +210,7 @@ Agent 管理
 - 应用退出状态为 `Running / ClosingMainWindow / AwaitingFrontend / AwaitingDecision / Cleaning / ReadyToExit`。存在主窗口时，宿主发送带 `requestId` 的退出请求，前端复用同一保存事务并通过 `resolve_app_exit` 返回 `Proceed / Cancel`。发送退出请求失败时取消退出。后端清理最多等待 15 秒，超时后强制终止受管进程组，再按请求退出或重启。
 - 已延期的安装在启动时也经同一重启入口，遵守保存、取消、清理预算和进程退出确认。预检结束不等于安装授权，过期结果不能启动安装器。
 - 同一版本和签名的待安装包最多自动申请一次重启。若未能确认旧进程都已退出，继任进程只恢复待安装项，等下次正常退出或用户主动重启时重新核验。替换为新签名或新版本后重新计算。
+- 主窗口订阅退出事件后补读一次等待处理的退出请求。事件与补读命中同一 requestId 时只保存和回应一次。调用安装器前保留验签通过的包并记录重启已申请。安装器返回成功后清理。失败或安装器接管进程时，下次启动重新核对版本和签名，仍适用的包可手动重试或在正常退出时安装。
 - macOS `RunEvent::Reopen` 和通知点击统一调用 `ensure_main_window()`：已有 `main` 时 show、unminimize、focus；窗口已销毁时使用 `WebviewWindowBuilder::from_config` 从权威 Tauri window config 重建，并继续复用 bootstrap 完成后的显示流程。此处 Dock 指 macOS 系统 Dock，与右侧 `RightWorkspaceDock` 无关。
 - 会话侧栏 Direct 任务在活动态保持 Agent 图标的呼吸效果，该呼吸不因系统 reduced-motion 停止，不增加旋转环或终局状态点。
 - Direct turn 到达终局且对应会话尚未成功呈现时，在 Agent 图标右上角叠加未查看结果点：完成使用 `gold-success`，停止/取消使用 `gold-warning`，失败/异常使用 `gold-danger`。该点表达“未查看的终局事件”，不是 run 的权威状态；不得因查看而修改 `run.status`、`outcome` 或 ACP lifecycle。

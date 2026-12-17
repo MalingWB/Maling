@@ -370,10 +370,10 @@ pub struct TerminalHistoryStore(
 );
 
 struct DesktopUpdateState {
-    // Retaining the snapshot lets a check compare its exact starting state
-    // after network I/O, even across another Checking → Downloading → Checking.
     status: Arc<UpdateStatusVm>,
     pending: Option<PendingUpdate>,
+    // At most one background poll can join the current manual manifest check.
+    poll: Option<tokio::sync::oneshot::Sender<crate::updater::UpdateCheckOutcome>>,
 }
 
 pub struct DesktopState {
@@ -460,6 +460,7 @@ impl DesktopState {
             updater: Mutex::new(DesktopUpdateState {
                 status: Arc::new(initial_update_status(updater_last_checked_at)),
                 pending: None,
+                poll: None,
             }),
             notification_attention: Mutex::new(NotificationAttentionState::default()),
             conversation_attention_write_lock: Arc::new(Mutex::new(())),
@@ -1073,14 +1074,32 @@ impl DesktopState {
         &self,
         next: impl FnOnce(&Arc<UpdateStatusVm>) -> Option<UpdateStatusVm>,
     ) -> Option<Arc<UpdateStatusVm>> {
+        self.transition_update_check(|status, _| next(status))
+    }
+
+    pub(crate) fn transition_update_check(
+        &self,
+        next: impl FnOnce(
+            &Arc<UpdateStatusVm>,
+            &mut Option<tokio::sync::oneshot::Sender<crate::updater::UpdateCheckOutcome>>,
+        ) -> Option<UpdateStatusVm>,
+    ) -> Option<Arc<UpdateStatusVm>> {
         let mut guard = self.updater.lock().ok()?;
         if guard.status.status == UpdateCheckStatus::Ready {
             return None;
         }
-        let status = next(&guard.status)?;
+        let DesktopUpdateState {
+            status: current,
+            poll,
+            ..
+        } = &mut *guard;
+        let mut status = next(current, poll)?;
         if status.status == UpdateCheckStatus::Ready {
             return None;
         }
+        status.revision = current.revision + 1;
+        // A download can supersede a check and release its waiting poll.
+        *poll = None;
         guard.status = Arc::new(status);
         Some(guard.status.clone())
     }
@@ -1107,6 +1126,7 @@ impl DesktopState {
             return Ok(None);
         }
         guard.status = Arc::new(UpdateStatusVm {
+            revision: current.revision + 1,
             status: UpdateCheckStatus::Ready,
             checked_at: current.checked_at.clone(),
             update: Some(pending.info(running_version)),
@@ -1114,6 +1134,7 @@ impl DesktopState {
             background: matches!(source, PendingUpdateSource::Startup) || current.background,
         });
         guard.pending = Some(pending);
+        guard.poll = None;
         Ok(Some(guard.status.clone()))
     }
 

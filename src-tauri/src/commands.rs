@@ -12,13 +12,14 @@ use gold_band::acp::events::{
 use gold_band::acp::prompt_queue::release_queued_prompt;
 use gold_band::acp::prompt_queue::{
     AUTO_DISPATCH_USER_PRIORITY_GRACE_MS, AutoClaimResult, ClaimedPrompt, DispatchMode,
-    PromptQueueError, SuspensionReason, TerminalDispatchRecovery, auto_dispatch_is_suspended,
-    claim_next_for_auto_dispatch, claim_queued_prompt, clear_auto_dispatch_reply_batch,
-    clear_queued_prompts, complete_accepted_prompt, delete_queued_prompt, enqueue_prompt,
-    load_prompt_queue, mark_user_priority, read_queued_prompt,
-    record_auto_dispatch_reply_completion, recover_terminal_dispatch, release_queued_prompt_edit,
-    reorder_queued_prompts, request_auto_dispatch_suspension, resume_auto_dispatch,
-    set_dispatch_mode, settle_dispatching_prompt, suspend_after_failed_turn, suspend_auto_dispatch,
+    PromptQueueError, QUEUED_PROMPT_ID_PREFIX, QueuedPromptDeleteIntent, SuspensionReason,
+    TerminalDispatchRecovery, auto_dispatch_is_suspended, claim_next_for_auto_dispatch,
+    claim_queued_prompt, clear_auto_dispatch_reply_batch, clear_queued_prompts,
+    complete_accepted_prompt, delete_queued_prompt, enqueue_prompt, load_prompt_queue,
+    mark_user_priority, read_queued_prompt, record_auto_dispatch_reply_completion,
+    recover_terminal_dispatch, release_queued_prompt_edit, reorder_queued_prompts,
+    request_auto_dispatch_suspension, resume_auto_dispatch, set_dispatch_mode,
+    settle_dispatching_prompt, suspend_after_failed_turn, suspend_auto_dispatch,
 };
 use gold_band::acp::turn_files::{
     ATTACHMENT_ACCESS_DENIED, ATTACHMENT_NOT_FOUND, CHANGE_SET_NOT_FOUND, TurnFileChangeSet,
@@ -157,7 +158,6 @@ const CONVERSATION_RUN_STATE_EVENT: &str = "gold-band://conversation-run-state-u
 const CONVERSATION_TERMINAL_RESULT_EVENT: &str = "gold-band://conversation-terminal-result-updated";
 const PERMISSION_REQUESTED_DEDUP_SUFFIX: &str = "permission-requested";
 const ELICITATION_REQUESTED_DEDUP_SUFFIX: &str = "elicitation-requested";
-const QUEUED_PROMPT_ID_PREFIX: &str = "turn-queued-";
 
 #[cfg(test)]
 mod agent_config_tests;
@@ -2304,6 +2304,7 @@ pub struct ConversationQueuedPromptDraftVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationPromptQueueReadVm {
+    pub edit_revision: u64,
     pub draft: ConversationQueuedPromptDraftVm,
     pub lifecycle: Option<ConversationAttemptLifecycleVm>,
 }
@@ -8467,7 +8468,7 @@ fn emit_prompt_queue_lifecycle(
 }
 
 #[tauri::command]
-pub fn reorder_conversation_queued_prompts(
+pub async fn reorder_conversation_queued_prompts(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
     project_id: Option<String>,
@@ -8491,22 +8492,22 @@ pub fn reorder_conversation_queued_prompts(
         outer_node_id,
         outer_attempt_id,
     );
-    reorder_queued_prompts(
-        &locator.attempt_dir(&app),
-        expected_revision,
-        ordered_item_ids,
-    )
-    .map_err(prompt_queue_command_error)?;
-    Ok(ConversationPromptQueueMutationVm {
-        lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
+    spawn_blocking_command(move || {
+        reorder_queued_prompts(
+            &locator.attempt_dir(&app),
+            expected_revision,
+            ordered_item_ids,
+        )
+        .map_err(prompt_queue_command_error)?;
+        Ok(ConversationPromptQueueMutationVm {
+            lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
+        })
     })
+    .await
 }
 
-/// Read/consume separation for editing a queued prompt: returns the complete
-/// authoring payload without touching the durable item. The caller deletes
-/// the item explicitly only after the composer has accepted the payload, so
-/// a rejected handoff (occupied input, unmounted composer, a late competing
-/// writer) never loses the queued content.
+/// Reserve the item and return its authoring payload and edit revision.
+/// The composer confirms or releases this exact handoff after restoring it.
 #[tauri::command]
 pub async fn get_conversation_queued_prompt(
     app_handle: AppHandle,
@@ -8531,22 +8532,23 @@ pub async fn get_conversation_queued_prompt(
         outer_node_id,
         outer_attempt_id,
     );
-    let attempt_dir = locator.attempt_dir(&app);
-    let read_attempt_dir = attempt_dir.clone();
-    let (item, _) = spawn_blocking_command(move || {
-        read_queued_prompt(&read_attempt_dir, &item_id).map_err(prompt_queue_command_error)
+    spawn_blocking_command(move || {
+        let attempt_dir = locator.attempt_dir(&app);
+        let (item, queue) =
+            read_queued_prompt(&attempt_dir, &item_id).map_err(prompt_queue_command_error)?;
+        Ok(ConversationPromptQueueReadVm {
+            edit_revision: queue.revision,
+            draft: ConversationQueuedPromptDraftVm {
+                content: item.content,
+                quotes: item.quotes,
+                attachment_paths: resolve_stored_attachments(&attempt_dir, &item.attachment_paths),
+                role: item.role,
+                workspace_files: item.workspace_files,
+            },
+            lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
+        })
     })
-    .await?;
-    Ok(ConversationPromptQueueReadVm {
-        draft: ConversationQueuedPromptDraftVm {
-            content: item.content,
-            quotes: item.quotes,
-            attachment_paths: resolve_stored_attachments(&attempt_dir, &item.attachment_paths),
-            role: item.role,
-            workspace_files: item.workspace_files,
-        },
-        lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
-    })
+    .await
 }
 
 /// Releases an edit reservation after the composer rejected the handoff.
@@ -8563,6 +8565,7 @@ pub async fn release_conversation_queued_prompt_edit(
     node_id: String,
     attempt_id: String,
     item_id: String,
+    edit_revision: u64,
     outer_node_id: Option<String>,
     outer_attempt_id: Option<String>,
 ) -> CommandResult<ConversationPromptQueueMutationVm> {
@@ -8576,18 +8579,18 @@ pub async fn release_conversation_queued_prompt_edit(
         outer_node_id,
         outer_attempt_id,
     );
-    let attempt_dir = locator.attempt_dir(&app);
     spawn_blocking_command(move || {
-        release_queued_prompt_edit(&attempt_dir, &item_id).map_err(prompt_queue_command_error)
+        release_queued_prompt_edit(&locator.attempt_dir(&app), &item_id, edit_revision)
+            .map_err(prompt_queue_command_error)?;
+        Ok(ConversationPromptQueueMutationVm {
+            lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
+        })
     })
-    .await?;
-    Ok(ConversationPromptQueueMutationVm {
-        lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
-    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_conversation_queued_prompt(
+pub async fn delete_conversation_queued_prompt(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
     project_id: Option<String>,
@@ -8597,6 +8600,7 @@ pub fn delete_conversation_queued_prompt(
     node_id: String,
     attempt_id: String,
     item_id: String,
+    intent: QueuedPromptDeleteIntent,
     outer_node_id: Option<String>,
     outer_attempt_id: Option<String>,
 ) -> CommandResult<ConversationPromptQueueMutationVm> {
@@ -8610,11 +8614,14 @@ pub fn delete_conversation_queued_prompt(
         outer_node_id,
         outer_attempt_id,
     );
-    delete_queued_prompt(&locator.attempt_dir(&app), &item_id)
-        .map_err(prompt_queue_command_error)?;
-    Ok(ConversationPromptQueueMutationVm {
-        lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
+    spawn_blocking_command(move || {
+        delete_queued_prompt(&locator.attempt_dir(&app), &item_id, intent)
+            .map_err(prompt_queue_command_error)?;
+        Ok(ConversationPromptQueueMutationVm {
+            lifecycle: emit_prompt_queue_lifecycle(&app_handle, &app, project_id, &locator),
+        })
     })
+    .await
 }
 
 #[tauri::command]

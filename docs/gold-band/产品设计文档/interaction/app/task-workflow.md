@@ -357,6 +357,8 @@ MVP 中任务工作流页由 Tauri command `get_workflow` 提供 view model，�
 - 工作流校验分为 authoring definition 与 executable snapshot 两层：模板、Task 和编辑器图投影只校验节点、边、可达性、输出契约等定义结构，不要求普通 Worker 在 `WorkflowDsl` 内持有 provider/model/permission/config；创建 Run 前必须先按 `executionSlotId` 注入 Task 模型绑定，再对完整 executable workflow 严格校验 provider、model、权限与 session capability。不得在绑定注入前使用 executable 校验阻断合法 authoring 数据。
 - 新建任务和已有任务的工作流编辑器都使用当前工作区的 Agent 注册表。模板和注册表分别加载一次。能力观测更新时保留正在编辑的图与绑定，未配置的 Agent 保持禁用。
 - 准备 AUTO、生成执行计划和重跑时，同时核对 Worker 绑定与 AI-DYNAMIC 节点的固定 Agent、引导 Agent 和候选 Agent。即使没有 Worker 绑定，当前能力已明确不支持的权限也必须拒绝。仅列为候选不会触发诊断或启动。
+- AUTO 重跑在完成 Git 预检后读取任务配置和修订号。能力检查、初始执行计划和工作流快照使用同一份配置，旧的工作流投影不参与选用。配置文件损坏时报告校验失败。预检后若任务身份、配置内容、文件存在性或修订号变化，拒绝发布。
+- 首次执行、当前计划保存、失败节点重跑和动态工作流冻结在提交前重新核对本次选用和能力校验所用的 Agent 启动代次与指纹。尚无诊断记录的实际选用也要核对启动身份。配置换代时不复用旧的校验结果。
 - 原始 workflow 图读取 task authoring workflow，并以真实节点-边画布展示；节点为 UML 风格卡片，边以箭头、流动虚线和 label 表达 success/failure 分支。
 - 原始 workflow 图在任务工作流页保持只读，不提供右键操作或节点编辑能力；用户展开后只通过缩放和平移查看全貌。
 - 页面布局对齐原型：顶部使用统一 Page Header 承载面包屑、任务标题、低强调 requirement 摘要和 task 稳定指标，不展示无效 Tabs；新建 Run 操作归入运行记录 Header；工作流由指标条中的“工作流”卡片承载状态与生命周期动作，下方优先展示 run / round execution history。

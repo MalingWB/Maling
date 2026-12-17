@@ -57,6 +57,7 @@ export const mockUpdaterSettings: UpdaterSettingsVm = {
   pollIntervalMinutes: 240,
 };
 export const mockUpdateStatus: UpdateStatusVm = {
+  revision: 0,
   status: 'idle',
   checkedAt: null,
   update: null,

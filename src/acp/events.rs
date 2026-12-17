@@ -2801,7 +2801,7 @@ fn validate_lifecycle_header(header: &AcpLifecycleHeader) -> Result<()> {
     Ok(())
 }
 
-fn lifecycle_is_terminal(header: &AcpLifecycleHeader) -> bool {
+pub(super) fn lifecycle_is_terminal(header: &AcpLifecycleHeader) -> bool {
     header.live_turn_activity == AcpLiveTurnActivity::Idle
         && header.latest_turn_status != AcpLatestTurnStatus::None
 }
@@ -2938,6 +2938,17 @@ fn classify_existing_turn(
     } else {
         Ok(Some(AcpTurnAdmission::ExistingActive(current)))
     }
+}
+
+/// Read the same metadata that admission will use, without attempting
+/// orphan recovery while a queue writer owns the attempt.
+pub(super) fn read_admission_header(path: &Utf8Path) -> Result<Option<AcpLifecycleHeader>> {
+    let _guard = session_metadata_lock(path)
+        .lock()
+        .map_err(|_| ownership::unverified())?;
+    Ok(admission_metadata_base(path)?
+        .as_ref()
+        .map(lifecycle_header_from_value))
 }
 
 pub fn inspect_session_turn(

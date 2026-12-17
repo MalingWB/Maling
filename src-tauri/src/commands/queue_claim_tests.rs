@@ -15,6 +15,125 @@ impl std::fmt::Debug for PendingQueueClaim {
 }
 
 #[test]
+fn resuming_auto_dispatch_retries_an_interrupted_unaccepted_turn_once() {
+    use gold_band::acp::events::{self, AcpPromptSubmission};
+    use gold_band::acp::prompt_queue::reconcile_idle_queue_under_lease;
+    with_isolated_home(|paths| {
+        let dir = paths.repo_root.join("resume-interrupted");
+        let item = enqueue_prompt(&dir, "first".to_owned(), vec![]).unwrap();
+        let next = enqueue_prompt(&dir, "next".to_owned(), vec![]).unwrap();
+        let snapshot = acp_lifecycle_path(&dir);
+        let mut submission = AcpPromptSubmission {
+            turn_id: item.prompt_id.clone(),
+            operation_id: "interrupted".into(),
+            adapter_id: "fixture".into(),
+            adapter_display_name: "test".into(),
+            cwd: dir.to_string(),
+            input: item.to_conversation_prompt_input(),
+            attachment_paths: vec![],
+            admitted_at: current_timestamp(),
+        };
+        let header = events::begin_session_turn(&snapshot, &submission).unwrap();
+        let owner = events::AcpLifecycleOwner {
+            turn_id: item.prompt_id.clone(),
+            operation_id: submission.operation_id.clone(),
+            revision: header.header().revision,
+        };
+        events::release_session_execution(&snapshot, &owner);
+        let mut interrupted = read_prompt_queue_snapshot(&dir).unwrap();
+        interrupted.items[0].state = QueuedPromptState::Dispatching;
+        interrupted.revision += 1;
+        gold_band::storage::write_json(
+            &gold_band::acp::prompt_queue::queue_path(&dir),
+            &interrupted,
+        )
+        .unwrap();
+        {
+            let lease = AttemptLease::try_maintenance(&dir).unwrap();
+            events::reconcile_orphaned_session_turn_under_lease(&lease, &snapshot, &owner)
+                .unwrap()
+                .unwrap();
+            let paused = read_prompt_queue_snapshot(&dir).unwrap();
+            assert!(reconcile_idle_queue_under_lease(&lease, paused.revision).unwrap());
+        }
+        let paused = read_prompt_queue_snapshot(&dir).unwrap();
+        assert!(paused.auto_dispatch_suspended);
+        assert!(!idle_prompt_queue_kick_is_due(
+            &paused,
+            false,
+            Some(RunStatus::Completed)
+        ));
+        resume_auto_dispatch(&dir).unwrap();
+        let resumed = read_prompt_queue_snapshot(&dir).unwrap();
+        assert!(idle_prompt_queue_kick_is_due(
+            &resumed,
+            false,
+            Some(RunStatus::Completed)
+        ));
+        tauri::async_runtime::block_on(async {
+            let dispatch = reserve_auto_dispatch(dir.clone(), resumed.revision)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(dispatch.item().id, item.id);
+            submission.turn_id = dispatch.item().prompt_id.clone();
+            submission.operation_id = "retry".into();
+            let admitted = events::begin_session_turn(&snapshot, &submission).unwrap();
+            assert!(
+                admitted.started(),
+                "resume returned the previous terminal admission"
+            );
+            assert_ne!(submission.turn_id, item.prompt_id);
+            assert!(
+                !events::begin_session_turn(&snapshot, &submission)
+                    .unwrap()
+                    .started()
+            );
+            events::release_session_execution(
+                &snapshot,
+                &events::AcpLifecycleOwner {
+                    turn_id: submission.turn_id.clone(),
+                    operation_id: submission.operation_id.clone(),
+                    revision: admitted.header().revision,
+                },
+            );
+            assert!(complete_accepted_prompt(&dir, &submission.turn_id).unwrap());
+            dispatch.release().await;
+            assert_eq!(read_prompt_queue_snapshot(&dir).unwrap().items, [next]);
+        });
+    });
+}
+
+#[test]
+fn late_edit_release_cannot_revoke_the_next_handoff() {
+    with_isolated_home(|paths| {
+        let dir = paths.repo_root.join("edit-handoff");
+        let item = enqueue_prompt(&dir, "editing".to_owned(), vec![]).unwrap();
+        let (_, first) = read_queued_prompt(&dir, &item.id).unwrap();
+        release_queued_prompt_edit(&dir, &item.id, first.revision).unwrap();
+        let (_, second) = read_queued_prompt(&dir, &item.id).unwrap();
+        assert_ne!(first.revision, second.revision);
+        release_queued_prompt_edit(&dir, &item.id, first.revision).unwrap();
+        assert_eq!(
+            delete_queued_prompt(
+                &dir,
+                &item.id,
+                QueuedPromptDeleteIntent::ConfirmEdit(first.revision)
+            ),
+            Err(PromptQueueError::RevisionConflict),
+        );
+        assert_eq!(read_prompt_queue_snapshot(&dir).unwrap(), second);
+        assert!(AttemptLease::try_maintenance(&dir).is_err());
+        let other = enqueue_prompt(&dir, "unrelated".to_owned(), vec![]).unwrap();
+        let intent =
+            serde_json::from_value(serde_json::json!({"confirmEdit": second.revision})).unwrap();
+        let result = delete_queued_prompt(&dir, &item.id, intent).unwrap();
+        assert_eq!(result.items, [other]);
+        drop(AttemptLease::try_maintenance(&dir).unwrap());
+    });
+}
+
+#[test]
 fn cancelled_wait_during_claim_releases_the_undelivered_result() {
     use std::task::{Context, Waker};
     with_isolated_home(|paths| {

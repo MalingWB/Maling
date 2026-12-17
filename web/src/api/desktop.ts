@@ -250,9 +250,20 @@ export const desktopApi: RuntimeApi = {
   },
   async subscribeAppExitRequested(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
+    let lastRequestId: string | undefined;
+    const deliver = (request: AppExitRequestVm) => {
+      if (request.requestId === lastRequestId) return;
+      lastRequestId = request.requestId;
+      listener(request);
+    };
     const unlisten: UnlistenFn = await listen<AppExitRequestVm>(APP_EXIT_REQUESTED_EVENT, (event) => {
-      if (event.payload) listener(event.payload);
+      if (event.payload) deliver(event.payload);
     });
+    // A startup restart can precede the listener. A live event during the
+    // read takes precedence over the snapshot, including a newer request.
+    const pending = await invokeCommand<AppExitRequestVm | null>('get_pending_app_exit')
+      .catch(() => null);
+    if (pending && !lastRequestId) deliver(pending);
     return () => unlisten();
   },
   async subscribeAppExitCancelled(listener) {
@@ -655,11 +666,11 @@ export const desktopApi: RuntimeApi = {
   getConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
     return invokeCommand('get_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
   },
-  releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
-    return invokeCommand('release_conversation_queued_prompt_edit', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
+  releaseConversationQueuedPromptEdit(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId) {
+    return invokeCommand('release_conversation_queued_prompt_edit', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, editRevision, outerNodeId, outerAttemptId });
   },
-  deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId) {
-    return invokeCommand('delete_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, outerNodeId, outerAttemptId });
+  deleteConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId) {
+    return invokeCommand('delete_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, intent, outerNodeId, outerAttemptId });
   },
   useConversationQueuedPrompt(projectId, taskId, runId, roundId, nodeId, attemptId, itemId, interruptActive, outerNodeId, outerAttemptId) {
     return invokeCommand('use_conversation_queued_prompt', { projectId, taskId, runId, roundId, nodeId, attemptId, itemId, interruptActive: interruptActive ?? false, outerNodeId, outerAttemptId });

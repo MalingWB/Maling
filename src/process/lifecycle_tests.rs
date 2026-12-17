@@ -102,6 +102,57 @@ fn revoked_snapshot_does_not_target_reused_number() {
 }
 
 #[test]
+fn batch_proc_observation_is_scoped_and_respects_the_exit_deadline() {
+    let temp = tempfile::tempdir().unwrap();
+    for (pid, group, state) in [(42, 42, 'Z'), (43, 42, 'S'), (44, 44, 'Z'), (45, 45, 'S')] {
+        let dir = temp.path().join(pid.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), format!("{pid} (test) {state} 1 {group}")).unwrap();
+    }
+    let mut groups: HashMap<_, _> = [42, 44, 46]
+        .into_iter()
+        .map(|id| (id, ProcGroup::default()))
+        .collect();
+    let error = scan_process_groups(temp.path(), &mut groups, Some(Instant::now())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    scan_process_groups(temp.path(), &mut groups, None).unwrap();
+    assert!(groups[&42].has_running_member().unwrap());
+    assert!(!groups[&44].has_running_member().unwrap());
+    assert!(!groups.contains_key(&45));
+    assert!(groups[&46].has_running_member().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batch_shutdown_reaps_the_leaders_of_all_submitted_groups() {
+    for count in [1, 4, 32] {
+        let registry = Registry::default();
+        let mut children: Vec<_> = (0..count).map(|_| waiting_group(&registry)).collect();
+        let started = Instant::now();
+        force_all(&registry, started + PROCESS_GROUP_TERMINATION_GRACE).unwrap();
+        eprintln!("groups={count} elapsed={:?}", started.elapsed());
+        assert_eq!(take_fixture_termination_requests().len(), count);
+        assert!(registry.lock().live.is_empty());
+        for child in &mut children {
+            assert!(child.try_wait().unwrap().is_some());
+            // SAFETY: query only the just-completed child, without waiting.
+            let result = unsafe {
+                libc::waitpid(
+                    child.id() as libc::pid_t,
+                    std::ptr::null_mut(),
+                    libc::WNOHANG,
+                )
+            };
+            assert_eq!(result, -1);
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+}
+
+#[test]
 fn proc_observation_never_treats_an_unreadable_member_as_exit() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

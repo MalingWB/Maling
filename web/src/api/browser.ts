@@ -1051,6 +1051,7 @@ const browserQueuedPromptDrafts = [
 let browserQueuedPromptQueueMode: 'auto' | 'manual' = 'auto';
 let browserQueuedPromptSuspended = false;
 const browserRemovedQueuedPromptIds: string[] = [];
+const browserQueuedEdits = new Map<string, number>();
 let browserQueuedPromptRevision = 5;
 
 /// Browser-demo composer drafts per conversation task, mirroring the desktop
@@ -1143,7 +1144,7 @@ function browserQueuedConversationRun(): ConversationRunVm {
             .filter((item) => browserRemovedQueuedPromptIds.indexOf(item.id) < 0)
             .map((item) => ({
               id: item.id,
-              state: 'queued' as const,
+              state: browserQueuedEdits.has(item.id) ? 'editing' as const : 'queued' as const,
               contentPreview: Array.from(item.content.slice(0, BROWSER_COMPOSER_DRAFT_PREVIEW_CHARS * 2))
                 .slice(0, BROWSER_COMPOSER_DRAFT_PREVIEW_CHARS).join(''),
               attachmentCount: item.attachmentPaths.length,
@@ -2945,7 +2946,13 @@ export const browserApi: RuntimeApi = {
     if (!item || browserRemovedQueuedPromptIds.indexOf(itemId) >= 0) {
       return Promise.reject({ code: 'conversation.prompt-queue-item-not-found', params: {} });
     }
+    if (browserQueuedEdits.has(itemId)) {
+      return Promise.reject({ code: 'conversation.prompt-queue-item-editing', params: {} });
+    }
+    const editRevision = ++browserQueuedPromptRevision;
+    browserQueuedEdits.set(itemId, editRevision);
     return Promise.resolve({
+      editRevision,
       draft: {
         content: item.content,
         quotes: item.quotes.map((quote) => ({ ...quote })),
@@ -2953,13 +2960,21 @@ export const browserApi: RuntimeApi = {
         ...(item.workspaceFiles?.length ? { workspaceFiles: [...item.workspaceFiles] } : {}),
         ...('role' in item && item.role ? { role: { ...item.role } } : {}),
       },
-      lifecycle: null,
+      lifecycle: browserQueuedPromptQueueLifecycle(),
     });
   },
-  releaseConversationQueuedPromptEdit(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, _itemId, _outerNodeId, _outerAttemptId) {
+  releaseConversationQueuedPromptEdit(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, editRevision, _outerNodeId, _outerAttemptId) {
+    if (browserQueuedEdits.get(itemId) === editRevision) {
+      browserQueuedEdits.delete(itemId);
+      browserQueuedPromptRevision += 1;
+    }
     return Promise.resolve({ lifecycle: browserQueuedPromptQueueLifecycle() });
   },
-  deleteConversationQueuedPrompt(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, _outerNodeId, _outerAttemptId) {
+  deleteConversationQueuedPrompt(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, intent, _outerNodeId, _outerAttemptId) {
+    if (intent !== 'user' && browserQueuedEdits.get(itemId) !== intent.confirmEdit) {
+      return Promise.reject({ code: 'conversation.prompt-queue-revision-conflict', params: {} });
+    }
+    browserQueuedEdits.delete(itemId);
     const index = browserRemovedQueuedPromptIds.indexOf(itemId);
     if (index < 0) browserRemovedQueuedPromptIds.push(itemId);
     browserQueuedPromptRevision += 1;
@@ -2973,7 +2988,7 @@ export const browserApi: RuntimeApi = {
   },
   clearConversationQueuedPrompts(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, _outerNodeId, _outerAttemptId) {
     for (const draft of browserQueuedPromptDrafts) {
-      if (browserRemovedQueuedPromptIds.indexOf(draft.id) < 0) {
+      if (!browserQueuedEdits.has(draft.id) && browserRemovedQueuedPromptIds.indexOf(draft.id) < 0) {
         browserRemovedQueuedPromptIds.push(draft.id);
       }
     }
@@ -3031,6 +3046,9 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve({ ...browserPromptQueueSettings });
   },
   useConversationQueuedPrompt(_projectId, _taskId, _runId, _roundId, _nodeId, _attemptId, itemId, _interruptActive, _outerNodeId, _outerAttemptId) {
+    if (browserQueuedEdits.has(itemId)) {
+      return Promise.reject({ code: 'conversation.prompt-queue-item-editing', params: {} });
+    }
     const index = browserRemovedQueuedPromptIds.indexOf(itemId);
     if (index < 0) browserRemovedQueuedPromptIds.push(itemId);
     browserQueuedPromptRevision += 1;
@@ -3570,6 +3588,7 @@ export const browserApi: RuntimeApi = {
   },
   checkUpdateManual() {
     return Promise.resolve(browserPreviewState.setUpdateStatus({
+      revision: browserPreviewState.getUpdateStatus().revision + 1,
       status: 'error',
       checkedAt: localTimestamp(),
       update: null,

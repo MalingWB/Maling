@@ -595,11 +595,14 @@ pub(crate) fn verify_execution(lease: &AttemptLease) -> Result<()> {
 }
 
 /// Reuse the verified root index for the receipts. A missing checkpoint
-/// must not cause two complete replays during one orphan reconciliation.
+/// must not cause two complete replays during reconciliation or retry.
 pub(in crate::acp) fn verified_dispatch_receipts(lease: &AttemptLease) -> Result<HashSet<String>> {
-    ensure!(lease.is_maintenance(), MaintenanceError::InvalidScope);
     let dir = lease.attempt_dir();
-    let state = admitted(dir, LogKind::Timeline)?;
+    let state = if lease.is_maintenance() {
+        admitted(dir, LogKind::Timeline)?
+    } else {
+        admitted_under_lease(lease, LogKind::Timeline)?
+    };
     verify_execution_branches(lease, state, |path| dispatch_receipts_unlocked(dir, path))
 }
 

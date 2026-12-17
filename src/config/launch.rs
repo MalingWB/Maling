@@ -169,15 +169,15 @@ pub fn activate_agent_launch(id: &ManagedAgentId, fingerprint: Option<&str>) -> 
         .unwrap_or(0)
 }
 
-/// Discarding observations from a previous process must not revoke a launch
-/// already admitted in this process. A changed executable still fences it.
+/// Discarding old observations on the first successful lookup does not revoke
+/// admitted launches. A failed lookup must fence them even before activation.
 pub fn invalidate_changed_agent_launch(id: &ManagedAgentId, resolved: Option<&str>) -> Result<()> {
     let mut active = ACTIVE
         .lock()
         .map_err(|_| anyhow::anyhow!("agent.probe-failed"))?;
     if let Some(slot) = active.agents.get(id)
-        && slot.fingerprint.is_some()
-        && slot.fingerprint.as_deref() != resolved
+        && (resolved.is_none()
+            || (slot.fingerprint.is_some() && slot.fingerprint.as_deref() != resolved))
     {
         active
             .replace(id, false, None)
