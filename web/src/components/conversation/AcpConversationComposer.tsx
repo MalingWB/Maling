@@ -50,6 +50,8 @@ export interface AcpConversationComposerProps {
   quotes: readonly ComposerQuote[];
   workspaceFiles: readonly ComposerWorkspaceFileRef[];
   contextError: string | null;
+  draftError?: string | null;
+  validateHistory?: (text: string) => string | null;
   onRemoveQuote: (id: string) => void;
   onRemoveWorkspaceFile: (id: string) => void;
   onOpenWorkspaceFile: (file: ComposerWorkspaceFileRef) => void;
@@ -179,6 +181,8 @@ function AcpConversationComposerContent({
   quotes,
   workspaceFiles,
   contextError,
+  draftError,
+  validateHistory,
   onRemoveQuote,
   onRemoveWorkspaceFile,
   onOpenWorkspaceFile,
@@ -244,7 +248,9 @@ function AcpConversationComposerContent({
     draftIdentity, disabled: inputDisabled, onChange: onPromptChange,
     onCommitHistory: onHistoryTextCommit,
   });
-  const effectiveCanSubmit = history.browsing ? canSubmitHistory && Boolean(history.value.trim()) : canSubmit;
+  // Validation belongs to the visible text. Committing a recalled entry relinquishes the original draft.
+  const validationError = history.browsing ? validateHistory?.(history.value) : draftError;
+  const effectiveCanSubmit = !validationError && (history.browsing ? canSubmitHistory && Boolean(history.value.trim()) : canSubmit);
   const inputScrollRef = useRef<HTMLDivElement | null>(null);
   const resize = useComposerResize({
     getBaseHeight: () => inputScrollRef.current?.getBoundingClientRect().height ?? 0,
@@ -253,7 +259,7 @@ function AcpConversationComposerContent({
   const submit = () => {
     if (effectiveCanSubmit) onSubmit(history.commitHistory() ?? undefined);
   };
-  const continueAndSend = runtimeContinueKind === 'continue-current-attempt' && effectiveCanSubmit;
+  const continueAndSend = runtimeContinueKind === 'continue-current-attempt' && (effectiveCanSubmit || Boolean(validationError));
   const runtimeContinueLabel = runtimeContinueKind === 'recover-completed-attempt'
     ? t('acp.recoverWorkflow')
     : continueAndSend
@@ -305,7 +311,7 @@ function AcpConversationComposerContent({
             quotes={history.browsing ? [] : quotes}
             workspaceFiles={history.browsing ? [] : workspaceFiles}
             attachments={history.browsing ? [] : attachments}
-            error={contextError}
+            error={validationError ?? (history.browsing ? null : contextError)}
             onRemoveQuote={onRemoveQuote}
             onRemoveWorkspaceFile={onRemoveWorkspaceFile}
             onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -428,7 +434,7 @@ function AcpConversationComposerContent({
                     className={ACP_SESSION_COMPOSER_LAYOUT.actionButtonClassName}
                     size="sm"
                     variant="secondary"
-                    disabled={runtimeContinueSubmitting || runtimeContinueReadiness?.kind === 'busy'}
+                    disabled={runtimeContinueSubmitting || runtimeContinueReadiness?.kind === 'busy' || (continueAndSend && !effectiveCanSubmit)}
                     aria-label={runtimeContinueHint}
                     aria-describedby={runtimeContinueBusyMessage ? runtimeContinueBusyReasonId : undefined}
                     onClick={() => { void onRuntimeContinue(continueAndSend ? history.commitHistory() ?? undefined : undefined); }}

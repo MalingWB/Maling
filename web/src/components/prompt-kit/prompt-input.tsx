@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils"
 import { COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME } from "@/lib/conversation-composer-layout"
 import { useLeadingAdornmentTextIndent } from "@/hooks/useLeadingAdornmentTextIndent"
 import { InlineSkillText } from "@/components/conversation/InlineSkillText"
-import { skillRanges } from "@/lib/inline-skill"
+import { skillEditorValue } from "@/lib/inline-skill"
 import React, {
   useCallback,
   createContext,
@@ -194,6 +194,8 @@ function PromptInputTextarea({
   onKeyDown,
   onScroll,
   onSelect,
+  onCopy,
+  onCut,
   disableAutosize = false,
   textareaDisabled,
   valuePrefix = "",
@@ -206,8 +208,10 @@ function PromptInputTextarea({
     usePromptInput()
   const effectiveDisabled = props.disabled ?? textareaDisabled ?? disabled
   const effectiveValuePrefix = valuePrefix && value.startsWith(valuePrefix) ? valuePrefix : ""
-  const textareaValue = effectiveValuePrefix ? value.slice(effectiveValuePrefix.length) : value
-  const skills = React.useMemo(() => skillRanges(textareaValue), [textareaValue])
+  const body = effectiveValuePrefix ? value.slice(effectiveValuePrefix.length) : value
+  const editor = React.useMemo(() => skillEditorValue(body), [body])
+  const { text: textareaValue, ranges: skills } = editor
+  const [hoveredSkill, setHoveredSkill] = useState<number | null>(null)
   const mirrorRef = useRef<HTMLDivElement>(null)
   const removalCaretRef = useRef<number | null>(null)
   const canRemoveSkill = skills.length > 0 && !effectiveDisabled && !props.readOnly
@@ -272,7 +276,7 @@ function PromptInputTextarea({
       removalCaretRef.current = null
       el.setSelectionRange(caret, caret)
     }
-  }, [adjustHeight, textareaRef, textareaValue])
+  }, [adjustHeight, textareaRef, body])
 
   useLayoutEffect(() => {
     const el = textareaRef.current
@@ -289,11 +293,11 @@ function PromptInputTextarea({
   }, [adjustHeight, disableAutosize, textareaRef])
 
   // Keep native text selection over the skill names. Hit-test the mirror under
-  // the textarea once per frame, without measuring each chip or re-rendering.
+  // the textarea once per frame. Only crossing a sourced chip changes the tooltip.
   useLayoutEffect(() => {
     const el = textareaRef.current
     const mirror = mirrorRef.current
-    if (!canRemoveSkill || !el || !mirror) return
+    if (!el || !mirror) return
 
     let hovered: Element | undefined
     let frame: number | undefined
@@ -306,6 +310,7 @@ function PromptInputTextarea({
       hovered?.removeAttribute("data-hovered")
       hovered = next
       hovered?.setAttribute("data-hovered", "")
+      setHoveredSkill(hovered?.hasAttribute("data-skill-offset") ? Number(hovered.getAttribute("data-skill-offset")) : null)
     }
     const move = (event: PointerEvent) => {
       point = event
@@ -316,17 +321,20 @@ function PromptInputTextarea({
       frame = undefined
       hovered?.removeAttribute("data-hovered")
       hovered = undefined
+      setHoveredSkill(null)
     }
     el.addEventListener("pointermove", move)
     el.addEventListener("pointerleave", clear)
     el.addEventListener("scroll", clear)
+    el.addEventListener("keydown", clear)
     return () => {
       clear()
       el.removeEventListener("pointermove", move)
       el.removeEventListener("pointerleave", clear)
       el.removeEventListener("scroll", clear)
+      el.removeEventListener("keydown", clear)
     }
-  }, [canRemoveSkill, textareaRef])
+  }, [skills.length, textareaRef])
 
   const changeBody = (body: string) => setValue(`${effectiveValuePrefix}${body}`)
 
@@ -335,8 +343,16 @@ function PromptInputTextarea({
     if (!el || el.disabled || el.readOnly) return
     // React must own the value write so pasting the removed text back is detected.
     removalCaretRef.current = from
-    changeBody(textareaValue.slice(0, from) + textareaValue.slice(to))
+    changeBody(body.slice(0, editor.rawOffset(from)) + body.slice(editor.rawOffset(to)))
     el.focus()
+  }
+
+  const copySelection = (event: React.ClipboardEvent<HTMLTextAreaElement>, cut: boolean) => {
+    const { selectionStart: from, selectionEnd: to } = event.currentTarget
+    if (event.defaultPrevented || !skills.some(r => r.source && r.from < to && r.to > from)) return
+    event.preventDefault()
+    event.clipboardData.setData("text/plain", body.slice(editor.rawOffset(from), editor.rawOffset(to)))
+    if (cut) removeRange({ from, to })
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -402,7 +418,15 @@ function PromptInputTextarea({
           ...leadingAdornmentLayout.textareaStyle,
           ...(skills.length ? { color: "transparent", caretColor: "var(--foreground)" } : {}),
         }}
-        onChange={(event) => changeBody(event.target.value)}
+        onChange={(event) => {
+          const { value, selectionStart } = event.target
+          const next = editor.edit(value, selectionStart)
+          if (next.input === body) return
+          if (next.caret !== selectionStart) removalCaretRef.current = next.caret
+          changeBody(next.input)
+        }}
+        onCopy={(event) => { onCopy?.(event); copySelection(event, false) }}
+        onCut={(event) => { onCut?.(event); copySelection(event, true) }}
         onKeyDown={handleKeyDown}
         onScroll={handleScroll}
         onSelect={(event) => {
@@ -432,7 +456,7 @@ function PromptInputTextarea({
       {skills.length > 0 && <div ref={mirrorRef} aria-hidden={!canRemoveSkill || undefined}
         className={cn("pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-3 py-2 text-base md:text-sm", textareaClassName, "block overflow-hidden text-foreground", hasLeadingAdornment && "inset-x-2.5 w-auto")}
         style={{ ...style, ...leadingAdornmentLayout.textareaStyle }}>
-        <InlineSkillText text={textareaValue} ranges={skills} onRemove={canRemoveSkill ? removeRange : undefined} />
+        <InlineSkillText text={textareaValue} ranges={skills} hoveredOffset={hoveredSkill} onRemove={canRemoveSkill ? removeRange : undefined} />
       </div>}
       {!disableAutosize ? (
         <Textarea

@@ -6595,8 +6595,17 @@ impl<'a> AcpRuntime<'a> {
         } else {
             None
         };
-        let (wire_prompt, transition) =
-            crate::acp::turn_role::prepare(prompt, prior_role.as_ref(), provider_id, &session_id);
+        let native_command = prompt.turn_control_mode == TurnControlMode::NonRuntimeControlled
+            && prompt.display_text.as_deref().is_some_and(|text| {
+                crate::acp::commands::is_native_command(text, self.available_commands.as_deref())
+            });
+        let (wire_prompt, transition) = crate::acp::turn_role::prepare(
+            prompt,
+            prior_role.as_ref(),
+            provider_id,
+            &session_id,
+            native_command,
+        );
         if let Some(state) = &transition {
             crate::acp::turn_role::write(&self.paths.attempt_dir, state)?;
         }
@@ -6615,6 +6624,7 @@ impl<'a> AcpRuntime<'a> {
             )),
         )?;
         if let Some(state) = transition
+            && !native_command
             && result.converged
             && !is_cancel_stop_reason(&result.result)
             && let Err(error) =
@@ -12033,9 +12043,11 @@ mod tests {
                     std::fs::create_dir(journal).unwrap();
                 }
             }
-            let response = if stall_method == "healthy-no-usage"
-                && frame["method"] == "session/prompt"
+            let response = if stall_method == "role-command" && frame["method"] == "session/prompt"
             {
+                std::fs::write("wire-prompt.json", frame["params"]["prompt"].to_string()).unwrap();
+                json!({"result":{"stopReason":"end_turn"}})
+            } else if stall_method == "healthy-no-usage" && frame["method"] == "session/prompt" {
                 json!({"result":{"stopReason":"end_turn"}})
             } else if stall_method.starts_with("journal-fault-")
                 && frame["method"] == "session/prompt"
@@ -12588,21 +12600,27 @@ mod tests {
             );
             params["prompt"][0]["text"].as_str().unwrap().to_owned()
         };
-        let (first, pending) = crate::acp::turn_role::prepare(&prompt, None, "test", "session-a");
+        let (first, pending) =
+            crate::acp::turn_role::prepare(&prompt, None, "test", "session-a", false);
         assert!(wire_text(&first).contains("REVIEWER_CONTRACT"));
         let pending = pending.unwrap();
         let (retry, _) =
-            crate::acp::turn_role::prepare(&prompt, Some(&pending), "test", "session-a");
+            crate::acp::turn_role::prepare(&prompt, Some(&pending), "test", "session-a", false);
         assert!(wire_text(&retry).contains("REVIEWER_CONTRACT"));
         let confirmed = pending.confirm();
         for _ in 0..2 {
-            let (next, update) =
-                crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a");
+            let (next, update) = crate::acp::turn_role::prepare(
+                &prompt,
+                Some(&confirmed),
+                "test",
+                "session-a",
+                false,
+            );
             assert_eq!(wire_text(&next), "question");
             assert!(update.is_none());
         }
         let (rebuilt, _) =
-            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-b");
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-b", false);
         assert!(wire_text(&rebuilt).contains("REVIEWER_CONTRACT"));
         let replacement = crate::provider::UserPromptRole {
             profile_id: "tester".into(),
@@ -12613,14 +12631,14 @@ mod tests {
             crate::provider::agent_prompt_text("next", &[], Some(&replacement), prompt.language);
         prompt.role = Some(replacement);
         let (changed, state) =
-            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a");
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a", false);
         assert!(wire_text(&changed).contains("TESTER_CONTRACT"));
         assert!(!wire_text(&changed).contains("REVIEWER_CONTRACT"));
         let confirmed = state.unwrap().confirm();
         prompt.role = None;
         prompt.user_prompt = "continue".into();
         let (cleared, state) =
-            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a");
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a", false);
         assert!(wire_text(&cleared).contains("default role"));
         assert!(!wire_text(&cleared).contains("REVIEWER_CONTRACT"));
         let (plain, _) = crate::acp::turn_role::prepare(
@@ -12628,6 +12646,7 @@ mod tests {
             Some(&state.unwrap().confirm()),
             "test",
             "session-a",
+            false,
         );
         assert_eq!(wire_text(&plain), "continue");
     }
@@ -12790,6 +12809,58 @@ mod tests {
         fixture: &str,
         turn_id: &str,
     ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
+        run_terminal_fixture_prompt(cwd, fixture, &non_runtime_control_test_prompt(turn_id))
+    }
+
+    #[test]
+    fn composer_context_native_commands_defer_role_changes_until_the_next_message() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join("attempt"))
+            .unwrap();
+        let send = |id: &str, text: &str, role: Option<&str>| {
+            let mut prompt = non_runtime_control_test_prompt(id);
+            prompt.display_text = Some(text.into());
+            prompt.role = role.map(|name| crate::provider::UserPromptRole {
+                profile_id: name.into(),
+                name: name.into(),
+                content: name.into(),
+            });
+            prompt.user_prompt = crate::provider::agent_prompt_text(
+                text,
+                &[],
+                prompt.role.as_ref(),
+                prompt.language,
+            );
+            run_terminal_fixture_prompt(&cwd, "role-command", &prompt)
+                .0
+                .unwrap();
+            let blocks: Value = crate::storage::read_json(&cwd.join("wire-prompt.json")).unwrap();
+            assert_eq!(blocks.as_array().unwrap().len(), 1);
+            blocks[0]["text"].as_str().unwrap().to_owned()
+        };
+        assert!(send("one", "hello", Some("Reviewer")).contains("Reviewer"));
+        assert_eq!(send("two", "/compact", None), "/compact");
+        assert_eq!(send("three", "/help arg", None), "/help arg");
+        assert!(send("four", "next", None).contains("default role"));
+        assert_eq!(send("five", "more", None), "more");
+        assert_eq!(send("six", "/help", Some("Reviewer")), "/help");
+        assert!(send("seven", "review", Some("Reviewer")).contains("Reviewer"));
+        assert_eq!(
+            send("eight", "/compact focus here", Some("Tester")),
+            "/compact focus here"
+        );
+        assert!(send("nine", "test", Some("Tester")).contains("Tester"));
+        assert_eq!(send("ten", "/help", Some("Tester")), "/help");
+        assert_eq!(send("eleven", "continue", Some("Tester")), "continue");
+    }
+
+    fn run_terminal_fixture_prompt(
+        cwd: &Utf8PathBuf,
+        fixture: &str,
+        prompt: &PromptBundle,
+    ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
+        let turn_id = prompt.prompt_id.as_deref().unwrap();
         use crate::acp::events::{
             AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
         };
@@ -12803,9 +12874,9 @@ mod tests {
             cwd: cwd.to_string(),
             input: crate::provider::ConversationPromptInput {
                 context_connections: Vec::new(),
-                display_text: "test".into(),
+                display_text: prompt.display_text.clone().unwrap_or_else(|| "test".into()),
                 quotes: vec![],
-                role: None,
+                role: prompt.role.clone(),
                 workspace_files: Vec::new(),
             },
             attachment_paths: vec![],
@@ -12845,7 +12916,7 @@ mod tests {
             cwd.clone(),
             cwd.clone(),
             attempt.clone(),
-            &non_runtime_control_test_prompt(turn_id),
+            prompt,
             SessionMode::New,
             None,
             false,

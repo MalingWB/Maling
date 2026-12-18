@@ -25,6 +25,7 @@ vi.mock('@/components/ui/scroll-area', () => ({
 }));
 
 import { ConversationSidebar } from '@/components/conversation/ConversationSidebar';
+import { browserWebviewHost } from '@/components/workspace/browser/browser-webview-host';
 import type { ConversationPage, ConversationSidebarVm } from '@/types';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -73,6 +74,22 @@ afterEach(() => {
 });
 
 describe('ConversationSidebar more navigation', () => {
+  it('blocks the native browser only while the open menu overlaps its viewport', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    host.setAttribute('data-browser-native-host', '');
+    host.getBoundingClientRect = () => new DOMRect(200, 0, 600, 500);
+    const root = createRoot(document.body.appendChild(document.createElement('div')));
+    try {
+      await act(async () => root.render(<ConversationSidebar {...callbacks} vm={sidebarVm} active={{ kind: 'conversation-home' }} onSelect={vi.fn()} />));
+      await openMore(findButton(document.body, '更多')!);
+      const menu = document.querySelector<HTMLElement>('[data-conversation-sidebar-more-content]')!;
+      menu.getBoundingClientRect = () => new DOMRect(10, 10, 150, 150);
+      expect(browserWebviewHost.hasBlockingOverlay()).toBe(false);
+      menu.getBoundingClientRect = () => new DOMRect(190, 10, 150, 150);
+      expect(browserWebviewHost.hasBlockingOverlay()).toBe(true);
+    } finally { await act(async () => root.unmount()); }
+    expect(browserWebviewHost.hasBlockingOverlay()).toBe(false);
+  });
   it('opens on mouse hover without stealing focus, stays open over its items and closes on leave', async () => {
     const container = document.body.appendChild(document.createElement('div'));
     const input = document.body.appendChild(document.createElement('textarea'));

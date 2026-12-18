@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { resolvePromptBubbleInlineSize } from "@/lib/prompt-bubble-width";
 import { parseGoldBandHiddenSections } from "@/components/acp/hiddenPromptSections";
 import { InlineSkillText } from "@/components/conversation/InlineSkillText";
+import { compactSkillText } from "@/lib/inline-skill";
 
 export interface HiddenPromptSectionOpenRequest {
   sourceIndex: number;
@@ -134,7 +135,7 @@ export function HiddenPromptMessageContent({
               ref={(element) => { visibleMeasureRefs.current[sourceIndex] = element; }}
               className="w-[calc(var(--conversation-message-max-inline-size)-2rem)] whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
             >
-              {displayText}
+              {compactSkillText(displayText)}
             </div>
           );
         })}

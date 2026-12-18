@@ -1,7 +1,45 @@
 import { expect, it } from 'vitest';
-import { inlineSkill, insertSkill, skillRanges, unavailableSkill } from '@/lib/inline-skill';
+import { inlineSkill, insertSkill, skillDocumentPath, skillEditorValue, skillRanges, unavailableSkill } from '@/lib/inline-skill';
 import { buildSlashCatalog, composerShortcutKey, flattenSlashCatalog, leadingNativeCommand, matchComposerMenuQueryAt } from '@/lib/slash-command';
 import { acpComposerDraftToPromptSubmission, queuedPromptToAcpComposerDraft } from '@/lib/acp-composer-draft';
+
+it('allows a skill only once per message without replacing selected prose', () => {
+  const text = 'keep ' + inlineSkill('review');
+  expect(insertSkill(text, 0, 4, 'review').input).toBe(text);
+  expect(insertSkill('', 0, 0, 'review').input).toBe(inlineSkill('review'));
+});
+
+it('maps compact labels to the right source when editing between two identical names', () => {
+  const a = inlineSkill('review', './.claude/skills/a');
+  const b = inlineSkill('review', '~/.claude/skills/b');
+  const label = inlineSkill('review');
+  const editor = skillEditorValue(a + b);
+  expect(editor.text).toBe(label + label);
+  expect(editor.rawOffset(label.length)).toBe(a.length);
+  expect(editor.displayOffset(a.length)).toBe(label.length);
+  expect(editor.edit(label + '中文' + label, label.length + 2).input).toBe(a + '中文' + b);
+  expect(editor.edit(label, 0).input).toBe(b);
+  expect(editor.edit(label, label.length).input).toBe(a);
+  expect(editor.edit(b + label + label, b.length).input).toBe(a + b);
+  expect(skillEditorValue('').edit(a + label + b, (a + label + b).length).input).toBe(a + b);
+  expect(skillDocumentPath('./skills/50%25%E3%80%94a%E3%80%95')).toBe('./skills/50%〔a〕/SKILL.md');
+  expect(insertSkill(label, 0, 0, 'review', './.claude/skills/a').input).toBe(a);
+});
+
+it('distinguishes same-name skill sources in the menu, draft and restored submission', () => {
+  const skills = ['./.claude/skills/aaa', '~/.claude/skills/zzz'].map(skillSource => ({
+    name: 'review', description: 'Review', skillSource,
+  }));
+  const choices = flattenSlashCatalog(buildSlashCatalog('', [], [], skills));
+  expect(new Set(choices.map(item => item.id)).size).toBe(2);
+  const text = '〔✦review@./.claude/skills/aaa〕〔✦review@~/.claude/skills/zzz〕';
+  expect(skillRanges(text)).toHaveLength(2);
+  expect(unavailableSkill(text, skills)).toBeUndefined();
+  expect(unavailableSkill(text, skills.slice(0, 1))).toBe('review');
+  expect(unavailableSkill('〔✦review〕', skills)).toBe('review');
+  const draft = queuedPromptToAcpComposerDraft({content:text,quotes:[],workspaceFiles:[],attachmentPaths:[]});
+  expect(acpComposerDraftToPromptSubmission(draft, null).displayText).toBe(text);
+});
 
 it('preserves both sides of the caret and transmits two references alongside one role', () => {
   const first = insertSkill('先检查再继续', 3, 3, 'review');

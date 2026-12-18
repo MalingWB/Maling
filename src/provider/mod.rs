@@ -117,6 +117,7 @@ impl From<String> for ConversationPromptInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPromptInput {
+    /// Each selection is a catalog reference (name and source), never the Skill body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3660,7 +3661,7 @@ mod tests {
             name: "review".into(),
             content: "ROLE_MARKER".into(),
         });
-        let names = crate::acp::commands::inline_skill_names(text);
+        let names = crate::acp::commands::inline_skill_references(text);
         assert_eq!(names, ["trial-review", "trial-plan"]);
         req.task_prompt_input.inline_skills = names;
         req.extra_hidden_sections = crate::acp::commands::turn_skill_sections(
@@ -3728,7 +3729,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(crate::acp::commands::inline_skill_names("A/B /trial-review").is_empty());
+        assert!(crate::acp::commands::inline_skill_references("A/B /trial-review").is_empty());
     }
 
     fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
