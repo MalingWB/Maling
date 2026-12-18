@@ -9,6 +9,7 @@ const apiMocks = vi.hoisted(() => ({
   recoverConversationRuntime: vi.fn(),
   getAcpSession: vi.fn(),
   submitConversationPrompt: vi.fn(),
+  materializeConversationAttachments: vi.fn(),
   stopActiveSession: vi.fn(),
   showConversationMessageAttachment: vi.fn(),
   listConversationComposerDrafts: vi.fn(),
@@ -250,6 +251,7 @@ async function renderPausedDialog(options: {
   runtimeErrorFallback?: string | null;
   sessionStatus?: string;
   session?: Partial<AcpSessionVm>;
+  inlineContentMaxBytes?: number;
   showAttachmentWorkspace?: boolean;
 } = {}) {
   fixtureIndex += 1;
@@ -296,6 +298,7 @@ async function renderPausedDialog(options: {
         <ACPChatDialog
           ref={options.dialogRef}
           session={nextSession}
+          inlineContentMaxBytes={options.inlineContentMaxBytes}
           projectId={`project-${id}`}
           taskId={`task-${id}`}
           runId={`run-${id}`}
@@ -460,6 +463,7 @@ beforeEach(() => {
   apiMocks.continueConversationRuntime.mockReset();
   apiMocks.recoverConversationRuntime.mockReset();
   apiMocks.getAcpSession.mockReset().mockResolvedValue(null);
+  apiMocks.materializeConversationAttachments.mockReset();
   apiMocks.submitConversationPrompt.mockReset().mockResolvedValue({
     kind: 'rejected',
     session: null,
@@ -1345,6 +1349,43 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('keeps the ACP command and typed suffix inline and sends only the oversized paste as an attachment', async () => {
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false,
+      inlineContentMaxBytes: 10,
+      session: { availableCommands: [{ name: 'status', description: 'Show status' }] },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await setTextareaValue(textarea, '/status ');
+      expect(textarea.value).toBe(' ');
+      await setTextareaValue(textarea, `${textarea.value}check the project`);
+      expect(container.querySelector('[data-composer-attachment-chip]')).toBeNull();
+      const text = 'oversized paste';
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, 'clipboardData', { value: { getData: () => text } });
+      await act(async () => { textarea.dispatchEvent(paste); });
+      expect(paste.defaultPrevented).toBe(true);
+      expect(textarea.value).toBe(' check the project');
+      expect(container.querySelectorAll('[data-composer-attachment-chip]')).toHaveLength(1);
+
+      apiMocks.materializeConversationAttachments.mockResolvedValue([{ path: 'C:/project/paste.txt' }]);
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-acp-send="true"]')!.click();
+        await vi.waitFor(() => expect(apiMocks.submitConversationPrompt).toHaveBeenCalledTimes(1));
+      });
+      expect(apiMocks.materializeConversationAttachments).toHaveBeenCalledWith([
+        expect.objectContaining({ dataBase64: btoa(text) }),
+      ]);
+      const args = apiMocks.submitConversationPrompt.mock.calls[0];
+      expect(args[6]).toEqual({ displayText: '/status check the project', quotes: [], workspaceFiles: [] });
+      expect(args[11]).toEqual(['C:/project/paste.txt']);
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+    } finally {
+      await unmount(root);
+    }
+  });
+
   it('keeps the send button and Enter on the ordinary conversation path', async () => {
     const { container, root } = await renderPausedDialog();
     try {
@@ -1361,6 +1402,8 @@ describe('ACP runtime continue submission', () => {
         container.querySelector<HTMLButtonElement>('[data-acp-send="true"]')?.click();
       });
       expect(apiMocks.submitConversationPrompt).toHaveBeenCalledTimes(1);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6].displayText).toBe('普通发送');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][11]).toBeUndefined();
       expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
 
       apiMocks.submitConversationPrompt.mockClear();

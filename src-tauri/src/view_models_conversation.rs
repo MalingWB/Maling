@@ -7262,8 +7262,13 @@ pub(crate) mod tests {
 
     #[test]
     fn completed_dynamic_leaf_projects_workspace_processing_composer_state() {
-        let repo_root = temp_repo_root();
-        let app = App::new(repo_root);
+        assert_dynamic_workspace_projection(true);
+        assert_dynamic_workspace_projection(false);
+    }
+
+    fn assert_dynamic_workspace_projection(tree_first: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
         write_dynamic_lifecycle_fixture(
             &app,
             "running",
@@ -7292,22 +7297,68 @@ pub(crate) mod tests {
         graph["nodes"][0]["finishedAt"] = json!("2026-06-15T00:00:02Z");
         graph["nodes"].as_array_mut().unwrap().push(parallel);
         gold_band::storage::write_json(&graph_path, &graph).unwrap();
+        gold_band::storage::write_json(
+            &app.paths.dynamic_node_file(
+                "task-dyn",
+                "run-dyn",
+                "round-001",
+                "ai-dynamic",
+                "attempt-001",
+                "good-morning",
+            ),
+            &graph["nodes"][0],
+        )
+        .unwrap();
+        let attempt_dir = |node_id: &str| {
+            app.paths.dynamic_node_attempt_dir(
+                "task-dyn",
+                "run-dyn",
+                "round-001",
+                "ai-dynamic",
+                "attempt-001",
+                node_id,
+                "attempt-001",
+            )
+        };
+        // Execution creates the attempt before the workspace handoff. Neither query owns it.
+        let snapshot = attempt_dir("good-morning").join("acp.snapshot.json");
+        gold_band::storage::write_json(
+            &snapshot,
+            &json!({
+                "status": "completed",
+                "sessionId": "session-good-morning",
+                "messages": []
+            }),
+        )
+        .unwrap();
+        let snapshot_before = std::fs::read(&snapshot).unwrap();
         let run_path = app.paths.run_file("task-dyn", "run-dyn");
         let mut run: serde_json::Value = gold_band::storage::read_json(&run_path).unwrap();
         run["execution"]["phase"] = json!("preparing-workspace");
         gold_band::storage::write_json(&run_path, &run).unwrap();
 
-        let lifecycle = conversation_attempt_lifecycle_vm(
-            &app,
-            "task-dyn",
-            "run-dyn",
-            "round-001",
-            "good-morning",
-            "attempt-001",
-            Some("ai-dynamic"),
-            Some("attempt-001"),
-        )
-        .unwrap();
+        let read_lifecycle = || {
+            conversation_attempt_lifecycle_vm(
+                &app,
+                "task-dyn",
+                "run-dyn",
+                "round-001",
+                "good-morning",
+                "attempt-001",
+                Some("ai-dynamic"),
+                Some("attempt-001"),
+            )
+            .unwrap()
+        };
+        let read_tree =
+            || conversation_run_vm(&app, "default", "task-dyn", "run-dyn", None).unwrap();
+        let (run_vm, lifecycle) = if tree_first {
+            (read_tree(), read_lifecycle())
+        } else {
+            let lifecycle = read_lifecycle();
+            (read_tree(), lifecycle)
+        };
+        assert_eq!(std::fs::read(&snapshot).unwrap(), snapshot_before);
 
         assert!(lifecycle.runtime.active);
         assert_eq!(lifecycle.runtime.status, "running");
@@ -7322,7 +7373,6 @@ pub(crate) mod tests {
         assert!(lifecycle.composer.can_stop);
         assert!(lifecycle.composer.lock_input);
 
-        let run_vm = conversation_run_vm(&app, "default", "task-dyn", "run-dyn", None).unwrap();
         let tree_leaf = run_vm.session_tree.rounds[0].nodes[0]
             .outer_nodes
             .as_ref()
@@ -7332,7 +7382,12 @@ pub(crate) mod tests {
             .unwrap()
             .attempts
             .first()
-            .unwrap();
+            .expect("the completed dynamic attempt must remain in the session tree");
+        assert_eq!(tree_leaf.attempt_id, "attempt-001");
+        assert_eq!(
+            tree_leaf.session_id.as_deref(),
+            Some("session-good-morning")
+        );
         assert_eq!(
             tree_leaf.lifecycle.composer.processing_kind,
             "processing-workspace"
@@ -7366,6 +7421,8 @@ pub(crate) mod tests {
         graph["nodes"].as_array_mut().unwrap().insert(0, historical);
         gold_band::storage::write_json(&graph_path, &graph).unwrap();
 
+        let missing_attempt = attempt_dir("historical-worker");
+        assert!(!missing_attempt.exists());
         let historical_lifecycle = conversation_attempt_lifecycle_vm(
             &app,
             "task-dyn",
@@ -7382,6 +7439,7 @@ pub(crate) mod tests {
         assert_eq!(historical_lifecycle.runtime.phase, "terminal");
         assert!(!historical_lifecycle.runtime.active);
         assert_eq!(historical_lifecycle.composer.mode, "normal");
+        assert!(!missing_attempt.exists());
     }
 
     #[test]

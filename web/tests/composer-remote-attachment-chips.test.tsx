@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { act, useEffect, useState } from 'react';
+import { ReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { ConversationComposer } from '@/components/conversation/ConversationComposer';
 import { ConversationComposerDraftBoundary } from '@/components/conversation/ConversationComposerDraftBoundary';
 import { useConversationComposerDraft } from '@/lib/conversation-composer-draft';
@@ -10,6 +11,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
 import { TooltipProvider } from '@/components/ui/tooltip';
+
+const materialize = vi.hoisted(() => vi.fn());
+vi.mock('@/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api')>(),
+  materializeConversationAttachments: materialize,
+  getAgentCommandCatalog: async (agentType: string, _path: string, projectId: string) => ({
+    agentType, projectId, skillCommands: [], acpCommands: [{ name: 'status', description: 'Show status' }],
+  }),
+}));
 
 vi.mock('@/components/git/GitBranchSelector', () => ({ GitBranchSelector: () => null }));
 vi.mock('@/components/workspace/workspace-file-reference-bridge', () => ({
@@ -21,13 +31,15 @@ vi.mock('@/components/workspace/workspace-file-reference-bridge', () => ({
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-describe('composer remote attachment chips', () => {
+describe('composer attachments', () => {
   let container: HTMLDivElement;
   let root: Root;
 
   afterEach(async () => {
     await act(async () => root.unmount());
     document.body.replaceChildren();
+    vi.unstubAllGlobals();
+    materialize.mockReset();
   });
 
   function renderArea(props: Parameters<typeof ComposerContextArea>[0]) {
@@ -83,6 +95,77 @@ describe('composer remote attachment chips', () => {
     expect(preview).not.toHaveBeenCalled();
   });
 
+  async function renderComposer(
+    onSubmit: React.ComponentProps<typeof ConversationComposer>['onSubmit'],
+    { prefill, readOnly = false }: { prefill?: React.ReactNode; readOnly?: boolean } = {},
+  ) {
+    container = document.body.appendChild(document.createElement('div'));
+    root = createRoot(container);
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    await act(async () => root.render(<TooltipProvider><ConversationComposerDraftBoundary>
+      {prefill}
+      <ReadOnlyExperience.Provider value={readOnly}>
+        <ConversationComposer projectId="project" workspaceName="Project" workspaces={[{ projectId: 'project', workspacePath: 'C:/project', name: 'Project' }]}
+          runMode={{ mode: 'direct', directConfig: { agentType: mockAgentRegistry.agents[0].agentType } }}
+          agentRegistry={mockAgentRegistry} workflowTemplates={null} profiles={[]} busy={false} inlineContentMaxBytes={10} workLocation="main"
+          onRunModeChange={vi.fn()} onLoadProfiles={async () => []} onSubmit={onSubmit} onOpenAgentManagement={vi.fn()}
+          onOpenScheduledTasks={vi.fn()} onOpenRunModeSettings={vi.fn()} onWorkspaceChange={vi.fn()} onWorkLocationChange={vi.fn()} />
+      </ReadOnlyExperience.Provider>
+    </ConversationComposerDraftBoundary></TooltipProvider>));
+    const textarea = container.querySelector('textarea')!;
+    const input = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, value);
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const paste = async (text: string) => {
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: { getData: () => text } });
+      await act(async () => { textarea.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    return { textarea, input, paste, send: container.querySelector('.lucide-send')!.closest('button')! };
+  }
+
+  it('sends typed text inline, including a committed slash prefix, and only turns oversized paste into an attachment', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(null);
+    const { textarea, input, paste, send } = await renderComposer(onSubmit);
+    await input('  ordinary text  ');
+    expect(await paste('short')).toBe(false);
+    await act(async () => send.click());
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      content: 'ordinary text', attachmentPaths: undefined,
+    }), null, []);
+    expect(materialize).not.toHaveBeenCalled();
+
+    await input('/status ');
+    expect(textarea.value).toBe(' ');
+    await input(`${textarea.value}check the project`);
+    const text = 'oversized paste';
+    expect(await paste(text)).toBe(true);
+    expect(textarea.value).toBe(' check the project');
+    expect(container.querySelectorAll('[data-composer-attachment-chip]')).toHaveLength(1);
+    materialize.mockResolvedValue([{ path: 'C:/project/paste.txt' }]);
+    await act(async () => {
+      send.click();
+      await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    });
+    expect(materialize).toHaveBeenCalledWith([expect.objectContaining({ dataBase64: btoa(text) })]);
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({
+      content: '/status check the project', attachmentPaths: ['C:/project/paste.txt'],
+    }), null, [{ id: expect.any(String), name: materialize.mock.calls[0][0][0].name }]);
+    expect(container.querySelector('[data-composer-attachment-chip]')).toBeNull();
+  });
+
+  it('blocks clipboard input before adding attachments to a read-only draft', async () => {
+    const onSubmit = vi.fn();
+    const { textarea, paste, send } = await renderComposer(onSubmit, { readOnly: true });
+    expect(textarea.disabled).toBe(true);
+    expect(await paste('oversized paste')).toBe(true);
+    expect(container.querySelector('[data-composer-attachment-chip]')).toBeNull();
+    expect(send.disabled).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   it('submits the same excluded IDs on retry, and clears them only after a successful send', async () => {
     const onSubmit = vi.fn<React.ComponentProps<typeof ConversationComposer>['onSubmit']>()
       .mockResolvedValueOnce('temporary failure').mockResolvedValueOnce(null);
@@ -94,32 +177,19 @@ describe('composer remote attachment chips', () => {
       useEffect(() => prefill('requirement', seed), [prefill]);
       return null;
     }
-    container = document.body.appendChild(document.createElement('div'));
-    root = createRoot(container);
-    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-    try {
-      await act(async () => root.render(<TooltipProvider><ConversationComposerDraftBoundary>
-        <Prefill />
-        <ConversationComposer projectId="project" workspaceName="Project" workspaces={[{ projectId: 'project', workspacePath: 'C:/project', name: 'Project' }]}
-          runMode={{ mode: 'direct', directConfig: { agentType: mockAgentRegistry.agents[0].agentType } }}
-          agentRegistry={mockAgentRegistry} workflowTemplates={null} profiles={[]} busy={false} inlineContentMaxBytes={10000} workLocation="main"
-          onRunModeChange={vi.fn()} onLoadProfiles={async () => []} onSubmit={onSubmit} onOpenAgentManagement={vi.fn()}
-          onOpenScheduledTasks={vi.fn()} onOpenRunModeSettings={vi.fn()} onWorkspaceChange={vi.fn()} onWorkLocationChange={vi.fn()} />
-      </ConversationComposerDraftBoundary></TooltipProvider>));
-      await act(async () => container.querySelector<HTMLButtonElement>('[data-composer-remote-attachment-chip] button')!.click());
-      const send = container.querySelector('.lucide-send')!.closest('button')!;
-      await act(async () => send.click());
-      expect(container.textContent).toContain('temporary failure');
-      expect(container.querySelector('[data-composer-remote-attachment-excluded]')).not.toBeNull();
-      await act(async () => send.click());
-      expect(onSubmit).toHaveBeenCalledTimes(2);
-      for (const [input, binding] of onSubmit.mock.calls) {
-        expect(input).not.toHaveProperty('excludedAttachmentIds');
-        expect(binding).toEqual({ ...seed, excludedAttachmentIds: ['a'] });
-      }
-      expect(container.querySelector('[data-composer-remote-attachment-excluded]')).toBeNull();
-      expect(send.disabled).toBe(true);
-    } finally { vi.unstubAllGlobals(); }
+    const { send } = await renderComposer(onSubmit, { prefill: <Prefill /> });
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-composer-remote-attachment-chip] button')!.click());
+    await act(async () => send.click());
+    expect(container.textContent).toContain('temporary failure');
+    expect(container.querySelector('[data-composer-remote-attachment-excluded]')).not.toBeNull();
+    await act(async () => send.click());
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    for (const [input, binding] of onSubmit.mock.calls) {
+      expect(input).not.toHaveProperty('excludedAttachmentIds');
+      expect(binding).toEqual({ ...seed, excludedAttachmentIds: ['a'] });
+    }
+    expect(container.querySelector('[data-composer-remote-attachment-excluded]')).toBeNull();
+    expect(send.disabled).toBe(true);
   });
 
   it('renders nothing when remote attachments are empty and no other context exists', async () => {
