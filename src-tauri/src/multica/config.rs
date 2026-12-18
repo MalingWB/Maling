@@ -413,6 +413,7 @@ mod tests {
                 local_run_id: "run-1".into(),
                 session_id: Some("acp-1".into()),
                 work_dir: Some("/repo/a".into()),
+                owner: None,
             },
         );
         StateConfig {

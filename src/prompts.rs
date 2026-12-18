@@ -115,6 +115,8 @@ pub const RUNTIME_REMOTE_TASK_CONTEXT: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_context.md");
 pub const RUNTIME_REMOTE_TASK_PARENT_OUTPUT: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_parent_output.md");
+pub const RUNTIME_REMOTE_TASK_HANDOFF_NOTE: LocalizedText =
+    localized_prompt_zh_en!("runtime/remote_task_handoff_note.md");
 pub const RUNTIME_REMOTE_TASK_COMPLETION_PROTOCOL: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_completion_protocol.md");
 pub const RUNTIME_REMOTE_TASK_DPMS_GATE: LocalizedText =
@@ -300,6 +302,10 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
     (
         "runtime/remote_task_parent_output.md",
         RUNTIME_REMOTE_TASK_PARENT_OUTPUT,
+    ),
+    (
+        "runtime/remote_task_handoff_note.md",
+        RUNTIME_REMOTE_TASK_HANDOFF_NOTE,
     ),
     (
         "runtime/remote_task_completion_protocol.md",
@@ -606,6 +612,33 @@ mod tests {
         let en = assert_fully_rendered(RUNTIME_REMOTE_TASK_PARENT_OUTPUT_EN, ctx);
         assert!(en.contains("execution context"));
         assert!(en.contains("部署地址: https://t.example.com"));
+    }
+
+    #[test]
+    fn remote_task_handoff_note_labels_only_present_content() {
+        for (template, scope, heading) in [
+            (
+                RUNTIME_REMOTE_TASK_HANDOFF_NOTE.zh_cn,
+                "【指派说明】\n请优先按以下范围执行：",
+                "【任务内容】",
+            ),
+            (
+                RUNTIME_REMOTE_TASK_HANDOFF_NOTE.en,
+                "[Assignment instructions]\nPrioritize the following scope:",
+                "[Task content]",
+            ),
+        ] {
+            let note_only = json!({"handoff_note": "A", "body": null});
+            assert_eq!(
+                assert_fully_rendered(template, note_only),
+                format!("{scope}\nA")
+            );
+            let both = json!({"handoff_note": "A", "body": "B"});
+            assert_eq!(
+                assert_fully_rendered(template, both),
+                format!("{scope}\nA\n\n{heading}\nB")
+            );
+        }
     }
 
     #[test]

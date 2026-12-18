@@ -8651,6 +8651,7 @@ mod tests {
                 phase: RuntimeExecutionPhase::Paused,
                 locator: None,
                 recovery_candidate_token: None,
+                remote_managed: None,
                 updated_at: "t1".to_string(),
             },
         };

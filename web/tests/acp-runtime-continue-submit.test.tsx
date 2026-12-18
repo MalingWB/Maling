@@ -1621,6 +1621,28 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('keeps the draft and prevents a local send while a remote retry claim is pending or lost', async () => {
+    let rejectClaim!: (error: unknown) => void;
+    apiMocks.continueConversationRuntime.mockReturnValueOnce(new Promise((_, reject) => { rejectClaim = reject; }));
+    const { container, root } = await renderPausedDialog();
+    try {
+      const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!;
+      const resume = () => container.querySelector<HTMLButtonElement>('[data-acp-continue-workflow="true"]')!;
+      await setTextareaValue(textarea, '保留原会话输入');
+      await flushInteraction(() => resume().click());
+      expect(resume().disabled).toBe(true);
+      await flushInteraction(() => resume().click());
+      expect(apiMocks.continueConversationRuntime).toHaveBeenCalledTimes(1);
+      await flushInteraction(() => rejectClaim({ code: 'multica.claim-conflict', params: {} }));
+      expect(textarea.value).toBe('保留原会话输入');
+      expect(container.textContent).toContain('该任务已被其他 Daemon 领取。');
+      expect(resume().disabled).toBe(false);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+    } finally {
+      await unmount(root);
+    }
+  });
+
   it.each(['continue', 'continue-with-draft', 'recover'] as const)(
     'shows a launch failure and allows another attempt (%s)',
     async (action) => {

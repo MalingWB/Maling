@@ -73,6 +73,14 @@ struct Entries {
     pending: HashMap<RunKey, Pending>,
 }
 impl Entries {
+    fn owns_reporter(&self, key: &RunKey, worker: &Arc<Reporter>) -> bool {
+        !self.login_pending
+            && !self.connection.is_cancelled()
+            && self.active.get(key).is_some_and(|r| Arc::ptr_eq(r, worker))
+            && !worker.continuation.is_cancelled()
+            && !worker.lock().stopped
+    }
+
     // Both routed and draining workers own their remote sequence until settle.
     fn owns_remote(&self, remote: &str) -> bool {
         self.previous.contains_key(remote)
@@ -113,35 +121,43 @@ impl ClaimAdmission {
         self.worker.cancel.cancel();
     }
 
-    pub(crate) fn commit(mut self) {
-        let mut s = self.registry.lock();
-        if s.active
-            .get(&self.key)
-            .is_some_and(|r| Arc::ptr_eq(r, &self.worker))
-        {
-            if let Some(parent) = self.parent.as_ref()
-                && let Some(previous) = s.previous.get_mut(parent)
-            {
-                if previous.settled.is_some() {
-                    s.previous.remove(parent);
-                } else {
-                    previous.committed = true;
-                    previous.worker.close(DRAIN_TIMEOUT);
-                }
-            }
-            s.ready.retain(|(k, seed, _)| {
-                k != &self.key && seed.remote_task_id != self.worker.remote_task_id
-            });
-            let _ = self.start.take().unwrap().send(());
-        }
+    pub(crate) fn commit(self) {
+        self.try_commit();
     }
-}
-impl Drop for ClaimAdmission {
-    fn drop(&mut self) {
-        if self.start.is_none() {
-            return;
-        }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.registry.lock().owns_reporter(&self.key, &self.worker)
+            && !self.worker.closing.is_cancelled()
+    }
+
+    /// A synchronous terminal event may already have requested a normal drain. Only
+    /// revocation, replacement, or a lost launch receiver invalidates this handoff.
+    pub(crate) fn try_commit(mut self) -> bool {
         let mut s = self.registry.lock();
+        if !s.owns_reporter(&self.key, &self.worker) {
+            return false;
+        }
+        if self.start.take().unwrap().send(()).is_err() {
+            self.rollback(&mut s);
+            return false;
+        }
+        if let Some(parent) = self.parent.as_ref()
+            && let Some(previous) = s.previous.get_mut(parent)
+        {
+            if previous.settled.is_some() {
+                s.previous.remove(parent);
+            } else {
+                previous.committed = true;
+                previous.worker.close(DRAIN_TIMEOUT);
+            }
+        }
+        s.ready.retain(|(k, seed, _)| {
+            k != &self.key && seed.remote_task_id != self.worker.remote_task_id
+        });
+        true
+    }
+
+    fn rollback(&self, s: &mut Entries) {
         if s.active
             .get(&self.key)
             .is_some_and(|r| Arc::ptr_eq(r, &self.worker))
@@ -156,7 +172,7 @@ impl Drop for ClaimAdmission {
             {
                 if let Some((seed, link)) = previous.settled {
                     if !previous.worker.lock().stopped {
-                        TranscriptRegistry::remember(&mut s, self.key.clone(), seed, link);
+                        TranscriptRegistry::remember(s, self.key.clone(), seed, link);
                     }
                 } else {
                     previous.worker.lock().usage_ceiling = None;
@@ -187,6 +203,13 @@ impl Drop for ClaimAdmission {
             }
         }
         self.worker.cancel.cancel();
+    }
+}
+impl Drop for ClaimAdmission {
+    fn drop(&mut self) {
+        if self.start.is_some() {
+            self.rollback(&mut self.registry.lock());
+        }
     }
 }
 // Called in the existing state transaction, after in-memory admission has been sealed.
@@ -240,6 +263,43 @@ impl TranscriptRegistry {
     pub(crate) fn connection(&self, generation: u64) -> Option<CancellationToken> {
         let s = self.lock();
         (s.generation == generation).then(|| s.connection.clone())
+    }
+    /// A paused run may keep its original claim. A completed follow-up route or a
+    /// draining reporter at the same locator is not authority to restart a worker.
+    pub(crate) fn active_claim(
+        &self,
+        generation: u64,
+        project: &str,
+        task: &str,
+        run: &str,
+        remote: &str,
+    ) -> Option<impl Fn() -> bool + use<>> {
+        let s = self.lock();
+        let key = RunKey::new(project, task, run);
+        let worker = s.active.get(&key)?;
+        if s.generation != generation
+            || worker.remote_task_id != remote
+            || worker.followup
+            || worker.closing.is_cancelled()
+            || !s.owns_reporter(&key, worker)
+        {
+            return None;
+        }
+        let registry = self.clone();
+        let worker = worker.clone();
+        Some(move || {
+            let s = registry.lock();
+            // A live worker can finish draining before the terminal POST returns. Reset
+            // and revoke cancel continuation, while an ordinary close leaves it intact.
+            s.owns_reporter(&key, &worker)
+                || (!s.active.contains_key(&key)
+                    && worker.closing.is_cancelled()
+                    && !worker.continuation.is_cancelled()
+                    && {
+                        let state = worker.lock();
+                        state.settled && !state.stopped
+                    })
+        })
     }
     pub(crate) fn reset(&self, generation: u64) {
         self.replace_connection(generation, false);

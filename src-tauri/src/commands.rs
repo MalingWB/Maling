@@ -1300,6 +1300,7 @@ impl ConfiguredConversationApp {
 }
 
 pub(crate) async fn execute_manual_check_intervention(
+    handle: &AppHandle,
     state: &DesktopState,
     app: ConfiguredConversationApp,
     command: InterventionCommand,
@@ -1308,16 +1309,24 @@ pub(crate) async fn execute_manual_check_intervention(
     let run_id = command.locator.run_id.clone();
     let round_id = command.locator.round_id.clone();
     let attempt_id = command.locator.attempt_id.clone();
-    let service = InterventionCommandService::new(&app);
-    let prepared = service
-        .prepare_manual_check(command)
-        .map_err(intervention_command_error)?;
+    let handle = handle.clone();
+    let (app, prepared) = spawn_blocking_command(move || {
+        let app = crate::multica::commands::resume::with_live_execution(
+            &handle,
+            app.into_inner(),
+            &command.locator.task_id,
+            &command.locator.run_id,
+        )?;
+        let prepared = InterventionCommandService::new(&app)
+            .prepare_manual_check(command)
+            .map_err(intervention_command_error)?;
+        Ok((app, prepared))
+    })
+    .await?;
     let resumed_occurrence_id =
         resume_scheduled_interaction(state, &app, &task_id, &run_id, &round_id, &attempt_id)
             .await?;
-    let app = app
-        .into_inner()
-        .with_scheduled_occurrence_id(resumed_occurrence_id);
+    let app = app.with_scheduled_occurrence_id(resumed_occurrence_id);
     InterventionCommandService::new(&app)
         .commit_manual_check_background(prepared)
         .map_err(intervention_command_error)
@@ -1574,12 +1583,28 @@ async fn execute_elicitation_intervention_boundary(
     result
 }
 
-async fn execute_desktop_runtime_resume(
-    state: &DesktopState,
+pub(crate) fn runtime_resume_error(error: InterventionError) -> CommandErrorVm {
+    let code =
+        if error.code == gold_band::app::intervention::InterventionErrorCode::InterventionBusy {
+            "runtime.continue-already-active"
+        } else if error.retryable {
+            "runtime.continue-launch-failed"
+        } else {
+            "runtime.continue-not-available"
+        };
+    CommandErrorVm::new(
+        code,
+        serde_json::json!({"reason":error.code.as_str(), "details":error.details}),
+    )
+}
+
+async fn execute_desktop_runtime_resume<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
     app: App,
     offer: RuntimeResumeOffer,
     input: RuntimeResumeInput,
 ) -> CommandResult<RunState> {
+    let state = handle.state::<DesktopState>();
     let event_id = offer.canonical_event_id();
     let locator = offer.locator.clone();
     let runtime = state.im_runtime();
@@ -1587,25 +1612,9 @@ async fn execute_desktop_runtime_resume(
         Some(runtime) => Some(runtime.guard_intervention_source(&event_id).await),
         None => None,
     };
-    let result = spawn_blocking_command(move || {
-        app.execute_runtime_resume(offer, input).map_err(|error| {
-            CommandErrorVm::new(
-                if error.code
-                    == gold_band::app::intervention::InterventionErrorCode::InterventionBusy
-                {
-                    "runtime.continue-already-active"
-                } else if error.retryable {
-                    "runtime.continue-launch-failed"
-                } else {
-                    "runtime.continue-not-available"
-                },
-                serde_json::json!({"reason":error.code.as_str(), "details":error.details}),
-            )
-        })
-    })
-    .await?;
+    let result = crate::multica::commands::resume::execute(handle, app, offer, input).await?;
     project_desktop_intervention_resolution(
-        state,
+        state.inner(),
         Some(DesktopInterventionProjection {
             source_event_id: event_id,
             notification_kind: gold_band::im::ImNotificationKind::WorkflowResume,
@@ -1658,7 +1667,7 @@ pub(crate) async fn execute_intervention_command(
                 .map_err(|error| InterventionError::from_command_error(error.code, error.params))
         }
         InterventionAction::ManualCheck { .. } => {
-            execute_manual_check_intervention(state, app, command)
+            execute_manual_check_intervention(&app_handle, state, app, command)
                 .await
                 .map(|(result, _)| result)
                 .map_err(|error| InterventionError::from_command_error(error.code, error.params))
@@ -5490,7 +5499,7 @@ pub async fn continue_run(
         ));
     }
     execute_desktop_runtime_resume(
-        state.inner(),
+        &app_handle,
         app.clone_for_background(),
         resume_offer,
         RuntimeResumeInput::default(),
@@ -5636,7 +5645,7 @@ async fn continue_conversation_runtime_inner(
         permission_mode_override: current_acp_session_permission_mode_override(&attempt_dir),
     };
     let run = execute_desktop_runtime_resume(
-        state.inner(),
+        &app_handle,
         app.clone_for_background(),
         resume_offer,
         input,
@@ -5694,7 +5703,7 @@ pub async fn recover_conversation_runtime(
         ));
     }
     let run = execute_desktop_runtime_resume(
-        state.inner(),
+        &app_handle,
         app.clone_for_background(),
         resume_offer,
         RuntimeResumeInput::default(),
@@ -5954,7 +5963,8 @@ pub async fn submit_manual_check(
         expires_at_ms: snapshot.expires_at_ms,
     };
     let im_projection = desktop_intervention_projection(state.inner(), &app, &command).await;
-    let (result, run) = execute_manual_check_intervention(state.inner(), app, command).await?;
+    let (result, run) =
+        execute_manual_check_intervention(&app_handle, state.inner(), app, command).await?;
     project_desktop_intervention_resolution(
         state.inner(),
         im_projection.and_then(|p| p.for_result(&result)),
@@ -5973,11 +5983,20 @@ pub async fn retry_current_node(
     expected_node_id: String,
     expected_attempt_id: String,
 ) -> CommandResult<RetryCurrentNodeAcceptedVm> {
+    let (task, run) = (task_id.clone(), run_id.clone());
     retry_current_node_command(
         move || {
             let state = app_handle.state::<DesktopState>();
             let _ = state.record_heartbeat_activity();
-            resolve_command_app_with_emitters(&app_handle, state.inner(), Some(&project_id))
+            let app =
+                resolve_command_app_with_emitters(&app_handle, state.inner(), Some(&project_id))?;
+            crate::multica::commands::resume::with_live_execution(
+                &app_handle,
+                app.into_inner(),
+                &task,
+                &run,
+            )
+            .map(ConfiguredConversationApp)
         },
         task_id,
         run_id,
@@ -13860,6 +13879,8 @@ fn parse_skill_source(source: &str) -> Result<gold_band::config::SkillSource, Co
 
 #[cfg(test)]
 mod tests {
+    mod remote_resume;
+
     use super::*;
     use crate::view_models_conversation::conversation_task_activity_from_prompt;
     use camino::Utf8PathBuf;
@@ -13976,11 +13997,34 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn desktop_runtime_resume_returns_committed_launch_failure() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo_root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap();
-        let app = App::new(repo_root.clone());
+    fn interrupted_desktop_resume_fixture() -> Option<(App, InterventionLocator)> {
+        // A temporary repo alone doesn't isolate desktop state.json. Set HOME only
+        // in a child running this exact test, never in the parallel test runner.
+        const CHILD_HOME: &str = "GB_TEST_DESKTOP_RESUME_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            let root = tempfile::tempdir().unwrap();
+            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD_HOME, root.path())
+                .env("GOLD_BAND_HOME", root.path())
+                .env("MALING_HOME", root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return None;
+        };
+        let home = Utf8PathBuf::from_path_buf(home.into()).unwrap();
+        let repo_root = home.join("repo");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let paths = gold_band::storage::GoldBandPaths::new(&repo_root);
+        assert!(paths.user_gold_band_root.starts_with(&home));
+        assert!(paths.user_state_file().starts_with(&home));
+        let app = App::new(repo_root);
         let locator = InterventionLocator {
             project_id: app.paths.project_id.clone(),
             task_id: "task-001".into(),
@@ -14092,8 +14136,16 @@ mod tests {
                 "edges":[{"from":"worker","to":"$end","on":"success"}]}),
         )
         .unwrap();
+        Some((app, locator))
+    }
+
+    #[tokio::test]
+    async fn desktop_runtime_resume_returns_committed_launch_failure() {
+        let Some((app, locator)) = interrupted_desktop_resume_fixture() else {
+            return;
+        };
         let state = DesktopState::new(crate::state::DesktopContext {
-            repo_root,
+            repo_root: app.paths.repo_root.clone(),
             config: RuntimeConfig::default(),
             recent_workspaces: Vec::new(),
             needs_workspace: false,
@@ -14101,8 +14153,10 @@ mod tests {
         });
         let offer = app.inspect_runtime_resume(locator.clone()).unwrap().offer;
         // Missing worker_ref fails restore after admission, without launching a provider.
+        let desktop = tauri::test::mock_app();
+        desktop.manage(state);
         let error = execute_desktop_runtime_resume(
-            &state,
+            desktop.handle(),
             app.clone_for_background(),
             offer.clone(),
             RuntimeResumeInput::default(),
