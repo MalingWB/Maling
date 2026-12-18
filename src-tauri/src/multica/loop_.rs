@@ -1250,12 +1250,7 @@ fn invalidate_remote_task<R: Runtime>(
                 (wp, project, &expected.local_task_id, &expected.local_run_id)
             }
             InvalidationOwner::Orphan(expected)
-                if live.is_none()
-                    && checkpoint.is_some_and(|c| {
-                        c.work_dir == expected.work_dir
-                            && c.local_task_id == expected.local_task_id
-                            && c.local_run_id == expected.local_run_id
-                    }) =>
+                if live.is_none() && checkpoint == Some(expected) =>
             {
                 let Some(wp) = expected.work_dir.as_ref().filter(|p| !p.is_empty()) else {
                     return (false, ());
@@ -1689,6 +1684,7 @@ mod tests {
                                     local_run_id: "next-run".into(),
                                     session_id: None,
                                     work_dir: None,
+                                    owner: None,
                                 },
                             );
                         (true, ())

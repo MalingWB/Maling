@@ -1452,6 +1452,7 @@ pub struct App {
     scheduled_occurrence_id: Option<String>,
     scheduled_task_context: Option<crate::provider::ScheduledTaskContextInfo>,
     runtime_recovery: Option<Arc<RuntimeRecoveryCoordinator>>,
+    remote_execution: Option<Arc<dyn Fn(&RunState) -> bool + Send + Sync>>,
     connection_mcp_endpoint: Option<ConnectionMcpEndpoint>,
 }
 
@@ -1812,8 +1813,26 @@ impl App {
             scheduled_occurrence_id: self.scheduled_occurrence_id.clone(),
             scheduled_task_context: self.scheduled_task_context.clone(),
             runtime_recovery: self.runtime_recovery.clone(),
+            remote_execution: self.remote_execution.clone(),
             connection_mcp_endpoint: self.connection_mcp_endpoint.clone(),
         }
+    }
+
+    /// Scope this workspace producer and its background workers to a remote
+    /// execution. The desktop must hold the claim; this is not a credential.
+    pub fn with_remote_execution(self) -> Self {
+        // A fresh claim has a separate launch reservation and commit handshake.
+        self.with_live_remote_execution(|_| true)
+    }
+
+    /// Existing-run actions can wait on an intervention or plan lock. Recheck
+    /// the observed claim at the normal admission reads, not just at preparation.
+    pub fn with_live_remote_execution(
+        mut self,
+        still_owned: impl Fn(&RunState) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.remote_execution = Some(Arc::new(still_owned));
+        self
     }
 
     /// Replaces the credential store (tests inject a deterministic in-memory
@@ -1914,6 +1933,7 @@ impl App {
             scheduled_occurrence_id: self.scheduled_occurrence_id.clone(),
             scheduled_task_context: self.scheduled_task_context.clone(),
             runtime_recovery: self.runtime_recovery.clone(),
+            remote_execution: None,
             connection_mcp_endpoint: self.connection_mcp_endpoint.clone(),
         }
     }
@@ -4898,6 +4918,7 @@ impl App {
             scheduled_occurrence_id: None,
             scheduled_task_context: None,
             runtime_recovery: None,
+            remote_execution: None,
             connection_mcp_endpoint: None,
         }
     }
@@ -7766,6 +7787,91 @@ mod tests {
     }
 
     #[test]
+    fn remote_managed_resume_rejects_im_and_manual_continue_without_writes() {
+        use super::intervention::*;
+
+        let temp = tempdir().unwrap();
+        let (app, locator) = resume_test_app(&temp);
+        let path = app.paths.run_file(&locator.task_id, &locator.run_id);
+        let mut run: RunState = read_json(&path).unwrap();
+        run.execution.remote_managed = Some(true);
+        write_json(&path, &run).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let offer = app.inspect_runtime_resume(locator.clone()).unwrap().offer;
+        let err = InterventionCommandService::new(&app)
+            .execute(InterventionCommand {
+                locator,
+                request: offer.request(),
+                expected_state: offer.canonical_event_id(),
+                action: InterventionAction::RuntimeResume {
+                    resume_kind: offer.kind,
+                },
+                expires_at_ms: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            InterventionErrorCode::InterventionRuntimeStateMismatch
+        );
+        assert_eq!(err.details["reason"], "remote-execution-required");
+        let manual = app
+            .run_continue_background(&run.task_id, &run.id, None, None)
+            .unwrap_err();
+        assert_eq!(manual.downcast_ref::<InterventionError>(), Some(&err));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn remote_managed_legacy_resume_uses_only_the_current_workspace_checkpoint() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let app = test_app(root.clone());
+        let state_path = app.paths.user_state_file();
+        assert!(state_path.starts_with(&root));
+        write_fixed_attempt_fixture(
+            &app,
+            RunStatus::Paused,
+            Some(PauseReason::ProcessInterrupted),
+            None,
+        );
+        bind_resume_test_identity(&app);
+        let path = app.paths.run_file("task-001", "run-001");
+        let mut run: RunState = read_json(&path).unwrap();
+        let offer = app.runtime_resume_offer_for_run(&run).unwrap();
+        // No workflow in this fixture: a permitted resume reaches executable preflight.
+        let reason = |app: &App| {
+            app.execute_runtime_resume(offer.clone(), Default::default())
+                .unwrap_err()
+                .details["reason"]
+                .clone()
+        };
+        for (work_dir, expected) in [
+            (root.join("other"), "preflight-failed"),
+            (root.join("."), "remote-execution-required"),
+        ] {
+            write_json(
+                &state_path,
+                &serde_json::json!({
+                    "remoteTaskConversations": { "remote": {
+                        "localTaskId": run.task_id, "localRunId": run.id, "workDir": work_dir
+                    }}
+                }),
+            )
+            .unwrap();
+            assert_eq!(reason(&app), expected);
+        }
+        assert_eq!(
+            reason(&app.clone_for_background().with_remote_execution()),
+            "preflight-failed"
+        );
+        run.execution.remote_managed = Some(false);
+        write_json(&path, &run).unwrap();
+        std::fs::write(&state_path, "invalid state").unwrap();
+        assert_eq!(reason(&app), "preflight-failed");
+    }
+
+    #[test]
     fn runtime_resume_busy_preserves_identity_fingerprint_and_pending_settlement() {
         use super::intervention::*;
         use super::runtime_resume::*;
@@ -8074,6 +8180,46 @@ mod tests {
             );
         }
         assert!(!dirs.contains(&unrelated));
+    }
+
+    #[test]
+    fn remote_managed_dynamic_leaf_rejects_before_reservation() {
+        let temp = tempdir().unwrap();
+        let app = dynamic_pause_test_app(&temp);
+        let mut leaf = dynamic_pause_node("leaf", DynamicNodeStatus::Paused);
+        leaf.pause_reason = Some(PauseReason::ProcessInterrupted);
+        write_dynamic_pause_fixture(&app, vec![leaf]);
+        bind_resume_test_identity(&app);
+        let locator = super::intervention::InterventionLocator {
+            project_id: app.paths.project_id.clone(),
+            node_id: "leaf".into(),
+            outer_node_id: Some("ai-dynamic".into()),
+            outer_attempt_id: Some("attempt-001".into()),
+            ..resume_test_locator()
+        };
+        let path = app.paths.run_file(&locator.task_id, &locator.run_id);
+        let mut run: RunState = read_json(&path).unwrap();
+        run.execution.remote_managed = Some(true);
+        write_json(&path, &run).unwrap();
+        // An offer can be inspected before admission, even for a legacy graph.
+        let graph_path = app.paths.dynamic_graph_file(
+            &locator.task_id,
+            &locator.run_id,
+            &locator.round_id,
+            "ai-dynamic",
+            "attempt-001",
+        );
+        let mut graph: serde_json::Value = read_json(&graph_path).unwrap();
+        graph["version"] = "0.3".into();
+        write_json(&graph_path, &graph).unwrap();
+        let before = std::fs::read(&graph_path).unwrap();
+        let initial = app.inspect_runtime_resume(locator.clone()).unwrap();
+        let error = app
+            .execute_runtime_resume(initial.offer.clone(), Default::default())
+            .unwrap_err();
+        assert_eq!(error.details["reason"], "remote-execution-required");
+        assert_eq!(app.inspect_runtime_resume(locator).unwrap(), initial);
+        assert_eq!(std::fs::read(&graph_path).unwrap(), before);
     }
 
     #[test]
@@ -11309,7 +11455,16 @@ body")})
     fn dynamic_pause_test_app(temp: &tempfile::TempDir) -> App {
         let repo_root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap();
         std::fs::create_dir_all(repo_root.as_std_path()).unwrap();
-        test_app(repo_root)
+        // These fixtures run in parallel. Let storage derive the runtime root
+        // from this temp repo instead of swapping the shared test home.
+        App::with_config_and_path_config(
+            repo_root,
+            RuntimeConfig::default(),
+            StoragePathConfig {
+                home_env_var: "GOLD_BAND_DYNAMIC_PAUSE_TEST_HOME",
+                ..test_path_config()
+            },
+        )
     }
 
     fn dynamic_pause_node(id: &str, status: DynamicNodeStatus) -> DynamicNodeState {

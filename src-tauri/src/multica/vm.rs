@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use gold_band::config::{DesktopLanguage, RemoteCompletedTask, RemoteWorkspaceRef};
 use gold_band::prompts::{
     RUNTIME_REMOTE_TASK_ATTACHMENT_FAILURES, RUNTIME_REMOTE_TASK_COMPLETION_PROTOCOL,
-    RUNTIME_REMOTE_TASK_CONTEXT, RUNTIME_REMOTE_TASK_DPMS_GATE, RUNTIME_REMOTE_TASK_PARENT_OUTPUT,
-    prompt_by_language, render,
+    RUNTIME_REMOTE_TASK_CONTEXT, RUNTIME_REMOTE_TASK_DPMS_GATE, RUNTIME_REMOTE_TASK_HANDOFF_NOTE,
+    RUNTIME_REMOTE_TASK_PARENT_OUTPUT, prompt_by_language, render,
 };
 use gold_band::provider::PromptHiddenSection;
 use serde::Serialize;
@@ -28,10 +28,7 @@ pub struct RemoteTaskVm {
     pub workspace_id: String,
     pub title: String,
     pub last_activity_at: Option<String>,
-    /// 任务详情（claim-at-send 只读拉取 / claim 响应）才回填：远程任务需求正文（来自 `requirement_text()`），供 composer 预填输入框。
-    ///
-    /// pending 列表不回填（server pending 只给 thread_name，正文仅在任务详情里），
-    /// 故 `from_pending` 留 None，`from_detail` 才覆盖。前端按 Some/None 决定是否预填。
+    /// 仅只读详情回填 composer 的可编辑文本（含任务上下文、指派说明与正文）；列表不预填。
     pub requirement: Option<String>,
     /// 本地 run 链接，供前端整行点击直达本地 conversation-run。
     /// queued 行（`from_pending`）恒 None（无可直达的本地会话）；running 行（`from_active_run`，
@@ -140,14 +137,8 @@ impl RemoteTaskVm {
         Self::from_remote(task, workspace_id)
     }
 
-    /// 任务详情行（claim-at-send 只读拉取 / claim 响应）。回填 `requirement`（正文仅任务详情端点才有：
-    /// pending 列表只给 thread_name）为 composer 预填 = **任务名称块（可选，首行即标题本身）+
-    /// DPMS 溯源块（可选）+ 上游交付说明块（可选）+ 需求正文**（见 [`detail_prefill`]）。溯源块
-    /// （发布计划 / 负责人 / 需求链接）与上游交付说明（父任务完成时留下的交付内容，子任务赖以执行）
-    /// 都是用户需在发送前核对的信息，与需求正文一起构成用户可见可编辑的起始输入；完成输出协议不进
-    /// 预填，由 [`remote_task_hidden_section`] 在发送时隐式注入首条 prompt。read 与 claim 共用此构造
-    /// ——二者响应同构、都带 requirement 来源字段；区别仅在调用时机（read 不改 server 状态、任务仍
-    /// queued；claim 置 dispatched）。
+    /// 只读任务详情通过 [`detail_prefill`] 生成可编辑的起始输入。发送时沿用用户提交的文本，
+    /// claim 只为 [`remote_task_hidden_section`] 提供执行上下文，不重新预填。
     pub fn from_detail(task: &RemoteTask, workspace_id: &str, language: DesktopLanguage) -> Self {
         let mut vm = Self::from_remote(task, workspace_id);
         vm.requirement = detail_prefill(task, language);
@@ -226,7 +217,7 @@ impl RemoteTaskVm {
             workspace_id: workspace_id.to_string(),
             title: display_title(task.title.as_deref(), &task.id),
             last_activity_at: task.last_activity_at.clone(),
-            // pending 列表无正文来源（server pending 只给 thread_name）；任务详情由 from_detail 覆盖。
+            // 不从 pending 摘要预填；只读取任务详情时由 from_detail 覆盖。
             requirement: None,
             local_task_id: None,
             run_id: None,
@@ -247,8 +238,8 @@ impl RemoteTaskVm {
 /// 与「Gold Band runtime context」等既有区段标题同级）。
 pub(crate) const REMOTE_TASK_HIDDEN_SECTION_TITLE: &str = "Gold Band remote task context";
 
-/// composer 预填 = **任务名称块（可选）** + DPMS 溯源块（可选）+ 上游交付说明块（可选）+
-/// 需求正文（来源优先级见 [`RemoteTask::requirement_text`]），块间空行分隔。
+/// composer 预填：任务名称 → DPMS 溯源 → 上游交付说明 → 指派说明 → 需求正文。
+/// 各块可选，块间空行分隔；正文来源优先级见 [`RemoteTask::requirement_text`]。
 ///
 /// 任务名称（`thread_name`）是预填首行——远程任务从 multica 列表点入，输入框自身不带标题展示，
 /// 名称行补齐任务身份上下文；标题由 [`title_block`] 解码（首行即标题本身，无标签前缀），缺省 /
@@ -263,7 +254,7 @@ fn detail_prefill(task: &RemoteTask, language: DesktopLanguage) -> Option<String
         title_block(task),
         dpms_context_block(task, language),
         parent_output_block(task, language),
-        task.requirement_text(),
+        requirement_block(task, language),
     ];
     let joined = blocks
         .into_iter()
@@ -273,25 +264,50 @@ fn detail_prefill(task: &RemoteTask, language: DesktopLanguage) -> Option<String
     (!joined.trim().is_empty()).then_some(joined)
 }
 
-/// 远程任务首条 prompt 的隐式上下文（M5-bk 引入，2026-09-21 二次修正收敛为两块、三次调整收敛为单块）：
+/// 指派说明独立限定执行范围；仅在它出现时为正文加标题，避免与说明混读。
+fn requirement_block(task: &RemoteTask, language: DesktopLanguage) -> Option<String> {
+    let body = task.requirement_text();
+    let Some(note) = task
+        .handoff_note
+        .as_deref()
+        .map(markdown_source_to_plain_text)
+        .filter(|note| !note.trim().is_empty())
+    else {
+        return body;
+    };
+    #[derive(Serialize)]
+    struct HandoffContext<'a> {
+        handoff_note: &'a str,
+        body: Option<&'a str>,
+    }
+    let context = HandoffContext {
+        handoff_note: note.trim(),
+        body: body.as_deref().filter(|text| !text.trim().is_empty()),
+    };
+    let template = prompt_by_language(language, RUNTIME_REMOTE_TASK_HANDOFF_NOTE);
+    Some(render(template, context).expect("remote task handoff note template renders"))
+}
+
+/// 远程任务首条 prompt 的隐式上下文：
 ///
 /// 1. 完成输出协议块（**direct 模式**且 issue 关联的任务才注入，M5-cg 收敛）——写侧协议指令收尾。
 /// 2. 附件软失败清单块（M5-bu，issue 附件下载有失败才注入）——告知 agent 哪些需求附件未能落地，
 ///    需与用户确认替代来源（局部失败隔离：不阻断任务启动，但 agent 不得臆测缺失文件内容）。
+/// 3. DPMS 创建门块（issue 关联且 `dpms_required` 为真，见 [`dpms_gate_block`]）。
 ///
-/// 其余上下文均不在此列——DPMS 溯源块、上游交付说明块与需求正文由 [`detail_prefill`] 预填 composer、
+/// DPMS 溯源、上游交付说明、指派说明与需求正文由 [`detail_prefill`] 预填 composer、
 /// 用户可见可编辑，**同一份上下文只下发一次**（任何块若同时进区段会重复注入）。完成输出协议块**必须**
 /// 留在隐式侧：它落在用户可编辑文本里时，误删即静默断链（agent 不再产出 `completion-output`，
 /// issue done 时无输出可中继）。协议块属 runtime 决定的稳定执行上下文（AGENTS.md system/user prompt
 /// 划分标准），随发送时 claim 响应取值，以 `<hidden>` 区段附在首条 prompt 需求正文之后（对齐
 /// `scheduled_task_context` 隐式注入先例；发送前用户不再可见，会话内可点开审计）。
-/// 两块全缺省（非 direct / 非 issue 关联且无附件失败）→ None（无非隐式上下文，行为与引入区段前一致）。
+/// 三块全缺省时不创建隐式区段。
 ///
 /// M5-cg 产出侧门禁：任务级冻结区段**只承载 direct 协议**——direct 的产出边界就是最终回复本身，
 /// 任务级一份即准；工作流 / auto 的产出资格按**节点身份**各不相同（sink / 标记节点 / 验收节点才
 /// 产出），冻结一份通用文本会让所有节点拿到同一套自我认定规则（M5-cf 内网回归根因）。编排形态的
 /// 协议在节点装配时按指定渲染（引擎 [`gold_band::app::upstream`] + 桌面
-/// `MulticaCompletionProtocolResolver`），冻结区段只留附件失败清单。
+/// `MulticaCompletionProtocolResolver`），冻结区段只留 DPMS 创建门与附件失败清单。
 pub(crate) fn remote_task_hidden_section(
     task: &RemoteTask,
     language: DesktopLanguage,
@@ -537,32 +553,8 @@ mod tests {
     fn fixture_task(id: &str) -> RemoteTask {
         RemoteTask {
             id: id.into(),
-            issue_id: None,
             status: "queued".into(),
-            auth_token: None,
-            prior_session_id: None,
-            parent_task_id: None,
-            title: None,
-            quick_create_prompt: None,
-            chat_message: None,
-            trigger_comment_content: None,
-            autopilot_description: None,
-            handoff_note: None,
-            issue_description: None,
-            last_activity_at: None,
-            issue_kind: None,
-            is_ready: None,
-            release_plan_id: None,
-            dev_user: None,
-            test_user: None,
-            business_story_id: None,
-            origin_url: None,
-            parent_output: None,
-            issue_attachments: Vec::new(),
-            attribution: None,
-            dpms_required: None,
-            system_story_id: None,
-            dpms_product_id: None,
+            ..Default::default()
         }
     }
 
@@ -674,6 +666,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_pending(&task, "ws-1");
         assert_eq!(vm.id, "t-1");
@@ -681,7 +674,7 @@ mod tests {
         assert_eq!(vm.status, "queued");
         assert_eq!(vm.workspace_id, "ws-1");
         assert_eq!(vm.title, "Fix bug");
-        // pending 列表无正文来源 → requirement 留 None（预填只在 claim 后才有）。
+        // pending 列表不预填，只有读取详情才填入 requirement。
         assert!(vm.requirement.is_none());
         // story 拆分：pending 行透传 wire 类型；无就绪标记（dev 不受门控）→ None。
         assert_eq!(vm.kind.as_deref(), Some("dev"));
@@ -720,6 +713,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_pending(&task, "ws-1");
         assert_eq!(vm.kind.as_deref(), Some("test"));
@@ -765,8 +759,7 @@ mod tests {
 
     #[test]
     fn from_detail_fills_requirement_from_source_priority() {
-        // 任务详情（claim-at-send read / claim 响应）：requirement 取来源优先级首个非空
-        // （quick_create > chat > ... > title）；本任务无 DPMS 字段 → 预填即纯正文。
+        // 任务详情正文取来源优先级首个非空值；标题单独预填。
         let task = RemoteTask {
             id: "t-1".into(),
             issue_id: Some("iss-1".into()),
@@ -795,6 +788,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         let requirement = vm.requirement.expect("requirement prefilled");
@@ -834,6 +828,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         assert_eq!(
             RemoteTaskVm::from_detail(&issue, "ws-1", DesktopLanguage::ZhCn)
@@ -871,6 +866,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm_body = RemoteTaskVm::from_detail(&issue_body, "ws-1", DesktopLanguage::ZhCn);
         // 无 DPMS 字段 → 名称行 + 空行 + 正文（issue_description 优先级不变；协议块走隐式注入）。
@@ -880,6 +876,54 @@ mod tests {
         );
         // title 仍是 thread_name，不混进正文。
         assert_eq!(vm_body.title, "Login bug");
+    }
+
+    #[test]
+    fn from_detail_omits_blank_handoff_and_empty_body_heading() {
+        let mut task = fixture_task("t");
+        task.issue_description = Some("原文\n第二行\n".into());
+        for note in [None, Some(" \n\t"), Some("<p>&nbsp;</p>")] {
+            task.handoff_note = note.map(str::to_owned);
+            assert_eq!(
+                RemoteTaskVm::from_detail(&task, "ws", DesktopLanguage::ZhCn).requirement,
+                task.issue_description
+            );
+        }
+
+        task.handoff_note = Some("仅验收登录".into());
+        for body in [None, Some(" \n\t"), Some("<p>&nbsp;</p>")] {
+            task.issue_description = body.map(str::to_owned);
+            assert_eq!(
+                RemoteTaskVm::from_detail(&task, "ws", DesktopLanguage::ZhCn)
+                    .requirement
+                    .as_deref(),
+                Some("【指派说明】\n请优先按以下范围执行：\n仅验收登录")
+            );
+        }
+    }
+
+    #[test]
+    fn from_detail_preserves_handoff_and_non_issue_body_as_literal_text() {
+        let mut task = fixture_task("t");
+        task.handoff_note = Some("dev\\_app &amp; QA\n{{ scope }} `<p>`".into());
+        task.chat_message = Some("a &lt;b&gt;<br>路径 `a\\_b`".into());
+        task.autopilot_description = Some("lower priority".into());
+        assert!(
+            RemoteTaskVm::from_pending(&task, "ws")
+                .requirement
+                .is_none()
+        );
+        for language in [DesktopLanguage::En, DesktopLanguage::JaJp] {
+            let vm = RemoteTaskVm::from_detail(&task, "ws", language);
+            assert_eq!(
+                vm.requirement.as_deref(),
+                Some(concat!(
+                    "[Assignment instructions]\nPrioritize the following scope:\n",
+                    "dev_app & QA\n{{ scope }} `<p>`\n\n",
+                    "[Task content]\na <b>\n路径 `a\\_b`"
+                ))
+            );
+        }
     }
 
     #[test]
@@ -947,6 +991,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         let requirement = vm.requirement.expect("requirement prefilled");
@@ -1013,6 +1058,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         assert_eq!(
             RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn).requirement,
@@ -1078,6 +1124,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let section = remote_task_hidden_section(&task, DesktopLanguage::ZhCn, &[], "direct")
             .expect("hidden section assembled");
@@ -1128,6 +1175,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         for mode in ["workflow", "auto"] {
             assert!(
@@ -1185,6 +1233,7 @@ mod tests {
             dpms_required: Some(true),
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         // direct：协议块 + 门块同区段（门块承载写记忆契约，不与溯源预填重复）。
         let direct = remote_task_hidden_section(&task, DesktopLanguage::ZhCn, &[], "direct")
@@ -1267,6 +1316,7 @@ mod tests {
             dpms_required: Some(false),
             system_story_id: Some(889001),
             dpms_product_id: Some(100943),
+            ..Default::default()
         };
         let requirement = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn)
             .requirement
@@ -1319,7 +1369,7 @@ mod tests {
             chat_message: None,
             trigger_comment_content: None,
             autopilot_description: None,
-            handoff_note: None,
+            handoff_note: Some("只验证登录页".into()),
             issue_description: Some("Steps to repro...".into()),
             last_activity_at: None,
             issue_kind: Some("test".into()),
@@ -1335,16 +1385,20 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         let requirement = vm.requirement.as_deref().expect("requirement prefilled");
-        // 预填四段锚点按出现位置严格递增：任务名称 → DPMS 溯源 → 上游交付说明 → 需求正文（正文收尾）。
+        // 任务名称 → DPMS 溯源 → 上游交付说明 → 指派说明 → 需求正文。
         let anchors = [
             requirement.find("Fix login").expect("task title block"),
             requirement.find("本任务来自 DPMS").expect("dpms block"),
             requirement
                 .find("上游（父工作项）")
                 .expect("upstream handoff block"),
+            requirement.find("【指派说明】").expect("assignment note"),
+            requirement.find("只验证登录页").expect("assignment scope"),
+            requirement.find("【任务内容】").expect("body heading"),
             requirement
                 .find("Steps to repro...")
                 .expect("requirement body"),
@@ -1360,6 +1414,10 @@ mod tests {
             .expect("hidden section");
         assert!(!section.content.contains("上游"));
         assert!(!section.content.contains("部署地址: https://t.example.com"));
+        for visible in ["只验证登录页", "Steps to repro..."] {
+            assert_eq!(requirement.matches(visible).count(), 1);
+            assert!(!section.content.contains(visible));
+        }
         assert!(section.content.contains("completion-output"));
 
         // 英文语言 → 同一数据渲染英文模板（预填上游块 + 区段协议块双语同构）。
@@ -1406,6 +1464,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         assert_eq!(vm.requirement.as_deref(), Some("Fix login\n\nSteps..."));
@@ -1456,6 +1515,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let vm = RemoteTaskVm::from_detail(&task, "ws-1", DesktopLanguage::ZhCn);
         assert_eq!(vm.requirement, None);
@@ -1529,6 +1589,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         let failures = vec![
             AttachmentFailure {
@@ -1620,6 +1681,7 @@ mod tests {
             dpms_required: None,
             system_story_id: None,
             dpms_product_id: None,
+            ..Default::default()
         };
         assert_eq!(RemoteTaskVm::from_pending(&task, "ws-1").title, "t-7");
 
@@ -1859,7 +1921,7 @@ mod tests {
         assert_eq!(vm.title, "In flight");
         // started_at → last_activity_at（在飞任务的「最近活动」即启动时刻）。
         assert_eq!(vm.last_activity_at.as_deref(), Some("2026-08-07T03:00:00Z"));
-        assert!(vm.requirement.is_none()); // 在飞不回填正文（仅 claim 响应有）
+        assert!(vm.requirement.is_none()); // 在飞任务不回填正文。
         // 本地 run 链接齐备（前端 onSelectRun(projectId, taskId, runId) 直达进行中会话）。
         assert_eq!(vm.local_task_id.as_deref(), Some("task-9"));
         assert_eq!(vm.run_id.as_deref(), Some("run-9"));
