@@ -21,7 +21,7 @@ import {
 } from '@/lib/workspace-layout-diagnostics';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
 import { PanelEnvironmentContext, type PanelEnvironment } from '@/lib/workspace-detached';
-import { RightWorkspaceDock } from './RightWorkspaceDock';
+import { RightWorkspaceDock, RightWorkspaceIconRail, RIGHT_WORKSPACE_ICON_RAIL_WIDTH } from './RightWorkspaceDock';
 import {
   ConversationWorkspaceStore,
   conversationDirectoryWorkspaceDataKey,
@@ -35,19 +35,19 @@ import { BrowserNativeLifecycle, notifyBrowserLayoutFrame, resolveBrowserResourc
 import { revokeAttachmentPreviewUrls } from '@/lib/attachment-service';
 import { fileContentStore } from './files/file-content-store';
 import { fileExplorerStore } from './files/file-explorer-store';
-import { isWorkLocationUnavailable, worktreePathOfLocation } from '@/lib/workspace-root';
+import { terminalWorkspace } from '@/lib/workspace-root';
 import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { WorkspaceFileReferencePresentationProvider } from './workspace-file-reference-bridge';
 import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen';
 import {
   conversationPageHasDraftWorkspaceScope,
   reduceWorkspaceAutoCollapse,
-  resolveWorkspaceCanonicalLayout,
+  resolveRightWorkspaceSheetOpenTransition,
   resolveRightWorkspaceWidthFromLayout,
+  resolveWorkspaceCanonicalLayout,
   resolveWorkspacePanelWidthFromLayout,
   resolveWorkspaceUserResizeTarget,
   FALLBACK_WORKSPACE_FILES,
-  resolveRightWorkspaceSheetOpenTransition,
   WORKSPACE_SIDEBAR_DEFAULT_WIDTH,
   WORKSPACE_SIDEBAR_MAX_WIDTH,
   WORKSPACE_SIDEBAR_MIN_WIDTH,
@@ -370,13 +370,12 @@ function WorkspaceShellLayout({
   onResetWorkspaceTaskPage,
   onResetRecentTaskPage,
   onRequestTaskRuns,
-  activeWorkspaceId: _activeWorkspaceId,
+  activeWorkspaceId,
   defaultExpandedWorkspaceId,
   workspaceRevealRequest,
   onRetryReveal,
   onRevealHandled,
   workLocation,
-  repoRoot: repoRootProp,
   children,
 }: WorkspaceShellProps) {
   const { t } = useTranslation();
@@ -391,7 +390,6 @@ function WorkspaceShellLayout({
   const [conversationCollisionBoundary, setConversationCollisionBoundary] = useState<HTMLElement | null>(null);
   const panelGroupElementRef = useRef<HTMLDivElement>(null);
   const panelGroupRef = useRef<GroupImperativeHandle | null>(null);
-  const compactSheetContentRef = useRef<HTMLDivElement>(null);
   const leftPanelRef = useRef<PanelImperativeHandle | null>(null);
   const centerPanelRef = useRef<PanelImperativeHandle | null>(null);
   const rightPanelRef = useRef<PanelImperativeHandle | null>(null);
@@ -401,18 +399,12 @@ function WorkspaceShellLayout({
   const sidebarWidthTouchedRef = useRef(false);
   const resizeFrameRef = useRef<number | null>(null);
   const diagnosticContextRef = useRef<Record<string, unknown>>({});
-  const handledOpenRevisionRef = useRef(workspace.openRevision);
-  const handledWorkspaceScopeRef = useRef(workspace.scopeKey);
-  // Concrete project root for a local terminal: the session worktree path when
-  // the session works in one, else the global repo root (Q10/A1 fallback). The
-  // terminal tab is a self-contained dock resource that owns the shared session
-  // model.
-  const repoRoot = repoRootProp ?? null;
-  // 修复06：worktree 已释放/未解析时不可回退主仓库根目录——unavailable 状态
-  // 一直传递到终端创建入口，用户显式选目录之前不在主仓库自动创建 shell。
-  // C-11：判定复用 workspace-root 的 helper（此前与导出的 helper 重复内联）。
-  const activeWorkspaceUnavailable = isWorkLocationUnavailable(workLocation);
-  const activeWorkspacePath = worktreePathOfLocation(workLocation) ?? repoRoot;
+  const terminalProjectId = active.kind === 'conversation-run' ? active.projectId
+    : conversationPageHasDraftWorkspaceScope(active) ? activeWorkspaceId : null;
+  const terminalPending = active.kind === 'conversation-run' && !workLocation;
+  const { scopeKey: terminalScope, activeWorkspacePath, workspaceName } = terminalWorkspace(
+    vm.workspaces, terminalProjectId, workLocation,
+  );
   const openTerminalResource = useCallback(() => {
     const scopeKey = workspace.scopeKey;
     if (!scopeKey) return;
@@ -425,11 +417,11 @@ function WorkspaceShellLayout({
     });
   }, [workspace, t]);
 
-  useEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
+  useLayoutEffect(() => workspace.registerResourceRenderer('terminal', (resource) => (
     resource.kind === 'terminal'
-      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}><LazyTerminalPanel workspaceRoot={repoRoot} activeWorkspacePath={activeWorkspacePath} activeWorkspaceUnavailable={activeWorkspaceUnavailable} /></Suspense>
+      ? <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">…</div>}>{terminalPending ? <span className="p-3 text-xs text-muted-foreground" role="status">…</span> : <LazyTerminalPanel workspaces={vm.workspaces} scopeKey={terminalScope} workspaceName={workspaceName} activeWorkspacePath={activeWorkspacePath} />}</Suspense>
       : null
-  )), [workspace.registerResourceRenderer, repoRoot, activeWorkspacePath, activeWorkspaceUnavailable]);
+  )), [workspace.registerResourceRenderer, vm.workspaces, terminalScope, workspaceName, activeWorkspacePath, terminalPending]);
 
   // Global Cmd/Ctrl+T opens the terminal dock tab (Q6), unless focus is in a
   // text field where the browser/terminal owns the keystroke.
@@ -444,10 +436,8 @@ function WorkspaceShellLayout({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [openTerminalResource]);
-  const [compactSheetOpen, setCompactSheetOpen] = useState(false);
   const [memoryWorkspace, setMemoryWorkspace] = useState<{ projectId: string; name: string } | null>(null);
   const openProjectMemory = useCallback((workspace: { projectId: string; name: string }) => {
-    setCompactSheetOpen(false);
     setMemoryWorkspace(workspace);
   }, []);
   const autoCollapseStateRef = useRef<WorkspaceAutoCollapseState>({
@@ -492,6 +482,9 @@ function WorkspaceShellLayout({
   const showLeft = !sidebarCollapsed && !autoCollapse.left;
   const rightWorkspaceCompact = wantsRight && autoCollapse.right;
   const showRightDock = wantsRight && !rightWorkspaceCompact;
+  const compactSheetContentRef = useRef<HTMLDivElement>(null);
+  const handled = useRef({ scope: workspace.scopeKey, revision: workspace.openRevision });
+  const [sheetScope, setSheetScope] = useState<string | null>(null);
   if (workspaceLayoutDiagnosticsEnabled) {
     diagnosticContextRef.current = {
       page: active.kind,
@@ -507,7 +500,6 @@ function WorkspaceShellLayout({
         requestedOpen: workspace.requestedOpen,
         preferredWidth: workspace.width,
         autoCollapsed: autoCollapse.right,
-        compact: rightWorkspaceCompact,
         dockVisible: showRightDock,
         tabCount: workspace.tabs.length,
       },
@@ -545,15 +537,13 @@ function WorkspaceShellLayout({
     setSidebarWidth(storedSidebarWidth);
   }, [storedSidebarWidth]);
 
+  const panelBudget = useCallback((width: number) => Math.max(0,
+    Math.round(width - (rightWorkspaceAvailable ? RIGHT_WORKSPACE_ICON_RAIL_WIDTH : 0)),
+  ), [rightWorkspaceAvailable]);
   const evaluateAutoCollapse = useCallback((availableWidth: number) => {
     const current = autoCollapseStateRef.current;
-    const input = {
-      ...autoCollapseInputRef.current,
-      availableWidth: Math.round(availableWidth),
-    };
-    const next = reduceWorkspaceAutoCollapse(current, {
-      ...input,
-    });
+    const input = { ...autoCollapseInputRef.current, availableWidth: panelBudget(availableWidth) };
+    const next = reduceWorkspaceAutoCollapse(current, input);
     if (workspaceLayoutDiagnosticsEnabled) {
       recordWorkspaceLayoutDiagnostic('auto-collapse-evaluated', () => ({
         ...diagnosticContextRef.current,
@@ -573,7 +563,7 @@ function WorkspaceShellLayout({
       });
     }
     return next;
-  }, []);
+  }, [panelBudget]);
 
   useEffect(() => {
     const element = shellRef.current;
@@ -702,28 +692,6 @@ function WorkspaceShellLayout({
     };
   }, []);
 
-  useEffect(() => {
-    if (handledWorkspaceScopeRef.current !== workspace.scopeKey) {
-      handledWorkspaceScopeRef.current = workspace.scopeKey;
-      handledOpenRevisionRef.current = workspace.openRevision;
-      setCompactSheetOpen(false);
-      return;
-    }
-    const transition = resolveRightWorkspaceSheetOpenTransition({
-      compact: rightWorkspaceCompact,
-      previousOpenRevision: handledOpenRevisionRef.current,
-      openRevision: workspace.openRevision,
-    });
-    handledOpenRevisionRef.current = transition.handledOpenRevision;
-    if (transition.openSheet) {
-      setCompactSheetOpen(true);
-    }
-  }, [rightWorkspaceCompact, workspace.openRevision, workspace.scopeKey]);
-
-  useEffect(() => {
-    if (!rightWorkspaceCompact || !wantsRight) setCompactSheetOpen(false);
-  }, [rightWorkspaceCompact, wantsRight]);
-
   const setRightWorkspaceWidth = workspace.setWidth;
   const trackWorkspaceLayout = useCallback((layout: Layout) => {
     if (!workspaceLayoutDiagnosticsEnabled) return;
@@ -796,7 +764,21 @@ function WorkspaceShellLayout({
     }
   }, [appConfig.workspaceLayout.rightWorkspace, setRightWorkspaceWidth, sidebarWidth, workspace.width]);
 
-  const rightWorkspacePresented = showRightDock || (rightWorkspaceCompact && compactSheetOpen);
+  const [navigationSheetOpen, setNavigationSheetOpen] = useState(false);
+  // Read the result of the layout pass above, not the previous render: opening
+  // a resource can itself change the minimum width and force compact mode.
+  useLayoutEffect(() => {
+    const compact = wantsRight && autoCollapseStateRef.current.right;
+    const sameScope = handled.current.scope === workspace.scopeKey;
+    const transition = resolveRightWorkspaceSheetOpenTransition({
+      compact, previousOpenRevision: handled.current.revision, openRevision: workspace.openRevision,
+    });
+    handled.current = { scope: workspace.scopeKey, revision: workspace.openRevision };
+    if (!sameScope || !compact || navigationSheetOpen || memoryWorkspace) setSheetScope(null);
+    else if (transition.openSheet) setSheetScope(workspace.scopeKey);
+  }, [workspace.scopeKey, workspace.openRevision, wantsRight, rightWorkspaceCompact, navigationSheetOpen, memoryWorkspace]);
+  const compactSheetOpen = rightWorkspaceCompact && sheetScope === workspace.scopeKey && !navigationSheetOpen && !memoryWorkspace;
+  const rightWorkspacePresented = showRightDock || compactSheetOpen;
   const removeWorkspace = useCallback(async (projectId: string) => {
     if (!onRemoveWorkspace) return;
     const saved = await fileContentStore.flushAll(projectId);
@@ -807,18 +789,20 @@ function WorkspaceShellLayout({
   }, [onRemoveWorkspace]);
   const toggleRightWorkspace = useCallback(() => {
     if (rightWorkspacePresented) {
-      setCompactSheetOpen(false);
       workspace.closeWorkspace();
       return;
     }
     workspace.openWorkspace();
   }, [rightWorkspacePresented, workspace.closeWorkspace, workspace.openWorkspace]);
+  const rightRail = rightWorkspaceAvailable ? (
+    <RightWorkspaceIconRail expanded={rightWorkspacePresented} onToggleExpanded={toggleRightWorkspace} />
+  ) : null;
   const workspaceFileReferencePresentation = useMemo(
     () => ({ isDocked: showRightDock }),
     [showRightDock],
   );
 
-  const [navigationSheetOpen, setNavigationSheetOpen] = useState(false);
+
   const managementRequest = workspaceRevealRequest?.manageOnly ? workspaceRevealRequest : null;
   useLayoutEffect(() => {
     if (showLeft) setNavigationSheetOpen(false);
@@ -827,7 +811,7 @@ function WorkspaceShellLayout({
   const toggleNavigation = () => {
     // When the dock cannot fit, present the same navigation without changing dock intent.
     const wouldCollapse = !showLeft && reduceWorkspaceAutoCollapse(autoCollapseStateRef.current, {
-      ...autoCollapseInputRef.current, availableWidth: shellRef.current?.clientWidth ?? 0, sidebarManuallyCollapsed: false,
+      ...autoCollapseInputRef.current, availableWidth: panelBudget(shellRef.current?.clientWidth ?? 0), sidebarManuallyCollapsed: false,
     }).left;
     if (wouldCollapse) setNavigationSheetOpen(true);
     else onToggleSidebar();
@@ -905,101 +889,103 @@ function WorkspaceShellLayout({
         onToggleSidebar={toggleNavigation}
         onOpenPersonalAnalytics={onOpenPersonalAnalytics}
         onOpenReleaseNotes={onOpenReleaseNotes}
-        rightWorkspaceOpen={rightWorkspacePresented}
-        onToggleRightWorkspace={rightWorkspaceAvailable ? toggleRightWorkspace : undefined}
-        onOpenTerminal={() => void openTerminalResource()}
       />
-      <ResizablePanelGroup
-        elementRef={panelGroupElementRef}
-        groupRef={panelGroupRef}
-        orientation="horizontal"
-        className="min-h-0 flex-1 bg-sidebar !overflow-x-clip !overflow-y-visible"
-        onLayoutChange={workspaceLayoutDiagnosticsEnabled ? trackWorkspaceLayout : undefined}
-        onLayoutChanged={saveWorkspaceLayout}
-      >
-        <ResizablePanel
-          panelRef={leftPanelRef}
-          id="workspace-navigation"
-          defaultSize={sidebarWidth}
-          minSize={WORKSPACE_SIDEBAR_MIN_WIDTH}
-          maxSize={WORKSPACE_SIDEBAR_MAX_WIDTH}
-          collapsedSize={0}
-          collapsible
-          groupResizeBehavior="preserve-pixel-size"
-          className={cn(!showLeft && 'pointer-events-none overflow-hidden')}
+      <div className="flex min-h-0 flex-1">
+        <ResizablePanelGroup
+          elementRef={panelGroupElementRef}
+          groupRef={panelGroupRef}
+          orientation="horizontal"
+          className="min-h-0 min-w-0 flex-1 bg-sidebar !overflow-x-clip !overflow-y-visible"
+          onLayoutChange={workspaceLayoutDiagnosticsEnabled ? trackWorkspaceLayout : undefined}
+          onLayoutChanged={saveWorkspaceLayout}
         >
-          {showLeft ? sidebar : null}
-        </ResizablePanel>
-        <ResizableHandle
-          elementRef={leftSeparatorRef}
-          id="workspace-left-resize-handle"
-          className={cn('z-20 bg-transparent hover:bg-transparent', !showLeft && 'pointer-events-none opacity-0')}
-          disabled={!showLeft}
-          aria-hidden={!showLeft}
-        />
-        <ResizablePanel
-          panelRef={workspaceLayoutDiagnosticsEnabled ? centerPanelRef : undefined}
-          id="workspace-center"
-          minSize={profile.centerMinWidth}
-          className={cn(
-            'relative z-10 min-w-0 [box-shadow:var(--workspace-main-surface-shadow)]',
-            showLeft && 'rounded-tl-2xl',
-          )}
-          groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-pixel-size' : 'preserve-relative-size'}
-        >
-          <main
-            ref={setConversationCollisionBoundary}
-            data-overlay-collision-boundary={conversationOverlayCollisionBoundary}
-            data-theme-wallpaper-slot="workspace"
-            className={cn('relative flex h-full min-w-0 flex-col overflow-hidden border-t border-sidebar-border bg-gold-workspace', showLeft && 'rounded-tl-2xl border-l')}
+          <ResizablePanel
+            panelRef={leftPanelRef}
+            id="workspace-navigation"
+            defaultSize={sidebarWidth}
+            minSize={WORKSPACE_SIDEBAR_MIN_WIDTH}
+            maxSize={WORKSPACE_SIDEBAR_MAX_WIDTH}
+            collapsedSize={0}
+            collapsible
+            groupResizeBehavior="preserve-pixel-size"
+            className={cn(!showLeft && 'pointer-events-none overflow-hidden')}
           >
-            <CollisionBoundaryContext.Provider value={conversationCollisionBoundary}>
-              {children}
-            </CollisionBoundaryContext.Provider>
-          </main>
-        </ResizablePanel>
-        <ResizableHandle
-          elementRef={rightSeparatorRef}
-          id="workspace-right-resize-handle"
-          className={cn(
-            'z-20 bg-workspace-divider hover:bg-primary/30',
-            !showRightDock && 'pointer-events-none opacity-0',
-          )}
-          disabled={!showRightDock}
-          aria-hidden={!showRightDock}
-        />
-        <ResizablePanel
-          panelRef={rightPanelRef}
-          id="workspace-right"
-          defaultSize={workspace.width}
-          minSize={appConfig.workspaceLayout.rightWorkspace.minWidth}
-          maxSize={appConfig.workspaceLayout.rightWorkspace.maxWidth}
-          collapsedSize={0}
-          collapsible
-          groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-relative-size' : 'preserve-pixel-size'}
-          className={cn(
-            'relative z-10 border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
-            !showRightDock && 'pointer-events-none overflow-hidden',
-          )}
-        >
-          {showRightDock ? (
-            <RightWorkspaceDock
-              acpChatEventPageSize={appConfig.acpChatEventPageSize}
-              acpChatEventWindowPageCount={appConfig.acpChatEventWindowPageCount}
-            />
-          ) : null}
-        </ResizablePanel>
-      </ResizablePanelGroup>
-      {!showLeft && navigationSheetOpen && <Sheet open onOpenChange={open => { if (!open) closeNavigation(); }}>
+            {showLeft ? sidebar : null}
+          </ResizablePanel>
+          <ResizableHandle
+            elementRef={leftSeparatorRef}
+            id="workspace-left-resize-handle"
+            className={cn('z-20 bg-transparent hover:bg-transparent', !showLeft && 'pointer-events-none opacity-0')}
+            disabled={!showLeft}
+            aria-hidden={!showLeft}
+          />
+          <ResizablePanel
+            panelRef={workspaceLayoutDiagnosticsEnabled ? centerPanelRef : undefined}
+            id="workspace-center"
+            minSize={profile.centerMinWidth}
+            className={cn(
+              'relative z-10 min-w-0 [box-shadow:var(--workspace-main-surface-shadow)]',
+              showLeft && 'rounded-tl-2xl',
+              rightWorkspaceAvailable && !showRightDock && 'rounded-tr-2xl',
+            )}
+            groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-pixel-size' : 'preserve-relative-size'}
+          >
+            <main
+              ref={setConversationCollisionBoundary}
+              data-overlay-collision-boundary={conversationOverlayCollisionBoundary}
+              data-theme-wallpaper-slot="workspace"
+              className={cn('relative flex h-full min-w-0 flex-col overflow-hidden border-t border-sidebar-border bg-gold-workspace', showLeft && 'rounded-tl-2xl border-l', rightWorkspaceAvailable && !showRightDock && 'rounded-tr-2xl')}
+            >
+              <CollisionBoundaryContext.Provider value={conversationCollisionBoundary}>
+                {children}
+              </CollisionBoundaryContext.Provider>
+            </main>
+          </ResizablePanel>
+          <ResizableHandle
+            elementRef={rightSeparatorRef}
+            id="workspace-right-resize-handle"
+            className={cn(
+              'z-20 bg-workspace-divider hover:bg-primary/30',
+              !showRightDock && 'pointer-events-none opacity-0',
+            )}
+            disabled={!showRightDock}
+            aria-hidden={!showRightDock}
+          />
+          <ResizablePanel
+            panelRef={rightPanelRef}
+            id="workspace-right"
+            defaultSize={workspace.width}
+            minSize={appConfig.workspaceLayout.rightWorkspace.minWidth}
+            maxSize={appConfig.workspaceLayout.rightWorkspace.maxWidth}
+            collapsedSize={0}
+            collapsible
+            groupResizeBehavior={autoCollapse.rightOwnsWindowResize ? 'preserve-relative-size' : 'preserve-pixel-size'}
+            className={cn(
+              'relative z-10 overflow-hidden rounded-tr-2xl border-t border-workspace-divider [box-shadow:var(--workspace-main-surface-shadow)]',
+              !showRightDock && 'pointer-events-none overflow-hidden',
+            )}
+          >
+            {showRightDock ? (
+              <RightWorkspaceDock
+                acpChatEventPageSize={appConfig.acpChatEventPageSize}
+                acpChatEventWindowPageCount={appConfig.acpChatEventWindowPageCount}
+              />
+            ) : null}
+          </ResizablePanel>
+        </ResizablePanelGroup>
+        {compactSheetOpen ? (
+          <div aria-hidden="true" className="shrink-0 bg-sidebar" style={{ width: RIGHT_WORKSPACE_ICON_RAIL_WIDTH }} />
+        ) : rightRail}
+      </div>
+      {!showLeft && navigationSheetOpen && !memoryWorkspace && <Sheet open onOpenChange={open => { if (!open) closeNavigation(); }}>
         <SheetContent side="left" className="w-[min(92%,22rem)] gap-0 bg-sidebar p-0" onOpenAutoFocus={event => event.preventDefault()}>
           <SheetTitle className="sr-only">{t('conversation.sidebar.workspaces')}</SheetTitle>
           {sidebar}
         </SheetContent>
       </Sheet>}
       <Sheet
-        open={wantsRight && rightWorkspaceCompact && compactSheetOpen}
+        open={compactSheetOpen}
         onOpenChange={(open) => {
-          setCompactSheetOpen(open);
           if (!open) workspace.closeWorkspace();
         }}
       >
@@ -1007,7 +993,8 @@ function WorkspaceShellLayout({
           ref={compactSheetContentRef}
           side="right"
           tabIndex={-1}
-          className="flex w-[min(92%,44rem)] flex-col gap-0 p-0 focus:outline-none sm:max-w-none"
+          showCloseButton={false}
+          className="flex w-[min(92%,44rem)] flex-row gap-0 p-0 focus:outline-none sm:max-w-none"
           overlayProps={{ [overlayOwnerAttribute]: rightWorkspaceOverlayOwner }}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
@@ -1015,13 +1002,16 @@ function WorkspaceShellLayout({
           }}
         >
           <SheetTitle className="sr-only">{t('workspace.rightWorkspace')}</SheetTitle>
-          {rightWorkspaceCompact ? (
-            <div className="flex min-h-0 flex-1 flex-col" data-right-workspace-presentation="sheet">
-              <RightWorkspaceDock
-                acpChatEventPageSize={appConfig.acpChatEventPageSize}
-                acpChatEventWindowPageCount={appConfig.acpChatEventWindowPageCount}
-              />
-            </div>
+          {compactSheetOpen ? (
+            <>
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-right-workspace-presentation="sheet">
+                <RightWorkspaceDock
+                  acpChatEventPageSize={appConfig.acpChatEventPageSize}
+                  acpChatEventWindowPageCount={appConfig.acpChatEventWindowPageCount}
+                />
+              </div>
+              {rightRail}
+            </>
           ) : null}
         </SheetContent>
       </Sheet>

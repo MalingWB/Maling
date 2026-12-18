@@ -1,22 +1,37 @@
-import { ArrowLeft, File, Folder, FolderOpen, Plus, Settings2, UserRound, WandSparkles } from 'lucide-react';
+import { ArrowLeft, File, Folder, FolderOpen, Plug, Plus, Settings2, UserRound, WandSparkles } from 'lucide-react';
 import { useImperativeHandle, useRef, useState, type Ref, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
+import { changeCandidate, useConnectionCandidates } from '@/lib/connection-candidates';
 import type { SlashCatalogGroup, SlashCatalogItem } from '@/lib/slash-command';
 import type { WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
 
 import { ComposerSearchBody, ComposerSearchSubContent, matchesComposerQuery } from './ComposerMenuSearch';
-import { ComposerConnectionMenu, ConnectionChoices, type ComposerConnectionBinding, type ConnectionLabel, type SavedConnectionList } from './ComposerConnectionMenu';
+import { ComposerConnectionMenu, ConnectionChoices, type ComposerConnectionBinding, type ConnectionLabel } from './ComposerConnectionMenu';
 import { ComposerCreateConnectionDialog } from './ComposerCreateConnectionDialog';
-import type { ConversationPage, ServerConnectionVm } from '@/types';
+import { useComposerConnectionContext } from './ComposerConnectionContext';
+import type { ConversationPage } from '@/types';
+
+export function ComposerRunConnections({ scope, binding }: {
+  scope: string;
+  binding: Extract<ComposerConnectionBinding, { kind: 'run' }>;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const context = useComposerConnectionContext(scope, binding, false);
+  if (!context.content && !binding.onAttach) return null;
+  return <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+    {context.content}
+    {binding.onAttach && <ComposerAddMenu connectionsOnly connection={binding} onConnectionSaved={context.onSaved}
+      groups={[]} root={null} disabled={false} textareaRef={textareaRef} onChoose={() => {}} onFile={() => {}} />}
+  </div>;
+}
 
 export type OpenComposerManagement = (page: Extract<ConversationPage, { kind: 'contexts' }>) => void;
-type MenuView = { kind: 'closed' | 'menu' | 'roles' }
-  | { kind: 'create'; rows: ServerConnectionVm[] }
-  | { kind: 'saved'; list: SavedConnectionList };
+type MenuView = { kind: 'closed' | 'menu' | 'roles' | 'create' }
+  | { kind: 'saved'; row: ConnectionLabel };
 
 function WorkspaceFiles({ root, choose, query }: { root: WorkspaceRootRef; choose: (entry: WorkspaceDirectoryEntryVm) => void; query: string }) {
   const { t } = useTranslation();
@@ -41,7 +56,7 @@ function WorkspaceFiles({ root, choose, query }: { root: WorkspaceRootRef; choos
   </>;
 }
 
-export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, rolePickerRef, skillScope, onChoose, onFile, onManage, connection, onConnectionSaved }: {
+export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, rolePickerRef, skillScope, onChoose, onFile, onManage, connection, onConnectionSaved, connectionsOnly = false }: {
   groups: readonly SlashCatalogGroup[];
   root: WorkspaceRootRef | null;
   disabled: boolean;
@@ -54,11 +69,14 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
   onManage?: OpenComposerManagement;
   connection?: ComposerConnectionBinding;
   onConnectionSaved?: (connection: ConnectionLabel) => void;
+  connectionsOnly?: boolean;
 }) {
   const { t } = useTranslation();
   const closeFocus = useRef<'default' | 'handled' | 'composer'>('default');
   const trigger = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState<MenuView>({ kind: 'closed' });
+  const connections = useConnectionCandidates(view.kind === 'create', false);
+  const triggerLabel = t(connectionsOnly ? 'connections.reference.attach' : 'acp.addMenu');
   const roles = groups.find(group => group.id === 'roles')?.items;
   const skills = groups.find(group => group.id === 'agent')?.skills;
   useImperativeHandle(rolePickerRef, () => ({ open: () => {
@@ -71,9 +89,9 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
       connection.onSelect(row);
     },
   } : connection?.onAttach ? connection : undefined;
-  const createConnection = (rows: ServerConnectionVm[]) => {
+  const createConnection = () => {
     closeFocus.current = 'handled';
-    setView({ kind: 'create', rows });
+    setView({ kind: 'create' });
   };
   const pickItem = (item: SlashCatalogItem) => {
     closeFocus.current = 'handled';
@@ -103,12 +121,12 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
   return <><DropdownMenu modal={false} open={view.kind === 'menu' || view.kind === 'saved' || view.kind === 'roles'}
     onOpenChange={open => setView(current => current.kind === 'create' ? current : { kind: open ? 'menu' : 'closed' })}>
     <Tooltip><TooltipTrigger asChild><DropdownMenuTrigger asChild>
-      <Button ref={trigger} variant="ghost" size="icon" className="size-7 shrink-0" disabled={disabled} aria-label={t('acp.addMenu')}>
-        <Plus className="size-4" />
+      <Button ref={trigger} variant="ghost" size="icon" className="size-7 shrink-0" disabled={disabled} aria-label={triggerLabel}>
+        {connectionsOnly ? <Plug className="size-4" /> : <Plus className="size-4" />}
       </Button>
-    </DropdownMenuTrigger></TooltipTrigger><TooltipContent>{t('acp.addMenu')}</TooltipContent></Tooltip>
+    </DropdownMenuTrigger></TooltipTrigger><TooltipContent>{triggerLabel}</TooltipContent></Tooltip>
     <DropdownMenuContent side="top" align="start" data-composer-saved-list={view.kind === 'saved' || undefined}
-      className={view.kind === 'saved' || replacingRole ? 'flex max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] w-72 flex-col overflow-hidden' : undefined}
+      className={view.kind === 'saved' || replacingRole || connectionsOnly ? 'flex max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] w-72 flex-col overflow-hidden' : undefined}
       onCloseAutoFocus={event => {
       const target = closeFocus.current;
       closeFocus.current = 'default';
@@ -118,12 +136,12 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
         textareaRef.current.focus({ preventScroll: true });
       }
     }}>
-      {replacingRole ? <ComposerSearchBody {...roleSearch} /> : view.kind === 'saved' && menuBinding ? <>
-        <DropdownMenuItem className="shrink-0" aria-label={t('common.back')}
+      {replacingRole ? <ComposerSearchBody {...roleSearch} /> : (view.kind === 'saved' || connectionsOnly) && menuBinding ? <>
+        {!connectionsOnly && <DropdownMenuItem className="shrink-0" aria-label={t('common.back')}
           onSelect={event => { event.preventDefault(); setView({ kind: 'menu' }); }}>
           <ArrowLeft />{t('connections.reference.attach')}
-        </DropdownMenuItem>
-        <ConnectionChoices binding={menuBinding} saved={view.list} onCreate={createConnection} />
+        </DropdownMenuItem>}
+        <ConnectionChoices binding={menuBinding} saved={view.kind === 'saved' ? view.row : undefined} onCreate={createConnection} />
       </> : <>
       {Boolean(roles?.length) && <DropdownMenuSub>
         <DropdownMenuSubTrigger><UserRound />{t('acp.mentionRoles')}</DropdownMenuSubTrigger>
@@ -144,10 +162,12 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
       </>}
     </DropdownMenuContent>
   </DropdownMenu>
-    {connection && view.kind === 'create' && <ComposerCreateConnectionDialog connections={view.rows}
+    {connection && view.kind === 'create' && <ComposerCreateConnectionDialog connections={connections}
       onSaved={newest => {
-        onConnectionSaved?.({ id: newest.id, name: newest.name });
-        setView({ kind: 'saved', list: { newest, rows: [newest, ...view.rows.filter(row => row.id !== newest.id)] } });
+        changeCandidate(newest.id, newest);
+        const row = { id: newest.id, name: newest.name };
+        onConnectionSaved?.(row);
+        setView({ kind: 'saved', row });
       }}
       onClose={() => setView({ kind: 'closed' })} restoreFocus={() => trigger.current?.focus()} />}
   </>;

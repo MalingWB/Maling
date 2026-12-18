@@ -390,6 +390,7 @@ impl SshSessionManager {
             .map(|entry| TerminalSessionView {
                 session_id: entry.session_id.clone(),
                 kind: TerminalSessionKind::Remote,
+                scope_key: None,
                 cwd: None,
                 label: Some(remote_label(
                     &entry.connection_name,
@@ -445,6 +446,7 @@ impl SshSessionManager {
         Ok(TerminalSessionView {
             session_id,
             kind: TerminalSessionKind::Remote,
+            scope_key: None,
             cwd: None,
             label: Some(label),
             status: TerminalSessionStatus::Connecting,
@@ -932,6 +934,16 @@ async fn keyboard_interactive(
                 instructions,
                 prompts,
             } => {
+                // RFC 4256 informational rounds have no user input. Only the protocol owner responds.
+                if prompts.is_empty() {
+                    response = handle
+                        .authenticate_keyboard_interactive_respond(Vec::new())
+                        .await
+                        .map_err(|error| SshSessionCommandError::AuthFailed {
+                            reason: error.to_string(),
+                        })?;
+                    continue;
+                }
                 let message = prompt_message(&name, &instructions);
                 // Serialize the prompts exactly as the server sent them; the
                 // frontend renders one input per prompt (echo controls masking).
@@ -964,12 +976,6 @@ async fn keyboard_interactive(
                     timeout_ms = manager.auth_prompt_timeout.as_millis() as u64,
                     "terminal auth prompt awaited"
                 );
-                // 11: every info-request round is surfaced as an `AuthPrompt`
-                // event, empty rounds included (prompts: []). The frontend
-                // answers a zero-prompt round immediately with an empty
-                // answers array (RFC 4256 informational request needs no
-                // user input); for N>0 it collects one answer per prompt in
-                // server order.
                 (manager.sink)(TerminalEvent::AuthPrompt {
                     session_id: session_id.to_string(),
                     message,
@@ -1655,12 +1661,8 @@ mod tests {
         drop(server_thread);
     }
 
-    /// 11 regression: a zero-prompt info-request round (RFC 4256 informational
-    /// only) must surface as an `AuthPrompt` event with an empty `prompts`
-    /// list — the frontend answers it immediately with `[]` without any user
-    /// input — and the flow proceeds to the next round (here: success).
     #[test]
-    fn keyboard_interactive_zero_prompt_round_is_surfaced_and_answered_empty() {
+    fn keyboard_interactive_zero_prompt_round_needs_no_window() {
         let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let config = Arc::new(server::Config {
@@ -1702,23 +1704,15 @@ mod tests {
             .open_remote(request("127.0.0.1", port, None))
             .unwrap();
 
-        // The zero-prompt round arrives as an event with an empty prompts list.
         let deadline = std::time::Duration::from_secs(10);
-        let mut saw_zero_prompt_event = false;
-        // The frontend answers a zero-prompt round immediately with no answers.
-        let mut answered_zero_prompt = false;
         // Events are consumed here, so shell output is accumulated in-loop
         // instead of being re-read from the channel afterwards.
         let mut output = String::new();
         let deadline_at = std::time::Instant::now() + deadline;
         while std::time::Instant::now() < deadline_at {
             match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                Ok(TerminalEvent::AuthPrompt { prompts, .. }) => {
-                    if prompts.is_empty() {
-                        saw_zero_prompt_event = true;
-                        let _ = manager.provide_auth(&view.session_id, Vec::new());
-                        answered_zero_prompt = true;
-                    }
+                Ok(TerminalEvent::AuthPrompt { .. }) => {
+                    panic!("informational round must not allocate a UI responder")
                 }
                 Ok(TerminalEvent::Output { base64, .. }) => {
                     if let Ok(bytes) = STANDARD.decode(&base64) {
@@ -1732,11 +1726,6 @@ mod tests {
                 Err(_) => break,
             }
         }
-        assert!(
-            saw_zero_prompt_event,
-            "the informational round must surface as an AuthPrompt with no prompts"
-        );
-        assert!(answered_zero_prompt, "the test answered the empty round");
         // After the empty round the server accepts: the session reaches
         // Connected (shell output flows) instead of hanging or failing.
         assert!(

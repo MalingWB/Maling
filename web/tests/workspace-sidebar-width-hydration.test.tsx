@@ -31,6 +31,10 @@ vi.mock('@/components/conversation/ProjectMemorySheet', () => ({ ProjectMemorySh
 
 vi.mock('@/components/workspace/RightWorkspaceDock', () => ({
   RightWorkspaceDock: () => <aside data-testid="right-workspace-dock" />,
+  RightWorkspaceIconRail: ({ expanded, onToggleExpanded }: { expanded?: boolean; onToggleExpanded: () => void }) => (
+    <button onClick={onToggleExpanded} data-testid="right-workspace-icon-rail" data-state={expanded ? 'open' : 'closed'} />
+  ),
+  RIGHT_WORKSPACE_ICON_RAIL_WIDTH: 48,
 }));
 
 vi.mock('@/components/ui/resizable', async () => {
@@ -277,7 +281,8 @@ describe('WorkspaceShell sidebar width hydration', () => {
     }
   });
 
-  it('keeps both side-panel width owners stable across run-mode capability changes', async () => {
+  it.each([640, 1290])('presents explicit opens and keeps width owners stable at %i', async width => {
+    const measurement = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(width);
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
@@ -322,6 +327,19 @@ describe('WorkspaceShell sidebar width hydration', () => {
           </WorkspaceShell>,
         );
       });
+      if (width === 640) {
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="right-workspace-icon-rail"]')!.click());
+        expect(container.querySelector('[role="dialog"] [data-testid="right-workspace-dock"]')).not.toBeNull();
+        const rail = '[data-testid="right-workspace-icon-rail"]';
+        expect(container.querySelectorAll(rail)).toHaveLength(1);
+        const compactRail = container.querySelector<HTMLButtonElement>(`[role="dialog"] ${rail}`);
+        expect(compactRail).not.toBeNull();
+        await act(async () => compactRail!.click());
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(container.querySelector(rail)?.getAttribute('data-state')).toBe('closed');
+        return;
+      }
       expect(container.querySelector('[data-testid="conversation-sidebar"]')).not.toBeNull();
       expect(container.querySelector('[data-testid="right-workspace-dock"]')).not.toBeNull();
 
@@ -359,6 +377,7 @@ describe('WorkspaceShell sidebar width hydration', () => {
       expect(resizablePanelHandles.get('workspace-right')?.calls).toContain('expand');
       expect(store.peekShellState(draftScope)).toMatchObject({ requestedOpen: true, width: 690 });
     } finally {
+      measurement.mockRestore();
       await act(async () => root.unmount());
     }
   });

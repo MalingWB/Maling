@@ -259,6 +259,7 @@ function keyEvent(init: {
     ctrlKey: init.ctrlKey ?? false,
     metaKey: init.metaKey ?? false,
     shiftKey: init.shiftKey ?? false,
+    cancelable: true,
     bubbles: true,
   });
   return event;
@@ -359,6 +360,50 @@ describe('terminal clipboard keyboard contract', () => {
     await act(async () => root.unmount());
   });
 
+  it.each([false, true])('pastes once per Ctrl+V even with native default action (shift=%s)', async shiftKey => {
+    const { root, term } = await mountTerminal();
+    try {
+      for (let i = 0; i < 2; i++) {
+        const event = keyEvent({ key: 'v', ctrlKey: true, shiftKey });
+        expect(term.customKeyHandler!(event)).toBe(false);
+        // WebView default dispatches a paste event independently of xterm's handler return value.
+        if (!event.defaultPrevented) term.paste('pasted-text');
+        await act(async () => {});
+        expect(term.pasteCalls).toHaveLength(i + 1);
+      }
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it('reads only on menu selection and allows retry after denial', async () => {
+    vi.mocked(navigator.clipboard.readText).mockClear();
+    clipboardReadResult = null;
+    const { root, term, termHost } = await mountTerminal();
+    try {
+      expect(navigator.clipboard.readText).not.toHaveBeenCalled();
+      for (const value of [null, 'retry']) {
+        clipboardReadResult = value;
+        await openContextMenu(termHost);
+        const item = document.querySelector('[data-terminal-menu-paste]')!;
+        expect(item.getAttribute('aria-disabled')).not.toBe('true');
+        await click(item);
+      }
+      expect(term.pasteCalls).toEqual(['retry']);
+      expect(navigator.clipboard.readText).toHaveBeenCalledTimes(2);
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it('drops a pending paste after switching away from its terminal', async () => {
+    const { root, term } = await mountTerminal();
+    try {
+      let release!: (text: string) => void;
+      vi.mocked(navigator.clipboard.readText).mockReturnValueOnce(new Promise(done => { release = done; }));
+      term.customKeyHandler!(keyEvent({ key: 'v', ctrlKey: true }));
+      await act(async () => root.render(<TerminalView sessionId="sess-x" active={false} />));
+      await act(async () => release('stale'));
+      expect(term.pasteCalls).toEqual([]);
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('pastes clipboard text through term.paste on Ctrl+V', async () => {
     const { root, term } = await mountTerminal();
     const handled = term.customKeyHandler!(keyEvent({ key: 'v', ctrlKey: true }));
@@ -368,14 +413,35 @@ describe('terminal clipboard keyboard contract', () => {
     await act(async () => root.unmount());
   });
 
-  it('writes an inline hint when the clipboard read is denied on Ctrl+V', async () => {
-    const { root, term } = await mountTerminal();
-    clipboardReadResult = null; // denied
-    term.customKeyHandler!(keyEvent({ key: 'v', ctrlKey: true }));
-    await act(async () => {});
+  it('reports denial outside the terminal stream on Ctrl+V', async () => {
+    const { root, term, host } = await mountTerminal();
+    clipboardReadResult = null;
+    await act(async () => { term.customKeyHandler!(keyEvent({ key: 'v', ctrlKey: true })); });
     expect(term.pasteCalls).toEqual([]);
-    expect(term.writes.some((w: string) => w.includes('clipboard'))).toBe(true);
+    expect(host.querySelector('[role="alert"]')).not.toBeNull();
+    expect(term.writes.some((w: string) => w.includes('clipboard'))).toBe(false);
     await act(async () => root.unmount());
+  });
+
+  it('uses the desktop bridge for menu paste and selected Ctrl+C even when web access is denied', async () => {
+    const invoke = vi.fn().mockResolvedValue('桌面\r\ntext');
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+    clipboardReadResult = null;
+    const { root, term, termHost } = await mountTerminal();
+    try {
+      await openContextMenu(termHost);
+      await click(document.querySelector('[data-terminal-menu-paste]')!);
+      expect(term.pasteCalls).toEqual(['桌面\r\ntext']);
+      expect(invoke.mock.calls[0][0]).toBe('read_terminal_clipboard');
+      await selectText(term, '选区');
+      const copy = keyEvent({ key: 'c', ctrlKey: true });
+      term.customKeyHandler!(copy);
+      expect(copy.defaultPrevented).toBe(true);
+      expect(invoke.mock.calls[1].slice(0, 2)).toEqual(['write_terminal_clipboard', { text: '选区' }]);
+    } finally {
+      Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
+      await act(async () => root.unmount());
+    }
   });
 
   it('leaves Cmd+C / Cmd+V untouched on macOS (native event path)', async () => {

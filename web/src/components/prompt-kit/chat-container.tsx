@@ -617,10 +617,10 @@ function ChatContainerLifecycle({
       ':scope > [data-conversation-viewport-footer]',
     )
     // A disclosure can commit before the footer's next ResizeObserver frame.
-    const footerHeight = footer ? syncChatContainerFooterHeight(footer) : 0
+    if (footer) syncChatContainerFooterHeight(footer)
     return compensateContentAnchor(Math.max(0,
       target.getBoundingClientRect().bottom
-        - (viewport.getBoundingClientRect().top + viewport.clientHeight - footerHeight),
+        - (viewport.getBoundingClientRect().top + viewport.clientHeight),
     ))
   }, [compensateContentAnchor, scrollRef])
 

@@ -15,9 +15,11 @@ module.exports = {
     }
   },
   back: async (page) => {
-    const closeSelector = '[aria-label="关闭标签页"]';
-    await page.click(closeSelector);
-    await page.click(closeSelector);
+    // Release both resources explicitly; selecting the active icon only hides the dock.
+    for (const remaining of [1, 0]) {
+      await page.click('[data-right-workspace-rail-close]');
+      await page.waitForFunction(count => document.querySelectorAll('[data-right-workspace-rail-dynamic]').length === count, {}, remaining);
+    }
     await page.waitForSelector('[data-right-workspace-empty="true"]');
     await page.click('[aria-label="收起右侧工作区"]');
     await page.waitForSelector('[aria-label="展开右侧工作区"]');

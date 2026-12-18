@@ -219,6 +219,13 @@ fn remove(app: &AppHandle, label: &str) {
     }
 }
 
+pub(crate) fn trusted_workspace_caller(windows: &WorkspaceWindows, webview: &Webview) -> bool {
+    windows
+        .0
+        .lock()
+        .is_ok_and(|registry| trusted(&registry, webview))
+}
+
 fn trusted(registry: &Registry, webview: &Webview) -> bool {
     webview.label() == MAIN || registry.entries.contains_key(webview.label())
 }

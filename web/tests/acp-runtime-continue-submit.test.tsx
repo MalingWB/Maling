@@ -8,6 +8,7 @@ const apiMocks = vi.hoisted(() => ({
   continueConversationRuntime: vi.fn(),
   recoverConversationRuntime: vi.fn(),
   getAcpSession: vi.fn(),
+  listServerConnections: vi.fn(),
   submitConversationPrompt: vi.fn(),
   stopActiveSession: vi.fn(),
   showConversationMessageAttachment: vi.fn(),
@@ -27,19 +28,21 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
   Markdown: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
 import { ACPChatDialog, createAcpEventWindowCacheKey, type AcpChatDialogHandle } from '@/components/acp/ACPChatDialog';
 import { useAcpComposerDraft, type AcpComposerDraft } from '@/lib/acp-composer-draft';
 import { getRuntimeApi } from '@/api/client';
 import i18n from '@/i18n';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RightWorkspaceProvider, useRightWorkspace } from '@/components/workspace/right-workspace-context';
-import { RightWorkspaceDock } from '@/components/workspace/RightWorkspaceDock';
+import { RightWorkspaceDock, RightWorkspaceIconRail } from '@/components/workspace/RightWorkspaceDock';
 import { ConversationAssetWorkspacePanel } from '@/components/workspace/files/ConversationAssetWorkspacePanel';
 import { DraftAttachmentWorkspacePanel } from '@/components/workspace/files/DraftAttachmentWorkspacePanel';
 import type {
   AcpSessionVm,
   AcpUiEventVm,
   ConversationAttemptLifecycleVm,
+  ServerConnectionVm,
 } from '@/types';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -244,6 +247,8 @@ async function renderPausedDialog(options: {
   initialDraft?: AcpComposerDraft;
   onSubmitManualCheck?: (outcome: 'success' | 'failure') => Promise<void>;
   onOptimisticEventsChange?: (events: AcpUiEventVm[]) => void;
+  workflowValid?: boolean;
+  connectionBinding?: ComposerConnectionBinding;
   initialLifecycle?: ConversationAttemptLifecycleVm;
   isOrchestrated?: boolean;
   runtimeError?: string | null;
@@ -296,6 +301,7 @@ async function renderPausedDialog(options: {
         <ACPChatDialog
           ref={options.dialogRef}
           roleSelectionEnabled={options.isOrchestrated === false}
+          connectionBinding={options.connectionBinding}
           session={nextSession}
           projectId={`project-${id}`}
           taskId={`task-${id}`}
@@ -306,7 +312,7 @@ async function renderPausedDialog(options: {
           runtimeComposerContext={{
             isOrchestrated: options.isOrchestrated ?? true,
             lifecycle,
-            workflowValid: true,
+            workflowValid: options.workflowValid ?? true,
             runtimeError: options.runtimeError,
             runtimeErrorFallback: options.runtimeErrorFallback,
           }}
@@ -317,7 +323,13 @@ async function renderPausedDialog(options: {
           onSubmitManualCheck={options.onSubmitManualCheck}
           onOptimisticEventsChange={options.onOptimisticEventsChange}
         />
-        {options.showAttachmentWorkspace ? <><AttachmentWorkspaceProbe /><RightWorkspaceDock /></> : null}
+        {options.showAttachmentWorkspace ? (
+          <>
+            <AttachmentWorkspaceProbe />
+            <RightWorkspaceDock />
+            <RightWorkspaceIconRail expanded />
+          </>
+        ) : null}
       </TestProviders>,
     );
   });
@@ -501,6 +513,33 @@ describe('ACP programmatic repair admission', () => {
 });
 
 describe('ACP runtime continue submission', () => {
+  it.each(['invalid-workflow', 'runtime-error'] as const)('keeps run connections available for %s', async mode => {
+    const lifecycle = pausedLifecycle();
+    const candidate: ServerConnectionVm = {
+      id: 'remote-connection', name: 'Remote terminal', host: 'server.test', port: 22, username: 'ops',
+      env: 'test', authMethod: 'password', createdAt: '', updatedAt: '', credentialRef: false, jumpMissing: false,
+    };
+    const onAttach = vi.fn().mockResolvedValue(undefined);
+    apiMocks.listServerConnections.mockClear().mockResolvedValue([candidate]);
+    const { container, root } = await renderPausedDialog({
+      workflowValid: mode !== 'invalid-workflow',
+      initialLifecycle: { ...lifecycle, composer: { ...lifecycle.composer, mode } },
+      connectionBinding: { kind: 'run', connections: [], onAttach },
+    });
+    try {
+      expect(apiMocks.listServerConnections).not.toHaveBeenCalled();
+      const button = [...container.querySelectorAll('button')].find(button =>
+        button.getAttribute('aria-label') === i18n.t('connections.reference.attach'),
+      );
+      expect(button).toBeDefined();
+      await act(async () => button!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+      const option = [...document.querySelectorAll<HTMLElement>('[role=menuitemcheckbox]')].find(row => row.textContent?.includes(candidate.name));
+      expect(option).toBeDefined();
+      await act(async () => option!.click());
+      expect(onAttach).toHaveBeenCalledExactlyOnceWith(candidate.id);
+    } finally { await unmount(root); }
+  });
+
   it('keeps a saving draft in the composer until storage succeeds and preserves edits on failure', async () => {
     let rejectSave!: (error: unknown) => void;
     apiMocks.saveConversationComposerDraft.mockReturnValue(new Promise((_, reject) => { rejectSave = reject; }));
@@ -893,7 +932,8 @@ describe('ACP runtime continue submission', () => {
         await flushInteraction(() => thumbnail.click());
         expect(container.querySelector('[data-attachment-workspace-path]')?.getAttribute('data-attachment-workspace-path')).toBe(paths[index]);
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
-        expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(index + 1);
+        expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe(String(index + 1));
+        expect(container.querySelectorAll('[data-right-workspace-rail-dynamic]')).toHaveLength(index + 1);
         expect(apiMocks.showConversationMessageAttachment).toHaveBeenLastCalledWith(
           `project-${id}`, `task-${id}`, `run-${id}`, session.roundId, session.nodeId, session.attemptId,
           'image.png', paths[index], undefined, undefined,
@@ -901,21 +941,21 @@ describe('ACP runtime continue submission', () => {
       }
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenCalledTimes(3);
       await flushInteraction(() => thumbnails[0]!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(3);
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenCalledTimes(4);
-      const tabs = Array.from(container.querySelectorAll<HTMLElement>('[data-right-workspace-tab]'));
+      const dynamicIcons = Array.from(container.querySelectorAll<HTMLElement>('[data-right-workspace-rail-dynamic]'));
       for (const index of [2, 1, 0]) {
-        await flushInteraction(() => tabs[index]!.querySelector('button')!.click());
+        await flushInteraction(() => dynamicIcons[index]!.click());
         expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[index]);
-        expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(3);
+        expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('3');
       }
       // The same canonical relative path in another attempt or branch is a
       // different workspace resource, never an alias of the original tab.
       const otherAttempt = { ...session, attemptId: `${session.attemptId}-other` };
       await render(pausedLifecycle(), otherAttempt, otherAttempt);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(4);
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('4');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[1]);
       expect(apiMocks.showConversationMessageAttachment).toHaveBeenLastCalledWith(
         `project-${id}`, `task-${id}`, `run-${id}`, session.roundId, session.nodeId, otherAttempt.attemptId,
@@ -924,12 +964,13 @@ describe('ACP runtime continue submission', () => {
       const otherBranch = { ...session, branchId: 'branch-other' };
       await render(pausedLifecycle(), otherBranch);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(5);
-      expect(container.querySelector('[data-right-workspace-tab][data-state="active"]')?.getAttribute('data-right-workspace-resource-key')).toContain(':branch-other:');
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('5');
+      const activeIcon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic][aria-pressed="true"]');
+      expect(activeIcon?.getAttribute('data-right-workspace-rail-dynamic')).toContain(':branch-other:');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
       await render(pausedLifecycle(), session);
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-attachment-row="images"] button')!.click());
-      expect(container.querySelectorAll('[data-right-workspace-tab]')).toHaveLength(5);
+      expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('5');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe(images[0]);
     } finally { await unmount(root); }
   });
@@ -978,8 +1019,8 @@ describe('ACP runtime continue submission', () => {
       expect(container.querySelector('[data-attachment-workspace-kind]')?.getAttribute('data-attachment-workspace-kind')).toBe('conversation-asset');
       expect(container.querySelector('[data-attachment-workspace-count]')?.getAttribute('data-attachment-workspace-count')).toBe('2');
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe('data:image/png;base64,AQIDBA==');
-      const draftTab = container.querySelector<HTMLElement>('[data-right-workspace-resource-key^="draft-attachment:"]')!;
-      await flushInteraction(() => draftTab.querySelector('button')!.click());
+      const draftTabIcon = container.querySelector<HTMLElement>('[data-right-workspace-rail-dynamic^="draft-attachment:"]')!;
+      await flushInteraction(() => draftTabIcon.click());
       expect(container.querySelector('[data-workspace-image-canvas] img')?.getAttribute('src')).toBe('blob:detached-draft');
       expect(revoke).not.toHaveBeenCalledWith('blob:detached-draft');
     } finally { await unmount(root); }
