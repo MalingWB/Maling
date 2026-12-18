@@ -166,12 +166,12 @@ describe('slash command input contract', () => {
     clearSlashCommandDismissal(codexContext);
     clearSlashCommandDismissal(claudeContext);
 
-    rememberSlashCommandDismissal(codexContext, '/');
-    expect(restoreSlashCommandDismissal(codexContext, '/', true)).toBe(true);
-    expect(restoreSlashCommandDismissal(claudeContext, '/', true)).toBe(false);
+    rememberSlashCommandDismissal(codexContext, '/', 0);
+    expect(restoreSlashCommandDismissal(codexContext, '/', 0)).toBe(true);
+    expect(restoreSlashCommandDismissal(claudeContext, '/', 0)).toBe(false);
 
-    expect(restoreSlashCommandDismissal(codexContext, '/r', true)).toBe(false);
-    expect(restoreSlashCommandDismissal(codexContext, '/', true)).toBe(false);
+    expect(restoreSlashCommandDismissal(codexContext, '/r', 0)).toBe(false);
+    expect(restoreSlashCommandDismissal(codexContext, '/', 0)).toBe(false);
   });
 });
 describe('slash role catalog', () => {
@@ -190,8 +190,8 @@ describe('slash role catalog', () => {
     expect(groups[0].heading).toBe('');
     expect(groups[1].heading).toBe('Agent');
     expect(groups[0].items.map((item) => item.name)).toEqual(['Development-and-Testing', 'CI-CD']);
-    expect(matchComposerMenuQuery('@')).toEqual({ trigger: '@', query: '' });
-    expect(matchComposerMenuQuery('@CI')).toEqual({ trigger: '@', query: 'CI' });
+    expect(matchComposerMenuQuery('@')).toMatchObject({ trigger: '@', query: '' });
+    expect(matchComposerMenuQuery('@CI')).toMatchObject({ trigger: '@', query: 'CI' });
     expect(matchSlashCommandQuery('@CI')).toBeNull();
     expect(groupsForComposerMenuTrigger(groups, '/').map((group) => group.id)).toEqual(['agent']);
     expect(groupsForComposerMenuTrigger(groups, '@').map((group) => group.id)).toEqual(['roles']);
@@ -240,17 +240,30 @@ describe('slash role catalog', () => {
 });
 
 describe('menu query before existing text', () => {
-  it('reads the trigger from the start of the input up to the caret', () => {
-    expect(matchComposerMenuQueryAt('@hello', 1)).toEqual({ trigger: '@', query: '' });
-    expect(matchComposerMenuQueryAt('/rehello', 3)).toEqual({ trigger: '/', query: 're' });
-    expect(matchComposerMenuQueryAt('hello @', 7)).toBeNull();
+  it('matches the nearest @ anywhere but only matches / at the start', () => {
+    expect(matchComposerMenuQueryAt('hello @', 7)).toEqual({ trigger: '@', query: '', start: 6, end: 7 });
+    expect(matchComposerMenuQueryAt('@hello', 1)).toEqual({ trigger: '@', query: '', start: 0, end: 1 });
+    expect(matchComposerMenuQueryAt('/rehello', 3)).toEqual({ trigger: '/', query: 're', start: 0, end: 3 });
+    expect(matchComposerMenuQueryAt('hello /', 7)).toBeNull();
+    expect(matchComposerMenuQuery('read @abc def')).toBeNull();
+    expect(matchComposerMenuQuery('read @abc\ndef')).toBeNull();
     expect(matchComposerMenuQueryAt('@hello', null)).toBeNull();
   });
 
+  it('only removes the active mention, preserving both sides and the insertion point', () => {
+    const before = '📄@old\n对比@a';
+    const query = '@说明.md';
+    const input = before + query + '和后文';
+    const match = matchComposerMenuQueryAt(input, before.length + query.length);
+    expect(match?.query).toBe('说明.md');
+    expect(replaceComposerMenuQuery(input, match!, '')).toEqual({ input: before + '和后文', caret: before.length });
+  });
+
   it('replaces only the query and keeps one separator before the remaining text', () => {
-    expect(replaceComposerMenuQuery('/rehello', 3, '/review ')).toEqual({ input: '/review hello', caret: 8 });
-    expect(replaceComposerMenuQuery('/re hello', 3, '/review ')).toEqual({ input: '/review hello', caret: 7 });
-    expect(replaceComposerMenuQuery('@srchello', 4, '')).toEqual({ input: 'hello', caret: 0 });
-    expect(replaceComposerMenuQuery('/re', 3, '/review ')).toEqual({ input: '/review ', caret: 8 });
+    const command = { start: 0, end: 3 };
+    expect(replaceComposerMenuQuery('/rehello', command, '/review ')).toEqual({ input: '/review hello', caret: 8 });
+    expect(replaceComposerMenuQuery('/re hello', command, '/review ')).toEqual({ input: '/review hello', caret: 7 });
+    expect(replaceComposerMenuQuery('@srchello', { start: 0, end: 4 }, '')).toEqual({ input: 'hello', caret: 0 });
+    expect(replaceComposerMenuQuery('/re', command, '/review ')).toEqual({ input: '/review ', caret: 8 });
   });
 });
