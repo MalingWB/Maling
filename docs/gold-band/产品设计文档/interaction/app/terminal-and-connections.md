@@ -43,7 +43,7 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 ### 一级入口
 
-- 会话模式左侧栏固定导航区（与 Agent 管理 / 上下文管理 / 运行模式 / 定时任务同组的导航按钮）新增「连接」入口，选中态与其他导航按钮一致并高亮。
+- 会话侧栏「更多 → 连接」打开全局连接管理，不需要先选工作空间。
 - 深度链接：`/chat/connections`（与 `personal-analytics`、`scheduled-tasks` 同一路径层级）。会话模式内从其它页面 push/replace 到该页遵循既有 `pushRoute` / `replaceRoute` 机制。
 - 该页面不提供页内返回 / 面包屑；与同级页面之间通过侧栏导航切换。
 
@@ -228,6 +228,12 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - 门控面：后端 7 个远程命令 `ensure_remote_connections_enabled()` 守卫（`connection.channel-not-supported`）；前端 `TerminalPanel` 远程下拉+连接加载、侧栏「连接」入口、`ConnectionsTerminalPage`（外网显示 disableNotice）。
 
 ### 连接→对话（附连接给 agent，agent 自己连接操控）——设计定稿
+
+仅在渠道允许附加连接时显示「+ → 附连接」。仅支持移除的已有会话保留已绑定连接标签和移除操作，不读取候选列表。首发同时引用角色或技能时，连接审计区段仍可查看，按 ↑ 调回的正文不包含该区段。
+
+当前交互（2026-12-14）取代下文阶段记录中的顶部引用行和独立附连接按钮：统一从输入框「+ → 附连接」查看、附加或取消。打开该子菜单才读取候选。首轮前只修改草稿选择，已创建会话按连接 ID 绑定或解绑，显示的勾选状态以 run 快照为准。没有独立顶部栏。
+
+「新建连接」只保存到连接列表；成功后回到候选，新项不自动选中。保存回执显示在输入框引用区，关闭菜单后仍可见；仅手动选中的连接显示为可移除的具名标签，移除标签不删除连接配置。管理页和对话内表单共享同一个保存动作，短窗口仅滚动字段区，保存与取消始终留在弹窗内。
 - **核心**：只给 agent 一个**非密钥连接 spec**（标识 + 目标），由**应用暴露的工具（MCP）**驱动 agent 连接操控；密钥永不出应用，agent 不重造 SSH。
 - **工具承载**：作为附加 MCP server 注入该 run（复用 `WorkerInvocation.mcp_servers` 槽）：`list_connections`/`open_connection`/`send_input`/`read_output`/`close_connection`。
 - **会话级默认上下文**：连接绑定为该对话的持久上下文，每轮经 `WorkerInvocation.extra_hidden_sections` 注入隐藏上下文；会话顶部显示常驻「连接参考」卡（Popover 悬浮看完整 spec），可移除（移除=从上下文剔除）。

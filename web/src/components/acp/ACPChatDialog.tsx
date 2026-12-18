@@ -171,8 +171,8 @@ import {
   type AttachmentItem,
 } from "@/lib/attachment-service";
 import {
-  acpComposerDraftRolePrefix,
   acpComposerDraftToPromptSubmission,
+  hasDraftContent,
   queuedPromptToAcpComposerDraft,
   useAcpComposerDraft,
   type AcpComposerDraft,
@@ -194,6 +194,12 @@ import { composerWorkspaceFileRefFromEntry, openWorkspaceFileReference } from "@
 import type { ConversationPromptInput, ProfileVm } from "@/types";
 import { readAgentMessageQuote } from "@/lib/agent-message-selection";
 import { AcpConversationComposer, AcpStopButton } from "@/components/conversation/AcpConversationComposer";
+import { ComposerAddMenu, type OpenComposerManagement } from '@/components/conversation/ComposerAddMenu';
+import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
+import { useComposerConnectionContext } from '@/components/conversation/ComposerConnectionContext';
+import { ComposerRoleChip } from '@/components/conversation/ComposerRoleChip';
+import { unavailableSkill } from '@/lib/inline-skill';
+import { catalogRoleSnapshot, composerShortcutKey } from '@/lib/slash-command';
 import { useReadOnlyExperience } from "@/components/ReadOnlyExperience";
 import { ComposerDraftBox, type CapturedComposerDraft } from "@/components/conversation/ComposerDraftBox";
 import { useDirectBackgroundActive } from "@/lib/acp-background-control";
@@ -202,7 +208,7 @@ import { ConversationPromptQueue } from "@/components/conversation/ConversationP
 import { UserMessageMeta } from "@/components/conversation/UserMessageMeta";
 import { UserMessageWorkspaceFiles } from "@/components/conversation/UserMessageWorkspaceFiles";
 import { UserMessageDisclosure } from "@/components/conversation/UserMessageDisclosure";
-import { buildSlashCatalog, committedRoleSnapshot, parseCommittedSlashItem, slashSendableText, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
+import { buildSlashCatalog, leadingNativeCommand, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
 import { useAgentCommands } from "@/hooks/useAgentCommands";
 import { useSlashCommandController } from "@/hooks/useSlashCommandController";
 import { useMentionMenuLabels } from "@/hooks/useMentionWorkspaceFiles";
@@ -466,6 +472,8 @@ interface ACPChatDialogProps {
   directSessionHeader?: AcpDirectSessionHeaderProps;
   /** `@` role selection is a Direct conversation input; Workflow and AUTO nodes use their own profiles. */
   roleSelectionEnabled?: boolean;
+  onOpenComposerManagement?: OpenComposerManagement;
+  connectionBinding?: ComposerConnectionBinding;
   eventIdPrefix?: string;
   eventPageSize?: number;
   eventWindowPageCount?: number;
@@ -1534,6 +1542,8 @@ export function ACPChatDialog(
     showBranchControl = false,
     managedWorktreeBranch,
     roleSelectionEnabled = false,
+    onOpenComposerManagement,
+    connectionBinding,
     onForgeFromHere,
     ref,
   }: ACPChatDialogProps,
@@ -1632,6 +1642,7 @@ export function ACPChatDialog(
   const setComposerWorkspaceFiles = composerDraft.setWorkspaceFiles;
   const workspaceFiles = composerDraft.draft.workspaceFiles;
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const rolePicker = useRef<{ open: () => void }>(null);
   const workspaceFilesRef = useRef(workspaceFiles);
   workspaceFilesRef.current = workspaceFiles;
   const pendingAttachmentsRef = useRef(composerDraft.draft.attachments);
@@ -2742,10 +2753,11 @@ export function ACPChatDialog(
   const slashCatalog = useMemo(
     () => buildSlashCatalog(
       t('acp.slashAgentGroup'),
-      roleProfiles,
+      roleSelectionEnabled ? roleProfiles : [],
       agentCommands.commands,
+      agentCommands.skills,
     ),
-    [agentCommands.commands, roleProfiles, t],
+    [agentCommands.commands, agentCommands.skills, roleSelectionEnabled, roleProfiles, t],
   );
   const mentionLabels = useMentionMenuLabels();
   // Prompt file references resolve against the session's work location.
@@ -2766,6 +2778,7 @@ export function ACPChatDialog(
     groups: slashCatalog,
     contextKey: agentCommands.catalogKey,
     onInputChange: setPrompt,
+    onRole: item => composerDraft.setRole(catalogRoleSnapshot(item)),
     textareaRef: composerTextareaRef,
     mention: {
       root: mentionRoot,
@@ -2775,29 +2788,17 @@ export function ACPChatDialog(
       },
     },
   });
-  const parsedCommittedSlashCommand = useMemo(
-    () => parseCommittedSlashItem(
+  const committedSlashCommand = useMemo(
+    () => leadingNativeCommand(
       prompt,
       slashCommands.catalogItems,
       slashCommands.selectedIdentity,
     ),
     [prompt, slashCommands.catalogItems, slashCommands.selectedIdentity],
   );
-  const committedSlashCommand = useMemo(() => {
-    const role = composerDraft.draft.role;
-    if (!role) return parsedCommittedSlashCommand;
-    return {
-      item: {
-        kind: 'role' as const,
-        id: role.profileId,
-        name: role.name,
-        description: role.name,
-        content: role.content,
-      },
-      prefix: acpComposerDraftRolePrefix(role),
-      suffix: prompt.slice(acpComposerDraftRolePrefix(role).length),
-    };
-  }, [composerDraft.draft.role, parsedCommittedSlashCommand, prompt]);
+  const inheritedRole = roleSelectionEnabled ? effective?.activeRole : null;
+  const selectedRole = composerDraft.draft.role !== undefined ? composerDraft.draft.role
+    : inheritedRole;
   const providerCatalog = useMemo(
     () => acpProviderConfigCatalog(agentRegistry, effective?.provider),
     [agentRegistry, effective?.provider],
@@ -3094,6 +3095,7 @@ export function ACPChatDialog(
   const stopInProgress = composerState.stopInProgress;
   const stopCommandInFlight = composerState.stopCommandInFlight;
   const composerInputDisabled = composerState.inputDisabled;
+  const connectionContext = useComposerConnectionContext(runId, connectionBinding, composerInputDisabled || queueRestorePending);
   // 会话驱动的连接进入口令等待：输入卡片出现在发起它的对话 composer 上方
   // （AskUserQuestion 式，非阻塞）。请求来自口令桥，与本对话 run 精确匹配。
   const conversationOtpRequest = useTerminalOtpRequests().find((request) => request.origin
@@ -3117,7 +3119,7 @@ export function ACPChatDialog(
   const composerProcessingKind: AcpProcessingKind = composerState.processingKind;
   const showComposerStatus = composerState.showStatus;
   const composerStatusLabel = processingLabel(t, composerProcessingKind);
-  const composerPlaceholder = composerPlaceholderText(composerState, t);
+  const composerPlaceholder = composerPlaceholderText(composerState, t, composerShortcutKey(slashCatalog));
   const supersededBy = localLifecycle?.composer.supersededBy;
   const supersededSession = composerState.mode === 'session-superseded'
     && supersededBy
@@ -3127,14 +3129,15 @@ export function ACPChatDialog(
         ...runtimeComposerContext.supersededSessionNavigation,
       }
     : null;
-  const canSubmitPrompt = composerState.canSubmit
+  const missingSkill = unavailableSkill(prompt, agentCommands.skills ?? []);
+  const canSubmitPrompt = !missingSkill && composerState.canSubmit
     && !queueSubmitPending
     && !queueRestorePending
     && !composerDraftStoragePending
     && hasUserPromptPayload(
-      slashSendableText(prompt, committedSlashCommand),
+      prompt,
       pendingAttachments.length,
-      committedRoleSnapshot(committedSlashCommand),
+      composerDraft.draft.roleCarried ? null : composerDraft.draft.role,
       workspaceFiles.length,
     );
   const canSubmitHistory = composerState.canSubmitContent
@@ -3148,18 +3151,15 @@ export function ACPChatDialog(
   const composerDraftSavable = !queueSubmitPending
     && !queueRestorePending
     && hasUserPromptPayload(
-      slashSendableText(prompt, committedSlashCommand),
+      prompt,
       pendingAttachments.length,
-      committedRoleSnapshot(committedSlashCommand),
+      composerDraft.draft.roleCarried ? null : composerDraft.draft.role,
       workspaceFiles.length,
     );
   // The queue surface hides entirely when nothing is pending; the durable
   // mode and suspension resurface with the panel once items exist again.
   const promptQueueVisible = Boolean(promptQueue?.items.length);
-  const composerDraftOccupied = prompt.length > 0
-    || pendingAttachments.length > 0
-    || quotes.length > 0
-    || workspaceFiles.length > 0;
+  const composerDraftOccupied = hasDraftContent(composerDraft.draft);
   const showBranchInfo = Boolean(showBranchControl && projectId);
   const showComposerInfoPanel = showComposerStatus
     || composerSessionSeconds != null
@@ -6140,7 +6140,7 @@ export function ACPChatDialog(
 
   const adoptHistoryText = (content: string): AcpComposerDraft | null => {
     const previous = composerDraft.draft;
-    const next = { content, attachments: [], quotes: [], workspaceFiles: [] };
+    const next = { content, role: previous.role, roleCarried: previous.roleCarried, attachments: [], quotes: [], workspaceFiles: [] };
     if (!composerDraft.clearIfUnchanged(previous)) return null;
     composerDraft.restoreIfEmpty(next);
     previous.attachments.forEach(closeComposerAttachmentPreview);
@@ -6157,6 +6157,15 @@ export function ACPChatDialog(
   ) => {
     const { displayText: draftContent, quotes: submittedQuotes, role: submittedRole } = submission;
     if (!composerState.canSubmitContent || composerState.stopInProgress) return false;
+    if (submittedRole && !roleSelectionEnabled) {
+      setSendError(t('errors.conversation.prompt-role-direct-only'));
+      return false;
+    }
+    const unavailable = unavailableSkill(draftContent, agentCommands.skills);
+    if (unavailable) {
+      setSendError(t('errors.conversation.skill-unavailable', { name: unavailable }));
+      return false;
+    }
     const enqueueing = target === "conversation"
       && composerState.submitTarget === "queue-prompt";
     if (enqueueing) {
@@ -6167,7 +6176,7 @@ export function ACPChatDialog(
       let submissionAccepted = false;
       try {
         const attachmentPaths = await resolveAttachmentPaths(draftSnapshot?.attachments);
-        detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot)
+        detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true)
           ? draftSnapshot
           : null;
         if (draftSnapshot && !detachedDraft) return;
@@ -6236,7 +6245,7 @@ export function ACPChatDialog(
       draftSnapshot?.workspaceFiles ?? [],
     );
     const promptId = promptIdFromEvent(optimisticEvent);
-    const detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot)
+    const detachedDraft = draftSnapshot && composerDraft.clearIfUnchanged(draftSnapshot, true)
       ? draftSnapshot
       : null;
     if (draftSnapshot && !detachedDraft) {
@@ -6442,6 +6451,10 @@ export function ACPChatDialog(
 
   /** Fills the empty composer with a stored payload; false when the composer is no longer empty. */
   const restoreDraftIntoComposer = (draft: ConversationQueuedPromptDraftVm) => {
+    if (draft.role && !roleSelectionEnabled) {
+      setComposerContextError(t('errors.conversation.prompt-role-direct-only'));
+      return false;
+    }
     const restoredDraft = queuedPromptToAcpComposerDraft(draft);
     if (!composerDraft.restoreIfEmpty(restoredDraft)) return false;
     requestAnimationFrame(() => composerTextareaRef.current?.focus());
@@ -6484,7 +6497,7 @@ export function ACPChatDialog(
   const captureComposerDraft = async (): Promise<CapturedComposerDraft | null> => {
     const draftSnapshot = composerDraft.draft;
     if (!draftSnapshot) return null;
-    const input = acpComposerDraftToPromptSubmission(draftSnapshot, committedSlashCommand);
+    const input = acpComposerDraftToPromptSubmission(draftSnapshot, inheritedRole);
     const attachmentPaths = await resolveAttachmentPaths(draftSnapshot.attachments);
     setComposerContextError(null);
     return {
@@ -6728,7 +6741,7 @@ export function ACPChatDialog(
       handleModelSlashCommand(modelSlashArg);
       return;
     }
-    const submission = acpComposerDraftToPromptSubmission(draftSnapshot, committedSlashCommand);
+    const submission = acpComposerDraftToPromptSubmission(draftSnapshot, inheritedRole);
     if (composerState.submitTarget !== "none") {
       await submitPrompt(submission, draftSnapshot);
     }
@@ -6920,7 +6933,7 @@ export function ACPChatDialog(
         const draftSnapshot = historyText !== undefined ? adoptHistoryText(historyText) : composerDraft.draft;
         if (!draftSnapshot) { setRuntimeContinueSubmitting(false); return; }
         const accepted = await submitPrompt(
-          acpComposerDraftToPromptSubmission(draftSnapshot, committedSlashCommand),
+          acpComposerDraftToPromptSubmission(draftSnapshot, inheritedRole),
           draftSnapshot,
           "runtime-continue",
         );
@@ -7668,6 +7681,17 @@ export function ACPChatDialog(
               />
             ) : (
               <AcpConversationComposer
+                roleChip={selectedRole && roleSelectionEnabled && <ComposerRoleChip role={selectedRole} disabled={composerInputDisabled || queueRestorePending}
+                  onReplace={() => rolePicker.current?.open()} onRemove={() => {
+                    composerDraft.setRole(null);
+                    composerTextareaRef.current?.focus();
+                  }} />}
+                connectionContext={connectionContext.content}
+                addMenu={editor => <ComposerAddMenu docked groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement}
+                  textareaRef={composerTextareaRef} connection={connectionBinding} onConnectionSaved={connectionContext.onSaved} disabled={composerInputDisabled || queueRestorePending}
+                  rolePickerRef={rolePicker} skillScope={agentCommands.catalogKey}
+                  onChoose={item => slashCommands.selectCatalogItem(item, committedSlashCommand?.suffix ?? prompt, editor)}
+                  onFile={entry => { if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false); }} />}
                 historyLocator={projectId ? { projectId, taskId, runId, roundId, nodeId, attemptId, outerNodeId, outerAttemptId } : null}
                 prompt={prompt}
                 onPromptChange={setPrompt}
@@ -7677,7 +7701,7 @@ export function ACPChatDialog(
                 attachments={pendingAttachments}
                 quotes={quotes}
                 workspaceFiles={workspaceFiles}
-                contextError={composerContextError}
+                contextError={missingSkill ? t(agentCommands.status === 'loading' ? 'acp.mentionLoading' : 'errors.conversation.skill-unavailable', { name: missingSkill }) : composerContextError}
                 onRemoveQuote={removeQuote}
                 onRemoveWorkspaceFile={removeWorkspaceFile}
                 onOpenWorkspaceFile={openWorkspaceFile}
@@ -11446,11 +11470,13 @@ function processingLabel(
 function composerPlaceholderText(
   state: ReturnType<typeof deriveAcpRuntimeComposerState>,
   t: ReturnType<typeof useTranslation>["t"],
+  shortcutKey: ReturnType<typeof composerShortcutKey>,
 ) {
   if (state.placeholderKind === "stopping") return t("conversation.runtime.composerStoppingPlaceholder");
   if (state.placeholderKind === "runtime-controlled") return t("conversation.runtime.composerRuntimeControlledPlaceholder");
-  if (state.placeholderKind === "message") return state.message && state.message !== "runtime-error" ? state.message : t("acp.composerPlaceholder");
-  return t("acp.composerPlaceholder");
+  if (state.placeholderKind === "message" && state.message && state.message !== "runtime-error") return state.message;
+  const lead = t("acp.composerPlaceholder");
+  return state.inputDisabled ? lead : t(shortcutKey, { lead });
 }
 
 export function pendingPermissionFromEvents(

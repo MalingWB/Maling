@@ -15,6 +15,19 @@ afterEach(() => {
 });
 
 describe('hidden prompt content links', () => {
+  it('keeps sent skill references read-only even when the draft allows removal', async () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<HiddenPromptMessageContent content="已发送〔✦build〕" />));
+      const skill = container.querySelector('[data-inline-skill="build"]');
+      expect(skill?.querySelector('.lucide-wand-sparkles')).toBeTruthy();
+      expect(skill?.querySelector('button')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('projects appended runtime context as an icon link above the visible user message', async () => {
     vi.stubGlobal('ResizeObserver', class {
       observe() {}

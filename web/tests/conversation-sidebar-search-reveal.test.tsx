@@ -34,6 +34,29 @@ const callbacks = {
   onRequestWorkspaceTasks: vi.fn(), onRequestPinnedTasks: vi.fn(), onRequestRecentTasks: vi.fn(), onRequestTaskRuns: vi.fn(),
 };
 
+it('reveals the full row below both stacked sticky headings', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const request = { projectId: 'b', taskId: task.taskId, taskUuid: task.taskUuid, requestId: 87, manageOnly: true };
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+    const row = this.hasAttribute('data-conversation-task-row');
+    const viewport = this.dataset.testid === 'viewport';
+    const top = row ? 44 : 0;
+    const height = viewport ? 300 : 28;
+    return { top, bottom: top + height, height, left: 0, right: 200, width: 200, x: 0, y: top, toJSON: () => ({}) };
+  });
+  try {
+    const render = (reveal: typeof request | null) => act(async () => root.render(<ConversationSidebar {...callbacks}
+      vm={{ ...vm, preferences: { 'workspaces.collapsed': false } }} defaultExpandedWorkspaceId="b"
+      active={{ kind: 'conversation-home' }} workspaceRevealRequest={reveal} />));
+    await render(null);
+    const viewport = host.querySelector<HTMLElement>('[data-testid=viewport]')!;
+    viewport.scrollTop = 100;
+    await render(request);
+    expect(viewport.scrollTop).toBe(88);
+  } finally { await act(async () => root.unmount()); }
+});
+
 it('reveals a search conversation once, without expanding or loading run history', async () => {
   const container = document.createElement('div'); document.body.append(container);
   const root = createRoot(container);

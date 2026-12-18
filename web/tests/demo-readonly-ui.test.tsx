@@ -34,9 +34,9 @@ describe('readonly experience presentation boundary', () => {
       expect([...taskActions].every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
       expect(container.textContent).toContain('conversation.sidebar.more');
       const more = [...container.querySelectorAll('button')].find((button) => button.textContent === 'conversation.sidebar.more')!;
-      await act(async () => more.click());
       for (const [label, kind] of [['conversation.sidebar.remoteTaskManagement', 'remote-tasks'], ['scheduled.management.title', 'scheduled-tasks']]) {
-        const entry = [...container.querySelectorAll('button')].find((button) => button.textContent === label)!;
+        await act(async () => more.click());
+        const entry = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent === label)!;
         expect(entry.disabled).toBe(false);
         await act(async () => entry.click());
         expect(onSelect).toHaveBeenCalledWith({ kind });

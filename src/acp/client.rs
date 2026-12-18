@@ -6367,6 +6367,13 @@ impl<'a> AcpRuntime<'a> {
         }
         if let Some(raw) = user_event.raw.as_mut() {
             raw["originalUserText"] = Value::Bool(prompt.display_text.is_some());
+            if !prompt.display_audit.is_empty()
+                && let Some(text) = user_event.content.as_mut()
+            {
+                raw["originalUserTextBytes"] = Value::from(text.len());
+                text.push_str("\n\n");
+                text.push_str(&prompt.display_audit);
+            }
             raw["turnControlMode"] = serde_json::to_value(prompt.turn_control_mode)?;
             if let (Some(transition_id), Some(transition_cause)) = (
                 prompt.runtime_control_transition_id.as_deref(),
@@ -6583,10 +6590,20 @@ impl<'a> AcpRuntime<'a> {
             .session_id
             .clone()
             .ok_or_else(|| anyhow!("ACP prompt requires a session id"))?;
+        let prior_role = if prompt.visibility != PromptVisibility::Hidden {
+            crate::acp::turn_role::read(&self.paths.attempt_dir)?
+        } else {
+            None
+        };
+        let (wire_prompt, transition) =
+            crate::acp::turn_role::prepare(prompt, prior_role.as_ref(), provider_id, &session_id);
+        if let Some(state) = &transition {
+            crate::acp::turn_role::write(&self.paths.attempt_dir, state)?;
+        }
         let result = self.request_prompt_with_cancel(
             provider_id,
             &session_id,
-            prompt,
+            &wire_prompt,
             prompt_turn,
             restored,
             acp_session_title_refresh_enabled.then_some((
@@ -6597,6 +6614,14 @@ impl<'a> AcpRuntime<'a> {
                 capabilities,
             )),
         )?;
+        if let Some(state) = transition
+            && result.converged
+            && !is_cancel_stop_reason(&result.result)
+            && let Err(error) =
+                crate::acp::turn_role::write(&self.paths.attempt_dir, &state.confirm())
+        {
+            tracing::warn!(%error, "unable to confirm role delivery; the next turn will resend the role");
+        }
         if acp_session_title_refresh_enabled && result.converged {
             self.refresh_session_title_and_persist(
                 workspace_dir,
@@ -12522,6 +12547,7 @@ mod tests {
             system_prompt: String::new(),
             user_prompt: "clarify".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some(prompt_id.to_string()),
@@ -12538,6 +12564,72 @@ mod tests {
             workspace_files: Vec::new(),
             language: crate::config::DesktopLanguage::En,
         }
+    }
+
+    #[test]
+    fn composer_context_role_delivery_tracks_the_actual_session_and_confirmed_turn() {
+        let mut prompt = non_runtime_control_test_prompt("role-turn");
+        let role = crate::provider::UserPromptRole {
+            profile_id: "review".into(),
+            name: "Reviewer".into(),
+            content: "REVIEWER_CONTRACT".into(),
+        };
+        prompt.role = Some(role.clone());
+        prompt.user_prompt =
+            crate::provider::agent_prompt_text("question", &[], Some(&role), prompt.language);
+        let wire_text = |p: &PromptBundle| {
+            let params = session_prompt_params(
+                "test",
+                "session-a",
+                p,
+                true,
+                true,
+                &parse_agent_capabilities(&json!({})),
+            );
+            params["prompt"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let (first, pending) = crate::acp::turn_role::prepare(&prompt, None, "test", "session-a");
+        assert!(wire_text(&first).contains("REVIEWER_CONTRACT"));
+        let pending = pending.unwrap();
+        let (retry, _) =
+            crate::acp::turn_role::prepare(&prompt, Some(&pending), "test", "session-a");
+        assert!(wire_text(&retry).contains("REVIEWER_CONTRACT"));
+        let confirmed = pending.confirm();
+        for _ in 0..2 {
+            let (next, update) =
+                crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a");
+            assert_eq!(wire_text(&next), "question");
+            assert!(update.is_none());
+        }
+        let (rebuilt, _) =
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-b");
+        assert!(wire_text(&rebuilt).contains("REVIEWER_CONTRACT"));
+        let replacement = crate::provider::UserPromptRole {
+            profile_id: "tester".into(),
+            name: "Tester".into(),
+            content: "TESTER_CONTRACT".into(),
+        };
+        prompt.user_prompt =
+            crate::provider::agent_prompt_text("next", &[], Some(&replacement), prompt.language);
+        prompt.role = Some(replacement);
+        let (changed, state) =
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a");
+        assert!(wire_text(&changed).contains("TESTER_CONTRACT"));
+        assert!(!wire_text(&changed).contains("REVIEWER_CONTRACT"));
+        let confirmed = state.unwrap().confirm();
+        prompt.role = None;
+        prompt.user_prompt = "continue".into();
+        let (cleared, state) =
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a");
+        assert!(wire_text(&cleared).contains("default role"));
+        assert!(!wire_text(&cleared).contains("REVIEWER_CONTRACT"));
+        let (plain, _) = crate::acp::turn_role::prepare(
+            &prompt,
+            Some(&state.unwrap().confirm()),
+            "test",
+            "session-a",
+        );
+        assert_eq!(wire_text(&plain), "continue");
     }
 
     #[test]
@@ -18605,6 +18697,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some("prompt-001".to_string()),
@@ -18647,6 +18740,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "follow up".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some("prompt-002".to_string()),
@@ -18715,6 +18809,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: None,

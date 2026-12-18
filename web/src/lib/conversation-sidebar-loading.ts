@@ -9,6 +9,7 @@ import type {
   ConversationTaskRowVm,
 } from '@/types';
 import { parseTimestamp } from '@/lib/datetime';
+import { reconcileSidebarPageRuntime } from './conversation-sidebar-page-runtime';
 
 export const CONVERSATION_TASK_PAGE_SIZE = 7;
 export const CONVERSATION_RUN_PAGE_SIZE = 7;
@@ -227,6 +228,7 @@ export function applyConversationTaskPage(
   sidebar: ConversationSidebarVm,
   page: ConversationTaskPageVm,
   append: boolean,
+  atRequest?: ConversationSidebarVm,
 ): ConversationSidebarVm {
   if (!sidebar.workspaces.some((workspace) => workspace.projectId === page.projectId)) return sidebar;
   const incoming = page.tasks.map(normalizeTask);
@@ -249,7 +251,7 @@ export function applyConversationTaskPage(
       },
     },
   };
-  return { ...next, pinnedTasks: projectPinnedTasks(next) };
+  return reconcileSidebarPageRuntime(sidebar, { ...next, pinnedTasks: projectPinnedTasks(next) }, incoming, atRequest);
 }
 
 export function beginConversationPinnedTaskLoad(sidebar: ConversationSidebarVm): ConversationSidebarVm {
@@ -264,17 +266,18 @@ export function applyConversationPinnedTaskPage(
   sidebar: ConversationSidebarVm,
   page: ConversationPinnedTaskPageVm,
   append: boolean,
+  atRequest?: ConversationSidebarVm,
 ): ConversationSidebarVm {
   const incoming = page.tasks.map(normalizeTask);
   const pinnedTasks = append ? mergeTasks(sidebar.pinnedTasks, incoming) : mergeTasks(incoming, sidebar.pinnedTasks);
-  return {
+  return reconcileSidebarPageRuntime(sidebar, {
     ...sidebar,
     pinnedTasks,
     pinnedTaskPage: {
       status: 'ready',
       nextCursor: pinnedTasks.length >= CONVERSATION_SIDEBAR_TASK_WINDOW ? null : page.nextCursor ?? null,
     },
-  };
+  }, incoming, atRequest);
 }
 
 /** Merged recent rows stay ordered by the backend page order (activity desc). */
@@ -308,18 +311,19 @@ export function applyConversationRecentTaskPage(
   sidebar: ConversationSidebarVm,
   page: ConversationRecentTaskPageVm,
   append: boolean,
+  atRequest?: ConversationSidebarVm,
 ): ConversationSidebarVm {
   const recentTasks = append
     ? mergeRecentTasks(sidebar.recentTasks, page.tasks)
     : mergeRecentTasks(page.tasks, sidebar.recentTasks);
-  return {
+  return reconcileSidebarPageRuntime(sidebar, {
     ...sidebar,
     recentTasks,
     recentTaskPage: {
       status: 'ready',
       nextCursor: recentTasks.length >= CONVERSATION_SIDEBAR_RECENT_WINDOW ? null : page.nextCursor ?? null,
     },
-  };
+  }, page.tasks, atRequest);
 }
 
 /** Collapsing a list drops everything paged beyond the default first page so

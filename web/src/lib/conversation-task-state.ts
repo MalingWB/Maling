@@ -1,6 +1,9 @@
 import type { ConversationRecentTaskRowVm, ConversationSidebarVm, ConversationTaskRowVm } from '@/types';
 import { CONVERSATION_SIDEBAR_RECENT_WINDOW, CONVERSATION_SIDEBAR_TASK_WINDOW, promoteConversationLocatedTask } from '@/lib/conversation-sidebar-loading';
 import { parseTimestamp } from '@/lib/datetime';
+import { dequal } from 'dequal/lite';
+import { findConversationTask } from './conversation-sidebar-page-runtime';
+export { findConversationTask } from './conversation-sidebar-page-runtime';
 
 function sameTask(
   task: Pick<ConversationTaskRowVm, 'projectId' | 'taskId'>,
@@ -8,19 +11,6 @@ function sameTask(
   taskId: string,
 ) {
   return task.projectId === projectId && task.taskId === taskId;
-}
-
-export function findConversationTask(
-  sidebar: ConversationSidebarVm,
-  projectId: string,
-  taskId: string,
-  taskUuid?: string | null,
-) {
-  const matches = (task: ConversationTaskRowVm) => sameTask(task, projectId, taskId) && (!taskUuid || task.taskUuid === taskUuid);
-  return sidebar.tasksByWorkspace[projectId]?.find(matches)
-    ?? sidebar.pinnedTasks.find(matches)
-    ?? sidebar.recentTasks?.find(matches)
-    ?? null;
 }
 
 export function applyConversationTaskSnapshot(
@@ -31,10 +21,8 @@ export function applyConversationTaskSnapshot(
   // 工作空间与近期会话里，靠任务行上的 origin 区分。
   const workspaceTasks = sidebar.tasksByWorkspace[task.projectId] ?? [];
   const taskIndex = workspaceTasks.findIndex((candidate) => sameTask(candidate, task.projectId, task.taskId));
-  const existing = taskIndex >= 0
-    ? workspaceTasks[taskIndex]
-    : sidebar.pinnedTasks.find((candidate) => sameTask(candidate, task.projectId, task.taskId));
-  const mergedTask = existing && task.runHistoryStatus === 'not-loaded'
+  const existing = findConversationTask(sidebar, task.projectId, task.taskId, task.taskUuid);
+  const mergedTask = existing && existing.runHistoryStatus !== 'not-loaded' && task.runHistoryStatus === 'not-loaded'
     ? {
         ...task,
         runs: existing.runs,
@@ -76,30 +64,6 @@ export function applyConversationTaskSnapshot(
 }
 
 /**
- * Fields the memoized `RecentTaskRow` renders. Snapshots arrive as fresh
- * objects on every task refresh, so identity alone cannot detect "no visible
- * change"; only these fields justify rebuilding the row (and the list).
- */
-function sameConversationRecentTaskRow(
-  left: ConversationRecentTaskRowVm,
-  right: ConversationRecentTaskRowVm,
-) {
-  return left.projectId === right.projectId
-    && left.taskId === right.taskId
-    && left.taskUuid === right.taskUuid
-    && left.title === right.title
-    && left.origin === right.origin
-    && left.runMode === right.runMode
-    && left.lastActivityAt === right.lastActivityAt
-    && left.workspaceName === right.workspaceName
-    && left.latestRun?.runId === right.latestRun?.runId
-    && left.latestRun?.status === right.latestRun?.status
-    && left.latestRun?.outcome === right.latestRun?.outcome
-    && left.agentIdentity?.iconKey === right.agentIdentity?.iconKey
-    && left.agentIdentity?.displayName === right.agentIdentity?.displayName;
-}
-
-/**
  * Keeps the merged recent list in sync with one authoritative task snapshot:
  * an already-listed row is updated in place; a brand-new task joins the front
  * so a conversation created in this client is immediately visible. Rows from
@@ -114,7 +78,7 @@ function upsertConversationRecentTask(
   if (index >= 0) {
     const current = recentTasks[index];
     const updated: ConversationRecentTaskRowVm = { ...task, workspaceName: current.workspaceName };
-    if (sameConversationRecentTaskRow(current, updated)) return recentTasks;
+    if (dequal(current, updated)) return recentTasks;
     const next = [...recentTasks];
     next[index] = updated;
     return next;

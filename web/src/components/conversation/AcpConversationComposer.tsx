@@ -100,6 +100,9 @@ export interface AcpConversationComposerProps {
   queueSubmit: boolean;
   /** Composer draft box entry, rendered beside the attachment button. */
   draftBox?: ReactNode;
+  addMenu?: ((editor: { value: string; onChange: (value: string) => void }) => ReactNode) | null;
+  roleChip?: ReactNode;
+  connectionContext?: ReactNode;
   supersededSession?: {
     label: string;
     href: string;
@@ -134,7 +137,7 @@ export function AcpConversationComposer(props: AcpConversationComposerProps) {
     onDragOver={(event) => event.preventDefault()} onDrop={(event) => event.preventDefault()}
     onPaste={(event) => event.preventDefault()} onFilesChange={noop} onPickFiles={noop}
     canStop={false} canSubmit={false} canSubmitHistory={false} sendButtonBusy={false} showRuntimeContinue={false}
-    configBar={null} supersededSession={null} />;
+    configBar={null} addMenu={null} roleChip={null} connectionContext={null} supersededSession={null} />;
 }
 
 export function AcpStopButton({ onStop, stopInProgress, stopCommandInFlight }: Pick<
@@ -163,6 +166,9 @@ export function AcpStopButton({ onStop, stopInProgress, stopCommandInFlight }: P
 }
 
 function AcpConversationComposerContent({
+  addMenu,
+  roleChip,
+  connectionContext,
   historyLocator,
   prompt,
   onPromptChange,
@@ -295,6 +301,7 @@ function AcpConversationComposerContent({
         >
           {!inputDisabled && !attachedPanelVisible ? <ComposerResizeHandle resize={resize} /> : null}
           <ComposerContextArea
+            connectionContext={connectionContext}
             quotes={history.browsing ? [] : quotes}
             workspaceFiles={history.browsing ? [] : workspaceFiles}
             attachments={history.browsing ? [] : attachments}
@@ -389,6 +396,7 @@ function AcpConversationComposerContent({
                 className="hidden"
                 onChange={onFilesChange}
               />
+              {addMenu?.(history)}
               <PromptInputAction tooltip={t('acp.attachHint')}>
                 <Button
                   className="size-7 rounded-full"
@@ -402,9 +410,10 @@ function AcpConversationComposerContent({
                 </Button>
               </PromptInputAction>
               {draftBox}
-              <div className="min-w-0 flex-1">{configBar}</div>
+              {roleChip}
             </div>
             <PromptInputActions className={ACP_SESSION_COMPOSER_LAYOUT.trailingActionsClassName}>
+              {configBar}
               {canStop ? (
                 <AcpStopButton
                   onStop={onStop}

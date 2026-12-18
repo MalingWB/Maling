@@ -22,7 +22,12 @@ export function routeFromPath(pathname: string): AppRoute {
     if (segments[1] === 'browser') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'browser' } };
     if (segments[1] === 'personal-analytics') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'personal-analytics' } };
     if (segments[1] === 'agents') return { uiMode: 'conversation', module: 'agent-management', taskPage: taskListPage, conversationPage: { kind: 'agents' } };
-    if (segments[1] === 'contexts') return { uiMode: 'conversation', module: 'knowledge-base', taskPage: taskListPage, conversationPage: { kind: 'contexts' } };
+    if (segments[1] === 'contexts') {
+      const tab = segments[2];
+      const page: ConversationPage = tab === 'profiles' || tab === 'skills' || tab === 'mcp'
+        ? { kind: 'contexts', tab } : { kind: 'contexts' };
+      return { uiMode: 'conversation', module: 'knowledge-base', taskPage: taskListPage, conversationPage: page };
+    }
     if (segments[1] === 'forge-history') return { uiMode: 'conversation', module: 'task-orchestration', taskPage: taskListPage, conversationPage: { kind: 'forge-history' } };
     if (segments[1] === 'run-modes') {
       const tab = segments[2];
@@ -103,7 +108,7 @@ export function pathFromRoute(module: PrimaryModule, taskPage: TaskPage, convers
     if (conversationPage.kind === 'browser') return '/chat/browser';
     if (conversationPage.kind === 'personal-analytics') return '/chat/personal-analytics';
     if (conversationPage.kind === 'agents') return '/chat/agents';
-    if (conversationPage.kind === 'contexts') return '/chat/contexts';
+    if (conversationPage.kind === 'contexts') return conversationPage.tab ? `/chat/contexts/${conversationPage.tab}` : '/chat/contexts';
     if (conversationPage.kind === 'forge-history') return '/chat/forge-history';
     if (conversationPage.kind === 'run-mode-management') {
       if (conversationPage.projectId && conversationPage.taskId && conversationPage.runId) {

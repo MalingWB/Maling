@@ -14268,7 +14268,7 @@ pub(crate) fn prepare_dynamic_acp_prompt(
     outer_attempt_id: &str,
     dynamic_node_id: &str,
     dynamic_attempt_id: &str,
-    prompt: String,
+    prompt: ConversationPromptInput,
     prompt_id: Option<String>,
     continue_ref: Option<serde_json::Value>,
 ) -> Result<PreparedAcpPrompt> {
@@ -14338,9 +14338,12 @@ pub(crate) fn prepare_dynamic_acp_prompt(
             SessionMode::New
         },
         continue_ref,
-        Some(prompt),
+        Some(conversation_agent_prompt_text(
+            &prompt,
+            app.config.desktop_language,
+        )),
         logical_prompt_id,
-        None,
+        Some(prompt),
         PromptVisibility::Visible,
         UserPromptRenderMode::UserMessage,
         Vec::new(),
@@ -14349,7 +14352,11 @@ pub(crate) fn prepare_dynamic_acp_prompt(
     )?;
     invocation.turn_control_mode = TurnControlMode::NonRuntimeControlled;
     invocation.runtime_control_intent = RuntimeControlIntent::ManualFollowUp;
-    invocation.extra_hidden_sections.clear();
+    invocation.extra_hidden_sections.retain(|section| {
+        section
+            .title
+            .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
+    });
     let prompt = prepare_prompt_bundle(&mut invocation)?;
     Ok(PreparedAcpPrompt {
         prompt,
@@ -14709,6 +14716,14 @@ fn build_dynamic_worker_invocation(
     } else {
         Vec::new()
     };
+    extra_hidden_sections.extend(crate::acp::commands::turn_skill_sections(
+        user_prompt_render_mode,
+        &task_prompt_input,
+        prompt_display.as_ref(),
+        node.provider.as_deref(),
+        &workspace_dir,
+        &ctx.app.config.agents,
+    )?);
     let invocation = WorkerInvocation {
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,

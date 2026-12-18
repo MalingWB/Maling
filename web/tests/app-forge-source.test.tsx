@@ -86,7 +86,7 @@ it.each(['draft', 'onboarding-only', 'direct', 'unavailable'] as const)('hands o
   await act(async () => [...host.querySelectorAll('header button')].find(b => b.textContent === i18n.t('forge.entry.action'))!.click());
   expect(digest).toHaveBeenCalledExactlyOnceWith('default', materialLocators);
   if (branch === 'unavailable') {
-    expect(location.pathname).toBe('/chat/contexts');
+    expect(location.pathname).toBe('/chat/contexts/skills');
     expect(document.body.textContent).toContain(i18n.t('contextManagement.skills.forgeModeUnavailable'));
     expect(host.querySelector('[role="checkbox"][aria-checked="true"]')).not.toBeNull();
     expect(create).not.toHaveBeenCalled();

@@ -72,6 +72,37 @@ afterEach(() => {
 });
 
 describe('ConversationSidebar recent section', () => {
+  it('uses the same two heading levels for pins and workspaces, with independent disclosure', () => {
+    const vm = recentSidebar(null);
+    const task = vm.recentTasks[0];
+    vm.workspaces = [{ projectId: task.projectId, name: task.workspaceName, workspacePath: '/a' }];
+    vm.preferences = { 'workspaces.collapsed': false };
+    vm.lastActiveWorkspaceId = task.projectId;
+    vm.pinRefs = [{ projectId: task.projectId, taskId: task.taskId }];
+    vm.pinnedTasks = [task]; vm.tasksByWorkspace = { [task.projectId]: [task] };
+    const { container, root } = mount(vm, () => {});
+    const get = (selector: string) => container.querySelector<HTMLButtonElement>(selector)!;
+    try {
+      const pinned = get('[data-conversation-sidebar-heading="pinned"]');
+      const workspaces = get('[data-conversation-sidebar-heading="workspaces"]');
+      expect(pinned.parentElement!.className).toBe(workspaces.parentElement!.className);
+      const folder = get('[data-conversation-pinned-workspace-id]');
+      const workspace = get('[data-conversation-workspace-id]');
+      expect(folder.className).toBe(workspace.className);
+      expect(folder.parentElement!.className).toBe(workspace.parentElement!.className);
+      expect(folder.querySelector('.lucide-folder-open')).not.toBeNull();
+      act(() => folder.click());
+      expect(folder.getAttribute('aria-expanded')).toBe('false');
+      expect(folder.querySelector('.lucide-folder')).not.toBeNull();
+      expect(container.querySelector('[data-conversation-task-row="pinned"]')).toBeNull();
+      expect(workspace.getAttribute('aria-expanded')).toBe('true');
+      act(() => pinned.click());
+      expect(workspaces.getAttribute('aria-expanded')).toBe('true');
+      act(() => pinned.click());
+      act(() => get('[data-conversation-pinned-workspace-id]').click());
+      expect(container.querySelector('[data-conversation-task-row="pinned"]')).not.toBeNull();
+    } finally { act(() => root.unmount()); }
+  });
   it('renders as the last group of the shared scroll tree without structural separators', () => {
     // 2026-11-05 IA: pinned / workspaces / recent are groups of one scrolling
     // sidebar tree — no fixed-height recent tail, no boundary separators; the

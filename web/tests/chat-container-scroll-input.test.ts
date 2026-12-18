@@ -124,6 +124,7 @@ describe('chat scroll input ownership', () => {
 
   it.each(['blank', 'blur', 'cancel', 'release'] as const)(
     'keeps following a layout displacement after %s', async (scenario) => {
+      vi.useFakeTimers();
       const { root, context, viewport, changes } = await mount();
       try {
         await act(async () => {
@@ -135,10 +136,10 @@ describe('chat scroll input ownership', () => {
           viewport.dispatchEvent(new Event('scroll'));
         });
         expect(changes.mock.calls.filter(([following]) => !following)).toEqual([]);
-        await act(async () => { await new Promise(resolve => window.setTimeout(resolve, 40)); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(40); });
         expect(context.current!.isAtBottom).toBe(true);
         expect(viewport.scrollTop).toBe(199);
-      } finally { await act(async () => root.unmount()); }
+      } finally { await act(async () => root.unmount()); vi.useRealTimers(); }
     },
   );
 
