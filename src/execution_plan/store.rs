@@ -162,13 +162,29 @@ pub fn publish_initial_auto(
     run_id: &str,
     config: ConversationAutoConfig,
 ) -> PlanResult<ExecutionPlanSnapshot> {
+    publish_initial_auto_at_revision(
+        paths,
+        task_id,
+        run_id,
+        config,
+        read_authoring_revision(paths, task_id),
+    )
+}
+
+pub(crate) fn publish_initial_auto_at_revision(
+    paths: &GoldBandPaths,
+    task_id: &str,
+    run_id: &str,
+    config: ConversationAutoConfig,
+    source_authoring_revision: u64,
+) -> PlanResult<ExecutionPlanSnapshot> {
     publish_initial(
         paths,
         task_id,
         run_id,
         ExecutionPlanRunMode::Auto,
         ExecutionPlanPayload::Auto { config },
-        read_authoring_revision(paths, task_id),
+        source_authoring_revision,
     )
 }
 

@@ -3942,6 +3942,10 @@ mod tests {
 
         crate::state::tests::with_isolated_home(|paths| {
             let id: ManagedAgentId = "fixture-plan-selection".parse().unwrap();
+            let root = paths.repo_root.join("selected-workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            let selected = GoldBandPaths::new(root);
+            assert_ne!(paths.project_id, selected.project_id);
             let mut agent =
                 gold_band::config::catalog_agent_default_config("codebuddy-code").unwrap();
             agent.adapter.command = std::env::current_exe()
@@ -3970,8 +3974,8 @@ mod tests {
                 settings
                     .conversation_workspaces
                     .push(ConversationWorkspaceEntry {
-                        project_id: paths.project_id.clone(),
-                        workspace_path: paths.repo_root.to_string(),
+                        project_id: selected.project_id.clone(),
+                        workspace_path: selected.repo_root.to_string(),
                         name: "Fixture".into(),
                         added_at: "1Z".into(),
                     });
@@ -3981,13 +3985,19 @@ mod tests {
             let state = DesktopState::new(context);
             let (tx, rx) = std::sync::mpsc::channel();
             state.agent_selection.get_or_init(|| {
-                std::sync::Arc::new(move |id, result| {
-                    tx.send((id, result.is_ok())).unwrap();
+                std::sync::Arc::new(move |id, result, scope| {
+                    tx.send((
+                        id,
+                        result.is_ok(),
+                        scope.project_id.clone(),
+                        scope.repo_root.clone(),
+                    ))
+                    .unwrap();
                 })
             });
             // Keep a live snapshot while the disk projection is unavailable.
             std::fs::remove_file(paths.agent_diagnostics_file()).unwrap();
-            let (workspace, _) = super::execution_plan_app(&state, &paths.project_id).unwrap();
+            let (workspace, _) = super::execution_plan_app(&state, &selected.project_id).unwrap();
             assert!(
                 workspace
                     .provider_diagnostics()
@@ -4008,7 +4018,10 @@ mod tests {
                 }),
             ).unwrap();
             workspace.executable_task_workflow(task).unwrap();
-            assert_eq!(rx.try_recv().unwrap(), (id, true));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                (id, true, selected.project_id, selected.repo_root)
+            );
             assert!(rx.try_recv().is_err());
         });
     }

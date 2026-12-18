@@ -11,6 +11,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (request.id == null) continue;
   mark(request.method);
   if (mode === 'cwd' && request.method === 'session/new') mark(request.params.cwd);
+  if (mode === 'hold-session' && request.method === 'session/new') {
+    const deadline = Date.now() + 20_000;
+    while (!existsSync(counter + '.release') && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
   if (mode === 'failure') {
     send({ id: request.id, error: { code: -32603, message: 'synthetic' } });
     continue;

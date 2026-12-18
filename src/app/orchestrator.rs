@@ -1188,13 +1188,31 @@ impl App {
         let prepared = prepare_task_run(self, task_id, None, Some(task_uuid))?.accept();
         launch_prepared_run_background(self, task_id, prepared)
     }
+
+    /// The accepted occurrence owns its execution settings. Reusing a task
+    /// does not make the task's next-run settings the source of this Run.
+    pub fn prepare_scheduled_auto_run(
+        &self,
+        task_id: &str,
+        config: crate::config::ConversationAutoConfig,
+    ) -> Result<PreparedRun> {
+        prepare_run_snapshot(
+            self,
+            task_id,
+            RunWorkflowInput::ScheduledAuto(config),
+            None,
+            RunSnapshotScope::Task(None),
+        )
+    }
 }
 
 enum RunWorkflowInput {
+    Task,
     Authoring(TaskAuthoringWorkflow),
     // New tasks supply an explicit config. Reruns read the authoritative task
     // settings and revision together, after the optional Git preflight.
     Auto(Option<crate::config::ConversationAutoConfig>),
+    ScheduledAuto(crate::config::ConversationAutoConfig),
     Snapshot(WorkflowDsl),
 }
 
@@ -1206,25 +1224,7 @@ fn prepare_task_run(
 ) -> Result<PreparedRun> {
     let workflow = match workflow_override {
         Some(path) => RunWorkflowInput::Snapshot(read_json(path)?),
-        None => {
-            let authoring = if let Some(uuid) = trial_uuid {
-                let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
-                let _guard = crate::execution_plan::acquire_dispatch_read(&key)?;
-                let (_, task) = app
-                    .checked_task_locator(task_id)
-                    .map_err(|_| super::ConversationTaskNotFound)?;
-                anyhow::ensure!(
-                    !uuid.trim().is_empty()
-                        && task.uuid.as_deref() == Some(uuid)
-                        && task.origin == Some(crate::runtime::TaskOrigin::ForgeTrial),
-                    super::ConversationTaskNotFound
-                );
-                app.task_authoring_workflow(task_id)?
-            } else {
-                app.task_authoring_workflow(task_id)?
-            };
-            RunWorkflowInput::Authoring(authoring)
-        }
+        None => RunWorkflowInput::Task,
     };
     prepare_run_snapshot(
         app,
@@ -1255,7 +1255,7 @@ pub(crate) fn prepare_run_in_worktree_at(
 ) -> Result<PreparedRun> {
     let workflow = match workflow_override {
         Some(path) => RunWorkflowInput::Snapshot(read_json(path)?),
-        None => RunWorkflowInput::Authoring(app.task_authoring_workflow(task_id)?),
+        None => RunWorkflowInput::Task,
     };
     prepare_run_snapshot(
         app,
@@ -1347,42 +1347,58 @@ fn prepare_run_snapshot(
     scope: RunSnapshotScope<'_>,
 ) -> Result<PreparedRun> {
     let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
-    let auto_guard = matches!(&input, RunWorkflowInput::Auto(_))
-        .then(|| crate::execution_plan::acquire_dispatch_read(&key))
-        .transpose()?;
+    use super::execution_plan_service::AutoSource;
+    let read = crate::execution_plan::acquire_dispatch_read(&key)?;
     let task_uuid = match &scope {
-        RunSnapshotScope::Task(Some(uuid)) => Some((*uuid).to_owned()),
+        RunSnapshotScope::Task(Some(uuid)) => {
+            let (_, task) = app
+                .checked_task_locator(task_id)
+                .map_err(|_| super::ConversationTaskNotFound)?;
+            anyhow::ensure!(
+                !uuid.trim().is_empty()
+                    && task.uuid.as_deref() == Some(*uuid)
+                    && task.origin == Some(crate::runtime::TaskOrigin::ForgeTrial),
+                super::ConversationTaskNotFound
+            );
+            task.uuid
+        }
         _ => app.task_show(task_id)?.uuid,
     };
+    let revision = crate::execution_plan::read_authoring_revision(&app.paths, task_id);
+    let from_task = matches!(input, RunWorkflowInput::Task);
     let (workflow, model_bindings, auto) = match input {
+        RunWorkflowInput::Task => {
+            let authoring = app.task_authoring_workflow(task_id)?;
+            (authoring.workflow, Some(authoring.model_bindings), None)
+        }
         RunWorkflowInput::Authoring(authoring) => {
             (authoring.workflow, Some(authoring.model_bindings), None)
         }
         RunWorkflowInput::Auto(config) => {
-            let config = match config {
-                Some(config) => config,
-                None => app.conversation_auto_config_for_task(task_id)?,
-            };
-            let revision = crate::execution_plan::read_authoring_revision(&app.paths, task_id);
-            let task_config_existed = app.paths.task_auto_config_file(task_id).try_exists()?;
-            let workflow = crate::execution_plan::compile_auto_workflow(Some(&config));
+            let auto = app.auto_for_run(task_id, config)?;
             (
-                workflow,
+                crate::execution_plan::compile_auto_workflow(Some(&auto.0)),
                 None,
-                Some((config, revision, task_config_existed)),
+                Some(auto),
             )
         }
+        RunWorkflowInput::ScheduledAuto(config) => (
+            crate::execution_plan::compile_auto_workflow(Some(&config)),
+            None,
+            Some((config, AutoSource::Scheduled)),
+        ),
         RunWorkflowInput::Snapshot(workflow) => (workflow, None, None),
     };
-    drop(auto_guard);
+    drop(read);
     let bindings = model_bindings.as_ref();
     let empty = WorkflowModelBindings::default();
     let diagnostics = app.workflow_diagnostics([(&workflow, bindings.unwrap_or(&empty))], true);
-    let workflow = match bindings {
-        Some(bindings) => {
-            validate_and_inject(&workflow, bindings, &app.config.agents, &diagnostics)?
-        }
-        None => workflow,
+    let (workflow, original) = match bindings {
+        Some(bindings) => (
+            validate_and_inject(&workflow, bindings, &app.config.agents, &diagnostics)?,
+            from_task.then_some(workflow),
+        ),
+        None => (workflow, None),
     };
     let validated = validate_workflow_snapshot(workflow)?;
     if worktree_fork_commit.is_none()
@@ -1402,17 +1418,14 @@ fn prepare_run_snapshot(
             == task_uuid,
         super::ConversationTaskNotFound
     );
-    if let Some((config, revision, existed)) = &auto {
-        app.check_auto_authoring(task_id, config, *revision, *existed)?;
-    }
+    let project_default = matches!(&auto, Some((_, AutoSource::Project(_))));
+    app.check_run_authoring(
+        task_id,
+        revision,
+        original.as_ref().zip(bindings),
+        auto.as_ref(),
+    )?;
     super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
-    if matches!(scope, RunSnapshotScope::Task(_)) {
-        write_json(
-            &app.paths.task_workflow_resolved_file(task_id),
-            &validated.raw,
-        )?;
-        write_json(&app.paths.task_provenance_file(task_id), &resolved_profiles)?;
-    }
 
     let (run_id, run_dir) = reserve_next_run_dir(&app.paths.runs_dir(task_id))?;
     let run_uuid = generate_uuid();
@@ -1425,6 +1438,7 @@ fn prepare_run_snapshot(
     let attempt_id = "attempt-001".to_string();
     let now = now_rfc3339_like();
     let creating_worktree = worktree_fork_commit.is_some();
+    let publish_task = matches!(&scope, RunSnapshotScope::Task(_));
     let worktree = if let RunSnapshotScope::Branch(worktree) = scope {
         worktree
     } else if let Some(fork_commit) = worktree_fork_commit {
@@ -1488,16 +1502,30 @@ fn prepare_run_snapshot(
         &attempt_id,
     ))?);
     prepared.runtime_candidate = runtime_candidate;
-    if let Some((auto_config, ..)) = auto {
-        crate::execution_plan::publish_initial_auto(&app.paths, task_id, &run_id, auto_config)
-            .map_err(|error| anyhow!(error))?;
+    // Current is readable before run.json. Fence the project default before
+    // the first plan write, after candidate registration and workspace I/O.
+    let project_guard = project_default.then(|| app.state_config_lock().lock().unwrap());
+    if project_default {
+        app.check_run_authoring(task_id, revision, None, auto.as_ref())?;
+    }
+    super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
+    if let Some((auto_config, _)) = &auto {
+        crate::execution_plan::publish_initial_auto_at_revision(
+            &app.paths,
+            task_id,
+            &run_id,
+            auto_config.clone(),
+            revision,
+        )
+        .map_err(|error| anyhow!(error))?;
     } else {
-        crate::execution_plan::publish_initial_workflow(
+        crate::execution_plan::publish_initial_workflow_at_revision(
             &app.paths,
             task_id,
             &run_id,
             validated.raw.clone(),
             model_bindings.unwrap_or_default(),
+            revision,
         )
         .map_err(|error| anyhow!(error))?;
     }
@@ -1547,9 +1575,16 @@ fn prepare_run_snapshot(
             .node_file(task_id, &run_id, &round_id, &node.node_id, &node.attempt_id),
         &node,
     )?;
-    // Publish Running only after its executable plan, snapshot and entry exist.
     super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
+    if publish_task {
+        write_json(
+            &app.paths.task_workflow_resolved_file(task_id),
+            &validated.raw,
+        )?;
+        write_json(&app.paths.task_provenance_file(task_id), &resolved_profiles)?;
+    }
     write_json(&app.paths.run_file(task_id, &run_id), &run)?;
+    drop(project_guard);
     drop(admission);
     let ctx = ExecutionContext::for_run(task_id, &run.id)
         .with_round(round.id.clone())
@@ -2273,7 +2308,7 @@ fn run_continue_with_launch_signal(
     app.validate_workflow_agents(&validated)?;
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
-    let mut run = app.run_status(task_id, run_id)?;
+    let mut run = app.read_run_status(task_id, run_id)?;
     let current = current_attempt_state(app, task_id, &run)?;
     let (mut round, mut node) = current;
     crate::acp::timeline::maintenance::check_write(
@@ -3014,7 +3049,7 @@ pub(crate) fn run_continue_dynamic_inner_background_checked(
     let request_id = next_dynamic_resume_request_id();
     let execution_id = next_runtime_execution_id();
     let outer_execution_id = next_runtime_execution_id();
-    let initial_run = app.run_status(task_id, run_id)?;
+    let initial_run = app.read_run_status(task_id, run_id)?;
     if !(is_run_continuable(&initial_run) || initial_run.status == RunStatus::Running) {
         bail!("current run is not resumable by continue");
     }
@@ -3040,38 +3075,45 @@ pub(crate) fn run_continue_dynamic_inner_background_checked(
     };
     let (launch_sender, launch_receiver) = mpsc::channel();
     let launch_failure_sender = launch_sender.clone();
-    let resume_key =
-        {
-            let lock = dynamic_state_lock_for(
-                &app.paths.runtime_root,
-                task_id,
-                run_id,
-                round_id,
-                outer_node_id,
-                outer_attempt_id,
-            )?;
-            let _guard = lock.lock();
-            let graph = load_dynamic_graph(
-                &app.paths.dynamic_graph_file(
-                    task_id,
-                    run_id,
-                    round_id,
-                    outer_node_id,
-                    outer_attempt_id,
-                ),
-                &app.paths.repo_root,
-            )?;
-            ensure!(
-                graph.nodes.iter().any(|n| n.id == dynamic_node_id
-                    && self::dynamic_attempt_id(n) == dynamic_attempt_id),
-                "dynamic attempt does not match target node"
-            );
-            if let Some(expected) = expected.as_ref() {
-                let run = app.run_status(task_id, run_id)?;
-                app.validate_runtime_resume_source(expected, &run, Some(&graph))?;
-            }
-            target.reserve(app, Some(launch_sender.clone()))?
-        };
+    let resolve_leaf = || -> Result<DynamicGraphState> {
+        let graph = app.read_resume_graph(&app.paths.dynamic_graph_file(
+            task_id,
+            run_id,
+            round_id,
+            outer_node_id,
+            outer_attempt_id,
+        ))?;
+        ensure!(
+            graph.nodes.iter().any(|n| {
+                n.id == dynamic_node_id && self::dynamic_attempt_id(n) == dynamic_attempt_id
+            }),
+            "dynamic attempt does not match target node"
+        );
+        Ok(graph)
+    };
+    // Offers already resolved the locator. Direct callers must do so before
+    // touching a leaf directory. Never replay a journal under the graph lock.
+    if expected.is_none() {
+        resolve_leaf()?;
+    }
+    let writer = target.begin_write(app)?;
+    let resume_key = {
+        let lock = dynamic_state_lock_for(
+            &app.paths.runtime_root,
+            task_id,
+            run_id,
+            round_id,
+            outer_node_id,
+            outer_attempt_id,
+        )?;
+        let _guard = lock.lock();
+        let graph = resolve_leaf()?;
+        if let Some(expected) = expected.as_ref() {
+            let run = app.read_run_status(task_id, run_id)?;
+            app.validate_runtime_resume_source(expected, &run, Some(&graph))?;
+        }
+        target.reserve(app, writer, Some(launch_sender.clone()))?
+    };
     let background_app = app.clone_for_background();
     let spawn_result = thread::Builder::new()
         .name("gold-band-dynamic-runtime-continue".to_string())
@@ -3176,9 +3218,22 @@ struct DynamicInnerContinueTarget {
 }
 
 impl DynamicInnerContinueTarget {
+    fn begin_write(&self, app: &App) -> Result<Option<AttemptLease>> {
+        begin_resume_write(&app.paths.dynamic_node_attempt_dir(
+            &self.task_id,
+            &self.run_id,
+            &self.round_id,
+            &self.outer_node_id,
+            &self.outer_attempt_id,
+            &self.dynamic_node_id,
+            &self.dynamic_attempt_id,
+        ))
+    }
+
     fn reserve(
         &self,
         app: &App,
+        writer: Option<AttemptLease>,
         launch_signal: Option<mpsc::Sender<RuntimeContinueLaunch>>,
     ) -> Result<String> {
         reserve_dynamic_resume_request(
@@ -3189,16 +3244,7 @@ impl DynamicInnerContinueTarget {
             &self.outer_node_id,
             &self.outer_attempt_id,
             DynamicResumeLease {
-                _writer: begin_resume_write(&app.paths.dynamic_node_attempt_dir(
-                    &self.task_id,
-                    &self.run_id,
-                    &self.round_id,
-                    &self.outer_node_id,
-                    &self.outer_attempt_id,
-                    &self.dynamic_node_id,
-                    &self.dynamic_attempt_id,
-                ))?
-                .map(Arc::new),
+                _writer: writer.map(Arc::new),
                 expected: self
                     .expected
                     .as_ref()
@@ -3438,7 +3484,7 @@ pub(crate) fn run_continue_foreground(
     if !graph_path.exists() {
         return run_continue(app, task_id, run_id, None, None, Vec::new(), None, None);
     }
-    let graph = load_dynamic_graph(&graph_path, &app.paths.repo_root)?;
+    let graph = app.read_resume_graph(&graph_path)?;
     let paused = graph
         .nodes
         .iter()
@@ -3474,7 +3520,10 @@ pub(crate) fn run_continue_foreground(
         .collect::<Vec<_>>();
     let mut reserved = Vec::new();
     for target in &targets {
-        match target.reserve(app, None) {
+        match target
+            .begin_write(app)
+            .and_then(|writer| target.reserve(app, writer, None))
+        {
             Ok(key) => reserved.push((key, target.request_id.as_str())),
             Err(error) => {
                 for (key, id) in reserved {
@@ -3534,17 +3583,27 @@ fn has_pending_control_transition(node: &NodeState) -> bool {
         )
 }
 
-// Called only for a resolved attempt. A new leaf without a directory has
-// no previous log or maintenance record. Its provider owns first creation.
-fn begin_resume_write(dir: &Utf8Path) -> Result<Option<crate::acp::ownership::AttemptLease>> {
+// Recovery can commit a completed node without ever entering its provider.
+// Check the published Timeline while the writer fences maintenance, before
+// taking a runtime state lock or advancing any part of the workflow.
+pub(super) fn verify_resume_history(lease: &AttemptLease) -> Result<()> {
+    verify_repaired_execution(lease).map_err(|err| {
+        if err.is::<MaintenanceError>() {
+            err
+        } else {
+            err.context(MaintenanceError::IoFailed)
+        }
+    })
+}
+
+// A new leaf without a directory has no previous log or maintenance record.
+// Its provider owns first creation.
+fn begin_resume_write(dir: &Utf8Path) -> Result<Option<AttemptLease>> {
     if !dir.try_exists()? {
         return Ok(None);
     }
-    let lease = crate::acp::ownership::AttemptLease::try_write(dir)?;
-    crate::acp::timeline::maintenance::check_write_under_lease(
-        &lease,
-        crate::acp::timeline::maintenance::LogKind::Timeline,
-    )?;
+    let lease = AttemptLease::try_write(dir)?;
+    verify_resume_history(&lease)?;
     Ok(Some(lease))
 }
 
@@ -3704,7 +3763,7 @@ pub(crate) fn run_continue_background_checked(
         app.validate_workflow_agents(&validated)?;
         let _ = resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     }
-    let initial_run = app.run_status(task_id, run_id)?;
+    let initial_run = app.read_run_status(task_id, run_id)?;
     if !is_run_continuable(&initial_run) {
         bail!("current run is not resumable by continue");
     }
@@ -3898,21 +3957,7 @@ pub(crate) fn run_recover_completed_background_checked(
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
 
-    let runtime_candidate;
-    let state_lock =
-        super::attempt_runtime_state_lock(app, task_id, run_id, round_id, node_id, attempt_id);
-    let mut run;
-    let mut round;
-    let mut node;
-    let _writer;
-    {
-        let _guard = state_lock
-            .lock()
-            .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
-        run = app.run_status(task_id, run_id)?;
-        if let Some(expected) = expected {
-            app.validate_runtime_resume_source(expected, &run, None)?;
-        }
+    let check_boundary = |run: &RunState| -> Result<()> {
         ensure!(
             run.current_round.as_deref() == Some(round_id)
                 && run.current_node.as_deref() == Some(node_id)
@@ -3923,16 +3968,36 @@ pub(crate) fn run_recover_completed_background_checked(
             run.execution.revision == expected_revision,
             "runtime recovery revision is stale"
         );
+        Ok(())
+    };
+    if expected.is_none() {
+        check_boundary(&app.read_run_status(task_id, run_id)?)?;
+    }
+    let _writer = begin_resume_write(
+        &app.paths
+            .attempt_dir(task_id, run_id, round_id, node_id, attempt_id),
+    )?;
+    let runtime_candidate;
+    let state_lock =
+        super::attempt_runtime_state_lock(app, task_id, run_id, round_id, node_id, attempt_id);
+    let mut run;
+    let mut round;
+    let mut node;
+    {
+        let _guard = state_lock
+            .lock()
+            .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
+        run = app.read_run_status(task_id, run_id)?;
+        if let Some(expected) = expected {
+            app.validate_runtime_resume_source(expected, &run, None)?;
+        }
+        check_boundary(&run)?;
         (round, node) = current_attempt_state(app, task_id, &run)?;
         ensure!(
             super::is_completed_attempt_recoverable(&run, &node),
             "current completed attempt is not recoverable"
         );
 
-        _writer = begin_resume_write(
-            &app.paths
-                .attempt_dir(task_id, run_id, round_id, node_id, attempt_id),
-        )?;
         runtime_candidate = app.begin_runtime_candidate(task_id, run_id)?;
         node.runtime_execution_id = Some(next_runtime_execution_id());
         run.status = RunStatus::Running;
@@ -4287,13 +4352,7 @@ pub(crate) fn reserve_manual_check_submission(
     };
     // Reject before scheduling or publishing a decision. Dropping a refused
     // reservation clears the startup marker before releasing the last writer.
-    verify_repaired_execution(&reservation.writer).map_err(|err| {
-        if err.is::<MaintenanceError>() {
-            err
-        } else {
-            err.context(MaintenanceError::IoFailed)
-        }
-    })?;
+    verify_resume_history(&reservation.writer)?;
     Ok(reservation)
 }
 
@@ -19999,7 +20058,7 @@ mod tests {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(observed.clone())
             }))
-            .with_agent_selection(Arc::new(|_, _| panic!("candidate was not dispatched")));
+            .with_agent_selection(Arc::new(|_, _, _| panic!("candidate was not dispatched")));
         activate_agent_launch(&id, Some(&fingerprint));
         let healthy = freeze_allowed_workflow_snapshots(&app, &dynamic);
         std::fs::remove_file(&executable).unwrap();
@@ -21367,6 +21426,81 @@ mod tests {
         assert_eq!(
             wait_for_rerun_settlement(&app, &accepted.run.id).outcome,
             Some(RunOutcome::Success)
+        );
+    }
+
+    #[test]
+    fn batch3_failed_node_rerun_rejects_partially_saved_authoring() {
+        let temp = tempdir().unwrap();
+        let (app, invocations, release, _) =
+            retry_admission_test_app(Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap());
+        completed_failed_rerun_fixture(&app, "attempt-001");
+        let path = app.paths.workflow_file("task-retry");
+        let (sent, seen) = std::sync::mpsc::channel();
+        let app = app.with_agent_selection(Arc::new(move |_, _, _| {
+            let mut draft: TaskAuthoringWorkflow = read_json(&path).unwrap();
+            draft.workflow.id = "replacement".into();
+            write_json(&path, &draft).unwrap();
+            sent.send(()).unwrap();
+        }));
+        let result = app.rerun_failed_node(
+            "task-retry",
+            "run-retry",
+            "round-retry",
+            "worker",
+            "attempt-001",
+        );
+        if let Ok(accepted) = &result {
+            let _ = release.send(());
+            wait_for_rerun_settlement(&app, &accepted.run.id);
+        }
+        assert!(seen.try_recv().is_ok());
+        let error = result
+            .err()
+            .expect("published a retry against superseded authoring");
+        assert_eq!(
+            normalize_runtime_error(&error).code_str(),
+            "workflow.retry.plan-changed"
+        );
+        assert!(invocations.try_recv().is_err());
+    }
+
+    #[test]
+    fn batch3_failed_node_rerun_rejects_replaced_source_before_sealing() {
+        let temp = tempdir().unwrap();
+        let (app, invocations, release, _) =
+            retry_admission_test_app(Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap());
+        completed_failed_rerun_fixture(&app, "attempt-001");
+        let path = app.paths.run_file("task-retry", "run-retry");
+        let mut source = app.run_status("task-retry", "run-retry").unwrap();
+        source.uuid = Some(generate_uuid());
+        write_json(&path, &source).unwrap();
+        let replacement = generate_uuid();
+        let uuid = replacement.clone();
+        let app = app.with_agent_selection(Arc::new(move |_, _, _| {
+            let mut current: RunState = read_json(&path).unwrap();
+            current.uuid = Some(uuid.clone());
+            write_json(&path, &current).unwrap();
+        }));
+        let result = app.rerun_failed_node(
+            "task-retry",
+            "run-retry",
+            "round-retry",
+            "worker",
+            "attempt-001",
+        );
+        if let Ok(accepted) = &result {
+            let _ = release.send(());
+            wait_for_rerun_settlement(&app, &accepted.run.id);
+        }
+        let current = app.run_status("task-retry", "run-retry").unwrap();
+        assert_eq!(current.uuid, Some(replacement));
+        assert!(!current.is_sealed(), "sealed a replacement source Run");
+        assert!(!app.paths.run_dir("task-retry", "run-001").exists());
+        assert!(invocations.try_recv().is_err());
+        assert_eq!(
+            normalize_runtime_error(&result.unwrap_err()).code_str(),
+            "workflow.retry.stale-locator"
         );
     }
 

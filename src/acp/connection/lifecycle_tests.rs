@@ -47,6 +47,18 @@ fn adapter() {
     if mode.starts_with("tree-") {
         return windows::run_tree(&mode);
     }
+    #[cfg(target_os = "linux")]
+    if mode == "orphan-with-pipes" {
+        // Inherit both pipes and the leader's group. The child is bounded even
+        // if the test fails before the group's forced shutdown.
+        let _descendant = crate::process::background_command("/bin/sh")
+            .args(["-c", "trap '' TERM; : > child-ready; exec sleep 20"])
+            .spawn()
+            .unwrap();
+        until(|| std::path::Path::new("child-ready").exists());
+        fs::write("ready", std::process::id().to_string()).unwrap();
+        return;
+    }
     fs::write("ready", std::process::id().to_string()).unwrap();
     println!();
     #[cfg(windows)]
@@ -744,11 +756,26 @@ fn draining_provider_does_not_detach_new_connection() {
     let closing =
         thread::spawn(move || m.close_provider_connections_bounded("test-lifecycle", CLOSE_BUDGET));
     until(|| cwd.join("close").exists());
-    let new = spawn(&manager, &cwd, "normal");
+    // Publish the replacement before releasing the old response. The new
+    // adapter's own startup handshake need not consume the old close budget.
+    let new = manager
+        .get_or_spawn(
+            "test-lifecycle",
+            &config("normal"),
+            cwd.clone(),
+            false,
+            false,
+        )
+        .unwrap();
     assert_ne!(new.generation(), old.generation());
     bind(&manager, &new, &cwd, 2);
     let expected = manager.attempt_session(&cwd).unwrap();
     fs::write(cwd.join("resume"), b"").unwrap();
+    until(|| {
+        fs::read_to_string(cwd.join("ready"))
+            .ok()
+            .is_some_and(|value| value == new.pid().to_string())
+    });
     closing.join().unwrap().unwrap();
     let actual = manager.attempt_session(&cwd);
     assert!(old.is_exited());
@@ -1177,6 +1204,135 @@ fn close_all_does_not_restart_timeout_for_each_session() {
     assert!(result.is_err());
     // The first request consumed the only deadline. Nothing else may start.
     assert_eq!(requests, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batch5_unreadable_stat_does_not_leave_acp_readers_pinned() {
+    let (_root, cwd) = root();
+    let manager = AdapterConnectionManager::default();
+    let conn = spawn(&manager, &cwd, "orphan-with-pipes");
+    let weak = Arc::downgrade(&conn);
+    let pid = conn.pid();
+    until(|| conn.child.lock().unwrap().fixture_leader_exited());
+    assert!(!conn.is_transport_closed());
+    let fake = tempfile::tempdir().unwrap();
+    let bad_stat = fake.path().join("1/stat");
+    fs::create_dir_all(&bad_stat).unwrap();
+    let expected = fs::read(bad_stat).unwrap_err().kind();
+    crate::process::FIXTURE_PROC.set(Some(fake.path().to_owned()));
+    let result = conn.child.lock().unwrap().terminate(CLOSE_BUDGET);
+    crate::process::FIXTURE_PROC.set(None);
+    let requests = crate::process::take_fixture_termination_requests();
+    if requests.is_empty() {
+        // Reclaim the fixture even if escalation regresses.
+        conn.child.lock().unwrap().force_kill().unwrap();
+    }
+    until(|| conn.is_transport_closed());
+    let status = conn
+        .child
+        .lock()
+        .unwrap()
+        .wait_timeout(CLOSE_BUDGET)
+        .unwrap();
+    drop(conn);
+    drop(manager);
+    verify_released(weak);
+    // SAFETY: WNOHANG only queries the fixture's original child.
+    let waited = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!(result.unwrap_err().kind(), expected);
+    assert_eq!(requests, [pid]);
+    assert!(status.is_some());
+    assert_eq!((waited, errno), (-1, Some(libc::ECHILD)));
+}
+
+#[test]
+fn batch5_provider_shutdown_submits_all_targets_before_first_poll() {
+    // No protocol phase. Hold every target on stdin for the entire barrier,
+    // independent of how long it takes the machine to spawn 32 processes.
+    let command = crate::process::waiting_command();
+    let adapter = AcpAdapterConfig {
+        command: command.get_program().to_string_lossy().into_owned(),
+        args: command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+        display_name: "Waiting fixture".into(),
+        env: Default::default(),
+    };
+    let mut polls = Vec::new();
+    for count in [1, 4, 32] {
+        let manager = AdapterConnectionManager::default();
+        let (_dir, other) = root();
+        let outside = manager
+            .get_or_spawn("outside", &adapter, other, false, false)
+            .unwrap();
+        let roots: Vec<_> = (0..count).map(|_| root()).collect();
+        let targets: Vec<_> = roots
+            .iter()
+            .map(|(_, cwd)| {
+                manager
+                    .get_or_spawn("test-lifecycle", &adapter, cwd.clone(), false, false)
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            targets
+                .iter()
+                .all(|conn| !conn.is_transport_closed() && !conn.is_exited())
+        );
+        assert!(!outside.is_transport_closed() && !outside.is_exited());
+        let mut expected: Vec<_> = targets.iter().map(|conn| conn.pid()).collect();
+        expected.sort_unstable();
+        crate::process::take_fixture_termination_trace();
+        let started = Instant::now();
+        let result = manager.close_provider_connections_bounded("test-lifecycle", CLOSE_BUDGET);
+        let elapsed = started.elapsed();
+        let mut trace = crate::process::take_fixture_termination_trace();
+        trace.requests.sort_unstable();
+        let isolated = !outside.is_transport_closed() && !outside.is_exited();
+        let closed = targets.iter().filter(|conn| conn.is_exited()).count();
+        manager.close_all_connections_bounded(CLOSE_BUDGET).unwrap();
+        let last = trace.last_submission.unwrap().duration_since(started);
+        eprintln!(
+            "G={count} first_poll_after={:?} proc_scans={} last_submission={last:?} remaining={:?} elapsed={elapsed:?}",
+            trace.first_poll_after,
+            trace.proc_scans,
+            CLOSE_BUDGET.saturating_sub(elapsed),
+        );
+        assert_eq!(result.unwrap(), ConnectionCloseOutcome::Confirmed);
+        assert_eq!(trace.requests, expected);
+        assert_eq!(closed, count);
+        assert!(isolated);
+        assert!(last < CLOSE_BUDGET);
+        polls.push(trace.first_poll_after);
+    }
+    assert_eq!(polls, [Some(1), Some(4), Some(32)]);
+}
+
+#[test]
+fn batch5_zero_budget_submits_without_polling_targets() {
+    let manager = AdapterConnectionManager::default();
+    let (_dir, cwd) = root();
+    let conn = spawn(&manager, &cwd, "normal");
+    crate::process::take_fixture_termination_trace();
+    let result = manager.close_all_connections_bounded(Duration::ZERO);
+    let trace = crate::process::take_fixture_termination_trace();
+    let status = conn
+        .child
+        .lock()
+        .unwrap()
+        .wait_timeout(CLOSE_BUDGET)
+        .unwrap();
+    assert!(status.is_some());
+    assert_eq!(trace.requests, [conn.pid()]);
+    assert_eq!(trace.first_poll_after, None);
+    assert_eq!(trace.proc_scans, 0);
+    assert_eq!(
+        result.unwrap(),
+        ConnectionCloseOutcome::Submitted { pending_groups: 1 }
+    );
 }
 
 #[cfg(windows)]

@@ -1,5 +1,20 @@
 # Gold Band Rust MVP 实现方案
 
+## 2026-12-18 ACP 交叉评审第三批 · 运行定义与 Agent 选用
+
+按[任务工作流的执行条件](../产品设计文档/interaction/app/task-workflow.md#9-tauri-2x-mvp-对应实现)核对以下接口行为。
+
+| 范围 | 验收条件 |
+| --- | --- |
+| A1 · 任务定义与失败节点重跑 | 在选用回调中降低权限，分别模拟完整保存和只写入定义、尚未更新修订号。旧请求不得覆盖解析结果、发布 Run 或初始计划，失败重跑不得封存来源 Run。重新准备后核对新权限与来源修订号。 |
+| A5 · AUTO 配置来源 | 任务无配置时，分别变更任务修订号、项目默认修订号或默认内容，或在预检期间新增任务配置。旧准备均须拒绝。显式指定 AUTO 配置时，修改项目默认不应阻止发布。 |
+| A2 · 定时 AUTO | 覆盖首次建任务和复用任务新建 Run。两次触发之间只变更模型或权限，核对每次核准的定时定义、AUTO 计划与工作流快照。保留上次 Run 和任务原有配置。 |
+| 第 7 项 · 必选 Agent | 固定和引导 Agent 解析失败后若发生换代，准备 Run 和保存 Current 均须拒绝旧请求。核对错误码 `conversation.execution-plan.agent-identity-changed` 和未变的 Current 版本。未选用候选不额外触发 Doctor。 |
+
+**过度设计评审**　复用任务 UUID、任务和项目各自的修订号、定时触发的定义版本及 Agent 启动代次。只在本次准备期间保留读取来源与比较所需的内容。
+
+**性能影响评审**　提交前复读单个任务定义或配置。仅使用项目默认时额外读取全局 `state.json`，这部分成本随文件大小增长。Agent 选用在任务定义锁外进行，复核代次无需再次解析程序或启动 Doctor，也不扫描运行历史。
+
 ## 2026-12-14 ACP 后台进程与会话恢复专项（按阶段验收）
 
 三项分别复现和验收。阶段零已冻结旧版桌面及隔离故障夹具，阶段一已替换周期维护，模拟空闲 48 小时与生产版静置 30 分钟均无新增诊断。阶段二独立复现 A、C、D、E、F，保留读线程强引用，不扩展未复现的 B。Windows 隔离整机前后两批各六组关窗均只领取一次退出决定。每批五组外层进程在观测期内全部退出，各有一组未确认属于 ACP 的成员逾时。未运行真实升级安装及 Unix 真机验证。阶段三已接入跨进程互斥、只读查询、回合重入、显式检查、原件保全和发布重入。合成数据保留旧检查点之后的全部 239 条记录，事件水位冲突时仅恢复历史。生产构建分别测量重入、首屏、显式维护和写入同步，未启用额外的普通日志同步。现有证据不足以将三项串成同一条故障链。
@@ -15,7 +30,7 @@
 - **执行权与恢复**　CLI、桌面、Direct、动态节点和迟到写入遵守同一 attempt 的所有权。补齐主记录或分支收据缺失以及跨分支恢复旧记录后误放行的失败路径。缺少可核实执行权的旧快照不能自动结算。已修复的历史必须再次核对独立副作用，证据冲突继续只读。整套本地证据被一致回滚不在防护范围内。
 - **前端消费**　切换工作区保留全局 Agent 注册表，手动读取不能覆盖在途配置或诊断更新。会话重入、停止结果和 Raw 筛选各自核对定位和请求归属。生产前端及七语言场景已验。浏览器页面采用隔离数据，真实桌面 IPC 下的菜单首次可交互时间尚未取得。
 - **过度设计评审**　沿用启动代次、现有连接和回合身份、文件锁、原子发布、索引和 BLAKE3。新增限制只表达原状态无法证明的请求归属、存活进程能力、跨宿主互斥与多文件发布进度。保留未复现项的验证，不增加常驻修复服务或备用历史。
-- **性能影响评审**　空闲诊断和周期写盘消失。释放借用后才更换连接，退出按同一截止时间收敛。正常重入不遍历历史，显式维护才读取受影响日志与关联事实。小目录提交、同值提交和 100 项 Skills 扫描有变慢样本。配置提交期间关闭旧连接仍可能持锁等待。编译负载下的长零尾与单帧写入波动、独立复测及保留风险见各方案。不同阶段、构建与重叠选择集不合计为全仓通过数。
+- **性能影响评审**　空闲诊断和周期写盘消失。释放借用后才更换连接，退出按同一截止时间收敛。正常重入不遍历历史，显式维护才读取受影响日志与关联事实。小目录提交、同值提交和 100 项 Skills 扫描有变慢样本。替换或删除 Agent 时，等待旧连接关闭只限制该 Agent 的连接准入，其他 Agent 可继续读取注册表、提交诊断和保存设置。关闭前后核对 `settings.json` 的成本随文件大小增长。若期间文件版本变化，旧请求返回 `setup.configuration-conflict`，保留先完成的保存。编译负载下的长零尾与单帧写入波动、独立复测及保留风险见各方案。不同阶段、构建与重叠选择集不合计为全仓通过数。
 
 ### 专项最后复验
 
@@ -2493,9 +2508,9 @@ attempt-001/
 ## 2026-08-14：完成节点转换中断恢复
 
 - 根因修复：provider 回调已经把 durable execution 推进到 `finalizing-artifact`，orchestrator 随后却用旧的 `starting-node` 内存快照覆盖并尝试非法转换。节点边界持久化现按相同 execution identity 合并更高 durable revision，provider 返回后也刷新权威 phase；生命周期转换错误改为结构化返回，不再以 panic 终止后台推进。正常完成继续自动执行现有 control decision。
-- 恢复契约：Workflow/AUTO 在 `process-interrupted / runtime-abnormal` 且当前节点为 `completed/success` 时投影独立的 `recover-completed-attempt` 能力。composer 在原“继续工作流”位置显示“恢复工作流”；点击后不重跑当前 provider，直接消费既有验证结果并进入下一节点或 `$end`。未完成 attempt 保持 `continue-current-attempt`；manual check、repair、验证失败和 ErrorBlocked 语义不变。
-- 并发与幂等：恢复 command 必须携带 execution revision，并在 attempt 状态短锁内校验完整 locator、完成结果和 manual-check 边界，再复用 per-run continue lease claim 新 execution generation。双击、迟到 revision 或已推进状态均拒绝重复执行。
-- 性能与复杂度：复用现有 workflow decision、attempt lock、lease 和状态模型，不新增抽象层、依赖、轮询、缓存或 repair checkpoint。节点边界仅增加常数次小型 JSON I/O，锁不跨 provider turn；数据规模和渲染范围不变，无需额外 benchmark。
+- Workflow/AUTO 在 `process-interrupted / runtime-abnormal` 且当前节点为 `completed/success` 时提供 `recover-completed-attempt`。用户点击“恢复工作流”且校验通过后，复用已完成节点的成功结果并进入下一节点或 `$end`，不重跑该节点的 Provider。未完成 attempt 仍使用 `continue-current-attempt`。人工检查、repair、验证失败和 `ErrorBlocked` 的处理不变。
+- 恢复命令持有 Run 继续租约，在 attempt 状态锁内核对完整定位、execution revision、完成结果和人工检查边界。提交新执行身份或更新 Run、轮次和节点前，须取得 attempt 写入资格。已维修的 attempt 还须核对根分支和维护收据涉及的分支。若日志回退到可信水位以下，拒绝推进，保留原状态。双击、过期版本或已推进状态仍拒绝重复执行。
+- **过度设计评审**　复用工作流决策、租约和[维护收据](异常处理机制/ACP日志尾部损坏与中断回合恢复技术方案.md)。**性能影响评审**　未维护的 attempt 不枚举分支。已维修的 attempt 按收据核验，索引不足时需读取实际日志，成本随分支数和日志大小增长。
 - 回归验收：核心单测固定 durable phase 单调合并、completed recovery 到 `$end` 不调用 provider、重复/过期请求拒绝；桌面 VM 测试固定两种互斥 continue kind；Web 生产构建与 composer 实际交互验证固定恢复按钮文案、位置和命令路由。
 
 ---
@@ -3212,7 +3227,7 @@ The final desktop regression audit also fixed a V7 index contract gap: canonical
   - CLI 宿主处理终止信号（tokio `signal`）：首个 SIGINT / SIGTERM 调用桌面退出同一个 `stop_all_running_sessions`，把运行中的会话暂停为 `process-interrupted` 并关闭连接，前台驱动随即返回被暂停的 run（退出码 2）；第二个信号立即退出。
   - 进程组存活判定排除僵尸进程（Linux）：`kill(-pgid, 0)` 也会命中僵尸。容器 PID 1 不是 init（如 `sleep infinity`）时，被杀的 Agent 后代成为孤儿后永远不会被回收，`ManagedProcessGroup::force_kill` 因此无限等待：终止时连接关闭卡住，进程退出时 tokio 又等待这个阻塞任务，CLI 无法退出。现在只把非 Z/X 状态的成员计为存活，先查组长，组长不在时才扫描 `/proc`。僵尸不持有 stdio 等资源，原有"后代不能留着 stdio"的约束不变。
   - `continue` 继续所有可显式继续的暂停内部节点：每个节点一个 scoped 线程，复用既有 dynamic resume coordinator（每个 AI-DYNAMIC attempt 只有一个 driver，其余请求交给它），共享同一个外层 execution id，等全部返回、run 稳定后输出。
-  - 宿主崩溃或被 SIGKILL 时没有机会暂停，由 `continue --recover-interrupted` 显式担保原宿主已不在，先 `run_pause(ProcessInterrupted)`（与桌面启动恢复同语义，含内部节点），再继续；不带参数时以 `runtime.continue-run-still-running` 拒绝 `running` 的 run。不做跨进程锁或租约。
+  - 宿主退出后，`continue --recover-interrupted` 在提交中断暂停前，先取得当前 attempt 和活跃动态叶子的跨进程写入资格，核对 Timeline 维护状态及已修复分支的可信水位。任一核验失败均保留原 `Running` 状态和执行版本。通过后先暂停，再按正常继续流程校验执行计划。未指定该选项时仍以 `runtime.continue-run-still-running` 拒绝运行中的 Run。详见[跨宿主恢复与事实完整性复核](异常处理机制/ACP日志尾部损坏与中断回合恢复技术方案.md#63-跨宿主恢复与事实完整性复核)。
 - [x] 回归：
   - `app` 2 项：`running` 的 run 不带恢复参数被拒绝，带参数恢复为 `process-interrupted`；
   - `ai_dynamic_node` 1 项：两个并发暂停的 fan-out 节点各自在原会话以 `RuntimeResume` 继续，run 成功结束（连续 15 次通过）；

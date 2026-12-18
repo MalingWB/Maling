@@ -66,9 +66,19 @@ impl DesktopState {
         resolved: Option<AgentLaunchResolution>,
     ) -> Outcome {
         let started = tokio::time::Instant::now();
+        // An executable selected by a task is inseparable from its original
+        // project and raw working directory. Unresolved desktop probes can
+        // still use the active workspace.
+        let resolved = match (resolved, project.as_ref(), workspace.as_ref()) {
+            (Some(result), Some(project), Some(cwd)) => {
+                Some((result, project.clone(), cwd.clone()))
+            }
+            (Some(_), _, _) => return Outcome::failed("workspace-file.workspace-unavailable"),
+            (None, _, _) => None,
+        };
         // Resolution has already failed. Publishing that fact requires no
         // Doctor slot and cannot be dropped when the probe queue is full.
-        if matches!(resolved, Some(Err(_))) {
+        if matches!(resolved, Some((Err(_), _, _))) {
             return tauri::async_runtime::spawn_blocking(move || {
                 let state = handle.state::<DesktopState>();
                 let mut change = PreparationChange::None;
@@ -203,7 +213,7 @@ impl DesktopState {
         id: &ManagedAgentId,
         reason: Reason,
         target: Target,
-        resolved: Option<AgentLaunchResolution>,
+        resolved: Option<(AgentLaunchResolution, String, String)>,
         request: Option<&Arc<str>>,
         change: &mut PreparationChange,
     ) -> std::result::Result<Prepared, Outcome> {
@@ -228,9 +238,20 @@ impl DesktopState {
             (ctx, probe)
         };
         let old = &ctx.config.agents[id];
-        let scope = match &target {
-            Target::Commands(scope) => scope.clone(),
-            _ => Scope::new(&project_id(&ctx.repo_root), &ctx.repo_root),
+        let (resolved, scope) = match resolved {
+            Some((result, project, cwd)) => {
+                let scope = self
+                    .command_scope(Some(&project), Utf8Path::new(&cwd))
+                    .map_err(|_| Outcome::Superseded)?;
+                (Some(result), scope)
+            }
+            None => (
+                None,
+                match &target {
+                    Target::Commands(scope) => scope.clone(),
+                    _ => Scope::new(&project_id(&ctx.repo_root), &ctx.repo_root),
+                },
+            ),
         };
 
         let (launch, failed_selection) = match resolved {
@@ -262,7 +283,7 @@ impl DesktopState {
         }
         self.ensure_agent_command_catalogs_loaded();
         let paths = GoldBandPaths::new(ctx.repo_root.clone());
-        let reset = self.observation_change_guard(id, &paths, || {
+        let needs_reset = || {
             let Ok(launch) = &launch else {
                 if !failure_is_current() {
                     return false;
@@ -297,19 +318,18 @@ impl DesktopState {
                     .unwrap()
                     .values()
                     .any(|c| c.agent_type == id.as_str() && c.config_fingerprint != fingerprint)
-        });
-        // A failed staging write must not leave an uninstalled Agent eligible
-        // for execution. Recheck the original selection or Doctor request
-        // under the publication lock before revoking its generation.
+        };
+        // Staging can fail after another request won publication. Recheck
+        // both the selection and the need for a reset under the same guard.
         let failed_lookup = launch.is_err();
-        let (_guard, reset) = match reset {
+        let (_guard, reset) = match self.observation_change_guard(id, &paths, needs_reset) {
             Ok((guard, reset)) => (guard, reset.map(Ok)),
-            Err(error) if failed_lookup => (
-                self.agent_config_diagnostic_commit_guard()
-                    .map_err(|_| Outcome::failed("agent.probe-failed"))?,
-                Some(Err(error)),
-            ),
-            Err(_) => return Err(Outcome::failed("agent.observation-write-failed")),
+            Err(error) => {
+                let guard = self
+                    .agent_config_diagnostic_commit_guard()
+                    .map_err(|_| Outcome::failed("agent.probe-failed"))?;
+                (guard, needs_reset().then_some(Err(error)))
+            }
         };
         if request.is_some_and(|r| !self.agent_diagnostic_runs.preparing(r)) {
             return Err(Outcome::Cancelled);
@@ -368,9 +388,7 @@ impl DesktopState {
             *change = PreparationChange::Invalidated;
             if let Err(error) = reset.and_then(|value| self.clear_observations(id, &paths, value)) {
                 tracing::warn!(agent_type=id.as_str(), %error, "agent observation reset failed");
-                if failed_lookup {
-                    self.discard_failed_launch_observations(id);
-                }
+                self.discard_superseded_observations(id);
                 return Err(Outcome::failed("agent.observation-write-failed"));
             }
         } else if failed_lookup {
@@ -535,6 +553,9 @@ impl DesktopState {
                     });
                 }
             };
+            if !self.scope_current(&job.scope) {
+                return Report::both(Outcome::Superseded);
+            }
             let Ok(_guard) = self.agent_config_diagnostic_commit_guard() else {
                 return Report::both(Outcome::failed("agent.probe-failed"));
             };
@@ -623,7 +644,8 @@ impl DesktopState {
         let mut diagnostic = diagnostic_state_from_result(doctor);
         diagnostic.config_fingerprint = Some(f.into());
         let error = diagnostic.error.clone();
-        let paths = GoldBandPaths::new(self.context()?.repo_root);
+        let ctx = self.context()?;
+        let paths = GoldBandPaths::new(ctx.repo_root.clone());
         let health_path = paths.agent_diagnostics_file();
         let model_path = paths.agent_model_catalogs_file();
         loop {
@@ -647,59 +669,60 @@ impl DesktopState {
                     let temp = prepare_row(&model_path, &previous, id, &row);
                     Some((previous, row, temp))
                 });
-            let Ok(_guard) = self.agent_config_diagnostic_commit_guard() else {
-                return Ok(Outcome::failed("agent.probe-failed"));
+            let Ok((checked, registry)) =
+                Self::verify_command_scope(&ctx, Some(&job.scope.project), &job.scope.cwd)
+            else {
+                return Ok(Outcome::Superseded);
             };
+            if checked != job.scope {
+                return Ok(Outcome::Superseded);
+            }
+            let _guard = self.agent_config_diagnostic_commit_guard()?;
             let start = std::time::Instant::now();
-            let ctx = self.context.lock().unwrap();
-            if !ctx.config.agents.contains_key(id)
-                || (ctx.repo_root != paths.repo_root
-                    && GoldBandPaths::new(ctx.repo_root.clone()).agent_diagnostics_file()
-                        != health_path)
-            {
-                return Ok(Outcome::Superseded);
-            }
-            let mut current = self.agent_diagnostics.lock().unwrap();
-            if *current != base
-                || models
-                    .as_ref()
-                    .is_some_and(|(old, _, _)| &*self.agent_model_catalogs.lock().unwrap() != old)
-            {
-                continue;
-            }
-            if !job.current() || !control.primary_current() {
-                return Ok(Outcome::Superseded);
-            }
-            let changed = health.is_some() || models.is_some();
-            let healthy = diagnostic.available;
-            if let Some(temp) = health {
-                temp.persist(&health_path)?;
-                current.insert(id.clone(), diagnostic);
-                *published = true;
-            }
-            if healthy {
-                job.launch.confirm_health()?;
-            }
-            if let Some((_, row, temp)) = models {
-                temp?.persist(&model_path)?;
-                self.agent_model_catalogs
-                    .lock()
-                    .unwrap()
-                    .insert(id.clone(), row);
-                *published = true;
-            }
-            drop(current);
-            drop(ctx);
+            let outcome = self.publish_in_scope(id, &job.scope, &paths, registry, || {
+                let mut current = self.agent_diagnostics.lock().unwrap();
+                if *current != base
+                    || models.as_ref().is_some_and(|(old, _, _)| {
+                        &*self.agent_model_catalogs.lock().unwrap() != old
+                    })
+                {
+                    return Ok(None);
+                }
+                if !job.current() || !control.primary_current() {
+                    return Ok(Some(Outcome::Superseded));
+                }
+                let changed = health.is_some() || models.is_some();
+                let healthy = diagnostic.available;
+                if let Some(temp) = health {
+                    temp.persist(&health_path)?;
+                    current.insert(id.clone(), diagnostic.clone());
+                    *published = true;
+                }
+                if healthy {
+                    job.launch.confirm_health()?;
+                }
+                if let Some((_, row, temp)) = models {
+                    temp?.persist(&model_path)?;
+                    self.agent_model_catalogs
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), row);
+                    *published = true;
+                }
+                Ok(Some(match error.clone() {
+                    Some(error) => Outcome::Failed { error },
+                    None if changed => Outcome::Updated,
+                    None => Outcome::Unchanged,
+                }))
+            })?;
             drop(_guard);
-            debug!(
-                hold_us = start.elapsed().as_micros(),
-                changed, "agent health published"
-            );
-            return Ok(match error {
-                Some(error) => Outcome::Failed { error },
-                None if changed => Outcome::Updated,
-                None => Outcome::Unchanged,
-            });
+            if let Some(outcome) = outcome {
+                debug!(
+                    hold_us = start.elapsed().as_micros(),
+                    "agent health published"
+                );
+                return Ok(outcome);
+            }
         }
     }
 

@@ -215,20 +215,23 @@ pub fn new_execution_slot_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+// A selected Agent keeps its request identity even if no executable could
+// supply a fingerprint. The original error travels to the selection callback.
+type CheckedLaunch = Result<(u64, String), crate::config::AgentLaunchRequest>;
+
 /// An operation-scoped, read-only view. Only current launches may supply
 /// authoring capabilities, and execution rechecks their captured generation.
 #[derive(Default)]
 pub struct CheckedDiagnostics {
     snapshots: BTreeMap<String, ProviderDiagnosticSnapshot>,
-    // A successful selection has an identity even before its first Doctor.
-    launches: BTreeMap<ManagedAgentId, (u64, String)>,
+    launches: BTreeMap<ManagedAgentId, CheckedLaunch>,
 }
 
 impl CheckedDiagnostics {
     pub(crate) fn for_agents(
         agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
         mut snapshots: BTreeMap<String, ProviderDiagnosticSnapshot>,
-        cwd: &std::path::Path,
+        paths: &crate::storage::GoldBandPaths,
         use_local_claude: bool,
         require_local_claude_executable: bool,
         selection: Option<BTreeMap<String, Option<&crate::app::AgentSelection>>>,
@@ -264,7 +267,7 @@ impl CheckedDiagnostics {
                 && let Some(generation) =
                     crate::config::current_agent_launch_generation(&id, fingerprint)
             {
-                launches.insert(id, (generation, fingerprint.to_owned()));
+                launches.insert(id, Ok((generation, fingerprint.to_owned())));
                 current.insert(
                     provider.clone(),
                     snapshots.remove(&provider).expect("observed above"),
@@ -275,7 +278,7 @@ impl CheckedDiagnostics {
                 &id,
                 use_local_claude,
                 require_local_claude_executable,
-                cwd,
+                paths.repo_root.as_std_path(),
             ) else {
                 continue;
             };
@@ -290,14 +293,17 @@ impl CheckedDiagnostics {
                         )
                 });
                 if on_selected.is_some() || owned.is_some() {
-                    launches.insert(id.clone(), (generation, launch.fingerprint.clone()));
+                    launches.insert(id.clone(), Ok((generation, launch.fingerprint.clone())));
                 }
                 if let Some(diagnostic) = owned {
                     current.insert(provider, diagnostic);
                 }
             }
             if let Some(on_selected) = on_selected {
-                on_selected(id, resolution);
+                if let Err((request, _)) = &resolution {
+                    launches.insert(id.clone(), Err(*request));
+                }
+                on_selected(id, resolution, paths);
             }
         }
         let snapshots = current;
@@ -329,12 +335,15 @@ impl CheckedDiagnostics {
     /// Includes fixed, bootstrap and candidate launches, even when no Worker
     /// binding exists. Unknown capabilities never grant a new binding.
     pub(crate) fn stale_launch(&self) -> Option<&ManagedAgentId> {
-        self.launches
-            .iter()
-            .find_map(|(id, (generation, fingerprint))| {
-                (!crate::config::agent_launch_is_current(id, fingerprint, *generation))
-                    .then_some(id)
-            })
+        self.launches.iter().find_map(|(id, launch)| {
+            let current = match launch {
+                Ok((generation, fingerprint)) => {
+                    crate::config::agent_launch_is_current(id, fingerprint, *generation)
+                }
+                Err(request) => request.resolution_is_current(id, None),
+            };
+            (!current).then_some(id)
+        })
     }
 
     pub(crate) fn ensure_current(
@@ -357,6 +366,7 @@ impl CheckedDiagnostics {
                         && self
                             .launches
                             .get(&id)
+                            .and_then(|launch| launch.as_ref().ok())
                             .is_some_and(|(generation, fingerprint)| {
                                 crate::config::agent_launch_is_current(
                                     &id,
@@ -1001,7 +1011,7 @@ mod tests {
         CheckedDiagnostics::for_agents(
             &cursor_agents(),
             cursor_diagnostics(grok_live_luna_cached_capabilities()),
-            std::path::Path::new("."),
+            &crate::storage::GoldBandPaths::new("."),
             false,
             false,
             None,
@@ -1049,7 +1059,7 @@ mod tests {
                     &CheckedDiagnostics::for_agents(
                         &agents,
                         diagnostics.clone(),
-                        std::path::Path::new("."),
+                        &crate::storage::GoldBandPaths::new("."),
                         false,
                         false,
                         None

@@ -1020,6 +1020,13 @@ impl AdapterConnectionUse {
             self.connection.shutdown(reason);
         }
     }
+
+    pub(crate) fn release_exclusive_until(&mut self, deadline: Instant) -> std::io::Result<()> {
+        match self.release.take() {
+            Some(reason) => self.connection.shutdown_until(reason, deadline),
+            None => Ok(()),
+        }
+    }
 }
 
 impl std::ops::Deref for AdapterConnectionUse {
@@ -2294,21 +2301,35 @@ impl AdapterConnection {
 
     #[track_caller]
     pub fn shutdown(&self, reason: AdapterShutdownReason) {
+        let _ = self.shutdown_until(reason, Instant::now() + PROCESS_GROUP_TERMINATION_GRACE);
+    }
+
+    #[track_caller]
+    pub(super) fn shutdown_until(
+        &self,
+        reason: AdapterShutdownReason,
+        deadline: Instant,
+    ) -> std::io::Result<()> {
+        let deadline = deadline.min(Instant::now() + PROCESS_GROUP_TERMINATION_GRACE);
         self.close_transport(reason);
-        // Each frame flushes at send time. A peer can stop reading mid-frame.
-        // Killing the owned group releases those writes, never take stdin here.
-        if let Ok(mut child) = self.child.lock() {
-            if let Err(error) = child.terminate(PROCESS_GROUP_TERMINATION_GRACE) {
-                warn!(
-                    event = "acp_connection_termination_failed",
-                    pid = self.pid,
-                    connection_generation = self.generation,
-                    %error,
-                    "ACP adapter process termination failed"
-                );
-            }
+        // A peer can stop reading mid-frame. Killing the owned group releases
+        // blocked writes. Never take stdin or renew the caller's budget here.
+        let termination = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate_until(deadline);
+        if let Err(error) = &termination {
+            warn!(
+                event = "acp_connection_termination_failed",
+                pid = self.pid,
+                connection_generation = self.generation,
+                %error,
+                "ACP adapter process termination failed"
+            );
         }
         log_adapter_exit(self, true);
+        termination
     }
 }
 
@@ -2609,7 +2630,17 @@ fn log_stderr_line(connection: &AdapterConnection, line: StderrLine) {
 }
 
 fn log_adapter_exit(connection: &AdapterConnection, transport_was_already_closed: bool) {
-    let result = connection.try_wait();
+    // Explicit shutdown owns confirmation. Its logger and the resulting EOF
+    // must not trigger a second group scan or wait behind the child lock.
+    let result = if transport_was_already_closed {
+        Ok(connection
+            .child
+            .try_lock()
+            .ok()
+            .and_then(|child| child.confirmed_status()))
+    } else {
+        connection.try_wait()
+    };
     let event = if result.as_ref().is_ok_and(Option::is_none) {
         if connection.exit_status_logged.load(Ordering::Acquire) {
             return;

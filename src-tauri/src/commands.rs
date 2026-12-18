@@ -8,8 +8,6 @@ use gold_band::acp::events::{
     AcpTurnExecutionClaim, AcpUiEvent, compact_live_conversation_event, current_timestamp,
     load_session_metadata,
 };
-#[cfg(test)]
-use gold_band::acp::prompt_queue::release_queued_prompt;
 use gold_band::acp::prompt_queue::{
     AUTO_DISPATCH_USER_PRIORITY_GRACE_MS, AutoClaimResult, ClaimedPrompt, DispatchMode,
     PromptQueueError, QUEUED_PROMPT_ID_PREFIX, QueuedPromptDeleteIntent, SuspensionReason,
@@ -531,7 +529,6 @@ fn settle_failed_prompt_submission(
     error: &CommandErrorVm,
 ) -> bool {
     let lifecycle_path = acp_lifecycle_path(&locator.attempt_dir(app));
-    let decided_at = gold_band::acp::events::current_timestamp();
     let Some(operation_id) = operation_id else {
         return false;
     };
@@ -566,11 +563,24 @@ fn settle_failed_prompt_submission(
             locator.outer_attempt_id.clone(),
         ));
     }
-    let settled = match gold_band::acp::events::persist_session_turn_failure_owned(
+    let settled = persist_failed_prompt_submission(app, locator, &owner, &info);
+    gold_band::acp::events::release_session_execution(&lifecycle_path, &owner);
+    settled
+}
+
+fn persist_failed_prompt_submission(
+    app: &App,
+    locator: &AttemptLocator,
+    owner: &gold_band::acp::events::AcpLifecycleOwner,
+    info: &gold_band::runtime_error::RuntimeErrorInfo,
+) -> bool {
+    let turn_id = &owner.turn_id;
+    let lifecycle_path = acp_lifecycle_path(&locator.attempt_dir(app));
+    match gold_band::acp::events::persist_session_turn_failure_owned(
         &lifecycle_path,
-        &owner,
-        &info,
-        &decided_at,
+        owner,
+        info,
+        &gold_band::acp::events::current_timestamp(),
     ) {
         Ok(Some(header)) => {
             let failed =
@@ -593,9 +603,7 @@ fn settle_failed_prompt_submission(
             warn!(%error, %turn_id, "failed to settle rejected background ACP prompt");
             false
         }
-    };
-    gold_band::acp::events::release_session_execution(&lifecycle_path, &owner);
-    settled
+    }
 }
 
 fn conversation_prompt_submission(
@@ -638,9 +646,7 @@ fn existing_conversation_prompt_turn(
 }
 
 async fn admit_conversation_prompt(
-    handle: &AppHandle,
     app: &App,
-    project_id: Option<String>,
     locator: &AttemptLocator,
     prompt_id: Option<String>,
     input: ConversationPromptInput,
@@ -649,30 +655,32 @@ async fn admit_conversation_prompt(
     gold_band::acp::events::AcpTurnAdmission,
     ResolvedAgentLaunch,
 )> {
-    let app = app.clone_for_background();
-    let handle = handle.clone();
-    let locator = locator.clone();
-    let snapshot = acp_lifecycle_path(&locator.attempt_dir(&app));
-    prompt_admission::dispatch(snapshot, move || {
+    let turn_id = prompt_id
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4().simple()));
+    let snapshot = acp_lifecycle_path(&locator.attempt_dir(app));
+    let worker = app.clone_for_background();
+    let target = locator.clone();
+    let submitted = turn_id.clone();
+    let result = prompt_admission::dispatch(snapshot, move || {
         admit_conversation_prompt_turn(
-            &handle,
-            &app,
-            project_id,
-            &locator,
-            prompt_id,
+            &worker,
+            &target,
+            submitted,
             &input,
             attachment_paths.as_deref().unwrap_or_default(),
         )
     })
-    .await
+    .await;
+    // The scheduler already accepted this occurrence. Cover the whole dispatch,
+    // including a failed join, without re-settling an admitted executor.
+    finish_acp_prompt_preflight(app, locator, &turn_id, result)
 }
 
 fn admit_conversation_prompt_turn(
-    app_handle: &AppHandle,
     app: &App,
-    project_id: Option<String>,
     locator: &AttemptLocator,
-    prompt_id: Option<String>,
+    turn_id: String,
     input: &ConversationPromptInput,
     attachment_paths: &[String],
 ) -> CommandResult<(
@@ -683,13 +691,8 @@ fn admit_conversation_prompt_turn(
     let _admission = app
         .begin_run_write_admission(&locator.task_id, &locator.run_id)
         .map_err(command_error)?;
-    let turn_id = prompt_id
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4().simple()));
     let attempt_dir = locator.attempt_dir(app);
-    let agent_label = acp_turn_agent_label(app, locator);
-    let submission =
-        conversation_prompt_submission(app, locator, turn_id.clone(), input, attachment_paths);
+    let submission = conversation_prompt_submission(app, locator, turn_id, input, attachment_paths);
     let admitted_at = submission.admitted_at.clone();
     let lifecycle_path = acp_lifecycle_path(&attempt_dir);
     if let Some(existing) =
@@ -698,8 +701,7 @@ fn admit_conversation_prompt_turn(
     {
         return Ok((existing, launch));
     }
-    let preflight = ensure_conversation_prompt_available(app, locator);
-    finish_acp_prompt_preflight(app, locator, &turn_id, &agent_label, preflight)?;
+    ensure_conversation_prompt_available(app, locator)?;
     let admission = gold_band::acp::events::begin_session_turn(&lifecycle_path, &submission)
         .map_err(prompt_submission_admission_error)?;
     if admission.started() {
@@ -709,19 +711,16 @@ fn admit_conversation_prompt_turn(
             &admitted_at,
             "user-prompt-admitted",
         );
-        emit_acp_session_update(
-            app_handle,
-            app,
-            project_id,
+        let _ = app.emit_acp_session_update(acp_live_event_context(
             &locator.task_id,
+            acp_turn_task_uuid(app, locator),
             &locator.run_id,
             &locator.round_id,
             &locator.node_id,
             &locator.attempt_id,
             locator.outer_node_id.clone(),
             locator.outer_attempt_id.clone(),
-            None,
-        );
+        ));
     }
     let header = admission.header();
     info!(
@@ -850,7 +849,6 @@ fn finish_acp_prompt_preflight<T>(
     app: &App,
     locator: &AttemptLocator,
     turn_id: &str,
-    agent_label: &str,
     result: CommandResult<T>,
 ) -> CommandResult<T> {
     if result.is_err() && app.scheduled_occurrence_id().is_some() {
@@ -858,7 +856,7 @@ fn finish_acp_prompt_preflight<T>(
             app,
             locator,
             turn_id,
-            agent_label,
+            &acp_turn_agent_label(app, locator),
             AcpTurnOutcome::Failed,
             AcpTurnBatchProgress::terminal(1),
         );
@@ -1340,10 +1338,7 @@ pub(crate) async fn execute_manual_check_intervention(
     app: ConfiguredConversationApp,
     command: InterventionCommand,
 ) -> CommandResult<(InterventionCommandResult, RunState)> {
-    let task_id = command.locator.task_id.clone();
-    let run_id = command.locator.run_id.clone();
-    let round_id = command.locator.round_id.clone();
-    let attempt_id = command.locator.attempt_id.clone();
+    let locator = command.locator.clone();
     // Preparation owns the attempt lease and may replay repaired journals.
     // Pass the lease across the scheduler await, without rebuilding the app.
     let (app, prepared) = spawn_blocking_command(move || {
@@ -1353,9 +1348,7 @@ pub(crate) async fn execute_manual_check_intervention(
         Ok((app, prepared))
     })
     .await?;
-    let resumed_occurrence_id =
-        resume_scheduled_interaction(state, &app, &task_id, &run_id, &round_id, &attempt_id)
-            .await?;
+    let resumed_occurrence_id = resume_scheduled_interaction(state, &app, &locator).await?;
     let app = app
         .into_inner()
         .with_scheduled_occurrence_id(resumed_occurrence_id);
@@ -1402,8 +1395,8 @@ pub(crate) async fn execute_permission_intervention(
             }
         }
     };
-    if command.is_some() {
-        resume_scheduled_interaction(state, app, &task_id, &run_id, &round_id, &attempt_id).await?;
+    if let Some(current) = &command {
+        resume_scheduled_interaction(state, app, &current.locator).await?;
     }
     let result = match (command, late_result) {
         (Some(command), _) => {
@@ -1561,8 +1554,6 @@ async fn execute_elicitation_intervention_boundary(
 ) -> Result<InterventionCommandResult, InterventionError> {
     let task_id = command.locator.task_id.clone();
     let run_id = command.locator.run_id.clone();
-    let round_id = command.locator.round_id.clone();
-    let attempt_id = command.locator.attempt_id.clone();
 
     let service = InterventionCommandService::new(app);
     let command = match service.inspect_for_command(&command) {
@@ -1598,9 +1589,7 @@ async fn execute_elicitation_intervention_boundary(
 
     // Reclaim before the response file becomes visible; the ACP waiter can
     // consume the signal immediately after shared execute.
-    if let Err(error) =
-        resume_scheduled_interaction(state, app, &task_id, &run_id, &round_id, &attempt_id).await
-    {
+    if let Err(error) = resume_scheduled_interaction(state, app, &command.locator).await {
         return Err(InterventionError::from_command_error(
             error.code,
             error.params,
@@ -2041,6 +2030,35 @@ fn queued_user_turn_app(app: &App) -> App {
     app.clone_for_background().as_turn()
 }
 
+fn load_prompt_queue_for_drain(
+    app: &App,
+    locator: &AttemptLocator,
+    attempt_dir: &camino::Utf8Path,
+    outcome: AcpTurnOutcome,
+    completed_turn: Option<&DeferredTurnCompletion>,
+) -> Option<gold_band::acp::prompt_queue::PromptQueue> {
+    match load_prompt_queue(attempt_dir) {
+        Ok(queue) => Some(queue),
+        Err(error) => {
+            warn!(
+                project_id = %app.paths.project_id,
+                task_id = %locator.task_id,
+                run_id = %locator.run_id,
+                round_id = %locator.round_id,
+                node_id = %locator.node_id,
+                attempt_id = %locator.attempt_id,
+                %error,
+                "failed to load conversation prompt queue for automatic dispatch"
+            );
+            // Only success awaits the queue's decision about batch continuation.
+            if outcome == AcpTurnOutcome::Completed {
+                emit_deferred_turn_completion(app, locator, completed_turn, false);
+            }
+            None
+        }
+    }
+}
+
 fn schedule_direct_prompt_queue_drain(
     app_handle: AppHandle,
     project_id: Option<String>,
@@ -2071,22 +2089,14 @@ fn schedule_direct_prompt_queue_drain(
             );
         }
     }
-    let queue = match load_prompt_queue(&attempt_dir) {
-        Ok(queue) => queue,
-        Err(error) => {
-            warn!(
-                project_id = %app.paths.project_id,
-                task_id = %locator.task_id,
-                run_id = %locator.run_id,
-                round_id = %locator.round_id,
-                node_id = %locator.node_id,
-                attempt_id = %locator.attempt_id,
-                %error,
-                "failed to load conversation prompt queue for automatic dispatch"
-            );
-            emit_deferred_turn_completion(&app, &locator, completed_turn.as_ref(), false);
-            return;
-        }
+    let Some(queue) = load_prompt_queue_for_drain(
+        &app,
+        &locator,
+        &attempt_dir,
+        outcome,
+        completed_turn.as_ref(),
+    ) else {
+        return;
     };
     if !successful {
         let _ = clear_auto_dispatch_reply_batch(&attempt_dir);
@@ -3179,38 +3189,69 @@ fn save_agent_change<R: tauri::Runtime>(
         None
     };
     let paths = gold_band::storage::GoldBandPaths::new(ctx.repo_root.clone());
-    let (guard, reset) = state
-        .observation_change_guard(&id, &paths, || changed)
-        .map_err(command_error)?;
-    let app = state.app().map_err(command_error)?;
-    if app.managed_agents().get(&id) != old
-        || version.is_some_and(|v| !v.is_current(None))
-        || (changed && app.paths.user_gold_band_dir() != paths.user_gold_band_dir())
-    {
-        return Err(CommandErrorVm::new(
-            "setup.configuration-conflict",
-            serde_json::json!({"file":"settings.json"}),
-        ));
-    }
-    let admission = if changed {
-        Some(
-            gold_band::acp::connection::AdapterConnectionManager::shared()
-                .try_begin_provider_change(id.as_str())
-                .map_err(command_error)?
-                .ok_or_else(|| provider_config_busy(&id))?,
-        )
+    let checked_app = || -> CommandResult<App> {
+        let app = state.app().map_err(command_error)?;
+        if app.managed_agents().get(&id) != old
+            || version.as_ref().is_some_and(|v| !v.is_current(None))
+            || (changed
+                && (app.paths.user_gold_band_dir() != paths.user_gold_band_dir()
+                    || app.config.use_local_claude != ctx.config.use_local_claude
+                    || app.config.require_local_claude_executable
+                        != ctx.config.require_local_claude_executable))
+        {
+            return Err(CommandErrorVm::new(
+                "setup.configuration-conflict",
+                serde_json::json!({"file":"settings.json"}),
+            ));
+        }
+        Ok(app)
+    };
+    // Validate the replacement before disconnecting a working Agent. Only the
+    // provider's admission guard spans the external shutdown and final commit.
+    let (admission, before_close) = if changed {
+        if old.is_some()
+            && let Some(config) = &new
+        {
+            config.executable_adapter(&id).map_err(command_error)?;
+        }
+        let _guard = state
+            .agent_config_diagnostic_commit_guard()
+            .map_err(command_error)?;
+        let app = checked_app()?;
+        let revision = old
+            .map(|_| app.managed_agent_edit_revision(&id))
+            .transpose()
+            .map_err(command_error)?;
+        let admission = gold_band::acp::connection::AdapterConnectionManager::shared()
+            .try_begin_provider_change(id.as_str())
+            .map_err(command_error)?
+            .ok_or_else(|| provider_config_busy(&id))?;
+        (Some(admission), revision)
     } else {
-        None
+        (None, None)
     };
     #[cfg(test)]
     agent_config_tests::pause_at(&id, agent_config_tests::Stage::Checked);
+    if before_close.is_some() {
+        client::close_provider_connections_bounded(id.as_str()).map_err(command_error)?;
+        #[cfg(test)]
+        agent_config_tests::pause_at(&id, agent_config_tests::Stage::Detached);
+    }
+
+    // Other Agents may have published while closing. Prepare the reset from
+    // their latest observations and reject a stale edit before any revocation.
+    let (guard, reset) = state
+        .observation_change_guard(&id, &paths, || changed)
+        .map_err(command_error)?;
+    let app = checked_app()?;
     let mut revoked = false;
     let precommit = || -> anyhow::Result<()> {
         if let Some(reset) = reset {
-            if old.is_some() {
-                client::close_provider_connections_bounded(id.as_str())?;
-                #[cfg(test)]
-                agent_config_tests::pause_at(&id, agent_config_tests::Stage::Detached);
+            if let Some(revision) = &before_close {
+                gold_band::storage::configuration::verify_revision(
+                    &app.paths.user_settings_file(),
+                    revision,
+                )?;
             }
             handle
                 .state::<crate::onboarding::SetupController>()
@@ -3274,7 +3315,12 @@ fn save_agent_change<R: tauri::Runtime>(
     if changed {
         emit_agent_observations_invalidated(handle, &id);
         if !deleted {
-            schedule_agent_diagnostic(handle, id.clone(), ProbeReason::Save, launch.map(Ok));
+            schedule_agent_diagnostic(
+                handle,
+                id.clone(),
+                ProbeReason::Save,
+                launch.map(|launch| (Ok(launch), &paths)),
+            );
         }
     }
     if skills && let Some(saved) = &settings.agents {
@@ -3490,9 +3536,13 @@ fn schedule_agent_diagnostic<R: tauri::Runtime>(
     handle: &AppHandle<R>,
     id: ManagedAgentId,
     reason: ProbeReason,
-    launch: Option<AgentLaunchResolution>,
+    resolved: Option<(AgentLaunchResolution, &gold_band::storage::GoldBandPaths)>,
 ) {
     let handle = handle.clone();
+    let (launch, paths) = resolved.unzip();
+    let (project, workspace) = paths
+        .map(|paths| (paths.project_id.clone(), paths.repo_root.to_string()))
+        .unzip();
     tauri::async_runtime::spawn(async move {
         let outcome = DesktopState::probe(
             handle,
@@ -3500,8 +3550,8 @@ fn schedule_agent_diagnostic<R: tauri::Runtime>(
             reason,
             uuid::Uuid::new_v4().to_string(),
             None,
-            None,
-            None,
+            project,
+            workspace,
             launch,
         )
         .await;
@@ -3515,12 +3565,13 @@ fn schedule_agent_diagnostic<R: tauri::Runtime>(
     });
 }
 
-pub(crate) fn schedule_resolved_selection(
-    handle: &AppHandle,
+pub(crate) fn schedule_resolved_selection<R: tauri::Runtime>(
+    handle: &AppHandle<R>,
     id: ManagedAgentId,
     launch: AgentLaunchResolution,
+    paths: &gold_band::storage::GoldBandPaths,
 ) {
-    schedule_agent_diagnostic(handle, id, ProbeReason::Selection, Some(launch));
+    schedule_agent_diagnostic(handle, id, ProbeReason::Selection, Some((launch, paths)));
 }
 
 #[tauri::command]
@@ -9670,26 +9721,13 @@ async fn submit_conversation_prompt_inner(
         });
     }
     if direct_mode {
-        let queue = load_prompt_queue(&attempt_dir).map_err(command_error)?;
-        if queue.items.is_empty() {
-            // Durable clear, not just the in-process gate: a stop that
-            // persisted its suspension while items existed must not keep
-            // blocking future enqueues after every item was removed.
-            resume_auto_dispatch(&attempt_dir).map_err(command_error)?;
-        } else {
-            mark_user_priority(&attempt_dir).map_err(command_error)?;
-        }
+        // One queue transaction decides whether a pending turn can be retried.
+        // Receipt verification may need to stream the journal.
+        spawn_blocking_command(move || mark_user_priority(&attempt_dir).map_err(command_error))
+            .await?;
     }
-    let (admission, launch) = admit_conversation_prompt(
-        &app_handle,
-        &app,
-        project_id.clone(),
-        &locator,
-        prompt_id,
-        input,
-        attachment_paths,
-    )
-    .await?;
+    let (admission, launch) =
+        admit_conversation_prompt(&app, &locator, prompt_id, input, attachment_paths).await?;
     let header = admission.header().clone();
     let turn_id = header
         .turn_id
@@ -9827,16 +9865,8 @@ async fn send_acp_prompt_to_attempt(
     attachment_paths: Option<Vec<String>>,
     pending: Option<&mut PendingQueueClaim>,
 ) -> CommandResult<()> {
-    let (admission, launch) = admit_conversation_prompt(
-        &app_handle,
-        &app,
-        project_id.clone(),
-        &locator,
-        prompt_id,
-        input,
-        attachment_paths,
-    )
-    .await?;
+    let (admission, launch) =
+        admit_conversation_prompt(&app, &locator, prompt_id, input, attachment_paths).await?;
     if !admission.started() {
         return Ok(());
     }
@@ -9873,51 +9903,38 @@ fn claim_admitted_prompt(
     gold_band::acp::events::AcpPromptSubmission,
     AcpTurnExecutionClaim,
 )> {
-    let turn_id = &expected.turn_id;
     let lifecycle_path = acp_lifecycle_path(&locator.attempt_dir(app));
-    use gold_band::acp::{events, ownership::AttemptLease};
-    let submission = events::read_session_prompt_submission(&lifecycle_path, turn_id)
-        .map_err(command_error)
-        .and_then(|value| {
-            value.ok_or_else(|| {
-                CommandErrorVm::new(
-                    "conversation.prompt-submission-missing",
-                    serde_json::json!({ "turnId": turn_id }),
-                )
-            })
-        });
-    let submission = match submission {
-        Ok(value) => value,
-        Err(error) => {
-            // Keep the write lease through settlement. Another caller may already
-            // have advanced this same operation from admitted to claimed.
-            let _lease =
-                AttemptLease::try_write(&locator.attempt_dir(app)).map_err(command_error)?;
-            if events::release_session_admission(&lifecycle_path, expected) {
-                settle_failed_prompt_submission(
-                    app,
-                    locator,
-                    turn_id,
-                    Some(&expected.operation_id),
-                    expected.revision,
-                    None,
-                    &error,
-                );
-            }
-            return Err(error);
-        }
-    };
-    let claim = match Some(expected.operation_id.as_str()).filter(|id| !id.trim().is_empty()) {
-        Some(operation_id) => gold_band::acp::events::claim_session_turn_for_execution(
-            &lifecycle_path,
-            turn_id,
-            expected.revision,
-            operation_id,
-        )
-        .map_err(command_error)?,
-        None => AcpTurnExecutionClaim::Stale,
-    };
-    Ok((submission, claim))
+    gold_band::acp::events::claim_session_prompt_for_execution(&lifecycle_path, expected, |info| {
+        // Only the caller that consumed this starter gets the callback. A failed
+        // snapshot replacement still ends the operation for all its waiters.
+        let context = acp_live_event_context(
+            &locator.task_id,
+            acp_turn_task_uuid(app, locator),
+            &locator.run_id,
+            &locator.round_id,
+            &locator.node_id,
+            &locator.attempt_id,
+            locator.outer_node_id.clone(),
+            locator.outer_attempt_id.clone(),
+        );
+        let _ = app.emit_acp_session_update(context.clone());
+        persist_failed_prompt_submission(app, locator, expected, info);
+        let _ = clear_auto_dispatch_reply_batch(&locator.attempt_dir(app));
+        emit_acp_turn_finished(
+            app,
+            locator,
+            &expected.turn_id,
+            &acp_turn_agent_label(app, locator),
+            AcpTurnOutcome::Failed,
+            AcpTurnBatchProgress::terminal(1),
+        );
+        let _ = app.notify_prompt_turn_finished(
+            context,
+            Some(expected.turn_id.clone()),
+            AcpTurnOutcome::Failed,
+        );
+    })
+    .map_err(command_error)
 }
 
 // Dropping a join handle does not stop a running provider. Move the claim
@@ -13649,12 +13666,9 @@ pub async fn respond_elicitation(
     Ok(())
 }
 
-fn scheduled_attention_requires_coordinator(
+pub(crate) fn scheduled_attention_requires_coordinator(
     app: &App,
-    task_id: &str,
-    run_id: &str,
-    round_id: &str,
-    attempt_id: &str,
+    locator: &InterventionLocator,
 ) -> crate::scheduled_service::ScheduledServiceResult<bool> {
     let database_path = app.paths.scheduler_db_path();
     if !database_path.exists() {
@@ -13665,26 +13679,42 @@ fn scheduled_attention_requires_coordinator(
     Ok(database
         .find_attention_occurrence_by_links(
             &app.paths.project_id,
-            task_id,
-            run_id,
-            round_id,
-            attempt_id,
+            &locator.task_id,
+            &locator.run_id,
+            &locator.round_id,
+            &locator.attempt_id,
         )
         .map_err(crate::scheduled_service::ScheduledServiceError::from_database)?
-        .is_some())
+        .is_some_and(|occurrence| {
+            if let Some(snapshot) = &occurrence.accepted_execution
+                && matches!(
+                    snapshot.target,
+                    gold_band::scheduler::execution::ScheduledExecutionTarget::DirectTurn { .. }
+                )
+                && (locator.outer_node_id.is_some()
+                    || locator.outer_attempt_id.is_some()
+                    || occurrence.node_id.as_ref() != Some(&locator.node_id))
+            {
+                return false;
+            }
+            crate::scheduled_runtime::attention_matches_turn(&app.paths, &occurrence)
+        }))
 }
 
 async fn resume_scheduled_interaction(
     state: &DesktopState,
     app: &App,
-    task_id: &str,
-    run_id: &str,
-    round_id: &str,
-    attempt_id: &str,
+    locator: &InterventionLocator,
 ) -> CommandResult<Option<String>> {
-    let requires_coordinator =
-        scheduled_attention_requires_coordinator(app, task_id, run_id, round_id, attempt_id)
-            .map_err(|error| CommandErrorVm::new(error.code.to_string(), error.params))?;
+    let InterventionLocator {
+        task_id,
+        run_id,
+        round_id,
+        attempt_id,
+        ..
+    } = locator;
+    let requires_coordinator = scheduled_attention_requires_coordinator(app, locator)
+        .map_err(|error| CommandErrorVm::new(error.code.to_string(), error.params))?;
     if !requires_coordinator {
         return Ok(None);
     }
@@ -14821,6 +14851,59 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn scheduled_admission_failure_on_missing_program_emits_once_before_starting() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::default();
+        let agent_id: ManagedAgentId = "fixture-scheduled-missing".parse().unwrap();
+        let mut agent = gold_band::config::catalog_agent_default_config("codebuddy-code").unwrap();
+        let executable = temp.path().join("scheduled-fixture.exe");
+        std::fs::write(&executable, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        agent.executable_path = Some(executable.to_string_lossy().into_owned());
+        config.agents.insert(agent_id.clone(), agent);
+        let f = crate::scheduled_runtime::direct_turn_tests::Continuation::with_config(
+            gold_band::scheduler::occurrence::OccurrenceTriggerKind::Manual,
+            config,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = f
+            .scheduled_app()
+            .with_inline_lifecycle_subscriber(Arc::new(move |event| {
+                if matches!(event, RuntimeLifecycleEvent::AcpTurnFinished { .. }) {
+                    tx.send(event).unwrap();
+                }
+            }));
+        let locator = prompt_selection_locator(&app, &agent_id);
+        let snapshot = acp_lifecycle_path(&locator.attempt_dir(&app));
+        let previous = std::fs::read(&snapshot).unwrap();
+        let run_path = app.paths.run_file(&locator.task_id, &locator.run_id);
+        let previous_run = std::fs::read(&run_path).unwrap();
+        resolve_conversation_prompt_launch(&app, &locator).expect("initially available");
+        std::fs::remove_file(executable).unwrap();
+        let Err(error) = admit_conversation_prompt(
+            &app,
+            &locator,
+            Some(f.turn_id().into()),
+            "scheduled".to_owned().into(),
+            None,
+        )
+        .await
+        else {
+            panic!("unavailable executable was admitted")
+        };
+        assert_eq!(error.code, "setup.executable-path-invalid");
+        f.assert_immediate_failure(rx.try_recv().expect("missing scheduled failure"))
+            .await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(std::fs::read(&snapshot).unwrap(), previous);
+        assert_eq!(std::fs::read(&run_path).unwrap(), previous_run);
+    }
+
     #[test]
     fn invalid_prompt_adapter_fails_before_turn_admission() {
         let temp = tempfile::tempdir().unwrap();
@@ -14842,7 +14925,7 @@ mod tests {
             Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap(),
             config,
         )
-        .with_agent_selection(std::sync::Arc::new(move |id, resolution| {
+        .with_agent_selection(std::sync::Arc::new(move |id, resolution, _| {
             tx.send((id, resolution.is_err())).unwrap();
         }));
         let locator = prompt_selection_locator(&app, &agent_id);
@@ -14876,7 +14959,7 @@ mod tests {
             Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap(),
             config,
         )
-        .with_agent_selection(std::sync::Arc::new(move |id, resolution| {
+        .with_agent_selection(std::sync::Arc::new(move |id, resolution, _| {
             let launch = resolution.map_err(|(_, error)| error).unwrap();
             activate_agent_launch(&id, Some(&launch.fingerprint));
             tx.send((id, launch.fingerprint)).unwrap();
@@ -15978,17 +16061,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).unwrap();
         let app = App::new(root);
-
-        assert!(
-            !scheduled_attention_requires_coordinator(
-                &app,
-                "task-1",
-                "run-1",
-                "round-1",
-                "attempt-1",
-            )
-            .unwrap()
+        let locator = intervention_locator(
+            &app,
+            "task-1".into(),
+            "run-1".into(),
+            "round-1".into(),
+            "node-1".into(),
+            "attempt-1".into(),
+            None,
+            None,
         );
+        assert!(!scheduled_attention_requires_coordinator(&app, &locator).unwrap());
         assert!(!app.paths.scheduler_db_path().exists());
 
         let database =
@@ -16044,16 +16127,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(
-            scheduled_attention_requires_coordinator(
-                &app,
-                "task-1",
-                "run-1",
-                "round-1",
-                "attempt-1",
-            )
-            .unwrap()
-        );
+        assert!(scheduled_attention_requires_coordinator(&app, &locator).unwrap());
     }
 
     #[test]
@@ -16063,14 +16137,17 @@ mod tests {
         let app = App::new(root);
         std::fs::create_dir_all(app.paths.scheduler_db_path()).unwrap();
 
-        let error = scheduled_attention_requires_coordinator(
+        let locator = intervention_locator(
             &app,
-            "task-1",
-            "run-1",
-            "round-1",
-            "attempt-1",
-        )
-        .unwrap_err();
+            "task-1".into(),
+            "run-1".into(),
+            "round-1".into(),
+            "node-1".into(),
+            "attempt-1".into(),
+            None,
+            None,
+        );
+        let error = scheduled_attention_requires_coordinator(&app, &locator).unwrap_err();
 
         assert_eq!(
             error.code,
@@ -17760,6 +17837,65 @@ mod tests {
     }
 
     #[test]
+    fn drain_failure_preserves_the_single_terminal_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap())
+            .with_inline_lifecycle_subscriber(Arc::new(move |event| {
+                if let RuntimeLifecycleEvent::AcpTurnFinished {
+                    turn_id, outcome, ..
+                } = event
+                {
+                    tx.send((turn_id, outcome)).unwrap();
+                }
+            }));
+        let locator = prompt_selection_locator(&app, &"fixture-drain".parse().unwrap());
+        let dir = locator.attempt_dir(&app);
+        std::fs::write(gold_band::acp::prompt_queue::queue_path(&dir), b"{").unwrap();
+        let turns = [
+            ("failed", AcpTurnOutcome::Failed),
+            ("cancelled", AcpTurnOutcome::Cancelled),
+            ("completed", AcpTurnOutcome::Completed),
+        ];
+        for (id, outcome) in turns {
+            // Direct reports unsuccessful turns before notifying the queue callback.
+            if outcome != AcpTurnOutcome::Completed {
+                emit_acp_turn_finished(
+                    &app,
+                    &locator,
+                    id,
+                    "Agent",
+                    outcome,
+                    AcpTurnBatchProgress::terminal(1),
+                );
+            }
+            process_prompt_turn_lifecycle(
+                &app,
+                locator.clone(),
+                AcpPromptLifecycleEvent::Finished {
+                    prompt_id: Some(id.into()),
+                    outcome,
+                },
+                |target, result, completion| {
+                    let queue = load_prompt_queue_for_drain(
+                        &app,
+                        &target,
+                        &dir,
+                        result,
+                        completion.as_ref(),
+                    );
+                    assert!(queue.is_none());
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            turns.map(|(id, outcome)| (id.to_owned(), outcome))
+        );
+    }
+
+    #[test]
     fn direct_prompt_lifecycle_bridge_emits_typed_source_events() {
         let root = std::env::temp_dir().join(format!(
             "gold-band-direct-prompt-lifecycle-test-{}",
@@ -17937,7 +18073,6 @@ mod tests {
             &app,
             &locator,
             "turn-001",
-            "Claude",
             Err(CommandErrorVm::new(
                 "runtime.conversation-not-available",
                 serde_json::json!({}),
@@ -18296,7 +18431,7 @@ mod tests {
                 ))
             },
             move |claimed| {
-                release_queued_prompt(&release_dir, &claimed.id).unwrap();
+                assert!(claimed.settle(&release_dir).unwrap());
             },
         )
         .await
@@ -18331,7 +18466,7 @@ mod tests {
         let queue = load_prompt_queue(&attempt_dir).unwrap();
         assert_eq!(queue.items.len(), 1);
         assert_eq!(queue.items[0].id, original.id);
-        gold_band::acp::prompt_queue::release_queued_prompt(&attempt_dir, &original.id).unwrap();
+        assert!(claimed.settle(&attempt_dir).unwrap());
     }
 
     #[test]

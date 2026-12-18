@@ -5090,7 +5090,7 @@ pub fn validate_conversation_create_vm(
 
 // ── Real create ──
 
-fn auto_config_from_vm(
+pub(crate) fn auto_config_from_vm(
     config: &ConversationAutoConfigVm,
 ) -> gold_band::config::ConversationAutoConfig {
     gold_band::config::ConversationAutoConfig {

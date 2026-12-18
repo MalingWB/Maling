@@ -1543,11 +1543,12 @@ impl App {
         // Snapshot authoring under its existing lock, executable preflight outside
         // source dispatch/attempt locks. The revision is checked again at commit.
         let authoring_key = execution_plan::authoring_lock_key(&self.paths.project_id, task_id);
-        let (authoring, revision) = {
+        let (authoring, revision, task_uuid) = {
             let _guard = execution_plan::acquire_dispatch_read(&authoring_key)?;
             (
                 self.task_authoring_workflow(task_id)?,
                 execution_plan::read_authoring_revision(&self.paths, task_id),
+                self.task_show(task_id)?.uuid,
             )
         };
         let diagnostics =
@@ -1601,12 +1602,26 @@ impl App {
                     return accepted(self, &operation);
                 }
             } else {
-                super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
+                // The operation ID was derived from the original source. Numeric
+                // task and Run IDs can be reused while preflight is in progress.
+                let current = self.run_status(task_id, run_id)?;
                 ensure!(
-                    execution_plan::read_authoring_revision(&self.paths, task_id) == revision,
+                    current.task_id == source.task_id
+                        && current.task_uuid == source.task_uuid
+                        && current.id == source.id
+                        && current.uuid == source.uuid,
+                    failure("workflow.retry.stale-locator", task_id, run_id)
+                );
+                ensure!(
+                    execution_plan::read_authoring_revision(&self.paths, task_id) == revision
+                        && self.task_show(task_id)?.uuid == task_uuid
+                        && self.task_definition_matches(
+                            task_id,
+                            &authoring.workflow,
+                            &authoring.model_bindings
+                        )?,
                     failure("workflow.retry.plan-changed", task_id, run_id)
                 );
-                let current = self.run_status(task_id, run_id)?;
                 let rounds =
                     admitted_prefix(self, task_id, &current, round_id, node_id, attempt_id)?;
                 let round = rounds.last().expect("admitted target round");
@@ -1616,6 +1631,7 @@ impl App {
                     .and_then(|value| value.parse::<u32>().ok())
                     .and_then(|value| value.checked_add(1))
                     .ok_or_else(|| failure("workflow.retry.invalid-locator", task_id, run_id))?;
+                super::execution_plan_service::ensure_execution_launches(&diagnostics)?;
                 let (new_id, _) = reserve_next_run_dir(&self.paths.runs_dir(task_id))?;
                 let now = now_rfc3339_like();
                 let mut run = RunState {

@@ -170,12 +170,12 @@ fn reentry_recovers_an_idle_orphan_dispatch_without_resending() {
 fn reentry_skips_live_claims_and_unsettled_turns_and_preserves_manual_mode() {
     let (_tmp, app, target, dir) = project();
     let item = prompt_queue::enqueue_prompt(&dir, "manual".to_string(), vec![]).unwrap();
-    prompt_queue::claim_queued_prompt(&dir, &item.id).unwrap();
+    let claim = prompt_queue::claim_queued_prompt(&dir, &item.id).unwrap();
     let path = prompt_queue::queue_path(&dir);
     let active = fs::read(&path).unwrap();
     assert!(!entered(&app, target.clone()).unwrap().changed);
     assert_eq!(fs::read(&path).unwrap(), active);
-    prompt_queue::release_queued_prompt(&dir, &item.id).unwrap();
+    assert!(claim.settle(&dir).unwrap());
 
     let owner = admit(&dir);
     events::release_session_execution(&dir.join("acp.snapshot.json"), &owner);
@@ -514,6 +514,180 @@ fn stale_duplicate_admission_cannot_release_a_claimed_execution() {
     assert!(AttemptLease::try_maintenance(&dir).is_err());
     events::release_session_execution(&acp_lifecycle_path(&dir), &owner);
     assert!(AttemptLease::try_maintenance(&dir).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn handoff_failure_after_stop_releases_only_the_starter() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_tmp, app, target, dir) = project();
+    let locator = serde_json::from_value::<ReentryInput>(target)
+        .unwrap()
+        .locator;
+    let owner = admit(&dir);
+    let path = acp_lifecycle_path(&dir);
+    let stop = events::request_session_stop(&path, "stop", "2026-08-07T00:02:00Z").unwrap();
+    assert!(AttemptLease::try_maintenance(&dir).is_err());
+    let published = Arc::new(AtomicBool::new(false));
+    let prompt = published.clone();
+    let turn = published.clone();
+    let app = app
+        .with_prompt_turn_lifecycle(Arc::new(move |_, _| {
+            prompt.store(true, Ordering::Release);
+            Ok(())
+        }))
+        .with_inline_lifecycle_subscriber(Arc::new(move |event| {
+            if matches!(event, RuntimeLifecycleEvent::AcpTurnFinished { .. }) {
+                turn.store(true, Ordering::Release);
+            }
+        }));
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert!(claim_admitted_prompt(&app, &locator, &owner).is_err());
+    drop(held);
+    assert!(!published.load(Ordering::Acquire), "Stop owns this turn");
+    assert!(events::session_execution_error(&dir).is_none());
+    assert_eq!(
+        events::read_lifecycle_header_snapshot(&path).unwrap(),
+        Some(stop)
+    );
+    let terminal = events::reconcile_orphaned_session_turn(&path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal.latest_turn_status,
+        events::AcpLatestTurnStatus::Cancelled
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn handoff_failure_before_claim_publishes_the_original_admission_once() {
+    assert_failed_admission_handoff(0);
+}
+
+#[cfg(windows)]
+#[test]
+fn handoff_failure_writing_the_claim_publishes_the_original_admission_once() {
+    // Read access succeeds. The atomic replacement cannot remove the old file.
+    assert_failed_admission_handoff(1);
+}
+
+#[cfg(windows)]
+fn assert_failed_admission_handoff(share_mode: u32) {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_tmp, app, mut target, dir) = project();
+    let locator = serde_json::from_value::<ReentryInput>(target.clone())
+        .unwrap()
+        .locator;
+    let owner = admit(&dir);
+    let path = acp_lifecycle_path(&dir);
+    let before = fs::read(&path).unwrap();
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let update_sink = updates.clone();
+    let prompt_sink = finished.clone();
+    let turn_sink = turns.clone();
+    let attempt = dir.clone();
+    let app = app
+        .with_scheduled_occurrence_id(Some("scheduled-handoff".into()))
+        .with_acp_session_update(Arc::new(move |context| {
+            if let Some(failure) = events::session_execution_error(&attempt) {
+                update_sink
+                    .lock()
+                    .unwrap()
+                    .push((context.task_uuid, failure));
+            }
+            Ok(())
+        }))
+        .with_prompt_turn_lifecycle(Arc::new(move |_, event| {
+            if let AcpPromptLifecycleEvent::Finished { prompt_id, outcome } = event {
+                prompt_sink.lock().unwrap().push((prompt_id, outcome));
+            }
+            Ok(())
+        }))
+        .with_inline_lifecycle_subscriber(Arc::new(move |event| {
+            if let RuntimeLifecycleEvent::AcpTurnFinished {
+                scheduled_occurrence_id,
+                turn_id,
+                outcome,
+                ..
+            } = event
+            {
+                turn_sink
+                    .lock()
+                    .unwrap()
+                    .push((scheduled_occurrence_id, turn_id, outcome));
+            }
+        }));
+    let hold = |mode| {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(mode)
+            .open(&path)
+            .unwrap()
+    };
+    let held = hold(share_mode);
+    assert_eq!(fs::read(&path).is_ok(), share_mode != 0);
+    let error = claim_admitted_prompt(&app, &locator, &owner).unwrap_err();
+    // A delayed duplicate cannot publish a second error for the same starter.
+    let _ = claim_admitted_prompt(&app, &locator, &owner);
+    drop(held);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    drop(AttemptLease::try_maintenance(&dir).unwrap());
+    let failure = events::session_execution_error(&dir)
+        .expect("the failed handoff must remain visible before durable reentry");
+    assert_eq!(failure.owner, owner);
+    assert_eq!(failure.error.code_str(), error.code);
+    assert_eq!(
+        *updates.lock().unwrap(),
+        [(Some("task-046-fixture-uuid".into()), failure.clone())]
+    );
+    target["expected"] = json!(owner);
+    assert!(entered(&app, target.clone()).unwrap().changed);
+    assert!(!entered(&app, target).unwrap().changed);
+    let recovered = events::read_lifecycle_header_snapshot(&path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.revision, owner.revision + 1);
+    assert_eq!(
+        recovered.latest_turn_status,
+        events::AcpLatestTurnStatus::Failed
+    );
+    assert_eq!(recovered.turn_error, Some(failure.error));
+    assert!(events::session_execution_error(&dir).is_none());
+
+    let successor = admit_with_id(&dir, "newer");
+    let held = hold(0);
+    assert!(claim_admitted_prompt(&app, &locator, &owner).is_err());
+    drop(held);
+    assert!(events::session_execution_error(&dir).is_none());
+    assert!(AttemptLease::try_maintenance(&dir).is_err());
+    let (_, AcpTurnExecutionClaim::Claimed(claimed)) =
+        claim_admitted_prompt(&app, &locator, &successor).unwrap()
+    else {
+        panic!("the late failure consumed its successor");
+    };
+    events::release_session_execution(&path, &claimed);
+    assert_eq!(updates.lock().unwrap().len(), 1);
+    assert_eq!(
+        *finished.lock().unwrap(),
+        [(Some(owner.turn_id.clone()), AcpTurnOutcome::Failed)]
+    );
+    assert_eq!(
+        *turns.lock().unwrap(),
+        [(
+            Some("scheduled-handoff".into()),
+            owner.turn_id,
+            AcpTurnOutcome::Failed
+        )]
+    );
 }
 
 fn log_command(kind: &str, target: &Value) -> Value {

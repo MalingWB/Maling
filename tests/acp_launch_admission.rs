@@ -142,7 +142,8 @@ impl Fixture {
             self.id.clone(),
             ManagedAgentConfig::new(adapter, ".fixture", vec![]),
         );
-        App::with_config(self.cwd().to_owned(), runtime).with_agent_selection(Arc::new(|_, _| {}))
+        App::with_config(self.cwd().to_owned(), runtime)
+            .with_agent_selection(Arc::new(|_, _, _| {}))
     }
 
     fn activate(&self, app: &App) -> String {

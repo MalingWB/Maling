@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, Copy, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename = "acp.timeline-record-corrupt")]
 #[error("acp.timeline-record-corrupt")]
@@ -107,6 +112,10 @@ pub(super) struct JournalReader<'a> {
 impl<'a> JournalReader<'a> {
     pub(super) fn open(path: &'a Utf8Path, offset: u64) -> Result<Self> {
         let mut file = File::open(path)?;
+        #[cfg(test)]
+        if offset == 0 {
+            FULL_READS.set(FULL_READS.get() + 1);
+        }
         if offset != 0 {
             file.seek(SeekFrom::Start(offset))?;
         }

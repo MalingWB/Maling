@@ -241,6 +241,14 @@ pub struct AcpLifecycleOwner {
     pub revision: u64,
 }
 
+impl AcpLifecycleOwner {
+    fn matches_header(&self, current: &AcpLifecycleHeader) -> bool {
+        current.turn_id.as_ref() == Some(&self.turn_id)
+            && current.operation_id.as_ref() == Some(&self.operation_id)
+            && current.revision == self.revision
+    }
+}
+
 /// An exited execution observed in this process, not a committed lifecycle revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2381,11 +2389,19 @@ static SESSION_METADATA_LOCKS: LazyLock<Vec<Mutex<()>>> = LazyLock::new(|| {
 });
 const MAX_EXECUTION_ERRORS: usize = 128;
 const MAX_EXECUTION_ERROR_DETAIL_BYTES: usize = 16 * 1024;
+
+// Stop revokes the starter's right to claim or report a failure. Its release
+// must still match the original admission until that starter exits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecutionLeaseHolder {
+    Starter,
+    StoppedStarter,
+    Executor,
+}
+
 struct ActiveExecution {
     owner: AcpLifecycleOwner,
-    // Whether this lease is still transferable by a claim. A duplicate
-    // request must not consume a running executor, even on snapshot failure.
-    claimable: bool,
+    holder: ExecutionLeaseHolder,
     _lease: AttemptLease,
 }
 
@@ -2420,11 +2436,9 @@ pub fn observe_session_execution_error(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let key = execution_scope(path);
-    if !registry
-        .active
-        .get(&key)
-        .is_some_and(|active| active.owner == *owner)
-    {
+    if !registry.active.get(&key).is_some_and(|active| {
+        active.owner == *owner && active.holder != ExecutionLeaseHolder::StoppedStarter
+    }) {
         return false;
     }
     if registry
@@ -2480,11 +2494,10 @@ fn release_matching_execution(
         .unwrap_or_else(|e| e.into_inner());
     let mut registry = SESSION_EXECUTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let key = execution_scope(path);
-    if registry
-        .active
-        .get(&key)
-        .is_some_and(|active| active.owner == *owner && (!admission_only || active.claimable))
-    {
+    if registry.active.get(&key).is_some_and(|active| {
+        active.owner == *owner
+            && (!admission_only || active.holder != ExecutionLeaseHolder::Executor)
+    }) {
         let previous = registry.active.remove(&key);
         drop(registry);
         drop(previous);
@@ -2515,7 +2528,7 @@ fn mark_session_turn_active(path: &Utf8Path, owner: AcpLifecycleOwner, lease: At
         key,
         ActiveExecution {
             owner,
-            claimable: true,
+            holder: ExecutionLeaseHolder::Starter,
             _lease: lease,
         },
     );
@@ -2587,7 +2600,9 @@ pub(super) fn with_interaction_turn(
         let active = registry
             .active
             .get(&execution_scope(&path))
-            .filter(|active| !active.claimable && active.owner.turn_id == turn_id)
+            .filter(|active| {
+                active.holder == ExecutionLeaseHolder::Executor && active.owner.turn_id == turn_id
+            })
             .ok_or_else(ownership::control_unavailable)?;
         if submission.get("executionLock").and_then(Value::as_str) != Some(active._lease.proof())
             || submission.get("turnId").and_then(Value::as_str) != Some(turn_id)
@@ -2990,62 +3005,145 @@ pub fn claim_session_turn_for_execution(
     if expected_operation_id.trim().is_empty() {
         return Ok(AcpTurnExecutionClaim::Stale);
     }
-    let _guard = session_metadata_lock(path).lock().unwrap();
-    let key = execution_scope(path);
-    // The existing admission already holds the file lock. Move its lease
-    // into this transaction so every failed read, stale Stop or failed write
-    // releases just this starter, and success transfers it without a gap.
-    let pending = {
-        let mut registry = SESSION_EXECUTIONS
-            .lock()
-            .map_err(|_| ownership::unverified())?;
-        if registry.active.get(&key).is_some_and(|active| {
-            active.claimable
-                && active.owner.turn_id == turn_id
-                && active.owner.operation_id == expected_operation_id
-                && active.owner.revision == expected_revision
-        }) {
-            registry.active.remove(&key)
-        } else {
-            None
-        }
+    let expected = AcpLifecycleOwner {
+        turn_id: turn_id.to_owned(),
+        operation_id: expected_operation_id.to_owned(),
+        revision: expected_revision,
     };
-    if !path.try_exists()? {
-        return Ok(AcpTurnExecutionClaim::Stale);
+    claim_session_execution(path, &expected, |_| Ok(()), None).map(|(_, claim)| claim)
+}
+
+/// Claim the payload from the same snapshot as the admission. A caller that
+/// already acknowledged the submission must also report an exited starter,
+/// even if replacing the snapshot fails.
+pub fn claim_session_prompt_for_execution(
+    path: &Utf8Path,
+    expected: &AcpLifecycleOwner,
+    notify_failure: impl Fn(&RuntimeErrorInfo),
+) -> Result<(AcpPromptSubmission, AcpTurnExecutionClaim)> {
+    claim_session_execution(
+        path,
+        expected,
+        |value| {
+            value
+                .map(prompt_submission_from_value)
+                .transpose()?
+                .flatten()
+                .filter(|submission| {
+                    submission.turn_id == expected.turn_id
+                        && submission.operation_id == expected.operation_id
+                })
+                .ok_or_else(|| {
+                    crate::runtime_error::runtime_error(manual_runtime_error_info(
+                        RuntimeErrorDomain::Internal,
+                        "conversation.prompt-submission-missing",
+                        "",
+                        serde_json::json!({ "turnId": expected.turn_id }),
+                    ))
+                })
+        },
+        Some(&notify_failure),
+    )
+}
+
+fn claim_session_execution<T>(
+    path: &Utf8Path,
+    expected: &AcpLifecycleOwner,
+    payload: impl FnOnce(Option<&Value>) -> Result<T>,
+    notify_failure: Option<&dyn Fn(&RuntimeErrorInfo)>,
+) -> Result<(T, AcpTurnExecutionClaim)> {
+    let guard = session_metadata_lock(path)
+        .lock()
+        .map_err(|_| ownership::unverified())?;
+    let key = execution_scope(path);
+    // Admission, Stop, release and promotion all use this metadata lock.
+    // Keep the owner registered during I/O without holding the global registry.
+    let starter = SESSION_EXECUTIONS
+        .lock()
+        .map_err(|_| ownership::unverified())?
+        .active
+        .get(&key)
+        .filter(|active| {
+            !expected.operation_id.trim().is_empty()
+                && active.owner == *expected
+                && active.holder != ExecutionLeaseHolder::Executor
+        })
+        .map(|active| active.holder);
+    let claimable = starter == Some(ExecutionLeaseHolder::Starter);
+    let result = (|| -> Result<_> {
+        let value = path
+            .try_exists()?
+            .then(|| read_json::<Value>(path))
+            .transpose()?;
+        let payload = payload(value.as_ref())?;
+        let claim = match value {
+            Some(value) => commit_execution_claim(path, expected, value, claimable)?,
+            None => AcpTurnExecutionClaim::Stale,
+        };
+        Ok((payload, claim))
+    })();
+    if starter.is_none() {
+        return result;
     }
-    let mut value = read_json::<Value>(path)?;
+    if let Ok((_, AcpTurnExecutionClaim::Claimed(owner))) = &result {
+        let mut registry = SESSION_EXECUTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let active = registry
+            .active
+            .get_mut(&key)
+            .ok_or_else(ownership::unverified)?;
+        active.owner = owner.clone();
+        active.holder = ExecutionLeaseHolder::Executor;
+        return result;
+    }
+    let failure = if let (Err(error), Some(notify)) = (&result, notify_failure) {
+        let info = normalize_runtime_error(error);
+        observe_session_execution_error(path, expected, &info).then_some((notify, info))
+    } else {
+        None
+    };
+    // Never invoke a callback under the metadata lock. Keep this starter's
+    // writer lease until publication and any terminal write have finished.
+    let _starter = SESSION_EXECUTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
+        .remove(&key);
+    drop(guard);
+    if let Some((notify, info)) = failure {
+        notify(&info);
+        return Err(crate::runtime_error::runtime_error(info));
+    }
+    result
+}
+
+fn commit_execution_claim(
+    path: &Utf8Path,
+    expected: &AcpLifecycleOwner,
+    mut value: Value,
+    claimable: bool,
+) -> Result<AcpTurnExecutionClaim> {
     let current = lifecycle_header_from_value(&value);
-    if current.turn_id.as_deref() != Some(turn_id)
-        || current.revision != expected_revision
-        || current.operation_id.as_deref() != Some(expected_operation_id)
-    {
+    if !expected.matches_header(&current) {
         return Ok(AcpTurnExecutionClaim::Stale);
     }
     if lifecycle_is_terminal(&current) {
         return Ok(AcpTurnExecutionClaim::AlreadySettled(current));
     }
-    if current.latest_turn_status != AcpLatestTurnStatus::None
+    if !claimable
+        || current.latest_turn_status != AcpLatestTurnStatus::None
         || current.live_turn_activity != AcpLiveTurnActivity::Starting
     {
         return Ok(AcpTurnExecutionClaim::Stale);
     }
-    let Some(mut execution) = pending else {
-        return Ok(AcpTurnExecutionClaim::Stale);
-    };
     let accepted =
         reduce_lifecycle_header(&value, current, AcpLifecycleTransition::ExecutionClaimed)?;
     apply_lifecycle_header(&mut value, &accepted);
     value["updatedAt"] = Value::String(current_timestamp());
     write_json(path, &value)?;
-    execution.owner.revision = accepted.revision;
-    execution.claimable = false;
-    let owner = execution.owner.clone();
-    SESSION_EXECUTIONS
-        .lock()
-        .map_err(|_| ownership::unverified())?
-        .active
-        .insert(key, execution);
-    Ok(AcpTurnExecutionClaim::Claimed(owner))
+    Ok(AcpTurnExecutionClaim::Claimed(AcpLifecycleOwner {
+        revision: accepted.revision,
+        ..expected.clone()
+    }))
 }
 
 /// Admits and claims an orchestrated ACP prompt at the provider boundary.
@@ -3666,12 +3764,22 @@ pub fn request_session_stop_outcome(
     }
     let accepted = reduce_lifecycle_header(
         &value,
-        current,
+        current.clone(),
         AcpLifecycleTransition::StopRequested { operation_id },
     )?;
     apply_lifecycle_header(&mut value, &accepted);
     value["updatedAt"] = Value::String(decided_at.to_string());
     write_json(path, &value)?;
+    if let Some(active) = SESSION_EXECUTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
+        .get_mut(&execution_scope(path))
+        && active.holder == ExecutionLeaseHolder::Starter
+        && active.owner.matches_header(&current)
+    {
+        active.holder = ExecutionLeaseHolder::StoppedStarter;
+    }
     let owner = accepted
         .turn_id
         .clone()

@@ -19,7 +19,7 @@ pub struct ScheduledExecutionContext<'a> {
     pub owner_id: &'a str,
     pub definition: &'a mut ScheduledTaskDefinition,
     pub occurrence: &'a ScheduledOccurrence,
-    pub authority: &'a ScheduledExecutionAuthority,
+    pub authority: &'a mut ScheduledExecutionAuthority,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

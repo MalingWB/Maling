@@ -3,8 +3,16 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::process::Stdio;
 
+#[derive(Default)]
+pub(crate) struct TerminationTrace {
+    pub(crate) requests: Vec<u32>,
+    pub(crate) first_poll_after: Option<usize>,
+    pub(crate) last_submission: Option<Instant>,
+    pub(crate) proc_scans: usize,
+}
+
 thread_local! {
-    static SIGNALS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static TRACE: RefCell<TerminationTrace> = RefCell::default();
     static CLOSE_BEFORE_PUBLISH: Cell<bool> = const { Cell::new(false) };
     #[cfg(windows)]
     static FAIL_BEFORE_RESUME: Cell<bool> = const { Cell::new(false) };
@@ -13,15 +21,35 @@ thread_local! {
 }
 
 pub(super) fn record_request(pid: u32) -> io::Result<()> {
-    SIGNALS.with_borrow_mut(|signals| signals.push(pid));
+    TRACE.with_borrow_mut(|trace| {
+        trace.requests.push(pid);
+        trace.last_submission = Some(Instant::now());
+    });
     if REJECT_NEXT.replace(false) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
 }
 
+pub(super) fn record_poll() {
+    TRACE.with_borrow_mut(|trace| {
+        if !trace.requests.is_empty() {
+            trace.first_poll_after.get_or_insert(trace.requests.len());
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn record_scan() {
+    TRACE.with_borrow_mut(|trace| trace.proc_scans += 1);
+}
+
+pub(crate) fn take_fixture_termination_trace() -> TerminationTrace {
+    TRACE.take()
+}
+
 pub(crate) fn take_fixture_termination_requests() -> Vec<u32> {
-    SIGNALS.take()
+    take_fixture_termination_trace().requests
 }
 
 pub(super) fn before_publication(registry: &Registry) {
@@ -36,7 +64,7 @@ pub(super) fn fail_before_resume() -> bool {
     FAIL_BEFORE_RESUME.replace(false)
 }
 
-fn waiting_command() -> ProcessCommand {
+pub(crate) fn waiting_command() -> ProcessCommand {
     #[cfg(windows)]
     let mut command = {
         let root = std::env::var_os("SystemRoot").unwrap();
@@ -160,7 +188,7 @@ fn proc_observation_never_treats_an_unreadable_member_as_exit() {
     std::fs::create_dir(root.join("43")).unwrap();
     std::fs::write(root.join("42/stat"), b"42 (leader) Z 1 42").unwrap();
     let member = root.join("43/stat");
-    let observed = || process_group_has_running_member(root, 42);
+    let observed = || process_group_has_running_member(root, 42, None);
     std::fs::write(&member, b"43 (adapter\xff)) S 1 42").unwrap();
     assert!(observed().unwrap());
     std::fs::write(&member, b"broken").unwrap();
@@ -175,14 +203,14 @@ fn proc_observation_never_treats_an_unreadable_member_as_exit() {
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static FIXTURE_PROC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    pub(crate) static FIXTURE_PROC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn observe_fixture_group(group: u32) -> Option<io::Result<bool>> {
     FIXTURE_PROC.with_borrow(|root| {
         root.as_ref()
-            .map(|root| process_group_has_running_member(root, group as i32))
+            .map(|root| process_group_has_running_member(root, group as i32, None))
     })
 }
 
@@ -279,6 +307,46 @@ fn failed_group_observation_reaps_only_the_exited_leader_after_revocation() {
     );
     assert_eq!(take_fixture_termination_requests(), [pid]);
     assert_eq!(REAPED_LEADER.take(), Some(pid));
+}
+
+#[test]
+fn batch5_graceful_observation_error_still_forces_before_owner_drop() {
+    let registry = Registry::default();
+    let mut child = waiting_group(&registry);
+    let now = Instant::now();
+    // Enter the same post-TERM path on Windows. Fail its first observation
+    // only, so the forced wait can independently confirm the process group.
+    FIXTURE_OBSERVATION_ERRORS.set(1);
+    let error = child
+        .finish_graceful(now, now + PROCESS_GROUP_TERMINATION_GRACE)
+        .unwrap_err();
+    let requests = take_fixture_termination_requests();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(requests, [child.id()], "must not depend on final drop");
+    assert!(registry.lock().live.is_empty());
+    assert!(child.try_wait().unwrap().is_some());
+}
+
+#[test]
+fn batch5_elapsed_deadline_submits_once_without_renewing_cleanup_budget() {
+    let registry = Registry::default();
+    let mut child = waiting_group(&registry);
+    let deadline = Instant::now();
+    FIXTURE_OBSERVATION_ERRORS.set(1);
+    let error = child.terminate_until(deadline).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(FIXTURE_OBSERVATION_ERRORS.take(), 0);
+    assert_eq!(take_fixture_termination_requests(), [child.id()]);
+    assert!(matches!(
+        &*child.control.lock(),
+        GroupState::Running { force_deadline: Some(end), .. } if *end == deadline
+    ));
+    assert!(
+        child
+            .wait_timeout(PROCESS_GROUP_TERMINATION_GRACE)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

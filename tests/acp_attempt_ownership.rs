@@ -654,6 +654,214 @@ fn queue_settlement_error_releases_only_the_finished_dispatch() {
     assert_eq!(durable.items[1].state, queue::QueuedPromptState::Queued);
 }
 
+fn queue_terminal_item(dir: &Utf8Path) -> queue::QueuedPrompt {
+    let item = queue::enqueue_prompt(dir, prompt(dir).input, vec![]).unwrap();
+    fs::write(
+        dir.join(SNAPSHOT),
+        json!({
+            "turnId": item.prompt_id,
+            "latestTurnStatus": "failed",
+            "liveTurnActivity": "idle"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    item
+}
+
+#[test]
+fn queue_manual_retry_checks_the_receipt_before_claiming_or_resuming() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Utf8Path::from_path(temp.path()).unwrap();
+    let item = queue_terminal_item(dir);
+    let stopped = queue::suspend_auto_dispatch(dir, queue::SuspensionReason::Stopped).unwrap();
+    fs::write(dir.join("acp.timeline.index.json"), b"{").unwrap();
+    let path = queue::queue_path(dir);
+    let bytes = fs::read(&path).unwrap();
+    assert!(queue::claim_queued_prompt(dir, &item.id).is_err());
+    assert!(fs::read(&path).unwrap() == bytes);
+    assert!(queue::auto_dispatch_is_suspended(dir));
+    assert!(!queue::has_dispatch_in_progress(dir).unwrap());
+    drop(AttemptLease::try_maintenance(dir).unwrap());
+
+    fs::remove_file(dir.join("acp.timeline.index.json")).unwrap();
+    let retried = queue::claim_queued_prompt(dir, &item.id).unwrap();
+    assert_eq!(retried.id, item.id);
+    assert_ne!(retried.prompt_id, item.prompt_id);
+    assert_eq!(queue::current_revision(dir).unwrap(), stopped + 1);
+    assert!(!queue::auto_dispatch_is_suspended(dir));
+    retried.settle(dir).unwrap();
+}
+
+#[test]
+fn queue_auto_claim_cannot_bypass_an_unverifiable_terminal_item() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Utf8Path::from_path(temp.path()).unwrap();
+    let item = queue_terminal_item(dir);
+    let revision = queue::current_revision(dir).unwrap();
+    fs::write(dir.join("acp.timeline.index.json"), b"{").unwrap();
+    let path = queue::queue_path(dir);
+    let bytes = fs::read(&path).unwrap();
+    assert!(queue::claim_next_for_auto_dispatch(dir, revision).is_err());
+    assert!(fs::read(&path).unwrap() == bytes);
+    assert!(!queue::has_dispatch_in_progress(dir).unwrap());
+    drop(AttemptLease::try_maintenance(dir).unwrap());
+
+    fs::remove_file(dir.join("acp.timeline.index.json")).unwrap();
+    let queue::AutoClaimResult::Claimed(retried) =
+        queue::claim_next_for_auto_dispatch(dir, revision).unwrap()
+    else {
+        panic!("expected the original FIFO slot to be retried");
+    };
+    assert_eq!(retried.id, item.id);
+    assert_ne!(retried.prompt_id, item.prompt_id);
+    assert_eq!(queue::current_revision(dir).unwrap(), revision + 1);
+    retried.settle(dir).unwrap();
+}
+
+#[test]
+fn queue_user_priority_cannot_clear_a_pause_with_an_unverifiable_terminal_item() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Utf8Path::from_path(temp.path()).unwrap();
+    queue_terminal_item(dir);
+    queue::suspend_auto_dispatch(dir, queue::SuspensionReason::Stopped).unwrap();
+    fs::write(dir.join("acp.timeline.index.json"), b"{").unwrap();
+    let path = queue::queue_path(dir);
+    let bytes = fs::read(&path).unwrap();
+    assert!(queue::mark_user_priority(dir).is_err());
+    assert!(fs::read(&path).unwrap() == bytes);
+    assert!(queue::auto_dispatch_is_suspended(dir));
+    drop(AttemptLease::try_maintenance(dir).unwrap());
+    queue::clear_auto_dispatch_suspension(dir).unwrap();
+}
+
+#[test]
+fn queue_user_priority_leaves_missing_or_idle_storage_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Utf8Path::from_path(temp.path()).unwrap();
+    let path = queue::queue_path(dir);
+    queue::request_auto_dispatch_suspension(dir).unwrap();
+    assert_eq!(queue::mark_user_priority(dir).unwrap(), 0);
+    assert!(!path.exists());
+    assert!(!queue::auto_dispatch_is_suspended(dir));
+
+    let revision = queue::suspend_auto_dispatch(dir, queue::SuspensionReason::Stopped).unwrap();
+    assert_eq!(queue::mark_user_priority(dir).unwrap(), revision + 1);
+    assert!(!queue::auto_dispatch_is_suspended(dir));
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(queue::mark_user_priority(dir).unwrap(), revision + 1);
+    assert!(fs::read(path).unwrap() == bytes);
+}
+
+#[test]
+fn queue_fresh_claims_do_not_require_receipts_from_an_unrelated_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Utf8Path::from_path(temp.path()).unwrap();
+    let first = queue::enqueue_prompt(dir, "first".to_owned(), vec![]).unwrap();
+    let next = queue::enqueue_prompt(dir, "next".to_owned(), vec![]).unwrap();
+    fs::write(
+        dir.join(SNAPSHOT),
+        json!({
+            "turnId": TURN,
+            "latestTurnStatus": "failed",
+            "liveTurnActivity": "idle"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir(dir.join("acp.timeline.jsonl")).unwrap();
+    let revision = queue::mark_user_priority(dir).unwrap();
+    let queue::AutoClaimResult::Claimed(auto) =
+        queue::claim_next_for_auto_dispatch(dir, revision).unwrap()
+    else {
+        panic!("expected a fresh automatic claim");
+    };
+    let manual = queue::claim_queued_prompt(dir, &next.id).unwrap();
+    assert_eq!(auto.prompt_id, first.prompt_id);
+    assert_eq!(manual.prompt_id, next.prompt_id);
+    fs::remove_dir(dir.join("acp.timeline.jsonl")).unwrap();
+    auto.settle(dir).unwrap();
+    manual.settle(dir).unwrap();
+    drop(AttemptLease::try_maintenance(dir).unwrap());
+}
+
+#[test]
+fn queue_reentry_never_bypasses_an_unverified_abandoned_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Utf8Path::from_path(temp.path()).unwrap();
+    let abandoned = claim_one(dir);
+    let next = queue::enqueue_prompt(dir, prompt(dir).input, vec![]).unwrap();
+    let revision = queue::current_revision(dir).unwrap();
+    let path = queue::queue_path(dir);
+    let bytes = fs::read(&path).unwrap();
+    fs::write(dir.join("acp.timeline.index.json"), b"{").unwrap();
+    assert!(abandoned.settle(dir).is_err());
+    assert!(!queue::has_dispatch_in_progress(dir).unwrap());
+    assert!(queue::claim_next_for_auto_dispatch(dir, revision).is_err());
+    assert!(queue::claim_queued_prompt(dir, &next.id).is_err());
+    assert!(queue::mark_user_priority(dir).is_err());
+    assert!(queue::resume_auto_dispatch(dir).is_err());
+    assert!(queue::set_dispatch_mode(dir, queue::DispatchMode::Auto).is_err());
+    assert!(fs::read(path).unwrap() == bytes);
+    assert!(!queue::has_dispatch_in_progress(dir).unwrap());
+    drop(AttemptLease::try_maintenance(dir).unwrap());
+}
+
+#[test]
+fn queue_verified_terminal_receipt_is_retired_before_manual_or_automatic_dispatch() {
+    use gold_band::acp::events::{append_timeline_patch, user_prompt_event};
+    for manual in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let item = queue_terminal_item(dir);
+        let next = queue::enqueue_prompt(dir, "next".to_owned(), vec![]).unwrap();
+        let event = user_prompt_event(
+            1,
+            "session".into(),
+            item.content,
+            Some(item.prompt_id),
+            false,
+            vec![],
+        );
+        append_timeline_patch(
+            &dir.join("acp.timeline.jsonl"),
+            event.id.clone(),
+            event.seq,
+            &event,
+        )
+        .unwrap();
+        if manual {
+            let stopped =
+                queue::suspend_auto_dispatch(dir, queue::SuspensionReason::Stopped).unwrap();
+            assert_eq!(
+                queue::claim_queued_prompt(dir, &item.id),
+                Err(queue::PromptQueueError::NotFound)
+            );
+            let remaining = queue::read_prompt_queue_snapshot(dir).unwrap();
+            assert_eq!(remaining.revision, stopped + 1);
+            assert_eq!(remaining.items, [next]);
+            assert_eq!(
+                remaining.suspension_reason,
+                Some(queue::SuspensionReason::Stopped)
+            );
+            assert!(queue::auto_dispatch_is_suspended(dir));
+            queue::clear_auto_dispatch_suspension(dir).unwrap();
+        } else {
+            let revision = queue::current_revision(dir).unwrap();
+            let queue::AutoClaimResult::Claimed(claimed) =
+                queue::claim_next_for_auto_dispatch(dir, revision).unwrap()
+            else {
+                panic!("expected the next queued item");
+            };
+            assert_eq!(claimed.id, next.id);
+            assert_eq!(queue::current_revision(dir).unwrap(), revision + 1);
+            claimed.settle(dir).unwrap();
+        }
+        assert!(!queue::has_dispatch_in_progress(dir).unwrap());
+        drop(AttemptLease::try_maintenance(dir).unwrap());
+    }
+}
+
 // Deliberately hold both logs without sharing. This tests the lifecycle API's
 // independence of unreadable storage, not the cost of repairing the logs.
 #[cfg(windows)]

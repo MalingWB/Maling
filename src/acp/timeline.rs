@@ -1426,18 +1426,14 @@ fn index_from_checkpoint_unlocked(
     let Some(mut index) = checkpoint else {
         return rebuild(known_generation.max(floor.generation), None, intent);
     };
-    if index.generation < floor.generation {
-        return rebuild(known_generation.max(floor.generation), None, intent);
-    }
     let len = journal_len(path)?;
     // A history page can be opened between failed reentry and the next
     // queue action. Never overwrite a longer receipt checkpoint in that gap.
     if (index.covered_offset > len || index.observed_length > len)
         && let Some(dir) = path.parent()
-        && crate::acp::prompt_queue::read_prompt_queue_snapshot(dir)?
+        && !crate::acp::prompt_queue::read_prompt_queue_snapshot(dir)?
             .items
-            .iter()
-            .any(|item| item.state == crate::acp::prompt_queue::QueuedPromptState::Dispatching)
+            .is_empty()
     {
         ensure!(
             matches!(
@@ -1447,10 +1443,13 @@ fn index_from_checkpoint_unlocked(
             maintenance::MaintenanceError::InvalidEvidence
         );
         return rebuild(
-            index.generation.saturating_add(1),
+            index.generation.saturating_add(1).max(floor.generation),
             None,
             JournalRead::InspectHistory,
         );
+    }
+    if index.generation < floor.generation {
+        return rebuild(known_generation.max(floor.generation), None, intent);
     }
     if index.format_version != TIMELINE_INDEX_FORMAT_VERSION || index.covered_offset > len {
         return rebuild(index.generation.saturating_add(1), None, intent);
@@ -2420,14 +2419,18 @@ fn legacy_timing_state_snapshot(
     }
 }
 
+fn accepted_prompt_id(item: &AcpUiEvent) -> Option<&str> {
+    let raw = item.raw.as_ref()?;
+    if item.kind != "userTextDelta" || raw.get("source")?.as_str()? != "goldBandPrompt" {
+        return None;
+    }
+    raw.get("promptId")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+}
+
 fn apply_lightweight_projection(index: &mut TimelineMaterializedIndex, item: &AcpUiEvent) {
-    if let Some(prompt_id) = item
-        .raw
-        .as_ref()
-        .and_then(|raw| raw.get("promptId"))
-        .and_then(Value::as_str)
-        .filter(|prompt_id| !prompt_id.trim().is_empty())
-    {
+    if let Some(prompt_id) = accepted_prompt_id(item) {
         index.accepted_prompt_ids.insert(prompt_id.to_string());
     }
     if is_agent_launch(item)
@@ -4148,6 +4151,42 @@ mod tests {
             ended_at: Some(format!("{seq}Z")),
             timing: None,
             raw: Some(json!({ "source": "providerHistory" })),
+        }
+    }
+
+    #[test]
+    fn dispatch_receipts_require_user_records_and_replay_missing_ids_only_once() {
+        use super::journal::FULL_READS;
+        use crate::acp::ownership::AttemptLease;
+
+        let tmp = tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let path = root.join("acp.timeline.jsonl");
+        let mut store = TimelineStore::open(path.clone(), Default::default()).unwrap();
+        let ids: Vec<_> = (0..10).map(|i| format!("queued-{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let seq = i as u64 + 1;
+            let mut row = metric_follow_up_event(&format!("item-{i}"), seq, id);
+            if i == 8 {
+                row.kind = "textDelta".to_owned();
+            } else if i == 9 {
+                row.raw.as_mut().unwrap()["source"] = json!("providerHistory");
+            }
+            store.upsert(seq, &row).unwrap();
+        }
+        store.force_checkpoint().unwrap();
+        drop(store);
+        let lease = AttemptLease::try_write(root).unwrap();
+        let expected: HashSet<_> = ids[..8].iter().cloned().collect();
+        for (requested, passes) in [(&ids[..8], 0), (&ids[..], 1)] {
+            FULL_READS.set(0);
+            let accepted = super::maintenance::verified_dispatch_receipts(
+                &lease,
+                requested.iter().map(String::as_str),
+            )
+            .unwrap();
+            assert_eq!(accepted, expected);
+            assert_eq!(FULL_READS.get(), passes);
         }
     }
 

@@ -459,8 +459,8 @@ fn run() -> anyhow::Result<()> {
                 commands::apply_interface_zoom_to_app_webviews(app.handle(), zoom_percent);
             }
             let selection_handle = app.handle().clone();
-            state.agent_selection.get_or_init(|| std::sync::Arc::new(move |agent_id, launch| {
-                commands::schedule_resolved_selection(&selection_handle, agent_id, launch);
+            state.agent_selection.get_or_init(|| std::sync::Arc::new(move |agent_id, launch, paths| {
+                commands::schedule_resolved_selection(&selection_handle, agent_id, launch, paths);
             }));
             state.install_scheduled_service(std::sync::Arc::new(
                 scheduled_service::ScheduledTaskService::desktop(app.handle().clone()),

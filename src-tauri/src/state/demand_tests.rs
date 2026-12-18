@@ -362,12 +362,13 @@ fn check_selection_launch(interleave: SelectionInterleave) {
         desktop.manage(DesktopState::new(context));
         let state = desktop.state::<DesktopState>();
         let (tx, rx) = std::sync::mpsc::channel();
-        let app = state
-            .app()
-            .unwrap()
-            .with_agent_selection(Arc::new(move |agent, result| {
-                tx.send((agent, result)).unwrap();
-            }));
+        let app =
+            state
+                .app()
+                .unwrap()
+                .with_agent_selection(Arc::new(move |agent, result, paths| {
+                    tx.send((agent, result, paths.clone())).unwrap();
+                }));
         let task = "task-007";
         write_json(
             &app.paths.workflow_file(task),
@@ -389,8 +390,10 @@ fn check_selection_launch(interleave: SelectionInterleave) {
         } else {
             app.executable_task_workflow(task).unwrap();
         }
-        let (first, resolved) = rx.try_recv().expect("lost successful launch selection");
+        let (first, resolved, first_scope) =
+            rx.try_recv().expect("lost successful launch selection");
         assert_eq!(first, id);
+        assert_eq!(first_scope.repo_root, app.paths.repo_root);
         let admitted = resolved.ok().unwrap();
         assert_eq!(admitted.fingerprint, fingerprint);
         let uninstall_and_select = || {
@@ -438,7 +441,8 @@ fn check_selection_launch(interleave: SelectionInterleave) {
         } else {
             uninstall_and_select();
         }
-        let (selected, result) = rx.try_recv().expect("lost failed launch selection");
+        let (selected, result, selected_scope) =
+            rx.try_recv().expect("lost failed launch selection");
         assert_eq!(selected, id);
         assert!(rx.try_recv().is_err());
         // The callback must use the result it received, even if a later
@@ -533,8 +537,8 @@ fn check_selection_launch(interleave: SelectionInterleave) {
             },
             "selection-launch".into(),
             None,
-            None,
-            None,
+            Some(selected_scope.project_id),
+            Some(selected_scope.repo_root.to_string()),
             // Manual Doctor resolves independently while the selection callback
             // is still pending. Its confirmed uninstall must revoke admission.
             (!manual).then_some(result),
@@ -638,7 +642,7 @@ fn selection_launch_cold_failure_fences_late_success_even_during_cooldown() {
         let app = state
             .app()
             .unwrap()
-            .with_agent_selection(Arc::new(move |_, result| {
+            .with_agent_selection(Arc::new(move |_, result, _| {
                 tx.send(result).unwrap();
             }));
         let initial = agent_launch_projection(&id, None);
@@ -654,8 +658,8 @@ fn selection_launch_cold_failure_fences_late_success_even_during_cooldown() {
             Reason::Selection,
             "cold-failure".into(),
             None,
-            None,
-            None,
+            Some(app.paths.project_id.clone()),
+            Some(app.paths.repo_root.to_string()),
             Some(failure),
         ));
         assert!(matches!(outcome, Outcome::Skipped), "{outcome:?}");
@@ -1156,6 +1160,216 @@ fn demand_catalog_contention_benchmark() {
             }
         }
         eprintln!("contention_end");
+    });
+}
+
+#[test]
+fn batch4_selection_doctor_and_commands_belong_to_the_selected_workspace() {
+    use tauri::Manager;
+    with_test_state(|root, state| {
+        let id: ManagedAgentId = "fixture-secondary-cwd".parse().unwrap();
+        let workspaces = scope(root);
+        let second = root.join("other");
+        let registered = GoldBandPaths::new(root.to_owned()).user_state_file();
+        assert!(registered.starts_with(root));
+        write_json(&registered, &workspaces).unwrap();
+        state
+            .context
+            .lock()
+            .unwrap()
+            .config
+            .agents
+            .insert(id.clone(), fixture(root, "cwd"));
+        let desktop = tauri::test::mock_app();
+        desktop.manage(state);
+        let state = desktop.state::<DesktopState>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app =
+            state
+                .app()
+                .unwrap()
+                .with_agent_selection(Arc::new(move |agent, result, paths| {
+                    tx.send((agent, result, paths.clone())).unwrap();
+                }));
+        let selected = app.with_repo_root(second.clone(), app.config.clone());
+        selected.resolve_selected_agent_launch(id.as_str()).unwrap();
+        let (agent, launch, scope) = rx.try_recv().unwrap();
+        let outcome = tauri::async_runtime::block_on(DesktopState::probe(
+            desktop.handle().clone(),
+            agent,
+            Reason::Selection,
+            "selection-cwd".into(),
+            None,
+            Some(scope.project_id),
+            Some(scope.repo_root.to_string()),
+            Some(launch),
+        ));
+        assert!(matches!(outcome, Outcome::Updated), "{outcome:?}");
+        let trace = std::fs::read_to_string(root.join("counter.jsonl")).unwrap();
+        assert!(
+            trace.contains(&serde_json::to_string(second.as_str()).unwrap()),
+            "{trace}"
+        );
+        let here = Scope::new(&project_id(root), root);
+        let other = Scope::new(&project_id(&second), &second);
+        assert_eq!(
+            state
+                .read_agent_catalog(&id, &other, false)
+                .unwrap()
+                .acp_commands,
+            Some(vec![])
+        );
+        assert!(
+            state
+                .read_agent_catalog(&id, &here, false)
+                .unwrap()
+                .acp_commands
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn batch4_withdrawing_the_selected_workspace_during_doctor_prevents_publication() {
+    use std::time::{Duration, Instant};
+    use tauri::Manager;
+    with_test_state(|root, state| {
+        let id: ManagedAgentId = "fixture-withdrawn-workspace".parse().unwrap();
+        let workspaces = scope(root);
+        let second = root.join("other");
+        let app = state.app().unwrap();
+        app.with_state(|registry| {
+            registry.conversation_workspaces = workspaces.conversation_workspaces;
+            (true, ())
+        })
+        .unwrap();
+        state
+            .context
+            .lock()
+            .unwrap()
+            .config
+            .agents
+            .insert(id.clone(), fixture(root, "hold-session"));
+        let desktop = tauri::test::mock_app();
+        desktop.manage(state);
+        let state = desktop.state::<DesktopState>();
+        let ctx = state.context().unwrap();
+        let selected = ctx.app().with_repo_root(second.clone(), ctx.config.clone());
+        let launch = selected.resolve_agent_launch(id.as_str()).unwrap();
+        let request = tauri::async_runtime::spawn(DesktopState::probe(
+            desktop.handle().clone(),
+            id.clone(),
+            Reason::Selection,
+            "withdrawal".into(),
+            None,
+            Some(selected.paths.project_id.clone()),
+            Some(second.to_string()),
+            Some(Ok(launch)),
+        ));
+        let counter = root.join("counter.jsonl");
+        let until = Instant::now() + Duration::from_secs(15);
+        while !std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .contains("session/new")
+        {
+            assert!(Instant::now() < until, "Doctor never reached session/new");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.with_state(|registry| {
+            registry
+                .conversation_workspaces
+                .retain(|e| e.project_id != selected.paths.project_id);
+            (true, ())
+        })
+        .unwrap();
+        std::fs::write(root.join("counter.jsonl.release"), []).unwrap();
+        let outcome = tauri::async_runtime::block_on(request).unwrap();
+        assert!(matches!(outcome, Outcome::Superseded), "{outcome:?}");
+        assert!(!state.agent_diagnostics.lock().unwrap().contains_key(&id));
+        assert!(
+            !state
+                .agent_command_catalogs
+                .lock()
+                .unwrap()
+                .values()
+                .any(|row| row.agent_type == id.as_str())
+        );
+        assert!(!app.paths.agent_diagnostics_file().exists());
+    });
+}
+
+#[test]
+fn batch4_changed_successful_launch_fences_old_health_when_reset_staging_fails() {
+    use tauri::Manager;
+    super::tests::with_isolated_home(|paths| {
+        let root = paths.repo_root.as_path();
+        let id: ManagedAgentId = "fixture-staging-change".parse().unwrap();
+        let mut context = test_state(root).context().unwrap();
+        context
+            .config
+            .agents
+            .insert(id.clone(), fixture(root, "empty"));
+        let previous = context.app().resolve_agent_launch(id.as_str()).unwrap();
+        let original = activate_agent_launch(&id, Some(&previous.fingerprint));
+        let previous = context.app().resolve_agent_launch(id.as_str()).unwrap();
+        let health = crate::onboarding::setup_diagnostic(
+            previous.fingerprint.clone(),
+            serde_json::json!({}),
+        );
+        let file = paths.agent_diagnostics_file();
+        write_json(&file, &BTreeMap::from([(id.clone(), health)])).unwrap();
+        let agent = context.config.agents.get_mut(&id).unwrap();
+        agent.executable_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let desktop = tauri::test::mock_app();
+        desktop.manage(DesktopState::new(context));
+        let state = desktop.state::<DesktopState>();
+        state.ensure_agent_command_catalogs_loaded();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = state
+            .app()
+            .unwrap()
+            .with_agent_selection(Arc::new(move |_, result, _| {
+                tx.send(result).unwrap();
+            }));
+        let new = app.resolve_selected_agent_launch(id.as_str()).unwrap();
+        assert_ne!(new.fingerprint, previous.fingerprint);
+        assert_eq!(
+            current_agent_launch_generation(&id, &previous.fingerprint),
+            Some(original)
+        );
+        let parent = file.parent().unwrap();
+        assert!(parent.starts_with(root) && parent != root);
+        let saved = root.join("saved-observations");
+        std::fs::rename(parent, &saved).unwrap();
+        std::fs::write(parent, b"prevent temporary file creation").unwrap();
+        let outcome = tauri::async_runtime::block_on(DesktopState::probe(
+            desktop.handle().clone(),
+            id.clone(),
+            Reason::Selection,
+            "selection-staging".into(),
+            None,
+            Some(app.paths.project_id.clone()),
+            Some(root.to_string()),
+            Some(rx.try_recv().unwrap()),
+        ));
+        std::fs::remove_file(parent).unwrap();
+        std::fs::rename(saved, parent).unwrap();
+        assert!(
+            matches!(&outcome, Outcome::Failed { error } if error.code == "agent.observation-write-failed"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            current_agent_launch_generation(&id, &previous.fingerprint),
+            None
+        );
+        assert!(!state.agent_diagnostics().unwrap().contains_key(&id));
+        assert!(!previous.is_current_request(&app.config.agents[&id], false, false));
+        assert!(!root.join("counter.jsonl").exists());
     });
 }
 

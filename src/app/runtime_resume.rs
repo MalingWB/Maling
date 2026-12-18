@@ -8,6 +8,7 @@ use super::intervention::{
 };
 use super::{App, RuntimeInterventionKind, RuntimeLifecycleEvent};
 use crate::{
+    acp::timeline::maintenance::MaintenanceError,
     domain::RunStatus,
     dynamic::{DynamicGraphState, DynamicNodeStatus, DynamicRunPhase, DynamicRunStatus},
     runtime::{NodeState, RunState, TaskState},
@@ -162,6 +163,19 @@ impl RuntimeResumeOffer {
 }
 
 impl App {
+    // Preflight must not persist a legacy graph or its node projections
+    // before the selected attempt has passed its Timeline check.
+    pub(super) fn read_resume_graph(
+        &self,
+        path: &camino::Utf8Path,
+    ) -> anyhow::Result<DynamicGraphState> {
+        crate::dynamic_store::dynamic_graph_from_value_with_migration(
+            read_json(path)?,
+            &self.paths.repo_root,
+        )
+        .map(|(graph, _)| graph)
+    }
+
     pub fn inspect_runtime_resume(
         &self,
         locator: InterventionLocator,
@@ -170,16 +184,13 @@ impl App {
             .map_err(|error| read_failure("run-unavailable", error))?;
         let graph = match (&locator.outer_node_id, &locator.outer_attempt_id) {
             (Some(node), Some(attempt)) => Some(
-                load_dynamic_graph(
-                    &self.paths.dynamic_graph_file(
-                        &locator.task_id,
-                        &locator.run_id,
-                        &locator.round_id,
-                        node,
-                        attempt,
-                    ),
-                    &self.paths.repo_root,
-                )
+                self.read_resume_graph(&self.paths.dynamic_graph_file(
+                    &locator.task_id,
+                    &locator.run_id,
+                    &locator.round_id,
+                    node,
+                    attempt,
+                ))
                 .map_err(|error| read_failure("graph-unavailable", error))?,
             ),
             (None, None) => None,
@@ -561,6 +572,12 @@ impl App {
                 if admission.committed_revision().is_none() {
                     if let Some(error) = error.downcast_ref::<InterventionError>() {
                         return Err(error.clone());
+                    }
+                    if let Some(cause) = error.downcast_ref::<MaintenanceError>() {
+                        return Err(InterventionError::from_command_error(
+                            cause.code(),
+                            serde_json::Value::Null,
+                        ));
                     }
                 }
                 let run = self

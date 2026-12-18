@@ -69,14 +69,20 @@ impl ProcessTree {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn has_descendants(group: u32) -> io::Result<bool> {
+pub(super) fn has_descendants(
+    group: u32,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<bool> {
     #[cfg(test)]
     if let Some(result) = super::lifecycle_tests::observe_fixture_group(group) {
         return result;
     }
     let started = std::time::Instant::now();
-    let alive =
-        super::process_group_has_running_member(std::path::Path::new("/proc"), group as i32)?;
+    let alive = super::process_group_has_running_member(
+        std::path::Path::new("/proc"),
+        group as i32,
+        deadline,
+    )?;
     tracing::debug!(elapsed=?started.elapsed(), alive, "process group member scan");
     Ok(alive)
 }

@@ -252,6 +252,35 @@ fn repaired_three_events(path: &Utf8Path) -> Vec<u8> {
 }
 
 #[test]
+fn repaired_terminal_queue_claim_verifies_missing_index_in_one_pass() {
+    use crate::acp::prompt_queue::{claim_queued_prompt, enqueue_prompt};
+    use crate::acp::timeline::journal::FULL_READS;
+    let dir = tempdir().unwrap();
+    let root = prepared_root(&dir);
+    let path = root.join("acp.timeline.jsonl");
+    repaired_three_events(&path);
+    let item = enqueue_prompt(root, "retry".to_owned(), vec![]).unwrap();
+    std::fs::write(
+        root.join("acp.session.json"),
+        serde_json::json!({
+            "turnId": item.prompt_id,
+            "latestTurnStatus": "failed",
+            "liveTurnActivity": "idle"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let index = path.with_extension("index.json");
+    std::fs::remove_file(&index).unwrap();
+    FULL_READS.set(0);
+    let claim = claim_queued_prompt(root, &item.id).unwrap();
+    assert_ne!(claim.prompt_id, item.prompt_id);
+    assert_eq!(FULL_READS.get(), 1);
+    assert!(!index.exists());
+    assert!(claim.settle(root).unwrap());
+}
+
+#[test]
 fn acp_watermark_queue_rejects_repaired_journal_rollback() {
     use crate::acp::prompt_queue::{PromptQueueError, enqueue_prompt, queue_path};
     let dir = tempdir().unwrap();

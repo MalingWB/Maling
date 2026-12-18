@@ -68,12 +68,12 @@ fn retained_adapter() {
             break;
         }
         let frame: Value = serde_json::from_str(&line).unwrap();
-        let send_background = || {
+        let send_background = |message: &str, text: &str| {
             println!(
                 "{}",
                 json!({"jsonrpc":"2.0","method":"session/update","params":{
                     "sessionId": result_session_id(&pressure), "update":{"sessionUpdate":"agent_message_chunk",
-                        "messageId":"background","content":{"type":"text","text":"late output"}}
+                        "messageId":message,"content":{"type":"text","text":text}}
                 }})
             );
             std::io::stdout().flush().unwrap();
@@ -88,7 +88,7 @@ fn retained_adapter() {
                     LARGE_ID
                 );
                 if std::path::Path::new("check-listener").exists() {
-                    send_background();
+                    send_background("background", "late output");
                 }
             } else {
                 assert_eq!(pressure, "writer");
@@ -103,6 +103,9 @@ fn retained_adapter() {
         }
         let Some(id) = frame.get("id") else { continue };
         let result = match method {
+            "initialize" if pressure == "reader-no-close" => {
+                json!({"protocolVersion":1,"agentCapabilities":{}})
+            }
             "initialize" => {
                 json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}})
             }
@@ -110,6 +113,23 @@ fn retained_adapter() {
             "session/prompt" => json!({"stopReason":"end_turn"}),
             "session/close" if frame["params"]["sessionId"] == "second" => {
                 fs::write("second-closed", []).unwrap();
+                json!({})
+            }
+            "session/close" if frame["params"]["sessionId"] == SESSION => {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("closes")
+                    .unwrap()
+                    .write_all(b"+")
+                    .unwrap();
+                if pressure == "reader-sweep" {
+                    until(|| std::path::Path::new("release").exists());
+                }
+                if pressure == "close-drain" {
+                    send_background("background", "late output");
+                    send_background("tail", "last frame");
+                }
                 json!({})
             }
             "session/delete" | "session/close"
@@ -133,9 +153,11 @@ fn retained_adapter() {
             fs::write("follow-up", []).unwrap();
             continue;
         }
-        if method == "session/prompt" && (pressure.is_empty() || pressure == "stop") {
+        if method == "session/prompt"
+            && (pressure.is_empty() || pressure == "stop" || pressure.starts_with("reader"))
+        {
             until(|| std::path::Path::new("continue").exists());
-            send_background();
+            send_background("background", "late output");
         }
         if method == "session/prompt" && pressure == "permission" {
             until(|| std::path::Path::new("continue").exists());
@@ -347,7 +369,23 @@ fn run_direct_turn(
             task_id: provider.into(),
             resident: true,
             background_stop_grace: WATCHDOG,
-            live_update: None,
+            live_update: match pressure {
+                "close-drain" => {
+                    let root = cwd.to_owned();
+                    Some(Arc::new(move |event, _| {
+                        if event.content.as_deref() == Some("late output") {
+                            fs::write(root.join("draining"), [])?;
+                            until(|| root.join("release").exists());
+                        }
+                        Ok(())
+                    }))
+                }
+                #[cfg(not(windows))]
+                mode if mode.starts_with("reader") => {
+                    Some(Arc::new(|_, _| anyhow::bail!("fixture consumer failed")))
+                }
+                _ => None,
+            },
         },
     );
     let config = adapter_config(pressure);
@@ -594,6 +632,172 @@ fn doctor_cancellation_reclaims_adapter_during_cleanup_write() {
         client::doctor_diagnostic_error(&outcome.unwrap_err()).code,
         "setup.probe-cancelled"
     );
+}
+
+#[test]
+fn batch5_direct_acknowledged_close_cannot_be_reused_or_reissued_after_drain_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = Utf8Path::from_path(temp.path()).unwrap();
+    let provider = "direct-close-drain";
+    let dir = retain_direct(cwd, provider, "close-drain");
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        tx.send(client::close_direct_conversation("project", provider))
+            .unwrap();
+    });
+    until(|| cwd.join("draining").exists());
+    let first = rx.recv_timeout(Duration::from_secs(3));
+    let reusable = client::renew_session_foreground_lease(&dir, Duration::ZERO);
+    let busy = AttemptLease::try_maintenance(&dir).is_err_and(|err| ownership::is_busy(&err));
+    fs::write(cwd.join("release"), []).unwrap();
+    worker.join().unwrap();
+    let mut second = client::close_direct_conversation("project", provider);
+    if second.as_ref().is_err_and(ownership::is_busy) {
+        until(|| AttemptLease::try_maintenance(&dir).is_ok());
+        second = client::close_direct_conversation("project", provider);
+    }
+    let closes = fs::read(cwd.join("closes")).unwrap();
+    let items = events::load_timeline_items(&dir.join("acp.timeline.jsonl")).unwrap();
+    client::close_provider_connections_bounded(provider).unwrap();
+    assert!(matches!(first, Ok(Err(_))), "{first:?}");
+    assert!(busy, "the last two frames still belonged to the reader");
+    second.unwrap();
+    assert_eq!(
+        (reusable, closes.len()),
+        (false, 1),
+        "acknowledged sessions cannot be leased or closed twice"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|event| event.content.as_deref() == Some("last frame"))
+    );
+    drop(AttemptLease::try_maintenance(&dir).unwrap());
+}
+
+fn fail_retained_reader(cwd: &Utf8Path, dir: &Utf8Path) {
+    // Keep the transport alive while the consumer fails a timeline append.
+    #[cfg(windows)]
+    let _gate = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("acp.timeline.jsonl"))
+            .unwrap()
+    };
+    fs::write(cwd.join("continue"), []).unwrap();
+    until(|| {
+        fs::read_to_string(dir.join("acp.diagnostics.jsonl"))
+            .is_ok_and(|s| s.contains("acp.direct-consumer.failed"))
+    });
+    assert!(!adapter_exited(cwd));
+}
+
+#[test]
+fn batch5_direct_failed_reader_closes_once_on_shared_transport() {
+    check_failed_reader_close("reader");
+}
+
+#[test]
+fn batch5_direct_failed_reader_preserves_replacement_route() {
+    check_failed_reader_close("reader-replaced");
+}
+
+#[test]
+fn batch5_direct_failed_reader_without_close_capability_waits_for_exclusive_transport() {
+    check_failed_reader_close("reader-no-close");
+}
+
+fn check_failed_reader_close(mode: &str) {
+    let provider = mode;
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = Utf8Path::from_path(temp.path()).unwrap();
+    let dir = retain_direct(cwd, provider, mode);
+    let manager = AdapterConnectionManager::shared();
+    let shared = manager
+        .get_or_spawn_with_outcome(
+            provider,
+            &adapter_config(mode),
+            cwd.to_owned(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(shared.outcome, AdapterConnectionOutcome::Reused);
+    let _peer = shared.connection.register_session_event_pump("second");
+    fail_retained_reader(cwd, &dir);
+    until(|| AttemptLease::try_maintenance(&dir).is_ok());
+    let replacement =
+        (mode == "reader-replaced").then(|| shared.connection.register_session_event_pump(SESSION));
+    let first = client::close_direct_conversation("project", provider);
+    assert!(!adapter_exited(cwd));
+    shared
+        .connection
+        .close_session_bounded("second", WATCHDOG)
+        .unwrap();
+    assert!(cwd.join("second-closed").exists());
+    if let Some(pump) = replacement {
+        assert!(
+            shared
+                .connection
+                .unregister_session_route_if_generation(SESSION, pump.route_generation())
+        );
+    }
+    drop(shared);
+    let second = client::close_direct_conversation("project", provider);
+    let detached = manager.attempt_session(&dir).is_none();
+    let closes = fs::read(cwd.join("closes")).unwrap_or_default();
+    client::close_provider_connections_bounded(provider).unwrap();
+    until(|| adapter_exited(cwd));
+    match mode {
+        "reader" => {
+            first.unwrap();
+            second.unwrap();
+            assert!(detached);
+            assert_eq!(closes, b"+");
+        }
+        "reader-no-close" => {
+            assert!(first.is_err());
+            second.unwrap();
+            assert!(detached && closes.is_empty());
+        }
+        _ => assert!(closes.is_empty(), "stale recovery closed a new route"),
+    }
+}
+
+#[test]
+fn batch5_direct_failed_reader_sweep_serializes_with_delete() {
+    run_isolated("isolated_reader_sweep", "reader-sweep");
+}
+
+#[test]
+#[ignore = "runs with a private retention sweep"]
+fn isolated_reader_sweep() {
+    if std::env::var(FIXTURE).as_deref() != Ok("isolated_reader_sweep") {
+        return;
+    }
+    let root = Utf8PathBuf::from_path_buf(std::env::current_dir().unwrap()).unwrap();
+    let policy = AcpRuntimePolicy {
+        session_sweep_interval: Duration::from_millis(50),
+        ..AcpRuntimePolicy::default()
+    };
+    let provider = "direct-reader-sweep";
+    let dir = retain_with_policy(&root, provider, "reader-sweep", policy);
+    fail_retained_reader(&root, &dir);
+    until(|| root.join("closes").exists());
+    let conflict = client::close_direct_conversation("project", provider);
+    fs::write("release", []).unwrap();
+    until(|| {
+        AdapterConnectionManager::shared()
+            .attempt_session(&dir)
+            .is_none()
+    });
+    client::close_direct_conversation("project", provider).unwrap();
+    client::close_provider_connections_bounded(provider).unwrap();
+    assert!(conflict.is_err_and(|err| ownership::is_busy(&err)));
+    assert_eq!(fs::read("closes").unwrap(), b"+");
+    fs::write("passed", []).unwrap();
 }
 
 #[test]

@@ -1753,6 +1753,7 @@ mod tests {
             attempt_id: Some("attempt-1".to_string()),
         };
         let snapshot = ScheduledExecutionSnapshot {
+            target: gold_band::scheduler::execution::ScheduledExecutionTarget::Run,
             accepted_at,
             definition_revision: record.revision,
             content_fingerprint: definition.content_fingerprint.clone(),
@@ -1951,6 +1952,7 @@ mod tests {
             attempt_id: Some("attempt-1".to_string()),
         };
         let snapshot = ScheduledExecutionSnapshot {
+            target: gold_band::scheduler::execution::ScheduledExecutionTarget::Run,
             accepted_at: now,
             definition_revision: record.revision,
             content_fingerprint: definition.content_fingerprint.clone(),

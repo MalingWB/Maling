@@ -357,7 +357,7 @@ fn immediate_claim_leaves_the_async_worker_free_to_advance_other_tasks() {
                     },
                     || async { panic!("idle dispatch cannot stop an active turn") },
                     move |item| {
-                        release_queued_prompt(&release, &item.id).unwrap();
+                        assert!(item.settle(&release).unwrap());
                     },
                 ),
                 async move {
@@ -371,7 +371,7 @@ fn immediate_claim_leaves_the_async_worker_free_to_advance_other_tasks() {
         });
         let claim = claim.unwrap();
         assert_eq!(claim.item().state, QueuedPromptState::Dispatching);
-        release_queued_prompt(&dir, &claim.item().id).unwrap();
+        assert!(claim.item().settle(&dir).unwrap());
         claim.handed_off();
         assert!(!on_worker, "queue claim ran inline on the async worker");
     });
@@ -399,7 +399,7 @@ fn cancelled_immediate_dispatch_releases_the_claim_while_stopping() {
                     std::future::pending().await
                 },
                 move |item| {
-                    release_queued_prompt(&release, &item.id).unwrap();
+                    assert!(item.settle(&release).unwrap());
                     released.send(()).unwrap();
                 },
             );
@@ -485,7 +485,7 @@ fn measure_queue_claim_history_replay() {
                                     move || claim_queued_prompt(&target, &id),
                                     || async { unreachable!() },
                                     move |item| {
-                                        release_queued_prompt(&release, &item.id).unwrap();
+                                        assert!(item.settle(&release).unwrap());
                                     }
                                 ).await.map(|claim| {
                                     let id = claim.item().id.clone();
@@ -502,7 +502,7 @@ fn measure_queue_claim_history_replay() {
                     eprintln!(
                         "claim_mib={mib} indexed={indexed} direct={direct} sample={sample} other_us={other_us} total_us={total_us}"
                     );
-                    release_queued_prompt(&dir, &queued.id).unwrap();
+                    assert!(settle_dispatching_prompt(&dir, &queued.prompt_id).unwrap());
                 }
             }
         }

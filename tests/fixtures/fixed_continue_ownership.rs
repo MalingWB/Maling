@@ -562,34 +562,39 @@ fn exit_after_commit() {
     panic!("missed handoff: {result:?}");
 }
 
+fn interrupt_continue_after_commit(app: &App) {
+    let repo = &app.paths.repo_root;
+    let child = background_command(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "fixed_continue_ownership::exit_after_commit",
+            "--nocapture",
+        ])
+        .env(OBSERVER, repo.as_str())
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(EXITED_DURING_HANDOFF),
+        "{child:?}"
+    );
+    assert_eq!(
+        app.read_run_status(TASK, RUN).unwrap().status,
+        RunStatus::Running
+    );
+}
+
 #[test]
 fn interrupted_continue_is_recoverable_after_host_exit() {
     isolated(|repo| {
         let provider = InterruptedThenContinueProvider::default();
-        let app = app_with_provider(repo.clone(), Box::new(provider.clone()));
+        let app = app_with_provider(repo, Box::new(provider.clone()));
         app.paths.provision_project_manifest().unwrap();
         write_dev_only_workflow(&app, TASK);
         assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
-        let child = background_command(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "fixed_continue_ownership::exit_after_commit",
-                "--nocapture",
-            ])
-            .env(OBSERVER, repo.as_str())
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(EXITED_DURING_HANDOFF),
-            "{child:?}"
-        );
-        assert_eq!(
-            app.read_run_status(TASK, RUN).unwrap().status,
-            RunStatus::Running
-        );
+        interrupt_continue_after_commit(&app);
         let run = app.run_continue_foreground(TASK, RUN, true).unwrap();
         assert_eq!(run.status, RunStatus::Completed);
         assert_eq!(provider.invocations.lock().unwrap().len(), 2);
@@ -599,7 +604,7 @@ fn interrupted_continue_is_recoverable_after_host_exit() {
 #[path = "acp_incident.rs"]
 mod acp_incident;
 
-mod manual_check_admission {
+mod repaired_timeline {
     use super::*;
     use camino::Utf8Path;
     use gold_band::acp::{
@@ -608,16 +613,15 @@ mod manual_check_admission {
         ownership::AttemptLease,
         timeline::maintenance::{self, LogKind, LogTarget, MaintenanceError},
     };
-    use gold_band::app::intervention::{
-        InterventionAction, InterventionCommand, InterventionCommandService, InterventionErrorCode,
-        InterventionLocator, InterventionRequestIdentity,
-    };
+    use gold_band::app::intervention::InterventionLocator;
+    use gold_band::app::runtime_resume::RuntimeResumeKind;
     use gold_band::domain::NodeOutcome;
+    use gold_band::storage::write_json;
     use std::{fs, io::Write, sync::atomic::AtomicBool};
 
     const BRANCH: &str = "agent-abcdef0123456789abcdef0123456789";
 
-    fn repair(app: &App, dir: &Utf8Path, branch: &str) -> anyhow::Result<bool> {
+    pub(super) fn repair(app: &App, dir: &Utf8Path, branch: &str) -> anyhow::Result<bool> {
         let run = app.read_run_status(TASK, RUN)?;
         let scope = gold_band::acp::ownership::scope_digest(
             &app.paths.project_id,
@@ -637,6 +641,186 @@ mod manual_check_admission {
         assert!(view.can_repair, "{branch}: {view:?}");
         Ok(maintenance::repair(&target, &view.token.unwrap(), evidence)?.history_only)
     }
+
+    pub(super) fn repair_branch_then_root(app: &App, dir: &Utf8Path) -> (Utf8PathBuf, Vec<u8>) {
+        let branch = branch_timeline_path(dir, BRANCH);
+        let root = branch_timeline_path(dir, ROOT_BRANCH_ID);
+        let mut row = acp_incident::sample_patch(1, "first");
+        row.item.raw =
+            Some(serde_json::json!({"_meta":{"goldBandConversation":{"branchId":BRANCH}}}));
+        gold_band::storage::append_jsonl(&branch, &row).unwrap();
+        let first = fs::read(&branch).unwrap();
+        let mut next = acp_incident::sample_patch(2, "second");
+        next.item.raw = row.item.raw;
+        gold_band::storage::append_jsonl(&branch, &next).unwrap();
+        gold_band::storage::append_jsonl(&root, &acp_incident::sample_patch(3, "root")).unwrap();
+        gold_band::storage::append_jsonl(&root, &acp_incident::sample_patch(4, "last")).unwrap();
+        for (id, path) in [(BRANCH, &branch), (ROOT_BRANCH_ID, &root)] {
+            gold_band::acp::timeline::read_indexed_runtime_restore(path).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(&[0; 64])
+                .unwrap();
+            assert!(!repair(app, dir, id).unwrap());
+        }
+        (branch, first)
+    }
+
+    pub(super) fn protected_files(app: &App, node: &Utf8Path) -> [Utf8PathBuf; 12] {
+        let dir = node.parent().unwrap();
+        [
+            app.paths.run_file(TASK, RUN),
+            app.paths.round_file(TASK, RUN, "round-001"),
+            node.to_owned(),
+            app.paths.run_events_file(TASK, RUN),
+            app.paths.run_progress_file(TASK, RUN),
+            dir.join("acp.snapshot.json"),
+            dir.join("acp.timeline.jsonl"),
+            dir.join("acp.timeline.index.json"),
+            branch_timeline_path(dir, BRANCH),
+            branch_timeline_path(dir, BRANCH).with_extension("index.json"),
+            dir.join("acp.turn-file-mutations.jsonl"),
+            dir.join("acp.timeline.maintenance.json"),
+        ]
+    }
+
+    fn check_completed_resume(branch_id: &str) {
+        isolated(|repo| {
+            let provider = InterruptedThenContinueProvider::default();
+            let app = app_with_provider(repo, Box::new(provider.clone()));
+            app.paths.provision_project_manifest().unwrap();
+            write_dev_only_workflow(&app, TASK);
+            assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+            // The worker committed success before the outer workflow advanced.
+            let mut run = app.read_run_status(TASK, RUN).unwrap();
+            let node_path = app
+                .paths
+                .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+            let dir = node_path.parent().unwrap();
+            let mut node: NodeState = read_json(&node_path).unwrap();
+            node.status = RunStatus::Completed;
+            node.outcome = Some(NodeOutcome::Success);
+            node.finished_at = Some(run.updated_at.clone());
+            node.runtime_execution_id = None;
+            write_json(&node_path, &node).unwrap();
+            let mut task = gold_band::runtime::TaskState::new(TASK);
+            task.uuid = Some("recovery-task-uuid".into());
+            write_json(&app.paths.task_file(TASK), &task).unwrap();
+            run.task_uuid = task.uuid;
+            run.uuid = Some("recovery-run-uuid".into());
+            write_json(&app.paths.run_file(TASK, RUN), &run).unwrap();
+            write_json(
+                &app.paths.task_dir(TASK).join("authoring/conversation.json"),
+                &serde_json::json!({"runMode":"workflow"}),
+            )
+            .unwrap();
+            repair_branch_then_root(&app, dir);
+            let offer = app
+                .inspect_runtime_resume(InterventionLocator {
+                    project_id: app.paths.project_id.clone(),
+                    task_id: TASK.into(),
+                    run_id: RUN.into(),
+                    round_id: node.round_id,
+                    node_id: node.node_id,
+                    attempt_id: node.attempt_id,
+                    outer_node_id: None,
+                    outer_attempt_id: None,
+                })
+                .unwrap()
+                .offer;
+            assert_eq!(offer.kind, RuntimeResumeKind::RecoverCompletedAttempt);
+
+            let journal = branch_timeline_path(dir, branch_id);
+            let intact = fs::read(&journal).unwrap();
+            let first = intact.iter().position(|byte| *byte == b'\n').unwrap();
+            fs::write(&journal, &intact[..=first]).unwrap();
+            let files = protected_files(&app, &node_path);
+            let bytes = || files.each_ref().map(|file| fs::read(file).ok());
+            let before = bytes();
+            let result = app.execute_runtime_resume(offer.clone(), Default::default());
+            assert!(before == bytes(), "recovery changed state: {result:?}");
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.details["commandCode"],
+                MaintenanceError::HistoryOnly.code()
+            );
+            let error = app.run_continue_foreground(TASK, RUN, false).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&MaintenanceError::HistoryOnly));
+            assert!(before == bytes(), "continue changed state: {error:?}");
+
+            fs::write(journal, intact).unwrap();
+            let (_, recovered) = app
+                .execute_runtime_resume(offer, Default::default())
+                .unwrap();
+            assert_eq!(recovered.status, RunStatus::Completed);
+            assert_eq!(recovered.outcome, Some(RunOutcome::Success));
+            assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn completed_resume_rejects_repaired_root_rollback() {
+        check_completed_resume(ROOT_BRANCH_ID);
+    }
+
+    #[test]
+    fn completed_resume_rejects_older_repaired_branch_rollback() {
+        check_completed_resume(BRANCH);
+    }
+
+    #[test]
+    fn recover_interrupted_rejects_rollback_before_publishing_pause() {
+        isolated(|repo| {
+            let provider = InterruptedThenContinueProvider::default();
+            let app = app_with_provider(repo, Box::new(provider.clone()));
+            app.paths.provision_project_manifest().unwrap();
+            write_dev_only_workflow(&app, TASK);
+            assert_eq!(app.run_start(TASK, None).unwrap().status, RunStatus::Paused);
+            let node = app
+                .paths
+                .node_file(TASK, RUN, "round-001", "dev", "attempt-001");
+            let (branch, first) = repair_branch_then_root(&app, node.parent().unwrap());
+            interrupt_continue_after_commit(&app);
+            fs::write(branch, first).unwrap();
+            let files = protected_files(&app, &node);
+            let bytes = || files.each_ref().map(|file| fs::read(file).ok());
+            let before = bytes();
+            let result = app.run_continue_foreground(TASK, RUN, true);
+            let after = app.read_run_status(TASK, RUN).unwrap();
+            assert!(
+                before == bytes(),
+                "recover-interrupted changed state to {:?} at revision {}: {result:?}",
+                after.status,
+                after.execution.revision
+            );
+            assert_eq!(
+                result.unwrap_err().downcast_ref(),
+                Some(&MaintenanceError::HistoryOnly)
+            );
+            assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+        });
+    }
+}
+
+mod manual_check_admission {
+    use super::repaired_timeline::{protected_files, repair};
+    use super::*;
+    use camino::Utf8Path;
+    #[cfg(windows)]
+    use gold_band::acp::timeline::maintenance::{self, LogKind};
+    use gold_band::acp::{
+        branches::{ROOT_BRANCH_ID, branch_timeline_path},
+        ownership::AttemptLease,
+        timeline::maintenance::MaintenanceError,
+    };
+    use gold_band::app::intervention::{
+        InterventionAction, InterventionCommand, InterventionCommandService, InterventionErrorCode,
+        InterventionLocator, InterventionRequestIdentity,
+    };
+    use gold_band::domain::NodeOutcome;
+    use std::fs;
 
     fn check_denied<T>(expected: MaintenanceError, inject: impl FnOnce(&App, &Utf8Path) -> T) {
         isolated(|repo| {
@@ -666,20 +850,7 @@ mod manual_check_admission {
             let _fault = inject(&app, dir);
             // Keep deferred publication recovery outside the assertions.
             let _writer = AttemptLease::try_write(dir).unwrap();
-            let files = [
-                app.paths.run_file(TASK, RUN),
-                app.paths.round_file(TASK, RUN, "round-001"),
-                node.clone(),
-                app.paths.run_events_file(TASK, RUN),
-                app.paths.run_progress_file(TASK, RUN),
-                dir.join("acp.snapshot.json"),
-                dir.join("acp.timeline.jsonl"),
-                dir.join("acp.timeline.index.json"),
-                branch_timeline_path(dir, BRANCH),
-                branch_timeline_path(dir, BRANCH).with_extension("index.json"),
-                dir.join("acp.turn-file-mutations.jsonl"),
-                dir.join("acp.timeline.maintenance.json"),
-            ];
+            let files = protected_files(&app, &node);
             let bytes = || files.each_ref().map(|file| fs::read(file).ok());
             let before = bytes();
             let reserved = app
@@ -769,27 +940,7 @@ mod manual_check_admission {
     }
 
     fn repair_branch_then_root(app: &App, dir: &Utf8Path) -> (Utf8PathBuf, Vec<u8>) {
-        let branch = branch_timeline_path(dir, BRANCH);
-        let root = branch_timeline_path(dir, ROOT_BRANCH_ID);
-        let mut row = acp_incident::sample_patch(1, "first");
-        row.item.raw =
-            Some(serde_json::json!({"_meta":{"goldBandConversation":{"branchId":BRANCH}}}));
-        gold_band::storage::append_jsonl(&branch, &row).unwrap();
-        let first = fs::read(&branch).unwrap();
-        let mut next = acp_incident::sample_patch(2, "second");
-        next.item.raw = row.item.raw;
-        gold_band::storage::append_jsonl(&branch, &next).unwrap();
-        gold_band::storage::append_jsonl(&root, &acp_incident::sample_patch(3, "root")).unwrap();
-        for (id, path) in [(BRANCH, &branch), (ROOT_BRANCH_ID, &root)] {
-            gold_band::acp::timeline::read_indexed_runtime_restore(path).unwrap();
-            fs::File::options()
-                .append(true)
-                .open(path)
-                .unwrap()
-                .write_all(&[0; 64])
-                .unwrap();
-            assert!(!repair(app, dir, id).unwrap());
-        }
+        let (branch, first) = super::repaired_timeline::repair_branch_then_root(app, dir);
         // Intact repairs still permit a reservation.
         drop(
             app.reserve_manual_check_submission(TASK, RUN, "round-001", "dev", "attempt-001")

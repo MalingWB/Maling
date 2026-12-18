@@ -25,6 +25,15 @@ use super::App;
 
 const OPERATION_SCHEMA_VERSION: u32 = 1;
 
+/// Only a rerun with no task settings depends on the project default.
+#[derive(Clone, Copy)]
+pub(super) enum AutoSource {
+    Task,
+    Project(u64),
+    Explicit,
+    Scheduled,
+}
+
 pub(super) fn ensure_execution_launches(
     diagnostics: &crate::workflow_model_binding::CheckedDiagnostics,
 ) -> PlanResult<()> {
@@ -899,24 +908,77 @@ impl App {
         }
     }
 
-    /// Called under the authoring read guard. A save writes the AUTO file
-    /// before its projection and revision, so the revision alone is insufficient.
-    pub(super) fn check_auto_authoring(
+    pub(super) fn task_definition_matches(
         &self,
         task_id: &str,
-        config: &ConversationAutoConfig,
+        workflow: &WorkflowDsl,
+        bindings: &WorkflowModelBindings,
+    ) -> anyhow::Result<bool> {
+        let current = self.task_authoring_workflow(task_id)?;
+        Ok(current.model_bindings == *bindings && json_eq(&current.workflow, workflow))
+    }
+
+    fn project_auto_default(&self) -> PlanResult<Option<(ConversationAutoConfig, u64)>> {
+        let mut state = self.load_state().map_err(plan_anyhow)?;
+        Ok(state
+            .conversation_run_modes
+            .remove(&self.paths.project_id)
+            .and_then(|entry| {
+                entry
+                    .auto_config
+                    .map(|config| (config, entry.authoring_revision))
+            }))
+    }
+
+    pub(super) fn auto_for_run(
+        &self,
+        task_id: &str,
+        explicit: Option<ConversationAutoConfig>,
+    ) -> anyhow::Result<(ConversationAutoConfig, AutoSource)> {
+        if let Some(stored) = self.read_task_auto_config(task_id)? {
+            return Ok((explicit.unwrap_or(stored), AutoSource::Task));
+        }
+        if let Some(config) = explicit {
+            return Ok((config, AutoSource::Explicit));
+        }
+        let (config, revision) = self
+            .project_auto_default()?
+            .ok_or_else(|| anyhow::anyhow!("conversation.execution-plan.not-found"))?;
+        Ok((config, AutoSource::Project(revision)))
+    }
+
+    /// A save can replace the definition before the revision. Check both under
+    /// the task guard, before any task projection or Run is made visible.
+    pub(super) fn check_run_authoring(
+        &self,
+        task_id: &str,
         expected_revision: u64,
-        task_config_existed: bool,
+        workflow: Option<(&WorkflowDsl, &WorkflowModelBindings)>,
+        auto: Option<&(ConversationAutoConfig, AutoSource)>,
     ) -> anyhow::Result<()> {
         let revision = read_authoring_revision(&self.paths, task_id);
-        let matches = if let Some(stored) = self.read_task_auto_config(task_id)? {
-            // Template attribution is cleared when copying settings to a task.
-            let mut expected = config.clone();
-            expected.active_template_id = None;
-            expected.active_template_name = None;
-            task_config_existed && json_eq(&stored, &expected)
+        let matches = if let Some((raw, bindings)) = workflow {
+            self.task_definition_matches(task_id, raw, bindings)?
+        } else if let Some((config, source)) = auto {
+            match source {
+                AutoSource::Task => {
+                    let mut expected = config.clone();
+                    expected.active_template_id = None;
+                    expected.active_template_name = None;
+                    self.read_task_auto_config(task_id)?
+                        .is_some_and(|stored| json_eq(&stored, &expected))
+                }
+                AutoSource::Explicit => self.read_task_auto_config(task_id)?.is_none(),
+                AutoSource::Project(version) => {
+                    self.read_task_auto_config(task_id)?.is_none()
+                        && self.project_auto_default()?.is_some_and(|(current, rev)| {
+                            rev == *version && json_eq(&current, config)
+                        })
+                }
+                AutoSource::Scheduled => true,
+            }
         } else {
-            !task_config_existed
+            return Ok(());
         };
         anyhow::ensure!(
             revision == expected_revision && matches,
@@ -979,11 +1041,7 @@ impl App {
                 let config = if stored.is_some() {
                     stored
                 } else {
-                    let state = self.load_state().map_err(plan_anyhow)?;
-                    state
-                        .conversation_run_modes
-                        .get(&self.paths.project_id)
-                        .and_then(|entry| entry.auto_config.clone())
+                    self.project_auto_default()?.map(|(config, _)| config)
                 };
                 Ok((
                     None,
@@ -1319,6 +1377,7 @@ fn json_eq<T: Serialize>(left: &T, right: &T) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod launch_binding;
     mod recovery;
 
     use camino::Utf8PathBuf;
@@ -1744,6 +1803,67 @@ mod tests {
     }
 
     #[test]
+    fn batch3_task_preparation_rejects_new_revision_or_unversioned_content_change() {
+        let guard = env_guard();
+        let mut outcomes = Vec::new();
+        for worktree in [false, true] {
+            for partial in [false, true] {
+                let (_temp, app, task_id) = fixture();
+                let edit = app.clone_for_background();
+                let key = task_id.clone();
+                let app = app.with_agent_selection(std::sync::Arc::new(move |_, launch, _| {
+                    assert!(launch.is_ok());
+                    let mut draft = edit.task_authoring_workflow(&key).unwrap();
+                    draft.model_bindings.bindings[0].permission_mode_id = Some("read-only".into());
+                    if partial {
+                        // The workflow file is replaced before its revision is bumped.
+                        write_json(&edit.paths.workflow_file(&key), &draft).unwrap();
+                    } else {
+                        edit.save_task_workflow_with_bindings(
+                            &key,
+                            draft.workflow,
+                            draft.model_bindings,
+                        )
+                        .unwrap();
+                    }
+                }));
+                let resolved = app.paths.task_workflow_resolved_file(&task_id);
+                let before = std::fs::read(&resolved).ok();
+                let result = if worktree {
+                    app.prepare_run_in_worktree_at(&task_id, None, "a".repeat(40))
+                } else {
+                    app.prepare_run(&task_id, None)
+                };
+                let saved = app.task_authoring_workflow(&task_id).unwrap();
+                assert_eq!(
+                    saved.model_bindings.bindings[0]
+                        .permission_mode_id
+                        .as_deref(),
+                    Some("read-only")
+                );
+                let run_published = app.paths.run_dir(&task_id, "run-001").exists();
+                outcomes.push((
+                    worktree,
+                    partial,
+                    result.err().map(|e| e.to_string()),
+                    run_published,
+                    before == std::fs::read(&resolved).ok(),
+                ));
+            }
+        }
+        drop(guard);
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, _, error, published, unchanged)| error.as_deref()
+                    == Some(error::AUTHORING_CONFLICT)
+                    && !published
+                    && *unchanged),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
     fn launch_identity_plan_reads_do_not_schedule_and_invalid_saves_do_not_publish() {
         use std::sync::{
             Arc,
@@ -1761,7 +1881,7 @@ mod tests {
             .clone();
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&requests);
-        let app = app.with_agent_selection(Arc::new(move |id, _| {
+        let app = app.with_agent_selection(Arc::new(move |id, _, _| {
             assert_eq!(id.as_str(), "claude-acp");
             seen.fetch_add(1, Ordering::SeqCst);
         }));
@@ -1959,7 +2079,7 @@ mod tests {
         let id = "claude-acp".parse().unwrap();
         let fingerprint = app.resolve_agent_launch("claude-acp").unwrap().fingerprint;
         crate::config::activate_agent_launch(&id, Some(&fingerprint));
-        let app = app.with_agent_selection(std::sync::Arc::new(move |agent, launch| {
+        let app = app.with_agent_selection(std::sync::Arc::new(move |agent, launch, _| {
             assert!(launch.is_ok());
             crate::config::activate_agent_launch(&agent, Some("replaced"));
         }));

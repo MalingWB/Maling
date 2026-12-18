@@ -627,7 +627,7 @@ enum GroupState {
 }
 
 #[derive(Clone, Debug)]
-struct TerminationHandle {
+pub(crate) struct TerminationHandle {
     id: u64,
     // Neither the registry nor a pending snapshot keeps the Job, child or pipes alive.
     control: Weak<Mutex<GroupState>>,
@@ -676,10 +676,16 @@ impl TerminationHandle {
         }
     }
 
-    fn poll(&self, registry: &Registry) -> io::Result<Option<ExitStatus>> {
+    fn poll(
+        &self,
+        registry: &Registry,
+        _deadline: Option<Instant>,
+    ) -> io::Result<Option<ExitStatus>> {
         self.poll_with(
             registry,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
+            |group| unix_group::has_descendants(group, _deadline),
+            #[cfg(all(unix, not(target_os = "linux")))]
             unix_group::has_descendants,
         )
     }
@@ -689,6 +695,8 @@ impl TerminationHandle {
         registry: &Registry,
         #[cfg(unix)] observe: impl FnOnce(u32) -> io::Result<bool>,
     ) -> io::Result<Option<ExitStatus>> {
+        #[cfg(test)]
+        lifecycle_tests::record_poll();
         let Some(control) = self.control.upgrade() else {
             return Err(io::ErrorKind::NotConnected.into());
         };
@@ -751,6 +759,27 @@ impl ManagedProcessGroup {
     pub fn id(&self) -> u32 {
         self.pid
     }
+
+    // Preserve the original control for the subsequent shared observation.
+    // A snapshot cannot outlive the owner's authority to signal this group.
+    pub(crate) fn submit_force(
+        &self,
+        confirmation: Option<Instant>,
+    ) -> io::Result<Option<TerminationHandle>> {
+        let deadline = confirmation.unwrap_or_else(|| self.cleanup_deadline());
+        match self.handle.request_force(deadline)? {
+            ForceDisposition::Revoked => Ok(None),
+            _ => Ok(Some(self.handle.clone())),
+        }
+    }
+
+    pub(crate) fn confirmed_status(&self) -> Option<ExitStatus> {
+        match &*self.control.lock() {
+            GroupState::Complete(status) => Some(*status),
+            _ => None,
+        }
+    }
+
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.stdin.take()
     }
@@ -761,22 +790,29 @@ impl ManagedProcessGroup {
         self.stderr.take()
     }
 
-    #[cfg(all(windows, test))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(crate) fn fixture_leader_exited(&mut self) -> bool {
         match &mut *self.control.lock() {
+            #[cfg(windows)]
             GroupState::Running { tree, .. } => tree.child().try_wait().unwrap().is_some(),
+            #[cfg(target_os = "linux")]
+            GroupState::Running { tree, .. } => tree.leader_exited().unwrap(),
             GroupState::Complete(_) => true,
             GroupState::Unconfirmed => false,
         }
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.poll_until(None)
+    }
+
+    fn poll_until(&self, deadline: Option<Instant>) -> io::Result<Option<ExitStatus>> {
         #[cfg(test)]
         if FIXTURE_OBSERVATION_ERRORS.get() > 0 {
             FIXTURE_OBSERVATION_ERRORS.set(FIXTURE_OBSERVATION_ERRORS.get() - 1);
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.handle.poll(&self.registry)
+        self.handle.poll(&self.registry, deadline)
     }
 
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -804,8 +840,16 @@ impl ManagedProcessGroup {
             }
         }
         loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(Some(status));
+            match self.poll_until(deadline) {
+                Ok(Some(status)) => return Ok(Some(status)),
+                Ok(None) => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && deadline.is_some_and(|end| Instant::now() >= end) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
             }
             let remaining = deadline
                 .map(|until| until.saturating_duration_since(Instant::now()))
@@ -818,9 +862,20 @@ impl ManagedProcessGroup {
     }
 
     pub fn terminate(&mut self, grace: Duration) -> io::Result<()> {
+        let now = Instant::now();
+        if grace.is_zero() {
+            // Submission only. The final owner retains one bounded cleanup
+            // interval if no other caller confirms this request.
+            return self.force_before(now + PROCESS_GROUP_TERMINATION_GRACE, true);
+        }
+        self.terminate_until(now + grace)
+    }
+
+    pub(crate) fn terminate_until(&mut self, deadline: Instant) -> io::Result<()> {
+        #[cfg(unix)]
         let started = Instant::now();
         #[cfg(unix)]
-        if !grace.is_zero() {
+        if started < deadline {
             {
                 let mut guard = self.control.lock();
                 if let GroupState::Running {
@@ -835,21 +890,26 @@ impl ManagedProcessGroup {
                 }
             }
             // Leave part of the caller's budget for SIGKILL and confirmation.
-            if self.wait_until(Some(started + grace / 2))?.is_some() {
-                return Ok(());
+            return self.finish_graceful(started + (deadline - started) / 2, deadline);
+        }
+        // Even an elapsed deadline requires submission and a nonblocking poll.
+        self.force_before(deadline, false)
+    }
+
+    #[cfg(any(unix, test))]
+    fn finish_graceful(&mut self, grace_end: Instant, deadline: Instant) -> io::Result<()> {
+        match self.wait_until(Some(grace_end)) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => self.force_before(deadline, false),
+            Err(observation) => {
+                // A failed member scan cannot prove exit. The signal path
+                // independently revalidates the pinned leader before SIGKILL.
+                if let Err(error) = self.force_before(deadline, false) {
+                    tracing::warn!(instance = self.handle.id, %observation, %error, "forced process group exit unconfirmed");
+                }
+                Err(observation)
             }
         }
-        // Zero requests immediate submission and one nonblocking observation.
-        // Reserve a single existing grace interval for the final owner in case
-        // the caller drops its last reference before the next confirmation.
-        let submit_only = grace.is_zero();
-        let deadline = started
-            + if submit_only {
-                PROCESS_GROUP_TERMINATION_GRACE
-            } else {
-                grace
-            };
-        self.force_before(deadline, submit_only)
     }
 
     fn force_before(&mut self, deadline: Instant, submit_only: bool) -> io::Result<()> {
@@ -921,8 +981,12 @@ mod lifecycle_tests;
 thread_local! {
     pub(crate) static FIXTURE_OBSERVATION_ERRORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use lifecycle_tests::FIXTURE_PROC;
 #[cfg(test)]
-pub(crate) use lifecycle_tests::take_fixture_termination_requests;
+pub(crate) use lifecycle_tests::{
+    take_fixture_termination_requests, take_fixture_termination_trace, waiting_command,
+};
 
 pub fn close_managed_process_admission() {
     LIVE_PROCESS_GROUPS.lock().closed = true;
@@ -954,7 +1018,51 @@ fn force_all(registry: &Registry, deadline: Instant) -> io::Result<()> {
         }
     });
     let submitted = started.elapsed();
+    if let Err(error) = confirm_submitted(registry, handles, deadline) {
+        failed.get_or_insert(error);
+    }
     loop {
+        let state = registry.lock();
+        let (live, peak, starting, unconfirmed) = (
+            state.live.len(),
+            state.peak,
+            state.starting,
+            state.unconfirmed,
+        );
+        drop(state);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if starting == 0 || remaining.is_zero() {
+            let unconfirmed = unconfirmed + live + starting;
+            tracing::info!(live, peak, starting, refused, unconfirmed, ?submitted, elapsed=?started.elapsed(), "managed process shutdown summary");
+            return match failed {
+                Some(error) => Err(error),
+                None if unconfirmed != 0 => Err(io::ErrorKind::TimedOut.into()),
+                None => Ok(()),
+            };
+        }
+        thread::sleep(PROCESS_GROUP_WAIT_INTERVAL.min(remaining));
+    }
+}
+
+/// Observe only the submitted instances. Unlike application exit, an ACP
+/// close neither seals admission nor waits for unrelated reservations.
+pub(crate) fn confirm_process_groups(
+    handles: Vec<TerminationHandle>,
+    deadline: Instant,
+) -> io::Result<()> {
+    confirm_submitted(&LIVE_PROCESS_GROUPS, handles, deadline)
+}
+
+fn confirm_submitted(
+    registry: &Registry,
+    mut handles: Vec<TerminationHandle>,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut failed = None;
+    while !handles.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(failed.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
+        }
         // Only leaders already pinned by WNOWAIT before the scan may consume
         // this round's observations. A later exit must wait for a fresh scan.
         #[cfg(target_os = "linux")]
@@ -971,7 +1079,7 @@ fn force_all(registry: &Registry, deadline: Instant) -> io::Result<()> {
                 }
             });
             #[cfg(not(target_os = "linux"))]
-            let poll = handle.poll(registry);
+            let poll = handle.poll(registry, Some(deadline));
             match poll {
                 Ok(None) => true,
                 Ok(Some(_)) => false,
@@ -984,31 +1092,20 @@ fn force_all(registry: &Registry, deadline: Instant) -> io::Result<()> {
                 }
             }
         });
-        let state = registry.lock();
-        let (live, peak, starting, unconfirmed) = (
-            state.live.len(),
-            state.peak,
-            state.starting,
-            state.unconfirmed,
-        );
-        drop(state);
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if (handles.is_empty() && starting == 0) || remaining.is_zero() {
-            let unconfirmed = unconfirmed + live + starting;
-            tracing::info!(live, peak, starting, refused, unconfirmed, ?submitted, elapsed=?started.elapsed(), "managed process shutdown summary");
-            return match failed {
-                Some(error) => Err(error),
-                None if unconfirmed != 0 => Err(io::ErrorKind::TimedOut.into()),
-                None => Ok(()),
-            };
+        if remaining.is_zero() {
+            return Err(failed.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
-        thread::sleep(PROCESS_GROUP_WAIT_INTERVAL.min(remaining));
+        if !handles.is_empty() {
+            thread::sleep(PROCESS_GROUP_WAIT_INTERVAL.min(remaining));
+        }
     }
+    failed.map_or(Ok(()), Err)
 }
 
 #[cfg(all(target_os = "linux", test))]
 fn process_group_is_alive(group_id: u32) -> bool {
-    process_group_has_running_member(Path::new("/proc"), group_id as i32).unwrap()
+    process_group_has_running_member(Path::new("/proc"), group_id as i32, None).unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -1051,9 +1148,13 @@ impl ProcGroup {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn process_group_has_running_member(proc_root: &Path, group_id: i32) -> io::Result<bool> {
+fn process_group_has_running_member(
+    proc_root: &Path,
+    group_id: i32,
+    deadline: Option<Instant>,
+) -> io::Result<bool> {
     let mut groups = HashMap::from([(group_id, ProcGroup::default())]);
-    scan_process_groups(proc_root, &mut groups, None)?;
+    scan_process_groups(proc_root, &mut groups, deadline)?;
     groups[&group_id].has_running_member()
 }
 
@@ -1072,6 +1173,8 @@ fn scan_process_groups(
     if deadline.is_some_and(|at| Instant::now() >= at) {
         return Err(io::ErrorKind::TimedOut.into());
     }
+    #[cfg(all(test, target_os = "linux"))]
+    lifecycle_tests::record_scan();
     for entry in std::fs::read_dir(proc_root)? {
         if deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(io::ErrorKind::TimedOut.into());

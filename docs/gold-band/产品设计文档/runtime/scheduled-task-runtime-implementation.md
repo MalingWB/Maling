@@ -64,7 +64,7 @@ pending
 
 Direct 与 Workflow/AUTO 之间切换属于执行模式边界，更新时会清除旧 `task_id`，避免跨模式复用不兼容的 Task 链路。
 
-调度器不直接写 Run canonical status。它只创建/认领 occurrence，调用现有 Task/Run API，并消费带 occurrence ID 的完成事件。
+调度器通过现有 Task/Run API 发起执行，按已接受的执行目标核对完成事件和恢复证据。Run 状态仍由运行时管理。具体判定和写入顺序见 Phase 10.13。
 
 ## 恢复与错过执行
 
@@ -374,3 +374,26 @@ ACP 在接受逻辑 prompt 时先按 `scheduled-trigger:{occurrenceId}` upsert �
 旧 `scheduled_history_deletions` durable operation、`accepted/stopping/deleting` phase、startup reconcile、terminal lifecycle finalizer、Run trash 和 SearchIndex delete 均不再服务该命令。scheduler schema v4 在 immediate migration 中删除旧 operation 表与 pending index，保留 accepted-history 与 Run-group 索引，并把旧即时清理索引替换为按 `project_id + finished_at + id` 排序的未接受诊断 retention 索引；v1/v2/v3 和新建数据库统一收敛到 v4，不保留旧消费路径。批量接口仍固定最多 20 项，完整 locator 与 `throughOccurrenceId` 都执行必填校验，并返回逐项 `completed | failed` 与结构化 `code + params`；某项失败不得阻断其他项。完成响应表示 occurrence 删除事务已提交，不再包含 operation ID 或停止进度。
 
 性能与过度设计复核：每项删除只读取一次 Run 状态，并在单 project/scheduled task/Run/watermark 索引范围内执行有界 SQLite 删除；批量上限保持 20，不触碰 Run 文件、Timeline 或全局 SearchIndex。方案删除 durable operation 状态机和启动扫描，不新增聚合、缓存、队列、并发 worker、软删除字段或依赖。水位字段复用现有 occurrence identity，只用于保护实际存在的并发接受竞态，复杂度与不变量匹配。
+
+### Phase 10.13 定时执行目标与终态核对（2026-12-18）
+
+Direct 持续会话的多个回合可以共享一个已经成功的 Run 和同一 Attempt。计划触发和手动立即执行都在接受时将实际执行目标写入 `ScheduledExecutionSnapshot.target`，与完整定位信息一起冻结。本节取代此前仅凭 occurrence ID 或 Run 结果判定续发完成的规则。
+
+| 实际执行路径 | 接受目标 | 可结算的完成事件 |
+| --- | --- | --- |
+| Workflow、AUTO、Direct 新建或持续会话缺少可复用 Attempt 后新建 | `Run` | 同一 Task 和 Run 的 `RunCompleted`，允许 Run 内节点继续推进 |
+| Direct 实际复用既有 Attempt 续发 | `DirectTurn { turn_id }` | `AcpTurnFinished` 的 Task、Run、Round、Node、Attempt 和回合 ID 全部匹配，且来自该顶层 Attempt |
+
+续发将冻结的 `turn_id` 传入 ACP 提交入口。任务编号可能复用，不能按编号是否变化推断执行路径。缺少目标的既有 Direct 快照按 `Unverified` 处理，旧 Run 或其他回合的成功都不能证明本次成功。
+
+从调度记录接受执行到 ACP 准入完成，启动程序解析、写入许可、可用性检查、准入或后台派发失败均按同一回合报告失败。准入后领取失败由原启动方按租约和版本核对后报告。队列读取失败只能补发已经成功的回合所等待的完成通知，不能把失败或取消改为成功。
+
+生命周期回调只把候选终态交给已有 coordinator 命令序列。即使启动期间立即收到失败事件，coordinator 也先处理本次启动的运行中投影，再按项目和 occurrence 主键读取执行记录，核对运行状态、当前 owner 和冻结目标。无关事件和 `RuntimeResumeRequired` 不移除活动记录，也不停止续租。匹配后才移除并等待 heartbeat guard 停止，再通过校验 owner、状态和有效租约的 CAS 写入终态。只有写入成功才按 revision 更新任务投影并通知。
+
+干预事件没有回合 ID。对于 Direct 续发，进入等待用户输入和响应后重领都必须核对顶层定位及该 Attempt 的活动回合。仅当冻结回合处于 `Accepted` 或 `Running` 时，才允许干预操作关联该次执行。恢复前由 coordinator 再次核对活动回合。
+
+主动对账时，`DirectTurn` 只读取目标 Attempt 的 `acp.snapshot.json` 并检查生命周期头。最新 `turn_id` 匹配且 `live_turn_activity = Idle` 时，`Completed` 证明成功，`Failed` 或 `Cancelled` 证明失败。缺失、仍在运行或已被其他回合替换的快照无法证明终态，正常对账保留 `running`。租约丢失后重新认领已接受的续发时，缺乏本回合终态证据则记为 `failed + SCHEDULED_LEASE_LOST`，禁止重放。缺少目标的既有 Direct 执行同样遵守这两条无证据处理规则。
+
+**过度设计评审**　原有定位无法区分同一 Attempt 上的多次续发。复用 ACP 回合 ID、接受快照及 coordinator 命令序列即可表达执行归属和处理顺序，无需新表、额外锁或独立队列。
+
+**性能影响评审**　调度订阅回调不做 I/O。每个有活动记录的候选终态在 coordinator 中额外按主键查询一行。续发对账和干预核对只访问指定 Attempt 的快照，不扫描 Run 历史、Timeline 或全表。

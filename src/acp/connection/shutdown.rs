@@ -299,32 +299,40 @@ impl AdapterConnectionManager {
                 &mut errors,
             );
         }
-        let mut pending = Vec::new();
+        // Submit all targets first. Waiting on any individual group here can
+        // otherwise spend the remaining budget before the last gets a signal.
+        let mut pending = Vec::with_capacity(groups.len());
+        let mut pending_groups = 0;
         for group in groups.iter() {
             let conn = &group.connection;
             conn.close_transport(reason);
-            let mut child = conn.child.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = child.terminate(Duration::ZERO) {
-                if error.kind() != std::io::ErrorKind::TimedOut {
+            let child = conn.child.lock().unwrap_or_else(|e| e.into_inner());
+            match child.submit_force(confirmation) {
+                Ok(Some(handle)) => pending.push(handle),
+                Ok(None) => {}
+                Err(error) => {
+                    pending_groups += 1;
                     errors.push(format!("group {}: {error}", conn.generation()));
                 }
-                pending.push(conn);
             }
         }
-        let mut pending_groups = 0;
-        for conn in pending {
-            if confirmation.is_none() {
-                pending_groups += 1;
-                continue;
+        if let Some(deadline) = confirmation {
+            if let Err(error) = crate::process::confirm_process_groups(pending, deadline) {
+                pending_groups = groups
+                    .iter()
+                    .filter(|group| {
+                        group
+                            .connection
+                            .child
+                            .try_lock()
+                            .ok()
+                            .is_none_or(|child| child.confirmed_status().is_none())
+                    })
+                    .count();
+                errors.push(format!("unconfirmed ACP groups: {error}"));
             }
-            let mut child = conn.child.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = child.terminate(remaining(deadline)) {
-                pending_groups += 1;
-                errors.push(format!(
-                    "unconfirmed ACP group {}: {error}",
-                    conn.generation()
-                ));
-            }
+        } else {
+            pending_groups += pending.len();
         }
         for group in groups.iter() {
             log_adapter_exit(&group.connection, true);

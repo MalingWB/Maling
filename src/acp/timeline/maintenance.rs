@@ -580,79 +580,136 @@ pub(super) fn with_read_access<T>(
 
 /// Called under the single-file lock at execution admission. Do not publish a
 /// recovered checkpoint from an ownership check.
-fn verify_timeline_unlocked(path: &Utf8Path) -> Result<HashSet<String>> {
+fn verify_timeline_unlocked(path: &Utf8Path) -> Result<()> {
     if journal_len(path)? != 0 || published_floor(path)?.seq != 0 {
-        let (index, _) =
-            read_current_index_unlocked(path, Default::default(), JournalRead::Inspect)?;
-        return Ok(index.accepted_prompt_ids);
+        read_current_index_unlocked(path, Default::default(), JournalRead::Inspect)?;
     }
-    Ok(HashSet::new())
+    Ok(())
 }
 
 pub(crate) fn verify_execution(lease: &AttemptLease) -> Result<()> {
     let state = admitted_under_lease(lease, LogKind::Timeline)?;
-    verify_execution_branches(lease, state, verify_timeline_unlocked).map(drop)
+    verify_execution_branches(lease, state, verify_timeline_unlocked)
 }
 
-/// Reuse the verified root index for the receipts. A missing checkpoint
-/// must not cause two complete replays during reconciliation or retry.
-pub(in crate::acp) fn verified_dispatch_receipts(lease: &AttemptLease) -> Result<HashSet<String>> {
+pub(in crate::acp) fn verified_dispatch_receipts<'a>(
+    lease: &AttemptLease,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<HashSet<String>> {
     let dir = lease.attempt_dir();
     let state = if lease.is_maintenance() {
         admitted(dir, LogKind::Timeline)?
     } else {
         admitted_under_lease(lease, LogKind::Timeline)?
     };
-    verify_execution_branches(lease, state, |path| dispatch_receipts_unlocked(dir, path))
+    verify_execution_branches(lease, state, |path| {
+        dispatch_receipts_unlocked(dir, path, ids)
+    })
 }
 
 /// The queue writer already holds the attempt lease. Use the same evidence
 /// rules as exclusive reentry without obtaining another lease or publishing.
-pub(in crate::acp) fn dispatch_receipts_under_writer(dir: &Utf8Path) -> Result<HashSet<String>> {
+pub(in crate::acp) fn dispatch_receipts_under_writer<'a>(
+    dir: &Utf8Path,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<HashSet<String>> {
     let root = crate::acp::branches::branch_timeline_path(dir, ROOT_BRANCH_ID);
-    with_jsonl_file_lock(&root, || dispatch_receipts_unlocked(dir, &root))
+    with_jsonl_file_lock(&root, || dispatch_receipts_unlocked(dir, &root, ids))
 }
 
-fn dispatch_receipts_unlocked(dir: &Utf8Path, path: &Utf8Path) -> Result<HashSet<String>> {
-    let log = open_evidence(dir, path)?;
-    let Some(index) = open_evidence(dir, &timeline_index_path(path))? else {
-        return verify_timeline_unlocked(path);
-    };
-    // Ordinary history can rebuild a shorter journal. A lost suffix may
-    // contain the very receipt that would prevent a second submission.
-    // Opening a brand-new history page can publish an empty checkpoint
-    // before the first journal is created. A missing file contributes no
-    // bytes, but can never satisfy a checkpoint with evidence of a record.
-    let len = match log {
+fn dispatch_receipts_unlocked<'a>(
+    dir: &Utf8Path,
+    path: &Utf8Path,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<HashSet<String>> {
+    let requested: HashSet<_> = ids.into_iter().collect();
+    let len = match open_evidence(dir, path)? {
         Some(file) => file.metadata()?.len(),
         None => 0,
     };
-    let checkpoint: TimelineMaterializedIndex = serde_json::from_reader(BufReader::new(index))
-        .context(MaintenanceError::InvalidEvidence)?;
-    ensure!(
-        checkpoint.covered_offset <= len && checkpoint.observed_length <= len,
-        MaintenanceError::InvalidEvidence
-    );
-    if len == 0 {
+    let floor = published_floor(path)?;
+    if let Some(index) = open_evidence(dir, &timeline_index_path(path))? {
+        let checkpoint: TimelineMaterializedIndex = serde_json::from_reader(BufReader::new(index))
+            .context(MaintenanceError::InvalidEvidence)?;
+        // A missing journal is empty only if no checkpoint witnesses a lost suffix.
         ensure!(
-            checkpoint.covered_revision == 0
-                && checkpoint.event_count == 0
-                && checkpoint.patch_count == 0
-                && checkpoint.runtime_projection.latest_seq == 0
-                && checkpoint.item_locators.is_empty()
-                && checkpoint.accepted_prompt_ids.is_empty(),
+            checkpoint.covered_offset <= len && checkpoint.observed_length <= len,
             MaintenanceError::InvalidEvidence
         );
-        return verify_timeline_unlocked(path);
+        if len == 0 {
+            ensure!(
+                checkpoint.covered_revision == 0
+                    && checkpoint.event_count == 0
+                    && checkpoint.patch_count == 0
+                    && checkpoint.runtime_projection.latest_seq == 0
+                    && checkpoint.item_locators.is_empty()
+                    && checkpoint.accepted_prompt_ids.is_empty(),
+                MaintenanceError::InvalidEvidence
+            );
+        } else if checkpoint.format_version == TIMELINE_INDEX_FORMAT_VERSION
+            && checkpoint.generation >= floor.generation
+            && checkpoint.runtime_projection.latest_seq >= floor.seq
+            && checkpoint.covered_offset == len
+            && timeline_prefix_sample(path, len)?
+                == (checkpoint.covered_prefix_fingerprint, Some(b'\n'))
+            && locate_dispatch_receipts(path, &checkpoint, &requested)?
+        {
+            return Ok(requested.into_iter().map(str::to_owned).collect());
+        }
     }
-    let (verified, _) = index_from_checkpoint_unlocked(
-        path,
-        Some(checkpoint),
-        Default::default(),
-        1,
-        JournalRead::Inspect,
-    )?;
-    Ok(verified.accepted_prompt_ids)
+
+    // A projection cannot prove absence. Verify all requested IDs in one pass,
+    // including superseded rows, without materializing a second history index.
+    let mut accepted = HashSet::new();
+    let (verified, highest) = journal::visit_verified_records(path, |_, event, _| {
+        if let Some(id) = accepted_prompt_id(&event)
+            && requested.contains(id)
+        {
+            accepted.insert(id.to_owned());
+        }
+    })?;
+    ensure!(verified == len, MaintenanceError::InvalidEvidence);
+    ensure!(highest >= floor.seq, MaintenanceError::HistoryOnly);
+    Ok(accepted)
+}
+
+/// A locator is only a hint. Each positive match needs its own canonical row.
+fn locate_dispatch_receipts(
+    path: &Utf8Path,
+    index: &TimelineMaterializedIndex,
+    requested: &HashSet<&str>,
+) -> Result<bool> {
+    let mut reader = RecordReader::new(path, index.generation);
+    let mut remaining = EXCHANGE_READ_BYTES;
+    let mut found = HashSet::new();
+    for (item, locator) in &index.item_locators {
+        let Some(id) = locator.prompt_id.as_deref() else {
+            continue;
+        };
+        if !locator.gold_band_prompt
+            || locator.kind != "userTextDelta"
+            || !requested.contains(id)
+            || found.contains(id)
+        {
+            continue;
+        }
+        if !take_read_bytes(&mut remaining, locator.read_bytes()) {
+            break;
+        }
+        let event = match reader.read_locator(item, locator) {
+            Ok(event) => event,
+            Err(error) if error.is::<locator::InvalidLocator>() => break,
+            Err(error) => return Err(error),
+        };
+        if accepted_prompt_id(&event) != Some(id) {
+            break;
+        }
+        found.insert(id);
+        if found.len() == requested.len() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // A queue action or manual decision can advance a workflow without opening
@@ -665,11 +722,11 @@ pub(crate) fn verify_repaired_execution(lease: &AttemptLease) -> Result<()> {
     Ok(())
 }
 
-fn verify_execution_branches(
+fn verify_execution_branches<T>(
     lease: &AttemptLease,
     state: Option<MaintenanceRecord>,
-    verify_root: impl FnOnce(&Utf8Path) -> Result<HashSet<String>>,
-) -> Result<HashSet<String>> {
+    verify_root: impl FnOnce(&Utf8Path) -> Result<T>,
+) -> Result<T> {
     let root = crate::acp::branches::branch_timeline_path(lease.attempt_dir(), ROOT_BRANCH_ID);
     let accepted = with_jsonl_file_lock(&root, || verify_root(&root))?;
     if let Some(op) = state {

@@ -254,15 +254,25 @@ impl AgentLaunchRequest {
         require_local: bool,
         fingerprint: Option<&str>,
     ) -> bool {
+        self.resolution_is_current(id, fingerprint)
+            && config
+                .request_inputs(use_local, require_local)
+                .is_ok_and(|digest| digest == self.inputs)
+    }
+
+    /// A plan prepared from an immutable App already owns the configuration
+    /// snapshot. Only its process-local generation and lookup order can change.
+    pub(crate) fn resolution_is_current(
+        &self,
+        id: &ManagedAgentId,
+        fingerprint: Option<&str>,
+    ) -> bool {
         ACTIVE
             .lock()
             .is_ok_and(|launches| match launches.agents.get(id) {
                 Some(slot) => slot.accepts(self.generation, self.active_resolution, fingerprint),
                 None => self.generation == 0 && !launches.desktop,
             })
-            && config
-                .request_inputs(use_local, require_local)
-                .is_ok_and(|digest| digest == self.inputs)
     }
 }
 

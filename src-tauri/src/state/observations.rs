@@ -172,7 +172,7 @@ impl DesktopState {
 
     // A secondary project needs the exact registry entry that was checked.
     // Retain the App so the final state transaction needs no workspace setup.
-    fn verify_command_scope(
+    pub(super) fn verify_command_scope(
         ctx: &DesktopContext,
         project: Option<&str>,
         cwd: &Utf8Path,
@@ -285,7 +285,7 @@ impl DesktopState {
     // Keep DesktopState::set_workspace and App::with_state edits serialized
     // with final publication. Git membership is checked before entering this
     // boundary, never while holding the desktop locks.
-    fn publish_in_scope(
+    pub(super) fn publish_in_scope(
         &self,
         id: &ManagedAgentId,
         scope: &Scope,
@@ -534,9 +534,9 @@ impl DesktopState {
         self.clear_observations(id, paths, reset)
     }
 
-    // A confirmed resolution failure revokes access even on a read-only
-    // volume. Do not resurrect stale catalogs if the same path returns.
-    pub(super) fn discard_failed_launch_observations(&self, id: &ManagedAgentId) {
+    // A failed reset must not expose superseded observations in memory,
+    // even when the old files are still on a read-only volume.
+    pub(super) fn discard_superseded_observations(&self, id: &ManagedAgentId) {
         self.live_observations.lock().unwrap().revoke(id);
         self.agent_diagnostic_runs.revoke(id);
         self.agent_diagnostics.lock().unwrap().remove(id);

@@ -1418,7 +1418,7 @@ impl RuntimeLifecycleEvent {
 }
 
 pub type AgentSelection =
-    dyn Fn(ManagedAgentId, crate::config::AgentLaunchResolution) + Send + Sync;
+    dyn Fn(ManagedAgentId, crate::config::AgentLaunchResolution, &GoldBandPaths) + Send + Sync;
 
 pub struct App {
     agent_selection: Option<Arc<AgentSelection>>,
@@ -1926,7 +1926,7 @@ impl App {
         let mut diagnostics = crate::workflow_model_binding::CheckedDiagnostics::for_agents(
             agents,
             source,
-            self.paths.repo_root.as_std_path(),
+            &self.paths,
             self.config.use_local_claude,
             self.config.require_local_claude_executable,
             selection,
@@ -3860,8 +3860,19 @@ impl App {
         &self.config.agents
     }
 
-    // Caller holds the configuration lock. Include presentation and Skills fields
-    // in the edit check so a concurrent non-launch edit cannot be silently lost.
+    /// Check the persisted edit base before disconnecting an existing Agent.
+    /// The caller must verify this revision again inside the final precommit.
+    pub fn managed_agent_edit_revision(
+        &self,
+        agent_id: &ManagedAgentId,
+    ) -> Result<crate::storage::configuration::FileRevision> {
+        let settings = self.load_settings()?;
+        self.check_agent_edit(&settings, agent_id)?;
+        Ok(settings.storage_revision)
+    }
+
+    // Include presentation and Skills fields in the edit check so a concurrent
+    // non-launch edit cannot be silently lost.
     fn check_agent_edit(&self, settings: &SettingsConfig, agent_id: &ManagedAgentId) -> Result<()> {
         let mut stored = match &settings.agents {
             Some(agents) => agents.get(agent_id).cloned(),
@@ -5028,7 +5039,7 @@ impl App {
                 ))
             }
         };
-        report(id, resolution);
+        report(id, resolution, &self.paths);
         result
     }
 
@@ -6151,10 +6162,7 @@ impl App {
             if dir.try_exists()? {
                 let lease = AttemptLease::try_write(&dir)?;
                 if resume {
-                    crate::acp::timeline::maintenance::check_write_under_lease(
-                        &lease,
-                        crate::acp::timeline::maintenance::LogKind::Timeline,
-                    )?;
+                    orchestrator::verify_resume_history(&lease)?;
                 }
                 leases.push(lease);
             }
@@ -7876,20 +7884,33 @@ mod tests {
             Utf8PathBuf::from_path_buf(temp.path().into()).unwrap(),
             config,
         )
-        .with_agent_selection(Arc::new(move |agent, resolution| {
-            tx.send((agent, resolution.map(|launch| launch.fingerprint).ok()))
-                .unwrap();
+        .with_agent_selection(Arc::new(move |agent, resolution, paths| {
+            tx.send((
+                agent,
+                resolution.map(|launch| launch.fingerprint).ok(),
+                paths.project_id.clone(),
+                paths.repo_root.clone(),
+            ))
+            .unwrap();
         }));
         app.resolve_agent_launch(id.as_str()).unwrap();
         assert!(rx.try_recv().is_err());
         let launch = app.resolve_selected_agent_launch(id.as_str()).unwrap();
         assert_eq!(
             rx.try_recv().unwrap(),
-            (id.clone(), Some(launch.fingerprint))
+            (
+                id.clone(),
+                Some(launch.fingerprint),
+                app.paths.project_id.clone(),
+                app.paths.repo_root.clone()
+            )
         );
         std::fs::remove_file(path).unwrap();
         assert!(app.resolve_selected_agent_launch(id.as_str()).is_err());
-        assert_eq!(rx.try_recv().unwrap(), (id, None));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (id, None, app.paths.project_id, app.paths.repo_root)
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -10148,10 +10169,7 @@ mod tests {
         assert!(error.to_string().contains("obsolete-mode"), "{error:#}");
     }
 
-    #[test]
-    fn auto_preparation_checks_rerun_plan_and_snapshot_match_the_task() {
-        let _guard = env_guard();
-        let temp = tempdir().unwrap();
+    fn init_auto_repo(temp: &tempfile::TempDir) {
         // An AUTO run in the main checkout requires a real Git HEAD.
         for args in [
             &["init", "--quiet"][..],
@@ -10176,6 +10194,84 @@ mod tests {
                     .success()
             );
         }
+    }
+
+    #[test]
+    fn batch3_project_default_fences_auto_rerun_but_not_explicit_input() {
+        let guard = env_guard();
+        let temp = tempdir().unwrap();
+        init_auto_repo(&temp);
+        let app = auto_permission_app(&temp);
+        let auto: crate::config::ConversationAutoConfig =
+            serde_json::from_value(serde_json::json!({
+                "agentType": "codex-acp", "permissionMode": "read-only"
+            }))
+            .unwrap();
+        let task_id = author_auto_without_capabilities(&app, &auto);
+        let id = app.paths.project_id.clone();
+        app.with_state(|state| {
+            state.conversation_run_modes.insert(
+                id.clone(),
+                crate::config::ConversationRunModeEntry {
+                    mode: crate::config::ConversationRunMode::Auto,
+                    workflow_template_id: None,
+                    optional_entry_preferences: Default::default(),
+                    direct_config: None,
+                    direct_preferences: Default::default(),
+                    auto_config: Some(auto.clone()),
+                    authoring_revision: 1,
+                },
+            );
+            (true, ())
+        })
+        .unwrap();
+        let edit = app.clone_for_background();
+        let app = app.with_agent_selection(Arc::new(move |_, launch, _| {
+            assert!(launch.is_ok());
+            edit.with_state(|state| {
+                let entry = state.conversation_run_modes.get_mut(&id).unwrap();
+                entry.auto_config.as_mut().unwrap().global_goal = Some("updated".into());
+                entry.authoring_revision += 1;
+                (true, ())
+            })
+            .unwrap();
+        }));
+        assert!(!app.paths.task_auto_config_file(&task_id).exists());
+        let resolved = app.paths.task_workflow_resolved_file(&task_id);
+        let before = std::fs::read(&resolved).ok();
+        // A conflict found by preflight must win even when allocating the first
+        // Run would fail. No candidate or public Current may precede this check.
+        let runs = app.paths.runs_dir(&task_id);
+        if runs.exists() {
+            std::fs::remove_dir(&runs).unwrap();
+        }
+        std::fs::write(&runs, b"block reservation").unwrap();
+        let result = app.prepare_auto_rerun(&task_id, false);
+        std::fs::remove_file(&runs).unwrap();
+        let revision = app.load_state().unwrap().conversation_run_modes[&app.paths.project_id]
+            .authoring_revision;
+        let unchanged = before == std::fs::read(&resolved).ok();
+        let published = app.paths.run_dir(&task_id, "run-001").exists();
+        let rejection = result.err().map(|e| e.to_string());
+        let explicit = app.prepare_auto_run(&task_id, auto).unwrap();
+        let current = app
+            .current_run_workflow(&task_id, &explicit.run().id)
+            .unwrap();
+        drop(guard);
+        assert_eq!(revision, 2);
+        assert_eq!(
+            rejection.as_deref(),
+            Some(crate::execution_plan::error::AUTHORING_CONFLICT)
+        );
+        assert!(unchanged && !published);
+        assert!(!serde_json::to_string(&current).unwrap().contains("updated"));
+    }
+
+    #[test]
+    fn auto_preparation_checks_rerun_plan_and_snapshot_match_the_task() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        init_auto_repo(&temp);
         let app = auto_permission_app(&temp);
         let mut auto: crate::config::ConversationAutoConfig =
             serde_json::from_value(serde_json::json!({
@@ -10212,7 +10308,7 @@ mod tests {
         let task_id = author_auto_without_capabilities(&app, &auto);
         let paths = app.paths.clone();
         let task = task_id.clone();
-        let app = app.with_agent_selection(Arc::new(move |_, launch| {
+        let app = app.with_agent_selection(Arc::new(move |_, launch, _| {
             assert!(launch.is_ok());
             crate::execution_plan::bump_authoring_revision(&paths, &task).unwrap();
         }));
@@ -10249,7 +10345,7 @@ mod tests {
         let id = "codex-acp".parse().unwrap();
         let fingerprint = app.resolve_agent_launch("codex-acp").unwrap().fingerprint;
         crate::config::activate_agent_launch(&id, Some(&fingerprint));
-        let app = app.with_agent_selection(Arc::new(move |selected, launch| {
+        let app = app.with_agent_selection(Arc::new(move |selected, launch, _| {
             assert!(launch.is_ok());
             crate::config::activate_agent_launch(&selected, Some("replaced"));
         }));
@@ -10284,7 +10380,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"{");
         write_json(&path, &auto).unwrap();
-        let app = app.with_agent_selection(Arc::new(move |_, _| {
+        let app = app.with_agent_selection(Arc::new(move |_, _, _| {
             std::fs::remove_file(&path).unwrap();
         }));
         let error = app
@@ -10322,7 +10418,7 @@ mod tests {
         .unwrap();
         let task_id = author_auto_without_capabilities(&app, &auto);
         let (tx, rx) = mpsc::channel();
-        let app = app.with_agent_selection(Arc::new(move |id, _| tx.send(id).unwrap()));
+        let app = app.with_agent_selection(Arc::new(move |id, _, _| tx.send(id).unwrap()));
         let result = app.prepare_auto_run_in_worktree_at(&task_id, auto, "a".repeat(40));
         let error = result.err().expect("invalid candidate accepted");
         assert!(

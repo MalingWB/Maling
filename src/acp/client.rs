@@ -467,6 +467,17 @@ impl DoctorDeadline {
         Instant::now() >= self.expires_at
     }
 
+    /// Interrupt blocked protocol I/O early enough to observe the owned
+    /// adapter's exit. Never start a second budget, even for a short probe.
+    fn protocol_deadline(self) -> Self {
+        let remaining = self.expires_at.saturating_duration_since(Instant::now());
+        let reserve = crate::process::PROCESS_GROUP_TERMINATION_GRACE.min(remaining / 3);
+        Self {
+            expires_at: self.expires_at - reserve,
+            ..self
+        }
+    }
+
     fn remaining(self, method: &str) -> Result<Duration> {
         self.expires_at
             .checked_duration_since(Instant::now())
@@ -3214,7 +3225,8 @@ pub(crate) fn probe_in_dir_with_control(
     if cancelled.is_some_and(|cancelled| cancelled()) {
         return Err(crate::onboarding::model::SetupError::new("setup.probe-cancelled").into());
     }
-    deadline.remaining("adapter/start")?;
+    let protocol = deadline.protocol_deadline();
+    protocol.remaining("adapter/start")?;
     cleanup_doctor_acp_dir_before_run(&doctor_acp_dir);
     let mut runtime = AcpRuntime::start_standalone(
         agent_id.as_str(),
@@ -3227,7 +3239,7 @@ pub(crate) fn probe_in_dir_with_control(
         None,
         None,
     )?;
-    runtime.doctor_deadline = Some(deadline);
+    runtime.doctor_deadline = Some(protocol);
     runtime.doctor_cancelled = cancelled;
     let connection = Arc::clone(&runtime.connection);
     let result = std::thread::scope(|scope| {
@@ -3237,11 +3249,14 @@ pub(crate) fn probe_in_dir_with_control(
         let (done, stop) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new().spawn_scoped(scope, move || {
             loop {
-                let remaining = deadline
+                let remaining = protocol
                     .expires_at
                     .saturating_duration_since(Instant::now());
                 if remaining.is_zero() || cancelled.is_some_and(|cancelled| cancelled()) {
-                    connection.shutdown(AdapterShutdownReason::StandaloneRelease);
+                    let _ = connection.shutdown_until(
+                        AdapterShutdownReason::StandaloneRelease,
+                        deadline.expires_at,
+                    );
                     break;
                 }
                 let wait = if cancelled.is_some() {
@@ -3256,7 +3271,7 @@ pub(crate) fn probe_in_dir_with_control(
         })?;
         let result: Result<AcpDoctorProbe> = (|| {
             let mut capabilities =
-                runtime.initialize_with_timeout(Some(deadline.remaining("initialize")?))?;
+                runtime.initialize_with_timeout(Some(protocol.remaining("initialize")?))?;
             runtime.setup_session(
                 agent_id.as_str(),
                 cwd,
@@ -3295,11 +3310,36 @@ pub(crate) fn probe_in_dir_with_control(
         let probe = result?;
         cleanup?;
         runtime.check_doctor_cancellation()?;
-        deadline.remaining("session/cleanup")?;
+        protocol.remaining("session/cleanup")?;
         Ok(probe)
     });
     let result = result.map_err(|error| enrich_doctor_error(&runtime, error));
+    #[cfg(test)]
+    if let Some(inject) = tests::BEFORE_DOCTOR_RELEASE.take() {
+        inject(deadline);
+    }
+    // Only the standalone owner can release this adapter. Always attempt
+    // cleanup, retaining the original protocol error when both stages fail.
+    let released = runtime
+        .connection
+        .release_exclusive_until(deadline.expires_at);
     runtime.shutdown();
+    let result = result.and_then(|probe| {
+        let method = "adapter/shutdown";
+        if cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(crate::onboarding::model::SetupError::new("setup.probe-cancelled").into());
+        }
+        deadline.remaining(method)?;
+        released.map_err(|error| {
+            runtime_error(manual_runtime_error_info(
+                RuntimeErrorDomain::Provider,
+                "agent.probe-failed",
+                format!("ACP adapter shutdown unconfirmed: {error}"),
+                json!({"method": method}),
+            ))
+        })?;
+        Ok(probe)
+    });
     if result.is_ok() {
         cleanup_doctor_acp_dir_after_success(&doctor_acp_dir);
     } else {
@@ -11842,6 +11882,59 @@ mod tests {
         );
     }
 
+    thread_local! {
+        pub(super) static BEFORE_DOCTOR_RELEASE: std::cell::Cell<Option<fn(super::DoctorDeadline)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn batch5_doctor_rechecks_its_deadline_after_successful_protocol_cleanup() {
+        BEFORE_DOCTOR_RELEASE.set(Some(|deadline| {
+            let remaining = deadline
+                .expires_at
+                .saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "protocol exhausted the budget");
+            std::thread::sleep(remaining);
+        }));
+        check_doctor_release_failure("acp.doctor-timeout");
+    }
+
+    #[test]
+    fn batch5_doctor_unconfirmed_release_cannot_report_healthy() {
+        BEFORE_DOCTOR_RELEASE.set(Some(|_| crate::process::FIXTURE_OBSERVATION_ERRORS.set(1)));
+        check_doctor_release_failure("agent.probe-failed");
+    }
+
+    fn check_doctor_release_failure(expected: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap();
+        let attempt = cwd.join("doctor");
+        let result = super::doctor_in_dir(
+            &"release-fixture".parse().unwrap(),
+            &doctor_fixture_config("none"),
+            cwd.clone(),
+            false,
+            false,
+            attempt.clone(),
+            super::DoctorDeadline::new(DOCTOR_FIXTURE_STAGE_TIMEOUT),
+        );
+        assert!(BEFORE_DOCTOR_RELEASE.take().is_none());
+        let Err(error) = result else {
+            panic!("published success after late or unconfirmed adapter release");
+        };
+        let diagnostic = super::doctor_diagnostic_error(&error);
+        assert_eq!(diagnostic.code, expected, "{error:#}");
+        assert_eq!(diagnostic.params["method"], "adapter/shutdown");
+        assert!(attempt.join("acp.diagnostics.jsonl").exists());
+        assert!(!attempt.join("provider.pid").exists());
+        let address = std::fs::read_to_string(cwd.join("fixture-address")).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while std::net::TcpStream::connect(&address).is_ok() {
+            assert!(std::time::Instant::now() < until, "adapter still listening");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn doctor_success_removes_artifacts_and_preserves_session_capabilities() {
         let root = tempfile::tempdir().unwrap();
@@ -12108,7 +12201,17 @@ mod tests {
             super::DoctorDeadline::default().timeout,
             Duration::from_secs(180)
         );
+        for timeout in [Duration::from_secs(3), super::DOCTOR_REQUEST_TIMEOUT] {
+            let total = super::DoctorDeadline::new(timeout);
+            let protocol = total.protocol_deadline();
+            assert_eq!(protocol.timeout, total.timeout);
+            assert!(protocol.expires_at < total.expires_at);
+            let reserve = total.expires_at - protocol.expires_at;
+            assert!(reserve <= timeout / 3);
+            assert!(reserve <= crate::process::PROCESS_GROUP_TERMINATION_GRACE);
+        }
         let deadline = super::DoctorDeadline::new(Duration::ZERO);
+        assert_eq!(deadline.protocol_deadline().expires_at, deadline.expires_at);
         assert!(deadline.is_expired());
         for method in [
             "initialize",

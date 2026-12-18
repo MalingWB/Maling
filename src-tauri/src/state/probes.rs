@@ -236,9 +236,8 @@ struct Waiter {
     manual: bool,
     tx: oneshot::Sender<Outcome>,
 }
-// Setup prepares an isolated adapter and can cancel the entire setup run.
-// A model check must not inherit a different run's cancellation or a normal
-// workspace's launch policy. Ordinary health and model keys stay global.
+// A worker runs in a specific workspace or an isolated setup. Its result
+// can satisfy another waiter only within that same scope.
 #[derive(PartialEq, Eq)]
 pub(super) enum ProbeScope {
     Workspace(Scope),
@@ -250,9 +249,6 @@ impl From<Scope> for ProbeScope {
     }
 }
 impl ProbeScope {
-    fn same_domain(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Workspace(_), Self::Workspace(_))) || self == other
-    }
     fn workspace(&self) -> Option<&Scope> {
         match self {
             Self::Workspace(s) => Some(s),
@@ -685,7 +681,7 @@ impl AgentDiagnosticRuns {
             j.control.current()
                 // When the last health waiter leaves, its command consumers
                 // retain the worker. A new health check needs its own admission.
-                && ((j.key == key && j.scope.same_domain(&scope)
+                && ((j.key == key && j.scope == scope
                     && (commands || j.control.primary_current()))
                     || (commands
                         && j.key.target == Target::Health
@@ -1014,6 +1010,21 @@ mod tests {
 
     fn done() -> Report {
         Report::both(Outcome::Unchanged)
+    }
+
+    #[tokio::test]
+    async fn batch4_health_does_not_join_another_workspace() {
+        let runs = Arc::new(AgentDiagnosticRuns::default());
+        let target = key("scoped", Target::Health);
+        let guard = runs.acquire(&target.agent).unwrap();
+        let other = Scope::new("other", Utf8Path::new("D:/other"));
+        let a = runs.request(target.clone(), scope(), "first".into(), false, |_| done());
+        let b = runs.request(target, other, "second".into(), false, |_| {
+            Report::both(Outcome::Updated)
+        });
+        drop(guard);
+        assert!(matches!(a.wait().await, Outcome::Unchanged));
+        assert!(matches!(b.wait().await, Outcome::Updated));
     }
 
     #[tokio::test]
