@@ -16,7 +16,6 @@ import {
 } from '@/components/acp/ACPChatDialog';
 import { BrandLoadingState } from '@/components/BrandLoadingState';
 import { ConversationRunHeader } from '@/components/conversation/ConversationRunHeader';
-import { ConversationConnectionRefsRow } from '@/components/conversation/ConversationConnectionRefs';
 import { ConversationSessionSwitcher } from '@/components/conversation/ConversationSessionSwitcher';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
 import { confirmCloseConversationRunWorkspaceResource, ConversationRunWorkspaceResourcePanel } from '@/components/workspace/ConversationRunWorkspaceResourcePanel';
@@ -113,6 +112,7 @@ interface ConversationRunPageProps {
   onRemoveConnection?: (connectionId: string) => Promise<void>;
   /** Binds a connection to this conversation and refreshes the run. */
   onAttachConnection?: (connectionId: string) => Promise<void>;
+  onOpenComposerManagement?: import('@/components/conversation/ComposerAddMenu').OpenComposerManagement;
 }
 
 export function ConversationRunPage({
@@ -141,6 +141,7 @@ export function ConversationRunPage({
   onAtBottomChange,
   onRemoveConnection,
   onAttachConnection,
+  onOpenComposerManagement,
 }: ConversationRunPageProps) {
   const readOnly = useReadOnlyExperience();
   const { t } = useTranslation();
@@ -726,17 +727,6 @@ export function ConversationRunPage({
           /> : null}
         </div>
 
-      {/* Connection references bound to this conversation (agent-visible specs).
-          Page-level so Direct conversations — which swap the run header for
-          their own title — keep the attach/remove entry too. */}
-      {(onRemoveConnection || onAttachConnection) ? (
-        <ConversationConnectionRefsRow
-          connections={run.connections ?? []}
-          onRemove={onRemoveConnection}
-          onAttach={onAttachConnection}
-        />
-      ) : null}
-
       {/* Active sessions indicator */}
       {!isDirect && run.activeSessions.length > 1 ? (
         <div
@@ -828,6 +818,10 @@ export function ConversationRunPage({
             onSubmitManualCheck={handleSubmitManualCheck}
             showSystemPromptAction={!isDirect}
             roleSelectionEnabled={isDirect}
+            onOpenComposerManagement={onOpenComposerManagement}
+            connectionBinding={!sessionReadOnly && (onAttachConnection || onRemoveConnection) ? {
+              kind: 'run', connections: run.connections ?? [], onAttach: onAttachConnection, onRemove: onRemoveConnection,
+            } : undefined}
             directSessionHeader={isDirect ? {
               title: taskTitle,
               onTitleChange,

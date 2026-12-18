@@ -137,6 +137,7 @@ pub const RUNTIME_WORKFLOW_RESUME: LocalizedText = localized_prompt!("runtime/wo
 pub const CONNECTION_TOOL_USAGE: LocalizedText = localized_prompt!("connections/tool-usage.md");
 pub const RUNTIME_USER_ROLE_MESSAGE: LocalizedText =
     localized_prompt!("runtime/user_role_message.md");
+pub const RUNTIME_CLEAR_USER_ROLE: LocalizedText = localized_prompt!("runtime/clear_user_role.md");
 pub const RUNTIME_USER_QUOTE: LocalizedText = localized_prompt!("runtime/user_quote.md");
 pub const RUNTIME_USER_FILES: LocalizedText = localized_prompt!("runtime/user_files.md");
 pub const CICD_GOAL: LocalizedText = localized_prompt_zh_en!("runtime/cicd-goal.md");
@@ -335,6 +336,7 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
     ("runtime/workflow_resume.md", RUNTIME_WORKFLOW_RESUME),
     ("connections/tool-usage.md", CONNECTION_TOOL_USAGE),
     ("runtime/user_role_message.md", RUNTIME_USER_ROLE_MESSAGE),
+    ("runtime/clear_user_role.md", RUNTIME_CLEAR_USER_ROLE),
     ("runtime/user_quote.md", RUNTIME_USER_QUOTE),
     ("runtime/user_files.md", RUNTIME_USER_FILES),
     ("runtime/cicd-goal.md", CICD_GOAL),

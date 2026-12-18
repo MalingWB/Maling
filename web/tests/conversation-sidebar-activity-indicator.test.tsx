@@ -13,6 +13,8 @@ vi.mock('@/components/ui/scroll-area', () => ({
 }));
 
 import { ConversationSidebar } from '@/components/conversation/ConversationSidebar';
+import { applyConversationTaskSnapshot } from '@/lib/conversation-task-state';
+import { applyConversationTaskPage } from '@/lib/conversation-sidebar-loading';
 import {
   conversationTaskActivityFromLifecycle,
   conversationTaskActivityFromUpdate,
@@ -83,6 +85,27 @@ afterEach(() => {
 });
 
 describe('conversation sidebar activity indicator', () => {
+  it.each(['task snapshot', 'workspace page'] as const)('settles both visible copies on a paused %s', async source => {
+    const vm = sidebarVm({ phase: 'running', stopping: false });
+    const task = vm.tasksByWorkspace['workspace-a'][0];
+    task.latestRun = { runId: 'run-1', status: 'paused', resumable: true, updatedAt: 'now', startedAt: 'then' };
+    vm.recentTasks = [{ ...task, workspaceName: 'Workspace A' }];
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const render = (sidebar: ConversationSidebarVm) => act(async () => root.render(
+      <ConversationSidebar {...callbacks} vm={sidebar} active={{ kind: 'conversation-home' }} />,
+    ));
+    const spinners = () => [...container.querySelectorAll('[data-acp-processing-spinner]')]
+      .map(spinner => spinner.closest('[data-conversation-task-row]')?.getAttribute('data-conversation-task-row'));
+    try {
+      await render(vm);
+      expect(spinners()).toEqual(['workspace', 'recent']);
+      const idle = { ...task, activity: null };
+      await render(source === 'task snapshot' ? applyConversationTaskSnapshot(vm, idle)
+        : applyConversationTaskPage(vm, { projectId: task.projectId, tasks: [idle], errors: [] }, false));
+      expect(spinners()).toEqual([]);
+    } finally { await act(async () => root.unmount()); }
+  });
   it('projects a busy background into task activity even when the prompt turn is idle', () => {
     const busy = control(1, 10_000);
     const activity = conversationTaskActivityFromLifecycle(idleLifecycle(busy));

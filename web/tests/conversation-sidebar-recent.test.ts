@@ -9,6 +9,8 @@ import {
   CONVERSATION_SIDEBAR_RECENT_WINDOW,
   CONVERSATION_TASK_PAGE_SIZE,
   applyConversationRecentTaskPage,
+  applyConversationTaskPage,
+  applyConversationPinnedTaskPage,
   applyConversationSidebarBootstrap,
   beginConversationRecentTaskLoad,
   conversationSidebarBootstrapInvalidationKeys,
@@ -40,6 +42,90 @@ function sidebarWithRecent(recentTasks: ReturnType<typeof recentRow>[]) {
 }
 
 describe('conversation sidebar recent tasks', () => {
+  it.each([true, false])('reconciles parallel first pages by run progress (running first %s)', runningFirst => {
+    const baseline = sidebarWithRecent([]);
+    const run = { runId: 'r', status: 'running', startedAt: '2026-06-01T00:00:00Z', resumable: false, updatedAt: '2026-06-01T01:00:00Z' };
+    const running = recentRow({ latestRun: run, activity: { phase: 'running', stopping: false } });
+    const done = recentRow({ latestRun: { ...run, status: 'completed', updatedAt: '2026-06-01T01:00:01Z' }, activity: null });
+    const first = applyConversationTaskPage(baseline, { projectId: 'a', tasks: [runningFirst ? running : done], errors: [] }, false, baseline);
+    const next = applyConversationRecentTaskPage(first, { tasks: [runningFirst ? done : running], errors: [] }, false, baseline);
+    for (const row of [next.tasksByWorkspace.a[0], next.recentTasks[0]]) {
+      expect(row.latestRun?.status).toBe('completed');
+      expect(row.activity).toBeNull();
+    }
+  });
+  it('accepts a newer run across concurrent pages and ignores an older run updated later', () => {
+    const baseline = sidebarWithRecent([]);
+    const old = { runId: 'run-01', startedAt: '100Z', updatedAt: '400Z', status: 'completed', resumable: false };
+    const current = { ...old, runId: 'run-02', startedAt: '1970-01-01T00:03:20Z', updatedAt: '200Z', status: 'running' };
+    for (const [first, second] of [[old, current], [current, old]]) {
+      const workspace = applyConversationTaskPage(baseline, {
+        projectId: 'a', tasks: [recentRow({ latestRun: first })], errors: [],
+      }, false, baseline);
+      const next = applyConversationRecentTaskPage(workspace, {
+        tasks: [recentRow({ latestRun: second })], errors: [],
+      }, false, baseline);
+      expect(next.tasksByWorkspace.a[0].latestRun).toEqual(current);
+      expect(next.recentTasks[0].latestRun).toEqual(current);
+    }
+  });
+
+  it('keeps live activity changes when a delayed page carries newer run metadata', () => {
+    const run = { runId: 'r', status: 'running', startedAt: '100Z', updatedAt: '100Z', resumable: false };
+    const row = recentRow({ latestRun: run, activity: { phase: 'running', stopping: false } });
+    const baseline = { ...sidebarWithRecent([row]), tasksByWorkspace: { a: [row] } };
+    const settled = applyConversationSidebarTaskActivity(baseline, 'a', row.taskId, null);
+    const snapshot = { ...row, latestRun: { ...run, updatedAt: '110Z', currentNode: 'testing' } };
+    const next = applyConversationRecentTaskPage(settled, { tasks: [snapshot], errors: [] }, false, baseline);
+    for (const projection of [next.tasksByWorkspace.a[0], next.recentTasks[0]]) {
+      expect(projection.activity).toBeNull();
+      expect(projection.latestRun?.currentNode).toBe('testing');
+    }
+  });
+
+  it('drops the running-summary fallback when its own run pauses', () => {
+    const row = recentRow({ activity: { phase: 'runtime-active', stopping: false },
+      latestRun: { runId: 'run-1', status: 'running', outcome: null } as never });
+    const event = { projectId: 'a', taskId: 'task-1', taskUuid: 'uuid-1', runId: 'run-1', status: 'paused' };
+    const sidebar = sidebarWithRecent([row]);
+    expect(applyConversationSidebarRunStateUpdate(sidebar, { ...event, runId: 'other' } as never)).toBe(sidebar);
+    expect(applyConversationSidebarRunStateUpdate(sidebar, { ...event, taskUuid: 'old-task' } as never)).toBe(sidebar);
+    expect(applyConversationSidebarRunStateUpdate(sidebar, event as never).recentTasks[0].activity).toBeNull();
+    for (const phase of ['background', 'accepted']) {
+      const active = recentRow({ ...row, activity: { phase, stopping: false } });
+      expect(applyConversationSidebarRunStateUpdate(sidebarWithRecent([active]), event as never).recentTasks[0].activity).toBe(active.activity);
+    }
+  });
+  it('shares fresh recent runtime facts only with matching task instances, retaining list-local data', () => {
+    const running = recentRow({ activity: { phase: 'running', stopping: false } });
+    const foreign = { ...running, projectId: 'b' };
+    const reused = { ...running, taskUuid: 'old-uuid' };
+    const sidebar = { ...sidebarWithRecent([running]), tasksByWorkspace: { a: [running, reused], b: [foreign] },
+      pinnedTasks: [{ ...running, pinned: true, pinnedOrder: 2 }], pinRefs: [{ projectId: 'a', taskId: 'task-1' }] };
+    const updated = applyConversationRecentTaskPage(sidebar, { tasks: [{ ...running, activity: null }], errors: [] }, false);
+    expect(updated.tasksByWorkspace.a[0].activity).toBeNull();
+    expect(updated.tasksByWorkspace.a[1]).toBe(reused);
+    expect(updated.tasksByWorkspace.b).toBe(sidebar.tasksByWorkspace.b);
+    expect(updated.pinnedTasks[0]).toMatchObject({ activity: null, pinned: true, pinnedOrder: 2 });
+  });
+  it.each(['workspace', 'recent', 'pinned'] as const)('a late %s page cannot restart activity cleared during the request', source => {
+    const running = recentRow({ activity: { phase: 'running', stopping: false } });
+    const baseline = { ...sidebarWithRecent([running]), tasksByWorkspace: { a: [running] }, pinnedTasks: [running],
+      pinRefs: [{ projectId: 'a', taskId: running.taskId }] };
+    const settled = applyConversationSidebarTaskActivity(baseline, 'a', running.taskId, null);
+    const page = { projectId: 'a', tasks: [structuredClone(running)], errors: [] };
+    const next = source === 'workspace' ? applyConversationTaskPage(settled, page, false, baseline)
+      : source === 'pinned' ? applyConversationPinnedTaskPage(settled, page, false, baseline)
+        : applyConversationRecentTaskPage(settled, page, false, baseline);
+    expect([next.tasksByWorkspace.a[0], next.recentTasks[0], next.pinnedTasks[0]].map(row => row.activity)).toEqual([null, null, null]);
+  });
+  it('accepts a settled page after an overlapping read refreshed identical runtime facts', () => {
+    const running = recentRow({ activity: { phase: 'accepted', stopping: false } });
+    const baseline = { ...sidebarWithRecent([running]), tasksByWorkspace: { a: [running] } };
+    const refreshed = applyConversationTaskPage(baseline, { projectId: 'a', tasks: [structuredClone(running)], errors: [] }, false);
+    const next = applyConversationRecentTaskPage(refreshed, { tasks: [{ ...running, activity: null }], errors: [] }, false, baseline);
+    expect([next.tasksByWorkspace.a[0].activity, next.recentTasks[0].activity]).toEqual([null, null]);
+  });
   it('pages the merged list with cursor pagination and a bounded window', () => {
     let sidebar = createEmptyConversationSidebar();
     sidebar = beginConversationRecentTaskLoad(sidebar);

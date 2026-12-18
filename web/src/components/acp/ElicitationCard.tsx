@@ -1,7 +1,7 @@
-import { useState, useMemo, useCallback, useEffect } from "react";
+import { useState, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Markdown } from "@/components/prompt-kit/markdown";
 import { cn } from "@/lib/utils";
 import { Ban, Check, ChevronLeft, ChevronRight, Pencil } from "lucide-react";
@@ -235,16 +235,17 @@ export function normalizeElicitationFields(
   return fields;
 }
 
+const emptyDraft: ElicitationFieldDraft = {
+  selectedValue: null,
+  multiValues: [],
+  customText: "",
+  customActive: false,
+};
+
 export function elicitationFieldDraft(
   answers: Record<string, unknown>,
   field: ElicitationField,
 ): ElicitationFieldDraft {
-  const emptyDraft: ElicitationFieldDraft = {
-    selectedValue: null,
-    multiValues: [],
-    customText: "",
-    customActive: false,
-  };
   const customValue = field.customVariantKey
     ? answers[field.customVariantKey]
     : undefined;
@@ -328,101 +329,56 @@ export function buildElicitationContent(
   return content;
 }
 
-export function ElicitationCard({
-  elicitationId,
+export function ElicitationCard(props: ElicitationCardProps) {
+  return <ElicitationForm key={props.elicitationId} {...props} />;
+}
+
+function ElicitationForm({
   message,
   schema,
   onRespond,
   onDecline,
 }: ElicitationCardProps) {
   const { t } = useTranslation();
-
-  // ── 向导状态 ──
+  const fields = useMemo(() => normalizeElicitationFields(schema), [schema]);
   const [currentStep, setCurrentStep] = useState(0);
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
-
-  // ── 当前步骤的选择状态 ──
-  const [selectedValue, setSelectedValue] = useState<string | null>(null);
-  const [multiValues, setMultiValues] = useState<string[]>([]);
-  const [customText, setCustomText] = useState("");
-  const [customActive, setCustomActive] = useState(false);
-
-  const fields = useMemo(() => normalizeElicitationFields(schema), [schema]);
-
-
-  const isMultiStep = fields.length > 1;
+  const [draft, setDraft] = useState<ElicitationFieldDraft | null>(null);
   const currentField = fields[currentStep];
+  if (!currentField) return null;
+
+  // A snapshot refresh can recreate the same schema. Only navigation discards edits.
+  const { selectedValue, multiValues, customText, customActive } =
+    draft ?? elicitationFieldDraft(answers, currentField);
+  const isMultiStep = fields.length > 1;
   const isLastStep = currentStep === fields.length - 1;
+  const currentIsRequired = schema.required?.includes(currentField.key);
+  const value = customActive
+    ? customText.trim() || null
+    : currentField.isMulti
+      ? multiValues.length ? multiValues : null
+      : selectedValue;
 
-  // schema.required 决定哪些字段是可跳过的
-  const requiredKeys = useMemo(
-    () => new Set(schema.required ?? []),
-    [schema.required],
-  );
-  const currentIsRequired =
-    currentField && requiredKeys.has(currentField.key);
-
-  // 当前页只维护未确认草稿；切换步骤时从已确认答案恢复显示状态。
-  useEffect(() => {
-    if (!currentField) return;
-    const draft = elicitationFieldDraft(answers, currentField);
-    setSelectedValue(draft.selectedValue);
-    setMultiValues(draft.multiValues);
-    setCustomText(draft.customText);
-    setCustomActive(draft.customActive);
-  }, [answers, currentField, currentStep]);
-
-  // elicitationId 变化时完全重置（key prop 已保证重新挂载，此处是兜底）
-  useEffect(() => {
-    setCurrentStep(0);
-    setAnswers({});
-    setSelectedValue(null);
-    setMultiValues([]);
-    setCustomText("");
-    setCustomActive(false);
-  }, [elicitationId]);
-
-  // 步骤提交：保存答案 → 下一步或最终提交
-  const handleStepSubmit = useCallback(
-    (value: unknown, fieldKey?: string) => {
-      if (!currentField) return;
-      const nextAnswers = replaceElicitationFieldAnswer(
-        answers,
-        currentField,
-        value,
-        fieldKey,
-      );
-      if (isLastStep) {
-        onRespond?.(buildElicitationContent(fields, nextAnswers));
-      } else {
-        setAnswers(nextAnswers);
-        setCurrentStep((prev) => prev + 1);
-      }
-    },
-    [answers, currentField, fields, isLastStep, onRespond],
-  );
-
-  // 跳过当前步骤
-  const handleSkip = useCallback(() => {
-    if (!currentField) return;
-    const nextAnswers = clearElicitationFieldAnswer(answers, currentField);
+  function advance(nextAnswers: Record<string, unknown>) {
     if (isLastStep) {
       onRespond?.(buildElicitationContent(fields, nextAnswers));
     } else {
       setAnswers(nextAnswers);
-      setCurrentStep((prev) => prev + 1);
+      setDraft(null);
+      setCurrentStep(currentStep + 1);
     }
-  }, [answers, currentField, fields, isLastStep, onRespond]);
+  }
 
-  // 回退到上一步
-  const handleBack = useCallback(() => {
-    if (currentStep > 0) {
-      setCurrentStep((prev) => prev - 1);
-    }
-  }, [currentStep]);
+  function handleStepSubmit() {
+    if (value === null) return;
+    advance(replaceElicitationFieldAnswer(
+      answers, currentField, value, customActive ? currentField.customVariantKey : undefined,
+    ));
+  }
 
-  if (!currentField) {
-    return null;
+  function handleBack() {
+    setDraft(null);
+    setCurrentStep(currentStep - 1);
   }
 
   const actionLabel = isLastStep
@@ -438,6 +394,12 @@ export function ElicitationCard({
     currentField.title,
     questionText || formMessage || "",
   );
+
+  const customLabel = (currentField.isCustom && currentField.title) ||
+    t("acp.elicitation.customPlaceholder", "其他答案...");
+  const customPlaceholder = (currentField.isCustom
+    ? currentField.description
+    : currentField.customVariantDescription) || customLabel;
 
   // ── 进度指示器 ──
   const ProgressDots = isMultiStep ? (
@@ -513,7 +475,7 @@ export function ElicitationCard({
               const sel = !customActive && selectedValue === o.value;
               return (<button key={o.value} type="button"
                   aria-pressed={sel}
-                  onClick={() => { setSelectedValue(o.value); setCustomActive(false); setCustomText(""); }}
+                  onClick={() => setDraft({ ...emptyDraft, selectedValue: o.value })}
                   className={cn("w-full flex items-center justify-between text-left rounded-md border px-3 py-2 text-ui-compact leading-5 transition-all",
                     sel ? ELICITATION_SELECTED_OPTION_CLASS : "hover:border-accent-foreground/35 hover:bg-accent/60",
                     ELICITATION_OPTION_INTERACTION_CLASS,
@@ -537,26 +499,6 @@ export function ElicitationCard({
                     </span>
                   ) : <ChevronRight className="size-4 opacity-0 transition-opacity group-hover:opacity-50 text-muted-foreground" />}</button>);
             })}
-            {currentField.hasCustomVariant && !customActive && (
-              <button type="button" onClick={() => { setCustomActive(true); setSelectedValue(null); }}
-                className={cn("w-full flex items-center gap-2 rounded-md border border-dashed px-3 py-2 text-ui-compact text-muted-foreground transition-colors",
-                  "hover:border-accent-foreground/40 hover:text-foreground",
-                  ELICITATION_OPTION_INTERACTION_CLASS)}
-              ><Pencil className="size-4" /><span>{t("acp.elicitation.customPlaceholder", "其他答案...")}</span></button>
-            )}
-            {currentField.hasCustomVariant && customActive && (
-              <div className="space-y-1.5">
-                <button type="button" onClick={() => { setCustomActive(false); setCustomText(""); }}
-                  className={cn("text-xs text-muted-foreground hover:text-foreground transition-colors")}
-                >← {t("acp.elicitation.backToOptions", "返回选项")}</button>
-                <Input autoFocus value={customText}
-                  onChange={(e) => setCustomText(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && customText.trim()) {
-                    handleStepSubmit(customText.trim(), currentField.customVariantKey); }}}
-                  placeholder={currentField.customVariantDescription || t("acp.elicitation.customPlaceholder", "输入答案后按回车...")}
-                  className="flex-1" />
-              </div>
-            )}
           </div>
         )}
 
@@ -570,13 +512,12 @@ export function ElicitationCard({
                   key={option.value}
                   type="button"
                   aria-pressed={selected}
-                  onClick={() =>
-                    setMultiValues((prev) =>
-                      selected
-                        ? prev.filter((v) => v !== option.value)
-                        : [...prev, option.value],
-                    )
-                  }
+                  onClick={() => setDraft({
+                    ...emptyDraft,
+                    multiValues: selected
+                      ? multiValues.filter((value) => value !== option.value)
+                      : [...multiValues, option.value],
+                  })}
                   className={cn(
                     "w-full flex items-center gap-2.5 text-left rounded-md border px-3 py-2 text-ui-compact leading-5 transition-all",
                     selected
@@ -615,100 +556,53 @@ export function ElicitationCard({
                 </button>
               );
             })}
-            {currentField.hasCustomVariant && !customActive && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCustomActive(true);
-                  setMultiValues([]);
-                }}
-                className={cn(
-                  "w-full flex items-center gap-2 rounded-md border border-dashed px-3 py-2 text-ui-compact text-muted-foreground transition-colors",
-                  "hover:border-accent-foreground/40 hover:text-foreground",
-                  ELICITATION_OPTION_INTERACTION_CLASS,
-                )}
-              >
-                <Pencil className="size-4" />
-                <span>{t("acp.elicitation.customPlaceholder", "其他答案...")}</span>
-              </button>
-            )}
-            {currentField.hasCustomVariant && customActive && (
-              <div className="space-y-1.5">
+          </div>
+        )}
+
+        {/* 选项题的「其他」和独立文本题共用同一个输入与提交路径。 */}
+        {(currentField.hasCustomVariant || currentField.isCustom) && (
+          !customActive ? (
+            <button
+              type="button"
+              onClick={() => setDraft({ ...emptyDraft, customActive: true })}
+              className={cn(
+                "flex w-full items-center gap-2 rounded-md border border-dashed px-3 py-2 text-ui-compact text-muted-foreground transition-colors",
+                "hover:border-accent-foreground/40 hover:text-foreground",
+                ELICITATION_OPTION_INTERACTION_CLASS,
+              )}
+            >
+              <Pencil className="size-4 shrink-0" />
+              <span className="min-w-0 text-left [overflow-wrap:anywhere]">{customLabel}</span>
+            </button>
+          ) : (
+            <div className="min-w-0 space-y-1.5">
+              {currentField.hasCustomVariant && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setCustomActive(false);
-                    setCustomText("");
-                  }}
+                  onClick={() => setDraft(emptyDraft)}
                   className="text-xs text-muted-foreground transition-colors hover:text-foreground"
                 >
                   ← {t("acp.elicitation.backToOptions", "返回选项")}
                 </button>
-                <Input
-                  autoFocus
-                  value={customText}
-                  onChange={(event) => setCustomText(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && customText.trim()) {
-                      handleStepSubmit(
-                        customText.trim(),
-                        currentField.customVariantKey,
-                      );
-                    }
-                  }}
-                  placeholder={
-                    currentField.customVariantDescription ||
-                    t("acp.elicitation.customPlaceholder", "输入答案后按回车...")
-                  }
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* ── 自定义文本 ── */}
-        {currentField.isCustom && !currentField.isSelect && (
-          <div>
-            {!customActive ? (
-              <button
-                type="button"
-                onClick={() => setCustomActive(true)}
-                className={cn(
-                  "w-full flex items-center gap-2 rounded-md border border-dashed px-3 py-2 text-ui-compact text-muted-foreground transition-colors",
-                  "hover:border-accent-foreground/40 hover:text-foreground",
-                  ELICITATION_OPTION_INTERACTION_CLASS,
-                  "disabled:opacity-50",
-                )}
-              >
-                <Pencil className="size-4" />
-                <span>
-                  {currentField.title ||
-                    t("acp.elicitation.customPlaceholder", "其他答案...")}
-                </span>
-              </button>
-            ) : (
-              <div className="flex gap-2">
-                <Input
-                  autoFocus
-                  value={customText}
-                  onChange={(e) => setCustomText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && customText.trim()) {
-                      handleStepSubmit(customText.trim());
-                    }
-                  }}
-                  placeholder={
-                    currentField.description ||
-                    t(
-                      "acp.elicitation.customPlaceholder",
-                      "输入你的答案后按回车...",
-                    )
-                  }
-                  className="flex-1"
-                />
-              </div>
-            )}
-        </div>
+              )}
+              <Textarea
+                key={currentField.key}
+                autoFocus
+                rows={3}
+                wrap="soft"
+                aria-label={customLabel}
+                placeholder={customPlaceholder}
+                value={customText}
+                onChange={(event) => setDraft({ ...emptyDraft, customActive: true, customText: event.target.value })}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  event.preventDefault();
+                  handleStepSubmit();
+                }}
+                className="min-h-9 max-h-[min(8.5rem,25dvh)] min-w-0 resize-none overflow-x-hidden overflow-y-auto overscroll-y-contain py-1.5 leading-5 [field-sizing:content] [overflow-wrap:anywhere]"
+              />
+            </div>
+          )
         )}
 
         {/* ── 操作按钮区 ── */}
@@ -731,7 +625,7 @@ export function ElicitationCard({
             {!currentIsRequired && (
               <button
                 type="button"
-                onClick={handleSkip}
+                onClick={() => advance(clearElicitationFieldAnswer(answers, currentField))}
                 className={cn(
                   "px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground",
                 )}
@@ -740,39 +634,20 @@ export function ElicitationCard({
               </button>
             )}
 
-            {/* 单选：确认当前选中 */}
-            {currentField.isSelect && !currentField.isMulti && (
-              <button type="button"
-                disabled={customActive ? !customText.trim() : !selectedValue}
-                onClick={() => {
-                  if (customActive && customText.trim()) {
-                    handleStepSubmit(customText.trim(), currentField.customVariantKey);
-                  } else if (selectedValue) { handleStepSubmit(selectedValue); }
-                }}
-                className={cn("inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground transition-colors",
-                  "hover:bg-primary/90", "disabled:opacity-50 disabled:cursor-not-allowed")}
-              >{actionLabel}<ChevronRight className="size-3" /></button>
-            )}
-            {/* 多选：确认按钮 */}
-            {currentField.isMulti && (
-              <button type="button"
-                disabled={customActive ? !customText.trim() : multiValues.length === 0}
-                onClick={() => {
-                  if (customActive && customText.trim()) {
-                    handleStepSubmit(customText.trim(), currentField.customVariantKey);
-                  } else { handleStepSubmit(multiValues); }
-                }}
-                className={cn("inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground transition-colors",
-                  "hover:bg-primary/90", "disabled:opacity-50 disabled:cursor-not-allowed")}
-              >{actionLabel}<ChevronRight className="size-3" /></button>
-            )}
-            {/* 自定义文本：确认按钮 */}
-            {currentField.isCustom && !currentField.isSelect && customActive && (
-              <button type="button" disabled={!customText.trim()}
-                onClick={() => handleStepSubmit(customText.trim())}
-                className={cn("shrink-0 inline-flex items-center justify-center size-8 rounded-md bg-primary text-primary-foreground transition-colors",
-                  "hover:bg-primary/90", "disabled:opacity-50 disabled:cursor-not-allowed")}
-              ><ChevronRight className="size-4" /></button>
+            {(currentField.isSelect || customActive) && (
+              <button
+                type="button"
+                disabled={value === null}
+                aria-label={actionLabel}
+                onClick={handleStepSubmit}
+                className={cn(
+                  "inline-flex items-center justify-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50",
+                  currentField.isSelect ? "h-8 gap-1.5 px-3 py-1 text-xs font-medium" : "size-8 shrink-0",
+                )}
+              >
+                {currentField.isSelect && actionLabel}
+                <ChevronRight className={currentField.isSelect ? "size-3" : "size-4"} />
+              </button>
             )}
           </div>
         </div>

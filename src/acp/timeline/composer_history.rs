@@ -98,17 +98,17 @@ fn validate_cursor(index: &item_reader::ReadIndex, value: &HistoryCursor) -> Res
 pub(super) fn original_user_text(event: &AcpUiEvent) -> Option<&str> {
     // Control transitions can accompany a real user message. Provenance and visibility
     // determine eligibility; the presence of transition metadata does not.
-    if !event
-        .raw
-        .as_ref()
-        .is_some_and(|raw| raw.get("originalUserText").and_then(Value::as_bool) == Some(true))
-    {
+    let raw = event.raw.as_ref()?;
+    if raw.get("originalUserText").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    event
-        .content
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
+    let content = event.content.as_deref()?;
+    // Runtime audit blocks share the timeline event, never the recalled draft.
+    let text = match raw.get("originalUserTextBytes") {
+        Some(bytes) => content.get(..usize::try_from(bytes.as_u64()?).ok()?)?,
+        None => content,
+    };
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Runs only during the existing attempt-schema migration, never on a history keypress.
@@ -312,6 +312,31 @@ mod tests {
         event
     }
     use tempfile::tempdir;
+
+    #[test]
+    fn composer_context_history_excludes_audited_context_from_original_text() {
+        let dir = tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.path().join("acp.timeline.jsonl")).unwrap();
+        let mut store =
+            TimelineStore::open(path.clone(), TimelineCompactionPolicy::default()).unwrap();
+        let text = "  请检查 〔✦review〕  ";
+        let mut event = user_prompt_event(
+            1,
+            "session".into(),
+            format!("{text}\n\n<hidden>audit</hidden>"),
+            Some("prompt".into()),
+            false,
+            vec![],
+        );
+        event.raw.as_mut().unwrap()["originalUserTextBytes"] = serde_json::json!(text.len());
+        store.upsert(1, &event).unwrap();
+        let page = read_page(&path, HistoryQuery::default()).unwrap();
+        assert_eq!(
+            read_text(&path, page.items[0].cursor.clone()).unwrap().text,
+            text
+        );
+        assert_eq!(page.items[0].text_bytes, text.len());
+    }
 
     #[test]
     fn composer_history_pages_original_user_text_and_rejects_stale_cursors() {

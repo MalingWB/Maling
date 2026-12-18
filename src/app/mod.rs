@@ -6533,7 +6533,7 @@ impl App {
         round_id: &str,
         node_id: &str,
         attempt_id: &str,
-        prompt: String,
+        prompt: impl Into<crate::provider::ConversationPromptInput>,
         prompt_id: Option<String>,
         continue_ref: Option<serde_json::Value>,
     ) -> Result<PreparedAcpPrompt> {
@@ -6551,6 +6551,9 @@ impl App {
         validate_node_state(&node)?;
         let run: RunState = read_json(&self.paths.run_file(task_id, run_id))?;
         validate_run_state(&run)?;
+        let input = prompt.into();
+        let text =
+            crate::provider::conversation_agent_prompt_text(&input, self.config.desktop_language);
         let mut invocation = self::node_executor::build_worker_invocation(
             self,
             task_id,
@@ -6561,9 +6564,9 @@ impl App {
             node_id,
             SessionMode::Continue,
             continue_ref,
-            Some(prompt),
+            Some(text),
             prompt_id,
-            None,
+            Some(input),
             PromptVisibility::Visible,
             UserPromptRenderMode::UserMessage,
             Vec::new(),
@@ -6574,9 +6577,12 @@ impl App {
         invocation.runtime_control_intent = crate::provider::RuntimeControlIntent::ManualFollowUp;
         // 追问不重放任务级隐藏上下文（首条 prompt 的区段已在会话历史里）。例外是 Forge
         // 会话的基线 Spec：它逐轮变化、必须随每条消息携带，不能跟着一起清掉。
-        invocation
-            .extra_hidden_sections
-            .retain(|section| section.title == forge_service::FORGE_BASELINE_SECTION_TITLE);
+        invocation.extra_hidden_sections.retain(|section| {
+            section.title == forge_service::FORGE_BASELINE_SECTION_TITLE
+                || section
+                    .title
+                    .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
+        });
         invocation
             .extra_hidden_sections
             .extend(crate::provider::connection_hidden_sections(
@@ -6601,7 +6607,7 @@ impl App {
         outer_attempt_id: &str,
         dynamic_node_id: &str,
         dynamic_attempt_id: &str,
-        prompt: String,
+        prompt: impl Into<crate::provider::ConversationPromptInput>,
         prompt_id: Option<String>,
         continue_ref: Option<serde_json::Value>,
     ) -> Result<PreparedAcpPrompt> {
@@ -6615,7 +6621,7 @@ impl App {
             outer_attempt_id,
             dynamic_node_id,
             dynamic_attempt_id,
-            prompt,
+            prompt.into(),
             prompt_id,
             continue_ref,
         )

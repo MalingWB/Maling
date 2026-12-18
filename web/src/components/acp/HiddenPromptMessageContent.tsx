@@ -5,6 +5,7 @@ import { FileText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { resolvePromptBubbleInlineSize } from "@/lib/prompt-bubble-width";
 import { parseGoldBandHiddenSections } from "@/components/acp/hiddenPromptSections";
+import { InlineSkillText } from "@/components/conversation/InlineSkillText";
 
 export interface HiddenPromptSectionOpenRequest {
   sourceIndex: number;
@@ -97,7 +98,7 @@ export function HiddenPromptMessageContent({
             key={`${sourceIndex}:visible`}
             className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
           >
-            {displayText}
+            <InlineSkillText text={displayText} />
           </div>
         );
       })}

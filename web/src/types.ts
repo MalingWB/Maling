@@ -2088,6 +2088,7 @@ export interface AcpAttemptSessionVm {
 }
 
 export interface AcpSessionVm {
+  activeRole?: UserPromptRole | null;
   branchId: string;
   parentBranchId?: string | null;
   readOnly: boolean;
@@ -2677,6 +2678,8 @@ export type DesktopUiMode = 'conversation' | 'workbench';
 
 export type RunModeManagementTab = 'auto' | 'workflow';
 
+export type ContextManagementTab = 'profiles' | 'mcp' | 'skills';
+
 export type ConversationPage =
   | { kind: 'browser' }
   | { kind: 'conversation-home' }
@@ -2698,7 +2701,7 @@ export type ConversationPage =
   | { kind: 'run-mode-management'; initialTab?: RunModeManagementTab; templateId?: string; projectId?: string; taskId?: string; taskUuid?: string; runId?: string }
   | { kind: 'remote-tasks' }
   | { kind: 'agents' }
-  | { kind: 'contexts' }
+  | { kind: 'contexts'; tab?: ContextManagementTab }
   | { kind: 'scheduled-tasks' }
   | { kind: 'scheduled-task-detail'; projectId: string; scheduledTaskId: string; taskId?: string; runId?: string; occurrenceId?: string }
   | { kind: 'connections-terminal' }
