@@ -3,6 +3,7 @@
 import React, { act, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MAX_COMPOSER_CONTEXT_ITEMS } from '@/lib/composer-context';
 
 const apiMocks = vi.hoisted(() => ({
   continueConversationRuntime: vi.fn(),
@@ -436,13 +437,14 @@ async function renderCancelledDirectAttemptDialog() {
   return { container, id, root };
 }
 
-async function setTextareaValue(textarea: HTMLTextAreaElement, value: string) {
+async function setTextareaValue(textarea: HTMLTextAreaElement, value: string, caret = value.length) {
   const valueSetter = Object.getOwnPropertyDescriptor(
     HTMLTextAreaElement.prototype,
     'value',
   )?.set;
   await act(async () => {
     valueSetter?.call(textarea, value);
+    textarea.setSelectionRange(caret, caret);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
@@ -786,6 +788,53 @@ describe('ACP runtime continue submission', () => {
         displayText: 'history text', quotes: [], workspaceFiles: [],
       });
     } finally {
+      await unmount(root);
+    }
+  });
+
+  it.each([false, true])('adds an inline file only when the follow-up has room (full: %s)', async full => {
+    vi.spyOn(getRuntimeApi(), 'listWorkspaceDirectory').mockResolvedValue([{
+      name: 'README.md', relativePath: 'README.md', canonicalPath: '/project/README.md',
+      kind: 'file', hasChildren: false, byteLength: 12, modifiedAtNs: null,
+    }]);
+    const initialDraft: AcpComposerDraft | undefined = full ? {
+      content: '', quotes: [], attachments: [],
+      workspaceFiles: Array.from({ length: MAX_COMPOSER_CONTEXT_ITEMS }, (_, index) => ({
+        id: String(index), name: String(index), projectId: 'other', relativePath: String(index),
+        source: { kind: 'workspace', projectId: 'other', relativePath: String(index) },
+        canonicalPath: '/other/' + index, byteLength: 5, mimeType: 'text/plain',
+      })),
+    } : undefined;
+    const { container, root, id } = await renderPausedDialog({ session: { cwd: '/project' }, initialDraft });
+    // cmdk scrolls the active option into view, which jsdom does not implement.
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    try {
+      const textarea = container.querySelector('textarea')!;
+      textarea.focus();
+      await setTextareaValue(textarea, '参考@再回答', 3);
+      expect(document.querySelector('[data-slash-item-kind="mention-category"]')).not.toBeNull();
+      await press(textarea, 'Enter');
+      expect(document.querySelector('[data-slash-item-kind="workspace-file"]')?.textContent).toContain('README.md');
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      if (full) {
+        expect(textarea.value).toBe('参考@再回答');
+        expect(textarea.selectionStart).toBe(3);
+        expect(container.querySelectorAll('[data-composer-workspace-file-chip]')).toHaveLength(MAX_COMPOSER_CONTEXT_ITEMS);
+        expect(container.textContent).toContain(i18n.t('errors.composer.context-limit-exceeded', { max: MAX_COMPOSER_CONTEXT_ITEMS }));
+        return;
+      }
+      expect(container.querySelector('[data-composer-workspace-file-chip]')?.textContent).toBe('README.md');
+      expect(textarea.value).toBe('参考再回答');
+      expect(textarea.selectionStart).toBe(2);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6]).toEqual({
+        displayText: '参考再回答', quotes: [],
+        workspaceFiles: [{ kind: 'workspace', projectId: `project-${id}`, relativePath: 'README.md' }],
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = scrollIntoView;
       await unmount(root);
     }
   });
