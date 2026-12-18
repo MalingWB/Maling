@@ -187,12 +187,21 @@ pub struct ExecutionPlanSaveResult {
     pub targets: Vec<ExecutionPlanTargetResult>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperationPhase {
+    Staged,
+    CurrentPublished,
+    PublishingNext,
+    Committed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperationCommit {
     pub schema_version: u32,
     pub operation_id: String,
-    pub phase: String,
+    pub phase: OperationPhase,
     pub plan_revision: u64,
     pub authoring_revision: u64,
     pub current_committed: bool,

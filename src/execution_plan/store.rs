@@ -310,7 +310,10 @@ pub fn read_operation_commit(
     let path = paths
         .execution_plan_operation_dir(task_id, run_id, operation_id)
         .join("commit.json");
-    if !path.exists() {
+    if !path
+        .try_exists()
+        .map_err(|error| io_error("operation-commit", &error.to_string()))?
+    {
         return Ok(None);
     }
     read_json(&path)
@@ -449,7 +452,11 @@ fn write_next_revision(
     if revision_path.exists() {
         let existing: ExecutionPlanSnapshot = read_json(&revision_path)
             .map_err(|error| io_error("plan-revision", &error.to_string()))?;
-        if existing.plan_revision == next_revision && payload_eq(&existing.payload, &payload) {
+        if existing.plan_revision == next_revision
+            && existing.run_mode == run_mode
+            && existing.source_authoring_revision == source_authoring_revision
+            && payload_eq(&existing.payload, &payload)
+        {
             ensure_manifest(paths, task_id, run_id, &existing)?;
             return Ok(existing);
         }
@@ -507,7 +514,7 @@ fn ensure_manifest(
     .map_err(|error| io_error("plan-manifest", &error.to_string()))
 }
 
-fn read_manifest_snapshot(
+pub(crate) fn read_manifest_snapshot(
     paths: &GoldBandPaths,
     task_id: &str,
     run_id: &str,
@@ -533,7 +540,10 @@ fn read_manifest_snapshot(
     }
     let snapshot: ExecutionPlanSnapshot =
         read_json(&revision_path).map_err(|error| io_error("plan-revision", &error.to_string()))?;
-    if snapshot.plan_revision != manifest.plan_revision {
+    if snapshot.plan_revision != manifest.plan_revision
+        || snapshot.run_mode != manifest.run_mode
+        || snapshot.source_authoring_revision != manifest.source_authoring_revision
+    {
         return Err(ExecutionPlanError::new(
             error::RECOVERY_REQUIRED,
             serde_json::json!({

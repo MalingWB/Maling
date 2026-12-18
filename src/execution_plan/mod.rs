@@ -7,12 +7,12 @@ mod store;
 
 pub use auto_workflow::compile_auto_workflow;
 pub use error::{ExecutionPlanError, PlanResult};
-pub(crate) use model::OperationCommit;
 pub use model::{
     ExecutionPlanLocator, ExecutionPlanPayload, ExecutionPlanPreflight, ExecutionPlanRunMode,
     ExecutionPlanSaveCommand, ExecutionPlanSaveResult, ExecutionPlanSnapshot, ExecutionPlanTarget,
     ExecutionPlanTargetResult, ExecutionPlanView, WorkflowAuthoringDraft,
 };
+pub(crate) use model::{OperationCommit, OperationPhase};
 pub use store::{
     ai_dynamic_node_for_dispatch, bump_authoring_revision, load_current, load_workflow_projection,
     publish_initial_auto, publish_initial_workflow,
@@ -23,6 +23,7 @@ pub(crate) use lock::{
     DispatchReadGuard, acquire_dispatch_read, acquire_plan_write_wait, authoring_lock_key,
     try_acquire_dispatch_read, try_acquire_plan_write, with_dispatch_read,
 };
+pub(crate) use store::read_manifest_snapshot;
 pub(crate) use store::{
     ai_dynamic_node_for_dispatch_under_lock, current_guard, lock_key, outcome_label, payload_eq,
     publish_initial_workflow_at_revision, publish_revision_checked, read_authoring_revision,

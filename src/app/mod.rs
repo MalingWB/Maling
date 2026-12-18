@@ -4867,6 +4867,18 @@ impl App {
         task_id: &str,
         mut authoring: TaskAuthoringWorkflow,
     ) -> Result<()> {
+        self.prepare_task_authoring_workflow(task_id, &mut authoring)?;
+        write_json(&self.paths.workflow_file(task_id), &authoring)?;
+        crate::execution_plan::bump_authoring_revision(&self.paths, task_id)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(())
+    }
+
+    fn prepare_task_authoring_workflow(
+        &self,
+        task_id: &str,
+        authoring: &mut TaskAuthoringWorkflow,
+    ) -> Result<Option<TaskAuthoringWorkflow>> {
         let path = self.paths.workflow_file(task_id);
         let persisted = if path.exists() {
             let compat: TaskAuthoringWorkflowCompat = read_json(&path)?;
@@ -4885,10 +4897,7 @@ impl App {
             persisted.as_ref(),
             None,
         )?;
-        write_json(&path, &authoring)?;
-        crate::execution_plan::bump_authoring_revision(&self.paths, task_id)
-            .map_err(|error| anyhow::anyhow!(error))?;
-        Ok(())
+        Ok(persisted)
     }
 
     fn load_auto_template_store(&self) -> Result<AutoTemplateStore> {
