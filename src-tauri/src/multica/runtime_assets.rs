@@ -9,7 +9,7 @@
 //!   §3.1 新枚举值，Runtime 页签重构后显式下发）同为全量盘点（role + workflow 逐条带 type）；
 //! - **export（提取）**：按 `asset_key`（= 资产 id）读完整资产回传，multica 暂存后自行发布；
 //! - **push-install（推送安装）**：把 multica 推来的资产正文落为本地资产，回报实际落库名
-//!   （role 恒新用户角色；workflow 同 key 用户模板跳过、builtin id 物化用户副本，均不覆盖）；
+//!   （独立 role 新建用户角色；workflow 保留同 key 用户模板或物化内置模板，按实际引用补缺失角色）；
 //! - **uninstall（卸载）**：按 `asset_key` 从本地存储移除资产（只删本地，不触碰 multica
 //!   共享目录已发布内容）；资产不存在按成功幂等处理（multica 推荐，避免竞态误报失败）。
 //!
@@ -26,9 +26,8 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use gold_band::app::{
-    MulticaRoleExchange, MulticaWorkflowExchange, ProfileEntry, WorkflowTemplate,
-    multica_exchange_to_profile_input, profile_to_multica_exchange,
-    workflow_template_to_multica_exchange,
+    MulticaRoleExchange, MulticaWorkflowExchange, ProfileEntry, ProfileInventoryEntry,
+    WorkflowTemplate, multica_exchange_to_profile_input, profile_to_multica_exchange,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime};
@@ -175,10 +174,12 @@ pub(crate) enum RuntimeAssetsWorkOrder {
     Export { asset_key: String },
     /// 推送安装角色：`item_id` 非空 + payload 即角色正文。
     PushInstall { exchange: MulticaRoleExchange },
-    /// 提取工作流：payload 同 `{asset_key}` 形；按 key 回读模板 envelope（剥 modelBindings）。
-    ExportWorkflow { asset_key: String },
+    /// Workflow role packages require explicit server opt-in on this request.
+    ExportWorkflow(WorkflowExportRequest),
     /// 推送安装工作流：payload 即模板 envelope（服务端已剥 modelBindings）。
-    PushInstallWorkflow { exchange: MulticaWorkflowExchange },
+    PushInstallWorkflow {
+        payload: Box<serde_json::value::RawValue>,
+    },
     /// 卸载角色：payload `{asset_key}`（与 export 同形）；按 key 从本地角色存储移除。
     Uninstall { asset_key: String },
     /// 卸载工作流：payload 同 `{asset_key}` 形；按 key 从本地模板存储移除。
@@ -192,7 +193,7 @@ pub(crate) enum RuntimeAssetsWorkOrder {
 /// 下发的只会是角色工单；新类型工作流/未来类型恒显式携带）。未知 asset_type 显式拒绝，
 /// **绝不回落角色**（防御：安装端点对任何 owner 调用方开放，误当 role 处理会产生脏写入）。
 pub(crate) fn classify_runtime_assets_request(
-    detail: &RuntimeAssetsRequest,
+    detail: &mut RuntimeAssetsRequest,
 ) -> Result<RuntimeAssetsWorkOrder, String> {
     match detail.action.as_str() {
         "list" => Ok(RuntimeAssetsWorkOrder::List),
@@ -204,12 +205,12 @@ pub(crate) fn classify_runtime_assets_request(
         "install" | "export" => {
             let payload = detail
                 .payload
-                .as_deref()
+                .take()
                 .ok_or_else(|| "runtime-assets request missing payload".to_string())?;
             let export = detail.item_id.trim().is_empty();
             match detail.asset_type.as_str() {
                 "" | ASSET_TYPE_ROLE => classify_role_install(payload.get(), export),
-                ASSET_TYPE_WORKFLOW => classify_workflow_install(payload.get(), export),
+                ASSET_TYPE_WORKFLOW => classify_workflow_install(payload, export),
                 other => Err(format!("unsupported runtime-assets asset type: {other}")),
             }
         }
@@ -260,39 +261,57 @@ fn classify_role_install(payload: &str, export: bool) -> Result<RuntimeAssetsWor
     }
 }
 
-/// 工作流形态 install 工单（export：`{asset_key}`；push-install：模板 envelope）。
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct WorkflowExportRequest {
+    asset_key: String,
+    #[serde(default)]
+    workflow_roles_v1: bool,
+}
+
+/// 工作流形态 install 工单（export：key + 可选的角色包能力；push-install：模板 envelope）。
 fn classify_workflow_install(
-    payload: &str,
+    payload: Box<serde_json::value::RawValue>,
     export: bool,
 ) -> Result<RuntimeAssetsWorkOrder, String> {
+    if payload.get().len() > MulticaWorkflowExchange::MAX_WIRE_BYTES {
+        return Err("workflow payload exceeds wire limit".to_owned());
+    }
     if export {
-        let payload: RuntimeAssetsExportPayload = serde_json::from_str(payload)
+        let payload: WorkflowExportRequest = serde_json::from_str(payload.get())
             .map_err(|error| format!("workflow export payload invalid: {error}"))?;
         if payload.asset_key.trim().is_empty() {
             return Err("workflow export payload asset_key empty".to_string());
         }
-        Ok(RuntimeAssetsWorkOrder::ExportWorkflow {
-            asset_key: payload.asset_key,
-        })
+        Ok(RuntimeAssetsWorkOrder::ExportWorkflow(payload))
     } else {
-        let exchange: MulticaWorkflowExchange = serde_json::from_str(payload)
-            .map_err(|error| format!("workflow install payload invalid: {error}"))?;
-        Ok(RuntimeAssetsWorkOrder::PushInstallWorkflow { exchange })
+        Ok(RuntimeAssetsWorkOrder::PushInstallWorkflow { payload })
     }
+}
+
+fn decode_workflow_install(
+    payload: &serde_json::value::RawValue,
+) -> Result<MulticaWorkflowExchange, String> {
+    serde_json::from_str(payload.get()).map_err(|error| {
+        format!(
+            "invalid workflow install payload at {}:{}",
+            error.line(),
+            error.column()
+        )
+    })
 }
 
 /// 本地角色列表 → list 工单上报摘要（纯映射；`key` = profile.id，export 工单按它回取）。
 ///
 /// `updated_at` 转 RFC3339（multica 反馈 P4——前端按标准格式解析，本地存储格式是本地约定
 /// 不动，上报层适配）。
-pub(crate) fn asset_summaries(profiles: &[ProfileEntry]) -> Vec<RuntimeAssetSummary> {
+pub(crate) fn asset_summaries(profiles: Vec<ProfileInventoryEntry>) -> Vec<RuntimeAssetSummary> {
     profiles
-        .iter()
+        .into_iter()
         .map(|profile| RuntimeAssetSummary {
-            key: profile.id.clone(),
+            key: profile.id,
             r#type: ASSET_TYPE_ROLE,
-            name: profile.name.clone(),
-            description: profile.summary.clone(),
+            name: profile.name,
+            description: profile.summary,
             is_builtin: profile.is_built_in,
             updated_at: Some(rfc3339_from_local_timestamp(&profile.updated_at)),
         })
@@ -376,6 +395,94 @@ struct RuntimeAssetBinding {
     workspace_id: String,
     runtime_id: String,
     session: u64,
+}
+
+impl RuntimeAssetBinding {
+    // The binding guard pins membership, session, and runtime identity through publication.
+    fn try_authorize<'a, R: Runtime>(
+        &self,
+        app: &'a AppHandle<R>,
+        until: Instant,
+    ) -> anyhow::Result<Option<std::sync::MutexGuard<'a, u64>>> {
+        use crate::{
+            multica::{loop_::WorkspaceSync, state::SharedMulticaState},
+            state::DesktopState,
+        };
+        use anyhow::{anyhow, ensure};
+        use std::sync::TryLockError;
+        use tauri::Manager;
+        ensure!(Instant::now() < until, WORK_EXPIRED);
+        let stale = || anyhow!("runtime asset claim no longer authorized");
+        let sync = app.try_state::<WorkspaceSync>().ok_or_else(stale)?.inner();
+        let binding = match sync.try_binding() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(stale()),
+        };
+        ensure!(*binding == self.session, stale());
+        let desktop = app.try_state::<DesktopState>().ok_or_else(stale)?;
+        let Some(member) = desktop.try_multica_workspace_member(&self.workspace_id)? else {
+            return Ok(None);
+        };
+        ensure!(member, stale());
+        let shared = app.try_state::<SharedMulticaState>().ok_or_else(stale)?;
+        let state = match shared.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => return Err(stale()),
+        };
+        ensure!(
+            !state.auth_invalidated
+                && state.runtime_id(&self.workspace_id) == Some(self.runtime_id.as_str()),
+            stale()
+        );
+        ensure!(Instant::now() < until, WORK_EXPIRED);
+        Ok(Some(binding))
+    }
+
+    // The membership writer may already hold binding while acquiring configuration. Do
+    // not wait in reverse order while the workflow transaction holds configuration.
+    fn authorize_now<'a, R: Runtime>(
+        &self,
+        app: &'a AppHandle<R>,
+        until: Instant,
+    ) -> anyhow::Result<std::sync::MutexGuard<'a, u64>> {
+        self.try_authorize(app, until)?
+            .ok_or_else(|| anyhow::anyhow!("runtime asset binding busy"))
+    }
+}
+
+async fn run_mutation_before<T: Send + 'static>(
+    until: std::time::Instant,
+    mutate: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    use anyhow::{anyhow, ensure};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Instant;
+
+    ensure!(Instant::now() < until, WORK_EXPIRED);
+    // Exactly one party can take the queued job: the worker to execute it, or the timer to
+    // expire it. Unlike JoinHandle::abort alone, this tells us whether failure is reportable.
+    let taken = Arc::new(AtomicBool::new(false));
+    let worker = Arc::clone(&taken);
+    let mut job = tokio::task::spawn_blocking(move || {
+        ensure!(
+            Instant::now() < until && !worker.swap(true, Ordering::AcqRel),
+            WORK_EXPIRED
+        );
+        mutate()
+    });
+    match tokio::time::timeout_at(until.into(), &mut job).await {
+        Ok(result) => result?,
+        Err(_) if !taken.swap(true, Ordering::AcqRel) => {
+            job.abort(); // best effort queue cleanup; the worker gate forbids a late write
+            Err(anyhow!(WORK_EXPIRED))
+        }
+        Err(_) => job.await?, // worker already started: report only the real transaction result
+    }
 }
 
 /// 工单入口：拉详情（权威 action）→ 分类 → 分发各工单处理 → 上报后补发心跳排空。
@@ -480,19 +587,21 @@ async fn fulfill_runtime_assets_request<R: Runtime>(
     client: &MulticaClient,
     binding: &RuntimeAssetBinding,
     request_id: String,
-    detail: RuntimeAssetsRequest,
+    mut detail: RuntimeAssetsRequest,
     lease: RuntimeAssetLease,
 ) {
     let runtime_id = binding.runtime_id.as_str();
     // Some server versions omit status. The heartbeat granted the claim, but an explicit
     // non-running status revokes it. Never mutate or overwrite an already terminal result.
-    if detail.asset_type == ASSET_TYPE_SKILL
-        && detail.status.as_deref().is_some_and(|s| s != "running")
-    {
-        tracing::warn!(request_id, status=?detail.status, "ignoring stale runtime Skill work order");
+    let guarded = matches!(
+        detail.asset_type.as_str(),
+        ASSET_TYPE_SKILL | ASSET_TYPE_WORKFLOW
+    );
+    if guarded && detail.status.as_deref().is_some_and(|s| s != "running") {
+        tracing::warn!(request_id, status=?detail.status, asset_type=%detail.asset_type, "ignoring stale asset work order");
         return;
     }
-    let work = classify_runtime_assets_request(&detail);
+    let work = classify_runtime_assets_request(&mut detail);
     // match 臂移入一份克隆（app/client/runtime_id 尾部补发还要用原值；request_id 尾部不用、
     // 直接移出），保持分发臂单行，避免每臂 ×4 的内联克隆样板。
     let (arm_app, arm_client, arm_runtime_id) =
@@ -525,12 +634,23 @@ async fn fulfill_runtime_assets_request<R: Runtime>(
         Ok(RuntimeAssetsWorkOrder::PushInstall { exchange }) => {
             handle_push_install(arm_app, arm_client, arm_runtime_id, request_id, exchange).await
         }
-        Ok(RuntimeAssetsWorkOrder::ExportWorkflow { asset_key }) => {
-            handle_export_workflow(arm_app, arm_client, arm_runtime_id, request_id, asset_key).await
+        Ok(RuntimeAssetsWorkOrder::ExportWorkflow(request)) => {
+            let report = export_workflow_report(app, binding, request, lease).await;
+            lease
+                .report(
+                    &request_id,
+                    report_install(client, runtime_id, &request_id, report),
+                )
+                .await;
         }
-        Ok(RuntimeAssetsWorkOrder::PushInstallWorkflow { exchange }) => {
-            handle_push_install_workflow(arm_app, arm_client, arm_runtime_id, request_id, exchange)
-                .await
+        Ok(RuntimeAssetsWorkOrder::PushInstallWorkflow { payload }) => {
+            let report = install_workflow_report(app, binding, &request_id, payload, lease).await;
+            lease
+                .report(
+                    &request_id,
+                    report_install(client, runtime_id, &request_id, report),
+                )
+                .await;
         }
         Ok(RuntimeAssetsWorkOrder::Uninstall { asset_key }) => {
             handle_uninstall(arm_app, arm_client, arm_runtime_id, request_id, asset_key).await
@@ -548,7 +668,7 @@ async fn fulfill_runtime_assets_request<R: Runtime>(
                 &request_id,
                 failed_install_report(error),
             );
-            if detail.asset_type == ASSET_TYPE_SKILL {
+            if guarded {
                 lease.report(&request_id, report).await
             } else {
                 report.await
@@ -624,9 +744,9 @@ async fn collect_list<R: Runtime>(app: &AppHandle<R>, scope: ListScope) -> Runti
                 }
                 if want_role {
                     let list = app
-                        .profiles()
+                        .profile_inventory()
                         .map_err(|error| format!("profile scan failed: {error}"))?;
-                    assets.extend(asset_summaries(&list.profiles));
+                    assets.extend(asset_summaries(list));
                 }
                 if want_workflow {
                     let store = app
@@ -765,101 +885,92 @@ async fn handle_push_install<R: Runtime>(
 
 /// export 工单（工作流）：按 asset_key（模板 id）读模板 → envelope 回传（multica 暂存后自行
 /// 发布）。modelBindings 剥离在 envelope 构造层成立（结构无该字段）。
-async fn handle_export_workflow<R: Runtime>(
-    app: AppHandle<R>,
-    client: MulticaClient,
-    runtime_id: String,
-    request_id: String,
-    asset_key: String,
-) {
-    let report = match home_app(&app) {
-        None => failed_install_report("app state unavailable".to_string()),
-        Some(app) => {
-            let key = asset_key.clone();
-            let read = tauri::async_runtime::spawn_blocking(move || {
-                app.workflow_templates()
-                    .map_err(|error| format!("workflow template scan failed: {error}"))
-                    .and_then(|store| {
-                        store
-                            .templates
-                            .iter()
-                            .find(|template| template.id == key)
-                            .map(workflow_template_to_multica_exchange)
-                            .ok_or_else(|| format!("workflow template `{key}` not found"))
-                    })
-            })
-            .await;
-            match read {
-                Ok(Ok(exchange)) => RuntimeAssetsInstallReport {
-                    status: "completed",
-                    payload: Some(RuntimeAssetPayload::Workflow(exchange)),
-                    result: None,
-                    error: None,
-                },
-                Ok(Err(error)) => failed_install_report(format!(
-                    "workflow template `{asset_key}` read failed: {error}"
-                )),
-                Err(error) => {
-                    failed_install_report(format!("workflow template read task failed: {error}"))
-                }
-            }
-        }
+async fn export_workflow_report<R: Runtime>(
+    app: &AppHandle<R>,
+    binding: &RuntimeAssetBinding,
+    request: WorkflowExportRequest,
+    lease: RuntimeAssetLease,
+) -> RuntimeAssetsInstallReport {
+    let Some(home) = home_app(app) else {
+        return failed_install_report("app state unavailable".into());
     };
-    report_install(&client, &runtime_id, &request_id, report).await;
+    let app = app.clone();
+    let claim = binding.clone();
+    let read = async move {
+        tokio::task::spawn_blocking(move || {
+            let exchange = home.export_workflow_template_for_multica(&request.asset_key)?;
+            // Recheck the claim after disk I/O and before releasing local content for upload.
+            let _authority = claim.authorize_now(&app, lease.work_until)?;
+            Ok::<_, anyhow::Error>(if request.workflow_roles_v1 {
+                RuntimeAssetPayload::Workflow(exchange)
+            } else {
+                anyhow::ensure!(
+                    exchange.roles.is_empty(),
+                    "multica.workflow.requires-workflow_roles_v1"
+                );
+                RuntimeAssetPayload::WorkflowLegacy {
+                    id: exchange.id,
+                    name: exchange.name,
+                    is_built_in: exchange.is_built_in,
+                    workflow: exchange.workflow,
+                }
+            })
+        })
+        .await?
+    };
+    match lease.read(read).await {
+        Some(Ok(payload)) => RuntimeAssetsInstallReport {
+            status: "completed",
+            payload: Some(payload),
+            result: None,
+            error: None,
+        },
+        Some(Err(error)) => failed_install_report(error.to_string()),
+        None => failed_install_report(WORK_EXPIRED.into()),
+    }
 }
 
-/// push-install 工单（工作流）：模板 envelope → 本地落库 → 回报实际落库 id/名。
-///
-/// 落库语义（skip-if-exists / builtin 副本 / id 保留）在 lib
-/// `App::install_workflow_template_from_multica` 单一真源；此处只做工单编排。
-async fn handle_push_install_workflow<R: Runtime>(
-    app: AppHandle<R>,
-    client: MulticaClient,
-    runtime_id: String,
-    request_id: String,
-    exchange: MulticaWorkflowExchange,
-) {
-    let report = match home_app(&app) {
-        None => failed_install_report("app state unavailable".to_string()),
-        Some(home) => {
-            let install = tauri::async_runtime::spawn_blocking(move || {
-                home.install_workflow_template_from_multica(&exchange)
-                    .map_err(|error| format!("install workflow template failed: {error}"))
-            })
-            .await;
-            match install {
-                Ok(Ok((template, outcome))) => {
-                    emit_runtime_asset_installed(
-                        &app,
-                        &request_id,
-                        ASSET_TYPE_WORKFLOW,
-                        &template.name,
-                    );
-                    RuntimeAssetsInstallReport {
-                        status: "completed",
-                        payload: None,
-                        result: Some(RuntimeAssetsReportResult::Install(
-                            RuntimeAssetsInstallResult {
-                                // 与角色同约定：id = 资产 key（跳过时是既有模板 id，M5-cz 起字段名
-                                // installed_key 对齐协议），展示名 = 实际落库名（builtin 副本派生 id
-                                // 场景用户可读）；outcome = 落库形态（#6：created / reused-existing
-                                // ——「已装过跳过」不再与新装混淆）。
-                                installed_key: template.id,
-                                installed_display_name: template.name,
-                                outcome: outcome.as_wire_str(),
-                            },
-                        )),
-                        error: None,
-                    }
-                }
-                Ok(Err(error)) => failed_install_report(error),
-                Err(error) => {
-                    failed_install_report(format!("workflow install task failed: {error}"))
-                }
-            }
-        }
+/// Validate and install before the original claim deadline. Only durable success emits events.
+async fn install_workflow_report<R: Runtime>(
+    app: &AppHandle<R>,
+    binding: &RuntimeAssetBinding,
+    request_id: &str,
+    payload: Box<serde_json::value::RawValue>,
+    lease: RuntimeAssetLease,
+) -> RuntimeAssetsInstallReport {
+    let Some(home) = home_app(app) else {
+        return failed_install_report("app state unavailable".into());
     };
-    report_install(&client, &runtime_id, &request_id, report).await;
+    let worker_app = app.clone();
+    let claim = binding.clone();
+    let installed = match run_mutation_before(lease.work_until, move || {
+        let exchange = decode_workflow_install(&payload).map_err(anyhow::Error::msg)?;
+        home.install_workflow_bundle_authorized(&exchange, || {
+            claim.authorize_now(&worker_app, lease.work_until)
+        })
+    })
+    .await
+    {
+        Ok(installed) => installed,
+        Err(error) => return failed_install_report(error.to_string()),
+    };
+    if installed.roles_created > 0 {
+        emit_runtime_asset_installed(app, request_id, ASSET_TYPE_ROLE, "");
+    }
+    let template = installed.template;
+    emit_runtime_asset_installed(app, request_id, ASSET_TYPE_WORKFLOW, &template.name);
+    RuntimeAssetsInstallReport {
+        status: "completed",
+        payload: None,
+        result: Some(RuntimeAssetsReportResult::Install(
+            RuntimeAssetsInstallResult {
+                installed_key: template.id,
+                installed_display_name: template.name,
+                outcome: installed.outcome.as_wire_str(),
+            },
+        )),
+        error: None,
+    }
 }
 
 /// uninstall 工单（角色）：决策（存在性/内置预检）→ 删除或幂等成功 → 回报 `removed_key`。
@@ -1043,7 +1154,6 @@ fn failed_install_report(error: String) -> RuntimeAssetsInstallReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gold_band::app::ProfileScope;
     use serde_json::json;
 
     /// M5-cx 契约：工单排空链补发心跳的链内节流 1s（取值对齐 multica daemon
@@ -1105,12 +1215,12 @@ mod tests {
     fn classify_routes_three_work_orders() {
         // list 工单。
         assert!(matches!(
-            classify_runtime_assets_request(&detail("list", "", json!({}))),
+            classify_runtime_assets_request(&mut detail("list", "", json!({}))),
             Ok(RuntimeAssetsWorkOrder::List)
         ));
         // export 工单：item_id 空 + asset_key payload。
         assert!(matches!(
-            classify_runtime_assets_request(&detail(
+            classify_runtime_assets_request(&mut detail(
                 "install",
                 "",
                 json!({"asset_key": "pf-abc"})
@@ -1118,7 +1228,7 @@ mod tests {
             Ok(RuntimeAssetsWorkOrder::Export { ref asset_key }) if asset_key == "pf-abc"
         ));
         // push-install 工单：item_id 非空 + 角色正文 payload。
-        let install = classify_runtime_assets_request(&detail(
+        let install = classify_runtime_assets_request(&mut detail(
             "install",
             "item-uuid",
             json!({
@@ -1141,16 +1251,16 @@ mod tests {
     fn classify_routes_workflow_work_orders() {
         // export 工单（workflow）：payload 与角色同形 {asset_key}，按 asset_type 分派到工作流分支。
         assert!(matches!(
-            classify_runtime_assets_request(&detail_typed(
+            classify_runtime_assets_request(&mut detail_typed(
                 "workflow",
                 "install",
                 "",
                 json!({"asset_key": "my-pipeline"})
             )),
-            Ok(RuntimeAssetsWorkOrder::ExportWorkflow { ref asset_key }) if asset_key == "my-pipeline"
+            Ok(RuntimeAssetsWorkOrder::ExportWorkflow(request)) if request.asset_key == "my-pipeline" && !request.workflow_roles_v1
         ));
         // push-install 工单（workflow）：item_id 非空 + 模板 envelope payload。
-        let install = classify_runtime_assets_request(&detail_typed(
+        let install = classify_runtime_assets_request(&mut detail_typed(
             "workflow",
             "install",
             "item-uuid",
@@ -1158,6 +1268,7 @@ mod tests {
                 "id": "my-pipeline",
                 "name": "我的流水线",
                 "isBuiltIn": false,
+                "roles": [{"name": "pf-own", "content": "role body"}],
                 "workflow": {
                     "version": "0.1", "id": "task-workflow", "entry": "dev",
                     "nodes": [{ "type": "worker", "id": "dev", "profile": "pf-builtin-dev",
@@ -1167,7 +1278,9 @@ mod tests {
             }),
         ));
         match install {
-            Ok(RuntimeAssetsWorkOrder::PushInstallWorkflow { exchange }) => {
+            Ok(RuntimeAssetsWorkOrder::PushInstallWorkflow { payload }) => {
+                let exchange = decode_workflow_install(&payload).unwrap();
+                assert_eq!(exchange.roles[0].content, "role body");
                 assert_eq!(exchange.id, "my-pipeline");
                 assert!(!exchange.is_built_in);
                 assert_eq!(exchange.workflow.nodes.len(), 1);
@@ -1176,16 +1289,320 @@ mod tests {
         }
     }
 
+    fn workflow_fixture() -> (
+        tempfile::TempDir,
+        tauri::App<tauri::test::MockRuntime>,
+        RuntimeAssetBinding,
+    ) {
+        use crate::{
+            multica::{loop_::WorkspaceSync, shared_state},
+            state::{DesktopContext, DesktopState},
+        };
+        use tauri::Manager;
+        let root = tempfile::tempdir().unwrap();
+        let repo = camino::Utf8PathBuf::from_path_buf(root.path().into()).unwrap();
+        let context = DesktopContext {
+            repo_root: repo.clone(),
+            config: gold_band::config::RuntimeConfig::default().apply_settings(
+                &gold_band::config::SettingsConfig {
+                    desktop_multica_pat: Some("test".into()),
+                    desktop_multica_workspaces: Some(vec![gold_band::config::RemoteWorkspaceRef {
+                        id: "ws".into(),
+                        name: "Workspace".into(),
+                        slug: "ws".into(),
+                        provider: "test".into(),
+                    }]),
+                    ..Default::default()
+                },
+            ),
+            recent_workspaces: vec![],
+            needs_workspace: false,
+            connection_mcp_endpoint: None,
+        };
+        assert!(
+            context.app().paths.user_gold_band_dir().starts_with(repo),
+            "test home must be isolated"
+        );
+        let app = tauri::test::mock_app();
+        app.manage(DesktopState::new(context));
+        app.manage(WorkspaceSync::default());
+        let shared = shared_state();
+        shared.lock().unwrap().set_runtime_id("ws", "r");
+        app.manage(shared);
+        (
+            root,
+            app,
+            RuntimeAssetBinding {
+                workspace_id: "ws".into(),
+                runtime_id: "r".into(),
+                session: 0,
+            },
+        )
+    }
+
+    fn workflow_bundle(custom: bool) -> serde_json::Value {
+        let mut workflow = json!(sample_workflow_dsl());
+        let mut roles = vec![];
+        if custom {
+            workflow["nodes"][0]["profile"] = json!("pf-shared");
+            roles.push(json!({"name":"pf-shared", "description":"summary", "content":"---\nname: pf-shared\ntitle: Shared\n---\nprivate body"}));
+        }
+        let id = if custom { "with-role" } else { "builtin-only" };
+        json!({"id":id, "name":id, "workflow":workflow,"roles":roles})
+    }
+
+    async fn workflow_result(
+        app: &AppHandle<tauri::test::MockRuntime>,
+        claim: &RuntimeAssetBinding,
+        detail: RuntimeAssetsRequest,
+        lease: RuntimeAssetLease,
+    ) -> Option<serde_json::Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            MulticaClient::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let work =
+            fulfill_runtime_assets_request(app, &client, claim, "test".into(), detail, lease);
+        let capture = async {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /api/daemon/runtimes/r/assets/install/test/result "));
+            let mut len = None;
+            loop {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = Some(n.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; len.unwrap()];
+            stream.read_exact(&mut body).await.unwrap();
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        tokio::pin!(work);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::select! {
+                body=capture => {work.await; Some(body)}, ()=&mut work => None,
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn workflow_claim_export_requires_explicit_role_capability() {
+        let (_root, app, claim) = workflow_fixture();
+        for custom in [true, false] {
+            let bundle = workflow_bundle(custom);
+            home_app(app.handle())
+                .unwrap()
+                .install_workflow_bundle_from_multica(
+                    &serde_json::from_value(bundle.clone()).unwrap(),
+                )
+                .unwrap();
+            for flag in [None, Some(false), Some(true)] {
+                let mut payload = json!({"asset_key":bundle["id"]});
+                if let Some(flag) = flag {
+                    payload["workflow_roles_v1"] = json!(flag);
+                }
+                let body = workflow_result(
+                    app.handle(),
+                    &claim,
+                    detail_typed("workflow", "export", "", payload),
+                    RuntimeAssetLease::from_heartbeat(),
+                )
+                .await
+                .unwrap();
+                if custom && flag != Some(true) {
+                    assert_eq!(body["status"], "failed", "flag={flag:?}");
+                    assert!(
+                        body["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("workflow_roles_v1")
+                    );
+                    assert!(body["payload"].is_null());
+                } else {
+                    assert_eq!(body["status"], "completed", "{body}");
+                    assert_eq!(body["payload"]["id"], bundle["id"]);
+                    if custom {
+                        assert!(
+                            body["payload"]["roles"][0]["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains("private body")
+                        );
+                    } else if flag == Some(true) {
+                        assert_eq!(body["payload"]["roles"], json!([]));
+                    } else {
+                        assert!(body["payload"].get("roles").is_none());
+                    }
+                }
+            }
+        }
+        let mut stale = claim.clone();
+        stale.session += 1;
+        let result = workflow_result(
+            app.handle(),
+            &stale,
+            detail_typed(
+                "workflow",
+                "export",
+                "",
+                json!({"asset_key":"with-role", "workflow_roles_v1":true}),
+            ),
+            RuntimeAssetLease::from_heartbeat(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "failed");
+        assert!(result["payload"].is_null());
+    }
+
+    #[tokio::test]
+    async fn workflow_claim_revoked_while_configuration_is_locked_cannot_commit() {
+        use crate::multica::loop_::WorkspaceSync;
+        use tauri::Manager;
+        let (_tmp, app, claim) = workflow_fixture();
+        let home = home_app(app.handle()).unwrap();
+        let root = home.paths.user_gold_band_dir();
+        let (locked, lock_ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            gold_band::storage::configuration::with_configuration(&root, || {
+                locked.send(()).unwrap();
+                wait.recv()?;
+                Ok(())
+            })
+        });
+        lock_ready.await.unwrap();
+        let install = install_workflow_report(
+            app.handle(),
+            &claim,
+            "queued",
+            serde_json::value::to_raw_value(&workflow_bundle(true)).unwrap(),
+            RuntimeAssetLease::from_heartbeat(),
+        );
+        tokio::pin!(install);
+        // Poll through dispatch to the blocking worker while the claim is still valid.
+        std::future::poll_fn(|cx| {
+            assert!(install.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        *app.state::<WorkspaceSync>()
+            .try_binding()
+            .expect("waiting for configuration must not pin the binding") += 1;
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        let report = install.await;
+        assert_eq!(report.status, "failed");
+        assert!(report.error.unwrap().contains("no longer authorized"));
+        assert!(home.profile_show("pf-shared").is_err());
+        assert!(!home.paths.workflow_templates_file().exists());
+    }
+
+    #[tokio::test]
+    async fn workflow_claim_rejects_stale_installs_without_local_changes() {
+        use tauri::Listener;
+        let (_root, app, claim) = workflow_fixture();
+        let (send, events) = std::sync::mpsc::channel();
+        app.listen(RUNTIME_ASSET_INSTALLED_EVENT, move |_| {
+            send.send(()).unwrap();
+        });
+        for reason in ["session", "deadline", "terminal", "binding-busy"] {
+            let mut lease = RuntimeAssetLease::from_heartbeat();
+            let mut binding = claim.clone();
+            let mut detail = detail_typed("workflow", "install", "item", workflow_bundle(true));
+            match reason {
+                "session" => binding.session += 1,
+                "deadline" => lease.work_until = Instant::now(),
+                "terminal" => detail.status = Some("completed".into()),
+                _ => (),
+            }
+            use tauri::Manager;
+            let sync = app.state::<crate::multica::loop_::WorkspaceSync>();
+            let held = (reason == "binding-busy").then(|| sync.binding().unwrap());
+            let result = workflow_result(app.handle(), &binding, detail, lease).await;
+            drop(held);
+            if reason == "terminal" {
+                assert!(result.is_none());
+            } else {
+                let body = result.unwrap();
+                assert_eq!(body["status"], "failed", "{reason}: {body}");
+                let error = body["error"].as_str().unwrap();
+                match reason {
+                    "binding-busy" => assert!(error.contains("busy"), "{error}"),
+                    "session" => assert!(error.contains("no longer authorized"), "{error}"),
+                    "deadline" => assert!(error.contains(WORK_EXPIRED), "{error}"),
+                    _ => unreachable!(),
+                }
+            }
+            let home = home_app(app.handle()).unwrap();
+            assert!(home.profile_show("pf-shared").is_err());
+            assert!(
+                !home.paths.workflow_templates_file().exists(),
+                "{reason}: no workflow write, even on first use"
+            );
+            assert!(events.try_recv().is_err());
+        }
+        let result = workflow_result(
+            app.handle(),
+            &claim,
+            detail_typed("workflow", "install", "item", workflow_bundle(true)),
+            RuntimeAssetLease::from_heartbeat(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(result["result"]["installed_key"], "with-role");
+        assert!(
+            home_app(app.handle())
+                .unwrap()
+                .profile_show("pf-shared")
+                .is_ok()
+        );
+        assert_eq!(events.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn workflow_install_rejects_oversized_raw_payload_before_decoding() {
+        let mut request = detail_typed(
+            "workflow",
+            "install",
+            "item",
+            json!({
+                "id": "wf", "name": "test", "workflow": sample_workflow_dsl(),
+                // Unknown fields still count toward the inbound wire limit.
+                "padding": "x".repeat(8 * 1024 * 1024)
+            }),
+        );
+        assert!(
+            classify_runtime_assets_request(&mut request)
+                .unwrap_err()
+                .contains("wire limit")
+        );
+    }
+
     #[test]
     fn classify_routes_uninstall_work_orders() {
         // uninstall 工单（role）：action=uninstall + payload {asset_key}。
         assert!(matches!(
-            classify_runtime_assets_request(&detail("uninstall", "", json!({"asset_key": "pf-abc"}))),
+            classify_runtime_assets_request(&mut detail("uninstall", "", json!({"asset_key": "pf-abc"}))),
             Ok(RuntimeAssetsWorkOrder::Uninstall { ref asset_key }) if asset_key == "pf-abc"
         ));
         // uninstall 工单（workflow）：同形 payload，按 asset_type 分派。
         assert!(matches!(
-            classify_runtime_assets_request(&detail_typed(
+            classify_runtime_assets_request(&mut detail_typed(
                 "workflow",
                 "uninstall",
                 "",
@@ -1195,7 +1612,7 @@ mod tests {
         ));
         // asset_type 空：与 install 同语义回落角色（旧 server 容忍）。
         assert!(matches!(
-            classify_runtime_assets_request(&detail_typed(
+            classify_runtime_assets_request(&mut detail_typed(
                 "",
                 "uninstall",
                 "",
@@ -1204,7 +1621,7 @@ mod tests {
             Ok(RuntimeAssetsWorkOrder::Uninstall { .. })
         ));
         // 未知 asset_type：显式拒绝（与 install 同防御——CLI 直连可触发，不得误当 role 处理）。
-        let error = classify_runtime_assets_request(&detail_typed(
+        let error = classify_runtime_assets_request(&mut detail_typed(
             "agent",
             "uninstall",
             "",
@@ -1215,10 +1632,14 @@ mod tests {
         // payload 缺失 / asset_key 空：结构性拒绝。
         let mut missing = detail("uninstall", "", json!({}));
         missing.payload = None;
-        assert!(classify_runtime_assets_request(&missing).is_err());
+        assert!(classify_runtime_assets_request(&mut missing).is_err());
         assert!(
-            classify_runtime_assets_request(&detail("uninstall", "", json!({"asset_key": " "})))
-                .is_err()
+            classify_runtime_assets_request(&mut detail(
+                "uninstall",
+                "",
+                json!({"asset_key": " "})
+            ))
+            .is_err()
         );
     }
 
@@ -1228,17 +1649,17 @@ mod tests {
     #[test]
     fn classify_accepts_explicit_export_action() {
         assert!(matches!(
-            classify_runtime_assets_request(&detail("export", "", json!({"asset_key": "pf-abc"}))),
+            classify_runtime_assets_request(&mut detail("export", "", json!({"asset_key": "pf-abc"}))),
             Ok(RuntimeAssetsWorkOrder::Export { ref asset_key }) if asset_key == "pf-abc"
         ));
         assert!(matches!(
-            classify_runtime_assets_request(&detail_typed(
+            classify_runtime_assets_request(&mut detail_typed(
                 "workflow",
                 "export",
                 "",
                 json!({"asset_key": "my-pipeline"})
             )),
-            Ok(RuntimeAssetsWorkOrder::ExportWorkflow { ref asset_key }) if asset_key == "my-pipeline"
+            Ok(RuntimeAssetsWorkOrder::ExportWorkflow(request)) if request.asset_key == "my-pipeline" && !request.workflow_roles_v1
         ));
     }
 
@@ -1290,18 +1711,18 @@ mod tests {
     #[test]
     fn classify_rejects_structural_errors() {
         // 未知 action。
-        assert!(classify_runtime_assets_request(&detail("reindex", "", json!({}))).is_err());
+        assert!(classify_runtime_assets_request(&mut detail("reindex", "", json!({}))).is_err());
         // export payload 缺失 / asset_key 空。
         let mut missing = detail("install", "", json!({}));
         missing.payload = None;
-        assert!(classify_runtime_assets_request(&missing).is_err());
+        assert!(classify_runtime_assets_request(&mut missing).is_err());
         assert!(
-            classify_runtime_assets_request(&detail("install", "", json!({"asset_key": " "})))
+            classify_runtime_assets_request(&mut detail("install", "", json!({"asset_key": " "})))
                 .is_err()
         );
         // install payload 非角色形态（缺 content）。
         assert!(
-            classify_runtime_assets_request(&detail(
+            classify_runtime_assets_request(&mut detail(
                 "install",
                 "item-uuid",
                 json!({"name": "pf-role"})
@@ -1314,7 +1735,7 @@ mod tests {
     fn classify_rejects_unknown_asset_type_and_tolerates_legacy_empty() {
         // 未知 asset_type：显式拒绝（failed 上报），绝不误当 role 处理——安装端点对任何
         // owner 调用方开放，误分类会产生脏写入（工作流对接说明 §6 防御项）。
-        let error = classify_runtime_assets_request(&detail_typed(
+        let error = classify_runtime_assets_request(&mut detail_typed(
             "agent",
             "install",
             "item-uuid",
@@ -1324,7 +1745,7 @@ mod tests {
         assert!(error.contains("unsupported runtime-assets asset type: agent"));
         // asset_type 空：旧 server 容忍，回落角色分支（角色通道先于该字段上线）。
         assert!(matches!(
-            classify_runtime_assets_request(&detail_typed(
+            classify_runtime_assets_request(&mut detail_typed(
                 "",
                 "install",
                 "",
@@ -1334,7 +1755,7 @@ mod tests {
         ));
         // workflow envelope 误投 role 类型：缺 content 解析失败（failed，不落库）。
         assert!(
-            classify_runtime_assets_request(&detail_typed(
+            classify_runtime_assets_request(&mut detail_typed(
                 "role",
                 "install",
                 "item-uuid",
@@ -1344,7 +1765,7 @@ mod tests {
         );
         // workflow 分支的 export asset_key 空：同样结构性拒绝。
         assert!(
-            classify_runtime_assets_request(&detail_typed(
+            classify_runtime_assets_request(&mut detail_typed(
                 "workflow",
                 "install",
                 "",
@@ -1358,26 +1779,19 @@ mod tests {
     fn asset_summaries_map_local_identity() {
         // key = profile.id（export 工单按它回取）、type 恒 role、内置标记透传、
         // updated_at 转 RFC3339（multica 反馈 P4）。
-        let entry = ProfileEntry {
+        let entry = ProfileInventoryEntry {
             id: "pf-xyz".into(),
             name: "评审专家".into(),
             summary: "代码评审".into(),
-            summary_source: "代码评审".into(),
-            content: "正文".into(),
-            dynamic_template: false,
-            scope: ProfileScope::User,
             is_built_in: false,
-            forged: false,
-            created_at: "2026-10-31 00:00:00".into(),
             updated_at: "2026-10-31 00:00:00".into(),
-            path: String::new(),
         };
-        let built_in = ProfileEntry {
+        let built_in = ProfileInventoryEntry {
             id: "pf-builtin-plan".into(),
             is_built_in: true,
             ..entry.clone()
         };
-        let summaries = asset_summaries(&[entry, built_in]);
+        let summaries = asset_summaries(vec![entry, built_in]);
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].key, "pf-xyz");
         assert_eq!(summaries[0].r#type, "role");

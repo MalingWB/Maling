@@ -19,4 +19,5 @@ pub mod retention;
 pub mod session_config;
 pub mod timeline;
 pub mod turn_files;
+pub mod turn_role;
 pub mod usage;

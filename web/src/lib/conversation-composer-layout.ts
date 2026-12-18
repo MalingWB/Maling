@@ -2,7 +2,8 @@ import type { CSSProperties } from 'react';
 
 const COMPOSER_CONFIG_TRIGGER_SIZE_CLASS_NAME = 'h-8 px-2.5';
 const COMPOSER_MODE_CONTROL_HEIGHT_CLASS_NAME = 'h-7';
-const COMPOSER_TEXTAREA_BASE_CLASS_NAME = 'min-h-12 py-2 text-sm leading-6 text-foreground placeholder:text-muted-foreground';
+// Switch between native and mirrored text immediately, including when the last skill is removed.
+const COMPOSER_TEXTAREA_BASE_CLASS_NAME = 'min-h-12 py-2 text-sm leading-6 text-foreground placeholder:text-muted-foreground transition-shadow';
 
 export const COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME =
   'absolute z-10 inline-flex h-6 items-center';
@@ -59,7 +60,7 @@ export const ACP_SESSION_COMPOSER_LAYOUT = {
   textareaClassName: `${COMPOSER_TEXTAREA_BASE_CLASS_NAME} px-2.5`,
   commandBarClassName: 'mt-1 flex min-w-0 flex-wrap items-center gap-1.5 px-1 py-1',
   leadingActionsClassName: 'flex min-w-0 flex-1 items-center gap-1.5',
-  trailingActionsClassName: 'ml-auto shrink-0 gap-1.5 pl-1',
+  trailingActionsClassName: 'ml-auto min-w-0 max-w-full flex-wrap justify-end gap-1.5 pl-1',
   configTriggerClassName: COMPOSER_CONFIG_TRIGGER_SIZE_CLASS_NAME,
   staticConfigClassName: 'h-8 px-2.5 py-0',
   actionButtonClassName: 'h-8 gap-1.5 rounded-full px-3',

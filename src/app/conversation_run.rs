@@ -240,16 +240,12 @@ impl Drop for PreparedConversationTask {
 
 pub fn conversation_auto_title(content: &str, max_chars: usize) -> String {
     if content.is_empty() {
-        CONVERSATION_DEFAULT_TITLE.to_string()
-    } else {
-        content
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(max_chars.max(1))
-            .collect()
+        return CONVERSATION_DEFAULT_TITLE.to_string();
     }
+    crate::acp::commands::inline_skill_label_text(content.lines().next().unwrap_or(""))
+        .chars()
+        .take(max_chars.max(1))
+        .collect()
 }
 
 impl App {
@@ -428,6 +424,7 @@ impl App {
             write_json(&self.paths.task_auto_config_file(&task_id), &config)?;
         }
         let task_prompt_input = TaskPromptInput {
+            inline_skills: crate::acp::commands::inline_skill_references(&command.content),
             quotes: command.quotes.clone(),
             role: command.role.clone(),
             workspace_files: command.workspace_files.clone(),
@@ -464,14 +461,12 @@ impl App {
         Ok(prepared)
     }
 
-    /// Creates a conversation task, prepares its run in the requested work
-    /// location and launches it. The task is rolled back if the run cannot be
-    /// prepared.
-    pub fn create_conversation_run(
+    /// Prepare both durable identities without starting a writer. Dropping the guards
+    /// before acceptance rolls back their respective resources.
+    pub fn prepare_conversation_run(
         &self,
         command: &CreateConversationTaskCommand,
-        launch: ConversationRunLaunch,
-    ) -> Result<CreatedConversationRun> {
+    ) -> Result<(PreparedConversationTask, super::PreparedRun)> {
         let fork_point = if command.work_location == ConversationWorkLocation::Worktree {
             Some(
                 GitSourceControlService::default().resolve_branch_fork_point(
@@ -488,7 +483,7 @@ impl App {
             ConversationRunMode::Auto => command.auto_config.clone(),
             _ => None,
         };
-        let prepared_run = match (auto_config, fork_point) {
+        let mut prepared_run = match (auto_config, fork_point) {
             (Some(config), Some(fork_point)) => {
                 self.prepare_auto_run_in_worktree_at(&task_id, config, fork_point.head_oid)?
             }
@@ -498,16 +493,8 @@ impl App {
             }
             (None, None) => self.prepare_run(&task_id, None)?,
         };
-        let mut accepted_run = prepared_run.accept();
-        // Pre-attached connections MUST be set on the accepted run BEFORE launch:
-        // the background first turn reads the run state to build its prompt
-        // (hidden context) and any post-launch bind races it — and gets wiped
-        // when the turn persists run state it loaded before the bind.
-        // 【04】They must ALSO be persisted onto the durable run.json before
-        // launch: the worktree path re-reads the durable run after workspace
-        // preparation and replaces the in-memory state with it — a memory-only
-        // bind loses the pre-attached connections there (main-repo path drove
-        // from the in-memory state, which is why only worktree runs lost them).
+        // Desktop and remote admission launch this guard directly. Bind before returning
+        // it so the first prompt and the worktree re-read see the same durable specs.
         if !command.connection_ids.is_empty() {
             let mut specs = Vec::new();
             for connection_id in &command.connection_ids {
@@ -521,19 +508,26 @@ impl App {
                     ),
                 }
             }
-            accepted_run.set_connection_specs(specs.clone());
-            let run_id = accepted_run.run().id.clone();
-            // 【P3-8】Take the same per-run file lock every other run.json
-            // writer uses (bind/unbind, persist_runtime_state). The write
-            // happens before the worker spawns, so today there is no real
-            // concurrent writer for a brand-new run — but the run_list
-            // reconcile path can rewrite run.json for legacy runs, and the
-            // lock costs nothing here while keeping the "all run.json writes
-            // go through with_file_lock" convention uniform.
-            crate::storage::with_file_lock(&self.paths.run_file(&task_id, &run_id), || {
-                write_json(&self.paths.run_file(&task_id, &run_id), accepted_run.run())
+            let path = self.paths.run_file(&task_id, &prepared_run.run().id);
+            let specs = crate::storage::with_file_lock(&path, || {
+                let mut run: RunState = read_json(&path)?;
+                run.connection_specs = specs;
+                write_json(&path, &run)?;
+                Ok(run.connection_specs)
             })?;
+            prepared_run.set_connection_specs(specs);
         }
+        Ok((prepared_task, prepared_run))
+    }
+
+    pub fn create_conversation_run(
+        &self,
+        command: &CreateConversationTaskCommand,
+        launch: ConversationRunLaunch,
+    ) -> Result<CreatedConversationRun> {
+        let (prepared_task, prepared_run) = self.prepare_conversation_run(command)?;
+        let task_id = prepared_task.task_id().to_string();
+        let accepted_run = prepared_run.accept();
         let (run, (task_id, task_uuid, title)) = match launch {
             ConversationRunLaunch::Background => {
                 let run = self.launch_prepared_run_background(&task_id, accepted_run)?;
@@ -1057,33 +1051,12 @@ mod tests {
             .connection;
         let command = direct_command_with_connection(&connection.id);
 
-        let fork_point = crate::git::GitSourceControlService::default()
-            .resolve_branch_fork_point(&app.paths.repo_root, None)
-            .unwrap();
-        let prepared_task = app.prepare_conversation_task(&command).unwrap();
-        let task_id = prepared_task.task_id().to_string();
-        let prepared_run = app
-            .prepare_run_in_worktree_at(&task_id, None, fork_point.head_oid)
-            .unwrap();
-        let mut accepted_run = prepared_run.accept();
-
-        // The pre-launch bind in create_conversation_run: memory + durable.
-        let specs = vec![connection.spec()];
-        accepted_run.set_connection_specs(specs.clone());
-        let run_id = accepted_run.run().id.clone();
-        crate::storage::write_json(&app.paths.run_file(&task_id, &run_id), accepted_run.run())
-            .unwrap();
-
-        // The worktree background preparation re-read: this used to replace
-        // the in-memory bind with the (unbound) durable snapshot and lose the
-        // pre-attached connections for every worktree conversation.
-        let mut durable: crate::runtime::RunState =
-            read_json(&app.paths.run_file(&task_id, &run_id)).unwrap();
-        durable.updated_at = "2026-11-30T00:01:00Z".to_string();
-        crate::storage::write_json(&app.paths.run_file(&task_id, &run_id), &durable).unwrap();
-
-        let durable: crate::runtime::RunState =
-            read_json(&app.paths.run_file(&task_id, &run_id)).unwrap();
+        let (prepared_task, prepared_run) = app.prepare_conversation_run(&command).unwrap();
+        let task_dir = app.paths.task_dir(prepared_task.task_id());
+        let run_file = app
+            .paths
+            .run_file(prepared_task.task_id(), &prepared_run.run().id);
+        let durable: crate::runtime::RunState = read_json(&run_file).unwrap();
         assert_eq!(
             durable
                 .connection_specs
@@ -1093,7 +1066,16 @@ mod tests {
             vec![connection.id.as_str()],
             "the pre-attached connection survives the worktree durable re-read"
         );
-        assert_eq!(accepted_run.run().connection_specs.len(), 1);
+        assert_eq!(
+            prepared_run.run().connection_specs,
+            durable.connection_specs,
+            "direct prepare → accept callers must launch the same bindings they persisted"
+        );
+        // A remote admission failure drops both guards; preparing connections is not acceptance.
+        drop(prepared_run);
+        assert!(!run_file.exists());
+        drop(prepared_task);
+        assert!(!task_dir.exists());
         drop(temp);
     }
 }

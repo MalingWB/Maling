@@ -244,6 +244,8 @@ pub fn clear_multica_workspace_bindings(settings: &mut SettingsConfig) {
 pub fn clear_multica_state_indices(state: &mut StateConfig) {
     state.remote_task_conversations = None;
     state.remote_completed_tasks.clear();
+    state.remote_transcript_continuity = None;
+    state.remote_transcript_origin = None;
 }
 
 /// 判定重连是否发生账号切换：以 email 为稳定标识。
@@ -411,6 +413,7 @@ mod tests {
                 local_run_id: "run-1".into(),
                 session_id: Some("acp-1".into()),
                 work_dir: Some("/repo/a".into()),
+                owner: None,
             },
         );
         StateConfig {

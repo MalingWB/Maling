@@ -1,13 +1,14 @@
 import { useMemo, useState } from 'react';
 import type { TFunction } from 'i18next';
-import { X } from 'lucide-react';
+import { Loader2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Checkbox } from '@/components/ui/checkbox';
 import type { AppErrorVm, ConnectionAuthMethod, ConnectionEnvironment, ServerConnectionInput, ServerConnectionVm } from '@/types';
+
 
 function isAppErrorVm(value: unknown): value is AppErrorVm {
   return Boolean(value)
@@ -19,19 +20,14 @@ function isAppErrorVm(value: unknown): value is AppErrorVm {
 
 /** Structured backend errors carry only a code + params, never user copy — the
  *  frontend owns the message via `errors.<code>` (dots become nested i18n keys). */
-export function connectionActionErrorMessage(t: TFunction, error: unknown): string {
+export function actionErrorMessage(t: TFunction, error: unknown): string {
   if (isAppErrorVm(error)) return t(`errors.${error.code}`, error.params as Record<string, unknown>);
   return t('connections.management.actionFailed');
 }
 
 const NO_JUMP_VALUE = 'none';
 
-/**
- * Create/edit form for a managed server connection, shared by the standalone
- * connections page and the terminal panel's quick-connect entry so a user can
- * create a connection without leaving the current conversation.
- */
-export function ConnectionFormDialog({
+export function ConnectionDialog({
   t,
   editing,
   connections,
@@ -40,6 +36,7 @@ export function ConnectionFormDialog({
   onDismissError,
   onSave,
   onClose,
+  onCloseAutoFocus,
 }: {
   t: TFunction;
   editing: ServerConnectionVm | null;
@@ -49,6 +46,7 @@ export function ConnectionFormDialog({
   onDismissError: () => void;
   onSave: (input: ServerConnectionInput) => void;
   onClose: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   const [name, setName] = useState(editing?.name ?? '');
   const [host, setHost] = useState(editing?.host ?? '');
@@ -70,13 +68,13 @@ export function ConnectionFormDialog({
     return options;
   }, [connections, editing, t]);
 
-  const portNumber = Number.parseInt(port, 10);
+  const portNumber = Number(port);
   const validated =
     name.trim().length > 0 &&
     host.trim().length > 0 &&
     username.trim().length > 0 &&
-    Number.isFinite(portNumber) &&
-    portNumber > 0 &&
+    Number.isInteger(portNumber) &&
+    portNumber > 0 && portNumber <= 65535 &&
     (authMethod === 'password' || keyPath.trim().length > 0);
 
   const submit = () => {
@@ -97,20 +95,21 @@ export function ConnectionFormDialog({
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
+        <DialogHeader className="shrink-0">
           <DialogTitle>{editing ? t('connections.dialog.editTitle') : t('connections.dialog.createTitle')}</DialogTitle>
           <DialogDescription className="sr-only">{editing ? t('connections.dialog.editTitle') : t('connections.dialog.createTitle')}</DialogDescription>
         </DialogHeader>
         {errorMessage ? (
-          <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+          <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
             <span className="min-w-0 flex-1">{errorMessage}</span>
             <button type="button" onClick={onDismissError} aria-label={t('connections.dialog.dismissError')} className="shrink-0 rounded p-0.5 hover:bg-destructive/10">
               <X className="size-3.5" />
             </button>
           </div>
         ) : null}
-        <div className="grid gap-4 py-2">
+        <div data-connection-form-fields className="min-h-0 overflow-y-auto overscroll-contain">
+        <fieldset disabled={saving} className="grid min-w-0 gap-4 px-1 py-2">
           <div className="grid gap-2">
             <Label htmlFor="connection-name">{t('connections.dialog.name')}</Label>
             <Input id="connection-name" value={name} onChange={(event) => setName(event.target.value)} placeholder={t('connections.dialog.namePlaceholder')} autoFocus />
@@ -193,10 +192,11 @@ export function ConnectionFormDialog({
             </Select>
           </div>
           {env === 'prod' ? <p className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">{t('connections.dialog.prodWarning')}</p> : null}
+        </fieldset>
         </div>
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button variant="ghost" onClick={onClose} disabled={saving}>{t('connections.dialog.cancel')}</Button>
-          <Button onClick={submit} disabled={!validated || saving}>{t('connections.dialog.save')}</Button>
+          <Button onClick={submit} disabled={!validated || saving}>{saving && <Loader2 className="size-4 animate-spin" />}{t('connections.dialog.save')}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

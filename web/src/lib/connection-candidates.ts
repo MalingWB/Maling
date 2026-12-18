@@ -48,6 +48,10 @@ export function refreshCandidates(): Promise<void> {
   return pending;
 }
 
+export function ensureCandidates(): Promise<void> {
+  return loaded ? Promise.resolve() : refreshCandidates();
+}
+
 function releaseIfUnused() {
   if (listeners.size) return;
   channel?.close();
@@ -76,7 +80,7 @@ function subscribe(notify: () => void) {
 const inactive = () => () => {};
 export function useConnectionCandidates(enabled: boolean, autoLoad = true) {
   useEffect(() => {
-    if (enabled && autoLoad && !loaded) void refreshCandidates().catch(() => {});
+    if (enabled && autoLoad) void ensureCandidates().catch(() => {});
   }, [enabled, autoLoad]);
   return useSyncExternalStore(enabled ? subscribe : inactive, () => enabled ? rows : empty);
 }

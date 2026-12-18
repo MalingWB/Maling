@@ -249,10 +249,11 @@ describe("FeedbackDialog related session selector layout", () => {
   });
 
   it("lets Enter activate paging and retry without selecting the highlighted session", async () => {
+    let resolveRetry!: (value: ReturnType<typeof page>) => void;
     runtimeApiMocks.listFeedbackSessionCandidates
       .mockResolvedValueOnce(page([recent], "next"))
       .mockResolvedValueOnce({ ...page([older]), indexStatus: "partial" })
-      .mockResolvedValueOnce(page([older]));
+      .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve; }));
     const pressEnter = async (button: HTMLButtonElement) => {
       await act(async () => {
         button.focus();
@@ -271,7 +272,10 @@ describe("FeedbackDialog related session selector layout", () => {
       await pressEnter(action("common.feedbackNextSessionPage"));
       await vi.waitFor(() => expect(action("common.retry")).toBeTruthy());
       await pressEnter(action("common.retry"));
-      await vi.waitFor(() => expect(action("common.feedbackFirstSessionPage")).toBeTruthy());
+      await vi.waitFor(() => expect(runtimeApiMocks.listFeedbackSessionCandidates).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(action("common.feedbackFirstSessionPage")?.disabled).toBe(true));
+      await act(async () => resolveRetry(page([older])));
+      await vi.waitFor(() => expect(action("common.feedbackFirstSessionPage")?.disabled).toBe(false));
       await pressEnter(action("common.feedbackFirstSessionPage"));
       await vi.waitFor(() => expect(options()[0]?.textContent).toContain(longSessionTitle));
       expect(runtimeApiMocks.listFeedbackSessionCandidates.mock.calls.map(([query]) => query.cursor))

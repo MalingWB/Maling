@@ -188,7 +188,7 @@ impl ProviderAdapter for DynamicProvider {
             .filter(|prompt_id| !prompt_id.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("acp.prompt-turn-id-required"))?;
         if let Some(callback) = prompt_accepted {
-            callback(prompt_id)?;
+            callback(prompt_id, None)?;
         }
         if req.output_contract.as_ref().is_some_and(|contract| {
             contract.emission_mode == OutputEmissionMode::PostTurnProjection

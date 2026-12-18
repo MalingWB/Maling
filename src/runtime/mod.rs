@@ -147,6 +147,10 @@ pub struct RuntimeExecutionState {
     /// It does not express lifecycle state; `run.status` remains canonical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_candidate_token: Option<String>,
+    /// Run provenance, not a credential or lifecycle state. Only legacy runs
+    /// lack this fact and need a project-scoped checkpoint lookup on resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_managed: Option<bool>,
     pub updated_at: String,
 }
 
@@ -157,6 +161,7 @@ impl Default for RuntimeExecutionState {
             phase: RuntimeExecutionPhase::StartingNode,
             locator: None,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: String::new(),
         }
     }
@@ -173,6 +178,7 @@ impl RuntimeExecutionState {
             phase,
             locator,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: updated_at.into(),
         }
     }
@@ -432,11 +438,14 @@ impl RunState {
             RunStatus::Paused => RuntimeExecutionPhase::Paused,
             RunStatus::Completed => RuntimeExecutionPhase::Terminal,
         };
-        self.execution = RuntimeExecutionState::new(
-            phase,
-            self.current_execution_locator(),
-            self.updated_at.clone(),
-        );
+        self.execution = RuntimeExecutionState {
+            remote_managed: self.execution.remote_managed,
+            ..RuntimeExecutionState::new(
+                phase,
+                self.current_execution_locator(),
+                self.updated_at.clone(),
+            )
+        };
         true
     }
 }

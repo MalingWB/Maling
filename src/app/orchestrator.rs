@@ -133,6 +133,14 @@ impl PreparedRun {
         &self.data.as_ref().expect("prepared run data exists").run
     }
 
+    pub(super) fn set_connection_specs(&mut self, specs: Vec<crate::app::ConnectionSpec>) {
+        self.data
+            .as_mut()
+            .expect("prepared run data exists")
+            .run
+            .connection_specs = specs;
+    }
+
     pub fn accept(mut self) -> AcceptedRun {
         if let Some(runtime_candidate) = self.runtime_candidate.take() {
             runtime_candidate.commit();
@@ -161,13 +169,6 @@ pub struct AcceptedRun {
 impl AcceptedRun {
     pub fn run(&self) -> &RunState {
         &self.data.run
-    }
-
-    /// 生来自带连接绑定（连接→对话 阶段4/6）：必须在 launch **之前**调用——后台
-    /// 首轮线程会读 run.json 构建 prompt 与会话，launch 后再绑定既输掉首轮的隐藏
-    /// 上下文，也会被后台线程回写的 run 状态冲掉（两者都在现场发生过）。
-    pub fn set_connection_specs(&mut self, specs: Vec<crate::app::ConnectionSpec>) {
-        self.data.run.connection_specs = specs;
     }
 }
 
@@ -1442,6 +1443,7 @@ fn prepare_run_snapshot(
             now.clone(),
         ),
     };
+    run.execution.remote_managed = Some(app.remote_execution.is_some());
     let runtime_candidate = app.begin_runtime_candidate(task_id, &run_id)?;
     if let Some(runtime_candidate) = runtime_candidate.as_ref() {
         run.execution.recovery_candidate_token = Some(runtime_candidate.token().to_string());
@@ -2221,6 +2223,7 @@ fn run_continue_with_launch_signal(
     expected_execution_id: Option<String>,
     resume_metrics_context: Option<RuntimeResumeMetricsContext>,
 ) -> Result<RunState> {
+    let mut run = app.run_for_continue(task_id, run_id)?;
     let workflow = load_run_workflow(app, task_id, run_id)?;
     let validated = validate_workflow_snapshot(workflow)?;
     if crate::dsl::workflow_requires_branch_workspaces(&validated.raw) {
@@ -2229,7 +2232,6 @@ fn run_continue_with_launch_signal(
     app.validate_workflow_agents(&validated)?;
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
-    let mut run = app.run_status(task_id, run_id)?;
     let current = current_attempt_state(app, task_id, &run)?;
     let (mut round, mut node) = current;
     let (expected_execution_id, resume_metrics_context) = if expected_execution_id.is_none()
@@ -2833,7 +2835,7 @@ fn rearm_dynamic_outer_runtime_for_resume(
         ))
     );
 
-    let mut durable_run = app.run_status(task_id, run_id)?;
+    let mut durable_run = app.run_for_continue(task_id, run_id)?;
     ensure!(
         is_run_continuable(&durable_run)
             && durable_run.current_round.as_deref() == Some(round_id)
@@ -2938,7 +2940,7 @@ pub(crate) fn run_continue_dynamic_inner_background_checked(
     let request_id = next_dynamic_resume_request_id();
     let execution_id = next_runtime_execution_id();
     let outer_execution_id = next_runtime_execution_id();
-    let initial_run = app.run_status(task_id, run_id)?;
+    let initial_run = app.run_for_continue(task_id, run_id)?;
     if !(is_run_continuable(&initial_run) || initial_run.status == RunStatus::Running) {
         bail!("current run is not resumable by continue");
     }
@@ -3308,7 +3310,7 @@ pub(crate) fn run_continue_foreground(
     run_id: &str,
     recover_interrupted: bool,
 ) -> Result<RunState> {
-    let mut run = app.run_status(task_id, run_id)?;
+    let mut run = app.run_for_continue(task_id, run_id)?;
     if run.status == RunStatus::Running {
         if !recover_interrupted {
             return Err(runtime_error(manual_runtime_error_info(
@@ -3451,7 +3453,7 @@ pub(crate) fn commit_fixed_run_continue(
         let _guard = state_lock
             .lock()
             .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
-        let mut current_run = app.run_status(task_id, run_id)?;
+        let mut current_run = app.run_for_continue(task_id, run_id)?;
         if let Some(expected) = expected {
             app.validate_runtime_resume_source(expected, &current_run, None)?;
         }
@@ -3560,6 +3562,28 @@ pub(crate) fn run_continue_background(
     )
 }
 
+impl App {
+    /// Check executability before claiming remote work, without publishing a
+    /// legacy plan. Admission still loads and validates the current plan again.
+    pub fn preflight_runtime_resume(&self, task_id: &str, run_id: &str) -> Result<()> {
+        let manifest = self.paths.execution_plan_manifest_file(task_id, run_id);
+        let workflow = if manifest.try_exists()? {
+            load_run_workflow(self, task_id, run_id)?
+        } else {
+            // validate_workflow_snapshot already normalizes legacy snapshots.
+            read_json(&self.paths.workflow_snapshot_file(task_id, run_id))?
+        };
+        self.validate_runtime_resume_workflow(workflow)
+    }
+
+    fn validate_runtime_resume_workflow(&self, workflow: WorkflowDsl) -> Result<()> {
+        let validated = validate_workflow_snapshot(workflow)?;
+        self.validate_workflow_agents(&validated)?;
+        resolve_workflow_profiles(&self.paths, &validated.raw, self.config.desktop_language)?;
+        Ok(())
+    }
+}
+
 pub(crate) fn run_continue_background_checked(
     app: &App,
     task_id: &str,
@@ -3572,13 +3596,10 @@ pub(crate) fn run_continue_background_checked(
     expected: Option<&super::runtime_resume::RuntimeResumeAdmission>,
 ) -> Result<RunState> {
     let continue_lease = FixedRunContinueLease::acquire(app, task_id, run_id)?;
+    let initial_run = app.run_for_continue(task_id, run_id)?;
     if expected.is_some() {
-        let workflow = load_run_workflow(app, task_id, run_id)?;
-        let validated = validate_workflow_snapshot(workflow)?;
-        app.validate_workflow_agents(&validated)?;
-        let _ = resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
+        app.validate_runtime_resume_workflow(load_run_workflow(app, task_id, run_id)?)?;
     }
-    let initial_run = app.run_status(task_id, run_id)?;
     if !is_run_continuable(&initial_run) {
         bail!("current run is not resumable by continue");
     }
@@ -3751,6 +3772,7 @@ pub(crate) fn run_recover_completed_background_checked(
     expected: Option<&super::runtime_resume::RuntimeResumeAdmission>,
 ) -> Result<RunState> {
     let _continue_lease = FixedRunContinueLease::acquire(app, task_id, run_id)?;
+    app.run_for_continue(task_id, run_id)?;
     let workflow = load_run_workflow(app, task_id, run_id)?;
     let validated = validate_workflow_snapshot(workflow)?;
     if crate::dsl::workflow_requires_branch_workspaces(&validated.raw) {
@@ -3770,7 +3792,7 @@ pub(crate) fn run_recover_completed_background_checked(
         let _guard = state_lock
             .lock()
             .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
-        run = app.run_status(task_id, run_id)?;
+        run = app.run_for_continue(task_id, run_id)?;
         if let Some(expected) = expected {
             app.validate_runtime_resume_source(expected, &run, None)?;
         }
@@ -3932,9 +3954,9 @@ fn submit_manual_check_with_launch_signal(
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
     let admission = app.begin_run_write_admission(task_id, run_id)?;
-    validate_manual_check_submission(app, task_id, run_id, round_id, node_id, attempt_id)?;
-    let mut run = app.run_status(task_id, run_id)?;
-    let (mut round, mut node) = current_attempt_state(app, task_id, &run)?;
+    let mut run = app.run_for_continue(task_id, run_id)?;
+    let (mut round, mut node) =
+        manual_check_attempt(app, task_id, &run, round_id, node_id, attempt_id)?;
     let runtime_candidate = app.begin_runtime_candidate(task_id, run_id)?;
 
     node.status = RunStatus::Completed;
@@ -4083,8 +4105,20 @@ pub(crate) fn validate_manual_check_submission(
     node_id: &str,
     attempt_id: &str,
 ) -> Result<()> {
+    // Inspection and settlement must still see a pending check without a claim.
     app.ensure_run_writable(task_id, run_id)?;
     let run = app.run_status(task_id, run_id)?;
+    manual_check_attempt(app, task_id, &run, round_id, node_id, attempt_id).map(|_| ())
+}
+
+fn manual_check_attempt(
+    app: &App,
+    task_id: &str,
+    run: &RunState,
+    round_id: &str,
+    node_id: &str,
+    attempt_id: &str,
+) -> Result<(RoundState, NodeState)> {
     ensure!(run.status == RunStatus::Paused, "run is not paused");
     ensure!(
         run.current_round.as_deref() == Some(round_id)
@@ -4092,7 +4126,7 @@ pub(crate) fn validate_manual_check_submission(
             && run.current_attempt.as_deref() == Some(attempt_id),
         "manual check can only be submitted for the current paused attempt"
     );
-    let (round, node) = current_attempt_state(app, task_id, &run)?;
+    let (round, node) = current_attempt_state(app, task_id, run)?;
     ensure!(round.id == round_id, "round mismatch for manual check");
     ensure!(node.node_id == node_id, "node mismatch for manual check");
     ensure!(
@@ -4104,7 +4138,7 @@ pub(crate) fn validate_manual_check_submission(
         node.manual_check_pending,
         "node is not waiting for manual check"
     );
-    Ok(())
+    Ok((round, node))
 }
 
 pub(crate) fn reserve_manual_check_submission(
@@ -4116,7 +4150,9 @@ pub(crate) fn reserve_manual_check_submission(
     attempt_id: &str,
 ) -> Result<ManualCheckSubmissionLease> {
     let continue_lease = FixedRunContinueLease::acquire(app, task_id, run_id)?;
-    validate_manual_check_submission(app, task_id, run_id, round_id, node_id, attempt_id)?;
+    let run = app.run_for_continue(task_id, run_id)?;
+    app.ensure_run_writable(task_id, run_id)?;
+    manual_check_attempt(app, task_id, &run, round_id, node_id, attempt_id)?;
     Ok(ManualCheckSubmissionLease {
         _continue_lease: continue_lease,
     })
@@ -4132,7 +4168,7 @@ pub(crate) fn submit_manual_check_background(
     outcome: NodeOutcome,
     _lease: ManualCheckSubmissionLease,
 ) -> Result<RunState> {
-    let initial_run = app.run_status(task_id, run_id)?;
+    let initial_run = app.run_for_continue(task_id, run_id)?;
     let (initial_round, initial_node) = current_attempt_state(app, task_id, &initial_run)?;
     let background_app = app.clone_for_background();
     let task_id = task_id.to_string();
@@ -4385,7 +4421,7 @@ fn load_retry_current_state(
     task_id: &str,
     run_id: &str,
 ) -> Result<(RunState, RoundState, NodeState)> {
-    let run = app.run_status(task_id, run_id)?;
+    let run = app.run_for_continue(task_id, run_id)?;
     let round_id = run
         .current_round
         .as_deref()
@@ -7254,8 +7290,10 @@ fn dynamic_output_contract_for_node(
         .map(|emission_mode| dynamic_output_contract(ctx, graph, node, emission_mode))
 }
 
+pub(super) const DYNAMIC_NODE_ATTEMPT_ID: &str = "attempt-001";
+
 pub(crate) fn dynamic_attempt_id(_node: &DynamicNodeState) -> String {
-    "attempt-001".to_string()
+    DYNAMIC_NODE_ATTEMPT_ID.to_owned()
 }
 
 fn dynamic_proposal_file_path(ctx: &DynamicExecutionContext<'_>, proposal_id: &str) -> Utf8PathBuf {
@@ -10559,7 +10597,7 @@ fn execute_dynamic_worker(
         let live_update = ctx.app.acp_live_update_for(live_update_context.clone());
         let session_update = ctx.app.acp_session_update_for(live_update_context.clone());
         let prompt_accepted = ctx.app.acp_prompt_accepted_for(live_update_context);
-        let runtime_prompt_accepted = |prompt_id: &str| {
+        let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
             transition_dynamic_leaf_runtime_phase(
                 ctx,
                 &node.id,
@@ -10568,7 +10606,7 @@ fn execute_dynamic_worker(
                 RuntimeExecutionPhase::RunningNode,
             )?;
             if let Some(callback) = prompt_accepted.as_ref() {
-                callback(prompt_id)?;
+                callback(prompt_id, native_operation_seq)?;
             }
             Ok(())
         };
@@ -11245,7 +11283,7 @@ fn execute_dynamic_agent_stage(
         .runtime_execution_id
         .clone()
         .ok_or_else(|| anyhow!("dynamic node `{}` has no active execution", node.id))?;
-    let runtime_prompt_accepted = |prompt_id: &str| {
+    let runtime_prompt_accepted = |prompt_id: &str, native_operation_seq| {
         transition_dynamic_leaf_runtime_phase(
             ctx,
             &node.id,
@@ -11254,7 +11292,7 @@ fn execute_dynamic_agent_stage(
             RuntimeExecutionPhase::RunningNode,
         )?;
         if let Some(callback) = prompt_accepted.as_ref() {
-            callback(prompt_id)?;
+            callback(prompt_id, native_operation_seq)?;
         }
         Ok(())
     };
@@ -14265,7 +14303,7 @@ pub(crate) fn prepare_dynamic_acp_prompt(
     outer_attempt_id: &str,
     dynamic_node_id: &str,
     dynamic_attempt_id: &str,
-    prompt: String,
+    prompt: ConversationPromptInput,
     prompt_id: Option<String>,
     continue_ref: Option<serde_json::Value>,
 ) -> Result<PreparedAcpPrompt> {
@@ -14335,9 +14373,12 @@ pub(crate) fn prepare_dynamic_acp_prompt(
             SessionMode::New
         },
         continue_ref,
-        Some(prompt),
+        Some(conversation_agent_prompt_text(
+            &prompt,
+            app.config.desktop_language,
+        )),
         logical_prompt_id,
-        None,
+        Some(prompt),
         PromptVisibility::Visible,
         UserPromptRenderMode::UserMessage,
         Vec::new(),
@@ -14346,7 +14387,11 @@ pub(crate) fn prepare_dynamic_acp_prompt(
     )?;
     invocation.turn_control_mode = TurnControlMode::NonRuntimeControlled;
     invocation.runtime_control_intent = RuntimeControlIntent::ManualFollowUp;
-    invocation.extra_hidden_sections.clear();
+    invocation.extra_hidden_sections.retain(|section| {
+        section
+            .title
+            .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
+    });
     let prompt = prepare_prompt_bundle(&mut invocation)?;
     Ok(PreparedAcpPrompt {
         prompt,
@@ -14706,6 +14751,14 @@ fn build_dynamic_worker_invocation(
     } else {
         Vec::new()
     };
+    extra_hidden_sections.extend(crate::acp::commands::turn_skill_sections(
+        user_prompt_render_mode,
+        &task_prompt_input,
+        prompt_display.as_ref(),
+        node.provider.as_deref(),
+        &workspace_dir,
+        &ctx.app.config.agents,
+    )?);
     let invocation = WorkerInvocation {
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
@@ -18298,7 +18351,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(prompt_accepted) = prompt_accepted {
-                prompt_accepted("dispatch-plan-prompt")?;
+                prompt_accepted("dispatch-plan-prompt", None)?;
             }
             self.run_worker(req)
         }
@@ -19120,6 +19173,15 @@ mod tests {
 
     #[test]
     fn completed_attempt_recovery_finishes_without_reinvoking_provider_and_is_idempotent() {
+        check_completed_attempt_recovery(false);
+    }
+
+    #[test]
+    fn remote_managed_completed_attempt_recovery_requires_a_claimed_app() {
+        check_completed_attempt_recovery(true);
+    }
+
+    fn check_completed_attempt_recovery(remote: bool) {
         let temp = tempdir().unwrap();
         let repo_root = Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap();
         let app = App::new(repo_root);
@@ -19216,6 +19278,21 @@ mod tests {
         };
         persist_runtime_state(&app, task_id, &run, &round, &node).unwrap();
 
+        // The stale execution below loads (and migrates) the plan before
+        // checking its revision. The pre-claim check must not migrate it.
+        if remote {
+            app.preflight_runtime_resume(task_id, run_id).unwrap();
+            assert!(
+                !app.paths
+                    .execution_plan_manifest_file(task_id, run_id)
+                    .exists()
+            );
+            assert!(
+                !app.paths
+                    .execution_plan_revision_file(task_id, run_id, 1)
+                    .exists()
+            );
+        }
         assert!(
             run_recover_completed_background(
                 &app, task_id, run_id, round_id, node_id, attempt_id, 0,
@@ -19229,6 +19306,9 @@ mod tests {
         let mut identified = app.run_status(task_id, run_id).unwrap();
         identified.task_uuid = task.uuid;
         identified.uuid = Some("recovery-run-uuid".into());
+        if remote {
+            identified.execution.remote_managed = Some(true);
+        }
         write_json(&app.paths.run_file(task_id, run_id), &identified).unwrap();
         write_json(
             &app.paths
@@ -19254,9 +19334,26 @@ mod tests {
             offer.kind,
             super::super::runtime_resume::RuntimeResumeKind::RecoverCompletedAttempt
         );
+        let app = if remote {
+            let error = app
+                .execute_runtime_resume(offer.clone(), Default::default())
+                .unwrap_err();
+            assert_eq!(error.details["reason"], "remote-execution-required");
+            assert_eq!(
+                app.run_status(task_id, run_id).unwrap().execution,
+                identified.execution
+            );
+            app.with_remote_execution()
+        } else {
+            app
+        };
         let (result, recovered) = app
             .execute_runtime_resume(offer.clone(), Default::default())
             .unwrap();
+        assert_eq!(
+            recovered.execution.remote_managed,
+            identified.execution.remote_managed
+        );
         assert_eq!(
             result.outcome,
             super::super::runtime_resume::RuntimeResumeOutcome::Completed
@@ -20281,7 +20378,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(callback) = prompt_accepted {
-                callback("successor-panic-test")?;
+                callback("successor-panic-test", None)?;
             }
             self.run_worker(req)
         }
@@ -20339,7 +20436,7 @@ mod tests {
             _runtime_phase_update: Option<crate::provider::ProviderRuntimePhaseUpdate<'_>>,
         ) -> Result<ProviderRunResult> {
             if let Some(callback) = prompt_accepted {
-                callback("retry-admission-test")?;
+                callback("retry-admission-test", None)?;
             }
             self.run_worker(req)
         }
@@ -20730,6 +20827,27 @@ mod tests {
         );
         write_json(&graph_path, &graph).unwrap();
         (graph, leaf, graph_path)
+    }
+
+    #[test]
+    fn remote_managed_source_is_durable_before_prepared_run_is_accepted() {
+        let (_temp, repo_root) = init_repo();
+        let (app, _, _, _) = retry_admission_test_app(repo_root);
+        let (graph, _, _) = dynamic_workflow_child_fixture(&app);
+        let path = app.paths.task_dir("task-006").join("child.snapshot.json");
+        write_json(&path, &graph.run.allowed_workflow_snapshots[0].workflow).unwrap();
+        let claimed = app.clone_for_background().with_remote_execution();
+        for (producer, remote) in [
+            (claimed.clone_for_background(), true),
+            (app.clone_for_background(), false),
+        ] {
+            let prepared = producer.prepare_run("task-006", Some(&path)).unwrap();
+            let run = prepared.run();
+            assert_eq!(run.execution.remote_managed, Some(remote));
+            let persisted: RunState =
+                read_json(&app.paths.run_file(&run.task_id, &run.id)).unwrap();
+            assert_eq!(persisted.execution.remote_managed, Some(remote));
+        }
     }
 
     #[test]
@@ -22154,6 +22272,103 @@ mod tests {
         )
         .unwrap();
         (app, invocations, release, settled)
+    }
+
+    fn assert_remote_execution_required(error: anyhow::Error) {
+        let error = error
+            .downcast_ref::<crate::app::intervention::InterventionError>()
+            .unwrap();
+        assert_eq!(error.details["reason"], "remote-execution-required");
+    }
+
+    #[test]
+    fn remote_managed_current_node_retry_cannot_advance_without_claim() {
+        let temp = tempdir().unwrap();
+        let (app, invocations, release, settled) =
+            retry_admission_test_app(Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap());
+        let mut run = app.run_status("task-retry", "run-retry").unwrap();
+        run.execution.remote_managed = Some(true);
+        write_json(&app.paths.run_file(&run.task_id, &run.id), &run).unwrap();
+        let retry = |app: &App| {
+            let result = app.retry_current_node(
+                &run.task_id,
+                &run.id,
+                "round-retry",
+                "worker",
+                "attempt-001",
+            );
+            if result.is_ok() {
+                release.send(()).unwrap();
+                settled.recv_timeout(RETRY_ADMISSION_TEST_TIMEOUT).unwrap();
+            }
+            result
+        };
+        let result = retry(&app);
+        let current = app.run_status(&run.task_id, &run.id).unwrap();
+        assert_eq!(current.current_attempt, run.current_attempt);
+        assert_eq!(current.execution, run.execution);
+        assert_remote_execution_required(result.unwrap_err());
+        assert!(matches!(
+            invocations.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        let app = app.with_remote_execution();
+        let accepted = retry(&app).unwrap();
+        assert_eq!(accepted.locator.attempt_id, "attempt-002");
+        invocations.try_recv().unwrap();
+        let completed = app.run_status(&run.task_id, &run.id).unwrap();
+        assert_eq!(completed.status, RunStatus::Completed);
+        assert_eq!(completed.outcome, Some(RunOutcome::Success));
+        assert_eq!(completed.execution.remote_managed, Some(true));
+    }
+
+    #[test]
+    fn remote_managed_manual_check_cannot_advance_without_claim() {
+        let temp = tempdir().unwrap();
+        let (app, _, _, _) =
+            retry_admission_test_app(Utf8PathBuf::from_path_buf(temp.path().join("repo")).unwrap());
+        let mut run = app.run_status("task-retry", "run-retry").unwrap();
+        run.execution.remote_managed = Some(true);
+        run.pause_reason = Some(PauseReason::WaitingForUserInput);
+        let (round, mut node) = current_attempt_state(&app, &run.task_id, &run).unwrap();
+        node.manual_check_pending = true;
+        persist_runtime_state(&app, &run.task_id, &run, &round, &node).unwrap();
+        app.validate_manual_check_submission(
+            &run.task_id,
+            &run.id,
+            &round.id,
+            &node.node_id,
+            &node.attempt_id,
+        )
+        .unwrap();
+        let submit = |app: &App| {
+            app.submit_manual_check(
+                &run.task_id,
+                &run.id,
+                &round.id,
+                &node.node_id,
+                &node.attempt_id,
+                NodeOutcome::Success,
+            )
+        };
+        let result = submit(&app);
+        let current = app.run_status(&run.task_id, &run.id).unwrap();
+        assert_eq!(current.status, run.status);
+        assert_eq!(current.execution, run.execution);
+        assert!(
+            current_attempt_state(&app, &run.task_id, &current)
+                .unwrap()
+                .1
+                .manual_check_pending
+        );
+        assert_remote_execution_required(result.unwrap_err());
+
+        let app = app.with_remote_execution();
+        let completed = submit(&app).unwrap();
+        assert_eq!(completed.status, RunStatus::Completed);
+        assert_eq!(completed.outcome, Some(RunOutcome::Success));
+        assert_eq!(completed.execution.remote_managed, Some(true));
     }
 
     #[test]

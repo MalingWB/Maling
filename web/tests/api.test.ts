@@ -133,13 +133,15 @@ describe('api facade', () => {
     await listTerminalSessions();
     await pickDirectory();
     await openLocalTerminal('/app');
+    await openLocalTerminal('/app/worktree', 'project-1:/app/worktree');
     await writeTerminalInput('sess-1', 'aGVsbG8=');
     await resizeTerminal('sess-1', 24, 80);
     await closeTerminalSession('sess-1');
 
     expect(listImpl).toHaveBeenCalledWith();
     expect(pickDirImpl).toHaveBeenCalledWith();
-    expect(openImpl).toHaveBeenCalledWith('/app');
+    expect(openImpl).toHaveBeenNthCalledWith(1, '/app', undefined);
+    expect(openImpl).toHaveBeenNthCalledWith(2, '/app/worktree', 'project-1:/app/worktree');
     expect(writeImpl).toHaveBeenCalledWith('sess-1', 'aGVsbG8=');
     expect(resizeImpl).toHaveBeenCalledWith('sess-1', 24, 80);
     expect(closeImpl).toHaveBeenCalledWith('sess-1');

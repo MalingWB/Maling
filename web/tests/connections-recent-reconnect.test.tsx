@@ -10,7 +10,7 @@ import { act } from 'react';
 
 // F4-9（评审 round 4）：真的接线 i18n，证明所有断言都走结构化锚点——若仍有
 // 测试依赖 `t()` 回显 key，这里会立刻碎。setup-i18n.ts 提供资源。
-import '@/i18n';
+import i18n from '@/i18n';
 
 const h = vi.hoisted(() => {
   const state: {
@@ -106,6 +106,31 @@ const reconnectControl = (row: Element) =>
 
 const notReconnectableControl = (row: Element) =>
   row.querySelector('[data-testid="reconnect-not-reconnectable"]');
+
+it('blocks an out-of-range port in the connection management dialog', async () => {
+  await render();
+  const create = [...host.querySelectorAll('button')].find(button =>
+    button.textContent?.trim() === i18n.t('connections.management.create'));
+  await act(async () => { create!.click(); });
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  const fill = async (id: string, value: string) => {
+    const input = dialog.querySelector<HTMLInputElement>(id)!;
+    await act(async () => {
+      setValue.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  await fill('#connection-name', 'Test host');
+  await fill('#connection-host', 'example.test');
+  await fill('#connection-username', 'ops');
+  const save = [...dialog.querySelectorAll('button')].find(button =>
+    button.textContent?.trim() === i18n.t('connections.dialog.save'))!;
+  expect(save.disabled).toBe(false);
+  await fill('#connection-port', '65536');
+  expect(save.disabled).toBe(true);
+  await act(async () => { root.unmount(); });
+});
 
 describe('ConnectionsTerminalPage recent reconnect (fix 15FE)', () => {
   it('opens a new session of the same connection when a reconnectable entry is clicked', async () => {

@@ -13,13 +13,14 @@ vi.mock('@/components/GraphView', () => ({ GraphView: () => null }));
 function remoteBoard(category = 'todo', queued = true) {
   const workspace = { id: 'board', name: 'Board', slug: 'board', provider: 'claude-acp' };
   const card: RemoteIssueVm = { issueId: 'original-issue', title: 'Remote issue', issueKey: 'EX-1', status: category, statusCategory: category,
-    assigneeType: 'agent', assigneeName: null, statusName: null, position: 0, updatedAt: null, kind: null };
-  const task: RemoteTaskVm = { id: 'remote', issueRef: card.issueId, status: 'queued', workspaceId: 'board', title: 'Remote', requirement: 'Remote requirement',
+    assigneeType: 'agent', assigneeName: null, statusName: null, position: 0, updatedAt: '2026-01-01T00:00:00Z', kind: null };
+  const task: RemoteTaskVm = { id: 'remote', issueRef: card.issueId, status: 'queued', workspaceId: 'board', title: '测试指派',
+    requirement: '测试指派\n\n【指派说明】\n请优先按以下范围执行：\n111\n\n【任务内容】\n测试',
     lastActivityAt: null, localTaskId: null, runId: null, projectId: null, kind: 'test', readiness: false, attachments: [], dpmsLinkPending: false };
   const board = { source: 'multica', bindingGeneration: 17, connected: true, authInvalidated: false, workspaces: [workspace], lastActiveWorkspaceId: workspace.id,
     boardsByWorkspace: { board: { syncComplete: true, issues: [card] } } };
   const boardRead = vi.spyOn(browserApi, 'getRemoteIssueBoard').mockResolvedValue(board);
-  const summary = vi.spyOn(browserApi, 'getRemoteExecutionSummary').mockResolvedValue({ bindingGeneration: 17, runtimeId: 'rid', workspaceId: 'board', syncComplete: true, tasks: queued ? [task] : [] });
+  const summary = vi.spyOn(browserApi, 'getRemoteExecutionSummary').mockResolvedValue({ bindingGeneration: 17, runtimeId: 'rid', workspaceId: 'board', syncComplete: true, tasks: queued ? [{ ...task, requirement: null }] : [] });
   vi.spyOn(browserApi, 'getRemoteExecutionHistory').mockResolvedValue({ bindingGeneration: 17, runtimeId: 'rid', workspaceId: 'board', syncComplete: true, tasks: [] });
   const detail = vi.spyOn(browserApi, 'getRemoteTaskRequirement').mockResolvedValue(task);
   const dispatch = vi.spyOn(browserApi, 'rerunRemoteIssue');
@@ -64,20 +65,27 @@ it('offers a pre-attached connection only on an ordinary send draft', async () =
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   const button = (key: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t(key)}"]`);
+  const offersConnection = async () => {
+    await act(async () => { button('acp.addMenu')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
+    const offered = [...menu.querySelectorAll('[role="menuitem"]')].some(el => el.textContent === i18n.t('connections.reference.attach'));
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    return offered;
+  };
   try {
     await act(async () => root.render(<StrictMode><AppProviders><App /></AppProviders></StrictMode>));
     await act(async () => action(host)!.click());
     const unbind = button('conversation.composer.removeRemoteBinding');
     expect(unbind).not.toBeNull();
-    expect(button('connections.reference.attach')).toBeNull();
+    expect(await offersConnection()).toBe(false);
     await act(async () => unbind!.click());
-    expect(button('connections.reference.attach')).not.toBeNull();
+    expect(await offersConnection()).toBe(true);
     await act(async () => {
       window.history.pushState(null, '', '/chat/scheduled-tasks/new');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
     expect(host.querySelector('[data-conversation-composer="quick"]')).not.toBeNull();
-    expect(button('connections.reference.attach')).toBeNull();
+    expect(await offersConnection()).toBe(false);
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -87,8 +95,19 @@ it('offers a pre-attached connection only on an ordinary send draft', async () =
   }
 }, 20_000);
 
-it.each(['confirmed', 'unknown', 'unknown-after-rebind'] as const)('consumes the remote draft without resending when the start outcome is %s', async outcome => {
-  const { dispatch } = remoteBoard();
+async function editDraft(input: HTMLTextAreaElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it.each([
+  { outcome: 'confirmed', edit: null },
+  { outcome: 'unknown', edit: '用户编辑后的需求\n只执行这一项' },
+  { outcome: 'unknown-after-rebind', edit: null },
+] as const)('sends the current remote draft exactly once and consumes it on $outcome', async ({ outcome, edit }) => {
+  const { task, dispatch } = remoteBoard();
   stubDom();
   vi.spyOn(browserApi, 'getConversationRunMode').mockResolvedValue({ mode: 'direct', directConfig: { agentType: 'claude-acp' } });
   const started = vi.spyOn(browserApi, 'startRemoteConversationRun').mockImplementation(async input => {
@@ -107,12 +126,14 @@ it.each(['confirmed', 'unknown', 'unknown-after-rebind'] as const)('consumes the
     await act(async () => root.render(<StrictMode><AppProviders><App /></AppProviders></StrictMode>));
     await act(async () => action(host)!.click());
     const composer = () => host.querySelector<HTMLElement>('[data-conversation-composer="quick"]')!;
-    expect(composer().querySelector('textarea')?.value).toBe('Remote requirement');
+    const input = composer().querySelector('textarea')!;
+    expect(input.value).toBe(task.requirement);
+    if (edit !== null) await editDraft(input, edit);
     const send = Array.from(composer().querySelectorAll('button')).find(b => b.textContent === i18n.t('acp.send'))!;
     expect(send.disabled).toBe(false);
     const sourcePath = location.pathname;
     await act(async () => send.click());
-    expect(started).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: 'default' }), 'remote', 'board', [], 17, 'original-issue', 'rid');
+    expect(started).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: 'default', content: edit ?? task.requirement }), 'remote', 'board', [], 17, 'original-issue', 'rid');
     expect(dispatch).not.toHaveBeenCalled();
     if (outcome !== 'confirmed') {
       const notice = document.querySelector('[role="alertdialog"]');
@@ -166,12 +187,13 @@ it.each(['todo', 'done', 'blocked', 'cancelled'])('enters preparation immediatel
     expect(detail).not.toHaveBeenCalled();
     const priorReads = summary.mock.calls.length;
     card.statusCategory = 'backlog'; // a hidden category need not revoke an already selected request
-    summary.mockResolvedValue({ bindingGeneration: 17, runtimeId: 'rid', workspaceId: 'board', syncComplete: true, tasks: [task, { ...task, id: 'new' }] });
+    const pending = { ...task, requirement: null };
+    summary.mockResolvedValue({ bindingGeneration: 17, runtimeId: 'rid', workspaceId: 'board', syncComplete: true, tasks: [pending, { ...pending, id: 'new' }] });
     detail.mockResolvedValue({ ...task, id: 'new' });
     await act(async () => accept('new'));
     expect(summary.mock.calls.length - priorReads).toBe(1);
     expect(detail).toHaveBeenCalledExactlyOnceWith('new', 'board', 17, card.issueId, 'rid');
-    expect(host.querySelector('textarea')?.value).toBe('Remote requirement');
+    expect(host.querySelector('textarea')?.value).toBe(task.requirement);
     expect(start).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
   });
@@ -243,8 +265,7 @@ it.each(['cancel', 'revoke'] as const)('ignores slow details for the exact origi
       await act(async () => buttonByText(host, 'conversation.sidebar.remoteTaskManagement')!.click());
       expect(location.pathname).toBe('/chat/remote-tasks');
       await act(async () => { window.history.pushState(null, '', '/chat'); window.dispatchEvent(new PopStateEvent('popstate')); });
-      const input = host.querySelector('textarea')!;
-      await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'My local draft'); input.dispatchEvent(new Event('input', { bubbles: true })); });
+      await editDraft(host.querySelector('textarea')!, 'My local draft');
       await act(async () => finish(task));
       expect(host.querySelector('textarea')?.value).toBe('My local draft');
     } else {

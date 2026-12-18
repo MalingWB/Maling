@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from 'react';
 import type { AcpCommandItemVm, WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
 import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
+import { insertSkill, skillEditorValue } from '@/lib/inline-skill';
 import {
   type MentionMenuLabels,
   type MentionView,
@@ -32,6 +33,7 @@ interface UseSlashCommandControllerOptions {
   commands?: readonly AcpCommandItemVm[];
   contextKey?: string | null;
   onInputChange: (value: string) => void;
+  onRole?: (item: SlashCatalogItem) => void;
   /**
    * The composer textarea. The menu query ends at its caret, and choosing an
    * item restores focus and the caret after the inserted text.
@@ -60,29 +62,32 @@ export function useSlashCommandController({
   commands,
   contextKey,
   onInputChange,
+  onRole,
   textareaRef,
   mention,
 }: UseSlashCommandControllerOptions) {
   const catalog = useMemo(() => catalogGroups(groups, commands), [commands, groups]);
   const catalogItems = useMemo(() => flattenSlashCatalog(catalog), [catalog]);
+  const projection = useMemo(() => skillEditorValue(input), [input]);
   const readCaret = useCallback((): number | null => {
     const textarea = textareaRef?.current;
     if (!textarea) return input.length;
     // A committed tag hides its prefix, so the textarea shows only part of the input.
-    if (textarea.value !== input) return null;
-    return textarea.selectionStart === textarea.selectionEnd ? textarea.selectionStart : null;
-  }, [input, textareaRef]);
+    if (textarea.value !== projection.text) return null;
+    return textarea.selectionStart === textarea.selectionEnd ? projection.rawOffset(textarea.selectionStart) : null;
+  }, [input, projection, textareaRef]);
   const [caret, setCaret] = useState<number | null>(input.length);
   const pendingCaretRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const textarea = textareaRef?.current;
     const pending = pendingCaretRef.current;
-    if (textarea && pending !== null && textarea.value === input) {
+    if (textarea && pending !== null && projection.text.endsWith(textarea.value)) {
       pendingCaretRef.current = null;
-      textarea.setSelectionRange(pending, pending);
+      const position = Math.max(0, projection.displayOffset(pending) - (projection.text.length - textarea.value.length));
+      textarea.setSelectionRange(position, position);
     }
     setCaret(readCaret());
-  }, [input, readCaret, textareaRef]);
+  }, [projection, readCaret, textareaRef]);
   useEffect(() => {
     const textarea = textareaRef?.current;
     if (!textarea) return undefined;
@@ -102,11 +107,11 @@ export function useSlashCommandController({
   const menuQuery = useMemo(() => matchComposerMenuQueryAt(input, caret), [caret, input]);
 
   /** Commits the next input and puts the caret (and focus) at `nextCaret`. */
-  const applyInput = useCallback((next: string, nextCaret: number) => {
+  const applyInput = useCallback((next: string, nextCaret: number, editor = { value: input, onChange: onInputChange }) => {
     const textarea = textareaRef?.current;
-    if (next !== input) {
+    if (next !== editor.value || editor.value !== input) {
       pendingCaretRef.current = nextCaret;
-      onInputChange(next);
+      editor.onChange(next);
     } else if (textarea) {
       textarea.setSelectionRange(nextCaret, nextCaret);
       setCaret(nextCaret);
@@ -174,6 +179,36 @@ export function useSlashCommandController({
     replaceQuery('@');
   }, [replaceQuery]);
 
+  const selectCatalogItem = (item: SlashCatalogItem, body: string, editor = { value: input, onChange: onInputChange }) => {
+    setDismissed(true);
+    if (item.kind === 'role' && onRole) {
+      onRole(item);
+      textareaRef?.current?.focus();
+      return;
+    }
+    if (item.skill) {
+      const textarea = textareaRef?.current;
+      const { value } = editor;
+      const view = value === input ? projection : skillEditorValue(value);
+      const offset = textarea && view.text.endsWith(textarea.value) ? view.text.length - textarea.value.length : 0;
+      const from = textarea ? view.rawOffset(textarea.selectionStart + offset) : value.length;
+      const to = textarea ? view.rawOffset(textarea.selectionEnd + offset) : value.length;
+      const next = insertSkill(value, from, to, item.name, item.skillSource);
+      if (next.input === value) {
+        textarea?.focus();
+        const at = view.displayOffset(next.caret) - offset;
+        textarea?.setSelectionRange(at, at);
+        return;
+      }
+      applyInput(next.input, next.caret, editor);
+      return;
+    }
+    setSelectedIdentity({ kind: item.kind, id: item.id });
+    const token = composerTokenText(item);
+    const next = replaceComposerMenuQuery(body, 0, token);
+    applyInput(next.input, next.input.length);
+  };
+
   const selectByIndex = useCallback((index: number) => {
     const item = filteredItems[index];
     if (!item) return false;
@@ -192,10 +227,19 @@ export function useSlashCommandController({
       return true;
     }
     setSelectedIdentity({ kind: item.kind, id: item.id });
-    replaceQuery(composerTokenText(item));
+    if (item.kind === 'role' && onRole) {
+      onRole(item);
+      replaceQuery('');
+    } else if (item.skill) {
+      const body = input.slice(caret ?? input.length);
+      const next = insertSkill(body, 0, 0, item.name, item.skillSource);
+      applyInput(next.input, next.caret);
+    } else {
+      replaceQuery(composerTokenText(item));
+    }
     setDismissed(true);
     return true;
-  }, [filteredItems, mention, navigateMention, replaceQuery]);
+  }, [applyInput, caret, filteredItems, input, mention, navigateMention, onRole, replaceQuery]);
 
   const dismiss = useCallback(() => {
     rememberSlashCommandDismissal(contextKey, input);
@@ -204,6 +248,7 @@ export function useSlashCommandController({
   }, [contextKey, input]);
 
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return false;
     if (event.key === 'Backspace' && !event.nativeEvent.isComposing) {
       const unwrappedInput = unwrapSelectedSlashItem(
         input,
@@ -281,6 +326,7 @@ export function useSlashCommandController({
     isOpen,
     onKeyDown,
     selectByIndex,
+    selectCatalogItem,
     dismiss,
     setActiveIndex,
   };

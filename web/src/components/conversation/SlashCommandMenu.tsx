@@ -190,6 +190,9 @@ export function SlashCommandMenu({
                       <span className="truncate">{itemLabel(item)}</span>
                     </span>
                     <span className="min-w-0 truncate text-xs text-muted-foreground/90">
+                      {item.skillSource && <span className="mr-2 text-foreground">
+                        {t(item.skillSource.startsWith('~/') ? 'forge.itemsPrefill.scope.global' : 'forge.itemsPrefill.scope.project')} · {item.skillSource}
+                      </span>}
                       {item.description}
                     </span>
                     {opensLevel(item) ? (

@@ -91,11 +91,11 @@ vi.mock('@xterm/xterm', () => ({
 
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { loadAddon() {} fit() {} dispose() {} } }));
 
-vi.mock('@/components/connections/ConnectionFormDialog', () => ({
-  ConnectionFormDialog: ({ onSave }: { onSave: (input: object) => void }) => <button data-save onClick={() => onSave({})} />,
+vi.mock('@/components/connections/ConnectionDialog', () => ({
+  ConnectionDialog: ({ onSave }: { onSave: (input: object) => void }) => <button data-save onClick={() => onSave({})} />,
 }));
 import { listServerConnections } from '@/api';
-import { ConversationHomeAttach, ConversationComposerConnectionRefs } from '@/components/conversation/ConversationConnectionRefs';
+import { ComposerRunConnections } from '@/components/conversation/ComposerAddMenu';
 import { TerminalPanel } from '@/components/terminal/TerminalPanel';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { isWorkLocationUnavailable, terminalWorkspace } from '@/lib/workspace-root';
@@ -118,7 +118,7 @@ beforeEach(() => {
   h.state.pickResult = null;
 });
 
-const render = async (props: { scopeKey?: string; workspaceRoot?: string | null; activeWorkspacePath?: string | null; activeWorkspaceUnavailable?: boolean }) => {
+const render = async (props: Parameters<typeof TerminalPanel>[0]) => {
   Object.assign(globalThis, {
     ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
   });
@@ -139,21 +139,31 @@ const flush = async () => {
 
 const newLocalButton = () =>
   host.querySelector('[aria-label="terminal.newLocal"]') as HTMLButtonElement;
+const sessionTabs = (label: string) =>
+  Array.from(host.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')).filter(tab => tab.textContent === label);
 
 describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
-  it('publishes quick creation to both composers before a stale initial list resolves', async () => {
+  it('publishes quick creation to the composer menu before a stale initial list resolves', async () => {
     let release!: () => void;
     const pending = new Promise<[]>(resolve => { release = () => resolve([]); });
     vi.mocked(listServerConnections).mockClear().mockReturnValue(pending);
     await render({});
-    await act(async () => root.render(<TooltipProvider><TerminalPanel /><ConversationHomeAttach selectedId={null} onSelect={vi.fn()} /><ConversationComposerConnectionRefs connections={[]} onAttach={vi.fn()} /></TooltipProvider>));
+    await act(async () => root.render(
+      <TooltipProvider>
+        <TerminalPanel />
+        <ComposerRunConnections scope="run-1" binding={{ kind: 'run', connections: [], onAttach: vi.fn() }} />
+      </TooltipProvider>,
+    ));
     await act(async () => { host.querySelector('[aria-label="terminal.connect"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     await act(async () => document.querySelector<HTMLElement>('[data-testid="terminal-quick-create-connection"]')!.click());
     await act(async () => host.querySelector<HTMLElement>('[data-save]')!.click());
-    const buttons = () => host.querySelectorAll('[aria-label="connections.reference.attach"]');
-    expect(buttons()).toHaveLength(2);
+    const attachTrigger = host.querySelector('[aria-label="connections.reference.attach"]')!;
+    await act(async () => attachTrigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    const savedChoice = () => Array.from(document.querySelectorAll('[role="menuitemcheckbox"]'))
+      .find(item => item.textContent?.includes('Saved'));
+    expect(savedChoice()).toBeDefined();
     await act(async () => release());
-    expect(buttons()).toHaveLength(2);
+    expect(savedChoice()).toBeDefined();
     expect(listServerConnections).toHaveBeenCalledTimes(1);
     await act(async () => root.unmount());
     vi.mocked(listServerConnections).mockResolvedValue([]);
@@ -214,14 +224,14 @@ describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
     await create();
     await create();
     await show('beta');
-    expect(host.querySelector('[title="alpha"]')).toBeNull();
+    expect(sessionTabs('alpha')).toHaveLength(0);
     await create();
     expect(h.state.openLocalCalls).toEqual(['/alpha', '/alpha', '/beta']);
     expect(h.state.sessionList.map(s => s.scopeKey)).toEqual(['alpha', 'alpha', 'beta']);
     await show('alpha');
-    expect(host.querySelector('[title="beta"]')).toBeNull();
-    expect(host.querySelectorAll('button[title="alpha"]')).toHaveLength(2);
-    expect(host.querySelectorAll('button[title="alpha"]')[1].getAttribute('aria-pressed')).toBe('true');
+    expect(sessionTabs('beta')).toHaveLength(0);
+    expect(sessionTabs('alpha')).toHaveLength(2);
+    expect(sessionTabs('alpha')[1].getAttribute('aria-pressed')).toBe('true');
   });
 
   it('keeps a late A creation out of B and recovers it on return', async () => {
@@ -232,10 +242,31 @@ describe('TerminalPanel worktree-unavailable fallback guard (fix 06)', () => {
     await render({ scopeKey: 'b', activeWorkspacePath: '/second' });
     await act(async () => { newLocalButton().click(); });
     await act(async () => { release(); });
-    expect(host.querySelector('button[title="first"]')).toBeNull();
-    expect(host.querySelector('button[title="second"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(sessionTabs('first')).toHaveLength(0);
+    expect(sessionTabs('second')[0]?.getAttribute('aria-pressed')).toBe('true');
     await render({ scopeKey: 'a', activeWorkspacePath: '/first' });
-    expect(host.querySelector('button[title="first"]')).not.toBeNull();
+    expect(sessionTabs('first')).toHaveLength(1);
+  });
+
+  it('shows the full workspace path and session label in a shared tooltip on focus', async () => {
+    const path = '/workspace/a-very-long-worktree-name';
+    const workspaceName = 'Another workspace';
+    try {
+      await render({ scopeKey: 'project-1', workspaceName, activeWorkspacePath: path });
+      await act(async () => newLocalButton().click());
+
+      const workspace = Array.from(host.querySelectorAll<HTMLElement>('[data-slot="tooltip-trigger"]'))
+        .find(trigger => trigger.textContent === workspaceName)!;
+      await act(async () => workspace.focus());
+      const description = () => document.querySelector('[role="tooltip"]')?.textContent;
+      expect(description()).toBe(path);
+
+      const [tab] = sessionTabs('a-very-long-worktree-name');
+      await act(async () => tab.focus());
+      expect(description()).toBe('a-very-long-worktree-name');
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 
   it('requires an explicit selection after the backend rejects a missing path', async () => {

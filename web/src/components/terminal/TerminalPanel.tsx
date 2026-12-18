@@ -21,7 +21,7 @@ import { detachedTerminalSessionId } from '@/lib/detached';
 import { normalizeAuthPromptEvent } from '@/lib/terminal-auth-prompt';
 import { emitTerminalQuote } from '@/lib/terminal-quote-bus';
 import { useFeatureAvailability } from '@/lib/feature-availability';
-import { ConnectionFormDialog, connectionActionErrorMessage } from '@/components/connections/ConnectionFormDialog';
+import { ConnectionDialog, actionErrorMessage } from '@/components/connections/ConnectionDialog';
 import { TerminalView } from '@/components/terminal/TerminalView';
 import {
   MAX_TERMINAL_SESSIONS,
@@ -311,7 +311,7 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
       changeCandidate(created.id, created);
       setConnectionDialogOpen(false);
     } catch (error) {
-      setConnectionDialogError(connectionActionErrorMessage(t, error));
+      setConnectionDialogError(actionErrorMessage(t, error));
     } finally {
       setConnectionSaving(false);
     }
@@ -503,48 +503,52 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
 
   const renderTabButton = (session: TerminalSessionVm, index: number) => {
     const active = session.sessionId === effectiveActiveSessionId;
+    const label = sessionLabel(t, session, index);
     return (
-      <button
-        key={session.sessionId}
-        type="button"
-        aria-pressed={active}
-        onClick={() => setActiveSessionId(session.sessionId)}
-        style={{ width: tabWidth }}
-        title={sessionLabel(t, session, index)}
-        className={`group flex min-w-0 items-center gap-1 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
-      >
-        <SquareTerminal className="size-3" />
-        <span className="max-w-36 truncate">{sessionLabel(t, session, index)}</span>
-        {session.kind === 'remote' && session.status !== 'Connected' ? (
-          <span
-            className="min-w-0 truncate text-[10px] text-amber-600 dark:text-amber-400"
-            data-testid="terminal-tab-status"
-            data-status={session.status}
+      <Tooltip key={session.sessionId}>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-pressed={active}
+            onClick={() => setActiveSessionId(session.sessionId)}
+            style={{ width: tabWidth }}
+            className={`group flex min-w-0 items-center gap-1 rounded-t-md border border-b-0 px-2.5 py-1.5 text-xs ${active ? 'border-border bg-muted text-foreground' : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}
           >
-            {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
-          </span>
-        ) : null}
-        <span
-          role="button"
-          tabIndex={0}
-          className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-          onClick={(event) => { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); }}
-          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
-          aria-label={t('terminal.openInNewWindow')}
-        >
-          <ExternalLink className="size-3" />
-        </span>
-        <span
-          role="button"
-          tabIndex={0}
-          className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-          onClick={(event) => { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); }}
-          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); } }}
-          aria-label={t('terminal.close')}
-        >
-          <X className="size-3" />
-        </span>
-      </button>
+            <SquareTerminal className="size-3" />
+            <span className="max-w-36 truncate">{label}</span>
+            {session.kind === 'remote' && session.status !== 'Connected' ? (
+              <span
+                className="min-w-0 truncate text-[10px] text-amber-600 dark:text-amber-400"
+                data-testid="terminal-tab-status"
+                data-status={session.status}
+              >
+                {session.status === 'AwaitingAuth' ? t('terminal.awaitingAuth') : t('terminal.connecting')}
+              </span>
+            ) : null}
+            <span
+              role="button"
+              tabIndex={0}
+              className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+              onClick={(event) => { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); }}
+              onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void openInNewWindow(session.sessionId); } }}
+              aria-label={t('terminal.openInNewWindow')}
+            >
+              <ExternalLink className="size-3" />
+            </span>
+            <span
+              role="button"
+              tabIndex={0}
+              className="rounded p-0.5 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+              onClick={(event) => { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); }}
+              onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); void closeSession(session.sessionId); } }}
+              aria-label={t('terminal.close')}
+            >
+              <X className="size-3" />
+            </span>
+          </button>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-72 break-all">{label}</TooltipContent>
+      </Tooltip>
     );
   };
 
@@ -566,7 +570,14 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>}
-      {workspaceName && <div className="truncate px-3 pt-1 text-xs text-muted-foreground" title={activeWorkspacePath ?? undefined}>{workspaceName}</div>}
+      {workspaceName && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <div className="truncate px-3 pt-1 text-xs text-muted-foreground" tabIndex={0}>{workspaceName}</div>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-72 break-all">{activeWorkspacePath ?? workspaceName}</TooltipContent>
+        </Tooltip>
+      )}
       {/* Session tab bar + compact actions in one row. The dock's own tab already
           labels the panel, so there is no separate heading. Tabs beyond the row
           width collapse into the overflow dropdown instead of scrolling. */}
@@ -719,7 +730,7 @@ export function TerminalPanel({ scopeKey = null, workspaceName, workspaces, work
       </div>
 
       {connectionDialogOpen && remoteConnectionsEnabled ? (
-        <ConnectionFormDialog
+        <ConnectionDialog
           t={t}
           editing={null}
           connections={connections}

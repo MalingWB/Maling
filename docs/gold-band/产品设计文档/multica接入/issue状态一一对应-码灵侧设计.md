@@ -1,14 +1,14 @@
 # 码灵需求看板：Issue 镜像与执行契约
 
-## 当前契约：本机 daemon 的 issue 镜像与执行（2026-12-09）
+## 当前契约：工作区看板的 issue 镜像与执行（2026-12-14）
 
-**真实内网未验证。** 在所选工作区，服务端只返回直接指派给本机 Agent、或指派给本机 Agent 领衔的 squad 的 issue。不包含仅有普通成员关系的 squad、其他机器的 Agent、成员或未指派的卡。范围由服务端按 daemon 身份判定，不按用户名、本机 task 或历史过滤。客户端按 issue 类别决定卡片是否可见，再结合真实 task 判定可用动作；有 task 不代表卡一定显示或可以执行。
+**真实内网未验证。** 客户端镜像所选工作区 `scope=maling` 返回的 issue；服务端如何按指派或 daemon 身份筛选，待内网确认。客户端不按用户名、本机 task 或历史过滤。客户端按 issue 类别决定卡片是否可见，再结合真实 task 判定可用动作；有 task 不代表卡一定显示或可以执行。
 
 ### 本机镜像
 
-- `get_remote_issue_board` 唯一远端来源是 `GET /api/daemon/workspaces/{workspaceId}/board?scope=mine&limit=200`。工作区使用编码后的远端绑定 ID，不是本地 `project_id`。本机无 Agent 时，`issues=[]`、`total=0`、`next_cursor=null` 是可发布的完整空板，不重试全量。
-- 服务端按不可变唯一 ID 升序枚举。首请求不带 cursor，续页始终保留 `scope=mine&limit=200` 并追加上一页的 `next_cursor`。每页至多 200 条；**仅 `next_cursor=null` 为末页**，短页或已达到 `total` 不能结束遍历。重复 ID、游标不推进、缺必需字段、非末页为空都使整轮作废。
-- **部署门槛：** 内网 Multica 必须包含 `ba9397e0`。旧服务可忽略 scope 并以 200 返回全板，响应没有证明范围的字段。上线前用同一工作区的两台测试机器比对 ID 集合，而非只检查 HTTP 成功。最新服务契约指定与心跳相同的 daemon token（`mdt_`）；当前码灵复用登录取得的 Bearer，与心跳同源，尚未验证服务端能用它识别本机。不得以改前缀、改用任务令牌 `mat_` 或客户端过滤作替代。
+- `get_remote_issue_board` 唯一远端来源是 `GET /api/daemon/workspaces/{workspaceId}/board?scope=maling&limit=200`。工作区使用编码后的远端绑定 ID，不是本地 `project_id`。服务端返回 `issues=[]`、`total=0`、`next_cursor=null` 时即发布完整空板，不重试全量。
+- 服务端按不可变唯一 ID 升序枚举。首请求不带 cursor，续页始终保留 `scope=maling&limit=200` 并追加上一页的 `next_cursor`。每页至多 200 条；**仅 `next_cursor=null` 为末页**，短页或已达到 `total` 不能结束遍历。重复 ID、游标不推进、缺必需字段、非末页为空都使整轮作废。
+- **部署门槛：** 确认内网版本支持 `scope=maling`。`ba9397e0` 是原 `scope=mine` 的版本门槛，不能证明支持新值。响应没有证明范围的字段。上线前用同一工作区的两台测试机器比对 ID 集合，而非只检查 HTTP 成功。最新服务契约指定与心跳相同的 daemon token（`mdt_`）；当前码灵复用登录取得的 Bearer，与心跳同源，尚未验证服务端能用它识别本机。不得以改前缀、改用任务令牌 `mat_` 或客户端过滤作替代。
 - 各页暂存，只有全轮成功且连接绑定、空间、选择代次均未变化才一次发布；只有完整成功的空板才能清空。失败从第一页重读，冷启动给出失败和重试，不显示半板。授权仍有效的超时或 5xx 可展示上次完整板并标陈旧；401 进入鉴权恢复。404 可能是撤权、资源不存在或路由未部署：隔离该空间旧板，不展示旧标题/指派，不允许依赖该空间授权的动作，不清其他空间、不判 PAT 全局失效，也不降级。解绑或退出清理对应板与操作权限。
 - keyset 不等于单时刻快照。前页删除、移列不应跳过持续存在的卡；游标前新增、已读行更新/删除可在下一完整轮才可见。双方对账以变更停止后的完整轮为准。
 - `issue_id` 在绑定及远端工作区内唯一标识卡；`issue_key/title` 展示与搜索。`status_category` 决定列：只展示 `todo / in_progress / done / blocked / cancelled` 五列。`backlog`、`in_review` 无条件隐藏，即使有关联 queued、运行中或历史 task，也不显示卡、不计入可见列计数、不改列或转入直接任务区。真实评审卡没有另一份投影；未知类别只留诊断。内置状态按 `status` 本地化，自定义状态用 `status_name`；保留 `issue_kind`（dev/test/空）。只有 `assignee_type=agent` 时隐藏指派文案；其他指派文案和徽标照旧，`assignee_type/name` 仍是远端事实，不从姓名或显示文案推断重跑资格。列内按 Multica `position`，不按枚举 ID、`updated_at` 或就绪程度。响应外层为 `{issues, total, next_cursor}`。客户端按 `position` 升序、同值以 issue ID 打破平局；分页 ID 升序不证明网页也以 ID 打破平局。须以脱敏响应核对字段类型和可空性，以含同位次的网页顺序核对排序。

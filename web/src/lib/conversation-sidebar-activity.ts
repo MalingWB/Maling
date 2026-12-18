@@ -6,6 +6,7 @@ import type {
   ConversationTerminalResultVm,
 } from '@/types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm } from '@/api/client';
+import { isTerminalConversationRunStatus } from '@/lib/conversation-sidebar-page-runtime';
 import { parseTimestamp } from '@/lib/datetime';
 import { findConversationTask } from '@/lib/conversation-task-state';
 import { mapConversationRecentTasks, promoteConversationRecentTasks, promoteConversationLocatedTask } from '@/lib/conversation-sidebar-loading';
@@ -34,10 +35,6 @@ export function conversationSidebarRunStateRefreshTarget(
   const runIsLoaded = task.latestRun?.runId === event.runId
     || task.runs.some((run) => run.runId === event.runId);
   return runIsLoaded ? null : { kind: 'task-runs', task };
-}
-
-function isTerminalConversationRunStatus(status: string) {
-  return ['completed', 'failed', 'cancelled', 'killed'].includes(status.trim().toLowerCase());
 }
 
 /** Background facts are kept as-is; whether they are still busy is decided at render time. */
@@ -132,7 +129,7 @@ export function applyConversationSidebarTaskActivity(
         && currentActivity.stopping === activity.stopping
         && sameBackgroundControl(currentActivity, activity)
       );
-    return sameActivity ? task : { ...task, activity };
+    return sameActivity ? task : { ...task, activity, activityRevision: (task.activityRevision ?? 0) + 1 };
   });
 }
 
@@ -364,7 +361,8 @@ export function applyConversationSidebarRunStateUpdate(
     };
   };
   const updateTask = (task: ConversationTaskRowVm) => {
-    if (task.projectId !== event.projectId || task.taskId !== event.taskId) return task;
+    if (task.projectId !== event.projectId || task.taskId !== event.taskId
+      || (event.taskUuid && task.taskUuid !== event.taskUuid)) return task;
     const runs = task.runs.map(updateRun);
     const latestRun = task.latestRun ? updateRun(task.latestRun) : task.latestRun;
     const runsChanged = runs.some((run, index) => run !== task.runs[index]);
@@ -376,8 +374,14 @@ export function applyConversationSidebarRunStateUpdate(
     const terminal = isTerminalConversationRunStatus(event.status)
       && task.activity != null
       && task.activity.phase !== 'background';
-    if (!runsChanged && latestRun === task.latestRun && !terminal) return task;
-    return { ...task, runs, latestRun, activity: terminal ? null : task.activity };
+    // The list API synthesizes runtime-active from the latest running run.
+    // Pausing that run invalidates the fallback, not a separate ACP turn or tool.
+    const pausedFallback = latestRun?.runId === event.runId && latestRun.status === 'paused'
+      && task.activity?.phase === 'runtime-active';
+    const clearActivity = terminal || pausedFallback;
+    if (!runsChanged && latestRun === task.latestRun && !clearActivity) return task;
+    return { ...task, runs: runsChanged ? runs : task.runs, latestRun,
+      ...(clearActivity ? { activity: null, activityRevision: (task.activityRevision ?? 0) + 1 } : {}) };
   };
 
   return projectConversationSidebarRunRows(sidebar, event.projectId, updateTask);

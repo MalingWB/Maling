@@ -16,6 +16,24 @@ vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); handlers.clear(); vi.clearAllMocks(); });
 
+it('drops stale skills on agent switch and settles an empty or failed lookup', async () => {
+  const row = { name: 'review', description: 'Review' };
+  vi.mocked(getAgentCommandCatalog).mockResolvedValueOnce({
+    projectId: 'project-1', commands: [row], skillCommands: [row], agentType: 'one', updatedAt: '',
+  }).mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('offline'));
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  dispose = () => act(() => root.unmount());
+  function Consumer({ agent }: { agent: string }) {
+    const catalog = useAgentCommands(agent, 'C:/repo');
+    return <span>{catalog.status}:{catalog.skills.map(skill => skill.name).join()}</span>;
+  }
+  for (const [agent, state] of [['one','ready:review'],['two','ready:'],['three','error:'],['','idle:']]) {
+    await act(async () => root.render(<Consumer agent={agent} />));
+    expect(host.textContent).toBe(state);
+  }
+});
+
 it('shares requests and ignores diagnostics for another agent or workspace', async () => {
   vi.mocked(getAgentCommandCatalog).mockResolvedValue(null);
   function Consumer() { useAgentCommands('codex-acp', 'C:/repo'); return null; }

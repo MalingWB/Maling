@@ -810,11 +810,12 @@ export function App() {
         return next;
       });
       try {
+        const atRequest = conversationSidebarRef.current;
         const page = await getConversationTaskPage(projectId, cursor, CONVERSATION_TASK_PAGE_SIZE);
         if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return page;
         setConversationSidebar((current) => {
           if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return current;
-          const next = applyConversationTaskPage(current, page, append);
+          const next = applyConversationTaskPage(current, page, append, atRequest);
           conversationSidebarRef.current = next;
           return next;
         });
@@ -843,10 +844,12 @@ export function App() {
         return next;
       });
       try {
+        const atRequest = conversationSidebarRef.current;
         const page = await getConversationPinnedTaskPage(cursor, CONVERSATION_PINNED_TASK_PAGE_SIZE);
         if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return page;
         setConversationSidebar((current) => {
-          const next = applyConversationPinnedTaskPage(current, page, append);
+          if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return current;
+          const next = applyConversationPinnedTaskPage(current, page, append, atRequest);
           conversationSidebarRef.current = next;
           return next;
         });
@@ -874,10 +877,12 @@ export function App() {
         return next;
       });
       try {
+        const atRequest = conversationSidebarRef.current;
         const page = await getConversationRecentTaskPage(cursor, CONVERSATION_TASK_PAGE_SIZE);
         if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return page;
         setConversationSidebar((current) => {
-          const next = applyConversationRecentTaskPage(current, page, append);
+          if (!conversationSidebarFlights.isCurrent(flightKey, generation)) return current;
+          const next = applyConversationRecentTaskPage(current, page, append, atRequest);
           conversationSidebarRef.current = next;
           return next;
         });
@@ -1434,8 +1439,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const showSettingsAdvancedUpdateDot = availableUpdateVersion !== null && updateBadges.settingsAdvancedSeenVersion !== availableUpdateVersion;
   const showUpdatesSectionDot = availableUpdateVersion !== null;
   const appInfo = bootstrap?.appInfo ?? defaultAppInfo;
-  // Home-composer pre-attach draft (低频单字符串；run 创建成功后绑定并清空).
-  const [homeAttachConnectionId, setHomeAttachConnectionId] = useState<string | null>(null);
+  const [homeConnection, setHomeConnection] = useState<import('@/components/conversation/ComposerConnectionMenu').ConnectionLabel | null>(null);
   // OTP 代输弹窗（连接→对话）：authPrompt 事件在壳层触发，与终端面板挂载状态解耦。
   // 会话驱动的连接：口令输入卡片由该对话的 ACPChatDialog 承接；壳层弹窗只兜底
   // 手动连接（无 origin）和发起对话不在屏幕上的请求。
@@ -3384,13 +3388,13 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           setError({ title: t('status.warning'), message: t('conversation.composer.startUnconfirmed', { page: t('conversation.sidebar.remoteTaskManagement') }) });
         }
         if (!receipt.locator) {
-          setHomeAttachConnectionId(null);
+          setHomeConnection(null);
           return null;
         }
         locator = receipt.locator;
       } else {
-        const { task, run } = await createConversationRun(!assetEntry && homeAttachConnectionId
-          ? { ...input, connectionId: homeAttachConnectionId }
+        const { task, run } = await createConversationRun(!assetEntry && homeConnection
+          ? { ...input, connectionId: homeConnection.id }
           : input);
         applyConversationTask(task);
         updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
@@ -3423,7 +3427,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       rememberConversationWorkspace(projectId);
       if (!assetEntry) {
         if (!remote) resetConversationComposerDraft(composerDraftRef.current);
-        setHomeAttachConnectionId(null);
+        setHomeConnection(null);
       }
       const page = { kind: 'conversation-run', projectId, taskId, taskUuid, runId } as const;
       setConversationPage(page);
@@ -3483,7 +3487,8 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       return <AgentManagementPage vm={agentRegistry} loading={loading !== null} onRefresh={() => void refresh('manual')} onRegistryChange={setAgentRegistry} />;
     }
     if (conversationPage.kind === 'contexts') {
-      return <ContextManagementPage agentRegistry={agentRegistry} onAgentRegistryChange={setAgentRegistry} onForgeItems={handleForgeItems} />;
+      return <ContextManagementPage tab={conversationPage.tab ?? 'profiles'} onTabChange={tab => onSelectConversation({ kind: 'contexts', tab })}
+        agentRegistry={agentRegistry} onAgentRegistryChange={setAgentRegistry} onForgeItems={handleForgeItems} />;
     }
     if (conversationPage.kind === 'settings') {
       return (
@@ -3561,6 +3566,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
             scheduledTaskCreatedNotice.dismiss();
             onSelectConversation({ kind: 'scheduled-tasks' });
           }}
+          onOpenComposerManagement={onSelectConversation}
           onOpenRunModeSettings={(initialTab) => setConversationPage({ kind: 'run-mode-management', initialTab })}
           onWorkflowRepairTargetChange={setWorkflowRepairTarget}
           onScheduledModeExit={conversationPage.kind === 'scheduled-task-create'
@@ -3572,8 +3578,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           }}
           onWorkLocationChange={selectConversationWorkLocation}
           connectionAttach={appInfo.remoteConnectionsEnabled ? {
-            selectedId: homeAttachConnectionId,
-            onSelect: setHomeAttachConnectionId,
+            kind: 'draft', selected: homeConnection, onSelect: setHomeConnection,
           } : undefined}
         />
         {shellTerminalOtp ? (
@@ -3764,6 +3769,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
             }
           }}
           onViewForgeWorkflow={(templateId) => onSelectConversation({ kind: 'run-mode-management', templateId })}
+          onOpenComposerManagement={onSelectConversation}
           onForgeTrialSessionStarted={(locator) => {
             rememberConversationWorkspace(locator.projectId);
             onSelectConversation({ kind: 'conversation-run', ...locator });
@@ -3879,6 +3885,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           onSelectConversation({ kind: 'scheduled-tasks' });
         }}
         onOpenRunModeSettings={(initialTab) => setConversationPage({ kind: 'run-mode-management', initialTab })}
+        onOpenComposerManagement={onSelectConversation}
         onWorkspaceChange={(projectId) => {
           selectDraftConversationWorkspace(projectId);
           void loadConversationRunMode(projectId);

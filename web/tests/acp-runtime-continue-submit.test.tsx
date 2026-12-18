@@ -8,6 +8,7 @@ const apiMocks = vi.hoisted(() => ({
   continueConversationRuntime: vi.fn(),
   recoverConversationRuntime: vi.fn(),
   getAcpSession: vi.fn(),
+  listServerConnections: vi.fn(),
   submitConversationPrompt: vi.fn(),
   stopActiveSession: vi.fn(),
   showConversationMessageAttachment: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
   Markdown: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
 import { ACPChatDialog, createAcpEventWindowCacheKey, type AcpChatDialogHandle } from '@/components/acp/ACPChatDialog';
 import { useAcpComposerDraft, type AcpComposerDraft } from '@/lib/acp-composer-draft';
 import { getRuntimeApi } from '@/api/client';
@@ -40,6 +42,7 @@ import type {
   AcpSessionVm,
   AcpUiEventVm,
   ConversationAttemptLifecycleVm,
+  ServerConnectionVm,
 } from '@/types';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -245,6 +248,7 @@ async function renderPausedDialog(options: {
   onSubmitManualCheck?: (outcome: 'success' | 'failure') => Promise<void>;
   onOptimisticEventsChange?: (events: AcpUiEventVm[]) => void;
   workflowValid?: boolean;
+  connectionBinding?: ComposerConnectionBinding;
   initialLifecycle?: ConversationAttemptLifecycleVm;
   isOrchestrated?: boolean;
   runtimeError?: string | null;
@@ -296,7 +300,8 @@ async function renderPausedDialog(options: {
       <TestProviders>
         <ACPChatDialog
           ref={options.dialogRef}
-          connectionRefs={<button data-run-connections />}
+          roleSelectionEnabled={options.isOrchestrated === false}
+          connectionBinding={options.connectionBinding}
           session={nextSession}
           projectId={`project-${id}`}
           taskId={`task-${id}`}
@@ -510,12 +515,29 @@ describe('ACP programmatic repair admission', () => {
 describe('ACP runtime continue submission', () => {
   it.each(['invalid-workflow', 'runtime-error'] as const)('keeps run connections available for %s', async mode => {
     const lifecycle = pausedLifecycle();
-    const result = await renderPausedDialog({ workflowValid: mode !== 'invalid-workflow', isOrchestrated: true,
+    const candidate: ServerConnectionVm = {
+      id: 'remote-connection', name: 'Remote terminal', host: 'server.test', port: 22, username: 'ops',
+      env: 'test', authMethod: 'password', createdAt: '', updatedAt: '', credentialRef: false, jumpMissing: false,
+    };
+    const onAttach = vi.fn().mockResolvedValue(undefined);
+    apiMocks.listServerConnections.mockClear().mockResolvedValue([candidate]);
+    const { container, root } = await renderPausedDialog({
+      workflowValid: mode !== 'invalid-workflow',
       initialLifecycle: { ...lifecycle, composer: { ...lifecycle.composer, mode } },
+      connectionBinding: { kind: 'run', connections: [], onAttach },
     });
     try {
-      expect(result.container.querySelectorAll("[data-run-connections]")).toHaveLength(1);
-    } finally { await unmount(result.root); }
+      expect(apiMocks.listServerConnections).not.toHaveBeenCalled();
+      const button = [...container.querySelectorAll('button')].find(button =>
+        button.getAttribute('aria-label') === i18n.t('connections.reference.attach'),
+      );
+      expect(button).toBeDefined();
+      await act(async () => button!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+      const option = [...document.querySelectorAll<HTMLElement>('[role=menuitemcheckbox]')].find(row => row.textContent?.includes(candidate.name));
+      expect(option).toBeDefined();
+      await act(async () => option!.click());
+      expect(onAttach).toHaveBeenCalledExactlyOnceWith(candidate.id);
+    } finally { await unmount(root); }
   });
 
   it('keeps a saving draft in the composer until storage succeeds and preserves edits on failure', async () => {
@@ -559,6 +581,24 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('allows taking a saved draft after removing the last role from an empty composer', async () => {
+    apiMocks.listConversationComposerDrafts.mockResolvedValue({
+      revision: 1, maxItems: 20, items: [{ id: 'saved', contentPreview: 'saved', attachmentCount: 0, quoteCount: 0,
+        workspaceFileCount: 0, createdAt: '2026-12-01T00:00:00Z' }],
+    });
+    const role = { profileId: 'review', name: 'Reviewer', content: 'Review' };
+    const { container, root } = await renderPausedDialog({ isOrchestrated: false, session: { activeRole: role } });
+    try {
+      await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-composer-role] button[aria-label]')!.click());
+      expect(container.querySelector('[data-composer-role]')).toBeNull();
+      await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-composer-draft-box-trigger]')!.click());
+      const take = document.querySelector<HTMLButtonElement>(`[data-composer-draft-id] button[aria-label="${i18n.t('acp.composerDrafts.take')}"]`);
+      expect(take?.disabled).toBe(false);
+    } finally {
+      await unmount(root);
+    }
+  });
+
   it('saves a restored role snapshot without resolving it by display name', async () => {
     const role = {
       profileId: 'pf-data',
@@ -571,7 +611,8 @@ describe('ACP runtime continue submission', () => {
       items: [],
     });
     const { container, root } = await renderPausedDialog({
-      initialDraft: { content: '@Data-Scientist saved text', role, attachments: [], quotes: [], workspaceFiles: [] },
+      isOrchestrated: false,
+      initialDraft: { content: 'saved text', role, attachments: [], quotes: [], workspaceFiles: [] },
     });
     try {
       await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-composer-draft-box-trigger]')!.click());
@@ -639,12 +680,12 @@ describe('ACP runtime continue submission', () => {
     quotes: [{ id: 'quote', source: { kind: 'agentMessage', messageKey: 'original-message' }, text: 'quoted message' }],
     workspaceFiles: [],
   });
-  function mockHistory() {
+  function mockHistory(text = 'history text') {
     const cursor = { generation: 1, position: 1, messageId: 'history' };
     vi.spyOn(getRuntimeApi(), 'listComposerHistory').mockImplementation(async (_, query) => ({
-      items: query.direction === 'newer' ? [] : [{ cursor, textBytes: 12 }], head: cursor, nextCursor: null,
+      items: query.direction === 'newer' ? [] : [{ cursor, textBytes: new TextEncoder().encode(text).length }], head: cursor, nextCursor: null,
     }));
-    vi.spyOn(getRuntimeApi(), 'getComposerHistoryText').mockResolvedValue({ cursor, text: 'history text' });
+    vi.spyOn(getRuntimeApi(), 'getComposerHistoryText').mockResolvedValue({ cursor, text });
   }
   async function press(textarea: HTMLTextAreaElement, key: string) {
     await flushInteraction(() => textarea.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
@@ -719,6 +760,117 @@ describe('ACP runtime continue submission', () => {
       await act(async () => resolveStop({ kind: 'stopped', session: null, lifecycle: pausedLifecycle() }));
       await unmount(root);
     }
+  });
+
+  it.each(['click', 'Backspace', 'Delete'])('removes a skill from recalled text via %s without bringing back hidden draft context', async (action) => {
+    mockHistory('history〔✦review〕 text');
+    const { container, root } = await renderPausedDialog({ initialDraft: contextDraft() });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await press(textarea, 'ArrowUp');
+      expect(textarea.value).toBe('history〔✦review〕 text');
+      const remove = container.querySelector<HTMLButtonElement>('[data-conversation-composer] [data-inline-skill] button');
+      expect(remove).not.toBeNull();
+      if (action === 'click') {
+        await flushInteraction(() => remove!.click());
+      } else {
+        const caret = action === 'Backspace' ? 'history〔✦review〕'.length : 'history'.length;
+        textarea.setSelectionRange(caret, caret);
+        await press(textarea, action);
+      }
+      expect(textarea.value).toBe('history text');
+      expect(textarea.selectionStart).toBe('history'.length);
+      expectContext(container, false);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6]).toEqual({
+        displayText: 'history text', quotes: [], workspaceFiles: [],
+      });
+    } finally {
+      await unmount(root);
+    }
+  });
+
+  it('inserts a skill into the recalled selection and submits without hidden draft context', async () => {
+    mockHistory();
+    const skill = { name: 'review', description: 'Local review' };
+    const native = { name: 'review', description: 'Native review' };
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
+      projectId: 'project', agentType: 'test', updatedAt: '', commands: [native], acpCommands: [native], skillCommands: [skill],
+    });
+    const { container, root } = await renderPausedDialog({ initialDraft: contextDraft(), session: { cwd: '/project' } });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await press(textarea, 'ArrowUp');
+      expect(textarea.value).toBe('history text');
+      textarea.setSelectionRange(8, 12);
+      const trigger = container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('acp.addMenu')}"]`)!;
+      const key = (el: HTMLElement, key: string) => flushInteraction(() =>
+        el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+      const item = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent?.includes(text))!;
+      await key(trigger, 'ArrowDown');
+      await key(item(i18n.t('acp.addSkill')), 'ArrowRight');
+      const choice = item('review');
+      await flushInteraction(() => choice.click());
+      expect(textarea.value).toBe('history 〔✦review〕');
+      expect(choice.textContent).toContain('Local review');
+      expectContext(container, false);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6]).toEqual({
+        displayText: 'history 〔✦review〕', quotes: [], workspaceFiles: [],
+      });
+    } finally {
+      await unmount(root);
+    }
+  });
+
+  it('offers both sources, suppresses duplicate picks and submits each selected skill once', async () => {
+    const sources = ['./.claude/skills/aaa', '~/.claude/skills/zzz'];
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
+      projectId: 'project', agentType: 'test', updatedAt: '', commands: [], acpCommands: [],
+      skillCommands: sources.map(skillSource => ({ name: 'review', description: 'Review', skillSource })),
+    });
+    const { container, root } = await renderPausedDialog({ session: { cwd: '/project' } });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      const key = (el: HTMLElement, key: string) => flushInteraction(() =>
+        el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+      const item = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent?.includes(text))!;
+      const choose = async (source: string) => {
+        await key(container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('acp.addMenu')}"]`)!, 'ArrowDown');
+        await key(item(i18n.t('acp.addSkill')), 'ArrowRight');
+        expect(item(sources[0])).not.toBe(item(sources[1]));
+        await flushInteraction(() => item(source).click());
+      };
+      await choose(sources[1]);
+      await choose(sources[1]);
+      await choose(sources[0]);
+      const expected = '〔✦review@~/.claude/skills/zzz〕〔✦review@./.claude/skills/aaa〕';
+      expect(textarea.value).toBe('〔✦review〕〔✦review〕');
+      expect(textarea.selectionStart).toBe(textarea.value.length);
+      expect(container.querySelectorAll('[data-inline-skill="review"]')).toHaveLength(2);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6].displayText).toBe(expected);
+    } finally { await unmount(root); }
+  });
+
+  it.each(['Enter', 'continue'] as const)('keeps the original draft when recalled skills fail preflight via %s', async command => {
+    mockHistory('history〔✦missing〕');
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', class extends URL { static revokeObjectURL = revoke; });
+    const { container, root } = await renderPausedDialog({ initialDraft: contextDraft() });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await press(textarea, 'ArrowUp');
+      expect(textarea.value).toBe('history〔✦missing〕');
+      if (command === 'Enter') await press(textarea, 'Enter');
+      else await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-continue-workflow]')!.click());
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+      await press(textarea, 'ArrowDown');
+      expect(textarea.value).toBe('cancelled draft');
+      expectContext(container, true);
+      expect(revoke).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
   });
 
   it.each(['Enter', 'continue'] as const)('submits recalled text without hidden draft context via %s and restores that text on rejection', async (command) => {
@@ -1510,6 +1662,28 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('keeps the draft and prevents a local send while a remote retry claim is pending or lost', async () => {
+    let rejectClaim!: (error: unknown) => void;
+    apiMocks.continueConversationRuntime.mockReturnValueOnce(new Promise((_, reject) => { rejectClaim = reject; }));
+    const { container, root } = await renderPausedDialog();
+    try {
+      const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!;
+      const resume = () => container.querySelector<HTMLButtonElement>('[data-acp-continue-workflow="true"]')!;
+      await setTextareaValue(textarea, '保留原会话输入');
+      await flushInteraction(() => resume().click());
+      expect(resume().disabled).toBe(true);
+      await flushInteraction(() => resume().click());
+      expect(apiMocks.continueConversationRuntime).toHaveBeenCalledTimes(1);
+      await flushInteraction(() => rejectClaim({ code: 'multica.claim-conflict', params: {} }));
+      expect(textarea.value).toBe('保留原会话输入');
+      expect(container.textContent).toContain('该任务已被其他 Daemon 领取。');
+      expect(resume().disabled).toBe(false);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+    } finally {
+      await unmount(root);
+    }
+  });
+
   it.each(['continue', 'continue-with-draft', 'recover'] as const)(
     'shows a launch failure and allows another attempt (%s)',
     async (action) => {
@@ -1581,7 +1755,6 @@ describe('ACP error banner ownership', () => {
       });
       try {
         expect(result.container.textContent).toContain('old Workflow provider failure');
-        expect(result.container.querySelectorAll('[data-run-connections]')).toHaveLength(1);
         await result.render(recovered, { ...result.session, status: phase });
         expect(result.container.textContent).not.toContain('old Workflow provider failure');
         expect(recovered.runtime.status).toBe('paused');

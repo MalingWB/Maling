@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { ExternalLink, FileKey, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Router, Trash2, X } from 'lucide-react';
@@ -14,7 +14,7 @@ import { changeCandidate, refreshCandidates, useConnectionCandidates } from '@/l
 import { parseDetachedRoute } from '@/lib/detached';
 import { useFeatureAvailability } from '@/lib/feature-availability';
 import { Page, PageHeader } from '@/components/PageScaffold';
-import { ConnectionFormDialog, connectionActionErrorMessage } from '@/components/connections/ConnectionFormDialog';
+import { ConnectionDialog, actionErrorMessage } from '@/components/connections/ConnectionDialog';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -93,7 +93,7 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
       setDialog(null);
       await load(true);
     } catch (error) {
-      setDialogError(connectionActionErrorMessage(t, error));
+      setDialogError(actionErrorMessage(t, error));
     } finally {
       setSaving(false);
     }
@@ -109,7 +109,7 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
       setDeleting(null);
       await load(true);
     } catch (error) {
-      setDeleteError(connectionActionErrorMessage(t, error));
+      setDeleteError(actionErrorMessage(t, error));
     } finally {
       setSaving(false);
     }
@@ -137,7 +137,7 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
       // 没有提示时用户无法判断点击是否生效。
       setReconnectNotice(t('connections.recent.reconnectOpened'));
     } catch (error) {
-      setReconnectError(connectionActionErrorMessage(t, error));
+      setReconnectError(actionErrorMessage(t, error));
     } finally {
       setReconnectingRef(null);
     }
@@ -347,7 +347,7 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
       </div>
 
       {dialog ? (
-        <ConnectionFormDialog
+        <ConnectionDialog
           t={t}
           editing={dialog.editing}
           connections={connections}

@@ -1,5 +1,6 @@
 import { FileDiff, FileText, Image as ImageIcon, LoaderCircle, MessageSquareQuote, Paperclip, TextQuote, Undo2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import type { ReactNode } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { ImageActionsContextMenu } from '@/components/shared/ImageActionsContextMenu';
@@ -14,6 +15,7 @@ import type { RemoteTaskAttachmentVm } from '@/types';
 import { cn } from '@/lib/utils';
 
 export interface ComposerContextAreaProps {
+  connectionContext?: ReactNode;
   quotes?: readonly ComposerQuote[];
   workspaceFiles?: readonly ComposerWorkspaceFileRef[];
   attachments: readonly AttachmentItem[];
@@ -32,6 +34,7 @@ export interface ComposerContextAreaProps {
 }
 
 export function ComposerContextArea({
+  connectionContext,
   quotes = [],
   workspaceFiles = [],
   attachments,
@@ -44,12 +47,13 @@ export function ComposerContextArea({
   onPreviewAttachment,
 }: ComposerContextAreaProps) {
   const { t } = useTranslation();
-  if (quotes.length === 0 && workspaceFiles.length === 0 && attachments.length === 0 && !remoteAttachments?.items.length && !error) return null;
+  if (!connectionContext && quotes.length === 0 && workspaceFiles.length === 0 && attachments.length === 0 && !remoteAttachments?.items.length && !error) return null;
 
   const excludedIds = new Set(remoteAttachments?.excludedIds);
   return (
     <div className="mb-1.5 px-1" data-composer-context-area="true">
       <div className="flex max-h-[4.5rem] min-w-0 flex-wrap items-center gap-1.5 overflow-y-auto py-0.5">
+        {connectionContext}
         {quotes.map((quote, index) => {
           const label = quoteLabel(t, quote, index);
           const detail = quoteSourceDetail(t, quote.source);

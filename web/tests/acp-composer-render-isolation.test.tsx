@@ -77,6 +77,7 @@ import { GitBranchPickerSnapshotProvider } from '@/components/git/GitBranchPicke
 import { RightWorkspaceProvider } from '@/components/workspace/right-workspace-context';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { getAcpSession } from '@/api';
+import i18n from '@/i18n';
 import type { AcpSessionVm, AgentRegistryVm, ConversationAttemptLifecycleVm } from '@/types';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -787,9 +788,10 @@ describe('ACP composer render isolation', () => {
     vi.mocked(getAcpSession).mockResolvedValue(null);
     try {
       await act(async () => root.render(<TestProviders><ACPChatDialog session={null} projectId="project-render" taskId="task-render" runId="run-render" roundId="round-render" nodeId="node-render" attemptId="attempt-render"
-        connectionRefs={<button data-run-connections />} runtimeComposerContext={{ isOrchestrated: true, lifecycle, runtimeStatus: 'paused', workflowValid: true }} /></TestProviders>));
+        connectionBinding={{ kind: 'run', connections: [], onAttach: vi.fn() }} runtimeComposerContext={{ isOrchestrated: true, lifecycle, runtimeStatus: 'paused', workflowValid: true }} /></TestProviders>));
       expect(container.textContent).toContain('会话发起中断');
-      expect(container.querySelectorAll('[data-run-connections]')).toHaveLength(1);
+      expect([...container.querySelectorAll('button')]
+        .filter(button => button.getAttribute('aria-label') === i18n.t('connections.reference.attach'))).toHaveLength(1);
     } finally { await act(async () => root.unmount()); }
   });
 
@@ -804,7 +806,7 @@ describe('ACP composer render isolation', () => {
     const view = (active: boolean) => (
       <TestProviders>
           <ACPChatDialog
-            connectionRefs={<button data-run-connections />}
+            connectionBinding={{ kind: 'run', connections: [], onAttach: vi.fn() }}
             session={null}
             projectId="project-render"
             taskId="task-render"
@@ -833,7 +835,8 @@ describe('ACP composer render isolation', () => {
       });
 
       expect(container.textContent).toContain('ACP 会话失败');
-      expect(container.querySelectorAll('[data-run-connections]')).toHaveLength(1);
+      expect([...container.querySelectorAll('button')]
+        .filter(button => button.getAttribute('aria-label') === i18n.t('connections.reference.attach'))).toHaveLength(1);
     } finally {
       await act(async () => root.unmount());
       vi.useRealTimers();
