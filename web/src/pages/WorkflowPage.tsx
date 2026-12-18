@@ -25,6 +25,7 @@ import { useWorkflowProfileCatalog } from '@/lib/workflow-profile-catalog';
 
 interface WorkflowPageProps {
   vm: WorkflowVm | null;
+  dependencyProjects?: import('@/types').ConversationWorkspaceVm[];
   busy: boolean;
   refreshing: boolean;
   breadcrumbs?: ReactNode;
@@ -54,7 +55,7 @@ function historyBodyMinHeightFor(pageSize: number) {
   return Math.max(320, pageSize * collapsedRunRowMinHeight);
 }
 
-export function WorkflowPage({ vm, busy, refreshing, breadcrumbs, onOpenRound, onRefresh, onStartRun, onStopRun, onSaveWorkflow, onOpenProfileManagement }: WorkflowPageProps) {
+export function WorkflowPage({ vm, dependencyProjects, busy, refreshing, breadcrumbs, onOpenRound, onRefresh, onStartRun, onStopRun, onSaveWorkflow, onOpenProfileManagement }: WorkflowPageProps) {
   const { t } = useTranslation();
   const [requirementOpen, setRequirementOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -293,7 +294,7 @@ export function WorkflowPage({ vm, busy, refreshing, breadcrumbs, onOpenRound, o
                 workflowDraft ? (
                   <>
                     {workflowSaveError ? <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm text-destructive">{workflowSaveError}</div> : null}
-                    <WorkflowEditor value={workflowDraft} modelBindings={modelBindingsDraft ?? vm.modelBindings} agentRegistry={agentRegistry} profileCatalog={profileCatalog} onOpenProfileManagement={onOpenProfileManagement} defaultWorkflow={defaultWorkflow} workflowTemplates={templateStore} validateTemplateDuplicateId={false} validateModelBindings={false} allowAiDynamic saving={savingWorkflow || busy} validationRequestId={validationRequestId} onSave={saveWorkflow} onChange={(next) => { setWorkflowDraft(next); setWorkflowSaveError(null); }} onModelBindingsChange={setModelBindingsDraft} />
+                    <WorkflowEditor value={workflowDraft} dependencyProjects={dependencyProjects} modelBindings={modelBindingsDraft ?? vm.modelBindings} agentRegistry={agentRegistry} profileCatalog={profileCatalog} onOpenProfileManagement={onOpenProfileManagement} defaultWorkflow={defaultWorkflow} workflowTemplates={templateStore} validateTemplateDuplicateId={false} validateModelBindings={false} allowAiDynamic saving={savingWorkflow || busy} validationRequestId={validationRequestId} onSave={saveWorkflow} onChange={(next) => { setWorkflowDraft(next); setWorkflowSaveError(null); }} onModelBindingsChange={setModelBindingsDraft} />
                   </>
                 ) : <EmptyState>{templateStore ? t('workflow.noWorkflowTemplate') : t('common.loading')}</EmptyState>
               ) : vm.task.workflowExists ? (

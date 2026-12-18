@@ -32,6 +32,8 @@ pub struct ProviderHistoryImport {
 struct LocalPromptAnchor {
     id: String,
     text: String,
+    transport_digest: Option<String>,
+    resource_uri: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,7 @@ struct FinalizedReplayItem {
 pub struct ProviderHistoryReplay {
     local_prompt_anchors: Vec<LocalPromptAnchor>,
     local_prompt_cursor: usize,
+    last_local_message_id: Option<String>,
     provider_id: String,
     session_id: String,
     turn_index: u64,
@@ -98,6 +101,8 @@ impl ProviderHistoryReplay {
                 Some(LocalPromptAnchor {
                     id: prompt_anchor_id(item),
                     text: normalize_prompt_text(text),
+                    transport_digest: transport_digest_from_anchor(item),
+                    resource_uri: observed_resource_uri(item),
                 })
             })
             .collect();
@@ -124,6 +129,8 @@ impl ProviderHistoryReplay {
                 Some(LocalPromptAnchor {
                     id: prompt_anchor_id(&item),
                     text: normalize_prompt_text(&text),
+                    transport_digest: transport_digest_from_anchor(&item),
+                    resource_uri: observed_resource_uri(&item),
                 })
             })
             .collect();
@@ -134,6 +141,7 @@ impl ProviderHistoryReplay {
         Self {
             local_prompt_anchors,
             local_prompt_cursor: 0,
+            last_local_message_id: None,
             provider_id: String::new(),
             session_id: String::new(),
             turn_index: 0,
@@ -148,6 +156,7 @@ impl ProviderHistoryReplay {
 
     pub fn begin(&mut self, provider_id: &str, session_id: &str) {
         self.local_prompt_cursor = 0;
+        self.last_local_message_id = None;
         self.provider_id.clear();
         self.provider_id.push_str(provider_id);
         self.session_id.clear();
@@ -178,6 +187,9 @@ impl ProviderHistoryReplay {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if kind == "user_message_chunk" {
+            if self.is_local_transport_resource(update) {
+                return ReplayUpdateDecision::Suppress;
+            }
             return self.observe_user_message(update);
         }
         if !is_replay_content_update(kind) {
@@ -218,6 +230,19 @@ impl ProviderHistoryReplay {
         ReplayUpdateDecision::Suppress
     }
 
+    // Text-first resource replay: require the same local turn and provider
+    // message identity. An unrelated text quoting the policy is not a resource.
+    fn is_local_transport_resource(&self, update: &Value) -> bool {
+        self.turn_origin == Some(ReplayTurnOrigin::Local)
+            && self.last_local_message_id.as_deref()
+                == update.get("messageId").and_then(Value::as_str)
+            && self
+                .local_prompt_cursor
+                .checked_sub(1)
+                .and_then(|i| self.local_prompt_anchors.get(i))
+                .is_some_and(|anchor| anchor_owns_resource(anchor, update))
+    }
+
     fn observe_user_message(&mut self, update: &Value) -> ReplayUpdateDecision {
         self.turn_index = self.turn_index.saturating_add(1);
         self.item_index = 0;
@@ -233,14 +258,59 @@ impl ProviderHistoryReplay {
         }
 
         let normalized = normalize_prompt_text(content);
+        let mut replay_digest = None;
+        let message_id = update
+            .get("messageId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let previous = self.pending_items.last().filter(|item| {
+            item.update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
+                && item.update.get("messageId").and_then(Value::as_str) == message_id
+        });
+        // Some adapters split one text block at the host/user paragraph boundary.
+        // The first chunk already lives in the ordinary pending-replay window;
+        // never drop it on spelling alone. Verify the whole *sent* text and id.
+        let split = message_id
+            .and_then(|_| previous)
+            .and_then(|item| update_text(&item.update));
+        let mut split_digest = None;
+
         if let Some(relative_index) = self.local_prompt_anchors[self.local_prompt_cursor..]
             .iter()
-            .position(|local| local.text == normalized)
+            .position(|local| {
+                local.text == normalized
+                    || local.transport_digest.as_ref().is_some_and(|digest| {
+                        digest
+                            == replay_digest
+                                .get_or_insert_with(|| digest_normalized_prompt(&normalized))
+                            || split.is_some_and(|first| {
+                                digest
+                                    == split_digest.get_or_insert_with(|| {
+                                        transport_prompt_digest(&format!("{first}\n\n{content}"))
+                                    })
+                            })
+                    })
+            })
         {
             // Provider replay is not guaranteed to contain every Gold Band prompt. Treat
             // the remaining local prompts as ordered anchors so a missing replay turn does
             // not shift every later local turn into external history.
             let matched_index = self.local_prompt_cursor.saturating_add(relative_index);
+            let anchor = &self.local_prompt_anchors[matched_index];
+            let collapse = previous.is_some_and(|item| anchor_owns_resource(anchor, &item.update))
+                || split.is_some_and(|first| {
+                    anchor.transport_digest.as_ref().is_some_and(|digest| {
+                        digest
+                            == split_digest.get_or_insert_with(|| {
+                                transport_prompt_digest(&format!("{first}\n\n{content}"))
+                            })
+                    })
+                });
+            if collapse {
+                self.pending_items.pop();
+                self.turn_index = self.turn_index.saturating_sub(1);
+            }
+            self.last_local_message_id = message_id.map(str::to_owned);
             let pending = self.flush_pending(Some(matched_index));
             self.local_prompt_cursor = matched_index.saturating_add(1);
             self.turn_origin = Some(ReplayTurnOrigin::Local);
@@ -459,6 +529,56 @@ fn update_text(update: &Value) -> Option<&str> {
         .map(str::trim)
 }
 
+fn anchor_owns_resource(anchor: &LocalPromptAnchor, update: &Value) -> bool {
+    let Some(resource) = update.pointer("/content/resource") else {
+        return false;
+    };
+    let (Some(uri), Some(text)) = (
+        resource.get("uri").and_then(Value::as_str),
+        resource.get("text").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    anchor.resource_uri.as_deref() == Some(uri)
+        && commit_origin_resource_uri(&anchor.id, text) == uri
+}
+
+pub(super) const TRANSPORT_RESOURCE_URI: &str = "transportPolicyResourceUri";
+
+pub(super) fn commit_origin_resource_uri(prompt_id: &str, rule: &str) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&(prompt_id.len() as u64).to_le_bytes());
+    hash.update(prompt_id.as_bytes());
+    hash.update(rule.as_bytes());
+    format!("urn:maling:commit-origin:{}", hash.finalize().to_hex())
+}
+
+fn observed_resource_uri(item: &AcpUiEvent) -> Option<String> {
+    item.raw
+        .as_ref()?
+        .get(TRANSPORT_RESOURCE_URI)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub(super) const TRANSPORT_PROMPT_DIGEST: &str = "transportPromptDigest";
+
+fn transport_digest_from_anchor(item: &AcpUiEvent) -> Option<String> {
+    item.raw
+        .as_ref()?
+        .get(TRANSPORT_PROMPT_DIGEST)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn digest_normalized_prompt(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+pub(super) fn transport_prompt_digest(text: &str) -> String {
+    digest_normalized_prompt(&normalize_prompt_text(text))
+}
+
 fn normalize_prompt_text(value: &str) -> String {
     value.replace("\r\n", "\n").trim().to_string()
 }
@@ -527,6 +647,64 @@ mod tests {
                 "source": "goldBandPrompt",
                 "promptId": format!("prompt-{index}")
             })),
+        }
+    }
+
+    #[test]
+    fn commit_origin_replay_matches_wire_digest_without_hiding_unrelated_messages() {
+        let decorated = "host policy\n\nuser text";
+        let mut anchor = local_prompt(1, "user text");
+        anchor.raw.as_mut().unwrap()[super::TRANSPORT_PROMPT_DIGEST] =
+            json!(super::transport_prompt_digest(decorated));
+        for mut replay in [
+            ProviderHistoryReplay::from_timeline(&[anchor.clone()]),
+            ProviderHistoryReplay::from_prompt_anchors([anchor]),
+        ] {
+            replay.begin("custom-adapter", "session-1");
+            for text in ["host policy\r\n\r\nuser text", "different message"] {
+                replay.observe(&json!({"sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":text}}));
+            }
+            let ReplayUpdateDecision::Import { items } = replay.finish() else {
+                panic!("external message must remain visible");
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].update["content"]["text"], "different message");
+        }
+    }
+
+    #[test]
+    fn commit_origin_replay_correlates_split_blocks_without_erasing_external_lookalikes() {
+        let text = |value: &str, id: &str| json!({"sessionUpdate":"user_message_chunk","messageId":id,"content":{"type":"text","text":value}});
+        let uri = super::commit_origin_resource_uri("prompt-1", "host policy");
+        let resource = |id: &str| json!({"sessionUpdate":"user_message_chunk","messageId":id,"content":{"type":"resource","resource":{"uri":uri,"text":"host policy"}}});
+        for (embedded, first) in [(true, true), (true, false), (false, true)] {
+            let mut anchor = local_prompt(1, "user text");
+            let raw = anchor.raw.as_mut().unwrap();
+            if embedded {
+                raw[super::TRANSPORT_RESOURCE_URI] = json!(uri);
+            } else {
+                raw[super::TRANSPORT_PROMPT_DIGEST] =
+                    json!(super::transport_prompt_digest("host policy\n\nuser text"));
+            }
+            let mut replay = ProviderHistoryReplay::from_timeline(&[anchor]);
+            replay.begin("custom", "session");
+            let host = if embedded {
+                resource("m1")
+            } else {
+                text("host policy", "m1")
+            };
+            let user = text("user text", "m1");
+            let frames = if first { [host, user] } else { [user, host] };
+            for frame in frames {
+                assert_eq!(replay.observe(&frame), ReplayUpdateDecision::Suppress);
+            }
+            // Same text, different external message: never remove it by global string matching.
+            replay.observe(&text("host policy", "m2"));
+            let ReplayUpdateDecision::Import { items } = replay.finish() else {
+                panic!("missing external message")
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].update["messageId"], "m2");
         }
     }
 

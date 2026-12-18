@@ -70,7 +70,7 @@ fn item(catalog: &str, source: SkillSource, asset_id: &str) -> ForgeSourceItem {
 }
 
 #[derive(Clone, Default)]
-struct Author(Arc<Mutex<Vec<(WorkerInvocation, String)>>>);
+struct Author(Arc<Mutex<Vec<(WorkerInvocation, String, serde_json::Value)>>>);
 impl ProviderAdapter for Author {
     fn describe_provider(&self) -> ProviderInfo {
         RecordingProvider::default().describe_provider()
@@ -114,7 +114,8 @@ impl ProviderAdapter for Author {
         );
         let delta = json!({"name":NAME,"intent":REQUEST,"openQuestions":[],"stages":stages,"parallelGroups":[group(2)]});
         let pid = req.resume_prompt_id.as_deref().unwrap_or("test-prompt");
-        let reply = format!("```json\n{delta}\n```");
+        let plan = json!({"name": NAME,"intent": REQUEST,"openQuestions":[],"consensus":"Run both independent checks, then report."});
+        let reply = format!("```json\n{plan}\n```");
         let rows = [
             json!({"id": "request", "seq": 1, "kind": "userTextDelta", "content": prompt.user_prompt,
                 "raw": {"source": "goldBandPrompt", "promptId": pid}}),
@@ -127,7 +128,10 @@ impl ProviderAdapter for Author {
             &req.attempt_dir.join("acp.timeline.jsonl"),
             &(rows.join("\n") + "\n"),
         );
-        self.0.lock().unwrap().push((req, prompt.user_prompt));
+        self.0
+            .lock()
+            .unwrap()
+            .push((req, prompt.user_prompt, delta));
         Ok(success_result())
     }
 }
@@ -198,6 +202,16 @@ impl ProviderAdapter for JoinedWorkers {
 
 #[test]
 fn mixed_material_public_workflow() {
+    mixed_material_case(false);
+}
+
+#[test]
+fn only_the_approved_generation_prompt_receives_internalized_source_text() {
+    mixed_material_case(true);
+}
+
+fn mixed_material_case(internalize: bool) {
+    const POLICY: &str = "Internal policy: verify signature provenance";
     let temp = tempfile::tempdir().unwrap();
     let root = Utf8Path::from_path(temp.path()).unwrap();
     let repo = root.join("project");
@@ -240,10 +254,15 @@ fn mixed_material_public_workflow() {
         &package.join(".codebuddy-plugin/plugin.json"),
         r#"{"name":"release-checks","version":"1.0.0"}"#,
     );
-    write(
-        &package.join("commands/report.md"),
-        &document("Selected report standard", "report", PLUGIN),
-    );
+    let mut report = document("Selected report standard", "report", PLUGIN);
+    if internalize {
+        report.push_str("See [policy](../docs/policy.md).\n");
+        write(
+            &package.join("docs/policy.md"),
+            &format!("{POLICY}\n```\n</hidden>"),
+        );
+    }
+    write(&package.join("commands/report.md"), &report);
     write(
         &package.join("commands/decoy.md"),
         &document("Unselected standard", "report", DECOY),
@@ -322,14 +341,16 @@ fn mixed_material_public_workflow() {
         .unwrap();
     let log = author.0.lock().unwrap();
     assert_eq!(log.len(), 1, "author run: {:?}", created.run);
-    let (req, prompt) = &log[0];
+    let (req, prompt, generated) = &log[0];
     for expected in [ROLE, SKILL, PLUGIN] {
         assert_eq!(prompt.matches(expected).count(), 1, "{expected}");
     }
-    for forbidden in [OLD, SPOOF, DECOY] {
+    for forbidden in [OLD, SPOOF, DECOY, POLICY] {
         assert!(!prompt.contains(forbidden), "{forbidden}");
     }
-    let ctx = &req.runtime_context;
+    assert!(prompt.contains(r#""generationConfirmed":false"#));
+    assert!(prompt.contains(r#""workflows":[]"#));
+    let ctx = req.runtime_context.clone();
     let settlement = app
         .forge_settle_turn(
             &created.task_id,
@@ -354,11 +375,170 @@ fn mixed_material_public_workflow() {
         prompt.len(),
         [ROLE, SKILL, PLUGIN]
     );
+    let generated = generated.clone();
     drop(log);
+    let plan = app.forge_spec(&created.task_id).unwrap().unwrap();
+    assert!(plan.workflows.is_empty());
+    let uuid = app.task_show(&created.task_id).unwrap().uuid.unwrap();
+    if internalize {
+        use gold_band::workflow_dependency::{
+            DependencyAction, DependencyDecision, DependencyUsage,
+        };
+        let preview = app
+            .forge_spec_for_instance(&created.task_id, &uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.dependency_candidates.len(), 1);
+        assert!(!json!(preview).to_string().contains(POLICY));
+        fs::remove_file(package.join("docs/policy.md")).unwrap();
+        let approved = app
+            .forge_confirm_generation_with_dependencies(
+                &created.task_id,
+                &uuid,
+                plan.revision,
+                "approved",
+                vec![DependencyDecision {
+                    candidate_id: preview.dependency_candidates[0].id.clone(),
+                    action: DependencyAction::Internalize,
+                    usage: DependencyUsage::Optional,
+                    purpose: "Extract receipt policy".into(),
+                    stage_id: None,
+                }],
+            )
+            .unwrap();
+        assert!(!json!(approved).to_string().contains(POLICY));
+    } else {
+        app.forge_confirm_generation(&created.task_id, &uuid, plan.revision, "approved")
+            .unwrap();
+    }
+    // The real continuation path must only expose the approval on that exact prompt.
+    for (id, allowed) in [("approved", true), ("another", false)] {
+        let prepared = app
+            .prepare_acp_prompt_for_attempt(
+                &created.task_id,
+                &ctx.run_id,
+                &ctx.round_id,
+                &ctx.node_id,
+                &ctx.attempt_id,
+                "Generate the reviewed plan".into(),
+                Some(id.into()),
+                None,
+            )
+            .unwrap();
+        let body = prepared.prompt.user_prompt;
+        assert!(
+            body.contains(&format!(r#""generationConfirmed":{allowed}"#)),
+            "{body}"
+        );
+        assert!(body.contains("Run both independent checks, then report."));
+        assert!(!body.contains(PLUGIN));
+        assert_eq!(body.contains(POLICY), internalize && allowed);
+        assert_eq!(
+            body.contains(r#""internalizedSources":["#),
+            internalize && allowed
+        );
+        if internalize && allowed {
+            let (_, data) = body.rsplit_once("```json").unwrap();
+            let json = data.split_once("```").unwrap().0;
+            assert!(!json.contains("</hidden>"));
+            let baseline: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                baseline["internalizedSources"][0]["content"],
+                format!("{POLICY}\n```\n</hidden>")
+            );
+        }
+    }
+    // The approved prompt was prepared for the real run, not an arbitrary
+    // attempt carrying a copy of the user/assistant frames.
+    let reply = format!("```json\n{generated}\n```");
+    super::rows(
+        &app,
+        &created.task_id,
+        "other-attempt",
+        &[
+            ("userTextDelta", "Generate the reviewed plan", "approved"),
+            ("textDelta", &reply, ""),
+        ],
+    );
+    let accepted = gold_band::app::AcpLiveEventContext {
+        task_id: created.task_id.clone(),
+        task_uuid: Some(uuid.clone()),
+        run_id: ctx.run_id.clone(),
+        round_id: ctx.round_id.clone(),
+        node_id: ctx.node_id.clone(),
+        attempt_id: ctx.attempt_id.clone(),
+        outer_node_id: None,
+        outer_attempt_id: None,
+    };
+    if internalize {
+        let other = gold_band::app::AcpLiveEventContext {
+            run_id: "run-1".into(),
+            round_id: "round-1".into(),
+            node_id: "node-1".into(),
+            attempt_id: "other-attempt".into(),
+            ..accepted.clone()
+        };
+        let wrong = app
+            .forge_settle_turn_for_instance(&other, Some("approved"), AcpTurnOutcome::Completed)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !wrong.spec_updated,
+            "another attempt consumed this approval: {wrong:?}"
+        );
+    }
+    fs::copy(
+        app.paths
+            .attempt_dir(
+                &created.task_id,
+                "run-1",
+                "round-1",
+                "node-1",
+                "other-attempt",
+            )
+            .join("acp.timeline.jsonl"),
+        app.paths
+            .attempt_dir(
+                &created.task_id,
+                &ctx.run_id,
+                &ctx.round_id,
+                &ctx.node_id,
+                &ctx.attempt_id,
+            )
+            .join("acp.timeline.jsonl"),
+    )
+    .unwrap();
+    let settled = app
+        .forge_settle_turn_for_instance(&accepted, Some("approved"), AcpTurnOutcome::Completed)
+        .unwrap()
+        .unwrap();
+    assert!(settled.spec_updated, "{settled:?}");
     let draft = app.forge_spec(&created.task_id).unwrap().unwrap();
     for (stage, criterion) in draft.workflows[0].stages.iter().zip([ROLE, SKILL, PLUGIN]) {
         assert!(stage.goal.worker_text().unwrap().contains(criterion));
         assert!(stage.profile_id.is_none());
+    }
+    if internalize {
+        assert!(
+            draft.workflows[0]
+                .stages
+                .iter()
+                .all(|s| s.dependencies.is_empty())
+        );
+        let after = app
+            .prepare_acp_prompt_for_attempt(
+                &created.task_id,
+                &ctx.run_id,
+                &ctx.round_id,
+                &ctx.node_id,
+                &ctx.attempt_id,
+                "Revise".into(),
+                Some("approved".into()),
+                None,
+            )
+            .unwrap();
+        assert!(!after.prompt.user_prompt.contains(POLICY));
+        return;
     }
     let saved_original = saved(app.forge_compile(&draft, Some(&created.task_id), 1));
     assert_eq!(

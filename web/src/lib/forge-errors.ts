@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 import type { ForgeErrorVm, ForgeSpecVm } from '../types';
-import { FORGE_MAX_REPAIR_ATTEMPTS, type ForgeRepairState } from './forge-repair-loop';
+import { FORGE_MAX_REPAIR_ATTEMPTS, isDependencyError, type ForgeRepairState } from './forge-repair-loop';
 
 const GOAL_ELEMENTS = new Set(['input', 'output', 'boundary', 'acceptance']);
 
@@ -54,6 +54,12 @@ export function forgeStageOrdinal(spec: ForgeSpecVm | null, stageId: string): nu
  * 语言生成；stage 以草稿中的序号指代，用户能直接对上预览里的那一行。
  */
 export function forgeErrorText(t: TFunction, error: ForgeErrorVm, spec: ForgeSpecVm | null): string {
+  if (isDependencyError(error.code)) {
+    const code = error.code === 'forge/dependency-review-required' ? 'workflow-dependency.review-required' : error.code;
+    const location = [error.context?.nodeId ?? error.context?.stage, error.context?.dependencyId]
+      .filter((value): value is string => typeof value === 'string' && !!value);
+    return [...location, t(`errors.${code}`, { defaultValue: t('errors.workflow-dependency.invalid') })].join(' · ');
+  }
   const context = readContext(error);
   const stageId = context.stage ?? '';
   const ordinal = stageId ? forgeStageOrdinal(spec, stageId) : null;
@@ -61,6 +67,8 @@ export function forgeErrorText(t: TFunction, error: ForgeErrorVm, spec: ForgeSpe
   switch (error.code) {
     case 'forge/invalid-task-locator':
     case 'forge/not-generation-task': return t('errors.conversation.task-not-found');
+    case 'forge/draft-missing': return t('errors.forge.draft-missing');
+    case 'forge/confirmation-required': return t('forge.preview.clarifying');
     case 'forge/title-sync-pending': return t('forge.preview.titleSyncPending');
     case 'forge/baseline-too-large': return t('forge.preview.baselineTooLarge');
     case 'forge/target-unavailable': return t('errors.forge.target-unavailable');
@@ -113,7 +121,7 @@ export function forgeErrorText(t: TFunction, error: ForgeErrorVm, spec: ForgeSpe
  */
 export function forgeCommandErrorText(t: TFunction, error: unknown): string | null {
   const code = (error as { code?: unknown } | null)?.code;
-  if (typeof code !== 'string' || !code.startsWith('forge/')) return null;
+  if (typeof code !== 'string' || !(code.startsWith('forge/') || isDependencyError(code))) return null;
   const params = (error as { params?: unknown }).params;
   return forgeErrorText(
     t,
@@ -135,7 +143,8 @@ export function forgeRepairText(t: TFunction, state: ForgeRepairState): string |
         case 'exhausted':
           return t('forge.repair.exhausted', { attempt: state.attempt });
         case 'handed-back':
-          return t('forge.repair.handedBack');
+          return state.errors.some(error => isDependencyError(error.code))
+            ? t('errors.workflow-dependency.review-required') : t('forge.repair.handedBack');
         case 'busy':
           return t('forge.repair.busy');
         case 'unavailable':

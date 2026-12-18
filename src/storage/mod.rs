@@ -18,6 +18,35 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
+/// Pin a trusted root for a batch of reads. A later rename or reuse of the
+/// directory name must not redirect reads into a different task instance.
+#[derive(Debug)]
+pub struct PlainFileRoot(pub(crate) cap_std::fs::Dir);
+
+impl PlainFileRoot {
+    pub fn bind(root: &Path) -> Result<Self> {
+        Ok(Self(cap_std::fs::Dir::open_ambient_dir(
+            root,
+            cap_std::ambient_authority(),
+        )?))
+    }
+
+    fn child(&self, name: &str) -> Result<Self> {
+        crate::skill::runtime::validate_component(name)?;
+        Ok(Self(crate::skill::bundle_fs::plain_dir(
+            &self.0,
+            name.as_ref(),
+        )?))
+    }
+
+    /// Reject symlinks, reparse points and hard-linked files, including the leaf.
+    pub fn open(&self, relative: &Path) -> Result<std::fs::File> {
+        let relative =
+            Utf8Path::from_path(relative).ok_or_else(|| anyhow::anyhow!("invalid file path"))?;
+        crate::skill::runtime::open_relative(&self.0, relative)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StoragePathConfig {
     pub app_key: &'static str,
@@ -451,6 +480,28 @@ impl GoldBandPaths {
 
     pub fn task_file(&self, task_id: &str) -> Utf8PathBuf {
         self.task_dir(task_id).join("task.json")
+    }
+
+    /// Pin the exact project and task directory, not a symlink to a sibling
+    /// project, before reading private resources or building a support archive.
+    pub fn open_task_root(&self, task_id: &str) -> Result<PlainFileRoot> {
+        let root = &self.user_gold_band_root;
+        anyhow::ensure!(
+            root.is_absolute() && self.runtime_root == self.projects_dir().join(&self.project_id),
+            "invalid project root"
+        );
+        let base = root
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid user home"))?;
+        let app = root
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("invalid application directory"))?;
+        PlainFileRoot::bind(base.as_std_path())?
+            .child(app)?
+            .child("projects")?
+            .child(&self.project_id)?
+            .child("tasks")?
+            .child(task_id)
     }
 
     pub fn conversation_attention_file(&self) -> Utf8PathBuf {
@@ -1194,7 +1245,7 @@ pub fn load_settings_file(path: &Utf8Path) -> Result<SettingsConfig> {
 }
 
 fn load_settings_file_unlocked(path: &Utf8Path) -> Result<SettingsConfig> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(SettingsConfig {
             storage_revision: configuration::FileRevision::Missing,
             ..SettingsConfig::default()

@@ -23,6 +23,11 @@ import type {
   ForgeSessionCreatedVm,
   ForgeOnFailureVm,
   ForgeSourceDigestVm,
+  DependencyDecision,
+  DependencyGrant,
+  DependencyKind,
+  DependencyTarget,
+  WorkflowDependency,
   ForgeSourceItemVm,
   ForgeSourceSummaryVm,
   ForgeSpecVm,
@@ -469,6 +474,9 @@ export interface RuntimeApi {
   getGitCommitReview(projectId: string, workspacePath: string | null | undefined, query: GitCommitReviewQueryVm): Promise<GitCommitReviewVm>;
   getGitCommitReviewStatistics(projectId: string, workspacePath: string | null | undefined, review: GitCommitReviewVm): Promise<GitCommitReviewVm>;
   getGitCommitReachability(projectId: string, workspacePath: string | null | undefined, query: GitCommitReachabilityQueryVm): Promise<GitCommitReachabilityVm>;
+  getCommitSourceMarkerSettings(): Promise<import('../types').CommitSourceMarkerSettingsVm>;
+  saveCommitSourceMarkerSettings(commitSourceMarkerEnabled: boolean): Promise<import('../types').CommitSourceMarkerSettingsVm>;
+  previewGitCommitMessage(projectId: string, workspacePath: string, subject: string, body: string | null): Promise<import('../types').GitCommitMessagePreviewVm>;
   executeGitMutation(projectId: string, workspacePath: string | null | undefined, input: GitMutationRequestVm): Promise<GitMutationResultVm>;
   getGitComparison(projectId: string, source: GitComparisonSourceVm): Promise<GitFileComparisonVm>;
   prepareGitPush(projectId: string, workspacePath: string | null | undefined, input: GitPushIntentVm): Promise<GitPreparedPushVm>;
@@ -735,6 +743,13 @@ export interface RuntimeApi {
   forgeSourceDigest(projectId: string, taskId: string, session?: import('../types').ForgeSourceSessionVm): Promise<ForgeSourceDigestVm>;
   forgeItemsDigest(projectId: string, items: ForgeSourceItemVm[]): Promise<ForgeSourceSummaryVm[]>;
   forgeGetSpec(projectId: string, taskId: string, taskUuid: string): Promise<ForgeSpecVm | null>;
+  forgeConfirmGeneration(projectId: string, taskId: string, taskUuid: string, revision: number, promptId: string, decisions?: DependencyDecision[]): Promise<ForgeSpecVm>;
+  forgeReviewDependencies(projectId: string, taskId: string, taskUuid: string, revision: number, decisions: DependencyDecision[]): Promise<ForgeSpecVm>;
+  pickWorkflowDependency(projectId: string, kind: DependencyKind): Promise<WorkflowDependency | null>;
+  listWorkflowDependencyServers(projectId: string): Promise<Array<{ id: string; name: string }>>;
+  checkWorkflowDependency(projectId: string, target: DependencyTarget): Promise<void>;
+  grantWorkflowDependency(projectId: string, target: DependencyTarget, grant: DependencyGrant): Promise<boolean>;
+  revokeWorkflowDependency(projectId: string, target: DependencyTarget): Promise<void>;
   forgeSaveSpec(projectId: string, taskId: string, spec: ForgeSpecVm, taskUuid: string): Promise<ForgeSpecVm>;
   /** repairAttempt：若未通过校验，将要发出的修正轮次（只影响修正提示词里的轮次编号）。 */
   forgeCompile(projectId: string, spec: ForgeSpecVm, task?: { taskId: string; taskUuid: string } | null, repairAttempt?: number, copy?: { workflowId: string; name: string }): Promise<ForgeCompileOutcomeVm>;

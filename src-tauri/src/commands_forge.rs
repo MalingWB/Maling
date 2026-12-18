@@ -4,6 +4,7 @@
 //! `workspace_entry_for_project` 解析项目 app；用户级命令（编译保存、
 //! 反投影）走主 app——模板库是用户级全局（方案 §5.2 挂靠模型）。
 
+#[cfg(test)]
 use gold_band::app::forge_service::CreateForgeTaskInput;
 use gold_band::forge::spec::ForgeSpec;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,8 @@ use crate::commands::{CommandErrorVm, CommandResult, command_error, spawn_blocki
 use crate::conversation_workspace::{app_for_workspace, workspace_entry_for_project};
 use crate::state::DesktopState;
 
-/// `forge_create_session` 输入。
+/// Synthetic task constructor used by native management tests only.
+#[cfg(test)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeCreateSessionInputVm {
@@ -26,7 +28,7 @@ pub struct ForgeCreateSessionInputVm {
     pub context_content: String,
 }
 
-/// `forge_create_session` 输出。
+/// Newly created trial session.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeSessionCreatedVm {
@@ -74,7 +76,7 @@ pub struct ForgeTurnSettledErrorVm {
 }
 
 /// 解析项目作用域 app：不存在的项目报结构化错误码。
-fn project_scoped_app(
+pub(crate) fn project_scoped_app(
     context: &crate::state::DesktopContext,
     project_id: &str,
 ) -> CommandResult<(gold_band::app::App, String)> {
@@ -124,7 +126,8 @@ pub async fn forge_source_digest(
     .await
 }
 
-/// 入口 A：创建 Forge 铸造会话（origin=Forge，对话型单节点工作流）。
+/// Production uses create_conversation_run, never this test fixture.
+#[cfg(test)]
 #[tauri::command]
 pub async fn forge_create_session(
     state: State<'_, DesktopState>,
@@ -163,11 +166,55 @@ pub async fn forge_get_spec(
     project_id: String,
     task_id: String,
     task_uuid: String,
-) -> CommandResult<Option<ForgeSpec>> {
+) -> CommandResult<Option<gold_band::app::forge_service::ForgePreview>> {
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
         let (app, _project_id) = project_scoped_app(&context, &project_id)?;
         app.forge_spec_for_instance(&task_id, &task_uuid)
+            .map_err(command_error)
+    })
+    .await
+}
+
+/// Approve the reviewed revision for one ACP prompt; the conversation owns dispatch.
+#[tauri::command]
+pub async fn forge_confirm_generation(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+    revision: u64,
+    prompt_id: String,
+    decisions: Option<Vec<gold_band::workflow_dependency::DependencyDecision>>,
+) -> CommandResult<gold_band::app::forge_service::ForgePreview> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _) = project_scoped_app(&context, &project_id)?;
+        app.forge_confirm_generation_with_dependencies(
+            &task_id,
+            &task_uuid,
+            revision,
+            &prompt_id,
+            decisions.unwrap_or_default(),
+        )
+        .map_err(command_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn forge_review_dependencies(
+    state: State<'_, DesktopState>,
+    project_id: String,
+    task_id: String,
+    task_uuid: String,
+    revision: u64,
+    decisions: Vec<gold_band::workflow_dependency::DependencyDecision>,
+) -> CommandResult<gold_band::app::forge_service::ForgePreview> {
+    let context = state.context().map_err(command_error)?;
+    spawn_blocking_command(move || {
+        let (app, _) = project_scoped_app(&context, &project_id)?;
+        app.forge_review_dependencies(&task_id, &task_uuid, revision, decisions)
             .map_err(command_error)
     })
     .await

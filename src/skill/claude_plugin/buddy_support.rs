@@ -50,6 +50,7 @@ pub(super) fn inspect(
     rel: &Utf8Path,
     main_bytes: usize,
     entries_left: &mut usize,
+    request: Option<&super::PackageBudget>,
     read: bool,
 ) -> Result<Support, InspectionError> {
     let incomplete = || blocked(InspectionIncomplete, None);
@@ -72,6 +73,11 @@ pub(super) fn inspect(
         }
         .map_err(|_| blocked(InspectionIncomplete, Some(&prefix)))?;
         for e in iter {
+            // Revision checks enumerate even ignored and blocked sidecars. Count those
+            // probes in the same request as installation and definition discovery.
+            if request.is_some_and(|budget| !budget.index_entry()) {
+                return Err(InspectionError::SharedBudgetExhausted);
+            }
             *entries_left = entries_left
                 .checked_sub(1)
                 .ok_or(InspectionError::SharedBudgetExhausted)?;

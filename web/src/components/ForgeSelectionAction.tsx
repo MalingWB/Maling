@@ -89,7 +89,8 @@ function ForgeSelectionList({ entries, onRemove, onClear }: {
       </div>
       <ScrollArea className="[&>[data-slot=scroll-area-viewport]]:max-h-[min(18rem,calc(var(--radix-popover-content-available-height)_-_3.5rem))]">
         <ul className="min-w-0 space-y-0.5 p-2">
-          {entries.map(({ item, name, kind, origin }) => {
+          {entries.map(entry => {
+            const { item, name, kind, origin } = entry;
             const key = forgeItemKey(item);
             return (
               <li
@@ -106,6 +107,9 @@ function ForgeSelectionList({ entries, onRemove, onClear }: {
                     {t(`forge.itemsPrefill.scope.${item.source}`)}
                     {origin ? <><span className="mx-1.5" aria-hidden="true">·</span><span className="truncate">{origin}</span></> : null}
                   </span>
+                  {entry.kind === 'pluginPackage' && <span className="mt-0.5 block break-words tabular-nums text-muted-foreground">
+                    {t('plugin.packageSelection', { selected: entry.total - entry.item.excludedAssetIds.length, total: entry.total })}
+                  </span>}
                 </div>
                 <Button
                   type="button" size="icon" variant="ghost"

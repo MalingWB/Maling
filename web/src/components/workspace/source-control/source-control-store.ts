@@ -626,9 +626,9 @@ export class SourceControlStore {
     try {
       const result = await this.api.executeMutation(projectId, workspaceScopePath, {
         ...input,
-        expectedRevision: isWorkspaceMutation(input)
+        expectedRevision: input.expectedRevision ?? (isWorkspaceMutation(input)
           ? snapshot.repository.revision
-          : runtime.snapshot.catalog?.catalogRevision,
+          : runtime.snapshot.catalog?.catalogRevision),
       });
       mutationApplied = true;
       if (runtime.repositoryRequestRevision !== requestRevision) return;

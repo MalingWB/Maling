@@ -60,7 +60,10 @@ import {
   type SkillSheetMode,
 } from '@/lib/skill-sheet-form';
 import { skillStorageHint } from '@/lib/skill-storage-hint';
-import { forgeItemKey, MAX_FORGE_ITEMS, profileForgeEntry, pruneForgeSelection, skillForgeEntry, type ForgeSelectionEntry } from '@/lib/forge-items';
+import {
+  forgeItemKey, MAX_FORGE_ITEMS, profileForgeEntry, pruneForgeSelection, reconcilePluginSelection,
+  sameForgeSelection, skillForgeEntry, toggleForgeSelection, type ForgeSelectionEntry,
+} from '@/lib/forge-items';
 import { readRememberedSkillProjectWorkspace, rememberSkillProjectWorkspace } from '@/lib/skill-workspace-memory';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
 import { initialProfileImportState, profileImportReducer } from '@/lib/profile-import-state';
@@ -83,7 +86,7 @@ function EntityRefreshButton({ label, loading, onRefresh }: { label: string; loa
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Button variant="outline" size="icon" className="size-8" disabled={loading} onClick={onRefresh} aria-label={label}>
+        <Button data-entity-refresh variant="outline" size="icon" className="size-8" disabled={loading} onClick={onRefresh} aria-label={label}>
           <RefreshCw className={cn('size-4', loading && 'animate-spin')} />
         </Button>
       </TooltipTrigger>
@@ -179,12 +182,22 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   const [skillTab, setSkillTab] = useState<SkillTab>('global');
   const skillLoading = skillTab === 'global' ? globalSkillLoading : projectSkillLoading;
   const [skillQuery, setSkillQuery] = useState('');
-  /// 已选素材集合：canonical 身份（catalog/source/assetId）+ 页头清单核对所需的
-  /// 轻量展示信息（名称、种类）。只来自各列表已加载的元数据，不预读其他目录。
-  const [forgeSelection, setForgeSelection] = useState<Map<string, ForgeSelectionEntry>>(() => new Map());
+  // 单项和整包共用有序清单，选择与校验提示在同一次更新内收敛。
+  const [{ entries: forgeSelection, error: forgeError }, setForgeState] = useState(() => ({
+    entries: new Map<string, ForgeSelectionEntry>(), error: null as string | null,
+  }));
+  function setForgeError(error: string | null) {
+    setForgeState(prev => ({ ...prev, error }));
+  }
+  function pruneSelection(inScope: (item: ForgeSourceItemVm) => boolean, list: () => ForgeSelectionEntry[]) {
+    setForgeState(prev => {
+      if (!prev.entries.size) return prev;
+      const entries = pruneForgeSelection(prev.entries, inScope, list());
+      return entries === prev.entries ? prev : { ...prev, entries };
+    });
+  }
   const [forgeAnchorOpen, setForgeAnchorOpen] = useState(false);
   const [forgeBusy, setForgeBusy] = useState(false);
-  const [forgeError, setForgeError] = useState<string | null>(null);
   const forgePending = useRef(false);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -195,7 +208,8 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   // 远程来源 SKILL 同步弹窗（仅全局 Tab 展示入口；拉取目标恒为全局库）。
   const [remoteSyncOpen, setRemoteSyncOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [workspaces, setWorkspaces] = useState<ConversationWorkspaceVm[]>([]);
+  const [workspaceList, setWorkspaceList] = useState<ConversationWorkspaceVm[] | { error: string } | null>(null);
+  const workspaces = Array.isArray(workspaceList) ? workspaceList : [];
   const needsSkillContext = activeTab === 'skills' || skillSheetMode === 'create';
   const project = workspaces.find(w => w.projectId === selectedProjectId);
   const selectedWorkspace = project?.workspacePath ?? '';
@@ -208,7 +222,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     if (id === currentProjectId.current) return;
     currentProjectId.current = id;
     setSelectedProjectId(id); setProjectSkills([]); setSkillQuery(''); setSkillError(null);
-    setForgeSelection(prev => pruneForgeSelection(prev, item => item.source === 'project', []));
+    pruneSelection(item => item.source === 'project', () => []);
     setForgeAnchorOpen(false); setForgeAnchorChoice('');
     setSkillDeleteTarget(null); setSkillSheetMode(null);
   }
@@ -254,23 +268,15 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   latestSelection.current = forgeSelection;
   const toggleForgeItem = (entry: ForgeSelectionEntry) => {
     if (forgePending.current) return;
-    const key = forgeItemKey(entry.item);
-    if (!forgeSelection.has(key) && forgeSelection.size >= MAX_FORGE_ITEMS) {
-      setForgeError(t('contextManagement.skills.forgeLimit', { count: MAX_FORGE_ITEMS }));
-      return;
-    }
-    setForgeError(null);
-    setForgeSelection(prev => {
-      const next = new Map(prev);
-      if (next.has(key)) next.delete(key);
-      else if (next.size < MAX_FORGE_ITEMS) next.set(key, entry);
-      return next;
+    setForgeState(prev => {
+      const entries = toggleForgeSelection(prev.entries, entry);
+      return entries ? { entries, error: null } : { ...prev, error: t('contextManagement.skills.forgeLimit', { count: MAX_FORGE_ITEMS }) };
     });
   };
   async function loadWorkspaces() {
     const next = await reads.current.run('forge-workspaces', getConversationWorkspaces);
     if (mounted.current) {
-      setWorkspaces(next);
+      setWorkspaceList(next);
       if (!next.some(w => w.projectId === currentProjectId.current)) {
         const remembered = readRememberedSkillProjectWorkspace(next);
         changeWorkspace(next.find(w => w.workspacePath === remembered)?.projectId ?? null);
@@ -281,7 +287,8 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   async function generateMaterials(chosenProjectId?: string) {
     if (!onForgeItems || forgePending.current || forgeSelection.size === 0) return;
     const projectOwner = currentProjectId.current;
-    const selected = [...latestSelection.current.values()].map(entry => entry.item);
+    const clicked = latestSelection.current;
+    const selected = [...clicked.values()].map(entry => entry.item);
     const projectBound = selected.some(i => i.source === 'project');
     forgePending.current = true; setForgeBusy(true); setForgeError(null);
     try {
@@ -296,9 +303,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
       }
       // 点击与慢读取交错：按有序 locator 语义核对选择。仅展示字段（改名等）
       // 刷新出的新 Map 不影响点击继续；实际增删素材则点击失效，向用户说明原因。
-      const currentKeys = [...latestSelection.current.keys()];
-      const clickedKeys = selected.map(forgeItemKey);
-      if (clickedKeys.length !== currentKeys.length || clickedKeys.some((key, index) => key !== currentKeys[index])) {
+      if (!sameForgeSelection(clicked, latestSelection.current)) {
         setForgeAnchorOpen(false); setForgeError(t('contextManagement.skills.forgeSelectionChanged')); return;
       }
       if (!target) {
@@ -308,22 +313,21 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
       }
       setForgeAnchorOpen(false);
       if (chosenProjectId) rememberSkillProjectWorkspace(target.workspacePath);
-      if (await onForgeItems(selected, target.projectId)) setForgeSelection(new Map());
+      if (await onForgeItems(selected, target.projectId)) setForgeState({ entries: new Map(), error: null });
     } catch (err) { setForgeAnchorOpen(false); setForgeError(displayAppError(t, err)); }
     finally { forgePending.current = false; setForgeBusy(false); }
   }
   const removeForgeSelection = (key: string) => {
     if (forgePending.current) return;
-    setForgeSelection(prev => {
-      if (!prev.has(key)) return prev;
-      const next = new Map(prev);
-      next.delete(key);
-      return next;
+    setForgeState(prev => {
+      const entries = new Map(prev.entries);
+      entries.delete(key);
+      return { entries, error: null };
     });
   };
   const clearForgeSelection = () => {
     if (forgePending.current) return;
-    setForgeSelection(new Map());
+    setForgeState({ entries: new Map(), error: null });
   };
   /// 页头共享生成操作（入口 B/C）：三个业务区共用一份选择，管理按钮留在局部列表。
   const forgeAction = !readOnly && onForgeItems && (
@@ -353,7 +357,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
       if (currentProjectId.current === owner) {
         setProjectSkills(next);
         const projectName = workspaces.find(w => w.projectId === owner)?.name;
-        setForgeSelection(prev => prev.size ? pruneForgeSelection(prev, item => item.catalog === 'skill' && item.source === 'project', next.map(skill => skillForgeEntry(skill, projectName))) : prev);
+        pruneSelection(item => item.catalog === 'skill' && item.source === 'project', () => next.map(skill => skillForgeEntry(skill, projectName)));
       }
     } catch (err) { if (currentProjectId.current === owner) setSkillError(displayAppError(t, err)); }
     finally { if (currentProjectId.current === owner) setProjectSkillLoading(false); }
@@ -371,7 +375,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
   function applyGlobalSkills(next: SkillMetaVm[]) {
     setGlobalSkills(next);
     // The write APIs return the app inventory, not the selected project's inventory.
-    setForgeSelection(prev => prev.size ? pruneForgeSelection(prev, item => item.catalog === 'skill' && item.source !== 'project', next.map(skill => skillForgeEntry(skill, skillHostLabel(skill)))) : prev);
+    pruneSelection(item => item.catalog === 'skill' && item.source !== 'project', () => next.map(skill => skillForgeEntry(skill, skillHostLabel(skill))));
   }
 
   /// 清单核对用的 Skill 来源标识：宿主目录（Agent 或 MALING）。
@@ -420,9 +424,18 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     }
   };
 
+  function loadSkillWorkspaces() {
+    setWorkspaceList(prev => Array.isArray(prev) ? prev : null);
+    void loadWorkspaces().catch(err => {
+      if (!mounted.current) return;
+      const error = displayAppError(t, err);
+      if (Array.isArray(workspaceList)) setSkillError(error);
+      else setWorkspaceList(prev => Array.isArray(prev) ? prev : { error });
+    });
+  }
   useEffect(() => {
     if (!needsSkillContext) return;
-    void loadWorkspaces().catch(err => { if (mounted.current) setSkillError(displayAppError(t, err)); });
+    loadSkillWorkspaces();
   }, [needsSkillContext]);
 
   const refresh = async () => {
@@ -431,7 +444,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
     try {
       const next = await reads.current.run('profiles', getProfiles, true);
       setVm(next);
-      setForgeSelection(prev => prev.size ? pruneForgeSelection(prev, item => item.catalog === 'profile', next.profiles.map(profileForgeEntry)) : prev);
+      pruneSelection(item => item.catalog === 'profile', () => next.profiles.map(profileForgeEntry));
       profileLoadedVersion.current = profileImportVersion;
     } catch (err) {
       setError(displayAppError(t, err));
@@ -1041,7 +1054,7 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
             tabs={[
               { value: 'global', label: t('contextManagement.skills.globalTab', '全局') },
               { value: 'project', label: t('contextManagement.skills.projectTab', '项目') },
-              { value: 'plugins', label: t('contextManagement.skills.plugins.tab', 'Plugin') },
+              { value: 'plugins', label: t('contextManagement.skills.plugins.tab') },
             ]}
             tabAccessory={skillTab !== 'global' && workspaces.length > 0 ? (
                 <Select disabled={forgeBusy} value={selectedProjectId ?? (skillTab === 'plugins' ? 'global' : '')} onValueChange={(v) => {
@@ -1062,8 +1075,9 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
               <>
                 <EntityRefreshButton
                   label={t('common.refresh')}
-                  loading={skillTab === 'plugins' ? pluginsLoading : skillLoading}
+                  loading={skillTab === 'plugins' ? pluginsLoading || workspaceList === null : skillLoading}
                   onRefresh={() => {
+                    if (skillTab === 'plugins' && !Array.isArray(workspaceList)) { loadSkillWorkspaces(); return; }
                     if (skillTab === 'plugins') { setPluginRefreshToken((token) => token + 1); return; }
                     refreshSkills();
                   }}
@@ -1098,9 +1112,13 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
                 ) : null}
               </>
             ) : undefined}
-            error={forgeError ?? skillError}
+            error={forgeError ?? skillError ?? (!Array.isArray(workspaceList) ? workspaceList?.error : null)}
           >
-            {skillTab === 'plugins' ? (
+            {skillTab === 'plugins' ? !Array.isArray(workspaceList) ? (
+              workspaceList === null ? <div role="status" className="flex items-center justify-center gap-2 p-5 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />{t('contextManagement.skills.plugins.loading')}
+              </div> : <Button size="sm" variant="ghost" onClick={loadSkillWorkspaces}>{t('common.retry')}</Button>
+            ) : (
               <PluginForgeAssets
                 projectId={project?.projectId ?? null} projectName={project?.name ?? null} catalog={agentRegistry?.catalog}
                 canGenerate={!!onForgeItems} readOnly={readOnly}
@@ -1110,11 +1128,15 @@ export function ContextManagementPage({ agentRegistry, onAgentRegistryChange, on
                   else if (currentProjectId.current === projectId) markProjectSkillImported();
                 }}
                 refreshToken={pluginRefreshToken}
-                isItemSelected={(item) => forgeSelection.has(forgeItemKey(item))}
+                forgeSelection={forgeSelection} forgeBusy={forgeBusy} forgeError={forgeError}
                 onToggleItem={toggleForgeItem}
-                onItemsListed={entries => {
+                onItemsListed={plugins => {
                   if (currentProjectId.current !== selectedProjectId) return;
-                  setForgeSelection(prev => pruneForgeSelection(prev, item => item.catalog === 'plugin' && (item.source !== 'project' || !!selectedProjectId), entries));
+                  setForgeState(prev => {
+                    const { entries, invalidPackage } = reconcilePluginSelection(prev.entries, plugins);
+                    if (entries === prev.entries) return prev;
+                    return { entries, error: invalidPackage ? t('plugin.packageUnavailable') : prev.error };
+                  });
                 }}
                 onLoadingChange={setPluginsLoading}
               />

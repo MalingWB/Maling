@@ -2670,17 +2670,17 @@ pub(crate) fn finished_prompt_reply(path: &Utf8Path, prompt_id: &str) -> Result<
 }
 
 /// Read only settled message bodies from a bounded window of the selected visual branch.
-/// Tool/activity payloads are never opened. The cursor is checked against the same index
-/// snapshot used to select messages, not a timestamp or another branch's sequence.
+/// Without a selection use the recent window. Otherwise read the exact reply first,
+/// then only its preceding question. Both use one index snapshot and one byte budget.
 pub(crate) fn visible_exchange_window(
     path: &Utf8Path,
     branch: &str,
-    after: Option<(&str, u64)>,
+    selected: Option<(&str, u64)>,
 ) -> Result<VisibleExchange> {
     const BLOCK_LIMIT: usize = 64;
     with_bounded_exchange_index(path, JournalRead::ReadableHistory, |index, bytes_left| {
         let Some(index) = index else {
-            return Ok(if after.is_none() {
+            return Ok(if selected.is_none() {
                 VisibleExchange::Window {
                     events: Vec::new(),
                     truncated: true,
@@ -2689,27 +2689,60 @@ pub(crate) fn visible_exchange_window(
                 VisibleExchange::Unavailable
             });
         };
-        let after_position = if let Some((id, seq)) = after {
+        let mut reader = RecordReader::new(path, index.generation);
+        let mut read_visible = |id: &str, loc: &TimelineItemLocator| -> Result<_> {
+            let event = reader.read_locator(id, loc)?;
+            let visible = event.kind == loc.kind
+                && event.seq == loc.seq
+                && event.started_seq.unwrap_or(event.seq) == loc.started_seq
+                && event.ended_seq.unwrap_or(event.seq) == loc.ended_seq
+                && super::branches::event_branch_id(&event) == branch
+                && !event
+                    .raw
+                    .as_ref()
+                    .and_then(|raw| raw.get("hiddenFromChat"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            Ok(visible.then_some(event))
+        };
+        let mut events = Vec::new();
+        let mut clipped = index.covered_offset < index.observed_length;
+        let mut blocks = index.semantic_blocks.as_slice();
+        let anchor = if let Some((id, seq)) = selected {
             let Some(loc) = index.item_locators.get(id).filter(|loc| {
                 loc.ended_seq == seq
                     && loc.branch_id == branch
+                    && loc.session_timeline_event
                     && !loc.hidden_from_chat
+                    && !loc.retry_prompt
                     && loc.kind == "textDelta"
                     && !index.is_reclassified_turn(loc)
             }) else {
                 return Ok(VisibleExchange::StaleMessage);
             };
-            Some(loc.started_seq)
+            if !take_read_bytes(bytes_left, loc.read_bytes()) {
+                return Ok(VisibleExchange::Unavailable);
+            }
+            let Some(reply) = read_visible(id, loc)? else {
+                return Ok(VisibleExchange::StaleMessage);
+            };
+            if reply.status.as_deref().is_some_and(|status| {
+                !matches!(
+                    status.trim().to_ascii_lowercase().as_str(),
+                    "complete" | "completed"
+                )
+            }) {
+                return Ok(VisibleExchange::StaleMessage);
+            }
+            events.push(reply);
+            // Blocks are ordered by start, not completion. Later history must never
+            // consume the read budget or displace a reply outside the recent window.
+            blocks = &blocks[..blocks.partition_point(|b| b.oldest_seq < loc.started_seq)];
+            Some(loc)
         } else {
             None
         };
-        let mut reader = RecordReader::new(path, index.generation);
-        let mut events = Vec::new();
-        let mut clipped = index.covered_offset < index.observed_length;
-        for (i, block) in index.semantic_blocks.iter().rev().enumerate() {
-            if after_position.is_some_and(|pos| block.oldest_seq <= pos) {
-                break;
-            }
+        'history: for (i, block) in blocks.iter().rev().enumerate() {
             if i == BLOCK_LIMIT {
                 clipped = true;
                 break;
@@ -2740,24 +2773,32 @@ pub(crate) fn visible_exchange_window(
                 {
                     continue;
                 }
+                if let Some(reply) = anchor {
+                    if loc.kind != "userTextDelta" {
+                        continue;
+                    }
+                    if let (Some(prompt), Some(question)) = (&reply.prompt_id, &loc.prompt_id)
+                        && prompt != question
+                    {
+                        continue;
+                    }
+                    if let (
+                        Some(HistoryTurnMember::Provider { turn, .. }),
+                        Some(HistoryTurnMember::Provider { turn: other, .. }),
+                    ) = (&reply.history_turn, &loc.history_turn)
+                        && turn != other
+                    {
+                        continue;
+                    }
+                }
                 if !take_read_bytes(bytes_left, loc.read_bytes()) {
                     clipped = true;
-                    continue;
-                }
-                let event = reader.read_locator(id, loc)?;
-                ensure!(
-                    event.kind == loc.kind && event.seq == loc.seq,
-                    "forge/stale-message"
-                );
-                if super::branches::event_branch_id(&event) == branch
-                    && !event
-                        .raw
-                        .as_ref()
-                        .and_then(|raw| raw.get("hiddenFromChat"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                {
+                } else if let Some(event) = read_visible(id, loc)? {
                     events.push(event);
+                }
+                // Never substitute an older question when this one is too large.
+                if anchor.is_some() {
+                    break 'history;
                 }
             }
         }

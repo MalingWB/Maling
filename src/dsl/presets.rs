@@ -35,6 +35,7 @@ pub fn direct_workflow(
         entry: "direct-agent".to_string(),
         control: WorkflowControl::default(),
         nodes: vec![NodeDsl::Worker(WorkerNode {
+            dependencies: Vec::new(),
             id: "direct-agent".to_string(),
             execution_slot_id: None,
             provider: Some(provider),

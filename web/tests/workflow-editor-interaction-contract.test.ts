@@ -93,7 +93,8 @@ describe('workflow editor interaction contracts', () => {
     const after = workflow({
       control: { max_attempts: 4, max_rounds: 2 },
       nodes: [
-        worker('plan', { goal: 'A long edited goal', model: 'gpt-5.6' }),
+        worker('plan', { goal: 'A long edited goal', model: 'gpt-5.6',
+          dependencies: [{ id: 'verify', kind: 'cli', name: 'checker', purpose: 'check status', usage: 'required' }] }),
         worker('build'),
         worker('review', {
           output: { kind: 'json', artifact: 'review-result' },

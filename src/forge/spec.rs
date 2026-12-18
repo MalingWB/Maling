@@ -32,6 +32,12 @@ pub fn stage_id_is_valid(candidate: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", content = "context", rename_all = "kebab-case")]
 pub enum ForgeError {
+    #[error("forge/dependency-review-required")]
+    DependencyReviewRequired,
+    #[error("forge/confirmation-required")]
+    ConfirmationRequired,
+    #[error("forge/draft-missing")]
+    DraftMissing,
     #[error("forge/turn-unconfirmed")]
     TurnUnconfirmed,
     #[error("forge/title-sync-pending")]
@@ -73,8 +79,8 @@ pub enum ForgeError {
     /// 失败策略指向的阶段不在同一条工作流里。
     #[error("stage `{stage}` onFailure targets unknown stage `{target}`")]
     UnknownFailureTarget { stage: String, target: String },
-    /// 同一个角色名对应了不同的已铸造角色（profileId 不一致）。
-    #[error("role `{role}` is bound to different profile ids in stages {stages}")]
+    /// 无法无歧义地按阶段绑定或分组。
+    #[error("conflicting role identity for `{role}` in stages {stages}")]
     RoleIdConflict { role: String, stages: String },
     /// 同一个角色名出现了不同的职责正文。
     #[error("role `{role}` has different roleDefinition in stages {stages}")]
@@ -104,6 +110,9 @@ impl ForgeError {
     /// 错误码字符串（前端按此分支处理）。
     pub fn code(&self) -> &'static str {
         match self {
+            Self::DependencyReviewRequired => "forge/dependency-review-required",
+            Self::ConfirmationRequired => "forge/confirmation-required",
+            Self::DraftMissing => "forge/draft-missing",
             Self::TurnUnconfirmed => "forge/turn-unconfirmed",
             Self::TitleSyncPending => "forge/title-sync-pending",
             Self::RevisionConflict { .. } => "forge/revision-conflict",
@@ -414,6 +423,8 @@ acceptance: {}",
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeStage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<crate::workflow_dependency::WorkflowDependency>,
     /// stage 标识（Spec 内稳定，用于增量修订对齐；缺省按序生成）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -447,9 +458,7 @@ pub struct ForgeStage {
 impl ForgeStage {
     /// custom 角色的角色名（去首尾空白）；内置角色返回 `None`。
     ///
-    /// 角色以名字为身份：同一条工作流里同名的 stage 共用一个角色（一份职责正文、
-    /// 一个 profileId）。只给某个 stage 换角色就是给它一个新名字；给角色改名则是
-    /// 所有用到它的 stage 一起改名。
+    /// 名称是创作标签。已绑定的角色由服务端 profileId 区分，同名不等于同一角色。
     pub fn custom_role_name(&self) -> Option<&str> {
         match &self.role {
             StageRole::Custom { profile_name } => Some(profile_name.trim()),
@@ -703,63 +712,58 @@ pub(crate) fn failure_target_errors(workflow: &ForgeWorkflow) -> Vec<ForgeError>
         .collect()
 }
 
-/// 角色身份约束（同一条工作流内）：角色以名字为身份——同名的 stage 共用一个角色，
-/// 所以同一个名字只能对应一个 profileId、一份职责正文。职责正文缺省的 stage 跟随
-/// 同名 stage 里给出的那一份，不参与比较。
+/// A workflow-local key after authority reconciliation: labels group only unpublished roles.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RoleGroupKey<'a> {
+    Bound(&'a str),
+    New(&'a str),
+}
+
+impl<'a> RoleGroupKey<'a> {
+    pub(crate) fn new(id: Option<&'a str>, name: &'a str) -> Self {
+        id.map_or_else(|| Self::New(name.trim()), Self::Bound)
+    }
+}
+
+/// Within a group, all stages must agree on the persona name and explicit charter.
 fn role_identity_errors(workflow: &ForgeWorkflow) -> Vec<ForgeError> {
-    struct RoleGroup {
+    struct RoleGroup<'a> {
         stages: Vec<String>,
-        profile_id: Option<String>,
-        definition: Option<String>,
-        id_conflict: bool,
+        name: &'a str,
+        definition: Option<&'a str>,
+        name_conflict: bool,
         definition_conflict: bool,
     }
-    let mut groups: std::collections::BTreeMap<&str, RoleGroup> = std::collections::BTreeMap::new();
+    let mut groups = std::collections::BTreeMap::new();
     for (index, stage) in workflow.stages.iter().enumerate() {
         let Some(name) = stage.custom_role_name().filter(|name| !name.is_empty()) else {
             continue;
         };
-        let group = groups.entry(name).or_insert(RoleGroup {
+        let key = RoleGroupKey::new(stage.profile_id.as_deref(), name);
+        let group = groups.entry(key).or_insert(RoleGroup {
             stages: Vec::new(),
-            profile_id: None,
+            name,
             definition: None,
-            id_conflict: false,
+            name_conflict: false,
             definition_conflict: false,
         });
         group.stages.push(stage_label(stage, index));
-        if let Some(profile_id) = stage.profile_id.as_deref() {
-            if group
-                .profile_id
-                .as_deref()
-                .is_some_and(|existing| existing != profile_id)
-            {
-                group.id_conflict = true;
-            } else {
-                group.profile_id = Some(profile_id.to_string());
-            }
-        }
+        group.name_conflict |= group.name != name;
         if let Some(definition) = stage
             .role_definition
             .as_deref()
             .map(str::trim)
             .filter(|definition| !definition.is_empty())
         {
-            if group
-                .definition
-                .as_deref()
-                .is_some_and(|existing| existing != definition)
-            {
-                group.definition_conflict = true;
-            } else {
-                group.definition = Some(definition.to_string());
-            }
+            group.definition_conflict |= *group.definition.get_or_insert(definition) != definition;
         }
     }
     groups
-        .into_iter()
-        .flat_map(|(role, group)| {
+        .into_values()
+        .flat_map(|group| {
+            let role = group.name;
             let stages = group.stages.join(", ");
-            let id = group.id_conflict.then(|| ForgeError::RoleIdConflict {
+            let id = group.name_conflict.then(|| ForgeError::RoleIdConflict {
                 role: role.to_string(),
                 stages: stages.clone(),
             });
@@ -829,6 +833,9 @@ impl ForgeSpec {
                     .id
                     .clone()
                     .unwrap_or_else(|| format!("#{}", index + 1));
+                if crate::workflow_dependency::validate_dependencies(&stage.dependencies).is_err() {
+                    errors.push(ForgeError::DependencyReviewRequired);
+                }
                 for element in stage.goal.missing_elements() {
                     errors.push(ForgeError::MissingGoalElement {
                         stage: stage_id.clone(),
@@ -957,6 +964,9 @@ pub fn spec_json_schema() -> serde_json::Value {
                 "required": ["role", "goal", "outputKind", "onFailure"],
                 "properties": {
                     "id": { "type": "string" },
+                    "dependencies": { "type": "array", "readOnly": true,
+                        "maxItems": crate::workflow_dependency::MAX_DEPENDENCIES_PER_WORKER,
+                        "items": { "type": "object", "required": ["id", "kind", "name", "purpose", "usage"] } },
                     "role": {
                         "oneOf": [
                             { "enum": ["dev", "test", "review", "plan", "accept"] },
@@ -1002,6 +1012,7 @@ mod spec_tests {
 
     fn stage(role: StageRole, goal: String) -> ForgeStage {
         ForgeStage {
+            dependencies: Vec::new(),
             id: None,
             role,
             role_definition: None,
@@ -1420,8 +1431,8 @@ mod spec_tests {
     }
 
     #[test]
-    fn a_role_name_maps_to_one_profile_id_and_one_definition() {
-        // 同名 stage 共用一个角色：id 与职责正文一致才成立。
+    fn charters_and_names_are_consistent_per_binding_not_per_display_name() {
+        // An authorized ID may have one name and charter across all its stages.
         let profile_id = "pf-role";
         let definition = "逐项复核，不修改任何文件。";
         let spec = spec_with(vec![workflow_with(vec![
@@ -1429,13 +1440,20 @@ mod spec_tests {
             custom("audit-2", "审计员", Some(profile_id), Some(definition)),
             // 职责正文缺省的 stage 跟随同名 stage 的那一份，不算冲突。
             custom("audit-3", "审计员", Some(profile_id), None),
-            // 名字相同但还没回填 id 的新 stage 同样合法（编译时归入同一个角色）。
+            // 未绑定的同名 stage 属于创作组；校验不能根据名称给它授权。
             custom("audit-4", "审计员", None, None),
         ])]);
         spec.validate().unwrap();
 
         let mut conflict = spec.clone();
         conflict.workflows[0].stages[1].profile_id = Some("pf-other".to_string());
+        conflict.workflows[0].stages[1].role_definition = Some("独立角色".into());
+        conflict.validate().unwrap();
+
+        let mut conflict = spec.clone();
+        conflict.workflows[0].stages[1].role = StageRole::Custom {
+            profile_name: "不同名称".into(),
+        };
         let error = conflict.validate().unwrap_err();
         assert!(matches!(error, ForgeError::RoleIdConflict { ref role, .. } if role == "审计员"));
 

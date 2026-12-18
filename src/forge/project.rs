@@ -249,6 +249,7 @@ fn stage_from_worker(
         builtin => (builtin, None, None),
     };
     Ok(ForgeStage {
+        dependencies: worker.dependencies.clone(),
         id: Some(node_id.to_string()),
         role,
         goal: crate::forge::spec::ForgeGoal::Projected {
@@ -448,6 +449,7 @@ pub fn write_back(
                 return node.clone();
             };
             NodeDsl::Worker(crate::dsl::WorkerNode {
+                dependencies: compiled.dependencies.clone(),
                 id: existing.id.clone(),
                 execution_slot_id: existing.execution_slot_id.clone(),
                 provider: existing.provider.clone(),
@@ -571,6 +573,7 @@ pub(crate) mod tests {
                 name: "开发测试流程".to_string(),
                 stages: vec![
                     ForgeStage {
+                        dependencies: Vec::new(),
                         id: None,
                         role: StageRole::Dev,
 
@@ -586,6 +589,7 @@ pub(crate) mod tests {
                         manual_check: false,
                     },
                     ForgeStage {
+                        dependencies: Vec::new(),
                         id: None,
                         role: StageRole::Accept,
 
@@ -678,6 +682,7 @@ pub(crate) mod tests {
         }
         // 对话修改：最前面插入新阶段、末尾阶段被删除。
         let stage_with = |id: &str, role: StageRole| ForgeStage {
+            dependencies: Vec::new(),
             id: Some(id.to_string()),
             role,
             role_definition: None,
@@ -857,6 +862,7 @@ pub(crate) mod tests {
 
     fn plain_worker(id: &str) -> NodeDsl {
         NodeDsl::Worker(crate::dsl::WorkerNode {
+            dependencies: Vec::new(),
             id: id.to_string(),
             execution_slot_id: None,
             provider: None,
@@ -1044,6 +1050,7 @@ pub(crate) mod tests {
         .unwrap();
         spec.workflows[0].stages = (0..MAX_STAGES_PER_WORKFLOW + 1)
             .map(|_| ForgeStage {
+                dependencies: Vec::new(),
                 id: None,
                 role: StageRole::Dev,
 

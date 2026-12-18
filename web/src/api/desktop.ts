@@ -120,6 +120,15 @@ export const desktopApi: RuntimeApi = {
   getGitCommitReachability(projectId, workspacePath, query) {
     return invokeCommand('get_git_commit_reachability', { projectId, workspacePath, query });
   },
+  getCommitSourceMarkerSettings() {
+    return invokeCommand('get_commit_source_marker_settings');
+  },
+  saveCommitSourceMarkerSettings(commitSourceMarkerEnabled) {
+    return invokeCommand('save_commit_source_marker_settings', { commitSourceMarkerEnabled });
+  },
+  previewGitCommitMessage(projectId, workspacePath, subject, body) {
+    return invokeCommand('preview_git_commit_message', { projectId, workspacePath, subject, body });
+  },
   executeGitMutation(projectId, workspacePath, input) {
     return invokeCommand('execute_git_mutation', { projectId, workspacePath, input });
   },
@@ -1050,6 +1059,27 @@ export const desktopApi: RuntimeApi = {
   },
   forgeGetSpec(projectId, taskId, taskUuid) {
     return invokeCommand<ForgeSpecVm | null>('forge_get_spec', { projectId, taskId, taskUuid });
+  },
+  forgeConfirmGeneration(projectId, taskId, taskUuid, revision, promptId, decisions) {
+    return invokeCommand<ForgeSpecVm>('forge_confirm_generation', { projectId, taskId, taskUuid, revision, promptId, ...(decisions ? { decisions } : {}) });
+  },
+  forgeReviewDependencies(projectId, taskId, taskUuid, revision, decisions) {
+    return invokeCommand<ForgeSpecVm>('forge_review_dependencies', { projectId, taskId, taskUuid, revision, decisions });
+  },
+  pickWorkflowDependency(projectId, kind) {
+    return invokeCommand<import('../types').WorkflowDependency | null>('pick_workflow_dependency', { projectId, kind });
+  },
+  listWorkflowDependencyServers(projectId) {
+    return invokeCommand<Array<{ id: string; name: string }>>('list_workflow_dependency_servers', { projectId });
+  },
+  checkWorkflowDependency(projectId, target) {
+    return invokeCommand<void>('check_workflow_dependency', { projectId, target });
+  },
+  grantWorkflowDependency(projectId, target, grant) {
+    return invokeCommand<boolean>('grant_workflow_dependency', { projectId, target, grant });
+  },
+  revokeWorkflowDependency(projectId, target) {
+    return invokeCommand<void>('revoke_workflow_dependency', { projectId, target });
   },
   forgeSaveSpec(projectId, taskId, spec, taskUuid) {
     return invokeCommand<ForgeSpecVm>('forge_save_spec', { projectId, taskId, spec, taskUuid });

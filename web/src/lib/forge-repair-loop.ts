@@ -6,8 +6,12 @@ export const FORGE_MAX_REPAIR_ATTEMPTS = 3;
 /** 模型把问题写回 openQuestions、交还用户决定的错误码。 */
 export const FORGE_ERROR_UNRESOLVED_QUESTIONS = 'forge/unresolved-questions';
 
+export function isDependencyError(code: string): boolean {
+  return code.startsWith('workflow-dependency.') || code === 'forge/dependency-review-required';
+}
+
 export function forgeErrorsHandBackToUser(errors: ForgeErrorVm[]): boolean {
-  return errors.some((error) => error.code === FORGE_ERROR_UNRESOLVED_QUESTIONS);
+  return errors.some((error) => error.code === FORGE_ERROR_UNRESOLVED_QUESTIONS || isDependencyError(error.code));
 }
 
 export type ForgeRepairStopReason =

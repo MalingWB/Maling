@@ -1312,13 +1312,22 @@ export type GitBranchChangeRequestVm = (
   | { kind: 'create-and-switch'; name: string; startPoint: string }
 ) & { expectedRevision: string };
 
+export interface CommitSourceMarkerSettingsVm {
+  commitSourceMarkerEnabled: boolean;
+}
+
+export type GitCommitMessagePreviewVm = { message: string } & (
+  | { commitSourceMarkerEnabled: true; stagedRevision: string }
+  | { commitSourceMarkerEnabled: false; stagedRevision: null }
+);
+
 export type GitMutationVm =
   | { kind: 'discard-path'; path: string }
   | { kind: 'stage-paths'; paths: string[] }
   | { kind: 'stage-all' }
   | { kind: 'unstage-paths'; paths: string[] }
   | { kind: 'unstage-all' }
-  | { kind: 'commit'; subject: string; body?: string | null }
+  | { kind: 'commit'; subject: string; body?: string | null; expectedMessage?: string | null; expectedStagedRevision?: string | null }
   | { kind: 'branch-create'; name: string; startPoint?: string | null; checkout: boolean }
   | { kind: 'branch-switch'; name: string }
   | { kind: 'branch-rename'; oldName?: string | null; newName: string }
@@ -1581,7 +1590,52 @@ export interface WorkflowParallelGroupNodeDsl {
   maxParallel: number;
 }
 
+export type DependencyKind = 'skill' | 'command' | 'agent' | 'document' | 'template' | 'script' | 'cli' | 'mcp' | 'hook';
+export type DependencyUsage = 'optional' | 'required';
+export type DependencyStatus = 'available' | 'external' | 'excluded' | 'unavailable' | 'ambiguous' | 'unsupported';
+export type DependencyAction = 'internalize' | 'retain' | 'external' | 'omit';
+
+export interface WorkflowDependency {
+  id: string;
+  kind: DependencyKind;
+  name: string;
+  purpose: string;
+  usage: DependencyUsage;
+  digest?: string | null;
+}
+
+export interface DependencyCandidate {
+  id: string;
+  kind: DependencyKind;
+  name: string;
+  source: string;
+  status: DependencyStatus;
+  digest?: string | null;
+  via: string[];
+}
+
+export interface DependencyDecision {
+  candidateId: string;
+  action: DependencyAction;
+  stageId?: string | null;
+  purpose: string;
+  usage: DependencyUsage;
+}
+
+export interface DependencyTarget {
+  templateId: string;
+  updatedAt: string;
+  workerId: string;
+  dependencyId: string;
+}
+
+/** The executable itself is selected by a native picker, never supplied via IPC. */
+export type DependencyGrant =
+  | { kind: 'cli' | 'script'; args: string[] }
+  | { kind: 'mcp'; serverId: string; tool: string; arguments: Record<string, unknown> };
+
 export interface WorkflowWorkerNodeDsl {
+  dependencies?: WorkflowDependency[];
   type: 'worker';
   id: string;
   executionSlotId?: string | null;
@@ -3605,16 +3659,18 @@ export interface ForgeSourceDigestVm {
 }
 
 /// Backend-owned material locator. Labels, paths and document bodies are not write inputs.
-export type ForgeSourceItemVm = { assetId: string } & (
-  | { catalog: 'profile'; source: 'built-in' | 'global' }
-  | { catalog: 'skill' | 'plugin'; source: 'built-in' | 'global' | 'project' }
-);
+export type ForgeSourceItemVm =
+  | { catalog: 'profile'; source: 'built-in' | 'global'; assetId: string }
+  | { catalog: 'skill' | 'plugin'; source: 'built-in' | 'global' | 'project'; assetId: string }
+  | { catalog: 'pluginPackage'; source: 'global' | 'project'; pluginId: string; excludedAssetIds: string[] };
 
 /// 素材的结构化摘要（composer 预填；文案由前端按界面语言拼装）。
 export interface ForgeSourceSummaryVm {
   name: string;
   source: 'built-in' | 'global' | 'project';
-  kind: 'role' | 'skill' | 'command' | 'agent';
+  kind: 'role' | 'skill' | 'command' | 'agent' | 'pluginPackage';
+  /** Included assets after exclusions, only for package summaries. */
+  assetCount?: number;
   origin?: string | null;
   description: string;
 }
@@ -3637,6 +3693,7 @@ export interface ForgeQuestionVm {
 
 /// Forge Spec（后端 serde camelCase 投影;role 的 custom 变体为对象）。
 export interface ForgeStageVm {
+  dependencies?: WorkflowDependency[];
   /// stage 的稳定身份：修改既有 stage 时按它对齐，也是编译后的节点 id。
   id?: string;
   role: string | { custom: { profileName: string } };
@@ -3668,7 +3725,11 @@ export interface ForgeWorkflowVm {
 }
 
 export interface ForgeSpecVm {
+  dependencyCandidates?: DependencyCandidate[];
+  dependencyPlan?: DependencyDecision[];
   revision?: number;
+  /** Only present during the interview. Approval belongs to one backend-validated prompt, not this view. */
+  consensus?: string;
   specVersion: string;
   name?: string | null;
   intent: string;
@@ -3867,7 +3928,7 @@ export interface ForgeSourceSessionVm {
   outerNodeId?: string | null;
   outerAttemptId?: string | null;
   branchId: string;
-  after?: { eventId: string; eventSeq: number };
+  selected?: { eventId: string; eventSeq: number };
 }
 
 export interface ConversationCreateInput {
@@ -3891,7 +3952,7 @@ export interface ConversationCreateInput {
   /// 工作流铸造（入口 A）：源会话 task id。后端固定 workflow-forge 角色、
   /// 注入源会话隐藏材料并标记 origin=Forge。
   forgeSourceTaskId?: string;
-  /// 入口 A 的可见分支及可选消息截断点。
+  /// 入口 A 的可见分支及可选的助手回复定位。
   forgeSourceSession?: ForgeSourceSessionVm;
   /// 工作流铸造（入口 B/C）：素材清单（与入口 A 互斥）。
   forgeSourceItems?: ForgeSourceItemVm[];
@@ -3923,6 +3984,8 @@ export interface ConversationMissingItemVm {
 }
 
 export interface WorkflowRepairTarget {
+  projectId?: string;
+  dependencyId?: string;
   workflowTemplateId: string;
   nodeId: string;
 }

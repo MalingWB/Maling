@@ -722,6 +722,7 @@ const SESSION_EVICTION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_SYSTEM_CONTEXT_VERSION: u32 = 1;
 const NESTED_AGENT_TRANSCRIPT_CAPABILITY: &str = "subagent-transcript";
 const PARAMETERIZED_MODEL_PICKER_CAPABILITY: &str = "parameterizedModelPicker";
+const COMMIT_ORIGIN_REF_FIELD: &str = "commitOriginEnabled";
 pub const ACP_SESSION_RESTORE_UNSUPPORTED_CODE: &str = "acp.session-restore-unsupported";
 pub const ACP_SESSION_RESTORE_REFERENCE_MISSING_CODE: &str =
     "acp.session-restore-reference-missing";
@@ -2287,6 +2288,7 @@ struct AttachedSessionRuntime {
     model_bound_catalogs: BTreeMap<String, Value>,
     config_catalog_observed_at: Option<String>,
     config_fingerprint: u64,
+    available_commands: Option<Arc<[AcpCommandItem]>>,
     provider_freshness: ProviderFreshnessBaseline,
     connection_key: AdapterConnectionKey,
     external_session_sync_enabled: bool,
@@ -2796,7 +2798,7 @@ struct AcpRuntime<'a> {
     config_option_overrides: BTreeMap<String, String>,
     model_bound_overrides: BTreeMap<String, BTreeMap<String, String>>,
     pending_config_rollbacks: Vec<RolledBackSessionConfig>,
-    available_commands: Option<Vec<AcpCommandItem>>,
+    available_commands: Option<Arc<[AcpCommandItem]>>,
     system_prompt_append: Option<String>,
     session_title: Option<String>,
     usage: AcpUsageState,
@@ -3049,6 +3051,25 @@ fn session_restore_reference_missing_error() -> anyhow::Error {
     ))
 }
 
+// A provider can retain native append instructions when a client reopens the
+// same remote session. Never deliver a prompt across a *known* policy change.
+// Older references carry no policy observation; they are not evidence of a mismatch.
+fn validate_commit_origin_restore(reference: Option<&Value>, enabled: bool) -> Result<()> {
+    if reference
+        .and_then(|value| value.get(COMMIT_ORIGIN_REF_FIELD))
+        .and_then(Value::as_bool)
+        .is_some_and(|previous| previous != enabled)
+    {
+        return Err(runtime_error(blocked_runtime_error_info(
+            RuntimeErrorDomain::Provider,
+            ACP_SESSION_RESTORE_UNSUPPORTED_CODE,
+            "Cannot restore the provider session under a different commit-origin policy",
+            json!({"reason":"commitOriginMismatch"}),
+        )));
+    }
+    Ok(())
+}
+
 fn validate_session_restore_target(
     session_mode: SessionMode,
     continue_ref: Option<&Value>,
@@ -3275,6 +3296,7 @@ fn probe_in_dir_with_control(
             None,
             &BTreeMap::new(),
             "",
+            None,
             false,
             &capabilities,
             &[],
@@ -3285,7 +3307,11 @@ fn probe_in_dir_with_control(
         } else {
             runtime.wait_for_available_commands(DOCTOR_COMMAND_DISCOVERY_TIMEOUT)?;
         }
-        let commands = runtime.available_commands.clone().unwrap_or_default();
+        let commands = runtime
+            .available_commands
+            .as_deref()
+            .unwrap_or_default()
+            .to_vec();
         runtime.merge_session_config_into_capabilities(&mut capabilities);
         let warnings = runtime.connection.model_provider_warnings();
         if !warnings.is_empty() {
@@ -3536,6 +3562,8 @@ fn run_prompt_inner(
     let _prompt_guard = prompt_lock
         .lock()
         .map_err(|_| anyhow!("ACP session prompt lock poisoned"))?;
+    validate_session_restore_target(session_mode, continue_ref.as_ref())?;
+    validate_commit_origin_restore(continue_ref.as_ref(), prompt.commit_origin_prompt.is_some())?;
     let direct_session = direct::prepare_direct_session(&attempt_dir);
     let _handoff = direct::PromptHandoff {
         attempt: attempt_dir.clone(),
@@ -3546,7 +3574,6 @@ fn run_prompt_inner(
     let mut prompt = prompt.clone();
     prepare_runtime_control_prompt(&attempt_dir, &mut prompt)?;
     let prompt = &prompt;
-    validate_session_restore_target(session_mode, continue_ref.as_ref())?;
     let requires_existing_session = session_mode == SessionMode::Continue;
     let continued_session_id = continue_ref
         .as_ref()
@@ -3646,6 +3673,7 @@ fn run_prompt_inner(
         model.as_deref(),
         &config_options,
         &prompt.system_prompt,
+        prompt.commit_origin_prompt.as_deref(),
         strict_continue,
         &capabilities,
         &mcp_preparation.accepted,
@@ -3695,12 +3723,31 @@ fn run_prompt_inner(
             .expect("ACP registry lock")
             .insert(runtime.paths.attempt_dir.to_string(), entry);
     }
-    runtime.write_worker_ref(provider_id, &workspace_dir, session_mode, restored, None)?;
+    runtime.write_worker_ref(
+        provider_id,
+        &workspace_dir,
+        session_mode,
+        restored,
+        prompt.commit_origin_prompt.is_some(),
+        None,
+    )?;
+    // Only fallback needs a wire-text anchor. In particular, do not clone or
+    // serialize inline images before publishing the accepted user turn.
+    let agent_capabilities = parse_agent_capabilities(&capabilities);
+    let fallback = prepare_commit_origin_fallback(
+        provider_id,
+        prompt,
+        restored,
+        runtime_policy.supports_system_prompt,
+        &agent_capabilities,
+        runtime.available_commands.as_deref(),
+    )?;
     let prompt_turn = runtime.record_user_prompt_event(
         provider_id,
         prompt,
         restored,
         runtime_policy.local_only_transcript,
+        fallback.as_ref(),
     )?;
     commit_runtime_control_prompt(&runtime.paths.attempt_dir, prompt)?;
     runtime.control.mark_accepted();
@@ -3733,7 +3780,17 @@ fn run_prompt_inner(
     let prompt_result = runtime.prompt(
         provider_id,
         &workspace_dir,
-        prompt,
+        || {
+            session_prompt_params(
+                provider_id,
+                &session_id,
+                prompt,
+                restored,
+                runtime_policy.supports_system_prompt,
+                &agent_capabilities,
+                fallback,
+            )
+        },
         &prompt_turn,
         restored,
         &capabilities,
@@ -3793,6 +3850,7 @@ fn run_prompt_inner(
                 &workspace_dir,
                 session_mode,
                 restored,
+                prompt.commit_origin_prompt.is_some(),
                 Some("error".to_string()),
             ) {
                 append_structured_diagnostic_best_effort(
@@ -3916,6 +3974,7 @@ fn run_prompt_inner(
         &workspace_dir,
         session_mode,
         restored,
+        prompt.commit_origin_prompt.is_some(),
         settled_stop_reason.clone(),
     )?;
     runtime.interrupt_active_context_compaction(
@@ -4330,10 +4389,25 @@ fn session_resume_params(
     params
 }
 
+fn adapter_system_context<'a>(
+    supported: bool,
+    stable: &'a str,
+    commit_origin: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    if !supported {
+        return "".into();
+    }
+    match commit_origin {
+        Some(rule) if stable.is_empty() => rule.into(),
+        Some(rule) => format!("{stable}\n\n{rule}").into(),
+        None => stable.into(),
+    }
+}
+
 fn session_config_fingerprint(
     provider_id: &str,
     cwd: &Utf8Path,
-    _system_prompt: &str,
+    native_commit_origin: Option<&str>,
     mcp_servers: &[Value],
 ) -> Result<u64> {
     let mut normalized_mcp = mcp_servers
@@ -4347,6 +4421,7 @@ fn session_config_fingerprint(
         "cwd": cwd.as_str().replace('\\', "/"),
         "mcpServers": normalized_mcp,
         "sessionSystemContextVersion": SESSION_SYSTEM_CONTEXT_VERSION,
+        "nativeCommitOrigin": native_commit_origin,
     });
     let bytes = serde_json::to_vec(&canonical)?;
     let mut hasher = DefaultHasher::new();
@@ -4368,6 +4443,97 @@ fn canonicalize_json(value: Value) -> Value {
     }
 }
 
+const COMMIT_ORIGIN_CONTEXT_TITLE: &str = "Maling invocation policy";
+
+const COMMIT_ORIGIN_COMMAND_UNAVAILABLE: &str = "acp.commit-origin-command-unavailable";
+
+#[derive(Debug)]
+enum CommitOriginFallback {
+    Inline(String),
+    Embedded { uri: String },
+    // No independent channel and no proof that a single slash token is a command.
+    // Keep the original text, record this turn's compatibility warning instead.
+    UnmarkedSlash,
+}
+
+impl CommitOriginFallback {
+    fn annotate_user_event(&self, raw: &mut Value) {
+        match self {
+            Self::Inline(text) => {
+                raw[super::history::TRANSPORT_PROMPT_DIGEST] =
+                    Value::String(super::history::transport_prompt_digest(text))
+            }
+            Self::Embedded { uri } => {
+                raw[super::history::TRANSPORT_RESOURCE_URI] = Value::String(uri.clone())
+            }
+            Self::UnmarkedSlash => {
+                raw["commitOriginWarning"] =
+                    Value::String("acp.commit-origin-slash-unmarked".into())
+            }
+        }
+    }
+}
+
+fn raw_slash_token(text: &str) -> Option<&str> {
+    let token = text.strip_prefix('/')?.split(char::is_whitespace).next()?;
+    (!matches!(token, "" | "." | "..")
+        && token
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':')))
+    .then_some(token)
+}
+
+fn prepare_commit_origin_fallback(
+    provider_id: &str,
+    prompt: &PromptBundle,
+    restored: bool,
+    native: bool,
+    capabilities: &AgentCapabilities,
+    commands: Option<&[AcpCommandItem]>,
+) -> Result<Option<CommitOriginFallback>> {
+    let Some(rule) = prompt.commit_origin_prompt.as_deref().filter(|_| !native) else {
+        return Ok(None);
+    };
+    if capabilities.prompt_capabilities.embedded_context {
+        let uri = super::history::commit_origin_resource_uri(
+            prompt.prompt_id.as_deref().unwrap_or_default(),
+            rule,
+        );
+        return Ok(Some(CommitOriginFallback::Embedded { uri }));
+    }
+    if let Some(token) = raw_slash_token(&prompt.user_prompt) {
+        if commands.is_some_and(|catalog| {
+            catalog.iter().any(|command| {
+                command
+                    .name
+                    .trim_start_matches('/')
+                    .eq_ignore_ascii_case(token)
+            })
+        }) {
+            return Err(runtime_error(manual_runtime_error_info(
+                RuntimeErrorDomain::Provider,
+                COMMIT_ORIGIN_COMMAND_UNAVAILABLE,
+                "This Agent cannot receive commit origin separately from native command arguments",
+                json!({"command":token}),
+            )));
+        }
+        // An unadvertised skill and a one-component absolute path are ambiguous;
+        // neither may be rewritten or blocked based only on its spelling.
+        return Ok(Some(CommitOriginFallback::UnmarkedSlash));
+    }
+    let files = prompt
+        .content_blocks
+        .iter()
+        .filter(|block| !can_inline_prompt_block(block, &capabilities.prompt_capabilities))
+        .map(AcpContentBlock::file)
+        .collect::<Vec<_>>();
+    let text = session_wire_text(provider_id, prompt, restored, false, &files);
+    Ok(Some(CommitOriginFallback::Inline(format!(
+        "{}\n\n{text}",
+        gold_band_hidden_block(COMMIT_ORIGIN_CONTEXT_TITLE, rule)
+    ))))
+}
+
 fn session_prompt_params(
     provider_id: &str,
     session_id: &str,
@@ -4375,6 +4541,7 @@ fn session_prompt_params(
     restored: bool,
     supports_system_prompt: bool,
     agent_capabilities: &AgentCapabilities,
+    fallback: Option<CommitOriginFallback>,
 ) -> Value {
     let mut prompt_blocks: Vec<ProtocolContentBlock> = Vec::new();
     let mut path_files = Vec::new();
@@ -4387,26 +4554,71 @@ fn session_prompt_params(
         }
     }
 
-    let user_prompt = prompt_text_with_files(&prompt.user_prompt, &path_files, prompt.language);
-    let text = session_prompt_text(
-        provider_id,
-        prompt,
-        &user_prompt,
-        restored,
-        supports_system_prompt,
-    );
+    let (text, resource_uri) = match fallback {
+        Some(CommitOriginFallback::Inline(text)) => (text, None),
+        other => (
+            session_wire_text(
+                provider_id,
+                prompt,
+                restored,
+                supports_system_prompt,
+                &path_files,
+            ),
+            match other {
+                Some(CommitOriginFallback::Embedded { uri }) => Some(uri),
+                _ => None,
+            },
+        ),
+    };
     if !text.is_empty() {
         prompt_blocks.push(ProtocolContentBlock::Text(TextContent::new(text)));
     }
-
+    if let Some(uri) = resource_uri {
+        let rule = prompt
+            .commit_origin_prompt
+            .as_deref()
+            .expect("prepared resource has policy");
+        // A self-contained embedded resource (opaque URN), not a path or fetch request.
+        // Slash commands and their arguments remain a single unchanged text block.
+        prompt_blocks.push(ProtocolContentBlock::Resource(EmbeddedResource::new(
+            EmbeddedResourceResource::TextResourceContents(
+                TextResourceContents::new(rule, uri).mime_type("text/plain"),
+            ),
+        )));
+    }
     json!({
         "sessionId": session_id,
         "prompt": prompt_blocks,
     })
 }
 
+fn session_wire_text(
+    provider_id: &str,
+    prompt: &PromptBundle,
+    restored: bool,
+    supports_system_prompt: bool,
+    path_files: &[&crate::provider::AcpFileRef],
+) -> String {
+    let user_prompt = prompt_text_with_files(&prompt.user_prompt, path_files, prompt.language);
+    session_prompt_text(
+        provider_id,
+        prompt,
+        &user_prompt,
+        restored,
+        supports_system_prompt,
+    )
+}
+
 fn parse_agent_capabilities(value: &Value) -> AgentCapabilities {
     serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+fn can_inline_prompt_block(block: &AcpContentBlock, capabilities: &PromptCapabilities) -> bool {
+    match block {
+        AcpContentBlock::Image(_) => capabilities.image,
+        AcpContentBlock::Resource(_) => capabilities.embedded_context,
+        AcpContentBlock::File(_) => false,
+    }
 }
 
 /// The inline ACP block for `block`, or `None` when the Agent must read the file by path.
@@ -4414,22 +4626,20 @@ fn project_prompt_content_block(
     block: &AcpContentBlock,
     prompt_capabilities: &PromptCapabilities,
 ) -> Option<ProtocolContentBlock> {
+    if !can_inline_prompt_block(block, prompt_capabilities) {
+        return None;
+    }
     match block {
-        AcpContentBlock::Image(image) if prompt_capabilities.image => {
-            Some(ProtocolContentBlock::Image(
-                ImageContent::new(image.data.clone(), image.mime_type.clone())
-                    .uri(image.file.uri()),
-            ))
-        }
-        AcpContentBlock::Resource(resource) if prompt_capabilities.embedded_context => {
-            Some(ProtocolContentBlock::Resource(EmbeddedResource::new(
-                EmbeddedResourceResource::TextResourceContents(
-                    TextResourceContents::new(resource.text.clone(), resource.file.uri())
-                        .mime_type(resource.mime_type.clone()),
-                ),
-            )))
-        }
-        AcpContentBlock::Image(_) | AcpContentBlock::Resource(_) | AcpContentBlock::File(_) => None,
+        AcpContentBlock::Image(image) => Some(ProtocolContentBlock::Image(
+            ImageContent::new(image.data.clone(), image.mime_type.clone()).uri(image.file.uri()),
+        )),
+        AcpContentBlock::Resource(resource) => Some(ProtocolContentBlock::Resource(
+            EmbeddedResource::new(EmbeddedResourceResource::TextResourceContents(
+                TextResourceContents::new(resource.text.clone(), resource.file.uri())
+                    .mime_type(resource.mime_type.clone()),
+            )),
+        )),
+        AcpContentBlock::File(_) => None,
     }
 }
 
@@ -5179,23 +5389,29 @@ impl<'a> AcpRuntime<'a> {
         model: Option<&str>,
         config_options: &BTreeMap<String, String>,
         system_prompt: &str,
+        commit_origin: Option<&str>,
         strict_continue: bool,
         agent_capabilities: &Value,
         mcp_servers: &[Value],
         skipped_mcp_servers: &[SkippedAcpMcpServer],
     ) -> Result<bool> {
-        let adapter_system_prompt = if self.runtime_policy.supports_system_prompt {
-            system_prompt
-        } else {
-            ""
-        };
+        // Ordinary stable context deliberately does not key attached reuse. The
+        // opt-in policy does: an unmarked client must not inherit a live append.
+        let native_commit_origin =
+            commit_origin.filter(|_| self.runtime_policy.supports_system_prompt);
+        let native_system = adapter_system_context(
+            self.runtime_policy.supports_system_prompt,
+            system_prompt,
+            native_commit_origin,
+        );
+        let adapter_system_prompt = native_system.as_ref();
         self.system_prompt_append = if adapter_system_prompt.trim().is_empty() {
             None
         } else {
             Some(adapter_system_prompt.to_string())
         };
         let desired_config_fingerprint =
-            session_config_fingerprint(provider_id, &cwd, adapter_system_prompt, mcp_servers)?;
+            session_config_fingerprint(provider_id, &cwd, native_commit_origin, mcp_servers)?;
         self.attached_config_fingerprint = Some(desired_config_fingerprint);
         let mut skipped_mcp_diagnostic_recorded = false;
         if let Some(session_id) = continue_ref
@@ -5493,6 +5709,7 @@ impl<'a> AcpRuntime<'a> {
         };
         self.session_id = Some(entry.session_id.clone());
         self.rx = Some(Arc::clone(&entry.event_pump));
+        self.available_commands = entry.available_commands.clone();
         self.models = entry.models.clone();
         self.modes = entry.modes.clone();
         self.config_options = entry.config_options.clone();
@@ -6291,6 +6508,7 @@ impl<'a> AcpRuntime<'a> {
         prompt: &PromptBundle,
         restored: bool,
         local_only: bool,
+        origin_fallback: Option<&CommitOriginFallback>,
     ) -> Result<AcpPromptTurnIdentity> {
         let session_id = self
             .session_id
@@ -6366,6 +6584,9 @@ impl<'a> AcpRuntime<'a> {
             raw["reason"] = Value::String(reason.to_string());
         }
         if let Some(raw) = user_event.raw.as_mut() {
+            if let Some(fallback) = origin_fallback {
+                fallback.annotate_user_event(raw);
+            }
             raw["originalUserText"] = Value::Bool(prompt.display_text.is_some());
             raw["turnControlMode"] = serde_json::to_value(prompt.turn_control_mode)?;
             if let (Some(transition_id), Some(transition_cause)) = (
@@ -6571,7 +6792,7 @@ impl<'a> AcpRuntime<'a> {
         &mut self,
         provider_id: &str,
         workspace_dir: &Utf8Path,
-        prompt: &PromptBundle,
+        wire_params: impl FnOnce() -> Value,
         prompt_turn: &AcpPromptTurnIdentity,
         restored: bool,
         capabilities: &Value,
@@ -6586,9 +6807,8 @@ impl<'a> AcpRuntime<'a> {
         let result = self.request_prompt_with_cancel(
             provider_id,
             &session_id,
-            prompt,
+            wire_params,
             prompt_turn,
-            restored,
             acp_session_title_refresh_enabled.then_some((
                 workspace_dir,
                 "running",
@@ -6827,9 +7047,8 @@ impl<'a> AcpRuntime<'a> {
         &mut self,
         provider_id: &str,
         session_id: &str,
-        prompt: &PromptBundle,
+        wire_params: impl FnOnce() -> Value,
         prompt_turn: &AcpPromptTurnIdentity,
-        restored: bool,
         title_refresh: Option<(&Utf8Path, &str, bool, Option<String>, &Value)>,
     ) -> Result<AcpPromptResponse> {
         if self.is_prompt_cancel_requested() {
@@ -6860,22 +7079,9 @@ impl<'a> AcpRuntime<'a> {
             self.session_update_phase = SessionUpdatePhase::AwaitingTurnStart;
         }
         let _prompt_guard = self.connection.begin_prompt(session_id)?;
-        let agent_capabilities = self
+        let request = self
             .connection
-            .initialized_capabilities()
-            .ok_or_else(|| anyhow!("ACP prompt requires initialized connection capabilities"))?;
-        let agent_capabilities = parse_agent_capabilities(&agent_capabilities);
-        let request = self.connection.begin_request(
-            "session/prompt",
-            session_prompt_params(
-                provider_id,
-                session_id,
-                prompt,
-                restored,
-                self.runtime_policy.supports_system_prompt,
-                &agent_capabilities,
-            ),
-        )?;
+            .begin_request("session/prompt", wire_params())?;
         self.begin_pipeline_diagnostics(diagnostic_started_at);
         self.append_outbound_frame(&request.frame);
         let result = (|| {
@@ -7127,7 +7333,7 @@ impl<'a> AcpRuntime<'a> {
         }
         if self.session_update_phase == SessionUpdatePhase::RestoringWithoutReplay {
             if let Some(commands) = parse_available_commands(&update) {
-                self.available_commands = Some(commands);
+                self.available_commands = Some(commands.into());
             }
             if is_current_turn_content_update(&update) {
                 let _ = append_structured_diagnostic(
@@ -7144,7 +7350,7 @@ impl<'a> AcpRuntime<'a> {
         }
         if self.session_update_phase == SessionUpdatePhase::ReplayingHistory {
             if let Some(commands) = parse_available_commands(&update) {
-                self.available_commands = Some(commands);
+                self.available_commands = Some(commands.into());
             }
             if !self.runtime_policy.external_session_sync_enabled {
                 return Ok(());
@@ -7162,7 +7368,7 @@ impl<'a> AcpRuntime<'a> {
         // notification from the previous prompt must not replace the command
         // palette observed by the next prompt.
         if let Some(commands) = parse_available_commands(&update) {
-            self.available_commands = Some(commands);
+            self.available_commands = Some(commands.into());
         }
 
         if provider_thread_is_active(&update) {
@@ -8386,6 +8592,7 @@ impl<'a> AcpRuntime<'a> {
         workspace_dir: &Utf8Path,
         session_mode: SessionMode,
         restored: bool,
+        commit_origin_enabled: bool,
         stop_reason: Option<String>,
     ) -> Result<()> {
         let session_id = self
@@ -8400,6 +8607,7 @@ impl<'a> AcpRuntime<'a> {
             supports_continue_session: true,
             continue_ref: Some(json!({
                 "acpSessionId": session_id,
+                (COMMIT_ORIGIN_REF_FIELD): commit_origin_enabled,
                 "adapterId": self.connection.adapter().adapter_id.clone(),
                 "adapterDisplayName": self.connection.adapter().display_name.clone(),
                 "cwd": workspace_dir.as_str(),
@@ -9506,6 +9714,7 @@ impl<'a> AcpRuntime<'a> {
             config_options: self.config_options.clone(),
             model_bound_catalogs: self.model_bound_catalogs.clone(),
             config_catalog_observed_at: self.config_catalog_observed_at.clone(),
+            available_commands: self.available_commands.clone(),
             config_fingerprint,
             provider_freshness: self.provider_freshness.clone(),
             connection_key,
@@ -12272,14 +12481,14 @@ mod tests {
         let left = session_config_fingerprint(
             "claude-acp",
             &Utf8PathBuf::from("/w"),
-            "",
+            None,
             std::slice::from_ref(&original),
         )
         .expect("fingerprint");
         let right = session_config_fingerprint(
             "claude-acp",
             &Utf8PathBuf::from("/w"),
-            "",
+            None,
             std::slice::from_ref(&reloaded),
         )
         .expect("fingerprint");
@@ -12519,6 +12728,7 @@ mod tests {
 
     fn non_runtime_control_test_prompt(prompt_id: &str) -> PromptBundle {
         PromptBundle {
+            commit_origin_prompt: None,
             system_prompt: String::new(),
             user_prompt: "clarify".to_string(),
             display_text: None,
@@ -14558,8 +14768,8 @@ mod tests {
             json!({ "env": { "A": "1", "B": "2" }, "name": "b" }),
         ];
         assert_eq!(
-            session_config_fingerprint("claude-acp", cwd, "stable-a", &first).unwrap(),
-            session_config_fingerprint("claude-acp", cwd, "stable-b", &second).unwrap()
+            session_config_fingerprint("claude-acp", cwd, None, &first).unwrap(),
+            session_config_fingerprint("claude-acp", cwd, None, &second).unwrap()
         );
     }
 
@@ -14569,8 +14779,8 @@ mod tests {
         let first = vec![json!({ "name": "server", "command": "one" })];
         let second = vec![json!({ "name": "server", "command": "two" })];
         assert_ne!(
-            session_config_fingerprint("claude-acp", cwd, "", &first).unwrap(),
-            session_config_fingerprint("claude-acp", cwd, "", &second).unwrap()
+            session_config_fingerprint("claude-acp", cwd, None, &first).unwrap(),
+            session_config_fingerprint("claude-acp", cwd, None, &second).unwrap()
         );
     }
 
@@ -16333,6 +16543,14 @@ do {
         }
     }
 
+    #[test]
+    fn commit_origin_attached_direct_fixture_observes_the_rpc_and_keeps_two_clean_user_turns() {
+        let _guard = DIRECT_FIXTURE_ORDER.lock().unwrap();
+        for scenario in ["commit-origin-native", "commit-origin-fallback"] {
+            assert_upgraded_acp_terminal_recovery(scenario);
+        }
+    }
+
     fn assert_upgraded_acp_terminal_recovery(scenario: &str) {
         use crate::acp::events::{
             AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
@@ -16353,10 +16571,12 @@ do {
         .to_vec();
         let connection_mcp = (scenario == "connection-mcp-stable")
             .then(|| crate::app::ConnectionMcpEndpoint::new(9123));
+        let commit_origin = scenario.starts_with("commit-origin-");
+        let retained = connection_mcp.is_some() || commit_origin;
         let direct_task_id = cwd.to_string();
         let assertions = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for turn in [1, 2] {
-                if connection_mcp.is_some() {
+                if retained {
                     super::register_direct_session(
                         &attempt,
                         crate::acp::retention::DirectSessionRegistration {
@@ -16461,13 +16681,16 @@ do {
                         run_id: "run-001".into(),
                     })
                 });
+                let mut bundle = non_runtime_control_test_prompt(&turn_id);
+                bundle.commit_origin_prompt =
+                    crate::prompts::render_commit_origin(bundle.language, commit_origin).unwrap();
                 let result = super::run_prompt(
                     "upgrade-terminal",
                     &config,
                     cwd.clone(),
                     cwd.clone(),
                     attempt.clone(),
-                    &non_runtime_control_test_prompt(&turn_id),
+                    &bundle,
                     if turn == 1 {
                         SessionMode::New
                     } else {
@@ -16491,6 +16714,7 @@ do {
                         } else {
                             AcpRuntimePolicy::default().prompt_terminal_route_timeout
                         },
+                        supports_system_prompt: scenario == "commit-origin-native",
                         external_session_sync_enabled: scenario == "stop-after-refusal",
                         ..AcpRuntimePolicy::default()
                     },
@@ -16512,6 +16736,7 @@ do {
                         | "connection-tools-late-stop"
                 );
                 let completed = turn == 2
+                    || commit_origin
                     || matches!(
                         scenario,
                         "connection-tools-missing" | "connection-mcp-stable"
@@ -16658,7 +16883,7 @@ do {
                 assert!(tool.ended_seq.is_some());
             }
             let methods = std::fs::read_to_string(cwd.join("upgrade-methods")).unwrap();
-            if connection_mcp.is_some() {
+            if retained {
                 assert_eq!(
                     methods
                         .lines()
@@ -16674,6 +16899,18 @@ do {
                     0,
                     "same Run should keep the attached ACP session"
                 );
+            }
+            if commit_origin {
+                let turns = items
+                    .iter()
+                    .filter(|item| item.kind == "userTextDelta")
+                    .collect::<Vec<_>>();
+                assert_eq!(turns.len(), 2);
+                for turn in turns {
+                    assert_eq!(turn.content.as_deref(), Some("clarify"));
+                }
+            }
+            if connection_mcp.is_some() {
                 let raw = std::fs::read_to_string(attempt.join("acp.raw.jsonl")).unwrap();
                 assert!(raw.contains(crate::app::CONNECTION_MCP_SERVER_NAME));
                 assert!(!raw.contains("conn-auth-"));
@@ -16693,7 +16930,7 @@ do {
                 usize::from(matches!(scenario, "cancel" | "stop-after-refusal"))
             );
         }));
-        if connection_mcp.is_some() {
+        if retained {
             super::close_direct_conversation("test-project", &direct_task_id).unwrap();
         }
         super::AdapterConnectionManager::shared()
@@ -16729,6 +16966,26 @@ do {
                 .open("upgrade-methods")
                 .unwrap();
             writeln!(trace, "{method}").unwrap();
+            if scenario.starts_with("commit-origin-") {
+                let native = scenario == "commit-origin-native";
+                let marker = crate::git::MALING_COMMIT_TRAILER;
+                match method {
+                    "session/new" | "session/load" => assert_eq!(
+                        frame["params"]
+                            .pointer("/_meta/systemPrompt/append")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .contains(marker),
+                        native
+                    ),
+                    "session/prompt" => {
+                        let text = frame["params"]["prompt"][0]["text"].as_str().unwrap();
+                        assert_eq!(text.contains(marker), !native);
+                        assert!(text.ends_with("clarify"));
+                    }
+                    _ => {}
+                }
+            }
             if method == "session/cancel" {
                 let Some(prompt_request_id) = pending_prompt.take() else {
                     assert_eq!(scenario, "stop-after-refusal");
@@ -16803,6 +17060,7 @@ do {
                         } else if scenario == "stop-after-refusal" {
                             json!({"stopReason":"refusal"})
                         } else if scenario.starts_with("connection-tools-")
+                            || scenario.starts_with("commit-origin-")
                             || scenario == "connection-mcp-stable"
                         {
                             json!({"stopReason":"end_turn"})
@@ -18471,6 +18729,7 @@ do {
             false,
             true,
             &capabilities,
+            None,
         );
 
         assert!(image_uri.starts_with("file:"));
@@ -18521,6 +18780,7 @@ do {
             false,
             true,
             &capabilities,
+            None,
         );
 
         assert_eq!(prompt_block_types(&params), vec!["text"]);
@@ -18546,6 +18806,7 @@ do {
             false,
             true,
             &agent_client_protocol_schema::v1::AgentCapabilities::default(),
+            None,
         );
 
         assert_eq!(prompt_block_types(&params), vec!["text"]);
@@ -18572,6 +18833,7 @@ do {
             false,
             false,
             &agent_client_protocol_schema::v1::AgentCapabilities::default(),
+            None,
         );
 
         let text = params["prompt"][0]["text"].as_str().unwrap();
@@ -18602,6 +18864,7 @@ do {
     #[test]
     fn codex_session_prompt_inlines_system_prompt() {
         let prompt = PromptBundle {
+            commit_origin_prompt: None,
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,
@@ -18636,6 +18899,7 @@ do {
             false,
             false,
             &agent_client_protocol_schema::v1::AgentCapabilities::default(),
+            None,
         );
         assert_eq!(params["sessionId"], "session-123");
         assert_eq!(params["prompt"][0]["text"], text);
@@ -18644,6 +18908,7 @@ do {
     #[test]
     fn codex_restored_session_prompt_does_not_inline_system_prompt() {
         let prompt = PromptBundle {
+            commit_origin_prompt: None,
             system_prompt: "node constraints".to_string(),
             user_prompt: "follow up".to_string(),
             display_text: None,
@@ -18676,6 +18941,7 @@ do {
             true,
             false,
             &agent_client_protocol_schema::v1::AgentCapabilities::default(),
+            None,
         );
         assert_eq!(params["sessionId"], "session-123");
         assert_eq!(params["prompt"][0]["text"], "follow up");
@@ -18710,8 +18976,226 @@ do {
     }
 
     #[test]
+    fn commit_origin_rpc_routing_preserves_visible_input_and_isolates_native_reuse() {
+        use crate::config::DesktopLanguage;
+        let cwd = camino::Utf8Path::new("/repo");
+        let marker = crate::git::MALING_COMMIT_TRAILER;
+        let mut prompt = non_runtime_control_test_prompt("turn");
+        prompt.user_prompt = "user skill: #AI COMMIT#\nReviewed-by: User".into();
+        for language in DesktopLanguage::ALL {
+            prompt.language = language;
+            for stable in ["", "STABLE ROLE"] {
+                prompt.system_prompt = stable.into();
+                for enabled in [false, true] {
+                    prompt.commit_origin_prompt =
+                        crate::prompts::render_commit_origin(language, enabled).unwrap();
+                    for native in [false, true] {
+                        let append = super::adapter_system_context(
+                            native,
+                            stable,
+                            prompt.commit_origin_prompt.as_deref(),
+                        );
+                        for params in [
+                            session_new_params(cwd, &append, &[]),
+                            session_load_params(cwd, "session", &append, &[]),
+                            session_resume_params(cwd, "session", &append, &[]),
+                        ] {
+                            let sent = params
+                                .pointer("/_meta/systemPrompt/append")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            assert_eq!(sent.contains(marker), enabled && native);
+                            assert_eq!(sent.contains("STABLE ROLE"), native && !stable.is_empty());
+                        }
+                        for restored in [false, true] {
+                            let fallback = super::prepare_commit_origin_fallback(
+                                "arbitrary-provider",
+                                &prompt,
+                                restored,
+                                native,
+                                &Default::default(),
+                                None,
+                            )
+                            .unwrap();
+                            assert_eq!(fallback.is_some(), enabled && !native);
+                            let params = session_prompt_params(
+                                "arbitrary-provider",
+                                "session",
+                                &prompt,
+                                restored,
+                                native,
+                                &Default::default(),
+                                fallback,
+                            );
+                            let wire = params["prompt"][0]["text"].as_str().unwrap();
+                            assert_eq!(
+                                wire.matches(marker).count(),
+                                usize::from(enabled && !native)
+                            );
+                            assert_eq!(
+                                wire.contains("STABLE ROLE"),
+                                !stable.is_empty() && !restored && !native
+                            );
+                            assert!(wire.ends_with(&prompt.user_prompt));
+                            let visible = session_prompt_text(
+                                "arbitrary-provider",
+                                &prompt,
+                                &prompt.user_prompt,
+                                restored,
+                                native,
+                            );
+                            assert!(!visible.contains(marker));
+                            assert!(visible.ends_with(&prompt.user_prompt));
+                        }
+                    }
+                }
+            }
+        }
+        assert_ne!(
+            session_config_fingerprint("custom", cwd, None, &[]).unwrap(),
+            session_config_fingerprint("custom", cwd, Some("native host policy"), &[]).unwrap()
+        );
+    }
+
+    #[test]
+    fn commit_origin_raw_slash_rpc_keeps_command_and_arguments_byte_exact() {
+        let mut prompt = non_runtime_control_test_prompt("slash-turn");
+        prompt.commit_origin_prompt =
+            crate::prompts::render_commit_origin(prompt.language, true).unwrap();
+        let capabilities =
+            parse_agent_capabilities(&json!({"promptCapabilities":{"embeddedContext":true}}));
+        for text in [
+            "/commit  --scope=ui",
+            "/review",
+            "/tmp/example.txt is a path",
+        ] {
+            prompt.user_prompt = text.into();
+            for restored in [false, true] {
+                let fallback = super::prepare_commit_origin_fallback(
+                    "custom",
+                    &prompt,
+                    restored,
+                    false,
+                    &capabilities,
+                    None,
+                )
+                .unwrap();
+                let params = session_prompt_params(
+                    "custom",
+                    "session",
+                    &prompt,
+                    restored,
+                    false,
+                    &capabilities,
+                    fallback,
+                );
+                let blocks = params["prompt"].as_array().unwrap();
+                assert_eq!(blocks[0]["text"], text);
+                assert_eq!(blocks[1]["type"], "resource");
+                assert!(
+                    blocks[1]["resource"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains(crate::git::MALING_COMMIT_TRAILER)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn commit_origin_text_only_does_not_reinterpret_unknown_slash_or_paths() {
+        let mut prompt = non_runtime_control_test_prompt("slash-turn");
+        prompt.commit_origin_prompt =
+            crate::prompts::render_commit_origin(prompt.language, true).unwrap();
+        let commands = [crate::acp::commands::AcpCommandItem {
+            name: "commit".into(),
+            description: String::new(),
+            input_hint: None,
+        }];
+        for restored in [false, true] {
+            prompt.user_prompt = "/commit  --scope=ui".into();
+            let err = super::prepare_commit_origin_fallback(
+                "custom",
+                &prompt,
+                restored,
+                false,
+                &Default::default(),
+                Some(&commands),
+            )
+            .unwrap_err();
+            assert_eq!(
+                normalize_runtime_error(&err).code_str(),
+                super::COMMIT_ORIGIN_COMMAND_UNAVAILABLE
+            );
+            for text in ["/review  one", "/tmp"] {
+                prompt.user_prompt = text.into();
+                let fallback = super::prepare_commit_origin_fallback(
+                    "custom",
+                    &prompt,
+                    restored,
+                    false,
+                    &Default::default(),
+                    None,
+                )
+                .unwrap();
+                let mut raw = json!({});
+                fallback.as_ref().unwrap().annotate_user_event(&mut raw);
+                assert_eq!(
+                    raw["commitOriginWarning"],
+                    "acp.commit-origin-slash-unmarked"
+                );
+                let params = session_prompt_params(
+                    "custom",
+                    "s",
+                    &prompt,
+                    restored,
+                    false,
+                    &Default::default(),
+                    fallback,
+                );
+                assert_eq!(params["prompt"][0]["text"], text);
+            }
+            for text in ["/tmp/a.txt is a path", "/", "/ /tmp", "/.."] {
+                prompt.user_prompt = text.into();
+                assert!(matches!(
+                    super::prepare_commit_origin_fallback(
+                        "custom",
+                        &prompt,
+                        restored,
+                        false,
+                        &Default::default(),
+                        None
+                    )
+                    .unwrap(),
+                    Some(super::CommitOriginFallback::Inline(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn commit_origin_restore_rejects_known_mismatch_but_not_legacy_or_matching_refs() {
+        for enabled in [false, true] {
+            let reference = |value| json!({ "acpSessionId": "same-id", (super::COMMIT_ORIGIN_REF_FIELD): value });
+            super::validate_commit_origin_restore(Some(&reference(enabled)), enabled).unwrap();
+            super::validate_commit_origin_restore(
+                Some(&json!({ "acpSessionId": "old-id" })),
+                enabled,
+            )
+            .unwrap();
+            super::validate_commit_origin_restore(None, enabled).unwrap();
+            let error = super::validate_commit_origin_restore(Some(&reference(!enabled)), enabled)
+                .unwrap_err();
+            let info = normalize_runtime_error(&error);
+            assert_eq!(info.code_str(), super::ACP_SESSION_RESTORE_UNSUPPORTED_CODE);
+            assert_eq!(info.params["reason"], "commitOriginMismatch");
+        }
+    }
+
+    #[test]
     fn claude_session_prompt_keeps_user_prompt_only() {
         let prompt = PromptBundle {
+            commit_origin_prompt: None,
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,

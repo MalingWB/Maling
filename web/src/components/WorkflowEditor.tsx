@@ -24,7 +24,9 @@ import { useTranslation } from 'react-i18next';
 import { ParallelGroupInspector } from './ParallelGroupInspector';
 import { availableId, createAuthoringWorkerNode, editParallelGroup, hasParallelShape, insertParallelGroup, invalidParallelGroups, parallelEdgeAllowed, parallelMembers, WORKFLOW_PARALLEL_DEFAULT } from '@/lib/workflow-parallel';
 export { createAuthoringWorkerNode } from '@/lib/workflow-parallel';
-import { workflowTemplateDisplayName } from '@/lib/workflow-template';
+import { hasWorkflowBindingDraftChanges, hasWorkflowDraftChanges, workflowTemplateDisplayName } from '@/lib/workflow-template';
+import { validNodeDependencies } from '@/lib/workflow-dependency';
+import { WorkerDependencies, type DependencyScope } from './WorkerDependencies';
 import { looksLikeJsonSchema } from '@/lib/output-schema';
 import { agentDiagnosticShortReason } from '@/lib/agent-diagnostic';
 import type { AgentRegistryVm, DynamicAgentRefDsl, DynamicControlDsl, ManagedAgentVm, ProfileVm, WorkerModelBinding, WorkflowAiDynamicDynamicAgentStrategyDsl, WorkflowAiDynamicFixedAgentStrategyDsl, WorkflowAiDynamicNodeDsl, WorkflowControlDsl, WorkflowDsl, WorkflowEdgeDsl, WorkflowJsonConditionDsl, WorkflowModelBindings, WorkflowNodeDsl, WorkflowOutputContractDsl, WorkflowTemplate, WorkflowTemplateStore, WorkflowWorkerNodeDsl } from '../types';
@@ -445,6 +447,9 @@ interface WorkflowEditorProps {
   workflowTemplates?: WorkflowTemplateStore | null;
   currentTemplateId?: string | null;
   currentTemplateName?: string | null;
+  dependencyProjects?: DependencyScope['projects'];
+  dependencyProjectId?: string;
+  focusDependencyId?: string;
   validateTemplateDuplicateId?: boolean;
   validateModelBindings?: boolean;
   allowAiDynamic?: boolean;
@@ -461,7 +466,7 @@ interface WorkflowEditorProps {
   restoreRequestId?: number;
 }
 
-export function WorkflowEditor({ className, value, modelBindings: modelBindingsValue, agentRegistry, profileCatalog, onOpenProfileManagement, onSave, onChange, onModelBindingsChange, onApplyDefaultTemplate, defaultWorkflow, workflowTemplates, currentTemplateId = null, currentTemplateName = null, validateTemplateDuplicateId = true, validateModelBindings = true, allowAiDynamic = false, saving, showSaveAction = true, validationRequestId = 0, focusNodeId = null, initialSessionDraft, onSessionDraftChange, sessionSnapshotRef, draftScope, onLayoutChange, focusInspectorRequest = 0, restoreRequestId = 0 }: WorkflowEditorProps) {
+export function WorkflowEditor({ className, value, modelBindings: modelBindingsValue, agentRegistry, profileCatalog, onOpenProfileManagement, onSave, onChange, onModelBindingsChange, onApplyDefaultTemplate, defaultWorkflow, workflowTemplates, currentTemplateId = null, currentTemplateName = null, dependencyProjects, dependencyProjectId, focusDependencyId, validateTemplateDuplicateId = true, validateModelBindings = true, allowAiDynamic = false, saving, showSaveAction = true, validationRequestId = 0, focusNodeId = null, initialSessionDraft, onSessionDraftChange, sessionSnapshotRef, draftScope, onLayoutChange, focusInspectorRequest = 0, restoreRequestId = 0 }: WorkflowEditorProps) {
   const measuredWorkflowEditorRef = useWebviewMeasuredContainer<HTMLDivElement>('workflow-editor');
   const { t } = useTranslation();
   const initialWorkflow = useMemo(() => normalizeWorkflowSchemas(value), [value]);
@@ -596,6 +601,14 @@ export function WorkflowEditor({ className, value, modelBindings: modelBindingsV
   const doctorReadyAgents = useMemo(() => agents.filter(isWorkflowAgentDoctorReady), [agents]);
   const profiles = profileCatalog.profiles;
   const selectedNode = selectedNodeId ? workflow.nodes.find((node) => node.id === selectedNodeId) ?? null : null;
+  const hasDependencies = selectedNode?.type === 'worker' && !!selectedNode.dependencies?.length;
+  const savedTarget = useMemo(() => {
+    if (!hasDependencies || !currentTemplateId || !dependencyProjects?.length || tab !== 'canvas') return;
+    const template = workflowTemplates?.templates.find(item => item.id === currentTemplateId);
+    if (!template?.updatedAt || hasWorkflowBindingDraftChanges(modelBindings, template.modelBindings)
+      || hasWorkflowDraftChanges(workflow, normalizeWorkflowSchemas(template.workflow))) return;
+    return { templateId: template.id, updatedAt: template.updatedAt };
+  }, [currentTemplateId, dependencyProjects, hasDependencies, modelBindings, tab, workflow, workflowTemplates]);
   const selectedEdgeIndex = selectedEdgeId ? Number(selectedEdgeId.split(':').at(-1)) : -1;
   const selectedEdge = selectedEdgeIndex >= 0 ? workflow.edges[selectedEdgeIndex] ?? null : null;
   const canSave = profileCatalog.status === 'ready' && workflow.nodes.length > 0 && workflow.entry.trim() !== '' && doctorReadyAgents.length > 0;
@@ -724,14 +737,16 @@ export function WorkflowEditor({ className, value, modelBindings: modelBindingsV
       handledFocusNodeIdRef.current = null;
       return;
     }
-    if (handledFocusNodeIdRef.current === focusNodeId || !workflow.nodes.some((node) => node.id === focusNodeId)) return;
-    handledFocusNodeIdRef.current = focusNodeId;
+    const focus = JSON.stringify([currentTemplateId, dependencyProjectId, focusNodeId, focusDependencyId]);
+    if (handledFocusNodeIdRef.current === focus || !workflow.nodes.some((node) => node.id === focusNodeId)) return;
+    handledFocusNodeIdRef.current = focus;
     setTab('canvas');
     setSelectedNodeId(focusNodeId);
+    setCompactPane('inspector');
     setSelectedEdgeId(null);
     setSelectedTerminalId(null);
     setPendingFocusNodeId(focusNodeId);
-  }, [focusNodeId, workflow.nodes]);
+  }, [currentTemplateId, dependencyProjectId, focusDependencyId, focusNodeId, workflow.nodes]);
 
   useEffect(() => {
     if (profileCatalog.status !== 'ready' || validationRequestId <= 0 || handledValidationRequestIdRef.current === validationRequestId) return;
@@ -754,28 +769,30 @@ export function WorkflowEditor({ className, value, modelBindings: modelBindingsV
     });
   }, [flowInstance, nodes, pendingFocusNodeId]);
 
-  const queueExternalChange = useCallback((next: WorkflowDsl) => {
+  const queueExternalChange = useCallback((next: WorkflowDsl, immediate = false) => {
     if (externalChangeTimerRef.current) window.clearTimeout(externalChangeTimerRef.current);
-    externalChangeTimerRef.current = window.setTimeout(() => {
+    const publish = () => {
       externalChangeTimerRef.current = null;
       onChangeRef.current?.(next);
-    }, WORKFLOW_EDITOR_DRAFT_DELAY_MS);
+    };
+    if (immediate) publish();
+    else externalChangeTimerRef.current = window.setTimeout(publish, WORKFLOW_EDITOR_DRAFT_DELAY_MS);
   }, []);
 
-  const applyWorkflowWithoutHistory = useCallback((next: WorkflowDsl) => {
+  const applyWorkflowWithoutHistory = useCallback((next: WorkflowDsl, immediate = false) => {
     setFieldErrors({});
     setInvalidNodeIds(new Set());
     setJsonError(null);
     setWorkflow(next);
-    queueExternalChange(next);
+    queueExternalChange(next, immediate);
     return next;
   }, [queueExternalChange]);
 
-  const syncWorkflow = useCallback((next: WorkflowDsl) => {
+  const syncWorkflow = useCallback((next: WorkflowDsl, immediate = false) => {
     const current = workflowRef.current;
     historyRef.current = recordWorkflowHistory(historyRef.current, current);
     setHistoryRevision((revision) => revision + 1);
-    return applyWorkflowWithoutHistory(next);
+    return applyWorkflowWithoutHistory(next, immediate);
   }, [applyWorkflowWithoutHistory]);
 
   const undoWorkflow = useCallback(() => {
@@ -1047,7 +1064,7 @@ export function WorkflowEditor({ className, value, modelBindings: modelBindingsV
       nodes,
       edges,
     };
-    syncWorkflow(next);
+    syncWorkflow(next, 'dependencies' in patch);
     if (edges.length !== workflow.edges.length) setNewRoundEntryDrafts(newRoundEntryDraftsFromWorkflow(next));
     if (nextId) setSelectedNodeId(nextId);
   };
@@ -1412,6 +1429,9 @@ export function WorkflowEditor({ className, value, modelBindings: modelBindingsV
               {selectedNode && selectedNode.type !== 'parallel-group' ? (
                 <BufferedNodeInspector
                   key={selectedNode.id}
+                  dependencyScope={{ projects: dependencyProjects, projectId: dependencyProjectId, savedTarget,
+                    templateId: currentTemplateId, focusId: selectedNode.id === focusNodeId ? focusDependencyId : undefined,
+                    disabled: saving || tab !== 'canvas' }}
                   node={selectedNode}
                   binding={selectedNode.type === 'worker' ? modelBindings.bindings.find((binding) => binding.executionSlotId === selectedNode.executionSlotId) ?? null : null}
                   modelBindings={modelBindings}
@@ -1597,7 +1617,9 @@ function BufferedNodeInspector(props: Parameters<typeof NodeInspector>[0]) {
   };
 
   const updateDraft = (_nodeId: string, patch: Partial<WorkflowNodeDsl>) => {
-    if (patch.id !== undefined) {
+    // Dependency controls commit completed edits only. Flush them together with any pending
+    // inspector input before the user switches to JSON or saves from the outer toolbar.
+    if (patch.id !== undefined || 'dependencies' in patch) {
       flush(patch);
       return;
     }
@@ -1607,14 +1629,16 @@ function BufferedNodeInspector(props: Parameters<typeof NodeInspector>[0]) {
     timerRef.current = window.setTimeout(flush, WORKFLOW_EDITOR_DRAFT_DELAY_MS);
   };
 
-  return <NodeInspector {...props} node={draft} onUpdate={updateDraft} />;
+  const pending = Object.keys(pendingPatchRef.current).length > 0;
+  return <NodeInspector {...props} node={pending ? draft : node} onUpdate={updateDraft}
+    dependencyScope={pending ? { ...props.dependencyScope, savedTarget: undefined } : props.dependencyScope} />;
 }
 
 export function WorkflowNodeInspector(props: Parameters<typeof NodeInspector>[0]) {
   return <NodeInspector {...props} />;
 }
 
-function NodeInspector(props: { node: WorkflowNodeDsl; binding: WorkerModelBinding | null; modelBindings: WorkflowModelBindings; agents: ManagedAgentVm[]; profiles: ProfileVm[]; workflow: WorkflowDsl; workflowTemplates: WorkflowTemplateStore | null; fieldErrors: Record<string, string[]>; onUpdate: (nodeId: string, patch: Partial<WorkflowNodeDsl>) => void; onBindingUpdate: (executionSlotId: string, patch: Partial<WorkerModelBinding>) => void; onBindingSync: (executionSlotId: string, overwriteConfigured: boolean) => void; workflowControl: ReactNode; onOpenProfileManagement?: () => void; t: (key: string, options?: Record<string, unknown>) => string }) {
+function NodeInspector(props: { node: WorkflowNodeDsl; binding: WorkerModelBinding | null; modelBindings: WorkflowModelBindings; agents: ManagedAgentVm[]; profiles: ProfileVm[]; workflow: WorkflowDsl; workflowTemplates: WorkflowTemplateStore | null; fieldErrors: Record<string, string[]>; onUpdate: (nodeId: string, patch: Partial<WorkflowNodeDsl>) => void; onBindingUpdate: (executionSlotId: string, patch: Partial<WorkerModelBinding>) => void; onBindingSync: (executionSlotId: string, overwriteConfigured: boolean) => void; workflowControl: ReactNode; dependencyScope?: DependencyScope; onOpenProfileManagement?: () => void; t: (key: string, options?: Record<string, unknown>) => string }) {
   if (props.node.type === 'parallel-group') return null; // Membership edits commit the whole group, not buffered worker patches.
   if (props.node.type === 'ai-dynamic') {
     return <>{props.workflowControl}<AiDynamicNodeInspector {...props} node={props.node} /></>;
@@ -1640,7 +1664,7 @@ function SyncCount({ label, count }: { label: string; count: number }) {
   );
 }
 
-function WorkerNodeInspector({ node, binding, modelBindings, agents, profiles, workflow, fieldErrors, onUpdate, onBindingUpdate, onBindingSync, workflowControl, onOpenProfileManagement, t }: { node: WorkflowWorkerNodeDsl; binding: WorkerModelBinding | null; modelBindings: WorkflowModelBindings; agents: ManagedAgentVm[]; profiles: ProfileVm[]; workflow: WorkflowDsl; workflowTemplates: WorkflowTemplateStore | null; fieldErrors: Record<string, string[]>; onUpdate: (nodeId: string, patch: Partial<WorkflowNodeDsl>) => void; onBindingUpdate: (executionSlotId: string, patch: Partial<WorkerModelBinding>) => void; onBindingSync: (executionSlotId: string, overwriteConfigured: boolean) => void; workflowControl: ReactNode; onOpenProfileManagement?: () => void; t: (key: string, options?: Record<string, unknown>) => string }) {
+function WorkerNodeInspector({ node, binding, modelBindings, agents, profiles, workflow, fieldErrors, onUpdate, onBindingUpdate, onBindingSync, workflowControl, dependencyScope, onOpenProfileManagement, t }: { node: WorkflowWorkerNodeDsl; binding: WorkerModelBinding | null; modelBindings: WorkflowModelBindings; agents: ManagedAgentVm[]; profiles: ProfileVm[]; workflow: WorkflowDsl; workflowTemplates: WorkflowTemplateStore | null; fieldErrors: Record<string, string[]>; onUpdate: (nodeId: string, patch: Partial<WorkflowNodeDsl>) => void; onBindingUpdate: (executionSlotId: string, patch: Partial<WorkerModelBinding>) => void; onBindingSync: (executionSlotId: string, overwriteConfigured: boolean) => void; workflowControl: ReactNode; dependencyScope?: DependencyScope; onOpenProfileManagement?: () => void; t: (key: string, options?: Record<string, unknown>) => string }) {
   const [nodeIdDraft, setNodeIdDraft] = useState(node.id);
   const [nodeIdComposing, setNodeIdComposing] = useState(false);
   const [schemaDraft, setSchemaDraft] = useState('');
@@ -1856,6 +1880,8 @@ function WorkerNodeInspector({ node, binding, modelBindings, agents, profiles, w
         </DialogContent>
       </Dialog>
     </section>
+    <WorkerDependencies key={JSON.stringify([dependencyScope?.templateId, dependencyScope?.projectId, node.id])}
+      scope={dependencyScope} node={node} onChange={dependencies => updateWorker({ dependencies })} />
     {workflowControl}
     <section data-slot="worker-node-config" className="space-y-3 rounded-xl border bg-card/45 p-3">
       <strong className="text-sm">{t('workflowEditor.nodeConfig')}</strong>
@@ -3352,7 +3378,7 @@ export function parseWorkflowJson(json?: string | null): WorkflowDsl | null {
   if (!json) return null;
   try {
     const value = JSON.parse(json) as WorkflowDsl;
-    return value?.version && typeof value.id === 'string' && Array.isArray(value.nodes) && value.nodes.every(n => n && typeof n.id === 'string' &&
+    return value?.version && typeof value.id === 'string' && Array.isArray(value.nodes) && value.nodes.every(n => n && typeof n.id === 'string' && validNodeDependencies(n) &&
       (n.type === 'worker' || n.type === 'ai-dynamic' || (n.type === 'parallel-group' && hasParallelShape(n)))) ? value : null;
   } catch {
     return null;
@@ -3692,6 +3718,7 @@ export function validateWorkflowForSave(
 
   workflow.nodes.forEach((node, nodeIndex) => {
     const nodeLabel = node.id || t('workflowEditor.unnamedNode');
+    if (!validNodeDependencies(node)) addIssue(t('workflowDependency.invalid', { node: nodeLabel }), nodeField(node, 'dependencies'), node.id);
     if (!node.id.trim()) addIssue(t('workflowEditor.validationNodeIdRequired', { node: nodeLabel }), nodeField(node, 'id'), node.id);
     if ([END_NODE, ENTRY_NODE, NEW_ROUND_NODE].includes(node.id)) addIssue(t('workflowEditor.validationReservedNodeId', { node: nodeLabel }), nodeField(node, 'id'), node.id);
     if ((nodeIdCounts[node.id] ?? 0) > 1) addIssue(t('workflowEditor.validationDuplicateNodeId', { node: nodeLabel }), nodeField(node, 'id'), node.id);

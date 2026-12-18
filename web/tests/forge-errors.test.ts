@@ -54,6 +54,15 @@ describe('forgeErrorText', () => {
       expect(forgeErrorText(t, error(code), null)).toBe(message);
     }
   });
+  it('identifies the exact worker and dependency without exposing native failure details', () => {
+    const params = { nodeId: 'review', dependencyId: 'verify-1', detail: 'private path' };
+    const message = displayAppError(t, { code: 'workflow-dependency.unauthorized', params });
+    expect(message).toContain('review · verify-1');
+    expect(message).toContain(t('errors.workflow-dependency.unauthorized'));
+    expect(message).not.toContain(params.detail);
+    expect(forgeErrorText(t, error('forge/dependency-review-required'), spec)).toBe(t('errors.workflow-dependency.review-required'));
+  });
+
   it('names the failing stage by its position and localizes the goal element', () => {
     expect(forgeErrorText(t, error('forge/missing-goal-element', { stage: 's2', element: 'boundary' }), spec))
       .toBe('阶段「第 2 个阶段」的目标缺少「边界」');

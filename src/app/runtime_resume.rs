@@ -365,7 +365,8 @@ impl App {
                 node.pause_reason,
             )
         } else {
-            if !super::is_run_continuable(run) {
+            let continuable = super::is_run_continuable(run);
+            if !continuable && !super::is_manual_check_checkpoint(run) {
                 return Err(unavailable("run-not-resumable"));
             }
             let node: NodeState = read_json(&self.paths.node_file(
@@ -384,7 +385,7 @@ impl App {
             }
             let kind = if super::is_completed_attempt_recoverable(run, &node) {
                 RuntimeResumeKind::RecoverCompletedAttempt
-            } else if node.status == RunStatus::Paused && node.outcome.is_none() {
+            } else if continuable && node.status == RunStatus::Paused && node.outcome.is_none() {
                 RuntimeResumeKind::ContinueCurrentAttempt
             } else {
                 return Err(unavailable("attempt-not-resumable"));

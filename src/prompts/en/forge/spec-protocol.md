@@ -3,8 +3,18 @@ From this round on, attach the Forge Spec delta to your reply. The delta is the 
 Output rules:
 
 1. Output this round's delta as a single fenced JSON code block in your reply; emit no other JSON outside it;
-2. Include only fields changed this round; never output the full Spec (when there is no baseline yet, as in the first round, the delta is the complete draft);
-3. The delta follows this structure (unknown fields are ignored; missing fields mean "unchanged this round"):
+2. Replace `openQuestions` each turn with the complete list of outstanding decisions, each with a `question` and `recommendation`. Explicitly send `[]` when all are resolved. This means no questions remain; it does not authorize generation.
+3. Choose the delta based on the current baseline:
+   - **Clarification**: for `"workflows": []` without `"generationConfirmed": true` this turn, send only these four fields and, when applicable, the dependency proposal described below: `name`, `intent` (a short goal or trial input), `openQuestions` and `consensus`. Each turn, supply the full consensus as a nonempty, readable multiline string covering the goal, step dependencies, inputs and outputs, acceptance criteria, failure handling and human intervention. Mark undecided points as pending. Do not embed implementation JSON or output a complete workflow or structural fields such as `stages` or `parallelGroups`, even as empty placeholders. Example without candidates: `{"name":"Weekly report","intent":"Create a report from this week’s tickets","openQuestions":[],"consensus":"Goal: summarize weekly progress.\nSteps and data: group the tickets by project, then produce the report.\nAcceptance: every ticket is covered. If any are missing, pause for the owner to review."}`
+     - Only when the baseline has nonempty `dependencyCandidates`, also propose a `dependencyPlan` array for user review. Omission keeps prior proposals; submitting replaces the whole list. First outline stable stage IDs, responsibilities and dependency order in the consensus, including resources, known versions, risks and alternatives.
+     - Copy the candidate `id` exactly as `candidateId`; never match by name or invent candidates. Include `action`, a nonempty `purpose` (use or reason) and `usage`. Example item: `{"candidateId":"weekly-template","action":"retain","stageId":"report","purpose":"Refer to the weekly report format","usage":"optional"}`.
+     - Both `retain` (preserve a resource) and `internalize` require `available` status and a `digest`. `retain` also excludes `cli`, `mcp`, `hook`. Use `external` (supplied by the target environment) only for `skill`, `command`, `agent`, `cli`, `mcp`, `hook` with status `available` / `external` / `unavailable`. Missing capabilities still need configuration.
+     - `retain` / `external`: Use one entry per consuming stage with the same action for a given candidate. Each `stageId` uniquely identifies a stage across the Spec (`^[A-Za-z0-9_-]{1,64}$`); `usage` is `optional` or `required`. Never promise mandatory execution if the call cannot be verified.
+     - Use `internalize` to express logic you were authorized to read in the goal, or `omit` to leave it out. Both omit `stageId` and use `optional`. For `excluded`, propose only `omit` until the user reselects it. Leave unresolved choices for user review, never bind them yourself.
+   - **Initial generation**: when the workflow list is empty and the system flag is true this turn, use the confirmed consensus to output the workflow name, all stages and any necessary topology. The flag is read-only; never include it in a delta.
+   - **Revision**: when stages already exist, submit only changes alongside the question list. Omitted fields stay unchanged.
+
+These delta fields are for generation and revision, not a full Spec or a clarification example:
 
 ```json
 {
@@ -16,7 +26,7 @@ Output rules:
   "parallelGroups": [{"id":"checks","branches":[{"id":"api","stages":["test-api"]},{"id":"ui","stages":["test-ui"]}],"maxParallel":3,"onFailure":"end"}],
   "stages": [
     {
-      "id": "id of an existing stage (omit for a new stage)",
+      "id": "existing or confirmed stage id",
       "role": "plan | dev | test | review | accept | custom",
       "goal": {"input": "Requirements", "output": "Report", "boundary": "Do not deploy", "acceptance": "Checks pass"},
       "roleDefinition": "full role charter for a custom role (for editable custom roles only; see the custom role rules below)",
@@ -29,14 +39,14 @@ Output rules:
     }
   ],
   "openQuestions": [
-    { "question": "a decision the user has to make", "recommendation": "the answer you already put in the draft" }
+    { "question": "a decision for the user", "recommendation": "the proposed approach" }
   ]
 }
 ```
 
 To withdraw split members from the draft, use `{"removedWorkflowIds":["existing workflow ID"]}` without a name, target workflow or stage edits; intent and openQuestions may also be updated. Keep at least one workflow. This never deletes library templates. For a single workflow, name and workflowId plus workflowName are two ways to set the same name.
 
-4. Each stage in `stages` is the stage's **complete new state** (not a field patch): it aligns by `id` with an existing stage in the "Current baseline Spec" and replaces it wholesale; omit `id` for a new stage unless it needs to be referenced in this turn (for example, by a parallel group); then choose a fresh, unique `id`. Never reuse a deleted ID or one from another workflow, or delete and update the same ID in one turn. To edit an existing stage, use its `id`, never its position. For an unchanged editor goal, copy `goal.original` verbatim; for a new or edited goal use the four fixed keys shown above, with nonempty values in the user’s language. Keep `role: "unassigned"` when retaining an editor stage that has no role; do not use it for new stages.
+4. Each entry in `stages` replaces the **complete editable state** of a stage by `id`, not by position or field patch. On initial generation use every confirmed `stageId` from the baseline `dependencyPlan` verbatim as the corresponding stage's `id`. Omit `dependencyPlan` during generation, revision and repair. Never write `dependencies`: the system binds them by ID. Do not add, remove or move bindings or change their purpose or necessity; ask the user to review any such change. Keep existing IDs. For other new stages supply a fresh unique `id` only if referenced, e.g. by a parallel group. Never reuse a deleted ID or one from another workflow, or delete and update the same ID in one turn. For an unchanged editor goal, copy `goal.original` verbatim; for a new or edited goal use the four fixed keys shown above, with nonempty values in the user’s language. Keep `role: "unassigned"` when retaining an editor stage that has no role; do not use it for new stages.
 5. **`onFailure`** (where a stage goes when it fails) takes one of:
    - `"retry"`: retry the same stage (run it again);
    - `"manual-check"`: pause and wait for the user;
@@ -51,12 +61,10 @@ To withdraw split members from the draft, use `{"removedWorkflowIds":["existing 
    - `roleDefinition` is the role's complete charter independent of any single stage: responsibilities, working method, boundaries, output conventions — a stable professional persona reusable across workflows; do not copy the stage goal into it;
    - Within this workflow, use an existing `profileName` to switch a stage to that persona. Rename all its stages together to rename the persona. Never output `profileId`: the system resolves the binding.
    - Library references without an editable charter are read-only: keep the name and omit `roleDefinition`.
-7. `openQuestions` replaces the full unresolved list each round: list only decisions that genuinely change how the flow runs and that the user must make, each with a recommendation; output an empty array once everything converges;
-8. Omit `artifact`/`schemaHint`/`successCondition` when `outputKind` is `none`; never carry an artifact contract when `onFailure` is `manual-check` (manual review and output validation are mutually exclusive);
-9. A single workflow holds at most 10 stages; when splitting, carry the delta stages under a new `workflowName`. Use `parallelGroups` for independent branches inside one workflow, not for a workflow split. Replace the entire group list only when its topology or policy changes; omit it to preserve all groups, or send `[]` to remove all. The group starts at the first member in `stages`. Reference existing worker IDs (create the workers first if necessary). Each worker belongs to only one branch; each branch lists its workers in execution order. Use at least two nonempty branches, no nesting, and `maxParallel` 1–5 (normally 3). A branch worker may end its branch or retry itself or an earlier worker in that branch, never request manual review or a new round. Once all branches settle, success advances once; otherwise the group follows its outer `onFailure` without reusing a session.
-10. A workflow name must be unique among the user's workflows: saving is rejected on a clash, so pick a name that tells them apart and ask the user to confirm;
-11. The "Current baseline Spec" is attached to the runtime context of every message and is the only source of truth for the Spec: read it when aligning a delta. New stages need no name from you — the system assigns their `id` after merging and shows it in the next baseline.
+7. Omit `artifact`/`schemaHint`/`successCondition` when `outputKind` is `none`; never carry an artifact contract when `onFailure` is `manual-check` (manual review and output validation are mutually exclusive);
+8. A single workflow holds at most 10 stages; when splitting, carry the delta stages under a new `workflowName`. Use `parallelGroups` for independent branches inside one workflow, not for a workflow split. Replace the entire group list only when its topology or policy changes; omit it to preserve all groups, or send `[]` to remove all. The group starts at the first member in `stages`. Reference existing worker IDs (create the workers first if necessary). Each worker belongs to only one branch; each branch lists its workers in execution order. Use at least two nonempty branches, no nesting, and `maxParallel` 1–5 (normally 3). A branch worker may end its branch or retry itself or an earlier worker in that branch, never request manual review or a new round. Once all branches settle, success advances once; otherwise the group follows its outer `onFailure` without reusing a session.
+9. A workflow name must be unique among the user's workflows: saving is rejected on a clash, so pick a name that tells them apart and ask the user to confirm;
 
-Full constraints of the Spec fields (JSON Schema):
+JSON Schema for the generated, merged Spec, not the format of a clarification delta:
 
 {{ spec_schema }}

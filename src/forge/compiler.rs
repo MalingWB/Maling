@@ -43,8 +43,8 @@ pub struct PendingProfile {
     pub name: String,
     /// 落库用的职责正文：stage 的 roleDefinition，缺省回退 goal。
     pub definition: String,
-    /// stage 显式给出的 roleDefinition。同名的 stage 共用一个角色，职责正文以第一个
-    /// 显式给出的为准（都没有时才用 goal）。
+    /// stage 显式给出的 roleDefinition。同一角色组采用显式正文（都没有时才用 goal）；
+    /// 已绑定组按 profile_id 区分，只有未绑定组才按工作流内的名称分组。
     pub role_definition: Option<String>,
     pub profile_id: Option<String>,
 }
@@ -184,6 +184,7 @@ fn compile_one(
         )?;
 
         nodes.push(NodeDsl::Worker(WorkerNode {
+            dependencies: stage.dependencies.clone(),
             id: node_id.clone(),
             execution_slot_id: None,
             provider: None,

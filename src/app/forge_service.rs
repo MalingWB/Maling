@@ -11,12 +11,14 @@
 //! 标记与 task 级 Spec 存档（`<task_dir>/forge/spec.json`），不新增
 //! canonical 数据结构（方案自评审结论）。
 
+mod generation;
 mod session_source;
+pub use generation::ForgePreview;
 pub use session_source::{ForgeSourceMessage, ForgeSourceSession};
 
 use crate::app::{App, CreateTaskInput, TaskSummary, WorkflowModelBindings};
 use crate::forge::archive::{
-    FirstPublication, ForgeDraft, TemplateBinding, checkpoint, load_draft,
+    FirstPublication, ForgeDraft, TemplateBinding, checkpoint, load_authoring_checkpoint,
 };
 use crate::forge::spec::ForgeError;
 use crate::forge::spec::ForgeSpec;
@@ -108,8 +110,9 @@ impl App {
     /// Called under the same authoring lock as rename/delete. Project only the
     /// name supplied by the saved draft; lists and search never read its body.
     fn checkpoint_forge_draft(&self, dir: &camino::Utf8Path, draft: &mut ForgeDraft) -> Result<()> {
-        crate::forge::archive::checkpoint_checked(dir, draft, |spec| {
-            forge_baseline_payload(spec).map(drop)
+        crate::forge::archive::checkpoint_checked(dir, draft, |candidate| {
+            // The unconfirmed projection is one byte larger (false vs true).
+            forge_baseline_payload(candidate, false, &[]).map(drop)
         })?;
         self.project_committed_forge_title(dir, &draft.spec)
     }
@@ -162,17 +165,15 @@ impl App {
         &self,
         task_id: &str,
         task_uuid: &str,
-    ) -> Result<Option<ForgeSpec>> {
+    ) -> Result<Option<ForgePreview>> {
         let _lock = self.forge_write_lock(task_id)?;
         let dir = self.forge_instance_dir(task_id, Some(task_uuid))?;
-        Ok(crate::forge::archive::load_spec_archive(&dir)?)
+        Ok(load_authoring_checkpoint(&dir)?.map(ForgePreview::from))
     }
 
     /// Current-task access for internal runtime callers, not preview IPC.
     pub fn forge_spec(&self, task_id: &str) -> Result<Option<ForgeSpec>> {
-        Ok(crate::forge::archive::load_spec_archive(
-            &self.forge_task_dir(task_id)?,
-        )?)
+        Ok(load_authoring_checkpoint(&self.forge_task_dir(task_id)?)?.map(|draft| draft.spec))
     }
 
     /// 试运行（方案 D1）：以模板创建真实 Task（origin=ForgeTrial）。
@@ -200,7 +201,7 @@ impl App {
         if current.revision != revision {
             return Err(StaleForgeTrial { current }.into());
         }
-        self.create_task_from_requirement_with_bindings(
+        self.create_task_from_payload_with_bindings(
             CreateTaskInput {
                 // 标题 = 模板名本身：来源由 origin=ForgeTrial 标记，试运行字样由前端
                 // 徽标按界面语言展示，后端不拼接对客文案。
@@ -214,6 +215,8 @@ impl App {
             },
             workflow,
             bindings,
+            true,
+            Some(template),
         )
     }
 
@@ -256,14 +259,17 @@ impl App {
     ) -> Result<()> {
         let dir = self.forge_task_dir(task_id)?;
         let _lock = self.forge_write_lock(task_id)?;
-        check_forge_revision(0, load_draft(&dir)?.as_ref())?;
+        check_forge_revision(0, load_authoring_checkpoint(&dir)?.as_ref())?;
         let targets = [(spec.workflows[0].id.clone(), source)].into();
         self.checkpoint_forge_draft(
             &dir,
             &mut ForgeDraft {
                 spec,
                 targets,
+                interview: None,
+                dependencies: Default::default(),
                 settled_turns: Default::default(),
+                generation_prompts: Default::default(),
             },
         )
     }
@@ -322,18 +328,70 @@ impl App {
         let mut resumed = ForgeCompileSaved::default();
         let mut copy_revision = spec.revision;
         let (dir, base, instance) = if let Some(id) = task_id {
-            let _lock = self.forge_write_lock(id)?;
+            let mut _lock = self.forge_write_lock(id)?;
             let (dir, task) = self.forge_instance(id, expected_uuid)?;
             let uuid = task
                 .uuid
                 .filter(|id| !id.is_empty())
                 .ok_or(ForgeTaskAccessError::InvalidLocator)?;
             let mut base = self.load_authoring_draft(&dir)?;
-            if let Some(pending) = FirstPublication::load(&dir)? {
+            anyhow::ensure!(
+                base.as_ref().is_none_or(|d| d.interview.is_none()),
+                ForgeError::ConfirmationRequired
+            );
+            if copy.is_some() {
+                // Save As still uses only the archive, including when resuming a
+                // publication. Never report a changed binding as successfully copied.
+                check_forge_revision(spec.revision, base.as_ref())?;
+                crate::forge::interview::check_dependency_authority(
+                    base.as_ref().map(|d| &d.spec),
+                    spec,
+                )?;
+            }
+            let mut receipt = FirstPublication::load(&dir)?;
+            if let Some(pending) = &receipt
+                && !pending.installing
+                && pending.spec.revision == spec.revision
+                && let Some(approved) = &base
+            {
+                // Recovery may install directly, bypassing the normal batch preflight.
+                // Check the archived approval, not asset locators supplied by the client.
+                let mut dependencies = approved
+                    .spec
+                    .workflows
+                    .iter()
+                    .filter(|w| copy.is_none_or(|(member, _)| w.id == member))
+                    .flat_map(|w| &w.stages)
+                    .flat_map(|s| &s.dependencies)
+                    .filter(|dep| dep.digest.is_some())
+                    .peekable();
+                if dependencies.peek().is_some() {
+                    check_forge_revision(spec.revision, Some(approved))?;
+                    drop(_lock);
+                    crate::workflow_dependency::resources::verify_published(
+                        &self.paths,
+                        dependencies,
+                    )?;
+                    _lock = self.forge_write_lock(id)?;
+                    let current = self.forge_instance_dir(id, Some(&uuid))?;
+                    check_forge_revision(
+                        spec.revision,
+                        load_authoring_checkpoint(&current)?.as_ref(),
+                    )?;
+                    receipt = FirstPublication::load(&current)?;
+                }
+            }
+            if let Some(pending) = receipt {
                 anyhow::ensure!(
                     pending.task_uuid == uuid,
                     ForgeTaskAccessError::InvalidLocator
                 );
+                if pending.spec.revision == base.as_ref().map_or(0, |d| d.spec.revision) {
+                    crate::forge::interview::check_dependency_authority(
+                        base.as_ref().map(|d| &d.spec),
+                        &pending.spec,
+                    )?;
+                }
                 if base
                     .as_ref()
                     .is_some_and(|d| d.spec.revision > pending.spec.revision)
@@ -438,7 +496,9 @@ impl App {
             if single {
                 draft.spec.name = Some(target.name.clone());
             }
-            self.forge_detach_copy_roles(target)?;
+            if let Err(conflict) = Self::forge_detach_copy_roles(target) {
+                return self.forge_repair_outcome(&[conflict], repair_attempt);
+            }
             draft
         } else if task_id.is_none() {
             let mut detached = spec.clone();
@@ -448,7 +508,10 @@ impl App {
             match prepare_full_draft(spec, base) {
                 Ok(draft) => draft,
                 Err(error) => match error.downcast_ref::<ForgeError>() {
-                    Some(reason @ ForgeError::ReadonlyRole { .. }) => {
+                    Some(
+                        reason @ (ForgeError::ReadonlyRole { .. }
+                        | ForgeError::RoleIdConflict { .. }),
+                    ) => {
                         return self
                             .forge_repair_outcome(std::slice::from_ref(reason), repair_attempt);
                     }
@@ -456,7 +519,7 @@ impl App {
                 },
             }
         };
-        let mut projected_bytes = forge_baseline_payload(&draft.spec)?.len();
+        let mut projected_bytes = forge_baseline_payload(&draft, false, &[])?.len();
         let mut to_compile = draft.spec.clone();
         if let Some((id, _)) = copy {
             to_compile.workflows.retain(|w| w.id == id);
@@ -469,13 +532,23 @@ impl App {
                 to_compile.name = Some(single.name.clone());
             }
         }
+        // The portable mapping alone is not proof that this project still owns the
+        // referenced immutable bytes. Check distinct versions outside both locks.
+        crate::workflow_dependency::resources::verify_published(
+            &self.paths,
+            to_compile
+                .workflows
+                .iter()
+                .flat_map(|w| &w.stages)
+                .flat_map(|s| &s.dependencies),
+        )?;
         // Lock order is always task → configuration. The whole role plan is checked
         // against one live snapshot and consumed before any competing writer can enter.
         let task_guard = task_id.map(|id| self.forge_write_lock(id)).transpose()?;
         let mut archived_input = None;
         if let Some(id) = task_id {
             let current = self.forge_instance_dir(id, instance.as_deref())?;
-            let archived = load_draft(&current)?;
+            let archived = load_authoring_checkpoint(&current)?;
             check_forge_revision(draft.spec.revision, archived.as_ref())?;
             archived_input = archived.map(|d| d.spec);
             if let Some(pending) = FirstPublication::load(&current)?
@@ -557,9 +630,12 @@ impl App {
                     let mut receipts = std::collections::BTreeMap::new();
                     for p in &personas {
                         let name = p.persona(&w.name);
+                        // Known namesakes are distinct groups. A live library rename that
+                        // introduces a collision not present in the proposal still conflicts.
+                        let expected = w.stages[p.stages[0]].custom_role_name() == Some(name);
                         if names
-                            .insert(name, &p.entry.id)
-                            .is_some_and(|id| *id != p.entry.id)
+                            .insert(name, expected)
+                            .is_some_and(|prior| !prior || !expected)
                         {
                             return Err(ForgeError::RoleRevisionConflict {
                                 workflow: w.id.clone(),
@@ -912,19 +988,35 @@ impl App {
 
     /// Explicit copy: recreate only this authorized draft's generated personas. A role with
     /// no archived charter is an external reference and can never be claimed by name.
-    pub(crate) fn forge_detach_copy_roles(
-        &self,
+    fn forge_detach_copy_roles(
         workflow: &mut crate::forge::ForgeWorkflow,
-    ) -> Result<()> {
+    ) -> Result<(), ForgeError> {
+        let editable = |s: &crate::forge::ForgeStage| {
+            s.role_definition
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty())
+        };
+        // Check before clearing IDs: a copy would otherwise merge unrelated generated
+        // roles (or an independent unpublished group) into one new name-keyed persona.
+        let mut detached = std::collections::BTreeMap::new();
+        for stage in &workflow.stages {
+            if (stage.profile_id.is_none() || editable(stage))
+                && let Some(name) = stage.custom_role_name()
+                && detached
+                    .insert(name, stage.profile_id.as_deref())
+                    .is_some_and(|prior| prior != stage.profile_id.as_deref())
+            {
+                return Err(ForgeError::RoleIdConflict {
+                    role: name.into(),
+                    stages: stage.id.clone().unwrap_or_default(),
+                });
+            }
+        }
         for stage in &mut workflow.stages {
             // The save-as caller reads this charter from the durable archive, not its request.
             // Bound stages without an editable charter are library references: keep the ID;
             // if it has disappeared, ordinary resolution reports unavailable (never recreate it).
-            if stage
-                .role_definition
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
-            {
+            if editable(stage) {
                 stage.profile_id = None;
             }
         }
@@ -964,7 +1056,7 @@ impl App {
     }
 
     pub fn forge_template_targets(&self, task_id: &str) -> Result<Vec<String>> {
-        let Some(draft) = load_draft(&self.forge_task_dir(task_id)?)? else {
+        let Some(draft) = load_authoring_checkpoint(&self.forge_task_dir(task_id)?)? else {
             return Ok(vec![]);
         };
         Ok(draft
@@ -1057,7 +1149,7 @@ impl App {
     /// Older bindings did not record which worker IDs belong to the published definition.
     /// Recover only from the exact authoring snapshot, never from names or the submitted spec.
     fn load_authoring_draft(&self, dir: &camino::Utf8Path) -> Result<Option<ForgeDraft>> {
-        let Some(mut draft) = load_draft(dir)? else {
+        let Some(mut draft) = load_authoring_checkpoint(dir)? else {
             return Ok(None);
         };
         if draft.targets.values().any(|b| {
@@ -1249,8 +1341,8 @@ impl App {
                 ForgeTaskAccessError::InvalidLocator
             );
         }
-        if outcome != super::AcpTurnOutcome::Completed {
-            // A cancelled/failed reply may already contain a valid-looking but partial fence.
+        if outcome != super::AcpTurnOutcome::Completed && prompt_id.is_none_or(str::is_empty) {
+            // Never attribute a missing terminal identity to the current approval.
             return Ok(Some(ForgeTurnSettlement {
                 spec_updated: false,
                 error: None,
@@ -1264,6 +1356,7 @@ impl App {
             node_id,
             attempt_id,
             prompt_id,
+            outcome,
         ) {
             Ok(Some(_)) => ForgeTurnSettlement {
                 spec_updated: true,
@@ -1306,6 +1399,7 @@ impl App {
         node_id: &str,
         attempt_id: &str,
         prompt_id: Option<&str>,
+        outcome: super::AcpTurnOutcome,
     ) -> Result<Option<ForgeSpec>> {
         let task = self.task_show(task_id)?;
         if task.origin != Some(TaskOrigin::Forge) {
@@ -1340,26 +1434,96 @@ impl App {
             attempt_id,
             prompt_id,
         );
-        let mut draft = self
+        let draft = self
             .load_authoring_draft(&dir)?
             .unwrap_or_else(|| ForgeDraft {
                 spec: initial_forge_spec_baseline(),
                 targets: Default::default(),
+                interview: None,
+                dependencies: Default::default(),
                 settled_turns: Default::default(),
+                generation_prompts: Default::default(),
             });
-        if draft.settled_turns.contains(&turn_key) {
+        let completed = outcome == super::AcpTurnOutcome::Completed;
+        if completed && draft.settled_turns.contains(&turn_key) {
             self.project_committed_forge_title(&dir, &draft.spec)?;
             return Ok(Some(draft.spec));
         }
-        let assistant_text = crate::acp::timeline::finished_prompt_reply(&timeline_path, prompt_id)
+        let approval = draft
+            .interview
+            .as_ref()
+            .and_then(|i| i.approval.as_ref())
+            .filter(|a| a.prompt_id == prompt_id);
+        let generation = approval.is_some();
+        if let Some(approval) = approval {
+            anyhow::ensure!(
+                task.uuid.as_deref() == Some(approval.task_uuid.as_str()),
+                ForgeTaskAccessError::InvalidLocator
+            );
+            // The trusted current-task fixture API can supply a synthetic terminal
+            // without a worker invocation. Live callbacks always carry a captured UUID
+            // and must match the invocation that actually received the approved input.
+            if let Some(owner) = &approval.turn_key {
+                anyhow::ensure!(*owner == turn_key, ForgeError::TurnUnconfirmed);
+            } else if expected_uuid.is_some() && completed {
+                return Err(ForgeError::TurnUnconfirmed.into());
+            }
+        } else if !completed {
+            return Ok(None);
+        } else if !draft.generation_prompts.is_empty()
+            && draft
+                .generation_prompts
+                .contains(&generation::prompt_key(prompt_id))
+        {
+            return Err(ForgeError::TurnUnconfirmed.into());
+        }
+        let result = if completed {
+            self.apply_forge_reply(&dir, &timeline_path, prompt_id, turn_key, draft, generation)
+        } else {
+            // A cancelled/failed reply may contain a valid-looking but partial fence.
+            Ok(None)
+        };
+        if generation && !matches!(result, Ok(Some(_))) {
+            // Still under the same authoring lock. Never persist a partially merged
+            // proposal on error, nor rewrite a successful save with a pending title.
+            if let Some(mut original) = load_authoring_checkpoint(&dir)?
+                && let Some(review) = &mut original.interview
+            {
+                review.approval = None;
+                crate::forge::archive::checkpoint_checked(&dir, &mut original, |candidate| {
+                    forge_baseline_payload(candidate, false, &[]).map(drop)
+                })?;
+            }
+        }
+        result
+    }
+
+    fn apply_forge_reply(
+        &self,
+        dir: &camino::Utf8Path,
+        timeline_path: &camino::Utf8Path,
+        prompt_id: &str,
+        turn_key: String,
+        mut draft: ForgeDraft,
+        generation_approved: bool,
+    ) -> Result<Option<ForgeSpec>> {
+        let assistant_text = crate::acp::timeline::finished_prompt_reply(timeline_path, prompt_id)
             .map_err(|_| ForgeError::TurnUnconfirmed)?
             .ok_or(ForgeError::TurnUnconfirmed)?;
         let Some(delta_json) = extract_last_fenced_json(&assistant_text) else {
             return Ok(None);
         };
-        let delta = crate::forge::interview::SpecDelta::parse(&delta_json)
-            .map_err(|error| anyhow::anyhow!("{}", error.to_string()))?;
+        let mut delta = crate::forge::interview::SpecDelta::parse(&delta_json)?;
+        let step = generation::apply_interview(&mut draft, generation_approved, &mut delta)?;
+        if matches!(step, generation::InterviewStep::Clarified) {
+            draft.settled_turns.insert(turn_key);
+            self.checkpoint_forge_draft(dir, &mut draft)?;
+            return Ok(Some(draft.spec));
+        }
         let mut next = crate::forge::interview::merge_delta(&draft.spec, &delta)?;
+        if let generation::InterviewStep::Generate(approved) = step {
+            generation::install_bindings(&mut next, approved)?;
+        }
         assign_draft_stage_ids(&mut next, Some(&draft))?;
         draft.spec = next;
         for id in &delta.removed_workflow_ids {
@@ -1371,7 +1535,7 @@ impl App {
             }
         }
         draft.settled_turns.insert(turn_key);
-        self.checkpoint_forge_draft(&dir, &mut draft)?;
+        self.checkpoint_forge_draft(dir, &mut draft)?;
         Ok(Some(draft.spec))
     }
 
@@ -1419,8 +1583,8 @@ impl App {
     ) -> Result<ForgeSpec> {
         let _lock = self.forge_write_lock(task_id)?;
         let task_dir = self.forge_instance_dir(task_id, expected_uuid)?;
-        let mut draft =
-            load_draft(&task_dir)?.with_context(|| format!("no forge draft for `{task_id}`"))?;
+        let mut draft = load_authoring_checkpoint(&task_dir)?
+            .with_context(|| format!("no forge draft for `{task_id}`"))?;
         let base = &draft.spec;
         let workflow = base
             .workflows
@@ -1484,213 +1648,252 @@ impl App {
 
     /// 入口 B/C：素材清单的结构化摘要（composer 预填用；文案由前端按语言拼装）。
     ///
-    /// 逐个解析素材元数据；单个缺失即报错（清单来自同域扫描，缺失意味着
-    /// 过期勾选，应整单失败而非静默丢弃）。
+    /// 按作用域一次解析安装身份；失效或重叠的选择整单拒绝，不静默丢弃。
     pub fn forge_items_digest(&self, items: &[ForgeSourceItem]) -> Result<Vec<ForgeSourceSummary>> {
         Ok(self
-            .read_forge_items(items, false)?
+            .read_forge_items(items, false, None)?
             .into_iter()
-            .map(|content| ForgeSourceSummary {
-                kind: content.kind,
-                name: content.name,
-                source: content.source,
-                origin: content.origin,
-                description: content.description,
-            })
+            .map(|content| content.summary)
             .collect())
     }
 
-    /// 入口 B/C：素材正文（逐个注入首条 prompt 的隐藏区段，G5 预算截断）。
-    ///
-    /// 超预算的素材正文截断并在区段内标注，对话中模型可见"已截断"事实。
+    /// 不创建任务的调用只返回预算内的隐藏区段，不产生临时文件。
     pub fn forge_items_material(
         &self,
         items: &[ForgeSourceItem],
     ) -> Result<crate::provider::PromptHiddenSection> {
-        let contents = self.read_forge_items(items, true)?;
-        const CLIPPED: &str = "\n（正文超预算已截断）\n\n";
-        let lengths: Vec<_> = contents
-            .iter()
-            .map(|c| c.prompt_chars().take(HIDDEN_TOTAL_CHAR_CAP + 1).count())
-            .collect();
-        // Keep short entries intact; divide the rest among oversized entries. Allocation
-        // never changes input order or lets a large early body hide later selections.
-        let mut sorted = lengths.clone();
-        sorted.sort_unstable();
-        let mut remaining = HIDDEN_TOTAL_CHAR_CAP;
-        let mut limit = HIDDEN_TOTAL_CHAR_CAP;
-        for (i, &length) in sorted.iter().enumerate() {
-            let share = remaining / (sorted.len() - i);
-            if length > share {
-                limit = share;
-                break;
-            }
-            remaining -= length;
-        }
-        let mut body = String::new();
-        for (content, length) in contents.iter().zip(lengths) {
-            if length <= limit {
-                body.extend(content.prompt_chars());
-            } else {
-                body.extend(content.prompt_chars().take(limit - CLIPPED.chars().count()));
-                body.push_str(CLIPPED);
-            }
-        }
-        Ok(crate::provider::PromptHiddenSection {
-            title: "素材".to_string(),
-            content: body,
-        })
+        ForgeMaterial(
+            self.read_forge_items(items, true, None)?,
+            Default::default(),
+        )
+        .render(None)
+    }
+
+    pub(super) fn resolve_forge_material(
+        &self,
+        items: &[ForgeSourceItem],
+    ) -> Result<ForgeMaterial> {
+        let mut discovery = crate::workflow_dependency::discovery::Discovery::default();
+        let selected = self.read_forge_items(items, true, Some(&mut discovery))?;
+        Ok(ForgeMaterial(selected, discovery))
     }
 
     fn read_forge_items(
         &self,
         items: &[ForgeSourceItem],
         with_body: bool,
+        mut discovery: Option<&mut crate::workflow_dependency::discovery::Discovery>,
     ) -> Result<Vec<ForgeSourceContent>> {
         use crate::app::profiles::{ProfileScope, read_profile_materials};
         use crate::config::SkillSource::{BuiltIn, Global, Project};
-        use crate::skill::claude_plugin::{ClaudePluginAssetKind, resolve_plugin_assets};
+        use crate::skill::claude_plugin::{PackageBudget, resolve_plugin_materials};
         use std::collections::{BTreeMap, BTreeSet};
         anyhow::ensure!(
             items.len() <= FORGE_MATERIAL_SELECTION_MAX,
             ForgeMaterialUnavailable
         );
-        anyhow::ensure!(
-            items.iter().all(|it| !it.asset_id.is_empty()
-                && match it.catalog {
-                    ForgeMaterialCatalog::Profile => it.source != Project,
-                    ForgeMaterialCatalog::Skill | ForgeMaterialCatalog::Plugin =>
-                        it.source != BuiltIn,
-                }),
-            ForgeMaterialUnavailable
-        );
         let manager =
             crate::skill::SkillManager::new(self.paths.clone(), self.config.agents.clone());
         let mut ordered: Vec<Option<ForgeSourceContent>> = (0..items.len()).map(|_| None).collect();
-        let body_limit = if with_body {
-            HIDDEN_TOTAL_CHAR_CAP + 1
+        let mode = if discovery.is_some() {
+            crate::skill::MaterialBody::Discovery
+        } else if with_body {
+            crate::skill::MaterialBody::Preview(HIDDEN_TOTAL_CHAR_CAP + 1)
         } else {
-            0
+            crate::skill::MaterialBody::Digest
         };
+        let budget = PackageBudget::new(with_body);
+        // A selected Skill may share storage with a package in another scope.
+        // Resolve inventories once, before following references from any source.
+        let mut plans = Vec::new();
+        let mut blocked = crate::workflow_dependency::discovery::Exclusions::default();
         for scope in [Project, Global, BuiltIn] {
-            let mut resolved = BTreeMap::new();
-            let ids = |catalog| {
-                items
-                    .iter()
-                    .filter(|it| it.source == scope && it.catalog == catalog)
-                    .map(|it| it.asset_id.as_str())
-                    .collect::<BTreeSet<_>>()
+            let mut roles = BTreeMap::new();
+            let mut skills = BTreeMap::new();
+            let mut assets = BTreeMap::new();
+            let mut packages = BTreeMap::new();
+            for (index, item) in items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.source() == scope)
+            {
+                let (target, id) = match item {
+                    ForgeSourceItem::Profile { asset_id, .. } if scope != Project => {
+                        (&mut roles, asset_id)
+                    }
+                    ForgeSourceItem::Skill { asset_id, .. } if scope != BuiltIn => {
+                        (&mut skills, asset_id)
+                    }
+                    ForgeSourceItem::Plugin { asset_id, .. } if scope != BuiltIn => {
+                        (&mut assets, asset_id)
+                    }
+                    ForgeSourceItem::PluginPackage {
+                        plugin_id,
+                        excluded_asset_ids,
+                        ..
+                    } if scope != BuiltIn => {
+                        anyhow::ensure!(
+                            excluded_asset_ids.len() <= crate::skill::SKILL_BUNDLE_MAX_FILES,
+                            ForgePackageLimit
+                        );
+                        let excluded: BTreeSet<_> =
+                            excluded_asset_ids.iter().map(String::as_str).collect();
+                        anyhow::ensure!(
+                            !plugin_id.is_empty()
+                                && excluded.len() == excluded_asset_ids.len()
+                                && packages
+                                    .insert(plugin_id.as_str(), (index, excluded))
+                                    .is_none(),
+                            ForgeMaterialUnavailable
+                        );
+                        continue;
+                    }
+                    _ => bail!(ForgeMaterialUnavailable),
+                };
+                anyhow::ensure!(
+                    !id.is_empty() && target.insert(id.as_str(), index).is_none(),
+                    ForgeMaterialUnavailable
+                );
+            }
+            let plugins = if packages.is_empty() && assets.is_empty() {
+                Vec::new()
+            } else {
+                resolve_plugin_materials(
+                    &self.paths,
+                    scope,
+                    assets.keys().copied(),
+                    packages.iter().map(|(&id, (_, excluded))| (id, excluded)),
+                    &budget,
+                )
+                .ok_or(ForgeMaterialUnavailable)?
             };
-            let roles = ids(ForgeMaterialCatalog::Profile);
+            anyhow::ensure!(!budget.exceeded(), ForgePackageLimit);
+            for plugin in &plugins {
+                if let Some((_, ids)) = packages.get(plugin.plugin_id.as_str()) {
+                    blocked.register(plugin, ids)?;
+                }
+            }
+            plans.push((scope, roles, skills, packages, assets, plugins));
+        }
+        for (scope, mut roles, mut skills, mut packages, mut assets, plugins) in plans {
             if !roles.is_empty() {
                 let profile_scope = match scope {
                     Global => ProfileScope::User,
                     BuiltIn => ProfileScope::BuiltIn,
                     Project => unreachable!("project profile rejected above"),
                 };
-                for (id, role) in read_profile_materials(
+                let profiles = read_profile_materials(
                     &self.paths,
                     profile_scope,
-                    &roles,
+                    &roles.keys().copied().collect(),
                     self.config.desktop_language,
-                    body_limit,
-                )
-                .map_err(|_| ForgeMaterialUnavailable)?
-                {
-                    resolved.insert(
-                        (ForgeMaterialCatalog::Profile, id),
-                        ForgeSourceContent {
-                            kind: ForgeSourceKind::Role,
-                            name: role.name,
-                            description: role.summary,
-                            body: role.body,
-                            label: forge_material_label(scope, None),
-                            source: scope,
-                            origin: None,
-                        },
-                    );
+                    mode,
+                    &budget,
+                );
+                anyhow::ensure!(!budget.exceeded(), ForgePackageLimit);
+                for (id, role) in profiles.map_err(|_| ForgeMaterialUnavailable)? {
+                    let index = roles.remove(id.as_str()).ok_or(ForgeMaterialUnavailable)?;
+                    if let Some(scan) = discovery.as_deref_mut() {
+                        scan.standalone(
+                            &id, &role.name, &role.body, None, None, &blocked, &budget,
+                        )?;
+                    }
+                    ordered[index] = Some(ForgeSourceContent::single(
+                        ForgeSourceKind::Role,
+                        scope,
+                        None,
+                        role.name,
+                        role.summary,
+                        role.body,
+                    ));
                 }
             }
-            for (id, skill) in manager.read_listed_forge_skills(
+            let listed = manager.read_listed_forge_skills(
                 scope,
-                &ids(ForgeMaterialCatalog::Skill),
-                body_limit,
-            ) {
-                let origin = Some(skill.agent_source);
-                resolved.insert(
-                    (ForgeMaterialCatalog::Skill, id),
-                    ForgeSourceContent {
-                        label: forge_material_label(scope, origin.as_deref()),
-                        origin,
-                        source: scope,
-                        kind: ForgeSourceKind::Skill,
-                        name: skill.name,
-                        description: skill.description,
-                        body: skill.body,
-                    },
-                );
+                &skills.keys().copied().collect(),
+                &blocked,
+                mode,
+                &budget,
+            );
+            anyhow::ensure!(!budget.exceeded(), ForgePackageLimit);
+            for (id, skill) in listed {
+                let index = skills.remove(id.as_str()).ok_or(ForgeMaterialUnavailable)?;
+                if let Some(scan) = discovery.as_deref_mut() {
+                    scan.standalone(
+                        &id,
+                        &skill.name,
+                        &skill.body,
+                        Some(&skill.directory),
+                        skill.allowed_tools.as_deref(),
+                        &blocked,
+                        &budget,
+                    )?;
+                }
+                ordered[index] = Some(ForgeSourceContent::single(
+                    ForgeSourceKind::Skill,
+                    scope,
+                    Some(skill.agent_source),
+                    skill.name,
+                    skill.description,
+                    skill.body,
+                ));
             }
-            let wanted = ids(ForgeMaterialCatalog::Plugin);
-            let plugins = if wanted.is_empty() {
-                Vec::new()
-            } else {
-                resolve_plugin_assets(&self.paths, scope, wanted.iter().copied())
-            };
-            for plugin in plugins.iter().filter(|plugin| plugin.source == scope) {
-                for asset in plugin
-                    .assets
-                    .iter()
-                    .filter(|a| wanted.contains(a.asset_id.as_str()))
-                {
+            for mut plugin in plugins {
+                anyhow::ensure!(
+                    plugin.source == scope && !plugin.unavailable,
+                    ForgeMaterialUnavailable
+                );
+                let package = packages.remove(plugin.plugin_id.as_str());
+                if with_body || package.is_some() {
+                    crate::workflow_dependency::discovery::prepare_plugin(
+                        &mut plugin,
+                        package.as_ref().map(|(_, excluded)| excluded),
+                        |id| assets.contains_key(id),
+                        &blocked,
+                        &budget,
+                        discovery.as_deref_mut(),
+                    )?;
+                }
+                if let Some((index, excluded)) = package {
+                    ordered[index] = Some(ForgeSourceContent::package(
+                        plugin,
+                        index + 1,
+                        excluded,
+                        with_body,
+                    )?);
+                    continue;
+                }
+                for asset in &plugin.assets {
+                    let index = assets
+                        .remove(asset.asset_id.as_str())
+                        .ok_or(ForgeMaterialUnavailable)?;
                     let body = if with_body {
-                        plugin.asset_body(asset).ok_or(ForgeMaterialUnavailable)?
+                        asset.content.clone().ok_or(ForgeMaterialUnavailable)?
                     } else {
                         String::new()
                     };
-                    let origin = Some(format!("{} · plugin {}", plugin.provider_id, plugin.name));
-                    let kind = match asset.kind {
-                        ClaudePluginAssetKind::Skill => ForgeSourceKind::Skill,
-                        ClaudePluginAssetKind::Command => ForgeSourceKind::Command,
-                        ClaudePluginAssetKind::Agent => ForgeSourceKind::Agent,
-                    };
-                    resolved.insert(
-                        (ForgeMaterialCatalog::Plugin, asset.asset_id.clone()),
-                        ForgeSourceContent {
-                            kind,
-                            source: plugin.source,
-                            name: asset.name.clone(),
-                            description: asset.description.clone(),
-                            label: forge_material_label(plugin.source, origin.as_deref()),
-                            origin,
-                            body,
-                        },
-                    );
+                    ordered[index] = Some(ForgeSourceContent::single(
+                        asset.kind.into(),
+                        scope,
+                        Some(format!("{} · {}", plugin.provider_id, plugin.name)),
+                        asset.name.clone(),
+                        asset.description.clone(),
+                        body,
+                    ));
                 }
             }
-            for (slot, item) in ordered
-                .iter_mut()
-                .zip(items)
-                .filter(|(_, it)| it.source == scope)
-            {
-                // A selection is a set. The second occurrence is unavailable; never silently drop it.
-                *slot = Some(
-                    resolved
-                        .remove(&(item.catalog, item.asset_id.clone()))
-                        .ok_or(ForgeMaterialUnavailable)?,
-                );
-            }
         }
-        Ok(ordered
+        ordered
             .into_iter()
-            .map(|slot| slot.expect("all material scopes visited"))
-            .collect())
+            .map(|slot| slot.ok_or_else(|| ForgeMaterialUnavailable.into()))
+            .collect()
     }
 
     /// workflow-forge 角色（按界面语言解析内置 profile）。
     ///
     /// 角色正文后拼接渲染后的 Spec 输出协议（规则与 JSON Schema）。角色是
     /// system prompt、会话内不变，所以只承载不随轮次变化的内容；当前基线
-    /// Spec 每轮都在变，由 [`forge_baseline_section`] 随每条消息注入——写死
+    /// Spec 每轮都在变，由 [`forge_invocation_baseline`] 随每条消息注入——写死
     /// 在这里会让“修改存量工作流”的会话从首轮起就看不到要修改的基线。
     pub(crate) fn workflow_forge_role(&self) -> Result<crate::provider::UserPromptRole> {
         let profile = crate::app::profiles::find_profile_by_id(
@@ -1724,8 +1927,7 @@ impl App {
         crate::dsl::WorkflowDsl,
         WorkflowModelBindings,
     )> {
-        let mut workflow = truncate_to_first_node(template.workflow.clone());
-        workflow.control.max_rounds = Some(1);
+        let workflow = truncate_to_first_node(template.workflow.clone());
         let bindings = with_default_agent_bindings(
             &workflow,
             template.model_bindings.clone(),
@@ -1736,6 +1938,7 @@ impl App {
         let content = serde_json::to_vec(&(
             &self.paths.project_id,
             &template.id,
+            &template.updated_at,
             &template.workflow,
             &bindings,
         ))?;
@@ -1840,6 +2043,14 @@ fn assign_draft_stage_ids(next: &mut ForgeSpec, baseline: Option<&ForgeDraft>) -
 
 fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Result<ForgeDraft> {
     check_forge_revision(submitted.revision, baseline.as_ref())?;
+    anyhow::ensure!(
+        baseline.as_ref().is_none_or(|d| d.interview.is_none()),
+        ForgeError::ConfirmationRequired
+    );
+    crate::forge::interview::check_dependency_authority(
+        baseline.as_ref().map(|d| &d.spec),
+        submitted,
+    )?;
     let mut spec = submitted.clone();
     // In a full single-workflow document the top-level name is the compiler's
     // authoritative title. Persist its projection too, just as a rename delta does.
@@ -1884,18 +2095,25 @@ fn prepare_full_draft(submitted: &ForgeSpec, baseline: Option<ForgeDraft>) -> Re
         crate::forge::interview::reconcile_workflow_authority(previous, w)?;
     }
     assign_draft_stage_ids(&mut spec, baseline.as_ref())?;
-    let mut targets = baseline
-        .as_ref()
-        .map(|b| b.targets.clone())
+    // The authoring body cannot replace settled receipts or dependency review facts.
+    let (mut targets, settled_turns, dependencies, generation_prompts) = baseline
+        .map(|b| {
+            (
+                b.targets,
+                b.settled_turns,
+                b.dependencies,
+                b.generation_prompts,
+            )
+        })
         .unwrap_or_default();
     targets.retain(|id, _| seen.contains(id));
-    // Full saves are authoring rewrites of the spec body; which turns have been
-    // applied is an independent durable fact recorded in the same checkpoint.
-    let settled_turns = baseline.map(|b| b.settled_turns).unwrap_or_default();
     Ok(ForgeDraft {
         spec,
         targets,
+        interview: None,
+        dependencies,
         settled_turns,
+        generation_prompts,
     })
 }
 
@@ -1906,7 +2124,11 @@ pub(crate) const FORGE_BASELINE_SECTION_TITLE: &str = "当前基线 Spec";
 /// Bound the complete authoring input, never truncate JSON or omit stable identities.
 const FORGE_BASELINE_BYTE_BUDGET: usize = 96 * 1024;
 
-fn forge_baseline_payload(spec: &ForgeSpec) -> Result<String, ForgeError> {
+fn forge_baseline_payload(
+    draft: &ForgeDraft,
+    confirmed: bool,
+    sources: &[generation::InternalizedSource<'_>],
+) -> Result<String, ForgeError> {
     struct Payload {
         bytes: usize,
         data: Vec<u8>,
@@ -1927,20 +2149,57 @@ fn forge_baseline_payload(spec: &ForgeSpec) -> Result<String, ForgeError> {
         bytes: 0,
         data: Vec::new(),
     };
-    serde_json::to_writer(&mut payload, spec)?;
-    if payload.bytes > FORGE_BASELINE_BYTE_BUDGET {
-        return Err(ForgeError::BaselineTooLarge {
-            bytes: payload.bytes,
-            budget: FORGE_BASELINE_BYTE_BUDGET,
-            workflows: spec.workflows.len(),
-        });
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Baseline<'a> {
+        #[serde(flatten)]
+        spec: &'a ForgeSpec,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        consensus: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation_confirmed: Option<bool>,
+        #[serde(flatten)]
+        dependencies: &'a crate::forge::archive::ForgeDependencies,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        internalized_sources: Option<&'a [generation::InternalizedSource<'a>]>,
     }
-    Ok(String::from_utf8(payload.data).expect("serde_json emits valid UTF-8"))
+    serde_json::to_writer(
+        &mut payload,
+        &Baseline {
+            spec: &draft.spec,
+            consensus: draft.interview.as_ref().map(|i| i.consensus.as_str()),
+            generation_confirmed: draft.interview.as_ref().map(|_| confirmed),
+            dependencies: &draft.dependencies,
+            internalized_sources: (!sources.is_empty()).then_some(sources),
+        },
+    )?;
+    let too_large = |bytes| ForgeError::BaselineTooLarge {
+        bytes,
+        budget: FORGE_BASELINE_BYTE_BUDGET,
+        workflows: draft.spec.workflows.len(),
+    };
+    if payload.bytes > FORGE_BASELINE_BYTE_BUDGET {
+        return Err(too_large(payload.bytes));
+    }
+    let mut json = String::from_utf8(payload.data).expect("serde_json emits valid UTF-8");
+    if !sources.is_empty() {
+        // Quoted source text cannot close the outer hidden section or its JSON fence.
+        json = json.replace('<', "\\u003c").replace('`', "\\u0060");
+        if json.len() > FORGE_BASELINE_BYTE_BUDGET {
+            return Err(too_large(json.len()));
+        }
+    }
+    Ok(json)
 }
 
-pub(crate) fn forge_baseline_section(
+pub(crate) fn forge_invocation_baseline(
     app: &App,
     task_id: &str,
+    prompt_id: Option<&str>,
+    run_id: &str,
+    round_id: &str,
+    node_id: &str,
+    attempt_id: &str,
 ) -> Result<Option<crate::provider::PromptHiddenSection>> {
     validate_task_id_component(task_id)?;
     // Most tasks have no draft. A missing file is only a negative hint: existence
@@ -1949,9 +2208,8 @@ pub(crate) fn forge_baseline_section(
     if !archive.try_exists()? {
         return Ok(None);
     }
-    let spec = match app.forge_spec(task_id) {
-        Ok(Some(spec)) => spec,
-        Ok(None) => return Ok(None),
+    let (dir, task) = match app.forge_instance(task_id, None) {
+        Ok(instance) => instance,
         Err(err)
             if matches!(
                 err.downcast_ref::<ForgeTaskAccessError>(),
@@ -1962,9 +2220,74 @@ pub(crate) fn forge_baseline_section(
         }
         Err(err) => return Err(err),
     };
+    let Some(mut draft) = load_authoring_checkpoint(&dir)? else {
+        return Ok(None);
+    };
+    // Pin the first real invocation before disclosing any previously unselected
+    // material. Never recover this authority by searching prompt history.
+    let mut confirmed = false;
+    if let Some(prompt) = prompt_id
+        && let Some(approval) = draft.interview.as_mut().and_then(|i| i.approval.as_mut())
+        && approval.prompt_id == prompt
+    {
+        anyhow::ensure!(
+            task.uuid.as_deref() == Some(approval.task_uuid.as_str()),
+            ForgeTaskAccessError::InvalidLocator
+        );
+        for part in [run_id, round_id, node_id, attempt_id] {
+            validate_task_id_component(part)?;
+        }
+        let key = settled_turn_key(
+            &app.paths.project_id,
+            task_id,
+            run_id,
+            round_id,
+            node_id,
+            attempt_id,
+            prompt,
+        );
+        if let Some(owner) = &approval.turn_key {
+            confirmed = *owner == key;
+        } else {
+            let uuid = task
+                .uuid
+                .as_deref()
+                .ok_or(ForgeTaskAccessError::InvalidLocator)?;
+            let _lock = app.forge_write_lock(task_id)?;
+            let current = app.forge_instance_dir(task_id, Some(uuid))?;
+            check_forge_revision(
+                draft.spec.revision,
+                load_authoring_checkpoint(&current)?.as_ref(),
+            )?;
+            approval.turn_key = Some(key);
+            crate::forge::archive::checkpoint_checked(&current, &mut draft, |candidate| {
+                forge_baseline_payload(candidate, false, &[]).map(drop)
+            })?;
+            confirmed = true;
+        }
+    }
+    let sources = if confirmed && !draft.dependencies.dependency_candidates.is_empty() {
+        let uuid = task
+            .uuid
+            .as_deref()
+            .ok_or(ForgeTaskAccessError::InvalidLocator)?;
+        let sources = app.internalized_sources(task_id, uuid, &draft.dependencies)?;
+        if !sources.is_empty() {
+            let key = crate::execution_plan::authoring_lock_key(&app.paths.project_id, task_id);
+            let _read = crate::execution_plan::acquire_dispatch_read(&key)?;
+            let current = app.forge_instance_dir(task_id, Some(uuid))?;
+            check_forge_revision(
+                draft.spec.revision,
+                load_authoring_checkpoint(&current)?.as_ref(),
+            )?;
+        }
+        sources
+    } else {
+        vec![]
+    };
     let content = crate::prompts::render(
         crate::prompts::FORGE_SPEC_BASELINE.resolve(app.config.desktop_language),
-        serde_json::json!({ "spec_json": forge_baseline_payload(&spec)? }),
+        serde_json::json!({ "spec_json": forge_baseline_payload(&draft, confirmed, &sources)? }),
     )?;
     Ok(Some(crate::provider::PromptHiddenSection {
         title: FORGE_BASELINE_SECTION_TITLE.to_string(),
@@ -2043,32 +2366,64 @@ pub struct ForgeSourceDigest {
 
 /// IPC and durable draft selection. Files, inline bodies and labels are inventory-owned.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ForgeSourceItem {
-    pub catalog: ForgeMaterialCatalog,
-    pub source: crate::config::SkillSource,
-    pub asset_id: String,
+#[serde(
+    tag = "catalog",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ForgeSourceItem {
+    Skill {
+        source: crate::config::SkillSource,
+        asset_id: String,
+    },
+    Plugin {
+        source: crate::config::SkillSource,
+        asset_id: String,
+    },
+    Profile {
+        source: crate::config::SkillSource,
+        asset_id: String,
+    },
+    PluginPackage {
+        source: crate::config::SkillSource,
+        plugin_id: String,
+        excluded_asset_ids: Vec<String>,
+    },
+}
+
+impl ForgeSourceItem {
+    fn source(&self) -> crate::config::SkillSource {
+        match self {
+            Self::Skill { source, .. }
+            | Self::Plugin { source, .. }
+            | Self::Profile { source, .. }
+            | Self::PluginPackage { source, .. } => *source,
+        }
+    }
 }
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "camelCase")]
-pub enum ForgeMaterialCatalog {
-    Skill,
-    Plugin,
-    Profile,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "kebab-case")]
 pub enum ForgeSourceKind {
     Skill,
     Command,
     Agent,
     Role,
+    PluginPackage,
+}
+
+impl From<crate::skill::claude_plugin::ClaudePluginAssetKind> for ForgeSourceKind {
+    fn from(kind: crate::skill::claude_plugin::ClaudePluginAssetKind) -> Self {
+        use crate::skill::claude_plugin::ClaudePluginAssetKind;
+        match kind {
+            ClaudePluginAssetKind::Skill => Self::Skill,
+            ClaudePluginAssetKind::Command => Self::Command,
+            ClaudePluginAssetKind::Agent => Self::Agent,
+        }
+    }
 }
 
 impl ForgeSourceKind {
@@ -2079,6 +2434,7 @@ impl ForgeSourceKind {
             Self::Command => "command",
             Self::Agent => "agent",
             Self::Role => "role",
+            Self::PluginPackage => "pluginPackage",
         }
     }
 }
@@ -2092,7 +2448,13 @@ pub struct ForgeSourceSummary {
     pub source: crate::config::SkillSource,
     pub origin: Option<String>,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_count: Option<usize>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("plugin.package-limit")]
+pub struct ForgePackageLimit;
 
 #[derive(Debug, thiserror::Error)]
 #[error("plugin.asset-unavailable")]
@@ -2110,35 +2472,258 @@ fn forge_material_label(source: crate::config::SkillSource, origin: Option<&str>
         .unwrap_or_else(|| scope.to_owned())
 }
 
-/// 读到的素材正文及其标注（后端内部投影）。
+/// The summary and its ordered definitions are produced by the same inventory pass.
 struct ForgeSourceContent {
-    kind: ForgeSourceKind,
-    name: String,
-    description: String,
-    body: String,
-    /// 材料标题里的来源标注：内置 / 全局 / 项目，可带来源目录或 plugin 名。
-    label: String,
-    source: crate::config::SkillSource,
-    origin: Option<String>,
+    summary: ForgeSourceSummary,
+    package_header: String,
+    parts: Vec<ForgeDefinition>,
+}
+
+struct ForgeDefinition {
+    /// A package member's identity is never part of its trimmable text.
+    heading: String,
+    text: String,
 }
 
 impl ForgeSourceContent {
-    fn prompt_chars(&self) -> impl Iterator<Item = char> + '_ {
-        [
-            "## ",
-            self.kind.tag(),
-            ": ",
-            &self.name,
-            "（",
-            &self.label,
-            "）\n> ",
-            &self.description,
-            "\n\n",
-            &self.body,
-            "\n\n",
-        ]
-        .into_iter()
-        .flat_map(str::chars)
+    fn single(
+        kind: ForgeSourceKind,
+        source: crate::config::SkillSource,
+        origin: Option<String>,
+        name: String,
+        description: String,
+        body: String,
+    ) -> Self {
+        let label = forge_material_label(source, origin.as_deref());
+        let text = format!(
+            "## {}: {name}（{label}）\n> {description}\n\n{body}",
+            kind.tag()
+        );
+        Self {
+            summary: ForgeSourceSummary {
+                kind,
+                name,
+                source,
+                origin,
+                description,
+                asset_count: None,
+            },
+            package_header: String::new(),
+            parts: vec![ForgeDefinition {
+                heading: String::new(),
+                text,
+            }],
+        }
+    }
+
+    fn package(
+        plugin: crate::skill::claude_plugin::InstalledPlugin,
+        number: usize,
+        mut excluded: std::collections::BTreeSet<&str>,
+        with_body: bool,
+    ) -> Result<Self> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut parts = Vec::new();
+        let mut count = 0;
+        for asset in plugin.assets {
+            let skip = excluded.remove(asset.asset_id.as_str());
+            anyhow::ensure!(seen.insert(asset.asset_id), ForgeMaterialUnavailable);
+            if skip {
+                continue;
+            }
+            count += 1;
+            if with_body {
+                let kind = ForgeSourceKind::from(asset.kind).tag();
+                let body = asset.content.ok_or(ForgeMaterialUnavailable)?;
+                parts.push(ForgeDefinition {
+                    heading: format!("{number}.{count:03} {kind}: {}\n", asset.name),
+                    text: if asset.description.is_empty() {
+                        body
+                    } else {
+                        format!("> {}\n{body}", asset.description)
+                    },
+                });
+            }
+        }
+        anyhow::ensure!(count != 0 && excluded.is_empty(), ForgeMaterialUnavailable);
+        let label = forge_material_label(plugin.source, Some(plugin.provider_id));
+        let package_header = format!(
+            "## {}: {}（{label}）\n> {}\n\n",
+            ForgeSourceKind::PluginPackage.tag(),
+            plugin.name,
+            plugin.description,
+        );
+        Ok(Self {
+            summary: ForgeSourceSummary {
+                kind: ForgeSourceKind::PluginPackage,
+                name: plugin.name,
+                source: plugin.source,
+                origin: Some(plugin.provider_id.to_owned()),
+                description: plugin.description,
+                asset_count: Some(count),
+            },
+            package_header,
+            parts,
+        })
+    }
+}
+
+/// A send-time snapshot only: never re-resolve installations between validation and publication.
+pub(super) struct ForgeMaterial(
+    Vec<ForgeSourceContent>,
+    crate::workflow_dependency::discovery::Discovery,
+);
+
+impl ForgeMaterial {
+    pub(super) fn freeze_dependencies(
+        &mut self,
+        paths: &crate::storage::GoldBandPaths,
+        task_id: &str,
+    ) -> Result<Vec<crate::workflow_dependency::DependencyCandidate>> {
+        std::mem::take(&mut self.1).freeze(paths, task_id)
+    }
+
+    const REFERENCE_DIR: &str = "forge-materials";
+
+    // Windows refuses to delete read-only files. Only undo our own snapshot attributes
+    // during rollback, never recurse through an attachment, junction or plugin source.
+    #[cfg(windows)]
+    pub(super) fn prepare_rollback(task: &camino::Utf8Path) -> std::io::Result<()> {
+        let root = task.canonicalize_utf8()?;
+        let dir = root.join("authoring").join(Self::REFERENCE_DIR);
+        if !dir.try_exists()? || dir.canonicalize_utf8()? != dir {
+            return Ok(());
+        }
+        for entry in dir.read_dir_utf8()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let numbered = name
+                .strip_suffix(".txt")
+                .is_some_and(|stem| stem.len() == 4 && stem.bytes().all(|c| c.is_ascii_digit()));
+            if (name == "index.txt" || numbered) && entry.file_type()?.is_file() {
+                let mut permissions = entry.metadata()?.permissions();
+                permissions.set_readonly(false);
+                std::fs::set_permissions(entry.path(), permissions)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn render(
+        self,
+        authoring_dir: Option<&camino::Utf8Path>,
+    ) -> Result<crate::provider::PromptHiddenSection> {
+        const CLIPPED: &str = "\n（正文超预算已截断）\n";
+        let mut fixed = 0;
+        let mut lengths = Vec::new();
+        for item in &self.0 {
+            fixed += item.package_header.chars().count();
+            for part in &item.parts {
+                fixed += part.heading.chars().count() + 2;
+                lengths.push(part.text.chars().take(HIDDEN_TOTAL_CHAR_CAP + 1).count());
+            }
+        }
+        let clipped = fixed + lengths.iter().sum::<usize>() > HIDDEN_TOTAL_CHAR_CAP;
+        let index = authoring_dir
+            .filter(|_| clipped && self.0.iter().any(|item| item.summary.asset_count.is_some()))
+            .map(|dir| dir.join(Self::REFERENCE_DIR).join("index.txt"));
+        let reference = index
+            .as_ref()
+            .map(|path| format!("index: {path}\n"))
+            .unwrap_or_default();
+        if clipped {
+            fixed += CLIPPED.chars().count() + reference.chars().count();
+        }
+        let mut remaining = HIDDEN_TOTAL_CHAR_CAP
+            .checked_sub(fixed)
+            .ok_or(ForgePackageLimit)?;
+        // Reserve every package heading first. Preserve short definitions, then share the
+        // remaining preview fairly, including the original descriptions and handoffs.
+        lengths.sort_unstable();
+        let mut limit = HIDDEN_TOTAL_CHAR_CAP;
+        for (i, &length) in lengths.iter().enumerate() {
+            let share = remaining / (lengths.len() - i);
+            if length > share {
+                limit = share;
+                break;
+            }
+            remaining -= length;
+        }
+        anyhow::ensure!(limit > 0, ForgePackageLimit);
+        let mut content = String::new();
+        for item in &self.0 {
+            content.push_str(&item.package_header);
+            for part in &item.parts {
+                content.push_str(&part.heading);
+                let mut chars = part.text.chars();
+                content.extend(chars.by_ref().take(limit));
+                if chars.next().is_some() {
+                    content.pop();
+                    content.push('…');
+                }
+                content.push_str("\n\n");
+            }
+        }
+        if clipped {
+            content.push_str(CLIPPED);
+            if let Some(path) = index {
+                self.write_package_reference(&path)?;
+                content.push_str(&reference);
+            }
+        }
+        Ok(crate::provider::PromptHiddenSection {
+            title: "素材".to_owned(),
+            content,
+        })
+    }
+
+    /// Publish the index last, inside the unaccepted task's rollback guard. Never place these
+    /// files under authoring/inputs, where the provider would auto-attach every batch.
+    fn write_package_reference(&self, index: &camino::Utf8Path) -> Result<()> {
+        use std::io::Write;
+        const BATCH_BYTES: usize = 16 * 1024;
+        let dir = index.parent().ok_or(ForgeMaterialUnavailable)?;
+        std::fs::create_dir(dir)?;
+        let mut remaining = crate::skill::SKILL_BUNDLE_MAX_BUNDLE_BYTES as usize;
+        let mut publish = |path: &camino::Utf8Path, text: &str| -> Result<()> {
+            remaining = remaining.checked_sub(text.len()).ok_or(ForgePackageLimit)?;
+            let mut file = std::fs::File::create_new(path)?;
+            file.write_all(text.as_bytes())?;
+            let mut permissions = file.metadata()?.permissions();
+            permissions.set_readonly(true);
+            file.set_permissions(permissions)?;
+            Ok(())
+        };
+        let mut directory = String::new();
+        let mut batch = String::new();
+        let mut number = 1;
+        for item in self
+            .0
+            .iter()
+            .filter(|item| item.summary.asset_count.is_some())
+        {
+            directory.push_str(&item.package_header);
+            for part in &item.parts {
+                directory.push_str(&part.heading);
+                let definition = format!("{}{}\n\n", part.heading, part.text);
+                let mut text = definition.as_str();
+                while !text.is_empty() {
+                    if !batch.is_empty() && batch.len() + text.len() > BATCH_BYTES {
+                        publish(&dir.join(format!("{number:04}.txt")), &batch)?;
+                        batch.clear();
+                        number += 1;
+                    }
+                    let end = text.floor_char_boundary(BATCH_BYTES - batch.len());
+                    directory.push_str(&format!("  {number:04}.txt\n"));
+                    batch.push_str(&text[..end]);
+                    text = &text[end..];
+                }
+            }
+        }
+        if !batch.is_empty() {
+            publish(&dir.join(format!("{number:04}.txt")), &batch)?;
+        }
+        publish(index, &directory)
     }
 }
 
@@ -2483,18 +3068,18 @@ fn prepare_pending_profiles(
 ) -> Result<Vec<PlannedPersona>> {
     use crate::forge::project::forge_role_name;
     let workflow_name = compiled.name.trim().to_owned();
-    let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
-    for role in compiled.pending_profiles.clone() {
+    use crate::forge::spec::RoleGroupKey;
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for role in &compiled.pending_profiles {
         groups
-            .entry(role.name.trim().to_owned())
+            .entry(RoleGroupKey::new(role.profile_id.as_deref(), &role.name))
             .or_default()
             .push(role);
     }
     let mut personas = Vec::new();
-    for (persona, stages) in groups {
-        let bound_id = stages.iter().find_map(|s| s.profile_id.as_deref());
-        let created = bound_id.is_none();
-        let entry = if let Some(id) = bound_id {
+    for (key, stages) in groups {
+        let created = matches!(key, RoleGroupKey::New(_));
+        let entry = if let RoleGroupKey::Bound(id) = key {
             let mut entry = roles.live[id].clone();
             if let Some(update) = roles.updates.get(id) {
                 entry.name.clone_from(&update.name);
@@ -2518,7 +3103,7 @@ fn prepare_pending_profiles(
             crate::app::profiles::prepare_profile_entry(
                 paths,
                 crate::app::ProfileInput {
-                    name: forge_role_name(&workflow_name, &persona),
+                    name: forge_role_name(&workflow_name, stages[0].name.trim()),
                     summary,
                     content,
                     dynamic_template: false,
@@ -2529,7 +3114,7 @@ fn prepare_pending_profiles(
         let mut indices = Vec::with_capacity(stages.len());
         for stage in stages {
             point_node_to_profile(
-                compiled,
+                &mut compiled.workflow,
                 &stage.node_id,
                 &format!("{}-profile", stage.node_id),
                 &entry.id,
@@ -2547,12 +3132,12 @@ fn prepare_pending_profiles(
 
 /// 把节点上的占位 profile 引用换成真实 profile id。
 fn point_node_to_profile(
-    compiled: &mut crate::forge::compiler::CompiledWorkflow,
+    workflow: &mut crate::dsl::WorkflowDsl,
     node_id: &str,
     placeholder: &str,
     profile_id: &str,
 ) {
-    for node in &mut compiled.workflow.nodes {
+    for node in &mut workflow.nodes {
         if node.id() != node_id {
             continue;
         }
@@ -2569,8 +3154,11 @@ fn point_node_to_profile(
 /// 数据级变换（模板本体不动），复用现有 runtime 全链路：首节点按原
 /// 产物契约执行与验证，完成后无后继节点即停——等价于“真实运行的
 /// 第一环”验证语义（方案 §9.4）。
-fn truncate_to_first_node(mut workflow: crate::dsl::WorkflowDsl) -> crate::dsl::WorkflowDsl {
+pub(crate) fn truncate_to_first_node(
+    mut workflow: crate::dsl::WorkflowDsl,
+) -> crate::dsl::WorkflowDsl {
     use crate::dsl::{END_NODE, EdgeDsl, EdgeOutcome};
+    workflow.control.max_rounds = Some(1);
     let entry = workflow.entry.clone();
     let members: std::collections::HashSet<String> = workflow
         .nodes
@@ -2636,6 +3224,7 @@ pub(crate) mod tests {
                 parallel_groups: vec![],
                 name: "样本流程".to_string(),
                 stages: vec![ForgeStage {
+                    dependencies: Vec::new(),
                     id: Some("s1".to_string()),
                     role: StageRole::Dev,
 
@@ -3035,6 +3624,7 @@ pub(crate) mod tests {
                 "node-1",
                 "attempt-1",
                 Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
             )
             .unwrap()
             .expect("delta merged");
@@ -3084,7 +3674,8 @@ pub(crate) mod tests {
                 "round-1",
                 "node-1",
                 "attempt-1",
-                Some("forge-prompt")
+                Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
             )
             .unwrap()
             .is_none()
@@ -3132,7 +3723,8 @@ pub(crate) mod tests {
                 "round-1",
                 "node-1",
                 "attempt-1",
-                Some("forge-prompt")
+                Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
             )
             .unwrap()
             .is_none()
@@ -3195,8 +3787,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let material = app
-            .forge_items_material(&[ForgeSourceItem {
-                catalog: ForgeMaterialCatalog::Skill,
+            .forge_items_material(&[ForgeSourceItem::Skill {
                 source: crate::config::SkillSource::Project,
                 asset_id: crate::skill::forge_skill_asset_id(&skill_dir),
             }])
@@ -3655,6 +4246,7 @@ pub(crate) mod tests {
                 "node-1",
                 "attempt-1",
                 Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
             )
             .unwrap()
             .expect("first delta merged");
@@ -3678,6 +4270,7 @@ pub(crate) mod tests {
                 "node-1",
                 "attempt-2",
                 Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
             )
             .unwrap()
             .expect("second delta merged");
@@ -3709,6 +4302,7 @@ pub(crate) mod tests {
                 "node-1",
                 "attempt-3",
                 Some("forge-prompt"),
+                crate::app::AcpTurnOutcome::Completed,
             )
             .unwrap()
             .expect("third delta merged");
@@ -3959,6 +4553,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn forge_plugin_package_50_100_200_complete_directory_and_timings() {
+        use crate::skill::claude_plugin::PROJECT_PLUGIN_SCANS;
+        use std::time::Instant;
+        let (app, _temp, _guard) = forge_test_app();
+        let root = app.paths.repo_root.join(".claude/skills/pipeline");
+        std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(root.join("commands")).unwrap();
+        std::fs::write(
+            root.join(".claude-plugin/plugin.json"),
+            r#"{"name":"pipeline","description":"review then deploy"}"#,
+        )
+        .unwrap();
+        let mut previous = 0;
+        for count in [50, 100, 200] {
+            for i in previous..count {
+                std::fs::write(
+                    root.join(format!("commands/check-{i:03}.md")),
+                    format!(
+                        "---\ndescription: verify stage {i:03}\n---\nreview with auditor\n{}",
+                        "x".repeat(4096)
+                    ),
+                )
+                .unwrap();
+            }
+            previous = count;
+            let plugin =
+                &crate::skill::claude_plugin::scan_project_plugins(&app.paths.repo_root)[0];
+            assert_eq!(plugin.assets.len(), count);
+            let items = [serde_json::from_value(serde_json::json!({
+                "catalog":"pluginPackage", "source":"project", "pluginId":plugin.plugin_id,
+                "excludedAssetIds":[]
+            }))
+            .unwrap()];
+            // Time each phase independently, excluding fixture writes and assertions.
+            let mut samples = Vec::new();
+            for run in 0..4 {
+                let authoring = app.paths.repo_root.join(format!("authoring-{count}-{run}"));
+                std::fs::create_dir(&authoring).unwrap();
+                PROJECT_PLUGIN_SCANS.set(0);
+                let start = Instant::now();
+                let digest = app.forge_items_digest(&items).unwrap();
+                let digest_us = start.elapsed().as_micros();
+                assert_eq!(PROJECT_PLUGIN_SCANS.get(), 1);
+                let start = Instant::now();
+                let selection = app.resolve_forge_material(&items).unwrap();
+                let resolve_us = start.elapsed().as_micros();
+                let start = Instant::now();
+                let material = selection.render(Some(&authoring)).unwrap().content;
+                samples.push((digest_us, resolve_us, start.elapsed().as_micros()));
+                assert_eq!(
+                    PROJECT_PLUGIN_SCANS.get(),
+                    2,
+                    "send must not rescan the package"
+                );
+                let summary = serde_json::to_value(&digest).unwrap();
+                assert_eq!(summary[0]["assetCount"], count);
+                assert_eq!(digest.len(), 1);
+                assert!(material.chars().count() <= HIDDEN_TOTAL_CHAR_CAP);
+                assert!(material.contains("截断") && material.contains("review then deploy"));
+                for asset in &plugin.assets {
+                    assert!(material.contains(&asset.name), "missing {}", asset.name);
+                }
+            }
+            eprintln!(
+                "forge_plugin_package count={count} body_bytes=4096 (digest_us, resolve_us, render_snapshot_us) first+3_repeats={samples:?}"
+            );
+        }
+    }
+
+    #[test]
     fn source_material_covers_plugin_commands_and_agents() {
         let (app, _temp, _guard) = forge_test_app();
         let base = app.paths.repo_root.join(".claude/skills/probe");
@@ -3985,7 +4649,7 @@ description: 审计
         let plugins = crate::skill::claude_plugin::scan_project_plugins(&app.paths.repo_root);
         let items: Vec<_> = ["release", "auditor", "about"]
             .into_iter()
-            .map(|name| ForgeSourceItem {
+            .map(|name| ForgeSourceItem::Plugin {
                 asset_id: plugins[0]
                     .assets
                     .iter()
@@ -3994,12 +4658,11 @@ description: 审计
                     .asset_id
                     .clone(),
                 source: crate::config::SkillSource::Project,
-                catalog: ForgeMaterialCatalog::Plugin,
             })
             .collect();
-        let stale = ForgeSourceItem {
+        let stale = ForgeSourceItem::Plugin {
+            source: crate::config::SkillSource::Project,
             asset_id: "fixture-unlisted".into(),
-            ..items[0].clone()
         };
         assert!(
             app.forge_items_digest(std::slice::from_ref(&stale))
@@ -4014,8 +4677,8 @@ description: 审计
 
         let material = app.forge_items_material(&items).unwrap();
         let text = &material.content;
-        assert!(text.contains("## command: release（项目 · claude-acp · plugin probe）"));
-        assert!(text.contains("## agent: auditor（项目 · claude-acp · plugin probe）"));
+        assert!(text.contains("## command: release（项目 · claude-acp · probe）"));
+        assert!(text.contains("## agent: auditor（项目 · claude-acp · probe）"));
         assert!(text.contains("发布命令正文"));
         assert!(text.contains("审计员职责正文"));
         assert!(text.contains("内联命令正文"));
@@ -4222,6 +4885,7 @@ description: 审计
 
     fn stage_with_role(id: &str, profile: &str) -> crate::dsl::NodeDsl {
         crate::dsl::NodeDsl::Worker(crate::dsl::WorkerNode {
+            dependencies: Vec::new(),
             id: id.to_string(),
             execution_slot_id: None,
             provider: None,

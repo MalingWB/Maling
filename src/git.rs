@@ -14,9 +14,11 @@ use crate::runtime_error::{RuntimeErrorDomain, manual_runtime_error_info, runtim
 
 pub mod diagnostics;
 mod github;
+mod manual_commit;
 mod source_control;
 
 pub use github::*;
+pub use manual_commit::{GitCommitMessagePreview, MALING_COMMIT_TRAILER};
 pub use source_control::*;
 
 const CHECKPOINT_AUTHOR_NAME: &str = "Gold Band Runtime";

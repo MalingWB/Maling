@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use gold_band::config::{RuntimeConfig, StateConfig};
-use gold_band::storage::GoldBandPaths;
 use gold_band::storage::sqlite::{GenerationHistoryCursor, search_index};
+use gold_band::storage::{GoldBandPaths, PlainFileRoot};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -168,14 +168,14 @@ struct PreparedScreenshot {
 
 #[derive(Debug, Clone)]
 struct ArchiveFile {
-    source: PathBuf,
+    relative: PathBuf,
     zip_name: String,
     size: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ArchivePlan {
-    task_root: PathBuf,
+    task_root: PlainFileRoot,
     files: Vec<ArchiveFile>,
     uncompressed_bytes: u64,
     file_count: usize,
@@ -516,23 +516,35 @@ pub async fn preview_feedback_session_archive(
     }
     let context = state.context().map_err(command_error)?;
     spawn_blocking_command(move || {
-        let (plan, task_uuid) = resolve_session_archive_plan(
+        archive_preview(resolve_session_archive_plan(
             &context,
             project_id.as_deref().unwrap_or_default(),
             task_id.as_deref().unwrap_or_default(),
             task_uuid.as_deref(),
             ARCHIVE_POLICY,
-        )?;
-        Ok(Some(FeedbackArchivePreview {
-            task_uuid,
-            uncompressed_bytes: plan.uncompressed_bytes,
-            file_count: plan.file_count,
-            within_limits: plan.within_limits,
-            max_uncompressed_bytes: plan.policy.max_uncompressed_bytes,
-            max_file_count: plan.policy.max_file_count,
-        }))
+        ))
     })
     .await
+}
+
+fn archive_preview(
+    result: CommandResult<(ArchivePlan, Option<String>)>,
+) -> CommandResult<Option<FeedbackArchivePreview>> {
+    let (plan, task_uuid) = match result {
+        Err(error) if error.params["reason"] == PRIVATE_TASK => return Ok(None),
+        other => other?,
+    };
+    if check_archive_privacy(&plan.task_root).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(FeedbackArchivePreview {
+        task_uuid,
+        uncompressed_bytes: plan.uncompressed_bytes,
+        file_count: plan.file_count,
+        within_limits: plan.within_limits,
+        max_uncompressed_bytes: plan.policy.max_uncompressed_bytes,
+        max_file_count: plan.policy.max_file_count,
+    }))
 }
 
 fn ensure_feedback_enabled(enabled: bool) -> CommandResult<()> {
@@ -690,16 +702,19 @@ fn resolve_session_archive_plan(
 }
 
 fn feedback_task_uuid(
-    root: &Path,
+    root: &PlainFileRoot,
     task_id: &str,
     expected: Option<&str>,
 ) -> CommandResult<Option<String>> {
-    let manifest = root.join("task.json");
-    let task_uuid = fs::symlink_metadata(&manifest)
+    let task_uuid = root
+        .open(Path::new("task.json"))
         .ok()
-        .filter(|info| info.is_file())
-        .and_then(|_| camino::Utf8Path::from_path(&manifest))
-        .and_then(|path| gold_band::storage::read_json::<gold_band::runtime::TaskState>(path).ok())
+        .and_then(|file| {
+            serde_json::from_reader::<_, gold_band::runtime::TaskState>(std::io::BufReader::new(
+                file.take(MAX_ARCHIVE_UNCOMPRESSED_BYTES),
+            ))
+            .ok()
+        })
         .filter(|task| task.id == task_id)
         .and_then(|task| task.uuid);
     if expected.is_some() && expected != task_uuid.as_deref() {
@@ -712,6 +727,93 @@ fn resolve_feedback_workspace(state: &StateConfig, project_id: &str) -> CommandR
     workspace_entry_for_project(state, project_id)
         .map(|(workspace_path, _)| workspace_path)
         .ok_or_else(session_not_found)
+}
+
+const PRIVATE_TASK: &str = "private-workflow";
+const HIDDEN_PROMPT: &str = "first-prompt-hidden-sections.json";
+const RAW_SIDECARS: &[&str] = &["acp.raw.jsonl", "raw.stream.jsonl"];
+const MAX_ARCHIVE_DEFINITION_BYTES: u64 = 4 * 1024 * 1024;
+
+fn private_task() -> CommandErrorVm {
+    validation_error("session", PRIVATE_TASK)
+}
+
+fn check_archive_privacy(root: &PlainFileRoot) -> CommandResult<()> {
+    if !matches!(
+        gold_band::workflow_dependency::resources::feedback_protected(root),
+        Ok(false)
+    ) {
+        return Err(private_task());
+    }
+    // Short plugin bodies can be present without a dependency or a material
+    // directory. Recheck the pinned task before and after streaming: removing
+    // the source file from the plan alone would still export derived history.
+    match root.open(&Path::new("authoring").join(HIDDEN_PROMPT)) {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(())
+        }
+        _ => Err(private_task()),
+    }
+}
+
+// Only the actively selected archive is inspected. A declared workflow may
+// not have started yet, and a child workflow can have its own frozen snapshot.
+fn workflow_definition(relative: &Path) -> bool {
+    let Some(name) = relative.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "workflow.json"
+            | "workflow.resolved.json"
+            | "workflow.snapshot.json"
+            | "child-workflow.snapshot.json"
+            | "allowed-workflow-snapshots.json"
+            | "auto.json"
+    ) || relative.ends_with("forge/spec.json")
+        || (name.starts_with("plan-")
+            && name.ends_with(".json")
+            && relative
+                .parent()
+                .is_some_and(|p| p.ends_with("execution-plan/revisions")))
+}
+
+fn has_dependencies(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            if matches!(
+                key.as_str(),
+                "dependencies" | "dependencyCandidates" | "dependencyPlan"
+            ) {
+                !value.as_array().is_some_and(Vec::is_empty)
+            } else {
+                has_dependencies(value)
+            }
+        }),
+        serde_json::Value::Array(items) => items.iter().any(has_dependencies),
+        _ => false,
+    }
+}
+
+// Validate the exact definition bytes that will be zipped, not a prior read
+// of the same path. Invalid or oversize definitions cannot establish safety.
+fn checked_definition(mut source: File, size: u64) -> CommandResult<Vec<u8>> {
+    if size > MAX_ARCHIVE_DEFINITION_BYTES {
+        return Err(private_task());
+    }
+    let mut bytes = vec![0; size as usize];
+    source.read_exact(&mut bytes).map_err(|_| private_task())?;
+    if source.read(&mut [0]).map_err(|_| private_task())? != 0
+        || has_dependencies(&serde_json::from_slice(&bytes).map_err(|_| private_task())?)
+    {
+        return Err(private_task());
+    }
+    Ok(bytes)
 }
 
 fn plan_task_dir(
@@ -727,22 +829,59 @@ fn plan_task_dir(
     let tasks_root =
         fs::canonicalize(paths.tasks_dir().as_std_path()).map_err(|_| session_not_found())?;
     let task_root = fs::canonicalize(task_dir.as_std_path()).map_err(|_| session_not_found())?;
-    if !task_root.starts_with(&tasks_root) {
+    if task_root != tasks_root.join(task_id) {
         return Err(session_not_found());
     }
+    let pinned_task = paths
+        .open_task_root(task_id)
+        .map_err(|_| session_not_found())?;
 
     let mut files = Vec::new();
     let mut uncompressed_bytes = 0_u64;
     let mut file_count = 0_usize;
     let mut within_limits = true;
+    // Removing individual files is insufficient: prompts, raw frames, child
+    // runs and history can each contain a copy of a delivered resource.
+    check_archive_privacy(&pinned_task)?;
+    const PRIVATE_ENTRIES: &[&str] = &[
+        gold_band::workflow_dependency::resources::RESOURCE_DIR,
+        HIDDEN_PROMPT,
+        "forge-materials",
+        gold_band::workflow_dependency::execution::RECEIPT_DIR,
+        gold_band::workflow_dependency::execution::RECEIPT_KEY_FILE,
+    ];
     for entry in WalkDir::new(&task_root).follow_links(false) {
         let entry = entry.map_err(|_| session_not_found())?;
+        // Atomic writes can leave a .<name>.<nonce> sibling after interruption.
+        let atomic_target = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.strip_prefix('.'))
+            .and_then(|s| s.rsplit_once('.').map(|(base, _)| base));
+        let named = |name: &str| {
+            entry
+                .file_name()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(name))
+                || atomic_target.is_some_and(|base| base.eq_ignore_ascii_case(name))
+        };
+        if PRIVATE_ENTRIES.iter().any(|name| named(name)) {
+            return Err(private_task());
+        }
+        // Even ordinary session/new frames contain MCP headers or environment
+        // values. Never parse or export the provider wire log, including from
+        // nested attempts; retain the normal session diagnostics and timeline.
+        if RAW_SIDECARS.iter().any(|name| named(name)) {
+            continue;
+        }
         let file_type = entry.file_type();
         if file_type.is_symlink() || !file_type.is_file() {
+            if workflow_definition(entry.path()) {
+                return Err(private_task());
+            }
             continue;
         }
         let source = fs::canonicalize(entry.path()).map_err(|_| session_not_found())?;
-        if !source.starts_with(&task_root) || !source.starts_with(&tasks_root) {
+        if source != entry.path() || !source.starts_with(&task_root) {
             return Err(session_not_found());
         }
         let metadata = fs::metadata(&source).map_err(|_| session_not_found())?;
@@ -756,19 +895,24 @@ fn plan_task_dir(
         let relative = source
             .strip_prefix(&task_root)
             .map_err(|_| session_not_found())?;
+        if workflow_definition(relative) {
+            let file = pinned_task.open(relative).map_err(|_| private_task())?;
+            checked_definition(file, metadata.len())?;
+        }
         let zip_name = relative.to_string_lossy().replace('\\', "/");
         if zip_name.is_empty() {
             continue;
         }
         files.push(ArchiveFile {
-            source,
+            relative: relative.to_owned(),
             zip_name,
             size: metadata.len(),
         });
     }
 
+    check_archive_privacy(&pinned_task)?;
     Ok(ArchivePlan {
-        task_root,
+        task_root: pinned_task,
         files,
         uncompressed_bytes,
         file_count,
@@ -778,6 +922,7 @@ fn plan_task_dir(
 }
 
 fn build_archive(plan: ArchivePlan) -> CommandResult<PreparedArchive> {
+    check_archive_privacy(&plan.task_root)?;
     if !plan.within_limits {
         return Err(payload_too_large("session-archive"));
     }
@@ -788,25 +933,35 @@ fn build_archive(plan: ArchivePlan) -> CommandResult<PreparedArchive> {
         let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
         for entry in &plan.files {
-            let canonical = fs::canonicalize(&entry.source).map_err(|_| session_not_found())?;
-            if !canonical.starts_with(&plan.task_root) {
+            let source = plan
+                .task_root
+                .open(&entry.relative)
+                .map_err(|_| session_not_found())?;
+            if source.metadata().map_err(|_| session_not_found())?.len() != entry.size {
                 return Err(session_not_found());
             }
-            let metadata = fs::metadata(&canonical).map_err(|_| session_not_found())?;
-            if metadata.len() != entry.size {
-                return Err(session_not_found());
-            }
-            actual_uncompressed = actual_uncompressed.saturating_add(metadata.len());
+            actual_uncompressed = actual_uncompressed.saturating_add(entry.size);
             if actual_uncompressed > plan.policy.max_uncompressed_bytes {
                 return Err(payload_too_large("session-archive"));
             }
             zip.start_file(&entry.zip_name, options)
                 .map_err(|_| internal_error())?;
-            let mut source = File::open(&canonical).map_err(|_| session_not_found())?;
-            std::io::copy(&mut source, &mut zip).map_err(|_| internal_error())?;
+            if workflow_definition(&entry.relative) {
+                let bytes = checked_definition(source, entry.size)?;
+                zip.write_all(&bytes).map_err(|_| internal_error())?;
+            } else {
+                let copied = std::io::copy(&mut source.take(entry.size), &mut zip)
+                    .map_err(|_| internal_error())?;
+                if copied != entry.size {
+                    return Err(session_not_found());
+                }
+            }
         }
         zip.finish().map_err(|_| internal_error())?;
     }
+    // A newly sensitive task might have changed an already planned history
+    // file in place during streaming. Discard the private temp zip in that case.
+    check_archive_privacy(&plan.task_root)?;
     temp.as_file_mut().flush().map_err(|_| internal_error())?;
     let compressed_bytes = temp
         .as_file()
@@ -1029,15 +1184,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next.items[0].task_id, "task-001");
-        let task = tasks.join("task-001");
+        let task = PlainFileRoot::bind(tasks.join("task-001").as_std_path()).unwrap();
         assert_eq!(
-            feedback_task_uuid(task.as_std_path(), "task-001", Some("old-instance"))
+            feedback_task_uuid(&task, "task-001", Some("old-instance"))
                 .unwrap()
                 .as_deref(),
             Some("old-instance")
         );
         assert_eq!(
-            feedback_task_uuid(task.as_std_path(), "task-001", Some("removed-instance"))
+            feedback_task_uuid(&task, "task-001", Some("removed-instance"))
                 .unwrap_err()
                 .code,
             "feedback.session-not-found"
@@ -1196,6 +1351,230 @@ mod tests {
         assert!(names.iter().any(|name| name == "task.json"));
         assert!(names.iter().any(|name| name == "events.jsonl"));
         assert!(!names.iter().any(|name| name == "outside-link.txt"));
+    }
+
+    #[test]
+    fn archive_blocks_dependency_history_without_staged_materials() {
+        for (index, (name, definition)) in [
+            (
+                "forge/spec.json",
+                r#"{"dependencyPlan":[{"action":"internalize"}]}"#,
+            ),
+            (
+                "authoring/workflow.json",
+                r#"{"nodes":[{"dependencies":[{"kind":"script"}]}]}"#,
+            ),
+            (
+                "runs/run-001/workflow.snapshot.json",
+                r#"{"nodes":[{"dependencies":[{"kind":"mcp"}]}]}"#,
+            ),
+            (
+                "runs/run-001/rounds/r/nodes/n/attempt/a/child-workflow.snapshot.json",
+                r#"{"nodes":[{"dependencies":[{"kind":"cli"}]}]}"#,
+            ),
+            (
+                "runs/run-001/execution-plan/revisions/plan-000001.json",
+                r#"{"workflow":{"nodes":[{"dependencies":[{}]}]}}"#,
+            ),
+            ("runs/run-001/dependency-receipts/attempt.json", "{}"),
+            ("workflow-resources/file.txt", "private"),
+            ("WORKFLOW-RESOURCES/temporary/private.txt", "private"),
+            ("authoring/forge-materials/0001.txt", "private"),
+            (
+                "authoring/.first-prompt-hidden-sections.json.ABCxyz",
+                "private",
+            ),
+            ("dependency-receipts.key", "private"),
+            ("runs/run-001/workflow.snapshot.json", "invalid"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = tempfile::tempdir().unwrap();
+            let paths = session_paths(&root);
+            let task = format!("task-{index:03}");
+            create_task(&paths, &task);
+            let dir = paths.task_dir(&task);
+            let source = dir.join(name);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, definition).unwrap();
+            for file in [
+                "acp.timeline.jsonl",
+                "acp.raw.jsonl",
+                "history.json",
+                "first-prompt.json",
+            ] {
+                fs::write(
+                    dir.join(file),
+                    b"private CLI output, MCP result or material path",
+                )
+                .unwrap();
+            }
+            let plan = plan_task_dir(&paths, &task, ARCHIVE_POLICY);
+            assert!(plan.is_err(), "{name}");
+            assert!(
+                archive_preview(plan.map(|plan| (plan, None)))
+                    .unwrap()
+                    .is_none(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_rechecks_privacy_when_an_active_run_starts_after_planning() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = session_paths(&root);
+        let task = "task-013";
+        create_task(&paths, task);
+        let dir = paths.task_dir(task);
+        fs::write(dir.join("acp.timeline.jsonl"), b"visible").unwrap();
+        let plan = plan_task_dir(&paths, task, ARCHIVE_POLICY).unwrap();
+        let stale_preview = plan_task_dir(&paths, task, ARCHIVE_POLICY).unwrap();
+        gold_band::workflow_dependency::resources::protect_feedback(&paths, task).unwrap();
+        assert!(
+            archive_preview(Ok((stale_preview, None)))
+                .unwrap()
+                .is_none()
+        );
+        fs::write(dir.join("acp.timeline.jsonl"), b"private").unwrap();
+        assert!(build_archive(plan).is_err());
+        assert!(plan_task_dir(&paths, task, ARCHIVE_POLICY).is_err());
+    }
+
+    #[test]
+    fn archive_rechecks_exact_definition_bytes_after_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = session_paths(&root);
+        let task = "task-014";
+        create_task(&paths, task);
+        let snapshot = paths.workflow_snapshot_file(task, "run-1");
+        fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        fs::write(&snapshot, r#"{"nodes":[{"dependencies":[  ]}]}"#).unwrap();
+        let plan = plan_task_dir(&paths, task, ARCHIVE_POLICY).unwrap();
+        fs::write(&snapshot, r#"{"nodes":[{"dependencies":[{}]}]}"#).unwrap();
+        assert!(build_archive(plan).is_err());
+    }
+
+    #[test]
+    fn archive_blocks_short_plugin_prompts_even_without_dependencies_or_material_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = session_paths(&root);
+        let task = "task-018";
+        create_task(&paths, task);
+        let attempt = paths.task_dir(task).join("runs/run-1/attempt");
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(attempt.join("acp.timeline.jsonl"), b"visible").unwrap();
+        let pending = plan_task_dir(&paths, task, ARCHIVE_POLICY).unwrap();
+        let hidden = paths.first_prompt_hidden_sections_file(task);
+        fs::create_dir_all(hidden.parent().unwrap()).unwrap();
+        fs::write(hidden, r#"[{"title":"plugin","content":"PRIVATE"}]"#).unwrap();
+        fs::write(attempt.join("acp.timeline.jsonl"), b"PRIVATE").unwrap();
+        fs::write(
+            attempt.join("acp.raw.jsonl"),
+            r#"{"frame":{"method":"session/prompt","params":{"prompt":[{"text":"PRIVATE"}]}}}"#,
+        )
+        .unwrap();
+        let plan = plan_task_dir(&paths, task, ARCHIVE_POLICY);
+        assert!(
+            plan.is_err(),
+            "a hidden prompt may be repeated in the timeline and raw log"
+        );
+        assert!(archive_preview(plan.map(|p| (p, None))).unwrap().is_none());
+        assert!(
+            build_archive(pending).is_err(),
+            "privacy changed after planning"
+        );
+    }
+
+    #[test]
+    fn archive_excludes_wire_frames_before_size_accounting_but_keeps_ordinary_session_data() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = session_paths(&root);
+        let task = "task-015";
+        create_task(&paths, task);
+        let dir = paths.task_dir(task);
+        let attempt = dir.join("runs/run-1/attempt");
+        fs::create_dir_all(&attempt).unwrap();
+        let raw = concat!(
+            r#"{"frame":{"method":"session/new","params":{"mcpServers":[{"headers":[{"name":"Authorization","value":"PRIVATE_HEADER"}]},{"env":[{"name":"TOKEN","value":"PRIVATE_ENV"}]}]}}}"#,
+            "\n",
+            r#"{"frame":{"method":"session/prompt","params":{"prompt":[{"text":"PRIVATE_PROMPT"}]}}}"#,
+        );
+        fs::write(attempt.join("acp.raw.jsonl"), raw).unwrap();
+        fs::write(attempt.join("raw.stream.jsonl"), raw).unwrap();
+        fs::write(dir.join("ACP.RAW.JSONL"), raw).unwrap();
+        fs::write(attempt.join("acp.timeline.jsonl"), b"events").unwrap();
+        let plan = plan_task_dir(
+            &paths,
+            task,
+            ArchivePolicy {
+                max_file_count: 2,
+                max_uncompressed_bytes: 8,
+                ..ARCHIVE_POLICY
+            },
+        )
+        .unwrap();
+        assert!(plan.within_limits);
+        assert_eq!((plan.file_count, plan.uncompressed_bytes), (2, 8));
+        let archive = build_archive(plan).unwrap();
+        let file = File::open(archive.file.path()).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(zip.len(), 2);
+        for (name, expected) in [
+            ("task.json", "{}"),
+            ("runs/run-1/attempt/acp.timeline.jsonl", "events"),
+        ] {
+            let mut content = String::new();
+            zip.by_name(name)
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, expected);
+        }
+    }
+
+    #[test]
+    fn archive_rejects_a_swap_to_a_hard_link_after_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = session_paths(&root);
+        let task = "task-016";
+        create_task(&paths, task);
+        let private = paths
+            .user_gold_band_root
+            .join("workflow-resources/private.txt");
+        fs::create_dir_all(private.parent().unwrap()).unwrap();
+        fs::write(&private, b"private").unwrap();
+        let public = paths.task_dir(task).join("events.jsonl");
+        fs::write(&public, b"visible").unwrap();
+        let plan = plan_task_dir(&paths, task, ARCHIVE_POLICY).unwrap();
+        fs::remove_file(&public).unwrap();
+        fs::hard_link(private, public).unwrap();
+        assert!(build_archive(plan).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_reader_does_not_switch_to_a_reused_task_number() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = session_paths(&root);
+        let task = "task-017";
+        create_task(&paths, task);
+        let original = paths.task_dir(task);
+        fs::write(original.join("events.jsonl"), b"approved").unwrap();
+        let plan = plan_task_dir(&paths, task, ARCHIVE_POLICY).unwrap();
+        fs::rename(&original, paths.task_dir("old-task")).unwrap();
+        create_task(&paths, task);
+        fs::write(original.join("events.jsonl"), b"new data").unwrap();
+        let archive = build_archive(plan).unwrap();
+        let file = File::open(archive.file.path()).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut data = String::new();
+        zip.by_name("events.jsonl")
+            .unwrap()
+            .read_to_string(&mut data)
+            .unwrap();
+        assert_eq!(data, "approved");
     }
 
     #[test]

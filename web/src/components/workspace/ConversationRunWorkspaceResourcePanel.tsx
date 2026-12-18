@@ -665,6 +665,7 @@ function WorkflowEditPanel({
           initialSessionDraft={editorDraft}
           onSessionDraftChange={handleEditorDraftChange}
           sessionSnapshotRef={editorSessionRef}
+          dependencyProjectId={planLocator.projectId}
           draftScope={planSession.split ? planSession.activeSide : 'unified'}
           onLayoutChange={handleEditorLayout}
           focusInspectorRequest={inspectorRequestId}

@@ -3473,6 +3473,8 @@ pub(super) fn execute_definition_with_action(
     }
 
     let input = scheduled_create_input(app, definition)?;
+    // New tasks capture persisted preferences in their creation transaction; registered
+    // workspace Apps may predate a settings change. Existing tasks retain their snapshot.
     let run_app = app.clone_for_background();
     let prepared_task =
         crate::view_models_conversation::prepare_conversation_task_vm(&run_app, &input)?;
@@ -4114,6 +4116,7 @@ mod tests {
             control: Default::default(),
             nodes: vec![gold_band::dsl::NodeDsl::Worker(
                 gold_band::dsl::WorkerNode {
+                    dependencies: Vec::new(),
                     id: "worker".to_string(),
                     execution_slot_id: Some("slot-frozen".to_string()),
                     provider: None,

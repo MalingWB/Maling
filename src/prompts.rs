@@ -105,7 +105,10 @@ pub const PROFILE_OVERLAY_REQUIREMENT_IDENTITY: LocalizedText =
 pub const PROFILE_OVERLAY_DEV_TEST_AUTO_COMMIT: LocalizedText =
     localized_prompt!("profile/overlays/dev-test-auto-commit.md");
 pub const RUNTIME_SYSTEM: LocalizedText = localized_prompt!("runtime/system.md");
+pub const RUNTIME_COMMIT_ORIGIN: LocalizedText = localized_prompt!("runtime/commit-origin.md");
 pub const RUNTIME_HIDDEN_CONTEXT: LocalizedText = localized_prompt!("runtime/hidden_context.md");
+pub const RUNTIME_WORKFLOW_DEPENDENCIES: LocalizedText =
+    localized_prompt!("runtime/workflow_dependencies.md");
 pub const RUNTIME_USER: LocalizedText = localized_prompt!("runtime/user.md");
 pub const RUNTIME_INVALID_OUTPUT_REPAIR: LocalizedText =
     localized_prompt!("runtime/invalid_output_repair.md");
@@ -282,7 +285,12 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
         PROFILE_OVERLAY_DEV_TEST_AUTO_COMMIT,
     ),
     ("runtime/system.md", RUNTIME_SYSTEM),
+    ("runtime/commit-origin.md", RUNTIME_COMMIT_ORIGIN),
     ("runtime/hidden_context.md", RUNTIME_HIDDEN_CONTEXT),
+    (
+        "runtime/workflow_dependencies.md",
+        RUNTIME_WORKFLOW_DEPENDENCIES,
+    ),
     ("runtime/user.md", RUNTIME_USER),
     (
         "runtime/invalid_output_repair.md",
@@ -366,6 +374,17 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
     ("runtime/memory-rules.md", MEMORY_RULES),
     ("runtime/memory-tools.json", MEMORY_TOOLS),
 ];
+
+pub fn render_commit_origin(language: DesktopLanguage, enabled: bool) -> Result<Option<String>> {
+    enabled
+        .then(|| {
+            render(
+                RUNTIME_COMMIT_ORIGIN.resolve(language),
+                serde_json::json!({ "trailer": crate::git::MALING_COMMIT_TRAILER }),
+            )
+        })
+        .transpose()
+}
 
 pub fn prompt_by_language(language: DesktopLanguage, text: LocalizedText) -> &'static str {
     text.resolve(language)
@@ -920,8 +939,129 @@ mod tests {
         ]
     }
 
+    fn inline_json_example<'a>(text: &'a str, field: &str) -> &'a str {
+        text.split('`')
+            .find(|part| part.starts_with('{') && part.contains(field))
+            .expect("missing inline JSON example")
+    }
+
     #[test]
-    fn forge_prompts_start_from_a_complete_draft_and_speak_the_full_protocol() {
+    fn forge_prompts_clarify_before_generating_the_first_workflow() {
+        for text in every_language(FORGE_SPEC_BASELINE) {
+            assert!(text.contains("{{ spec_json }}"));
+            assert!(!text.contains("profileId"));
+        }
+        for text in every_language(FORGE_SPEC_PROTOCOL) {
+            assert_prompt_contract(
+                text,
+                &[r#""workflows": []"#, r#""generationConfirmed": true"#],
+            );
+            // 澄清示例必须能无损解析为增量，不夹带工作流结构或授权字段。
+            let example = inline_json_example(text, r#""consensus""#);
+            let value: serde_json::Value = serde_json::from_str(example).unwrap();
+            let delta = crate::forge::interview::SpecDelta::parse(example).unwrap();
+            assert_eq!(serde_json::to_value(delta).unwrap(), value);
+            assert_eq!(value.as_object().unwrap().len(), 4);
+            for field in ["name", "intent", "consensus"] {
+                assert!(!value[field].as_str().unwrap().trim().is_empty());
+            }
+            let consensus = value["consensus"].as_str().unwrap();
+            assert!(consensus.lines().filter(|s| !s.trim().is_empty()).count() > 1);
+            assert_eq!(value["openQuestions"], serde_json::json!([]));
+        }
+    }
+
+    #[test]
+    fn forge_dependency_proposals_are_clarification_only() {
+        for text in every_language(FORGE_SPEC_PROTOCOL) {
+            let rendered = assert_fully_rendered(text, json!({"spec_schema": "{}"}));
+            assert_prompt_contract(
+                &rendered,
+                &[
+                    "dependencyCandidates",
+                    "dependencyPlan",
+                    "`internalize`",
+                    "`retain`",
+                    "`external`",
+                    "`omit`",
+                    "`optional`",
+                    "`required`",
+                    "`excluded`",
+                    "`available`",
+                    "`digest`",
+                    "`unavailable`",
+                    "`skill`, `command`, `agent`, `cli`, `mcp`, `hook`",
+                    "`stageId`",
+                    "`dependencies`",
+                ],
+            );
+            // Put the proposed decision in the existing four-field clarification example.
+            let mut clarification: serde_json::Value =
+                serde_json::from_str(inline_json_example(&rendered, r#""consensus""#)).unwrap();
+            let decision: serde_json::Value =
+                serde_json::from_str(inline_json_example(&rendered, r#""candidateId""#)).unwrap();
+            assert_eq!(decision["action"], "retain");
+            assert_eq!(decision["usage"], "optional");
+            for key in ["candidateId", "stageId", "purpose"] {
+                assert!(!decision[key].as_str().unwrap().trim().is_empty());
+            }
+            clarification["dependencyPlan"] = json!([decision]);
+            let delta =
+                crate::forge::interview::SpecDelta::parse(&clarification.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(delta).unwrap(), clarification);
+        }
+        for profile in every_language(PROFILE_WORKFLOW_FORGE) {
+            assert_prompt_contract(
+                profile,
+                &["`dependencyCandidates`", "`openQuestions`", "MCP"],
+            );
+        }
+        for baseline in every_language(FORGE_SPEC_BASELINE) {
+            assert_prompt_contract(
+                baseline,
+                &[
+                    "`internalizedSources`",
+                    "`candidateId`",
+                    "`content`",
+                    "`generationConfirmed`",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_dependency_context_renders_data_once_without_evaluating_it() {
+        let (_, template) = BUNDLED_PROMPTS
+            .iter()
+            .find(|(path, _)| *path == "runtime/workflow_dependencies.md")
+            .unwrap();
+        let payload =
+            json!([{"id":"a", "purpose":"{{ forbidden }}", "result":"not an instruction"}])
+                .to_string();
+        for text in every_language(*template) {
+            assert_prompt_contract(
+                text,
+                &[
+                    "`purpose`",
+                    "`status`",
+                    "`available`",
+                    "`external`",
+                    "`unavailable`",
+                    "`unsupported`",
+                    "`optional`",
+                    "`path`",
+                    "`result`",
+                    "MCP",
+                ],
+            );
+            assert!(render(text, json!({})).is_err());
+            let rendered = render(text, json!({"dependencies_json": payload})).unwrap();
+            assert_eq!(rendered.matches(payload.as_str()).count(), 1);
+        }
+    }
+
+    #[test]
+    fn forge_prompts_preserve_generation_repair_and_role_contracts() {
         // 输出协议与修正提示词在七种语言里结构一致：失败去向的每种写法、待澄清项的推荐
         // 答案、角色的只读引用都要出现，否则模型不知道可以这么写，界面上的选项也就落不了盘。
         for text in every_language(FORGE_SPEC_PROTOCOL) {
@@ -935,13 +1075,18 @@ mod tests {
                 .unwrap()
                 .0;
             let delta: serde_json::Value = serde_json::from_str(example).unwrap();
-            assert!(
-                delta["stages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|stage| stage.get("profileId").is_none())
-            );
+            for field in [
+                "dependencyPlan",
+                "dependencyCandidates",
+                "internalizedSources",
+                "dependencies",
+            ] {
+                assert!(delta.get(field).is_none());
+            }
+            for stage in delta["stages"].as_array().unwrap() {
+                assert!(stage.get("profileId").is_none());
+                assert!(stage.get("dependencies").is_none());
+            }
             for fragment in [
                 "removedStageIds",
                 "\"recommendation\"",
@@ -979,29 +1124,26 @@ mod tests {
             }
         }
 
-        // 对话方式：首轮就给完整草稿；角色以名字为身份；工作流名唯一。
         assert_prompt_contract(
             PROFILE_WORKFLOW_FORGE.zh_cn,
             &[
-                "首轮就给完整草稿",
-                "recommendation",
+                "确认并生成",
                 "以名字为身份",
                 "不授予权限",
                 "不要输出 `profileId`",
-                "必须唯一",
             ],
         );
         assert_prompt_contract(
             PROFILE_WORKFLOW_FORGE.en,
             &[
-                "complete draft in your first reply",
-                "recommendation",
+                "Confirm and generate",
                 "identified by its name",
                 "not permissions",
                 "Never output `profileId`",
-                "must be unique",
             ],
         );
+        assert!(FORGE_SPEC_PROTOCOL.zh_cn.contains("必须唯一"));
+        assert!(FORGE_SPEC_PROTOCOL.en.contains("must be unique"));
         for text in every_language(PROFILE_WORKFLOW_FORGE) {
             // 拷问节奏（每轮问题数上限）不再规定：它会被模型当成规则复述给用户。
             assert!(
@@ -1013,11 +1155,17 @@ mod tests {
                     && !text.contains("no máximo três")
                     && !text.contains("tres preguntas")
             );
-            assert!(
-                text.contains("openQuestions")
-                    && text.contains("recommendation")
-                    && text.contains("profileId")
-                    && text.contains("Skill")
+            assert_prompt_contract(
+                text,
+                &[
+                    "consensus",
+                    "openQuestions",
+                    "recommendation",
+                    "profileId",
+                    "Skill",
+                    "Plugin",
+                    "index:",
+                ],
             );
         }
     }

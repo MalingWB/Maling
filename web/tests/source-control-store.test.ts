@@ -1007,6 +1007,16 @@ describe('source control session store', () => {
     expect(store.session('project-1', 'D:/repo').pendingAction).toBeNull();
   });
 
+  it('never substitutes the latest index for the one shown at commit confirmation', async () => {
+    const api = fakeApi();
+    const store = new SourceControlStore(api);
+    await store.ensureLoaded('project-1', 'D:/repo');
+    const input = { kind: 'commit' as const, subject: 'Commit', body: null, expectedRevision: 'preview-index', expectedMessage: 'Commit\n\nSubmitted-via: Maling\n' };
+    api.executeMutation.mockRejectedValueOnce({ code: 'git.ref-changed', params: {} });
+    await store.mutate('project-1', 'D:/repo', input);
+    expect(api.executeMutation).toHaveBeenCalledWith('project-1', 'D:/repo', input);
+  });
+
   it('refreshes repository snapshot and history in parallel after a ref-changing mutation', async () => {
     const nextSnapshot = deferred<GitSourceControlSnapshotVm>();
     const nextHistory = deferred<GitHistoryPageVm>();

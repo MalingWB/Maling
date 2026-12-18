@@ -16,6 +16,8 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
 import { getProfiles, getConversationWorkspaces, listGlobalSkills, listProjectSkills, listInstalledPlugins } from '@/api';
 import i18n from '@/i18n';
 import { ContextManagementPage } from '@/pages/ContextManagementPage';
+import { invalidatePluginInventory } from '@/lib/plugin-inventory-cache';
+import type { InstalledPluginVm } from '@/types';
 import { TooltipProvider } from '@/components/ui/tooltip';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,6 +32,7 @@ const globalSkill = { name: 'Verify', assetId: 'skill-a', source: 'global' as co
   directoryPath: '/fixture', agentSource: '', syncedAgentTypes: [], loadWarnings: [] };
 
 beforeEach(async () => {
+  invalidatePluginInventory(null);
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.mocked(getProfiles).mockResolvedValue({ profiles: [role] });
   vi.mocked(getConversationWorkspaces).mockResolvedValue([ws]);
@@ -67,7 +70,17 @@ async function mountPage(handoff: (items: unknown[], projectId: string) => Promi
 
 /** 页头共享生成按钮（PageHeader.actions 槽位）。 */
 const headerAction = () => host.querySelector<HTMLButtonElement>('header [data-slot="page-header-actions"] button, header button');
-const selectBox = (name: string) => host.querySelector<HTMLButtonElement>(`[role="checkbox"][aria-label="${i18n.t('contextManagement.skills.forgeSelect', { name })}"]`);
+const selectBox = (name: string, scope: ParentNode = host) => scope.querySelector<HTMLButtonElement>(`[role="checkbox"][aria-label="${i18n.t('contextManagement.skills.forgeSelect', { name })}"]`);
+async function openPluginDetails() {
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-plugin-name] button[data-plugin-details]')!.click());
+  const sheets = document.querySelectorAll<HTMLElement>('[data-plugin-sheet]');
+  expect(sheets).toHaveLength(1);
+  return sheets[0];
+}
+async function closePluginDetails() {
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-plugin-sheet] [data-plugin-done]')!.click());
+  expect(document.querySelector('[data-plugin-sheet]')).toBeNull();
+}
 const generateAction = () => [...host.querySelectorAll<HTMLButtonElement>('header button')]
   .find(b => b.textContent === i18n.t('forge.entry.action'))!;
 async function activateTab(label: string) {
@@ -94,8 +107,10 @@ describe('context management shared forge header action', () => {
     await act(async () => selectBox(role.name)!.click());
     await activateTab(i18n.t('contextManagement.tabs.skills'));
     await act(async () => selectBox('Verify')!.click());
-    await activateTab('Plugin');
-    await act(async () => selectBox('Publish')!.click());
+    await activateTab(i18n.t('contextManagement.skills.plugins.tab'));
+    const sheet = await openPluginDetails();
+    await act(async () => selectBox('Publish', sheet)!.click());
+    await closePluginDetails();
     await activateTab(i18n.t('contextManagement.profileManagement'));
     // 主按钮恒为“生成工作流”，数量由摘要按钮单独表达。
     const action = [...host.querySelectorAll<HTMLButtonElement>('header button')]
@@ -215,6 +230,190 @@ describe('context management selected materials list', () => {
     expect(names.some(n => n?.includes('Renamed'))).toBe(true);
     expect(names.some(n => n?.includes('Verify'))).toBe(false);
     expect(host.querySelector('[data-slot="forge-selection-summary"]')?.textContent).toBe(i18n.t('contextManagement.skills.forgeSummaryCount', { count: 2 }));
+  });
+});
+
+describe('Plugin package selection', () => {
+  const packageBox = () => host.querySelector<HTMLButtonElement>('[data-plugin-name="tools"] [data-slot="forge-package-checkbox"]');
+  const sheetPackageBox = () => document.querySelector<HTMLButtonElement>('[data-plugin-sheet] [data-slot="forge-package-checkbox"]')!;
+  const assetBox = (name: string) => selectBox(name, document.querySelector('[data-plugin-sheet]')!);
+  const summary = () => host.querySelector<HTMLButtonElement>('[data-slot="forge-selection-summary"]');
+  const plugin = (count: number): InstalledPluginVm => ({
+    pluginId: 'bundle', providerId: 'workbuddy', provenance: 'desktop-registry', source: 'global',
+    name: 'tools', displayName: 'Tools', description: '', version: '',
+    assets: Array.from({ length: count }, (_, i) => ({ assetId: `cmd-${i}`, name: `Command ${i}`, kind: 'command', description: '', importable: false })),
+  });
+  const openPlugins = async () => {
+    await activateTab(i18n.t('contextManagement.tabs.skills'));
+    await activateTab(i18n.t('contextManagement.skills.plugins.tab'));
+  };
+  const refresh = () => act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('common.refresh')}"]`)!.click());
+
+  it.each([50, 100, 200])('absorbs selected children, preserves exclusions across tabs and submits one locator for %i assets', async count => {
+    vi.mocked(listInstalledPlugins).mockResolvedValue([plugin(count)]);
+    const handoff = await mountPage();
+    await act(async () => selectBox(role.name)!.click());
+    await openPlugins();
+    expect(host.querySelectorAll('[data-plugin-name] [role="checkbox"]')).toHaveLength(1);
+    expect(packageBox()?.getAttribute('aria-checked')).toBe('false');
+    const sheet = await openPluginDetails();
+    expect(sheet.querySelectorAll('li[data-plugin-asset]')).toHaveLength(20);
+    await act(async () => assetBox('Command 0')!.click());
+    expect(sheetPackageBox().getAttribute('aria-checked')).toBe('mixed');
+    await act(async () => sheetPackageBox().click());
+    expect(sheetPackageBox().getAttribute('aria-checked')).toBe('true');
+    expect(assetBox('Command 1')?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => assetBox('Command 0')!.click());
+    expect(sheetPackageBox().getAttribute('aria-checked')).toBe('mixed');
+    await closePluginDetails();
+    expect(packageBox()?.getAttribute('aria-checked')).toBe('mixed');
+    expect(summary()?.textContent).toBe(i18n.t('contextManagement.skills.forgeSummaryCount', { count: 2 }));
+    expect(listInstalledPlugins).toHaveBeenCalledTimes(1);
+    await activateTab(i18n.t('contextManagement.profileManagement'));
+    await openPlugins();
+    expect(packageBox()?.getAttribute('aria-checked')).toBe('mixed');
+    const reopened = await openPluginDetails();
+    expect(assetBox('Command 0')?.getAttribute('aria-checked')).toBe('false');
+    expect(assetBox('Command 1')?.getAttribute('aria-checked')).toBe('true');
+    expect(reopened.querySelectorAll('li[data-plugin-asset]')).toHaveLength(20);
+    await closePluginDetails();
+    expect(listInstalledPlugins).toHaveBeenCalledTimes(1);
+    await act(async () => summary()!.click());
+    const row = document.querySelector('[data-forge-key="pluginPackage:global:bundle"]');
+    expect(row?.textContent).toContain(i18n.t('plugin.packageSelection', { selected: count - 1, total: count }));
+    expect(row?.textContent).not.toContain('Command');
+    await act(async () => summary()!.click());
+    await act(async () => generateAction().click());
+    expect(handoff).toHaveBeenCalledExactlyOnceWith([
+      { catalog: 'profile', source: 'global', assetId: role.id },
+      { catalog: 'pluginPackage', source: 'global', pluginId: 'bundle', excludedAssetIds: ['cmd-0'] },
+    ], ws.projectId);
+    expect(summary()).toBeNull();
+  });
+
+  it('selects the entire package under search and kind filters and restores hidden selections on return', async () => {
+    const bundle = plugin(40);
+    bundle.assets.push(
+      { assetId: 'release', name: 'Release command', kind: 'command', description: '', importable: false },
+      { assetId: 'guide', name: 'Release guide', kind: 'skill', description: '', importable: true },
+    );
+    vi.mocked(listInstalledPlugins).mockResolvedValue([bundle]);
+    const handoff = await mountPage();
+    await openPlugins();
+    const sheet = await openPluginDetails();
+    const search = sheet.querySelector<HTMLInputElement>('[data-plugin-search]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'Release');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(sheet.querySelectorAll('li[data-plugin-asset]')).toHaveLength(2);
+    await act(async () => sheet.querySelector<HTMLButtonElement>('button[data-plugin-filter="command"]')!.click());
+    expect(sheet.querySelectorAll('li[data-plugin-asset]')).toHaveLength(1);
+    expect(assetBox('Release command')?.getAttribute('aria-checked')).toBe('false');
+    await act(async () => sheetPackageBox().click());
+    expect(assetBox('Release command')?.getAttribute('aria-checked')).toBe('true');
+    await closePluginDetails();
+    expect(packageBox()?.getAttribute('aria-checked')).toBe('true');
+    expect(summary()?.textContent).toBe(i18n.t('contextManagement.skills.forgeSummaryCount', { count: 1 }));
+
+    await activateTab(i18n.t('contextManagement.skills.globalTab'));
+    await activateTab(i18n.t('contextManagement.skills.plugins.tab'));
+    expect(packageBox()?.getAttribute('aria-checked')).toBe('true');
+    const reopened = await openPluginDetails();
+    expect(reopened.querySelectorAll('li[data-plugin-asset]')).toHaveLength(20);
+    expect(assetBox('Command 0')?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => reopened.querySelector<HTMLButtonElement>('[data-plugin-more]')!.click());
+    expect(reopened.querySelectorAll('li[data-plugin-asset]')).toHaveLength(40);
+    expect(assetBox('Command 39')?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => reopened.querySelector<HTMLButtonElement>('button[data-plugin-filter="skill"]')!.click());
+    expect(assetBox('Release guide')?.getAttribute('aria-checked')).toBe('true');
+    await closePluginDetails();
+    expect(listInstalledPlugins).toHaveBeenCalledTimes(1);
+    await act(async () => generateAction().click());
+    expect(handoff).toHaveBeenCalledExactlyOnceWith([
+      { catalog: 'pluginPackage', source: 'global', pluginId: bundle.pluginId, excludedAssetIds: [] },
+    ], ws.projectId);
+  });
+
+  it('restores all, clears all, and removes a package when the last child is excluded', async () => {
+    vi.mocked(listInstalledPlugins).mockResolvedValue([plugin(2)]);
+    await mountPage(); await openPlugins();
+    expect(packageBox()).not.toBeNull();
+    await act(async () => packageBox()!.click());
+    await openPluginDetails();
+    expect(sheetPackageBox().getAttribute('aria-checked')).toBe('true');
+    await act(async () => assetBox('Command 0')!.click());
+    await act(async () => sheetPackageBox().click());
+    expect(assetBox('Command 0')?.getAttribute('aria-checked')).toBe('true');
+    await act(async () => sheetPackageBox().click());
+    expect(summary()).toBeNull();
+    await act(async () => sheetPackageBox().click());
+    await act(async () => assetBox('Command 0')!.click());
+    await act(async () => assetBox('Command 1')!.click());
+    await closePluginDetails();
+    expect(generateAction().disabled).toBe(true);
+    expect(packageBox()?.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('keeps the last good selection on error but drops a package when the excluded ID goes stale', async () => {
+    const bundle = plugin(3);
+    vi.mocked(listInstalledPlugins).mockResolvedValue([bundle]);
+    await mountPage(); await openPlugins();
+    expect(packageBox()).not.toBeNull();
+    await act(async () => packageBox()!.click());
+    await openPluginDetails();
+    await act(async () => assetBox('Command 0')!.click());
+    await closePluginDetails();
+    vi.mocked(listInstalledPlugins).mockRejectedValueOnce({ code: 'app.unexpected', params: {} });
+    await refresh();
+    expect(packageBox()?.getAttribute('aria-checked')).toBe('mixed');
+    vi.mocked(listInstalledPlugins).mockResolvedValue([{ ...bundle, assets: bundle.assets.slice(1) }]);
+    await refresh();
+    expect(summary()).toBeNull();
+    expect(host.textContent).toContain(i18n.t('plugin.packageUnavailable'));
+  });
+
+  it('keeps a refresh invalidation visible in the open drawer and clears it on the next selection', async () => {
+    const bundle = plugin(3);
+    vi.mocked(listInstalledPlugins).mockResolvedValue([bundle]);
+    await mountPage(); await openPlugins();
+    await act(async () => packageBox()!.click());
+    const sheet = await openPluginDetails();
+    await act(async () => assetBox('Command 0')!.click());
+    vi.mocked(listInstalledPlugins).mockResolvedValue([{ ...bundle, assets: bundle.assets.slice(1) }]);
+    await act(async () => sheet.querySelector<HTMLButtonElement>('[data-plugin-refresh]')!.click());
+    expect(summary()).toBeNull();
+    expect(sheet.querySelector('[role="alert"]')?.textContent).toBe(i18n.t('plugin.packageUnavailable'));
+    await act(async () => sheetPackageBox().click());
+    expect(sheet.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('does not guess a scope on workspace failure, then clears the error and scans once on retry', async () => {
+    vi.mocked(getConversationWorkspaces).mockRejectedValueOnce(new Error('workspace-unavailable'));
+    vi.mocked(listInstalledPlugins).mockResolvedValue([plugin(2)]);
+    await mountPage(); await openPlugins();
+    expect(listInstalledPlugins).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('workspace-unavailable');
+    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === i18n.t('common.retry'))!.click());
+    expect(listInstalledPlugins).toHaveBeenCalledExactlyOnceWith(null);
+    expect(packageBox()).not.toBeNull();
+    expect(host.textContent).not.toContain('workspace-unavailable');
+  });
+
+  it('waits for the remembered project before the first scan instead of reading global inventory first', async () => {
+    localStorage.setItem('gold-band:context-management:skill-project-workspace', ws.workspacePath);
+    let workspace!: (v: typeof ws[]) => void;
+    vi.mocked(getConversationWorkspaces).mockImplementationOnce(() => new Promise(resolve => { workspace = resolve; }));
+    vi.mocked(listInstalledPlugins).mockResolvedValue([{ ...plugin(2), source: 'project' }]);
+    const handoff = await mountPage(); await openPlugins();
+    expect(listInstalledPlugins).not.toHaveBeenCalled();
+    expect(host.textContent).toContain(i18n.t('contextManagement.skills.plugins.loading'));
+    await act(async () => workspace([ws]));
+    expect(listInstalledPlugins).toHaveBeenCalledExactlyOnceWith(ws.projectId);
+    await act(async () => packageBox()!.click());
+    await act(async () => generateAction().click());
+    expect(handoff).toHaveBeenCalledExactlyOnceWith([{ catalog: 'pluginPackage', source: 'project', pluginId: 'bundle', excludedAssetIds: [] }], ws.projectId);
+    localStorage.clear();
   });
 });
 

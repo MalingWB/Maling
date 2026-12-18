@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '@/App';
 import { browserApi } from '@/api/browser';
 import { AppProviders } from '@/components/AppProviders';
+import { invalidatePluginInventory } from '@/lib/plugin-inventory-cache';
 import i18n from '@/i18n';
 import { directFixture, forgeMaterialFixture, materialLocators } from './helpers/forge-material-fixture';
 import { forgeHistoryFixture } from './helpers/forge-history-fixture';
@@ -31,6 +32,7 @@ const typeDraft = (value: string) => act(async () => {
 });
 let dispose: (() => Promise<void>) | undefined;
 beforeEach(() => {
+  invalidatePluginInventory(null);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
@@ -60,8 +62,12 @@ async function mount() {
   return { create, digest };
 }
 
-it.each(['draft', 'onboarding-only', 'direct', 'unavailable'] as const)('hands off mixed Role/Skill/Plugin through real Context Management (%s)', async (branch) => {
-  const fixture = forgeMaterialFixture(branch === 'direct');
+it.each(['draft', 'onboarding-only', 'direct', 'package', 'unavailable'] as const)('hands off mixed Role/Skill/Plugin through real Context Management (%s)', async (branch) => {
+  const fixture = forgeMaterialFixture(branch === 'direct' || branch === 'package');
+  const expected = branch === 'package' ? [
+    ...materialLocators.slice(0, 2),
+    { catalog: 'pluginPackage', source: 'global', pluginId: 'fixture-tools', excludedAssetIds: ['fixture.report'] },
+  ] : materialLocators;
   vi.spyOn(browserApi, 'getProfiles').mockImplementation(fixture.getProfiles);
   vi.spyOn(browserApi, 'listGlobalSkills').mockImplementation(fixture.listGlobalSkills);
   vi.spyOn(browserApi, 'listInstalledPlugins').mockImplementation(fixture.listInstalledPlugins);
@@ -76,22 +82,50 @@ it.each(['draft', 'onboarding-only', 'direct', 'unavailable'] as const)('hands o
   const root = createRoot(host);
   dispose = async () => { await act(async () => root.unmount()); host.remove(); };
   await act(async () => root.render(<AppProviders><App /></AppProviders>));
-  const select = (name: string) => act(async () => host.querySelector<HTMLButtonElement>(`[role="checkbox"][aria-label="${i18n.t('contextManagement.skills.forgeSelect',{name})}"]`)!.click());
+  const box = (name: string, scope: ParentNode = host) => scope.querySelector<HTMLButtonElement>(`[role="checkbox"][aria-label="${i18n.t('contextManagement.skills.forgeSelect', { name })}"]`)!;
+  const select = (name: string, scope: ParentNode = host) => act(async () => box(name, scope).click());
+  const openDetails = async () => {
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-plugin-name] button[data-plugin-details]')!.click());
+    return document.querySelector<HTMLElement>('[data-plugin-sheet]')!;
+  };
   const tab = (label: string) => act(async () => { [...host.querySelectorAll('[role="tab"]')].find(el => el.textContent === label)!.dispatchEvent(new MouseEvent('mousedown', { bubbles:true, button:0 })); });
   await select('Reviewer');
   await tab(i18n.t('contextManagement.tabs.skills'));
   await select('Verify');
-  await tab('Plugin');
-  await select('Report');
+  await tab(i18n.t('contextManagement.skills.plugins.tab'));
+  const packageBox = () => host.querySelector<HTMLButtonElement>('[data-plugin-name] [data-slot="forge-package-checkbox"]')!;
+  if (branch === 'package') await act(async () => packageBox().click());
+  const sheet = await openDetails();
+  await select('Report', sheet);
+  await act(async () => sheet.querySelector<HTMLButtonElement>('[data-plugin-done]')!.click());
+  expect(document.querySelector('[data-plugin-sheet]')).toBeNull();
+  expect(packageBox().getAttribute('aria-checked')).toBe('mixed');
   await act(async () => [...host.querySelectorAll('header button')].find(b => b.textContent === i18n.t('forge.entry.action'))!.click());
-  expect(digest).toHaveBeenCalledExactlyOnceWith('default', materialLocators);
+  expect(digest).toHaveBeenCalledExactlyOnceWith('default', expected);
   if (branch === 'unavailable') {
     expect(location.pathname).toBe('/chat/contexts');
     expect(document.body.textContent).toContain(i18n.t('contextManagement.skills.forgeModeUnavailable'));
-    expect(host.querySelector('[role="checkbox"][aria-checked="true"]')).not.toBeNull();
+    expect(packageBox().getAttribute('aria-checked')).toBe('mixed');
+    expect(box('Report', await openDetails()).getAttribute('aria-checked')).toBe('true');
     expect(create).not.toHaveBeenCalled();
-  } else if (branch === 'direct') {
-    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: 'default', runMode: 'direct', directConfig: directFixture, forgeSourceItems: materialLocators }));
+  } else if (branch === 'direct' || branch === 'package') {
+    expect(create).not.toHaveBeenCalled();
+    expect(location.pathname).toBe('/chat');
+    expect(input().value).toContain('Reviewer');
+    if (branch === 'package') {
+      expect(input().value).toContain('Release tools');
+      expect(input().value).toContain(i18n.t('forge.itemsPrefill.kind.pluginPackage'));
+      expect(input().value).toContain(i18n.t('plugin.assetCount', { count: 1 }));
+      expect(input().value).not.toContain('Report');
+    }
+    const content = `${input().value}\nRun checks in parallel and clarify failures.`;
+    await typeDraft(content);
+    await act(async () => send().click());
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      projectId: 'default', content, runMode: 'direct',
+      directConfig: expect.objectContaining({ agentType: directFixture.agentType }), forgeSourceItems: expected,
+    }));
+    expect(create.mock.calls[0][0].directConfig?.autoAccept).not.toBe(true);
     expect(location.pathname).toMatch(/^\/chat\/projects\/default\/tasks\//);
     expect(saveMode).not.toHaveBeenCalled();
   } else {
@@ -122,7 +156,7 @@ it('prefills from the selected branch in its own workspace and Direct mode, with
   digest.mockResolvedValue({ title: 'Plain', markdown: text });
   await act(async () => action('forge.entry.fromHere').click());
   expect(digest).toHaveBeenCalledExactlyOnceWith('ledger', 'plain', expect.objectContaining({
-    taskUuid: 'ledger-plain-uuid', runId: 'run-001', roundId: 'round-001', nodeId: 'dev', attemptId: 'attempt-001', branchId: 'root', after: { eventId: 'reply', eventSeq: 1 },
+    taskUuid: 'ledger-plain-uuid', runId: 'run-001', roundId: 'round-001', nodeId: 'dev', attemptId: 'attempt-001', branchId: 'root', selected: { eventId: 'reply', eventSeq: 1 },
   }));
   expect(location.pathname).toBe('/chat');
   expect(input().value).toContain(text);
@@ -136,6 +170,20 @@ it('prefills from the selected branch in its own workspace and Direct mode, with
   expect(quick().querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(i18n.t('conversation.home.workflow'));
   expect(input().value).toContain(text);
   expect(create).not.toHaveBeenCalled();
+});
+
+it('sends the exact selected reply locator used for the composer digest', async () => {
+  const { digest, create } = await mount();
+  digest.mockResolvedValue({ title: 'Plain', markdown: text });
+  await act(async () => action('forge.entry.fromHere').click());
+  const locator = digest.mock.calls[0][2];
+  expect(locator?.selected).toEqual({ eventId: 'reply', eventSeq: 1 });
+  const codex = quick().querySelector('[role="tab"][aria-label="Codex"]')!;
+  await act(async () => { codex.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); });
+  await act(async () => send().click());
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    projectId: 'ledger', forgeSourceTaskId: 'plain', forgeSourceSession: locator,
+  }));
 });
 
 it('does not overwrite an existing draft or carry its contents into a different workspace', async () => {

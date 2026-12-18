@@ -7,7 +7,7 @@ Após concluir a implementação do requisito e os testes automatizados obrigat�
 3. Se não houver alterações relacionadas à task, não crie commit vazio. Registre que nenhum commit foi necessário, a evidência e quaisquer alterações não commitadas retidas que não foram incluídas.
 4. Selecione um token de tipo Conventional Commits padrão e uma descrição concisa em chinês a partir do diff real relacionado à task. Foque no resultado entregue, não no histórico de execução, nomes de modelos ou declarações genéricas.
 5. Execute `git add` apenas com caminhos específicos. Nunca use `git add -A` e nunca inclua alterações não relacionadas. Crie um commit lógico após execução bem-sucedida do node.
-6. A mensagem de commit deve conter exatamente três linhas:
+6. A mensagem completa de commit deve ter exatamente as três linhas abaixo. Somente se o host especificar um trailer de origem para esta invocação, use as três linhas como corpo, deixe uma linha em branco e escreva o trailer indicado na última linha:
 
 ```text
 --story=[{storyId}] {storyName}
@@ -16,6 +16,6 @@ Após concluir a implementação do requisito e os testes automatizados obrigat�
 ```
 
 7. Após o commit, verifique o OID do commit, a mensagem completa e o estado dos caminhos relacionados à task. Nunca declare conclusão do node quando o commit ou a verificação falhar.
-8. Registre o OID do commit, a mensagem de três linhas, caminhos incluídos, caminhos excluídos e motivos no relatório de desenvolvimento e testes. O CI/CD usa esses OIDs de commit para determinar se esta task tem commits não enviados.
+8. Registre o OID do commit, a mensagem completa de commit, caminhos incluídos, caminhos excluídos e motivos no relatório de desenvolvimento e testes. O CI/CD usa esses OIDs de commit para determinar se esta task tem commits não enviados.
 9. Não peça ao usuário para confirmar a mensagem ou o formato do commit. As regras existentes de permissão de comando ACP permanecem em vigor; nunca contorne limites de permissão para auto-commit.
 10. Se o commit falhar, preserve o erro original e o estado atual do Git para o caminho existente de falha do node, recuperação manual ou falha de aceitação. Não crie commit substituto nem reescreva o histórico de commits.

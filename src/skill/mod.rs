@@ -1,6 +1,6 @@
-mod bundle_fs;
+pub(crate) mod bundle_fs;
 pub mod claude_plugin;
-mod runtime;
+pub(crate) mod runtime;
 pub mod symlink;
 
 use bundle_fs::{Library, bundle_lock, write_keys};
@@ -53,8 +53,54 @@ pub struct SkillContent {
     pub body: String,
 }
 
+/// Only task preparation needs a complete dependency source. A display-only preview
+/// may stop at a Unicode prefix, and a digest never decodes the body.
+#[derive(Clone, Copy)]
+pub(crate) enum MaterialBody {
+    Digest,
+    Preview(usize),
+    Discovery,
+}
+
+impl MaterialBody {
+    pub(crate) fn read(
+        self,
+        mut reader: impl std::io::Read + std::io::Seek,
+        file_bytes: u64,
+        budget: &claude_plugin::PackageBudget,
+    ) -> Result<String> {
+        use std::io::Read;
+        match self {
+            Self::Digest => Ok(String::new()),
+            Self::Preview(limit) => crate::frontmatter::read_material_body(reader, limit),
+            Self::Discovery => {
+                // Charge the entire selected file, including its already-read header, once.
+                // Keep the same handle, and reject growth or a short read instead of silently
+                // treating a truncated prefix as a complete dependency graph.
+                use std::io::{Error, ErrorKind};
+                anyhow::ensure!(
+                    budget.charge_file(file_bytes),
+                    Error::from(ErrorKind::FileTooLarge)
+                );
+                let remaining = file_bytes
+                    .checked_sub(reader.stream_position()?)
+                    .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+                let mut body = String::new();
+                reader.take(remaining + 1).read_to_string(&mut body)?;
+                anyhow::ensure!(
+                    body.len() as u64 == remaining && !body.contains('\0'),
+                    Error::from(ErrorKind::InvalidData)
+                );
+                Ok(body)
+            }
+        }
+    }
+}
+
 /// Only the fields consumed by Forge; not an editable Skill document.
 pub(crate) struct ListedSkillMaterial {
+    pub directory: Utf8PathBuf,
+    pub allowed_tools: Option<String>,
     pub name: String,
     pub description: String,
     pub agent_source: String,
@@ -63,14 +109,19 @@ pub(crate) struct ListedSkillMaterial {
 
 impl ListedSkillMaterial {
     fn read(
-        path: &Utf8Path,
+        file: fs::File,
+        directory: Utf8PathBuf,
         default_name: &str,
         agent_source: &str,
-        body_char_limit: usize,
+        mode: MaterialBody,
+        budget: &claude_plugin::PackageBudget,
     ) -> Result<Self> {
-        let mut reader = std::io::BufReader::with_capacity(1024, fs::File::open(path)?);
+        let mut reader = std::io::BufReader::with_capacity(1024, file);
+        let bytes = reader.get_ref().metadata()?.len();
         let mut fields = crate::frontmatter::read_material_header(&mut reader)?.unwrap_or_default();
         Ok(Self {
+            directory,
+            allowed_tools: fields.remove("allowed-tools"),
             name: fields
                 .remove("name")
                 .map_or_else(|| default_name.to_owned(), |name| name.trim().to_owned()),
@@ -80,7 +131,7 @@ impl ListedSkillMaterial {
                 .trim()
                 .to_owned(),
             agent_source: agent_source.to_owned(),
-            body: crate::frontmatter::read_material_body(reader, body_char_limit)?,
+            body: mode.read(&mut reader, bytes, budget)?,
         })
     }
 }
@@ -234,6 +285,29 @@ impl SkillManager {
         base: &Path,
         source: SkillSource,
     ) -> Vec<SkillMeta> {
+        let mut skills = Vec::new();
+        for (name, root) in Self::inventory_roots(agents, base, source) {
+            // Keep display paths and Forge IDs on their original locators.
+            skills.extend(scan_inventory_root(
+                &resolve_agent_skills_dir(base, &name),
+                &root,
+                source,
+                &name,
+            ));
+        }
+        populate_synced_agent_types(
+            &mut skills,
+            &resolve_skill_dirs_at_root(agents, source, base, None, false),
+        );
+        skills.sort_by(skill_sort_key);
+        skills
+    }
+
+    fn inventory_roots(
+        agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
+        base: &Path,
+        source: SkillSource,
+    ) -> Vec<(String, Utf8PathBuf)> {
         let policies: Vec<_> = agents
             .values()
             .map(|cfg| cfg.skill_directory_policy())
@@ -245,26 +319,13 @@ impl SkillManager {
                 .flat_map(|scope| scope.read_dir_names.iter().map(String::as_str)),
         );
         let mut seen = BTreeSet::new();
-        let mut skills = Vec::new();
-        for name in names {
-            let Some(root) = inventory_skill_root(base, name, source) else {
-                continue;
-            };
-            if seen.insert(root) {
-                // Keep display paths and the Forge ID projection on their original locators.
-                skills.extend(scan_skills_dir(
-                    &resolve_agent_skills_dir(base, name),
-                    source,
-                    name,
-                ));
-            }
-        }
-        populate_synced_agent_types(
-            &mut skills,
-            &resolve_skill_dirs_at_root(agents, source, base, None, false),
-        );
-        skills.sort_by(skill_sort_key);
-        skills
+        names
+            .filter_map(|name| {
+                let dir =
+                    Utf8PathBuf::from_path_buf(inventory_skill_root(base, name, source)?).ok()?;
+                seen.insert(dir.clone()).then(|| (name.to_owned(), dir))
+            })
+            .collect()
     }
 
     /// Resolve only inventory entries in the selected scope; an input ID is never a path.
@@ -272,49 +333,35 @@ impl SkillManager {
         &self,
         source: SkillSource,
         ids: &BTreeSet<&str>,
-        body_char_limit: usize,
+        blocked: &crate::workflow_dependency::discovery::Exclusions,
+        mode: MaterialBody,
+        budget: &claude_plugin::PackageBudget,
     ) -> BTreeMap<String, ListedSkillMaterial> {
         let mut found = BTreeMap::new();
         if ids.is_empty() {
             return found;
         }
-        let (base, mut dirs) = match source {
-            SkillSource::Project => (
-                self.paths.project_skills_dir(),
-                configured_agent_skill_read_dirs_at_root(
-                    self.paths.repo_root.as_std_path(),
-                    &self.agents_config,
-                    source,
-                ),
-            ),
-            SkillSource::Global => (
-                GoldBandPaths::global_skills_dir(),
-                configured_agent_skill_read_dirs(&self.agents_config),
-            ),
+        let base = match source {
+            SkillSource::Project => self.paths.repo_root.as_std_path().to_owned(),
+            SkillSource::Global => match dirs::home_dir() {
+                Some(p) if p.is_absolute() => p,
+                _ => return found,
+            },
             SkillSource::BuiltIn => return found,
         };
-        dirs.push(AgentSkillReadDir {
-            dir_name: ".gold-band".into(),
-            skills_dir: base,
-        });
-        for dir in dirs {
-            let Ok(root) = dir.skills_dir.canonicalize_utf8() else {
+        for (agent_source, root) in Self::inventory_roots(&self.agents_config, &base, source) {
+            let Some(pinned) = claude_plugin::open_canonical_dir(&root) else {
                 continue;
             };
-            if source == SkillSource::Project
-                && !self
-                    .paths
-                    .repo_root
-                    .canonicalize_utf8()
-                    .is_ok_and(|p| root.starts_with(p))
-            {
-                continue;
-            }
             let root_key = crate::storage::normalize_workspace_path(&root);
             let Ok(entries) = root.read_dir_utf8() else {
                 continue;
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                if !budget.index_entry() {
+                    return found;
+                }
+                let Ok(entry) = entry else { continue };
                 if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
                     continue;
                 }
@@ -323,16 +370,32 @@ impl SkillManager {
                 if !ids.contains(id.as_str()) {
                     continue;
                 }
-                let Some(file) = listed_skill_document(&root, path) else {
+                if blocked.blocks(&path.join(SKILL_FILE_NAME)) {
+                    continue;
+                }
+                let Ok(file) = listed_skill_document(&pinned, entry.file_name()) else {
                     continue;
                 };
+                if source == SkillSource::Project
+                    && agent_source == ".codebuddy"
+                    && !file
+                        .metadata()
+                        .is_ok_and(|m| m.len() <= SKILL_BUNDLE_MAX_FILE_BYTES)
+                {
+                    continue;
+                }
                 if let Ok(content) = ListedSkillMaterial::read(
-                    &file,
+                    file,
+                    path.to_owned(),
                     entry.file_name(),
-                    &dir.dir_name,
-                    body_char_limit,
+                    &agent_source,
+                    mode,
+                    budget,
                 ) {
                     found.insert(id, content);
+                    if found.len() == ids.len() {
+                        return found;
+                    }
                 }
             }
         }
@@ -1206,35 +1269,48 @@ fn skill_id_in_root(root: &str, name: &str) -> String {
         .to_string()
 }
 
-fn listed_skill_document(root: &Utf8Path, dir: &Utf8Path) -> Option<Utf8PathBuf> {
-    let dir = dir.canonicalize_utf8().ok()?;
-    let file = dir.join(SKILL_FILE_NAME).canonicalize_utf8().ok()?;
-    (dir.parent() == Some(root) && file.parent() == Some(dir.as_path()) && file.is_file())
-        .then_some(file)
+fn listed_skill_document(root: &cap_std::fs::Dir, name: &str) -> Result<fs::File> {
+    let directory = bundle_fs::plain_dir(root, Path::new(name))?;
+    runtime::open_regular(&directory, SKILL_FILE_NAME.as_ref())
 }
 
-pub(crate) fn scan_skills_dir(
-    dir: &Utf8PathBuf,
+#[cfg(test)]
+fn scan_skills_dir(display: &Utf8Path, source: SkillSource, agent_source: &str) -> Vec<SkillMeta> {
+    display.canonicalize_utf8().map_or_else(
+        |_| Vec::new(),
+        |root| scan_inventory_root(display, &root, source, agent_source),
+    )
+}
+
+fn scan_inventory_root(
+    display: &Utf8Path,
+    root: &Utf8Path,
     source: SkillSource,
     agent_source: &str,
 ) -> Vec<SkillMeta> {
     let mut skills = Vec::new();
     let code_mode = source == SkillSource::Project && agent_source == ".codebuddy";
-    let Ok(entries) = dir.read_dir_utf8() else {
+    let Some(pinned) = claude_plugin::open_canonical_dir(root) else {
+        return skills;
+    };
+    let Ok(entries) = pinned.entries() else {
         return skills;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) || path.as_std_path().read_link().is_ok()
-        {
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
             continue;
         }
-        let file = path.join(SKILL_FILE_NAME);
-        if let Ok(mut meta) = read_inventory_meta(
-            file.as_std_path(),
-            entry.file_name(),
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(file) = listed_skill_document(&pinned, &name) else {
+            continue;
+        };
+        if let Ok(mut meta) = read_inventory_file(
+            file,
+            &name,
             source,
-            path.as_str(),
+            display.join(&name).as_str(),
             agent_source,
             code_mode,
         ) {
@@ -1353,12 +1429,42 @@ pub(crate) fn read_inventory_meta(
     agent_source: &str,
     code_mode: bool,
 ) -> Result<SkillMeta> {
-    let metadata = file.symlink_metadata()?;
     anyhow::ensure!(
-        metadata.is_file() && (!code_mode || metadata.len() <= SKILL_BUNDLE_MAX_FILE_BYTES),
+        file == Path::new(dir_path).join(SKILL_FILE_NAME),
         "invalid inventory document"
     );
-    let fields = crate::frontmatter::read_inventory_header(fs::File::open(file)?)?;
+    let dir = Utf8Path::new(dir_path);
+    let parent = dir
+        .parent()
+        .and_then(claude_plugin::open_canonical_dir)
+        .ok_or_else(|| anyhow::anyhow!("invalid inventory root"))?;
+    let name = dir
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("invalid inventory directory"))?;
+    let file = listed_skill_document(&parent, name)?;
+    read_inventory_file(
+        file,
+        default_name,
+        source,
+        dir_path,
+        agent_source,
+        code_mode,
+    )
+}
+
+fn read_inventory_file(
+    file: fs::File,
+    default_name: &str,
+    source: SkillSource,
+    dir_path: &str,
+    agent_source: &str,
+    code_mode: bool,
+) -> Result<SkillMeta> {
+    anyhow::ensure!(
+        !code_mode || file.metadata()?.len() <= SKILL_BUNDLE_MAX_FILE_BYTES,
+        "invalid inventory document"
+    );
+    let fields = crate::frontmatter::read_inventory_header(file)?;
     Ok(skill_meta(
         &fields,
         default_name,

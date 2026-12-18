@@ -357,6 +357,7 @@ mod tests {
             control: Default::default(),
             nodes: vec![
                 crate::dsl::NodeDsl::Worker(crate::dsl::WorkerNode {
+                    dependencies: Vec::new(),
                     id: "a".to_string(),
                     execution_slot_id: None,
                     provider: Some("claude-acp".to_string()),
@@ -372,6 +373,7 @@ mod tests {
                     prompt_envelope: crate::dsl::PromptEnvelopeMode::RuntimeManaged,
                 }),
                 crate::dsl::NodeDsl::Worker(crate::dsl::WorkerNode {
+                    dependencies: Vec::new(),
                     id: "b".to_string(),
                     execution_slot_id: None,
                     provider: Some("claude-acp".to_string()),

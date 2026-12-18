@@ -7117,6 +7117,7 @@ fn compact_raw_value(value: serde_json::Value) -> serde_json::Value {
         "entries",
         "_meta",
         "source",
+        "commitOriginWarning",
         "synthetic",
         "optimistic",
     ] {

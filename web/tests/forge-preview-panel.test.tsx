@@ -5,9 +5,16 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const forgeGetSpecMock = vi.fn();
+const confirmGeneration = vi.fn();
+const reviewDependencies = vi.fn();
+const setStageFailure = vi.fn();
 const forgeCompileMock = vi.fn();
 const forgeStartTrialMock = vi.fn();
 let settledListener: ((event: ForgeTurnSettledEventVm) => void) | null = null;
+const subscribeSettled = vi.fn(async (listener: (event: ForgeTurnSettledEventVm) => void) => {
+  settledListener = listener;
+  return () => { if (settledListener === listener) settledListener = null; };
+});
 const graphViewRender = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock('../src/api', async () => {
@@ -16,13 +23,13 @@ vi.mock('../src/api', async () => {
   return {
     ...actual,
     forgeGetSpec: (...args: unknown[]) => forgeGetSpecMock(...args),
+    forgeConfirmGeneration: (...args: unknown[]) => confirmGeneration(...args),
+    forgeReviewDependencies: (...args: unknown[]) => reviewDependencies(...args),
+    forgeSetStageFailure: (...args: unknown[]) => setStageFailure(...args),
     forgeCompile: (...args: unknown[]) => forgeCompileMock(...args),
     forgeStartTrial: (...args: unknown[]) => forgeStartTrialMock(...args),
     forgeLaunchTrial: async () => ({ id: 'fixture-run' }),
-    subscribeForgeTurnSettled: (listener: (event: ForgeTurnSettledEventVm) => void) => {
-      settledListener = listener;
-      return Promise.resolve(() => {});
-    },
+    subscribeForgeTurnSettled: (listener: (event: ForgeTurnSettledEventVm) => void) => subscribeSettled(listener),
   };
 });
 
@@ -163,12 +170,420 @@ describe('ForgePreviewPanel', () => {
     forgeGetSpecMock.mockReset();
     forgeCompileMock.mockReset();
     forgeStartTrialMock.mockReset();
+    confirmGeneration.mockReset();
+    reviewDependencies.mockReset();
+    setStageFailure.mockReset();
+    subscribeSettled.mockReset();
     settledListener = null;
   });
 
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+  });
+
+  it('requires explicit dependency review even with a complete recommendation', async () => {
+    const candidate = { id: 'dep-check', kind: 'script', name: 'verify.ps1', source: 'pack',
+      status: 'available', digest: 'a'.repeat(64), via: ['build'] };
+    const decision = { candidateId: candidate.id, action: 'retain', stageId: 's1', purpose: 'verify output', usage: 'required' };
+    const plan = { ...converged, revision: 4, workflows: [], consensus: 'Verify output',
+      dependencyCandidates: [candidate], dependencyPlan: [decision] };
+    const send = vi.fn().mockResolvedValue('accepted');
+    forgeGetSpecMock.mockResolvedValue(plan);
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    const confirm = host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+    expect(confirm.disabled).toBe(true);
+    await act(async () => confirm.click());
+    expect(confirmGeneration).not.toHaveBeenCalled();
+    expect(host.textContent).toContain(candidate.name);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-dependency-approve]')!.click());
+    expect(confirm.disabled).toBe(false);
+    confirmGeneration.mockResolvedValue({ ...plan, revision: 5 });
+    await act(async () => { confirm.click(); confirm.click(); });
+    expect(confirmGeneration).toHaveBeenCalledExactlyOnceWith(resource.projectId, resource.taskId,
+      resource.taskUuid, 4, send.mock.calls[0][1], [decision]);
+  });
+
+  it('requires review again after a revision change and never accepts a retained excluded resource', async () => {
+    const candidate = { id: 'doc-1', name: 'guide.md', kind: 'document', source: 'plugin', via: ['entry'],
+      status: 'available', digest: 'a'.repeat(64) };
+    const decision = { candidateId: candidate.id, action: 'retain', stageId: 's1', purpose: 'reference', usage: 'optional' };
+    const plan = { ...converged, revision: 3, workflows: [], consensus: 'Review',
+      dependencyCandidates: [candidate], dependencyPlan: [decision] };
+    forgeGetSpecMock.mockResolvedValueOnce(plan).mockResolvedValueOnce({ ...plan, revision: 4 })
+      .mockResolvedValueOnce({ ...plan, revision: 5, dependencyCandidates: [{ ...candidate, status: 'excluded' }] });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={vi.fn()} />));
+    const confirm = () => host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-dependency-approve]')!.click());
+    expect(confirm().disabled).toBe(false);
+    await act(async () => settledListener!(settled('completed', true)));
+    expect(confirm().disabled).toBe(true);
+    await act(async () => settledListener!(settled('completed', true)));
+    expect(host.querySelector('[data-dependency-approve]')).toBeNull();
+    expect(confirm().disabled).toBe(true);
+    expect(confirmGeneration).not.toHaveBeenCalled();
+  });
+
+  it('never attaches a previous dependency plan to a newer definition-only receipt', async () => {
+    const candidate = { id: 'checker', name: 'verify', kind: 'cli', status: 'external', source: 'pack', via: [] };
+    const decision = { candidateId: candidate.id, action: 'external', stageId: 's1', purpose: 'old plan', usage: 'optional' };
+    const before = { ...converged, revision: 7, dependencyCandidates: [candidate], dependencyPlan: [decision] };
+    const definition = { ...converged, revision: 9 };
+    const latest = { ...definition, dependencyCandidates: [candidate], dependencyPlan: [{ ...decision, purpose: 'new plan' }] };
+    forgeGetSpecMock.mockResolvedValueOnce(before).mockRejectedValueOnce({ code: 'workflow-dependency.changed', params: {} }).mockResolvedValueOnce(latest);
+    forgeCompileMock.mockResolvedValue({ ...savedCreated, spec: definition });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={vi.fn()} />));
+    const click = (selector: string) => act(async () => host.querySelector<HTMLButtonElement>(selector)!.click());
+    await click('[data-forge-save]');
+    expect(forgeGetSpecMock).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[data-dependency-edit]:not(:disabled)')).toBeNull();
+    expect(host.querySelector('[data-forge-saved]')).toBeNull();
+    expect(host.querySelector('[data-forge-repair-status]')).toBeNull();
+    await click('[role="alert"] button');
+    await click('[data-forge-dependencies] button');
+    expect(host.textContent).toContain('new plan');
+    expect(host.textContent).not.toContain('old plan');
+    expect(forgeCompileMock).toHaveBeenCalledTimes(1);
+    expect(reviewDependencies).not.toHaveBeenCalled();
+  });
+
+  it('waits for the authoritative review after a stage CAS jumps revisions, ignoring a superseded hydration', async () => {
+    const candidate = { id: 'checker', name: 'verify', kind: 'cli', status: 'external', source: 'pack', via: [] };
+    const binding = { candidateId: candidate.id, action: 'external', stageId: 's1', purpose: 'stale review', usage: 'optional' };
+    const steps = [{ ...stage, onFailure: { goto: 's2' } }, converged.workflows![0].stages[1]];
+    const definition = { ...converged, workflows: [{ ...converged.workflows![0], stages: steps }] };
+    const before = { ...definition, revision: 7, dependencyCandidates: [candidate], dependencyPlan: [binding] };
+    const latest = { ...before, revision: 10, dependencyPlan: [{ ...binding, purpose: 'latest review' }] };
+    let finish!: (next: typeof before) => void;
+    forgeGetSpecMock.mockResolvedValueOnce(before).mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce(latest);
+    setStageFailure.mockResolvedValue({ ...definition, revision: 9 });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+    const click = (selector: string) => act(async () => host.querySelector<HTMLButtonElement>(selector)!.click());
+    await click('[data-forge-stage-failure="s1"] [role="checkbox"]');
+    expect(setStageFailure).toHaveBeenCalledTimes(1);
+    expect(forgeGetSpecMock).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[data-forge-dependency-refresh]')).not.toBeNull();
+    expect(host.querySelector('[data-forge-save]:not(:disabled)')).toBeNull();
+    expect(host.querySelector('[data-dependency-edit]:not(:disabled)')).toBeNull();
+    await act(async () => settledListener!(settled('completed', true)));
+    await act(async () => finish({ ...before, revision: 9 }));
+    await click('[data-forge-dependencies] button');
+    expect(host.textContent).toContain('latest review');
+    expect(host.textContent).not.toContain('stale review');
+    expect(host.querySelector('[data-forge-dependency-refresh]')).toBeNull();
+  });
+
+  it('applies a changed dependency through the reviewed revision before compiling the returned definition', async () => {
+    const candidate = { id: 'dep-check', kind: 'cli', name: 'verify', source: 'pack', status: 'external', via: ['build'] };
+    const decision = { candidateId: candidate.id, action: 'external', stageId: 's1', purpose: 'verify output', usage: 'optional' };
+    const plan = { ...converged, revision: 7, dependencyCandidates: [candidate], dependencyPlan: [decision] };
+    const revised = { ...decision, usage: 'required' };
+    const item = { id: candidate.id, kind: 'cli', name: candidate.name, purpose: revised.purpose, usage: revised.usage };
+    const updated = { ...converged, revision: 8, workflows: [{ ...converged.workflows![0], stages: [{ ...stage, dependencies: [item] }] }] };
+    const preview = { ...updated, dependencyCandidates: [candidate], dependencyPlan: [revised] };
+    forgeGetSpecMock.mockResolvedValueOnce(plan).mockResolvedValueOnce({ ...preview, revision: 9 });
+    forgeCompileMock.mockResolvedValueOnce({ ...savedCreated, spec: { ...updated, revision: 9 } });
+    let finish!: (response: typeof preview) => void;
+    reviewDependencies.mockRejectedValueOnce({ code: 'workflow-dependency.changed', params: {} })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+    const click = (selector: string) => act(async () => host.querySelector<HTMLButtonElement>(selector)!.click());
+    const save = () => host.querySelector<HTMLButtonElement>('[data-forge-save]')!;
+    await click('[data-forge-dependencies] button');
+    await click('[data-dependency-edit]');
+    expect(save().disabled).toBe(true);
+    await click('[data-dependency-required]');
+    await click('[data-dependency-approve]');
+    await click('[data-dependency-apply]');
+    expect(host.querySelector('[role="alert"]')).not.toBeNull();
+    const apply = host.querySelector<HTMLButtonElement>('[data-dependency-apply]')!;
+    await act(async () => { apply.click(); apply.click(); });
+    expect(reviewDependencies).toHaveBeenCalledTimes(2);
+    expect(reviewDependencies).toHaveBeenLastCalledWith(resource.projectId, resource.taskId, resource.taskUuid, 7, [revised]);
+    expect(apply.disabled).toBe(true);
+    expect(apply.querySelector('.animate-spin')).not.toBeNull();
+    expect(forgeCompileMock).not.toHaveBeenCalled();
+    await act(async () => finish(preview));
+    expect(save().disabled).toBe(false);
+    await click('[data-forge-save]');
+    expect(forgeCompileMock.mock.calls[0][1]).toEqual(updated);
+    expect(host.querySelector('[data-forge-dependencies]')).not.toBeNull();
+    expect(host.querySelector('[data-stage-dependencies]')).not.toBeNull();
+  });
+
+  it('requires a decision for each dependency and preserves multiple stage bindings on approval', async () => {
+    const one = { id: 'd1', name: 'guide.md', kind: 'document', source: 'first', via: ['plugin'], status: 'available', digest: '1'.repeat(64) };
+    const two = { ...one, id: 'd2', source: 'second', status: 'excluded', digest: null };
+    const item = { candidateId: one.id, action: 'retain', purpose: 'reference', usage: 'optional', stageId: 's1' };
+    const decisions = [item, { ...item, stageId: 's2', usage: 'required' },
+      { candidateId: two.id, action: 'omit', purpose: 'not needed', usage: 'optional' }];
+    const interview = { ...converged, workflows: [], revision: 12, consensus: 'Use shared notes', dependencyCandidates: [one, two], dependencyPlan: decisions };
+    const send = vi.fn().mockResolvedValue('accepted');
+    forgeGetSpecMock.mockResolvedValue(interview);
+    confirmGeneration.mockResolvedValue({ ...interview, revision: 13 });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    const approve = (id: string) => act(async () => host.querySelector<HTMLButtonElement>(`[data-dependency-candidate="${id}"] [data-dependency-approve]`)!.click());
+    const confirm = host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+    await approve(two.id);
+    expect(confirm.disabled).toBe(true);
+    await approve(one.id);
+    expect(confirm.disabled).toBe(false);
+    await act(async () => confirm.click());
+    expect(confirmGeneration.mock.calls[0][5]).toEqual(decisions);
+  });
+
+  describe('turn settlement subscription', () => {
+    const plan = { ...converged, workflows: [], consensus: 'Initial plan', revision: 3 };
+    const confirm = () => host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+
+    function delayedRegistration() {
+      let connect!: () => void;
+      subscribeSettled.mockImplementationOnce(listener => new Promise(resolve => {
+        connect = () => { settledListener = listener; resolve(() => { if (settledListener === listener) settledListener = null; }); };
+      }));
+      return () => connect();
+    }
+
+    it('catches the commit missed before registration when the initial snapshot arrives late', async () => {
+      const connect = delayedRegistration();
+      const latest = { ...plan, revision: 4, consensus: 'Newly committed plan' };
+      let oldRead!: (value: typeof plan) => void, catchUp!: (value: typeof plan) => void;
+      forgeGetSpecMock.mockImplementationOnce(() => new Promise(resolve => { oldRead = resolve; }))
+        .mockImplementationOnce(() => new Promise(resolve => { catchUp = resolve; }));
+      const send = vi.fn();
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+      // The first read captured revision 3. Revision 4 was committed (and notified) before connect.
+      await act(async () => connect());
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(1);
+      await act(async () => oldRead(plan));
+      expect(host.textContent).toContain(plan.consensus);
+      expect(confirm().disabled).toBe(true);
+      await act(async () => confirm().click());
+      expect(confirmGeneration).not.toHaveBeenCalled();
+      await act(async () => catchUp(latest));
+      expect(host.textContent).toContain(latest.consensus);
+      expect(host.textContent).not.toContain(plan.consensus);
+      expect(confirm().disabled).toBe(false);
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(2);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('coalesces settlements during catch-up and waits for the last archive read', async () => {
+      const connect = delayedRegistration();
+      let finish!: (value: typeof plan) => void, finishLatest!: (value: typeof plan) => void;
+      forgeGetSpecMock.mockResolvedValueOnce(plan).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockImplementationOnce(() => new Promise(resolve => { finishLatest = resolve; }));
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={vi.fn()} />));
+      await act(async () => connect());
+      await act(async () => { settledListener!(settled('completed', true)); settledListener!(settled('completed', true)); });
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(2);
+      await act(async () => finish({ ...plan, revision: 4 }));
+      expect(confirm().disabled).toBe(true);
+      await act(async () => finishLatest({ ...plan, revision: 5, consensus: 'Latest plan' }));
+      expect(host.textContent).toContain('Latest plan');
+      expect(confirm().disabled).toBe(false);
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not read again for an abandoned task when its invalidated first snapshot finally settles', async () => {
+      const connect = delayedRegistration();
+      let oldRead!: (value: typeof plan) => void;
+      forgeGetSpecMock.mockImplementationOnce(() => new Promise(resolve => { oldRead = resolve; }))
+        .mockResolvedValue({ ...plan, revision: 1, consensus: 'Replacement task' });
+      await act(async () => root.render(<ForgePreviewPanel key={resource.key} resource={resource} />));
+      await act(async () => connect());
+      const next = { ...resource, taskUuid: 'another-task', key: 'replacement' };
+      await act(async () => root.render(<ForgePreviewPanel key={next.key} resource={next} onSubmitPrompt={vi.fn()} />));
+      await act(async () => oldRead(plan));
+      expect(host.textContent).toContain('Replacement task');
+      expect(host.textContent).not.toContain(plan.consensus);
+      expect(confirm().disabled).toBe(false);
+      expect(forgeGetSpecMock.mock.calls).toEqual([resource, next].map(r => [r.projectId, r.taskId, r.taskUuid]));
+    });
+
+    it.each(['read error', 'regressed revision'])('preserves the visible plan and blocks confirmation on %s until retry succeeds', async fault => {
+      const connect = delayedRegistration();
+      forgeGetSpecMock.mockResolvedValueOnce(plan);
+      if (fault === 'read error') forgeGetSpecMock.mockRejectedValueOnce(new Error('archive unavailable'));
+      else forgeGetSpecMock.mockResolvedValueOnce({ ...plan, revision: 2, consensus: 'Obsolete plan' });
+      forgeGetSpecMock.mockResolvedValueOnce({ ...plan, revision: 4, consensus: 'Recovered plan' });
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={vi.fn()} />));
+      await act(async () => connect());
+      expect(host.textContent).toContain(plan.consensus);
+      expect(confirm().disabled).toBe(true);
+      await act(async () => button(host, '重试')!.click());
+      expect(host.textContent).toContain('Recovered plan');
+      expect(confirm().disabled).toBe(false);
+      expect(subscribeSettled).toHaveBeenCalledTimes(1);
+      expect(confirmGeneration).not.toHaveBeenCalled();
+    });
+
+    it('never sends a recommendation from a cached plan after the registered read fails', async () => {
+      const connect = delayedRegistration();
+      const pending = { ...plan, openQuestions: [{ question: 'Where?', recommendation: 'Here' }] };
+      forgeGetSpecMock.mockResolvedValueOnce(pending).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(pending);
+      const send = vi.fn().mockResolvedValue('accepted');
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+      await act(async () => connect());
+      const adopt = () => button(host, '采用推荐')!;
+      expect(adopt().disabled).toBe(true);
+      await act(async () => adopt().click());
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => button(host, '重试')!.click());
+      expect(adopt().disabled).toBe(false);
+      expect(subscribeSettled).toHaveBeenCalledTimes(1);
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('never confirms without a listener and retries only the subscription and archive read', async () => {
+      subscribeSettled.mockRejectedValueOnce(new Error('listen failed'));
+      const revised = { ...plan, consensus: 'Revised plan', revision: 4 };
+      const send = vi.fn().mockResolvedValue('accepted');
+      forgeGetSpecMock.mockResolvedValueOnce(plan);
+      confirmGeneration.mockResolvedValue({ ...plan, revision: 5 });
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+      expect(host.textContent).toContain(plan.consensus);
+      await act(async () => confirm().click());
+      expect(send).not.toHaveBeenCalled();
+      expect(confirmGeneration).not.toHaveBeenCalled();
+      expect(confirm().disabled).toBe(true);
+      const alert = host.querySelector<HTMLElement>('[role="alert"]')!;
+      expect(alert.textContent).toContain('草稿同步暂不可用');
+      const retry = button(alert, '重试')!;
+      let finish!: (value: typeof revised) => void;
+      forgeGetSpecMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      await act(async () => { retry.click(); retry.click(); });
+      expect(subscribeSettled).toHaveBeenCalledTimes(2);
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(2);
+      expect(host.textContent).toContain(plan.consensus);
+      expect(confirm().disabled).toBe(true);
+      await act(async () => finish(revised));
+      expect(host.textContent).toContain(revised.consensus);
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      expect(confirmGeneration).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => { confirm().click(); confirm().click(); });
+      expect(send).toHaveBeenCalledTimes(1);
+      const id = send.mock.calls[0][1];
+      expect(confirmGeneration).toHaveBeenCalledExactlyOnceWith(resource.projectId, resource.taskId, resource.taskUuid, 4, id);
+      expect(confirm().disabled).toBe(true);
+      forgeGetSpecMock.mockResolvedValue({ ...converged, revision: 6 });
+      await act(async () => settledListener!(settled('completed', true, id)));
+      expect(host.querySelector('[data-forge-save]:not(:disabled)')).not.toBeNull();
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the plan visible but cannot send while registration is pending', async () => {
+      let connect!: () => void;
+      subscribeSettled.mockImplementationOnce(listener => new Promise(resolve => {
+        connect = () => { settledListener = listener; resolve(() => { settledListener = null; }); };
+      }));
+      forgeGetSpecMock.mockResolvedValue(plan);
+      confirmGeneration.mockResolvedValue({ ...plan, revision: 4 });
+      const send = vi.fn().mockResolvedValue('accepted');
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+      expect(host.textContent).toContain(plan.consensus);
+      await act(async () => confirm().click());
+      expect(confirmGeneration).not.toHaveBeenCalled();
+      expect(confirm().disabled).toBe(true);
+      expect(host.querySelector('[role="status"]')).not.toBeNull();
+      forgeGetSpecMock.mockResolvedValue({ ...plan, revision: 4, consensus: 'Updated while disconnected' });
+      await act(async () => connect());
+      expect(host.textContent).toContain('Updated while disconnected');
+      expect(confirm().disabled).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+      expect(subscribeSettled).toHaveBeenCalledTimes(1);
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('disposes a late registration without refreshing the replacement preview', async () => {
+      const unlisten = vi.fn();
+      let connect!: () => void;
+      subscribeSettled.mockImplementationOnce(() => new Promise(resolve => { connect = () => resolve(unlisten); }));
+      forgeGetSpecMock.mockResolvedValue(plan);
+      await act(async () => root.render(<ForgePreviewPanel key={resource.key} resource={resource} />));
+      const next = { ...resource, taskUuid: 'replacement', key: 'replacement' };
+      await act(async () => root.render(<ForgePreviewPanel key={next.key} resource={next} onSubmitPrompt={vi.fn()} />));
+      await act(async () => connect());
+      expect(unlisten).toHaveBeenCalledTimes(1);
+      expect(confirm().disabled).toBe(false);
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('blocks recommendation prompts when subscription fails', async () => {
+      subscribeSettled.mockRejectedValueOnce(new Error('listen failed'));
+      const send = vi.fn().mockResolvedValue('accepted');
+      const question = { question: 'Where?', recommendation: 'Here' };
+      forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, openQuestions: [question] });
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+      const adopt = button(host, '采用推荐')!;
+      await act(async () => adopt.click());
+      expect(send).not.toHaveBeenCalled();
+      expect(adopt.disabled).toBe(true);
+      expect(host.querySelector('[data-forge-adopt-pending]')).toBeNull();
+    });
+
+    it('still saves locally but never starts an unobservable repair', async () => {
+      subscribeSettled.mockRejectedValueOnce(new Error('listen failed'));
+      const send = vi.fn().mockResolvedValue('accepted');
+      forgeGetSpecMock.mockResolvedValue(converged);
+      forgeCompileMock.mockResolvedValueOnce(repairable(1)).mockResolvedValueOnce(savedCreated);
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+      await act(async () => button(host, '保存为工作流')!.click());
+      expect(forgeCompileMock).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(host.querySelector('[data-forge-repair-status]')?.textContent).toContain('修正请求没有发出去');
+      await act(async () => button(host, '保存为工作流')!.click());
+      expect(host.querySelector('[data-forge-saved]')).not.toBeNull();
+      expect(subscribeSettled).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('only submits the reviewed consensus once, never treating it as a savable workflow', async () => {
+    const plan = { ...converged, revision: 4, workflows: [], consensus: 'Test in parallel, stop on failure.' };
+    const send = vi.fn().mockResolvedValue('accepted');
+    forgeGetSpecMock.mockResolvedValue({ ...plan, openQuestions: sampleSpec.openQuestions });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    expect(host.querySelector('[data-forge-save]')).toBeNull();
+    expect(host.querySelector('[data-forge-confirm]:not(:disabled)')).toBeNull();
+    forgeGetSpecMock.mockResolvedValue(plan);
+    await act(async () => settledListener!(settled('completed', true)));
+    expect(host.querySelector('[data-forge-save]')).toBeNull();
+    expect(host.textContent).toContain(plan.consensus);
+    expect(host.querySelector('[data-right-workspace-resource]')?.classList.contains('min-w-0')).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    const button = host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+    confirmGeneration.mockResolvedValue({ ...plan, revision: 5 });
+    await act(async () => { button.click(); button.click(); });
+    expect(send).toHaveBeenCalledTimes(1);
+    const id = send.mock.calls[0][1];
+    expect(id).toBeTruthy();
+    expect(confirmGeneration).toHaveBeenCalledExactlyOnceWith(resource.projectId, resource.taskId, resource.taskUuid, 4, id);
+    expect(button.disabled).toBe(true);
+    forgeGetSpecMock.mockResolvedValue({ ...converged, revision: 6 });
+    await act(async () => settledListener!(settled('completed', true, id)));
+    expect(host.querySelector('[data-forge-confirm]')).toBeNull();
+    expect(host.querySelector('[data-forge-save]')).not.toBeNull();
+    expect(forgeCompileMock).not.toHaveBeenCalled();
+  });
+
+  it('requires review after a conflict and lets the user retry an unaccepted confirmation', async () => {
+    const plan = { ...converged, workflows: [], consensus: 'Initial plan', revision: 3 };
+    const revised = { ...plan, consensus: 'Revised plan', revision: 4 };
+    forgeGetSpecMock.mockResolvedValueOnce(plan).mockResolvedValue(revised);
+    confirmGeneration.mockRejectedValueOnce({ code: 'forge/revision-conflict' })
+      .mockResolvedValueOnce({ ...revised, revision: 5 });
+    const send = vi.fn().mockResolvedValue('busy');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    const confirm = () => host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+    await act(async () => confirm().click());
+    expect(send).not.toHaveBeenCalled();
+    expect(host.textContent).toContain(revised.consensus);
+    await act(async () => confirm().click());
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(confirmGeneration.mock.calls[1][3]).toBe(4);
+    expect(confirm().disabled).toBe(false);
+    expect(host.querySelector('[role="alert"]')).not.toBeNull();
   });
 
   it('ignores a settled turn from a recycled task number before reading or displaying it', async () => {
@@ -407,6 +822,14 @@ describe('ForgePreviewPanel', () => {
     // markdown 产物行可见,无成功条件时不渲染该码片段。
     await act(async () => button(host, '技术细节')?.click());
     expect(host.textContent).toContain('Markdown 产物');
+  });
+
+  it('shows recovery guidance instead of initial generation when a seeded draft is missing', async () => {
+    forgeGetSpecMock.mockRejectedValue({ code: 'forge/draft-missing', params: {} });
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} />));
+    await until(() => host.textContent?.includes('此会话的生成草稿已丢失') ?? false);
+    expect(host.querySelector('[data-forge-confirm]')).toBeNull();
+    expect(host.textContent).not.toContain('对话开始梳理流程');
   });
 
   it('distinguishes a failed archive read from an empty archive, and retries in place', async () => {
@@ -657,7 +1080,8 @@ describe('ForgePreviewPanel', () => {
     const submit = vi.fn().mockResolvedValue('accepted');
     await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
     await until(() => !!button(host, '采用推荐'));
-    await act(async () => button(host, '采用推荐')?.click());
+    const adopt = button(host, '采用推荐')!;
+    await act(async () => { adopt.click(); adopt.click(); });
     expect(submit).toHaveBeenCalledTimes(1);
     expect(submit.mock.calls[0][0]).toContain(question.recommendation);
     expect(host.querySelector('[data-forge-adopt-pending]')).not.toBeNull();
@@ -666,6 +1090,26 @@ describe('ForgePreviewPanel', () => {
     await act(async () => settledListener?.(settled('completed', true)));
     await until(() => !!button(host, '保存为工作流'));
     expect(host.querySelector('[data-forge-open-questions]')).toBeNull();
+  });
+
+  it('allows retry after a rejected recommendation and ignores a late receipt from an earlier attempt', async () => {
+    const question = { question: 'How?', recommendation: 'Retry' };
+    forgeGetSpecMock.mockResolvedValue({ ...sampleSpec, openQuestions: [question] });
+    let rejectLate!: () => void;
+    const submit = vi.fn().mockRejectedValueOnce(new Error('offline'))
+      .mockReturnValueOnce(new Promise(resolve => { rejectLate = () => resolve('busy'); }))
+      .mockResolvedValue('accepted');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
+    const adopt = () => act(async () => button(host, '采用推荐')!.click());
+    await adopt();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('未能发送');
+    await adopt();
+    await act(async () => settledListener!(settled('completed', true)));
+    await adopt();
+    await act(async () => rejectLate());
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(host.querySelector('[data-forge-adopt-pending]')).not.toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 
   it('reports an in-place template update instead of a created one', async () => {
@@ -717,6 +1161,26 @@ describe('ForgePreviewPanel', () => {
       }
       await act(async () => settledListener!(terminal));
       expect(forgeCompileMock).toHaveBeenCalledTimes(outcome === 'completed' ? 2 : 1);
+    });
+
+    it('keeps post-save dependency refresh failures outside the completed repair loop', async () => {
+      const candidate = { id: 'file', name: 'source.txt', kind: 'document', status: 'excluded', source: 'pack', via: [] };
+      const decision = { candidateId: candidate.id, action: 'omit', purpose: 'unnecessary', usage: 'optional' };
+      const preview = { ...converged, dependencyCandidates: [candidate], dependencyPlan: [decision] };
+      forgeGetSpecMock.mockResolvedValueOnce({ ...preview, revision: 2 }).mockResolvedValueOnce({ ...preview, revision: 3 })
+        .mockRejectedValueOnce({ code: 'workflow-dependency.changed', params: {} }).mockResolvedValueOnce({ ...preview, revision: 4 });
+      forgeCompileMock.mockResolvedValueOnce(repairable(1)).mockResolvedValueOnce({ ...savedCreated, spec: { ...converged, revision: 4 } });
+      const submit = vi.fn().mockResolvedValue('accepted');
+      await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={submit} />));
+      await act(async () => button(host, '保存为工作流')!.click());
+      await act(async () => settledListener!(settled('completed', true, submit.mock.calls[0][1])));
+      expect(forgeGetSpecMock).toHaveBeenCalledTimes(3);
+      expect(host.querySelector('[data-forge-repair-status]')).toBeNull();
+      expect(host.querySelector('[data-forge-saved]')).toBeNull();
+      await act(async () => host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+      expect(host.querySelector('[data-forge-saved]')).not.toBeNull();
+      expect(forgeCompileMock).toHaveBeenCalledTimes(2);
+      expect(submit).toHaveBeenCalledTimes(1);
     });
 
     it('ignores previous turn terminals after acceptance and recompiles only its own turn', async () => {

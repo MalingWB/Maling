@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 
-// Equal wall-clock times deliberately force cutoff logic to use message identity/sequence.
+// Equal wall-clock times deliberately force selection by message identity/sequence.
 fn row(seq: u64, kind: &str, content: &str, raw: Value) -> String {
     json!({ "item": {"id": format!("message-{seq}"), "seq": seq,
         "timestamp": "2026-08-19T01:00:31Z", "kind": kind, "sessionId": "source-session",
@@ -30,13 +30,11 @@ fn root_session(task_uuid: Option<String>) -> ForgeSourceSession {
         branch_id: "root".into(),
         outer_node_id: None,
         outer_attempt_id: None,
-        after: None,
+        selected: None,
     }
 }
 
-#[test]
-fn forge_source_reads_verified_messages_with_a_stale_index_and_a_damaged_tail() {
-    let (app, _temp) = fixture();
+fn source_session(app: &super::App) -> (String, ForgeSourceSession, Utf8PathBuf) {
     let (source, _, _) = app
         .prepare_conversation_task(&direct_command())
         .unwrap()
@@ -46,7 +44,17 @@ fn forge_source_reads_verified_messages_with_a_stale_index_and_a_damaged_tail() 
         .paths
         .attempt_dir(&source, "run-1", "round-1", "node-1", "attempt-1");
     fs::create_dir_all(&dir).unwrap();
-    let path = branches::branch_timeline_path(&dir, "root");
+    (
+        source,
+        session,
+        branches::branch_timeline_path(&dir, "root"),
+    )
+}
+
+#[test]
+fn forge_source_reads_verified_messages_with_a_stale_index_and_a_damaged_tail() {
+    let (app, _temp) = fixture();
+    let (source, session, path) = source_session(&app);
     fs::write(
         &path,
         row(1, "textDelta", "Verified before damage", Value::Null),
@@ -80,7 +88,134 @@ fn forge_source_reads_verified_messages_with_a_stale_index_and_a_damaged_tail() 
 }
 
 #[test]
-fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
+fn forge_selected_reply_has_priority_even_outside_the_recent_window() {
+    let (app, _temp) = fixture();
+    let (source, mut session, file) = source_session(&app);
+    let user = json!({"source":"goldBandPrompt"});
+    let mut transcript = [
+        row(1, "userTextDelta", "Unrelated question", user.clone()),
+        row(2, "textDelta", "Earlier answer", Value::Null),
+        row(3, "userTextDelta", &"问".repeat(10_000), user),
+        row(4, "textDelta", "Progress update", Value::Null),
+        row(5, "toolCall", "private tool", Value::Null),
+        row(
+            6,
+            "textDelta",
+            &format!("private{}", "答".repeat(20_000)),
+            json!({"runtimeControlOutputDisplay":{"start":0,"end":7}}),
+        ),
+    ]
+    .concat();
+    for seq in 7..80 {
+        transcript.push_str(&row(seq, "textDelta", "Later answer", Value::Null));
+    }
+    fs::write(&file, transcript).unwrap();
+    session.selected = Some(ForgeSourceMessage {
+        event_id: "message-6".into(),
+        event_seq: 6,
+    });
+    let preview = app.forge_source_digest(&source, Some(&session)).unwrap();
+    let material = app.forge_source_material(&source, Some(&session)).unwrap();
+    for (text, limit) in [
+        (&preview.markdown, 2_000),
+        (&material.hidden_section.content, 16_000),
+    ] {
+        assert!(text.chars().count() <= limit && text.contains("truncated"));
+        assert!(text.contains("User: 问") && text.contains("Assistant: 答"));
+        assert!(text.matches('答').count() >= limit / 2);
+        for unrelated in ["Unrelated", "Earlier", "Progress", "private", "Later"] {
+            assert!(!text.contains(unrelated));
+        }
+    }
+}
+
+#[test]
+fn forge_selected_reply_uses_its_end_sequence_and_prompt_identity() {
+    let (app, _temp) = fixture();
+    let (source, mut session, file) = source_session(&app);
+    let prompt = |id: &str| json!({"source":"goldBandPrompt", "promptId":id});
+    let mut answer: Value =
+        serde_json::from_str(&row(3, "textDelta", "Plan", json!({"promptId":"first"}))).unwrap();
+    answer["item"]["endedSeq"] = json!(8);
+    fs::write(
+        &file,
+        [
+            row(1, "userTextDelta", "Original question", prompt("first")),
+            row(2, "userTextDelta", "Another prompt", prompt("second")),
+            format!("{answer}\n"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    session.selected = Some(ForgeSourceMessage {
+        event_id: "message-3".into(),
+        event_seq: 8,
+    });
+    let digest = app.forge_source_digest(&source, Some(&session)).unwrap();
+    assert!(digest.markdown.contains("User: Original question"));
+    assert!(digest.markdown.contains("Assistant: Plan"));
+    assert!(!digest.markdown.contains("Another prompt"));
+    assert!(!digest.markdown.contains("truncated"));
+}
+
+#[test]
+fn forge_selected_reply_rejects_legacy_cursor_instead_of_exporting_the_branch() {
+    let mut session = serde_json::to_value(root_session(None)).unwrap();
+    session["after"] = json!({"eventId":"message-1", "eventSeq":1});
+    assert!(serde_json::from_value::<ForgeSourceSession>(session).is_err());
+}
+
+#[test]
+fn forge_selected_reply_never_falls_back_to_unrelated_material() {
+    let (app, _temp) = fixture();
+    let (source, mut session, file) = source_session(&app);
+    let mut pending: Value =
+        serde_json::from_str(&row(3, "textDelta", "Partial", Value::Null)).unwrap();
+    pending["item"]["status"] = json!("running");
+    fs::write(
+        &file,
+        [
+            row(
+                1,
+                "userTextDelta",
+                "Question",
+                json!({"source":"goldBandPrompt"}),
+            ),
+            row(2, "textDelta", "hidden", json!({"hiddenFromChat":true})),
+            format!("{pending}\n"),
+            row(
+                4,
+                "textDelta",
+                "card",
+                json!({"runtimeControlOutputDisplay":{"start":0,"end":4}}),
+            ),
+            row(
+                5,
+                "textDelta",
+                "<hidden data-gold-band-hidden>secret</hidden>",
+                Value::Null,
+            ),
+            row(6, "textDelta", "Later answer", Value::Null),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    for seq in 1..=5 {
+        session.selected = Some(ForgeSourceMessage {
+            event_id: format!("message-{seq}"),
+            event_seq: seq,
+        });
+        assert_eq!(
+            app.forge_source_digest(&source, Some(&session))
+                .unwrap_err()
+                .to_string(),
+            "forge/stale-message"
+        );
+    }
+}
+
+#[test]
+fn forge_selected_reply_includes_its_question_and_excludes_later_messages() {
     let (app, temp) = fixture();
     let mut ordinary = direct_command();
     ordinary.content = "Implement sign-in".into();
@@ -182,7 +317,7 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
         .markdown;
     assert!(branch.contains("Sibling proposal") && !branch.contains("First question"));
 
-    session.after = Some(ForgeSourceMessage {
+    session.selected = Some(ForgeSourceMessage {
         event_id: "message-4".into(),
         event_seq: 4,
     });
@@ -190,8 +325,13 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
         .forge_source_digest(&source, Some(&session))
         .unwrap()
         .markdown;
-    assert!(preview.contains("Implement sign-in") && preview.contains("Confirmed!"));
-    assert!(!preview.contains("Two-step proposal"));
+    assert!(
+        preview.contains("Assistant: Two-step proposal"),
+        "{preview}"
+    );
+    assert!(preview.contains("User: First question"));
+    assert!(preview.contains("Implement sign-in"));
+    assert!(!preview.contains("Confirmed!"));
     let mut command = direct_command();
     command.forge_source_task_id = Some(source.clone());
     command.forge_source_session = Some(session.clone());
@@ -200,14 +340,14 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
         read_json(&app.paths.first_prompt_hidden_sections_file(&id)).unwrap();
     let hidden = sections.iter().find(|s| s.title == "源会话材料").unwrap();
     assert_eq!(hidden.content, preview);
-    session.after.as_mut().unwrap().event_seq += 1;
+    session.selected.as_mut().unwrap().event_seq += 1;
     assert_eq!(
         app.forge_source_digest(&source, Some(&session))
             .unwrap_err()
             .to_string(),
         "forge/stale-message"
     );
-    session.after = Some(ForgeSourceMessage {
+    session.selected = Some(ForgeSourceMessage {
         event_id: "message-8".into(),
         event_seq: 8,
     });
@@ -217,7 +357,7 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
             .to_string(),
         "forge/stale-message"
     );
-    session.after = None;
+    session.selected = None;
     fs::write(
         &file,
         transcript + &row(9, "textDelta", &"大".repeat(20_000), Value::Null),
@@ -239,6 +379,16 @@ fn forge_from_here_only_feeds_messages_after_the_truncation_point() {
             .unwrap()
             .markdown
             .contains("truncated")
+    );
+    session.selected = Some(ForgeSourceMessage {
+        event_id: "message-4".into(),
+        event_seq: 4,
+    });
+    assert_eq!(
+        app.forge_source_material(&source, Some(&session))
+            .unwrap_err()
+            .to_string(),
+        "forge/source-session-unavailable"
     );
     assert!(!file.with_extension("index.json").exists());
 }

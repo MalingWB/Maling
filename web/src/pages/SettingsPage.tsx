@@ -55,6 +55,7 @@ import { AvatarSettings } from '@/components/settings/AvatarSettings';
 import { WallpaperSettings } from '@/components/settings/WallpaperSettings';
 import { ImIntegrationSettings } from '@/components/settings/ImIntegrationSettings';
 import { BrowserSettings } from '@/components/settings/BrowserSettings';
+import { CommitSourceMarkerSettings } from '@/components/settings/CommitSourceMarkerSettings';
 import { OnboardingSettings } from '@/components/settings/OnboardingSettings';
 import { RemoteImageTrustSettings } from '@/components/settings/RemoteImageTrustSettings';
 import { PromptQueueSettings } from '@/components/settings/PromptQueueSettings';
@@ -364,6 +365,9 @@ export function SettingsPage({ preferences, appInfo, updaterSettings, metricsSet
                 }}
               />
             </SettingsSection>
+            {!readOnly && <SettingsSection title={t('sourceControl.title')} divided>
+              <CommitSourceMarkerSettings />
+            </SettingsSection>}
             <SettingsSection title={t('onboarding.settingsTitle')} divided>
               <OnboardingSettings />
             </SettingsSection>

@@ -835,7 +835,7 @@ export function ConversationRunPage({
               forgePreview: run.origin === 'forge' && previewKey ? { onOpen: handleViewForgePreview } : undefined,
               forgeWorkflow: !run.origin && onForgeWorkflow ? { onOpen: onForgeWorkflow } : undefined,
             } : undefined}
-            onForgeFromHere={!run.origin && !readOnly && onForgeWorkflow ? onForgeWorkflow : undefined}
+            onForgeFromReply={!run.origin && !readOnly && onForgeWorkflow ? onForgeWorkflow : undefined}
             usageCompact
             cacheNamespace={run.taskUuid ?? `${run.projectId}:${run.taskId}`}
           />

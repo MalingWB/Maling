@@ -102,6 +102,102 @@ fn delta_json(intent: &str) -> String {
 }
 
 #[test]
+fn source_interview_requires_approval_of_this_revision_for_this_prompt_only() {
+    use gold_band::app::CreateConversationTaskCommand;
+    use gold_band::config::{ConversationDirectConfig, ConversationRunMode};
+    let (app, temp) = fixture();
+    let mut input = CreateConversationTaskCommand::new(
+        "fixture",
+        "Discuss the release process".into(),
+        ConversationRunMode::Direct,
+    );
+    input.direct_config = Some(ConversationDirectConfig {
+        agent_type: "claude-acp".into(),
+        model_id: None,
+        permission_mode: None,
+        auto_accept: false,
+        config_options: Default::default(),
+        model_bound_overrides: Default::default(),
+    });
+    let source = app.prepare_conversation_task(&input).unwrap().accept().0;
+    input.forge_source_task_id = Some(source);
+    let id = app.prepare_conversation_task(&input).unwrap().accept().0;
+    let uuid = app.task_show(&id).unwrap().uuid.unwrap();
+    let turn = |prompt: &str, reply: &str| {
+        write_turn(&app, &id, "round-1", prompt, prompt, reply);
+        settle(&app, &id, "round-1", prompt, prompt)
+    };
+    let current = || app.forge_spec(&id).unwrap().unwrap();
+    let review = |questions: serde_json::Value| {
+        format!(
+            "```json\n{}\n```",
+            json!({
+                "name":"Delivery", "intent":"Check before delivery", "consensus":"Review, then test.\nStop on failure.",
+                "openQuestions": questions
+            })
+        )
+    };
+    assert!(!turn("early", &delta_json("unapproved")).spec_updated);
+    assert!(
+        turn(
+            "clarify",
+            &review(json!([{"question":"Retry?", "recommendation":"No"}]))
+        )
+        .spec_updated
+    );
+    let pending = current();
+    assert!(pending.workflows.is_empty());
+    assert!(
+        app.forge_confirm_generation(&id, &uuid, pending.revision, "not-ready")
+            .is_err()
+    );
+    assert!(turn("answer", &review(json!([]))).spec_updated);
+    let plan = current();
+    assert!(
+        app.forge_compile_for_instance(&plan, &id, &uuid, 1, None)
+            .is_err()
+    );
+    assert!(app.save_forge_spec_for_instance(&id, &uuid, &plan).is_err());
+    assert!(
+        app.forge_confirm_generation(&id, "recycled", plan.revision, "invalid")
+            .is_err()
+    );
+    assert!(
+        app.forge_confirm_generation(&id, &uuid, pending.revision, "stale")
+            .is_err()
+    );
+    app.forge_confirm_generation(&id, &uuid, plan.revision, "first")
+        .unwrap();
+    assert!(!turn("unrelated", &delta_json("spoof")).spec_updated);
+    assert!(turn("change", &review(json!([]))).spec_updated);
+    assert!(!turn("first", &delta_json("stale")).spec_updated);
+    assert!(current().workflows.is_empty());
+    let revision = current().revision;
+    app.forge_confirm_generation(&id, &uuid, revision, "commit")
+        .unwrap();
+    assert!(
+        app.forge_confirm_generation(&id, &uuid, revision, "double")
+            .is_err()
+    );
+    let reopened = app_over(&Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap());
+    write_turn(
+        &reopened,
+        &id,
+        "round-1",
+        "generation",
+        "commit",
+        &delta_json("accepted"),
+    );
+    assert!(settle(&reopened, &id, "round-1", "generation", "commit").spec_updated);
+    let generated = current();
+    assert_eq!(stage_count(&generated), 1);
+    assert!(settle(&reopened, &id, "round-1", "generation", "commit").spec_updated);
+    assert_eq!(current().revision, generated.revision);
+    assert!(turn("revise", &delta_json("later edit")).spec_updated);
+    assert_eq!(stage_count(&current()), 2);
+}
+
+#[test]
 fn redelivered_terminal_settles_the_same_turn_exactly_once() {
     let (app, _temp) = fixture();
     let task_id = task(&app);
@@ -550,4 +646,90 @@ fn a_later_turn_remains_settleable_after_an_earlier_replay() {
     let spec = app.forge_spec(&task_id).unwrap().unwrap();
     assert_eq!(spec.intent, "third");
     assert_eq!(spec.revision, before.revision + 1);
+}
+
+#[test]
+fn never_seeded_forge_task_can_initialize_on_first_delta() {
+    let (app, _temp) = fixture();
+    let id = task(&app);
+    assert!(app.forge_spec(&id).unwrap().is_none());
+    write_turn(
+        &app,
+        &id,
+        "round-1",
+        "attempt-1",
+        "p1",
+        &delta_json("first"),
+    );
+    assert!(settle(&app, &id, "round-1", "attempt-1", "p1").spec_updated);
+    assert_eq!(stage_count(&app.forge_spec(&id).unwrap().unwrap()), 1);
+}
+
+#[test]
+fn lost_first_interview_must_not_authorize_a_source_workflow() {
+    use gold_band::app::{AcpLiveEventContext, CreateConversationTaskCommand};
+    use gold_band::config::{ConversationDirectConfig, ConversationRunMode};
+    let (app, _temp) = fixture();
+    let mut input = CreateConversationTaskCommand::new(
+        "fixture",
+        "Discuss the release process".into(),
+        ConversationRunMode::Direct,
+    );
+    input.direct_config = Some(ConversationDirectConfig {
+        agent_type: "claude-acp".into(),
+        model_id: None,
+        permission_mode: None,
+        auto_accept: false,
+        config_options: Default::default(),
+        model_bound_overrides: Default::default(),
+    });
+    input.forge_source_task_id = Some(app.prepare_conversation_task(&input).unwrap().accept().0);
+    for lose_archive in [false, true] {
+        let id = app.prepare_conversation_task(&input).unwrap().accept().0;
+        let uuid = app.task_show(&id).unwrap().uuid.unwrap();
+        let seeded = app.forge_spec_for_instance(&id, &uuid).unwrap().unwrap();
+        assert!(seeded.consensus.is_some() && seeded.spec.workflows.is_empty());
+        write_turn(
+            &app,
+            &id,
+            "round-1",
+            "attempt-1",
+            "p1",
+            &delta_json("first"),
+        );
+        let dir = app.paths.task_dir(&id);
+        if lose_archive {
+            std::fs::remove_file(gold_band::forge::archive::spec_archive_path(&dir)).unwrap();
+            let error = app.forge_spec_for_instance(&id, &uuid).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<gold_band::forge::ForgeError>(),
+                Some(&gold_band::forge::ForgeError::DraftMissing)
+            );
+        }
+        let ctx = AcpLiveEventContext {
+            task_id: id.clone(),
+            task_uuid: Some(uuid),
+            run_id: "run-1".into(),
+            round_id: "round-1".into(),
+            node_id: "node-1".into(),
+            attempt_id: "attempt-1".into(),
+            outer_node_id: None,
+            outer_attempt_id: None,
+        };
+        let result =
+            app.forge_settle_turn_for_instance(&ctx, Some("p1"), AcpTurnOutcome::Completed);
+        let persisted = gold_band::forge::archive::load_spec_archive(&dir).unwrap();
+        let stages = persisted
+            .as_ref()
+            .map(|s| s.workflows.iter().map(|w| w.stages.len()).sum::<usize>());
+        assert!(
+            persisted.as_ref().is_none_or(|s| s.workflows.is_empty()),
+            "lose_archive={lose_archive}, settlement={result:?}, persisted stages={stages:?}"
+        );
+        assert!(
+            result.is_err()
+                || matches!(result, Ok(Some(ref s)) if !s.spec_updated && s.error.is_some()),
+            "lose_archive={lose_archive}, expected rejection, got {result:?}"
+        );
+    }
 }

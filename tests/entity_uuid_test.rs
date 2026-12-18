@@ -8,6 +8,8 @@ use gold_band::runtime::{LastExecutedNode, NodeState, RoundState, RunState, Task
 #[test]
 fn task_state_uuid_roundtrip() {
     let task = TaskState {
+        commit_source_marker_enabled: false,
+
         forge_naming: None,
         version: "1".into(),
         id: "task-001".into(),
@@ -27,6 +29,7 @@ fn task_state_missing_uuid_deserializes_as_none() {
     let json = r#"{"version":"1","id":"task-001","title":"T"}"#;
     let task: TaskState = serde_json::from_str(json).unwrap();
     assert_eq!(task.uuid, None);
+    assert!(!task.commit_source_marker_enabled);
 }
 
 // ── RunState ─────────────────────────────────────────────────────────

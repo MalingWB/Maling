@@ -5,7 +5,6 @@ import {
   CircleX,
   Download,
   GitBranch,
-  GitCommitHorizontal,
   LoaderCircle,
   MoreHorizontal,
   TriangleAlert,
@@ -38,6 +37,7 @@ import {
   useRightWorkspace,
   type SourceControlWorkspaceResource,
 } from '../right-workspace-context';
+import { SourceControlCommitButton } from './SourceControlCommitButton';
 import { SourceControlRepositoryView } from './SourceControlRepositoryView';
 import { SourceControlDiscardMenu } from './SourceControlDiscardMenu';
 import { SourceControlDiffFileRow } from './SourceControlDiffFileRow';
@@ -322,14 +322,12 @@ function SourceControlRootPanel({ resource, workspacePath }: { resource: SourceC
             />
             <div className="mt-2 flex items-center justify-between gap-2">
               <span className="text-ui-caption text-muted-foreground">{t('sourceControl.stagedCount', { count: snapshot.status.staged.length })}</span>
-              <Button
-                size="sm"
-                disabled={!canCommit || busy}
-                onClick={() => mutate({ kind: 'commit', subject: subject.trim(), body: body.trim() || null })}
-              >
-                {pendingAction?.kind === 'commit' ? <LoaderCircle className="size-3.5 animate-spin" /> : <GitCommitHorizontal className="size-3.5" />}
-                {t('sourceControl.commit')}
-              </Button>
+              <SourceControlCommitButton
+                key={JSON.stringify([resource.projectId, workspacePath])}
+                projectId={resource.projectId} workspacePath={snapshot.repository.workspacePath}
+                subject={subject} body={body} revision={snapshot.repository.revision}
+                disabled={!canCommit || busy} committing={pendingAction?.kind === 'commit'} onCommit={mutate}
+              />
             </div>
           </div>
         </TabsContent>
