@@ -424,7 +424,7 @@ impl App {
             write_json(&self.paths.task_auto_config_file(&task_id), &config)?;
         }
         let task_prompt_input = TaskPromptInput {
-            inline_skills: crate::acp::commands::inline_skill_names(&command.content),
+            inline_skills: crate::acp::commands::inline_skill_references(&command.content),
             quotes: command.quotes.clone(),
             role: command.role.clone(),
             workspace_files: command.workspace_files.clone(),

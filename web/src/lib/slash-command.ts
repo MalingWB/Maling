@@ -23,6 +23,7 @@ export type SlashCatalogItemKind =
 export interface SlashCatalogItem {
   kind: SlashCatalogItemKind;
   skill?: boolean;
+  skillSource?: string;
   id: string;
   name: string;
   description: string;
@@ -224,7 +225,10 @@ export function buildSlashCatalog(
     groups.push({ id: 'roles', heading: '', items: roles });
   }
   const nativeNames = new Set(commands.map(command => command.name.toLocaleLowerCase()));
-  const local = commandSlashItems(skills).map(item => ({ ...item, skill: true }));
+  const local = skills.map(({ name, description, skillSource }): SlashCatalogItem => ({
+    kind: 'command', id: skillSource ? `${name}@${skillSource}` : name,
+    name, description, skill: true, skillSource,
+  }));
   const commandItems = [
     ...commandSlashItems(commands),
     ...local.filter(item => !nativeNames.has(item.name.toLocaleLowerCase())),

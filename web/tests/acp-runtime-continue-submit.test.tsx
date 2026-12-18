@@ -784,6 +784,56 @@ describe('ACP runtime continue submission', () => {
     }
   });
 
+  it('offers both sources, suppresses duplicate picks and submits each selected skill once', async () => {
+    const sources = ['./.claude/skills/aaa', '~/.claude/skills/zzz'];
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
+      projectId: 'project', agentType: 'test', updatedAt: '', commands: [], acpCommands: [],
+      skillCommands: sources.map(skillSource => ({ name: 'review', description: 'Review', skillSource })),
+    });
+    const { container, root } = await renderPausedDialog({ session: { cwd: '/project' } });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      const key = (el: HTMLElement, key: string) => flushInteraction(() =>
+        el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+      const item = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent?.includes(text))!;
+      const choose = async (source: string) => {
+        await key(container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('acp.addMenu')}"]`)!, 'ArrowDown');
+        await key(item(i18n.t('acp.addSkill')), 'ArrowRight');
+        expect(item(sources[0])).not.toBe(item(sources[1]));
+        await flushInteraction(() => item(source).click());
+      };
+      await choose(sources[1]);
+      await choose(sources[1]);
+      await choose(sources[0]);
+      const expected = '〔✦review@~/.claude/skills/zzz〕〔✦review@./.claude/skills/aaa〕';
+      expect(textarea.value).toBe('〔✦review〕〔✦review〕');
+      expect(textarea.selectionStart).toBe(textarea.value.length);
+      expect(container.querySelectorAll('[data-inline-skill="review"]')).toHaveLength(2);
+      await press(textarea, 'Enter');
+      expect(apiMocks.submitConversationPrompt.mock.calls[0][6].displayText).toBe(expected);
+    } finally { await unmount(root); }
+  });
+
+  it.each(['Enter', 'continue'] as const)('keeps the original draft when recalled skills fail preflight via %s', async command => {
+    mockHistory('history〔✦missing〕');
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', class extends URL { static revokeObjectURL = revoke; });
+    const { container, root } = await renderPausedDialog({ initialDraft: contextDraft() });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await press(textarea, 'ArrowUp');
+      expect(textarea.value).toBe('history〔✦missing〕');
+      if (command === 'Enter') await press(textarea, 'Enter');
+      else await flushInteraction(() => container.querySelector<HTMLButtonElement>('[data-acp-continue-workflow]')!.click());
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+      expect(apiMocks.continueConversationRuntime).not.toHaveBeenCalled();
+      await press(textarea, 'ArrowDown');
+      expect(textarea.value).toBe('cancelled draft');
+      expectContext(container, true);
+      expect(revoke).not.toHaveBeenCalled();
+    } finally { await unmount(root); }
+  });
+
   it.each(['Enter', 'continue'] as const)('submits recalled text without hidden draft context via %s and restores that text on rejection', async (command) => {
     mockHistory();
     const revoke = vi.fn();

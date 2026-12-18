@@ -2123,9 +2123,10 @@ export const browserApi: RuntimeApi = {
         { name: 'security-review', description: 'Perform a security review of the pending changes' },
         { name: 'reload-skills', description: 'Reload skills added or changed on disk' },
       ];
-    const skillCommands = agentType === 'codex-acp'
+    const skillCommands = (agentType === 'codex-acp'
       ? [{ name: 'code-review', description: 'Review code changes' }, { name: 'test-plan', description: 'Plan regression tests' }]
-      : commands.filter(command => ['pretext', 'deep-research', 'code-review', 'design-sync'].includes(command.name));
+      : commands.filter(command => ['pretext', 'deep-research', 'code-review', 'design-sync'].includes(command.name)))
+      .map(item => ({ ...item, skillSource: `./.${agentType === 'codex-acp' ? 'codex' : 'claude'}/skills/${item.name}` }));
     return Promise.resolve({
       agentType,
       projectId: workspacePath === '/default' ? 'default' : 'browser-preview',

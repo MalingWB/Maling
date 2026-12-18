@@ -1,5 +1,5 @@
 import { Search } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DropdownMenuSubContent } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
@@ -53,15 +53,10 @@ export function ComposerSearchBody({ children, footer, searchLabel }: SearchBody
     return () => { observer?.disconnect(); window.removeEventListener('resize', schedule); cancelAnimationFrame(frame); };
   }, [boundary]);
   const firstResult = () => list.current?.querySelector<HTMLElement>('[role^="menuitem"]:not([aria-disabled="true"])');
-  useEffect(() => {
-    // Radix moves focus into a newly opened submenu; start typing in its search field.
-    const frame = requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
-    return () => cancelAnimationFrame(frame);
-  }, []);
   return <>
     <div className="relative shrink-0 p-1">
       <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-      <Input type="search" ref={input} variant="toolbar" className="h-8 pl-7" aria-label={searchLabel ?? t('conversation.sidebar.search')}
+      <Input type="search" autoFocus ref={input} variant="toolbar" className="h-8 pl-7" aria-label={searchLabel ?? t('conversation.sidebar.search')}
         placeholder={searchLabel ?? t('conversation.sidebar.search')} value={value} onChange={event => setValue(event.target.value)}
         onKeyDown={event => {
           if (event.key === 'Escape' || event.key === 'Tab') return;

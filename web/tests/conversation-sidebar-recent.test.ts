@@ -119,6 +119,35 @@ describe('conversation sidebar recent tasks', () => {
         : applyConversationRecentTaskPage(settled, page, false, baseline);
     expect([next.tasksByWorkspace.a[0], next.recentTasks[0], next.pinnedTasks[0]].map(row => row.activity)).toEqual([null, null, null]);
   });
+  it.each(['workspace', 'recent', 'pinned'] as const)('preserves idle after a complete turn during a %s request', source => {
+    const idle = recentRow({ activity: null, latestRun: { runId: 'r', status: 'running', updatedAt: '100Z', resumable: false } });
+    const baseline = { ...sidebarWithRecent([idle]), tasksByWorkspace: { a: [idle] }, pinnedTasks: [idle],
+      pinRefs: [{ projectId: 'a', taskId: idle.taskId }] };
+    const activity = { phase: 'running', stopping: false };
+    const running = applyConversationSidebarTaskActivity(baseline, 'a', idle.taskId, activity);
+    const settled = applyConversationSidebarTaskActivity(running, 'a', idle.taskId, null);
+    const page = { projectId: 'a', tasks: [{ ...idle, activity }], errors: [] };
+    const next = source === 'workspace' ? applyConversationTaskPage(settled, page, true, baseline)
+      : source === 'pinned' ? applyConversationPinnedTaskPage(settled, page, true, baseline)
+        : applyConversationRecentTaskPage(settled, page, true, baseline);
+    expect([next.tasksByWorkspace.a[0], next.recentTasks[0], next.pinnedTasks[0]].map(row => row.activity)).toEqual([null, null, null]);
+    const fresh = applyConversationRecentTaskPage(next, page, false, next);
+    expect(fresh.recentTasks[0].activity).toEqual(activity);
+  });
+  it('keeps intervening activity through task snapshots and resets it for a new task instance', () => {
+    const idle = recentRow({ activity: null, pinned: true });
+    const baseline = { ...sidebarWithRecent([idle]), tasksByWorkspace: { a: [idle] }, pinnedTasks: [idle] };
+    const busy = { ...idle, activity: { phase: 'running', stopping: false } };
+    const running = applyConversationSidebarTaskActivity(baseline, 'a', idle.taskId, busy.activity);
+    const settled = applyConversationSidebarTaskActivity(running, 'a', idle.taskId, null);
+    const refreshed = applyConversationTaskSnapshot(settled, { ...idle, title: 'renamed' });
+    const next = applyConversationRecentTaskPage(refreshed, { tasks: [busy], errors: [] }, false, baseline);
+    for (const row of [next.tasksByWorkspace.a[0], next.recentTasks[0], next.pinnedTasks[0]]) {
+      expect(row.activity).toBeNull();
+    }
+    const recreated = applyConversationTaskSnapshot(next, { ...idle, taskUuid: 'different' });
+    expect(recreated.recentTasks[0].activityRevision).toBeUndefined();
+  });
   it('accepts a settled page after an overlapping read refreshed identical runtime facts', () => {
     const running = recentRow({ activity: { phase: 'accepted', stopping: false } });
     const baseline = { ...sidebarWithRecent([running]), tasksByWorkspace: { a: [running] } };

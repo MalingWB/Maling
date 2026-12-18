@@ -86,10 +86,13 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
     </DropdownMenuItem>,
     children: (query: string) => {
       const needle = query.toLocaleLowerCase();
-      const matches = items?.filter(item => matchesComposerQuery(needle, item.name, item.profileName, item.description));
+      const matches = items?.filter(item => matchesComposerQuery(needle, item.name, item.profileName, item.description, item.skillSource));
       return matches?.length ? matches.map(item => <DropdownMenuItem key={item.id} onSelect={() => pickItem(item)}>
         <span className="min-w-0">
           <span className="block truncate">{item.profileName ?? item.name}</span>
+          {item.skillSource && <span className="block break-all text-xs text-muted-foreground">
+            {t(item.skillSource.startsWith('~/') ? 'forge.itemsPrefill.scope.global' : 'forge.itemsPrefill.scope.project')} · {item.skillSource}
+          </span>}
           {item.description && <span className="block truncate text-xs text-muted-foreground">{item.description}</span>}
         </span>
       </DropdownMenuItem>) : <DropdownMenuItem disabled>{t('common.noResults')}</DropdownMenuItem>;

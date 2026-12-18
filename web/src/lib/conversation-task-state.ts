@@ -2,7 +2,7 @@ import type { ConversationRecentTaskRowVm, ConversationSidebarVm, ConversationTa
 import { CONVERSATION_SIDEBAR_RECENT_WINDOW, CONVERSATION_SIDEBAR_TASK_WINDOW, promoteConversationLocatedTask } from '@/lib/conversation-sidebar-loading';
 import { parseTimestamp } from '@/lib/datetime';
 import { dequal } from 'dequal/lite';
-import { findConversationTask } from './conversation-sidebar-page-runtime';
+import { findConversationTask, withActivityRevision } from './conversation-sidebar-page-runtime';
 export { findConversationTask } from './conversation-sidebar-page-runtime';
 
 function sameTask(
@@ -22,7 +22,7 @@ export function applyConversationTaskSnapshot(
   const workspaceTasks = sidebar.tasksByWorkspace[task.projectId] ?? [];
   const taskIndex = workspaceTasks.findIndex((candidate) => sameTask(candidate, task.projectId, task.taskId));
   const existing = findConversationTask(sidebar, task.projectId, task.taskId, task.taskUuid);
-  const mergedTask = existing && existing.runHistoryStatus !== 'not-loaded' && task.runHistoryStatus === 'not-loaded'
+  const snapshot = existing && existing.runHistoryStatus !== 'not-loaded' && task.runHistoryStatus === 'not-loaded'
     ? {
         ...task,
         runs: existing.runs,
@@ -30,6 +30,7 @@ export function applyConversationTaskSnapshot(
         runsNextCursor: existing.runsNextCursor,
       }
     : task;
+  const mergedTask = existing ? withActivityRevision(existing, snapshot) : snapshot;
   const nextWorkspaceTasks = taskIndex >= 0
     ? workspaceTasks.map((candidate, index) => index === taskIndex ? mergedTask : candidate)
     : [mergedTask, ...workspaceTasks];

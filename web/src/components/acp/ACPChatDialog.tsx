@@ -3129,8 +3129,13 @@ export function ACPChatDialog(
         ...runtimeComposerContext.supersededSessionNavigation,
       }
     : null;
-  const missingSkill = unavailableSkill(prompt, agentCommands.skills ?? []);
-  const canSubmitPrompt = !missingSkill && composerState.canSubmit
+  const promptValidationError = (text: string, role = selectedRole) => {
+    if (role && !roleSelectionEnabled) return t('errors.conversation.prompt-role-direct-only');
+    const missing = unavailableSkill(text, agentCommands.skills ?? []);
+    return missing ? t(agentCommands.status === 'loading' ? 'acp.mentionLoading' : 'errors.conversation.skill-unavailable', { name: missing }) : null;
+  };
+  const draftError = promptValidationError(prompt);
+  const canSubmitPrompt = !draftError && composerState.canSubmit
     && !queueSubmitPending
     && !queueRestorePending
     && !composerDraftStoragePending
@@ -6157,13 +6162,9 @@ export function ACPChatDialog(
   ) => {
     const { displayText: draftContent, quotes: submittedQuotes, role: submittedRole } = submission;
     if (!composerState.canSubmitContent || composerState.stopInProgress) return false;
-    if (submittedRole && !roleSelectionEnabled) {
-      setSendError(t('errors.conversation.prompt-role-direct-only'));
-      return false;
-    }
-    const unavailable = unavailableSkill(draftContent, agentCommands.skills);
-    if (unavailable) {
-      setSendError(t('errors.conversation.skill-unavailable', { name: unavailable }));
+    const validationError = promptValidationError(draftContent, submittedRole ?? null);
+    if (validationError) {
+      setSendError(validationError);
       return false;
     }
     const enqueueing = target === "conversation"
@@ -7701,7 +7702,9 @@ export function ACPChatDialog(
                 attachments={pendingAttachments}
                 quotes={quotes}
                 workspaceFiles={workspaceFiles}
-                contextError={missingSkill ? t(agentCommands.status === 'loading' ? 'acp.mentionLoading' : 'errors.conversation.skill-unavailable', { name: missingSkill }) : composerContextError}
+                contextError={composerContextError}
+                draftError={draftError}
+                validateHistory={promptValidationError}
                 onRemoveQuote={removeQuote}
                 onRemoveWorkspaceFile={removeWorkspaceFile}
                 onOpenWorkspaceFile={openWorkspaceFile}

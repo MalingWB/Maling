@@ -37,7 +37,7 @@ export function SidebarMoreNavigation({ label, active, children }: { label: stri
       </NavigationMenu.Trigger></Popper.Anchor>
       {value && <Portal.Root container={container ?? undefined} asChild>
         <Popper.Content side="right" align="start" sideOffset={4} collisionPadding={8} className="z-50">
-          <NavigationMenu.Content ref={attachContent} role="menu" data-conversation-sidebar-more-content
+          <NavigationMenu.Content ref={attachContent} role="menu" data-conversation-sidebar-more-content data-slot="popover-content"
             data-theme-role="popover" data-theme-material-layer="isolated"
             className="flex max-h-(--radix-popper-available-height) min-w-32 flex-col overflow-y-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-md">
             {children}

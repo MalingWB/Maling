@@ -32,7 +32,7 @@ beforeEach(() => {
   textareaRef.current = document.body.appendChild(document.createElement('textarea'));
   vi.mocked(listServerConnections).mockResolvedValue([server]);
 });
-afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
+afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.useRealTimers(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 async function render(binding: ComposerConnectionBinding = { kind: 'draft', selected: null, onSelect: vi.fn() }, docked = false) {
   await act(async () => root.render(<TooltipProvider><ComposerAddMenu docked={docked} textareaRef={textareaRef} disabled={false} root={{ projectId: 'project', workspacePath: null }}
     groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'agent', heading: '', items: [skill], skills: [skill] }]}
@@ -197,7 +197,9 @@ it.each([false, true])('inserts one skill immediately per menu opening at the ca
 });
 it.each([['acp.mentionRoles', 'workflowEditor.manageProfiles', 'profiles'], ['acp.addSkill', 'acp.manageSkills', 'skills']])(
   'keeps %s management outside the filtered scroll area', async (sub, label, tab) => {
-    await render(); await open(sub); await search('missing');
+    await render(); await open(sub);
+    expect(document.activeElement).toBe(document.querySelector('input[type="search"]'));
+    await search('missing');
     const action = find(label);
     expect(action).toBeDefined();
     const list = action.closest('[role="menu"]')!.querySelector('.overflow-y-auto')!;
@@ -337,11 +339,14 @@ it('replaces the visible save receipt with a removable named chip only after sel
 });
 it.each([['acp.mentionRoles', '审查', role], ['acp.addSkill', 'ARTIFACT', skill]] as const)(
   'filters %s by description and selects the matching identity with Enter', async (sub, query, expected) => {
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
     await render(); await open(sub); await search('missing');
     expect(find('common.noResults')).toBeDefined();
     expect(find(expected.name)).toBeUndefined();
     const input = await search(query);
-    await key(input, 'ArrowDown'); expect(document.activeElement).toBe(find(expected.name));
+    await key(input, 'ArrowDown');
+    await act(async () => vi.advanceTimersToNextFrame());
+    expect(document.activeElement).toBe(find(expected.name));
     await key(find(expected.name), 'ArrowUp'); expect(document.activeElement).toBe(input);
     await key(input, 'Enter'); expect(onChoose).toHaveBeenCalledExactlyOnceWith(expected);
   },

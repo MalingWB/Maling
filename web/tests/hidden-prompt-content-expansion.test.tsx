@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HiddenPromptMessageContent } from '@/components/acp/HiddenPromptMessageContent';
+import { TooltipProvider } from '@/components/ui/tooltip';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -15,6 +16,29 @@ afterEach(() => {
 });
 
 describe('hidden prompt content links', () => {
+  it('measures compact sent labels and reveals their distinct paths on hover', async () => {
+    Object.defineProperty(Range.prototype, 'getClientRects', { configurable: true, value: () => [] });
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const content = '看一下〔✦inspect@~/.codex/skills/perf〕和〔✦inspect@./.codex/skills/safety〕';
+    try {
+      await act(async () => root.render(<TooltipProvider>
+        <HiddenPromptMessageContent content={content} />
+      </TooltipProvider>));
+      const chips = container.querySelectorAll<HTMLElement>('[data-inline-skill="inspect"]');
+      expect(chips).toHaveLength(2);
+      expect(container.textContent).not.toContain('skills/');
+      expect(chips[1].querySelector('button')).toBeNull();
+      await act(async () => {
+        chips[1].dispatchEvent(new MouseEvent('pointermove', { bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      expect(document.querySelector('[role=tooltip]')?.textContent).toBe('./.codex/skills/safety/SKILL.md');
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('keeps sent skill references read-only even when the draft allows removal', async () => {
     const container = document.body.appendChild(document.createElement('div'));
     const root = createRoot(container);

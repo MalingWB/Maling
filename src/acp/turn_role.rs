@@ -43,13 +43,15 @@ pub(crate) fn prepare<'a>(
     prior: Option<&TurnRoleState>,
     provider: &str,
     session: &str,
+    native_command: bool,
 ) -> (Cow<'a, PromptBundle>, Option<TurnRoleState>) {
     let mut wire = Cow::Borrowed(prompt);
     if prompt.visibility == PromptVisibility::Hidden || (prior.is_none() && prompt.role.is_none()) {
         return (wire, None);
     }
     let same_context = prior.filter(|state| state.provider == provider && state.session == session);
-    if same_context.is_some_and(|state| state.confirmed && state.role == prompt.role) {
+    let delivered = same_context.is_some_and(|state| state.confirmed && state.role == prompt.role);
+    if delivered || native_command {
         if let Some(role) = &prompt.role {
             let prefix = crate::provider::agent_prompt_text("", &[], Some(role), prompt.language);
             if let Some(text) = prompt.user_prompt.strip_prefix(&prefix)
@@ -58,9 +60,16 @@ pub(crate) fn prepare<'a>(
                 wire.to_mut().user_prompt = text.trim_start_matches(['\r', '\n']).to_owned();
             }
         }
-        return (wire, None);
+        // Persist the current selection for re-entry, but never acknowledge a
+        // change on a command turn. A later ordinary message delivers it.
+        if delivered
+            || (native_command && same_context.is_some_and(|state| state.role == prompt.role))
+        {
+            return (wire, None);
+        }
     }
-    if prompt.role.is_none()
+    if !native_command
+        && prompt.role.is_none()
         && same_context.is_some_and(|state| state.role.is_some() || !state.confirmed)
     {
         let reset = crate::prompts::prompt_by_language(

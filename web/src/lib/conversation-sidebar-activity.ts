@@ -129,7 +129,7 @@ export function applyConversationSidebarTaskActivity(
         && currentActivity.stopping === activity.stopping
         && sameBackgroundControl(currentActivity, activity)
       );
-    return sameActivity ? task : { ...task, activity };
+    return sameActivity ? task : { ...task, activity, activityRevision: (task.activityRevision ?? 0) + 1 };
   });
 }
 
@@ -380,7 +380,8 @@ export function applyConversationSidebarRunStateUpdate(
       && task.activity?.phase === 'runtime-active';
     const clearActivity = terminal || pausedFallback;
     if (!runsChanged && latestRun === task.latestRun && !clearActivity) return task;
-    return { ...task, runs: runsChanged ? runs : task.runs, latestRun, activity: clearActivity ? null : task.activity };
+    return { ...task, runs: runsChanged ? runs : task.runs, latestRun,
+      ...(clearActivity ? { activity: null, activityRevision: (task.activityRevision ?? 0) + 1 } : {}) };
   };
 
   return projectConversationSidebarRunRows(sidebar, event.projectId, updateTask);

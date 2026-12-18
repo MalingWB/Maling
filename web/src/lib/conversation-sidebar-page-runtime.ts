@@ -26,6 +26,15 @@ export function isTerminalConversationRunStatus(status: string) {
   return ['completed', 'failed', 'cancelled', 'killed'].includes(status.trim().toLowerCase());
 }
 
+/** A replacement row from IPC has no knowledge of intervening client-side activity. */
+export function withActivityRevision(current: ConversationTaskRowVm, incoming: ConversationTaskRowVm) {
+  if (current === incoming) return incoming;
+  const revision = dequal(current.activity ?? null, incoming.activity ?? null)
+    ? current.activityRevision
+    : (current.activityRevision ?? 0) + 1;
+  return revision === incoming.activityRevision ? incoming : { ...incoming, activityRevision: revision };
+}
+
 // Parallel pages can discover the same task before any list has a baseline.
 // Only advance an intervening projection when the incoming run proves progress.
 function advancesRun(current: ConversationTaskRowVm, incoming: ConversationTaskRowVm) {
@@ -52,11 +61,12 @@ export function reconcileSidebarPageRuntime(
   for (const row of incoming) {
     if (!row.taskUuid) continue;
     let facts = row;
-    if (atRequest && atRequest !== current) {
-      const now = findConversationTask(current, row.projectId, row.taskId, row.taskUuid);
-      const before = findConversationTask(atRequest, row.projectId, row.taskId, row.taskUuid);
-      if (now) {
-        const activityChanged = before && !dequal(now.activity ?? null, before.activity ?? null);
+    const now = findConversationTask(current, row.projectId, row.taskId, row.taskUuid);
+    if (now) {
+      if (atRequest && atRequest !== current) {
+        const before = findConversationTask(atRequest, row.projectId, row.taskId, row.taskUuid);
+        const activityChanged = now.activityRevision !== before?.activityRevision
+          || (before && !dequal(now.activity ?? null, before.activity ?? null));
         const runChanged = !before || !dequal(now.latestRun ?? null, before.latestRun ?? null);
         if ((runChanged || activityChanged) && !advancesRun(now, row)) {
           facts = now;
@@ -66,6 +76,7 @@ export function reconcileSidebarPageRuntime(
           facts = { ...row, activity: now.activity };
         }
       }
+      facts = withActivityRevision(now, facts);
     }
     let project = byProject.get(row.projectId);
     if (!project) byProject.set(row.projectId, project = new Map());
@@ -76,9 +87,9 @@ export function reconcileSidebarPageRuntime(
     const facts = row.taskUuid && byProject.get(row.projectId)?.get(row.taskUuid);
     if (!facts || facts === row || facts.taskId !== row.taskId) return row;
     const sameRun = dequal(row.latestRun ?? null, facts.latestRun ?? null);
-    if (sameRun && dequal(row.activity ?? null, facts.activity ?? null)) return row;
+    if (sameRun && row.activityRevision === facts.activityRevision && dequal(row.activity ?? null, facts.activity ?? null)) return row;
     const latest = facts.latestRun;
-    return { ...row, latestRun: latest, activity: facts.activity,
+    return { ...row, latestRun: latest, activity: facts.activity, activityRevision: facts.activityRevision,
       runs: sameRun || !latest ? row.runs : mapChanged(row.runs, run => run.runId === latest.runId ? latest : run) };
   };
   let tasksByWorkspace = next.tasksByWorkspace;

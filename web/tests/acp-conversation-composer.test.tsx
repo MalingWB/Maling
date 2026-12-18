@@ -165,6 +165,57 @@ describe('AcpConversationComposer', () => {
     expect(update).toHaveBeenCalledExactlyOnceWith('/review 前尾');
   });
 
+  it('keeps prose while deduplicating pasted skills by source', async () => {
+    const first = '〔✦review@./.claude/skills/aaa〕';
+    const second = '〔✦review@~/.claude/skills/zzz〕';
+    function Draft() {
+      const [prompt, setPrompt] = React.useState(first);
+      return <AcpConversationComposer {...baseProps({ prompt, onPromptChange: setPrompt })} />;
+    }
+    await act(async () => root.render(<Draft />));
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, input.value + 'A' + first + 'B' + second);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+    });
+    expect(input.value).toBe('〔✦review〕AB〔✦review〕');
+    expect(host.textContent).not.toContain('.claude/skills/');
+    expect(host.querySelectorAll('[data-inline-skill="review"]')).toHaveLength(2);
+  });
+
+  it('shows only the hovered path and keeps the source when copying and cutting a compact label', async () => {
+    const first = '〔✦inspect@~/.codex/skills/perf〕';
+    const second = '〔✦inspect@./.codex/skills/safety〕';
+    const onPromptChange = vi.fn();
+    await renderComposer({ prompt: first + second, onPromptChange });
+    const input = host.querySelector<HTMLTextAreaElement>('textarea:not([aria-hidden])')!;
+    const chips = host.querySelectorAll<HTMLElement>('[data-inline-skill]');
+    expect(input.value).toBe('〔✦inspect〕〔✦inspect〕');
+    expect(host.textContent).not.toContain('skills/');
+    expect(document.querySelector('[role=tooltip]')).toBeNull();
+    Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: () => [input, chips[1]] });
+    try {
+      await act(async () => {
+        input.dispatchEvent(new MouseEvent('pointermove', { clientX: 80 }));
+        await new Promise(requestAnimationFrame);
+      });
+      expect(document.querySelector('[role=tooltip]')?.textContent).toBe('./.codex/skills/safety/SKILL.md');
+      await act(async () => { input.dispatchEvent(new MouseEvent('pointerleave')); });
+      expect(document.querySelector('[role=tooltip]')).toBeNull();
+      input.setSelectionRange('〔✦inspect〕'.length, input.value.length);
+      for (const type of ['copy', 'cut']) {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        const setData = vi.fn();
+        Object.defineProperty(event, 'clipboardData', { value: { setData } });
+        await act(async () => { input.dispatchEvent(event); });
+        expect(setData).toHaveBeenCalledWith('text/plain', second);
+      }
+      expect(onPromptChange).toHaveBeenCalledExactlyOnceWith(first);
+    } finally {
+      Reflect.deleteProperty(document, 'elementsFromPoint');
+    }
+  });
+
   it('accepts pasting the same skill back immediately after removing it', async () => {
     const initial = '前〔✦build〕尾';
     function Draft() {

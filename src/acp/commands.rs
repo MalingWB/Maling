@@ -25,6 +25,18 @@ pub struct AcpCommandItem {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_hint: Option<String>,
+    /// Scope-relative identity of a discovered document. Never accepted as an OS path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_source: Option<String>,
+}
+
+impl AcpCommandItem {
+    fn reference(&self) -> String {
+        match &self.skill_source {
+            Some(source) => format!("{}@{source}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +57,7 @@ pub struct AcpCommandCatalog {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeSkillRoot {
+    base: PathBuf,
     modified: Option<std::time::SystemTime>,
     path: PathBuf,
     source: SkillSource,
@@ -92,7 +105,7 @@ fn remember_locations(roots: &[NativeSkillRoot], candidates: &[NativeSkillComman
     let mut paths = BTreeMap::new();
     for candidate in candidates {
         paths
-            .entry(candidate.command.name.clone())
+            .entry(candidate.command.reference())
             .or_insert_with(|| (candidate.root_priority, candidate.path_key.clone()));
         if paths.len() == MAX_COMMANDS_PER_CATALOG {
             break;
@@ -145,12 +158,18 @@ pub fn merge_command_sources(
     fallback: Vec<AcpCommandItem>,
 ) -> Vec<AcpCommandItem> {
     let mut merged = Vec::new();
-    let mut names = BTreeSet::new();
+    let mut native_names = BTreeSet::new();
+    let mut sources = BTreeSet::new();
     for command in preferred.into_iter().chain(fallback) {
         if merged.len() >= MAX_COMMANDS_PER_CATALOG {
             break;
         }
-        if names.insert(command.name.to_ascii_lowercase()) {
+        let name = command.name.to_ascii_lowercase();
+        let include = match &command.skill_source {
+            Some(source) => !native_names.contains(&name) && sources.insert(source.clone()),
+            None => native_names.insert(name),
+        };
+        if include {
             merged.push(command);
         }
     }
@@ -226,15 +245,15 @@ fn native_skill_candidates(
                     return None;
                 }
                 let entry = native_skill_leaf(root, path, &|p| allows_link(root, p))?;
-                (entry.command.name == *name).then_some(entry)
+                (entry.command.reference() == *name).then_some(entry)
             })
             .collect();
         if let Some(entries) = resolved {
             return entries;
         }
     }
-    // Discovery, cold queue replay, or a stale selection. Reuse the catalog's exact
-    // ordering so duplicate names resolve identically on the cold and warm paths.
+    // Discovery, cold queue replay or changed locations. A synced link and its
+    // original document represent one choice, independent of discovery order.
     let mut skill_commands = Vec::new();
     for root in &roots {
         scan_native_skill_root(
@@ -246,6 +265,8 @@ fn native_skill_candidates(
         );
     }
     skill_commands.sort_by(native_skill_candidate_order);
+    let mut files = BTreeSet::new();
+    skill_commands.retain(|entry| files.insert(entry.file.clone()));
     remember_locations(&roots, &skill_commands);
     skill_commands
 }
@@ -297,19 +318,29 @@ pub(crate) fn turn_skill_sections(
     if mode == crate::provider::UserPromptRenderMode::RequirementTask {
         return inline_skill_sections(&task.inline_skills, provider, workspace, agents);
     }
-    let names = input
-        .map(|i| inline_skill_names(&i.display_text))
+    let references = input
+        .map(|i| inline_skill_references(&i.display_text))
         .unwrap_or_default();
-    inline_skill_sections(&names, provider, workspace, agents)
+    inline_skill_sections(&references, provider, workspace, agents)
 }
 
-pub(crate) fn inline_skill_names(text: &str) -> Vec<String> {
+fn skill_reference_name(reference: &str) -> Option<&str> {
+    let name = match reference.split_once('@') {
+        Some((_, source)) if source.is_empty() || source.contains(['〔', '〕', '\n', '\r']) => {
+            return None;
+        }
+        Some((name, _)) => name,
+        None => reference,
+    };
+    (!name.is_empty() && name.chars().all(is_command_char)).then_some(name)
+}
+
+pub(crate) fn inline_skill_references(text: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut names = Vec::new();
     for tail in text.split("〔✦").skip(1) {
         if let Some((name, _)) = tail.split_once('〕')
-            && !name.is_empty()
-            && name.chars().all(is_command_char)
+            && skill_reference_name(name).is_some()
             && seen.insert(name)
         {
             names.push(name.to_owned());
@@ -329,9 +360,8 @@ pub(crate) fn inline_skill_label_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
     let mut label = first.to_owned();
     for tail in parts {
-        if let Some((name, rest)) = tail.split_once('〕')
-            && !name.is_empty()
-            && name.chars().all(is_command_char)
+        if let Some((reference, rest)) = tail.split_once('〕')
+            && let Some(name) = skill_reference_name(reference)
         {
             label.push_str(name);
             label.push_str(rest);
@@ -357,7 +387,13 @@ pub(crate) fn inline_skill_sections(
         names.len() <= MAX_INLINE_SKILLS,
         InlineSkillError::LimitExceeded
     );
-    let unavailable = || InlineSkillError::Unavailable(names[0].clone());
+    let unavailable = || {
+        InlineSkillError::Unavailable(
+            skill_reference_name(&names[0])
+                .unwrap_or(&names[0])
+                .to_owned(),
+        )
+    };
     let id = provider
         .and_then(|value| value.parse::<ManagedAgentId>().ok())
         .ok_or_else(unavailable)?;
@@ -382,33 +418,46 @@ fn resolve_inline_skill_sections(
     use std::io::Read;
     const MAX_SKILL_CONTEXT_BYTES: u64 = 128 * 1024;
     let mut budget = MAX_SKILL_CONTEXT_BYTES;
+    let mut by_reference = BTreeMap::new();
     let mut by_name = BTreeMap::new();
     for candidate in &candidates {
+        by_reference.insert(candidate.command.reference(), &candidate.file);
         by_name
             .entry(candidate.command.name.as_str())
-            .or_insert(&candidate.file);
+            .and_modify(|file| *file = None)
+            .or_insert(Some(&candidate.file));
     }
-    names
-        .iter()
-        .map(|name| {
-            let unavailable = || InlineSkillError::Unavailable(name.clone());
-            let file = by_name.get(name.as_str()).ok_or_else(unavailable)?;
-            let mut bytes = Vec::new();
-            fs::File::open(file)
-                .map_err(|_| unavailable())?
-                .take(budget + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| unavailable())?;
-            budget = budget
-                .checked_sub(bytes.len() as u64)
-                .ok_or(InlineSkillError::LimitExceeded)?;
-            let content = String::from_utf8(bytes).map_err(|_| unavailable())?;
-            Ok(crate::provider::PromptHiddenSection {
-                title: format!("{INLINE_SKILL_TITLE}{name}"),
-                content: format!("〔✦{name}〕\n{content}"),
-            })
-        })
-        .collect()
+    let mut seen = BTreeSet::new();
+    let mut sections = Vec::new();
+    for reference in names {
+        let name = skill_reference_name(reference).unwrap_or(reference);
+        let unavailable = || InlineSkillError::Unavailable(name.to_owned());
+        // A bare name is only resolvable when unique in a fresh discovery.
+        let file = if name == reference {
+            by_name.get(name).copied().flatten()
+        } else {
+            by_reference.get(reference).copied()
+        }
+        .ok_or_else(unavailable)?;
+        if !seen.insert(file) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(file)
+            .map_err(|_| unavailable())?
+            .take(budget + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unavailable())?;
+        budget = budget
+            .checked_sub(bytes.len() as u64)
+            .ok_or(InlineSkillError::LimitExceeded)?;
+        let content = String::from_utf8(bytes).map_err(|_| unavailable())?;
+        sections.push(crate::provider::PromptHiddenSection {
+            title: format!("{INLINE_SKILL_TITLE}{reference}"),
+            content: format!("〔✦{reference}〕\n{content}"),
+        });
+    }
+    Ok(sections)
 }
 
 fn native_skill_roots(
@@ -418,6 +467,8 @@ fn native_skill_roots(
 ) -> Vec<NativeSkillRoot> {
     let mut roots = Vec::new();
     let mut seen = BTreeSet::new();
+    let global_base = LazyCell::new(|| home.canonicalize().ok());
+    let project_base = LazyCell::new(|| workspace.canonicalize().ok());
     let max_directory_count = policy
         .global
         .read_dir_names
@@ -438,7 +489,14 @@ fn native_skill_roots(
                 continue;
             };
             if seen.insert(root.clone()) {
+                let base = if source == SkillSource::Global {
+                    &*global_base
+                } else {
+                    &*project_base
+                };
+                let Some(base) = base else { continue };
                 roots.push(NativeSkillRoot {
+                    base: base.clone(),
                     modified: root.metadata().and_then(|m| m.modified()).ok(),
                     path: root,
                     source,
@@ -499,9 +557,10 @@ fn native_skill_leaf(
     } else {
         path.join(SKILL_FILE_NAME)
     };
+    let directory = file.parent()?;
     let meta = read_inventory_meta(
         &file,
-        path.file_name()?.to_str()?,
+        directory.file_name()?.to_str()?,
         root.source,
         &path.to_string_lossy(),
         &root.agent_source,
@@ -512,12 +571,37 @@ fn native_skill_leaf(
     if name.is_empty() || !name.chars().all(is_command_char) {
         return None;
     }
+    let source = match directory.strip_prefix(&root.base) {
+        Ok(relative) => {
+            let scope = if root.source == SkillSource::Global {
+                "~"
+            } else {
+                "."
+            };
+            let path = relative.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+            format!("{scope}/{path}")
+        }
+        // An absolute global root can be outside the home directory. Never put
+        // the host's absolute path into message history or a provider request.
+        Err(_) => {
+            let dir = Utf8Path::from_path(directory)?;
+            let id = crate::skill::forge_skill_asset_id(dir);
+            format!("~/{}/{}", &id[..16], dir.file_name()?)
+        }
+    };
+    let source = source
+        .replace('%', "%25")
+        .replace('〔', "%E3%80%94")
+        .replace('〕', "%E3%80%95")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D");
     Some(NativeSkillCommandCandidate {
         file,
         command: AcpCommandItem {
             name: name.to_owned(),
             description: meta.description,
             input_hint: None,
+            skill_source: Some(source),
         },
         directory_priority: root.directory_priority,
         link_priority: usize::from(is_link),
@@ -576,11 +660,31 @@ fn parse_command(value: &Value) -> Option<AcpCommandItem> {
         name: name.to_string(),
         description,
         input_hint,
+        skill_source: None,
     })
 }
 
 fn is_command_char(character: char) -> bool {
     character.is_alphanumeric() || matches!(character, '.' | '_' | ':' | '-')
+}
+
+/// A restored session may send its first prompt before available_commands_update.
+/// Match a complete command token, never paths, inline Skill markers or prose.
+pub(crate) fn is_native_command(text: &str, available: Option<&[AcpCommandItem]>) -> bool {
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    let name = rest
+        .split_once(char::is_whitespace)
+        .map_or(rest, |(token, _)| token);
+    !name.is_empty()
+        && name.chars().all(is_command_char)
+        && !text.contains("〔✦")
+        && available.is_none_or(|items| {
+            items
+                .iter()
+                .any(|item| item.skill_source.is_none() && item.name.eq_ignore_ascii_case(name))
+        })
 }
 
 #[cfg(test)]
@@ -609,6 +713,34 @@ mod tests {
             global: scope.clone(),
             project: scope,
         }
+    }
+
+    #[test]
+    fn native_commands_require_a_complete_token_and_respect_the_session_catalog() {
+        use super::is_native_command;
+        let commands = parse_available_commands(&json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name":"compact","description":"Compact"}]
+        }))
+        .unwrap();
+        for text in ["/compact", "/compact focus", "/COMPACT"] {
+            assert!(is_native_command(text, None));
+            assert!(is_native_command(text, Some(&commands)));
+        }
+        for text in [
+            "",
+            "/",
+            "see /compact",
+            "/compact/foo",
+            "/compact 〔✦review〕",
+        ] {
+            assert!(!is_native_command(text, None));
+        }
+        assert!(!is_native_command("/compactly", Some(&commands)));
+        assert!(!is_native_command("/compact", Some(&[])));
+        let mut local = commands;
+        local[0].skill_source = Some("./.claude/skills/compact".into());
+        assert!(!is_native_command("/compact", Some(&local)));
     }
 
     #[test]
@@ -651,6 +783,69 @@ mod tests {
     }
 
     #[test]
+    fn composer_context_same_name_skills_keep_the_selected_source_across_rescans() {
+        let (tmp, agents) = composer_skill_fixture();
+        let workspace = Utf8Path::from_path(tmp.path()).unwrap();
+        let policy = agents.values().next().unwrap().skill_directory_policy();
+        let write = |dir: &str, name: &str, body: &str| {
+            let dir = workspace.join(".claude/skills").join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\n---\n{body}"),
+            )
+            .unwrap();
+        };
+        let scan = || super::scan_native_skill_commands(&policy, workspace, &agents);
+        let resolve = |text| {
+            let input = crate::provider::TaskPromptInput {
+                inline_skills: super::inline_skill_references(text),
+                ..Default::default()
+            };
+            super::turn_skill_sections(
+                crate::provider::UserPromptRenderMode::RequirementTask,
+                &input,
+                None,
+                Some("claude-acp"),
+                workspace,
+                &agents,
+            )
+        };
+        write("aaa", "other", "A");
+        write("zzz", "review", "B");
+        scan();
+        write("aaa", "review", "A");
+        // A name-only reference must never silently select one of two files.
+        assert!(resolve("〔✦review〕").is_err());
+        let choices = scan();
+        assert_eq!(choices.len(), 2);
+        let refs = choices
+            .iter()
+            .map(|item| {
+                let value = serde_json::to_value(item).unwrap();
+                format!("〔✦review@{}〕", value["skillSource"].as_str().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(refs[0], refs[1]);
+        let both = format!("{} {} {}", refs[1], refs[0], refs[1]);
+        let selected = resolve(&both).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert!(selected[0].content.ends_with("B"));
+        assert!(selected[1].content.ends_with("A"));
+        write("zzz", "review", "updated B");
+        assert!(resolve(&refs[1]).unwrap()[0].content.ends_with("updated B"));
+        let roots = super::native_skill_roots(&policy, workspace.as_std_path(), tmp.path());
+        super::SKILL_LOCATIONS
+            .lock()
+            .unwrap()
+            .retain(|c| c.roots != roots);
+        assert!(resolve(&refs[1]).unwrap()[0].content.ends_with("updated B"));
+        fs::remove_file(workspace.join(".claude/skills/zzz/SKILL.md")).unwrap();
+        assert!(resolve(&refs[1]).is_err());
+        assert!(resolve("〔✦review@../../outside〕").is_err());
+    }
+
+    #[test]
     fn composer_context_warm_send_rechecks_selected_document_without_scanning() {
         let (tmp, agents) = composer_skill_fixture();
         let workspace = Utf8Path::from_path(tmp.path()).unwrap();
@@ -661,7 +856,7 @@ mod tests {
         let file = dir.join("SKILL.md");
         fs::write(&file, "---\nname: review\n---\nold").unwrap();
         let catalog = super::scan_native_skill_commands(&policy, workspace, &agents);
-        let names = [catalog[0].name.clone()];
+        let names = [catalog[0].reference()];
         let resolve =
             || super::inline_skill_sections(&names, Some("claude-acp"), workspace, &agents);
         let scans = super::SKILL_SCANS.with(|count| count.get());
@@ -693,7 +888,11 @@ mod tests {
         other.project_primary_agent_dir = Some(".other".into());
         let id: crate::config::ManagedAgentId = "codex-acp".parse().unwrap();
         agents.insert(id.clone(), other);
-        let names = ["review".to_owned()];
+        let policy = agents[&"claude-acp"
+            .parse::<crate::config::ManagedAgentId>()
+            .unwrap()]
+            .skill_directory_policy();
+        let names = [super::scan_native_skill_commands(&policy, workspace, &agents)[0].reference()];
         let resolve = |workspace: &Utf8Path, agents: &_| {
             super::inline_skill_sections(&names, Some("claude-acp"), workspace, agents)
         };
@@ -705,8 +904,20 @@ mod tests {
         let other_workspace = workspace.join("worktree");
         fs::create_dir_all(&other_workspace).unwrap();
         assert!(resolve(&other_workspace, &agents).is_err());
-        agents.remove(&id);
+        let other = agents.remove(&id).unwrap();
         assert!(resolve(workspace, &agents).is_err());
+        agents.insert(id, other);
+        let replacement = workspace.join(".other/skills/alternate");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(replacement.join("SKILL.md"), "---\nname: review\n---\nnew").unwrap();
+        crate::skill::symlink::remove_link_if_points_to(link.as_std_path(), target.as_std_path());
+        crate::skill::symlink::create_link(replacement.as_std_path(), link.as_std_path());
+        assert!(link.exists());
+        assert!(resolve(workspace, &agents).is_err());
+        assert_ne!(
+            super::scan_native_skill_commands(&policy, workspace, &agents)[0].reference(),
+            names[0]
+        );
     }
 
     #[test]
@@ -730,7 +941,7 @@ mod tests {
             previous = count;
             let catalog = super::scan_native_skill_commands(&policy, workspace, &agents);
             let task = crate::provider::TaskPromptInput {
-                inline_skills: vec![catalog[0].name.clone()],
+                inline_skills: vec![catalog[0].reference()],
                 ..Default::default()
             };
             let mut times = Vec::new();
@@ -845,6 +1056,7 @@ mod tests {
                 name: "review".to_string(),
                 description: "ACP review".to_string(),
                 input_hint: Some("instructions".to_string()),
+                skill_source: None,
             }],
             &Default::default(),
         );
@@ -922,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_skill_menu_entries_prefer_primary_directory_metadata() {
+    fn duplicate_skill_menu_entries_keep_both_sources_in_priority_order() {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         for (root, folder, description) in [
@@ -956,9 +1168,11 @@ mod tests {
             &Default::default(),
         );
 
-        assert_eq!(commands.len(), 1);
+        assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].name, "duplicate-skill");
         assert_eq!(commands[0].description, "Primary directory");
+        assert_eq!(commands[1].description, "Compatible directory");
+        assert_ne!(commands[0].skill_source, commands[1].skill_source);
     }
 
     #[test]
@@ -970,6 +1184,7 @@ mod tests {
                     name: "duplicate-skill".to_string(),
                     description: path.to_string(),
                     input_hint: None,
+                    skill_source: None,
                 },
                 directory_priority,
                 link_priority,
@@ -1034,6 +1249,9 @@ mod tests {
         if !target.exists() {
             return;
         }
+        let alias = target.with_file_name("another-alias");
+        crate::skill::symlink::create_link(&source, &alias);
+        assert!(alias.exists());
         let workspace = camino::Utf8PathBuf::from_path_buf(workspace.path().to_path_buf()).unwrap();
         let policy = shared_skill_policy(".codex", &[".agents"]);
 
@@ -1047,6 +1265,10 @@ mod tests {
 
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].name, "linked-skill");
+        assert_eq!(
+            commands[0].skill_source.as_deref(),
+            Some("./.gold-band/skills/linked-skill")
+        );
     }
 
     #[test]
