@@ -1201,6 +1201,7 @@
       "connect-cancelled": "接続がキャンセルされました。",
       "invalid-address": "無効な接続アドレス: 有効な http(s) URL である必要があります。",
       "network-failed": "Multica ネットワーク要求が失敗しました: {{message}}",
+      "node-delivery-unavailable": "現在のバージョンでは、クラウドワークフローのノードタスクはまだ実行できません。Multica で処理してください。",
       "register-failed": "Daemon の登録に失敗しました: {{message}}",
       "runtime-offline": "ランタイムの準備ができていません。しばらくしてからもう一度お試しください。",
       "session-resume-failed": "セッションの再開に失敗しました。新たな実行が開始されます。",

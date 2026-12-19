@@ -17,6 +17,7 @@ pub mod git;
 pub mod im;
 pub mod mcp;
 pub mod memory;
+pub mod multica_delivery;
 pub mod npx_cache;
 pub mod observability;
 pub mod onboarding;

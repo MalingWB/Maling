@@ -1201,6 +1201,7 @@
       "connect-cancelled": "Conexión cancelada.",
       "invalid-address": "Dirección de conexión no válida: debe ser una URL http(s) válida.",
       "network-failed": "La solicitud de red de Multica falló: {{message}}",
+      "node-delivery-unavailable": "Esta versión aún no permite ejecutar tareas de nodos de flujos de trabajo en la nube. Gestiona esta tarea en Multica.",
       "register-failed": "No se pudo registrar el Daemon: {{message}}",
       "runtime-offline": "Runtime no está listo. Vuelva a intentarlo en breve.",
       "session-resume-failed": "La reanudación de la sesión falló. Se iniciará una ejecución nueva.",

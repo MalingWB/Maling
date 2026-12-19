@@ -6,7 +6,7 @@ import { getMulticaSettings, getRemoteExecutionSummary, getRemoteTaskRequirement
 import { displayAppError } from '@/i18n';
 import type { ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
 import { useEventDrivenRefresh } from '@/lib/use-event-driven-refresh';
-import { hasBlockingTask } from '@/components/conversation/RemoteTaskBoard';
+import { hasBlockingTask, NODE_DELIVERY_UNAVAILABLE_KEY } from '@/components/conversation/RemoteTaskBoard';
 
 // A transient navigation intent, not another task lifecycle. Only the user's board click may issue the POST.
 export interface RemotePreparation {
@@ -104,10 +104,12 @@ function CheckSelectedTask({ request, id, onReady, onBack, onProblem }: Preparat
         if (target.workspaceId !== workspaceId || target.issueRef?.trim() !== issueId || target.status !== 'queued') return expired();
         const siblings = summary.tasks.filter(task => task.workspaceId === workspaceId && task.issueRef?.trim() === issueId);
         if (hasBlockingTask({ tasks: siblings }, true)) return expired();
+        if (target.nodeDeliveryUnavailable) return fail({ key: NODE_DELIVERY_UNAVAILABLE_KEY, recheck: false });
       }
       const detail = await getRemoteTaskRequirement(id, workspaceId, bindingGeneration, issueId, expectedRuntimeId);
       if (!current()) return;
       if (detail.id !== id || detail.workspaceId !== workspaceId || detail.issueRef?.trim() !== issueId || detail.status !== 'queued') return expired();
+      if (detail.nodeDeliveryUnavailable) return fail({ key: NODE_DELIVERY_UNAVAILABLE_KEY, recheck: false });
       controller.abort(); // Coalesced focus/task notifications cannot re-read a finished authoritative detail.
       onReady(detail.requirement ?? detail.title, { source: request.source, workspaceId, bindingGeneration, expectedRuntimeId,
         remoteTaskId: id, expectedIssueId: issueId, title: detail.title, attachments: detail.attachments });

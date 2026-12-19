@@ -224,6 +224,7 @@ describe('card task pickers', () => {
     const queued2 = task({ id: 'q2', status: 'queued' });
     const done = task({ id: 'd', status: 'completed' });
     expect(pickQueuedTask({ tasks: [queued, queued2] })).toBe(queued);
+    expect(pickQueuedTask({ tasks: [{ ...queued, nodeDeliveryUnavailable: true }, queued2] })).toBe(queued2);
     expect(pickQueuedTask({ tasks: [done, queued2] })).toBe(queued2);
     // 含 running 的卡不出执行入口：multica 按 issue+agent 串行派发，第二任务发送时只会
     // 撞服务端串行守卫——入口层直接不给（与注释契约一致）。
@@ -274,7 +275,8 @@ describe('canRerunIssueCard (rerun eligibility)', () => {
     expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'in_progress', tasks: [task({ status: 'completed' })] })).toBe(false);
   });
 
-  it('rejects cards containing any queued/running task regardless of category', () => {
+  it('rejects queued nodes even on done cards and respects active tasks', () => {
+    expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'done', tasks: [task({ nodeDeliveryUnavailable: true })] })).toBe(false);
     expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'todo', tasks: [task({ status: 'queued' })] })).toBe(false);
     expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'done', tasks: [task({ status: 'completed' }), task({ status: 'running' })] })).toBe(false);
   });
@@ -346,6 +348,52 @@ describe('RemoteTaskBoard render', () => {
     await act(async () => execute!.click());
     expect(onPrepare).toHaveBeenCalledWith(queued);
     expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
+  });
+
+  it('prepares the first ordinary queued sibling even when a cloud node comes first', async () => {
+    const node = task({ id: 'node', issueRef: 'issue-1', nodeDeliveryUnavailable: true, kind: 'test', readiness: true });
+    const ordinary = task({ id: 'ordinary', issueRef: 'issue-1' });
+    const card = issueCard({ tasks: [node, ordinary] });
+    const { container, onPrepare, rerender } = await renderBoard({ issues: [card] });
+    const execute = () => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]');
+    await act(async () => execute()!.click());
+    expect(onPrepare).toHaveBeenCalledExactlyOnceWith(ordinary);
+    expect(container.textContent).not.toContain('errors.multica.node-delivery-unavailable');
+    expect(container.textContent).not.toContain('remote.taskManagement.readiness.ready');
+    await rerender({ issues: [{ ...card, tasks: [node, ordinary, task({ status: 'running' })] }] });
+    expect(execute()).toBeNull();
+  });
+
+  it('blocks done reruns with a queued node but preserves terminal navigation and ordinary reruns', async () => {
+    const node = task({ id: 'node', issueRef: 'issue-1', nodeDeliveryUnavailable: true });
+    const history = task({ id: 'old', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' });
+    const ordinary = task({ issueRef: 'issue-1', kind: 'test', readiness: true });
+    const card = issueCard({ statusCategory: 'done', tasks: [history, ordinary, node] });
+    const { container, onSelectRun, rerender } = await renderBoard({ issues: [card] });
+    const rerun = () => container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]');
+    expect(rerun()).toBeNull();
+    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
+    expect(container.textContent).toContain('errors.multica.node-delivery-unavailable');
+    expect(container.textContent).not.toContain('remote.taskManagement.readiness.ready');
+    await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
+    expect(onSelectRun).toHaveBeenCalledWith('p', 't', 'r');
+    await rerender({ issues: [{ ...card, tasks: [history, ordinary, { ...node, status: 'completed' }] }] });
+    expect(rerun()).not.toBeNull();
+    expect(container.textContent).not.toContain('errors.multica.node-delivery-unavailable');
+    expect(container.textContent).toContain('remote.taskManagement.readiness.ready');
+  });
+
+  it('explains unavailable queued nodes on issue and direct cards without hiding removal', async () => {
+    const node = task({ nodeDeliveryUnavailable: true, kind: 'test', readiness: true });
+    const { container, onRemoveDirectTask } = await renderBoard({
+      issues: [issueCard({ tasks: [{ ...node, id: 'linked', issueRef: 'issue-1' }] })], directTasks: [node],
+    });
+    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
+    expect(container.textContent?.match(/errors\.multica\.node-delivery-unavailable/g)).toHaveLength(2);
+    expect(container.textContent).not.toContain('remote.taskManagement.readiness.ready');
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.removeTask"]')!.click());
+    expect(onRemoveDirectTask).toHaveBeenCalledWith(node);
   });
 
   it('uses issue rerun, never old queued prepare, for done cards only', async () => {

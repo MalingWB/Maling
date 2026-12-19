@@ -1207,6 +1207,7 @@
       "connect-cancelled": "Connection cancelled.",
       "invalid-address": "Invalid connection address: must be a valid http(s) URL.",
       "network-failed": "Multica network request failed: {{message}}",
+      "node-delivery-unavailable": "This version can’t run tasks for cloud workflow nodes yet. Handle this task in Multica.",
       "register-failed": "Daemon registration failed: {{message}}",
       "runtime-offline": "Runtime is not ready. Please try again shortly.",
       "session-resume-failed": "Session resume failed. It will rerun as a new task.",

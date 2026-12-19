@@ -105,9 +105,19 @@ export function hasBlockingTask(card: Pick<RemoteIssueCardVm, 'tasks'>, allowQue
   return card.tasks.some(({ status }) => !(status === 'completed' || status === 'failed' || status === 'cancelled' || (allowQueued && status === 'queued')));
 }
 
+export const NODE_DELIVERY_UNAVAILABLE_KEY = 'errors.multica.node-delivery-unavailable';
+
+export function canPrepareRemoteTask(task: RemoteTaskVm) {
+  return task.status === 'queued' && !task.nodeDeliveryUnavailable;
+}
+
+function isUnavailableQueuedNode(task: RemoteTaskVm) {
+  return task.status === 'queued' && task.nodeDeliveryUnavailable === true;
+}
+
 export function pickQueuedTask(card: Pick<RemoteIssueCardVm, 'tasks'>): RemoteTaskVm | null {
   if (hasBlockingTask(card, true)) return null;
-  return card.tasks.find(task => task.status === 'queued') ?? null;
+  return card.tasks.find(canPrepareRemoteTask) ?? null;
 }
 
 /// 纯函数：卡内最新带本地链接的终态 task（只用于回看）。终态行按 completed_at
@@ -141,7 +151,8 @@ export const RERUN_ELIGIBLE_ISSUE_CATEGORIES = ['backlog', 'todo', 'done', 'bloc
 export function canRerunIssueCard(card: Pick<RemoteIssueCardVm, 'tasks' | 'statusCategory' | 'assigneeType'>): boolean {
   return card.assigneeType === 'agent'
     && (RERUN_ELIGIBLE_ISSUE_CATEGORIES as readonly string[]).includes(card.statusCategory ?? '')
-    && !hasBlockingTask(card, card.statusCategory === 'done');
+    // Done may bypass ordinary queued rows, but never dispatch around a queued cloud node.
+    && !hasBlockingTask(card, card.statusCategory === 'done' && !card.tasks.some(isUnavailableQueuedNode));
 }
 
 export function bucketIssuesByCategory(issues: RemoteIssueCardVm[]): Record<BoardColumnCategory, RemoteIssueCardVm[]> {
@@ -326,6 +337,10 @@ function titleTooltipTriggerEvents(hooks: ReturnType<typeof useTitleOverflowTool
   };
 }
 
+function NodeDeliveryHint({ t }: { t: TranslationFn }) {
+  return <p className="mt-1 break-words text-[11px] text-muted-foreground">{t(NODE_DELIVERY_UNAVAILABLE_KEY)}</p>;
+}
+
 function RemoteIssueCard({
   card,
   busy,
@@ -354,7 +369,8 @@ function RemoteIssueCard({
   const dispatchTodo = card.statusCategory === 'todo';
   const dispatchLabel = t(dispatchTodo ? 'conversation.sidebar.remoteTasks.executeTask' : 'conversation.sidebar.remoteTasks.rerunTask');
   const issueKind = visibleIssueKind(card.kind);
-  const ready = queued !== null && isTaskReady(queued);
+  const showNodeDeliveryHint = !executable && !canRerun && card.tasks.some(isUnavailableQueuedNode);
+  const ready = !showNodeDeliveryHint && queued !== null && isTaskReady(queued);
   const assignee = card.assigneeType;
   const assigneeKey = assignee === 'agent' || assignee === 'member' || assignee === 'squad' ? assignee : assignee ? 'other' : 'unassigned';
   const builtin = BOARD_COLUMNS.find(category => category === card.status);
@@ -520,6 +536,7 @@ function RemoteIssueCard({
             )}
           </div>
         </div>
+        {showNodeDeliveryHint && <NodeDeliveryHint t={t} />}
       </CardContent>
     </Card>
   );
@@ -543,8 +560,8 @@ function DirectTaskCard({
   t: TranslationFn;
 }) {
   const readOnly = useReadOnlyExperience();
-  const queued = task.status === 'queued';
-  const ready = queued && isTaskReady(task);
+  const executable = canPrepareRemoteTask(task);
+  const ready = executable && isTaskReady(task);
   const issueKind = visibleIssueKind(task.kind);
   const terminal = task.status === 'completed' || task.status === 'failed';
   const readyHint = t('remote.taskManagement.readiness.readyHint');
@@ -647,7 +664,7 @@ function DirectTaskCard({
             </Tooltip>
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
-            {queued && (
+            {executable && (
               <Button
                 size="icon"
                 variant="ghost"
@@ -674,11 +691,12 @@ function DirectTaskCard({
               </TooltipTrigger>
               <TooltipContent side="top" className="text-xs">{t(terminal ? 'conversation.sidebar.remoteTasks.removeTaskTerminalHint' : 'conversation.sidebar.remoteTasks.removeTaskHint')}</TooltipContent>
             </Tooltip>
-            {!queued && busy && (
+            {task.status !== 'queued' && busy && (
               <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
             )}
           </div>
         </div>
+        {isUnavailableQueuedNode(task) && <NodeDeliveryHint t={t} />}
       </CardContent>
     </Card>
   );

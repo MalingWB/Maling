@@ -1201,6 +1201,7 @@
       "connect-cancelled": "연결이 취소되었습니다.",
       "invalid-address": "연결 주소가 유효하지 않습니다. 유효한 http(s) URL이어야 합니다.",
       "network-failed": "Multica 네트워크 요청에 실패했습니다: {{message}}",
+      "node-delivery-unavailable": "현재 버전에서는 아직 클라우드 워크플로 노드 작업을 실행할 수 없습니다. Multica에서 처리해 주세요.",
       "register-failed": "Daemon 등록에 실패했습니다: {{message}}",
       "runtime-offline": "런타임이 아직 준비되지 않았습니다. 잠시 후 다시 시도하세요.",
       "session-resume-failed": "세션 재개에 실패했습니다. 새 작업으로 다시 실행됩니다.",

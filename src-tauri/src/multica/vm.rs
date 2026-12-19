@@ -60,6 +60,9 @@ pub struct RemoteTaskVm {
     /// （`confirmed_dpms_report` 空）；completed 行 = 终态快照 `dpms_required && dpms_story_id.is_none()`。
     /// 不涉及 DPMS / 已回传 / 旧历史 / 旧 server → false，不渲染徽标。
     pub dpms_link_pending: bool,
+    /// Only this task carries node evidence; other tasks on the issue remain independent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub node_delivery_unavailable: bool,
 }
 
 /// issue 需求附件的详情投影：服务端 id 用于发送时排除附件；文件名和类型仅用于展示。
@@ -178,6 +181,7 @@ impl RemoteTaskVm {
             attachments: Vec::new(),
             // 待回传 DPMS = 终态快照「要求创建且未回传」（旧历史缺字段缺省 false/None → 不渲染）。
             dpms_link_pending: c.dpms_required && c.dpms_story_id.is_none(),
+            node_delivery_unavailable: false,
         }
     }
 
@@ -206,6 +210,7 @@ impl RemoteTaskVm {
             // 待回传 DPMS = claim 快照「要求创建 + 未预链接 + 本 run 尚未成功回传」
             //（与 bridge 回写守卫同源数据，回传成功后徽标即消）。
             dpms_link_pending: run.dpms_required && run.confirmed_dpms_story_id().is_none(),
+            node_delivery_unavailable: false,
         }
     }
 
@@ -230,6 +235,7 @@ impl RemoteTaskVm {
             // 待回传 DPMS = wire「要求创建且 issue 尚无 story 关联」（与 claim 守卫同源判定；
             // 旧 server 缺键 → false 不渲染）。
             dpms_link_pending: task.dpms_required == Some(true) && task.system_story_id.is_none(),
+            node_delivery_unavailable: task.has_node_evidence(),
         }
     }
 }
@@ -1711,6 +1717,7 @@ mod tests {
             readiness: Some(true),
             attachments: Vec::new(),
             dpms_link_pending: true,
+            node_delivery_unavailable: false,
         };
         let json = serde_json::to_value(&vm).unwrap();
         // 锁定 camelCase 键名（对齐 line 650 TS，前端按这些键取值）。

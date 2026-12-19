@@ -1,0 +1,429 @@
+//! Multica `result.json` v1 describes a candidate, never a request or an authorization.
+//! The claim's output schema must still validate pass/fail fields. IDs and local names
+//! are unverified: the runtime must resolve ownership, check the opened files and
+//! enforce individual and aggregate byte limits when freezing them.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
+use uuid::Uuid;
+
+mod schema;
+pub use schema::{OutputSchema, SchemaError};
+
+#[cfg(test)]
+mod tests;
+
+pub const MAX_DELIVERY_BYTES: usize = 256 * 1024;
+pub const MAX_LOCAL_ATTACHMENTS: usize = 10;
+pub const MAX_NEW_DEFECTS: usize = 20;
+
+pub type DeliveryFields = BTreeMap<String, FieldValue>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldValue {
+    Number(Number),
+    /// Includes links and existing attachment IDs until the schema identifies their type.
+    Text(String),
+    File(String),
+    Material(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDefect {
+    pub title: String,
+    pub severity: DefectSeverity,
+    pub found_stage: FoundStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefectSeverity {
+    Blocker,
+    Critical,
+    Major,
+    Minor,
+    Trivial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundStage {
+    Dev,
+    Test,
+    Regression,
+    Production,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockCategory {
+    Upstream,
+    Issue(Uuid),
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    Pass {
+        fields: DeliveryFields,
+        note: Option<String>,
+    },
+    Fail {
+        fields: DeliveryFields,
+        note: Option<String>,
+        reason: String,
+        defects: Vec<NewDefect>,
+        bug_ids: Vec<Uuid>,
+    },
+    Blocked {
+        category: BlockCategory,
+        reason: String,
+    },
+}
+
+impl Delivery {
+    /// No completion fields are applicable to a blocked task.
+    pub fn fields(&self) -> Option<&DeliveryFields> {
+        match self {
+            Self::Pass { fields, .. } | Self::Fail { fields, .. } => Some(fields),
+            Self::Blocked { .. } => None,
+        }
+    }
+}
+
+/// Structural errors carry no candidate values or parser diagnostics.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeliveryError {
+    TooLarge,
+    InvalidUtf8,
+    InvalidJson,
+    DuplicateKey { pointer: String },
+    ExpectedObject,
+    InvalidConclusion,
+    UnexpectedField { pointer: String },
+    InvalidNote,
+    InvalidReason,
+    InvalidCategory,
+    InvalidBlockIssueId,
+    InvalidFields,
+    InvalidField { field: String },
+    UnsafeFileName { field: String },
+    TooManyLocalAttachments,
+    InvalidDefects,
+    TooManyDefects,
+    InvalidDefect { index: usize },
+    InvalidBugIds,
+    InvalidBugId { index: usize },
+    DuplicateBugId { index: usize },
+}
+
+/// Parse one bounded UTF-8 object. Optional members may be absent, never `null`.
+pub fn parse_delivery_v1(bytes: &[u8]) -> Result<Delivery, DeliveryError> {
+    if bytes.len() > MAX_DELIVERY_BYTES {
+        return Err(DeliveryError::TooLarge);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| DeliveryError::InvalidUtf8)?;
+    let mut decoder = serde_json::Deserializer::from_str(text);
+    let mut strict = StrictJson::default();
+    let value = strict.deserialize(&mut decoder).map_err(|_| {
+        if strict.duplicate_rev.is_empty() {
+            DeliveryError::InvalidJson
+        } else {
+            DeliveryError::DuplicateKey {
+                pointer: json_pointer(strict.duplicate_rev.iter().rev().map(String::as_str)),
+            }
+        }
+    })?;
+    decoder.end().map_err(|_| DeliveryError::InvalidJson)?;
+    let Value::Object(mut root) = value else {
+        return Err(DeliveryError::ExpectedObject);
+    };
+    let delivery = match root.remove("conclusion").as_ref().and_then(Value::as_str) {
+        Some("pass") => Delivery::Pass {
+            fields: parse_fields(root.remove("fields"))?,
+            note: parse_note(root.remove("note"))?,
+        },
+        Some("fail") => Delivery::Fail {
+            reason: nonblank(root.remove("reason")).ok_or(DeliveryError::InvalidReason)?,
+            fields: parse_fields(root.remove("fields"))?,
+            note: parse_note(root.remove("note"))?,
+            defects: parse_defects(root.remove("defects"))?,
+            bug_ids: parse_bug_ids(root.remove("bug_ids"))?,
+        },
+        Some("blocked") => {
+            let category = match root.remove("category").as_ref().and_then(Value::as_str) {
+                Some("upstream") => BlockCategory::Upstream,
+                Some("other") => BlockCategory::Other,
+                Some("issue") => BlockCategory::Issue(
+                    parse_id(root.remove("block_issue_id"))
+                        .ok_or(DeliveryError::InvalidBlockIssueId)?,
+                ),
+                _ => return Err(DeliveryError::InvalidCategory),
+            };
+            Delivery::Blocked {
+                category,
+                reason: nonblank(root.remove("reason")).ok_or(DeliveryError::InvalidReason)?,
+            }
+        }
+        _ => return Err(DeliveryError::InvalidConclusion),
+    };
+    // Includes members belonging only to a different conclusion/category, even if empty.
+    if let Some(key) = root.keys().next() {
+        return Err(DeliveryError::UnexpectedField {
+            pointer: json_pointer([key.as_str()]),
+        });
+    }
+    Ok(delivery)
+}
+
+fn parse_note(value: Option<Value>) -> Result<Option<String>, DeliveryError> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(note)) => Ok(Some(note)),
+        _ => Err(DeliveryError::InvalidNote),
+    }
+}
+
+fn nonblank(value: Option<Value>) -> Option<String> {
+    match value? {
+        Value::String(text) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+fn parse_id(value: Option<Value>) -> Option<Uuid> {
+    let value = value?;
+    let id = Uuid::try_parse(value.as_str()?).ok()?;
+    (!id.is_nil()).then_some(id)
+}
+
+fn parse_bug_ids(value: Option<Value>) -> Result<Vec<Uuid>, DeliveryError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(items) = value else {
+        return Err(DeliveryError::InvalidBugIds);
+    };
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let id = parse_id(Some(item)).ok_or(DeliveryError::InvalidBugId { index })?;
+            if !seen.insert(id) {
+                return Err(DeliveryError::DuplicateBugId { index });
+            }
+            Ok(id)
+        })
+        .collect()
+}
+
+// Serde also accepts {"major": null} for a unit variant. v1 permits only a string.
+fn defect_enum<T: de::DeserializeOwned>(value: Option<Value>) -> Option<T> {
+    serde_json::from_value(value.filter(Value::is_string)?).ok()
+}
+
+fn parse_defects(value: Option<Value>) -> Result<Vec<NewDefect>, DeliveryError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(items) = value else {
+        return Err(DeliveryError::InvalidDefects);
+    };
+    if items.len() > MAX_NEW_DEFECTS {
+        return Err(DeliveryError::TooManyDefects);
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let invalid = || DeliveryError::InvalidDefect { index };
+            let Value::Object(mut defect) = item else {
+                return Err(invalid());
+            };
+            let result = NewDefect {
+                title: nonblank(defect.remove("title")).ok_or_else(invalid)?,
+                severity: defect_enum(defect.remove("severity")).ok_or_else(invalid)?,
+                found_stage: defect_enum(defect.remove("found_stage")).ok_or_else(invalid)?,
+            };
+            if let Some(key) = defect.keys().next() {
+                return Err(DeliveryError::UnexpectedField {
+                    pointer: json_pointer(["defects", &index.to_string(), key]),
+                });
+            }
+            Ok(result)
+        })
+        .collect()
+}
+
+fn parse_fields(value: Option<Value>) -> Result<DeliveryFields, DeliveryError> {
+    let Some(value) = value else {
+        return Ok(DeliveryFields::new());
+    };
+    let Value::Object(items) = value else {
+        return Err(DeliveryError::InvalidFields);
+    };
+    let mut fields = DeliveryFields::new();
+    let mut attachments = 0;
+    for (field, value) in items {
+        if !valid_key(&field) {
+            return Err(DeliveryError::InvalidFields);
+        }
+        let parsed = match value {
+            Value::Number(number) => FieldValue::Number(number),
+            Value::String(text) => FieldValue::Text(text),
+            Value::Object(mut reference) => {
+                if let Some(key) = reference
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "file" | "material_id"))
+                {
+                    return Err(DeliveryError::UnexpectedField {
+                        pointer: json_pointer(["fields", &field, key]),
+                    });
+                }
+                if reference.len() != 1 {
+                    return Err(DeliveryError::InvalidField { field });
+                }
+                attachments += 1;
+                if attachments > MAX_LOCAL_ATTACHMENTS {
+                    return Err(DeliveryError::TooManyLocalAttachments);
+                }
+                if let Some(Value::String(name)) = reference.remove("file") {
+                    if !safe_file_name(&name) {
+                        return Err(DeliveryError::UnsafeFileName { field });
+                    }
+                    FieldValue::File(name)
+                } else if let Some(Value::String(id)) = reference.remove("material_id")
+                    && valid_key(&id)
+                {
+                    FieldValue::Material(id)
+                } else {
+                    return Err(DeliveryError::InvalidField { field });
+                }
+            }
+            _ => return Err(DeliveryError::InvalidField { field }),
+        };
+        fields.insert(field, parsed);
+    }
+    Ok(fields)
+}
+
+fn valid_key(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
+// Apply Windows component rules on every host, including alternate streams and
+// device aliases with extensions, spaces before a dot, or superscript digits.
+fn safe_file_name(name: &str) -> bool {
+    if !valid_key(name)
+        || name.ends_with('.')
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) && !matches!(
+        port,
+        Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
+fn json_pointer<'a>(segments: impl IntoIterator<Item = &'a str>) -> String {
+    let mut pointer = String::new();
+    for segment in segments {
+        pointer.push('/');
+        pointer.push_str(&segment.replace('~', "~0").replace('/', "~1"));
+    }
+    pointer
+}
+
+// serde_json::Value normally overwrites duplicate keys. Intercept every map
+// before that loss. Record the path only while propagating a duplicate error,
+// so no keys or array indices need copying on the successful path.
+#[derive(Default)]
+struct StrictJson {
+    duplicate_rev: Vec<String>,
+}
+
+impl StrictJson {
+    fn add_parent(&mut self, parent: impl ToString) {
+        if !self.duplicate_rev.is_empty() {
+            self.duplicate_rev.push(parent.to_string());
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &mut StrictJson {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut StrictJson {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("json")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq
+            .next_element_seed(&mut *self)
+            .inspect_err(|_| self.add_parent(items.len()))?
+        {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                self.duplicate_rev.push(key);
+                return Err(de::Error::custom("duplicate_key"));
+            }
+            let value = map
+                .next_value_seed(&mut *self)
+                .inspect_err(|_| self.add_parent(&key))?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}

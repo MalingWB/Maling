@@ -1201,6 +1201,7 @@
       "connect-cancelled": "Conexão cancelada.",
       "invalid-address": "Endereço de conexão inválido: deve ser uma URL http(s) válida.",
       "network-failed": "Falha na solicitação de rede Multica: {{message}}",
+      "node-delivery-unavailable": "Esta versão ainda não permite executar tarefas de nós de fluxos de trabalho na nuvem. Gerencie esta tarefa no Multica.",
       "register-failed": "Falha no registro do daemon: {{message}}",
       "runtime-offline": "O runtime ainda não está pronto. Tente novamente em breve.",
       "session-resume-failed": "Falha ao retomar sessão. Uma nova execução será iniciada.",

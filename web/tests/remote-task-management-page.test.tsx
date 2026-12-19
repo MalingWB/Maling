@@ -794,6 +794,17 @@ describe('RemoteTaskManagementPage (container)', () => {
     expect(rerunRemoteIssue).not.toHaveBeenCalled();
   });
 
+  it('does not prefill a direct task identified as a cloud node only in the detail', async () => {
+    getRemoteIssueBoard.mockResolvedValue(baseVm({ workspaces: [ws004], boardsByWorkspace: { [ws004.id]: boardOf([]) } }));
+    mockTasks([task()]);
+    getRemoteTaskRequirement.mockResolvedValue(task({ nodeDeliveryUnavailable: true }));
+    const { container, onPrepareRemoteTask } = await renderPage();
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.remoteTasks.executeTask"]')!.click());
+    expect(draftMocks.prefill).not.toHaveBeenCalled();
+    expect(onPrepareRemoteTask).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('errors.multica.node-delivery-unavailable');
+  });
+
   it('falls back to the task title when the requirement response has no body', async () => {
     mockTasks([task({ id: 'rt-1', title: 'Issue title', issueRef: null })]);
     getRemoteIssueBoard.mockResolvedValue(baseVm({

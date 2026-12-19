@@ -1,0 +1,322 @@
+//! Field rules from the claimed node, not a JSON Schema document or a business gate.
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate};
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer};
+use url::Url;
+use uuid::Uuid;
+
+use super::{Delivery, FieldValue};
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Number,
+    Text,
+    Long,
+    Enum,
+    Date,
+    Link,
+    File,
+}
+
+struct Definition {
+    key: String,
+    rule: FieldRule,
+}
+
+#[derive(Debug)]
+struct FieldRule {
+    kind: Kind,
+    required: bool,
+    options: Vec<String>,
+}
+
+// Unit variants normally also accept {"text": null}; the wire type is a string.
+fn field_kind<'de, D: Deserializer<'de>>(d: D) -> Result<Kind, D::Error> {
+    use serde::de::IntoDeserializer;
+    Kind::deserialize(String::deserialize(d)?.into_deserializer())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireDefinition {
+    key: String,
+    #[serde(default, rename = "name")]
+    _name: String,
+    #[serde(rename = "type", deserialize_with = "field_kind")]
+    kind: Kind,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    options: Vec<String>,
+}
+
+// Derived structs also accept positional arrays. Only pass named entries to
+// Serde's field checks, before duplicate properties can be lost in a JSON map.
+impl<'de> Deserialize<'de> for Definition {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct DefinitionVisitor;
+        impl<'de> Visitor<'de> for DefinitionVisitor {
+            type Value = Definition;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an output field object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Definition, A::Error> {
+                let wire = WireDefinition::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(Definition {
+                    key: wire.key,
+                    rule: FieldRule {
+                        kind: wire.kind,
+                        required: wire.required,
+                        options: wire.options,
+                    },
+                })
+            }
+        }
+        d.deserialize_map(DefinitionVisitor)
+    }
+}
+
+/// Use `#[serde(default)]` on the containing flow's `output_schema` field:
+/// omission means no fields; an explicit null or malformed definition is an error.
+#[derive(Debug, Default, Deserialize)]
+#[serde(try_from = "Vec<Definition>")]
+pub struct OutputSchema(BTreeMap<String, FieldRule>);
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SchemaError {
+    #[error("invalid_output_definition")]
+    InvalidDefinition,
+    #[error("unexpected_output_field")]
+    UnexpectedField { key: String },
+    #[error("missing_output_field")]
+    MissingField { key: String },
+    #[error("invalid_output_field")]
+    InvalidField { key: String },
+}
+
+impl TryFrom<Vec<Definition>> for OutputSchema {
+    type Error = SchemaError;
+
+    fn try_from(definitions: Vec<Definition>) -> Result<Self, Self::Error> {
+        let mut fields = BTreeMap::new();
+        for Definition { key, rule } in definitions {
+            if !super::valid_key(&key)
+                || (matches!(rule.kind, Kind::Enum)
+                    && (rule.options.is_empty()
+                        || rule.options.iter().any(|s| s.trim().is_empty())))
+                || fields.insert(key, rule).is_some()
+            {
+                return Err(SchemaError::InvalidDefinition);
+            }
+        }
+        Ok(Self(fields))
+    }
+}
+
+impl OutputSchema {
+    /// Checks shape only. The Runtime must still resolve material locators and
+    /// verify ownership of existing attachments, defects and blocking issues.
+    pub fn validate(&self, delivery: &Delivery) -> Result<(), SchemaError> {
+        let Some(fields) = delivery.fields() else {
+            // A block has its own reason/category contract, not completion fields.
+            return Ok(());
+        };
+        for (key, value) in fields {
+            let Some(definition) = self.0.get(key) else {
+                return Err(SchemaError::UnexpectedField { key: key.clone() });
+            };
+            if !definition.accepts(value) {
+                return Err(SchemaError::InvalidField { key: key.clone() });
+            }
+        }
+        for (key, rule) in &self.0 {
+            if rule.required && !fields.contains_key(key) {
+                return Err(SchemaError::MissingField { key: key.clone() });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FieldRule {
+    fn accepts(&self, value: &FieldValue) -> bool {
+        match (self.kind, value) {
+            (Kind::Number, FieldValue::Number(_)) => true,
+            (Kind::Text | Kind::Long, FieldValue::Text(text)) => !text.trim().is_empty(),
+            (Kind::Enum, FieldValue::Text(text)) => self.options.contains(text),
+            (Kind::Date, FieldValue::Text(text)) => {
+                (text.len() == 10 && NaiveDate::parse_from_str(text, "%F").is_ok())
+                    || DateTime::parse_from_rfc3339(text).is_ok()
+            }
+            (Kind::Link, FieldValue::Text(text)) => http_link(text),
+            (Kind::File, FieldValue::File(_) | FieldValue::Material(_)) => true,
+            (Kind::File, FieldValue::Text(text)) => {
+                http_link(text)
+                    || (text.len() == 36 && Uuid::try_parse(text).is_ok_and(|id| !id.is_nil()))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn http_link(text: &str) -> bool {
+    // URL's browser-style parser alone accepts inputs such as `https:report`.
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !rest.starts_with('/')
+        && !text.contains(['\\', '\r', '\n', '\t', ' '])
+        && Url::parse(text).is_ok_and(|url| url.has_host())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::multica_delivery::parse_delivery_v1;
+    use serde_json::{Value, json};
+
+    fn check(schema: &OutputSchema, data: Value) -> Result<(), SchemaError> {
+        let draft = parse_delivery_v1(&serde_json::to_vec(&data).unwrap()).unwrap();
+        schema.validate(&draft)
+    }
+
+    #[test]
+    fn both_conclusions_use_the_claimed_schema_but_block_does_not() {
+        let schema: OutputSchema = serde_json::from_value(json!([
+            {"key":"pass_rate","name":"通过率","type":"number","required":true},
+            {"key":"report","type":"file","required":true},
+            {"key":"total","type":"number","required":false}
+        ]))
+        .unwrap();
+        for mut data in [
+            json!({"conclusion":"pass"}),
+            json!({"conclusion":"fail","reason":"mismatch"}),
+        ] {
+            assert!(matches!(
+                check(&schema, data.clone()),
+                Err(SchemaError::MissingField { .. })
+            ));
+            // Zero is a valid number. The server, not this contract, applies the gate.
+            data["fields"] = json!({"pass_rate":0,"report":{"material_id":"m1"}});
+            check(&schema, data.clone()).unwrap();
+            data["fields"]["pass_rate"] = json!("95");
+            assert_eq!(
+                check(&schema, data),
+                Err(SchemaError::InvalidField {
+                    key: "pass_rate".into()
+                })
+            );
+        }
+        check(
+            &schema,
+            json!({"conclusion":"blocked","category":"upstream","reason":"offline"}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn omitted_schema_is_not_a_wildcard_and_broken_schemas_do_not_default() {
+        #[derive(Deserialize)]
+        struct Flow {
+            #[serde(default)]
+            output_schema: OutputSchema,
+        }
+        let flow: Flow = serde_json::from_str("{}").unwrap();
+        check(&flow.output_schema, json!({"conclusion":"pass"})).unwrap();
+        assert!(matches!(
+            check(
+                &flow.output_schema,
+                json!({"conclusion":"pass","fields":{"other":1}})
+            ),
+            Err(SchemaError::UnexpectedField { .. })
+        ));
+        for bad in [
+            json!(null),
+            json!({}),
+            json!([{"type":"text"}]),
+            json!([{"key":"x","type":"unknown"}]),
+            json!([{"key":"x","type":"enum"}]),
+            json!([{"key":"x","type":"text"},{"key":"x","type":"long"}]),
+        ] {
+            assert!(serde_json::from_value::<Flow>(json!({"output_schema":bad})).is_err());
+        }
+    }
+
+    #[test]
+    fn definitions_require_named_fields_string_types_and_usable_keys() {
+        let schema: OutputSchema = serde_json::from_str(r#"[{"key":"x","type":"text"}]"#).unwrap();
+        check(&schema, json!({"conclusion":"pass"})).unwrap();
+
+        let accepted = [
+            r#"[["x","text",false,[]]]"#,
+            r#"[["x","label","text",false,[]]]"#,
+            r#"[{"key":"x","type":"text","requried":true}]"#,
+            r#"[{"key":"x","type":"text","name":null}]"#,
+            r#"[{"key":"x","type":"text","name":1}]"#,
+            r#"[{"key":"x","type":"text","name":"a","name":"b"}]"#,
+            r#"[{"key":"x","type":"text","required":true,"required":false}]"#,
+            r#"[{"key":"x","type":"text","type":"long"}]"#,
+            r#"[{"key":"x","type":"text","options":[],"options":[]}]"#,
+            r#"[{"key":"x","type":{"text":null}}]"#,
+            r#"[{"key":"x","type":1}]"#,
+            r#"[{"key":"a\nb","type":"text"}]"#,
+            r#"[{"key":"x","key":"y","type":"text"}]"#,
+        ]
+        .into_iter()
+        .filter(|wire| serde_json::from_str::<OutputSchema>(wire).is_ok())
+        .collect::<Vec<_>>();
+        assert!(
+            accepted.is_empty(),
+            "accepted malformed schemas: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn field_types_do_not_coerce_or_infer_local_paths() {
+        for (kind, valid, invalid) in [
+            ("text", json!("OK"), json!(1)),
+            ("long", json!("a\nb"), json!({"file":"report"})),
+            ("enum", json!("OK"), json!("ok")),
+            ("date", json!("2024-02-29"), json!("2025-02-29")),
+            (
+                "date",
+                json!("2026-12-12T10:30:00+08:00"),
+                json!("2026-12-12T10:30:00"),
+            ),
+            (
+                "link",
+                json!("https://example.org/pr/42"),
+                json!("https:report"),
+            ),
+            ("file", json!({"file":"report.html"}), json!("report.html")),
+            (
+                "file",
+                json!("153154f9-aa5f-49ea-b808-bb495d4614d7"),
+                json!("file:///a"),
+            ),
+            (
+                "file",
+                json!("http://example.org/a"),
+                json!("javascript:alert(1)"),
+            ),
+        ] {
+            let schema: OutputSchema =
+                serde_json::from_value(json!([{"key":"v","type":kind,"options":["OK"]}])).unwrap();
+            let pass = |v: Value| json!({"conclusion":"pass","fields":{"v":v}});
+            check(&schema, pass(valid)).unwrap();
+            assert!(
+                matches!(
+                    check(&schema, pass(invalid)),
+                    Err(SchemaError::InvalidField { .. })
+                ),
+                "{kind}"
+            );
+        }
+    }
+}

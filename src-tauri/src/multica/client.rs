@@ -148,6 +148,7 @@ pub struct RuntimeRow {
 
 /// multica 远程任务（pending 列表 / claim 响应通用）。
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(remote = "Self")]
 pub struct RemoteTask {
     pub id: String,
     #[serde(default)]
@@ -284,6 +285,78 @@ pub struct RemoteTask {
     /// Optional lineage from the task payload; not a source of workspace board membership.
     #[serde(default)]
     pub attribution: Option<TaskAttribution>,
+    #[serde(skip)]
+    pub(crate) node_evidence: bool,
+}
+
+// Consume only the node markers, including repeated ones. The derived decoder still
+// checks every ordinary field for duplicates. Unlike flatten, this doesn't collect
+// unknown fields or flow payloads into an intermediate map.
+struct TaskFields<M> {
+    fields: M,
+    node_evidence: bool,
+}
+
+impl<'de, M: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for TaskFields<M> {
+    type Error = M::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, M::Error> {
+        use serde::de::{IgnoredAny, IntoDeserializer};
+        #[derive(Deserialize)]
+        struct Key<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+        while let Some(Key(key)) = self.fields.next_key()? {
+            match key.as_ref() {
+                "flow" | "flow_node_key" | "flow_node_name" | "flow_round" => {
+                    self.fields.next_value::<IgnoredAny>()?;
+                    self.node_evidence = true;
+                }
+                // A nullable database projection: null alone is not a node marker.
+                "flow_node_run_id" => {
+                    self.node_evidence |= self.fields.next_value::<Option<IgnoredAny>>()?.is_some();
+                }
+                other => return seed.deserialize(other.into_deserializer()).map(Some),
+            }
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, M::Error> {
+        self.fields.next_value_seed(seed)
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteTask {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct TaskObject;
+        impl<'de> serde::de::Visitor<'de> for TaskObject {
+            type Value = RemoteTask;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a task object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                fields: M,
+            ) -> Result<RemoteTask, M::Error> {
+                let mut task = TaskFields {
+                    fields,
+                    node_evidence: false,
+                };
+                let mut row = RemoteTask::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(&mut task),
+                )?;
+                row.node_evidence = task.node_evidence;
+                Ok(row)
+            }
+        }
+        d.deserialize_map(TaskObject)
+    }
 }
 
 /// 任务归因对象（wire 镜像 multica `AgentTaskResponse.Attribution`）。
@@ -321,6 +394,10 @@ impl IssueAttachment {
 }
 
 impl RemoteTask {
+    pub(super) fn has_node_evidence(&self) -> bool {
+        self.node_evidence
+    }
+
     /// 即使存在 parent_task_id，显式重跑或语义停滞也不得复用父任务会话。
     pub fn requires_fresh_session(&self) -> bool {
         self.force_fresh_session == Some(true)
@@ -1534,8 +1611,18 @@ impl MulticaClient {
         task_id: &str,
     ) -> Result<RemoteTask, MulticaError> {
         let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim");
+        let resp = self.post_claim_action(&path).await?;
+        let claim: ClaimResponse = resp
+            .json()
+            .await
+            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
+        Ok(claim.task)
+    }
+
+    // Neither claim nor its compensation may be replayed, including on a redirect.
+    async fn post_claim_action(&self, path: &str) -> Result<Response, MulticaError> {
         let mut request = single_request_http()
-            .post(self.url(&path))
+            .post(self.url(path))
             .headers(daemon_headers())
             .timeout(DAEMON_REQUEST_TIMEOUT)
             .json(&ClaimRequest {});
@@ -1546,12 +1633,8 @@ impl MulticaClient {
             .send()
             .await
             .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
-        map_status(&path, resp.status())?;
-        let claim: ClaimResponse = resp
-            .json()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
-        Ok(claim.task)
+        map_status(path, resp.status())?;
+        Ok(resp)
     }
 
     /// `GET /api/attachments/{id}/download` —— issue 附件下载（M5-bu，任务作用域通道；文件本体路由，
@@ -1622,8 +1705,7 @@ impl MulticaClient {
     /// [`TaskNotFound`](MulticaError::TaskNotFound)，调用方忽略即可。body 丢弃——只关心 HTTP 状态。
     pub async fn release_task(&self, runtime_id: &str, task_id: &str) -> Result<(), MulticaError> {
         let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/release");
-        let _: serde_json::Value = self.post_json(&path, &serde_json::json!({})).await?;
-        Ok(())
+        self.post_claim_action(&path).await.map(drop)
     }
 
     /// `POST /api/daemon/tasks/{tid}/start` —— dispatched→running（接入方案 C2）。
@@ -3110,6 +3192,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn node_delivery_duplicates_only_merge_node_evidence() {
+        for (fields, is_node) in [
+            (r#""flow":null,"flow":{}"#, true),
+            (r#""flow_node_run_id":"r","flow_node_run_id":null"#, true),
+            (r#""flow_node_run_id":null,"flow_node_run_id":false"#, true),
+            (r#""flow_node_run_id":null,"flow_node_run_id":null"#, false),
+            (r#""flow_node_key":null,"flow_node_key":[]"#, true),
+            (r#""flow":null,"node_evidence":false"#, true),
+            (
+                r#""other":{"flow":{}},"other":true,"node_evidence":true"#,
+                false,
+            ),
+        ] {
+            let row = format!(r#"{{"id":"n","status":"queued",{fields}}}"#);
+            let wire = format!(r#"[{row},{{"id":"t","status":"queued"}}]"#);
+            let TasksListResponse::Bare(tasks) = serde_json::from_str(&wire).unwrap() else {
+                panic!("expected bare pending list");
+            };
+            assert_eq!(tasks.len(), 2);
+            assert_eq!(tasks[0].has_node_evidence(), is_node);
+            assert!(!tasks[1].has_node_evidence());
+            let task: RemoteTask = serde_json::from_str(&row).unwrap();
+            assert_eq!(task.has_node_evidence(), is_node);
+        }
+        for field in ["id", "issue_id", "agent_id", "parent_task_id", "status"] {
+            let wire = format!(r#"{{"id":"t","{field}":"a","{field}":"b","flow":null}}"#);
+            assert!(serde_json::from_str::<RemoteTask>(&wire).is_err());
+        }
+    }
+
+    #[test]
     fn remote_task_requirement_text_picks_source_by_priority() {
         // 正文来源：quick-create > chat > comment > autopilot > issue_description。
         // 标题与指派说明由 VM 单独预填。
@@ -3616,6 +3729,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn remote_draft_claim_never_replays_on_redirect() {
+        assert_claim_action_not_replayed("claim").await;
+    }
+
+    #[tokio::test]
+    async fn node_delivery_release_never_replays_on_redirect() {
+        assert_claim_action_not_replayed("release").await;
+    }
+
+    async fn assert_claim_action_not_replayed(action: &str) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
         for status in [307, 308] {
@@ -3628,7 +3750,9 @@ pub(crate) mod tests {
                 let mut stream = BufReader::new(socket);
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
-                assert!(line.starts_with("POST /api/daemon/runtimes/r/tasks/t/claim "));
+                assert!(
+                    line.starts_with(&format!("POST /api/daemon/runtimes/r/tasks/t/{action} "))
+                );
                 let mut headers = String::new();
                 loop {
                     line.clear();
@@ -3657,10 +3781,16 @@ pub(crate) mod tests {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut replay = String::new();
                 BufReader::new(socket).read_line(&mut replay).await.unwrap();
-                panic!("{status} replayed claim: {replay}");
+                panic!("{status} replayed {action}: {replay}");
             };
             tokio::select! {
-                result = client.claim_specific_task("r", "t") => assert!(matches!(result, Err(MulticaError::NetworkFailed(_)))),
+                result = async {
+                    match action {
+                        "claim" => client.claim_specific_task("r", "t").await.map(drop),
+                        "release" => client.release_task("r", "t").await,
+                        _ => unreachable!(),
+                    }
+                } => assert!(matches!(result, Err(MulticaError::NetworkFailed(_)))),
                 _ = serve => unreachable!(),
             }
         }

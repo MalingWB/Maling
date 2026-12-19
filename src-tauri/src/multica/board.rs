@@ -69,10 +69,12 @@ struct PermissionObservation {
     read: u64,
     denied: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Occupancy {
+    #[default]
     Vacant,
     QueuedOnly,
+    QueuedWithNode,
     InFlightOrUnknown,
 }
 
@@ -101,35 +103,33 @@ pub(crate) fn rerun_limits(board: &RemoteWorkspaceBoardVm) -> IssueOccupancy {
 #[derive(Default)]
 pub(crate) struct PendingActivity {
     queued: HashSet<String>,
-    in_flight_or_unknown: bool,
-}
-impl PendingActivity {
-    fn occupancy(&self) -> Occupancy {
-        if self.in_flight_or_unknown {
-            Occupancy::InFlightOrUnknown
-        } else {
-            Occupancy::QueuedOnly
-        }
-    }
+    occupancy: Occupancy,
 }
 
 pub(crate) fn pending_occupancy(
-    tasks: &[crate::multica::vm::RemoteTaskVm],
+    tasks: &[crate::multica::client::RemoteTask],
 ) -> HashMap<String, PendingActivity> {
     let mut occupied = HashMap::<String, PendingActivity>::new();
     for task in tasks {
-        let Some(issue) = &task.issue_ref else {
+        let Some(issue) = crate::multica::vm::normalized_issue_ref(task.issue_id.as_deref()) else {
             continue;
         };
         if matches!(task.status.as_str(), "completed" | "failed" | "cancelled") {
             continue;
         }
-        let entry = occupied.entry(issue.clone()).or_default();
-        if task.status == "queued" {
+        let entry = occupied.entry(issue.to_owned()).or_default();
+        let observed = if task.status == "queued" {
+            // Keep all queued IDs for reconciliation, even when replacement is blocked.
             entry.queued.insert(task.id.clone());
+            if task.has_node_evidence() {
+                Occupancy::QueuedWithNode
+            } else {
+                Occupancy::QueuedOnly
+            }
         } else {
-            entry.in_flight_or_unknown = true;
-        }
+            Occupancy::InFlightOrUnknown
+        };
+        entry.occupancy = entry.occupancy.max(observed);
     }
     occupied
 }
@@ -317,25 +317,24 @@ impl BoardAccess {
             });
         }
     }
-    pub(crate) fn reserve(&mut self, generation: u64, workspace: &str, issue: &str) -> bool {
+    pub(crate) fn reserve(
+        &mut self,
+        generation: u64,
+        workspace: &str,
+        issue: &str,
+    ) -> Result<(), MulticaError> {
         if self.generation != generation
             || self.selected != workspace
             || self.is_inaccessible(generation, workspace)
         {
-            return false;
+            return Err(MulticaError::ClaimConflict);
         }
         let Some((board, execution)) = self.board.as_ref().zip(self.execution.as_ref()) else {
-            return false;
+            return Err(MulticaError::ClaimConflict);
         };
-        let Some(limit) = board.issues.get(issue) else {
-            return false;
-        };
-        let activity = execution.issues.get(issue);
-        if !board.recent()
-            || !execution.recent()
-            || activity.map_or(Occupancy::Vacant, PendingActivity::occupancy) > *limit
-        {
-            return false;
+        let limit = board.issues.get(issue).ok_or(MulticaError::ClaimConflict)?;
+        if !board.recent() || !execution.recent() {
+            return Err(MulticaError::ClaimConflict);
         }
         let key = (workspace.to_owned(), issue.to_owned());
         let fresh = board.read.min(execution.read);
@@ -344,13 +343,23 @@ impl BoardAccess {
             .get(&key)
             .is_some_and(|post| !post.finished.is_some_and(|done| done < fresh))
         {
-            return false;
+            return Err(MulticaError::ClaimConflict);
+        }
+        let activity = execution.issues.get(issue);
+        let observed = activity.map_or(Occupancy::Vacant, |a| a.occupancy);
+        if observed > *limit {
+            return Err(match (*limit, observed) {
+                (Occupancy::QueuedOnly, Occupancy::QueuedWithNode) => {
+                    MulticaError::NodeDeliveryUnavailable
+                }
+                _ => MulticaError::ClaimConflict,
+            });
         }
         let post = self.posts.entry(key).or_default();
         post.finished = None;
         post.receipt_revoked = false;
         post.candidates = activity.map(|a| a.queued.clone()).unwrap_or_default();
-        true
+        Ok(())
     }
     pub(crate) fn blocks_claim(
         &self,
@@ -413,23 +422,32 @@ mod tests {
         let e = access.begin(1, "a", false);
         access.observe_board("a", b, false, eligible());
         access.observe_execution("a", e, vacant());
-        assert!(access.reserve(1, "a", "i"));
+        access.reserve(1, "a", "i").unwrap();
         let old = access.begin(1, "a", true);
         access.finish_rerun(1, "a", "i", Ok("new".into())).unwrap();
         access.observe_board("a", old, false, eligible());
-        assert!(!access.reserve(1, "a", "i"));
+        assert!(matches!(
+            access.reserve(1, "a", "i"),
+            Err(MulticaError::ClaimConflict)
+        ));
         access.select(1, "b");
         access.select(1, "a");
         assert!(!access.observe_board("a", old, false, eligible()));
         let b = access.begin(1, "a", true);
         access.observe_board("a", b, false, eligible());
-        assert!(!access.reserve(1, "a", "i"));
+        assert!(matches!(
+            access.reserve(1, "a", "i"),
+            Err(MulticaError::ClaimConflict)
+        ));
         let e = access.begin(1, "a", false);
         access.observe_execution("a", e, None);
-        assert!(!access.reserve(1, "a", "i"));
+        assert!(matches!(
+            access.reserve(1, "a", "i"),
+            Err(MulticaError::ClaimConflict)
+        ));
         let e = access.begin(1, "a", false);
         access.observe_execution("a", e, vacant());
-        assert!(access.reserve(1, "a", "i"));
+        access.reserve(1, "a", "i").unwrap();
     }
 
     fn queued_tasks(tasks: &[&str]) -> Option<HashMap<String, PendingActivity>> {
@@ -438,7 +456,7 @@ mod tests {
                 "i".into(),
                 PendingActivity {
                     queued: tasks.iter().map(|id| (*id).into()).collect(),
-                    in_flight_or_unknown: false,
+                    occupancy: Occupancy::QueuedOnly,
                 },
             )]
             .into(),
@@ -456,17 +474,20 @@ mod tests {
             access.observe_execution("a", e, queued_tasks(&["T1"]));
         };
         refresh(&mut access);
-        assert!(access.reserve(1, "a", "i"));
+        access.reserve(1, "a", "i").unwrap();
         access.revoke_workspace(1, "a");
         refresh(&mut access);
-        assert!(!access.reserve(1, "a", "i"));
+        assert!(matches!(
+            access.reserve(1, "a", "i"),
+            Err(MulticaError::ClaimConflict)
+        ));
         assert!(matches!(
             access.finish_rerun(1, "a", "i", Ok("T2".into())),
             Err(MulticaError::RerunAcceptedUnlinked)
         ));
         assert!(access.blocks_claim(1, "a", "i", "T1"));
         refresh(&mut access);
-        assert!(access.reserve(1, "a", "i"));
+        access.reserve(1, "a", "i").unwrap();
         access.invalidate_runtime(Some("other-workspace"));
         assert_eq!(
             access.finish_rerun(1, "a", "i", Ok("T3".into())).unwrap(),
@@ -487,7 +508,7 @@ mod tests {
         );
         let e = access.begin(1, "a", false);
         access.observe_execution("a", e, queued_tasks(&["T1"]));
-        assert!(access.reserve(1, "a", "i"));
+        access.reserve(1, "a", "i").unwrap();
         access
             .finish_rerun(1, "a", "i", Err(MulticaError::RerunUnconfirmed))
             .unwrap_err();
@@ -511,7 +532,7 @@ mod tests {
         refresh(&mut access, &["T1", "T2"]);
         assert!(access.blocks_claim(1, "a", "i", "T1"));
         assert!(
-            access.reserve(1, "a", "i"),
+            access.reserve(1, "a", "i").is_ok(),
             "allow an explicit rerun after reconciliation"
         );
         assert!(
@@ -527,11 +548,14 @@ mod tests {
             "an explicit rejection cannot retire a task"
         );
         access.revoke_workspace(1, "a");
-        assert!(!access.reserve(1, "a", "i"));
+        assert!(matches!(
+            access.reserve(1, "a", "i"),
+            Err(MulticaError::ClaimConflict)
+        ));
         assert!(access.blocks_claim(1, "a", "i", "T1"));
         refresh(&mut access, &["T2"]);
         assert!(access.posts.is_empty(), "fresh evidence retired the old ID");
-        assert!(access.reserve(1, "a", "i"));
+        access.reserve(1, "a", "i").unwrap();
         access.select(2, "a");
         assert!(matches!(
             access.finish_rerun(1, "a", "i", Ok("late".into())),
@@ -565,7 +589,7 @@ mod tests {
                 let e = access.begin(1, "a", false);
                 access.observe_execution("a", e, queued_tasks(&["T1"]));
                 assert_eq!(
-                    access.reserve(1, "a", "i"),
+                    access.reserve(1, "a", "i").is_ok(),
                     assignee == Some("agent") && category == "done"
                 );
             }
@@ -587,7 +611,10 @@ mod tests {
                 &mut access.execution.as_mut().unwrap().observed
             };
             *observed -= std::time::Duration::from_secs(31);
-            assert!(!access.reserve(1, "a", "i"));
+            assert!(matches!(
+                access.reserve(1, "a", "i"),
+                Err(MulticaError::ClaimConflict)
+            ));
         }
     }
 

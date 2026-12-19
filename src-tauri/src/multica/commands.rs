@@ -281,15 +281,17 @@ pub async fn get_remote_execution_summary<R: tauri::Runtime>(
     if matches!(pending, Err(MulticaError::TokenInvalid(_))) {
         crate::multica::loop_::observe_token_invalid(&app_handle, result.binding_generation);
     }
+    // Authorize reruns from wire evidence independently of the display projection.
+    let occupied = pending
+        .as_deref()
+        .ok()
+        .map(crate::multica::board::pending_occupancy);
     let complete = pending.is_ok();
     let pending: Vec<_> = pending
         .unwrap_or_default()
         .iter()
         .map(|t| RemoteTaskVm::from_pending(t, &workspace_id))
         .collect();
-    // Active/launching runs are checked from live state when accepting a rerun;
-    // only the remote pending observation needs a per-issue lookup here.
-    let occupied = complete.then(|| crate::multica::board::pending_occupancy(&pending));
     let active = {
         let _binding = sync
             .current_binding(result.binding_generation)
@@ -1071,6 +1073,9 @@ impl<'a> TaskExecutionScope<'a> {
         }
         self.check(TaskRunCheck::Unoccupied(issue))?;
         let mut pending = rows.swap_remove(index);
+        if pending.has_node_evidence() {
+            return Err(MulticaError::NodeDeliveryUnavailable);
+        }
         pending.issue_id = expected_issue.map(str::to_owned);
         Ok(pending)
     }
@@ -1122,17 +1127,38 @@ impl<'a> TaskExecutionScope<'a> {
         let result = client.claim_specific_task(&self.runtime, self.task).await;
         // A successful late claim belongs to the original account only. Undo it with the
         // captured client; never register it under a replacement binding.
-        if let Err(error) = self.check(TaskRunCheck::Launching(
+        let checked = self.check(TaskRunCheck::Launching(
             result.as_ref().ok().and_then(|t| t.issue_id.as_deref()),
-        )) {
-            if result.is_ok() {
+        ));
+        let mut task = match result {
+            Ok(task) => task,
+            Err(error) => return checked.and(Err(error)),
+        };
+        let same_target =
+            task.id == self.task && normalized_issue_ref(task.issue_id.as_deref()) == issue;
+        // Node claims never reach ordinary compensation, even on a late response. Require
+        // explicit dispatch of this target before attempting one release on the original client.
+        if task.has_node_evidence() {
+            if same_target
+                && task.status == "dispatched"
+                && pending
+                    .agent_id
+                    .as_ref()
+                    .is_none_or(|id| task.agent_id.as_ref() == Some(id))
+                && pending
+                    .parent_task_id
+                    .as_ref()
+                    .is_none_or(|id| task.parent_task_id.as_ref() == Some(id))
+            {
                 release_after_run_start_failure(client, &self.runtime, self.task).await;
             }
+            return checked.and(Err(MulticaError::NodeDeliveryUnavailable));
+        }
+        if let Err(error) = checked {
+            release_after_run_start_failure(client, &self.runtime, self.task).await;
             return Err(error);
         }
-        let mut task = result?;
-        if task.id != self.task
-            || normalized_issue_ref(task.issue_id.as_deref()) != issue
+        if !same_target
             || matches!((&pending.agent_id, &task.agent_id), (Some(a), Some(b)) if a != b)
             || matches!((&pending.parent_task_id, &task.parent_task_id), (Some(a), Some(b)) if a != b)
             || retry_parent.is_some_and(|parent| {
@@ -1192,6 +1218,9 @@ pub async fn get_remote_task_requirement<R: tauri::Runtime>(
         let result = client.get_task_requirement(&scope.runtime, &task_id).await;
         scope.check(TaskRunCheck::Unoccupied(issue.as_deref()))?;
         let task = result?;
+        if task.has_node_evidence() {
+            return Err(MulticaError::NodeDeliveryUnavailable);
+        }
         if task.id != task_id
             || task.status != "queued"
             || normalized_issue_ref(task.issue_id.as_deref()) != issue.as_deref()
@@ -2078,12 +2107,13 @@ pub async fn rerun_remote_issue<R: tauri::Runtime>(
                     && crate::multica::vm::normalized_issue_ref(r.issue_id.as_deref())
                         == Some(issue_id.as_str())
             })
-            || !guard
-                .board_access
-                .reserve(binding_generation, &workspace_id, &issue_id)
         {
             return Err(command_error(MulticaError::ClaimConflict.into()));
         }
+        guard
+            .board_access
+            .reserve(binding_generation, &workspace_id, &issue_id)
+            .map_err(|e| command_error(e.into()))?;
         client
     };
     let response = client.rerun_issue(&issue_id).await;
@@ -2799,13 +2829,13 @@ mod tests {
         ]
     }
 
-    #[tokio::test]
-    async fn remote_draft_prefill_checks_binding_after_detail_without_claiming() {
+    fn draft_app(
+        root: &tempfile::TempDir,
+        listener: &tokio::net::TcpListener,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         use crate::multica::loop_::WorkspaceSync;
         use crate::state::DesktopContext;
         let app = tauri::test::mock_app();
-        let root = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = gold_band::config::RuntimeConfig::default();
         config.desktop_language = gold_band::config::DesktopLanguage::ZhCn;
         config.desktop_multica_pat = Some("A".into());
@@ -2827,7 +2857,311 @@ mod tests {
         app.manage(WorkspaceSync::default());
         let shared = crate::multica::shared_state();
         shared.lock().unwrap().set_runtime_id("ws", "rid");
-        app.manage(shared.clone());
+        app.manage(shared);
+        app
+    }
+
+    const NODE_UNAVAILABLE: &str = "multica.node-delivery-unavailable";
+
+    #[tokio::test]
+    async fn node_delivery_summary_keeps_rows_and_blocks_issue_replacement() {
+        use crate::multica::board::Occupancy;
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        let shared = app.state::<SharedMulticaState>();
+        let rows = r#"{"tasks":[{"id":"node","status":"queued","issue_id":"i","flow":null},{"id":"t","status":"queued","issue_id":"j","flow_node_run_id":null}]}"#;
+        let (result, _) = tokio::join!(
+            get_remote_execution_summary(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                "ws".into()
+            ),
+            draft_fixture_reply(&listener, "GET", "pending", rows, || {})
+        );
+        let summary = result.unwrap();
+        assert!(summary.sync_complete);
+        assert_eq!(summary.tasks.len(), 2);
+        let access = &mut shared.lock().unwrap().board_access;
+        let read = access.begin(0, "ws", true);
+        access.observe_board(
+            "ws",
+            read,
+            false,
+            Some(
+                [
+                    ("i".into(), Occupancy::QueuedOnly),
+                    ("j".into(), Occupancy::QueuedOnly),
+                ]
+                .into(),
+            ),
+        );
+        access.reserve(0, "ws", "j").unwrap();
+        assert!(matches!(
+            access.reserve(0, "ws", "i"),
+            Err(MulticaError::NodeDeliveryUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn node_delivery_summary_projects_only_the_exact_node() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        let rows = r#"[{"id":"n","status":"queued","issue_id":"i","flow":{"run":{}}},{"id":"t","status":"queued","issue_id":"i","flow_node_run_id":null}]"#;
+        let (result, _) = tokio::join!(
+            get_remote_execution_summary(
+                app.handle().clone(),
+                app.state(),
+                app.state(),
+                "ws".into()
+            ),
+            draft_fixture_reply(&listener, "GET", "pending", rows, || {})
+        );
+        let tasks = serde_json::to_value(result.unwrap().tasks).unwrap();
+        assert_eq!(tasks[0]["id"], "n");
+        assert_eq!(tasks[0]["nodeDeliveryUnavailable"], true);
+        assert!(tasks[0].get("flow").is_none());
+        assert_eq!(tasks[1]["id"], "t");
+        assert!(tasks[1].get("nodeDeliveryUnavailable").is_none());
+    }
+
+    #[tokio::test]
+    async fn node_delivery_rerun_distinguishes_real_conflicts() {
+        use crate::multica::board::Occupancy;
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        let shared = app.state::<SharedMulticaState>();
+        for (limit, status, expected) in [
+            (
+                Occupancy::Vacant,
+                "queued",
+                MulticaError::ClaimConflict.code(),
+            ),
+            (
+                Occupancy::QueuedOnly,
+                "running",
+                MulticaError::ClaimConflict.code(),
+            ),
+            (Occupancy::QueuedOnly, "queued", NODE_UNAVAILABLE),
+        ] {
+            let rows = serde_json::json!([{"id":"n","status":"queued","issue_id":"i","flow":null},{"id":"t","status":status,"issue_id":"i"}]).to_string();
+            let (result, _) = tokio::join!(
+                get_remote_execution_summary(
+                    app.handle().clone(),
+                    app.state(),
+                    app.state(),
+                    "ws".into()
+                ),
+                draft_fixture_reply(&listener, "GET", "pending", &rows, || {})
+            );
+            assert!(result.unwrap().sync_complete);
+            {
+                let access = &mut shared.lock().unwrap().board_access;
+                let read = access.begin(0, "ws", true);
+                access.observe_board("ws", read, false, Some([("i".into(), limit)].into()));
+            }
+            let result = tokio::select! {
+                r = rerun_remote_issue(app.state(), app.handle().clone(), app.state(), "ws".into(), "i".into(), 0, None, "rid".into()) => r,
+                _ = listener.accept() => panic!("blocked rerun sent a POST"),
+            };
+            assert_eq!(result.unwrap_err().code, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn node_delivery_detail_never_prefills_or_claims() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        for (rows, detail) in [
+            (
+                r#"[{"id":"t","status":"queued"}]"#,
+                Some(
+                    r#"{"id":"t","status":"queued","kind":"direct","flow":null,"chat_message":"legacy"}"#,
+                ),
+            ),
+            (
+                r#"[{"id":"t","status":"queued","flow_node_key":"dev"}]"#,
+                None,
+            ),
+        ] {
+            let result = tokio::select! {
+                r = get_remote_task_requirement(app.handle().clone(), app.state(), app.state(), "t".into(), "ws".into(), 0, ExpectedIssueId(None), None) => r,
+                _ = async {
+                    draft_fixture_reply(&listener, "GET", "pending", rows, || {}).await;
+                    if let Some(body) = detail {
+                        draft_fixture_reply(&listener, "GET", "t", body, || {}).await;
+                    }
+                    listener.accept().await.unwrap()
+                } => panic!("unexpected request after node evidence"),
+            };
+            assert_eq!(result.unwrap_err().code, NODE_UNAVAILABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn node_delivery_pending_blocks_send_and_retry_before_claim() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        let shared = app.state::<SharedMulticaState>();
+        let sync = app.state::<crate::multica::loop_::WorkspaceSync>();
+        let (scope, _, client) =
+            TaskExecutionScope::capture(&sync, &shared, &app.state(), 0, "ws", "t", None).unwrap();
+        let parent = TaskExecutionScope {
+            task: "parent",
+            runtime: scope.runtime.clone(),
+            ..scope
+        };
+        let child = json!({"id":"t","status":"queued","agent_id":"a","issue_id":"i","kind":"direct","parent_task_id":"parent"});
+        let owner = claimed_owner(&serde_json::from_value(child.clone()).unwrap());
+        for marker in [
+            json!({"flow":{"run":{"id":"r"},"node":{"id":"n"},"round":1}}),
+            json!({"flow":null}),
+            json!({"flow":false}),
+            json!({"flow":{}}),
+            json!({"flow_node_key":null}),
+            json!({"flow_node_name":""}),
+            json!({"flow_round":0}),
+            json!({"flow_node_run_id":""}),
+            json!({"flow_node_run_id":{}}),
+        ] {
+            let mut row = child.clone();
+            row.as_object_mut()
+                .unwrap()
+                .extend(marker.as_object().unwrap().clone());
+            let rows = json!([row]).to_string();
+            for retry in [false, true] {
+                let result = tokio::select! {
+                    r = async {
+                        if retry { parent.claim_retry(&client, &owner).await }
+                        else { scope.claim_queued(&client, Some("i")).await }
+                    } => r,
+                    _ = async {
+                        draft_fixture_reply(&listener, "GET", "pending", &rows, || {}).await;
+                        listener.accept().await.unwrap()
+                    } => panic!("node {marker} reached batch status or claim (retry={retry})"),
+                };
+                assert_eq!(result.err().unwrap().code(), NODE_UNAVAILABLE);
+                assert!(shared.lock().unwrap().launching_tasks.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn node_delivery_retry_rejects_late_evidence_before_reusing_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        let shared = app.state::<SharedMulticaState>();
+        let sync = app.state::<crate::multica::loop_::WorkspaceSync>();
+        let (scope, _, client) =
+            TaskExecutionScope::capture(&sync, &shared, &app.state(), 0, "ws", "parent", None)
+                .unwrap();
+        let pending = r#"[{"id":"t","issue_id":"i","agent_id":"a","parent_task_id":"parent","status":"queued","parent_output":"flow","flow_node_run_id":null}]"#;
+        let owner = claimed_owner(&serde_json::from_str::<Vec<RemoteTask>>(pending).unwrap()[0]);
+        for (parent, release) in [("parent", true), ("different", false)] {
+            let claim = serde_json::json!({"task":{"id":"t","agent_id":"a","issue_id":"i","parent_task_id":parent,"status":"dispatched","flow_node_run_id":"nr"}}).to_string();
+            let mut released = false;
+            let serve = async {
+                draft_fixture_reply(&listener, "GET", "pending", pending, || {}).await;
+                draft_fixture_reply(
+                    &listener, "POST", "/api/daemon/tasks/batch-status",
+                    r#"[{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"todo"}]"#,
+                    || {},
+                ).await;
+                draft_fixture_reply(&listener, "POST", "t/claim", &claim, || {}).await;
+                if release {
+                    draft_fixture_reply(&listener, "POST", "t/release", "{}", || released = true)
+                        .await;
+                }
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = scope.claim_retry(&client, &owner) => r,
+                _ = serve => panic!("unexpected request after retry claim"),
+            };
+            assert_eq!(result.err().unwrap().code(), NODE_UNAVAILABLE);
+            assert_eq!(released, release);
+            assert!(shared.lock().unwrap().launching_tasks.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn node_delivery_claim_only_compensates_confirmed_target_once() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        let shared = app.state::<SharedMulticaState>();
+        let sync = app.state::<crate::multica::loop_::WorkspaceSync>();
+        let (scope, _, client) =
+            TaskExecutionScope::capture(&sync, &shared, &app.state(), 0, "ws", "t", None).unwrap();
+        let pending = r#"[{"id":"other","status":"queued","flow":false},{"id":"t","agent_id":"a","status":"queued","kind":"direct","flow_node_run_id":null,"parent_output":"flow"}]"#;
+        for (change, release, rebind) in [
+            (json!({}), true, false),
+            (json!({"status":"running"}), false, false),
+            (json!({"status":""}), false, false),
+            (json!({"id":"other"}), false, false),
+            (json!({"issue_id":"other"}), false, false),
+            (json!({"agent_id":"other"}), false, false),
+            (json!({"status":"queued"}), false, true),
+        ] {
+            let mut task = json!({"id":"t","status":"dispatched","agent_id":"a","flow":[]});
+            task.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let mut released = false;
+            let serve = async {
+                draft_fixture_reply(&listener, "GET", "pending", pending, || {}).await;
+                draft_fixture_reply(
+                    &listener,
+                    "POST",
+                    "t/claim",
+                    &json!({"task":task}).to_string(),
+                    || {
+                        if rebind {
+                            *sync.try_binding().unwrap() += 1;
+                        }
+                    },
+                )
+                .await;
+                if release {
+                    draft_fixture_reply(&listener, "POST", "t/release", "{}", || released = true)
+                        .await;
+                }
+                listener.accept().await.unwrap()
+            };
+            let result = tokio::select! {
+                r = scope.claim_queued(&client, None) => r,
+                _ = serve => panic!("unconfirmed claim released or replayed: {change}"),
+            };
+            assert!(result.is_err(), "node claim admitted to legacy startup");
+            assert_eq!(released, release, "{change}");
+            assert_eq!(
+                result.err().unwrap().code(),
+                if rebind {
+                    MulticaError::ConnectCancelled.code()
+                } else {
+                    NODE_UNAVAILABLE
+                }
+            );
+            let state = shared.lock().unwrap();
+            assert!(state.launching_tasks.is_empty() && state.active_runs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_draft_prefill_checks_binding_after_detail_without_claiming() {
+        use crate::multica::loop_::WorkspaceSync;
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = draft_app(&root, &listener);
+        let shared = app.state::<SharedMulticaState>();
         // R2 can advertise the exact same queued T2/issue. That does not transfer an R1 draft.
         let sync = app.state::<WorkspaceSync>();
         let (send_scope, _, send_client) =
@@ -4029,6 +4363,7 @@ mod tests {
             readiness: None,
             attachments: Vec::new(),
             dpms_link_pending: false,
+            node_delivery_unavailable: false,
         }
     }
 

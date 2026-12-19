@@ -379,6 +379,34 @@ it('discovers a later local pending task without an event; background tabs and s
   });
 });
 
+it.each(['detail error', 'detail flag', 'dispatched summary'] as const)('directs unsupported cloud workflow node tasks to Multica without preparing or retrying (%s)', async source => {
+  const dispatched = source === 'dispatched summary';
+  const { task, summary, detail, dispatch } = remoteBoard(dispatched ? 'done' : 'todo');
+  if (dispatched) dispatch.mockResolvedValue('node');
+  else if (source === 'detail flag') detail.mockResolvedValueOnce({ ...task, nodeDeliveryUnavailable: true });
+  else detail.mockRejectedValueOnce({ code: 'multica.node-delivery-unavailable', params: {} });
+  await withBoardPage(async host => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      if (dispatched) {
+        const node = { ...task, id: 'node', nodeDeliveryUnavailable: true };
+        summary.mockResolvedValue({ bindingGeneration: 17, runtimeId: 'rid', workspaceId: 'board', syncComplete: true, tasks: [task, node] });
+        detail.mockResolvedValue(node);
+      }
+      await act(async () => action(host, dispatched ? 'rerunTask' : 'executeTask')!.click());
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe('当前版本暂不支持执行云端工作流节点任务，请前往 Multica 处理。');
+      expect(buttonByText(host, 'common.refresh')).toBeUndefined();
+      expect(host.querySelector('[data-conversation-composer="quick"]')).toBeNull();
+      expect(detail).toHaveBeenCalledTimes(dispatched ? 0 : 1);
+      expect(dispatch).toHaveBeenCalledTimes(dispatched ? 1 : 0);
+    } finally { vi.useRealTimers(); }
+  });
+}, 20_000);
+
 it('keeps a transient detail failure on the same task and runtime for read-only retry', async () => {
   const { task, detail, dispatch } = remoteBoard();
   detail.mockRejectedValueOnce({ code: 'multica.network-failed', params: { message: 'timeout' } }).mockResolvedValue(task);

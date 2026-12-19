@@ -1201,6 +1201,7 @@
       "connect-cancelled": "已取消連線。",
       "invalid-address": "連線網址無效：必須是合法的 http(s) 網址。",
       "network-failed": "Multica 網路請求失敗：{{message}}",
+      "node-delivery-unavailable": "目前版本尚不支援執行雲端工作流節點任務，請前往 Multica 處理。",
       "register-failed": "Daemon 註冊失敗：{{message}}",
       "runtime-offline": "執行時未就緒，請稍後重試。",
       "session-resume-failed": "工作階段還原失敗，將以全新任務重跑。",

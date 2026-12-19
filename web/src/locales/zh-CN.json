@@ -1207,6 +1207,7 @@
       "connect-cancelled": "已取消连接。",
       "invalid-address": "连接地址无效：必须是合法的 http(s) 地址。",
       "network-failed": "Multica 网络请求失败：{{message}}",
+      "node-delivery-unavailable": "当前版本暂不支持执行云端工作流节点任务，请前往 Multica 处理。",
       "register-failed": "Daemon 注册失败：{{message}}",
       "runtime-offline": "运行时未就绪，请稍后重试。",
       "session-resume-failed": "会话恢复失败，将以全新任务重跑。",

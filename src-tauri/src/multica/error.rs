@@ -28,6 +28,8 @@ pub enum MulticaError {
     RegisterFailed(String),
     #[error("multica claim conflict")]
     ClaimConflict,
+    #[error("multica node delivery unavailable")]
+    NodeDeliveryUnavailable,
     #[error("issue rerun outcome unknown")]
     RerunUnconfirmed,
     #[error("issue rerun accepted without a usable task receipt")]
@@ -83,6 +85,7 @@ impl MulticaError {
             Self::NetworkFailed(_) => "multica.network-failed",
             Self::RegisterFailed(_) => "multica.register-failed",
             Self::ClaimConflict => "multica.claim-conflict",
+            Self::NodeDeliveryUnavailable => "multica.node-delivery-unavailable",
             Self::RerunUnconfirmed => "remote.rerun-unconfirmed",
             Self::RerunAcceptedUnlinked => "remote.rerun-accepted-unlinked",
             Self::RerunRejected => "remote.rerun-rejected",

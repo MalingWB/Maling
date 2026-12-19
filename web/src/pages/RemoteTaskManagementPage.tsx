@@ -15,7 +15,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Page, PageHeader } from '@/components/PageScaffold';
 import type { RemotePreparation } from './RemoteTaskPreparationPage';
-import { canRerunIssueCard, RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
+import { canPrepareRemoteTask, canRerunIssueCard, NODE_DELIVERY_UNAVAILABLE_KEY, RemoteTaskBoard } from '@/components/conversation/RemoteTaskBoard';
 import { MulticaConnectDialog } from '@/components/conversation/MulticaConnectDialog';
 import { MulticaConnectionSettingsDialog } from '@/components/conversation/MulticaConnectionSettingsDialog';
 import { cn } from '@/lib/utils';
@@ -599,7 +599,7 @@ export function RemoteTaskManagementPage({
   }
 
   async function handlePrepareRemoteTask(task: RemoteTaskVm) {
-    if (executionStale || task.status !== 'queued' || task.workspaceId !== effectiveWorkspaceId || bindingGeneration === undefined) return;
+    if (executionStale || !canPrepareRemoteTask(task) || task.workspaceId !== effectiveWorkspaceId || bindingGeneration === undefined) return;
     const issueId = task.issueRef?.trim();
     if (issueId && workspaceBoard?.issues.some(card => card.issueId === issueId && card.statusCategory === 'todo')) {
       if (openingPreparation.current || !currentExecution?.runtimeId || !actionScope()()) return;
@@ -621,6 +621,7 @@ export function RemoteTaskManagementPage({
         ? await getRemoteTaskRequirement(task.id, task.workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId)
         : await getRemoteTaskRequirement(task.id, task.workspaceId, bindingGeneration, expectedIssueId);
       if (!current()) return;
+      if (detail.nodeDeliveryUnavailable) return setError(t(NODE_DELIVERY_UNAVAILABLE_KEY));
       const requirement = detail.requirement ?? detail.title ?? '';
       // 绑定记 source + remoteTaskId + workspaceId（决策 a/c）：source 是通用层路由键，
       // 本地工作区延迟到执行时由 composer 下拉选，不再随绑定钉死。

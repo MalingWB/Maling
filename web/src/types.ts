@@ -192,6 +192,8 @@ export interface RemoteTaskVm {
   /// 就绪标记（原 is_ready；服务端派生：父 dev issue 已 done 才 true）。仅 pending/detail 行有值，
   /// running/completed 行恒 null（已领取/终态无「能否执行」语义）。旧 server 不发 → null。
   readiness: boolean | null;
+  /// 仅已识别且当前客户端不能执行的云端工作流节点为 true；未标记时仍由详情校验。
+  nodeDeliveryUnavailable?: boolean;
   /// 仅 detail 行回填：composer 按 ID 展示与排除附件，不预下载。发送时后端按 claim 清单下载未排除项。
   /// 空数组表示无附件，或旧 server 未下发附件。
   attachments: RemoteTaskAttachmentVm[];
