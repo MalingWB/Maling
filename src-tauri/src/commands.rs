@@ -5012,14 +5012,15 @@ pub async fn preview_git_commit_message(
     let app = resolve_command_app(state.inner(), Some(&project_id))?;
     spawn_blocking_command(move || {
         let enabled = app.commit_source_marker_enabled().map_err(command_error)?;
-        gold_band::git::GitSourceControlService::default().preview_commit_message(
-            &app.paths.repo_root,
-            workspace_path.as_deref().map(camino::Utf8Path::new),
-            &subject,
-            body.as_deref(),
-            enabled,
-        )
-        .map_err(command_error)
+        gold_band::git::GitSourceControlService::default()
+            .preview_commit_message(
+                &app.paths.repo_root,
+                workspace_path.as_deref().map(camino::Utf8Path::new),
+                &subject,
+                body.as_deref(),
+                enabled,
+            )
+            .map_err(command_error)
     })
     .await
 }

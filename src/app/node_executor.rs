@@ -907,8 +907,7 @@ pub(crate) fn build_worker_invocation(
     // Validate child-to-graph ownership before following its cross-run input locator.
     let workspace_dir =
         super::orchestrator::workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())?;
-    let local =
-        build_predecessor_contexts(app, task_id, run, round, node_id, attempt_id, workflow);
+    let local = build_predecessor_contexts(app, task_id, run, round, node_id, attempt_id, workflow);
     let owner = run
         .worktree
         .as_ref()
@@ -948,7 +947,8 @@ pub(crate) fn build_worker_invocation(
     // Connections are mutable across turns; resolve them on the current durable run.
     // Task policy, by contrast, must be bound to the generation admitted by the caller.
     let current_run = app.run_status(task_id, run_id)?;
-    let commit_origin_enabled = app.task_commit_origin_enabled(task_id, run.task_uuid.as_deref())?;
+    let commit_origin_enabled =
+        app.task_commit_origin_enabled(task_id, run.task_uuid.as_deref())?;
 
     let mcp_resolution_started_at = Instant::now();
     let mcp_mgr = crate::mcp::McpManager::new(app.paths.user_settings_file());

@@ -4352,7 +4352,10 @@ impl App {
         // An edit followed by a restore must not revive a local execution grant.
         // The old second-resolution display timestamp could repeat within one save cycle.
         let now = chrono::Utc::now();
-        let next = template.updated_at.parse::<chrono::DateTime<chrono::Utc>>().ok()
+        let next = template
+            .updated_at
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .ok()
             .and_then(|old| old.checked_add_signed(chrono::Duration::nanoseconds(1)))
             .map_or(now, |minimum| now.max(minimum));
         template.updated_at = next.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
@@ -5176,7 +5179,8 @@ impl App {
 
         // Capture the creator's decision once, before reserving/locking the task. CLI creation
         // must not consult this desktop preference even if it shares the same settings file.
-        let commit_source_marker_enabled = self.desktop_host && self.commit_source_marker_enabled()?;
+        let commit_source_marker_enabled =
+            self.desktop_host && self.commit_source_marker_enabled()?;
         let (task_id, task_dir) = reserve_next_task_dir(&self.paths.tasks_dir())?;
         // Reserving a previously used ID must not carry over a deleted task's grant.
         if let Some(endpoint) = &self.connection_mcp_endpoint {
@@ -7570,7 +7574,7 @@ mod tests {
         AppearancePreference, ColorSchemePreference, DesktopLanguage, DesktopUpdateBadgeState,
         FontSizePreference, FontStackPreference, ManagedAgentId, PersonalizationPreference,
         ProviderDiagnosticSnapshot, RemoteCompletedTask, RuntimeConfig, RuntimeLogLevel,
-        StateConfig, catalog_agent_default_config,
+        SettingsConfig, StateConfig, catalog_agent_default_config,
     };
     use crate::domain::{
         NodeOutcome, NodeType, PauseReason, RoundTrigger, RunOutcome, RunStatus, SessionMode,
@@ -8764,12 +8768,30 @@ mod tests {
             None,
         );
 
+        // Admission needs a valid plan. A missing role then fails the background
+        // launch, after admission, so this exercises convergence rather than preflight.
+        let workflow = serde_json::from_value(serde_json::json!({
+            "version": VERSION, "id": "continue-fixture", "entry": "worker",
+            "nodes": [{"type": "worker", "id": "worker", "provider": "claude-acp", "profile": "missing-fixture-role"}],
+            "edges": [{"from": "worker", "to": crate::dsl::END_NODE, "on": "success"}]
+        })).unwrap();
+        crate::execution_plan::publish_initial_workflow(
+            &app.paths,
+            "task-001",
+            "run-001",
+            workflow,
+            Default::default(),
+        )
+        .unwrap();
+
         let error = app
             .run_continue_background("task-001", "run-001", None, None)
             .unwrap_err();
         let runtime_error = error
             .downcast_ref::<crate::runtime_error::RuntimeError>()
-            .expect("background continue returns a structured launch error");
+            .unwrap_or_else(|| {
+                panic!("background continue must return a structured launch error: {error:#}")
+            });
         assert_eq!(
             runtime_error.info.code_str(),
             "runtime.continue-launch-failed"

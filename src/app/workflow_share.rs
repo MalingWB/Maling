@@ -59,7 +59,11 @@ impl MulticaWorkflowExchange {
     pub(super) fn validate_bundle_limits(&self) -> Result<()> {
         // The current exchange cannot carry immutable resources or negotiate dependency support.
         ensure!(
-            !self.workflow.nodes.iter().any(|node| matches!(node, NodeDsl::Worker(w) if !w.dependencies.is_empty())),
+            !self
+                .workflow
+                .nodes
+                .iter()
+                .any(|node| matches!(node, NodeDsl::Worker(w) if !w.dependencies.is_empty())),
             crate::workflow_dependency::DependencyError::ShareUnsupported
         );
         ensure!(

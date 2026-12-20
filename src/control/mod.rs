@@ -53,7 +53,10 @@ fn decide(
         Some(crate::domain::NodeOutcome::Success) => {
             use crate::workflow_dependency::execution::{needs_receipts, verify};
             if workflow.get_node(&node.node_id).is_none()
-                || run.current_node.as_deref().is_some_and(|id| id != node.node_id && needs_receipts(workflow, id))
+                || run
+                    .current_node
+                    .as_deref()
+                    .is_some_and(|id| id != node.node_id && needs_receipts(workflow, id))
                 || needs_receipts(workflow, &node.node_id)
                     && !app.is_some_and(|app| verify(app, workflow, run, round, node).is_ok())
             {

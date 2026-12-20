@@ -22,7 +22,6 @@ use crate::acp::permission::cancel_pending_permission_requests;
 use crate::artifacts::parse_json_artifact;
 use crate::config::DesktopLanguage;
 use crate::control::{ControlDecision, decide_runtime_step};
-use crate::workflow_dependency::execution as dependency_execution;
 use crate::domain::{
     InvocationKind, NodeOutcome, PauseReason, RoundTrigger, RunOutcome, RunStatus, SessionMode,
     TurnControlMode, VERSION,
@@ -93,6 +92,7 @@ use crate::runtime_error::{
     manual_runtime_error_info, normalize_runtime_error, runtime_error,
 };
 use crate::storage::{append_jsonl, read_json, write_json};
+use crate::workflow_dependency::execution as dependency_execution;
 use crate::workflow_model_binding::{
     TaskAuthoringWorkflow, WorkflowModelBindings, validate_and_inject,
 };
@@ -1461,7 +1461,9 @@ fn prepare_run_snapshot(
     write_json(&app.paths.run_file(task_id, &run_id), &run)?;
     drop(admission);
     prepared.runtime_candidate = runtime_candidate;
-    if let Some(source) = dynamic_source && dependency_execution::has_executables(&validated.raw) {
+    if let Some(source) = dynamic_source
+        && dependency_execution::has_executables(&validated.raw)
+    {
         crate::workflow_dependency::runner::bind_dynamic(app, &run, source, &validated.raw)?;
     }
     if let Some(auto_config) = auto_config {
@@ -2278,15 +2280,7 @@ fn run_continue_with_launch_signal(
         // advance must deliver the pending transition, not restart the group.
         if expected_execution_id.is_none() {
             let id = resume_execution_id(&node);
-            commit_fixed_run_continue(
-                app,
-                task_id,
-                run_id,
-                &round,
-                &mut node,
-                &id,
-                None,
-            )?;
+            commit_fixed_run_continue(app, task_id, run_id, &round, &mut node, &id, None)?;
         }
         run = app.run_status(task_id, run_id)?;
         round.status = RunStatus::Running;
@@ -3463,7 +3457,9 @@ fn check_resume_dependencies(
 // Recovering an already committed outcome only advances the cursor. It does
 // not run the worker again and must not replace its execution identity.
 fn resume_execution_id(node: &NodeState) -> String {
-    if has_pending_control_transition(node) && let Some(id) = &node.runtime_execution_id {
+    if has_pending_control_transition(node)
+        && let Some(id) = &node.runtime_execution_id
+    {
         return id.clone();
     }
     next_runtime_execution_id()
@@ -3659,7 +3655,8 @@ pub(crate) fn run_continue_background_checked(
         let validated = validate_workflow_snapshot(workflow)?;
         if expected.is_some() {
             app.validate_workflow_agents(&validated)?;
-            let _ = resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
+            let _ =
+                resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)?;
         }
         check_resume_dependencies(app, &validated, &initial_run, &round, &node)?;
     }
@@ -4623,7 +4620,13 @@ pub(crate) fn retry_current_node(
     let gated = dependency_execution::needs_receipts(&validated, expected_node_id);
     if gated {
         let run = app.run_status(task_id, run_id)?;
-        dependency_execution::preflight_snapshot(app, task_id, Some(run_id), run.worktree.as_ref().and_then(|ws| ws.graph_owner.as_ref()), &validated.raw)?;
+        dependency_execution::preflight_snapshot(
+            app,
+            task_id,
+            Some(run_id),
+            run.worktree.as_ref().and_then(|ws| ws.graph_owner.as_ref()),
+            &validated.raw,
+        )?;
     }
     let resolved_profiles =
         resolve_workflow_profiles(&app.paths, &validated.raw, app.config.desktop_language)
@@ -4663,7 +4666,8 @@ pub(crate) fn retry_current_node(
         if gated {
             dependency_execution::ensure_settled(app, &run, &round, &node)?;
         }
-        let current_plan = crate::execution_plan::read_manifest_snapshot(&app.paths, task_id, run_id)?;
+        let current_plan =
+            crate::execution_plan::read_manifest_snapshot(&app.paths, task_id, run_id)?;
         if current_plan.plan_revision != expected_plan_revision {
             return Err(crate::execution_plan::ExecutionPlanError::new(
                 crate::execution_plan::error::REVISION_CONFLICT,
@@ -14912,7 +14916,9 @@ fn build_dynamic_worker_invocation(
         &ctx.app.config.agents,
     )?);
     let invocation = WorkerInvocation {
-        commit_origin_enabled: ctx.app.task_commit_origin_enabled(ctx.task_id, ctx.task_uuid)?,
+        commit_origin_enabled: ctx
+            .app
+            .task_commit_origin_enabled(ctx.task_id, ctx.task_uuid)?,
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
         runtime_control_intent: RuntimeControlIntent::Unchanged,

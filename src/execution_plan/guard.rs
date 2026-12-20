@@ -51,7 +51,8 @@ pub fn evaluate_current_workflow(
         if let (Some(NodeDsl::Worker(before)), NodeDsl::Worker(after)) =
             (previous_nodes.get(current_node_id).copied(), *next_node)
             && (!before.dependencies.is_empty() || !after.dependencies.is_empty())
-            && (previous.id != next.id || node_signature(previous_nodes[current_node_id]) != node_signature(next_node))
+            && (previous.id != next.id
+                || node_signature(previous_nodes[current_node_id]) != node_signature(next_node))
         {
             issues.push(ExecutionPlanError::new(
                 error::CURRENT_NODE_IDENTITY_CHANGED,
