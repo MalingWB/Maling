@@ -1,0 +1,483 @@
+use std::fs;
+use std::io::Read;
+
+use super::*;
+use crate::config::{DesktopLanguage, RemoteTranscriptOrigin};
+use crate::multica_delivery::{BlockCategory, FieldValue};
+use source::DirectFixture;
+
+const PASS: &[u8] = br#"{"conclusion":"pass"}"#;
+const REPORT_SCHEMA: &[u8] = br#"[{"key":"report","type":"file","required":true}]"#;
+
+pub(super) fn setup() -> (tempfile::TempDir, GoldBandPaths, DeliveryTask) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut paths = GoldBandPaths::new(temp.path().to_str().unwrap());
+    paths.user_gold_band_root = temp.path().join("home").try_into().unwrap();
+    let task = DeliveryTask {
+        owner: RemoteRetryOwner {
+            origin: RemoteTranscriptOrigin {
+                server: "https://cloud.test".into(),
+                account: "me@test".into(),
+            },
+            workspace_id: "workspace-1".into(),
+            runtime_id: "runtime-1".into(),
+            agent_id: "agent-1".into(),
+            issue_id: Some("issue-1".into()),
+            project_id: paths.project_id.clone(),
+            task_uuid: "59c66833-4ebf-46b0-8baf-2566a0649b15".into(),
+            run_uuid: "f23cedf2-45a1-4d48-bc8f-4fd48aef461c".into(),
+        },
+        remote_task_id: "remote-1".into(),
+        flow_run_id: "flow-1".into(),
+        flow_node_id: "dev".into(),
+        flow_round: 1,
+    };
+    (temp, paths, task)
+}
+
+fn write_result(turn: &DeliveryTurn, result: &[u8]) {
+    fs::write(turn.path().join("result.json"), result).unwrap();
+}
+
+fn record(store: &DeliveryStore, task: &DeliveryTask) -> DeliveryRecord {
+    store
+        .load(&task.owner, &task.remote_task_id)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn development_pass_keeps_the_claim_bytes_and_actual_source() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let schema = br#"[ {"key":"pr", "type":"link", "required":true} ]"#;
+    let turn = store
+        .begin(&task, Some(schema), f.source.clone(), 0)
+        .unwrap();
+    let section = turn.system_section(DesktopLanguage::ZhCn).unwrap();
+    assert!(section.content.contains("result.json"));
+    assert!(section.content.contains(turn.path().to_str().unwrap()));
+    assert!(record(&store, &task).draft.is_none());
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","fields":{"pr":"https://git.test/42"}}"#,
+    );
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, revision);
+    assert_eq!(saved.task, task);
+    assert_eq!(saved.source, f.source);
+    assert_eq!(saved.output_schema.as_deref(), Some(schema.as_slice()));
+    assert!(
+        matches!(saved.draft, Some(Delivery::Pass { fields, .. }) if fields["pr"] == FieldValue::Text("https://git.test/42".into()))
+    );
+}
+
+#[test]
+fn test_failure_recovers_defects_and_opens_only_the_frozen_report_at_its_version() {
+    let (_tmp, paths, mut task) = setup();
+    task.flow_node_id = "test".into();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .unwrap();
+    let original = turn.path().join("files/report.html");
+    fs::write(&original, b"frozen").unwrap();
+    write_result(&turn, br#"{"conclusion":"fail","reason":"mismatch","fields":{"report":{"file":"report.html"}},"defects":[{"title":"wrong total","severity":"major","found_stage":"test"}]}"#);
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    drop(store);
+    // Even a replacement at the exact same path is not a recovery source.
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::write(original, b"changed").unwrap();
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    assert!(
+        matches!(record(&reopened, &task).draft, Some(Delivery::Fail { defects, .. }) if defects.len() == 1 && defects[0].title == "wrong total")
+    );
+    let open = |owner: &RemoteRetryOwner, rev, field: &str| {
+        reopened.open_attachment(owner, &task.remote_task_id, rev, field)
+    };
+    let mut bytes = Vec::new();
+    open(&task.owner, revision, "report")
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"frozen");
+    assert!(open(&task.owner, revision, "report.html").is_err());
+    assert!(open(&task.owner, revision - 1, "report").is_err());
+    let mut wrong = task.owner.clone();
+    wrong.issue_id = Some("other".into());
+    assert!(open(&wrong, revision, "report").is_err());
+    assert!(
+        reopened
+            .load(&wrong, &task.remote_task_id)
+            .unwrap()
+            .is_none()
+    );
+
+    let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    let next = reopened
+        .begin(&task, Some(REPORT_SCHEMA), retry.source.clone(), revision)
+        .unwrap();
+    assert!(open(&task.owner, revision, "report").is_err());
+    assert!(matches!(
+        reopened.promote(next, &retry.finish()),
+        Err(StoreError::File(_))
+    ));
+    assert!(record(&reopened, &task).draft.is_none());
+}
+
+#[test]
+fn exhausted_snapshot_budget_rolls_back_the_promotion_and_cleans_the_files() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    // Simulate a full store without writing 1,000 MiB of unrelated attachments.
+    store
+        .connection()
+        .unwrap()
+        .execute("UPDATE quota SET used=?1", [MAX_COMMITTED_BYTES])
+        .unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .unwrap();
+    let revision = turn.revision();
+    fs::write(turn.path().join("files/report.html"), b"report").unwrap();
+    write_result(
+        &turn,
+        br#"{"conclusion":"pass","fields":{"report":{"file":"report.html"}}}"#,
+    );
+    assert!(matches!(
+        store.promote(turn, &f.finish()),
+        Err(StoreError::Capacity)
+    ));
+    let current = record(&store, &task);
+    assert_eq!(current.revision, revision);
+    assert!(current.draft.is_none());
+    assert!(
+        fs::read_dir(&store.root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_type()
+            .unwrap()
+            .is_dir())
+    );
+}
+
+#[test]
+fn blocked_does_not_require_completion_fields() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .unwrap();
+    write_result(
+        &turn,
+        br#"{"conclusion":"blocked","category":"upstream","reason":"awaiting review"}"#,
+    );
+    store.promote(turn, &f.finish()).unwrap();
+    assert!(matches!(
+        record(&store, &task).draft,
+        Some(Delivery::Blocked {
+            category: BlockCategory::Upstream,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn retry_fences_late_writes_across_store_instances_and_binds_the_actual_finish() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let peer = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    let old = store.begin(&task, None, first.source.clone(), 0).unwrap();
+    write_result(&old, PASS);
+    assert!(matches!(
+        peer.begin(&task, None, first.source.clone(), 0),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        peer.begin(&task, None, first.source.clone(), old.revision()),
+        Err(StoreError::Conflict)
+    ));
+    let new = peer
+        .begin(&task, None, retry.source.clone(), old.revision())
+        .unwrap();
+    assert_ne!(old.path(), new.path());
+    write_result(&new, br#"{"conclusion":"pass","note":"current"}"#);
+    let revision = peer.promote(new, &retry.finish()).unwrap();
+    assert!(matches!(
+        store.promote(old, &first.finish()),
+        Err(StoreError::Conflict)
+    ));
+    assert!(
+        matches!(record(&store, &task).draft, Some(Delivery::Pass { note: Some(note), .. }) if note == "current")
+    );
+    let later = DirectFixture::new(&task.owner, "prompt-2", 0);
+    let turn = store
+        .begin(&task, None, later.source.clone(), revision)
+        .unwrap();
+    write_result(&turn, PASS);
+    assert!(matches!(
+        store.promote(turn, &first.finish()),
+        Err(StoreError::InvalidSource)
+    ));
+    assert!(record(&peer, &task).draft.is_none());
+}
+
+#[test]
+fn stale_retry_cannot_revoke_a_newer_draft_even_with_the_latest_revision() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    let old = store.begin(&task, None, first.source.clone(), 0).unwrap();
+    let new = store
+        .begin(&task, None, retry.source.clone(), old.revision())
+        .unwrap();
+    write_result(&new, PASS);
+    let revision = store.promote(new, &retry.finish()).unwrap();
+    let peer = DeliveryStore::open(&paths).unwrap();
+    let saved = record(&peer, &task);
+    assert_eq!(saved.revision, revision);
+    assert!(saved.draft.is_some());
+    let replay = peer.begin(&task, None, first.source.clone(), saved.revision);
+    let current = record(&store, &task);
+    assert!(
+        matches!(replay, Err(StoreError::Conflict)),
+        "retry replay returned {:?}; current record: {current:?}",
+        replay.err()
+    );
+    assert_eq!(current.revision, saved.revision);
+    assert_eq!(current.source, saved.source);
+    assert_eq!(current.draft, saved.draft);
+}
+
+#[test]
+fn stale_turn_conflicts_before_reading_its_missing_result() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    let old = store.begin(&task, None, first.source.clone(), 0).unwrap();
+    let new = store
+        .begin(&task, None, retry.source.clone(), old.revision())
+        .unwrap();
+    let result = store.promote(old, &first.finish());
+    assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+    let current = record(&store, &task);
+    assert_eq!(current.revision, new.revision());
+    assert_eq!(current.source, retry.source);
+    assert!(current.draft.is_none());
+}
+
+#[test]
+fn direct_can_freeze_before_run_completion_but_only_publish_after_success() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let mut expected = 0;
+    for retry in 0..=1 {
+        let f = DirectFixture::new(&task.owner, "prompt-1", retry);
+        let mut running = f.run.clone();
+        running.status = crate::domain::RunStatus::Running;
+        running.outcome = None;
+        running.execution.phase = crate::runtime::RuntimeExecutionPhase::RunningNode;
+        let mut early = f.finish();
+        early.current.run = &running;
+        let turn = store
+            .begin(&task, None, f.source.clone(), expected)
+            .unwrap();
+        expected = turn.revision();
+        write_result(&turn, PASS);
+        let frozen = store
+            .freeze(
+                turn,
+                &early.current,
+                early.lifecycle,
+                early.pending_interaction,
+            )
+            .unwrap();
+        assert!(record(&store, &task).draft.is_none());
+        if retry == 0 {
+            assert!(matches!(
+                store.publish(frozen, &early, None),
+                Err(StoreError::InvalidSource)
+            ));
+            assert!(record(&store, &task).draft.is_none());
+        } else {
+            store.publish(frozen, &f.finish(), None).unwrap();
+            assert!(matches!(
+                record(&store, &task).draft,
+                Some(Delivery::Pass { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn replacement_after_freeze_rejects_publication_and_discards_only_the_old_snapshot() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let first = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let old = store
+        .begin(&task, Some(REPORT_SCHEMA), first.source.clone(), 0)
+        .unwrap();
+    let revision = old.revision();
+    let original = old.path().to_owned();
+    let report = br#"{"conclusion":"pass","fields":{"report":{"file":"report.html"}}}"#;
+    write_result(&old, report);
+    fs::write(original.join("files/report.html"), b"old").unwrap();
+    let finish = first.finish();
+    let frozen = store
+        .freeze(
+            old,
+            &finish.current,
+            finish.lifecycle,
+            finish.pending_interaction,
+        )
+        .unwrap();
+    assert!(!original.exists());
+    assert!(record(&store, &task).draft.is_none());
+    let old_snapshot = fs::read_dir(&store.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+
+    let peer = DeliveryStore::open(&paths).unwrap();
+    let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    let new = peer
+        .begin(&task, Some(REPORT_SCHEMA), retry.source.clone(), revision)
+        .unwrap();
+    write_result(&new, report);
+    fs::write(new.path().join("files/report.html"), b"new").unwrap();
+    let latest = peer.promote(new, &retry.finish()).unwrap();
+    assert!(matches!(
+        store.publish(frozen, &finish, None),
+        Err(StoreError::Conflict)
+    ));
+    assert!(!old_snapshot.exists());
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, latest);
+    assert_eq!(saved.source, retry.source);
+    assert!(saved.draft.is_some());
+    let mut bytes = Vec::new();
+    store
+        .open_attachment(&task.owner, &task.remote_task_id, latest, "report")
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"new");
+}
+
+#[test]
+fn same_remote_id_is_isolated_by_every_scope_component_and_the_claim_cannot_drift() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let turn = store.begin(&task, None, f.source.clone(), 0).unwrap();
+    write_result(&turn, PASS);
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    for i in 0..5 {
+        let mut other = task.clone();
+        match i {
+            0 => other.owner.origin.server = "https://other.test".into(),
+            1 => other.owner.origin.account.push('2'),
+            2 => other.owner.workspace_id.push('2'),
+            3 => other.owner.runtime_id.push('2'),
+            _ => other.remote_task_id.push('2'),
+        }
+        assert!(
+            store
+                .load(&other.owner, &other.remote_task_id)
+                .unwrap()
+                .is_none()
+        );
+        store.begin(&other, None, f.source.clone(), 0).unwrap();
+        assert!(record(&store, &other).draft.is_none());
+    }
+    let retry = DirectFixture::new(&task.owner, "prompt-2", 0);
+    let mut changed = task.clone();
+    changed.flow_round += 1;
+    assert!(matches!(
+        store.begin(&changed, None, retry.source.clone(), revision),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store.begin(&task, Some(b"[]"), retry.source.clone(), revision),
+        Err(StoreError::Conflict)
+    ));
+    assert!(record(&store, &task).draft.is_some());
+}
+
+#[test]
+fn incomplete_claim_or_url_with_credentials_never_reserves_a_turn() {
+    let (_tmp, paths, mut task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    for invalid in ["https://user@cloud.test", "https://cloud.test/?token=x"] {
+        task.owner.origin.server = invalid.into();
+        assert!(matches!(
+            store.begin(&task, None, f.source.clone(), 0),
+            Err(StoreError::InvalidClaim)
+        ));
+        assert!(
+            store
+                .load(&task.owner, &task.remote_task_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+    task.owner.origin.server = "https://cloud.test".into();
+    task.owner.issue_id = None;
+    assert!(matches!(
+        store.begin(&task, None, f.source.clone(), 0),
+        Err(StoreError::InvalidClaim)
+    ));
+}
+
+#[test]
+fn schema_is_strict_before_reservation_and_enforced_at_freeze() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let oversized = format!("[]{}", " ".repeat(MAX_SCHEMA_BYTES));
+    for invalid in [
+        b"null".as_slice(),
+        br#"[{"key":"a","key":"b","type":"text"}]"#,
+        oversized.as_bytes(),
+    ] {
+        assert!(matches!(
+            store.begin(&task, Some(invalid), f.source.clone(), 0),
+            Err(StoreError::InvalidSchema)
+        ));
+    }
+    let turn = store
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .unwrap();
+    write_result(&turn, PASS);
+    assert!(matches!(
+        store.promote(turn, &f.finish()),
+        Err(StoreError::File(FileError::Schema(_)))
+    ));
+    assert!(record(&store, &task).draft.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_root_must_not_redirect_out_of_user_storage() {
+    let (temp, paths, _) = setup();
+    fs::create_dir_all(paths.user_gold_band_dir()).unwrap();
+    std::os::unix::fs::symlink(
+        temp.path(),
+        paths.user_gold_band_dir().join("multica-delivery"),
+    )
+    .unwrap();
+    assert!(matches!(
+        DeliveryStore::open(&paths),
+        Err(StoreError::UntrustedRoot)
+    ));
+}

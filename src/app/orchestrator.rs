@@ -7248,7 +7248,7 @@ fn dynamic_node_is_bootstrap_dispatch(node: &DynamicNodeState) -> bool {
         && node.chain_id == DYNAMIC_BOOTSTRAP_NODE_ID
 }
 
-fn dynamic_end_summary_is_outer_handoff(
+pub(crate) fn dynamic_end_summary_is_outer_handoff(
     graph: &DynamicGraphState,
     node: &DynamicNodeState,
 ) -> bool {
@@ -9278,7 +9278,7 @@ fn complete_dynamic_graph_success(
     event_result
 }
 
-fn accepted_dynamic_completions(
+pub(crate) fn accepted_dynamic_completions(
     graph: &DynamicGraphState,
 ) -> Result<HashMap<String, DynamicNodeCompletion>> {
     graph
@@ -9370,7 +9370,7 @@ fn ai_dynamic_report_next(next: &DynamicNext) -> AiDynamicReportNext {
     }
 }
 
-fn authoritative_dynamic_completion<'a>(
+pub(crate) fn authoritative_dynamic_completion<'a>(
     graph: &'a DynamicGraphState,
     completions: &'a HashMap<String, DynamicNodeCompletion>,
 ) -> Result<(&'a DynamicNodeState, &'a DynamicNodeCompletion)> {

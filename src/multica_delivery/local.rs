@@ -1,0 +1,322 @@
+//! Backend-only delivery candidates. Call from a blocking worker. No claim credentials,
+//! remote writes or inference of execution success from the presence of a file.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::{Delivery, OutputSchema, parse_delivery_v1, valid_key};
+use crate::acp::{events::AcpLifecycleHeader, interaction::AcpPromptInteractionIdentity};
+use crate::config::RemoteRetryOwner;
+use crate::storage::GoldBandPaths;
+
+mod files;
+pub use files::FileError;
+mod prompt;
+pub use prompt::DeliveryPromptError;
+mod source;
+pub use source::*;
+mod store;
+#[cfg(test)]
+mod tests;
+
+const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+const MAX_COMMITTED_BYTES: u64 = 10 * files::MAX_ATTACHMENT_BYTES;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("delivery.invalid_claim")]
+    InvalidClaim,
+    #[error("delivery.invalid_schema")]
+    InvalidSchema,
+    #[error("delivery.invalid_source")]
+    InvalidSource,
+    #[error("delivery.conflict")]
+    Conflict,
+    #[error("delivery.not_found")]
+    NotFound,
+    #[error("delivery.capacity")]
+    Capacity,
+    #[error("delivery.untrusted_root")]
+    UntrustedRoot,
+    #[error("delivery.unavailable")]
+    Unavailable,
+    #[error("delivery.corrupt")]
+    Corrupt,
+    #[error("delivery.file")]
+    File(#[from] FileError),
+    #[error("delivery.io")]
+    Io(#[from] std::io::Error),
+    #[error("delivery.sqlite")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// Immutable identity from the claim. `flow_node_id` means flow.node.id, not the
+/// server's node-run row or the local execution node in `DeliverySource`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliveryTask {
+    pub owner: RemoteRetryOwner,
+    pub remote_task_id: String,
+    pub flow_run_id: String,
+    pub flow_node_id: String,
+    pub flow_round: u32,
+}
+
+impl DeliveryTask {
+    fn validate(&self) -> Result<(), StoreError> {
+        let owner = &self.owner;
+        let server = url::Url::parse(&owner.origin.server).map_err(|_| StoreError::InvalidClaim)?;
+        if !matches!(server.scheme(), "http" | "https")
+            || !server.username().is_empty()
+            || server.password().is_some()
+            || server.query().is_some()
+            || server.fragment().is_some()
+            || self.flow_round == 0
+            || !owner.issue_id.as_deref().is_some_and(valid_key)
+            || ![
+                &owner.origin.server,
+                &owner.origin.account,
+                &owner.workspace_id,
+                &owner.runtime_id,
+                &owner.agent_id,
+                &owner.project_id,
+                &owner.task_uuid,
+                &owner.run_uuid,
+                &self.remote_task_id,
+                &self.flow_run_id,
+                &self.flow_node_id,
+            ]
+            .into_iter()
+            .all(|s| valid_key(s))
+        {
+            return Err(StoreError::InvalidClaim);
+        }
+        Ok(())
+    }
+}
+
+/// Non-serializable, single-use authority to freeze this particular invocation.
+/// Dropping it abandons the output; it never restores the previous draft.
+pub struct DeliveryTurn {
+    root: PathBuf,
+    task: DeliveryTask,
+    revision: u64,
+    source: DeliverySource,
+    output: files::OutputDir,
+    schema: OutputSchema,
+    schema_json: Vec<u8>,
+}
+
+impl DeliveryTurn {
+    pub fn path(&self) -> &Path {
+        self.output.path()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn schema_json(&self) -> &[u8] {
+        &self.schema_json
+    }
+}
+
+/// A private, unpublished snapshot of the visible author's output. Dropping this
+/// single-use handle discards the files; no database lock or live output is retained.
+pub struct FrozenDelivery {
+    root: PathBuf,
+    key: Vec<u8>,
+    revision: u64,
+    source: DeliverySource,
+    files: files::Frozen,
+}
+
+/// Point-in-time detail for one task. `None` means the current invocation has no
+/// published draft. This is not a projection of the local Run's lifecycle.
+#[derive(Debug)]
+pub struct DeliveryRecord {
+    pub task: DeliveryTask,
+    pub output_schema: Option<Vec<u8>>,
+    pub revision: u64,
+    pub source: DeliverySource,
+    pub draft: Option<Delivery>,
+}
+
+pub struct DeliveryStore {
+    root: PathBuf,
+    db: Mutex<Connection>,
+}
+
+impl DeliveryStore {
+    pub fn open(paths: &GoldBandPaths) -> Result<Self, StoreError> {
+        let root = store::private_root(paths.user_gold_band_dir().as_std_path())?;
+        let db = Mutex::new(store::open(&root)?);
+        Ok(Self { root, db })
+    }
+
+    fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        self.db.lock().map_err(|_| StoreError::Unavailable)
+    }
+
+    /// First use expects 0. Every successful begin or promotion advances the revision.
+    /// For the current prompt and execution locator, only a strictly newer retry may
+    /// replace the turn. An invalid claim/schema or failed CAS never revokes the draft.
+    pub fn begin(
+        &self,
+        task: &DeliveryTask,
+        output_schema: Option<&[u8]>,
+        source: DeliverySource,
+        expected_revision: u64,
+    ) -> Result<DeliveryTurn, StoreError> {
+        task.validate()?;
+        if !source.validate(&task.owner) {
+            return Err(StoreError::InvalidSource);
+        }
+        let schema_json = output_schema.unwrap_or(b"[]");
+        if schema_json.len() > MAX_SCHEMA_BYTES {
+            return Err(StoreError::InvalidSchema);
+        }
+        let schema = serde_json::from_slice(schema_json).map_err(|_| StoreError::InvalidSchema)?;
+        store::check_root(&self.root)?;
+        let output = files::OutputDir::create(&self.root)?;
+        let (revision, retired) =
+            self.replace_turn(task, output_schema, &source, expected_revision)?;
+        if let Some(id) = retired
+            && files::remove_snapshot(&self.root, &id).is_err()
+        {
+            // The new revision is already durable. Never tell the caller to replay it.
+            tracing::warn!(code = "delivery.snapshot_cleanup_failed");
+        }
+        Ok(DeliveryTurn {
+            root: self.root.clone(),
+            task: task.clone(),
+            revision,
+            source,
+            output,
+            schema,
+            schema_json: schema_json.to_vec(),
+        })
+    }
+
+    /// Freeze the visible business invocation before any hidden control turn or
+    /// branch cleanup. Do this outside the admission lock; no draft is published yet.
+    pub fn freeze(
+        &self,
+        turn: DeliveryTurn,
+        call: &DeliveryInvocation<'_>,
+        lifecycle: &AcpLifecycleHeader,
+        pending: Option<&AcpPromptInteractionIdentity>,
+    ) -> Result<FrozenDelivery, StoreError> {
+        if turn.root != self.root || !turn.source.can_freeze(call, lifecycle, pending) {
+            return Err(StoreError::InvalidSource);
+        }
+        self.freeze_candidate(turn)
+    }
+
+    /// Recheck the overall finish under the caller's admission boundary. Control may
+    /// attest to finalization but never supplies the candidate or replaces its author.
+    pub fn publish(
+        &self,
+        frozen: FrozenDelivery,
+        finish: &DeliveryFinish<'_>,
+        control: Option<&DeliveryControl<'_>>,
+    ) -> Result<u64, StoreError> {
+        if frozen.root != self.root || !frozen.source.accepts_frozen(finish, control) {
+            return Err(StoreError::InvalidSource);
+        }
+        store::check_root(&self.root)?;
+        self.commit_candidate(frozen)
+    }
+
+    /// Synchronous shortcut when the visible invocation is also the final one. Check
+    /// the finish once. With concurrent admission use `freeze` then `publish` instead
+    /// of holding the admission lock across filesystem I/O. All failures consume the
+    /// handle; retry via a fresh begin, never by re-reading mutable output.
+    pub fn promote(
+        &self,
+        turn: DeliveryTurn,
+        finish: &DeliveryFinish<'_>,
+    ) -> Result<u64, StoreError> {
+        if turn.root != self.root || !turn.source.accepts(finish) {
+            return Err(StoreError::InvalidSource);
+        }
+        let frozen = self.freeze_candidate(turn)?;
+        self.commit_candidate(frozen)
+    }
+
+    pub fn load(
+        &self,
+        owner: &RemoteRetryOwner,
+        remote_task_id: &str,
+    ) -> Result<Option<DeliveryRecord>, StoreError> {
+        let key = store::key(owner, remote_task_id)?;
+        let row = self.connection()?.query_row(
+            "SELECT task, output_schema, revision, source, result FROM deliveries WHERE task_key=?1",
+            [&key], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?,
+                row.get::<_, Vec<u8>>(3)?, row.get::<_, Option<Vec<u8>>>(4)?)),
+        ).optional()?;
+        let Some((task, output_schema, revision, source, result)) = row else {
+            return Ok(None);
+        };
+        let task: DeliveryTask = store::decode(&task)?;
+        if task.owner != *owner || task.remote_task_id != remote_task_id {
+            return Ok(None);
+        }
+        let draft = result
+            .as_deref()
+            .map(parse_delivery_v1)
+            .transpose()
+            .map_err(|_| StoreError::Corrupt)?;
+        Ok(Some(DeliveryRecord {
+            task,
+            output_schema,
+            revision,
+            source: store::decode(&source)?,
+            draft,
+        }))
+    }
+
+    /// No client-provided path or snapshot ID. Resolve just the current manifest, not
+    /// the result body. Recheck the revision after the potentially slow verified open.
+    pub fn open_attachment(
+        &self,
+        owner: &RemoteRetryOwner,
+        remote_task_id: &str,
+        revision: u64,
+        field: &str,
+    ) -> Result<File, StoreError> {
+        let key = store::key(owner, remote_task_id)?;
+        let (task, id, manifest): (Vec<u8>, String, Vec<u8>) = self
+            .connection()?
+            .query_row(
+                "SELECT task, snapshot_id, attachments FROM deliveries
+             WHERE task_key=?1 AND revision=?2 AND snapshot_id IS NOT NULL",
+                params![key, revision],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        let task: DeliveryTask = store::decode(&task)?;
+        if task.owner != *owner || task.remote_task_id != remote_task_id {
+            return Err(StoreError::NotFound);
+        }
+        let attachments: Vec<files::Attachment> = store::decode(&manifest)?;
+        let attachment = attachments
+            .iter()
+            .find(|a| a.field == field)
+            .ok_or(StoreError::NotFound)?;
+        store::check_root(&self.root)?;
+        let file = files::open_verified(&self.root, &id, attachment)?;
+        let current: bool = self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2 AND snapshot_id=?3)",
+            params![key, revision, id], |row| row.get(0),
+        )?;
+        if !current {
+            return Err(StoreError::Conflict);
+        }
+        Ok(file)
+    }
+}

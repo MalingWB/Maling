@@ -11,6 +11,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use serde_json::{Map, Number, Value};
 use uuid::Uuid;
 
+pub mod local;
 mod schema;
 pub use schema::{OutputSchema, SchemaError};
 

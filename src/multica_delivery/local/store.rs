@@ -1,0 +1,237 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
+
+use super::{
+    DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, FrozenDelivery, MAX_COMMITTED_BYTES,
+    RemoteRetryOwner, StoreError, files,
+};
+
+const DB_NAME: &str = "delivery.db";
+
+pub(super) fn private_root(user_dir: &Path) -> Result<PathBuf, StoreError> {
+    if !user_dir.is_absolute() {
+        return Err(StoreError::UntrustedRoot);
+    }
+    fs::create_dir_all(user_dir)?;
+    let home = user_dir.symlink_metadata()?;
+    if !home.is_dir() || files::is_link(&home) {
+        return Err(StoreError::UntrustedRoot);
+    }
+    let root = dunce::canonicalize(user_dir)?.join("multica-delivery");
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&root)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&root);
+    if let Err(err) = created
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err.into());
+    }
+    check_root(&root)?;
+    Ok(root)
+}
+
+pub(super) fn check_root(root: &Path) -> Result<(), StoreError> {
+    let meta = root.symlink_metadata()?;
+    if !meta.is_dir() || files::is_link(&meta) || dunce::canonicalize(root)? != root {
+        return Err(StoreError::UntrustedRoot);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(StoreError::UntrustedRoot);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = root.join(format!("{DB_NAME}{suffix}"));
+        match path.symlink_metadata() {
+            Ok(meta)
+                if meta.is_file()
+                    && !files::is_link(&meta)
+                    && dunce::canonicalize(&path)? == path =>
+            {
+                ()
+            }
+            Ok(_) => return Err(StoreError::UntrustedRoot),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let mut conn = Connection::open_with_flags(
+        root.join(DB_NAME),
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    // This dedicated database bounds metadata separately from file payloads. SQLite's
+    // default 4 KiB pages give 128 MiB. No eviction of outstanding deliveries.
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768;",
+    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
+        0 => tx.execute_batch(
+            "CREATE TABLE deliveries (
+                task_key BLOB PRIMARY KEY NOT NULL,
+                task BLOB NOT NULL, output_schema BLOB,
+                revision INTEGER NOT NULL, source BLOB NOT NULL,
+                result BLOB, snapshot_id TEXT, attachments BLOB,
+                attachment_bytes INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE quota (used INTEGER NOT NULL CHECK(used >= 0));
+             INSERT INTO quota VALUES (0);
+             PRAGMA user_version=1;",
+        )?,
+        1 => (),
+        _ => return Err(StoreError::Unavailable),
+    }
+    tx.commit()?;
+    Ok(conn)
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(value).map_err(|_| StoreError::Corrupt)
+}
+
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
+    serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)
+}
+
+// An ordered tuple, not delimiter concatenation. The remaining claim attributes
+// must match the stored binding but can never create a second row for the same T.
+pub(super) fn key(owner: &RemoteRetryOwner, task: &str) -> Result<Vec<u8>, StoreError> {
+    encode(&(
+        &owner.origin.server,
+        &owner.origin.account,
+        &owner.workspace_id,
+        &owner.runtime_id,
+        task,
+    ))
+}
+
+impl DeliveryStore {
+    pub(super) fn replace_turn(
+        &self,
+        task: &DeliveryTask,
+        schema: Option<&[u8]>,
+        next: &DeliverySource,
+        expected: u64,
+    ) -> Result<(u64, Option<String>), StoreError> {
+        let key = key(&task.owner, &task.remote_task_id)?;
+        let binding = encode(task)?;
+        let source = encode(next)?;
+        let revision = expected.checked_add(1).ok_or(StoreError::Conflict)?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx.query_row(
+            "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id, attachment_bytes
+             FROM deliveries WHERE task_key=?1",
+            params![key, binding, schema],
+            |row| Ok((
+                row.get::<_, u64>(0)?, row.get::<_, bool>(1)?, row.get::<_, Vec<u8>>(2)?,
+                row.get(3)?, row.get::<_, u64>(4)?,
+            )),
+        ).optional()?;
+        let retired = match current {
+            None if expected == 0 => {
+                tx.execute("INSERT INTO deliveries (task_key, task, output_schema, revision, source) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![key, binding, schema, revision, source])?;
+                None
+            }
+            Some((actual, true, prior, id, bytes)) if actual == expected => {
+                // A fresh revision does not make a replayed ACP invocation newer.
+                let prior: DeliverySource = decode(&prior)?;
+                if prior.locator == next.locator
+                    && prior.run_uuid == next.run_uuid
+                    && prior.prompt_id == next.prompt_id
+                    && next.retry_attempt <= prior.retry_attempt
+                {
+                    return Err(StoreError::Conflict);
+                }
+                tx.execute(
+                    "UPDATE deliveries SET revision=?2, source=?3, result=NULL, snapshot_id=NULL,
+                            attachments=NULL, attachment_bytes=0 WHERE task_key=?1",
+                    params![key, revision, source],
+                )?;
+                if bytes != 0 {
+                    tx.execute("UPDATE quota SET used=used-?1", [bytes])?;
+                }
+                id
+            }
+            _ => return Err(StoreError::Conflict),
+        };
+        tx.commit()?;
+        Ok((revision, retired))
+    }
+
+    pub(super) fn freeze_candidate(
+        &self,
+        turn: DeliveryTurn,
+    ) -> Result<FrozenDelivery, StoreError> {
+        let key = key(&turn.task.owner, &turn.task.remote_task_id)?;
+        let source = encode(&turn.source)?;
+        // Reject superseded callbacks before touching their output. Release the read
+        // guard here; only the final CAS below fences replacements during the copy.
+        let pending: bool = self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries
+             WHERE task_key=?1 AND revision=?2 AND source=?3 AND result IS NULL)",
+            params![key, turn.revision, source],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            return Err(StoreError::Conflict);
+        }
+        check_root(&self.root)?;
+        let files = turn.output.freeze(&self.root, &turn.schema)?;
+        Ok(FrozenDelivery {
+            root: turn.root,
+            key,
+            revision: turn.revision,
+            source: turn.source,
+            files,
+        })
+    }
+
+    pub(super) fn commit_candidate(&self, candidate: FrozenDelivery) -> Result<u64, StoreError> {
+        let source = encode(&candidate.source)?;
+        let frozen = candidate.files;
+        let snapshot = (!frozen.attachments.is_empty()).then(|| frozen.id());
+        let manifest = encode(&frozen.attachments)?;
+        let bytes: u64 = frozen.attachments.iter().map(|a| a.bytes).sum();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE deliveries SET revision=revision+1, result=?4, snapshot_id=?5, attachments=?6, attachment_bytes=?7
+             WHERE task_key=?1 AND revision=?2 AND source=?3 AND result IS NULL",
+            params![candidate.key, candidate.revision, source, frozen.result, snapshot, manifest, bytes],
+        )? != 1 {
+            return Err(StoreError::Conflict);
+        }
+        if bytes != 0
+            && tx.execute(
+                "UPDATE quota SET used=used+?1 WHERE used+?1<=?2",
+                params![bytes, MAX_COMMITTED_BYTES],
+            )? != 1
+        {
+            return Err(StoreError::Capacity);
+        }
+        tx.commit()?;
+        drop(conn);
+        // The result itself lives in SQLite. Keep a directory only for referenced blobs.
+        if snapshot.is_some() {
+            frozen.persist();
+        }
+        Ok(candidate.revision + 1)
+    }
+}

@@ -123,6 +123,8 @@ pub const RUNTIME_REMOTE_TASK_DPMS_GATE: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_dpms_gate.md");
 pub const RUNTIME_REMOTE_TASK_NODE_PROTOCOL: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_node_protocol.md");
+pub const RUNTIME_REMOTE_TASK_DELIVERY: LocalizedText =
+    localized_prompt_zh_en!("runtime/remote_task_delivery.md");
 pub const RUNTIME_REMOTE_TASK_ATTACHMENT_FAILURES: LocalizedText =
     localized_prompt_zh_en!("runtime/remote_task_attachment_failures.md");
 pub const RUNTIME_REMOTE_TASK_UPSTREAM_PULL: LocalizedText =
@@ -318,6 +320,10 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
     (
         "runtime/remote_task_node_protocol.md",
         RUNTIME_REMOTE_TASK_NODE_PROTOCOL,
+    ),
+    (
+        "runtime/remote_task_delivery.md",
+        RUNTIME_REMOTE_TASK_DELIVERY,
     ),
     (
         "runtime/remote_task_attachment_failures.md",
