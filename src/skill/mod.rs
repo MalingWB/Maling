@@ -1419,21 +1419,18 @@ fn parse_skill_md(
     ))
 }
 
-/// The catalog never decodes Skill bodies or follows a linked SKILL.md. Code Mode keeps
-/// its separate whole-file eligibility check using stat alone.
+/// The ACP entry may be a synced alias. Read only the header from its approved
+/// physical target; keep the receiver's path as presentation metadata.
 pub(crate) fn read_inventory_meta(
-    file: &Path,
+    target_dir: &Path,
     default_name: &str,
     source: SkillSource,
     dir_path: &str,
     agent_source: &str,
     code_mode: bool,
 ) -> Result<SkillMeta> {
-    anyhow::ensure!(
-        file == Path::new(dir_path).join(SKILL_FILE_NAME),
-        "invalid inventory document"
-    );
-    let dir = Utf8Path::new(dir_path);
+    let dir = Utf8Path::from_path(target_dir)
+        .ok_or_else(|| anyhow::anyhow!("invalid inventory directory"))?;
     let parent = dir
         .parent()
         .and_then(claude_plugin::open_canonical_dir)

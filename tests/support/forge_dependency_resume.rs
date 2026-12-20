@@ -132,7 +132,7 @@ fn check_suspended_completion(fail_reload: bool) {
     });
 }
 
-fn pause_at_completion(app: App, provider: &Provider) -> App {
+pub(super) fn pause_at_completion(app: App, provider: &Provider) -> App {
     let control = support::app_with_available_claude_provider(
         app.paths.repo_root.clone(),
         Box::new(provider.clone()),

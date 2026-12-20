@@ -3,6 +3,8 @@ use gold_band::domain::{ResolvedConfig, RunOutcome, VERSION};
 use gold_band::dsl::validate_workflow;
 use gold_band::runtime::{NodeState, RoundState, RunState};
 use serde_json::json;
+#[path = "support/mcp_fixture.rs"]
+mod mcp_fixture;
 mod support;
 use camino::Utf8PathBuf;
 use gold_band::app::{App, CreateTaskInput};
@@ -217,6 +219,17 @@ fn cli() -> WorkflowDependency {
     WorkflowDependency {
         id: "lint".into(),
         kind: DependencyKind::Cli,
+        name: "lint".into(),
+        purpose: "Validate sources".into(),
+        usage: DependencyUsage::Required,
+        digest: None,
+    }
+}
+
+fn mcp_dep() -> WorkflowDependency {
+    WorkflowDependency {
+        id: "lint".into(),
+        kind: DependencyKind::Mcp,
         name: "lint".into(),
         purpose: "Validate sources".into(),
         usage: DependencyUsage::Required,
@@ -1541,4 +1554,126 @@ fn check_required_document(remove: bool) {
         events.contains(&format!(r#""dependencyId":"{}""#, doc.id)),
         "{events}"
     );
+}
+
+fn mcp_grant(key: &str) -> DependencyGrant {
+    DependencyGrant::Mcp {
+        server_id: "fixture".into(),
+        tool: "lookup".into(),
+        arguments: serde_json::from_value(json!({ "key": key })).unwrap(),
+    }
+}
+
+/// An explicit, legal `content: []` MCP success settles like any other call:
+/// one tools/call, the run advances, and the settled empty receipt carries the
+/// digest. A frame with no payload field at all must stay unknown.
+#[test]
+fn legal_empty_mcp_result_settles_a_run_and_allows_resume() {
+    let (_dir, app, provider) = fixture(false);
+    let (task, target) = save(&app, workflow(&app, vec![mcp_dep()], false));
+    let marker = mcp_fixture::install(&app, mcp_fixture::CallReply::Empty, "empty");
+    app.grant_dependency(&target, mcp_grant("empty"), None)
+        .unwrap();
+    let run = app.run_start(&task, None).unwrap();
+    assert_eq!(run.outcome, Some(RunOutcome::Success), "{run:?}");
+    // Exactly one tools/call: the transport settled the receipt in one call.
+    assert_eq!(
+        mcp_fixture::calls(&marker),
+        1,
+        "empty receipt did not settle with exactly one call"
+    );
+    // Exactly one provider dispatch received the settled empty receipt. The
+    // delivery embeds the receipt as a JSON string, so the array appears escaped.
+    let calls = provider.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].contains(r#"\"content\":[]"#),
+        "prompt missing the settled empty receipt: {}",
+        calls[0]
+    );
+    drop(calls);
+    let proof: serde_json::Value =
+        serde_json::from_slice(&fs::read(receipt(&app, &task, &run)).unwrap()).unwrap();
+    assert!(
+        proof["receipts"][0]["outcome"]["invoked"]["result_digest"]
+            .as_str()
+            .is_some_and(|digest| digest.len() == 64),
+        "settled empty receipt: {}",
+        proof
+    );
+    app.revoke_dependency(&target).unwrap();
+}
+
+#[test]
+fn legal_empty_mcp_receipt_survives_resume_without_a_second_call() {
+    let (_dir, app, provider) = fixture(false);
+    let (task, target) = save(&app, workflow(&app, vec![mcp_dep()], true));
+    let app = forge_dependency_resume::pause_at_completion(app, &provider);
+    let marker = mcp_fixture::install(&app, mcp_fixture::CallReply::Empty, "empty");
+    app.grant_dependency(&target, mcp_grant("empty"), None)
+        .unwrap();
+    let run = app.run_start(&task, None).unwrap();
+    assert_eq!(mcp_fixture::calls(&marker), 1);
+    // Recover a committed node outcome, not transient output from an interrupted provider.
+    app.submit_manual_check(
+        &task,
+        &run.id,
+        "round-001",
+        "verify",
+        "attempt-001",
+        NodeOutcome::Success,
+    )
+    .unwrap();
+    let paused = app.run_status(&task, &run.id).unwrap();
+    assert_eq!(
+        paused.pause_reason,
+        Some(gold_band::domain::PauseReason::ProcessInterrupted)
+    );
+    let proof = fs::read(receipt(&app, &task, &paused)).unwrap();
+    let resumed = app.run_continue(&task, &run.id, None, None).unwrap();
+    assert_eq!(fs::read(receipt(&app, &task, &resumed)).unwrap(), proof);
+    assert_eq!(resumed.outcome, Some(RunOutcome::Success));
+    assert_eq!(
+        mcp_fixture::calls(&marker),
+        1,
+        "resume repeated the settled empty-receipt call"
+    );
+    assert_eq!(provider.calls.lock().unwrap().len(), 1);
+    app.revoke_dependency(&target).unwrap();
+}
+
+/// A reply that parses but carries no payload field must keep the outcome
+/// unknown so neither automatic nor explicit replay inherits it.
+#[test]
+fn missing_mcp_payload_stays_unknown_and_blocks_replay() {
+    let (_dir, app, provider) = fixture(false);
+    let (task, target) = save(&app, workflow(&app, vec![mcp_dep()], false));
+    let marker = mcp_fixture::install(&app, mcp_fixture::CallReply::Missing, "missing");
+    app.grant_dependency(&target, mcp_grant("missing"), None)
+        .unwrap();
+    let run = app.run_start(&task, None).unwrap();
+    assert_eq!(
+        run.pause_reason,
+        Some(gold_band::domain::PauseReason::ErrorBlocked)
+    );
+    assert_eq!(mcp_fixture::calls(&marker), 1);
+    let evidence: serde_json::Value =
+        serde_json::from_slice(&fs::read(receipt(&app, &task, &run)).unwrap()).unwrap();
+    assert_eq!(evidence["receipts"][0]["outcome"], "unknown");
+    let error = app.run_continue(&task, &run.id, None, None).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DependencyError>(),
+        Some(&DependencyError::UnknownResult)
+    );
+    assert!(
+        app.retry_current_node(&task, &run.id, "round-001", "verify", "attempt-001")
+            .is_err()
+    );
+    assert_eq!(
+        mcp_fixture::calls(&marker),
+        1,
+        "unknown outcome replayed the side effect"
+    );
+    assert!(provider.calls.lock().unwrap().is_empty());
+    app.revoke_dependency(&target).unwrap();
 }

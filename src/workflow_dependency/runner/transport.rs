@@ -38,6 +38,17 @@ impl Lifetime<'_> {
         }
         Ok(())
     }
+    fn wait_for_exit(&self, child: &mut DeadlineGroup) -> Result<std::process::ExitStatus> {
+        let mut delay = INITIAL_WAIT;
+        loop {
+            self.check(false).map_err(|_| E::UnknownResult)?;
+            if let Some(status) = child.try_wait().map_err(|_| E::UnknownResult)? {
+                return Ok(status);
+            }
+            self.pause(&mut delay);
+        }
+    }
+
     fn pause(&self, delay: &mut Duration) {
         thread::sleep((*delay).min(self.deadline.saturating_duration_since(Instant::now())));
         *delay = (*delay * 2).min(POLL);
@@ -118,19 +129,30 @@ pub(super) fn run(
                 tool, arguments, ..
             },
             Some(input),
-        ) => call(Input(input, &life), output, tool, arguments, &mut permit)?,
+        ) => {
+            let reply = call(Input(input, &life), output, tool, arguments, &mut permit);
+            #[cfg(windows)]
+            {
+                // TerminateJobObject is asynchronous. The stdio server can still hold
+                // its script open after replying; wait for the leader, not for pipe EOF.
+                let stopped = child
+                    .request_termination()
+                    .map_err(|_| E::UnknownResult.into())
+                    .and_then(|()| life.wait_for_exit(&mut child));
+                let result = reply?; // preserve an explicit tool error over cleanup diagnostics
+                stopped?;
+                result
+            }
+            #[cfg(not(windows))]
+            {
+                reply?
+            }
+        }
         (DependencyGrant::Cli { .. } | DependencyGrant::Script { .. }, None) => {
             let result = read_cli(output)?;
-            let mut delay = INITIAL_WAIT;
-            loop {
-                life.check(false).map_err(|_| E::UnknownResult)?;
-                if let Some(status) = child.try_wait().map_err(|_| E::UnknownResult)? {
-                    ensure!(status.code().is_some(), E::UnknownResult);
-                    ensure!(status.success(), E::ExecutionFailed);
-                    break;
-                }
-                life.pause(&mut delay);
-            }
+            let status = life.wait_for_exit(&mut child)?;
+            ensure!(status.code().is_some(), E::UnknownResult);
+            ensure!(status.success(), E::ExecutionFailed);
             result
         }
         _ => return Err(E::UnknownResult.into()),
@@ -231,7 +253,7 @@ fn call(
     let mut matches = listed.tools.iter().filter(|t| t.name == tool);
     ensure!(matches.next().is_some(), E::Unavailable);
     ensure!(matches.next().is_none(), E::Unverified);
-    let result: CallToolResult = request(
+    let payload: Value = request(
         &mut input,
         &mut output,
         json!({
@@ -239,15 +261,15 @@ fn call(
         }),
         Some(permit),
     )?;
+    // rmcp defaults a missing content field to []. Only an explicit payload is a receipt.
+    let content = payload.get("content");
+    let structured = payload.get("structuredContent");
+    let has_payload = content.is_none_or(Value::is_array)
+        && structured.is_none_or(Value::is_object)
+        && (content.is_some() || structured.is_some());
+    let result: CallToolResult = serde_json::from_value(payload).map_err(|_| E::UnknownResult)?;
     ensure!(result.is_error != Some(true), E::ExecutionFailed);
-    ensure!(
-        !result.content.is_empty()
-            || result
-                .structured_content
-                .as_ref()
-                .is_some_and(Value::is_object),
-        E::UnknownResult
-    );
+    ensure!(has_payload, E::UnknownResult);
     let output = serde_json::to_string(
         &json!({"content":result.content,"structuredContent":result.structured_content}),
     )

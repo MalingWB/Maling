@@ -559,7 +559,7 @@ fn native_skill_leaf(
     };
     let directory = file.parent()?;
     let meta = read_inventory_meta(
-        &file,
+        directory,
         directory.file_name()?.to_str()?,
         root.source,
         &path.to_string_lossy(),

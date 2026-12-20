@@ -23,6 +23,11 @@ impl DeadlineGroup {
             reaper,
         })
     }
+    #[cfg(windows)]
+    pub(crate) fn request_termination(&mut self) -> io::Result<()> {
+        self.group.child_mut()?.kill()
+    }
+
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         let status = self.group.try_wait()?;
         #[cfg(unix)]

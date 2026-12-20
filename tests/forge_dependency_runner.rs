@@ -14,6 +14,10 @@ use gold_band::{
 use serde_json::json;
 use std::{collections::BTreeMap, fs, sync::Arc};
 
+#[path = "support/mcp_fixture.rs"]
+mod mcp_fixture;
+use mcp_fixture::CallReply;
+
 fn app() -> (tempfile::TempDir, App) {
     let temp = tempfile::tempdir().unwrap();
     let app = App::new(Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap())
@@ -503,6 +507,14 @@ fn mcp() -> DependencyGrant {
     }
 }
 
+fn mcp_with(arguments: serde_json::Value) -> DependencyGrant {
+    DependencyGrant::Mcp {
+        server_id: "fixture".into(),
+        tool: "lookup".into(),
+        arguments: serde_json::from_value(arguments).unwrap(),
+    }
+}
+
 #[test]
 fn managed_mcp_is_not_a_user_authorizable_server() {
     let (_temp, app) = app();
@@ -739,6 +751,61 @@ done
     error(invoke(&app, &wf), DependencyError::UnknownResult);
     app.toggle_mcp_server("fixture", false).unwrap();
     error(app.check_dependency(&target), DependencyError::Unavailable);
+}
+
+#[test]
+fn legal_empty_mcp_result_settles_while_missing_payload_stays_unknown() {
+    let (_temp, app) = app();
+    let (target, wf) = save(&app, external(DependencyKind::Mcp));
+    let (worker, dep) = worker(&wf);
+    let invoke_with = |key: &str| mcp_with(json!({ "key": key }));
+    // One correlated call settles a receipt for a legal explicit empty result.
+    let marker = mcp_fixture::install(&app, CallReply::Empty, "empty");
+    app.grant_dependency(&target, invoke_with("empty"), None)
+        .unwrap();
+    let id = runner::fingerprint(&app, &wf, worker, dep).unwrap();
+    let (used, output) =
+        runner::invoke(&app, &wf, worker, dep, &app.paths.repo_root, &id, &|| false).unwrap();
+    assert_eq!(used, id);
+    let receipt: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert!(receipt["content"].is_array(), "receipt payload: {output}");
+    assert_eq!(mcp_fixture::calls(&marker), 1, "expected one tools/call");
+    // A frame that parses but carries no payload field stays unknown.
+    let marker = mcp_fixture::install(&app, CallReply::Missing, "missing");
+    app.grant_dependency(&target, invoke_with("missing"), None)
+        .unwrap();
+    let missing = runner::fingerprint(&app, &wf, worker, dep).unwrap();
+    error(
+        runner::invoke(
+            &app,
+            &wf,
+            worker,
+            dep,
+            &app.paths.repo_root,
+            &missing,
+            &|| false,
+        ),
+        DependencyError::UnknownResult,
+    );
+    assert_eq!(mcp_fixture::calls(&marker), 1);
+    // An explicit error result is a failure, never unknown.
+    let marker = mcp_fixture::install(&app, CallReply::Error, "error");
+    app.grant_dependency(&target, invoke_with("error"), None)
+        .unwrap();
+    let failed = runner::fingerprint(&app, &wf, worker, dep).unwrap();
+    error(
+        runner::invoke(
+            &app,
+            &wf,
+            worker,
+            dep,
+            &app.paths.repo_root,
+            &failed,
+            &|| false,
+        ),
+        DependencyError::ExecutionFailed,
+    );
+    assert_eq!(mcp_fixture::calls(&marker), 1);
 }
 
 #[test]

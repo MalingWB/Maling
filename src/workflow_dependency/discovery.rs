@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use camino::Utf8Path;
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::Read,
@@ -33,6 +33,19 @@ pub(crate) const MAX_PATH_COMPONENTS: usize = 16;
 const MAX_DEPTH: usize = 8;
 const TIME_LIMIT: Duration = Duration::from_secs(15);
 const UNKNOWN: &str = "unknown";
+const PLUGIN_ROOTS: &[&str] = &[
+    "${CLAUDE_PLUGIN_ROOT}/",
+    "$CLAUDE_PLUGIN_ROOT/",
+    "${CODEBUDDY_PLUGIN_ROOT}/",
+    "$CODEBUDDY_PLUGIN_ROOT/",
+];
+const SKILL_ROOTS: &[&str] = &["${CLAUDE_SKILL_DIR}/", "$CLAUDE_SKILL_DIR/"];
+
+fn rooted_reference<'a>(target: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    prefixes
+        .iter()
+        .find_map(|prefix| target.strip_prefix(prefix))
+}
 
 #[derive(Default)]
 pub(crate) struct Discovery {
@@ -119,9 +132,15 @@ impl Discovery {
         // The complete standalone file was charged before reading its body.
         let mut scope = Scope::new(id, name, root, budget);
         let mut pending = VecDeque::new();
-        self.scan(text, "SKILL.md", name, 1, &mut pending, root.is_none())?;
+        let origin = ReferenceOrigin {
+            path: "SKILL.md",
+            via: name,
+            depth: 1,
+            skill_dir: root.map(|_| ""),
+        };
+        self.scan(text, origin, &scope, &mut pending, root.is_none())?;
         if let Some(tools) = declarations {
-            self.scan(tools, "SKILL.md", name, 1, &mut pending, true)?;
+            self.scan(tools, origin, &scope, &mut pending, true)?;
         }
         self.follow(&mut scope, pending, excluded)
     }
@@ -406,7 +425,14 @@ pub(crate) fn prepare_plugin(
                 .as_deref()
                 .ok_or(ForgeMaterialUnavailable)?;
             if let Some(scan) = discovery.as_deref_mut() {
-                scan.scan(raw, &path, &asset.reference_name, 1, &mut pending, false)?;
+                let origin = ReferenceOrigin {
+                    path: &path,
+                    via: &asset.reference_name,
+                    depth: 1,
+                    skill_dir: (asset.kind == ClaudePluginAssetKind::Skill)
+                        .then(|| parent_dir(&path)),
+                };
+                scan.scan(raw, origin, &scope, &mut pending, false)?;
             }
             if asset.path.is_some() {
                 let (name, description, body) =
@@ -474,10 +500,24 @@ fn label(value: &str) -> &str {
     }
 }
 
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+#[derive(Clone, Copy)]
+struct ReferenceOrigin<'a> {
+    path: &'a str,
+    via: &'a str,
+    depth: usize,
+    /// Installation-relative directory of the Skill that supplied this text, never an environment lookup.
+    skill_dir: Option<&'a str>,
+}
+
 struct Edge {
     kind: Option<Kind>,
     target: String,
     base: String,
+    skill_dir: Option<String>,
     via: String,
     depth: usize,
 }
@@ -539,9 +579,7 @@ impl Discovery {
         pending: &mut VecDeque<Edge>,
         kind: Option<Kind>,
         target: &str,
-        path: &str,
-        via: &str,
-        depth: usize,
+        origin: ReferenceOrigin<'_>,
     ) -> Result<()> {
         self.edges += 1;
         ensure!(
@@ -551,12 +589,10 @@ impl Discovery {
         pending.push_back(Edge {
             kind,
             target: target.to_owned(),
-            base: path
-                .rsplit_once('/')
-                .map_or("", |(base, _)| base)
-                .to_owned(),
-            via: label(via).to_owned(),
-            depth,
+            base: parent_dir(origin.path).to_owned(),
+            skill_dir: origin.skill_dir.map(str::to_owned),
+            via: label(origin.via).to_owned(),
+            depth: origin.depth,
         });
         Ok(())
     }
@@ -569,8 +605,14 @@ impl Discovery {
         // Never parse server launchers, environment maps or hook commands as resources.
         // A configuration file or dynamic declaration provides no verified server identity.
         let manifest = plugin.material_manifest.as_ref();
+        let origin = ReferenceOrigin {
+            path: "",
+            via: "manifest",
+            depth: 1,
+            skill_dir: None,
+        };
         if plugin.has_hooks {
-            self.queue(pending, Some(Kind::Hook), "hooks", "", "manifest", 1)?;
+            self.queue(pending, Some(Kind::Hook), "hooks", origin)?;
         }
         if let Some(manifest) = manifest {
             for (names, kind) in [
@@ -582,12 +624,12 @@ impl Discovery {
                     DependencyError::Limit
                 );
                 for name in names {
-                    self.queue(pending, Some(kind), name, "", "manifest", 1)?;
+                    self.queue(pending, Some(kind), name, origin)?;
                 }
             }
         }
         if plugin.has_mcp_servers && manifest.is_none_or(|m| m.mcp_servers.is_empty()) {
-            self.queue(pending, Some(Kind::Mcp), "", "", "manifest", 1)?;
+            self.queue(pending, Some(Kind::Mcp), "", origin)?;
         }
         Ok(())
     }
@@ -595,9 +637,8 @@ impl Discovery {
     fn scan(
         &mut self,
         text: &str,
-        path: &str,
-        via: &str,
-        depth: usize,
+        origin: ReferenceOrigin<'_>,
+        scope: &Scope<'_>,
         pending: &mut VecDeque<Edge>,
         external_only: bool,
     ) -> Result<()> {
@@ -607,14 +648,19 @@ impl Discovery {
             return Ok(());
         }
         let mut link = false;
+        let mut example = false;
         for event in Parser::new(text) {
             match event {
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    example = !matches!(kind, CodeBlockKind::Fenced(info) if matches!(info.split_whitespace().next(), Some("sh" | "bash" | "shell" | "zsh" | "powershell" | "ps1" | "cmd" | "bat")));
+                }
+                Event::End(TagEnd::CodeBlock) => example = false,
                 Event::Start(Tag::Link { dest_url, .. }) => {
                     link = true;
                     let dest = dest_url.as_ref();
                     if let Some((kind, target)) = typed(dest) {
                         if !external_only || matches!(kind, Kind::Cli | Kind::Mcp | Kind::Hook) {
-                            self.queue(pending, Some(kind), target, path, via, depth)?;
+                            self.queue(pending, Some(kind), target, origin)?;
                         }
                     } else if !external_only
                         && !dest.starts_with(['#', '?'])
@@ -622,11 +668,11 @@ impl Discovery {
                         && !dest.starts_with("http://")
                         && !dest.starts_with("mailto:")
                     {
-                        self.queue(pending, None, dest, path, via, depth)?;
+                        self.queue(pending, None, dest, origin)?;
                     }
                 }
                 Event::End(pulldown_cmark::TagEnd::Link) => link = false,
-                Event::Text(content) | Event::Code(content) if !link => {
+                Event::Text(content) | Event::Code(content) if !link && !example => {
                     for token in
                         content.split(|c: char| c.is_whitespace() || ",;，；。()[]\"'".contains(c))
                     {
@@ -634,23 +680,33 @@ impl Discovery {
                         if let Some((kind, target)) = typed(token) {
                             if !external_only || matches!(kind, Kind::Cli | Kind::Mcp | Kind::Hook)
                             {
-                                self.queue(pending, Some(kind), target, path, via, depth)?;
+                                self.queue(pending, Some(kind), target, origin)?;
                             }
                         } else if !external_only {
                             if let Some(name) = token
                                 .strip_prefix('/')
                                 .filter(|s| !s.is_empty() && !s.contains('/'))
                             {
-                                self.queue(pending, Some(Kind::Command), name, path, via, depth)?;
+                                // A bare slash can name host UI rather than a package dependency.
+                                // Explicit command:name and qualified aliases still report missing targets.
+                                if name.contains(':')
+                                    || scope.names.contains_key(&(
+                                        ClaudePluginAssetKind::Command,
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    self.queue(pending, Some(Kind::Command), name, origin)?;
+                                }
                             } else if token.starts_with("./")
                                 || token.starts_with("../")
-                                || token.contains("PLUGIN_ROOT/")
-                                || token.contains("PLUGIN_ROOT}/")
+                                || rooted_reference(token, PLUGIN_ROOTS).is_some()
+                                || rooted_reference(token, SKILL_ROOTS).is_some()
                                 || (token.contains('/')
-                                    && !token.contains("://")
-                                    && file_kind(token).is_some())
+                                    && !token.contains(['=', '~', '<', '>'])
+                                    && file_kind(token).is_some()
+                                    && normalize("", token).is_some())
                             {
-                                self.queue(pending, None, token, path, via, depth)?;
+                                self.queue(pending, None, token, origin)?;
                             }
                         }
                     }
@@ -726,7 +782,25 @@ impl Discovery {
                     raw.filter(|text| !text.trim().is_empty() && !text.contains('\0'))
                 {
                     if !selected && kind != Kind::Script {
-                        self.scan(&raw, &path, &name, edge.depth + 1, &mut pending, false)?;
+                        let skill_dir = if kind == Kind::Skill {
+                            Some(parent_dir(&path))
+                        } else {
+                            edge.skill_dir
+                                .as_deref()
+                                .filter(|dir| Utf8Path::new(&path).starts_with(dir))
+                        };
+                        self.scan(
+                            &raw,
+                            ReferenceOrigin {
+                                path: &path,
+                                via: &name,
+                                depth: edge.depth + 1,
+                                skill_dir,
+                            },
+                            scope,
+                            &mut pending,
+                            false,
+                        )?;
                     }
                     digest = Some(blake3::hash(raw.as_bytes()).to_hex().to_string());
                     self.files.push((index, raw));
@@ -807,16 +881,16 @@ impl Scope<'_> {
             }
             _ => {
                 let value = raw.split('#').next().unwrap_or_default();
-                let rooted = [
-                    "${CLAUDE_PLUGIN_ROOT}/",
-                    "$CLAUDE_PLUGIN_ROOT/",
-                    "${CODEBUDDY_PLUGIN_ROOT}/",
-                    "$CODEBUDDY_PLUGIN_ROOT/",
-                ]
-                .into_iter()
-                .find_map(|prefix| value.strip_prefix(prefix));
-                let relative =
-                    rooted.map_or_else(|| normalize(&edge.base, value), |path| normalize("", path));
+                let relative = if let Some(suffix) = rooted_reference(value, SKILL_ROOTS) {
+                    // Normalize inside the owning Skill first. `..` must not escape into a sibling.
+                    edge.skill_dir
+                        .as_deref()
+                        .and_then(|dir| normalize("", suffix).and_then(|rel| normalize(dir, &rel)))
+                } else if let Some(suffix) = rooted_reference(value, PLUGIN_ROOTS) {
+                    normalize("", suffix)
+                } else {
+                    normalize(&edge.base, value)
+                };
                 let Some(path) = relative else {
                     return unresolved(
                         edge.kind

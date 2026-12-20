@@ -1090,6 +1090,108 @@ fn standalone_discovery_sends_only_within_the_shared_byte_budget() {
 }
 
 #[test]
+fn skill_directory_references_are_literal_resources_not_markup_examples() {
+    let (app, _tmp, _) = fixture(&[("commands/other.md", "unrelated")]);
+    let skill = app.paths.project_skills_dir().join("publisher");
+    write(
+        &skill,
+        "SKILL.md",
+        r#"Read `${CLAUDE_SKILL_DIR}/references/help.md`. The bundled CLI is `scripts/render.mjs`.
+```bash
+node "${CLAUDE_SKILL_DIR}/scripts/render.mjs" render
+```
+The format examples are `src=path/to/file.ts` and `file=examples/file.ts`.
+```markdown
+[example](examples/input.md)
+```
+A real declared missing input is [input](references/missing.md)."#,
+    );
+    write(
+        &skill,
+        "references/help.md",
+        "Run `${CLAUDE_SKILL_DIR}/scripts/render.mjs`.",
+    );
+    write(&skill, "scripts/render.mjs", "// fixture, not executed");
+    let result = preview(
+        &app,
+        vec![ForgeSourceItem::Skill {
+            source: SkillSource::Project,
+            asset_id: gold_band::skill::forge_skill_asset_id(&skill),
+        }],
+    );
+    let rows = result["dependencyCandidates"].as_array().unwrap();
+    let mut summary: Vec<_> = rows
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["status"].as_str().unwrap()))
+        .collect();
+    summary.sort_unstable();
+    assert_eq!(
+        summary,
+        [
+            ("help.md", "available"),
+            ("missing.md", "unavailable"),
+            ("render.mjs", "available")
+        ]
+    );
+}
+
+#[test]
+fn a_packaged_skill_and_its_guide_share_the_declared_skill_directory() {
+    let (app, _tmp, _) = fixture(&[
+        (
+            "skills/publisher/SKILL.md",
+            "---\nname: publisher\ndescription: test\n---\nRead `${CLAUDE_SKILL_DIR}/references/guide.md`.",
+        ),
+        (
+            "skills/publisher/references/guide.md",
+            "Run `$CLAUDE_SKILL_DIR/scripts/render.mjs`.",
+        ),
+        ("skills/publisher/scripts/render.mjs", "// local renderer"),
+        (
+            "commands/other.md",
+            "Use `${CLAUDE_SKILL_DIR}/scripts/render.mjs`.",
+        ),
+        ("scripts/render.mjs", "// unrelated plugin-root file"),
+    ]);
+    let selected = preview(&app, vec![select(&app, "publisher")]);
+    let rows = selected["dependencyCandidates"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r["status"] == "available"));
+    let renderer = rows.iter().find(|r| r["name"] == "render.mjs").unwrap();
+    assert_eq!(
+        renderer["digest"],
+        blake3::hash(b"// local renderer").to_hex().as_str()
+    );
+    let command = preview(&app, vec![select(&app, "other")]);
+    let rows = command["dependencyCandidates"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], "unsupported");
+    assert!(rows[0]["digest"].is_null());
+}
+
+#[test]
+fn host_ui_slash_text_is_not_a_missing_plugin_command() {
+    let (app, _tmp, _) = fixture(&[
+        (
+            "commands/check.md",
+            "Use `/review` for this package. Manage the host in `/settings`. A declared command is command:needed.",
+        ),
+        ("commands/review.md", "Review fixture"),
+    ]);
+    let result = preview(&app, vec![select(&app, "check")]);
+    let rows = result["dependencyCandidates"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "review.md" && r["status"] == "available")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "needed" && r["status"] == "unavailable")
+    );
+}
+
+#[test]
 fn standalone_skill_resolves_only_its_own_directory_and_role_never_gets_a_root() {
     use gold_band::{app::ProfileInput, skill::forge_skill_asset_id};
     let (app, _tmp, _) = fixture(&[("commands/other.md", "ignored")]);
