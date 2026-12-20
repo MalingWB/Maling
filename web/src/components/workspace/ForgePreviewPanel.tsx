@@ -1,9 +1,12 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Check, ChevronDown, FlaskConical, Loader2, Pencil, Square, TriangleAlert } from 'lucide-react';
 import { forgeCompile, forgeConfirmGeneration, forgeGetSpec, forgeReviewDependencies, forgeSetStageFailure, forgeStartTrial, forgeLaunchTrial, subscribeForgeTurnSettled } from '../../api';
 import { ForgeDependencyReview } from './ForgeDependencyReview';
+import { Markdown } from '@/components/prompt-kit/markdown';
+import { ACP_SESSION_COMPOSER_LAYOUT } from '@/lib/conversation-composer-layout';
 import { DependencyCaption } from '@/components/DependencyFields';
 import { dependencyReview, type ReviewEdits } from '@/lib/workflow-dependency';
 import type { ForgeTurnSettledEventVm } from '../../api/client';
@@ -30,7 +33,7 @@ import type {
   ForgeTrialInfo,
   WorkflowTemplateStore,
 } from '../../types';
-import type { AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
+import type { AcpDraftPrefillResult, AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -68,7 +71,7 @@ interface ForgePreviewPanelProps {
   /// 经当前会话的对话栏发出一条消息：自动修正轮与「采用推荐」共用这条提交路径。缺省时只展示、不发送。
   onSubmitPrompt?: (prompt: string, promptId?: string) => Promise<AcpPromptSubmitResult>;
   /// 把一段文字带进对话输入框（不发送）。缺省时阶段卡片上没有「改这一步」。
-  onPrefillPrompt?: (text: string) => void;
+  onPrefillPrompt?: (text: string) => AcpDraftPrefillResult;
   /// 打开已保存的工作流查看。缺省时完成态里没有「查看工作流」。
   onViewWorkflow?: (templateId: string) => void;
   /// 对话正在回复：会写草稿的操作（改失败策略、采用推荐）等回复结束再做，避免被这一轮的增量覆盖。
@@ -110,6 +113,9 @@ function ForgePreviewPanelComponent({
 }: ForgePreviewPanelProps) {
   const { t } = useTranslation();
   const cardIdPrefix = useId();
+  const questionSection = useRef<HTMLElement>(null);
+  const materialTrigger = useRef<HTMLButtonElement>(null);
+  const [materialsOpen, setMaterialsOpen] = useState(false);
   /** A definition receipt advances the revision watermark but cannot supply a review from another revision. */
   const [snapshot, setSnapshot] = useState<{ spec: ForgeSpecVm | null | undefined; needsPreview: boolean }>({
     spec: undefined, needsPreview: false,
@@ -636,14 +642,20 @@ function ForgePreviewPanelComponent({
     && agentRegistry.agents.length > 0
     && agentRegistry.agents.every((agent) => agent.diagnostic && !agent.diagnostic.available),
   );
+  const prefillFromPreview = (text: string) => {
+    const result = onPrefillPrompt?.(text) ?? 'unavailable';
+    setActionError(result === 'prefilled' ? null : t(prefillErrorKey(result)));
+  };
   const adoptable = questions.filter((item) => item.recommendation);
   const questionList = questions.length > 0 ? (
     <ForgeOpenQuestions
+      sectionRef={questionSection}
       questions={questions}
       editing={spec.consensus === undefined}
       pending={adoption.pending}
       notice={adoption.notice}
-      disabled={!submitTurn || conversationActive || repairActive || adoption.pending.size > 0}
+      disabled={!submitTurn || !!busy || needsPreview || conversationActive || repairActive || adoption.pending.size > 0}
+      onCustomAnswer={onPrefillPrompt}
       onAdopt={(item) => void adoptRecommendations([item])}
       onAdoptAll={() => void adoptRecommendations(adoptable)}
     />
@@ -653,31 +665,50 @@ function ForgePreviewPanelComponent({
       <Loader2 className="size-3 shrink-0 animate-spin" />{t('workflowDependency.title')} · {t('common.loading')}
     </p>
   ) : review && <ForgeDependencyReview key={spec.revision} review={review}
+    triggerRef={materialTrigger} open={spec.consensus !== undefined ? materialsOpen : undefined}
+    onOpenChange={spec.consensus !== undefined ? setMaterialsOpen : undefined}
     disabled={!!busy || conversationActive || repairActive || !!loadError || !spec.revision}
     saving={busy === 'dependencies'} onEdit={setEdits} onApply={() => void applyDependencies()} />;
   if (spec.consensus !== undefined) {
     return (
       <div data-right-workspace-resource="forge-preview" className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <h3 className="border-b border-border/60 px-3 py-2 text-sm font-medium">{t('forge.preview.consensus')}</h3>
+        <header className="shrink-0 border-b border-border/50 px-4 py-3">
+          <p className="text-xs text-muted-foreground">{t('forge.preview.consensus')}</p>
+          {spec.name && <h3 className="mt-1 break-words text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{spec.name}</h3>}
+        </header>
         {turnNotice}
-        <div className="min-h-0 flex-1 overflow-y-auto p-3 text-sm">
+        <div data-forge-plan-scroll className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 text-sm">
+          <section data-forge-plan className="min-w-0 space-y-3">
+            {spec.intent && <p className="border-s-2 border-accent ps-3 leading-relaxed text-foreground [overflow-wrap:anywhere]">{spec.intent}</p>}
+            {spec.consensus.trim() ? <Markdown className="[&_p]:whitespace-pre-line [&_ol]:space-y-2">{spec.consensus}</Markdown>
+              : <p className="text-xs text-muted-foreground">{t('forge.preview.clarifying')}</p>}
+          </section>
           {questionList}
           {dependencies}
-          {spec.name && <p className="mb-2 break-words font-medium">{spec.name}</p>}
-          {spec.consensus && <p className="whitespace-pre-wrap break-words leading-relaxed">{spec.consensus}</p>}
-          <p className="mt-3 text-xs text-muted-foreground">{t('forge.preview.clarifying')}</p>
           {actionError && <p role="alert" className="mt-2 break-words text-xs text-destructive">{actionError}</p>}
           {loadError && <PanelMessage icon={<TriangleAlert className="size-4" />} text={loadError}
             action={<Button variant="outline" size="sm" onClick={() => void loadSpec(false)}>{t('common.retry')}</Button>} />}
         </div>
-        <div className="flex flex-wrap justify-end gap-2 border-t border-border/40 p-3">
-          <Button data-forge-confirm size="sm" className="h-auto whitespace-normal break-words"
+        <footer className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/50 px-4 py-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+            {questions.length > 0 && <Button type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal px-0 text-start text-xs" onClick={() => focusReviewSection(questionSection.current)}>
+              {t('forge.preview.decisionsPending', { count: questions.length })}
+            </Button>}
+            {!needsPreview && review && !review.ready && <Button data-forge-review-materials type="button" variant="link" size="sm" className="h-auto max-w-full whitespace-normal px-0 text-start text-xs" onClick={() => {
+              // Reveal after mounting the rows: a collapsed section at the end cannot scroll to the top.
+              flushSync(() => setMaterialsOpen(true));
+              focusReviewSection(materialTrigger.current);
+            }}>
+              {review.pending ? t('forge.preview.materialsPending', { count: review.pending }) : t('forge.preview.materials')}
+            </Button>}
+          </div>
+          <Button data-forge-confirm size="sm" className={cn(ACP_SESSION_COMPOSER_LAYOUT.actionButtonClassName, 'ms-auto max-w-full shrink-0')}
             disabled={reviewBlocked || !spec.consensus.trim() || !spec.revision || questions.length > 0 || !submitTurn || conversationActive || !!busy || !!loadError}
             onClick={() => void confirmGeneration()}>
             {busy === 'confirm' && <Loader2 className="size-3 animate-spin" />}
-            {t('forge.preview.confirmGeneration')}
+            <span className="truncate">{t('forge.preview.confirmGeneration')}</span>
           </Button>
-        </div>
+        </footer>
       </div>
     );
   }
@@ -790,7 +821,7 @@ function ForgePreviewPanelComponent({
                   </Button>
                 ) : null}
                 {onPrefillPrompt ? (
-                  <Button size="sm" variant="ghost" className="h-7 px-2.5 text-xs" onClick={() => onPrefillPrompt(t('forge.preview.keepAdjustingPrompt'))}>
+                  <Button size="sm" variant="ghost" className="h-7 px-2.5 text-xs" onClick={() => prefillFromPreview(t('forge.preview.keepAdjustingPrompt'))}>
                     {t('forge.preview.keepAdjusting')}
                   </Button>
                 ) : null}
@@ -835,7 +866,7 @@ function ForgePreviewPanelComponent({
                     canPrefill={Boolean(onPrefillPrompt)}
                     onPrefill={() => {
                       setFocusedStageId(entry.id);
-                      onPrefillPrompt?.(t('forge.preview.modifyStagePrompt', { index: entry.ordinal, name: stageTitle(t, entry.stage) }));
+                      prefillFromPreview(t('forge.preview.modifyStagePrompt', { index: entry.ordinal, name: stageTitle(t, entry.stage) }));
                     }}
                     onSpecChange={onStageChange}
                     onConflict={onStageConflict}
@@ -894,8 +925,18 @@ function PanelMessage({ icon, text, action }: { icon: React.ReactNode; text: str
 
 export const ForgePreviewPanel = memo(ForgePreviewPanelComponent);
 
+function prefillErrorKey(reason: Exclude<AcpDraftPrefillResult, 'prefilled'>) {
+  return reason === 'command-draft' ? 'forge.preview.commandDraftPending' : 'forge.preview.composerUnavailable';
+}
+
+function focusReviewSection(element: HTMLElement | null) {
+  element?.focus({ preventScroll: true });
+  element?.scrollIntoView?.({ block: 'start' });
+}
+
 /** 待澄清：真正影响流程走向、需要用户拍板的事项。有推荐答案的可以一键采用。 */
 function ForgeOpenQuestions({
+  sectionRef,
   editing,
   questions,
   pending,
@@ -903,7 +944,9 @@ function ForgeOpenQuestions({
   disabled,
   onAdopt,
   onAdoptAll,
+  onCustomAnswer,
 }: {
+  sectionRef: React.Ref<HTMLElement>;
   editing: boolean;
   questions: ForgeQuestionVm[];
   pending: ReadonlySet<string>;
@@ -911,15 +954,17 @@ function ForgeOpenQuestions({
   disabled: boolean;
   onAdopt: (item: ForgeQuestionVm) => void;
   onAdoptAll: () => void;
+  onCustomAnswer?: ForgePreviewPanelProps['onPrefillPrompt'];
 }) {
   const { t } = useTranslation();
+  const [prefillProblem, setPrefillProblem] = useState<{ item: ForgeQuestionVm; reason: Exclude<AcpDraftPrefillResult, 'prefilled'> } | null>(null);
   const adoptable = questions.filter((item) => item.recommendation);
   return (
-    <section data-forge-open-questions className="mb-3 rounded-lg border border-border/60 bg-card px-3 py-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium text-foreground">
-          {t('forge.preview.openQuestions')}
-          {questions.length > 1 ? <span className="ml-1.5 font-normal text-muted-foreground">{questions.length}</span> : null}
+    <section data-forge-open-questions ref={sectionRef} tabIndex={-1} className="mb-3 min-w-0 scroll-mt-3 border-t border-border/50 pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="inline-flex items-baseline gap-2 text-sm font-medium text-foreground">
+          {t(editing ? 'forge.preview.openQuestions' : 'forge.preview.decisions')}
+          <span className="text-xs font-normal tabular-nums text-muted-foreground">{questions.length}</span>
         </h3>
         {adoptable.length > 1 ? (
           <Button
@@ -930,42 +975,43 @@ function ForgeOpenQuestions({
             disabled={disabled}
             onClick={onAdoptAll}
           >
-            {t('forge.preview.adoptAll')}
+            {t('forge.preview.adoptAll', { count: adoptable.length })}
           </Button>
         ) : null}
       </div>
-      <ol className="mt-1.5 space-y-2">
+      <ol className="mt-1 divide-y divide-border/35">
         {questions.map((item, index) => (
-          <li key={`${index}:${item.question}`} data-forge-question className="flex items-start gap-2 text-xs">
-            <span className="mt-px inline-flex size-4.5 shrink-0 items-center justify-center rounded-full bg-foreground/10 text-[0.65rem] font-medium tabular-nums text-foreground">
+          <li key={`${index}:${item.question}`} data-forge-question className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1.5 py-2.5 text-xs">
+            <span className="mt-0.5 inline-flex min-w-4 justify-center text-xs font-medium tabular-nums text-muted-foreground">
               {index + 1}
             </span>
             <div className="min-w-0 flex-1">
-              <p className="break-words text-foreground">{item.question}</p>
+              <p className="text-sm font-medium leading-5 text-foreground [overflow-wrap:anywhere]">{item.question}</p>
               {item.recommendation ? (
                 <p className="mt-0.5 break-words text-muted-foreground" data-forge-recommendation>
                   {t('forge.preview.recommendationLabel')}: {item.recommendation}
                 </p>
               ) : null}
             </div>
-            {item.recommendation ? (
-              pending.has(item.question) ? (
-                <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground" data-forge-adopt-pending>
-                  <Loader2 className="size-3 animate-spin" />
-                  {t('forge.preview.adoptSent')}
+            {(item.recommendation || onCustomAnswer) && <div className="col-start-2 flex min-w-0 flex-wrap items-center gap-1.5">
+              {item.recommendation && (pending.has(item.question) ? (
+                <span className="inline-flex items-center gap-1 text-muted-foreground" data-forge-adopt-pending>
+                  <Loader2 className="size-3 animate-spin" />{t('forge.preview.adoptSent')}
                 </span>
               ) : (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-6 shrink-0 px-2 text-xs"
-                  disabled={disabled}
-                  onClick={() => onAdopt(item)}
-                >
-                  {t('forge.preview.adoptRecommendation')}
-                </Button>
-              )
-            ) : null}
+                <Button type="button" size="sm" variant="outline" className="h-6 max-w-full px-2 text-xs"
+                  disabled={disabled} onClick={() => onAdopt(item)}>{t('forge.preview.adoptRecommendation')}</Button>
+              ))}
+              {onCustomAnswer && <Button type="button" data-forge-custom-answer size="sm" variant="ghost" className="h-6 max-w-full px-2 text-xs"
+                aria-label={t('forge.preview.customAnswerFor', { question: item.question })}
+                disabled={disabled} onClick={() => {
+                  const result = onCustomAnswer(t('forge.preview.customAnswerDraft', { question: item.question }));
+                  setPrefillProblem(result === 'prefilled' ? null : { item, reason: result });
+                }}>{t('forge.preview.customAnswer')}</Button>}
+            </div>}
+            {prefillProblem?.item === item && <p role="alert" className="col-start-2 text-xs text-destructive">
+              {t(prefillErrorKey(prefillProblem.reason))}
+            </p>}
           </li>
         ))}
       </ol>

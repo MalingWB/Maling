@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type Ref } from 'react';
 import { ChevronDown, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
@@ -12,16 +12,38 @@ import type { DependencyAction, DependencyDecision } from '@/types';
 type ReviewRow = DependencyReview['rows'][number];
 const smallButton = 'h-auto max-w-full whitespace-normal break-words px-2 py-1 text-xs';
 
-/** Group by the original recommendation, not the edits: confirming an item must not move its neighbours. */
-export function ForgeDependencyReview({ review, disabled, saving, onEdit, onApply }: {
+interface ReviewProps {
   review: DependencyReview;
   disabled: boolean;
   saving: boolean;
   onEdit: (next: ReviewEdits | null) => void;
   onApply: () => void;
+}
+
+export function ForgeDependencyReview({ triggerRef, open, onOpenChange, ...props }: ReviewProps & {
+  triggerRef: Ref<HTMLButtonElement>;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { draft, rows, pending, stages, ready, dirty, invalid } = review;
+  const { draft, rows, pending } = props.review;
+  return <Collapsible data-forge-dependencies open={open} defaultOpen={open === undefined && !props.review.ready} onOpenChange={onOpenChange} className="min-w-0 border-t border-border/50 pt-2">
+    <CollapsibleTrigger asChild disabled={!!draft.editing}>
+      <Button ref={triggerRef} type="button" variant="ghost" size="sm" className="group h-auto w-full flex-wrap justify-start gap-x-2 gap-y-1 whitespace-normal px-0 py-1 text-start has-[>svg]:px-0">
+        <span className="text-sm font-medium">{t('forge.preview.materials')}</span>
+        <span className="text-xs font-normal tabular-nums text-muted-foreground">{rows.length}</span>
+        {pending > 0 && <span className="text-xs font-normal text-muted-foreground">{t('workflowDependency.pending', { count: pending })}</span>}
+        <ChevronDown aria-hidden className="ms-auto size-3.5 shrink-0 text-muted-foreground group-data-[state=closed]:-rotate-90" />
+      </Button>
+    </CollapsibleTrigger>
+    <CollapsibleContent><DependencyRows {...props} /></CollapsibleContent>
+  </Collapsible>;
+}
+
+/** Group by the original recommendation, not the edits: confirming an item must not move its neighbours. */
+function DependencyRows({ review, disabled, saving, onEdit, onApply }: ReviewProps) {
+  const { t } = useTranslation();
+  const { draft, rows, stages, ready, dirty, invalid } = review;
   const groups = new Map<string, ReviewRow[]>();
   for (const row of rows) {
     const action = row.suggestion[0]?.action;
@@ -41,15 +63,7 @@ export function ForgeDependencyReview({ review, disabled, saving, onEdit, onAppl
     else approved.set(candidate.id, items);
     onEdit({ revision: draft.revision, approved });
   };
-  return <Collapsible data-forge-dependencies defaultOpen={!stages || !ready} className="my-3 min-w-0 border-y border-border/50 py-2 text-xs">
-    <CollapsibleTrigger asChild disabled={!!draft.editing}>
-      <Button type="button" variant="ghost" size="sm" className="group h-auto w-full flex-wrap justify-start whitespace-normal px-0 py-1 text-left">
-        <ChevronDown className="size-3 shrink-0 transition-transform group-data-[state=closed]:-rotate-90" />
-        {t('workflowDependency.title')} · {rows.length}
-        {pending > 0 && <span className="text-xs text-muted-foreground">{t('workflowDependency.pending', { count: pending })}</span>}
-      </Button>
-    </CollapsibleTrigger>
-    <CollapsibleContent>
+  return <div className="min-w-0 pb-3 text-xs leading-5">
       {!stages && <p className="mt-1 text-muted-foreground">{t('workflowDependency.reviewHint')}</p>}
       {[...groups].map(([group, members]) => <section key={group} className="mt-3 min-w-0">
         <h4 className="font-medium text-muted-foreground">{t(`workflowDependency.${group}`)}</h4>
@@ -61,10 +75,14 @@ export function ForgeDependencyReview({ review, disabled, saving, onEdit, onAppl
             {candidate.status !== 'available' && candidate.status !== 'external' && <p className="break-words text-muted-foreground">{t('workflowDependency.noSource')}</p>}
             {editing ? <DispositionEditor row={row} stages={stages} disabled={disabled}
               onCancel={() => onEdit({ ...draft, editing: undefined })} onApprove={next => approve(row, next)} /> : <>
-              {items.map(item => <p key={item.stageId ?? item.action} className="break-all leading-relaxed">
-                {!stages && !approved && <span className="text-muted-foreground">{t('forge.preview.recommendationLabel')} · </span>}
-                {t(`workflowDependency.action.${item.action}`)}{item.stageId && ` · ${item.stageId} · ${t(`workflowDependency.usage.${item.usage}`)}`} · {item.purpose}
-              </p>)}
+              {items.map(item => <div key={item.stageId ?? item.action} className="min-w-0 space-y-0.5 [overflow-wrap:anywhere]">
+                <p>{item.purpose}</p>
+                <p className="flex flex-wrap items-baseline gap-x-2 text-muted-foreground">
+                  {!stages && !approved && <span>{t('forge.preview.recommendationLabel')}</span>}
+                  <span>{t(`workflowDependency.action.${item.action}`)}</span>
+                  {item.stageId && <><span>{t('workflowDependency.stage')}: <code>{item.stageId}</code></span><span>{t(`workflowDependency.usage.${item.usage}`)}</span></>}
+                </p>
+              </div>)}
               {!stages && items[0]?.action === 'internalize' && <p>{t('workflowDependency.internalizeHint')}</p>}
               {!executableKinds.has(candidate.kind) && items.some(item => item.usage === 'required') &&
                 <p className="text-muted-foreground">{t(items[0].action === 'retain' ? 'workflowDependency.deliveryOnly' : 'errors.workflow-dependency.unsupported')}</p>}
@@ -86,8 +104,7 @@ export function ForgeDependencyReview({ review, disabled, saving, onEdit, onAppl
         </Button>
         <Button type="button" size="sm" className={smallButton} variant="ghost" disabled={disabled} onClick={() => onEdit(null)}>{t('common.discard')}</Button>
       </div>}
-    </CollapsibleContent>
-  </Collapsible>;
+    </div>;
 }
 
 function DispositionEditor({ row, stages, disabled, onCancel, onApprove }: {

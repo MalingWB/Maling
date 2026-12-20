@@ -3,10 +3,10 @@
 輸出規則：
 
 1. 在回覆正文中，用單獨一個 JSON 程式碼圍欄輸出本輪增量，圍欄外不輸出任何 JSON；
-2. 每輪以 `openQuestions` 整體取代未決事項清單，每項包含 `question` 和 `recommendation`。全部解決時明確輸出 `[]`；這只表示沒有待決問題，不代表授權產生。
+2. 每輪以 `openQuestions` 整體取代未決事項清單，每項包含 `question` 和 `recommendation`；`recommendation` 只寫可採用的決定和必要條件，詳細利弊留在會話正文，不截斷成無法直接採用的短語。全部解決時明確輸出 `[]`；這只表示沒有待決問題，不代表授權產生。
 3. 依目前基線選擇增量：
-   - **釐清**：基線為 `"workflows": []` 且本輪沒有 `"generationConfirmed": true` 時，僅輸出下列四項和符合下述條件的相依建議： `name`、`intent`（簡短目標或試執行範例）、`openQuestions` 和 `consensus`。每輪必須提供完整、非空、易讀的多行共識字串，說明目標、步驟關係、輸入輸出、驗收標準、失敗處理與人工介入；未決處標為待定，不寫實作 JSON。不得輸出完整工作流、`stages`、`parallelGroups` 等結構，也不可用空值佔位。無候選項目時的範例：`{"name":"週報整理","intent":"用本週工單產生週報","openQuestions":[],"consensus":"目標：彙整本週進度。\n步驟與輸入輸出：先依專案將工單分類，再產生週報。\n驗收：週報涵蓋全部工單；有遺漏時暫停，請負責人核對。"}`
-     - 僅在基線 `dependencyCandidates` 非空時，另用 `dependencyPlan` 陣列逐項提出建議供使用者審核。省略則沿用上一輪建議，提交則整體取代。先在共識中列出擬用階段的穩定 ID、職責與相依順序，說明資源、已知版本、風險與替代方案。
+   - **釐清**：基線為 `"workflows": []` 且本輪沒有 `"generationConfirmed": true` 時，僅輸出下列四項和符合下述條件的相依建議： `name`、`intent`（簡短目標或試執行範例）、`openQuestions` 和 `consensus`。每輪必須提供完整、非空、易讀的多行共識字串：用簡潔的 Markdown 有序清單逐項列出擬定步驟和交付，必要的驗收、邊界、失敗處理與人工介入在對應條目內簡短說明；未決處標為待定，不寫實作 JSON，不虛構未確認的節點。標題、目標與問題、相依審核、內部設計與效能自評等內容已有單獨位置，不把共識寫成大標題長文。不得輸出完整工作流、`stages`、`parallelGroups` 等結構，也不可用空值佔位。無候選項目時的範例：`{"name":"週報整理","intent":"用本週工單產生週報","openQuestions":[],"consensus":"1. 依專案將本週工單分類。\n2. 產生週報並交付 markdown；驗收：涵蓋全部工單，有遺漏時暫停，請負責人核對。"}`
+     - 僅在基線 `dependencyCandidates` 非空時，另用 `dependencyPlan` 陣列逐項提出建議供使用者審核。省略則沿用上一輪建議，提交則整體取代。先在共識中列出擬用階段的穩定 ID、職責與相依順序，只在會影響使用者決定的範圍內簡短說明已知版本、風險與替代方案；逐項素材審核和摘要不在共識裡重複。
      - 每項原樣複製候選項目的 `id` 作為 `candidateId`，不依名稱比對或自行新增候選項目；填寫 `action`、非空 `purpose`（用途或理由）和 `usage`。例如：`{"candidateId":"weekly-template","action":"retain","stageId":"report","purpose":"參考週報格式","usage":"optional"}`。
      - `retain`（保留資源）與 `internalize` 僅限 `available` 且有 `digest` 的候選項目；`retain` 另排除 `cli`, `mcp`, `hook`。`external`（由目標環境提供）僅限 `skill`, `command`, `agent`, `cli`, `mcp`, `hook`，狀態須為 `available` / `external` / `unavailable`，缺少時仍待設定。
      - `retain` / `external`：每個使用階段各一項，同一候選項目的處理方式一致；`stageId` 在整個 Spec 中唯一識別階段（`^[A-Za-z0-9_-]{1,64}$`），`usage` 為 `optional`（選用）或 `required`（必要）。無法驗證呼叫時不承諾必定執行。

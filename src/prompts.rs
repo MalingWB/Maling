@@ -1002,6 +1002,17 @@ mod tests {
             }
             let consensus = value["consensus"].as_str().unwrap();
             assert!(consensus.lines().filter(|s| !s.trim().is_empty()).count() > 1);
+            // 共识格式契约：拟定步骤与交付用简洁 Markdown 有序列表表达，
+            // 必要的验收/边界/失败处理在对应条目内简短说明。
+            assert!(text.contains("Markdown"));
+            for line in consensus.lines().filter(|s| !s.trim().is_empty()) {
+                let trimmed = line.trim_start();
+                let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+                assert!(
+                    digits > 0 && trimmed[digits..].starts_with(". "),
+                    "consensus line must be a Markdown ordered-list item: {line}"
+                );
+            }
             assert_eq!(value["openQuestions"], serde_json::json!([]));
         }
     }

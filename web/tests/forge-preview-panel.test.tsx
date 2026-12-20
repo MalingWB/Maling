@@ -182,6 +182,55 @@ describe('ForgePreviewPanel', () => {
     host.remove();
   });
 
+  it('shows the proposal before decisions and lets the footer reveal materials without approving them', async () => {
+    const candidate = { id: 'render', kind: 'script', name: 'am.mjs', source: 'report', status: 'available', digest: 'f'.repeat(64), via: ['report', 'clean', 'config'] };
+    const plan = { ...converged, revision: 4, workflows: [], consensus: '1. 核对数量\n2. 输出报告', openQuestions: ['允许差异报告？'],
+      dependencyCandidates: [candidate], dependencyPlan: [{ candidateId: 'render', action: 'retain', stageId: 'render-page', purpose: '生成报告', usage: 'required' }] };
+    forgeGetSpecMock.mockResolvedValue(plan);
+    const send = vi.fn();
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
+    const order = [...host.querySelectorAll('[data-forge-plan], [data-forge-open-questions], [data-forge-dependencies]')];
+    expect(order.map(el => el.getAttributeNames().find(name => name.startsWith('data-forge-')))).toEqual(['data-forge-plan', 'data-forge-open-questions', 'data-forge-dependencies']);
+    expect(order[0].querySelectorAll('ol li')).toHaveLength(2);
+    expect(host.querySelector('[data-dependency-candidate]')).toBeNull();
+    expect(host.querySelector('[data-forge-confirm]')?.classList.contains('h-8')).toBe(true);
+    const reads = forgeGetSpecMock.mock.calls.length;
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-review-materials]')!.click());
+    expect(document.activeElement).toBe(host.querySelector('[data-forge-dependencies] button'));
+    expect(forgeGetSpecMock).toHaveBeenCalledTimes(reads);
+    expect(host.textContent).toContain('am.mjs');
+    expect(host.textContent).not.toContain(candidate.digest);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-dependency-details]')!.click());
+    expect(host.textContent).toContain(candidate.digest);
+    expect(host.textContent).not.toContain('report → clean → config');
+    expect(host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!.disabled).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('prefills the chosen question, including one without a recommendation, without adopting or generating', async () => {
+    const second = 'Markdown 可以作为最终交付吗？';
+    const plan = { ...converged, revision: 4, workflows: [], consensus: 'Review', openQuestions: [
+      { question: '件数不符怎么办？', recommendation: '出差异报告。' }, { question: second },
+    ] };
+    forgeGetSpecMock.mockResolvedValue(plan);
+    const send = vi.fn();
+    const prefill = vi.fn().mockReturnValue('prefilled');
+    await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} onPrefillPrompt={prefill} />));
+    const actions = host.querySelectorAll<HTMLButtonElement>('[data-forge-custom-answer]');
+    expect(actions).toHaveLength(2);
+    await act(async () => actions[1].click());
+    expect(prefill).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(second));
+    expect(prefill.mock.calls[0][0]).not.toContain('出差异报告');
+    expect(host.querySelectorAll('[data-forge-question]')).toHaveLength(2);
+    expect(host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!.disabled).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    expect(confirmGeneration).not.toHaveBeenCalled();
+    prefill.mockReturnValue('unavailable');
+    await act(async () => actions[0].click());
+    expect(host.querySelector('[data-forge-open-questions] [role="alert"]')).not.toBeNull();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('requires explicit dependency review even with a complete recommendation', async () => {
     const candidate = { id: 'dep-check', kind: 'script', name: 'verify.ps1', source: 'pack',
       status: 'available', digest: 'a'.repeat(64), via: ['build'] };
@@ -195,6 +244,7 @@ describe('ForgePreviewPanel', () => {
     expect(confirm.disabled).toBe(true);
     await act(async () => confirm.click());
     expect(confirmGeneration).not.toHaveBeenCalled();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-review-materials]')!.click());
     expect(host.textContent).toContain(candidate.name);
     await act(async () => host.querySelector<HTMLButtonElement>('[data-dependency-approve]')!.click());
     expect(confirm.disabled).toBe(false);
@@ -214,6 +264,7 @@ describe('ForgePreviewPanel', () => {
       .mockResolvedValueOnce({ ...plan, revision: 5, dependencyCandidates: [{ ...candidate, status: 'excluded' }] });
     await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={vi.fn()} />));
     const confirm = () => host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-review-materials]')!.click());
     await act(async () => host.querySelector<HTMLButtonElement>('[data-dependency-approve]')!.click());
     expect(confirm().disabled).toBe(false);
     await act(async () => settledListener!(settled('completed', true)));
@@ -324,6 +375,7 @@ describe('ForgePreviewPanel', () => {
     await act(async () => root.render(<ForgePreviewPanel resource={resource} onSubmitPrompt={send} />));
     const approve = (id: string) => act(async () => host.querySelector<HTMLButtonElement>(`[data-dependency-candidate="${id}"] [data-dependency-approve]`)!.click());
     const confirm = host.querySelector<HTMLButtonElement>('[data-forge-confirm]')!;
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-forge-review-materials]')!.click());
     await approve(two.id);
     expect(confirm.disabled).toBe(true);
     await approve(one.id);

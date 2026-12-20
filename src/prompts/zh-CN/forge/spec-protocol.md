@@ -3,10 +3,10 @@
 输出规则：
 
 1. 在回复正文中，用单独一个 JSON 代码围栏输出本轮增量，围栏外不输出任何 JSON；
-2. 每轮用 `openQuestions` 整体替换未决项列表，每项包含 `question` 和 `recommendation`。全部解决时明确输出 `[]`；这只表示没有待决问题，不授权生成。
+2. 每轮用 `openQuestions` 整体替换未决项列表，每项包含 `question` 和 `recommendation`；`recommendation` 只写可采用的决定和必要条件，详细利弊留在会话正文，不截断成无法直接采用的短语。全部解决时明确输出 `[]`；这只表示没有待决问题，不授权生成。
 3. 根据当前基线选择增量：
-   - **澄清**：基线为 `"workflows": []` 且本轮没有 `"generationConfirmed": true` 时，仅输出以下四项和符合下述条件的依赖建议： `name`、`intent`（简短目标或试运行样例）、`openQuestions` 和 `consensus`。每轮必须给出完整、非空、易读的多行共识字符串，说明目标、步骤关系、输入输出、验收标准、失败处理与人工介入；未决处标为待定，不写实现 JSON。不得输出完整工作流、`stages`、`parallelGroups` 等结构，空占位也不行。无候选示例：`{"name":"周报整理","intent":"用本周工单生成周报","openQuestions":[],"consensus":"目标：汇总本周进展。\n步骤与输入输出：先按项目归类工单，再生成周报。\n验收：周报覆盖全部工单；有遗漏时暂停，请负责人核对。"}`
-     - 仅在基线 `dependencyCandidates` 非空时，另用 `dependencyPlan` 数组逐项提出建议供用户审核。省略沿用上轮建议，提交则整体替换。先在共识中列出拟用阶段的稳定 ID、职责和依赖顺序，说明资源、已知版本、风险与替代方案。
+   - **澄清**：基线为 `"workflows": []` 且本轮没有 `"generationConfirmed": true` 时，仅输出以下四项和符合下述条件的依赖建议： `name`、`intent`（简短目标或试运行样例）、`openQuestions` 和 `consensus`。每轮必须给出完整、非空、易读的多行共识字符串：用简洁的 Markdown 有序列表逐项列出拟定步骤和交付，必要的验收、边界、失败处理与人工介入在对应条目内简短说明；未决处标为待定，不写实现 JSON，不虚构未确认的节点。标题、目标与问题、依赖审核、内部设计与性能自评等内容已有单独位置，不把共识写成大标题长文。不得输出完整工作流、`stages`、`parallelGroups` 等结构，空占位也不行。无候选示例：`{"name":"周报整理","intent":"用本周工单生成周报","openQuestions":[],"consensus":"1. 按项目归类本周工单。\n2. 生成周报并交付 markdown；验收：覆盖全部工单，有遗漏时暂停，请负责人核对。"}`
+     - 仅在基线 `dependencyCandidates` 非空时，另用 `dependencyPlan` 数组逐项提出建议供用户审核。省略沿用上轮建议，提交则整体替换。先在共识中列出拟用阶段的稳定 ID、职责和依赖顺序，只在会影响用户决定的范围内简短说明已知版本、风险与替代方案；逐项材料审核和摘要不在共识里重复。
      - 每项照抄候选 `id` 为 `candidateId`，不按名称匹配或自造候选；填写 `action`、非空 `purpose`（用途或理由）和 `usage`。例如：`{"candidateId":"weekly-template","action":"retain","stageId":"report","purpose":"参考周报格式","usage":"optional"}`。
      - `retain`（保留资源）与 `internalize` 仅限 `available` 且有 `digest` 的候选；`retain` 还排除 `cli`, `mcp`, `hook`。`external`（目标环境提供）仅限 `skill`, `command`, `agent`, `cli`, `mcp`, `hook`，状态须为 `available` / `external` / `unavailable`，缺失时仍待配置。
      - `retain` / `external`：每个使用阶段各一项，同一候选的处理方式一致；`stageId` 在整个 Spec 中唯一标识阶段（`^[A-Za-z0-9_-]{1,64}$`），`usage` 为 `optional`（可选）或 `required`（必需）。不能核验调用时不承诺必执行。

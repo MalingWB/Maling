@@ -20,6 +20,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { flushSync } from 'react-dom';
 import {
   Bot,
   Check,
@@ -199,7 +200,7 @@ import { ComposerAddMenu, ComposerRunConnections, type OpenComposerManagement } 
 import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
 import { useComposerConnectionContext } from '@/components/conversation/ComposerConnectionContext';
 import { ComposerRoleChip } from '@/components/conversation/ComposerRoleChip';
-import { unavailableSkill } from '@/lib/inline-skill';
+import { skillLabelText, unavailableSkill } from '@/lib/inline-skill';
 import { catalogRoleSnapshot, composerShortcutKey } from '@/lib/slash-command';
 import { useReadOnlyExperience } from "@/components/ReadOnlyExperience";
 import { ComposerDraftBox, type CapturedComposerDraft } from "@/components/conversation/ComposerDraftBox";
@@ -209,7 +210,7 @@ import { ConversationPromptQueue } from "@/components/conversation/ConversationP
 import { UserMessageMeta } from "@/components/conversation/UserMessageMeta";
 import { UserMessageWorkspaceFiles } from "@/components/conversation/UserMessageWorkspaceFiles";
 import { UserMessageDisclosure } from "@/components/conversation/UserMessageDisclosure";
-import { buildSlashCatalog, leadingNativeCommand, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
+import { buildSlashCatalog, leadingNativeCommand, matchSlashCommandQuery, CONNECTION_TOOLS_MISSING_MARKER, parseModelSlashInput } from "@/lib/slash-command";
 import { useAgentCommands } from "@/hooks/useAgentCommands";
 import { useSlashCommandController } from "@/hooks/useSlashCommandController";
 import { useMentionMenuLabels } from "@/hooks/useMentionWorkspaceFiles";
@@ -439,12 +440,13 @@ interface PendingPromptDraft {
 
 /** 程序化提交的结果：已接受；会话回复中（未排队，调用方稍后再试）；未能发出。 */
 export type AcpPromptSubmitResult = "accepted" | "busy" | "unavailable" | "unconfirmed";
+export type AcpDraftPrefillResult = 'prefilled' | 'unavailable' | 'command-draft';
 
 /** 页面级入口向对话程序化提交一条消息（铸造预览的自动修正轮）。 */
 export interface AcpChatDialogHandle {
   submitPrompt: (submission: ConversationPromptInput, promptId?: string) => Promise<AcpPromptSubmitResult>;
   /** 把一段文字带进输入框并聚焦，不发送：输入框已有内容时另起一行接在后面。 */
-  prefillPrompt: (text: string) => void;
+  prefillPrompt: (text: string, focus: (target: HTMLTextAreaElement) => void) => AcpDraftPrefillResult;
 }
 
 interface ACPChatDialogProps {
@@ -6434,8 +6436,8 @@ export function ACPChatDialog(
 
   // 程序化提交只走直接提交：会话回复中不排队（调用方按返回值决定稍后再试还是停止），
   // 也不经过 composer 草稿——消息正文由调用方给全。
-  const externalSubmitRef = useRef({ composerState, submitPrompt });
-  externalSubmitRef.current = { composerState, submitPrompt };
+  const externalSubmitRef = useRef({ composerState, submitPrompt, committedSlashCommand, readOnly });
+  externalSubmitRef.current = { composerState, submitPrompt, committedSlashCommand, readOnly };
   useImperativeHandle(ref, () => ({
     submitPrompt: async (submission, promptId) => {
       const latest = externalSubmitRef.current;
@@ -6446,9 +6448,23 @@ export function ACPChatDialog(
       const accepted = await latest.submitPrompt(submission, undefined, "conversation", promptId);
       return accepted === "unconfirmed" ? accepted : accepted ? "accepted" : "unavailable";
     },
-    prefillPrompt: (text) => {
-      composerDraftRef.current.setContent((current) => current.trim() ? `${current}\n${text}` : text);
-      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    prefillPrompt: (text, focus) => {
+      const target = composerTextareaRef.current;
+      if (!target?.isConnected || target.disabled || target.readOnly || target.dataset.historyPreview || externalSubmitRef.current.readOnly) return 'unavailable';
+      const draft = composerDraftRef.current;
+      const firstToken = draft.draft.content.trimStart().split(/\s/u, 1)[0];
+      if (externalSubmitRef.current.committedSlashCommand || matchSlashCommandQuery(firstToken) !== null) return 'command-draft';
+      // A quoted question is text, not a request to attach a Skill to the user's draft.
+      const insertion = skillLabelText(text);
+      // Commit the controlled value before placing the caret; do not capture a later session's ref in a RAF.
+      flushSync(() => draft.setContent(current => {
+        if (!current) return insertion;
+        const suffix = `\n\n${insertion}`;
+        return current === insertion || current.endsWith(suffix) ? current : current + suffix;
+      }));
+      if (composerTextareaRef.current !== target || !target.isConnected || target.disabled || target.readOnly) return 'unavailable';
+      focus(target);
+      return 'prefilled';
     },
   }), []);
 

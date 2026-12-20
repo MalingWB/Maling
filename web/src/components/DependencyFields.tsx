@@ -1,4 +1,7 @@
 import { useTranslation } from 'react-i18next';
+import { ChevronDown } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Checkbox } from '@/components/ui/checkbox';
 import { executableKinds } from '@/lib/workflow-dependency';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -11,8 +14,20 @@ export function DependencyCaption({ item }: { item: DependencyCandidate | Workfl
     <span className="text-muted-foreground"> · {t(`workflowDependency.kind.${item.kind}`)} · {'status' in item
       ? t(`workflowDependency.status.${item.status}`)
       : t(item.digest ? 'workflowDependency.action.retain' : 'workflowDependency.status.external')}</span>
-    {'source' in item && <p className="text-muted-foreground">{[item.source, ...item.via].filter(Boolean).join(' → ')}</p>}
-    {item.digest && <p className="font-mono text-[0.65rem] text-muted-foreground">{item.digest}</p>}
+    {'source' in item ? <Collapsible>
+      <CollapsibleTrigger asChild>
+        <Button type="button" data-dependency-details size="sm" variant="ghost" className="group h-6 gap-1 px-0 text-xs font-normal text-muted-foreground has-[>svg]:px-0">
+          {t('forge.preview.sourceDetails')}<ChevronDown aria-hidden className="size-3 group-data-[state=closed]:-rotate-90" />
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 pb-1 text-xs text-muted-foreground">
+          <dt>{t('forge.preview.sourceLabel')}</dt><dd>{item.source}</dd>
+          {item.via.length > 0 && <><dt>{t('forge.preview.referencedBy')}</dt><dd><ul className="flex flex-wrap gap-x-2">{item.via.map(name => <li key={name}>{name}</li>)}</ul></dd></>}
+          {item.digest && <><dt>{t('forge.preview.contentDigest')}</dt><dd className="break-all font-mono">{item.digest}</dd></>}
+        </dl>
+      </CollapsibleContent>
+    </Collapsible> : item.digest && <p className="font-mono text-[0.65rem] text-muted-foreground">{item.digest}</p>}
     {'usage' in item && item.digest && item.usage === 'required' && !executableKinds.has(item.kind) &&
       <p className="break-words text-muted-foreground">{t('workflowDependency.deliveryOnly')}</p>}
   </div>;

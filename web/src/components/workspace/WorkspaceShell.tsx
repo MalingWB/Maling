@@ -38,6 +38,7 @@ import { fileExplorerStore } from './files/file-explorer-store';
 import { terminalWorkspace } from '@/lib/workspace-root';
 import { WorkspaceFileLinkProvider } from './files/WorkspaceFileLinkProvider';
 import { WorkspaceFileReferencePresentationProvider } from './workspace-file-reference-bridge';
+import { WorkspaceComposerFocusContext, useWorkspaceComposerFocus } from './workspace-composer-focus';
 import { TerminalAuthAutoOpen } from '@/components/terminal/TerminalAuthAutoOpen';
 import {
   conversationPageHasDraftWorkspaceScope,
@@ -485,6 +486,8 @@ function WorkspaceShellLayout({
   const compactSheetContentRef = useRef<HTMLDivElement>(null);
   const handled = useRef({ scope: workspace.scopeKey, revision: workspace.openRevision });
   const [sheetScope, setSheetScope] = useState<string | null>(null);
+  const dismissCompactSheet = useCallback(() => setSheetScope(null), []);
+  const composerFocus = useWorkspaceComposerFocus(compactSheetContentRef, dismissCompactSheet, workspace.scopeKey);
   if (workspaceLayoutDiagnosticsEnabled) {
     diagnosticContextRef.current = {
       page: active.kind,
@@ -937,7 +940,7 @@ function WorkspaceShellLayout({
               className={cn('relative flex h-full min-w-0 flex-col overflow-hidden border-t border-sidebar-border bg-gold-workspace', showLeft && 'rounded-tl-2xl border-l', rightWorkspaceAvailable && !showRightDock && 'rounded-tr-2xl')}
             >
               <CollisionBoundaryContext.Provider value={conversationCollisionBoundary}>
-                {children}
+                <WorkspaceComposerFocusContext.Provider value={composerFocus.focus}>{children}</WorkspaceComposerFocusContext.Provider>
               </CollisionBoundaryContext.Provider>
             </main>
           </ResizablePanel>
@@ -996,7 +999,9 @@ function WorkspaceShellLayout({
           showCloseButton={false}
           className="flex w-[min(92%,44rem)] flex-row gap-0 p-0 focus:outline-none sm:max-w-none"
           overlayProps={{ [overlayOwnerAttribute]: rightWorkspaceOverlayOwner }}
+          onCloseAutoFocus={composerFocus.afterClose}
           onOpenAutoFocus={(event) => {
+            composerFocus.cancel();
             event.preventDefault();
             compactSheetContentRef.current?.focus({ preventScroll: true });
           }}

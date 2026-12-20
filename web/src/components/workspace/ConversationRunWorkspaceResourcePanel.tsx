@@ -3,7 +3,7 @@ import { Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { getAcpRawFrames, getAcpSession, getAgentRegistry, getConversationExecutionPlan, getWorkflowTemplates, preflightConversationExecutionPlanSave, recoverConversationExecutionPlanOperation, saveConversationExecutionPlan } from '@/api';
 import { RawFrameViewer, SystemPromptPanel } from '@/components/acp/ACPChatDialog';
-import type { AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
+import type { AcpDraftPrefillResult, AcpPromptSubmitResult } from '@/components/acp/ACPChatDialog';
 import { CompactionSummaryWorkspacePanel } from './CompactionSummaryWorkspacePanel';
 import { ForgePreviewPanel } from './ForgePreviewPanel';
 import type { CompactionSummaryWorkspaceResource } from './right-workspace-context';
@@ -88,7 +88,7 @@ interface ConversationRunWorkspaceResourcePanelProps {
   /// 预览里的自动修正与「采用推荐」：经当前会话的对话栏发出消息（与手动发送同一条链路）。
   onForgePrompt?: (prompt: string, promptId?: string) => Promise<AcpPromptSubmitResult>;
   /// 把一段文字带进当前会话的对话输入框（不发送）。
-  onForgePrefillPrompt?: (text: string) => void;
+  onForgePrefillPrompt?: (text: string) => AcpDraftPrefillResult;
   /// 打开已保存的工作流查看。
   onViewForgeWorkflow?: (templateId: string) => void;
   /// 当前会话这一轮还在进行：预览里会写草稿的操作等它结束。

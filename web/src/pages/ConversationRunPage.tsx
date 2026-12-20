@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { WorkspaceComposerFocusContext } from '@/components/workspace/workspace-composer-focus';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { useTranslation } from 'react-i18next';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -21,7 +22,7 @@ import type { ComposerConnectionBinding } from '@/components/conversation/Compos
 import { ConversationSessionSwitcher } from '@/components/conversation/ConversationSessionSwitcher';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
 import { confirmCloseConversationRunWorkspaceResource, ConversationRunWorkspaceResourcePanel } from '@/components/workspace/ConversationRunWorkspaceResourcePanel';
-import { conversationRunWorkspaceResourceKey, useRightWorkspace, type ConversationDirectoryWorkspaceEntry, type ConversationRunLocator, type RightWorkspaceResource } from '@/components/workspace/right-workspace-context';
+import { createConversationWorkspaceScope, conversationRunWorkspaceResourceKey, useRightWorkspace, type ConversationDirectoryWorkspaceEntry, type ConversationRunLocator, type RightWorkspaceResource } from '@/components/workspace/right-workspace-context';
 import { canViewConversationRuntimeWorkflow, conversationSessionLeafForGraphNode } from '@/lib/conversation-runtime-workflow';
 import { conversationPageForSession } from '@/lib/conversation-navigation';
 import type { ConversationSessionLocator } from '@/lib/conversation-navigation';
@@ -381,14 +382,22 @@ export function ConversationRunPage({
     ),
     [],
   );
+  const focusComposer = useContext(WorkspaceComposerFocusContext);
+  const selectedLeaf = findSelectedLeaf(run);
+  const forgeEditorKey = !readOnly && run.origin === 'forge' && !run.sealed && selectedLeaf?.current && !selectedLeaf.inherited
+    ? activeSessionKey(selectedLeaf) : null;
   const prefillForgePrompt = useCallback((text: string) => {
-    chatDialogRef.current?.prefillPrompt(text);
-  }, []);
+    const latest = runRef.current;
+    const leaf = findSelectedLeaf(latest);
+    if (latest.sealed || !leaf?.current || leaf.inherited || conversationRunScopeKey(latest) !== runScopeKey
+      || activeSessionKey(leaf) !== forgeEditorKey) return 'unavailable' as const;
+    return chatDialogRef.current?.prefillPrompt(text, focusComposer) ?? 'unavailable';
+  }, [focusComposer, forgeEditorKey, runScopeKey]);
   const onViewForgeWorkflowStable = useCallback((templateId: string) => {
     onViewForgeWorkflowRef.current?.(templateId);
   }, []);
   const forgeConversationActive = run.origin === 'forge'
-    && conversationTurnInFlight(findSelectedLeaf(runRef.current)?.lifecycle);
+    && conversationTurnInFlight(selectedLeaf?.lifecycle);
 
   const renderWorkspaceResource = useCallback((resource: RightWorkspaceResource) => {
     if (
@@ -411,7 +420,7 @@ export function ConversationRunPage({
         onWorkflowTemplatesChange={onWorkflowTemplatesChangeStable}
         onForgeTrialSessionStarted={onForgeTrialSessionStartedStable}
         onForgePrompt={submitForgePrompt}
-        onForgePrefillPrompt={prefillForgePrompt}
+        onForgePrefillPrompt={resource.kind === 'forge-preview' && forgeEditorKey && resource.scopeKey === createConversationWorkspaceScope(runRef.current).key ? prefillForgePrompt : undefined}
         onViewForgeWorkflow={onViewForgeWorkflowRef.current ? onViewForgeWorkflowStable : undefined}
         forgeConversationActive={forgeConversationActive}
         onExecutionPlanSaved={onExecutionPlanSavedStable}
@@ -419,7 +428,7 @@ export function ConversationRunPage({
         onNodeRetry={onNodeRetryStable}
       />
     );
-  }, [forgeConversationActive, onExecutionPlanSavedStable, onNodeOpenSessionStable, onNodeRetryStable, onForgeTrialSessionStartedStable, onWorkflowTemplatesChangeStable, onViewForgeWorkflowStable, prefillForgePrompt, submitForgePrompt]);
+  }, [forgeEditorKey, forgeConversationActive, onExecutionPlanSavedStable, onNodeOpenSessionStable, onNodeRetryStable, onForgeTrialSessionStartedStable, onWorkflowTemplatesChangeStable, onViewForgeWorkflowStable, prefillForgePrompt, submitForgePrompt]);
 
   useEffect(() => {
     const unregister = [
@@ -444,7 +453,6 @@ export function ConversationRunPage({
 
   const isRunning = run.runStatus === 'running';
   const isDirect = run.runMode === 'direct';
-  const selectedLeaf = findSelectedLeaf(run);
   const sessionReadOnly = readOnly || run.sealed === true || selectedLeaf?.inherited === true;
   const runConnectionBinding = {
     kind: 'run',
