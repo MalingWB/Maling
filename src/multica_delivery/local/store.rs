@@ -6,8 +6,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    DeliveryControl, DeliveryFinish, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
-    FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, files,
+    AcpLifecycleHeader, AcpPromptInteractionIdentity, DeliveryCompletion, DeliveryControl,
+    DeliveryFinish, DeliveryInvocation, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
+    FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, VerifiedRunEnd, files,
 };
 
 const DB_NAME: &str = "delivery.db";
@@ -241,13 +242,26 @@ pub(crate) struct PendingPublication<'a> {
 }
 
 impl PendingPublication<'_> {
-    pub(crate) fn commit(
+    pub(crate) fn commit_direct(self, finish: &DeliveryFinish<'_>) -> Result<u64, StoreError> {
+        let candidate = self.candidate.as_ref().ok_or(StoreError::InvalidSource)?;
+        if !matches!(&finish.completion, DeliveryCompletion::Direct { .. })
+            || !candidate.source.accepts(finish)
+        {
+            return Err(StoreError::InvalidSource);
+        }
+        self.commit_candidate()
+    }
+
+    pub(crate) fn commit_run_end(
         self,
-        finish: &DeliveryFinish<'_>,
+        end: VerifiedRunEnd<'_>,
+        current: &DeliveryInvocation<'_>,
+        lifecycle: &AcpLifecycleHeader,
+        pending: Option<&AcpPromptInteractionIdentity>,
         control: Option<&DeliveryControl<'_>>,
     ) -> Result<u64, StoreError> {
         let candidate = self.candidate.as_ref().ok_or(StoreError::InvalidSource)?;
-        if !candidate.source.accepts_frozen(finish, control) {
+        if !end.accepts(&candidate.source, current, lifecycle, pending, control) {
             return Err(StoreError::InvalidSource);
         }
         self.commit_candidate()

@@ -832,22 +832,20 @@ pub(crate) fn build_worker_invocation(
     let mut profile_content = profile_content;
     let runtime_context =
         runtime_prompt_context(app, task_id, run_id, round_id, node_id, attempt_id);
-    // Validate child-to-graph ownership before following its cross-run input locator.
-    let run = app.run_status(task_id, run_id)?;
-    let direct_delivery = if let Some(binding) = &app.direct_delivery
-        && session_mode == SessionMode::New
-        && round.trigger == crate::domain::RoundTrigger::Initial
-        && prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent
-        && user_prompt_render_mode == UserPromptRenderMode::RequirementTask
-        && resume_prompt_visibility == PromptVisibility::Visible
-        && resume_prompt.is_none()
-        && continue_ref.is_none()
-        && resume_prompt_id.as_deref() == Some(super::INITIAL_DIRECT_TURN_ID)
-    {
-        binding.invocation(&run, &runtime_context.attempt_dir)
-    } else {
-        None
-    };
+    let delivery = app.delivery_handle(
+        &runtime_context,
+        super::delivery::DeliveryNode::Static {
+            workflow,
+            direct_first_turn: session_mode == SessionMode::New
+                && round.trigger == crate::domain::RoundTrigger::Initial
+                && prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent
+                && resume_prompt.is_none()
+                && continue_ref.is_none()
+                && resume_prompt_id.as_deref() == Some(super::INITIAL_DIRECT_TURN_ID),
+        },
+        resume_prompt_visibility,
+        user_prompt_render_mode,
+    )?;
     let mut extra_hidden_sections = first_prompt_hidden_sections(app, task_id, session_mode);
     // Forge 铸造会话（RawAgent worker 节点）：当前基线 Spec 随**每条**消息注入。角色是会话内
     // 不变的 system prompt，只承载协议规则；逐轮变化的基线属 user prompt 区，不内联进角色。
@@ -857,7 +855,7 @@ pub(crate) fn build_worker_invocation(
     // （喂给模型的正文含标记 ⇔ 判定为 Staged）。经桌面壳解析器渲染按节点协议变体注入，仅
     // `SessionMode::New`（与首条区段加载策略一致，Continue 回合不重放）。注入先于上游拉取段：
     // 冻结区段嗅探（旧任务冻结段已含协议正文则跳过，防两套产出规则并存）只看任务级冻结区段。
-    if direct_delivery.is_some() {
+    if app.has_delivery() {
         // Do not call the legacy resolver: it also records legacy production eligibility.
         ensure!(
             !super::upstream::frozen_carries_completion_protocol(&extra_hidden_sections),
@@ -917,6 +915,8 @@ pub(crate) fn build_worker_invocation(
         permission_mode_override,
         capabilities,
     );
+    // Validate child-to-graph ownership before following its cross-run input locator.
+    let run = app.run_status(task_id, run_id)?;
     let workspace_dir =
         super::orchestrator::workspace_dir_for_run(app, task_id, run_id, run.worktree.as_ref())?;
     let local =
@@ -1008,7 +1008,7 @@ pub(crate) fn build_worker_invocation(
         &app.config.agents,
     )?);
     Ok(WorkerInvocation {
-        direct_delivery,
+        delivery,
         acp_execution: None,
         invocation_kind,
         turn_control_mode: if prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent {
@@ -1165,9 +1165,6 @@ pub(crate) fn execute_ai_node(
     )?;
     invocation.runtime_control_intent = runtime_control_intent;
     invocation.acp_execution = Some(acp_execution);
-    if runtime_control_intent != RuntimeControlIntent::Unchanged {
-        invocation.direct_delivery = None;
-    }
 
     progress(&format!(
         "calling provider for {}/{}/{}",
@@ -1240,7 +1237,6 @@ pub(crate) fn execute_ai_node(
         crate::runtime::validate_run_state(&durable_run)?;
         write_json(&run_path, &durable_run)
     };
-    let delivery = invocation.direct_delivery.clone();
     let result = app
         .provider_for_id(provider_id)?
         .run_worker_with_runtime_callbacks(
@@ -1249,15 +1245,7 @@ pub(crate) fn execute_ai_node(
             session_update.as_ref().map(|callback| callback as _),
             Some(&runtime_prompt_accepted),
             Some(&runtime_phase_update),
-        );
-    // This is the blocking execution worker, not an ACP callback or UI event thread.
-    // Consume this call's turn before the orchestrator can start a new retry.
-    if let Some(delivery) = delivery {
-        delivery.provider_finished(result.as_ref().is_ok_and(|result| {
-            result.status == ProviderRunStatus::Success && result.runtime_error.is_none()
-        }));
-    }
-    let result = result?;
+        )?;
 
     if !attempt_is_still_current_running(app, task_id, run_id, round_id, node_id, attempt_id)? {
         return Ok(read_json(

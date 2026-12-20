@@ -2,7 +2,7 @@ mod connection_mcp;
 mod connection_mcp_http;
 mod conversation_run;
 mod credentials;
-mod direct_delivery;
+mod delivery;
 mod execution_plan_service;
 mod failed_node_rerun;
 pub mod forge_service;
@@ -35,7 +35,7 @@ pub use self::conversation_run::{
     ConversationRunLaunch, ConversationWorkLocation, CreateConversationTaskCommand,
     CreatedConversationRun, PreparedConversationTask, conversation_auto_title,
 };
-pub use self::direct_delivery::DirectDelivery;
+pub use self::delivery::DeliveryHandle;
 pub use self::failed_node_rerun::RunWriteAdmissionGuard;
 pub use self::notification::{
     INITIAL_DIRECT_TURN_ID, InterventionNotification, InterventionType, NotificationDedup,
@@ -1460,7 +1460,7 @@ pub struct App {
     scheduled_task_context: Option<crate::provider::ScheduledTaskContextInfo>,
     runtime_recovery: Option<Arc<RuntimeRecoveryCoordinator>>,
     remote_execution: Option<Arc<dyn Fn(&RunState) -> bool + Send + Sync>>,
-    direct_delivery: Option<Arc<direct_delivery::Binding>>,
+    delivery: Option<Arc<delivery::Binding>>,
     connection_mcp_endpoint: Option<ConnectionMcpEndpoint>,
 }
 
@@ -1822,7 +1822,7 @@ impl App {
             scheduled_task_context: self.scheduled_task_context.clone(),
             runtime_recovery: self.runtime_recovery.clone(),
             remote_execution: self.remote_execution.clone(),
-            direct_delivery: self.direct_delivery.clone(),
+            delivery: self.delivery.clone(),
             connection_mcp_endpoint: self.connection_mcp_endpoint.clone(),
         }
     }
@@ -1943,7 +1943,7 @@ impl App {
             scheduled_task_context: self.scheduled_task_context.clone(),
             runtime_recovery: self.runtime_recovery.clone(),
             remote_execution: None,
-            direct_delivery: None,
+            delivery: None,
             connection_mcp_endpoint: self.connection_mcp_endpoint.clone(),
         }
     }
@@ -2120,7 +2120,7 @@ impl App {
 
     /// Convert an execution-scoped clone to an ordinary user-authored turn.
     pub fn as_turn(mut self) -> Self {
-        self.direct_delivery = None;
+        self.delivery = None;
         self.scheduled_occurrence_id = None;
         self.scheduled_task_context = None;
         self
@@ -4930,7 +4930,7 @@ impl App {
             scheduled_task_context: None,
             runtime_recovery: None,
             remote_execution: None,
-            direct_delivery: None,
+            delivery: None,
             connection_mcp_endpoint: None,
         }
     }

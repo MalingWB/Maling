@@ -1280,7 +1280,7 @@ fn invoke_agent(
         runtime_control_transition_id: None,
         runtime_control_source_transition_id: None,
         runtime_control_transition_cause: None,
-        direct_delivery: None,
+        delivery: None,
         attachment_metas: resolved.iter().map(|item| item.meta.clone()).collect(),
         content_blocks: resolved.iter().map(|item| item.block.clone()).collect(),
         scheduled_trigger: None,

@@ -18,7 +18,8 @@ use gold_band::runtime_error::{
     DEFAULT_AUTO_RETRY_MAX_ATTEMPTS, RuntimeErrorDomain, auto_runtime_error_info,
 };
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use tempfile::tempdir;
 
 #[derive(Clone)]
@@ -47,6 +48,7 @@ enum DynamicScenario {
     SessionContinuePrompt,
     InvalidSessionContinue,
     ProviderRuntimeError,
+    ErrorAfterStop(mpsc::Sender<usize>),
     MergePauseThenContinue,
     FanoutPauseThenContinue,
     WorkflowInvocation {
@@ -145,6 +147,26 @@ impl DynamicProvider {
 
     fn workflow_invocation_pause_then_continue(workflow_id: Arc<Mutex<String>>) -> Self {
         Self::new(DynamicScenario::WorkflowInvocationPauseThenContinue { workflow_id })
+    }
+}
+
+// normalize_runtime_error formats the full error chain before classifying it.
+struct LateErrorProbe {
+    formats: AtomicUsize,
+    settled: mpsc::Sender<usize>,
+}
+
+impl std::fmt::Display for LateErrorProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.formats.fetch_add(1, Ordering::Relaxed);
+        f.write_str("late provider error")
+    }
+}
+
+impl Drop for LateErrorProbe {
+    fn drop(&mut self) {
+        // The scheduler can observe Stop before the worker handles the late error.
+        let _ = self.settled.send(*self.formats.get_mut());
     }
 }
 
@@ -359,6 +381,21 @@ impl DynamicProvider {
                     );
                 }
             }
+        }
+        if let DynamicScenario::ErrorAfterStop(settled) = &self.scenario {
+            let ctx = &req.runtime_context;
+            let stopped = App::new(ctx.project_root.clone()).run_pause(
+                &ctx.task_id,
+                &ctx.run_id,
+                PauseReason::ProcessInterrupted,
+            )?;
+            assert_eq!(stopped.status, RunStatus::Paused);
+            assert_eq!(stopped.pause_reason, Some(PauseReason::ProcessInterrupted));
+            let failure = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+            return Err(anyhow::Error::new(failure).context(LateErrorProbe {
+                formats: AtomicUsize::new(0),
+                settled: settled.clone(),
+            }));
         }
         if matches!(self.scenario, DynamicScenario::ProviderRuntimeError) {
             return Ok(ProviderRunResult {
@@ -2325,6 +2362,42 @@ fn ai_dynamic_successor_receives_public_handoff_artifact() {
     assert!(rendered.user_prompt.contains("`reportManifest.path`"));
     assert!(rendered.user_prompt.contains("节点/group 拓扑"));
     assert!(rendered.user_prompt.contains("默认使用业务交接 `summary`"));
+}
+
+#[test]
+fn ai_dynamic_stop_precedes_late_provider_error_normalization_and_retry() {
+    let temp = tempdir().unwrap();
+    let repo_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let task_id = "task-ai-dynamic-stop-before-error";
+    let (settled, formats) = mpsc::channel();
+    let provider = DynamicProvider::new(DynamicScenario::ErrorAfterStop(settled));
+    let app = App::with_provider(repo_root, Box::new(provider.clone()));
+    write_task_file(&app, task_id);
+    write_dynamic_workflow(&app, task_id, &first_profile_id(&app), "[]");
+
+    let started = app.run_start(task_id, None).unwrap();
+    let formats = formats
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("worker did not release the late provider error");
+    let run = app.run_status(task_id, &started.id).unwrap();
+    assert_eq!(run.status, RunStatus::Paused);
+    assert_eq!(run.pause_reason, Some(PauseReason::ProcessInterrupted));
+    let graph = dynamic_graph(&app, task_id);
+    let leaf = graph.nodes.iter().find(|n| n.id == "bootstrap").unwrap();
+    assert_eq!(leaf.status, DynamicNodeStatus::Paused);
+    assert_eq!(leaf.pause_reason, run.pause_reason);
+    assert!(leaf.runtime_error.is_none());
+    assert_eq!(provider.invocations.lock().unwrap().len(), 1);
+    let events = std::fs::read_to_string(app.paths.dynamic_events_file(
+        task_id,
+        &graph.run.parent_run_id,
+        &graph.run.parent_round_id,
+        &graph.run.parent_node_id,
+        &graph.run.parent_attempt_id,
+    ))
+    .unwrap();
+    assert!(!events.contains("dynamic_runtime_auto_retry"));
+    assert_eq!(formats, 0, "normalized an error after Stop");
 }
 
 #[test]

@@ -6912,7 +6912,7 @@ impl<'a> AcpRuntime<'a> {
         // must propagate through run_prompt_inner's normal prompt failure settlement.
         let mut public_text_len = None;
         if prompt.visibility == PromptVisibility::Visible
-            && let Some(delivery) = &prompt.direct_delivery
+            && let Some(delivery) = &prompt.delivery
         {
             let retry = self
                 .prompt_retry
@@ -11997,6 +11997,251 @@ mod tests {
         }
     }
 
+    /// Workflow and AUTO scripts of the structured-delivery runtime tests.
+    ///
+    /// `stall_method` is `delivery-<surface>[-<behaviour>...]`, the surface being
+    /// `workflow` or `auto`. Every `session/prompt` is appended to
+    /// `wire-prompts.jsonl` with its node, delivery flag and ACP session ID.
+    /// A business turn carrying the delivery section writes `result.json` into the directory
+    /// issued on the wire. Control output is emitted only in the turn the
+    /// surface prescribes, so the finalize and repair turns of the runtime run
+    /// as they do in production. A `repair-retry` script ends the first control
+    /// turn with a transient error and records that turn in
+    /// `wire-control-retry.json`.
+    fn delivery_fixture_prompt(
+        stall_method: &str,
+        frame: &Value,
+        last_node: &mut String,
+        last_attempt: &mut String,
+    ) -> Value {
+        use std::io::Write as _;
+
+        use crate::prompts::{
+            AI_DYNAMIC_PROPOSAL_REPAIR_EN, RUNTIME_ARTIFACT_FINALIZE_EN,
+            RUNTIME_INVALID_OUTPUT_REPAIR_ZH_CN,
+        };
+
+        const DELIVERY: &str = "title=\"Gold Band remote task delivery\">";
+        const SUMMARY: &str = "handoff/summary.md";
+        const TASK: &str = "handoff/worker-1.md";
+        let script = stall_method.trim_start_matches("delivery-");
+        let (surface, behaviours) = script.split_once('-').unwrap_or((script, ""));
+        let has = |behaviour: &str| behaviours.split('-').any(|part| part == behaviour);
+        let prompt = &frame["params"]["prompt"];
+        let text = prompt
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        // A non-final or unbound business turn has no delivery section. Only the
+        // actual control templates identify finalize and repair turns. Workflow
+        // invalid_output_repair_prompt uses zh-CN even in an English Run.
+        let contains = |template: &str| text.contains(template.lines().next().unwrap());
+        let repair = contains(if surface == "auto" {
+            AI_DYNAMIC_PROPOSAL_REPAIR_EN
+        } else {
+            RUNTIME_INVALID_OUTPUT_REPAIR_ZH_CN
+        });
+        let business = !repair && !contains(RUNTIME_ARTIFACT_FINALIZE_EN);
+        let field = |prefix: &str| {
+            text.lines()
+                .find_map(|line| line.trim().strip_prefix(prefix))
+        };
+        let node_label = if surface == "auto" {
+            "- Internal node: "
+        } else {
+            "- Node: "
+        };
+        let workflow_continue = script == "workflow-continue";
+        if workflow_continue && business {
+            // A resumed Workflow omits the system's node label. Both business
+            // turns identify the worker and attempt in the runtime directory.
+            let dir = camino::Utf8Path::new(field("- Attempt directory: ").unwrap());
+            let node_dir = dir.parent().unwrap();
+            node_dir.file_name().unwrap().clone_into(last_node);
+            dir.file_name().unwrap().clone_into(last_attempt);
+        } else if let Some(node) = field(node_label) {
+            node.clone_into(last_node);
+        } else {
+            // A continued control prompt need not repeat the session's context.
+            assert!(
+                !business && !last_node.is_empty(),
+                "missing {surface} node on wire"
+            );
+        }
+        let directory = text.split_once(DELIVERY).map(|(_, section)| {
+            section
+                .trim_start()
+                .lines()
+                .next()
+                .and_then(|line| line.split('`').nth(1))
+                .expect("malformed delivery section on wire")
+        });
+        let mut journal = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("wire-prompts.jsonl")
+            .unwrap();
+        writeln!(
+            journal,
+            "{}",
+            json!({
+                "node": last_node, "delivery": directory.is_some(),
+                "sessionId": frame["params"]["sessionId"]
+            })
+        )
+        .unwrap();
+        // Restored sessions suppress chunks whose message ID is already in history.
+        let chunk = |content: &str| {
+            let update = json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":frame["params"]["sessionId"],
+                "update":{"sessionUpdate":"agent_message_chunk",
+                    "messageId":format!("delivery-{}", frame["id"]),
+                    "content":{"type":"text","text":content}}
+            }});
+            println!("{update}");
+        };
+        let business_retry = business && has("retry") && !has("repair");
+        let first = business_retry && !std::path::Path::new("wire-first-prompt.json").exists();
+        if business_retry {
+            let file = if first {
+                "wire-first-prompt.json"
+            } else {
+                "wire-prompt.json"
+            };
+            std::fs::write(file, prompt.to_string()).unwrap();
+        }
+        if business
+            && !has("missing")
+            && let Some(directory) = directory
+        {
+            let directory = std::fs::canonicalize(directory).unwrap();
+            assert_eq!(
+                directory.parent().unwrap(),
+                std::fs::canonicalize("fixture-home/multica-delivery").unwrap()
+            );
+            let note = if first {
+                "stale"
+            } else if business_retry {
+                "current"
+            } else if workflow_continue {
+                last_attempt.as_str()
+            } else {
+                last_node.as_str()
+            };
+            std::fs::write(
+                directory.join("result.json"),
+                json!({"conclusion":"pass", "note": note}).to_string(),
+            )
+            .unwrap();
+        }
+        // A separate flag keeps both business turns and proposal repair out of
+        // the failure script. Only the successor's actual finalize can fail.
+        let successor_finalize =
+            last_node == "worker-1" && !repair && contains(RUNTIME_ARTIFACT_FINALIZE_EN);
+        let missing_artifact = successor_finalize && has("reminder503");
+        let end_turn = json!({"result":{"stopReason":"end_turn"}});
+        if missing_artifact {
+            // One byte per actual successor finalize, even across adapter restarts.
+            // Index zero is the initial projection, not a reminder.
+            let mut controls = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("wire-finalize-count")
+                .unwrap();
+            let index = controls.metadata().unwrap().len();
+            controls.write_all(b".").unwrap();
+            if index < u64::from(crate::provider::MAX_ARTIFACT_FINALIZE_REMINDERS) {
+                return end_turn;
+            }
+        }
+        let retry_finalize = (successor_finalize && has("finalize503")) || missing_artifact;
+        let retry_repair = repair && has("repair") && has("retry");
+        let first_control = (retry_finalize || retry_repair)
+            && !std::path::Path::new("wire-control-retry.json").exists();
+        if first_control {
+            std::fs::write("wire-control-retry.json", prompt.to_string()).unwrap();
+        } else if retry_finalize {
+            std::fs::write("wire-finalize-resend.json", prompt.to_string()).unwrap();
+        }
+        if first || first_control {
+            // The real scheduler owns retry admission and turn identity.
+            chunk("503 Service Unavailable");
+            return json!({"result":{"stopReason":"error"}});
+        }
+
+        if missing_artifact {
+            return end_turn;
+        }
+        if surface == "workflow" {
+            if workflow_continue && !business {
+                // Valid JSON on both attempts: only the success condition fails.
+                chunk(match last_attempt.as_str() {
+                    "attempt-001" => r#"{"result":false}"#,
+                    "attempt-002" => r#"{"result":true}"#,
+                    other => panic!("unexpected Workflow attempt {other}"),
+                });
+            } else if !business {
+                // Off-schema JSON in finalize exercises the orchestrator's repair.
+                chunk(if has("repair") && !repair {
+                    r#"{"status":42}"#
+                } else {
+                    r#"{"status":"done"}"#
+                });
+            }
+            return end_turn;
+        }
+        if business && last_node != "bootstrap" {
+            // Ordinary AUTO successors submit their artifact in hidden finalize.
+            return end_turn;
+        }
+
+        // Proposal repair has no location block. It resubmits the summary already
+        // written by bootstrap; every other submission uses its own wire context.
+        let mut next = json!({"type":"end"});
+        if !repair {
+            let path = |prefix: &str| field(prefix).unwrap_or_else(|| panic!("missing {prefix}"));
+            let attachments = std::path::Path::new(path("- Dynamic root: "))
+                .join(path("- Internal node (relative to Dynamic root): "))
+                .join(path("- Current attempt (relative to the internal node): "))
+                .join(path("- Attachments (relative to the current attempt): "));
+            let attachments = std::fs::canonicalize(&attachments)
+                .unwrap_or_else(|error| panic!("attachments {attachments:?}: {error}"));
+            assert!(attachments.starts_with(std::fs::canonicalize("fixture-home").unwrap()));
+            std::fs::create_dir_all(attachments.join("handoff")).unwrap();
+            std::fs::write(
+                attachments.join(SUMMARY),
+                "The requested work is complete.\n",
+            )
+            .unwrap();
+            if business && has("repair") {
+                next = json!({"type":"restart"}); // intentionally invalid proposal
+            } else if business && has("single") {
+                std::fs::write(
+                    attachments.join(TASK),
+                    "Check the delivered work and finish.\n",
+                )
+                .unwrap();
+                next = json!({"type":"single", "node":{
+                    "id":"worker-1", "kind":"worker", "title":"Verify the delivery",
+                    "taskPath":TASK, "dependsOn":[last_node]
+                }});
+                if has("continue") {
+                    next["node"]["sessionMode"] = json!("continue");
+                    next["node"]["continueFromNodeId"] = json!(last_node);
+                }
+            }
+        }
+        let completion = json!({
+            "version":"0.1", "kind":"dynamic-node-completion", "status":"success",
+            "summaryPath":SUMMARY, "next":next
+        });
+        chunk(&completion.to_string());
+        end_turn
+    }
+
     #[test]
     #[ignore]
     fn doctor_adapter_fixture() {
@@ -12004,6 +12249,17 @@ mod tests {
         let Ok(stall_method) = std::env::var("GOLD_BAND_DOCTOR_FIXTURE") else {
             return;
         };
+        if stall_method.starts_with("delivery-") {
+            // This isolated child speaks JSON-RPC on stdout and its stderr is
+            // consumed by the adapter. Keep the first panic for the parent test.
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if let Ok(mut file) = std::fs::File::create_new("wire-panic.txt") {
+                    let _ = writeln!(file, "{info}");
+                }
+                previous(info);
+            }));
+        }
         if stall_method == "initialize-exit-enoent" {
             eprintln!("npm error code ENOENT");
             eprintln!(
@@ -12021,6 +12277,15 @@ mod tests {
         println!();
         std::io::stdout().flush().unwrap();
         let mut cancelling_prompt = None;
+        let delivery_continue = matches!(
+            stall_method.as_str(),
+            "delivery-auto-single-continue"
+                | "delivery-workflow-continue"
+                | "delivery-auto-single-finalize503"
+                | "delivery-auto-single-reminder503"
+        );
+        let mut delivery_node = String::new();
+        let mut delivery_attempt = String::new();
         for line in std::io::stdin().lock().lines() {
             let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
             if frame["method"] == "session/cancel"
@@ -12128,6 +12393,29 @@ mod tests {
                 } else {
                     json!({"result":{"stopReason":"end_turn"}})
                 }
+            } else if delivery_continue && frame["method"] == "initialize" {
+                json!({"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})
+            } else if delivery_continue && frame["method"] == "session/load" {
+                // The request identifies the existing session; load issues no new ID.
+                assert!(
+                    frame["params"]["sessionId"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                );
+                json!({"result":{}})
+            } else if stall_method.starts_with("delivery-") && frame["method"] == "session/new" {
+                // A fresh session must be distinguishable even on a new transport.
+                delivery_node.clear();
+                delivery_attempt.clear();
+                let id = format!("delivery-session-{}-{}", std::process::id(), frame["id"]);
+                json!({"result":{"sessionId":id}})
+            } else if stall_method.starts_with("delivery-") && frame["method"] == "session/prompt" {
+                delivery_fixture_prompt(
+                    &stall_method,
+                    &frame,
+                    &mut delivery_node,
+                    &mut delivery_attempt,
+                )
             } else if stall_method == "healthy-no-usage" && frame["method"] == "session/prompt" {
                 json!({"result":{"stopReason":"end_turn"}})
             } else if stall_method.starts_with("journal-fault-")
@@ -12651,7 +12939,7 @@ mod tests {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
-            direct_delivery: None,
+            delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,
@@ -18861,7 +19149,7 @@ do {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
-            direct_delivery: None,
+            delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,
@@ -18905,7 +19193,7 @@ do {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
-            direct_delivery: None,
+            delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,
@@ -18975,7 +19263,7 @@ do {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
-            direct_delivery: None,
+            delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,

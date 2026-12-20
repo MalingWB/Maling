@@ -194,7 +194,9 @@ ACP 会话传输与 Runtime 控制权转换必须正交建模。`SessionMode` �
 
 用户停止是 attempt 生命周期中的持续事实，不是一次性的 `session/cancel` 边缘通知。Stop 在本地 attempt 创建后即可接受，不依赖 provider 先报告 active：prompt 尚未发出时直接终止 dispatch；prompt 已发出但 provider 尚未 active 时发送一次 cancel，并在后续观察到 `threadStatus=active` 且 prompt 尚未 terminal 时补发一次。两次投递分别通过 `before-provider-active / after-provider-active` 门闩去重，同一阶段不得重复发送。
 
-runtime 写入 `Paused + ProcessInterrupted` 后，自动重试控制器必须在错误分类前、backoff 期间、runtime 重建前和再次发送 prompt 前重新读取当前 attempt 事实；只要 attempt 已停止，就不得写入新的 `runtime_auto_retry` 或再次调用 provider。停止后的 provider 输出不再进入当前 turn；晚到 provider/transport 错误只进入取消收尾诊断，不能覆盖用户停止终态，也不能重新触发自动重试。
+runtime 写入 `Paused + ProcessInterrupted` 后，自动重试控制器必须在错误分类前、backoff 期间、runtime 重建前和再次发送 prompt 前重新读取当前 attempt 事实；只要 attempt 已停止，就不得为判断能否重试而格式化迟到错误，也不得写入新的 `runtime_auto_retry` 或再次调用 provider。停止后的 provider 输出不再进入当前 turn；晚到 provider/transport 错误只进入取消收尾诊断，不能覆盖用户停止终态，也不能重新触发自动重试。
+
+AI-DYNAMIC 的 `PostTurnProjection` 中，Provider 派生的隐藏控制有独立的 ACP owner，不继承业务操作。若 `artifact-finalize` 遇到可自动恢复的 503（`provider.server-unavailable`），调度器须按共享 `RetryPolicy` 核对实际失败控制的 `turn / operation / revision` 与原始输入，只在原会话用新 operation 重发同一控制 turn。重发不重置提醒次数，不重开业务，也不另起 repair。
 
 只有尚未形成 provider terminal verdict 的 transport interruption、临时本地资源等 `RecoveryMode::Auto` 错误使用共享 `RetryPolicy`，默认在初次调用后最多自动重试 3 次。明确的 `session/prompt` JSON-RPC error、`willRetry=false` 或 `threadStatus=systemError` 已经终结当前业务 turn，统一映射为 `RecoveryMode::Manual`，不得进入自动重试；否则重放业务 prompt 可能重复部分副作用。AI-DYNAMIC 自动重试必须保持原 attempt、logical prompt 与 session mode，不生成 proposal repair prompt；预算耗尽后才收敛为 `Paused + RuntimeAbnormal`。运行时自动恢复与输出协议 repair 是两套独立状态机，调用次数和验收必须从共享 retry policy 推导，不能在测试或实现中另行硬编码。
 

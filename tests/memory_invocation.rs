@@ -255,7 +255,7 @@ fn test_worker_invocation(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
         new_round_trigger: None,
         extra_system_sections: Vec::new(),
         extra_hidden_sections: Vec::new(),
-        direct_delivery: None,
+        delivery: None,
         acp_execution: None,
         task_instruction: Some("Create a structured result".to_string()),
         user_tips_instruction: None,

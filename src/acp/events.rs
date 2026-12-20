@@ -2768,6 +2768,11 @@ pub(crate) fn failed_auto_retry_owner(
     let Some(header) = read_lifecycle_header_snapshot(path)? else {
         return Ok(None);
     };
+    // The snapshot reader has released the session metadata lock.
+    #[cfg(test)]
+    if let Some(hook) = AFTER_FAILED_RETRY_SNAPSHOT.take() {
+        hook(path);
+    }
     Ok((is_auto_retryable_failure(&header, claimed)
         && header.revision > claimed.revision
         && error.recovery == crate::runtime_error::RecoveryMode::Auto
@@ -3490,6 +3495,18 @@ pub fn read_lifecycle_header_snapshot(path: &Utf8Path) -> Result<Option<AcpLifec
     )?)))
 }
 
+// Reproduce changes between reserving the writer and acquiring admission without
+// sleeps or timing assumptions. The hook belongs only to the calling test thread.
+#[cfg(test)]
+type SnapshotHook = Box<dyn FnOnce(&Utf8Path)>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_PROMPT_SNAPSHOT: std::cell::Cell<Option<SnapshotHook>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static AFTER_FAILED_RETRY_SNAPSHOT: std::cell::Cell<Option<SnapshotHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Read the current retry and lifecycle under the same lock as turn admission.
 /// A producer must supply real top-level identities, not a legacy projection
 /// reconstructed from promptRetry. Never recover or rewrite a snapshot here.
@@ -3497,6 +3514,10 @@ pub(crate) fn with_prompt_snapshot<T>(
     path: &Utf8Path,
     operation: impl FnOnce(AcpPromptRetryState, AcpLifecycleHeader) -> Result<T>,
 ) -> Result<T> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PROMPT_SNAPSHOT.take() {
+        hook(path);
+    }
     let _guard = session_metadata_lock(path)
         .lock()
         .map_err(|_| anyhow::anyhow!("acp.snapshot_lock_poisoned"))?;

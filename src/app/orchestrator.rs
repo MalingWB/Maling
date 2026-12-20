@@ -2327,6 +2327,7 @@ fn run_continue_with_launch_signal(
                 run_id,
                 run.execution.recovery_candidate_token.as_deref(),
             );
+            app.publish_delivery(&run);
         }
         return app.run_status(task_id, run_id);
     }
@@ -3859,6 +3860,7 @@ pub(crate) fn run_recover_completed_background_checked(
                 run_id,
                 run.execution.recovery_candidate_token.as_deref(),
             );
+            app.publish_delivery(&run);
         }
         return Ok(run);
     };
@@ -4048,6 +4050,7 @@ fn submit_manual_check_with_launch_signal(
             run_id,
             run.execution.recovery_candidate_token.as_deref(),
         );
+        app.publish_delivery(&run);
     }
     if let Some(next) = next.as_ref()
         && let Some(launch_fallback) = launch_fallback.as_ref()
@@ -10570,10 +10573,13 @@ fn execute_dynamic_worker(
     let mut prompt_display = prompt_state.prompt_display;
     let logical_prompt_id = logical_prompt_id(resume_prompt_id.clone());
     let mut current_prompt_id = logical_prompt_id.clone();
+    // Only an automatic resend inherits the claim and the pre-send session list.
+    // The first send can create its own worker-ref before the retry is admitted.
+    let mut retry_submission = None;
     let mut resume_prompt_visibility = prompt_state.resume_prompt_visibility;
     let mut user_prompt_render_mode = prompt_state.user_prompt_render_mode;
     let mut runtime_control_intent = prompt_state.runtime_control_intent;
-    let resume_input_attachment_paths = prompt_state.input_attachment_paths;
+    let mut resume_input_attachment_paths = prompt_state.input_attachment_paths;
     let resume_model_override = prompt_state.model_override;
     let resume_permission_mode_override = prompt_state.permission_mode_override;
     let mut proposals = Vec::new();
@@ -10661,11 +10667,15 @@ fn execute_dynamic_worker(
                     .unwrap_or(0),
             }),
         );
+        let (resumable_sessions, mut acp_execution) = retry_submission
+            .take()
+            .unwrap_or_else(|| (dynamic_resumable_session_summary(ctx, graph, &node), None));
         let mut invocation = build_dynamic_worker_invocation(
             ctx,
             graph,
             &node,
             &attempt_id,
+            &resumable_sessions,
             Some(output_contract),
             session_mode,
             continue_ref.clone(),
@@ -10685,6 +10695,8 @@ fn execute_dynamic_worker(
             )
         })?;
         invocation.runtime_control_intent = runtime_control_intent;
+        invocation.acp_execution = Some(Arc::clone(acp_execution.get_or_insert_default()));
+        let attempt_dir = invocation.attempt_dir.clone();
         dynamic_event_best_effort(
             ctx,
             "dynamic_worker_invocation_build_end",
@@ -10729,7 +10741,7 @@ fn execute_dynamic_worker(
             )
         })?;
         let provider_resolve_elapsed_ms = elapsed_ms(provider_started_at);
-        let result = match provider
+        let result = provider
             .run_worker_with_runtime_callbacks(
                 invocation,
                 live_update.as_ref().map(|callback| callback as _),
@@ -10737,92 +10749,66 @@ fn execute_dynamic_worker(
                 Some(&runtime_prompt_accepted),
                 Some(&runtime_phase_update),
             )
-            .with_context(|| format!("provider `{}` failed to run `{}`", provider_id, node.id))
-        {
-            Ok(result) => result,
-            Err(error) => {
-                if !dynamic_leaf_attempt_is_still_running(
-                    ctx,
-                    &node.id,
-                    &attempt_id,
-                    Some(expected_execution_id.as_str()),
-                )? {
-                    mark_dynamic_node_paused(&mut node, PauseReason::ProcessInterrupted, None);
-                    return Ok(DynamicExecutionResult { node, proposals });
-                }
-                let info = normalize_runtime_error(&error);
-                if let Some(delay_ms) = auto_retry_delay_ms(&info, auto_retry_attempts) {
-                    if !dynamic_leaf_attempt_is_still_running(
-                        ctx,
-                        &node.id,
-                        &attempt_id,
-                        Some(expected_execution_id.as_str()),
-                    )? {
-                        mark_dynamic_node_paused(&mut node, PauseReason::ProcessInterrupted, None);
-                        return Ok(DynamicExecutionResult { node, proposals });
-                    }
-                    auto_retry_attempts += 1;
-                    append_dynamic_event(
-                        ctx,
-                        "dynamic_runtime_auto_retry",
-                        serde_json::json!({
-                            "nodeId": node.id,
-                            "attemptId": attempt_id,
-                            "promptId": current_prompt_id,
-                            "retryAttempt": auto_retry_attempts,
-                            "maxAttempts": info.retry_policy.as_ref().map(|policy| policy.max_attempts),
-                            "delayMs": delay_ms,
-                            "runtimeError": info,
-                        }),
-                    )?;
-                    if !wait_for_retry_while_active(delay_ms, || {
-                        dynamic_leaf_attempt_is_still_running(
-                            ctx,
-                            &node.id,
-                            &attempt_id,
-                            Some(expected_execution_id.as_str()),
-                        )
-                    })? {
-                        mark_dynamic_node_paused(&mut node, PauseReason::ProcessInterrupted, None);
-                        return Ok(DynamicExecutionResult { node, proposals });
-                    }
-                    continue;
-                }
-                return Err(error);
-            }
-        };
-        refresh_dynamic_leaf_runtime_execution(ctx, &mut node)?;
-        dynamic_event_best_effort(
-            ctx,
-            "dynamic_worker_provider_end",
-            serde_json::json!({
-                "nodeId": node.id,
-                "kind": node.kind,
-                "elapsedMs": elapsed_ms(provider_started_at),
-                "providerResolveElapsedMs": provider_resolve_elapsed_ms,
-                "sessionMode": session_mode,
-                "providerId": provider_id,
-                "model": node.model.clone(),
-                "repairPromptCount": proposal_repair_prompts,
-            }),
-        );
-        if let Some(info) = result.runtime_error.as_ref() {
-            if !dynamic_leaf_attempt_is_still_running(
+            .with_context(|| format!("provider `{}` failed to run `{}`", provider_id, node.id));
+        if result.is_ok() {
+            refresh_dynamic_leaf_runtime_execution(ctx, &mut node)?;
+            dynamic_event_best_effort(
+                ctx,
+                "dynamic_worker_provider_end",
+                serde_json::json!({
+                    "nodeId": node.id,
+                    "kind": node.kind,
+                    "elapsedMs": elapsed_ms(provider_started_at),
+                    "providerResolveElapsedMs": provider_resolve_elapsed_ms,
+                    "sessionMode": session_mode,
+                    "providerId": provider_id,
+                    "model": node.model.clone(),
+                    "repairPromptCount": proposal_repair_prompts,
+                }),
+            );
+        }
+        let still_running = || {
+            dynamic_leaf_attempt_is_still_running(
                 ctx,
                 &node.id,
                 &attempt_id,
                 Some(expected_execution_id.as_str()),
-            )? {
-                mark_dynamic_node_paused(&mut node, PauseReason::ProcessInterrupted, None);
-                return Ok(DynamicExecutionResult { node, proposals });
+            )
+        };
+        // Stop wins over either kind of failure, before even formatting a late Err.
+        if !result.as_ref().is_ok_and(|run| run.runtime_error.is_none()) && !still_running()? {
+            mark_dynamic_node_paused(&mut node, PauseReason::ProcessInterrupted, None);
+            return Ok(DynamicExecutionResult { node, proposals });
+        }
+        let retry_error = match &result {
+            Err(error) => Some(Cow::Owned(normalize_runtime_error(error))),
+            Ok(run) => run.runtime_error.as_ref().map(Cow::Borrowed),
+        };
+        if let Some(info) = retry_error.as_deref()
+            && let Some(delay_ms) = auto_retry_delay_ms(info, auto_retry_attempts)
+        {
+            let snapshot =
+                crate::acp::events::AcpAttemptPaths::from_attempt_dir(attempt_dir).snapshot;
+            // A derived control, not its successful business predecessor,
+            // owns this failure. Resume only the actual hidden submission.
+            if let Some(control) = acp_execution
+                .as_ref()
+                .and_then(|call| call.failed_projection.get())
+                && let Some(owner) = &control.owner
+            {
+                current_prompt_id.clone_from(&owner.turn_id);
+                session_mode = SessionMode::Continue;
+                continue_ref.clone_from(&control.continue_ref);
+                resume_prompt.clone_from(&control.prompt);
+                prompt_display = None;
+                resume_prompt_visibility = PromptVisibility::Hidden;
+                user_prompt_render_mode = control.mode;
+                runtime_control_intent = control.intent;
+                resume_input_attachment_paths.clear();
             }
-            if let Some(delay_ms) = auto_retry_delay_ms(info, auto_retry_attempts) {
-                if !dynamic_leaf_attempt_is_still_running(
-                    ctx,
-                    &node.id,
-                    &attempt_id,
-                    Some(expected_execution_id.as_str()),
-                )? {
+            if fence_auto_retry(&mut acp_execution, &snapshot, &current_prompt_id, info) {
+                // Acquiring the ACP snapshot can wait behind a concurrent Stop.
+                if !still_running()? {
                     mark_dynamic_node_paused(&mut node, PauseReason::ProcessInterrupted, None);
                     return Ok(DynamicExecutionResult { node, proposals });
                 }
@@ -10840,20 +10826,15 @@ fn execute_dynamic_worker(
                         "runtimeError": info,
                     }),
                 )?;
-                if !wait_for_retry_while_active(delay_ms, || {
-                    dynamic_leaf_attempt_is_still_running(
-                        ctx,
-                        &node.id,
-                        &attempt_id,
-                        Some(expected_execution_id.as_str()),
-                    )
-                })? {
+                if !wait_for_retry_while_active(delay_ms, still_running)? {
                     mark_dynamic_node_paused(&mut node, PauseReason::ProcessInterrupted, None);
                     return Ok(DynamicExecutionResult { node, proposals });
                 }
+                retry_submission = Some((resumable_sessions, acp_execution));
                 continue;
             }
         }
+        let result = result?;
         let provider_status = result.status;
         let has_control_output = result.runtime_control_output.is_some();
         let interrupted_output_artifact = accept_interrupted_completion
@@ -11313,6 +11294,7 @@ fn execute_dynamic_agent_stage(
         graph,
         &node,
         &attempt_id,
+        &dynamic_resumable_session_summary(ctx, graph, &node),
         None,
         prompt_state.session_mode,
         prompt_state.continue_ref.clone(),
@@ -14366,6 +14348,7 @@ pub(crate) fn prepare_dynamic_acp_prompt(
         &graph,
         &node,
         dynamic_attempt_id,
+        &dynamic_resumable_session_summary(&ctx, &graph, &node),
         output_contract,
         if continue_ref.is_some() {
             SessionMode::Continue
@@ -14428,6 +14411,7 @@ fn build_dynamic_worker_invocation(
     graph: &DynamicGraphState,
     node: &DynamicNodeState,
     attempt_id: &str,
+    resumable_sessions: &str,
     mut output_contract: Option<PromptOutputContract>,
     session_mode: SessionMode,
     continue_ref: Option<serde_json::Value>,
@@ -14509,14 +14493,18 @@ fn build_dynamic_worker_invocation(
         .map(|contract| contract.emission_mode);
     let has_output_contract = control_emission_mode == Some(OutputEmissionMode::InlineControl);
     let extra_system_sections = dynamic_system_sections(ctx, control_emission_mode)?;
-    let mut extra_hidden_sections = dynamic_hidden_sections(
-        ctx,
-        graph,
-        node,
-        attempt_id,
-        session_mode,
-        has_output_contract,
-    )?;
+    let hidden_sections = |with_contract| {
+        dynamic_hidden_sections(
+            ctx,
+            graph,
+            node,
+            attempt_id,
+            session_mode,
+            resumable_sessions,
+            with_contract,
+        )
+    };
+    let mut extra_hidden_sections = hidden_sections(has_output_contract)?;
     // 任务级首条 prompt 隐式区段（multica 远程任务上下文等，改动四十八）：AI-DYNAMIC 执行面与
     // workflow 面共用同一策略（`SessionMode::New` 才加载）。M5-cg 起 issue 关联任务的冻结段
     // 只含附件失败清单（协议正文仅 direct 冻结），编排面的完成输出协议改由下方按节点身份注入。
@@ -14528,7 +14516,13 @@ fn build_dynamic_worker_invocation(
     // 生长）——验收节点是装配时唯一可判定的收尾产出者身份，按 Final 指定；其余叶子一律禁止
     // 产出 completion-output 块。auto 最终交付由 `/complete` 终态路径携带（auto 无中段推送）。
     // 嗅探只看冻结区段（动态区段含节点任务正文，不作判据）。
-    if session_mode == SessionMode::New {
+    // 绑定结构化交付的 Run 不再携带旧 completion-output 协议，也不调用旧解析器（它有记录旧产出资格的副作用）。
+    if ctx.app.has_delivery() {
+        anyhow::ensure!(
+            !crate::app::upstream::frozen_carries_completion_protocol(&frozen_sections),
+            crate::multica_delivery::local::StoreError::InvalidSource
+        );
+    } else if session_mode == SessionMode::New {
         let designation = crate::app::upstream::dynamic_node_designation(node.kind);
         if let Some(section) = crate::app::upstream::completion_protocol_designation_section(
             ctx.app,
@@ -14545,7 +14539,7 @@ fn build_dynamic_worker_invocation(
         .filter(|contract| contract.emission_mode == OutputEmissionMode::PostTurnProjection)
     {
         contract.finalize_context = Some(
-            dynamic_hidden_sections(ctx, graph, node, attempt_id, session_mode, true)?
+            hidden_sections(true)?
                 .into_iter()
                 .map(|section| section.content)
                 .collect::<Vec<_>>()
@@ -14759,6 +14753,12 @@ fn build_dynamic_worker_invocation(
         &workspace_dir,
         &ctx.app.config.agents,
     )?);
+    let delivery = ctx.app.delivery_handle(
+        &runtime_context,
+        super::delivery::DeliveryNode::Dynamic { graph, node },
+        resume_prompt_visibility,
+        user_prompt_render_mode,
+    )?;
     let invocation = WorkerInvocation {
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
@@ -14780,7 +14780,7 @@ fn build_dynamic_worker_invocation(
             .cloned(),
         extra_system_sections,
         extra_hidden_sections,
-        direct_delivery: None,
+        delivery,
         acp_execution: None,
         task_instruction: Some(task_instruction.clone()),
         user_tips_instruction: dynamic_user_tips_instruction(ctx),
@@ -16118,6 +16118,7 @@ fn dynamic_hidden_sections(
     node: &DynamicNodeState,
     attempt_id: &str,
     session_mode: SessionMode,
+    resumable_sessions: &str,
     has_output_contract: bool,
 ) -> Result<Vec<PromptHiddenSection>> {
     let workspace_path = dynamic_workspace(graph, &node.workspace_id)?
@@ -16223,7 +16224,7 @@ fn dynamic_hidden_sections(
         "available_providers": available_provider_summary(ctx),
         "available_profiles": available_profile_summary(ctx),
         "remaining_budget": dynamic_remaining_budget_summary(graph, node),
-        "resumable_sessions": dynamic_resumable_session_summary(ctx, graph, node),
+        "resumable_sessions": resumable_sessions,
         "depends_on": if node.depends_on.is_empty() {
             "none".to_string()
         } else {
@@ -17176,6 +17177,45 @@ fn auto_retry_delay_ms(info: &RuntimeErrorInfo, completed_retries: u32) -> Optio
         .or_else(|| policy.backoff_ms.last().copied())
 }
 
+/// Fence the scheduler's automatic retry of `turn_id` to the ACP claim that
+/// actually failed, not whatever operation happens to occupy the attempt after
+/// the backoff. Only the scheduler may reopen a failed operation; the retry is
+/// authorized when the claimed operation itself ended with this error. Missing
+/// or unreadable metadata and a later hidden control turn cannot authorize
+/// resending the business prompt.
+fn fence_auto_retry(
+    execution: &mut Option<Arc<crate::provider::AcpScheduledExecution>>,
+    snapshot: &Utf8Path,
+    turn_id: &str,
+    error: &RuntimeErrorInfo,
+) -> bool {
+    let Some(call) = execution.as_deref() else {
+        return true;
+    };
+    let (claimed, replay_reminders) = match call.failed_projection.get() {
+        Some(control) => (control.owner.as_ref(), Some(control.reminders)),
+        None => (call.claimed.get(), call.replay_reminders),
+    };
+    let Some(claimed) = claimed else {
+        // Ordinary startup failures can retry admission. An unclaimed control
+        // must never fall back to the previous turn or reopen a stale retry.
+        return replay_reminders.is_none();
+    };
+    let Ok(Some(failed)) = crate::acp::events::failed_auto_retry_owner(snapshot, claimed, error)
+    else {
+        return false;
+    };
+    if failed.turn_id != turn_id {
+        return false;
+    }
+    *execution = Some(Arc::new(crate::provider::AcpScheduledExecution {
+        retry_of: Some(failed),
+        replay_reminders,
+        ..Default::default()
+    }));
+    true
+}
+
 fn wait_for_retry_while_active(
     delay_ms: u64,
     mut is_active: impl FnMut() -> Result<bool>,
@@ -17636,32 +17676,20 @@ fn drive_from_node_with_initial_session(
                         }
                         // Fence this retry to the worker claim that failed, not whatever
                         // operation happens to occupy the attempt after the backoff.
-                        if let Some(claimed) =
-                            acp_execution.as_ref().and_then(|call| call.claimed.get())
-                        {
-                            let snapshot = app.paths.acp_snapshot_file(
-                                task_id,
-                                &run.id,
-                                &round.id,
-                                &current_node_id,
-                                &current_attempt_id,
-                            );
-                            // Missing/unreadable metadata or a later hidden control turn
-                            // cannot authorize resending the business prompt. Settle the
-                            // original error through the normal pause path instead.
-                            let Ok(Some(failed)) = crate::acp::events::failed_auto_retry_owner(
-                                &snapshot, claimed, &info,
-                            ) else {
-                                break Err(err);
-                            };
-                            if failed.turn_id != logical_prompt_id {
-                                break Err(err);
-                            }
-                            acp_execution =
-                                Some(Arc::new(crate::provider::AcpScheduledExecution {
-                                    retry_of: Some(failed),
-                                    ..Default::default()
-                                }));
+                        let snapshot = app.paths.acp_snapshot_file(
+                            task_id,
+                            &run.id,
+                            &round.id,
+                            &current_node_id,
+                            &current_attempt_id,
+                        );
+                        if !fence_auto_retry(
+                            &mut acp_execution,
+                            &snapshot,
+                            &logical_prompt_id,
+                            &info,
+                        ) {
+                            break Err(err);
                         }
                         auto_retry_attempts += 1;
                         let summary = format!(
@@ -18223,6 +18251,7 @@ fn drive_from_node_with_initial_session(
                 &run.id,
                 run.execution.recovery_candidate_token.as_deref(),
             );
+            app.publish_delivery(run);
         }
         return Ok(());
     }
@@ -18230,7 +18259,9 @@ fn drive_from_node_with_initial_session(
 
 #[cfg(test)]
 mod tests {
+    mod delivery_support;
     mod direct_delivery;
+    mod workflow_auto_delivery;
 
     use super::*;
     use crate::app::{CONVERSATION_METADATA_VERSION, ConversationMetadata};
@@ -25157,6 +25188,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::New,
             None,
@@ -25216,6 +25248,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::New,
             None,
@@ -25294,6 +25327,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::Continue,
             None,
@@ -25359,6 +25393,7 @@ mod tests {
                 &graph,
                 &node,
                 &dynamic_attempt_id(&node),
+                &dynamic_resumable_session_summary(&ctx, &graph, &node),
                 None,
                 session_mode,
                 None,
@@ -25428,6 +25463,7 @@ mod tests {
                 &graph,
                 &node,
                 &attempt_id,
+                &dynamic_resumable_session_summary(&ctx, &graph, &node),
                 None,
                 SessionMode::Continue,
                 Some(continue_ref.clone()),
@@ -25484,6 +25520,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::New,
             None,
@@ -25544,6 +25581,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::New,
             None,
@@ -25586,6 +25624,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::New,
             None,
@@ -25633,6 +25672,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             dynamic_output_contract_for_node(&ctx, &graph, &node),
             SessionMode::New,
             None,
@@ -25704,6 +25744,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::New,
             None,
@@ -25724,6 +25765,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             None,
             SessionMode::Continue,
             Some(serde_json::json!({ "acpSessionId": "session-001" })),
@@ -25776,6 +25818,7 @@ mod tests {
                 &graph,
                 &node,
                 &dynamic_attempt_id(&node),
+                &dynamic_resumable_session_summary(&ctx, &graph, &node),
                 None,
                 SessionMode::New,
                 None,
@@ -25831,6 +25874,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             dynamic_output_contract_for_node(&ctx, &graph, &node),
             SessionMode::New,
             None,
@@ -25892,6 +25936,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             dynamic_output_contract_for_node(&ctx, &graph, &node),
             SessionMode::New,
             None,
@@ -26020,6 +26065,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             dynamic_output_contract_for_node(&ctx, &graph, &node),
             SessionMode::New,
             None,
@@ -26156,6 +26202,7 @@ mod tests {
             &graph,
             &current,
             &dynamic_attempt_id(&current),
+            &dynamic_resumable_session_summary(&ctx, &graph, &current),
             dynamic_output_contract_for_node(&ctx, &graph, &current),
             SessionMode::New,
             None,
@@ -26241,6 +26288,7 @@ mod tests {
             &graph,
             &current,
             &dynamic_attempt_id(&current),
+            &dynamic_resumable_session_summary(&ctx, &graph, &current),
             dynamic_output_contract_for_node(&ctx, &graph, &current),
             SessionMode::New,
             None,
@@ -26347,6 +26395,7 @@ mod tests {
             &graph,
             &current,
             &dynamic_attempt_id(&current),
+            &dynamic_resumable_session_summary(&ctx, &graph, &current),
             dynamic_output_contract_for_node(&ctx, &graph, &current),
             SessionMode::New,
             None,
@@ -26521,6 +26570,7 @@ mod tests {
             &graph,
             &current,
             &dynamic_attempt_id(&current),
+            &dynamic_resumable_session_summary(&ctx, &graph, &current),
             dynamic_output_contract_for_node(&ctx, &graph, &current),
             SessionMode::New,
             None,
@@ -26775,6 +26825,7 @@ mod tests {
             &graph,
             &branch_a,
             &dynamic_attempt_id(&branch_a),
+            &dynamic_resumable_session_summary(&ctx, &graph, &branch_a),
             dynamic_output_contract_for_node(&ctx, &graph, &branch_a),
             SessionMode::New,
             None,
@@ -26872,6 +26923,7 @@ mod tests {
             &graph,
             &merge,
             &dynamic_attempt_id(&merge),
+            &dynamic_resumable_session_summary(&ctx, &graph, &merge),
             None,
             SessionMode::New,
             None,
@@ -26996,6 +27048,7 @@ mod tests {
             &graph,
             &acceptance,
             &dynamic_attempt_id(&acceptance),
+            &dynamic_resumable_session_summary(&ctx, &graph, &acceptance),
             dynamic_output_contract_for_node(&ctx, &graph, &acceptance),
             SessionMode::New,
             None,
@@ -27143,6 +27196,7 @@ mod tests {
             &graph,
             &child_a,
             &dynamic_attempt_id(&child_a),
+            &dynamic_resumable_session_summary(&ctx, &graph, &child_a),
             dynamic_output_contract_for_node(&ctx, &graph, &child_a),
             SessionMode::New,
             None,
@@ -27186,6 +27240,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             dynamic_output_contract_for_node(&ctx, &graph, &node),
             SessionMode::Continue,
             Some(serde_json::json!({ "acpSessionId": "session-1" })),
@@ -27258,6 +27313,7 @@ mod tests {
             &graph,
             &node,
             &dynamic_attempt_id(&node),
+            &dynamic_resumable_session_summary(&ctx, &graph, &node),
             dynamic_output_contract_for_node(&ctx, &graph, &node),
             SessionMode::New,
             None,

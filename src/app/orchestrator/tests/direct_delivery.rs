@@ -1,30 +1,20 @@
-use super::*;
-use crate::acp::{
-    connection::AdapterConnectionManager,
-    events::{AcpAttemptPaths, AcpRawFrame, read_lifecycle_header_snapshot},
-    interaction::AcpInteractionSettlement,
-    permission::{permission_request_settlement, write_pending_permission},
-    prompt_queue::{QueuedPromptState, enqueue_prompt, load_prompt_queue},
-    timeline::read_indexed_timeline_item,
+use super::delivery_support::{
+    AGENT, SECTION, close_fixture, delivery_claim, fixture_app as start_fixture,
 };
+use super::*;
+use crate::acp::events::{AcpAttemptPaths, AcpRawFrame, read_lifecycle_header_snapshot};
+use crate::acp::interaction::AcpInteractionSettlement;
+use crate::acp::permission::{permission_request_settlement, write_pending_permission};
+use crate::acp::prompt_queue::{QueuedPromptState, enqueue_prompt, load_prompt_queue};
+use crate::acp::timeline::read_indexed_timeline_item;
 use crate::app::{
     AcpPromptLifecycleEvent, AcpTurnBatchProgress, AcpTurnOutcome, CONVERSATION_SOURCE_DESKTOP,
     CreateConversationTaskCommand, INITIAL_DIRECT_TURN_ID,
 };
-use crate::config::{
-    AcpAdapterConfig, ConversationDirectConfig, ConversationRunMode, ManagedAgentConfig,
-    RemoteRetryOwner, RemoteTranscriptOrigin,
-};
-use crate::multica_delivery::{
-    Delivery,
-    local::{DeliveryStore, DeliveryTask},
-};
-use crate::storage::GoldBandPaths;
+use crate::config::{ConversationDirectConfig, ConversationRunMode};
+use crate::multica_delivery::{Delivery, local::DeliveryStore};
 
-// A non-catalog ID prevents catalog launch defaults from replacing the test binary.
-const AGENT: &str = "direct-delivery-fixture";
 const REQUEST: &str = "direct fixture request";
-const SECTION: &str = "Gold Band remote task delivery";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -41,52 +31,11 @@ enum Case {
 }
 
 fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
-    let mut paths = GoldBandPaths::new(temp.path().to_str().unwrap());
-    paths.user_gold_band_root = paths.repo_root.join("fixture-home");
-    paths.runtime_root = paths
-        .user_gold_band_root
-        .join("projects")
-        .join(&paths.project_id);
-    let fixture = match case {
-        Case::Local | Case::UnboundRemote | Case::MissingResult => "role-command",
-        Case::AutoRetry => "direct-delivery-retry",
-        _ => "direct-delivery",
-    };
-    let adapter = AcpAdapterConfig {
-        command: std::env::current_exe().unwrap().to_str().unwrap().into(),
-        args: [
-            "--ignored",
-            "--exact",
-            "acp::client::tests::doctor_adapter_fixture",
-            "--nocapture",
-        ]
-        .map(str::to_string)
-        .to_vec(),
-        display_name: AGENT.into(),
-        env: BTreeMap::from([("GOLD_BAND_DOCTOR_FIXTURE".into(), fixture.into())]),
-    };
-    let mut config = RuntimeConfig::default();
-    config.provider_diagnostics.insert(
-        AGENT.into(),
-        ProviderDiagnosticSnapshot {
-            config_fingerprint: None,
-            available: true,
-            error: None,
-            checked_at: now_rfc3339_like(),
-            capabilities: Some(serde_json::json!({})),
-        },
-    );
-    config.use_local_claude = false;
-    config.agents.insert(
-        AGENT.parse().unwrap(),
-        ManagedAgentConfig::new(adapter, ".fixture", vec![]),
-    );
-    let app = App::with_config_and_paths(paths, config)
-        .with_credential_store(crate::app::credentials::test_in_memory_store());
-    if case == Case::Local {
-        app
-    } else {
-        app.with_remote_execution()
+    match case {
+        Case::Local => start_fixture(temp, "role-command", false),
+        Case::UnboundRemote | Case::MissingResult => start_fixture(temp, "role-command", true),
+        Case::AutoRetry => start_fixture(temp, "direct-delivery-retry", true),
+        _ => start_fixture(temp, "direct-delivery", true),
     }
 }
 
@@ -105,28 +54,6 @@ fn direct_command() -> CreateConversationTaskCommand {
         model_bound_overrides: Default::default(),
     });
     command
-}
-
-fn delivery_claim(paths: &GoldBandPaths, run: &RunState) -> DeliveryTask {
-    DeliveryTask {
-        owner: RemoteRetryOwner {
-            origin: RemoteTranscriptOrigin {
-                server: "https://cloud.test".into(),
-                account: "me@test".into(),
-            },
-            workspace_id: "workspace-1".into(),
-            runtime_id: "runtime-1".into(),
-            agent_id: "agent-1".into(),
-            issue_id: Some("issue-1".into()),
-            project_id: paths.project_id.clone(),
-            task_uuid: run.task_uuid.clone().unwrap(),
-            run_uuid: run.uuid.clone().unwrap(),
-        },
-        remote_task_id: "remote-1".into(),
-        flow_run_id: "flow-1".into(),
-        flow_node_id: "dev".into(),
-        flow_round: 1,
-    }
 }
 
 fn wire_delivery(wire: &str) -> (&str, &str) {
@@ -178,7 +105,7 @@ fn direct_first_turn_rejects_substituted_remote_owner_on_the_same_run() {
         // The authoritative claim is independent of the task submitted for binding.
         let current = claim.clone();
         app.clone_for_background()
-            .with_direct_delivery(run, candidate, None, 0, move |live| {
+            .with_delivery(run, candidate, None, 0, move |live| {
                 (live.task_uuid.as_ref() == Some(&current.owner.task_uuid)
                     && live.uuid.as_ref() == Some(&current.owner.run_uuid))
                 .then(|| current.clone())
@@ -246,7 +173,7 @@ fn run_direct_first_turn(case: Case) {
     if bound {
         let live = current_claim.clone();
         app = app
-            .with_direct_delivery(prepared.run(), claim.clone(), None, 0, move |_| {
+            .with_delivery(prepared.run(), claim.clone(), None, 0, move |_| {
                 live.lock().unwrap().clone()
             })
             .unwrap();
@@ -363,14 +290,15 @@ fn run_direct_first_turn(case: Case) {
             }
         }
     }
-    crate::acp::client::close_direct_conversation(&paths.project_id, &task_id).unwrap();
-    AdapterConnectionManager::shared()
-        .close_workspace_connections_bounded(&paths.repo_root, Duration::from_secs(2))
-        .unwrap();
+    let cleanup = close_fixture(&paths, &task_id);
     drop(app);
+    if let Err(error) = &cleanup {
+        eprintln!("{error:#}");
+    }
     let run = result.unwrap();
     assert_eq!(run.status, RunStatus::Completed, "{case:?}");
     assert_eq!(run.outcome, Some(RunOutcome::Success), "{case:?}");
+    cleanup.unwrap();
     let terminal = |attempt_id: &str| {
         (
             INITIAL_DIRECT_TURN_ID.to_string(),

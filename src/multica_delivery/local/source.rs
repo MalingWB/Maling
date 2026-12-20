@@ -93,6 +93,23 @@ pub enum DeliveryCompletion<'a> {
     Auto(&'a DynamicGraphState),
 }
 
+/// A Workflow/AUTO end checked against one frozen author before writer admission.
+/// This proves nothing about the live Run, claim or ACP turn.
+pub(crate) struct VerifiedRunEnd<'a>(&'a DeliverySource);
+
+impl VerifiedRunEnd<'_> {
+    pub(super) fn accepts(
+        self,
+        source: &DeliverySource,
+        current: &DeliveryInvocation<'_>,
+        lifecycle: &AcpLifecycleHeader,
+        pending: Option<&AcpPromptInteractionIdentity>,
+        control: Option<&DeliveryControl<'_>>,
+    ) -> bool {
+        self.0 == source && source.accepts_live(current, lifecycle, pending, control)
+    }
+}
+
 impl DeliverySource {
     pub fn direct(call: &DeliveryInvocation<'_>, turn: DirectDeliveryTurn) -> Option<Self> {
         let eligible = match turn {
@@ -109,7 +126,15 @@ impl DeliverySource {
     }
 
     pub fn workflow(call: &DeliveryInvocation<'_>, workflow: &ValidatedWorkflow) -> Option<Self> {
-        if !running(call.run) || !final_worker(workflow, &call.locator.node_id) {
+        if !final_worker(workflow, &call.locator.node_id) {
+            return None;
+        }
+        Self::dispatched_workflow(call)
+    }
+
+    /// The Author handle already checked this attempt's final Worker at dispatch.
+    pub(crate) fn dispatched_workflow(call: &DeliveryInvocation<'_>) -> Option<Self> {
+        if !running(call.run) {
             return None;
         }
         Self::from_call(call, Producer::Workflow)
@@ -227,7 +252,7 @@ impl DeliverySource {
     }
 
     pub fn accepts(&self, finish: &DeliveryFinish<'_>) -> bool {
-        self.matches_business(finish.current.prompt) && self.accepts_terminal(finish)
+        self.accepts_frozen(finish, None)
     }
 
     pub(super) fn accepts_frozen(
@@ -235,33 +260,55 @@ impl DeliverySource {
         finish: &DeliveryFinish<'_>,
         control: Option<&DeliveryControl<'_>>,
     ) -> bool {
-        let Some(control) = control else {
-            return self.accepts(finish);
-        };
-        let prompt = finish.current.prompt;
-        matches!(self.producer, Producer::Workflow | Producer::Auto)
-            && control.business == self
-            && matches!(
-                control.mode,
-                UserPromptRenderMode::RuntimeFinalize | UserPromptRenderMode::RuntimeRepair
-            )
-            && prompt.hidden_from_chat
-            && valid_key(control.prompt_id)
-            && prompt.prompt_id == control.prompt_id
-            && prompt.prompt_event_id.as_ref() != Some(&self.prompt_event_id)
-            && self.accepts_terminal(finish)
+        self.accepts_live(
+            &finish.current,
+            finish.lifecycle,
+            finish.pending_interaction,
+            control,
+        ) && self.accepts_completion(&finish.completion)
     }
 
-    fn accepts_terminal(&self, finish: &DeliveryFinish<'_>) -> bool {
-        let current = &finish.current;
-        if !successful(current.run)
-            || !self.matches_execution(current)
-            || !completed_prompt(current.prompt, finish.lifecycle, finish.pending_interaction)
-        {
-            return false;
-        }
+    fn accepts_live(
+        &self,
+        current: &DeliveryInvocation<'_>,
+        lifecycle: &AcpLifecycleHeader,
+        pending: Option<&AcpPromptInteractionIdentity>,
+        control: Option<&DeliveryControl<'_>>,
+    ) -> bool {
+        let prompt = current.prompt;
+        let matches_turn = match control {
+            None => self.matches_business(prompt),
+            Some(control) => {
+                matches!(self.producer, Producer::Workflow | Producer::Auto)
+                    && control.business == self
+                    && matches!(
+                        control.mode,
+                        UserPromptRenderMode::RuntimeFinalize | UserPromptRenderMode::RuntimeRepair
+                    )
+                    && prompt.hidden_from_chat
+                    && valid_key(control.prompt_id)
+                    && prompt.prompt_id == control.prompt_id
+                    && prompt.prompt_event_id.as_ref() != Some(&self.prompt_event_id)
+            }
+        };
+        matches_turn
+            && successful(current.run)
+            && self.matches_execution(current)
+            && completed_prompt(prompt, lifecycle, pending)
+    }
+
+    pub(crate) fn verify_run_end(
+        &self,
+        completion: DeliveryCompletion<'_>,
+    ) -> Option<VerifiedRunEnd<'_>> {
+        (matches!(self.producer, Producer::Workflow | Producer::Auto)
+            && self.accepts_completion(&completion))
+        .then_some(VerifiedRunEnd(self))
+    }
+
+    fn accepts_completion(&self, completion: &DeliveryCompletion<'_>) -> bool {
         let l = &self.locator;
-        match (self.producer, &finish.completion) {
+        match (self.producer, completion) {
             (Producer::Direct(turn), DeliveryCompletion::Direct { event, queue }) => {
                 // Runtime uses a fixed notification identity for the first turn;
                 // the actual prompt/retry identity was checked independently above.
@@ -358,14 +405,18 @@ fn successful(run: &RunState) -> bool {
         && run.execution.phase == RuntimeExecutionPhase::Terminal
 }
 
-fn final_worker(workflow: &ValidatedWorkflow, id: &str) -> bool {
+/// The one static node whose successful completion carries the Run's deliverable.
+/// Call sites offer the turn with this same predicate the source will be checked by.
+pub(crate) fn final_worker(workflow: &ValidatedWorkflow, id: &str) -> bool {
     // Profile markers can only distinguish Staged from Prohibited, never Final.
     matches!(workflow.get_node(id), Some(NodeDsl::Worker(worker))
         if upstream::workflow_node_designation(workflow, id, worker.goal.as_deref(), None)
             == upstream::CompletionProtocolDesignation::Final)
 }
 
-fn outer_candidate(
+/// A dynamic leaf that may end the outer node directly: a worker or acceptance
+/// node of the top-level graph, not a nested group member or a child Run.
+pub(crate) fn outer_candidate(
     l: &PromptFileAttemptLocator,
     graph: &DynamicGraphState,
     node: &DynamicNodeState,

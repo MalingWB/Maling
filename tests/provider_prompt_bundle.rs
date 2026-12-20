@@ -91,7 +91,7 @@ fn invocation() -> WorkerInvocation {
         new_round_trigger: None,
         extra_system_sections: Vec::new(),
         extra_hidden_sections: Vec::new(),
-        direct_delivery: None,
+        delivery: None,
         acp_execution: None,
         task_instruction: Some("Implement the requested change".to_string()),
         user_tips_instruction: None,
@@ -147,17 +147,17 @@ fn worker_invocation_can_be_serialized_with_context_indexes() {
 }
 
 #[test]
-fn worker_invocation_cannot_persist_or_restore_direct_delivery() {
+fn worker_invocation_cannot_persist_or_restore_delivery_binding() {
     let mut value = serde_json::to_value(invocation()).unwrap();
-    assert!(value.get("direct_delivery").is_none());
+    assert!(value.get("delivery").is_none());
     assert!(value.get("acp_execution").is_none());
-    value["direct_delivery"] = serde_json::json!({"prompt_id": "not-a-binding"});
+    value["delivery"] = serde_json::json!({"prompt_id": "not-a-binding"});
     value["acp_execution"] = serde_json::json!({"retry_of": "not-an-owner"});
     let restored: WorkerInvocation = serde_json::from_value(value).unwrap();
-    assert!(restored.direct_delivery.is_none());
+    assert!(restored.delivery.is_none());
     assert!(restored.acp_execution.is_none());
     let preview = render_prompt_bundle(&restored).unwrap();
-    assert!(preview.direct_delivery.is_none());
+    assert!(preview.delivery.is_none());
 }
 
 #[test]

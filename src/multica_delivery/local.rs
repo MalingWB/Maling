@@ -134,6 +134,14 @@ pub struct FrozenDelivery {
     files: files::Frozen,
 }
 
+impl FrozenDelivery {
+    /// The visible business invocation this snapshot was frozen from. A control
+    /// proof must name exactly this source; it never supplies the candidate.
+    pub(crate) fn source(&self) -> &DeliverySource {
+        &self.source
+    }
+}
+
 /// Point-in-time detail for one task. `None` means the current invocation has no
 /// published draft. This is not a projection of the local Run's lifecycle.
 #[derive(Debug)]

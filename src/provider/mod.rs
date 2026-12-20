@@ -397,12 +397,32 @@ impl Default for UserPromptRenderMode {
     }
 }
 
-/// One scheduler call may include a business prompt and hidden control prompts.
-/// Return only the actual business claim, including when admission reused an existing owner.
+/// Tracks the scheduler's own submission, including a directly scheduled hidden repair.
+/// Provider-generated or rewritten control turns must not inherit this claim.
 #[derive(Debug, Default)]
 pub struct AcpScheduledExecution {
     pub(crate) retry_of: Option<crate::acp::events::AcpLifecycleOwner>,
     pub(crate) claimed: std::sync::OnceLock<crate::acp::events::AcpLifecycleOwner>,
+    /// Only an AUTO projection replay continues an existing reminder budget.
+    pub(crate) replay_reminders: Option<u32>,
+    pub(crate) failed_projection: std::sync::OnceLock<Box<FailedProjection>>,
+}
+
+/// A derived control failed. An absent owner forbids a retry, even if
+/// the preceding business turn had a valid claim.
+pub(crate) struct FailedProjection {
+    pub(crate) owner: Option<crate::acp::events::AcpLifecycleOwner>,
+    pub(crate) continue_ref: Option<Value>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) mode: UserPromptRenderMode,
+    pub(crate) intent: RuntimeControlIntent,
+    pub(crate) reminders: u32,
+}
+
+impl std::fmt::Debug for FailedProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FailedProjection").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,9 +453,9 @@ pub struct WorkerInvocation {
     pub extra_system_sections: Vec<String>,
     #[serde(default)]
     pub extra_hidden_sections: Vec<PromptHiddenSection>,
-    /// Bound by the app for one business turn; never part of a saved invocation.
+    /// Authority to write one delivery or attest an already frozen one; never persisted.
     #[serde(skip)]
-    pub direct_delivery: Option<crate::app::DirectDelivery>,
+    pub delivery: Option<crate::app::DeliveryHandle>,
     #[serde(skip)]
     pub acp_execution: Option<std::sync::Arc<AcpScheduledExecution>>,
     pub task_instruction: Option<String>,
@@ -650,7 +670,7 @@ pub enum OutputEmissionMode {
 }
 
 const ARTIFACT_EMISSION_STATE_FILE: &str = "artifact-emission.json";
-const MAX_ARTIFACT_FINALIZE_REMINDERS: u32 = 5;
+pub(crate) const MAX_ARTIFACT_FINALIZE_REMINDERS: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -874,7 +894,7 @@ pub struct PromptBundle {
     pub runtime_control_transition_id: Option<String>,
     pub runtime_control_source_transition_id: Option<String>,
     pub runtime_control_transition_cause: Option<TurnControlTransitionCause>,
-    pub direct_delivery: Option<crate::app::DirectDelivery>,
+    pub delivery: Option<crate::app::DeliveryHandle>,
     pub attachment_metas: Vec<AttachmentMeta>,
     pub workspace_files: Vec<ResolvedWorkspaceFileRef>,
     pub content_blocks: Vec<AcpContentBlock>,
@@ -1792,6 +1812,7 @@ impl AcpProvider {
     fn run_worker_once_with_callbacks(
         &self,
         mut req: WorkerInvocation,
+        delivery: Option<&crate::app::DeliveryHandle>,
         live_update: Option<AcpLiveUpdate<'_>>,
         session_update: Option<AcpSessionUpdate<'_>>,
         prompt_accepted: Option<AcpPromptAccepted<'_>>,
@@ -1831,10 +1852,7 @@ impl AcpProvider {
                 .collect(),
             admitted_at: crate::acp::events::current_timestamp(),
         };
-        let execution = req
-            .acp_execution
-            .as_deref()
-            .filter(|_| prompt.visibility == PromptVisibility::Visible);
+        let execution = req.acp_execution.as_deref();
         let claim = match execution.and_then(|execution| execution.retry_of.as_ref()) {
             Some(failed) => {
                 crate::acp::events::claim_session_auto_retry(&lifecycle_path, &submission, failed)?
@@ -1866,6 +1884,10 @@ impl AcpProvider {
         if let Some(execution) = execution {
             let _ = execution.claimed.set(lifecycle_owner.clone());
         }
+        // Finalization may rewrite the scheduled turn ID. Only the actual claim
+        // can attest a frozen delivery; hidden controls never reach the wire as authors.
+        prompt.delivery =
+            delivery.and_then(|handle| handle.admitted(&req, prompt.visibility, &lifecycle_owner));
         if let Some(session_update) = session_update {
             let _ = session_update();
         }
@@ -1878,8 +1900,6 @@ impl AcpProvider {
             req.cold_attachments.len(),
             req.log_prompts,
         );
-        // Rendering and preview must not bind a delivery to a speculative turn.
-        prompt.direct_delivery = req.direct_delivery.take();
         let run = client::run_prompt(
             &self.provider_id,
             &self.adapter_config,
@@ -1945,28 +1965,6 @@ impl AcpProvider {
         })
     }
 
-    fn run_post_turn_projection_with_callbacks(
-        &self,
-        req: WorkerInvocation,
-        live_update: Option<AcpLiveUpdate<'_>>,
-        session_update: Option<AcpSessionUpdate<'_>>,
-        prompt_accepted: Option<AcpPromptAccepted<'_>>,
-        runtime_phase_update: Option<ProviderRuntimePhaseUpdate<'_>>,
-    ) -> Result<ProviderRunResult> {
-        Self::drive_post_turn_projection(
-            req,
-            |req| {
-                self.run_worker_once_with_callbacks(
-                    req,
-                    live_update,
-                    session_update,
-                    prompt_accepted,
-                )
-            },
-            runtime_phase_update,
-        )
-    }
-
     fn drive_post_turn_projection(
         mut req: WorkerInvocation,
         mut run_once: impl FnMut(WorkerInvocation) -> Result<ProviderRunResult>,
@@ -1982,10 +1980,29 @@ impl AcpProvider {
         );
         let entry = prepare_post_turn_projection(&req)?;
         let collecting = post_turn_projection_checkpoint_is_finalizing(&req.attempt_dir)?;
-        let mut reminders = 0;
+        let scheduler = req
+            .acp_execution
+            .clone()
+            .filter(|_| req.execution_surface == PromptExecutionSurface::AiDynamic);
+        let replay = scheduler.as_ref().and_then(|call| call.replay_reminders);
+        let mut reminders = replay.unwrap_or_default();
         let mut is_reminder = false;
 
-        if entry == PostTurnProjectionEntry::RunBusinessTurn {
+        // A fenced resend already has its original control ID, session and input.
+        // Do not select another generation or charge another reminder for it.
+        if replay.is_some() {
+            ensure!(
+                collecting
+                    && resumed_control_turn
+                    && req.session_mode == SessionMode::Continue
+                    && req.resume_prompt_visibility == PromptVisibility::Hidden,
+                "acp.prompt-execution-claim-lost"
+            );
+            if let Some(runtime_phase_update) = runtime_phase_update {
+                runtime_phase_update(ProviderRuntimePhase::FinalizingArtifact)?;
+            }
+        }
+        if entry == PostTurnProjectionEntry::RunBusinessTurn || replay.is_some() {
             let work_result = run_once(req.clone())?;
             if work_result.runtime_error.is_some()
                 || work_result.status != ProviderRunStatus::Success
@@ -1996,6 +2013,7 @@ impl AcpProvider {
                 if provider_result_has_artifact_candidate(&work_result) {
                     return Ok(work_result);
                 }
+                resumed_control_turn = false;
                 is_reminder = true;
             }
         }
@@ -2052,8 +2070,12 @@ impl AcpProvider {
             finalize_req.session_mode = SessionMode::Continue;
             finalize_req.continue_ref = Some(continue_ref);
             finalize_req.resume_prompt_visibility = PromptVisibility::Hidden;
-            finalize_req.acp_execution = None;
-            finalize_req.direct_delivery = None;
+            // Never inherit a business or previous control claim. AUTO needs a
+            // separate receipt for each physical control, including reminders.
+            finalize_req.acp_execution = scheduler.as_ref().map(|_| Default::default());
+            if scheduler.is_some() {
+                finalize_req.prompt_display = None;
+            }
             finalize_req.task_input_attachment_paths.clear();
             finalize_req.task_prompt_input = TaskPromptInput::default();
             finalize_req.user_input_attachment_paths.clear();
@@ -2077,11 +2099,26 @@ impl AcpProvider {
                 finalize_req.user_prompt_render_mode = UserPromptRenderMode::RuntimeFinalize;
             }
 
-            let result = run_once(finalize_req.clone())?;
-            if result.runtime_error.is_some()
-                || result.status != ProviderRunStatus::Success
-                || provider_result_has_artifact_candidate(&result)
-            {
+            let result = run_once(finalize_req.clone());
+            if !provider_call_succeeded(&result) {
+                if let Some(scheduler) = &scheduler {
+                    let owner = finalize_req
+                        .acp_execution
+                        .as_ref()
+                        .and_then(|call| call.claimed.get().cloned());
+                    let _ = scheduler.failed_projection.set(Box::new(FailedProjection {
+                        owner,
+                        continue_ref: finalize_req.continue_ref,
+                        prompt: finalize_req.resume_prompt,
+                        mode: finalize_req.user_prompt_render_mode,
+                        intent: finalize_req.runtime_control_intent,
+                        reminders,
+                    }));
+                }
+                return result;
+            }
+            let result = result?;
+            if provider_result_has_artifact_candidate(&result) {
                 return Ok(result);
             }
             req = finalize_req;
@@ -2089,6 +2126,12 @@ impl AcpProvider {
             is_reminder = true;
         }
     }
+}
+
+fn provider_call_succeeded(result: &Result<ProviderRunResult>) -> bool {
+    result.as_ref().is_ok_and(|result| {
+        result.status == ProviderRunStatus::Success && result.runtime_error.is_none()
+    })
 }
 
 fn provider_result_has_artifact_candidate(result: &ProviderRunResult) -> bool {
@@ -2207,36 +2250,38 @@ impl ProviderAdapter for AcpProvider {
 
     fn run_worker_with_runtime_callbacks(
         &self,
-        req: WorkerInvocation,
+        mut req: WorkerInvocation,
         live_update: Option<AcpLiveUpdate<'_>>,
         session_update: Option<AcpSessionUpdate<'_>>,
         prompt_accepted: Option<AcpPromptAccepted<'_>>,
         runtime_phase_update: Option<ProviderRuntimePhaseUpdate<'_>>,
     ) -> Result<ProviderRunResult> {
+        // Finish each actual call before projection can issue another one. A
+        // resumed projection may start directly with a hidden control.
+        let mut delivery = req.delivery.take();
+        let mut run_once = |req| {
+            let result = self.run_worker_once_with_callbacks(
+                req,
+                delivery.as_ref(),
+                live_update,
+                session_update,
+                prompt_accepted,
+            );
+            if let Some(delivery) = &mut delivery {
+                delivery.provider_finished(provider_call_succeeded(&result));
+            }
+            result
+        };
         if cicd::is_single_submission(req.profile.as_deref()) {
-            return cicd::run_once(|| {
-                self.run_worker_once_with_callbacks(
-                    req,
-                    live_update,
-                    session_update,
-                    prompt_accepted,
-                )
-            });
-        }
-        if req.turn_control_mode == TurnControlMode::RuntimeControlled
+            cicd::run_once(|| run_once(req))
+        } else if req.turn_control_mode == TurnControlMode::RuntimeControlled
             && req.output_contract.as_ref().is_some_and(|contract| {
                 contract.emission_mode == OutputEmissionMode::PostTurnProjection
             })
         {
-            self.run_post_turn_projection_with_callbacks(
-                req,
-                live_update,
-                session_update,
-                prompt_accepted,
-                runtime_phase_update,
-            )
+            Self::drive_post_turn_projection(req, run_once, runtime_phase_update)
         } else {
-            self.run_worker_once_with_callbacks(req, live_update, session_update, prompt_accepted)
+            run_once(req)
         }
     }
 
@@ -2649,7 +2694,7 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
         runtime_control_transition_id: None,
         runtime_control_source_transition_id: None,
         runtime_control_transition_cause: None,
-        direct_delivery: None,
+        delivery: None,
         attachment_metas,
         workspace_files: resolved_workspace_files,
         content_blocks,
@@ -3803,7 +3848,7 @@ mod tests {
             new_round_trigger: None,
             extra_system_sections: Vec::new(),
             extra_hidden_sections: Vec::new(),
-            direct_delivery: None,
+            delivery: None,
             acp_execution: None,
             task_instruction: Some("Create a structured result".to_string()),
             user_tips_instruction: None,
@@ -5987,7 +6032,7 @@ mod tests {
             new_round_trigger: None,
             extra_system_sections: Vec::new(),
             extra_hidden_sections: Vec::new(),
-            direct_delivery: None,
+            delivery: None,
             acp_execution: None,
             task_instruction: Some("Create a structured result".to_string()),
             user_tips_instruction: None,
