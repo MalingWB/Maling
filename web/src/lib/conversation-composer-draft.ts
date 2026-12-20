@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { revokeAttachmentPreviewUrls, type AttachmentItem } from './attachment-service';
 import type { ConversationDirectConfigVm, ForgeSourceItemVm, RemoteTaskAttachmentVm, ScheduledTaskConfig } from '@/types';
 import type { ComposerQuote, ComposerWorkspaceFileRef } from './composer-context';
+import type { UserPromptRole } from '@/types';
 
 /**
  * 首页会话发起 composer 的未提交草稿。
@@ -65,6 +66,7 @@ export interface ConversationComposerForgeBinding {
 
 export interface ConversationComposerDraftState {
   content: string;
+  role?: UserPromptRole | null;
   attachments: AttachmentItem[];
   workspaceFiles: ComposerWorkspaceFileRef[];
   quotes: ComposerQuote[];
@@ -90,6 +92,7 @@ export function createInitialConversationComposerDraft(): ConversationComposerDr
  */
 export type ConversationComposerDraftAction =
   | { type: 'setContent'; content: string }
+  | { type: 'setRole'; role: UserPromptRole | null }
   | { type: 'setAttachments'; attachments: AttachmentItem[] }
   | { type: 'setWorkspaceFiles'; workspaceFiles: ComposerWorkspaceFileRef[] }
   | { type: 'setQuotes'; quotes: ComposerQuote[] }
@@ -112,6 +115,8 @@ export function conversationComposerDraftReducer(
   switch (action.type) {
     case 'setContent':
       return state.content === action.content ? state : { ...state, content: action.content };
+    case 'setRole':
+      return { ...state, role: action.role };
     case 'setAttachments':
       return { ...state, attachments: action.attachments };
     case 'setWorkspaceFiles':
@@ -179,6 +184,7 @@ export interface ConversationComposerDraftContextValue {
   finishRemoteSend: (binding: ConversationComposerRemoteBinding) => void;
   detachSendingRemote: () => void;
   setContent: (content: string) => void;
+  setRole: (role: UserPromptRole | null) => void;
   setAttachments: (
     next: AttachmentItem[] | ((prev: AttachmentItem[]) => AttachmentItem[]),
   ) => void;
@@ -225,7 +231,7 @@ export function useConversationComposerDraft(): ConversationComposerDraftContext
 export const ConversationComposerDraftProvider = ConversationComposerDraftContext.Provider;
 
 export function conversationComposerDraftOccupied(draft: ConversationComposerDraftState): boolean {
-  return Boolean(draft.content || draft.attachments.length || draft.workspaceFiles.length || draft.quotes.length
+  return Boolean(draft.content || draft.role || draft.attachments.length || draft.workspaceFiles.length || draft.quotes.length
     || draft.remote || draft.forge || draft.submission.kind !== 'send');
 }
 
@@ -284,6 +290,9 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
     };
   }, []);
 
+  const setRole = useCallback((role: UserPromptRole | null) => {
+    setDraft(prev => conversationComposerDraftReducer(prev, { type: 'setRole', role }));
+  }, []);
   const setContent = useCallback((content: string) => {
     setDraft((prev) => conversationComposerDraftReducer(prev, { type: 'setContent', content }));
   }, []);
@@ -402,6 +411,7 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       draft,
       sendingRemote, beginRemoteSend, finishRemoteSend, detachSendingRemote,
       setContent,
+      setRole,
       setAttachments,
       setWorkspaceFiles,
       setQuotes,
@@ -417,6 +427,6 @@ export function useConversationComposerDraftOwner(): ConversationComposerDraftCo
       exitScheduledTask,
       reset,
     }),
-    [draft, sendingRemote, beginRemoteSend, finishRemoteSend, detachSendingRemote, setContent, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefill, setRemoteAttachmentExcluded, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
+    [draft, sendingRemote, beginRemoteSend, finishRemoteSend, detachSendingRemote, setContent, setRole, setAttachments, setWorkspaceFiles, setQuotes, selectDirect, changeWorkspace, prefill, setRemoteAttachmentExcluded, clearRemote, prefillForge, clearForge, enterScheduledTask, setScheduledTaskConfig, exitScheduledTask, reset],
   );
 }

@@ -22,6 +22,8 @@ export type SlashCatalogItemKind =
 
 export interface SlashCatalogItem {
   kind: SlashCatalogItemKind;
+  skill?: boolean;
+  skillSource?: string;
   id: string;
   name: string;
   description: string;
@@ -38,6 +40,8 @@ export interface SlashCatalogGroup {
   id: 'roles' | 'agent' | 'mention-categories' | 'workspace-files';
   heading: string;
   items: SlashCatalogItem[];
+  /** Local choices remain accessible through + even when an ACP command owns the slash token. */
+  skills?: SlashCatalogItem[];
   /** Shown in place of items while a group's entries are loading, empty or failed. */
   status?: SlashCatalogGroupStatus;
 }
@@ -213,21 +217,37 @@ export function buildSlashCatalog(
   agentHeading: string,
   profiles: readonly { id: string; name: string; summary: string; content: string }[],
   commands: readonly AcpCommandItemVm[],
+  skills: readonly AcpCommandItemVm[] = [],
 ): SlashCatalogGroup[] {
   const groups: SlashCatalogGroup[] = [];
   const roles = roleSlashItems(profiles);
   if (roles.length > 0) {
     groups.push({ id: 'roles', heading: '', items: roles });
   }
-  const commandItems = commandSlashItems(commands);
+  const nativeNames = new Set(commands.map(command => command.name.toLocaleLowerCase()));
+  const local = skills.map(({ name, description, skillSource }): SlashCatalogItem => ({
+    kind: 'command', id: skillSource ? `${name}@${skillSource}` : name,
+    name, description, skill: true, skillSource,
+  }));
+  const commandItems = [
+    ...commandSlashItems(commands),
+    ...local.filter(item => !nativeNames.has(item.name.toLocaleLowerCase())),
+  ].slice(0, MAX_VISIBLE_SLASH_COMMANDS);
   if (commandItems.length > 0) {
-    groups.push({ id: 'agent', heading: agentHeading, items: commandItems });
+    groups.push({ id: 'agent', heading: agentHeading, items: commandItems, skills: local });
   }
   return groups;
 }
 
 export function flattenSlashCatalog(groups: readonly SlashCatalogGroup[]): SlashCatalogItem[] {
   return groups.flatMap((group) => group.items);
+}
+
+export function composerShortcutKey(groups: readonly SlashCatalogGroup[]) {
+  const roles = groups.some(group => group.id === 'roles' && group.items.length);
+  const skills = groups.some(group => group.id === 'agent' && group.skills?.length);
+  if (skills) return roles ? 'acp.shortcutsWithRole' : 'acp.shortcuts';
+  return roles ? 'acp.mentionFilesAndRoles' : 'acp.mentionFilesOnly';
 }
 
 export function filterSlashCatalog(
@@ -291,16 +311,25 @@ export function committedRoleSnapshot(committed: CommittedSlashItem | null): {
   name: string;
   content: string;
 } | null {
-  if (committed?.item.kind !== 'role' || !committed.item.content?.trim()) return null;
+  return committed ? catalogRoleSnapshot(committed.item) : null;
+}
+
+export function catalogRoleSnapshot(item: SlashCatalogItem) {
+  if (item.kind !== 'role' || !item.content?.trim()) return null;
   return {
-    profileId: committed.item.id,
-    name: committed.item.profileName ?? committed.item.name,
-    content: committed.item.content,
+    profileId: item.id,
+    name: item.profileName ?? item.name,
+    content: item.content,
   };
 }
 
 export function slashSendableText(input: string, committed: CommittedSlashItem | null): string {
   return committed?.item.kind === 'role' ? committed.suffix : input;
+}
+
+export function leadingNativeCommand(input: string, items: readonly SlashCatalogItem[], selected: SlashItemIdentity | null) {
+  const match = parseCommittedSlashItem(input, items, selected);
+  return match?.item.kind === 'command' && !match.item.skill ? match : null;
 }
 
 export function composerTokenText(item: Pick<SlashCatalogItem, 'kind' | 'name'>): string {

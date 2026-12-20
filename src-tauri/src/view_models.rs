@@ -830,6 +830,8 @@ pub struct AcpUsageVm {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSessionVm {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_role: Option<gold_band::provider::UserPromptRole>,
     pub branch_id: String,
     pub parent_branch_id: Option<String>,
     pub read_only: bool,
@@ -4093,6 +4095,7 @@ pub fn dynamic_acp_session_vm(
     let work_location =
         session_work_location(run_worktree.as_ref(), dynamic_graph.as_ref(), Some(node_id));
     let result = AcpSessionVm {
+        active_role: None,
         branch_id: branch_id.clone(),
         parent_branch_id,
         read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
@@ -4515,6 +4518,11 @@ pub fn acp_session_vm(
     let work_location = session_work_location(run_worktree.as_ref(), None, None);
 
     let result = AcpSessionVm {
+        active_role: if branch_id == gold_band::acp::branches::ROOT_BRANCH_ID {
+            gold_band::acp::turn_role::read(&attempt_dir)?.and_then(|s| s.role)
+        } else {
+            None
+        },
         branch_id: branch_id.clone(),
         parent_branch_id,
         read_only: branch_id != gold_band::acp::branches::ROOT_BRANCH_ID
@@ -8644,6 +8652,7 @@ mod tests {
                 phase: RuntimeExecutionPhase::Paused,
                 locator: None,
                 recovery_candidate_token: None,
+                remote_managed: None,
                 updated_at: "t1".to_string(),
             },
         };

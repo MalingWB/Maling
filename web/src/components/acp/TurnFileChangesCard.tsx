@@ -1,15 +1,4 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type MouseEvent as ReactMouseEvent,
-  type PointerEvent as ReactPointerEvent,
-  type ReactNode,
-  type ReactElement,
-} from 'react';
+import { Fragment, createContext, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type ReactElement } from 'react';
 import { ChevronDown, FileDiff, FileMinus2, FilePlus2, FileText, Info, Paperclip } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
@@ -27,6 +16,7 @@ import {
 } from '@/lib/turn-file-change-set-cache';
 import type {
   AcpUiEventVm,
+  PromptWorkspaceFileRef,
   TurnAttachmentVm,
   TurnFileChangeSetVm,
   TurnFileChangeSummaryVm,
@@ -251,6 +241,23 @@ function TurnAttachmentsCard({
       attachmentId: attachment.id,
     });
   };
+  // Attachments carry the same file reference surface as recorded changes:
+  // the workspace tab strip no longer hosts context menus, so the row itself
+  // must expose copy / reveal / reference actions.
+  const attachmentMenu = (attachment: TurnAttachmentVm, node: ReactElement) => {
+    if (!workspace?.scopeKey || !locator) return node;
+    const source: PromptWorkspaceFileRef = {
+      kind: 'turn-attachment',
+      locator,
+      changeSetId,
+      attachmentId: attachment.id,
+    };
+    return (
+      <WorkspaceSourceFileMenu key={`${changeSetId}:${attachment.id}`} menuKey={`turn-attachment:${changeSetId}:${attachment.id}`} source={source}>
+        {node}
+      </WorkspaceSourceFileMenu>
+    );
+  };
   const handleOpenChange = (open: boolean) => {
     setHasUserToggled(true);
     setExpanded(open);
@@ -274,7 +281,7 @@ function TurnAttachmentsCard({
             {!expanded ? (
               <div role="list" aria-label={t('turnFiles.attachmentList')}>
                 {previewAttachments.map((attachment) => (
-                  <TurnAttachmentRow key={attachment.id} attachment={attachment} onOpen={openAttachment} />
+                  <Fragment key={attachment.id}>{attachmentMenu(attachment, <TurnAttachmentRow attachment={attachment} onOpen={openAttachment} />)}</Fragment>
                 ))}
               </div>
             ) : null}
@@ -285,7 +292,7 @@ function TurnAttachmentsCard({
               <ScrollArea className={cn(attachments.length > 8 ? 'h-64' : 'h-auto')}>
                 <div role="list" aria-label={t('turnFiles.attachmentList')}>
                   {attachments.map((attachment) => (
-                    <TurnAttachmentRow key={attachment.id} attachment={attachment} onOpen={openAttachment} />
+                    <Fragment key={attachment.id}>{attachmentMenu(attachment, <TurnAttachmentRow attachment={attachment} onOpen={openAttachment} />)}</Fragment>
                   ))}
                 </div>
               </ScrollArea>
@@ -308,10 +315,11 @@ function TurnAttachmentsCard({
 function TurnAttachmentRow({
   attachment,
   onOpen,
+  ...rowProps
 }: {
   attachment: TurnAttachmentVm;
   onOpen: (attachment: TurnAttachmentVm) => void;
-}) {
+} & React.ComponentPropsWithoutRef<'button'>) {
   const { t } = useTranslation();
   return (
     <button
@@ -320,6 +328,7 @@ function TurnAttachmentRow({
       className="flex h-10 w-full items-center gap-2 px-3 text-left outline-none hover:bg-muted/40 focus-visible:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       onClick={() => onOpen(attachment)}
       aria-label={t('turnFiles.openAttachment', { path: attachment.relativePath })}
+      {...rowProps}
     >
       <FileText className="size-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate text-xs text-foreground">{attachment.name}</span>

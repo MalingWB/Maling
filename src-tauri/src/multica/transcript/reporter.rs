@@ -321,7 +321,7 @@ impl Reporter {
     }
 }
 
-pub(super) fn origin(config: &gold_band::config::RuntimeConfig) -> Option<RemoteTranscriptOrigin> {
+pub(crate) fn origin(config: &gold_band::config::RuntimeConfig) -> Option<RemoteTranscriptOrigin> {
     let server = crate::multica::config::multica_base_url(config)?;
     let url = url::Url::parse(&server).ok()?;
     if !url.username().is_empty() || url.password().is_some() {

@@ -380,10 +380,14 @@ export class SourceControlStore {
     const revision = runtime.repositoryRequestRevision;
     const snapshot = runtime.snapshot.snapshot;
     const request = this.api.getStatistics(runtime.snapshot.projectId, runtime.snapshot.requestedWorkspacePath, loadId)
-      .then((status) => {
+      .then((statistics) => {
         if (runtime.repositoryRequestRevision !== revision || this.sessions.get(runtime.storageKey) !== runtime) return;
-        if (status.snapshotRevision !== snapshot.repository.revision) return;
-        this.update(runtime, { ...runtime.snapshot, snapshot: { ...runtime.snapshot.snapshot!, status } });
+        const current = runtime.snapshot.snapshot;
+        if (!current || current.repository.revision !== snapshot.repository.revision) return;
+        if (statistics.snapshotRevision !== (current.status.statisticsRevision ?? current.repository.revision)) return;
+        const { staged, unstaged, conflicts } = statistics;
+        const status = { ...current.status, staged, unstaged, conflicts };
+        this.update(runtime, { ...runtime.snapshot, snapshot: { ...current, status } });
         diffReviewStore.publishWorkspaceRefresh({
           projectId: runtime.snapshot.projectId,
           workspacePath: runtime.snapshot.requestedWorkspacePath,
@@ -1649,7 +1653,7 @@ function retainVisibleWorkspaceStatistics(
     || !sameWorkspacePath(previous.repository.commonDir, incoming.repository.commonDir)
     || !sameWorkspacePath(previous.repository.workspacePath, incoming.repository.workspacePath)
     || previous.repository.headOid !== incoming.repository.headOid) return incoming.status;
-  const merge = (area: 'staged' | 'unstaged' | 'untracked' | 'conflicts') => {
+  const merge = (area: 'staged' | 'unstaged' | 'conflicts') => {
     const prior = new Map(previous.status[area].map((change) => [change.path, change]));
     return incoming.status[area].map((change) => {
       const old = prior.get(change.path);
@@ -1660,7 +1664,7 @@ function retainVisibleWorkspaceStatistics(
       return { ...change, addedLines: old.addedLines, deletedLines: old.deletedLines };
     });
   };
-  return { ...incoming.status, staged: merge('staged'), unstaged: merge('unstaged'), untracked: merge('untracked'), conflicts: merge('conflicts') };
+  return { ...incoming.status, staged: merge('staged'), unstaged: merge('unstaged'), conflicts: merge('conflicts') };
 }
 
 function isWorkspaceMutation(input: GitMutationRequestVm) {

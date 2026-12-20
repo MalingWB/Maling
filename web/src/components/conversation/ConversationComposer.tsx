@@ -15,11 +15,15 @@ import { canOpenRunModeManagement, CONVERSATION_RUN_MODE_ORDER, directConfigForA
 import { groupSelectableAgentOptions, normalizeConfigOptionOverrides, selectableAgentOptions, type SelectableAgentOption, validateAutoConfig, validateDirectConfig, validateWorkflowTemplateForConversationStartWithFreshProfiles, workflowRepairTargetForTemplate } from '@/lib/run-mode-validation';
 import { useAttachmentPicker, useWindowDragGuard } from '@/lib/attachment-service';
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
+import { ComposerRoleChip } from './ComposerRoleChip';
+import { unavailableSkill } from '@/lib/inline-skill';
+import { useComposerConnectionContext } from './ComposerConnectionContext';
+import type { ComposerConnectionBinding } from './ComposerConnectionMenu';
 import { useConversationComposerDraft, type ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
 import { shouldBackspaceClearRemoteBinding } from '@/lib/conversation-composer-remote-chip';
 import { AgentIcon, AgentIdentityLabel } from '@/components/AgentIdentityLabel';
-import { ConversationHomeAttach } from '@/components/conversation/ConversationConnectionRefs';
+import { ComposerAddMenu, type OpenComposerManagement } from './ComposerAddMenu';
 import { useAgentCommands } from '@/hooks/useAgentCommands';
 import { useSlashCommandController } from '@/hooks/useSlashCommandController';
 import { useMentionMenuLabels } from '@/hooks/useMentionWorkspaceFiles';
@@ -34,8 +38,9 @@ import {
 import { AcpSingleConfigMenu } from '@/components/acp/AcpSingleConfigMenu';
 import {
   buildSlashCatalog,
-  committedRoleSnapshot,
-  parseCommittedSlashItem,
+  catalogRoleSnapshot,
+  composerShortcutKey,
+  leadingNativeCommand,
   slashSendableText,
 } from '@/lib/slash-command';
 import { useLeadingAdornmentTextIndent } from '@/hooks/useLeadingAdornmentTextIndent';
@@ -91,6 +96,7 @@ interface ConversationComposerProps {
   onCreateScheduledTask?: (input: ConversationCreateInput & { schedule: ScheduledScheduleInput; overlapPolicy: 'skip_when_running' | 'retry_when_busy'; sessionPolicy?: 'new' | 'continuous' }) => Promise<void>;
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
+  onOpenComposerManagement?: OpenComposerManagement;
   onOpenScheduledTasks: () => void;
   onOpenRunModeSettings: (tab: RunModeManagementTab) => void;
   onWorkflowRepairTargetChange?: (target: WorkflowRepairTarget | null) => void;
@@ -99,10 +105,7 @@ interface ConversationComposerProps {
   onScheduledModeExit?: () => void;
   /** Home-composer connection attach (pre-first-turn). Draft state lives in the
    *  parent; the run binding happens after creation. Omit to hide the entry. */
-  connectionAttach?: {
-    selectedId: string | null;
-    onSelect: (connectionId: string | null) => void;
-  };
+  connectionAttach?: Extract<ComposerConnectionBinding, { kind: 'draft' }>;
 }
 
 interface ConversationWorkspaceControlProps {
@@ -477,6 +480,7 @@ export function ConversationComposer({
   onCreateScheduledTask,
   onScheduledTaskCreated,
   onOpenAgentManagement,
+  onOpenComposerManagement,
   onOpenScheduledTasks,
   onOpenRunModeSettings,
   onWorkflowRepairTargetChange,
@@ -523,6 +527,7 @@ export function ConversationComposer({
   const rightWorkspace = useOptionalRightWorkspace();
   const workspaceFileReferenceBridge = useWorkspaceFileReferenceBridge();
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const rolePicker = useRef<{ open: () => void }>(null);
   const {
     attachments,
     fileError,
@@ -676,6 +681,8 @@ export function ConversationComposer({
       .catch(error => setContextError(displayAppError(t, error)));
   }, [rightWorkspace, t]);
   const remoteActive = remoteBinding !== null;
+  const connection = !readOnly && !remoteActive && !scheduledMode ? connectionAttach : undefined;
+  const connectionContext = useComposerConnectionContext(projectId, connection, busy || submittingAttachments);
   const hasLocalWorkspaces = workspaces.length > 0;
   const scheduledSummary = scheduledConfig
     ? formatScheduledScheduleInput(t, scheduledConfig.schedule)
@@ -802,9 +809,9 @@ export function ConversationComposer({
   );
   const workspacePath = workspaces.find((workspace) => workspace.projectId === projectId)?.workspacePath;
   const commandAgentType = isDirect
-    ? selectedDirectAgent
+    ? selectedDirectAgentObj?.agentType
     : isAuto && !isDynamicAuto
-      ? selectedAgent
+      ? selectedAgentObj?.agentType
       : null;
   const agentCommands = useAgentCommands(commandAgentType, workspacePath);
   const slashCatalog = useMemo(
@@ -813,8 +820,9 @@ export function ConversationComposer({
       // A role is a Direct conversation input; Workflow and AUTO nodes use their own profiles.
       isDirect ? profiles : [],
       agentCommands.commands,
+      agentCommands.skills,
     ),
-    [agentCommands.commands, isDirect, profiles, t],
+    [agentCommands.commands, agentCommands.skills, isDirect, profiles, t],
   );
   const mentionLabels = useMentionMenuLabels();
   const mentionRoot = useMemo(() => (projectId ? workspaceRootRef(projectId, null) : null), [projectId]);
@@ -823,6 +831,7 @@ export function ConversationComposer({
     groups: slashCatalog,
     contextKey: agentCommands.catalogKey,
     onInputChange: setContent,
+    onRole: item => composerDraft.setRole(catalogRoleSnapshot(item)),
     textareaRef: composerTextareaRef,
     mention: {
       // A new conversation's prompt resolves references against the project root.
@@ -834,17 +843,19 @@ export function ConversationComposer({
     },
   });
   const committedSlashCommand = useMemo(
-    () => parseCommittedSlashItem(
+    () => leadingNativeCommand(
       content,
       slashCommands.catalogItems,
       slashCommands.selectedIdentity,
     ),
     [content, slashCommands.catalogItems, slashCommands.selectedIdentity],
   );
-  const canSubmit = canSubmitBase && !(isDirect && (!agentRegistry || !selectedDirectAgent || directIssue)) && hasUserPromptPayload(
+  const selectedRole = isDirect ? composerDraft.draft.role : null;
+  const missingSkill = unavailableSkill(content, agentCommands.skills ?? []);
+  const canSubmit = !missingSkill && canSubmitBase && !(isDirect && (!agentRegistry || !selectedDirectAgent || directIssue)) && hasUserPromptPayload(
     slashSendableText(content, committedSlashCommand),
     attachments.length,
-    committedRoleSnapshot(committedSlashCommand),
+    selectedRole,
     workspaceFiles.length,
   );
   const canCreateScheduledTask = canSubmit && Boolean(onCreateScheduledTask);
@@ -965,7 +976,7 @@ export function ConversationComposer({
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
-    const role = committedRoleSnapshot(committedSlashCommand);
+    const role = selectedRole;
     const forgeBinding = composerDraft.draft.forge;
     const forgeProjectMismatch = forgeBinding !== null && forgeBinding.sourceProjectId !== projectId;
     const trimmed = slashSendableText(content, committedSlashCommand).trim();
@@ -1079,7 +1090,7 @@ export function ConversationComposer({
   };
 
   const scheduledConversationInput = () => {
-    const role = committedRoleSnapshot(committedSlashCommand);
+    const role = selectedRole;
     return {
       projectId,
       content: slashSendableText(content, committedSlashCommand).trim(),
@@ -1146,6 +1157,7 @@ export function ConversationComposer({
   }, [composerDraft]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashCommands.onKeyDown(e as React.KeyboardEvent<HTMLTextAreaElement>)) return;
     // The remote binding chip is a leading adornment at the very front of the body; the Backspace
     // removal rule lives in shouldBackspaceClearRemoteBinding: the chip is deleted only when the
@@ -1225,6 +1237,7 @@ export function ConversationComposer({
         >
           {!readOnly ? <ComposerResizeHandle resize={resize} /> : null}
           <ComposerContextArea
+            connectionContext={connectionContext.content}
             attachments={attachments}
             remoteAttachments={remoteBinding ? {
               items: remoteBinding.attachments,
@@ -1234,7 +1247,7 @@ export function ConversationComposer({
             } : undefined}
             quotes={quotes}
             workspaceFiles={workspaceFiles}
-            error={contextError}
+            error={missingSkill ? t(agentCommands.status === 'loading' ? 'acp.mentionLoading' : 'errors.conversation.skill-unavailable', { name: missingSkill }) : contextError}
             onRemoveQuote={(id) => {
               setComposerQuotes(quotes.filter((quote) => quote.id !== id));
               setContextError(null);
@@ -1277,7 +1290,7 @@ export function ConversationComposer({
                 ref={composerTextareaRef}
                 style={committedInputLayout.textareaStyle}
                 className={CONVERSATION_HOME_COMPOSER_LAYOUT.textareaClassName}
-                placeholder={t(readOnly ? 'demo.inputDisabled' : 'conversation.home.inputPlaceholder')}
+                placeholder={readOnly ? t('demo.inputDisabled') : t(composerShortcutKey(slashCatalog), { lead: t('conversation.home.inputPlaceholder') })}
                 onKeyDown={handleKeyDown}
                 onPaste={(e) => { if (readOnly) e.preventDefault(); else void handlePaste(e); }}
                 onDragEnter={dropZoneHandlers.onDragEnter}
@@ -1304,6 +1317,11 @@ export function ConversationComposer({
                 disabled={readOnly}
                 onChange={readOnly ? undefined : handleFilesFromInput}
               />
+              <ComposerAddMenu key={projectId} groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement} disabled={readOnly || busy || submittingAttachments}
+                rolePickerRef={rolePicker} skillScope={agentCommands.catalogKey}
+                textareaRef={composerTextareaRef} connection={connection} onConnectionSaved={connectionContext.onSaved}
+                onChoose={item => slashCommands.selectCatalogItem(item, visibleContent)}
+                onFile={entry => { if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false); }} />
               <Button
                 variant="ghost"
                 size="icon"
@@ -1314,13 +1332,11 @@ export function ConversationComposer({
               >
                 <Paperclip className="size-3.5" />
               </Button>
-              {connectionAttach && !remoteActive && !scheduledMode ? (
-                <ConversationHomeAttach
-                  selectedId={connectionAttach.selectedId}
-                  onSelect={connectionAttach.onSelect}
-                  disabled={busy}
-                />
-              ) : null}
+              {selectedRole && <ComposerRoleChip role={selectedRole} disabled={readOnly || busy || submittingAttachments}
+                onReplace={() => rolePicker.current?.open()} onRemove={() => {
+                  composerDraft.setRole(null);
+                  composerTextareaRef.current?.focus();
+                }} />}
             </div>
             <div
               data-slot="conversation-composer-trailing-actions"

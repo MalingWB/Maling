@@ -33,5 +33,5 @@ pub(crate) use registry::ClaimAdmission;
 pub use registry::TranscriptRegistry;
 pub(crate) use reporter::{
     StartupTranscripts, UsageClaim, accumulate_usage, admit_run, finish_run, launch_pending_start,
-    native_prompt_started, observe, report_error, resume_usage_boundary, safe_component,
+    native_prompt_started, observe, origin, report_error, resume_usage_boundary, safe_component,
 };

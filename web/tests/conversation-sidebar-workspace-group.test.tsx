@@ -91,6 +91,24 @@ afterEach(() => {
 });
 
 describe('ConversationSidebar workspaces group', () => {
+  it('offers project actions in the pinned folder without exposing workspace removal', () => {
+    const vm = sidebarVm({ 'workspaces.collapsed': false });
+    vm.pinnedTasks = [{ projectId: 'workspace-b', taskId: 'task-7', taskUuid: 'pinned-7', title: 'Pinned',
+      autoTitle: false, runMode: 'direct', pinned: true, runs: [], runHistoryStatus: 'not-loaded' }];
+    const memory = vi.fn(), newChat = vi.fn(), remove = vi.fn();
+    const { container, root } = mount(vm, { onOpenProjectMemory: memory, onNewConversationInWorkspace: newChat, onRemoveWorkspace: remove });
+    try {
+      const folder = container.querySelector<HTMLButtonElement>('[data-conversation-pinned-workspace-id="workspace-b"]')!;
+      const actions = folder.nextElementSibling!;
+      act(() => actions.querySelector<HTMLButtonElement>('[aria-label="memory.title"]')!.click());
+      act(() => actions.querySelector<HTMLButtonElement>('[aria-label="conversation.sidebar.newChat"]')!.click());
+      expect(memory).toHaveBeenCalledExactlyOnceWith({ projectId: 'workspace-b', name: 'Workspace B' });
+      expect(newChat).toHaveBeenCalledExactlyOnceWith('workspace-b');
+      expect(folder.getAttribute('aria-expanded')).toBe('true');
+      expect(actions.querySelectorAll('button')).toHaveLength(2);
+      expect(remove).not.toHaveBeenCalled();
+    } finally { act(() => root.unmount()); }
+  });
   it('collapses by default and reveals workspace rows only after expanding', () => {
     const { container, root } = mount(sidebarVm());
     try {
@@ -111,17 +129,16 @@ describe('ConversationSidebar workspaces group', () => {
     }
   });
 
-  it('opens global generation history from fixed navigation without expanding a workspace', () => {
+  it('indicates global generation history on More without expanding a workspace', () => {
     const onSelect = vi.fn();
     const { container, root } = mount(sidebarVm(), { onSelect, active: { kind: 'forge-history' } });
     try {
       const fixed = container.querySelector('[data-conversation-sidebar-region="fixed-navigation"]')!;
-      const button = [...fixed.querySelectorAll('button')].find(item => item.textContent === 'forge.history.title');
+      const button = [...fixed.querySelectorAll('button')].find(item => item.textContent === 'conversation.sidebar.more');
       expect(button).toBeDefined();
       expect(button!.closest('[data-conversation-sidebar-more-content]')).toBeNull();
       expect(button!.getAttribute('aria-current')).toBe('page');
-      act(() => button!.click());
-      expect(onSelect).toHaveBeenCalledExactlyOnceWith({ kind: 'forge-history' });
+      expect(button!.getAttribute('aria-expanded')).toBe('false');
       act(() => container.querySelector<HTMLElement>('[data-conversation-sidebar-heading="workspaces"]')!.click());
       expect(container.querySelector('[data-conversation-workspace-group] button[aria-pressed]')).toBeNull();
     } finally { act(() => root.unmount()); }
@@ -297,14 +314,14 @@ describe('ConversationSidebar workspaces group', () => {
       const group = container.querySelector<HTMLButtonElement>('[data-conversation-sidebar-heading="workspaces"]')!;
       expect(workspace.textContent).toBe(longName);
 
-      for (const [title, actionCount, inset] of [[workspace, 3, 'pr-2'], [group, 1, 'px-2']] as const) {
+      for (const [title, actionCount] of [[workspace, 3], [group, 1]] as const) {
         const row = title.parentElement!;
         const actions = title.nextElementSibling!;
 
         expect(actions.classList.contains('absolute')).toBe(false);
-        expect([...row.classList]).toEqual(expect.arrayContaining(['group', 'flex', inset]));
+        expect([...row.classList]).toEqual(expect.arrayContaining(['group', 'flex', 'px-2']));
         expect([...title.classList]).toEqual(expect.arrayContaining(['min-w-0', 'flex-1']));
-        expect([...title.lastElementChild!.classList]).toEqual(expect.arrayContaining(['min-w-0', 'truncate']));
+        expect(title.querySelector('span.min-w-0.truncate')).not.toBeNull();
         expect(title.getAttribute('data-slot')).toBe('tooltip-trigger');
         expect(actions.querySelectorAll('button')).toHaveLength(actionCount);
         expect([...actions.classList]).toEqual(expect.arrayContaining([

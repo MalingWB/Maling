@@ -1111,6 +1111,7 @@ fn task_prompt_input_with_workspace_file(root: &std::path::Path) -> TaskPromptIn
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
     TaskPromptInput {
+        inline_skills: Vec::new(),
         quotes: vec![UserPromptQuote {
             id: "quote-1".to_string(),
             text: "fn answer() -> u32 { 42 }".to_string(),

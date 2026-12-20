@@ -193,7 +193,7 @@ describe('desktop typography preferences', () => {
     const sidebar = fs.readFileSync(path.resolve(__dirname, '../src/components/conversation/ConversationSidebar.tsx'), 'utf8');
     expect(sidebar).toContain('truncate text-sm');
     expect(sidebar).not.toContain('text-ui-compact');
-    expect(sidebar).toContain('text-ui-caption font-normal leading-4 tabular-nums text-muted-foreground/55');
+    expect(sidebar).toContain('text-ui-caption font-normal leading-4 tabular-nums text-muted-foreground/70');
     expect(sidebar).not.toContain('text-ui-micro tabular-nums text-muted-foreground');
     expect(sidebar).not.toMatch(/text-\[(?:10|12|13|14)px\]/u);
   });

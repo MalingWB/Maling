@@ -2870,6 +2870,7 @@ fn dynamic_node_runtime_execution(
             phase,
             locator: None,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: node
                 .runtime_lifecycle_updated_at
                 .clone()
@@ -2902,6 +2903,7 @@ fn dynamic_attempt_runtime_execution(
                     phase: RuntimeExecutionPhase::StartingNode,
                     locator: None,
                     recovery_candidate_token: None,
+                    remote_managed: None,
                     updated_at: node
                         .runtime_lifecycle_updated_at
                         .clone()
@@ -3272,6 +3274,7 @@ fn derive_conversation_attempt_lifecycle(
         phase: execution_phase,
         locator: None,
         recovery_candidate_token: None,
+        remote_managed: None,
         updated_at: String::new(),
     };
     derive_conversation_attempt_lifecycle_with_facets(
@@ -6076,6 +6079,7 @@ mod tests {
             phase: RuntimeExecutionPhase::LaunchingNextNode,
             locator: None,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: "t1".to_string(),
         };
         let lifecycle = derive_conversation_attempt_lifecycle_with_facets(
@@ -6110,6 +6114,7 @@ mod tests {
             phase: RuntimeExecutionPhase::PreparingWorkspace,
             locator: None,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: "t2".to_string(),
         };
         let lifecycle = derive_conversation_attempt_lifecycle_with_facets(
@@ -6146,6 +6151,7 @@ mod tests {
             phase: RuntimeExecutionPhase::Terminal,
             locator: None,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: "t3".to_string(),
         };
         let lifecycle = derive_conversation_attempt_lifecycle_with_facets(
@@ -6185,6 +6191,7 @@ mod tests {
             phase: RuntimeExecutionPhase::RunningNode,
             locator: None,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: "t2".to_string(),
         };
         let lifecycle = derive_conversation_attempt_lifecycle_with_facets(
@@ -6221,6 +6228,7 @@ mod tests {
             phase: RuntimeExecutionPhase::AwaitingManualCheck,
             locator: None,
             recovery_candidate_token: None,
+            remote_managed: None,
             updated_at: "t1".to_string(),
         };
         let lifecycle = derive_conversation_attempt_lifecycle_with_facets(

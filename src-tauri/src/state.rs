@@ -2390,6 +2390,7 @@ mod tests {
                     name: "review".to_string(),
                     description: "ACP metadata".to_string(),
                     input_hint: Some("target".to_string()),
+                    skill_source: None,
                 }],
             )
             .unwrap();
@@ -2415,6 +2416,10 @@ mod tests {
             .find(|command| command.name == "review")
             .unwrap();
         assert_eq!(skill_review.description, "Skill metadata");
+        assert_eq!(
+            skill_review.skill_source.as_deref(),
+            Some("./.claude/skills/review")
+        );
     }
 
     #[test]
@@ -2450,6 +2455,7 @@ mod tests {
                     name: "changed".into(),
                     description: "changed".into(),
                     input_hint: None,
+                    skill_source: None,
                 }],
             )
             .unwrap();
@@ -2499,6 +2505,7 @@ mod tests {
             name: "review".into(),
             description: "ACP wins".into(),
             input_hint: None,
+            skill_source: None,
         }];
         let first = state
             .record_agent_commands(&agent_id, &workspace, commands.clone())

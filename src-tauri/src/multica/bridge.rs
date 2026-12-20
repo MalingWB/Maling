@@ -32,7 +32,7 @@
 use std::sync::{Arc, OnceLock};
 
 use gold_band::app::{AcpTurnOutcome, App, RuntimeLifecycleEvent};
-use gold_band::config::{RemoteCompletedTask, RemoteTaskConversation, StateConfig};
+use gold_band::config::{RemoteCompletedTask, RemoteTranscriptOrigin, StateConfig};
 use gold_band::domain::{PauseReason, RunOutcome};
 use gold_band::memory::MemoryService;
 use gold_band::runtime::WorkerRefState;
@@ -403,8 +403,8 @@ pub fn create_multica_subscriber(
 }
 
 /// 按事件的完整本地身份反查唯一在飞任务（锁内 clone 后释放）。
-fn lookup_active_run(
-    app: &AppHandle,
+fn lookup_active_run<R: Runtime>(
+    app: &AppHandle<R>,
     delivery: gold_band::app::observability::TranscriptDelivery,
     local_project_id: &str,
     local_task_id: &str,
@@ -428,7 +428,11 @@ fn lookup_active_run(
 /// `MulticaRuntimeState::begin_completion_for_run`）。
 ///
 /// 映射不可读时无法确认来源，不认领完成。
-fn begin_completion_for_run(app: &AppHandle, remote_task_id: &str, run: &ActiveRemoteRun) -> bool {
+fn begin_completion_for_run<R: Runtime>(
+    app: &AppHandle<R>,
+    remote_task_id: &str,
+    run: &ActiveRemoteRun,
+) -> bool {
     shared_multica_state(app)
         .and_then(|shared| {
             shared.lock().ok().map(|mut guard| {
@@ -443,7 +447,69 @@ fn begin_completion_for_run(app: &AppHandle, remote_task_id: &str, run: &ActiveR
         .unwrap_or(false)
 }
 
+// MockRuntime has no desktop completion queue. Exercise the same event lookup and
+// terminal jobs synchronously, so tests can verify the final HTTP destination.
+#[cfg(test)]
+pub(crate) async fn deliver_test_terminal<R: Runtime>(
+    app: &AppHandle<R>,
+    event: RuntimeLifecycleEvent,
+) {
+    let RuntimeLifecycleEvent::RunCompleted {
+        project_id,
+        task_id,
+        run_id,
+        outcome,
+        node_label,
+        node_id,
+        attempt_dir,
+        ..
+    } = event
+    else {
+        panic!("expected a terminal event")
+    };
+    let (remote, run) = lookup_active_run(app, Default::default(), &project_id, &task_id, &run_id)
+        .expect("unique execution")
+        .expect("active remote execution");
+    if outcome == RunOutcome::Success {
+        execute_complete_run(app, &remote, run, node_label, &node_id, attempt_dir).await;
+    } else {
+        handle_run_failed(app.clone(), remote, run, node_label, outcome, attempt_dir).await;
+    }
+}
+
 // ── 异步处理（spawn 内执行）────────────────────────────────────────────────────
+
+/// Only claim writes the checkpoint. A worker may be in a worktree, and a late node
+/// may refer to an already migrated parent; a pin can only update its session ID.
+fn pin_checkpoint(
+    state: &mut StateConfig,
+    remote: &str,
+    run: &ActiveRemoteRun,
+    origin: Option<&RemoteTranscriptOrigin>,
+    session_id: &str,
+) -> bool {
+    let Some(checkpoint) = state
+        .remote_task_conversations
+        .as_mut()
+        .and_then(|m| m.get_mut(remote))
+    else {
+        return false;
+    };
+    if checkpoint.local_task_id != run.local_task_id
+        || checkpoint.local_run_id != run.local_run_id
+        || checkpoint.session_id.as_deref() == Some(session_id)
+        || checkpoint.owner.as_ref().is_some_and(|owner| {
+            Some(&owner.origin) != origin
+                || owner.workspace_id != run.workspace_id
+                || owner.project_id != run.local_project_id
+                || run.issue_id != owner.issue_id
+        })
+    {
+        return false;
+    }
+    checkpoint.session_id = Some(session_id.to_owned());
+    true
+}
 
 /// NodeCompleted：采 session_id → 变更则 pin + 落 task_conversations。M5-cm 起节点成功边界
 /// 兼任 DPMS 早回写钩子（workflow/auto 的 DPMS 创建节点成功即回写，不等终态）。
@@ -466,36 +532,21 @@ async fn handle_node_completed(
     let Some((session_id, work_dir)) = read_worker_ref_session(&attempt_dir) else {
         return; // worker-ref 未就绪/非 ACP 节点 → 跳过。
     };
-    let Some(context) = desktop_context(&app) else {
+    let (Some(context), Some(shared)) = (desktop_context(&app), shared_multica_state(&app)) else {
         return;
     };
-    // session 变更才落库 + pin（避免每节点重复 pin 同一 session）。RMW 经 with_state 原子化，
-    // 防并发 NodeCompleted/RunCompleted 收尾 lost-update 覆盖此条 task_conversations。
+    let origin = crate::multica::transcript::origin(&context.config);
+    // Validate the captured execution again after any asynchronous node work.
     let changed = match context.app().with_state(|state| {
-        let prev = state
-            .remote_task_conversations
-            .as_ref()
-            .and_then(|m| m.get(&remote_task_id))
-            .and_then(|c| c.session_id.as_deref());
-        if prev == Some(session_id.as_str()) {
-            return (false, false); // session 未变 → 无需写/pin。
-        }
-        let mut conversations = state.remote_task_conversations.take().unwrap_or_default();
-        conversations.insert(
-            remote_task_id.clone(),
-            RemoteTaskConversation {
-                local_task_id: run.local_task_id,
-                local_run_id: run.local_run_id,
-                session_id: Some(session_id.clone()),
-                work_dir: if work_dir.is_empty() {
-                    None
-                } else {
-                    Some(work_dir.clone())
-                },
-            },
-        );
-        state.remote_task_conversations = Some(conversations);
-        (true, true)
+        let current = shared.lock().is_ok_and(|runtime| {
+            runtime
+                .active_runs
+                .get(&remote_task_id)
+                .is_some_and(|live| live.same_execution(&run) && live.started_at == run.started_at)
+        });
+        let changed =
+            current && pin_checkpoint(state, &remote_task_id, &run, origin.as_ref(), &session_id);
+        (changed, changed)
     }) {
         Ok(c) => c,
         Err(e) => {
@@ -535,8 +586,8 @@ async fn handle_node_completed(
 /// **门控**——无块 → 扣留完成（不上报、不 finalize，远端保持 running 供对话继续，块出现后由
 /// turn 收尾补判）。工作流等非 direct 路径不门控，交付说明只认块（M5-ce，开发设计 §12.73：
 /// attempt 全部 assistant 消息倒序找块；提不出 → 字段不发送，issue 现值保留）。
-async fn execute_complete_run(
-    app: &AppHandle,
+async fn execute_complete_run<R: Runtime>(
+    app: &AppHandle<R>,
     remote_task_id: &str,
     run: ActiveRemoteRun,
     node_label: String,
@@ -665,8 +716,8 @@ async fn execute_complete_run(
 /// Failure/Killed 终态失败路径（原 run 收尾 Fail 分支拆出，M5-cj）：fail 上报 + failed 历史 +
 /// 通知刷新。终态表（Failure→agent_error / Killed→timeout）仍以 [`classify_terminal`] 为单一
 /// 真源。不写 completion_output（无交付语义）→ 不进写序队列，事件回调旁路 spawn 即可。
-async fn handle_run_failed(
-    app: AppHandle,
+async fn handle_run_failed<R: Runtime>(
+    app: AppHandle<R>,
     remote_task_id: String,
     run: ActiveRemoteRun,
     node_label: String,
@@ -740,8 +791,8 @@ async fn handle_run_failed(
 /// M5-cl 曾在此内联 DPMS 回写（issue done 之后顺带）；M5-cm 起回写提前到产出边界（节点成功/
 /// turn 边界）并由各终态路径在 finalize 前兜底调用 [`report_dpms_story_if_changed`]——故事链接
 /// 事实独立于任务终态上报，不再挂在 complete 之后。
-async fn complete_remote_task(
-    app: &AppHandle,
+async fn complete_remote_task<R: Runtime>(
+    app: &AppHandle<R>,
     client: &MulticaClient,
     remote_task_id: &str,
     run: &ActiveRemoteRun,
@@ -1371,8 +1422,8 @@ async fn put_late_completion_output(
 }
 
 /// 终态本地收尾：移 active_runs + 清 task_conversations + 记 completed 历史快照（status 由 pending 决定）。
-fn finalize_terminal(
-    app: &AppHandle,
+fn finalize_terminal<R: Runtime>(
+    app: &AppHandle<R>,
     remote_task_id: &str,
     run: &ActiveRemoteRun,
     pending: PendingUpdate,
@@ -1666,7 +1717,7 @@ pub(crate) fn desktop_context<R: Runtime>(app: &AppHandle<R>) -> Option<DesktopC
     Some(app.try_state::<DesktopState>()?.context().ok()?)
 }
 
-pub(crate) fn shared_multica_state(app: &AppHandle) -> Option<SharedMulticaState> {
+pub(crate) fn shared_multica_state<R: Runtime>(app: &AppHandle<R>) -> Option<SharedMulticaState> {
     Some(app.try_state::<SharedMulticaState>()?.inner().clone())
 }
 
@@ -1839,6 +1890,39 @@ mod tests {
             confirmed_dpms_report: None,
             rejected_dpms_report: None,
         }
+    }
+
+    #[test]
+    fn session_pin_preserves_retry_owner_and_root_without_recreating_parent() {
+        let run = active_run(None, None);
+        let mut state: StateConfig = serde_json::from_value(serde_json::json!({
+            "remoteTaskConversations": {"parent": {
+                "localTaskId": run.local_task_id, "localRunId": run.local_run_id, "workDir": "/repo",
+                "owner": {"origin": {"server": "https://example.invalid", "account": "a"},
+                    "workspaceId": run.workspace_id, "projectId": run.local_project_id, "issueId": run.issue_id,
+                    "runtimeId": "rid", "agentId": "agent", "taskUuid": "task", "runUuid": "run"}
+            }}
+        })).unwrap();
+        let mut expected = state.remote_task_conversations.as_ref().unwrap()["parent"].clone();
+        let origin = &expected.owner.as_ref().unwrap().origin;
+        assert!(pin_checkpoint(
+            &mut state,
+            "parent",
+            &run,
+            Some(origin),
+            "session"
+        ));
+        expected.session_id = Some("session".into());
+        let map = state.remote_task_conversations.as_mut().unwrap();
+        assert_eq!(map.remove("parent").unwrap(), expected);
+        assert!(!pin_checkpoint(
+            &mut state,
+            "parent",
+            &run,
+            Some(origin),
+            "late"
+        ));
+        assert!(state.remote_task_conversations.unwrap().is_empty());
     }
 
     // ===== DPMS 需求回写（M5-cl 触发条件；M5-cm 载荷组装与守卫；M5-cn 单字段契约 + 守卫可观测）=====

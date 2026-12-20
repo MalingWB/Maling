@@ -103,7 +103,7 @@ it.each(['draft', 'onboarding-only', 'direct', 'package', 'unavailable'] as cons
   await act(async () => [...host.querySelectorAll('header button')].find(b => b.textContent === i18n.t('forge.entry.action'))!.click());
   expect(digest).toHaveBeenCalledExactlyOnceWith('default', expected);
   if (branch === 'unavailable') {
-    expect(location.pathname).toBe('/chat/contexts');
+    expect(location.pathname).toBe('/chat/contexts/skills');
     expect(document.body.textContent).toContain(i18n.t('contextManagement.skills.forgeModeUnavailable'));
     expect(packageBox().getAttribute('aria-checked')).toBe('mixed');
     expect(box('Report', await openDetails()).getAttribute('aria-checked')).toBe('true');

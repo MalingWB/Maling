@@ -1,5 +1,11 @@
 # 右侧源码管理与 GitHub 集成技术方案
 
+## 2026-12-16 大仓库卡顿修复
+
+- 变更视图使用 react-virtuoso，按最多四个分组定位可见项，不构造全量行组件。覆盖 256、53,267、100,000 条记录，检查挂载上限和文件操作。
+- 2026-12-17：取消 48/49 行容器切换，按组和路径重新校验确认目标。遵守子模块忽略配置；统计普通仓库用 no，有 .gitmodules 时用 normal 并清空父仓库未跟踪项，使用统计作用域版本进行回填；保留完整工作区版本用于写入校验。Git 监听批量注册，启停移出异步调度线程，最后一个引用退出后在锁外销毁监听器。
+- 待验收：macOS WKWebView 与 Windows WebView2 大仓库实测。首次概要仍返回全量文件身份；按目录延迟枚举需单独设计目录操作、精确计数与 Diff 导航契约。
+
 ## 0. 文档状态
 
 - 状态：已完成（本地 Git 读取/写入、可取消远端与 stash 操作、GitHub capability/login、PR/Issue 查询、PR diff、Commit 主从审阅、提交归属、跨文件 Diff 导航、会话缓存、Git 状态监控与 operation event subscription 均已完成）
@@ -1255,7 +1261,7 @@ Browser preview 的源码管理 fixture 提供 `origin` 与 `fork` 两个 remote
 
 ## 20. 单文件 Discard 与操作错误生命周期（2026-09-29）
 
-- 新增 typed mutation discard-path { path }，复用 workspace 写锁和版本校验；使用 Git literal pathspec 还原 index/worktree，处理 tracked、新增、删除、重命名和 unborn index。只接受当前 status 的精确文件，拒绝目录、子模块、越界路径及冲突流程，不执行递归清理。
+- 新增 typed mutation discard-path { path, contentRevision }，列表按项目、请求工作位置和快照实际根目录隔离确认状态，切换时取消确认并忽略旧版本响应；按目标流式计算 BLAKE3，写锁内复核 HEAD、暂存及工作区内容，变化时拒绝写入；复用 workspace 写锁和版本校验。同版本同分组复用有界 Diff 会话，首次构造仍为 O(N)；使用 Git literal pathspec 还原 index/worktree，处理 tracked、新增、删除、重命名和 unborn index。只接受当前 status 的精确文件，拒绝目录、子模块、越界路径及冲突流程，不执行递归清理。
 - 前端更改行复用 ContextMenu + AlertDialog，七语言文案同步；取消不写入，确认后文件级 pending，同一 workspace 写操作互斥，返回 workspace status 后局部收敛。
 - 根因：load 捕获旧 operationError 后在异步完成时回填，覆盖新操作或关闭结果产生的清空状态。删除迟到错误回填；背景读保留完成时的当前错误，不新增 error identity 或平行状态模型。
 - 回归：先确认 start/dismiss 与 terminal refresh 交叠的两项测试失败（old failure 重新出现），修复后转绿；新增 DOM 确认/取消/pending/禁用测试、workspace mutation 请求与局部回写测试、真实 Git 文件还原/新增删除/重命名/特殊路径/版本拦截测试。

@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { pathFromRoute, routeFromPath, taskListPage } from '../src/routes';
 
 describe('desktop entry routing', () => {
+  it.each(['profiles', 'skills', 'mcp'] as const)('preserves the selected context tab %s on reload', tab => {
+    const url = `/chat/contexts/${tab}`;
+    const route = routeFromPath(url);
+    expect(route.conversationPage).toEqual({ kind: 'contexts', tab });
+    expect(pathFromRoute(route.module, route.taskPage, route.conversationPage)).toBe(url);
+  });
   it('round-trips the browser independently of a conversation or project', () => {
     const page = routeFromPath('/chat/browser').conversationPage;
     expect(page).toEqual({ kind: 'browser' });

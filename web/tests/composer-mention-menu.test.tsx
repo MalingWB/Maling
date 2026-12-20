@@ -112,6 +112,7 @@ function Harness({ roles, initial = '' }: { roles: SlashCatalogGroup[]; initial?
   return (
     <div>
       <textarea ref={textareaRef} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={slash.onKeyDown} />
+      <button onClick={() => slash.selectCatalogItem(roleItems[0], input)}>pick role</button>
       <ul data-open={slash.isOpen}>
         {slash.filteredGroups.map((group) => (
           <li key={group.id} data-heading={group.heading} data-status={group.status}>
@@ -157,6 +158,12 @@ async function mount(roles: SlashCatalogGroup[] = roleGroup, initial = '') {
 }
 
 describe('@ mention navigation', () => {
+  it('prepends a toolbar choice without dropping the existing body or requiring a typed query', async () => {
+    const { textarea } = await mount(roleGroup, 'keep the full draft');
+    await act(async () => textarea.parentElement!.querySelector('button')!.click());
+    expect(textarea.value).toBe('@开发 keep the full draft');
+    expect(document.activeElement).toBe(textarea);
+  });
   it('opens the files category, enters a directory, adds a file and clears the mention', async () => {
     api.listWorkspaceDirectory.mockImplementation(async (_projectId: string, path: string) => (
       path === '' ? [entry('src', 'directory'), entry('README.md')] : [entry('src/main.ts')]

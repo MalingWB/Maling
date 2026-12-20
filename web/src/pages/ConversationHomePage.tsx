@@ -27,16 +27,14 @@ interface ConversationHomePageProps {
   onCreateScheduledTask?: (input: ConversationCreateInput & { schedule: ScheduledScheduleInput; overlapPolicy: 'skip_when_running' | 'retry_when_busy'; sessionPolicy?: 'new' | 'continuous' }) => Promise<void>;
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
+  onOpenComposerManagement?: import('@/components/conversation/ComposerAddMenu').OpenComposerManagement;
   onOpenScheduledTasks: () => void;
   onOpenRunModeSettings: (tab: RunModeManagementTab) => void;
   onWorkflowRepairTargetChange?: (target: WorkflowRepairTarget | null) => void;
   onWorkspaceChange: (projectId: string) => void;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;
   onScheduledModeExit?: () => void;
-  connectionAttach?: {
-    selectedId: string | null;
-    onSelect: (connectionId: string | null) => void;
-  };
+  connectionAttach?: Extract<import('@/components/conversation/ComposerConnectionMenu').ComposerConnectionBinding, { kind: 'draft' }>;
 }
 
 export function ConversationHomePage({
@@ -60,6 +58,7 @@ export function ConversationHomePage({
   onCreateScheduledTask,
   onScheduledTaskCreated,
   onOpenAgentManagement,
+  onOpenComposerManagement,
   onOpenScheduledTasks,
   onOpenRunModeSettings,
   onWorkflowRepairTargetChange,
@@ -99,6 +98,7 @@ export function ConversationHomePage({
           onCreateScheduledTask={onCreateScheduledTask}
           onScheduledTaskCreated={onScheduledTaskCreated}
           onOpenAgentManagement={onOpenAgentManagement}
+          onOpenComposerManagement={onOpenComposerManagement}
           onOpenScheduledTasks={onOpenScheduledTasks}
           onOpenRunModeSettings={onOpenRunModeSettings}
           onWorkflowRepairTargetChange={onWorkflowRepairTargetChange}

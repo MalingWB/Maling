@@ -43,6 +43,14 @@ function button(key: string, within: ParentNode = document) {
 }
 const fixedNavigation = () => document.querySelector('[data-conversation-sidebar-region="fixed-navigation"]')!;
 const click = (button: HTMLElement) => act(async () => button.click());
+async function openHistory() {
+  await act(async () => {
+    button('conversation.sidebar.more', fixedNavigation()).dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  });
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(el => el.textContent === i18n.t('forge.history.title'));
+  expect(item).toBeDefined();
+  await click(item!);
+}
 async function markUnread(row: HTMLElement) {
   await act(async () => { row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
   const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === i18n.t('conversation.sidebar.markUnread'));
@@ -54,9 +62,9 @@ it('opens global history from the left even when no workspace exists, without pr
   const dispose = await mount(false);
   try {
     expect(browserApi.getGenerationHistoryPage).not.toHaveBeenCalled();
-    await click(button('forge.history.title', fixedNavigation()));
+    await openHistory();
     expect(location.pathname).toBe('/chat/forge-history');
-    expect(button('forge.history.title', fixedNavigation()).getAttribute('aria-current')).toBe('page');
+    expect(button('conversation.sidebar.more', fixedNavigation()).getAttribute('aria-current')).toBe('page');
     expect(document.querySelector('[data-page="forge-history"]')?.textContent).toContain(i18n.t('forge.history.empty'));
     expect(browserApi.getGenerationHistoryPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: undefined }));
   } finally { await dispose(); }
@@ -66,7 +74,7 @@ it('renames and confirms deletion of a runless owner once, reflects sidebar copi
   const dispose = await mount(true);
   const flush = vi.spyOn(fileContentStore, 'flushAll').mockResolvedValueOnce(false).mockResolvedValue(true);
   try {
-    await click(button('forge.history.title', fixedNavigation()));
+    await openHistory();
     const row = (projectId: string) => document.querySelector<HTMLElement>(`[data-page="forge-history"] li[data-project-id="${projectId}"][data-task-id="task-001"]`)!;
     expect(row('atlas') && row('ledger')).toBeTruthy();
     await click(button('conversation.sidebar.rename', row('ledger')));
@@ -163,7 +171,7 @@ it.each(['succeeds', 'fails', 'fails after the replacement was reopened'] as con
     expect(row('recent').querySelector('[data-conversation-terminal-result="completed"]')).not.toBeNull();
     const reopened = outcome === 'fails after the replacement was reopened';
     if (reopened) {
-      await click(button('forge.history.title', fixedNavigation()));
+      await openHistory();
       await click(row('recent'));
       expect(ack).toHaveBeenCalledExactlyOnceWith('atlas', current.taskId, result.eventId);
       expect(row('recent').querySelector('[data-conversation-terminal-result]')).toBeNull();
@@ -314,7 +322,7 @@ it('does not present a run response that lands after its task was deleted mid-fl
     vi.spyOn(browserApi, 'getConversationRun').mockImplementation(() => new Promise<ConversationRunVm>((resolve) => {
       releaseRun = (run) => { releaseRun = null; resolve(run); };
     }));
-    await click(button('forge.history.title', fixedNavigation()));
+    await openHistory();
     const row = (projectId: string) => document.querySelector<HTMLElement>(`[data-page="forge-history"] li[data-project-id="${projectId}"][data-task-id="task-001"]`)!;
     // Open the atlas run; its getConversationRun response is held pending.
     await click(row('atlas').querySelector('button')!);

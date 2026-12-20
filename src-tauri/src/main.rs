@@ -37,6 +37,7 @@ mod remote_image_trust;
 mod scheduled_runtime;
 mod scheduled_service;
 mod state;
+mod terminal_clipboard;
 mod updater;
 mod view_models;
 mod view_models_conversation;
@@ -671,6 +672,8 @@ fn run() -> anyhow::Result<()> {
             open_remote_terminal,
             provide_terminal_auth,
             write_terminal_input,
+            terminal_clipboard::read_terminal_clipboard,
+            terminal_clipboard::write_terminal_clipboard,
             resize_terminal,
             close_terminal_session,
             get_run_detail,
@@ -717,6 +720,7 @@ fn run() -> anyhow::Result<()> {
             initialize_git_repository,
             get_source_control_snapshot,
             commands::get_source_control_overview,
+            commands::get_git_discard_revision,
             commands::get_source_control_statistics,
             commands::get_source_control_remotes,
             get_git_branch_picker_snapshot,

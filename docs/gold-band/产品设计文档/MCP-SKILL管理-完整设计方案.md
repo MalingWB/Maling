@@ -450,7 +450,9 @@ You have access to the following Skills — modular capabilities...
 
 SKILL 写入、删除或同步链接 reconcile 成功后，Tauri command 需要异步触发当前 workspace 的命令目录刷新。每个 `ManagedAgentConfig` 直接保存主 Agent 目录与兼容 Agent 目录，并由此生成 `AgentSkillDirectoryPolicy`：写列表只包含主 Agent 目录，是 SKILL 管理同步目标；读列表包含主目录和去重后的兼容目录，是 Agent 实际发现来源。所有路径解析统一在 Agent 目录后追加 `skills`，不允许调用方分散硬编码。Claude preset 默认主目录 `.claude`、无兼容目录；Codex/Cursor/Gemini/OpenCode 分别使用自己的主目录，并配置 `.agents` 为只读兼容目录。
 
-刷新先通过 Doctor 捕获 Agent 的 ACP `available_commands_update`，再扫描读列表下用户级与 workspace 级 `skills/*/SKILL.md` 的 `name / description` frontmatter，最终按“ACP 原生命令优先、SKILL 补充、命令名不区分大小写去重”生成目录。扫描不读取或注入 `SKILL.md` 正文；用户选择条目后只向 Agent 发送普通 `/${name} ` 文本。刷新失败保留上一次成功目录，且不能阻塞 SKILL 管理操作返回。
+刷新通过 Doctor 捕获 Agent 的 ACP `available_commands_update`，并扫描读列表下用户级与 workspace 级 `skills/*/SKILL.md` 的元数据。ACP 原生命令以普通 `/${name} ` 文本发送。`/` 中原生命令优先，`+` 中保留所有可选的本地 SKILL。刷新失败保留上一次成功目录，不阻塞 SKILL 管理操作返回。
+
+同一文件与指向它的授权链接共用一个候选。不同文件即使同名也分别展示来源，供用户选择。同一条消息每份文件只引入一次。标签只显示名称和图标，悬停查看路径。草稿与队列保留名称和来源，发送时按接收 Agent 的实际目录和链接授权重新核验，读取该文件的最新正文。文件缺失或同名来源不明时提示用户重新选择。
 
 ### 3.8 UI 特性
 

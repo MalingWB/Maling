@@ -1270,6 +1270,7 @@ fn invoke_agent(
         system_prompt: system_prompt.map_err(prompt_error)?,
         user_prompt: user_prompt.map_err(prompt_error)?,
         display_text: None,
+        display_audit: String::new(),
         quotes: Vec::new(),
         role: None,
         prompt_id: Some(turn_id.clone()),

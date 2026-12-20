@@ -997,6 +997,14 @@ pub(crate) fn build_worker_invocation(
         Vec::new()
     };
 
+    extra_hidden_sections.extend(crate::acp::commands::turn_skill_sections(
+        user_prompt_render_mode,
+        &task_prompt_input,
+        prompt_display.as_ref(),
+        configured_provider.as_deref(),
+        &workspace_dir,
+        &app.config.agents,
+    )?);
     Ok(WorkerInvocation {
         commit_origin_enabled,
         invocation_kind,
@@ -2189,6 +2197,7 @@ mod tests {
 
     fn write_task_prompt_input(app: &App, task_id: &str) -> crate::provider::TaskPromptInput {
         let input = crate::provider::TaskPromptInput {
+            inline_skills: Vec::new(),
             quotes: vec![crate::provider::UserPromptQuote {
                 id: "quote-1".to_string(),
                 text: "引用内容".to_string(),
@@ -3021,7 +3030,7 @@ mod tests {
             "round-001",
             "dev",
             "attempt-001",
-            "go".into(),
+            "go".to_string(),
             None,
             None,
         );

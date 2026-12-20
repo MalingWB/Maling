@@ -75,11 +75,14 @@ it('opens a delivery card attachment in the real dock and executes all four menu
     </RightWorkspaceProvider></TooltipProvider>,
   ));
   await act(async () => container.querySelector<HTMLButtonElement>('[data-turn-attachments-card] [role="listitem"]')!.click());
-  const tab = container.querySelector<HTMLElement>('[data-right-workspace-tab]')!;
-  expect(tab.dataset.rightWorkspaceResourceKey).toBe('turn-attachment:set-1:attachment-1');
+  // The drawer shows the opened attachment resource; no tab strip exists.
+  expect(container.querySelector('[data-right-workspace-empty="true"]')).toBeNull();
+  expect(container.querySelector('[data-right-workspace-tab-strip="true"]')).toBeNull();
   expect(mocks.resolve).not.toHaveBeenCalled();
+  // The attachment row itself hosts the file reference context menu.
   const openMenu = async () => act(async () => {
-    tab.querySelector('button')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2, clientX: 10, clientY: 10 }));
+    container.querySelector<HTMLElement>('[data-turn-attachments-card] [role="listitem"]')!
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2, clientX: 10, clientY: 10 }));
   });
   const select = async (index: number) => act(async () => document.querySelectorAll<HTMLElement>('[role="menuitem"]')[index]!.click());
 
@@ -99,5 +102,4 @@ it('opens a delivery card attachment in the real dock and executes all four menu
   await openMenu();
   await select(3);
   expect(mocks.reference).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ source, name: 'report.md', canonicalPath: target.absolutePath }), { isDocked: false });
-  expect(container.querySelector('[data-right-workspace-tab]')).toBe(tab);
 });

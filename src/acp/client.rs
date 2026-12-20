@@ -3734,9 +3734,25 @@ fn run_prompt_inner(
     // Only fallback needs a wire-text anchor. In particular, do not clone or
     // serialize inline images before publishing the accepted user turn.
     let agent_capabilities = parse_agent_capabilities(&capabilities);
+    let prior_role = if prompt.visibility != PromptVisibility::Hidden {
+        crate::acp::turn_role::read(&runtime.paths.attempt_dir)?
+    } else {
+        None
+    };
+    let native_command = prompt.turn_control_mode == TurnControlMode::NonRuntimeControlled
+        && prompt.display_text.as_deref().is_some_and(|text| {
+            crate::acp::commands::is_native_command(text, runtime.available_commands.as_deref())
+        });
+    let (wire_prompt, transition) = crate::acp::turn_role::prepare(
+        prompt,
+        prior_role.as_ref(),
+        provider_id,
+        &session_id,
+        native_command,
+    );
     let fallback = prepare_commit_origin_fallback(
         provider_id,
-        prompt,
+        &wire_prompt,
         restored,
         runtime_policy.supports_system_prompt,
         &agent_capabilities,
@@ -3784,13 +3800,15 @@ fn run_prompt_inner(
             session_prompt_params(
                 provider_id,
                 &session_id,
-                prompt,
+                &wire_prompt,
                 restored,
                 runtime_policy.supports_system_prompt,
                 &agent_capabilities,
                 fallback,
             )
         },
+        transition,
+        native_command,
         &prompt_turn,
         restored,
         &capabilities,
@@ -6588,6 +6606,13 @@ impl<'a> AcpRuntime<'a> {
                 fallback.annotate_user_event(raw);
             }
             raw["originalUserText"] = Value::Bool(prompt.display_text.is_some());
+            if !prompt.display_audit.is_empty()
+                && let Some(text) = user_event.content.as_mut()
+            {
+                raw["originalUserTextBytes"] = Value::from(text.len());
+                text.push_str("\n\n");
+                text.push_str(&prompt.display_audit);
+            }
             raw["turnControlMode"] = serde_json::to_value(prompt.turn_control_mode)?;
             if let (Some(transition_id), Some(transition_cause)) = (
                 prompt.runtime_control_transition_id.as_deref(),
@@ -6793,6 +6818,8 @@ impl<'a> AcpRuntime<'a> {
         provider_id: &str,
         workspace_dir: &Utf8Path,
         wire_params: impl FnOnce() -> Value,
+        transition: Option<crate::acp::turn_role::TurnRoleState>,
+        native_command: bool,
         prompt_turn: &AcpPromptTurnIdentity,
         restored: bool,
         capabilities: &Value,
@@ -6804,6 +6831,9 @@ impl<'a> AcpRuntime<'a> {
             .session_id
             .clone()
             .ok_or_else(|| anyhow!("ACP prompt requires a session id"))?;
+        if let Some(state) = &transition {
+            crate::acp::turn_role::write(&self.paths.attempt_dir, state)?;
+        }
         let result = self.request_prompt_with_cancel(
             provider_id,
             &session_id,
@@ -6817,6 +6847,15 @@ impl<'a> AcpRuntime<'a> {
                 capabilities,
             )),
         )?;
+        if let Some(state) = transition
+            && !native_command
+            && result.converged
+            && !is_cancel_stop_reason(&result.result)
+            && let Err(error) =
+                crate::acp::turn_role::write(&self.paths.attempt_dir, &state.confirm())
+        {
+            tracing::warn!(%error, "unable to confirm role delivery; the next turn will resend the role");
+        }
         if acp_session_title_refresh_enabled && result.converged {
             self.refresh_session_title_and_persist(
                 workspace_dir,
@@ -12217,9 +12256,11 @@ mod tests {
                     std::fs::create_dir(journal).unwrap();
                 }
             }
-            let response = if stall_method == "healthy-no-usage"
-                && frame["method"] == "session/prompt"
+            let response = if stall_method == "role-command" && frame["method"] == "session/prompt"
             {
+                std::fs::write("wire-prompt.json", frame["params"]["prompt"].to_string()).unwrap();
+                json!({"result":{"stopReason":"end_turn"}})
+            } else if stall_method == "healthy-no-usage" && frame["method"] == "session/prompt" {
                 json!({"result":{"stopReason":"end_turn"}})
             } else if stall_method.starts_with("journal-fault-")
                 && frame["method"] == "session/prompt"
@@ -12732,6 +12773,7 @@ mod tests {
             system_prompt: String::new(),
             user_prompt: "clarify".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some(prompt_id.to_string()),
@@ -12748,6 +12790,80 @@ mod tests {
             workspace_files: Vec::new(),
             language: crate::config::DesktopLanguage::En,
         }
+    }
+
+    #[test]
+    fn composer_context_role_delivery_tracks_the_actual_session_and_confirmed_turn() {
+        let mut prompt = non_runtime_control_test_prompt("role-turn");
+        let role = crate::provider::UserPromptRole {
+            profile_id: "review".into(),
+            name: "Reviewer".into(),
+            content: "REVIEWER_CONTRACT".into(),
+        };
+        prompt.role = Some(role.clone());
+        prompt.user_prompt =
+            crate::provider::agent_prompt_text("question", &[], Some(&role), prompt.language);
+        let wire_text = |p: &PromptBundle| {
+            let params = session_prompt_params(
+                "test",
+                "session-a",
+                p,
+                true,
+                true,
+                &parse_agent_capabilities(&json!({})),
+                None,
+            );
+            params["prompt"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let (first, pending) =
+            crate::acp::turn_role::prepare(&prompt, None, "test", "session-a", false);
+        assert!(wire_text(&first).contains("REVIEWER_CONTRACT"));
+        let pending = pending.unwrap();
+        let (retry, _) =
+            crate::acp::turn_role::prepare(&prompt, Some(&pending), "test", "session-a", false);
+        assert!(wire_text(&retry).contains("REVIEWER_CONTRACT"));
+        let confirmed = pending.confirm();
+        for _ in 0..2 {
+            let (next, update) = crate::acp::turn_role::prepare(
+                &prompt,
+                Some(&confirmed),
+                "test",
+                "session-a",
+                false,
+            );
+            assert_eq!(wire_text(&next), "question");
+            assert!(update.is_none());
+        }
+        let (rebuilt, _) =
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-b", false);
+        assert!(wire_text(&rebuilt).contains("REVIEWER_CONTRACT"));
+        let replacement = crate::provider::UserPromptRole {
+            profile_id: "tester".into(),
+            name: "Tester".into(),
+            content: "TESTER_CONTRACT".into(),
+        };
+        prompt.user_prompt =
+            crate::provider::agent_prompt_text("next", &[], Some(&replacement), prompt.language);
+        prompt.role = Some(replacement);
+        let (changed, state) =
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a", false);
+        assert!(wire_text(&changed).contains("TESTER_CONTRACT"));
+        assert!(!wire_text(&changed).contains("REVIEWER_CONTRACT"));
+        let confirmed = state.unwrap().confirm();
+        prompt.role = None;
+        prompt.user_prompt = "continue".into();
+        let (cleared, state) =
+            crate::acp::turn_role::prepare(&prompt, Some(&confirmed), "test", "session-a", false);
+        assert!(wire_text(&cleared).contains("default role"));
+        assert!(!wire_text(&cleared).contains("REVIEWER_CONTRACT"));
+        let (plain, _) = crate::acp::turn_role::prepare(
+            &prompt,
+            Some(&state.unwrap().confirm()),
+            "test",
+            "session-a",
+            false,
+        );
+        assert_eq!(wire_text(&plain), "continue");
     }
 
     #[test]
@@ -12908,6 +13024,58 @@ mod tests {
         fixture: &str,
         turn_id: &str,
     ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
+        run_terminal_fixture_prompt(cwd, fixture, &non_runtime_control_test_prompt(turn_id))
+    }
+
+    #[test]
+    fn composer_context_native_commands_defer_role_changes_until_the_next_message() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = Utf8PathBuf::from_path_buf(root.path().to_path_buf()).unwrap();
+        crate::acp::branches::initialize_standalone_agent_timeline_storage(&cwd.join("attempt"))
+            .unwrap();
+        let send = |id: &str, text: &str, role: Option<&str>| {
+            let mut prompt = non_runtime_control_test_prompt(id);
+            prompt.display_text = Some(text.into());
+            prompt.role = role.map(|name| crate::provider::UserPromptRole {
+                profile_id: name.into(),
+                name: name.into(),
+                content: name.into(),
+            });
+            prompt.user_prompt = crate::provider::agent_prompt_text(
+                text,
+                &[],
+                prompt.role.as_ref(),
+                prompt.language,
+            );
+            run_terminal_fixture_prompt(&cwd, "role-command", &prompt)
+                .0
+                .unwrap();
+            let blocks: Value = crate::storage::read_json(&cwd.join("wire-prompt.json")).unwrap();
+            assert_eq!(blocks.as_array().unwrap().len(), 1);
+            blocks[0]["text"].as_str().unwrap().to_owned()
+        };
+        assert!(send("one", "hello", Some("Reviewer")).contains("Reviewer"));
+        assert_eq!(send("two", "/compact", None), "/compact");
+        assert_eq!(send("three", "/help arg", None), "/help arg");
+        assert!(send("four", "next", None).contains("default role"));
+        assert_eq!(send("five", "more", None), "more");
+        assert_eq!(send("six", "/help", Some("Reviewer")), "/help");
+        assert!(send("seven", "review", Some("Reviewer")).contains("Reviewer"));
+        assert_eq!(
+            send("eight", "/compact focus here", Some("Tester")),
+            "/compact focus here"
+        );
+        assert!(send("nine", "test", Some("Tester")).contains("Tester"));
+        assert_eq!(send("ten", "/help", Some("Tester")), "/help");
+        assert_eq!(send("eleven", "continue", Some("Tester")), "continue");
+    }
+
+    fn run_terminal_fixture_prompt(
+        cwd: &Utf8PathBuf,
+        fixture: &str,
+        prompt: &PromptBundle,
+    ) -> (anyhow::Result<super::AcpPromptRun>, Value, Vec<Value>) {
+        let turn_id = prompt.prompt_id.as_deref().unwrap();
         use crate::acp::events::{
             AcpPromptSubmission, AcpTurnExecutionClaim, admit_session_turn_for_execution,
         };
@@ -12921,9 +13089,9 @@ mod tests {
             cwd: cwd.to_string(),
             input: crate::provider::ConversationPromptInput {
                 context_connections: Vec::new(),
-                display_text: "test".into(),
+                display_text: prompt.display_text.clone().unwrap_or_else(|| "test".into()),
                 quotes: vec![],
-                role: None,
+                role: prompt.role.clone(),
                 workspace_files: Vec::new(),
             },
             attachment_paths: vec![],
@@ -12963,7 +13131,7 @@ mod tests {
             cwd.clone(),
             cwd.clone(),
             attempt.clone(),
-            &non_runtime_control_test_prompt(turn_id),
+            prompt,
             SessionMode::New,
             None,
             false,
@@ -18868,6 +19036,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some("prompt-001".to_string()),
@@ -18912,6 +19081,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "follow up".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: Some("prompt-002".to_string()),
@@ -19199,6 +19369,7 @@ do {
             system_prompt: "node constraints".to_string(),
             user_prompt: "do the task".to_string(),
             display_text: None,
+            display_audit: String::new(),
             quotes: Vec::new(),
             role: None,
             prompt_id: None,

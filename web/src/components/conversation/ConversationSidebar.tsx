@@ -1,5 +1,6 @@
 import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from "../ui/context-menu";
-import { History, Pin, PinOff, MessageSquare, MessageSquareDot, Search, Bot, Library, Route, AlarmClock, ClipboardList, Globe, Plug, Settings, BookOpen, ChevronDown, Ellipsis, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { History, Folder, FolderOpen, Pin, PinOff, MessageSquare, MessageSquareDot, Search, Bot, Library, Route, AlarmClock, ClipboardList, Globe, Plug, Settings, BookOpen, ChevronDown, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { SidebarMoreNavigation, SidebarMoreItem } from './SidebarMoreNavigation';
 import { useTranslation } from 'react-i18next';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useStableCallbacks } from '@/hooks/use-stable-callbacks';
@@ -9,7 +10,6 @@ import { CONVERSATION_SIDEBAR_TASK_WINDOW, CONVERSATION_TASK_PAGE_SIZE } from '@
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
@@ -29,6 +29,38 @@ import { ConversationOriginBadge } from './ConversationOriginBadge';
 export const conversationSidebarActivityIconClass = 'animate-pulse';
 
 const workspaceHeaderActionsClass = 'pointer-events-none flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100';
+
+function SidebarGroupHeading({ section, label, expanded, onToggle, children }: {
+  section: 'pinned' | 'workspaces'; label: string; expanded: boolean; onToggle: () => void; children?: React.ReactNode;
+}) {
+  return <div data-conversation-workspaces-header={section === 'workspaces' || undefined}
+    className="group sticky top-0 z-[2] flex h-7 w-full items-center gap-2 bg-sidebar px-2 text-xs font-medium text-muted-foreground hover:bg-sidebar-accent">
+    <Tooltip><TooltipTrigger asChild>
+      <button type="button" data-conversation-sidebar-heading={section} aria-expanded={expanded} onClick={onToggle}
+        className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-md text-left hover:text-sidebar-accent-foreground">
+        <span className="min-w-0 truncate">{label}</span>
+        <ChevronDown className={cn('size-3 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100', !expanded && '-rotate-90')} />
+      </button>
+    </TooltipTrigger><TooltipContent side="right">{label}</TooltipContent></Tooltip>
+    {children}
+  </div>;
+}
+
+function SidebarFolderHeading({ scope, projectId, label, path, expanded, onToggle, children }: {
+  scope: 'pinned' | 'workspace'; projectId: string; label: string; path: string; expanded: boolean; onToggle: () => void; children?: React.ReactNode;
+}) {
+  return <div data-conversation-workspace-header className="group sticky top-7 z-[1] flex w-full items-center gap-1.5 bg-sidebar px-2 py-1 hover:bg-sidebar-accent">
+    <Tooltip><TooltipTrigger asChild>
+      <button type="button" data-conversation-pinned-workspace-id={scope === 'pinned' ? projectId : undefined}
+        data-conversation-workspace-id={scope === 'workspace' ? projectId : undefined} aria-expanded={expanded} onClick={onToggle}
+        className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium leading-5 text-sidebar-foreground/80 hover:text-sidebar-accent-foreground">
+        {expanded ? <FolderOpen className="size-4 shrink-0" /> : <Folder className="size-4 shrink-0" />}
+        <span className="min-w-0 truncate">{label}</span>
+      </button>
+    </TooltipTrigger><TooltipContent side="right" className="max-w-[min(36rem,calc(100vw-2rem))] break-all">{path}</TooltipContent></Tooltip>
+    {children}
+  </div>;
+}
 
 // Manual retry/load-more buttons already render the section's error state, so
 // manual requests swallow rejections instead of surfacing unhandled ones.
@@ -81,6 +113,8 @@ export function conversationSidebarNavigationKey(page: ConversationPage): Conver
 
 export function isConversationSidebarMoreNavigationActive(page: ConversationPage): boolean {
   return page.kind === 'browser'
+    || page.kind === 'connections-terminal'
+    || page.kind === 'forge-history'
     || page.kind === 'remote-tasks'
     || page.kind === 'scheduled-tasks'
     || page.kind === 'scheduled-task-detail';
@@ -154,7 +188,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const { remoteConnectionsEnabled } = useFeatureAvailability();
   const workspaceMemoryAction = readOnly ? undefined : onOpenProjectMemory;
   const workspaceNewConversationAction = readOnly ? undefined : onNewConversationInWorkspace;
-  const hasWorkspaceActions = Boolean(workspaceMemoryAction || workspaceNewConversationAction || onRemoveWorkspace);
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<ConversationSidebarExpandedTaskKeys>({ pinned: null, workspace: null, recent: null });
   const [activeRunListScope, setActiveRunListScope] = useState<ConversationSidebarRunListScope>('workspace');
@@ -177,7 +210,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const [workspaceRemovalPending, setWorkspaceRemovalPending] = useState(false);
   const moreNavigationActive = isConversationSidebarMoreNavigationActive(active)
     && (active.kind !== 'remote-tasks' || showRemoteTaskManagement);
-  const [moreNavigationOpen, setMoreNavigationOpen] = useState(moreNavigationActive);
   const pinnedTasksByWorkspace = useMemo(() => vm.pinnedTasks.reduce<Record<string, ConversationTaskRowVm[]>>((acc, task) => {
     (acc[task.projectId] ??= []).push(task);
     return acc;
@@ -191,10 +223,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     [vm.workspaces],
   );
   const activeNavigationKey = conversationSidebarNavigationKey(active);
-
-  useEffect(() => {
-    if (moreNavigationActive) setMoreNavigationOpen(true);
-  }, [moreNavigationActive]);
 
   // Sync pinned collapse from persisted preferences when sidebar VM reloads
   useEffect(() => {
@@ -262,7 +290,8 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     const bounds = viewport.getBoundingClientRect();
     const rowBounds = row.getBoundingClientRect();
     const header = row.closest('[data-conversation-workspace-group]')?.querySelector('[data-conversation-workspace-header]');
-    const visibleTop = bounds.top + (header?.getBoundingClientRect().height ?? 0);
+    const sectionHeader = viewport.querySelector('[data-conversation-workspaces-header]');
+    const visibleTop = bounds.top + (sectionHeader?.getBoundingClientRect().height ?? 0) + (header?.getBoundingClientRect().height ?? 0);
     if (rowBounds.top < visibleTop) viewport.scrollTop += rowBounds.top - visibleTop;
     else if (rowBounds.bottom > bounds.bottom) viewport.scrollTop += rowBounds.bottom - bounds.bottom;
     if (request.manageOnly) row.focus({ preventScroll: true });
@@ -280,11 +309,9 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   };
 
   const togglePinnedCollapsed = () => {
-    setPinnedCollapsed((prev) => {
-      const next = !prev;
-      saveConversationPreference('pinned.collapsed', next).catch(() => {});
-      return next;
-    });
+    const next = !pinnedCollapsed;
+    setPinnedCollapsed(next);
+    saveConversationPreference('pinned.collapsed', next).catch(() => {});
   };
 
   const toggleWorkspacesCollapsed = () => {
@@ -454,6 +481,28 @@ export const ConversationSidebar = memo(function ConversationSidebar({
     pauseRun: (task, runId) => onPauseRun?.(task.projectId, task.taskId, runId),
   });
 
+  const folderActions = (ws: ConversationWorkspaceVm, scope: 'workspace' | 'pinned') => {
+    const showRemove = scope === 'workspace' && onRemoveWorkspace;
+    if (!workspaceMemoryAction && !workspaceNewConversationAction && !showRemove) return null;
+    return <span className={workspaceHeaderActionsClass}>
+      {workspaceMemoryAction && <Tooltip><TooltipTrigger asChild>
+        <Button variant="ghost" size="icon" className="size-5 shrink-0" aria-label={t('memory.title')}
+          onClick={() => workspaceMemoryAction({ projectId: ws.projectId, name: ws.name })}>
+          <BookOpen className="size-3" />
+        </Button>
+      </TooltipTrigger><TooltipContent>{t('memory.title')}</TooltipContent></Tooltip>}
+      {workspaceNewConversationAction && <Tooltip><TooltipTrigger asChild>
+        <Button variant="ghost" size="icon" className="size-5 active:scale-90 transition-transform" aria-label={t('conversation.sidebar.newChat')}
+          onClick={() => workspaceNewConversationAction(ws.projectId)}><Plus className="size-3.5" /></Button>
+      </TooltipTrigger><TooltipContent>{t('conversation.sidebar.newChat')}</TooltipContent></Tooltip>}
+      {showRemove && <Tooltip><TooltipTrigger asChild>
+        <Button variant="ghost" size="icon" className="size-5 text-muted-foreground transition-transform hover:text-destructive active:scale-90"
+          aria-label={t('conversation.sidebar.removeWorkspaceNamed', { name: ws.name })}
+          onClick={() => { setWorkspaceRemovalPending(false); setWorkspaceToRemove(ws); }}><Trash2 className="size-3" /></Button>
+      </TooltipTrigger><TooltipContent>{t('conversation.sidebar.removeWorkspaceNamed', { name: ws.name })}</TooltipContent></Tooltip>}
+    </span>;
+  };
+
   const confirmWorkspaceRemoval = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
     if (!workspaceToRemove || !onRemoveWorkspace || workspaceRemovalPending) return;
@@ -513,74 +562,20 @@ export const ConversationSidebar = memo(function ConversationSidebar({
             label={t('conversation.sidebar.runModeManagement')}
             onClick={() => onSelect({ kind: 'run-mode-management' })}
           />
-          {remoteConnectionsEnabled ? (
-            <SidebarButton
-              compact
-              active={activeNavigationKey === 'connections-terminal'}
-              icon={<Plug />}
-              label={t('conversation.sidebar.connectionsTerminal')}
-              onClick={() => onSelect({ kind: 'connections-terminal' })}
-            />
-          ) : null}
-          <SidebarButton
-            compact
-            active={activeNavigationKey === 'forge-history'}
-            icon={<History className="size-3.5" />}
-            label={t('forge.history.title')}
-            onClick={() => onSelect({ kind: 'forge-history' })}
-          />
-          <Collapsible open={moreNavigationOpen} onOpenChange={setMoreNavigationOpen}>
-            <CollapsibleTrigger asChild>
-              <Button
-                variant="ghost"
-                className={cn(
-                  'h-6.5 w-full justify-start gap-2 rounded-md px-2 text-sm text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
-                  moreNavigationActive && !moreNavigationOpen && 'bg-sidebar-accent text-sidebar-accent-foreground',
-                )}
-              >
-                {/* Spans keep both svgs out of direct-child position: the Button
-                    base's `has-[>svg]:px-3` otherwise overrides px-2 and shifts
-                    the whole row 4px right of the nav column. */}
-                <span><Ellipsis className="size-3.5" /></span>
-                <span className="min-w-0 flex-1 truncate text-left">{t('conversation.sidebar.more')}</span>
-                <span className="shrink-0"><ChevronDown className={cn('size-3.5 transition-transform', moreNavigationOpen && 'rotate-180')} /></span>
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent
-              data-conversation-sidebar-more-content
-              className="flex flex-col gap-0.5 overflow-hidden pt-0.5 data-[state=closed]:animate-collapsible-up data-[state=open]:animate-collapsible-down"
-            >
-              <SidebarButton
-                compact
-                active={activeNavigationKey === 'browser'}
-                icon={<Globe className="size-3.5" />}
-                label={t('workspace.browser.title')}
-                onClick={() => onSelect({ kind: 'browser' })}
-              />
-              {showRemoteTaskManagement ? (
-                <SidebarButton
-                  compact
-                  active={active.kind === 'remote-tasks'}
-                  icon={<ClipboardList className="size-3.5" />}
-                  label={t('conversation.sidebar.remoteTaskManagement')}
-                  onClick={() => {
-                    setMoreNavigationOpen(true);
-                    onSelect({ kind: 'remote-tasks' });
-                  }}
-                />
-              ) : null}
-              <SidebarButton
-                compact
-                active={activeNavigationKey === 'scheduled-tasks'}
-                icon={<AlarmClock className="size-3.5" />}
-                label={t('scheduled.management.title')}
-                onClick={() => {
-                  setMoreNavigationOpen(true);
-                  onSelect({ kind: 'scheduled-tasks' });
-                }}
-              />
-            </CollapsibleContent>
-          </Collapsible>
+          <SidebarMoreNavigation label={t('conversation.sidebar.more')} active={moreNavigationActive}>
+              {([
+                ['connections-terminal', 'conversation.sidebar.connectionsTerminal', Plug, remoteConnectionsEnabled],
+                ['forge-history', 'forge.history.title', History, true],
+                ['browser', 'workspace.browser.title', Globe, true],
+                ['remote-tasks', 'conversation.sidebar.remoteTaskManagement', ClipboardList, showRemoteTaskManagement],
+                ['scheduled-tasks', 'scheduled.management.title', AlarmClock, true],
+              ] as const).map(([kind, label, Icon, visible]) => visible && (
+                <SidebarMoreItem key={kind} active={activeNavigationKey === kind || active.kind === kind}
+                  onSelect={() => onSelect({ kind })}>
+                  <Icon />{t(label)}
+                </SidebarMoreItem>
+              ))}
+          </SidebarMoreNavigation>
         </div>
         </div>
 
@@ -600,41 +595,19 @@ export const ConversationSidebar = memo(function ConversationSidebar({
           }}
         >
         {vm.pinRefs.length > 0 || vm.pinnedTasks.length > 0 ? (
-          <>
-          <div className="py-2">
-            <button
-              type="button"
-              data-conversation-sidebar-heading="pinned"
-              aria-expanded={!pinnedCollapsed}
-              className="sticky top-0 z-[1] flex w-full items-center gap-2 rounded-md bg-sidebar px-2 py-1 text-left text-sm font-medium text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground"
-              onClick={togglePinnedCollapsed}
-            >
-              <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', pinnedCollapsed && '-rotate-90')} />
-              {t('conversation.sidebar.pinned')}
-            </button>
+          <div data-conversation-sidebar-region="pinned" className="pt-1">
+            <SidebarGroupHeading section="pinned" label={t('conversation.sidebar.pinned')} expanded={!pinnedCollapsed} onToggle={togglePinnedCollapsed} />
             {!pinnedCollapsed ? (
-              <div className="mt-1 space-y-3">
+              <>
                 {Object.entries(pinnedTasksByWorkspace).map(([projectId, tasks]) => {
                   const ws = workspacesByProjectId.get(projectId);
                   const isWsCollapsed = collapsedPinnedWorkspaces[projectId] ?? false;
                   return (
-                    <div key={`pinned-ws-${projectId}`}>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            data-conversation-pinned-workspace-id={projectId}
-                            className="flex w-full items-center gap-1.5 py-1 pl-5 pr-1 text-left text-sm font-medium leading-5 text-sidebar-foreground/80 hover:text-sidebar-accent-foreground"
-                            onClick={() => togglePinnedWorkspace(projectId)}
-                          >
-                            <ChevronDown className={cn('size-3 shrink-0 transition-transform', isWsCollapsed && '-rotate-90')} />
-                            <span className="truncate">{ws?.name ?? projectId}</span>
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="right" className="max-w-[min(36rem,calc(100vw-2rem))] break-all">
-                          {ws?.workspacePath ?? projectId}
-                        </TooltipContent>
-                      </Tooltip>
+                    <div key={projectId} className="mb-2">
+                      <SidebarFolderHeading scope="pinned" projectId={projectId} label={ws?.name ?? projectId}
+                        path={ws?.workspacePath ?? projectId} expanded={!isWsCollapsed} onToggle={() => togglePinnedWorkspace(projectId)}>
+                        {ws && folderActions(ws, 'pinned')}
+                      </SidebarFolderHeading>
                       {!isWsCollapsed ? (
                         <div className="space-y-0.5">
                           {tasks.map((task) => (
@@ -673,10 +646,9 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                     {t('conversation.sidebar.loadMorePinned')}
                   </Button>
                 ) : null}
-              </div>
+              </>
             ) : null}
           </div>
-          </>
         ) : null}
 
         {/* Workspaces group (2026-11-05 IA): one sidebar tree — pinned,
@@ -685,22 +657,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
             the entry point stays at the first level, mirroring the
             per-workspace new-conversation button one level down. */}
           <div data-conversation-sidebar-region="workspaces" className="pt-1">
-            <div className="group sticky top-0 z-[1] flex w-full items-center gap-2 rounded-md bg-sidebar px-2 py-1 text-sm font-medium text-sidebar-foreground hover:bg-sidebar-accent/60">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    data-conversation-sidebar-heading="workspaces"
-                    aria-expanded={!workspacesCollapsed}
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left hover:text-sidebar-accent-foreground"
-                    onClick={toggleWorkspacesCollapsed}
-                  >
-                    <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', workspacesCollapsed && '-rotate-90')} />
-                    <span className="min-w-0 truncate">{t('conversation.sidebar.workspaces')}</span>
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="right">{t('conversation.sidebar.workspaces')}</TooltipContent>
-              </Tooltip>
+            <SidebarGroupHeading section="workspaces" label={t('conversation.sidebar.workspaces')} expanded={!workspacesCollapsed} onToggle={toggleWorkspacesCollapsed}>
               {!readOnly && onAddWorkspace ? (
                 <span className={workspaceHeaderActionsClass}>
                   <Tooltip>
@@ -719,7 +676,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                   </Tooltip>
                 </span>
               ) : null}
-            </div>
+            </SidebarGroupHeading>
             {!workspacesCollapsed ? (
               <>
             {vm.loadStatus === 'not-loaded' || vm.loadStatus === 'loading' ? (
@@ -739,76 +696,10 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                 data-conversation-workspace-group={ws.projectId}
                 className="mb-2"
               >
-                <div data-conversation-workspace-header className="group sticky top-7 z-[1] flex w-full items-center gap-1.5 rounded-lg bg-sidebar py-1 pl-5 pr-2 hover:bg-sidebar-accent">
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        data-conversation-workspace-id={ws.projectId}
-                        aria-expanded={Boolean(expandedWorkspaces[ws.projectId])}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium leading-5 text-sidebar-foreground/80 hover:text-sidebar-accent-foreground"
-                        onClick={() => toggleWorkspace(ws.projectId)}
-                      >
-                        <ChevronDown className={cn('size-3 shrink-0 transition-transform', !expandedWorkspaces[ws.projectId] && '-rotate-90')} />
-                        <span className="min-w-0 truncate">{ws.name}</span>
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent side="right" className="max-w-[min(36rem,calc(100vw-2rem))] break-all">
-                      {ws.workspacePath}
-                    </TooltipContent>
-                  </Tooltip>
-                  {hasWorkspaceActions ? (
-                    <span className={workspaceHeaderActionsClass}>
-                      {workspaceMemoryAction ? (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="size-5 shrink-0"
-                              aria-label={t('memory.title')}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                workspaceMemoryAction({ projectId: ws.projectId, name: ws.name });
-                              }}
-                            >
-                              <BookOpen className="size-3" />
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>{t('memory.title')}</TooltipContent>
-                        </Tooltip>
-                      ) : null}
-                      {workspaceNewConversationAction ? (
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-5 active:scale-90 transition-transform"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            workspaceNewConversationAction(ws.projectId);
-                          }}
-                        >
-                          <Plus className="size-3.5" />
-                        </Button>
-                      ) : null}
-                      {onRemoveWorkspace ? (
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-5 text-muted-foreground transition-transform hover:text-destructive active:scale-90"
-                          aria-label={t('conversation.sidebar.removeWorkspaceNamed', { name: ws.name })}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setWorkspaceRemovalPending(false);
-                            setWorkspaceToRemove(ws);
-                          }}
-                        >
-                          <Trash2 className="size-3" />
-                        </Button>
-                      ) : null}
-                    </span>
-                  ) : null}
-                </div>
+                <SidebarFolderHeading scope="workspace" projectId={ws.projectId} label={ws.name} path={ws.workspacePath}
+                  expanded={Boolean(expandedWorkspaces[ws.projectId])} onToggle={() => toggleWorkspace(ws.projectId)}>
+                  {folderActions(ws, 'workspace')}
+                </SidebarFolderHeading>
                 {expandedWorkspaces[ws.projectId] ? (
                   <div className="space-y-0.5">
                     {workspaceRevealRequest?.projectId === ws.projectId && workspaceRevealRequest.status === 'loading' ? (
@@ -883,11 +774,11 @@ export const ConversationSidebar = memo(function ConversationSidebar({
               type="button"
               data-conversation-sidebar-heading="recent"
               aria-expanded={!recentCollapsed}
-              className="sticky top-0 z-[1] flex w-full items-center gap-2 rounded-md bg-sidebar px-2 py-1 text-left text-sm font-medium text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground"
+              className="group sticky top-0 z-[2] flex h-7 w-full items-center gap-2 bg-sidebar px-2 text-left text-xs font-medium text-muted-foreground hover:bg-sidebar-accent"
               onClick={toggleRecentCollapsed}
             >
-              <ChevronDown className={cn('size-3.5 shrink-0 transition-transform', recentCollapsed && '-rotate-90')} />
               {t('conversation.sidebar.recent')}
+              <ChevronDown className={cn('size-3 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100', recentCollapsed && '-rotate-90')} />
             </button>
             {!recentCollapsed ? (
               <div className="mt-1 space-y-0.5">
@@ -1227,7 +1118,8 @@ const TaskRow = memo(function TaskRow({
       data-task-id={task.taskId}
       data-task-uuid={task.taskUuid ?? undefined}
       className={cn(
-        'group relative flex w-full min-w-0 items-center gap-2 rounded-lg py-1.5 pl-7 pr-2 text-sidebar-foreground',
+        'group relative flex w-full min-w-0 items-center gap-2 rounded-lg py-1.5 pr-2 text-sidebar-foreground',
+        scope === 'recent' ? 'pl-2' : 'pl-7',
         deadRecentRow ? 'text-sidebar-foreground/70' : 'cursor-pointer',
         // Selection sinks to the active run row while it is visible in the
         // expanded run list; the task row keeps only its weight then, so
@@ -1301,7 +1193,7 @@ const TaskRow = memo(function TaskRow({
             <AcpProcessingSpinner className="size-3" />
           </span>
         ) : relativeTime || workspaceName ? (
-          <span className="shrink-0 text-ui-caption font-normal leading-4 tabular-nums text-muted-foreground/55">
+          <span className="max-w-[39%] truncate text-ui-caption font-normal leading-4 tabular-nums text-muted-foreground/70">
             {workspaceName && relativeTime ? `${workspaceName} · ${relativeTime}` : (workspaceName ?? relativeTime)}
           </span>
         ) : null}
@@ -1493,7 +1385,7 @@ function SidebarButton({
           span-level `[&_svg]:size-*` loses the specificity race to the Button
           base's `[&_svg:not([class*='size-'])]:size-4` and never applied. */}
       <span>{icon}</span>
-      <span>{label}</span>
+      <span className="min-w-0 truncate">{label}</span>
     </Button>
   );
 }
