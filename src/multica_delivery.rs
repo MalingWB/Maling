@@ -318,7 +318,7 @@ fn valid_key(value: &str) -> bool {
 
 // Apply Windows component rules on every host, including alternate streams and
 // device aliases with extensions, spaces before a dot, or superscript digits.
-fn safe_file_name(name: &str) -> bool {
+pub(crate) fn safe_file_name(name: &str) -> bool {
     if !valid_key(name)
         || name.ends_with('.')
         || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])

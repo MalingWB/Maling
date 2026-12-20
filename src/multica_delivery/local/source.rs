@@ -270,34 +270,11 @@ impl DeliverySource {
                     DirectDeliveryTurn::ContinueRemoteWork => &self.prompt_id,
                     DirectDeliveryTurn::Conversation => return false,
                 };
-                let RuntimeLifecycleEvent::AcpTurnFinished {
-                    project_id,
-                    task_id,
-                    task_uuid,
-                    run_id,
-                    round_id,
-                    node_id,
-                    attempt_id,
-                    outer_node_id: None,
-                    outer_attempt_id: None,
-                    turn_id,
-                    outcome: AcpTurnOutcome::Completed,
-                    batch_progress,
-                    ..
-                } = event
-                else {
-                    return false;
-                };
                 queue.items.is_empty()
-                    && !batch_progress.continues
-                    && turn_id == expected
-                    && project_id == &l.project_id
-                    && task_id == &l.task_id
-                    && task_uuid == &l.task_uuid
-                    && run_id == &l.run_id
-                    && round_id == &l.round_id
-                    && node_id == &l.node_id
-                    && attempt_id == &l.attempt_id
+                    && direct_event_matches(l, expected, event)
+                    && matches!(event, RuntimeLifecycleEvent::AcpTurnFinished {
+                        outcome: AcpTurnOutcome::Completed, batch_progress, ..
+                    } if !batch_progress.continues)
             }
             (Producer::Workflow, DeliveryCompletion::Workflow { workflow, node }) => {
                 // A successful sink ends the path. Only the terminal Run cursor
@@ -317,6 +294,39 @@ impl DeliverySource {
             _ => false,
         }
     }
+}
+
+/// Identity precedes outcome: only the matching event may consume a candidate,
+/// including a cancellation or a nonterminal batch reply.
+pub(crate) fn direct_event_matches(
+    locator: &PromptFileAttemptLocator,
+    expected_turn: &str,
+    event: &RuntimeLifecycleEvent,
+) -> bool {
+    let RuntimeLifecycleEvent::AcpTurnFinished {
+        project_id,
+        task_id,
+        task_uuid,
+        run_id,
+        round_id,
+        node_id,
+        attempt_id,
+        outer_node_id: None,
+        outer_attempt_id: None,
+        turn_id,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    turn_id == expected_turn
+        && project_id == &locator.project_id
+        && task_id == &locator.task_id
+        && task_uuid == &locator.task_uuid
+        && run_id == &locator.run_id
+        && round_id == &locator.round_id
+        && node_id == &locator.node_id
+        && attempt_id == &locator.attempt_id
 }
 
 fn completed_prompt(

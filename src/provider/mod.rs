@@ -397,6 +397,14 @@ impl Default for UserPromptRenderMode {
     }
 }
 
+/// One scheduler call may include a business prompt and hidden control prompts.
+/// Return only the actual business claim, including when admission reused an existing owner.
+#[derive(Debug, Default)]
+pub struct AcpScheduledExecution {
+    pub(crate) retry_of: Option<crate::acp::events::AcpLifecycleOwner>,
+    pub(crate) claimed: std::sync::OnceLock<crate::acp::events::AcpLifecycleOwner>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerInvocation {
     pub invocation_kind: InvocationKind,
@@ -425,6 +433,11 @@ pub struct WorkerInvocation {
     pub extra_system_sections: Vec<String>,
     #[serde(default)]
     pub extra_hidden_sections: Vec<PromptHiddenSection>,
+    /// Bound by the app for one business turn; never part of a saved invocation.
+    #[serde(skip)]
+    pub direct_delivery: Option<crate::app::DirectDelivery>,
+    #[serde(skip)]
+    pub acp_execution: Option<std::sync::Arc<AcpScheduledExecution>>,
     pub task_instruction: Option<String>,
     #[serde(default)]
     pub user_tips_instruction: Option<String>,
@@ -861,6 +874,7 @@ pub struct PromptBundle {
     pub runtime_control_transition_id: Option<String>,
     pub runtime_control_source_transition_id: Option<String>,
     pub runtime_control_transition_cause: Option<TurnControlTransitionCause>,
+    pub direct_delivery: Option<crate::app::DirectDelivery>,
     pub attachment_metas: Vec<AttachmentMeta>,
     pub workspace_files: Vec<ResolvedWorkspaceFileRef>,
     pub content_blocks: Vec<AcpContentBlock>,
@@ -1782,7 +1796,7 @@ impl AcpProvider {
         session_update: Option<AcpSessionUpdate<'_>>,
         prompt_accepted: Option<AcpPromptAccepted<'_>>,
     ) -> Result<ProviderRunResult> {
-        let prompt = prepare_prompt_bundle(&mut req)?;
+        let mut prompt = prepare_prompt_bundle(&mut req)?;
         let turn_id = prompt
             .prompt_id
             .as_deref()
@@ -1817,10 +1831,19 @@ impl AcpProvider {
                 .collect(),
             admitted_at: crate::acp::events::current_timestamp(),
         };
-        let lifecycle_owner = match crate::acp::events::admit_session_turn_for_execution(
-            &lifecycle_path,
-            &submission,
-        )? {
+        let execution = req
+            .acp_execution
+            .as_deref()
+            .filter(|_| prompt.visibility == PromptVisibility::Visible);
+        let claim = match execution.and_then(|execution| execution.retry_of.as_ref()) {
+            Some(failed) => {
+                crate::acp::events::claim_session_auto_retry(&lifecycle_path, &submission, failed)?
+            }
+            None => {
+                crate::acp::events::admit_session_turn_for_execution(&lifecycle_path, &submission)?
+            }
+        };
+        let lifecycle_owner = match claim {
             crate::acp::events::AcpTurnExecutionClaim::Claimed(owner) => owner,
             crate::acp::events::AcpTurnExecutionClaim::AlreadySettled(header)
                 if acp_turn_was_cancelled_before_execution(&header, turn_id) =>
@@ -1840,6 +1863,9 @@ impl AcpProvider {
                 bail!("acp.prompt-execution-claim-lost")
             }
         };
+        if let Some(execution) = execution {
+            let _ = execution.claimed.set(lifecycle_owner.clone());
+        }
         if let Some(session_update) = session_update {
             let _ = session_update();
         }
@@ -1852,6 +1878,8 @@ impl AcpProvider {
             req.cold_attachments.len(),
             req.log_prompts,
         );
+        // Rendering and preview must not bind a delivery to a speculative turn.
+        prompt.direct_delivery = req.direct_delivery.take();
         let run = client::run_prompt(
             &self.provider_id,
             &self.adapter_config,
@@ -2024,6 +2052,8 @@ impl AcpProvider {
             finalize_req.session_mode = SessionMode::Continue;
             finalize_req.continue_ref = Some(continue_ref);
             finalize_req.resume_prompt_visibility = PromptVisibility::Hidden;
+            finalize_req.acp_execution = None;
+            finalize_req.direct_delivery = None;
             finalize_req.task_input_attachment_paths.clear();
             finalize_req.task_prompt_input = TaskPromptInput::default();
             finalize_req.user_input_attachment_paths.clear();
@@ -2619,6 +2649,7 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
         runtime_control_transition_id: None,
         runtime_control_source_transition_id: None,
         runtime_control_transition_cause: None,
+        direct_delivery: None,
         attachment_metas,
         workspace_files: resolved_workspace_files,
         content_blocks,
@@ -3772,6 +3803,8 @@ mod tests {
             new_round_trigger: None,
             extra_system_sections: Vec::new(),
             extra_hidden_sections: Vec::new(),
+            direct_delivery: None,
+            acp_execution: None,
             task_instruction: Some("Create a structured result".to_string()),
             user_tips_instruction: None,
             resume_task_instruction: None,
@@ -5547,7 +5580,8 @@ mod tests {
     fn projection_missing_artifact_pauses_after_five_additional_reminders() {
         let temp = tempfile::tempdir().unwrap();
         let attempt_dir = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let req = projection_test_request(attempt_dir.clone());
+        let mut req = projection_test_request(attempt_dir.clone());
+        req.acp_execution = Some(Default::default());
         let mut calls = Vec::new();
         let result = AcpProvider::drive_post_turn_projection(
             req.clone(),
@@ -5559,6 +5593,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(calls.len(), 7); // Business + protocol + five reminders.
+        assert!(calls[0].acp_execution.is_some());
+        assert!(calls[1..].iter().all(|call| call.acp_execution.is_none()));
         assert_eq!(
             calls[0].user_prompt_render_mode,
             UserPromptRenderMode::RequirementTask
@@ -5951,6 +5987,8 @@ mod tests {
             new_round_trigger: None,
             extra_system_sections: Vec::new(),
             extra_hidden_sections: Vec::new(),
+            direct_delivery: None,
+            acp_execution: None,
             task_instruction: Some("Create a structured result".to_string()),
             user_tips_instruction: None,
             resume_task_instruction: None,

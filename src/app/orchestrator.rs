@@ -14780,6 +14780,8 @@ fn build_dynamic_worker_invocation(
             .cloned(),
         extra_system_sections,
         extra_hidden_sections,
+        direct_delivery: None,
+        acp_execution: None,
         task_instruction: Some(task_instruction.clone()),
         user_tips_instruction: dynamic_user_tips_instruction(ctx),
         resume_task_instruction: dynamic_resume_task_instruction(session_mode, &task_instruction),
@@ -17551,6 +17553,7 @@ fn drive_from_node_with_initial_session(
         // runtime (which is deliberately short lived).
         let logical_prompt_id = logical_prompt_id(resume_prompt_id.clone());
         let mut auto_retry_attempts = 0;
+        let mut acp_execution: Option<Arc<crate::provider::AcpScheduledExecution>> = None;
         let execution_result = loop {
             if !attempt_execution_is_still_current_running(
                 app,
@@ -17587,6 +17590,7 @@ fn drive_from_node_with_initial_session(
                             runtime_control_intent,
                             model_override.clone(),
                             permission_mode_override.clone(),
+                            Arc::clone(acp_execution.get_or_insert_default()),
                         )
                     }),
                 NodeDsl::AiDynamic(_) | NodeDsl::ParallelGroup(_) => execute_branch_graph(
@@ -17629,6 +17633,35 @@ fn drive_from_node_with_initial_session(
                             current_execution_id.as_deref(),
                         )? {
                             return Ok(());
+                        }
+                        // Fence this retry to the worker claim that failed, not whatever
+                        // operation happens to occupy the attempt after the backoff.
+                        if let Some(claimed) =
+                            acp_execution.as_ref().and_then(|call| call.claimed.get())
+                        {
+                            let snapshot = app.paths.acp_snapshot_file(
+                                task_id,
+                                &run.id,
+                                &round.id,
+                                &current_node_id,
+                                &current_attempt_id,
+                            );
+                            // Missing/unreadable metadata or a later hidden control turn
+                            // cannot authorize resending the business prompt. Settle the
+                            // original error through the normal pause path instead.
+                            let Ok(Some(failed)) = crate::acp::events::failed_auto_retry_owner(
+                                &snapshot, claimed, &info,
+                            ) else {
+                                break Err(err);
+                            };
+                            if failed.turn_id != logical_prompt_id {
+                                break Err(err);
+                            }
+                            acp_execution =
+                                Some(Arc::new(crate::provider::AcpScheduledExecution {
+                                    retry_of: Some(failed),
+                                    ..Default::default()
+                                }));
                         }
                         auto_retry_attempts += 1;
                         let summary = format!(
@@ -18197,6 +18230,8 @@ fn drive_from_node_with_initial_session(
 
 #[cfg(test)]
 mod tests {
+    mod direct_delivery;
+
     use super::*;
     use crate::app::{CONVERSATION_METADATA_VERSION, ConversationMetadata};
     use crate::config::{ProviderDiagnosticSnapshot, RuntimeConfig};

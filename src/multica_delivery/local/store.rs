@@ -6,8 +6,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, FrozenDelivery, MAX_COMMITTED_BYTES,
-    RemoteRetryOwner, StoreError, files,
+    DeliveryControl, DeliveryFinish, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
+    FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, files,
 };
 
 const DB_NAME: &str = "delivery.db";
@@ -203,14 +203,67 @@ impl DeliveryStore {
         })
     }
 
-    pub(super) fn commit_candidate(&self, candidate: FrozenDelivery) -> Result<u64, StoreError> {
+    /// Reserve the SQLite writer before entering any turn-admission critical section.
+    /// Keep ownership of uncommitted files here so that all failure paths release the
+    /// admission locks, transaction and connection before unlinking the snapshot.
+    pub(crate) fn with_publication<T, E: From<StoreError>>(
+        &self,
+        candidate: FrozenDelivery,
+        operation: impl FnOnce(PendingPublication<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if candidate.root != self.root {
+            return Err(StoreError::InvalidSource.into());
+        }
+        check_root(&self.root)?;
         let source = encode(&candidate.source)?;
-        let frozen = candidate.files;
-        let snapshot = (!frozen.attachments.is_empty()).then(|| frozen.id());
-        let manifest = encode(&frozen.attachments)?;
-        let bytes: u64 = frozen.attachments.iter().map(|a| a.bytes).sum();
+        let manifest = encode(&candidate.files.attachments)?;
+        let mut candidate = Some(candidate);
         let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        operation(PendingPublication {
+            tx,
+            candidate: &mut candidate,
+            source,
+            manifest,
+        })
+    }
+}
+
+/// A borrowed, one-shot publication capability. No file handles or transaction
+/// can escape the scope that acquired the writer.
+pub(crate) struct PendingPublication<'a> {
+    tx: rusqlite::Transaction<'a>,
+    candidate: &'a mut Option<FrozenDelivery>,
+    source: Vec<u8>,
+    manifest: Vec<u8>,
+}
+
+impl PendingPublication<'_> {
+    pub(crate) fn commit(
+        self,
+        finish: &DeliveryFinish<'_>,
+        control: Option<&DeliveryControl<'_>>,
+    ) -> Result<u64, StoreError> {
+        let candidate = self.candidate.as_ref().ok_or(StoreError::InvalidSource)?;
+        if !candidate.source.accepts_frozen(finish, control) {
+            return Err(StoreError::InvalidSource);
+        }
+        self.commit_candidate()
+    }
+
+    pub(super) fn commit_candidate(self) -> Result<u64, StoreError> {
+        let Self {
+            tx,
+            candidate: slot,
+            source,
+            manifest,
+        } = self;
+        let candidate = slot.as_ref().ok_or(StoreError::InvalidSource)?;
+        let frozen = &candidate.files;
+        let snapshot = (!frozen.attachments.is_empty()).then(|| frozen.id());
+        let bytes: u64 = frozen.attachments.iter().map(|a| a.bytes).sum();
         if tx.execute(
             "UPDATE deliveries SET revision=revision+1, result=?4, snapshot_id=?5, attachments=?6, attachment_bytes=?7
              WHERE task_key=?1 AND revision=?2 AND source=?3 AND result IS NULL",
@@ -226,12 +279,13 @@ impl DeliveryStore {
         {
             return Err(StoreError::Capacity);
         }
+        let revision = candidate.revision + 1;
         tx.commit()?;
-        drop(conn);
-        // The result itself lives in SQLite. Keep a directory only for referenced blobs.
+        // Detach the TempDir immediately on successful commit. Unreferenced
+        // directories remain in the outer scope for cleanup after the locks.
         if snapshot.is_some() {
-            frozen.persist();
+            slot.take().expect("committed candidate").files.persist();
         }
-        Ok(candidate.revision + 1)
+        Ok(revision)
     }
 }

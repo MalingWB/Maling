@@ -70,9 +70,15 @@ pub struct ElicitationResponseState {
 
 // ── 文件路径工具 ──
 
+const PENDING_ELICITATION_PREFIX: &str = "acp.elicitation-request.";
+
+pub(crate) fn is_pending_elicitation_file_name(name: &str) -> bool {
+    name.starts_with(PENDING_ELICITATION_PREFIX) && name.ends_with(".json")
+}
+
 pub fn pending_elicitation_file(attempt_dir: &Utf8Path, elicitation_id: &str) -> Utf8PathBuf {
     attempt_dir.join(format!(
-        "acp.elicitation-request.{}.json",
+        "{PENDING_ELICITATION_PREFIX}{}.json",
         sanitize_id(elicitation_id)
     ))
 }
@@ -271,7 +277,7 @@ pub fn cancel_pending_elicitation_requests(
         let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        if !file_name.starts_with("acp.elicitation-request.") || !file_name.ends_with(".json") {
+        if !is_pending_elicitation_file_name(file_name) {
             continue;
         }
         let Ok(path) = Utf8PathBuf::from_path_buf(path) else {

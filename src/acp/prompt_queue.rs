@@ -928,9 +928,25 @@ fn load_and_reconcile_unlocked(attempt_dir: &Utf8Path) -> Result<PromptQueue> {
     Ok(queue)
 }
 
+/// Hold queue admission across a short read-only decision. Never reconcile dispatches,
+/// scan the timeline or rewrite a queue as a side effect of delivery settlement.
+pub(crate) fn with_prompt_queue_snapshot<T>(
+    attempt_dir: &Utf8Path,
+    operation: impl FnOnce(&PromptQueue) -> Result<T>,
+) -> Result<T> {
+    with_queue_lock(attempt_dir, || {
+        let queue = load_queue_unlocked(attempt_dir)?;
+        anyhow::ensure!(
+            queue.version == PROMPT_QUEUE_VERSION,
+            "acp.invalid_queue_version"
+        );
+        operation(&queue)
+    })
+}
+
 fn load_queue_unlocked(attempt_dir: &Utf8Path) -> Result<PromptQueue> {
     let path = queue_path(attempt_dir);
-    if path.exists() {
+    if path.try_exists()? {
         read_json::<PromptQueue>(&path)
     } else {
         Ok(PromptQueue::default())

@@ -199,7 +199,9 @@ pub trait CompletionProtocolSectionResolver: Send + Sync {
 /// 位置锚定、不以裸子串匹配——附件失败清单会把用户侧文件名 / 失败原因原文插进同一区段，
 /// `completion-output` 子串出现在清单里不代表协议已冻结。M5-cg 前的旧任务冻结段对所有
 /// 节点写入了通用协议正文（且协议在首块），同一判据仍正确识别。
-fn frozen_carries_completion_protocol(sections: &[crate::provider::PromptHiddenSection]) -> bool {
+pub(super) fn frozen_carries_completion_protocol(
+    sections: &[crate::provider::PromptHiddenSection],
+) -> bool {
     sections.iter().any(|section| {
         completion_protocol_document_openers()
             .iter()

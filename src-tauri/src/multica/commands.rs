@@ -609,14 +609,28 @@ pub(crate) fn claim_producer(app: &App, admitted: bool) -> App {
     }
 }
 
+fn use_direct_turn_lifecycle(delivery: TranscriptDelivery, bound: bool) -> bool {
+    delivery == TranscriptDelivery::Routed && bound
+}
+
 /// Bind callbacks after admission: their background clones must inherit the producer policy.
 fn remote_producer_callbacks(app: App, handle: &AppHandle) -> App {
+    let delivery = app.lifecycle_bus.transcript_delivery();
     let project = Some(app.paths.project_id.clone());
+    // Only a bound, admitted producer may drive the desktop prompt queue.
+    if use_direct_turn_lifecycle(delivery, app.has_direct_delivery()) {
+        return crate::commands::configure_conversation_runtime_callbacks(
+            app,
+            handle.clone(),
+            project,
+        )
+        .into_inner();
+    }
     let live = acp_live_update_emitter_for_app(&app, handle.clone(), project.clone());
     let accepted = crate::commands::remote_usage_lifecycle_callback(
         handle.clone(),
         app.paths.clone(),
-        app.lifecycle_bus.transcript_delivery(),
+        delivery,
     );
     let session = acp_session_update_emitter(handle.clone(), app.clone_for_background(), project);
     app.with_acp_live_update(live)
@@ -2704,6 +2718,16 @@ fn disambiguate_attachment_filename(name: &str, used: &mut HashSet<String>) -> S
 mod tests {
     use super::*;
     use crate::multica::client::IssueAttachment;
+
+    #[test]
+    fn remote_direct_turn_lifecycle_requires_both_transcript_admission_and_binding() {
+        use TranscriptDelivery::{LocalOnly, Routed};
+
+        assert!(use_direct_turn_lifecycle(Routed, true));
+        assert!(!use_direct_turn_lifecycle(Routed, false));
+        assert!(!use_direct_turn_lifecycle(LocalOnly, true));
+        assert!(!use_direct_turn_lifecycle(LocalOnly, false));
+    }
 
     #[test]
     fn remote_draft_raw_queued_ignores_readiness_but_not_conflicting_execution() {

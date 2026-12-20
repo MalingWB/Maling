@@ -66,7 +66,7 @@ pub struct DeliveryTask {
 }
 
 impl DeliveryTask {
-    fn validate(&self) -> Result<(), StoreError> {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
         let owner = &self.owner;
         let server = url::Url::parse(&owner.origin.server).map_err(|_| StoreError::InvalidClaim)?;
         if !matches!(server.scheme(), "http" | "https")
@@ -224,11 +224,12 @@ impl DeliveryStore {
         finish: &DeliveryFinish<'_>,
         control: Option<&DeliveryControl<'_>>,
     ) -> Result<u64, StoreError> {
+        // Workflow/AUTO validation can inspect an entire graph. This synchronous
+        // API already has an admission boundary; keep that work outside SQLite.
         if frozen.root != self.root || !frozen.source.accepts_frozen(finish, control) {
             return Err(StoreError::InvalidSource);
         }
-        store::check_root(&self.root)?;
-        self.commit_candidate(frozen)
+        self.with_publication(frozen, |pending| pending.commit_candidate())
     }
 
     /// Synchronous shortcut when the visible invocation is also the final one. Check
@@ -244,7 +245,7 @@ impl DeliveryStore {
             return Err(StoreError::InvalidSource);
         }
         let frozen = self.freeze_candidate(turn)?;
-        self.commit_candidate(frozen)
+        self.with_publication(frozen, |pending| pending.commit_candidate())
     }
 
     pub fn load(

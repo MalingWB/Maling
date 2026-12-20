@@ -34,9 +34,15 @@ pub struct PermissionResponseState {
     pub decided_at: String,
 }
 
+const PENDING_PERMISSION_PREFIX: &str = "acp.permission-request.";
+
+pub(crate) fn is_pending_permission_file_name(name: &str) -> bool {
+    name.starts_with(PENDING_PERMISSION_PREFIX) && name.ends_with(".json")
+}
+
 pub fn pending_permission_file(attempt_dir: &Utf8Path, request_id: &str) -> Utf8PathBuf {
     attempt_dir.join(format!(
-        "acp.permission-request.{}.json",
+        "{PENDING_PERMISSION_PREFIX}{}.json",
         sanitize_id(request_id)
     ))
 }
@@ -61,7 +67,7 @@ pub fn cancel_pending_permission_requests(
         let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        if !file_name.starts_with("acp.permission-request.") || !file_name.ends_with(".json") {
+        if !is_pending_permission_file_name(file_name) {
             continue;
         }
         let Ok(path) = Utf8PathBuf::from_path_buf(path) else {

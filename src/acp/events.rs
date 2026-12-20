@@ -2747,6 +2747,93 @@ pub fn claim_session_turn_for_execution(
     }))
 }
 
+fn is_auto_retryable_failure(header: &AcpLifecycleHeader, owner: &AcpLifecycleOwner) -> bool {
+    header.turn_id.as_deref() == Some(owner.turn_id.as_str())
+        && header.operation_id.as_deref() == Some(owner.operation_id.as_str())
+        && header.live_turn_activity == AcpLiveTurnActivity::Idle
+        && header.latest_turn_status == AcpLatestTurnStatus::Failed
+        && header.turn_error.as_ref().is_some_and(|error| {
+            error.recovery == crate::runtime_error::RecoveryMode::Auto
+                && error.retry_policy.is_some()
+        })
+}
+
+/// Pin the terminal revision of the operation that actually ran, before scheduler backoff.
+/// A newer failure of the same logical prompt is not authority to retry it.
+pub(crate) fn failed_auto_retry_owner(
+    path: &Utf8Path,
+    claimed: &AcpLifecycleOwner,
+    error: &RuntimeErrorInfo,
+) -> Result<Option<AcpLifecycleOwner>> {
+    let Some(header) = read_lifecycle_header_snapshot(path)? else {
+        return Ok(None);
+    };
+    Ok((is_auto_retryable_failure(&header, claimed)
+        && header.revision > claimed.revision
+        && error.recovery == crate::runtime_error::RecoveryMode::Auto
+        && header
+            .turn_error
+            .as_ref()
+            .is_some_and(|failed| failed.code == error.code))
+    .then(|| AcpLifecycleOwner {
+        revision: header.revision,
+        ..claimed.clone()
+    }))
+}
+
+/// Only the scheduler can reopen a failed operation. Consume the exact failure and
+/// claim its successor in one transaction; ordinary duplicate admissions stay terminal.
+pub(crate) fn claim_session_auto_retry(
+    path: &Utf8Path,
+    submission: &AcpPromptSubmission,
+    failed: &AcpLifecycleOwner,
+) -> Result<AcpTurnExecutionClaim> {
+    let _guard = session_metadata_lock(path).lock().unwrap();
+    if !path.exists()
+        || submission.turn_id != failed.turn_id
+        || submission.operation_id.trim().is_empty()
+        || submission.operation_id == failed.operation_id
+    {
+        return Ok(AcpTurnExecutionClaim::Stale);
+    }
+    let mut value: Value = read_json(path)?;
+    let current = lifecycle_header_from_value(&value);
+    if current.revision != failed.revision
+        // Do not authorize a retry from a fallback inferred for display.
+        || !value["turnId"].is_string()
+        || value["liveTurnActivity"] != "idle"
+        || !is_auto_retryable_failure(&current, failed)
+        || !prompt_submission_from_value(&value)?.is_some_and(|prior| {
+            prior.turn_id == failed.turn_id && prior.operation_id == failed.operation_id
+                && prior.cwd == submission.cwd && prior.adapter_id == submission.adapter_id
+                && prior.input == submission.input && prior.attachment_paths == submission.attachment_paths
+        })
+    {
+        return Ok(AcpTurnExecutionClaim::Stale);
+    }
+    // Same user event, new operation. Only the runtime records promptRetry.
+    let prompt_event_id = current.prompt_event_id.clone();
+    let mut starting = reduce_lifecycle_header(
+        &value,
+        current,
+        AcpLifecycleTransition::PromptAdmitted(submission),
+    )?;
+    starting.prompt_event_id = prompt_event_id;
+    let accepted =
+        reduce_lifecycle_header(&value, starting, AcpLifecycleTransition::ExecutionClaimed)?;
+    apply_lifecycle_header(&mut value, &accepted);
+    value["promptSubmission"] = serde_json::to_value(submission)?;
+    value["updatedAt"] = Value::String(submission.admitted_at.clone());
+    write_json(path, &value)?;
+    let owner = AcpLifecycleOwner {
+        turn_id: submission.turn_id.clone(),
+        operation_id: submission.operation_id.clone(),
+        revision: accepted.revision,
+    };
+    mark_session_turn_active(path, owner.clone())?;
+    Ok(AcpTurnExecutionClaim::Claimed(owner))
+}
+
 /// Admits and claims an orchestrated ACP prompt at the provider boundary.
 ///
 /// A scheduler may rebuild the provider runtime for the same logical turn
@@ -3401,6 +3488,34 @@ pub fn read_lifecycle_header_snapshot(path: &Utf8Path) -> Result<Option<AcpLifec
     Ok(Some(lifecycle_header_from_value(&read_json::<Value>(
         path,
     )?)))
+}
+
+/// Read the current retry and lifecycle under the same lock as turn admission.
+/// A producer must supply real top-level identities, not a legacy projection
+/// reconstructed from promptRetry. Never recover or rewrite a snapshot here.
+pub(crate) fn with_prompt_snapshot<T>(
+    path: &Utf8Path,
+    operation: impl FnOnce(AcpPromptRetryState, AcpLifecycleHeader) -> Result<T>,
+) -> Result<T> {
+    let _guard = session_metadata_lock(path)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("acp.snapshot_lock_poisoned"))?;
+    let mut value: Value = read_json(path)?;
+    anyhow::ensure!(
+        value["turnId"].is_string()
+            && value["promptEventId"].is_string()
+            && value["turnError"].is_null()
+            && value["timing"]["permissionWaitStartedAt"].is_null()
+            && value["timing"]["userWaitStartedAt"].is_null()
+            && value["timing"]["waitReason"].is_null(),
+        "acp.invalid_prompt_snapshot"
+    );
+    let mut header = lifecycle_header_from_value(&value);
+    // The display projection defaults unknown activity to idle. This read is an
+    // admission check and must fail closed instead.
+    header.live_turn_activity = serde_json::from_value(value["liveTurnActivity"].take())?;
+    let retry = serde_json::from_value(value["promptRetry"].take())?;
+    operation(retry, header)
 }
 
 /// Check whether a previously accepted stop still owns the live cancellation
@@ -4731,6 +4846,154 @@ mod tests {
             },
             attachment_paths: Vec::new(),
             admitted_at: "2026-09-17T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn scheduled_retry_claim_is_single_use_and_fences_the_failed_operation() {
+        use super::AcpTurnExecutionClaim::{AlreadySettled, Claimed, Stale};
+        let temp = tempfile::tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(temp.path().join("acp.snapshot.json")).unwrap();
+        let original = prompt_submission("turn", "first");
+        let Claimed(owner) = super::admit_session_turn_for_execution(&path, &original).unwrap()
+        else {
+            panic!("first claim");
+        };
+        let retry_state = json!({
+            "promptId":"turn", "promptEventId":"event", "promptEventSeq":7,
+            "promptEventTimestamp":"start", "retryAttempt":0
+        });
+        super::patch_session_metadata(&path, |value| {
+            value["promptRetry"] = retry_state.clone();
+            Ok(())
+        })
+        .unwrap();
+        let error = crate::runtime_error::auto_runtime_error_info(
+            crate::runtime_error::RuntimeErrorDomain::Provider,
+            "provider.server-unavailable",
+            "503",
+            json!({}),
+        );
+        super::persist_session_turn_failure_owned(&path, &owner, &error, "failed").unwrap();
+        let failed = super::failed_auto_retry_owner(&path, &owner, &error)
+            .unwrap()
+            .unwrap();
+        let next = prompt_submission("turn", "second");
+        assert!(matches!(
+            super::admit_session_turn_for_execution(&path, &next).unwrap(),
+            AlreadySettled(_)
+        ));
+        let claim = |prior, input| super::claim_session_auto_retry(&path, input, prior).unwrap();
+        assert_eq!(claim(&owner, &next), Stale);
+        assert_eq!(claim(&failed, &original), Stale);
+        let mut wrong_owner = failed.clone();
+        wrong_owner.operation_id = "other".into();
+        assert_eq!(claim(&wrong_owner, &next), Stale);
+        let mut changed = next.clone();
+        changed.cwd.push_str("/other-attempt");
+        assert_eq!(claim(&failed, &changed), Stale);
+        let mut changed = next.clone();
+        changed.input.display_text.push('!');
+        assert_eq!(claim(&failed, &changed), Stale);
+        let mut changed = next.clone();
+        changed.attachment_paths.push("different".into());
+        assert_eq!(claim(&failed, &changed), Stale);
+        let competing = prompt_submission("turn", "competitor");
+        let outcomes = std::thread::scope(|scope| {
+            let a = scope.spawn(|| claim(&failed, &next));
+            let b = scope.spawn(|| claim(&failed, &competing));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        let ([Claimed(winner), Stale] | [Stale, Claimed(winner)]) = outcomes else {
+            panic!("only one scheduler may claim the failure");
+        };
+        assert!(winner.revision > failed.revision);
+        assert_ne!(winner.operation_id, owner.operation_id);
+        assert_eq!(claim(&failed, &next), Stale);
+        assert!(
+            super::persist_session_turn_failure_owned(&path, &owner, &error, "late")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::failed_auto_retry_owner(&path, &owner, &error)
+                .unwrap()
+                .is_none()
+        );
+        let snapshot: Value = read_json(&path).unwrap();
+        assert_eq!(snapshot["liveTurnActivity"], "accepted");
+        assert_eq!(snapshot["lifecycleOperationId"], winner.operation_id);
+        assert_eq!(snapshot["promptRetry"], retry_state);
+        assert_eq!(snapshot["promptEventId"], "event");
+        assert!(snapshot["turnError"].is_null());
+        // Even the same error on the next generation cannot renew the old authority.
+        super::persist_session_turn_failure_owned(&path, &winner, &error, "again").unwrap();
+        assert!(
+            super::failed_auto_retry_owner(&path, &owner, &error)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(claim(&failed, &next), Stale);
+        assert!(
+            super::failed_auto_retry_owner(&path, &winner, &error)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn scheduler_cannot_reopen_manual_failure_cancellation_or_completion() {
+        use super::AcpTurnExecutionClaim::{Claimed, Stale};
+        for status in [
+            AcpLatestTurnStatus::Failed,
+            AcpLatestTurnStatus::Cancelled,
+            AcpLatestTurnStatus::Completed,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = Utf8PathBuf::from_path_buf(temp.path().join("acp.snapshot.json")).unwrap();
+            let original = prompt_submission("turn", "first");
+            let Claimed(mut owner) =
+                super::admit_session_turn_for_execution(&path, &original).unwrap()
+            else {
+                panic!("first claim")
+            };
+            let terminal = if status == AcpLatestTurnStatus::Failed {
+                let error = crate::runtime_error::manual_runtime_error_info(
+                    crate::runtime_error::RuntimeErrorDomain::Provider,
+                    "provider.auth-required",
+                    "auth",
+                    json!({}),
+                );
+                super::persist_session_turn_failure_owned(&path, &owner, &error, "failed")
+            } else {
+                super::persist_session_turn_terminal_owned(
+                    &path,
+                    "turn",
+                    Some(&owner.operation_id),
+                    owner.revision,
+                    status,
+                    "stop",
+                    "now",
+                )
+            }
+            .unwrap()
+            .unwrap();
+            owner.revision = terminal.revision;
+            assert_eq!(
+                super::claim_session_auto_retry(
+                    &path,
+                    &prompt_submission("turn", "second"),
+                    &owner
+                )
+                .unwrap(),
+                Stale
+            );
+            assert_eq!(
+                super::read_lifecycle_header_snapshot(&path)
+                    .unwrap()
+                    .unwrap(),
+                terminal
+            );
         }
     }
 

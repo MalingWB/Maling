@@ -758,7 +758,6 @@ fn emit_acp_turn_finished(
     outcome: AcpTurnOutcome,
     batch_progress: AcpTurnBatchProgress,
 ) {
-    let task = app.task_show(&locator.task_id).ok();
     info!(
         project_id = %app.paths.project_id,
         task_id = %locator.task_id,
@@ -774,36 +773,25 @@ fn emit_acp_turn_finished(
         batch_continues = batch_progress.continues,
         "conversation ACP turn reached terminal state"
     );
-    app.emit_lifecycle_event(RuntimeLifecycleEvent::AcpTurnFinished {
-        event_id: gold_band::app::make_turn_dedup_key(
-            &app.paths.project_id,
+    app.emit_acp_turn_finished(
+        acp_live_event_context(
             &locator.task_id,
+            None,
             &locator.run_id,
             &locator.round_id,
             &locator.node_id,
             &locator.attempt_id,
-            turn_id,
+            locator.outer_node_id.clone(),
+            locator.outer_attempt_id.clone(),
         ),
-        occurred_at: current_timestamp(),
-        scheduled_occurrence_id: None,
-        project_id: app.paths.project_id.clone(),
-        task_id: locator.task_id.clone(),
-        task_uuid: task.as_ref().and_then(|task| task.uuid.clone()),
-        run_id: locator.run_id.clone(),
-        round_id: locator.round_id.clone(),
-        node_id: locator.node_id.clone(),
-        attempt_id: locator.attempt_id.clone(),
-        outer_node_id: locator.outer_node_id.clone(),
-        outer_attempt_id: locator.outer_attempt_id.clone(),
-        turn_id: turn_id.to_string(),
-        agent_label: agent_label.to_string(),
+        turn_id,
+        agent_label,
         outcome,
         batch_progress,
-        task_title: task.and_then(|task| task.title),
         // 追问 turn 的 timeline 就写在该 attempt 下：随事件携带路径，multica 迟到补发
         // 免于跨 repo root 反推（对齐 RunCompleted::attempt_dir 的先例与理由）。
-        attempt_dir: Some(locator.attempt_dir(app).to_string()),
-    });
+        Some(locator.attempt_dir(app).to_string()),
+    );
 }
 
 fn finish_acp_prompt_preflight<T>(
@@ -17349,7 +17337,17 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let repo_root = Utf8PathBuf::from_path_buf(root.clone()).unwrap();
-        let app = App::new(repo_root);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = App::new(repo_root).with_inline_lifecycle_subscriber(Arc::new(move |event| {
+            if let RuntimeLifecycleEvent::AcpTurnFinished {
+                turn_id,
+                batch_progress,
+                ..
+            } = event
+            {
+                tx.send((turn_id, batch_progress)).unwrap();
+            }
+        }));
         let locator = AttemptLocator::new(
             "task-001".to_string(),
             "run-001".to_string(),
@@ -17365,12 +17363,37 @@ mod tests {
             enqueue_prompt(&attempt_dir, content.to_string(), Vec::new()).unwrap();
         }
 
-        let queue = load_prompt_queue(&attempt_dir).unwrap();
-        let mut current = match claim_next_for_auto_dispatch(&attempt_dir, queue.revision).unwrap()
-        {
-            AutoClaimResult::Claimed(item) => Some(item),
-            result => panic!("expected first queued prompt, got {result:?}"),
+        let finish_and_claim_next = |turn_id: String| {
+            let mut next = None;
+            process_prompt_turn_lifecycle(
+                &app,
+                locator.clone(),
+                AcpPromptLifecycleEvent::Finished {
+                    prompt_id: Some(turn_id),
+                    outcome: AcpTurnOutcome::Completed,
+                },
+                |locator, outcome, completion| {
+                    assert_eq!(outcome, AcpTurnOutcome::Completed);
+                    let queue = load_prompt_queue(&attempt_dir).unwrap();
+                    next = match claim_next_for_auto_dispatch(&attempt_dir, queue.revision).unwrap()
+                    {
+                        AutoClaimResult::Claimed(item) => Some(item),
+                        AutoClaimResult::Empty => None,
+                        result => panic!("unexpected automatic claim result: {result:?}"),
+                    };
+                    emit_deferred_turn_completion(
+                        &app,
+                        &locator,
+                        completion.as_ref(),
+                        next.is_some(),
+                    );
+                },
+            )
+            .unwrap();
+            next
         };
+        let initial = gold_band::app::INITIAL_DIRECT_TURN_ID;
+        let mut current = finish_and_claim_next(initial.into());
         let mut dispatched_contents = Vec::new();
 
         while let Some(item) = current.take() {
@@ -17394,28 +17417,16 @@ mod tests {
                 "accepted prompt must leave the queue before its provider turn finishes"
             );
 
-            process_prompt_turn_lifecycle(
-                &app,
-                locator.clone(),
-                AcpPromptLifecycleEvent::Finished {
-                    prompt_id: Some(item.prompt_id),
-                    outcome: AcpTurnOutcome::Completed,
-                },
-                |_, outcome, completion| {
-                    assert_eq!(outcome, AcpTurnOutcome::Completed);
-                    assert!(completion.is_some());
-                    let queue = load_prompt_queue(&attempt_dir).unwrap();
-                    current =
-                        match claim_next_for_auto_dispatch(&attempt_dir, queue.revision).unwrap() {
-                            AutoClaimResult::Claimed(item) => Some(item),
-                            AutoClaimResult::Empty => None,
-                            result => panic!("unexpected automatic claim result: {result:?}"),
-                        };
-                },
-            )
-            .unwrap();
+            current = finish_and_claim_next(item.prompt_id);
         }
 
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), expected_contents.len() + 1);
+        assert_eq!(events[0].0, initial);
+        for (index, (_, progress)) in events.iter().enumerate() {
+            assert_eq!(progress.completed_reply_count as usize, index + 1);
+            assert_eq!(progress.continues, index + 1 < events.len());
+        }
         assert_eq!(dispatched_contents, expected_contents);
         assert!(load_prompt_queue(&attempt_dir).unwrap().items.is_empty());
         let _ = std::fs::remove_dir_all(root);

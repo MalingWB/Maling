@@ -6900,17 +6900,53 @@ impl<'a> AcpRuntime<'a> {
             .initialized_capabilities()
             .ok_or_else(|| anyhow!("ACP prompt requires initialized connection capabilities"))?;
         let agent_capabilities = parse_agent_capabilities(&agent_capabilities);
-        let request = self.connection.begin_request(
-            "session/prompt",
-            session_prompt_params(
-                provider_id,
-                session_id,
-                prompt,
-                restored,
-                self.runtime_policy.supports_system_prompt,
-                &agent_capabilities,
-            ),
-        )?;
+        let mut params = session_prompt_params(
+            provider_id,
+            session_id,
+            prompt,
+            restored,
+            self.runtime_policy.supports_system_prompt,
+            &agent_capabilities,
+        );
+        // Only the actual send owns the canonical event and retry. Preparation errors
+        // must propagate through run_prompt_inner's normal prompt failure settlement.
+        let mut public_text_len = None;
+        if prompt.visibility == PromptVisibility::Visible
+            && let Some(delivery) = &prompt.direct_delivery
+        {
+            let retry = self
+                .prompt_retry
+                .as_ref()
+                .context("acp.prompt-retry-required")?;
+            let section = delivery.prepare(&self.paths.attempt_dir, retry, prompt.language)?;
+            let hidden = gold_band_hidden_block(&section.title, &section.content);
+            let blocks = params["prompt"]
+                .as_array_mut()
+                .context("acp.prompt-blocks-required")?;
+            // session_prompt_params puts the text after all attachment blocks.
+            if let Some(Value::String(text)) = blocks.last_mut().and_then(|b| b.get_mut("text")) {
+                public_text_len = Some(text.len());
+                text.push_str("\n\n");
+                text.push_str(&hidden);
+            } else {
+                public_text_len = Some(0);
+                blocks.push(json!(ProtocolContentBlock::Text(TextContent::new(hidden))));
+            }
+        }
+        let mut request = self.connection.begin_request("session/prompt", params)?;
+        // begin_request has already written the wire frame. Never journal the delivery block.
+        if let Some(len) = public_text_len {
+            let blocks = &mut request.frame["params"]["prompt"];
+            if let Some(Value::String(text)) = blocks
+                .as_array_mut()
+                .and_then(|blocks| blocks.last_mut())
+                .and_then(|block| block.get_mut("text"))
+            {
+                text.truncate(len);
+            } else {
+                *blocks = Value::Null;
+            }
+        }
         self.begin_pipeline_diagnostics(diagnostic_started_at);
         self.append_outbound_frame(&request.frame);
         let result = (|| {
@@ -12043,10 +12079,55 @@ mod tests {
                     std::fs::create_dir(journal).unwrap();
                 }
             }
-            let response = if stall_method == "role-command" && frame["method"] == "session/prompt"
+            let response = if matches!(
+                stall_method.as_str(),
+                "role-command" | "direct-delivery" | "direct-delivery-retry"
+            ) && frame["method"] == "session/prompt"
             {
-                std::fs::write("wire-prompt.json", frame["params"]["prompt"].to_string()).unwrap();
-                json!({"result":{"stopReason":"end_turn"}})
+                let prompt = &frame["params"]["prompt"];
+                std::fs::write("wire-prompt.json", prompt.to_string()).unwrap();
+                let retry = stall_method == "direct-delivery-retry";
+                let first = retry && !std::path::Path::new("wire-first-prompt.json").exists();
+                if stall_method == "direct-delivery" || retry {
+                    // Consume the issued path from the wire, not a test-supplied turn ID.
+                    let directory = prompt
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .find_map(|text| {
+                            text.split_once("title=\"Gold Band remote task delivery\">")
+                        })
+                        .and_then(|(_, section)| section.trim_start().lines().next())
+                        .and_then(|line| line.split('`').nth(1))
+                        .expect("delivery directory in the hidden section");
+                    let directory = std::fs::canonicalize(directory).unwrap();
+                    assert_eq!(
+                        directory.parent().unwrap(),
+                        std::fs::canonicalize("fixture-home/multica-delivery").unwrap()
+                    );
+                    let mut result = json!({"conclusion":"pass"});
+                    if retry {
+                        result["note"] = json!(if first { "stale" } else { "current" });
+                    }
+                    std::fs::write(directory.join("result.json"), result.to_string()).unwrap();
+                }
+                if first {
+                    std::fs::write("wire-first-prompt.json", prompt.to_string()).unwrap();
+                    // A JSON-RPC error requires manual recovery. An error stop with a
+                    // transient provider diagnostic exercises the scheduler's auto retry.
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{
+                            "sessionId":frame["params"]["sessionId"],
+                            "update":{"sessionUpdate":"agent_message_chunk","messageId":"first-error",
+                                "content":{"type":"text","text":"503 Service Unavailable"}}
+                        }})
+                    );
+                    json!({"result":{"stopReason":"error"}})
+                } else {
+                    json!({"result":{"stopReason":"end_turn"}})
+                }
             } else if stall_method == "healthy-no-usage" && frame["method"] == "session/prompt" {
                 json!({"result":{"stopReason":"end_turn"}})
             } else if stall_method.starts_with("journal-fault-")
@@ -12570,6 +12651,7 @@ mod tests {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
+            direct_delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,
@@ -18779,6 +18861,7 @@ do {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
+            direct_delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,
@@ -18822,6 +18905,7 @@ do {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
+            direct_delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,
@@ -18891,6 +18975,7 @@ do {
             runtime_control_transition_id: None,
             runtime_control_source_transition_id: None,
             runtime_control_transition_cause: None,
+            direct_delivery: None,
             attachment_metas: Vec::new(),
             content_blocks: Vec::new(),
             scheduled_trigger: None,
