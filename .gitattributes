@@ -13,6 +13,8 @@ resources/acp-registry-local.json text eol=lf
 # Embedded prompt literals must have identical bytes across checkout platforms.
 src/prompts/**/*.md text eol=lf
 src/prompts/**/*.json text eol=lf
+# Git executes the embedded reference-transaction hook via its shebang.
+src/git/commit_guard.sh text eol=lf
 resources/themes/*.json text eol=lf
 theme-sdk/schema/*.json text eol=lf
 themes/*/dist/*.json text eol=lf
