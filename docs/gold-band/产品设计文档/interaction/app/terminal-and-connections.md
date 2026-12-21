@@ -1,5 +1,20 @@
 # 连接与终端（Connections & Terminal）
 
+## 右侧本地终端工作区归属（2026-12-16，优先于下文旧的全局会话约定）
+
+- 本地终端按项目和工作位置隔离。同一项目的普通对话共享主仓库终端，独立 Worktree 使用规范化路径区分。创建时绑定归属，手动 `cd` 不改变归属。
+- 新建终端使用当前 Worktree 或侧栏中项目 ID 精确匹配的目录，不回退启动仓库。运行位置加载中暂不创建；已释放、未解析、无项目时显式选目录；目录校验失败后再次新建时要求选目录。
+- 切换只切换视图，保留 PTY 与有界历史，返回恢复选中的本地标签。空工作区不自动启动进程。工作区名称与新建按钮可查看目录。
+- 全局终端可找回和关闭所有未独立开窗的本地会话。移除工作区保留 PTY；普通工作区可从跨工作区关闭菜单核对工作区、完整目录与会话标识，二次确认后才终止进程。工作区已移除时显示不可用，配额已满时仍可操作。
+- SSH 零问题轮次由协议层直接答复，不要求窗口在线。连接创建、编辑和读取统一返回凭据存在标记与跳板机摘要；同窗口更新引用名称，同源窗口只广播变更通知，各自读取最新列表，不广播凭据。
+- SSH 认证问题和草稿按会话隔离，切换项目不清空。终端、快速对话、运行对话和连接管理共享连接候选；保存后立即可附加，不自动建立连接。ACP 加载、失败或中断时仍展示运行级连接，沿用上层只读限制。
+- 连接管理、终端快捷连接、会话输入区共用连接表单。端口必须为 1–65535 的整数，提交中禁用字段和重复保存；窗口高度不足时只滚动表单字段。会话输入区打开连接子菜单时才读取候选，保存后按连接 ID 更新共享摘要。终端标签与截断的工作位置使用共享 Tooltip 显示完整文字。
+
+## 2026-12-16 · 跨平台剪贴板（替代下方历史实现）
+
+- Windows Ctrl+V / Ctrl+Shift+V 同时取消浏览器默认事件和 xterm 按键转换，每次操作只调用一次 `term.paste`。有选区时 Ctrl+C 复制，无选区时保留中断。macOS ⌘C/⌘V 交给原生事件。
+- 快捷键与右键共用活动终端绑定。桌面端只允许主应用和已注册的独立窗口按需经 arboard 读写文本，网页预览使用浏览器 API。挂载与打开菜单时不读取剪贴板，失败后可重试，错误不写入终端。切换或卸载时丢弃未完成的读取。
+
 ## 定位与范围
 
 Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，不使用 command bar / slash command / 终端输入心智。在此基础上，本能力为**受管的「连接 / 终端」模块**：用户维护**用户级全局**的服务器连接配置（仅限**测试环境**），从应用内打开**本地工作目录终端**或**远程 SSH 终端**（可直连目标机，也可**经跳板网关转发**），用于登录测试服务器、查看日志与执行排障命令。
@@ -195,8 +210,8 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 
 - 终端会话为**全局共享**模型：任意入口（workspace dock 终端标签 / 独立连接页）显示同一会话集合，共用全局 4–8 上限，关任意处即释放 pty/SSH 与额度（对应原「多会话标签 + 会话上限」小节）。
 - 本地终端落点（三级回退）：当前 active conversation workspace 根 → 全局 repo 根 → 目录选择（不再仅依赖全局 repo 根，解决「与项目不挂钩」）。**不可用工作位置不回退（2026-11-30 PR-46 评审⑥）**：工作位置为 `unavailable`（worktree 已释放或路径未解析）时不再回退全局 repo 根自动开 shell——应用内 shell 不静默作用于主仓库文件，改走目录选择由用户显式指定；用户取消则不开会话。正常 worktree 对话仍在自己目录打开。
-- 终端头部常驻显示**完整工作路径**（monospace、可复制），会话标签仍为 basename（解决「不显示路径」）。
-- 终端主承载从「独立页」迁入 conversation workspace 视图的 **`RightWorkspaceDock` 新增 `terminal` 资源标签**：顶栏「终端」按钮 + 全局快捷键 Cmd/Ctrl+T 打开；与 agent-transcript 等面板同级分栏（解决「层级深 / 项目↔终端切换不便」）。
+- ~~终端头部常驻显示**完整工作路径**（monospace、可复制）~~ **已删除（2026-12-15）**：该信息条与上方会话标签、终端 shell prompt 内的路径三重重复，不再渲染；会话标签仍为 basename，完整路径以终端 prompt 自身为准。
+- 终端主承载从「独立页」迁入 conversation workspace 视图的 **`RightWorkspaceDock` 新增 `terminal` 资源标签**：右侧图标栏终端图标 + 全局快捷键 Cmd/Ctrl+T 打开（2026-12-14 起顶栏「终端」按钮已删除，见 [应用壳](shell.md) 变更记录）；与 agent-transcript 等面板同级分栏（解决「层级深 / 项目↔终端切换不便」）。
 - 独立「连接」页定位：连接管理为主，保留共享终端面板（与 dock 同一会话），全局活动终端概览为可选细化。
 - 交互规则：主路径不在独立页 / 连接管理里堆终端心智；打开终端是项目视图内的一步操作。
 
@@ -416,3 +431,58 @@ Gold Band 是 EXE 桌面产品，主路径保持任务编排 / 会话心智，�
 - **证据固化**：`terminal-interaction.test.tsx` 新增树身份测试——挂载后 flush 翻转 tick，断言 `[data-terminal-host]` 是**同一 DOM 节点**；修复前失败输出直接显示新节点带 `data-slot="context-menu-trigger"`（Radix Trigger 重建），复现与根因完全一致。
 - **修复（树身份契约）**：删除 `TerminalContextMenuSurface` 状态翻转层；`TerminalContextMenu` 改收 `termRef`，菜单树从**首次渲染**就恒定——`ContextMenu > Trigger(asChild) > host div`，Radix Trigger 经 Slot 把 contextmenu 处理器合并到既有 host 节点上（零新增 DOM、零重挂载）；菜单动作点击时经 ref 惰性取 term，term 未就绪时菜单项禁用。Radix Trigger 仅接管 contextmenu 与 touch 长按，鼠标左键链路（xterm 选区、drag-scroll）原样穿透。
 - **回归**：树身份测试转绿；终端链路 9 个测试文件 46 项全绿；tsc（src）0 error。
+
+## 终端列宽溢出 + cwd 信息条删除（2026-12-15，已落地）
+
+用户截图反馈两个问题：① 终端首行 prompt 在右缘被硬切断（分支名 `3d22f74d967` 截断、`333e4)` 折到下一行行首）；② tab 栏下方的完整 cwd 信息条与上方会话标签、终端 shell prompt 中的路径三重重复。
+
+### 根因（FitAddon 源码核对）
+
+`TerminalView.tsx` 的 host div（`data-terminal-host`）带 `px-3 py-2`（左右各 12px）。FitAddon `proposeDimensions()` 用 **host 的 computed width（border-box，含 padding）** 减去 `.xterm` 元素自身 padding 计算列数——host 自身的 24px 水平 padding 不在扣除范围内，列数多算约 3 列，pty 行末 2-3 个字符渲染到可视区右缘之外。首次渲染即以错误列数打开，后续 fit 沿用同一错误容器宽度，问题持续存在。
+
+### 修复
+
+- **padding 迁移**：`px-3 py-2` 从 host div 移到外层 wrapper（`relative h-full w-full px-3 py-2`）。FitAddon 测量容器（host parent 链）不再含 padding，列数精确等于可视宽度；视觉留白不变。host div 上加注释固化「FIT MEASUREMENT CONTRACT：host 禁止 padding」。
+- **cwd 信息条删除**：`TerminalPanel.tsx` 删除本地会话激活时的 cwd 信息条（tab 栏与终端之间）；完整路径以终端 shell prompt 为准，会话标签仍为 basename。「终端头部常驻完整工作路径」的旧产品决策同步作废（见上文划线记录）。
+
+### 回归
+
+- 终端链路 15 个测试文件 83 项全绿（含 terminal-interaction 的树身份契约、tab-switch 几何守卫用例，均不依赖 host 类名与 cwd 条 DOM）；`tsc -p web/tsconfig.build.json` 0 error。
+- 既有测试无 `[data-terminal-host]` 类名断言，padding 迁移零测试改动。
+
+## 右侧工作区六项交互优化（2026-12-15 第二批，已落地）
+
+用户一次提出六项优化，全部完成并回归。
+
+### 1. 终端会话 Tab 溢出收纳（下拉菜单）
+
+多会话时 tab 条出现横向滚动条，选择不便。改为浏览器式收纳：tab 条 `overflow-x-auto` → `overflow-hidden`，`ResizeObserver`（`useLayoutEffect` 首测）按固定预算估可容纳的 tab 数（144px/tab + 4px 间隔，发生溢出时预留 52px 菜单按钮，异步首批会话到达后开始测量）；超预算的会话折叠进 `MoreHorizontal` 触发的 `DropdownMenu`（`data-testid="terminal-tab-overflow"`，含数量徽标）。菜单项提供激活 / 弹出新窗口 / 关闭三种操作，当前会话带 sr-only `terminal.activeSession` 标记；**激活会话永远可见**——在预算内时排前部 + 溢出区，超预算时钉在最后一个 inline 槽位。i18n 新增 `terminal.moreSessions` / `terminal.quickCreateConnection` / `terminal.activeSession`（7 语言同步）。
+
+### 2. 图标栏选中态一体化
+
+右侧图标 rail（`RightWorkspaceDock`）选中态从 `bg-sidebar-accent`（浅底描边感）改为 `bg-primary text-primary-foreground shadow-sm` 圆角方形底（`rounded-lg` → `rounded-xl`）包裹图标，固定入口与动态图标统一，选中状态更饱满融合。
+
+### 3. 会话标题栏 badge 圆角协调
+
+会话 header 右侧「原始帧」等小按钮继承 `rounded-md`，与左侧内容卡片大圆角不协调。header 按钮统一 `rounded-full` 药丸形。
+
+### 4. 消息区滚动条
+
+复审后替代原全高轨道：输入层仍为固定 sibling，滚动区父层按 footer 与角标实高让位。消息区 thumb 为前景色 8%（悬停 15%），旧 WebView 分浅深色使用显式透明色。
+
+### 5. 「浏览当前会话的运行文件」图标更换
+
+rail `conversation-directory` 入口 `FolderOpen` → `FileText`（折角文档 + 文字行造型，与用户参考图一致）。
+
+### 6. 无连接时快捷新建连接
+
+终端 Plug 下拉空态（原「暂无连接」disabled 项）下新增快捷新建项（`Plus` + `terminal.quickCreateConnection`），非空态列表末尾同样追加。点击弹出 `ConnectionFormDialog`（从 `ConnectionsTerminalPage` 内联组件原样抽取到 `web/src/components/connections/ConnectionFormDialog.tsx`，`connectionActionErrorMessage` 一并导出复用；页面删除内联定义并清理失效 import）。保存成功刷新连接列表，**不自动开会话**（用户可能还需检查配置）；错误在弹窗内持久展示。不离开当前会话即可完成新建。
+
+### 回归
+
+- `tsc -p web/tsconfig.build.json` 0 error；`web:build` 成功。
+- 终端 6 文件 50 项 + 7 文件 37 项、scrollbar/stick-to-bottom/right-workspace 42 项、ACP 会话 199 项中 198 项通过，1 项历史分页用例在对照中也曾失败。
+
+### PR #57 复审（2026-12-15）
+
+快捷创建直接使用创建接口返回的连接更新菜单，不再二次读取。首次列表迟到时按 ID 合并，不覆盖新建项。溢出区切换后保留原会话编号，暂无活动项时不向可见列表插入空值。

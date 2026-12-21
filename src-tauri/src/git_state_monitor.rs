@@ -84,7 +84,10 @@ impl GitStateMonitorRuntime {
             handle.refs == 0
         });
         if remove {
-            monitors.remove(&key);
+            let retired = monitors.remove(&key);
+            drop(monitors);
+            // FSEvents teardown can synchronously join its run loop.
+            drop(retired);
         }
         Ok(())
     }
@@ -112,16 +115,19 @@ fn create_metadata_watcher(
         Err(mpsc::TrySendError::Disconnected(_)) => {}
     })
     .map_err(|_| monitor_error(&payload))?;
+    // Each individual watch() restarts FSEvents. Commit the complete set once.
+    let mut paths = watcher.paths_mut();
     for target in &targets {
         let mode = if target.recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
-        watcher
-            .watch(target.path.as_std_path(), mode)
+        paths
+            .add(target.path.as_std_path(), mode)
             .map_err(|_| monitor_error(&payload))?;
     }
+    paths.commit().map_err(|_| monitor_error(&payload))?;
 
     let debounce = Duration::from_millis(debounce_ms.max(1));
     // Diagnostic identity only; never a second repository/workspace identity.

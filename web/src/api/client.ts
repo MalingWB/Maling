@@ -459,6 +459,7 @@ export interface RuntimeApi {
   initializeGitRepository(projectId?: string | null): Promise<GitCapabilityVm>;
   getSourceControlBootstrap(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitSourceControlBootstrapVm>;
   getSourceControlOverview(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitSourceControlOverviewVm>;
+  getGitDiscardRevision(projectId: string, workspacePath: string | null | undefined, path: string, oldPath?: string | null): Promise<string>;
   getSourceControlStatistics(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitWorkspaceStatusVm>;
   getSourceControlRemotes(projectId: string, workspacePath?: string | null, loadId?: string): Promise<import('@/types').GitRemoteVm[]>;
   getSourceControlSnapshot(projectId: string, workspacePath?: string | null, loadId?: string): Promise<GitSourceControlSnapshotVm>;
@@ -549,7 +550,7 @@ export interface RuntimeApi {
   listRecentConnections(): Promise<RecentConnectionVm[]>;
   listTerminalSessions(): Promise<TerminalSessionVm[]>;
   pickDirectory(): Promise<string | null>;
-  openLocalTerminal(cwd?: string | null): Promise<TerminalSessionVm>;
+  openLocalTerminal(cwd?: string | null, scopeKey?: string | null): Promise<TerminalSessionVm>;
   openRemoteTerminal(connectionId: string, scope?: import('@/types').ComposerTerminalScope): Promise<TerminalSessionVm>;
   provideTerminalAuth(sessionId: string, answers: string[]): Promise<void>;
   openDetachedWindow(kind: import('../types').DetachedWindowKind, sessionId?: string | null): Promise<import('../types').DetachedWindowVm>;

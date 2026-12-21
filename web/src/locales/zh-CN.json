@@ -605,10 +605,9 @@
     "openWorkspace": "展开右侧工作区",
     "closeWorkspace": "收起右侧工作区",
     "openNewTab": "打开新标签页",
-    "closeTab": "关闭标签页",
     "panelFailed": "此标签页无法显示",
-    "allTabs": "所有标签页",
     "attention": "需要处理",
+    "emptyDock": "点击右侧图标栏打开功能面板",
     "files": "工作空间",
     "browseWorkspaceFiles": "浏览和编辑当前工作空间文件",
     "browseRunDirectory": "浏览当前会话的运行文件",
@@ -856,6 +855,7 @@
       "version-unsupported": "当前 Git 版本 {{installedVersion}} 过低，需要 Git {{minimumVersion}} 或更高版本。",
       "version-unavailable": "无法识别当前 Git 版本，请修复或重新安装 Git 后重试。",
       "workspace-outside-project": "所选 Worktree 不属于当前项目。",
+      "discard-changed": "文件或暂存内容已变化，未放弃更改。请检查后重新确认。",
       "ref-changed": "更改列表已更新，请再试一次。",
       "sync-ref-changed": "分支已变化，请再试一次。",
       "push-upstream-invalid": "无法解析此分支的上游，请检查上游配置后重试。",
@@ -2143,6 +2143,7 @@
   },
   "sourceControl": {
     "discardChange": "放弃更改",
+    "discardUnavailable": "无法核对文件内容，请重新打开确认框。",
     "discardDescription": "将此文件还原至 HEAD，放弃已暂存和未暂存的更改。新增文件将被删除。此操作无法撤销。",
     "discarding": "正在放弃更改…",
     "reviewStatisticsLoading": "正在统计行数…",
@@ -2548,10 +2549,10 @@
     "manageSkills": "管理技能",
     "connectionSaved": "已保存连接：{{name}}",
     "searchSkills": "搜索技能",
-    "shortcutsWithRole": "{{lead}} 开头用 @ 选文件或角色，/ 选技能",
-    "mentionFilesOnly": "{{lead}} 开头用 @ 引用工作空间文件",
-    "mentionFilesAndRoles": "{{lead}} 开头用 @ 引用工作空间文件或选择角色",
-    "shortcuts": "{{lead}} 开头用 @ 选文件，/ 选技能",
+    "shortcutsWithRole": "{{lead}} 随处用 @ 引用文件，开头用 @ 选角色、/ 选技能",
+    "mentionFilesOnly": "{{lead}} 在任意位置输入 @ 引用工作空间文件",
+    "mentionFilesAndRoles": "{{lead}} 随处用 @ 引用工作空间文件，开头用 @ 选角色",
+    "shortcuts": "{{lead}} 随处用 @ 引用文件，开头用 / 选技能",
     "mentionRoles": "角色",
     "mentionWorkspaceRoot": "工作空间",
     "mentionLoading": "正在加载…",
@@ -3871,7 +3872,13 @@
       "io": "连接 IO 出错，请重试",
       "localStartFailed": "本地终端启动失败，请重试",
       "invalidCwd": "工作目录无效"
-    }
+    },
+    "moreSessions": "更多会话",
+    "stopProcess": "关闭后将终止此终端中的进程。确定继续吗？",
+    "unknownWorkspace": "工作区不可用",
+    "closeOtherLocal": "关闭其他工作区的本地终端",
+    "quickCreateConnection": "新建连接…",
+    "activeSession": "当前会话"
   },
   "forge": {
     "entry": {

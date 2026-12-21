@@ -9,6 +9,7 @@ import { useComposerConnectionContext } from '@/components/conversation/Composer
 import { ComposerContextArea } from '@/components/shared/ComposerContextArea';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useSlashCommandController } from '@/hooks/useSlashCommandController';
+import { changeCandidate, useConnectionCandidates } from '@/lib/connection-candidates';
 import { inlineSkill } from '@/lib/inline-skill';
 import { createServerConnection, listTerminalSessions, openRemoteTerminal, subscribeTerminalEvents, listServerConnections, listWorkspaceDirectory, searchWorkspaceFiles } from '@/api';
 import type { ServerConnectionVm } from '@/types';
@@ -77,6 +78,42 @@ it('omits the attach action when a run can only remove existing connections', as
   expect(find('acp.addSkill')).toBeDefined();
   expect(find('connections.reference.attach')).toBeUndefined();
   expect(listServerConnections).not.toHaveBeenCalled();
+});
+it('updates open connection choices and jump labels after local writes and remote invalidation', async () => {
+  const gateway = { ...server, id: 'gateway', name: 'Old gateway' };
+  const target = { ...server, jumpRef: gateway.id, jumpLabel: gateway.name };
+  const refreshed = { ...target, name: 'Refreshed remote' };
+  vi.mocked(listServerConnections).mockResolvedValueOnce([gateway, target]).mockResolvedValueOnce([refreshed]);
+  function JumpLabel() {
+    const connections = useConnectionCandidates(true, false);
+    return <output>{connections.find(row => row.id === target.id)?.jumpLabel}</output>;
+  }
+  const peer = new BroadcastChannel('maling:connections');
+  try {
+    await act(async () => root.render(<TooltipProvider>
+      <ComposerAddMenu groups={[]} root={null} disabled={false} textareaRef={textareaRef}
+        onChoose={onChoose} onFile={onFile} connection={{ kind: 'draft', projectId: 'project', selected: null, onSelect: vi.fn() }} />
+      <JumpLabel />
+    </TooltipProvider>));
+    await open('connections.reference.attach');
+    expect(find(gateway.name)).toBeDefined();
+    expect(document.querySelector('output')?.textContent).toBe(gateway.name);
+
+    await act(async () => changeCandidate(gateway.id, { ...gateway, name: 'Renamed gateway' }));
+    expect(find(gateway.name)).toBeUndefined();
+    expect(find('Renamed gateway')).toBeDefined();
+    expect(document.querySelector('output')?.textContent).toBe('Renamed gateway');
+    expect(listServerConnections).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      peer.postMessage('changed');
+      await vi.waitFor(() => expect(listServerConnections).toHaveBeenCalledTimes(2));
+    });
+    expect(find('Renamed gateway')).toBeUndefined();
+    expect(find(refreshed.name)).toBeDefined();
+  } finally {
+    peer.close();
+  }
 });
 it('does not reclaim focus when a pointer dismisses the menu outside', async () => {
   await render();
@@ -338,16 +375,26 @@ it('replaces the visible save receipt with a removable named chip only after sel
   const area = () => document.querySelector('[data-composer-context-area]');
   expect(area()?.querySelector('[role=status]')?.textContent).toContain(server.name);
   expect(area()?.querySelector('[data-composer-connection-chip]')).toBeNull();
-  await key(document.querySelector('button')!, 'ArrowDown');
-  expect(find('connections.reference.attach').querySelector('.lucide-plug')).not.toBeNull();
-  await key(find('connections.reference.attach'), 'ArrowRight');
+  const addMenuTrigger = document.querySelector<HTMLButtonElement>('button[aria-label="acp.addMenu"]')!;
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(addMenuTrigger.getAttribute('aria-expanded')).toBe('false');
+      expect(document.activeElement).toBe(addMenuTrigger);
+    });
+  });
+  await key(addMenuTrigger, 'ArrowDown');
+  const connectionEntry = find('connections.reference.attach');
+  expect(connectionEntry).toBeDefined();
+  expect(connectionEntry.querySelector('.lucide-plug')).not.toBeNull();
+  await key(connectionEntry, 'ArrowRight');
   await act(async () => find(server.name).click());
   expect(area()?.querySelector('[role=status]')).toBeNull();
   const chip = area()?.querySelector('[data-composer-connection-chip]')!;
   expect(chip.querySelector('.lucide-plug')).not.toBeNull();
   expect(chip.textContent).toBe(server.name);
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-  expect(document.activeElement).toBe(textareaRef.current);
+  await act(async () => {
+    await vi.waitFor(() => expect(document.activeElement).toBe(textareaRef.current));
+  });
   await act(async () => chip.querySelector('button')!.click());
   expect(area()).toBeNull();
 });

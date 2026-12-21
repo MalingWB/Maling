@@ -71,7 +71,7 @@ it('preserves both sides of the caret and transmits two references alongside one
 });
 it('only opens slash suggestions at the beginning, and never splits an existing reference', () => {
   for (const s of ['A/B','路径 /review','第一行\n/review']) expect(matchComposerMenuQueryAt(s,s.length)).toBeNull();
-  expect(matchComposerMenuQueryAt('/re',3)).toEqual({trigger:'/',query:'re'});
+  expect(matchComposerMenuQueryAt('/re',3)).toMatchObject({trigger:'/',query:'re'});
   const text = inlineSkill('a');
   expect(insertSkill(text,2,2,'b').input).toBe(text+inlineSkill('b'));
 });

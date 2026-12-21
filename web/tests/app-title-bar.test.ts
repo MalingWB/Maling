@@ -98,15 +98,13 @@ describe('AppTitleBar', () => {
     expect(html).toContain('w-12 flex-none');
   });
 
-  it('places the left workspace control by the brand and the right control in the trailing action area', () => {
+  it('places the left workspace control by the brand and leaves the right control to the rail', () => {
     const source = readFileSync(path.resolve(__dirname, '../src/components/AppTitleBar.tsx'), 'utf8');
     const html = renderToStaticMarkup(createElement(AppTitleBar, {
       appName: 'Gold Band',
       platform: 'windows',
       sidebarCollapsed: false,
       onToggleSidebar: () => {},
-      rightWorkspaceOpen: true,
-      onToggleRightWorkspace: () => {},
     }));
 
     const brandIndex = html.indexOf('data-titlebar-brand="true"');
@@ -114,23 +112,17 @@ describe('AppTitleBar', () => {
     const rightIndex = html.indexOf('data-titlebar-sidebar-toggle="right"');
     expect(brandIndex).toBeGreaterThanOrEqual(0);
     expect(leftIndex).toBeGreaterThan(brandIndex);
-    expect(rightIndex).toBeGreaterThan(leftIndex);
-    expect(html).toContain('workspace.closeWorkspace');
-    expect(html).toContain('data-state="open"');
-    expect(html).toContain('data-titlebar-trailing-actions="true"');
-    expect(html.match(/size-7 rounded-\[6px\]/g)).toHaveLength(2);
+    expect(rightIndex).toBe(-1);
+    expect(html.match(/size-7 rounded-\[6px\]/g)).toHaveLength(1);
     expect(source).toContain('<PanelLeft className="size-3.5" />');
-    expect(source).toContain('<PanelRight className="size-3.5" />');
-    expect(rightIndex).toBeLessThan(html.indexOf('common.minimizeWindow'));
   });
 
-  it('keeps the macOS traffic-light inset on the left and the right workspace control in normal trailing flow', () => {
+  it('keeps the macOS traffic-light inset on the left without a duplicate right control', () => {
     const html = renderToStaticMarkup(createElement(AppTitleBar, {
       appName: 'Gold Band',
       platform: 'macos',
       sidebarCollapsed: false,
       onToggleSidebar: () => {},
-      onToggleRightWorkspace: () => {},
     }));
 
     const insetIndex = html.indexOf('pl-[72px]');
@@ -140,9 +132,7 @@ describe('AppTitleBar', () => {
     expect(insetIndex).toBeGreaterThanOrEqual(0);
     expect(brandIndex).toBeGreaterThan(insetIndex);
     expect(leftIndex).toBeGreaterThan(brandIndex);
-    expect(rightIndex).toBeGreaterThan(leftIndex);
-    expect(html).toContain('data-titlebar-trailing-actions="true"');
-    expect(html).toContain('pr-2.5');
+    expect(rightIndex).toBe(-1);
     expect(html).not.toContain('common.minimizeWindow');
     expect(html).not.toContain('absolute');
   });

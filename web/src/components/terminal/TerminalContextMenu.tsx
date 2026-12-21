@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import type { ClipboardAction } from './xterm-keyboard-clipboard';
 import { useTranslation } from 'react-i18next';
 import { ClipboardPaste, Quote, Scan, Copy } from 'lucide-react';
 import type { Terminal } from '@xterm/xterm';
@@ -30,16 +31,17 @@ import {
  * - Menu actions read the terminal through the ref lazily at click time;
  *   before the terminal effect has run the items are simply disabled.
  *
- * Paste uses `navigator.clipboard.readText()`; when the webview denies the
- * read the item degrades to a disabled hint instead of failing silently.
+ * Keyboard and menu share the active terminal binding. Never read on mount.
  */
 export function TerminalContextMenu({
   termRef,
+  onClipboard,
   children,
   onQuoteToConversation,
   selectedText,
 }: {
   termRef: React.RefObject<Terminal | null>;
+  onClipboard: (action: ClipboardAction) => void;
   children: React.ReactNode;
   /** Present only when selection quoting is wired (connection → conversation). */
   onQuoteToConversation?: (text: string) => void;
@@ -49,55 +51,11 @@ export function TerminalContextMenu({
   selectedText?: string | null;
 }) {
   const { t } = useTranslation();
-  const [canReadClipboard, setCanReadClipboard] = useState<boolean | null>(null);
+  // Refresh selection availability at menu open, including non-quoting sessions.
   const [mounted, setMounted] = useState(false);
 
-  // The trigger (and thus the host div) mounts with the component; menu items
-  // enable once the terminal effect has run (termRef.current is set).
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-
-  // Probe clipboard read permission once. `null` = unknown (still probing) —
-  // the paste item stays enabled and degrades at click time in that case.
-  // Guarded access: jsdom and older webviews expose no clipboard at all.
-  useEffect(() => {
-    let cancelled = false;
-    const clipboard = globalThis.navigator?.clipboard;
-    if (!clipboard) {
-      setCanReadClipboard(false);
-      return;
-    }
-    clipboard
-      .readText()
-      .then(() => {
-        if (!cancelled) setCanReadClipboard(true);
-      })
-      .catch(() => {
-        if (!cancelled) setCanReadClipboard(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const pasteDisabled = canReadClipboard === false;
-
-  const copySelection = () => {
-    const term = termRef.current;
-    const text = term?.getSelection();
-    if (text) void globalThis.navigator?.clipboard?.writeText(text);
-  };
-
-  const paste = () => {
-    globalThis.navigator?.clipboard
-      ?.readText()
-      .then((text: string) => termRef.current?.paste(text))
-      .catch(() => setCanReadClipboard(false));
-  };
-
   return (
-    <ContextMenu>
+    <ContextMenu onOpenChange={open => setMounted(open && !!termRef.current)}>
       {/* The host div itself is the trigger — asChild merges Radix's context
           menu handlers onto it without adding DOM or remounting it. */}
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
@@ -105,18 +63,18 @@ export function TerminalContextMenu({
         <ContextMenuItem
           data-terminal-menu-copy="true"
           disabled={!mounted || !termRef.current?.hasSelection()}
-          onSelect={copySelection}
+          onSelect={() => onClipboard('copy')}
         >
           <Copy className="size-3.5" />
           <span>{t('terminal.contextMenu.copy')}</span>
         </ContextMenuItem>
         <ContextMenuItem
           data-terminal-menu-paste="true"
-          disabled={!mounted || pasteDisabled}
-          onSelect={paste}
+          disabled={!mounted}
+          onSelect={() => onClipboard('paste')}
         >
           <ClipboardPaste className="size-3.5" />
-          <span>{pasteDisabled ? t('terminal.contextMenu.pasteDenied') : t('terminal.contextMenu.paste')}</span>
+          <span>{t('terminal.contextMenu.paste')}</span>
         </ContextMenuItem>
         <ContextMenuItem
           data-terminal-menu-select-all="true"

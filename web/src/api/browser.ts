@@ -1628,6 +1628,10 @@ export const browserApi: RuntimeApi = {
     const { repository, status } = await browserApi.getSourceControlSnapshot(projectId, workspacePath);
     return { repository, status };
   },
+  async getGitDiscardRevision(projectId, workspacePath, path, oldPath) {
+    const { repository } = await browserApi.getSourceControlSnapshot(projectId, workspacePath);
+    return JSON.stringify([repository.revision, path, oldPath]);
+  },
   async getSourceControlStatistics(projectId, workspacePath) {
     return (await browserApi.getSourceControlSnapshot(projectId, workspacePath)).status;
   },
@@ -2468,9 +2472,9 @@ export const browserApi: RuntimeApi = {
     // Browser preview has no OS directory picker; the page falls back to home.
     return Promise.resolve(null);
   },
-  openLocalTerminal(cwd?: string | null) {
+  openLocalTerminal(cwd?: string | null, scopeKey?: string | null) {
     const sessionId = `sess-${crypto.randomUUID().replaceAll('-', '')}`;
-    const session: TerminalSessionVm = { sessionId, kind: 'local', cwd: cwd ?? null, status: 'Connected' };
+    const session: TerminalSessionVm = { sessionId, scopeKey, kind: 'local', cwd: cwd ?? null, status: 'Connected' };
     browserTerminalSessions.push(session);
     browserTerminalSessionMap.set(sessionId, session);
     if (cwd) {

@@ -18,7 +18,7 @@ export function sessionLabel(t: TFunction, session: TerminalSessionVm, index: nu
   }
   const cwd = session.cwd?.trim();
   if (cwd) {
-    const segments = cwd.split('/').filter(Boolean);
+    const segments = cwd.split(/[\\/]/u).filter(Boolean);
     return segments[segments.length - 1] ?? cwd;
   }
   return t('terminal.localLabel');

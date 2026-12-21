@@ -1047,7 +1047,8 @@ mod tests {
                 secret: Some("s3cret".to_string()),
                 clear_secret: false,
             })
-            .unwrap();
+            .unwrap()
+            .connection;
         let command = direct_command_with_connection(&connection.id);
 
         let (prepared_task, prepared_run) = app.prepare_conversation_run(&command).unwrap();

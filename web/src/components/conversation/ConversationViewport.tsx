@@ -104,6 +104,7 @@ export function ConversationViewport({
       <ChatContainerRoot
         data-conversation-viewport="true"
         className={cn('h-full', className)}
+        style={hasFooter ? { paddingBottom: 'var(--conversation-viewport-footer-height, 0px)' } : undefined}
         resize="instant"
         initial={initialFollowing ? 'instant' : false}
         contextRef={contextRef}
@@ -116,11 +117,6 @@ export function ConversationViewport({
         <ChatContainerContent
           className={cn('min-h-full', contentClassName)}
           scrollClassName={cn(GOLD_CONVERSATION_SCROLLBAR_CLASS, scrollClassName)}
-          style={{
-            paddingBottom: hasFooter
-              ? 'var(--conversation-viewport-footer-height, 0px)'
-              : undefined,
-          }}
         >
           {content}
         </ChatContainerContent>

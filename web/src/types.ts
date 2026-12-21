@@ -1126,6 +1126,7 @@ export interface GitBranchStatusVm {
 
 export interface GitWorkspaceStatusVm {
   snapshotRevision: string;
+  statisticsRevision?: string;
   branch: GitBranchStatusVm;
   conflicts: GitFileChangeVm[];
   staged: GitFileChangeVm[];
@@ -1315,7 +1316,7 @@ export type GitBranchChangeRequestVm = (
 ) & { expectedRevision: string };
 
 export type GitMutationVm =
-  | { kind: 'discard-path'; path: string }
+  | { kind: 'discard-path'; path: string; contentRevision: string }
   | { kind: 'stage-paths'; paths: string[] }
   | { kind: 'stage-all' }
   | { kind: 'unstage-paths'; paths: string[] }
@@ -2783,6 +2784,7 @@ export type ComposerTerminalScope =
 /** Read model of a live terminal session for the tab bar. */
 export interface TerminalSessionVm {
   sessionId: string;
+  scopeKey?: string | null;
   kind: TerminalSessionKind;
   cwd?: string | null;
   /** Free-form tab title override (remote sessions: `连接名 (host:port)`). */

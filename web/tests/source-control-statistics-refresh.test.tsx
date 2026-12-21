@@ -12,7 +12,7 @@ it('keeps the surviving row and its +/- DOM throughout watcher statistics revali
   const snapshot: GitSourceControlSnapshotVm = {
     catalogRevision: 'one',
     repository: { projectId: 'p', repoRoot: 'D:/repo', workspacePath: 'D:/repo', commonDir: 'D:/repo/.git', headOid: 'head', currentBranch: 'main', detached: false, unborn: false, remotes: [], remotesRevision: 'one', lock: { locked: false }, revision: 'one', syncRevision: 'one' },
-    status: { snapshotRevision: 'one', branch: { oid: 'head', head: 'main', ahead: 0, behind: 0 }, staged: [], unstaged: [row], untracked: [], conflicts: [] },
+    status: { snapshotRevision: 'one', branch: { oid: 'head', head: 'main', ahead: 0, behind: 0 }, staged: [], unstaged: [row], untracked: [{ ...row, path: 'new.ts' }], conflicts: [] },
     refs: [], worktrees: [], stashes: [],
   };
   let emit!: (event: WorkspaceFileChangedEventVm) => void;
@@ -48,11 +48,12 @@ it('keeps the surviving row and its +/- DOM throughout watcher statistics revali
     expect(container.querySelector('[data-source-control-diff-summary]')).toBe(summary);
     expect(summary?.textContent).toBe('+9-2');
     await act(async () => {
-      complete({ ...snapshot.status, unstaged: [{ ...row, addedLines: 12 }] });
+      complete({ ...snapshot.status, untracked: [], unstaged: [{ ...row, addedLines: 12 }] });
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(container.querySelector('[data-source-control-diff-summary]')).toBe(summary);
     expect(summary?.textContent).toBe('+12-2');
+    expect(read().snapshot?.status.untracked.map(file => file.path)).toEqual(['new.ts']);
   } finally {
     await act(async () => root.unmount());
     container.remove(); store.clear('p', 'D:/repo'); vi.useRealTimers();

@@ -839,9 +839,9 @@ export function ConversationComposer({
       // A new conversation's prompt resolves references against the project root.
       root: mentionRoot,
       labels: mentionLabels,
-      onSelectWorkspaceFile: (entry) => {
-        if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false);
-      },
+      onSelectWorkspaceFile: entry => projectId
+        ? addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false)
+        : { kind: 'unavailable' },
     },
   });
   const committedSlashCommand = useMemo(

@@ -1262,6 +1262,7 @@ mod tests {
             Ok(TerminalSessionView {
                 session_id: format!("sess-{connection_id}"),
                 kind: TerminalSessionKind::Remote,
+                scope_key: None,
                 cwd: None,
                 label: Some(connection_id.to_string()),
                 status: TerminalSessionStatus::Connected,
@@ -1530,7 +1531,7 @@ mod tests {
             secret: Some("secret".to_string()),
             clear_secret: false,
         };
-        let connection = app.create_server_connection(input).unwrap();
+        let connection = app.create_server_connection(input).unwrap().connection;
         let manager = Arc::new(TerminalSessionManager::new(
             Arc::new(|_| {}),
             temp.path().join("known_hosts"),
@@ -1593,7 +1594,11 @@ mod tests {
                 None,
             )
         };
-        let jump = runtime.app.create_server_connection(gateway()).unwrap();
+        let jump = runtime
+            .app
+            .create_server_connection(gateway())
+            .unwrap()
+            .connection;
         runtime
             .app
             .update_server_connection(&id, input("wb", port, Some(jump.id.clone())))
@@ -2286,6 +2291,7 @@ mod tests {
             TerminalSessionView {
                 session_id: "sess-unbound".to_string(),
                 kind: TerminalSessionKind::Remote,
+                scope_key: None,
                 cwd: None,
                 label: Some("wb".to_string()),
                 status: TerminalSessionStatus::Connected,

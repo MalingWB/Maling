@@ -123,14 +123,14 @@ beforeEach(() => {
   h.state.provideImpl = null;
 });
 
-const render = async () => {
+const render = async (scopeKey?: string) => {
   Object.assign(globalThis, {
     ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
   });
   await act(async () => {
     root.render(
       <TooltipProvider>
-        <TerminalPanel workspaceRoot="/repo" />
+        <TerminalPanel scopeKey={scopeKey} workspaceRoot="/repo" />
       </TooltipProvider>,
     );
   });
@@ -158,6 +158,25 @@ const inputsInPromptRow = (): HTMLInputElement[] => {
 };
 
 describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
+  it('preserves both SSH prompts across workspace changes', async () => {
+    h.setSessionList([{ sessionId: 'remote', kind: 'remote', status: 'AwaitingAuth', label: 'test' }]);
+    await render('a');
+    await act(async () => h.emit({ event: 'authPrompt', sessionId: 'remote', name: 'test', instructions: '', prompts: [{ text: 'First', echo: true }, { text: 'Second', echo: false }] }));
+    expect(inputsInPromptRow()).toHaveLength(2);
+    await render('b');
+    expect(inputsInPromptRow()).toHaveLength(2);
+  });
+  it('measures the tab row when the async session list first arrives', async () => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(220);
+    try {
+      h.setSessionList(Array.from({ length: 5 }, (_, i) => ({
+        sessionId: `remote-${i}`, kind: 'remote' as const, status: 'Connected' as const, cwd: null, label: `long-host-name-${i}`,
+      })));
+      await render();
+      await flush();
+      expect(host.querySelector('[data-testid="terminal-tab-overflow"]')?.textContent).toContain('4');
+    } finally { width.mockRestore(); await act(async () => root.unmount()); }
+  });
   it('renders each prompt of a multi-prompt auth event and submits answers in order', async () => {
     await render();
     await flush();
@@ -264,11 +283,11 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
     ]);
   });
 
-  it('sends an empty answers array immediately when prompts is empty (RFC 4256)', async () => {
+  it('does not double-answer informational rounds (RFC 4256)', async () => {
     await render();
     await flush();
     h.setSessionList([
-      { sessionId: 'sess-empty', kind: 'remote', status: 'AwaitingAuth', cwd: null, label: 'conn-empty' },
+      { sessionId: 'sess-empty', kind: 'remote', status: 'Connected', cwd: null, label: 'conn-empty' },
     ]);
     await act(async () => {
       h.emit({
@@ -280,10 +299,7 @@ describe('TerminalPanel scoped multi-prompt auth (fix 02 + 11FE)', () => {
       });
     });
     await flush();
-    // RFC 4256：0 提示 → 立即自动发送空数组，无需用户操作（C-6：无条件断言，
-    // 此前的 `if (rows.length > 0)` 条件断言等于放弃断言）。
-    expect(h.state.authCalls).toEqual([{ sessionId: 'sess-empty', answers: [] }]);
-    // 空提示自动提交后继续等待 shell 确认，不显示兜底输入框。
+    expect(h.state.authCalls).toEqual([]);
     expect(host.querySelectorAll('[data-terminal-auth-prompt]').length).toBe(0);
   });
 

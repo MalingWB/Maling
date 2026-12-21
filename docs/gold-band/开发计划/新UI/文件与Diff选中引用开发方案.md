@@ -48,8 +48,12 @@
 
 ## `@` 分类菜单：文件与角色（2026-09-28）
 
-- [x] 交互：`@`（仅开头触发）先列分类，Direct 为文件、角色，Workflow / AUTO 只有文件；回车进入分类，文件按目录层级浏览，Backspace / ← 返回上一级；`@` 后输入内容跨分类检索。选中文件加入工作空间文件引用并清除 `@查询`；文件夹不可引用。
-- [x] 修复：已有正文时在开头输入 `/` 或 `@` 不打开菜单。根因是菜单查询与选中替换都按整段输入计算（`^/...$`、整段覆盖），光标后的正文让匹配失败。改为按光标计算：`matchComposerMenuQueryAt(input, caret)` 只匹配开头到光标，`replaceComposerMenuQuery` 只替换这段并保留其后正文；控制器通过 `textareaRef` 跟踪光标并在替换后恢复。先补 `composer-mention-menu.test.tsx`「menu trigger typed before existing text」与 `slash-command.test.ts` 纯函数用例，修复前 3 条失败，修复后全部通过。
+- [x] 新建和追问输入框任意位置输入 `@` 均可引用文件，无需前置空格。开头的 Direct 菜单仍可选角色，其余位置与 Workflow / AUTO 只提供文件。回车进入分类，按目录层级浏览，Backspace / ← 返回上一级；输入关键词可直接搜索。选中文件加入工作空间文件引用，文件夹不可引用。
+- [x] `matchComposerMenuQueryAt` 返回触发符到光标的区间。`/` 只匹配开头，`@` 匹配光标前最近的有效查询。`replaceComposerMenuQuery` 仅替换该区间，保留前后正文。控制器在可见文本与草稿之间换算命令前缀和 Skill 的偏移，选中文件后将光标放回原 `@` 处。分类导航与关闭状态按触发位置区分。
+- [x] `@` 菜单按项目、规范化工作目录、会话草稿、Agent 目录及触发位置隔离。移动到另一个 `@` 或切换作用域时立即失效旧目录与候选；同一查询细化时旧结果只读，刷新中回车不选旧项、不发送。沿用现有工作空间标识和请求代次，最多保留一批结果；跨挂载的关闭记录限制为最近 16 个上下文。
+- [x] 新建和追问均返回 `AddWorkspaceFileRefResult`。已添加或重复时只清除当前查询，程序恢复光标不会自动打开相邻菜单；超限或不可用时保留查询供重试。切换项目后已添加的引用仍按原项目解析。控制器和 ACP 追问回归测试覆盖以上边界。
+- [x] `slash-command.test.ts` 与 `composer-mention-menu.test.tsx` 覆盖句中无空格搜索、换行后浏览、多个 `@` 间切换、保留命令与 Skill、恢复光标及原有开头触发行为。复用原有搜索、目录与引用接口，不增加依赖或持久化字段。
+- [x] 七种语言的输入提示区分任意位置引用文件和开头选择角色、技能。浏览器验证 Direct 与 AUTO 的句中搜索、句尾目录选择、换行和长文插入，覆盖正常宽度、窄窗口和重新拉宽。`acp-runtime-continue-submit.test.tsx` 挂载追问对话框，验证回车选文件不会发送，下一次回车按原正文和结构化文件引用提交。
 - [x] `@` 分类行名称前加图标（文件 `FileText`、角色 `Brain`），映射放在 `SlashCommandMenu` 的 `MENTION_CATEGORY_ICONS`；角色、命令、文件行不变。`composer-mention-menu.test.tsx`「@ mention menu rows」验收。
 - [x] 实现：`slash-command.ts` 新增 `MentionView` 与纯函数 `buildMentionGroups` / `mentionFilesRequest` / `parentMentionView`，分组支持 `status`（loading / empty / error）原位展示；`useMentionWorkspaceFiles` 复用 `listWorkspaceDirectory` 与 `searchWorkspaceFiles`，搜索 150ms 防抖、最多 20 条，以 generation 丢弃迟到响应；`useSlashCommandController` 增加可选 `mention` 配置承载导航与键盘处理；两个 composer 把原 bridge 内的文件引用逻辑提取为共用 `addWorkspaceFile`，右侧文件树与 `@` 选择走同一路径。菜单为分类与目录行加箭头，文件行显示所在目录；7 种语言新增菜单文案。
 - [x] 验收：`web/tests/composer-mention-menu.test.tsx`（分类、目录浏览与状态、跨分类检索、请求映射、键盘进入/返回/选中、加载中回车不发送、防抖与迟到响应丢弃）。浏览器验证首页 Direct 分类、目录浏览、选中文件变为引用标签、跨分类检索与无结果状态、Workflow 只有文件分类、Backspace 返回；运行页 composer 共用同一控制器，mock 无法进入运行页，未单独浏览器验证。

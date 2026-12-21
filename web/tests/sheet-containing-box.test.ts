@@ -38,7 +38,10 @@ describe('sheet containing box', () => {
     expect(sheet).toContain('sheetContainingBox');
     expect(sheet).not.toContain('window.innerWidth - clientX');
     expect(sheet).not.toContain('window.innerWidth - viewportMargin');
-    expect(shell).toContain('w-[min(92%,44rem)]');
+    // The workspace entry compact sheet (w-[min(92%,44rem)]) was replaced by
+    // the fixed icon rail; the navigation drawer keeps the viewport-aware
+    // min() width convention.
+    expect(shell).toContain('w-[min(92%,22rem)]');
     expect(shell).not.toContain('92vw');
     expect(demo).not.toContain('85vw');
   });

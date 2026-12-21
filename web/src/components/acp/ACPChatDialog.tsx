@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
   type Ref,
+  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -37,7 +38,7 @@ import {
   PlugZap,
   Search,
   ShieldQuestion,
-  Terminal,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -193,7 +194,7 @@ import { composerWorkspaceFileRefFromEntry, openWorkspaceFileReference } from "@
 import type { ConversationPromptInput, ProfileVm } from "@/types";
 import { readAgentMessageQuote } from "@/lib/agent-message-selection";
 import { AcpConversationComposer, AcpStopButton } from "@/components/conversation/AcpConversationComposer";
-import { ComposerAddMenu, type OpenComposerManagement } from '@/components/conversation/ComposerAddMenu';
+import { ComposerAddMenu, ComposerRunConnections, type OpenComposerManagement } from '@/components/conversation/ComposerAddMenu';
 import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
 import { useComposerConnectionContext } from '@/components/conversation/ComposerConnectionContext';
 import { ComposerRoleChip } from '@/components/conversation/ComposerRoleChip';
@@ -2776,16 +2777,16 @@ export function ACPChatDialog(
   const slashCommands = useSlashCommandController({
     input: prompt,
     groups: slashCatalog,
-    contextKey: agentCommands.catalogKey,
+    contextKey: JSON.stringify([eventWindowKey, agentCommands.catalogKey]),
     onInputChange: setPrompt,
     onRole: item => composerDraft.setRole(catalogRoleSnapshot(item)),
     textareaRef: composerTextareaRef,
     mention: {
       root: mentionRoot,
       labels: mentionLabels,
-      onSelectWorkspaceFile: (entry) => {
-        if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false);
-      },
+      onSelectWorkspaceFile: entry => projectId
+        ? addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false)
+        : { kind: 'unavailable' },
     },
   });
   const committedSlashCommand = useMemo(
@@ -7246,8 +7247,25 @@ export function ACPChatDialog(
     showInitializingShell: initializationLifecycleActive,
   });
 
+  const runConnectionsReadOnly = panelReadOnly || experienceReadOnly || Boolean(effective?.readOnly);
+  const fallbackConnections = connectionBinding?.kind === 'run'
+    && (connectionBinding.connections.length > 0 || (!runConnectionsReadOnly && connectionBinding.onAttach)) ? (
+      <ComposerRunConnections
+        scope={runId}
+        binding={runConnectionsReadOnly
+          ? { ...connectionBinding, onAttach: undefined, onRemove: undefined }
+          : connectionBinding}
+      />
+    ) : null;
+  const renderSessionSurface = (content: ReactNode) => fallbackConnections ? (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1">{content}</div>
+      {fallbackConnections}
+    </div>
+  ) : content;
+
   if (sessionShellState === 'error') {
-    return (
+    return renderSessionSurface(
       <AcpErrorState
         reason={
           acpSessionLoadErrorReason(
@@ -7263,11 +7281,11 @@ export function ACPChatDialog(
   }
 
   if (sessionShellState === 'interrupted') {
-    return <AcpInterruptedState label={t("acp.sessionInterrupted")} transparent={wallpaperSurface} />;
+    return renderSessionSurface(<AcpInterruptedState label={t("acp.sessionInterrupted")} transparent={wallpaperSurface} />);
   }
 
   if (isAcpSessionLoadingSurfaceState(sessionShellState)) {
-    return (
+    return renderSessionSurface(
       <AcpLoadingState
         label={t("common.loading")}
         transparent={wallpaperSurface}
@@ -7276,7 +7294,7 @@ export function ACPChatDialog(
   }
 
   if (!effective) {
-    return (
+    return renderSessionSurface(
       <AcpErrorState
         reason={
           runtimeComposerContext?.runtimeError
@@ -7645,6 +7663,7 @@ export function ACPChatDialog(
                 />
               </div>
             ) : null}
+            {(historyDamaged || ((readOnly || composerState.externalKind) && !showDisabledComposer)) && fallbackConnections}
             {historyDamaged || (readOnly && !showDisabledComposer) ? null : composerState.externalKind && !showDisabledComposer ? (
               <AcpExternalComposerState
                 kind={composerState.externalKind}
@@ -8457,7 +8476,7 @@ export function ACPSessionHeader({
             <Button
               size="sm"
               variant="outline"
-              className="h-5.5 gap-1 border-border/60 bg-background/22 px-2 text-ui-micro font-normal text-foreground/80 hover:bg-background/38"
+              className="h-5.5 gap-1 rounded-full border-border/60 bg-background/22 px-2 text-ui-micro font-normal text-foreground/80 hover:bg-background/38"
               onClick={onOpenSystemPrompt}
               disabled={!hasSystemPrompt}
             >
@@ -8470,7 +8489,7 @@ export function ACPSessionHeader({
               size="sm"
               variant={rawActive ? "default" : "outline"}
               className={cn(
-                "h-5.5 gap-1 px-2 text-ui-micro font-normal",
+                "h-5.5 gap-1 rounded-full px-2 text-ui-micro font-normal",
                 rawActive
                   ? "bg-primary/18 text-foreground hover:bg-primary/24"
                   : "border-border/60 bg-background/22 text-foreground/80 hover:bg-background/38",
@@ -13585,8 +13604,8 @@ function toolIcon(name: string | null | undefined) {
   const normalized = name?.toLowerCase();
   if (normalized === "read") return FileText;
   if (normalized === "glob" || normalized === "grep") return Search;
-  if (normalized === "bash" || normalized === "powershell") return Terminal;
-  return Terminal;
+  if (normalized === "bash" || normalized === "powershell") return SquareTerminal;
+  return SquareTerminal;
 }
 
 function cleanToolOutput(value: unknown): unknown {

@@ -1,4 +1,22 @@
-import type { SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
+import type { ConversationWorkspaceVm, SessionWorkLocationVm, WorkspaceRootRef } from '@/types';
+
+/** Never borrow the bootstrap repository or a different sidebar selection. */
+export function terminalWorkspace(
+  workspaces: readonly ConversationWorkspaceVm[],
+  projectId: string | null | undefined,
+  location: SessionWorkLocationVm | null | undefined,
+) {
+  if (!projectId) return { scopeKey: null, activeWorkspacePath: null, workspaceName: undefined };
+  const project = workspaces.find(item => item.projectId === projectId);
+  const root = workspaceTabRootForLocation(location);
+  const path = root.kind === 'unavailable' ? null
+    : location?.kind === 'worktree' ? location.path : project?.workspacePath;
+  return {
+    scopeKey: workspaceRootKey(projectId, root.workspacePath || (location && location.kind !== 'main' ? '__unavailable__' : null)),
+    activeWorkspacePath: path?.trim() ? path : null,
+    workspaceName: project?.name ?? projectId,
+  };
+}
 
 /**
  * File root shown by a workspace tab (files, source control). It follows the

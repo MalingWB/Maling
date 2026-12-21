@@ -6,17 +6,17 @@ import {
   createServerConnection,
   deleteServerConnection,
   listRecentConnections,
-  listServerConnections,
   openDetachedWindow,
   openRemoteTerminal,
   updateServerConnection,
 } from '@/api';
+import { changeCandidate, refreshCandidates, useConnectionCandidates } from '@/lib/connection-candidates';
 import { parseDetachedRoute } from '@/lib/detached';
 import { useFeatureAvailability } from '@/lib/feature-availability';
 import { Page, PageHeader } from '@/components/PageScaffold';
+import { ConnectionDialog, actionErrorMessage } from '@/components/connections/ConnectionDialog';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { ConnectionDialog, actionErrorMessage } from '@/components/connections/ConnectionDialog';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -48,7 +48,7 @@ function authLabel(t: TFunction, method: ConnectionAuthMethod) {
 export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: string | null }) {
   const { t } = useTranslation();
   const { remoteConnectionsEnabled } = useFeatureAvailability();
-  const [connections, setConnections] = useState<ServerConnectionVm[]>([]);
+  const connections = useConnectionCandidates(remoteConnectionsEnabled, false);
   const [recent, setRecent] = useState<RecentConnectionVm[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -62,14 +62,14 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
   const [dialog, setDialog] = useState<{ editing: ServerConnectionVm | null } | null>(null);
   const requestIdRef = useRef(0);
 
-  const load = useCallback(() => {
+  const load = useCallback((recentOnly = false) => {
+    if (!remoteConnectionsEnabled) return;
     const requestId = ++requestIdRef.current;
     setLoading(true);
     setLoadError(false);
-    return Promise.all([listServerConnections(), listRecentConnections()])
-      .then(([nextConnections, nextRecent]) => {
+    return Promise.all([recentOnly ? undefined : refreshCandidates(), listRecentConnections()])
+      .then(([, nextRecent]) => {
         if (requestId !== requestIdRef.current) return;
-        setConnections(nextConnections);
         setRecent(nextRecent);
       })
       .catch(() => {
@@ -78,7 +78,7 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
       .finally(() => {
         if (requestId === requestIdRef.current) setLoading(false);
       });
-  }, []);
+  }, [remoteConnectionsEnabled]);
 
   useEffect(() => {
     void load();
@@ -88,10 +88,10 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
     setSaving(true);
     setDialogError(null);
     try {
-      if (dialog?.editing) await updateServerConnection(dialog.editing.id, input);
-      else await createServerConnection(input);
+      const saved = dialog?.editing ? await updateServerConnection(dialog.editing.id, input) : await createServerConnection(input);
+      changeCandidate(saved.id, saved);
       setDialog(null);
-      await load();
+      await load(true);
     } catch (error) {
       setDialogError(actionErrorMessage(t, error));
     } finally {
@@ -105,8 +105,9 @@ export function ConnectionsTerminalPage({ workspaceRoot }: { workspaceRoot?: str
     setDeleteError(null);
     try {
       await deleteServerConnection(deleting.id);
+      changeCandidate(deleting.id, null);
       setDeleting(null);
-      await load();
+      await load(true);
     } catch (error) {
       setDeleteError(actionErrorMessage(t, error));
     } finally {

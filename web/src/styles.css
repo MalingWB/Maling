@@ -350,8 +350,8 @@
   --workspace-main-surface-shadow:
     0 -8px 16px -8px color-mix(in srgb, var(--gold-window-edge-shadow) 85%, transparent),
     0 0 16px color-mix(in srgb, var(--gold-window-edge-shadow) 45%, transparent);
-  --gold-conversation-scrollbar-thumb: color-mix(in srgb, var(--foreground) 11%, transparent);
-  --gold-conversation-scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 22%, transparent);
+  --gold-conversation-scrollbar-thumb: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --gold-conversation-scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 15%, transparent);
   --workspace-editor-divider: color-mix(in srgb, var(--border) 55%, transparent);
   --workspace-editor-active-line: color-mix(in srgb, var(--muted) 35%, transparent);
   --workspace-editor-deleted-line: color-mix(in srgb, var(--destructive) 10%, transparent);
@@ -613,11 +613,38 @@
       background: transparent;
     }
 
+  }
+
+  /* Hybrid engines otherwise prefer native painting and ignore the WebKit thumb. */
+  @supports selector(::-webkit-scrollbar) {
+    .gold-themed-scrollbar.gold-conversation-scrollbar {
+      scrollbar-width: auto;
+      scrollbar-color: auto;
+    }
+  }
+
+  @media (forced-colors: none) {
+    .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-track,
+    .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-track-piece,
+    .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-corner,
     .gold-themed-scrollbar.gold-conversation-scrollbar:hover::-webkit-scrollbar-track {
       background: transparent;
     }
 
+    .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+      background: transparent;
+    }
+
+    .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-button {
+      display: none;
+    }
+
     .gold-themed-scrollbar.gold-conversation-scrollbar::-webkit-scrollbar-thumb {
+      min-height: 40px;
+      border: 2px solid transparent;
+      border-radius: 999px;
       background: var(--gold-conversation-scrollbar-thumb);
       background-clip: content-box;
     }
@@ -627,6 +654,38 @@
       background-clip: content-box;
     }
   }
+}
+
+/* Keep the glyph centered on the rail while the selected surface meets the dock. */
+.workspace-rail-icon[aria-pressed='true'] {
+  align-self: stretch;
+  width: auto;
+  margin-right: 4px;
+  padding-left: 4px;
+  border-radius: 0 999px 999px 0;
+  background: var(--card);
+  color: var(--card-foreground);
+}
+
+.workspace-rail-icon[aria-pressed='true']::before,
+.workspace-rail-icon[aria-pressed='true']::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  background: radial-gradient(circle at var(--rail-corner), transparent 9px, var(--card) 10px);
+}
+
+.workspace-rail-icon[aria-pressed='true']::before {
+  bottom: 100%;
+  --rail-corner: top right;
+}
+
+.workspace-rail-icon[aria-pressed='true']::after {
+  top: 100%;
+  --rail-corner: bottom right;
 }
 
 .workflow-graph {
