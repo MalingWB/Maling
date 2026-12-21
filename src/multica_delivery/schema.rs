@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 use uuid::Uuid;
 
-use super::{Delivery, DeliveryFields, FieldValue};
+use super::{Delivery, FieldValue};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -118,10 +118,26 @@ impl TryFrom<Vec<Definition>> for OutputSchema {
     }
 }
 
+/// Only file fields can name attachments. An HTTP(S) link is a value, not a reference.
+pub(super) enum AttachmentRef {
+    Local,
+    Existing(Uuid),
+}
+
 impl OutputSchema {
     /// Checks shape only. The Runtime must still resolve material locators and
     /// verify ownership of existing attachments, defects and blocking issues.
     pub fn validate(&self, delivery: &Delivery) -> Result<(), SchemaError> {
+        self.validate_with_attachments(delivery, |_| {})
+    }
+
+    /// Collect references during validation without re-parsing links or UUIDs.
+    /// The caller may act on the collected values only after the entire draft validates.
+    pub(super) fn validate_with_attachments(
+        &self,
+        delivery: &Delivery,
+        mut collect: impl FnMut(AttachmentRef),
+    ) -> Result<(), SchemaError> {
         let Some(fields) = delivery.fields() else {
             // A block has its own reason/category contract, not completion fields.
             return Ok(());
@@ -130,8 +146,8 @@ impl OutputSchema {
             let Some(definition) = self.0.get(key) else {
                 return Err(SchemaError::UnexpectedField { key: key.clone() });
             };
-            if !definition.accepts(value) {
-                return Err(SchemaError::InvalidField { key: key.clone() });
+            if let Some(attachment) = definition.validate(key, value)? {
+                collect(attachment);
             }
         }
         for (key, rule) in &self.0 {
@@ -141,26 +157,15 @@ impl OutputSchema {
         }
         Ok(())
     }
-
-    /// Classify already validated fields. Links pass through unchanged; only a
-    /// UUID in a file field denotes an existing attachment, not ordinary text.
-    pub(super) fn needs_attachment_resolution(&self, fields: &DeliveryFields) -> bool {
-        fields.iter().any(|(key, value)| match value {
-            FieldValue::File(_) | FieldValue::Material(_) => true,
-            FieldValue::Text(text) => {
-                self.0
-                    .get(key)
-                    .is_some_and(|rule| matches!(rule.kind, Kind::File))
-                    && attachment_id(text)
-            }
-            FieldValue::Number(_) => false,
-        })
-    }
 }
 
 impl FieldRule {
-    fn accepts(&self, value: &FieldValue) -> bool {
-        match (self.kind, value) {
+    fn validate(
+        &self,
+        key: &str,
+        value: &FieldValue,
+    ) -> Result<Option<AttachmentRef>, SchemaError> {
+        let valid = match (self.kind, value) {
             (Kind::Number, FieldValue::Number(_)) => true,
             (Kind::Text | Kind::Long, FieldValue::Text(text)) => !text.trim().is_empty(),
             (Kind::Enum, FieldValue::Text(text)) => self.options.contains(text),
@@ -169,15 +174,27 @@ impl FieldRule {
                     || DateTime::parse_from_rfc3339(text).is_ok()
             }
             (Kind::Link, FieldValue::Text(text)) => http_link(text),
-            (Kind::File, FieldValue::File(_) | FieldValue::Material(_)) => true,
-            (Kind::File, FieldValue::Text(text)) => http_link(text) || attachment_id(text),
+            (Kind::File, FieldValue::File(_) | FieldValue::Material(_)) => {
+                return Ok(Some(AttachmentRef::Local));
+            }
+            (Kind::File, FieldValue::Text(text)) => {
+                if text.len() == 36
+                    && let Ok(id) = Uuid::try_parse(text)
+                    && !id.is_nil()
+                {
+                    return Ok(Some(AttachmentRef::Existing(id)));
+                }
+                http_link(text)
+            }
             _ => false,
+        };
+        if !valid {
+            return Err(SchemaError::InvalidField {
+                key: key.to_owned(),
+            });
         }
+        Ok(None)
     }
-}
-
-fn attachment_id(text: &str) -> bool {
-    text.len() == 36 && Uuid::try_parse(text).is_ok_and(|id| !id.is_nil())
 }
 
 fn http_link(text: &str) -> bool {

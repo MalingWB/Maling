@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod references;
+
 const WATCHDOG: Duration = Duration::from_secs(5);
 const ID: &str = "153154f9-aa5f-49ea-b808-bb495d4614d7";
 
@@ -29,6 +31,10 @@ fn publish(
     write_result(&turn, result);
     let revision = store.promote(turn, &f.finish()).unwrap();
     (authority(task, &f, schema), revision)
+}
+
+fn never_verify(_: VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError> {
+    panic!("unexpected resource verification")
 }
 
 fn never_send(_: SubmissionRequest<'_>) -> SubmissionReply {
@@ -55,7 +61,14 @@ fn assert_denied(
     revision: u64,
     live: Option<&SubmissionAuthority>,
 ) -> StoreError {
-    let result = store.submit(task, revision, Automatic, || live.cloned(), never_send);
+    let result = store.submit(
+        task,
+        revision,
+        Automatic,
+        || live.cloned(),
+        never_verify,
+        never_send,
+    );
     let error = result.expect_err("unexpected admission");
     assert!(!has_operation(store));
     error
@@ -78,6 +91,7 @@ fn observe(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> 
             revision,
             Explicit,
             || Some(live.clone()),
+            never_verify,
             never_send,
         )
         .unwrap()
@@ -161,6 +175,7 @@ fn admission_requires_confirmed_start_exact_schema_and_current_finished_source()
             revision,
             Automatic,
             || Some(live.clone()),
+            never_verify,
             |_| SubmissionReply::Accepted,
         )
         .unwrap();
@@ -269,6 +284,7 @@ fn file_links_and_an_ordinary_text_uuid_are_sent_verbatim_as_values() {
             revision,
             Explicit,
             || Some(live.clone()),
+            never_verify,
             |request| {
                 sent = Some(request.operation_id);
                 assert_eq!(request.task, &task);
@@ -342,6 +358,7 @@ fn fail_and_blocked_reports_keep_their_exact_conclusion_and_payload_after_accept
                 revision,
                 Automatic,
                 || Some(live.clone()),
+                never_verify,
                 |request| {
                     assert_eq!(request.task, &task);
                     assert_eq!(request.revision, revision);
@@ -361,42 +378,18 @@ fn fail_and_blocked_reports_keep_their_exact_conclusion_and_payload_after_accept
 }
 
 #[test]
-fn unverified_references_and_proposed_defects_are_not_stripped_or_sent() {
-    use serde_json::json;
-    for (schema, result) in [
-        (
-            Some(REPORT_SCHEMA),
-            json!({"conclusion":"pass", "fields":{"report":ID}}),
-        ),
-        (
-            Some(REPORT_SCHEMA),
-            json!({"conclusion":"fail", "reason":"mismatch", "fields":{"report":ID}}),
-        ),
-        (
-            None,
-            json!({"conclusion":"fail", "reason":"mismatch", "bug_ids":[ID]}),
-        ),
-        (
-            None,
-            json!({"conclusion":"fail", "reason":"mismatch", "defects":[
-                {"title":"wrong total", "severity":"major", "found_stage":"test"}
-            ]}),
-        ),
-        (
-            Some(REPORT_SCHEMA),
-            json!({"conclusion":"blocked", "category":"issue",
-            "reason":"waiting", "block_issue_id":ID}),
-        ),
-    ] {
-        let (_tmp, paths, task) = setup();
-        let store = DeliveryStore::open(&paths).unwrap();
-        let (live, revision) = publish(&store, &task, schema, result.to_string().as_bytes());
-        let before = record(&store, &task);
-        assert_unsupported(&store, &live, revision);
-        let after = record(&store, &task);
-        assert_eq!(after.revision, revision);
-        assert_eq!(after.draft, before.draft);
-    }
+fn proposed_defects_are_not_stripped_or_sent() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let result = serde_json::json!({"conclusion":"fail", "reason":"mismatch", "defects":[
+        {"title":"wrong total", "severity":"major", "found_stage":"test"}
+    ]});
+    let (live, revision) = publish(&store, &task, None, result.to_string().as_bytes());
+    let before = record(&store, &task);
+    assert_unsupported(&store, &live, revision);
+    let after = record(&store, &task);
+    assert_eq!(after.revision, revision);
+    assert_eq!(after.draft, before.draft);
 }
 
 #[test]
@@ -479,6 +472,7 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
                 revision,
                 Automatic,
                 || Some(live.clone()),
+                never_verify,
                 |_| SubmissionReply::Unknown,
             )
             .unwrap();
@@ -501,7 +495,14 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
         );
         assert!(
             matches!(
-                store.submit(&task, revision, Explicit, || Some(live.clone()), never_send),
+                store.submit(
+                    &task,
+                    revision,
+                    Explicit,
+                    || Some(live.clone()),
+                    never_verify,
+                    never_send
+                ),
                 Err(StoreError::Corrupt)
             ),
             "{damage}"
@@ -525,6 +526,7 @@ fn detail_load_uses_one_read_only_statement_with_two_primary_key_lookups() {
             revision,
             Automatic,
             || Some(live.clone()),
+            never_verify,
             |_| SubmissionReply::Accepted,
         )
         .unwrap();
@@ -665,6 +667,7 @@ fn automatic_and_explicit_racing_after_preflight_share_one_operation() {
                     revision,
                     Automatic,
                     || Some(live.clone()),
+                    never_verify,
                     |request| {
                         sent = Some(request.operation_id);
                         SubmissionReply::Accepted
@@ -703,6 +706,7 @@ fn replacement_winning_the_writer_fences_a_previously_read_pass() {
                 revision,
                 Automatic,
                 || Some(live.clone()),
+                never_verify,
                 never_send,
             )
         },
@@ -740,6 +744,7 @@ fn losing_authority_while_waiting_for_the_writer_leaves_no_intent() {
                         None
                     }
                 },
+                never_verify,
                 never_send,
             )
         },
@@ -768,6 +773,7 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
             revision,
             Automatic,
             || Some(live.clone()),
+            never_verify,
             |request| {
                 sent = Some(request.operation_id);
                 let (tx, rx) = mpsc::channel();
@@ -851,6 +857,7 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
             latest,
             Explicit,
             || Some(authority(task, &retry, None)),
+            never_verify,
             |request| {
                 assert_eq!(request.revision, latest);
                 assert_eq!(Some(request.delivery), replacement.draft.as_ref());
@@ -879,6 +886,7 @@ fn authority_lost_after_durable_intent_is_not_sent_and_only_a_new_revision_can_s
             revision,
             Automatic,
             || (!has_operation(&peer)).then(|| live.clone()),
+            never_verify,
             never_send,
         )
         .unwrap();
@@ -899,6 +907,7 @@ fn confirmed_rejection_survives_reopen_and_allows_only_atomic_replacement() {
             revision,
             Automatic,
             || Some(live.clone()),
+            never_verify,
             |request| {
                 sent = Some(request.operation_id);
                 SubmissionReply::Rejected
@@ -928,6 +937,7 @@ fn accepted_and_unknown_remain_bound_after_loss_of_authority_in_transport() {
                 revision,
                 Automatic,
                 || sent.get().is_none().then(|| live.clone()),
+                never_verify,
                 |request| {
                     sent.set(Some(request.operation_id));
                     reply
@@ -971,6 +981,7 @@ fn failed_intent_commit_never_reaches_transport() {
         revision,
         Automatic,
         || Some(live.clone()),
+        never_verify,
         never_send,
     );
     assert!(!veto.load(Ordering::SeqCst));
@@ -1018,6 +1029,7 @@ fn failed_receipt_commit_cannot_report_acceptance_or_replay_on_reopen() {
         revision,
         Automatic,
         || Some(live.clone()),
+        never_verify,
         |request| {
             sent = Some(request.operation_id);
             veto.store(true, Ordering::SeqCst);
@@ -1041,6 +1053,7 @@ fn interruption_inside_transport_leaves_only_the_original_intent_on_restart() {
             revision,
             Automatic,
             || Some(live.clone()),
+            never_verify,
             |request| std::panic::panic_any(request.operation_id),
         )
     }))
@@ -1060,7 +1073,14 @@ fn publish_with_reply(
 ) -> (SubmissionAuthority, Submission) {
     let (live, revision) = publish(store, task, None, PASS);
     let op = store
-        .submit(task, revision, Automatic, || Some(live.clone()), |_| reply)
+        .submit(
+            task,
+            revision,
+            Automatic,
+            || Some(live.clone()),
+            never_verify,
+            |_| reply,
+        )
         .unwrap();
     assert_eq!(op.revision, revision);
     (live, op)
@@ -1070,7 +1090,14 @@ fn publish_with_reply(
 fn assert_corrupt_binding(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) {
     let task = &live.task;
     let detail = store.load(&task.owner, &task.remote_task_id);
-    let repeated = store.submit(task, revision, Explicit, || Some(live.clone()), never_send);
+    let repeated = store.submit(
+        task,
+        revision,
+        Explicit,
+        || Some(live.clone()),
+        never_verify,
+        never_send,
+    );
     assert!(
         matches!(detail, Err(StoreError::Corrupt)) && matches!(repeated, Err(StoreError::Corrupt)),
         "load={detail:?}, submit={repeated:?}"
@@ -1164,6 +1191,7 @@ fn inconsistent_projection_after_preflight_is_rechecked_by_the_writer() {
                 op.revision,
                 Explicit,
                 || Some(live.clone()),
+                never_verify,
                 never_send,
             )
         },
@@ -1211,6 +1239,7 @@ fn inconsistent_unsent_operation_cannot_be_erased_by_replacement() {
             revision,
             Automatic,
             || (!has_operation(&peer)).then(|| live.clone()),
+            never_verify,
             never_send,
         )
         .unwrap();

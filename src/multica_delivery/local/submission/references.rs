@@ -1,0 +1,125 @@
+//! Read-only evidence for one proposed submission, never permission to send.
+
+use std::collections::BTreeSet;
+
+use uuid::Uuid;
+
+use super::super::{DeliveryRecord, DeliveryTask, FileError, StoreError, checked_schema};
+use crate::multica_delivery::{BlockCategory, Delivery, schema::AttachmentRef};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourceRef {
+    Attachment(Uuid),
+    Defect(Uuid),
+    BlockingIssue(Uuid),
+}
+
+pub struct VerificationRequest<'a> {
+    pub task: &'a DeliveryTask,
+    pub revision: u64,
+    pub references: &'a BTreeSet<ResourceRef>,
+}
+
+pub struct VerificationEvidence {
+    pub task: DeliveryTask,
+    pub revision: u64,
+    pub bindings: Vec<ResourceBinding>,
+}
+
+pub struct ResourceBinding {
+    pub reference: ResourceRef,
+    /// Actual owner of the attachment or defect, or the Issue blocked by BlockingIssue.
+    pub issue_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum VerificationError {
+    #[error("delivery.verification.unavailable")]
+    Unavailable,
+    #[error("delivery.verification.unverified")]
+    Unverified,
+}
+
+impl VerificationEvidence {
+    fn check(
+        self,
+        task: &DeliveryTask,
+        revision: u64,
+        mut required: BTreeSet<ResourceRef>,
+    ) -> Result<(), VerificationError> {
+        if self.task != *task || self.revision != revision || self.bindings.len() != required.len()
+        {
+            return Err(VerificationError::Unverified);
+        }
+        // With equal counts, removing each typed reference exactly once proves coverage.
+        for binding in self.bindings {
+            if Some(binding.issue_id.as_str()) != task.owner.issue_id.as_deref()
+                || !required.remove(&binding.reference)
+            {
+                return Err(VerificationError::Unverified);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn checked_draft(
+    record: &DeliveryRecord,
+) -> Result<(&Delivery, BTreeSet<ResourceRef>), StoreError> {
+    let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
+    let (schema, _) = checked_schema(record.output_schema.as_deref())?;
+    let mut required = BTreeSet::new();
+    let mut local = false;
+    schema
+        .validate_with_attachments(draft, |attachment| match attachment {
+            AttachmentRef::Local => local = true,
+            AttachmentRef::Existing(id) => {
+                if record.submission.is_none() {
+                    required.insert(ResourceRef::Attachment(id));
+                }
+            }
+        })
+        .map_err(FileError::Schema)?;
+    if local || matches!(draft, Delivery::Fail { defects, .. } if !defects.is_empty()) {
+        return Err(StoreError::UnsupportedSubmission);
+    }
+    if record.submission.is_some() {
+        return Ok((draft, required));
+    }
+    match draft {
+        Delivery::Fail { bug_ids, .. } => {
+            required.extend(bug_ids.iter().copied().map(ResourceRef::Defect));
+        }
+        Delivery::Blocked {
+            category: BlockCategory::Issue(id),
+            ..
+        } => {
+            // A claim may carry an opaque Issue ID. When it is a UUID, compare
+            // identities rather than spellings before requesting any evidence.
+            if let Some(issue) = record.task.owner.issue_id.as_deref()
+                && Uuid::try_parse(issue).is_ok_and(|issue| issue == *id)
+            {
+                return Err(VerificationError::Unverified.into());
+            }
+            required.insert(ResourceRef::BlockingIssue(*id));
+        }
+        Delivery::Pass { .. } | Delivery::Blocked { .. } => {}
+    }
+    Ok((draft, required))
+}
+
+pub(super) fn verify_batch(
+    record: &DeliveryRecord,
+    required: BTreeSet<ResourceRef>,
+    verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
+) -> Result<(), VerificationError> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let evidence = verify(VerificationRequest {
+        task: &record.task,
+        revision: record.revision,
+        references: &required,
+    })?;
+    evidence.check(&record.task, record.revision, required)
+}

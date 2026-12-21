@@ -40,6 +40,8 @@ pub enum StoreError {
     InvalidSource,
     #[error("delivery.unsupported_submission")]
     UnsupportedSubmission,
+    #[error(transparent)]
+    Verification(#[from] VerificationError),
     #[error("delivery.conflict")]
     Conflict,
     #[error("delivery.not_found")]

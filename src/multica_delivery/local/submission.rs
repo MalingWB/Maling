@@ -8,13 +8,13 @@ use rusqlite::{
 use uuid::Uuid;
 
 use super::{
-    Delivery, DeliverySource, DeliveryStore, DeliveryTask, FileError, RemoteRetryOwner, StoreError,
-    checked_schema, store,
+    Delivery, DeliverySource, DeliveryStore, DeliveryTask, RemoteRetryOwner, StoreError, store,
 };
-use crate::multica_delivery::BlockCategory;
 
 mod pending;
 pub use pending::*;
+mod references;
+pub use references::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionMode {
@@ -205,12 +205,15 @@ impl DeliveryStore {
     /// Backend only. `live` must be a short, independent local lookup, without
     /// network or delivery DB access. It runs again after acquiring the writer,
     /// then immediately before the single simulated send, outside all store locks.
+    /// `verify` is a read-only batch lookup outside the transaction. Competing
+    /// callers may both verify, but only one can commit an intent and send.
     pub fn submit(
         &self,
         task: &DeliveryTask,
         expected_revision: u64,
         mode: SubmissionMode,
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
+        verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
         task.validate()?;
@@ -239,28 +242,8 @@ impl DeliveryStore {
         if !authorized(live()) {
             return Err(StoreError::InvalidClaim);
         }
-        let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
-        let (schema, _) = checked_schema(record.output_schema.as_deref())?;
-        schema.validate(draft).map_err(FileError::Schema)?;
-        let supported = match draft {
-            Delivery::Pass { fields, .. } => !schema.needs_attachment_resolution(fields),
-            Delivery::Fail {
-                fields,
-                defects,
-                bug_ids,
-                ..
-            } => {
-                defects.is_empty()
-                    && bug_ids.is_empty()
-                    && !schema.needs_attachment_resolution(fields)
-            }
-            Delivery::Blocked { category, .. } => {
-                matches!(category, BlockCategory::Upstream | BlockCategory::Other)
-            }
-        };
-        if !supported {
-            return Err(StoreError::UnsupportedSubmission);
-        }
+        let (draft, required) = references::checked_draft(&record)?;
+        let verification = references::verify_batch(&record, required, verify);
 
         // A published revision is immutable. Only recheck its binding and publication
         // marker under the writer; never read or parse the body a second time.
@@ -290,15 +273,27 @@ impl DeliveryStore {
             if !authorized(live()) {
                 return Err(StoreError::InvalidClaim);
             }
-            if let Some(existing) = current(
+            let existing = current(
                 &tx,
                 &key,
                 &scope,
                 &task.remote_task_id,
                 Some(expected_revision),
-            )? {
+            )?;
+            // An observer skipped verification. Its operation can settle while
+            // waiting, but cannot disappear or be replaced on the same revision.
+            if let Some(observed) = &record.submission
+                && existing
+                    .as_ref()
+                    .is_none_or(|op| op.operation_id != observed.operation_id)
+            {
+                return Err(StoreError::Corrupt);
+            }
+            if let Some(existing) = existing {
                 return Ok(existing);
             }
+            // Evidence gates a new intent, not observation of a concurrent winner.
+            verification?;
             let initiation = match mode {
                 SubmissionMode::Automatic => "automatic",
                 SubmissionMode::Explicit => "explicit",

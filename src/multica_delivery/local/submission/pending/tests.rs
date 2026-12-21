@@ -50,6 +50,7 @@ fn unknown_submission_reopens_as_the_same_operation_for_verification() {
             revision,
             SubmissionMode::Automatic,
             || Some(live.clone()),
+            |_| panic!("a link is not a resource reference"),
             |_| SubmissionReply::Unknown,
         )
         .unwrap();

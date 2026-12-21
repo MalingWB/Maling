@@ -784,6 +784,7 @@ fn run_direct_first_turn(case: Case) {
                 record.revision,
                 SubmissionMode::Automatic,
                 live,
+                |_| panic!("the retry draft has no references to verify"),
                 |request| {
                     assert_eq!(request.task, &claim);
                     assert_eq!(request.revision, record.revision);
@@ -819,6 +820,7 @@ fn run_direct_first_turn(case: Case) {
                 record.revision,
                 SubmissionMode::Explicit,
                 live,
+                |_| panic!("the accepted retry was verified again"),
                 |_| panic!("the accepted retry was sent twice"),
             )
             .unwrap();
