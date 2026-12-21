@@ -77,7 +77,10 @@ export function reconcileSidebarPageRuntime(
         const before = findConversationTask(atRequest, row.projectId, row.taskId, row.taskUuid);
         const activityChanged = now.activityRevision !== before?.activityRevision
           || (before && !dequal(now.activity ?? null, before.activity ?? null));
-        const liveRunChanged = now.liveRunRevision !== before?.liveRunRevision;
+        // A page discovering a new run resets its counter. Only live events
+        // on that run can advance it, even if the old run had the same count.
+        const baseline = now.latestRun?.runId === before?.latestRun?.runId ? before?.liveRunRevision : undefined;
+        const liveRunChanged = now.liveRunRevision !== baseline;
         const runChanged = liveRunChanged || !before || !dequal(now.latestRun ?? null, before.latestRun ?? null);
         if ((runChanged || activityChanged) && !advancesRun(now, row)) {
           facts = now;
