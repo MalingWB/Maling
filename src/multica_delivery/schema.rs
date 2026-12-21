@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 use uuid::Uuid;
 
-use super::{Delivery, FieldValue};
+use super::{Delivery, DeliveryFields, FieldValue};
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,6 +141,21 @@ impl OutputSchema {
         }
         Ok(())
     }
+
+    /// Classify already validated fields. Links pass through unchanged; only a
+    /// UUID in a file field denotes an existing attachment, not ordinary text.
+    pub(super) fn needs_attachment_resolution(&self, fields: &DeliveryFields) -> bool {
+        fields.iter().any(|(key, value)| match value {
+            FieldValue::File(_) | FieldValue::Material(_) => true,
+            FieldValue::Text(text) => {
+                self.0
+                    .get(key)
+                    .is_some_and(|rule| matches!(rule.kind, Kind::File))
+                    && attachment_id(text)
+            }
+            FieldValue::Number(_) => false,
+        })
+    }
 }
 
 impl FieldRule {
@@ -155,13 +170,14 @@ impl FieldRule {
             }
             (Kind::Link, FieldValue::Text(text)) => http_link(text),
             (Kind::File, FieldValue::File(_) | FieldValue::Material(_)) => true,
-            (Kind::File, FieldValue::Text(text)) => {
-                http_link(text)
-                    || (text.len() == 36 && Uuid::try_parse(text).is_ok_and(|id| !id.is_nil()))
-            }
+            (Kind::File, FieldValue::Text(text)) => http_link(text) || attachment_id(text),
             _ => false,
         }
     }
+}
+
+fn attachment_id(text: &str) -> bool {
+    text.len() == 36 && Uuid::try_parse(text).is_ok_and(|id| !id.is_nil())
 }
 
 fn http_link(text: &str) -> bool {

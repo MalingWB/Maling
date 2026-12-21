@@ -1,0 +1,464 @@
+use std::cmp::Reverse;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use rusqlite::StatementStatus;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use uuid::Uuid;
+
+use super::*;
+use crate::config::RemoteRetryOwner;
+use crate::multica_delivery::local::{
+    SubmissionAuthority, SubmissionMode, SubmissionReply, SubmissionState, source::DirectFixture,
+    tests::setup,
+};
+use PendingCategory::{Revise, Verify};
+
+fn scope(owner: &RemoteRetryOwner) -> PendingScope {
+    PendingScope {
+        origin: owner.origin.clone(),
+        workspace_id: owner.workspace_id.clone(),
+        runtime_id: owner.runtime_id.clone(),
+    }
+}
+
+#[test]
+fn unknown_submission_reopens_as_the_same_operation_for_verification() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let fixture = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let schema = br#"[{"key":"pr","type":"link","required":true}]"#;
+    let turn = store
+        .begin(&task, Some(schema), fixture.source.clone(), 0)
+        .unwrap();
+    std::fs::write(
+        turn.path().join("result.json"),
+        br#"{"conclusion":"pass","fields":{"pr":"https://git.test/42"}}"#,
+    )
+    .unwrap();
+    let revision = store.promote(turn, &fixture.finish()).unwrap();
+    let live = SubmissionAuthority {
+        task: task.clone(),
+        source: fixture.source,
+        output_schema: Some(schema.to_vec()),
+        start_confirmed: true,
+    };
+    let submission = store
+        .submit_pass(
+            &task,
+            revision,
+            SubmissionMode::Automatic,
+            || Some(live.clone()),
+            |_| SubmissionReply::Unknown,
+        )
+        .unwrap();
+    assert_eq!(submission.state, SubmissionState::Unknown);
+    drop(store);
+
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    let current = || Some(scope(&task.owner));
+    let page = reopened.pending_submissions(current, Verify, None).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].remote_task_id, task.remote_task_id);
+    assert_eq!(page.items[0].submission.as_ref().unwrap(), &submission);
+    assert!(page.next_cursor.is_none());
+    assert!(
+        reopened
+            .pending_submissions(current, Revise, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+// Populate only the operation index and rows: the listing cannot rely on a draft.
+fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
+    let key = scope_key(&owner.origin, &owner.workspace_id, &owner.runtime_id).unwrap();
+    let mut conn = db.connection().unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut insert = tx
+        .prepare(
+            "INSERT INTO delivery_operations
+         (task_key, scope, remote_task_id, operation_id, revision, mode, state, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'explicit', ?6, ?7)",
+        )
+        .unwrap();
+    for n in 0..count {
+        let id = format!("task-{n:04}");
+        let state = ["intent", "unknown", "not_sent", "rejected", "accepted"][n % 5];
+        insert
+            .execute(params![
+                store::key(owner, &id).unwrap(),
+                key,
+                id,
+                Uuid::new_v4().to_string(),
+                n + 1,
+                state,
+                1_700_000_000_000_i64 + (n % 3) as i64,
+            ])
+            .unwrap();
+    }
+    drop(insert);
+    tx.commit().unwrap();
+}
+
+#[test]
+fn cursor_cannot_authorize_or_cross_category_server_account_workspace_or_runtime() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    let owner = task.owner;
+    seed(&db, &owner, 126); // 51 to verify, 50 to revise, 25 accepted.
+    let current = || Some(scope(&owner));
+    let first = db.pending_submissions(current, Verify, None).unwrap();
+    let cursor = first.next_cursor.as_ref();
+    assert!(cursor.is_some());
+    assert!(matches!(
+        db.pending_submissions(|| None, Verify, cursor),
+        Err(StoreError::InvalidClaim)
+    ));
+    assert!(matches!(
+        db.pending_submissions(current, Revise, cursor),
+        Err(StoreError::Conflict)
+    ));
+
+    let mut others: [RemoteRetryOwner; 4] = std::array::from_fn(|_| owner.clone());
+    others[0].origin.server = "https://other.test".into();
+    others[1].origin.account = "other@test".into();
+    others[2].workspace_id = "workspace-2".into();
+    others[3].runtime_id = "runtime-2".into();
+    for other in others {
+        seed(&db, &other, 1); // Same task-0000, different scope.
+        let switched = || Some(scope(&other));
+        let page = db.pending_submissions(switched, Verify, None).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].remote_task_id, "task-0000");
+        assert!(matches!(
+            db.pending_submissions(switched, Verify, cursor),
+            Err(StoreError::Conflict)
+        ));
+    }
+    let last = db.pending_submissions(current, Verify, cursor).unwrap();
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].remote_task_id, "task-0000");
+    assert!(last.next_cursor.is_none());
+    assert_ne!(
+        scope_key(&owner.origin, "a:b", "c").unwrap(),
+        scope_key(&owner.origin, "a", "b:c").unwrap()
+    );
+}
+
+#[test]
+fn corrupt_operation_at_page_boundary_preserves_its_locator_neighbors_and_cursor() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    seed(&db, &task.owner, 126);
+    let current = || Some(scope(&task.owner));
+    let original = db.pending_submissions(current, Verify, None).unwrap();
+    let boundary = original.items.last().unwrap();
+    db.connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_operations SET operation_id=?1 WHERE remote_task_id=?2",
+            params![Uuid::nil().to_string(), boundary.remote_task_id],
+        )
+        .unwrap();
+
+    let page = db.pending_submissions(current, Verify, None).unwrap();
+    assert_eq!(page.items.len(), PAGE_SIZE);
+    let (last, others) = page.items.split_last().unwrap();
+    assert!(others.iter().all(|item| item.submission.is_ok()));
+    assert_eq!(last.remote_task_id, boundary.remote_task_id);
+    assert_eq!(last.updated_at, boundary.updated_at);
+    assert!(matches!(&last.submission, Err(StoreError::Corrupt)));
+    let next = db
+        .pending_submissions(current, Verify, page.next_cursor.as_ref())
+        .unwrap();
+    assert_eq!(next.items.len(), 1);
+    assert_eq!(next.items[0].remote_task_id, "task-0000");
+    assert!(next.items[0].submission.is_ok());
+}
+
+#[test]
+fn invalid_or_revoked_scope_never_returns_a_page() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    seed(&db, &task.owner, 1);
+    let mut invalid = scope(&task.owner);
+    invalid.runtime_id.clear();
+    assert!(matches!(
+        db.pending_submissions(|| Some(invalid.clone()), Verify, None),
+        Err(StoreError::InvalidClaim)
+    ));
+
+    let mut switched = scope(&task.owner);
+    switched.runtime_id = "runtime-2".into();
+    let mut scopes = [scope(&task.owner), switched].into_iter();
+    assert!(matches!(
+        db.pending_submissions(|| scopes.next(), Verify, None),
+        Err(StoreError::InvalidClaim)
+    ));
+
+    // Revoke during sqlite3_step, not just before requesting the next page.
+    let live = Arc::new(AtomicBool::new(true));
+    let revoke = Arc::clone(&live);
+    db.connection().unwrap().progress_handler(
+        1,
+        Some(move || {
+            revoke.store(false, Ordering::Relaxed);
+            false
+        }),
+    );
+    let current = || live.load(Ordering::Relaxed).then(|| scope(&task.owner));
+    assert!(matches!(
+        db.pending_submissions(current, Verify, None),
+        Err(StoreError::InvalidClaim)
+    ));
+    assert!(!live.load(Ordering::Relaxed));
+}
+
+// SQLite authorizes a SELECT at preparation (including automatic reprepare).
+// Count actual executions separately via StatementStatus::Run in check_seek.
+fn allow_summary_only(db: &DeliveryStore) -> Arc<AtomicUsize> {
+    let select_authorizations = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&select_authorizations);
+    db.connection()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select => {
+                count.fetch_add(1, Ordering::Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read {
+                table_name: "delivery_operations",
+                column_name:
+                    "scope" | "category" | "task_key" | "remote_task_id" | "operation_id" | "revision"
+                    | "mode" | "state" | "updated_at",
+            } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+    select_authorizations
+}
+
+fn check_seek(
+    db: &DeliveryStore,
+    key: &[u8],
+    category: PendingCategory,
+    after: Option<&PendingCursor>,
+) {
+    let conn = db.connection().unwrap();
+    let sql = page_sql(after);
+    let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let plan = page_rows(&mut explain, key, category, after)
+        .unwrap()
+        .mapped(|row| row.get::<_, String>(3))
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        matches!(plan.as_slice(), [step] if step.starts_with("SEARCH delivery_operations ")
+        && step.contains("delivery_operations_pending") && step.contains("scope=? AND category=?")
+        && (after.is_none() || step.contains("(updated_at,task_key)<(?,?)"))),
+        "{plan:?}"
+    );
+
+    let mut stmt = conn.prepare(&sql).unwrap();
+    assert!(stmt.readonly());
+    let mut rows = page_rows(&mut stmt, key, category, after).unwrap();
+    let mut fetched = 0;
+    while rows.next().unwrap().is_some() {
+        fetched += 1;
+    }
+    drop(rows);
+    let runs = stmt.get_status(StatementStatus::Run);
+    let reprepares = stmt.get_status(StatementStatus::RePrepare);
+    eprintln!(
+        "{plan:?}, fetched={fetched}, runs={runs}, reprepares={reprepares}, vm_steps={}",
+        stmt.get_status(StatementStatus::VmStep)
+    );
+    assert_eq!(fetched, PAGE_SIZE + 1);
+    assert_eq!(runs, 1);
+    assert_eq!(reprepares, 0);
+    assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+    assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+}
+
+#[test]
+fn five_thousand_mixed_operations_page_by_index_without_details_or_timestamp_gaps() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    let owner = task.owner;
+    seed(&db, &owner, 5_000);
+    let select_authorizations = allow_summary_only(&db);
+    let key = scope_key(&owner.origin, &owner.workspace_id, &owner.runtime_id).unwrap();
+    for category in [Verify, Revise] {
+        let mut expected: Vec<_> = (0..5_000_usize)
+            .filter_map(|n| {
+                let state = match (category, n % 5) {
+                    (Verify, 0) => SubmissionState::Intent,
+                    (Verify, 1) => SubmissionState::Unknown,
+                    (Revise, 2) => SubmissionState::NotSent,
+                    (Revise, 3) => SubmissionState::Rejected,
+                    _ => return None,
+                };
+                Some((n, state))
+            })
+            .collect();
+        expected.sort_unstable_by_key(|(n, _)| Reverse((n % 3, *n)));
+        let mut cursor = None;
+        let pages = expected.chunks(PAGE_SIZE);
+        let total = pages.len();
+        for (index, chunk) in pages.enumerate() {
+            let before = select_authorizations.load(Ordering::Relaxed);
+            let start = Instant::now();
+            let page = db
+                .pending_submissions(|| Some(scope(&owner)), category, cursor.as_ref())
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(select_authorizations.load(Ordering::Relaxed), before + 1);
+            if index == 0 || index + 2 == total {
+                eprintln!(
+                    "pending rows=5000 {category:?} page={}/{} read={elapsed:?}",
+                    index + 1,
+                    total
+                );
+                check_seek(&db, &key, category, cursor.as_ref());
+            }
+            assert_eq!(page.items.len(), chunk.len());
+            for (item, (n, state)) in page.items.iter().zip(chunk) {
+                assert_eq!(item.remote_task_id, format!("task-{n:04}"));
+                assert_eq!(item.updated_at, 1_700_000_000_000_i64 + (n % 3) as i64);
+                let submission = item.submission.as_ref().unwrap();
+                assert_eq!(submission.revision, (*n + 1) as u64);
+                assert_eq!(submission.mode, SubmissionMode::Explicit);
+                assert_eq!(submission.state, *state);
+            }
+            cursor = page.next_cursor;
+            assert_eq!(cursor.is_some(), index + 1 < total);
+        }
+    }
+}
+
+fn assert_verify_pages_with_one_corrupt_id(
+    db: &DeliveryStore,
+    owner: &RemoteRetryOwner,
+    corrupt_id: &str,
+) {
+    let current = || Some(scope(owner));
+    let first = db.pending_submissions(current, Verify, None).unwrap();
+    assert_eq!(first.items.len(), PAGE_SIZE);
+    let cursor = first
+        .next_cursor
+        .expect("51 pending tasks require a second page");
+    let last = db
+        .pending_submissions(current, Verify, Some(&cursor))
+        .unwrap();
+    assert!(last.next_cursor.is_none());
+    let mut items = first.items;
+    items.extend(last.items);
+    assert_eq!(items.len(), 51);
+
+    // Check membership and binding independently of how a damaged row is ordered.
+    items.sort_unstable_by(|a, b| a.remote_task_id.cmp(&b.remote_task_id));
+    let expected = (0_u64..126).filter(|n| n % 5 < 2);
+    for (item, n) in items.iter().zip(expected) {
+        let id = format!("task-{n:04}");
+        assert_eq!(item.remote_task_id, id);
+        if id == corrupt_id {
+            assert!(matches!(&item.submission, Err(StoreError::Corrupt)));
+        } else {
+            assert_eq!(item.submission.as_ref().unwrap().revision, n + 1, "{id}");
+        }
+    }
+}
+
+#[test]
+fn corrupt_projection_invalid_utf8_preserves_original_task_and_neighbors() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    seed(&db, &task.owner, 126);
+    let changed = db.connection().unwrap().execute(
+        "UPDATE delivery_operations SET remote_task_id=CAST(X'FF' AS TEXT) WHERE remote_task_id='task-0125'",
+        [],
+    ).unwrap();
+    assert_eq!(changed, 1);
+    assert_verify_pages_with_one_corrupt_id(&db, &task.owner, "task-0125");
+}
+
+#[test]
+fn corrupt_projection_duplicate_sort_key_cannot_hide_or_impersonate_a_task_across_pages() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    seed(&db, &task.owner, 126);
+    // Rows 50 and 51 now have the same updated_at and projected remote_task_id.
+    let changed = db.connection().unwrap().execute(
+        "UPDATE delivery_operations SET remote_task_id='task-0006' WHERE remote_task_id='task-0000'",
+        [],
+    ).unwrap();
+    assert_eq!(changed, 1);
+    assert_verify_pages_with_one_corrupt_id(&db, &task.owner, "task-0000");
+}
+
+#[test]
+fn corrupt_projection_wrong_scope_never_exposes_foreign_identity_or_operation() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    seed(&db, &task.owner, 126);
+    let mut other = scope(&task.owner);
+    other.origin.account = "other@test".into();
+    let key = scope_key(&other.origin, &other.workspace_id, &other.runtime_id).unwrap();
+    let changed = db
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_operations SET scope=?1 WHERE remote_task_id='task-0125'",
+            [key],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    // The other account owns no tasks. A redacted error or omission is acceptable.
+    let page = db
+        .pending_submissions(|| Some(other.clone()), Verify, None)
+        .unwrap();
+    for item in page.items {
+        assert_ne!(item.remote_task_id, "task-0125");
+        assert!(item.submission.is_err());
+    }
+}
+
+#[test]
+fn corrupt_projection_entire_hidden_page_advances_to_the_first_authorized_row() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    seed(&db, &task.owner, 126);
+    let mut other = task.owner.clone();
+    // The other account's one legitimate row sorts after all 50 misplaced rows.
+    other.origin.account = "a@test".into();
+    seed(&db, &other, 1);
+    let key = scope_key(&other.origin, &other.workspace_id, &other.runtime_id).unwrap();
+    let changed = db
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE delivery_operations SET scope=?1
+         WHERE category='verify' AND remote_task_id<>'task-0000'",
+            [key],
+        )
+        .unwrap();
+    assert_eq!(changed, PAGE_SIZE);
+
+    let current = || Some(scope(&other));
+    let first = db.pending_submissions(current, Verify, None).unwrap();
+    assert!(first.items.is_empty());
+    let cursor = first.next_cursor.unwrap();
+    let hidden_key = store::key(&task.owner, "task-0006").unwrap();
+    let debug = format!("{cursor:?}");
+    assert!(!debug.contains("task-0006") && !debug.contains(&format!("{hidden_key:?}")));
+    let last = db
+        .pending_submissions(current, Verify, Some(&cursor))
+        .unwrap();
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].remote_task_id, "task-0000");
+    assert!(last.items[0].submission.is_ok());
+    assert!(last.next_cursor.is_none());
+}

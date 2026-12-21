@@ -9,7 +9,7 @@ use super::{
     AcpLifecycleHeader, AcpPromptInteractionIdentity, DeliveryCompletion, DeliveryControl,
     DeliveryFinish, DeliveryInvocation, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
     FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, VerifiedRunEnd, files,
-    resources,
+    resources, submission,
 };
 
 const DB_NAME: &str = "delivery.db";
@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=2).contains(&version) {
+    if !(0..=3).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -102,13 +102,16 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     }
     if version < 2 {
         resources::create_table(&tx)?;
-        tx.pragma_update(None, "user_version", 2)?;
+    }
+    if version < 3 {
+        submission::create_table(&tx)?;
+        tx.pragma_update(None, "user_version", 3)?;
     }
     tx.commit()?;
     Ok(conn)
 }
 
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(value).map_err(|_| StoreError::Corrupt)
 }
 
@@ -119,11 +122,20 @@ pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError>
 // An ordered tuple, not delimiter concatenation. The remaining claim attributes
 // must match the stored binding but can never create a second row for the same T.
 pub(super) fn key(owner: &RemoteRetryOwner, task: &str) -> Result<Vec<u8>, StoreError> {
+    scoped_task_key(&owner.origin, &owner.workspace_id, &owner.runtime_id, task)
+}
+
+pub(super) fn scoped_task_key(
+    origin: &crate::config::RemoteTranscriptOrigin,
+    workspace_id: &str,
+    runtime_id: &str,
+    task: &str,
+) -> Result<Vec<u8>, StoreError> {
     encode(&(
-        &owner.origin.server,
-        &owner.origin.account,
-        &owner.workspace_id,
-        &owner.runtime_id,
+        &origin.server,
+        &origin.account,
+        workspace_id,
+        runtime_id,
         task,
     ))
 }
@@ -153,6 +165,7 @@ impl<'a> PendingTurn<'a> {
         let source = encode(next)?;
         let revision = expected.checked_add(1).ok_or(StoreError::Conflict)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        submission::release_for_replacement(&tx, &key, expected)?;
         let current = tx.query_row(
             "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id, attachment_bytes
              FROM deliveries WHERE task_key=?1",
@@ -178,11 +191,14 @@ impl<'a> PendingTurn<'a> {
                 {
                     return Err(StoreError::Conflict);
                 }
-                tx.execute(
+                if tx.execute(
                     "UPDATE deliveries SET revision=?2, source=?3, result=NULL, snapshot_id=NULL,
-                            attachments=NULL, attachment_bytes=0 WHERE task_key=?1",
-                    params![key, revision, source],
-                )?;
+                            attachments=NULL, attachment_bytes=0 WHERE task_key=?1 AND revision=?4",
+                    params![key, revision, source, expected],
+                )? != 1
+                {
+                    return Err(StoreError::Conflict);
+                }
                 // Until the old files are gone their bytes still belong to quota.
                 // If there is no retirement slot, roll the entire replacement back.
                 id.map(|id| resources::Resource::retire(&tx, id, bytes, key))

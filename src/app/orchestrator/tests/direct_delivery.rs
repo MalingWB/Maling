@@ -19,7 +19,10 @@ use crate::app::{
 use crate::config::{ConversationDirectConfig, ConversationRunMode};
 use crate::multica_delivery::{
     Delivery,
-    local::{DeliveryStore, DeliveryTask, StoreError},
+    local::{
+        DeliveryStore, DeliveryTask, StoreError, SubmissionAuthority, SubmissionMode,
+        SubmissionReply, SubmissionState,
+    },
 };
 
 const REQUEST: &str = "direct fixture request";
@@ -702,8 +705,8 @@ fn run_direct_first_turn(case: Case) {
         assert!(!paths.user_gold_band_dir().join("multica-delivery").exists());
         return;
     }
-    let record = DeliveryStore::open(&paths)
-        .unwrap()
+    let store = DeliveryStore::open(&paths).unwrap();
+    let record = store
         .load(&claim.owner, &claim.remote_task_id)
         .unwrap()
         .unwrap();
@@ -761,6 +764,51 @@ fn run_direct_first_turn(case: Case) {
             "unexpected retry draft: {:?}",
             record.draft
         );
+
+        // Only the fixture supplies start confirmation. The Run and ACP checks above
+        // independently bound this source to the successful retry, not the first attempt.
+        assert_eq!(record.output_schema, None);
+        let live = || {
+            Some(SubmissionAuthority {
+                task: claim.clone(),
+                source: record.source.clone(),
+                output_schema: None,
+                start_confirmed: true,
+            })
+        };
+        let mut sent = None;
+        let accepted = store
+            .submit_pass(
+                &claim,
+                record.revision,
+                SubmissionMode::Automatic,
+                live,
+                |request| {
+                    assert_eq!(request.task, &claim);
+                    assert_eq!(request.revision, record.revision);
+                    assert_eq!(request.note, Some("current"));
+                    assert!(request.fields.is_empty());
+                    sent = Some(request.operation_id);
+                    SubmissionReply::Accepted
+                },
+            )
+            .unwrap();
+        assert_eq!(sent, Some(accepted.operation_id));
+        assert_eq!(accepted.revision, record.revision);
+        assert_eq!(accepted.mode, SubmissionMode::Automatic);
+        assert_eq!(accepted.state, SubmissionState::Accepted);
+        drop(store);
+        let observed = DeliveryStore::open(&paths)
+            .unwrap()
+            .submit_pass(
+                &claim,
+                record.revision,
+                SubmissionMode::Explicit,
+                live,
+                |_| panic!("the accepted retry was sent twice"),
+            )
+            .unwrap();
+        assert_eq!(observed, accepted);
         return;
     }
     assert_eq!(record.source.retry_attempt, 0);

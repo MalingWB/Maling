@@ -22,6 +22,8 @@ mod resources;
 mod source;
 pub use source::*;
 mod store;
+mod submission;
+pub use submission::*;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +38,8 @@ pub enum StoreError {
     InvalidSchema,
     #[error("delivery.invalid_source")]
     InvalidSource,
+    #[error("delivery.unsupported_submission")]
+    UnsupportedSubmission,
     #[error("delivery.conflict")]
     Conflict,
     #[error("delivery.not_found")]
@@ -67,22 +71,47 @@ pub struct DeliveryTask {
     pub flow_round: u32,
 }
 
+fn validate_scope(
+    origin: &crate::config::RemoteTranscriptOrigin,
+    workspace_id: &str,
+    runtime_id: &str,
+) -> Result<(), StoreError> {
+    let server = url::Url::parse(&origin.server).map_err(|_| StoreError::InvalidClaim)?;
+    if !matches!(server.scheme(), "http" | "https")
+        || !server.username().is_empty()
+        || server.password().is_some()
+        || server.query().is_some()
+        || server.fragment().is_some()
+        || ![
+            origin.server.as_str(),
+            &origin.account,
+            workspace_id,
+            runtime_id,
+        ]
+        .into_iter()
+        .all(valid_key)
+    {
+        return Err(StoreError::InvalidClaim);
+    }
+    Ok(())
+}
+
+fn checked_schema(raw: Option<&[u8]>) -> Result<(OutputSchema, &[u8]), StoreError> {
+    let bytes = raw.unwrap_or(b"[]");
+    if bytes.len() > MAX_SCHEMA_BYTES {
+        return Err(StoreError::InvalidSchema);
+    }
+    let schema = serde_json::from_slice(bytes).map_err(|_| StoreError::InvalidSchema)?;
+    Ok((schema, bytes))
+}
+
 impl DeliveryTask {
     pub(crate) fn validate(&self) -> Result<(), StoreError> {
         let owner = &self.owner;
-        let server = url::Url::parse(&owner.origin.server).map_err(|_| StoreError::InvalidClaim)?;
-        if !matches!(server.scheme(), "http" | "https")
-            || !server.username().is_empty()
-            || server.password().is_some()
-            || server.query().is_some()
-            || server.fragment().is_some()
-            || self.flow_round == 0
+        validate_scope(&owner.origin, &owner.workspace_id, &owner.runtime_id)?;
+        if self.flow_round == 0
             || !owner.issue_id.as_deref().is_some_and(valid_key)
             || ![
-                &owner.origin.server,
-                &owner.origin.account,
-                &owner.workspace_id,
-                &owner.runtime_id,
                 &owner.agent_id,
                 &owner.project_id,
                 &owner.task_uuid,
@@ -307,11 +336,7 @@ impl DeliveryStore {
         if !source.validate(&task.owner) {
             return Err(StoreError::InvalidSource.into());
         }
-        let schema_json = output_schema.unwrap_or(b"[]");
-        if schema_json.len() > MAX_SCHEMA_BYTES {
-            return Err(StoreError::InvalidSchema.into());
-        }
-        let schema = serde_json::from_slice(schema_json).map_err(|_| StoreError::InvalidSchema)?;
+        let (schema, schema_json) = checked_schema(output_schema)?;
         store::check_root(&self.root)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
         let output = files::OutputDir::create(&self.registry, Some(key))?;

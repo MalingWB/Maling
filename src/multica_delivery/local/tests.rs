@@ -7,6 +7,7 @@ use crate::multica_delivery::{BlockCategory, FieldValue};
 use source::DirectFixture;
 
 mod disk;
+mod submission;
 
 const PASS: &[u8] = br#"{"conclusion":"pass"}"#;
 const REPORT_SCHEMA: &[u8] = br#"[{"key":"report","type":"file","required":true}]"#;
