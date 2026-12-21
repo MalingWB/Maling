@@ -231,16 +231,29 @@ impl FrozenDelivery {
     }
 }
 
-/// Point-in-time detail for one task. `None` means the current invocation has no
-/// published draft. This is not a projection of the local Run's lifecycle.
+/// Point-in-time detail for one task, not a projection of the local Run's lifecycle.
 #[derive(Debug)]
 pub struct DeliveryRecord {
     pub task: DeliveryTask,
     pub output_schema: Option<Vec<u8>>,
     pub revision: u64,
     pub source: DeliverySource,
+    /// None until the current invocation publishes a draft.
     pub draft: Option<Delivery>,
+    /// None until a submission intent exists for this draft. Never authorizes a send.
+    pub submission: Option<Submission>,
 }
+
+// Anchor both lookups to the requested key. An orphan, a wrong projection or a
+// mismatched revision must remain visible as corruption, not look like absence.
+const DELIVERY_DETAIL_SQL: &str =
+    "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
+            task, output_schema, deliveries.revision AS delivery_revision, source, result,
+            delivery_operations.task_key IS NOT NULL AS has_operation,
+            scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state
+     FROM (VALUES(?1)) AS requested
+     LEFT JOIN deliveries ON deliveries.task_key=requested.column1
+     LEFT JOIN delivery_operations ON delivery_operations.task_key=requested.column1";
 
 pub struct DeliveryStore {
     root: PathBuf,
@@ -420,18 +433,45 @@ impl DeliveryStore {
         remote_task_id: &str,
     ) -> Result<Option<DeliveryRecord>, StoreError> {
         let key = store::key(owner, remote_task_id)?;
-        let row = self.connection()?.query_row(
-            "SELECT task, output_schema, revision, source, result FROM deliveries WHERE task_key=?1",
-            [&key], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?,
-                row.get::<_, Vec<u8>>(3)?, row.get::<_, Option<Vec<u8>>>(4)?)),
-        ).optional()?;
-        let Some((task, output_schema, revision, source, result)) = row else {
+        let row = self
+            .connection()?
+            .query_row_and_then(DELIVERY_DETAIL_SQL, [&key], |row| {
+                let has_operation = row.get::<_, bool>("has_operation")?;
+                if !row.get::<_, bool>("has_delivery")? {
+                    return if has_operation {
+                        Err(StoreError::Corrupt)
+                    } else {
+                        Ok(None)
+                    };
+                }
+                let revision = row.get::<_, u64>("delivery_revision")?;
+                let result = row.get::<_, Option<Vec<u8>>>("result")?;
+                // Keep operation errors private until the full owner has been checked.
+                let operation = has_operation.then(|| {
+                    submission::read_bound_submission(
+                        row,
+                        &submission::operation_scope(owner)?,
+                        remote_task_id,
+                        result.is_some().then_some(revision),
+                    )
+                });
+                Ok(Some((
+                    row.get::<_, Vec<u8>>("task")?,
+                    row.get("output_schema")?,
+                    revision,
+                    row.get::<_, Vec<u8>>("source")?,
+                    result,
+                    operation,
+                )))
+            })?;
+        let Some((task, output_schema, revision, source, result, operation)) = row else {
             return Ok(None);
         };
         let task: DeliveryTask = store::decode(&task)?;
         if task.owner != *owner || task.remote_task_id != remote_task_id {
             return Ok(None);
         }
+        let submission = operation.transpose()?;
         let draft = result
             .as_deref()
             .map(parse_delivery_v1)
@@ -443,6 +483,7 @@ impl DeliveryStore {
             revision,
             source: store::decode(&source)?,
             draft,
+            submission,
         }))
     }
 

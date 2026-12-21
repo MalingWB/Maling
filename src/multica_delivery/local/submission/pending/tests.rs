@@ -45,7 +45,7 @@ fn unknown_submission_reopens_as_the_same_operation_for_verification() {
         start_confirmed: true,
     };
     let submission = store
-        .submit_pass(
+        .submit(
             &task,
             revision,
             SubmissionMode::Automatic,

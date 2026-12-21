@@ -2,14 +2,16 @@
 //! Only the caller that committed the intent may enter the injected transport.
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, types::ValueRef,
+};
 use uuid::Uuid;
 
 use super::{
-    Delivery, DeliverySource, DeliveryStore, DeliveryTask, FileError, StoreError, checked_schema,
-    store,
+    Delivery, DeliverySource, DeliveryStore, DeliveryTask, FileError, RemoteRetryOwner, StoreError,
+    checked_schema, store,
 };
-use crate::multica_delivery::DeliveryFields;
+use crate::multica_delivery::BlockCategory;
 
 mod pending;
 pub use pending::*;
@@ -25,6 +27,7 @@ pub enum SubmissionState {
     /// May already have reached the transport. Never replay after interruption.
     Intent,
     NotSent,
+    /// This report was accepted. A blocked report does not end the task.
     Accepted,
     Rejected,
     Unknown,
@@ -58,12 +61,11 @@ pub struct SubmissionAuthority {
     pub start_confirmed: bool,
 }
 
-pub struct PassRequest<'a> {
+pub struct SubmissionRequest<'a> {
     pub task: &'a DeliveryTask,
-    pub fields: &'a DeliveryFields,
-    pub note: Option<&'a str>,
-    pub operation_id: Uuid,
     pub revision: u64,
+    pub operation_id: Uuid,
+    pub delivery: &'a Delivery,
 }
 
 pub(super) fn create_table(tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -130,13 +132,52 @@ fn read_submission(row: &Row<'_>) -> rusqlite::Result<Submission> {
     })
 }
 
-fn current(db: &Connection, key: &[u8]) -> rusqlite::Result<Option<Submission>> {
+pub(super) fn operation_scope(owner: &RemoteRetryOwner) -> Result<Vec<u8>, StoreError> {
+    pending::scope_key(&owner.origin, &owner.workspace_id, &owner.runtime_id)
+}
+
+/// A primary-key hit must agree with both projections and a published revision.
+/// Compare the stored bytes to canonical values so malformed text cannot match.
+pub(super) fn read_bound_submission(
+    row: &Row<'_>,
+    scope: &[u8],
+    remote_task_id: &str,
+    published_revision: Option<u64>,
+) -> Result<Submission, StoreError> {
+    if row.get_ref("scope")? != ValueRef::Blob(scope)
+        || row.get_ref("remote_task_id")? != ValueRef::Text(remote_task_id.as_bytes())
+    {
+        return Err(StoreError::Corrupt);
+    }
+    let operation = read_submission(row).map_err(|_| StoreError::Corrupt)?;
+    if Some(operation.revision) != published_revision {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(operation)
+}
+
+fn current(
+    db: &Connection,
+    key: &[u8],
+    scope: &[u8],
+    remote_task_id: &str,
+    published_revision: Option<u64>,
+) -> Result<Option<Submission>, StoreError> {
     db.query_row(
-        "SELECT operation_id,revision,mode,state FROM delivery_operations WHERE task_key=?1",
+        "SELECT scope,remote_task_id,operation_id,revision,mode,state
+         FROM delivery_operations WHERE task_key=?1",
         [key],
-        read_submission,
+        |row| {
+            Ok(read_bound_submission(
+                row,
+                scope,
+                remote_task_id,
+                published_revision,
+            ))
+        },
     )
-    .optional()
+    .optional()?
+    .transpose()
 }
 
 /// The deletion and replacement share PendingTurn's transaction. A failed CAS,
@@ -144,13 +185,15 @@ fn current(db: &Connection, key: &[u8]) -> rusqlite::Result<Option<Submission>> 
 pub(super) fn release_for_replacement(
     tx: &Transaction<'_>,
     key: &[u8],
-    expected: u64,
+    scope: &[u8],
+    remote_task_id: &str,
+    published_revision: Option<u64>,
 ) -> Result<(), StoreError> {
-    if let Some(operation) = current(tx, key)?
+    if let Some(operation) = current(tx, key, scope, remote_task_id, published_revision)?
         && tx.execute(
             "DELETE FROM delivery_operations WHERE task_key=?1 AND revision=?2 AND operation_id=?3
              AND state IN ('not_sent','rejected')",
-            params![key, expected, operation.operation_id.to_string()],
+            params![key, operation.revision, operation.operation_id.to_string()],
         )? != 1
     {
         return Err(StoreError::Conflict);
@@ -162,13 +205,13 @@ impl DeliveryStore {
     /// Backend only. `live` must be a short, independent local lookup, without
     /// network or delivery DB access. It runs again after acquiring the writer,
     /// then immediately before the single simulated send, outside all store locks.
-    pub fn submit_pass(
+    pub fn submit(
         &self,
         task: &DeliveryTask,
         expected_revision: u64,
         mode: SubmissionMode,
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
-        send: impl FnOnce(PassRequest<'_>) -> SubmissionReply,
+        send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
         task.validate()?;
         store::check_root(&self.root)?;
@@ -199,17 +242,30 @@ impl DeliveryStore {
         let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
         let (schema, _) = checked_schema(record.output_schema.as_deref())?;
         schema.validate(draft).map_err(FileError::Schema)?;
-        let Delivery::Pass { fields, note } = draft else {
-            return Err(StoreError::UnsupportedSubmission);
+        let supported = match draft {
+            Delivery::Pass { fields, .. } => !schema.needs_attachment_resolution(fields),
+            Delivery::Fail {
+                fields,
+                defects,
+                bug_ids,
+                ..
+            } => {
+                defects.is_empty()
+                    && bug_ids.is_empty()
+                    && !schema.needs_attachment_resolution(fields)
+            }
+            Delivery::Blocked { category, .. } => {
+                matches!(category, BlockCategory::Upstream | BlockCategory::Other)
+            }
         };
-        if schema.needs_attachment_resolution(fields) {
+        if !supported {
             return Err(StoreError::UnsupportedSubmission);
         }
 
         // A published revision is immutable. Only recheck its binding and publication
         // marker under the writer; never read or parse the body a second time.
         let key = store::key(owner, &task.remote_task_id)?;
-        let scope = pending::scope_key(&owner.origin, &owner.workspace_id, &owner.runtime_id)?;
+        let scope = operation_scope(owner)?;
         let binding = store::encode(task)?;
         let source = store::encode(&record.source)?;
         let operation_id = Uuid::new_v4();
@@ -234,10 +290,13 @@ impl DeliveryStore {
             if !authorized(live()) {
                 return Err(StoreError::InvalidClaim);
             }
-            if let Some(existing) = current(&tx, &key)? {
-                if existing.revision != expected_revision {
-                    return Err(StoreError::Conflict);
-                }
+            if let Some(existing) = current(
+                &tx,
+                &key,
+                &scope,
+                &task.remote_task_id,
+                Some(expected_revision),
+            )? {
                 return Ok(existing);
             }
             let initiation = match mode {
@@ -264,12 +323,11 @@ impl DeliveryStore {
             tx.commit()?;
         }
         let state = if authorized(live()) {
-            match send(PassRequest {
+            match send(SubmissionRequest {
                 task: &record.task,
-                fields,
-                note: note.as_deref(),
-                operation_id,
                 revision: expected_revision,
+                operation_id,
+                delivery: draft,
             }) {
                 SubmissionReply::Accepted => SubmissionState::Accepted,
                 SubmissionReply::Rejected => SubmissionState::Rejected,
@@ -374,6 +432,9 @@ mod tests {
                 Err(StoreError::Conflict)
             ));
         }
-        assert_eq!(current(&db, key).unwrap(), Some(result));
+        assert_eq!(
+            current(&db, key, &[1], "task", Some(result.revision)).unwrap(),
+            Some(result)
+        );
     }
 }

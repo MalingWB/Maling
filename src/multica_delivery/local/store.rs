@@ -162,26 +162,50 @@ impl<'a> PendingTurn<'a> {
     ) -> Result<Self, StoreError> {
         let key = key(&task.owner, &task.remote_task_id)?;
         let binding = encode(task)?;
+        let scope = submission::operation_scope(&task.owner)?;
         let source = encode(next)?;
         let revision = expected.checked_add(1).ok_or(StoreError::Conflict)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        submission::release_for_replacement(&tx, &key, expected)?;
-        let current = tx.query_row(
-            "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id, attachment_bytes
+        let current = tx
+            .query_row(
+                "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id,
+                    attachment_bytes, result IS NOT NULL
              FROM deliveries WHERE task_key=?1",
-            params![key, binding, schema],
-            |row| Ok((
-                row.get::<_, u64>(0)?, row.get::<_, bool>(1)?, row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, Option<String>>(3)?, row.get::<_, u64>(4)?,
-            )),
-        ).optional()?;
+                params![key, binding, schema],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, u64>(4)?,
+                        row.get::<_, bool>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        // Check the full binding before inspecting or releasing any operation.
+        let published_revision = match &current {
+            None => None,
+            Some((actual, true, _, _, _, published)) if *actual == expected => {
+                published.then_some(*actual)
+            }
+            _ => return Err(StoreError::Conflict),
+        };
+        submission::release_for_replacement(
+            &tx,
+            &key,
+            &scope,
+            &task.remote_task_id,
+            published_revision,
+        )?;
         let retired = match current {
             None if expected == 0 => {
                 tx.execute("INSERT INTO deliveries (task_key, task, output_schema, revision, source) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![key, binding, schema, revision, source])?;
                 None
             }
-            Some((actual, true, prior, id, bytes)) if actual == expected => {
+            Some((_, _, prior, id, bytes, _)) => {
                 // A fresh revision does not make a replayed ACP invocation newer.
                 let prior: DeliverySource = decode(&prior)?;
                 if prior.locator == next.locator

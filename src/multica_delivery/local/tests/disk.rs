@@ -51,18 +51,34 @@ fn await_cleanup(done: impl Fn() -> bool) {
     }
 }
 
-// On Windows try_exists can fail with access denied while the directory is
-// delete-pending. Observe the entry itself, not a handle opened through it.
-fn reclaimed(path: &std::path::Path) -> bool {
-    match path.symlink_metadata() {
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => panic!("could not observe {}: {e}", path.display()),
+// Even symlink_metadata can fail during a Windows directory removal. Observe
+// the committed retirement (or the injected rollback) before checking the path.
+fn assert_reclaimed(paths: &[PathBuf]) {
+    for path in paths {
+        assert_eq!(
+            path.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "expected reclaimed path: {}",
+            path.display()
+        );
     }
 }
 
-fn assert_reclaimed(paths: &[PathBuf]) {
-    await_cleanup(|| paths.iter().all(|p| reclaimed(p)));
+fn await_retirement(store: &DeliveryStore, path: PathBuf) {
+    // A zero-length attachment has a real registration but never changes quota.
+    await_cleanup(|| {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM delivery_resources WHERE kind='retired')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    });
+    assert_eq!(committed_bytes(store), 0);
+    assert_reclaimed(&[path]);
 }
 
 #[test]
@@ -272,8 +288,7 @@ fn zero_length_report_transfers_a_snapshot_but_a_fileless_draft_does_not() {
     let _turn = peer
         .begin(&task, Some(REPORT_SCHEMA), retry.source, revision)
         .unwrap();
-    assert_reclaimed(&[path]);
-    assert_eq!(committed_bytes(&peer), 0);
+    await_retirement(&peer, path);
 }
 
 #[test]
@@ -299,8 +314,7 @@ fn failed_retirement_is_retried_without_replaying_begin() {
     fs::remove_file(&snapshot).unwrap();
     fs::rename(saved, &snapshot).unwrap();
     let reopened = DeliveryStore::open(&paths).unwrap();
-    assert_reclaimed(&[snapshot]);
-    await_cleanup(|| committed_bytes(&reopened) == 0);
+    await_retirement(&reopened, snapshot);
     assert_eq!(record(&reopened, &task).revision, revision + 1);
     assert!(next.path().exists());
 }
@@ -381,13 +395,24 @@ fn deleted_before_accounting_is_reconciled_once_without_double_debit() {
 // This fixture spans multiple cleanup passes. Check for progress only on a
 // slow pass, not by enumerating the directory on every poll. A lost follow-up
 // must still fail, even when the first batch was reclaimed correctly.
-fn await_abandoned_cleanup(paths: &[PathBuf; 3], files: usize) {
+fn await_abandoned_cleanup(store: &DeliveryStore, paths: &[PathBuf; 3], files: usize) {
+    const PARENT_RESOURCES: usize = 3; // Live turn, materials and unpublished candidate.
     let start = Instant::now();
     let mut checkpoint = start;
     let mut previous = (files, paths.len());
     loop {
-        let dirs = paths.iter().filter(|p| !reclaimed(p)).count();
+        let registrations: usize = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM delivery_resources", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let dirs = registrations
+            .checked_sub(PARENT_RESOURCES)
+            .expect("lost a live parent registration");
         if dirs == 0 {
+            assert_reclaimed(paths);
             return;
         }
         if checkpoint.elapsed() >= Duration::from_secs(5) {
@@ -503,17 +528,7 @@ fn process_exit_reclaims_only_registered_unpublished_resources() {
         let start = Instant::now();
         let reopened = DeliveryStore::open(&paths).unwrap();
         eprintln!("reopen before reclamation: {:?}", start.elapsed());
-        await_abandoned_cleanup(&abandoned, EXTRA_FILES);
-        await_cleanup(|| {
-            reopened
-                .connection()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM delivery_resources", [], |row| {
-                    row.get::<_, u32>(0)
-                })
-                .unwrap()
-                == 3
-        });
+        await_abandoned_cleanup(&reopened, &abandoned, EXTRA_FILES);
         reopened
     });
     assert!(turn.output.path().is_dir() && unknown.is_dir());

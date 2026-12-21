@@ -31,8 +31,8 @@ fn publish(
     (authority(task, &f, schema), revision)
 }
 
-fn never_send(_: PassRequest<'_>) -> SubmissionReply {
-    panic!("unexpected pass transmission")
+fn never_send(_: SubmissionRequest<'_>) -> SubmissionReply {
+    panic!("unexpected delivery transmission")
 }
 
 // Each isolated database in this module has at most one submitted task.
@@ -55,7 +55,7 @@ fn assert_denied(
     revision: u64,
     live: Option<&SubmissionAuthority>,
 ) -> StoreError {
-    let result = store.submit_pass(task, revision, Automatic, || live.cloned(), never_send);
+    let result = store.submit(task, revision, Automatic, || live.cloned(), never_send);
     let error = result.expect_err("unexpected admission");
     assert!(!has_operation(store));
     error
@@ -73,7 +73,7 @@ fn assert_unsupported(store: &DeliveryStore, live: &SubmissionAuthority, revisio
 #[track_caller]
 fn observe(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> Submission {
     store
-        .submit_pass(
+        .submit(
             &live.task,
             revision,
             Explicit,
@@ -124,6 +124,7 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
     assert_eq!(after.source, before.source);
     assert_eq!(after.output_schema, before.output_schema);
     assert_eq!(after.draft, before.draft);
+    assert_eq!(after.submission, None);
     let report = reopened
         .open_attachment(&task.owner, &task.remote_task_id, revision, "report")
         .unwrap();
@@ -155,7 +156,7 @@ fn admission_requires_confirmed_start_exact_schema_and_current_finished_source()
         assert_denied(&store, &task, revision, Some(&changed));
     }
     let op = store
-        .submit_pass(
+        .submit(
             &task,
             revision,
             Automatic,
@@ -210,7 +211,40 @@ fn neither_a_result_on_disk_nor_a_stale_revision_is_a_published_pass() {
     assert_denied(&store, &task, pending, Some(&live));
     let revision = store.promote(turn, &f.finish()).unwrap();
     assert!(revision > pending);
-    assert_denied(&store, &task, pending, Some(&live));
+    assert!(matches!(
+        assert_denied(&store, &task, pending, Some(&live)),
+        StoreError::Conflict
+    ));
+}
+
+fn assert_accepted_after_reopen(
+    paths: &GoldBandPaths,
+    live: &SubmissionAuthority,
+    expected: &Delivery,
+    accepted: &Submission,
+) {
+    let reopened = DeliveryStore::open(paths).unwrap();
+    let task = &live.task;
+    // Read before any authorization callback or attempted write. Acceptance seals the report,
+    // not necessarily the task: a blocked draft keeps its category, reason and owner.
+    let detail = record(&reopened, task);
+    assert_eq!(detail.task, *task);
+    assert_eq!(detail.source, live.source);
+    assert_eq!(detail.output_schema, live.output_schema);
+    assert_eq!(detail.revision, accepted.revision);
+    assert_eq!(detail.draft.as_ref(), Some(expected));
+    assert_eq!(detail.submission.as_ref(), Some(accepted));
+    let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    assert!(matches!(
+        reopened.begin(
+            task,
+            live.output_schema.as_deref(),
+            retry.source,
+            accepted.revision
+        ),
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(observe(&reopened, live, accepted.revision), *accepted);
 }
 
 #[test]
@@ -225,9 +259,12 @@ fn file_links_and_an_ordinary_text_uuid_are_sent_verbatim_as_values() {
         "report":report, "log":log, "reference":ID, "total":0
     }});
     let (live, revision) = publish(&store, &task, Some(schema), result.to_string().as_bytes());
+    let published = record(&store, &task);
+    assert_eq!(published.submission, None);
+    let draft = published.draft.unwrap();
     let mut sent = None;
     let op = store
-        .submit_pass(
+        .submit(
             &task,
             revision,
             Explicit,
@@ -236,12 +273,16 @@ fn file_links_and_an_ordinary_text_uuid_are_sent_verbatim_as_values() {
                 sent = Some(request.operation_id);
                 assert_eq!(request.task, &task);
                 assert_eq!(request.revision, revision);
-                assert_eq!(request.note, Some("release candidate"));
-                assert_eq!(request.fields.len(), 4);
+                assert_eq!(request.delivery, &draft);
+                let Delivery::Pass { fields, note } = request.delivery else {
+                    panic!("expected the published pass draft");
+                };
+                assert_eq!(note.as_deref(), Some("release candidate"));
+                assert_eq!(fields.len(), 4);
                 for (field, value) in [("report", report), ("log", log), ("reference", ID)] {
-                    assert_eq!(request.fields[field], FieldValue::Text(value.into()));
+                    assert_eq!(fields[field], FieldValue::Text(value.into()));
                 }
-                assert_eq!(request.fields["total"], FieldValue::Number(0.into()));
+                assert_eq!(fields["total"], FieldValue::Number(0.into()));
                 SubmissionReply::Accepted
             },
         )
@@ -251,27 +292,110 @@ fn file_links_and_an_ordinary_text_uuid_are_sent_verbatim_as_values() {
     assert_eq!(op.revision, revision);
     assert_eq!(op.mode, Explicit);
     assert_eq!(op.state, SubmissionState::Accepted);
+    drop(store);
+    assert_accepted_after_reopen(&paths, &live, &draft, &op);
 }
 
 #[test]
-fn file_uuid_is_valid_but_requires_attachment_verification() {
-    let (_tmp, paths, task) = setup();
-    let store = DeliveryStore::open(&paths).unwrap();
-    let attachment = serde_json::json!({"conclusion":"pass", "fields":{"report":ID}}).to_string();
-    let (live, revision) = publish(&store, &task, Some(REPORT_SCHEMA), attachment.as_bytes());
-    assert_unsupported(&store, &live, revision);
-}
-
-#[test]
-fn fail_and_blocked_drafts_are_unsupported_even_without_attachments() {
-    for result in [
-        br#"{"conclusion":"fail","reason":"mismatch"}"#.as_slice(),
-        br#"{"conclusion":"blocked","category":"upstream","reason":"waiting"}"#,
+fn fail_and_blocked_reports_keep_their_exact_conclusion_and_payload_after_acceptance() {
+    let report = "https://EXAMPLE.test:443/report?a=%2F";
+    for (result, expected) in [
+        (
+            serde_json::json!({"conclusion":"fail", "reason":"mismatch", "note":"see totals",
+                "fields":{"report":report}}),
+            Delivery::Fail {
+                fields: [("report".into(), FieldValue::Text(report.into()))].into(),
+                note: Some("see totals".into()),
+                reason: "mismatch".into(),
+                defects: vec![],
+                bug_ids: vec![],
+            },
+        ),
+        (
+            serde_json::json!({"conclusion":"blocked", "category":"upstream", "reason":"waiting"}),
+            Delivery::Blocked {
+                category: BlockCategory::Upstream,
+                reason: "waiting".into(),
+            },
+        ),
+        (
+            serde_json::json!({"conclusion":"blocked", "category":"other", "reason":"no access"}),
+            Delivery::Blocked {
+                category: BlockCategory::Other,
+                reason: "no access".into(),
+            },
+        ),
     ] {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
-        let (live, revision) = publish(&store, &task, None, result);
+        // Both blocked categories omit the report required for a completed task.
+        let (live, revision) = publish(
+            &store,
+            &task,
+            Some(REPORT_SCHEMA),
+            result.to_string().as_bytes(),
+        );
+        let mut sent = None;
+        let op = store
+            .submit(
+                &task,
+                revision,
+                Automatic,
+                || Some(live.clone()),
+                |request| {
+                    assert_eq!(request.task, &task);
+                    assert_eq!(request.revision, revision);
+                    assert_eq!(request.delivery, &expected);
+                    sent = Some(request.operation_id);
+                    SubmissionReply::Accepted
+                },
+            )
+            .unwrap();
+        assert_eq!(sent, Some(op.operation_id));
+        assert_eq!(op.revision, revision);
+        assert_eq!(op.mode, Automatic);
+        assert_eq!(op.state, SubmissionState::Accepted);
+        drop(store);
+        assert_accepted_after_reopen(&paths, &live, &expected, &op);
+    }
+}
+
+#[test]
+fn unverified_references_and_proposed_defects_are_not_stripped_or_sent() {
+    use serde_json::json;
+    for (schema, result) in [
+        (
+            Some(REPORT_SCHEMA),
+            json!({"conclusion":"pass", "fields":{"report":ID}}),
+        ),
+        (
+            Some(REPORT_SCHEMA),
+            json!({"conclusion":"fail", "reason":"mismatch", "fields":{"report":ID}}),
+        ),
+        (
+            None,
+            json!({"conclusion":"fail", "reason":"mismatch", "bug_ids":[ID]}),
+        ),
+        (
+            None,
+            json!({"conclusion":"fail", "reason":"mismatch", "defects":[
+                {"title":"wrong total", "severity":"major", "found_stage":"test"}
+            ]}),
+        ),
+        (
+            Some(REPORT_SCHEMA),
+            json!({"conclusion":"blocked", "category":"issue",
+            "reason":"waiting", "block_issue_id":ID}),
+        ),
+    ] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let (live, revision) = publish(&store, &task, schema, result.to_string().as_bytes());
+        let before = record(&store, &task);
         assert_unsupported(&store, &live, revision);
+        let after = record(&store, &task);
+        assert_eq!(after.revision, revision);
+        assert_eq!(after.draft, before.draft);
     }
 }
 
@@ -297,37 +421,183 @@ fn a_published_material_is_not_a_remote_file_value() {
 
 #[test]
 fn damaged_published_result_is_reparsed_and_revalidated_against_the_claim() {
+    use serde_json::json;
+    for mut result in [
+        json!({"conclusion":"pass"}),
+        json!({"conclusion":"fail", "reason":"mismatch"}),
+    ] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let no_fields = result.to_string();
+        result["fields"] = json!({"report":"https://example.test/report"});
+        let (live, revision) = publish(
+            &store,
+            &task,
+            Some(REPORT_SCHEMA),
+            result.to_string().as_bytes(),
+        );
+        // Fault injection only, after a genuine promotion of this conclusion.
+        let damaged = |result: &[u8]| {
+            let changed = store
+                .connection()
+                .unwrap()
+                .execute("UPDATE deliveries SET result=?1", [result])
+                .unwrap();
+            assert_eq!(changed, 1);
+            assert_denied(&store, &task, revision, Some(&live))
+        };
+        let missing = damaged(no_fields.as_bytes());
+        assert!(
+            matches!(&missing, StoreError::File(FileError::Schema(SchemaError::MissingField { key })) if key == "report"),
+            "{missing:?}"
+        );
+        result["fields"]["report"] = json!(42);
+        let invalid = damaged(result.to_string().as_bytes());
+        assert!(
+            matches!(&invalid, StoreError::File(FileError::Schema(SchemaError::InvalidField { key })) if key == "report"),
+            "{invalid:?}"
+        );
+        // A last-key-wins JSON map would admit this as a valid pass.
+        let duplicate = damaged(br#"{"conclusion":"fail","conclusion":"pass","fields":{"report":"https://example.test/report"}}"#);
+        assert!(matches!(duplicate, StoreError::Corrupt), "{duplicate:?}");
+    }
+}
+
+#[test]
+fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
+    for damage in [
+        "UPDATE delivery_operations SET operation_id='not-a-uuid'",
+        "UPDATE delivery_operations SET revision=revision+1",
+        "UPDATE deliveries SET result=NULL",
+    ] {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let (live, revision) = publish(&store, &task, None, PASS);
+        let op = store
+            .submit(
+                &task,
+                revision,
+                Automatic,
+                || Some(live.clone()),
+                |_| SubmissionReply::Unknown,
+            )
+            .unwrap();
+        assert_eq!(record(&store, &task).submission, Some(op));
+
+        // Same lookup key, different binding. Even operation corruption must stay private.
+        let mut other = task.owner.clone();
+        other.issue_id = Some("issue-2".into());
+        let hidden = || assert!(store.load(&other, &task.remote_task_id).unwrap().is_none());
+        hidden();
+        // Fault injection only, after publishing and committing the real operation.
+        assert_eq!(store.connection().unwrap().execute(damage, []).unwrap(), 1);
+        hidden();
+        assert!(
+            matches!(
+                store.load(&task.owner, &task.remote_task_id),
+                Err(StoreError::Corrupt)
+            ),
+            "{damage}"
+        );
+        assert!(
+            matches!(
+                store.submit(&task, revision, Explicit, || Some(live.clone()), never_send),
+                Err(StoreError::Corrupt)
+            ),
+            "{damage}"
+        );
+        assert!(has_operation(&store));
+    }
+}
+
+#[test]
+fn detail_load_uses_one_read_only_statement_with_two_primary_key_lookups() {
+    use rusqlite::StatementStatus;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::AtomicUsize;
+
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
-    let (live, revision) = publish(
-        &store,
-        &task,
-        Some(REPORT_SCHEMA),
-        br#"{"conclusion":"pass","fields":{"report":"https://example.test/report"}}"#,
-    );
-    // Fault injection only, after a genuine promotion.
-    let damaged = |result: &[u8]| {
-        let changed = store
-            .connection()
-            .unwrap()
-            .execute("UPDATE deliveries SET result=?1", [result])
-            .unwrap();
-        assert_eq!(changed, 1);
-        assert_denied(&store, &task, revision, Some(&live))
+    let (live, revision) = publish(&store, &task, None, PASS);
+    let op = store
+        .submit(
+            &task,
+            revision,
+            Automatic,
+            || Some(live.clone()),
+            |_| SubmissionReply::Accepted,
+        )
+        .unwrap();
+    let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+    let plan = store
+        .connection()
+        .unwrap()
+        .prepare(&format!("EXPLAIN QUERY PLAN {DELIVERY_DETAIL_SQL}"))
+        .unwrap()
+        .query_map([&key], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    // Only the one-row VALUES input may be scanned. Keep any unexpected step (including
+    // business table scans or a temporary sort) so it fails the two-lookup assertion.
+    let lookups: Vec<_> = plan
+        .iter()
+        .filter(|step| {
+            !matches!(
+                step.as_str(),
+                "CO-ROUTINE requested" | "SCAN CONSTANT ROW" | "SCAN requested"
+            )
+        })
+        .collect();
+    let point_lookup = |step: &str, index: &str| {
+        step.starts_with("SEARCH ")
+            && step.contains(index)
+            && step.ends_with("(task_key=?) LEFT-JOIN")
     };
-    let missing = damaged(PASS);
     assert!(
-        matches!(&missing, StoreError::File(FileError::Schema(SchemaError::MissingField { key })) if key == "report"),
-        "{missing:?}"
+        matches!(lookups.as_slice(), [draft, operation]
+        if point_lookup(draft, "sqlite_autoindex_deliveries_1")
+        && point_lookup(operation, "sqlite_autoindex_delivery_operations_1")),
+        "{plan:?}"
     );
-    let invalid = damaged(br#"{"conclusion":"pass","fields":{"report":42}}"#);
-    assert!(
-        matches!(&invalid, StoreError::File(FileError::Schema(SchemaError::InvalidField { key })) if key == "report"),
-        "{invalid:?}"
-    );
-    // A last-key-wins JSON map would admit this as a valid pass.
-    let duplicate = damaged(br#"{"conclusion":"fail","conclusion":"pass","fields":{"report":"https://example.test/report"}}"#);
-    assert!(matches!(duplicate, StoreError::Corrupt), "{duplicate:?}");
+
+    // Step the production statement to completion; query_row alone would mask extra rows.
+    {
+        let db = store.connection().unwrap();
+        let mut stmt = db.prepare(DELIVERY_DETAIL_SQL).unwrap();
+        assert!(stmt.readonly());
+        let mut rows = stmt.query([&key]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        assert!(rows.next().unwrap().is_none());
+        drop(rows);
+        assert_eq!(stmt.get_status(StatementStatus::Run), 1);
+        assert_eq!(stmt.get_status(StatementStatus::RePrepare), 0);
+        assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+        assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+    }
+
+    // SQLite authorizes the outer SELECT and its VALUES input separately at prepare time.
+    // These callbacks on the real load are not statement execution counts.
+    let select_authorizations = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&select_authorizations);
+    store
+        .connection()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Select => {
+                count.fetch_add(1, Ordering::Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read {
+                table_name: "requested" | "deliveries" | "delivery_operations",
+                ..
+            } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+    let loaded = record(&store, &task);
+    assert!(loaded.draft.is_some());
+    assert_eq!(loaded.submission, Some(op));
+    assert_eq!(select_authorizations.load(Ordering::Relaxed), 2);
 }
 
 // busy_handler takes a function pointer. A thread-local one-shot gate pauses the real
@@ -390,7 +660,7 @@ fn automatic_and_explicit_racing_after_preflight_share_one_operation() {
         &peer,
         || {
             store
-                .submit_pass(
+                .submit(
                     &task,
                     revision,
                     Automatic,
@@ -428,7 +698,7 @@ fn replacement_winning_the_writer_fences_a_previously_read_pass() {
             peer.promote(turn, &retry.finish()).unwrap()
         },
         || {
-            store.submit_pass(
+            store.submit(
                 &task,
                 revision,
                 Automatic,
@@ -458,7 +728,7 @@ fn losing_authority_while_waiting_for_the_writer_leaves_no_intent() {
         &store,
         || valid.store(false, Ordering::SeqCst),
         || {
-            store.submit_pass(
+            store.submit(
                 &task,
                 revision,
                 Automatic,
@@ -489,11 +759,11 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
     let (live, revision) = publish(&store, &task, None, PASS);
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
     let mut sent = None;
-    // The scope outlives submit_pass so a failed watchdog can unwind and release a held mutex.
+    // The scope outlives submit so a failed watchdog can unwind and release a held mutex.
     let accepted = std::thread::scope(|scope| {
         let store = &store;
         let task = &task;
-        store.submit_pass(
+        store.submit(
             task,
             revision,
             Automatic,
@@ -510,7 +780,10 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
                         .unwrap(),
                 );
                 let reopened = DeliveryStore::open(&paths).unwrap();
+                let detail = record(&reopened, task);
+                assert_eq!(detail.draft.as_ref(), Some(request.delivery));
                 let intent = observe(&reopened, &live, revision);
+                assert_eq!(detail.submission.as_ref(), Some(&intent));
                 assert_eq!(intent.operation_id, request.operation_id);
                 assert_eq!(intent.revision, revision);
                 assert_eq!(intent.mode, Automatic);
@@ -534,6 +807,10 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
     let task = &live.task;
     let revision = previous.revision;
     let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    let original = record(store, task);
+    assert_eq!(original.revision, revision);
+    assert!(original.draft.is_some());
+    assert_eq!(original.submission.as_ref(), Some(&previous));
     assert_eq!(observe(store, live, revision), previous);
     assert!(
         store
@@ -545,27 +822,39 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
         Err(StoreError::Unavailable)
     });
     assert!(matches!(aborted, Err(StoreError::Unavailable)));
-    assert_eq!(record(store, task).revision, revision);
+    let restored = record(store, task);
+    assert_eq!(restored.revision, revision);
+    assert_eq!(restored.source, original.source);
+    assert_eq!(restored.draft, original.draft);
+    assert_eq!(restored.submission, original.submission);
     assert_eq!(observe(store, live, revision), previous);
 
     let next = store
         .begin(task, None, retry.source.clone(), revision)
         .unwrap();
     assert!(!has_operation(store));
+    let pending = record(store, task);
+    assert_eq!(pending.revision, next.revision());
+    assert_eq!(pending.draft, None);
+    assert_eq!(pending.submission, None);
     write_result(&next, br#"{"conclusion":"pass","note":"replacement"}"#);
     let latest = store.promote(next, &retry.finish()).unwrap();
     assert!(latest > revision);
+    let replacement = record(store, task);
+    assert_eq!(replacement.revision, latest);
+    assert_eq!(replacement.submission, None);
     assert_denied(store, task, revision, Some(live));
     let mut sent = None;
     let fresh = store
-        .submit_pass(
+        .submit(
             task,
             latest,
             Explicit,
             || Some(authority(task, &retry, None)),
             |request| {
                 assert_eq!(request.revision, latest);
-                assert_eq!(request.note, Some("replacement"));
+                assert_eq!(Some(request.delivery), replacement.draft.as_ref());
+                assert!(matches!(request.delivery, Delivery::Pass { note: Some(note), .. } if note == "replacement"));
                 sent = Some(request.operation_id);
                 SubmissionReply::Accepted
             },
@@ -575,6 +864,7 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
     assert_ne!(fresh.operation_id, previous.operation_id);
     assert_eq!(fresh.revision, latest);
     assert_eq!(fresh.state, SubmissionState::Accepted);
+    assert_eq!(record(store, task).submission, Some(fresh));
 }
 
 #[test]
@@ -584,7 +874,7 @@ fn authority_lost_after_durable_intent_is_not_sent_and_only_a_new_revision_can_s
     let peer = DeliveryStore::open(&paths).unwrap();
     let (live, revision) = publish(&store, &task, None, PASS);
     let op = store
-        .submit_pass(
+        .submit(
             &task,
             revision,
             Automatic,
@@ -604,7 +894,7 @@ fn confirmed_rejection_survives_reopen_and_allows_only_atomic_replacement() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let mut sent = None;
     let op = store
-        .submit_pass(
+        .submit(
             &task,
             revision,
             Automatic,
@@ -633,7 +923,7 @@ fn accepted_and_unknown_remain_bound_after_loss_of_authority_in_transport() {
         let (live, revision) = publish(&store, &task, None, PASS);
         let sent = Cell::new(None);
         let op = store
-            .submit_pass(
+            .submit(
                 &task,
                 revision,
                 Automatic,
@@ -648,6 +938,10 @@ fn accepted_and_unknown_remain_bound_after_loss_of_authority_in_transport() {
         assert_eq!(op.state, state);
         drop(store);
         let reopened = DeliveryStore::open(&paths).unwrap();
+        let detail = record(&reopened, &task);
+        assert_eq!(detail.submission.as_ref(), Some(&op));
+        assert_eq!(detail.revision, revision);
+        assert!(matches!(detail.draft, Some(Delivery::Pass { .. })));
         let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
         assert!(reopened.begin(&task, None, retry.source, revision).is_err());
         assert_eq!(record(&reopened, &task).revision, revision);
@@ -672,7 +966,7 @@ fn failed_intent_commit_never_reaches_transport() {
     let store = DeliveryStore::open(&paths).unwrap();
     let (live, revision) = publish(&store, &task, None, PASS);
     let veto = veto_next_commit(&store, true);
-    let result = store.submit_pass(
+    let result = store.submit(
         &task,
         revision,
         Automatic,
@@ -684,7 +978,9 @@ fn failed_intent_commit_never_reaches_transport() {
     drop(store);
     let reopened = DeliveryStore::open(&paths).unwrap();
     assert!(!has_operation(&reopened));
-    assert_eq!(record(&reopened, &task).revision, revision);
+    let detail = record(&reopened, &task);
+    assert_eq!(detail.revision, revision);
+    assert_eq!(detail.submission, None);
 }
 
 fn assert_unresolved(
@@ -694,7 +990,9 @@ fn assert_unresolved(
     sent: uuid::Uuid,
 ) {
     let reopened = DeliveryStore::open(paths).unwrap();
+    let detail = record(&reopened, &live.task);
     let op = observe(&reopened, live, revision);
+    assert_eq!(detail.submission.as_ref(), Some(&op));
     assert_eq!(op.operation_id, sent);
     assert_eq!(op.revision, revision);
     assert_eq!(op.mode, Automatic);
@@ -715,7 +1013,7 @@ fn failed_receipt_commit_cannot_report_acceptance_or_replay_on_reopen() {
     let (live, revision) = publish(&store, &task, None, PASS);
     let veto = veto_next_commit(&store, false);
     let mut sent = None;
-    let result = store.submit_pass(
+    let result = store.submit(
         &task,
         revision,
         Automatic,
@@ -738,7 +1036,7 @@ fn interruption_inside_transport_leaves_only_the_original_intent_on_restart() {
     let store = DeliveryStore::open(&paths).unwrap();
     let (live, revision) = publish(&store, &task, None, PASS);
     let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        store.submit_pass(
+        store.submit(
             &task,
             revision,
             Automatic,
@@ -752,4 +1050,171 @@ fn interruption_inside_transport_leaves_only_the_original_intent_on_restart() {
         .expect("unrelated panic");
     drop(store);
     assert_unresolved(&paths, &live, revision, sent);
+}
+
+// Inject inconsistent identities only after the normal publication and receipt commits.
+fn publish_with_reply(
+    store: &DeliveryStore,
+    task: &DeliveryTask,
+    reply: SubmissionReply,
+) -> (SubmissionAuthority, Submission) {
+    let (live, revision) = publish(store, task, None, PASS);
+    let op = store
+        .submit(task, revision, Automatic, || Some(live.clone()), |_| reply)
+        .unwrap();
+    assert_eq!(op.revision, revision);
+    (live, op)
+}
+
+#[track_caller]
+fn assert_corrupt_binding(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) {
+    let task = &live.task;
+    let detail = store.load(&task.owner, &task.remote_task_id);
+    let repeated = store.submit(task, revision, Explicit, || Some(live.clone()), never_send);
+    assert!(
+        matches!(detail, Err(StoreError::Corrupt)) && matches!(repeated, Err(StoreError::Corrupt)),
+        "load={detail:?}, submit={repeated:?}"
+    );
+    assert!(has_operation(store));
+}
+
+fn assert_displaced_receipt(change: fn(&mut DeliveryTask)) {
+    let (_tmp, paths, a) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let mut b = a.clone();
+    change(&mut b);
+    let (live_b, revision) = publish(&store, &b, None, br#"{"conclusion":"pass","note":"B"}"#);
+    let (_, accepted) = publish_with_reply(&store, &a, SubmissionReply::Accepted);
+    assert_eq!(accepted.state, SubmissionState::Accepted);
+    assert_eq!(accepted.revision, revision);
+    assert_eq!(record(&store, &b).submission, None);
+    // Only move the key. The receipt still projects A's original scope and remote ID.
+    let key = store::key(&b.owner, &b.remote_task_id).unwrap();
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute("UPDATE delivery_operations SET task_key=?1", [&key])
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_corrupt_binding(&store, &live_b, revision);
+}
+
+#[test]
+fn inconsistent_task_key_cannot_transfer_acceptance_to_a_peer_task() {
+    assert_displaced_receipt(|b| b.remote_task_id = "remote-2".into());
+}
+
+#[test]
+fn inconsistent_task_key_cannot_transfer_acceptance_to_another_account_with_the_same_id() {
+    assert_displaced_receipt(|b| b.owner.origin.account = "other@test".into());
+}
+
+#[track_caller]
+fn inject_fault(store: &DeliveryStore, sql: &str) {
+    assert_eq!(store.connection().unwrap().execute(sql, []).unwrap(), 1);
+}
+
+#[test]
+fn inconsistent_non_utf8_remote_id_stays_hidden_from_a_different_owner() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (live, op) = publish_with_reply(&store, &task, SubmissionReply::Accepted);
+    inject_fault(
+        &store,
+        "UPDATE delivery_operations SET remote_task_id=CAST(X'FF' AS TEXT)",
+    );
+    let mut other = task.owner.clone();
+    other.agent_id.push('2'); // Same key, not the owner of the delivery.
+    assert!(store.load(&other, &task.remote_task_id).unwrap().is_none());
+    assert_corrupt_binding(&store, &live, op.revision);
+}
+
+#[test]
+fn inconsistent_orphaned_unknown_is_not_a_missing_task() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    assert!(
+        store
+            .load(&task.owner, &task.remote_task_id)
+            .unwrap()
+            .is_none()
+    );
+    let (live, op) = publish_with_reply(&store, &task, SubmissionReply::Unknown);
+    assert_eq!(op.state, SubmissionState::Unknown);
+    inject_fault(&store, "DELETE FROM deliveries");
+    assert!(has_operation(&store));
+    assert_corrupt_binding(&store, &live, op.revision);
+}
+
+const WRONG_REMOTE_ID: &str = "UPDATE delivery_operations SET remote_task_id='remote-2'";
+
+#[test]
+fn inconsistent_projection_after_preflight_is_rechecked_by_the_writer() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let peer = DeliveryStore::open(&paths).unwrap();
+    let (live, op) = publish_with_reply(&store, &task, SubmissionReply::Accepted);
+    let (_, result) = race_for_writer(
+        &peer,
+        &store,
+        || inject_fault(&peer, WRONG_REMOTE_ID),
+        || {
+            store.submit(
+                &task,
+                op.revision,
+                Explicit,
+                || Some(live.clone()),
+                never_send,
+            )
+        },
+    );
+    assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
+}
+
+#[track_caller]
+fn assert_replacement_preserves_operation(
+    store: &DeliveryStore,
+    task: &DeliveryTask,
+    op: &Submission,
+) {
+    let retry = DirectFixture::new(&task.owner, "prompt-1", 1);
+    let error = store.begin(task, None, retry.source, op.revision).err();
+    let retained: bool = store.connection().unwrap().query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_operations WHERE operation_id=?1 AND revision=?2)",
+        params![op.operation_id.to_string(), op.revision], |row| row.get(0),
+    ).unwrap();
+    assert!(
+        matches!(error, Some(StoreError::Corrupt | StoreError::Conflict)) && retained,
+        "begin error={error:?}, operation retained={retained}"
+    );
+}
+
+#[test]
+fn inconsistent_rejected_receipt_cannot_be_erased_by_replacement() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let (_, op) = publish_with_reply(&store, &task, SubmissionReply::Rejected);
+    assert_eq!(op.state, SubmissionState::Rejected);
+    inject_fault(&store, WRONG_REMOTE_ID);
+    assert_replacement_preserves_operation(&store, &task, &op);
+}
+
+#[test]
+fn inconsistent_unsent_operation_cannot_be_erased_by_replacement() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let peer = DeliveryStore::open(&paths).unwrap();
+    let (live, revision) = publish(&store, &task, None, PASS);
+    let op = store
+        .submit(
+            &task,
+            revision,
+            Automatic,
+            || (!has_operation(&peer)).then(|| live.clone()),
+            never_send,
+        )
+        .unwrap();
+    assert_eq!(op.state, SubmissionState::NotSent);
+    inject_fault(&store, "UPDATE delivery_operations SET scope=X'00'");
+    assert_replacement_preserves_operation(&store, &task, &op);
 }

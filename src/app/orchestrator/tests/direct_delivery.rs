@@ -768,6 +768,7 @@ fn run_direct_first_turn(case: Case) {
         // Only the fixture supplies start confirmation. The Run and ACP checks above
         // independently bound this source to the successful retry, not the first attempt.
         assert_eq!(record.output_schema, None);
+        assert_eq!(record.submission, None);
         let live = || {
             Some(SubmissionAuthority {
                 task: claim.clone(),
@@ -778,7 +779,7 @@ fn run_direct_first_turn(case: Case) {
         };
         let mut sent = None;
         let accepted = store
-            .submit_pass(
+            .submit(
                 &claim,
                 record.revision,
                 SubmissionMode::Automatic,
@@ -786,8 +787,11 @@ fn run_direct_first_turn(case: Case) {
                 |request| {
                     assert_eq!(request.task, &claim);
                     assert_eq!(request.revision, record.revision);
-                    assert_eq!(request.note, Some("current"));
-                    assert!(request.fields.is_empty());
+                    let Delivery::Pass { fields, note } = request.delivery else {
+                        panic!("the successful retry did not submit its pass draft");
+                    };
+                    assert_eq!(note.as_deref(), Some("current"));
+                    assert!(fields.is_empty());
                     sent = Some(request.operation_id);
                     SubmissionReply::Accepted
                 },
@@ -798,9 +802,19 @@ fn run_direct_first_turn(case: Case) {
         assert_eq!(accepted.mode, SubmissionMode::Automatic);
         assert_eq!(accepted.state, SubmissionState::Accepted);
         drop(store);
-        let observed = DeliveryStore::open(&paths)
+        let reopened = DeliveryStore::open(&paths).unwrap();
+        // The receipt and its exact draft are readable without a new authorization or submit.
+        let detail = reopened
+            .load(&claim.owner, &claim.remote_task_id)
             .unwrap()
-            .submit_pass(
+            .unwrap();
+        assert_eq!(detail.task, claim);
+        assert_eq!(detail.revision, record.revision);
+        assert_eq!(detail.source, record.source);
+        assert_eq!(detail.draft, record.draft);
+        assert_eq!(detail.submission.as_ref(), Some(&accepted));
+        let observed = reopened
+            .submit(
                 &claim,
                 record.revision,
                 SubmissionMode::Explicit,
