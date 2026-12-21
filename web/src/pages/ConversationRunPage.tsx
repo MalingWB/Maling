@@ -820,7 +820,8 @@ export function ConversationRunPage({
             roleSelectionEnabled={isDirect}
             onOpenComposerManagement={onOpenComposerManagement}
             connectionBinding={!sessionReadOnly && (onAttachConnection || onRemoveConnection) ? {
-              kind: 'run', connections: run.connections ?? [], onAttach: onAttachConnection, onRemove: onRemoveConnection,
+              kind: 'run', origin: { projectId: run.projectId, taskId: run.taskId, runId: run.runId },
+              connections: run.connections ?? [], onAttach: onAttachConnection, onRemove: onRemoveConnection,
             } : undefined}
             directSessionHeader={isDirect ? {
               title: taskTitle,

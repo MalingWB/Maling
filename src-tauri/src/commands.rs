@@ -144,6 +144,7 @@ use crate::wallpaper::{
 use tokio_util::sync::CancellationToken;
 
 const ACP_SESSION_EVENT: &str = "gold-band://acp-session-updated";
+const TERMINAL_CONNECTED_EVENT: &str = "gold-band://terminal-connected";
 const TERMINAL_OUTPUT_EVENT: &str = "gold-band://terminal-output";
 const TERMINAL_EXITED_EVENT: &str = "gold-band://terminal-exited";
 const TERMINAL_AUTH_PROMPT_EVENT: &str = "gold-band://terminal-auth-prompt";
@@ -3736,9 +3737,10 @@ pub fn terminal_session_state_for(
                     session_id,
                 );
             }
-            TerminalEvent::AuthPrompt { .. } => {}
+            TerminalEvent::AuthPrompt { .. } | TerminalEvent::Connected { .. } => {}
         }
         let event_name = match &event {
+            TerminalEvent::Connected { .. } => TERMINAL_CONNECTED_EVENT,
             TerminalEvent::Output { .. } => TERMINAL_OUTPUT_EVENT,
             TerminalEvent::Exited { .. } => TERMINAL_EXITED_EVENT,
             TerminalEvent::AuthPrompt { .. } => TERMINAL_AUTH_PROMPT_EVENT,
@@ -4076,53 +4078,56 @@ pub async fn close_terminal_session(
     .await
 }
 
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ComposerTerminalScope {
+    Draft {
+        project_id: String,
+    },
+    Run {
+        origin: gold_band::app::ConnectionRunLocator,
+    },
+}
+
 #[tauri::command]
 pub async fn open_remote_terminal(
     state: State<'_, DesktopState>,
     terminal_state: State<'_, TerminalSessionState>,
     connection_id: String,
+    scope: Option<ComposerTerminalScope>,
 ) -> CommandResult<TerminalSessionView> {
     ensure_remote_connections_enabled()?;
-    // Resolve the connection + its credential (from the OS keyring) into a
-    // request, then open non-blocking. Credentials never cross IPC as plaintext.
-    //
-    // F5（评审 round 1）：最近连接元组现在全部取自**同一次** `get_server_connection`
-    // 读盘快照。此前 host/username 取自 `request`（resolve 内部另一次读盘）、env
-    // 取自 `connection`——两次读盘之间连接被修改时四元组会跨版本（TOCTOU）。用
-    // 用户看到并确认的连接快照记录，语义上也更准确。
-    let (request, recent) = {
-        let app = state.app().map_err(command_error)?;
-        let connection = app
-            .get_server_connection(&connection_id)
-            .map_err(command_error)?;
-        let request = app
-            .resolve_ssh_request(&connection_id)
-            .map_err(command_error)?;
-        let recent = (
-            connection.id.clone(),
-            connection.host.clone(),
-            connection.username.clone(),
-            connection.env,
-        );
-        (request, recent)
-    };
+    let app = state.app().map_err(command_error)?;
     let manager = Arc::clone(&terminal_state.0);
-    let view = spawn_blocking_command(move || {
-        // R3-1: no outer manager lock (see `list_terminal_sessions`).
-        manager.open_remote(request).map_err(command_error)
+    spawn_blocking_command(move || {
+        // Resolve the dial target and its non-secret snapshot together. No
+        // credential lookup or history write blocks the IPC event thread.
+        let (request, spec) = app
+            .resolve_ssh_target(&connection_id)
+            .map_err(command_error)?;
+        let view = match scope {
+            None => manager.open_remote(request),
+            Some(ComposerTerminalScope::Draft { project_id }) => {
+                manager.open_conversation_remote(request, project_id, spec.clone())
+            }
+            Some(ComposerTerminalScope::Run { origin }) => {
+                let project_id = origin.project_id.clone();
+                manager.open_conversation_remote(
+                    request.with_origin(origin),
+                    project_id,
+                    spec.clone(),
+                )
+            }
+        }
+        .map_err(command_error)?;
+        let _ = app.record_recent_connection(Some(&spec.id), &spec.host, &spec.username, spec.env);
+        Ok(view)
     })
-    .await?;
-    // F5：`open_remote` 是非阻塞的——返回时状态通常仍是 Connecting，连接失败
-    // （auth 超时 / 主机不可达）也会走到这里，所以记录的是「会话已受理」而非
-    // 「已建立」。这与 MCP 路径（settle 后仅 Connected/AwaitingAuth 才记录）语义
-    // 不同，是手动入口的既有行为（review item 15：记录尝试而非成功）。
-    // Best-effort only — a history write failure must not fail an
-    // already-accepted session.
-    {
-        let app = state.app().map_err(command_error)?;
-        let _ = app.record_recent_connection(Some(&recent.0), &recent.1, &recent.2, recent.3);
-    }
-    Ok(view)
+    .await
 }
 
 #[tauri::command]

@@ -577,7 +577,7 @@ pub fn connection_tool_usage_instructions(
 /// contract) when the `gold-band-connections` tools are missing from its
 /// available toolset — e.g. after an in-session model switch rebuilt the agent's
 /// tool list without the ACP-injected MCP servers. The turn pipeline scans for
-/// it and detaches the attached session so the next turn re-registers the tools.
+/// it on normal completion and bumps the reload epoch for the next turn.
 pub const CONNECTION_TOOLS_MISSING_MARKER: &str = "[gold-band:connection-tools-missing]";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3507,13 +3507,13 @@ mod tests {
         assert!(instructions.contains("awaiting-auth"));
         assert!(instructions.contains("Do NOT run `ssh`"));
         assert!(instructions.contains(CONNECTION_TOOLS_MISSING_MARKER));
-        // 双语版本必须同步维护：标记行与关键契约在中英文里都存在。
-        for language in [
-            crate::config::DesktopLanguage::ZhCn,
-            crate::config::DesktopLanguage::En,
-        ] {
+        use crate::config::DesktopLanguage::*;
+        for language in [ZhCn, ZhTw, En, JaJp, KoKr, PtBr, Es] {
             let localized = connection_tool_usage_instructions(language);
-            assert!(localized.contains(CONNECTION_TOOLS_MISSING_MARKER));
+            assert_eq!(
+                localized.trim().lines().last(),
+                Some(CONNECTION_TOOLS_MISSING_MARKER)
+            );
             assert!(localized.contains("mcp__gold-band-connections__*"));
         }
     }

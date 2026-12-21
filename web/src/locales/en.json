@@ -2733,8 +2733,7 @@
     "hiddenRemoteTaskContext": "Hidden remote task context",
     "slashModelMissingValue": "Specify a model after /model, or pick one in the session config bar.",
     "slashModelUnknown": "Model \"{{requested}}\" was not found — pick one from the session config bar.",
-    "connectionToolsRecoveryNotice": "Connection tools were briefly unavailable and have been re-registered. Retry the last message to continue.",
-    "connectionToolsRecoveryRetry": "Retry last message",
+    "connectionToolsRecoveryNotice": "Connection tools are unavailable. The app will try to register them again next turn. Your last message won’t be resent automatically.",
     "userQuoteLabel": "Quote {{index}}",
     "subAgentRunning": "Sub-agent running",
     "preparingAgent": "Preparing agent"
@@ -3821,6 +3820,8 @@
       "removeFailed": "Failed to remove. Please retry.",
       "spec": "Connection details",
       "attach": "Attach connection",
+      "connect": "Connect",
+      "connected": "Connected",
       "attachFailed": "Failed to attach. Please retry."
     }
   },

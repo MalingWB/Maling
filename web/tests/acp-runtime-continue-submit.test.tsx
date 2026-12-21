@@ -560,7 +560,7 @@ describe('Direct composer submission boundaries', () => {
     } finally { await unmount(root); }
   });
 
-  it.each(['', 'another draft'])('retries the original snapshot without its audit block or current draft "%s"', async draft => {
+  it.each(['', 'another draft'])('reports tool loss without resubmitting conversation or changing draft "%s"', async draft => {
     const text = '检查 🔎';
     const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage', messageKey: 'm' } }];
     const original = readySessionHistory().events[0];
@@ -579,11 +579,9 @@ describe('Direct composer submission boundaries', () => {
     });
     try {
       const textarea = container.querySelector('textarea')!;
-      const button = container.querySelector<HTMLButtonElement>('[data-connection-tools-recovery] button')!;
-      expect(button.disabled).toBe(false);
-      await flushInteraction(() => button.click());
-      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: text, role, quotes });
-      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[11]).toBeUndefined();
+      expect(container.querySelector('[data-connection-tools-recovery]')).not.toBeNull();
+      expect(container.querySelector('[data-connection-tools-recovery] button')).toBeNull();
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
       expect(textarea.value).toBe(draft);
     } finally {
       await unmount(root);

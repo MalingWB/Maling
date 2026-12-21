@@ -499,6 +499,7 @@ mod tests {
                 cwd: None,
                 label: Some(connection_id.to_string()),
                 status: TerminalSessionStatus::Connected,
+                conversation: None,
                 origin: None,
             })
         }

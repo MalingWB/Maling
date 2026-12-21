@@ -5233,9 +5233,39 @@ pub(crate) fn launch_conversation_run(
 pub fn create_conversation_run_vm(
     app: &App,
     input: &ConversationCreateInputVm,
+    terminals: Option<&gold_band::app::TerminalSessionManager>,
 ) -> anyhow::Result<ConversationCreateResultVm> {
     let created = launch_conversation_run(app, input, |task_id, prepared| {
-        app.launch_prepared_run_background(task_id, prepared.accept())
+        // The run identity and validated binding exist now, but the agent
+        // cannot start yet. A failed claim drops both preparation guards.
+        let claimed = if let Some(id) = &input.connection_id {
+            let missing = gold_band::app::SshSessionCommandError::SessionNotFound;
+            let manager = terminals.ok_or(missing)?;
+            let spec = prepared
+                .run()
+                .connection_specs
+                .iter()
+                .find(|spec| spec.id == *id)
+                .ok_or(gold_band::app::SshSessionCommandError::SessionNotFound)?;
+            let origin = gold_band::app::ConnectionRunLocator {
+                project_id: input.project_id.clone(),
+                task_id: task_id.to_owned(),
+                run_id: prepared.run().id.clone(),
+            };
+            Some((
+                manager,
+                manager.require_conversation_connection(&origin, spec, true)?,
+            ))
+        } else {
+            None
+        };
+        let launched = app.launch_prepared_run_background(task_id, prepared.accept());
+        if launched.is_err()
+            && let Some((manager, session)) = claimed
+        {
+            let _ = manager.close(&session);
+        }
+        launched
     })?;
     let task_id = created.task_id;
     let task_uuid = created.task_uuid;
@@ -7904,7 +7934,7 @@ mod tests {
             quotes: Vec::new(),
         };
 
-        let created = create_conversation_run_vm(&app, &input).unwrap();
+        let created = create_conversation_run_vm(&app, &input, None).unwrap();
         let rerun =
             rerun_conversation_task_vm(&app, &input.project_id, &created.task.task_id).unwrap();
 

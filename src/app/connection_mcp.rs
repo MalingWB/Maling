@@ -917,15 +917,29 @@ impl ConnectionMcpRuntime for AppConnectionMcpRuntime {
                 jump(&current),
             ));
         }
-        let request = self
-            .app
-            .resolve_ssh_request(connection_id)?
-            .with_origin(self.origin.clone());
-        // R3-1: no outer manager lock — the manager is interior-mutable.
-        let view = self
-            .manager
-            .open_remote(request)
-            .with_context(|| format!("open_connection `{connection_id}` failed"))?;
+        // Reuse the authenticated composer shell for this exact run. The
+        // normal ownership registry is still required for every operation.
+        let view = if let Some(view) = self.manager.list().into_iter().find(|view| {
+            view.origin.as_ref() == Some(&self.origin)
+                && view.conversation.as_ref().is_some_and(|target| {
+                    target.project_id == self.origin.project_id && target.connection == bound
+                })
+                && view.status != TerminalSessionStatus::Closed
+        }) {
+            view
+        } else {
+            let (request, target) = self.app.resolve_ssh_target(connection_id)?;
+            if target != bound {
+                return Err(anyhow!("connection.config-changed: {connection_id}"));
+            }
+            self.manager
+                .open_conversation_remote(
+                    request.with_origin(self.origin.clone()),
+                    self.origin.project_id.clone(),
+                    target,
+                )
+                .with_context(|| format!("open_connection `{connection_id}` failed"))?
+        };
         // 【P2-1】Bound the shared registry before growing it: once it hits
         // capacity, entries for already-ended sessions are swept so the next
         // insert fits. Best-effort — an insertion that still lands on a full
@@ -1244,6 +1258,7 @@ mod tests {
                 cwd: None,
                 label: Some(connection_id.to_string()),
                 status: TerminalSessionStatus::Connected,
+                conversation: None,
                 origin: None,
             })
         }
@@ -1465,6 +1480,10 @@ mod tests {
         std::sync::atomic::AtomicUsize::new(0);
 
     fn runtime_harness() -> (AppConnectionMcpRuntime, String, tempfile::TempDir) {
+        runtime_harness_at(1)
+    }
+
+    fn runtime_harness_at(port: u16) -> (AppConnectionMcpRuntime, String, tempfile::TempDir) {
         let temp = tempfile::TempDir::new().expect("tempdir");
         let repo_root =
             camino::Utf8PathBuf::from_path_buf(temp.path().join("repo")).expect("utf8 path");
@@ -1494,13 +1513,13 @@ mod tests {
         let input = ServerConnectionInput {
             name: "wb".to_string(),
             host: "127.0.0.1".to_string(),
-            port: 1, // unreachable: open_remote returns a Connecting view immediately
+            port,
             username: "ops".to_string(),
             auth_method: ConnectionAuthMethod::Password,
             key_path: None,
             jump_ref: None,
             env: ConnectionEnvironment::Test,
-            secret: Some("s3cret".to_string()),
+            secret: Some("secret".to_string()),
             clear_secret: false,
         };
         let connection = app.create_server_connection(input).unwrap();
@@ -1539,6 +1558,92 @@ mod tests {
             .lock()
             .unwrap()
             .insert(session_id.to_string(), connection_id.to_string());
+    }
+
+    #[test]
+    fn composer_shell_is_claimed_once_by_its_run_and_reused_by_mcp() {
+        let (mut runtime, id, _temp) =
+            runtime_harness_at(crate::app::ssh_sessions::tests::spawn_echo_server());
+        let manager = runtime.manager.clone();
+        let spec = runtime.bound_specs[0].clone();
+        let origin = runtime.origin.clone();
+        let request = || runtime.app.resolve_ssh_request(&id).unwrap();
+        let manual = manager.open_remote(request()).unwrap();
+        assert!(
+            manager
+                .require_conversation_connection(&origin, &spec, true)
+                .is_err()
+        );
+        let open = || {
+            manager
+                .open_conversation_remote(request(), origin.project_id.clone(), spec.clone())
+                .unwrap()
+        };
+        let draft = open();
+        assert_ne!(manual.session_id, draft.session_id);
+        assert_eq!(open().session_id, draft.session_id);
+        let ready = settle_terminal_session(
+            &manager,
+            &draft.session_id,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(ready.status, TerminalSessionStatus::Connected);
+        assert!(ready.origin.is_none());
+        assert!(!serde_json::to_string(&ready).unwrap().contains("secret"));
+        let mut other = origin.clone();
+        other.project_id = "another".into();
+        assert!(
+            manager
+                .require_conversation_connection(&other, &spec, true)
+                .is_err()
+        );
+        let mut changed = spec.clone();
+        changed.port = 0;
+        assert!(
+            manager
+                .require_conversation_connection(&origin, &changed, true)
+                .is_err()
+        );
+        assert!(
+            manager
+                .require_conversation_connection(&origin, &spec, false)
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .require_conversation_connection(&origin, &spec, true)
+                .unwrap(),
+            draft.session_id
+        );
+        assert!(
+            manager
+                .require_conversation_connection(&origin, &spec, true)
+                .is_err()
+        );
+        other = origin.clone();
+        other.run_id = "another".into();
+        assert!(
+            manager
+                .require_conversation_connection(&other, &spec, false)
+                .is_err()
+        );
+        let session = runtime.open_connection(&id, None, None).unwrap();
+        assert_eq!(session.session_id, draft.session_id);
+        assert_eq!(session.origin, Some(origin.clone()));
+        assert_eq!(manager.len(), 2);
+        runtime
+            .send_input(&session.session_id, "echo ready")
+            .unwrap();
+        runtime.bound_specs.clear();
+        assert!(runtime.ensure_session_owned(&session.session_id).is_err());
+        manager.close(&session.session_id).unwrap();
+        assert!(
+            manager
+                .require_conversation_connection(&origin, &spec, false)
+                .is_err()
+        );
+        manager.close(&manual.session_id).unwrap();
     }
 
     #[test]
@@ -2073,6 +2178,7 @@ mod tests {
                 cwd: None,
                 label: Some("wb".to_string()),
                 status: TerminalSessionStatus::Connected,
+                conversation: None,
                 origin: Some(runtime.origin.clone()),
             }
         };

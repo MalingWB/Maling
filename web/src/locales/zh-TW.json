@@ -2733,8 +2733,7 @@
     "hiddenRemoteTaskContext": "隱藏遠端任務上下文",
     "slashModelMissingValue": "請在 /model 後指定要切換的模型，或使用工作階段設定列選擇。",
     "slashModelUnknown": "找不到模型「{{requested}}」，請使用工作階段設定列從可用模型中選擇。",
-    "connectionToolsRecoveryNotice": "連線工具一度失聯，已自動重新註冊。可重試上一則訊息繼續。",
-    "connectionToolsRecoveryRetry": "重試上一則訊息",
+    "connectionToolsRecoveryNotice": "連線工具暫時無法使用。下一輪會嘗試重新註冊，不會自動重送上一則訊息。",
     "userQuoteLabel": "引用 {{index}}",
     "subAgentRunning": "子 Agent 執行中",
     "preparingAgent": "正在準備 Agent"
@@ -3821,6 +3820,8 @@
       "removeFailed": "移除失敗，請重試",
       "spec": "連線詳情",
       "attach": "附加連線",
+      "connect": "連線",
+      "connected": "已連線",
       "attachFailed": "附加失敗，請重試"
     }
   },

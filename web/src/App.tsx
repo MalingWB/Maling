@@ -1456,7 +1456,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
   const showSettingsAdvancedUpdateDot = availableUpdateVersion !== null && updateBadges.settingsAdvancedSeenVersion !== availableUpdateVersion;
   const showUpdatesSectionDot = availableUpdateVersion !== null;
   const appInfo = bootstrap?.appInfo ?? defaultAppInfo;
-  const [homeConnection, setHomeConnection] = useState<import('@/components/conversation/ComposerConnectionMenu').ConnectionLabel | null>(null);
+  const [homeConnection, setHomeConnection] = useState<(import('@/components/conversation/ComposerConnectionMenu').ConnectionLabel & { projectId: string }) | null>(null);
   // OTP 代输弹窗（连接→对话）：authPrompt 事件在壳层触发，与终端面板挂载状态解耦。
   // 会话驱动的连接：口令输入卡片由该对话的 ACPChatDialog 承接；壳层弹窗只兜底
   // 手动连接（无 origin）和发起对话不在屏幕上的请求。
@@ -3410,7 +3410,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         }
         locator = receipt.locator;
       } else {
-        const { task, run } = await createConversationRun(!assetEntry && homeConnection
+        const { task, run } = await createConversationRun(!assetEntry && homeConnection?.projectId === input.projectId
           ? { ...input, connectionId: homeConnection.id }
           : input);
         if (deferredQuotes) deferInitialCommandQuotes({ ...run, taskUuid: run.taskUuid ?? task.taskUuid }, deferredQuotes);
@@ -3596,7 +3596,9 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           }}
           onWorkLocationChange={selectConversationWorkLocation}
           connectionAttach={appInfo.remoteConnectionsEnabled ? {
-            kind: 'draft', selected: homeConnection, onSelect: setHomeConnection,
+            kind: 'draft', projectId: defaultProjectId,
+            selected: homeConnection?.projectId === defaultProjectId ? homeConnection : null,
+            onSelect: row => setHomeConnection(row && { ...row, projectId: defaultProjectId }),
           } : undefined}
         />
         {shellTerminalOtp ? (

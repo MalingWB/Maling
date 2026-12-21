@@ -210,8 +210,8 @@ pub use self::server_connections::{
 pub use self::ssh_sessions::{SshAuth, SshOpenRequest, SshSessionCommandError};
 pub use self::terminal_history::{BoundedTerminalHistory, MAX_TERMINAL_HISTORY_BYTES};
 pub use self::terminal_sessions::{
-    ConnectionRunLocator, MAX_TERMINAL_SESSIONS, TerminalEvent, TerminalEventSink,
-    TerminalSessionCommandError, TerminalSessionKind, TerminalSessionManager,
+    ConnectionRunLocator, ConversationTerminalTarget, MAX_TERMINAL_SESSIONS, TerminalEvent,
+    TerminalEventSink, TerminalSessionCommandError, TerminalSessionKind, TerminalSessionManager,
     TerminalSessionStatus, TerminalSessionView,
 };
 pub use self::workflow_install::MulticaWorkflowInstall;

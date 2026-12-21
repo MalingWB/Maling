@@ -224,6 +224,7 @@ impl russh::client::Handler for ClientHandler {
 /// half; the write half lives behind an `AsyncMutex` so `write` / `resize` can be
 /// awaited from the manager's blocking command context.
 struct SshSessionEntry {
+    conversation: Option<super::ConversationTerminalTarget>,
     session_id: String,
     connection_name: String,
     host: String,
@@ -242,6 +243,20 @@ struct SshSessionEntry {
     gateway_handle: Option<Handle<ClientHandler>>,
     /// Whether the global session slot is still held by this entry.
     slot_held: bool,
+}
+
+impl SshSessionEntry {
+    fn view(&self) -> TerminalSessionView {
+        TerminalSessionView {
+            session_id: self.session_id.clone(),
+            kind: TerminalSessionKind::Remote,
+            cwd: None,
+            label: Some(remote_label(&self.connection_name, &self.host, self.port)),
+            status: self.status,
+            origin: self.origin.clone(),
+            conversation: self.conversation.clone(),
+        }
+    }
 }
 
 /// Async SSH session manager. Owns the connect runtime and the live-session map.
@@ -380,6 +395,30 @@ impl SshSessionManager {
         self.len() == 0
     }
 
+    pub(super) fn require_connection(
+        &self,
+        origin: &ConnectionRunLocator,
+        spec: &super::ConnectionSpec,
+        claim_draft: bool,
+    ) -> Result<String> {
+        let mut inner = self.inner.lock().map_err(poisoned)?;
+        let expected = (!claim_draft).then_some(origin);
+        let entry = inner
+            .values_mut()
+            .find(|entry| {
+                entry.status == TerminalSessionStatus::Connected
+                    && entry.origin.as_ref() == expected
+                    && entry.conversation.as_ref().is_some_and(|target| {
+                        target.project_id == origin.project_id && target.connection == *spec
+                    })
+            })
+            .ok_or(SshSessionCommandError::SessionNotFound)?;
+        if claim_draft {
+            entry.origin = Some(origin.clone());
+        }
+        Ok(entry.session_id.clone())
+    }
+
     /// Read-model views for every live remote session.
     pub fn list(&self) -> Vec<TerminalSessionView> {
         let Ok(inner) = self.inner.lock() else {
@@ -387,18 +426,7 @@ impl SshSessionManager {
         };
         let mut views = inner
             .values()
-            .map(|entry| TerminalSessionView {
-                session_id: entry.session_id.clone(),
-                kind: TerminalSessionKind::Remote,
-                cwd: None,
-                label: Some(remote_label(
-                    &entry.connection_name,
-                    &entry.host,
-                    entry.port,
-                )),
-                status: entry.status,
-                origin: entry.origin.clone(),
-            })
+            .map(SshSessionEntry::view)
             .collect::<Vec<_>>();
         views.sort_by(|left, right| left.session_id.cmp(&right.session_id));
         views
@@ -408,10 +436,14 @@ impl SshSessionManager {
     /// resolved gateway when one is attached. Non-blocking: the connect flow
     /// runs on the runtime. The returned view is in `Connecting` state.
     pub fn open_remote(self: &Arc<Self>, request: SshOpenRequest) -> Result<TerminalSessionView> {
-        if !try_reserve_session_slot(&self.session_count) {
-            return Err(SshSessionCommandError::SessionLimit.into());
-        }
+        self.open_scoped(request, None)
+    }
 
+    pub(super) fn open_scoped(
+        self: &Arc<Self>,
+        request: SshOpenRequest,
+        conversation: Option<super::ConversationTerminalTarget>,
+    ) -> Result<TerminalSessionView> {
         let session_id = format!("{TERMINAL_ID_PREFIX}{}", generate_uuid());
         let entry = SshSessionEntry {
             session_id: session_id.clone(),
@@ -420,6 +452,7 @@ impl SshSessionManager {
             port: request.port,
             status: TerminalSessionStatus::Connecting,
             origin: request.origin.clone(),
+            conversation: conversation.clone(),
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
             reader_task: None,
@@ -429,6 +462,20 @@ impl SshSessionManager {
         };
         {
             let mut inner = self.inner.lock().map_err(poisoned)?;
+            // Match the full non-secret target and scope under the same lock as
+            // insertion. Concurrent opens share the handshake and its OTP.
+            if conversation.is_some()
+                && let Some(existing) = inner.values().find(|session| {
+                    session.conversation == conversation
+                        && session.origin == request.origin
+                        && session.status != TerminalSessionStatus::Closed
+                })
+            {
+                return Ok(existing.view());
+            }
+            if !try_reserve_session_slot(&self.session_count) {
+                return Err(SshSessionCommandError::SessionLimit.into());
+            }
             inner.insert(session_id.clone(), entry);
         }
 
@@ -449,6 +496,7 @@ impl SshSessionManager {
             label: Some(label),
             status: TerminalSessionStatus::Connecting,
             origin: request_origin,
+            conversation,
         })
     }
 
@@ -472,6 +520,7 @@ impl SshSessionManager {
             port: 0,
             status: TerminalSessionStatus::Connected,
             origin,
+            conversation: None,
             writer: Arc::new(tokio::sync::Mutex::new(None)),
             auth_tx: None,
             reader_task: None,
@@ -815,6 +864,9 @@ async fn connect_and_serve(
         entry.reader_task = Some(reader);
         entry.status = TerminalSessionStatus::Connected;
     }
+    (manager.sink)(TerminalEvent::Connected {
+        session_id: session_id.clone(),
+    });
     // pty 层保活（连接→对话）：仅对经跳板的堡垒机会话启用（14：按
     // `SshOpenRequest.jump` 判定，Q7 产品决策）。普通直连会话只靠传输层 30s
     // keepalive——对它们注入 space+backspace 是发给前台程序的真实按键（分页器
@@ -1092,7 +1144,7 @@ fn prompt_message(name: &str, instructions: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::terminal_sessions::{MAX_TERMINAL_SESSIONS, TerminalSessionManager};
     use super::*;
     use russh::keys::{Algorithm, PrivateKey};
@@ -1211,7 +1263,7 @@ mod tests {
                     panic!("session failed before shell output: {code}")
                 }
                 TerminalEvent::Exited { .. } => return acc.contains(needle),
-                TerminalEvent::AuthPrompt { .. } => {}
+                TerminalEvent::AuthPrompt { .. } | TerminalEvent::Connected { .. } => {}
             }
         }
         acc.contains(needle)
@@ -1493,11 +1545,7 @@ mod tests {
 
     // ---- in-process SSH server end-to-end ----------------------------------
 
-    /// T4-4（评审 round 4）：此前缺少 `#[test]` 属性，这个唯一覆盖"直连
-    /// （非跳板）建立 shell + 输出流 + 输入回显 + close 归零"的端到端用例
-    /// 一直是死代码（编译器报 never used）。
-    #[test]
-    fn opens_remote_session_and_streams_shell_output() {
+    pub(in crate::app) fn spawn_echo_server() -> u16 {
         // An in-process SSH server that accepts a password and echoes back the
         // client's input on a bound loopback channel. It runs on its own OS
         // thread + runtime (run_on_socket borrows the listener, so it cannot be
@@ -1525,8 +1573,15 @@ mod tests {
             });
         });
         let _ = server_thread;
-        let port = port_rx.recv().expect("server reported a port");
+        port_rx.recv().expect("server reported a port")
+    }
 
+    /// T4-4（评审 round 4）：此前缺少 `#[test]` 属性，这个唯一覆盖"直连
+    /// （非跳板）建立 shell + 输出流 + 输入回显 + close 归零"的端到端用例
+    /// 一直是死代码（编译器报 never used）。
+    #[test]
+    fn opens_remote_session_and_streams_shell_output() {
+        let port = spawn_echo_server();
         let (sink, rx) = channel_sink();
         let mut manager = terminal_manager(sink);
 
@@ -1624,7 +1679,7 @@ mod tests {
                     break;
                 }
                 TerminalEvent::Exited { .. } => break,
-                TerminalEvent::Output { .. } => {}
+                TerminalEvent::Output { .. } | TerminalEvent::Connected { .. } => {}
             }
         }
         assert!(
@@ -1713,6 +1768,7 @@ mod tests {
         let deadline_at = std::time::Instant::now() + deadline;
         while std::time::Instant::now() < deadline_at {
             match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(TerminalEvent::Connected { .. }) => {}
                 Ok(TerminalEvent::AuthPrompt { prompts, .. }) => {
                     if prompts.is_empty() {
                         saw_zero_prompt_event = true;
@@ -1800,6 +1856,7 @@ mod tests {
         let mut output = String::new();
         while std::time::Instant::now() < deadline_at {
             match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(TerminalEvent::Connected { .. }) => {}
                 Ok(TerminalEvent::AuthPrompt { prompts, .. }) => {
                     // One round, two prompts, server order, echo flags intact.
                     if prompts.len() == 2

@@ -1,5 +1,5 @@
 import type { TFunction } from 'i18next';
-import type { TerminalSessionVm } from '@/types';
+import type { ComposerTerminalScope, ConnectionRefVm, TerminalSessionVm } from '@/types';
 
 /** Session ceiling, mirrored from the backend `MAX_TERMINAL_SESSIONS`. The
  *  backend enforces the real limit; this drives the disabled state and hint. */
@@ -49,4 +49,19 @@ export function terminalFailedKey(code: string | null | undefined): string | nul
 export function terminalFailedMessage(t: TFunction, code: string | null | undefined): string {
   const key = terminalFailedKey(code);
   return key ? t(key) : t('terminal.error');
+}
+
+export function sameConnectionSpec(a: ConnectionRefVm, b: ConnectionRefVm) {
+  return a.id === b.id && a.name === b.name && a.host === b.host && a.port === b.port
+    && a.username === b.username && a.env === b.env && a.authMethod === b.authMethod
+    && (a.jumpRef ?? null) === (b.jumpRef ?? null);
+}
+
+/** A manual shell, a different run or an earlier server configuration cannot qualify. */
+export function matchesConversationTerminal(session: TerminalSessionVm, scope: ComposerTerminalScope, row: ConnectionRefVm) {
+  const target = session.conversation;
+  if (!target || session.kind !== 'remote' || session.status === 'Closed' || !sameConnectionSpec(target.connection, row)) return false;
+  if (scope.kind === 'draft') return !session.origin && target.projectId === scope.projectId;
+  return target.projectId === scope.origin.projectId && session.origin?.projectId === scope.origin.projectId
+    && session.origin.taskId === scope.origin.taskId && session.origin.runId === scope.origin.runId;
 }

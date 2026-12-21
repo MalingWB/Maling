@@ -2733,8 +2733,7 @@
     "hiddenRemoteTaskContext": "Contexto de tarefa remota oculto",
     "slashModelMissingValue": "Especifique um modelo após /model ou escolha um na barra de configuração da sessão.",
     "slashModelUnknown": "O modelo \"{{requested}}\" não foi encontrado — escolha um na barra de configuração da sessão.",
-    "connectionToolsRecoveryNotice": "As ferramentas de conexão ficaram brevemente indisponíveis e foram registradas novamente. Repita a última mensagem para continuar.",
-    "connectionToolsRecoveryRetry": "Repetir última mensagem",
+    "connectionToolsRecoveryNotice": "As ferramentas de conexão estão indisponíveis. O aplicativo tentará registrá-las novamente no próximo turno. Sua última mensagem não será reenviada automaticamente.",
     "userQuoteLabel": "Citação {{index}}",
     "subAgentRunning": "Sub-Agent em execução",
     "preparingAgent": "Preparando Agent"
@@ -3821,6 +3820,8 @@
       "removeFailed": "Falha ao remover. Tente novamente.",
       "spec": "Detalhes da conexão",
       "attach": "Anexar conexão",
+      "connect": "Conectar",
+      "connected": "Conectado",
       "attachFailed": "Falha ao anexar. Tente novamente."
     }
   },

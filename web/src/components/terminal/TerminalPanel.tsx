@@ -131,7 +131,7 @@ export function TerminalPanel(
     let unlisten: (() => void) | null = null;
     void subscribeTerminalEvents((event: TerminalEventVm) => {
       refreshIfUnknownSession(event.sessionId);
-      if (event.event === 'output') {
+      if (event.event === 'connected' || event.event === 'output') {
         setSessions((current) => current.map((session) => session.sessionId === event.sessionId
           ? { ...session, status: session.status === 'Connected' || session.status === 'Closed' ? session.status : 'Connected' }
           : session));

@@ -181,7 +181,6 @@ import { fileReferenceIdentity } from "@/lib/file-reference-source";
 import {
   addComposerQuote,
   addComposerWorkspaceFile,
-  promptSubmissionFromUserEvent,
   userPromptQuotesFromRaw,
   userPromptRoleFromRaw,
   hasUserPromptPayload,
@@ -3108,15 +3107,7 @@ export function ACPChatDialog(
     && request.origin.projectId === projectId
     && request.origin.taskId === taskId
     && request.origin.runId === runId) ?? null;
-  // 连接工具失联恢复（连接→对话）：agent 按工具契约以失联标记结束本轮后，应用
-  // 已自动重注册工具（detach → 下一轮 resume/new 携带完整 mcpServers）。恢复态
-  // 从时间线派生：最新一条消息是含标记的 agent 消息（其后无新用户轮次）时给出
-  // 一键重试，消除「需要用户手动重发」的死路（现场事故 d596d1c9）。用户重发后
-  // 最新消息回到 userTextDelta，横幅随之消失。
-  const connectionToolsRecovery = useMemo(
-    () => deriveConnectionToolsRecovery(timeline),
-    [timeline],
-    );
+  const connectionToolsRecovery = useMemo(() => deriveConnectionToolsRecovery(timeline), [timeline]);
   const composerSessionSeconds = useSessionTimingSeconds(
     effective?.timing,
     effective?.sessionElapsedSeconds ?? null,
@@ -7624,7 +7615,7 @@ export function ACPChatDialog(
                 onStorageRetry={retryQueuedPromptStorage}
               />
             ) : null}
-            {readOnly ? null : connectionToolsRecovery.markerDetected ? (
+            {readOnly ? null : connectionToolsRecovery ? (
               <div
                 data-connection-tools-recovery="true"
                 className="mx-2 mb-2 flex items-center gap-2 rounded-lg border border-amber-500/40 px-3 py-2"
@@ -7633,19 +7624,6 @@ export function ACPChatDialog(
                 <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
                   {t('acp.connectionToolsRecoveryNotice')}
                 </p>
-                {connectionToolsRecovery.submission ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-7 shrink-0"
-                    disabled={!canSubmitContent || sending}
-                    onClick={() => {
-                      if (connectionToolsRecovery.submission) void submitPrompt(connectionToolsRecovery.submission);
-                    }}
-                  >
-                    {t('acp.connectionToolsRecoveryRetry')}
-                  </Button>
-                ) : null}
               </div>
             ) : null}
             {readOnly ? null : conversationOtpRequest ? (
@@ -11280,23 +11258,14 @@ export function promptRetryFooterKind(event: AcpUiEventVm) {
   return "retrying";
 }
 
-/** Only the latest agent reply can request recovery. Read the preceding user
- * snapshot on demand, independently of the draft currently being edited. */
-export function deriveConnectionToolsRecovery(
-  items: readonly { kind: string; content?: string | null; raw?: unknown }[],
-): { markerDetected: boolean; submission: ConversationPromptInput | null } {
-  let markerDetected = false;
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index];
-    if (item.kind === 'userTextDelta') {
-      return { markerDetected, submission: markerDetected ? promptSubmissionFromUserEvent(item.content ?? '', item.raw) : null };
-    }
-    if (!markerDetected && item.kind === 'textDelta') {
-      markerDetected = (item.content ?? '').includes(CONNECTION_TOOLS_MISSING_MARKER);
-      if (!markerDetected) break;
-    }
+/** Tool registration is recovered by the session runtime. Never replay a user turn. */
+export function deriveConnectionToolsRecovery(items: readonly { kind: string; content?: string | null }[]) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === 'userTextDelta') return false;
+    if (item.kind === 'textDelta') return Boolean(item.content?.includes(CONNECTION_TOOLS_MISSING_MARKER));
   }
-  return { markerDetected, submission: null };
+  return false;
 }
 
 function isGoldBandUserPrompt(event: AcpUiEventVm) {

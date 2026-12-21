@@ -544,7 +544,7 @@ export function parseModelSlashInput(input: string): string | null {
 /**
  * 连接工具失联标记（连接→对话工具契约，见 src/prompts 下 connections/tool-usage.md）：
  * agent 在可用工具里找不到 gold-band-connections 工具时以该标记结束本轮。前端
- * 据此在时间线里派生恢复态并给出一键重试（后端已同步重注册工具）。
+ * 据此显示失联提示。下一轮由后端尝试重注册，客户端不重发用户消息。
  */
 export const CONNECTION_TOOLS_MISSING_MARKER = '[gold-band:connection-tools-missing]';
 

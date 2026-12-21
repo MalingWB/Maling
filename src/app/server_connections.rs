@@ -473,6 +473,10 @@ impl App {
     /// nested gateway request (阶段 D standard SSH gateway path); the store's
     /// reference-integrity rules already reject missing / cyclic jump chains.
     pub fn resolve_ssh_request(&self, id: &str) -> Result<SshOpenRequest> {
+        Ok(self.resolve_ssh_target(id)?.0)
+    }
+
+    pub fn resolve_ssh_target(&self, id: &str) -> Result<(SshOpenRequest, ConnectionSpec)> {
         self.resolve_ssh_request_inner(id, &mut Vec::new())
     }
 
@@ -480,7 +484,7 @@ impl App {
         &self,
         id: &str,
         chain: &mut Vec<String>,
-    ) -> Result<SshOpenRequest> {
+    ) -> Result<(SshOpenRequest, ConnectionSpec)> {
         if chain.iter().any(|visited| visited == id) {
             return Err(ServerConnectionCommandError::JumpCycle {
                 reason: format!("connection `{id}` appears twice in the jump chain"),
@@ -526,21 +530,24 @@ impl App {
         // identity. The reference-integrity rules on write keep the chain valid;
         // the visited-set here is a defensive cycle guard for concurrent edits.
         let jump = match normalized_optional(connection.jump_ref.clone()) {
-            Some(jump_id) => Some(Box::new(self.resolve_ssh_request_inner(&jump_id, chain)?)),
+            Some(jump_id) => Some(Box::new(self.resolve_ssh_request_inner(&jump_id, chain)?.0)),
             None => None,
         };
-        Ok(SshOpenRequest {
-            connection_id: connection.id.clone(),
-            connection_name: connection.name.clone(),
-            host: connection.host.clone(),
-            port: connection.port,
-            username: connection.username.clone(),
-            auth,
-            jump,
-            // 手动打开（终端面板 / 连接页）没有对话来源；连接 MCP 工具路径在
-            // 打开前用 `with_origin` 打上 run 定位。
-            origin: None,
-        })
+        Ok((
+            SshOpenRequest {
+                connection_id: connection.id.clone(),
+                connection_name: connection.name.clone(),
+                host: connection.host.clone(),
+                port: connection.port,
+                username: connection.username.clone(),
+                auth,
+                jump,
+                // 手动打开（终端面板 / 连接页）没有对话来源；连接 MCP 工具路径在
+                // 打开前用 `with_origin` 打上 run 定位。
+                origin: None,
+            },
+            connection.spec(),
+        ))
     }
 
     /// Binds a connection to a conversation run, persisting the run's non-secret
@@ -548,13 +555,23 @@ impl App {
     /// tool scope read from). Secrets never land here — only the spec. Idempotent
     /// by stable connection id: re-binding an already-bound connection refreshes
     /// its spec (a renamed/rehosted connection must not keep a stale spec).
-    pub fn bind_run_connection(
+    pub fn bind_connected_run(
         &self,
-        task_id: &str,
-        run_id: &str,
+        manager: &super::TerminalSessionManager,
+        origin: &super::ConnectionRunLocator,
         connection_id: &str,
     ) -> Result<ConnectionSpec> {
         let spec = self.get_server_connection(connection_id)?.spec();
+        manager.require_conversation_connection(origin, &spec, false)?;
+        self.bind_connection_spec(&origin.task_id, &origin.run_id, spec)
+    }
+
+    fn bind_connection_spec(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        spec: ConnectionSpec,
+    ) -> Result<ConnectionSpec> {
         let path = self.paths.run_file(task_id, run_id);
         let bound = spec.clone();
         crate::storage::with_file_lock(&path, || {
@@ -1014,7 +1031,7 @@ mod tests {
 
         // Bind persists the non-secret spec onto the run.
         let spec = app
-            .bind_run_connection("task-001", "run-001", &connection.id)
+            .bind_connection_spec("task-001", "run-001", connection.spec())
             .unwrap();
         assert_eq!(spec.name, "wb-prod");
         assert_eq!(spec.host, "10.0.0.5");
@@ -1023,7 +1040,7 @@ mod tests {
         assert_eq!(bound[0].id, connection.id);
 
         // Re-binding the same connection refreshes rather than duplicating.
-        app.bind_run_connection("task-001", "run-001", &connection.id)
+        app.bind_connection_spec("task-001", "run-001", connection.spec())
             .unwrap();
         assert_eq!(
             app.run_connection_specs("task-001", "run-001")
@@ -1050,11 +1067,35 @@ mod tests {
     }
 
     #[test]
-    fn bind_run_connection_rejects_an_unknown_connection() {
-        let (app, _temp) = connection_app();
+    fn binding_rechecks_the_current_configuration_and_live_session_before_writing() {
+        let (app, temp) = connection_app();
         write_binding_test_run(&app);
+        let manager = crate::app::TerminalSessionManager::new(
+            Arc::new(|_| {}),
+            temp.path().join("known_hosts"),
+        );
+        let origin = crate::app::ConnectionRunLocator {
+            project_id: "project".into(),
+            task_id: "task-001".into(),
+            run_id: "run-001".into(),
+        };
+        let connection = app
+            .create_server_connection(input("wb", "127.0.0.1"))
+            .unwrap();
+        let offline = app
+            .bind_connected_run(&manager, &origin, &connection.id)
+            .unwrap_err();
+        assert!(matches!(
+            offline.downcast_ref::<crate::app::SshSessionCommandError>(),
+            Some(crate::app::SshSessionCommandError::SessionNotFound)
+        ));
+        assert!(
+            app.run_connection_specs("task-001", "run-001")
+                .unwrap()
+                .is_empty()
+        );
         let error = app
-            .bind_run_connection("task-001", "run-001", "conn-missing")
+            .bind_connected_run(&manager, &origin, "conn-missing")
             .unwrap_err();
         assert_eq!(
             error
@@ -1101,7 +1142,7 @@ mod tests {
         let connection = app.create_server_connection(key_input).unwrap();
 
         let spec = app
-            .bind_run_connection("task-001", "run-001", &connection.id)
+            .bind_connection_spec("task-001", "run-001", connection.spec())
             .unwrap();
         let serialized = serde_json::to_string(&spec).unwrap();
         assert!(
