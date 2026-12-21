@@ -119,24 +119,54 @@ impl SkillStamp {
 struct SkillValidation {
     stamps: Vec<(PathBuf, SkillStamp)>,
     incomplete: bool,
+    over_budget: bool,
+    skip_menu: bool,
     #[cfg(windows)]
     watches: Option<Vec<skill_changes::DirectoryChange>>,
 }
 
 impl SkillValidation {
     fn observe(&mut self, path: PathBuf) {
-        if self.stamps.len() < MAX_COMMANDS_PER_CATALOG
-            && let Some(stamp) = SkillStamp::read(&path)
-        {
+        if self.stamps.len() >= MAX_COMMANDS_PER_CATALOG {
+            self.over_budget = true;
+        } else if let Some(stamp) = SkillStamp::read(&path) {
             self.stamps.push((path, stamp));
         } else {
             self.incomplete = true;
         }
     }
+
+    // A tree notification invalidates menu metadata even on a same-size edit.
+    // Without a watcher we can only validate a complete set of stamps.
+    fn tree_unchanged(&self) -> Option<bool> {
+        #[cfg(windows)]
+        if let Some(watches) = &self.watches {
+            return Some(
+                watches
+                    .iter()
+                    .all(skill_changes::DirectoryChange::unchanged),
+            );
+        }
+        None
+    }
+
+    fn stamps_match(&self, selected: &[PathBuf]) -> bool {
+        self.stamps.iter().all(|(path, stamp)| {
+            selected.contains(path) || SkillStamp::read(path).as_ref() == Some(stamp)
+        })
+    }
+
+    fn menu_unchanged(&self) -> bool {
+        self.tree_unchanged()
+            .unwrap_or_else(|| !self.over_budget && self.stamps_match(&[]))
+    }
 }
 
 struct SkillLocations {
     roots: Vec<NativeSkillRoot>,
+    // Same bounded discovery as the selection index. Only menu metadata is
+    // reusable. A send always reopens and validates each selected document.
+    commands: Option<Vec<AcpCommandItem>>,
     paths: BTreeMap<String, (usize, PathBuf, bool)>,
     validation: SkillValidation,
 }
@@ -147,41 +177,36 @@ thread_local! {
 }
 static SKILL_LOCATIONS: Mutex<VecDeque<Arc<SkillLocations>>> = Mutex::new(VecDeque::new());
 
+fn cached_locations(roots: &[NativeSkillRoot]) -> Option<Arc<SkillLocations>> {
+    SKILL_LOCATIONS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|entry| entry.roots == roots)
+        .cloned()
+}
+
 fn selected_locations(
     roots: &[NativeSkillRoot],
     names: &[String],
 ) -> Option<Vec<(usize, PathBuf, bool)>> {
-    let catalog = SKILL_LOCATIONS
-        .lock()
-        .ok()?
-        .iter()
-        .find(|entry| entry.roots == roots)?
-        .clone();
+    let catalog = cached_locations(roots)?;
     let locations = names
         .iter()
         .map(|name| catalog.paths.get(name).cloned())
         .collect::<Option<Vec<_>>>()?;
-    // The Windows filesystem reports changes synchronously. Check once per
-    // watched root instead of opening hundreds of unchanged sibling paths.
-    #[cfg(windows)]
-    if catalog.validation.watches.as_ref().is_some_and(|watches| {
-        watches
-            .iter()
-            .all(skill_changes::DirectoryChange::unchanged)
-    }) {
+    // An incomplete index already forces explicit document delivery. Otherwise
+    // check siblings on change. Selected files are always reopened below.
+    let validation = &catalog.validation;
+    if validation.incomplete || validation.over_budget || validation.tree_unchanged() == Some(true)
+    {
         return Some(locations);
     }
-    // Selected files are reopened and their full references checked below.
-    let selected: BTreeSet<_> = locations
+    let selected: Vec<_> = locations
         .iter()
         .map(|(_, path, _)| path.join(SKILL_FILE_NAME))
         .collect();
-    for (path, stamp) in &catalog.validation.stamps {
-        if !selected.contains(path) && SkillStamp::read(path).as_ref() != Some(stamp) {
-            return None;
-        }
-    }
-    Some(locations)
+    validation.stamps_match(&selected).then_some(locations)
 }
 
 fn remember_locations(
@@ -204,8 +229,18 @@ fn remember_locations(
             break;
         }
     }
+    // External links can be retargeted or lose authorization independently
+    // of this root. Never serve a directory listing from an incomplete scan.
+    let commands = (!validation.skip_menu && !validation.incomplete).then(|| {
+        candidates
+            .iter()
+            .take(MAX_COMMANDS_PER_CATALOG)
+            .map(|item| item.command.clone())
+            .collect()
+    });
     let catalog = Arc::new(SkillLocations {
         roots: roots.to_vec(),
+        commands,
         paths,
         validation,
     });
@@ -291,8 +326,14 @@ fn merge_native_skill_commands_at_home(
     commands: Vec<AcpCommandItem>,
     configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
 ) -> Vec<AcpCommandItem> {
-    let candidates =
-        native_skill_candidates(policy, workspace, home, configured_agents, None, None);
+    let roots = native_skill_roots(policy, workspace, home, None);
+    if let Some(catalog) = cached_locations(&roots)
+        && let Some(items) = &catalog.commands
+        && catalog.validation.menu_unchanged()
+    {
+        return merge_command_sources(commands, items.clone());
+    }
+    let candidates = native_skill_candidates(roots, workspace, home, configured_agents, None);
     merge_command_sources(
         commands,
         candidates.into_iter().map(|item| item.command).collect(),
@@ -300,16 +341,14 @@ fn merge_native_skill_commands_at_home(
 }
 
 fn native_skill_candidates(
-    policy: &AgentSkillDirectoryPolicy,
+    roots: Vec<NativeSkillRoot>,
     workspace: &Utf8Path,
     home: &Path,
     configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
     selected: Option<&[String]>,
-    authoring_project: Option<&str>,
 ) -> Vec<NativeSkillCommandCandidate> {
     // Enumerate only the receiver's roots. An explicit sync can target an inventory leaf
     // owned by *another* configured agent, but does not expose that agent's other Skills.
-    let roots = native_skill_roots(policy, workspace, home, authoring_project);
     let allowed = |source, base: &Path| -> BTreeSet<PathBuf> {
         let mut names = BTreeSet::from([GOLD_BAND_DIR_NAME.to_string()]);
         for cfg in configured_agents.values() {
@@ -401,11 +440,11 @@ fn native_skill_candidates(
     }
     // If uniqueness cannot be revalidated within the catalog budget, retain
     // exact locations only. The ACP projection will send the selected document.
-    if validation.incomplete || roots.iter().any(|r| r.modified.is_none()) {
+    validation.incomplete |= roots.iter().any(|r| r.modified.is_none());
+    if validation.incomplete || validation.over_budget {
         for entry in &mut skill_commands {
             entry.ambiguous = true;
         }
-        validation = SkillValidation::default();
     }
     remember_locations(&roots, &skill_commands, validation);
     skill_commands
@@ -565,12 +604,16 @@ pub(crate) fn resolve_inline_skills(
     resolve_skill_documents(
         names,
         native_skill_candidates(
-            &config.skill_directory_policy(),
+            native_skill_roots(
+                &config.skill_directory_policy(),
+                workspace,
+                &home,
+                authoring_project,
+            ),
             workspace,
             &home,
             agents,
             Some(names),
-            authoring_project,
         ),
     )
 }
@@ -730,6 +773,7 @@ fn scan_native_skill_root(
         }
         if let Some(candidate) = native_skill_leaf(root, &path, is_link, allows_link) {
             if is_link {
+                validation.skip_menu = true;
                 // A synchronized target may live outside the watched tree.
                 #[cfg(windows)]
                 {
@@ -741,6 +785,9 @@ fn scan_native_skill_root(
         } else if is_link {
             // A currently unavailable link can later become a competing source.
             validation.incomplete = true;
+        } else {
+            // A transient read failure is not a stable absence from the menu.
+            validation.skip_menu = true;
         }
     }
 }
@@ -1339,8 +1386,13 @@ new",
         fs::create_dir_all(&other_workspace).unwrap();
         assert!(resolve(&other_workspace, &agents).is_err());
         let other = agents.remove(&id).unwrap();
+        assert!(super::scan_native_skill_commands(&policy, workspace, &agents).is_empty());
         assert!(resolve(workspace, &agents).is_err());
         agents.insert(id, other);
+        assert_eq!(
+            super::scan_native_skill_commands(&policy, workspace, &agents).len(),
+            1
+        );
         let replacement = workspace.join(".other/skills/alternate");
         fs::create_dir_all(&replacement).unwrap();
         fs::write(replacement.join("SKILL.md"), "---\nname: review\n---\nnew").unwrap();
@@ -1352,6 +1404,31 @@ new",
             super::scan_native_skill_commands(&policy, workspace, &agents)[0].reference(),
             names[0]
         );
+    }
+
+    #[test]
+    fn unchanged_skill_catalog_skips_rediscovery_but_tracks_changes() {
+        let (tmp, agents) = composer_skill_fixture();
+        let workspace = Utf8Path::from_path(tmp.path()).unwrap();
+        let policy = agents.values().next().unwrap().skill_directory_policy();
+        let scan = || super::scan_native_skill_commands(&policy, workspace, &agents);
+        let dir = workspace.join(".claude/skills/example");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("SKILL.md");
+        fs::write(&file, "---\nname: alpha\ndescription: first\n---\n").unwrap();
+        let first = scan();
+        assert_eq!(first[0].description, "first");
+        let scans = super::SKILL_SCANS.with(|count| count.get());
+        assert_eq!(scan(), first);
+        assert_eq!(super::SKILL_SCANS.with(|count| count.get()), scans);
+        fs::write(&file, "---\nname: alpha\ndescription: revised\n---\n").unwrap();
+        assert_eq!(scan()[0].description, "revised");
+        let second = workspace.join(".claude/skills/b");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("SKILL.md"), "---\nname: alpha\n---\n").unwrap();
+        assert_eq!(scan().len(), 2);
+        fs::remove_file(file).unwrap();
+        assert_eq!(scan().len(), 1);
     }
 
     #[test]
