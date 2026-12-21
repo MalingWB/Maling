@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getAgentCommandCatalog } from '@/api';
 import { isTauriRuntime } from '@/api/shared';
 import { AGENT_COMMANDS_UPDATED_EVENT } from '@/lib/app-events';
-import { mergeSlashCommandSources } from '@/lib/slash-command';
+import { agentComposerCatalog } from '@/lib/slash-command';
 import type { AcpCommandCatalogVm, AcpCommandItemVm } from '@/types';
 
 const EMPTY_AGENT_COMMANDS: readonly AcpCommandItemVm[] = [];
@@ -97,15 +97,15 @@ export function useAgentCommands(
   const catalog = snapshot?.key === requestKey ? snapshot?.catalog : null;
   const nativeCommands = sessionCommands ?? catalog?.acpCommands ?? catalog?.commands ?? EMPTY_AGENT_COMMANDS;
   const scannedSkillCommands = catalog?.skillCommands ?? EMPTY_AGENT_COMMANDS;
-  const commands = useMemo(
-    () => mergeSlashCommandSources(nativeCommands, []),
-    [nativeCommands],
+  const { commands, skills } = useMemo(
+    () => agentComposerCatalog(agentType, nativeCommands, scannedSkillCommands),
+    [agentType, nativeCommands, scannedSkillCommands],
   );
 
   return {
     catalogKey: requestKey,
     commands,
-    skills: scannedSkillCommands,
+    skills,
     status: !requestKey ? 'idle' : snapshot?.key === requestKey ? snapshot.status : 'loading',
   };
 }

@@ -16,13 +16,13 @@ export interface CommittedSlashCommand {
 export type SlashCatalogItemKind =
   | 'role'
   | 'command'
+  | 'skill'
   | 'mention-category'
   | 'workspace-directory'
   | 'workspace-file';
 
 export interface SlashCatalogItem {
   kind: SlashCatalogItemKind;
-  skill?: boolean;
   skillSource?: string;
   id: string;
   name: string;
@@ -37,11 +37,9 @@ export interface SlashCatalogItem {
 export type SlashCatalogGroupStatus = 'loading' | 'empty' | 'error';
 
 export interface SlashCatalogGroup {
-  id: 'roles' | 'agent' | 'mention-categories' | 'workspace-files';
+  id: 'roles' | 'agent' | 'skills' | 'mention-categories' | 'workspace-files';
   heading: string;
   items: SlashCatalogItem[];
-  /** Local choices remain accessible through + even when an ACP command owns the slash token. */
-  skills?: SlashCatalogItem[];
   /** Shown in place of items while a group's entries are loading, empty or failed. */
   status?: SlashCatalogGroupStatus;
 }
@@ -218,23 +216,25 @@ export function buildSlashCatalog(
   profiles: readonly { id: string; name: string; summary: string; content: string }[],
   commands: readonly AcpCommandItemVm[],
   skills: readonly AcpCommandItemVm[] = [],
+  skillHeading = '',
 ): SlashCatalogGroup[] {
   const groups: SlashCatalogGroup[] = [];
   const roles = roleSlashItems(profiles);
   if (roles.length > 0) {
     groups.push({ id: 'roles', heading: '', items: roles });
   }
-  const nativeNames = new Set(commands.map(command => command.name.toLocaleLowerCase()));
-  const local = skills.map(({ name, description, skillSource }): SlashCatalogItem => ({
-    kind: 'command', id: skillSource ? `${name}@${skillSource}` : name,
-    name, description, skill: true, skillSource,
-  }));
-  const commandItems = [
-    ...commandSlashItems(commands),
-    ...local.filter(item => !nativeNames.has(item.name.toLocaleLowerCase())),
-  ].slice(0, MAX_VISIBLE_SLASH_COMMANDS);
-  if (commandItems.length > 0) {
-    groups.push({ id: 'agent', heading: agentHeading, items: commandItems, skills: local });
+  if (commands.length) {
+    groups.push({ id: 'agent', heading: agentHeading, items: commandSlashItems(commands) });
+  }
+  if (skills.length) {
+    groups.push({
+      id: 'skills',
+      heading: skillHeading,
+      items: skills.map(({ name, description, skillSource }) => ({
+        kind: 'skill', id: skillSource ? `${name}@${skillSource}` : name,
+        name, description, skillSource,
+      })),
+    });
   }
   return groups;
 }
@@ -245,7 +245,7 @@ export function flattenSlashCatalog(groups: readonly SlashCatalogGroup[]): Slash
 
 export function composerShortcutKey(groups: readonly SlashCatalogGroup[]) {
   const roles = groups.some(group => group.id === 'roles' && group.items.length);
-  const skills = groups.some(group => group.id === 'agent' && group.skills?.length);
+  const skills = groups.some(group => group.id === 'skills' && group.items.length);
   if (skills) return roles ? 'acp.shortcutsWithRole' : 'acp.shortcuts';
   return roles ? 'acp.mentionFilesAndRoles' : 'acp.mentionFilesOnly';
 }
@@ -329,7 +329,7 @@ export function slashSendableText(input: string, committed: CommittedSlashItem |
 
 export function leadingNativeCommand(input: string, items: readonly SlashCatalogItem[], selected: SlashItemIdentity | null) {
   const match = parseCommittedSlashItem(input, items, selected);
-  return match?.item.kind === 'command' && !match.item.skill ? match : null;
+  return match?.item.kind === 'command' ? match : null;
 }
 
 export function composerTokenText(item: Pick<SlashCatalogItem, 'kind' | 'name'>): string {
@@ -369,6 +369,15 @@ export function matchComposerMenuQueryAt(
   return null;
 }
 
+// Inline / is a Skill picker only. Never activate within paths, URLs or an existing reference.
+export function matchInlineSkillQueryAt(input: string, caret: number | null) {
+  if (caret === null) return null;
+  const start = input.lastIndexOf('/', caret - 1);
+  if (start <= 0 || !/[\s〕\p{Script=Han}，。！？、]/u.test(input[start - 1])) return null;
+  const match = input.slice(start, caret).match(SLASH_QUERY_RE);
+  return match ? { trigger: '/' as const, query: match[1], start } : null;
+}
+
 /** Replaces the menu query before `caret` and returns the new input with its caret. */
 export function replaceComposerMenuQuery(
   input: string,
@@ -390,7 +399,7 @@ export function groupsForComposerMenuTrigger(
   groups: readonly SlashCatalogGroup[],
   trigger: ComposerMenuTrigger,
 ): SlashCatalogGroup[] {
-  return groups.filter((group) => (trigger === '@' ? group.id === 'roles' : group.id === 'agent'));
+  return groups.filter((group) => (trigger === '@' ? group.id === 'roles' : group.id === 'agent' || group.id === 'skills'));
 }
 
 export function filterSlashCommands(
@@ -413,11 +422,11 @@ export function mergeSlashCommandSources(
   for (const candidate of [...(preferred ?? []), ...fallback]) {
     const command = normalizeSlashCommand(candidate);
     if (!command) continue;
-    const name = command.name.trim().replace(/^\/+/, '');
-    const normalizedName = name.toLocaleLowerCase();
+    const { name } = command;
+    const normalizedName = (command.reportedSkill ?? 'command') + ':' + name.toLocaleLowerCase();
     if (!name || names.has(normalizedName)) continue;
     names.add(normalizedName);
-    merged.push(name === command.name ? command : { ...command, name });
+    merged.push(command);
     if (merged.length >= MAX_VISIBLE_SLASH_COMMANDS) break;
   }
   return merged;
@@ -426,12 +435,61 @@ export function mergeSlashCommandSources(
 function normalizeSlashCommand(candidate: unknown): AcpCommandItemVm | null {
   if (!candidate || typeof candidate !== 'object') return null;
   const value = candidate as Record<string, unknown>;
-  if (typeof value.name !== 'string') return null;
+  if (typeof value.name !== 'string' || value.skillSource) return null;
+  const meta = value._meta as Record<string, unknown> | null | undefined;
+  let name = value.name.trim().replace(/^\/+/, '');
+  let reportedSkill = value.reportedSkill as AcpCommandItemVm['reportedSkill'];
+  // Live session updates contain raw ACP rows. Doctor catalogs already use reportedSkill.
+  if (name.startsWith('$')) {
+    name = name.slice(1);
+    reportedSkill = 'dollar';
+  } else if (name.startsWith('skill:')) {
+    name = name.slice('skill:'.length);
+    reportedSkill = 'namespaced';
+  } else if (meta?.type === 'skill' || meta?.isSkill === true || meta?.commandType === 'Skill') {
+    reportedSkill = meta.source === 'user' || meta.source === 'project' ? meta.source : 'slash';
+  }
+  if (reportedSkill && (meta?.disabled === true || meta?.enabled === false)) reportedSkill = 'disabled';
   return {
-    name: value.name,
+    name,
+    ...(reportedSkill ? { reportedSkill } : {}),
     description: typeof value.description === 'string' ? value.description : '',
     ...(typeof value.inputHint === 'string' ? { inputHint: value.inputHint } : {}),
   };
+}
+
+export function agentComposerCatalog(
+  agent: string | null | undefined,
+  rows: readonly unknown[],
+  documents: readonly AcpCommandItemVm[],
+) {
+  const commands = new Map<string, AcpCommandItemVm>();
+  const reported = new Map<string, Set<AcpCommandItemVm['reportedSkill']>>();
+  const local = new Set(documents.map(item => item.name));
+  for (const row of mergeSlashCommandSources(rows, [])) {
+    if (!row.reportedSkill) {
+      // Cursor's description suffix is a display hint only, never authority for delivery.
+      if (agent === 'cursor' && local.has(row.name) && /\((?:project |user |builtin )?skill\)$/u.test(row.description)) continue;
+      commands.set(row.name, row);
+      continue;
+    }
+    let kinds = reported.get(row.name);
+    if (!kinds) reported.set(row.name, kinds = new Set());
+    kinds.add(row.reportedSkill);
+    // Keep standalone Agent slash actions usable even without an installed document.
+    if (!local.has(row.name) && row.reportedSkill !== 'disabled' && row.reportedSkill !== 'dollar') {
+      const name = row.reportedSkill === 'namespaced' ? 'skill:' + row.name : row.name;
+      if (!commands.has(name)) commands.set(name, { ...row, name });
+    }
+  }
+  const skills = documents.filter(item => {
+    const kinds = reported.get(item.name);
+    if (kinds?.has('disabled')) return false;
+    if (agent !== 'codebuddy-code' || !kinds || !item.skillSource) return true;
+    if (!kinds.has('user') && !kinds.has('project')) return true;
+    return kinds.has(item.skillSource.startsWith('~/') ? 'user' : 'project');
+  });
+  return { commands: [...commands.values()], skills };
 }
 
 export function slashCommandText(commandName: string): string {

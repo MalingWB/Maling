@@ -357,6 +357,7 @@ function AcpConversationComposerContent({
             <PromptInputTextarea
               ref={textareaRef}
               className={ACP_SESSION_COMPOSER_LAYOUT.textareaClassName}
+              skillHistoryScope={historyScope}
               valuePrefix={history.browsing ? undefined : committedSlashCommand?.prefix}
               leadingAdornment={committedSlashCommand && !history.browsing ? (
                 <SlashCommandInputTag

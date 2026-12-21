@@ -7006,9 +7006,16 @@ fn compact_event_for_session(mut event: AcpUiEventVm) -> AcpUiEventVm {
             serde_json::to_value(images).expect("image references serialize"),
         );
     }
+    let mut content_truncated = false;
     event.content = event
         .content
-        .map(|content| truncate_string(content, 64_000));
+        .map(|content| truncate_string_tracked(content, 64_000, &mut content_truncated));
+    if content_truncated && event.kind == "userTextDelta" {
+        let raw = event.raw.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(fields) = raw.as_object_mut() {
+            fields.insert("truncated".into(), true.into());
+        }
+    }
     event.title = event.title.map(|title| truncate_string(title, 2_000));
     event
 }
@@ -7104,7 +7111,15 @@ fn remove_nested_json_key(value: &mut serde_json::Value, path: &[&str]) {
 
 fn compact_raw_value(value: serde_json::Value) -> serde_json::Value {
     const MAX_RAW_CHARS: usize = 32_000;
-    let compacted = truncate_json_value(value, 8_000);
+    let mut truncated = false;
+    let mut compacted = truncate_json_value(value, 8_000, &mut truncated);
+    // The composer can only retry a complete prompt. Even one shortened role
+    // or quote makes the projection unsuitable, regardless of total raw size.
+    if truncated
+        && compacted.get("source").and_then(serde_json::Value::as_str) == Some("goldBandPrompt")
+    {
+        compacted["truncated"] = true.into();
+    }
     let Ok(serialized) = serde_json::to_string(&compacted) else {
         return serde_json::json!({ "truncated": true });
     };
@@ -7140,22 +7155,29 @@ fn compact_raw_value(value: serde_json::Value) -> serde_json::Value {
     serde_json::Value::Object(fallback)
 }
 
-fn truncate_json_value(value: serde_json::Value, max_string_chars: usize) -> serde_json::Value {
+fn truncate_json_value(
+    value: serde_json::Value,
+    max_string_chars: usize,
+    truncated: &mut bool,
+) -> serde_json::Value {
     match value {
         serde_json::Value::String(value) => {
-            serde_json::Value::String(truncate_string(value, max_string_chars))
+            serde_json::Value::String(truncate_string_tracked(value, max_string_chars, truncated))
         }
-        serde_json::Value::Array(values) => serde_json::Value::Array(
-            values
-                .into_iter()
-                .take(100)
-                .map(|value| truncate_json_value(value, max_string_chars))
-                .collect(),
-        ),
+        serde_json::Value::Array(values) => {
+            *truncated |= values.len() > 100;
+            serde_json::Value::Array(
+                values
+                    .into_iter()
+                    .take(100)
+                    .map(|value| truncate_json_value(value, max_string_chars, truncated))
+                    .collect(),
+            )
+        }
         serde_json::Value::Object(values) => serde_json::Value::Object(
             values
                 .into_iter()
-                .map(|(key, value)| (key, truncate_json_value(value, max_string_chars)))
+                .map(|(key, value)| (key, truncate_json_value(value, max_string_chars, truncated)))
                 .collect(),
         ),
         value => value,
@@ -7163,12 +7185,20 @@ fn truncate_json_value(value: serde_json::Value, max_string_chars: usize) -> ser
 }
 
 fn truncate_string(value: String, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
+    truncate_string_tracked(value, max_chars, &mut false)
+}
+
+fn truncate_string_tracked(value: String, max_chars: usize, truncated: &mut bool) -> String {
+    if value.len() <= max_chars {
         return value;
     }
-    let mut truncated = value.chars().take(max_chars).collect::<String>();
-    truncated.push_str("…");
-    truncated
+    let Some((end, _)) = value.char_indices().nth(max_chars) else {
+        return value;
+    };
+    *truncated = true;
+    let mut prefix = value[..end].to_owned();
+    prefix.push('…');
+    prefix
 }
 
 fn is_acp_session_active_status(status: &str) -> bool {
@@ -8698,6 +8728,29 @@ mod tests {
             timing: None,
             raw: Some(json!({ "source": "goldBandPrompt" })),
         }
+    }
+
+    #[test]
+    fn connection_recovery_marks_incomplete_user_snapshots() {
+        let mut event = test_event("userTextDelta", "检查 🔎");
+        let raw = event.raw.as_mut().unwrap();
+        raw["originalUserText"] = json!(true);
+        raw["originalUserTextBytes"] = json!(11);
+        raw["quotes"] = json!([{ "text": "文".repeat(8_000) }]);
+        let intact = compact_event_for_session(event.clone()).raw.unwrap();
+        assert_eq!(intact["originalUserTextBytes"], 11);
+        assert!(intact.get("truncated").is_none());
+        event.raw.as_mut().unwrap()["quotes"][0]["text"] = json!("文".repeat(8_001));
+        assert_eq!(
+            compact_event_for_session(event).raw.unwrap()["truncated"],
+            true
+        );
+
+        let long_message = test_event("userTextDelta", &"文".repeat(64_001));
+        assert_eq!(
+            compact_event_for_session(long_message).raw.unwrap()["truncated"],
+            true
+        );
     }
 
     #[test]

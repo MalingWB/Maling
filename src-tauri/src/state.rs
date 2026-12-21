@@ -2343,6 +2343,7 @@ mod tests {
                     description: "ACP metadata".to_string(),
                     input_hint: Some("target".to_string()),
                     skill_source: None,
+                    reported_skill: None,
                 }],
             )
             .unwrap();
@@ -2357,7 +2358,7 @@ mod tests {
             .iter()
             .filter(|command| command.name == "review")
             .collect::<Vec<_>>();
-        assert_eq!(review_commands.len(), 1);
+        assert_eq!(review_commands.len(), 2);
         assert_eq!(review_commands[0].description, "ACP metadata");
         assert_eq!(review_commands[0].input_hint.as_deref(), Some("target"));
         let skill_review = catalog
@@ -2368,10 +2369,8 @@ mod tests {
             .find(|command| command.name == "review")
             .unwrap();
         assert_eq!(skill_review.description, "Skill metadata");
-        assert_eq!(
-            skill_review.skill_source.as_deref(),
-            Some("./.claude/skills/review")
-        );
+        let source = skill_review.skill_source.as_deref().unwrap();
+        assert!(source.starts_with("project:") && source.ends_with("/.claude/skills/review"));
     }
 
     #[test]
@@ -2408,6 +2407,7 @@ mod tests {
                     description: "changed".into(),
                     input_hint: None,
                     skill_source: None,
+                    reported_skill: None,
                 }],
             )
             .unwrap();
@@ -2441,7 +2441,7 @@ mod tests {
     }
 
     #[test]
-    fn command_catalog_notifies_when_shadowed_skill_metadata_changes() {
+    fn command_catalog_notifies_when_same_named_skill_changes_without_changing_the_command() {
         let (root, state) = desktop_state();
         let workspace = Utf8PathBuf::from_path_buf(root.path().join("skill-change")).unwrap();
         let skill = workspace.join(".claude/skills/review/SKILL.md");
@@ -2455,9 +2455,10 @@ mod tests {
         let agent_id = ManagedAgentId::from_str("claude-acp").unwrap();
         let commands = vec![AcpCommandItem {
             name: "review".into(),
-            description: "ACP wins".into(),
+            description: "Agent command".into(),
             input_hint: None,
             skill_source: None,
+            reported_skill: None,
         }];
         let first = state
             .record_agent_commands(&agent_id, &workspace, commands.clone())
@@ -2466,7 +2467,16 @@ mod tests {
         let second = state
             .record_agent_commands(&agent_id, &workspace, commands)
             .unwrap();
-        assert_eq!(first.commands, second.commands);
+        assert_eq!(first.acp_commands, second.acp_commands);
+        assert_eq!(first.commands.len(), 2);
+        assert_eq!(second.commands.len(), 2);
+        assert_eq!(first.commands[0], second.commands[0]);
+        assert_eq!(first.commands[1].description, "first");
+        assert_eq!(second.commands[1].description, "updated");
+        assert_eq!(
+            first.commands[1].skill_source,
+            second.commands[1].skill_source
+        );
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
     }
 

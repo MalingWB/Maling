@@ -30,6 +30,7 @@ vi.mock('@/components/prompt-kit/markdown', () => ({
 import { ACPChatDialog, createAcpEventWindowCacheKey, type AcpChatDialogHandle } from '@/components/acp/ACPChatDialog';
 import { useAcpComposerDraft, type AcpComposerDraft } from '@/lib/acp-composer-draft';
 import { getRuntimeApi } from '@/api/client';
+import { CONNECTION_TOOLS_MISSING_MARKER } from '@/lib/slash-command';
 import i18n from '@/i18n';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { RightWorkspaceProvider, useRightWorkspace } from '@/components/workspace/right-workspace-context';
@@ -482,6 +483,96 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.body.replaceChildren();
+});
+
+describe('Direct composer submission boundaries', () => {
+  const role = { profileId: 'review', name: 'Reviewer', content: 'Review' };
+  const enter = (el: HTMLTextAreaElement) => flushInteraction(() =>
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+
+  it.each([false, true])('submits an explicitly selected role alone (queued=%s)', async queued => {
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false,
+      initialLifecycle: queued ? activeDirectLifecycle() : pausedLifecycle(),
+      initialDraft: { content: '', role, quotes: [], workspaceFiles: [], attachments: [] },
+    });
+    try {
+      expect(container.querySelector('[data-composer-role]')?.textContent).toContain(role.name);
+      const textarea = container.querySelector('textarea')!;
+      expect(textarea.disabled).toBe(false);
+      await enter(textarea);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: '', role });
+    } finally {
+      await unmount(root);
+    }
+  });
+
+  it('does not send a carried role on empty Enter', async () => {
+    const { container, root } = await renderPausedDialog({ isOrchestrated: false, session: { activeRole: role } });
+    try {
+      expect(container.querySelector('[data-composer-role]')).not.toBeNull();
+      await enter(container.querySelector('textarea')!);
+      expect(apiMocks.submitConversationPrompt).not.toHaveBeenCalled();
+    } finally {
+      await unmount(root);
+    }
+  });
+
+  it.each(['', 'another draft'])('retries the original snapshot without its audit block or current draft "%s"', async draft => {
+    const text = '检查 🔎';
+    const quotes = [{ id: 'q', text: 'context', source: { kind: 'agentMessage', messageKey: 'm' } }];
+    const original = readySessionHistory().events[0];
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false,
+      initialDraft: draft ? { content: draft, quotes: [], workspaceFiles: [], attachments: [
+        { id: 'draft', name: 'other.txt', size: 3, mime: 'text/plain', source: 'browser-file', path: 'C:/other.txt' },
+      ] } : undefined,
+      session: {
+        events: [
+          { ...original, id: 'request', kind: 'userTextDelta', content: text + '\n\n<hidden title="Connections">OLD_AUDIT</hidden>',
+            raw: { originalUserText: true, originalUserTextBytes: new TextEncoder().encode(text).length, role, quotes } },
+          { ...original, seq: 2, startedSeq: 2, endedSeq: 2, content: CONNECTION_TOOLS_MISSING_MARKER },
+        ],
+      },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      const button = container.querySelector<HTMLButtonElement>('[data-connection-tools-recovery] button')!;
+      expect(button.disabled).toBe(false);
+      await flushInteraction(() => button.click());
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6]).toMatchObject({ displayText: text, role, quotes });
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[11]).toBeUndefined();
+      expect(textarea.value).toBe(draft);
+    } finally {
+      await unmount(root);
+    }
+  });
+
+  it('inserts a body Skill after a committed native command and submits both', async () => {
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
+    const command = { name: 'review', description: 'Review' };
+    const skill = { name: 'test-plan', description: 'Plan', skillSource: '~/.codex/skills/test-plan' };
+    vi.spyOn(getRuntimeApi(), 'getAgentCommandCatalog').mockResolvedValue({
+      projectId: 'project', agentType: 'test', updatedAt: '', commands: [command], acpCommands: [command], skillCommands: [skill],
+    });
+    const { container, root } = await renderPausedDialog({
+      isOrchestrated: false, session: { cwd: '/project', availableCommands: [command] },
+    });
+    try {
+      const textarea = container.querySelector('textarea')!;
+      await setTextareaValue(textarea, '/review ');
+      expect(container.querySelector('[data-slash-tag-kind="command"]')).not.toBeNull();
+      await setTextareaValue(textarea, ' args /test-pl');
+      expect(document.querySelector('[data-slash-item-kind="skill"]')?.textContent).toContain('test-plan');
+      await enter(textarea);
+      expect(textarea.value).toBe(' args 〔✦test-plan〕');
+      await enter(textarea);
+      expect(apiMocks.submitConversationPrompt.mock.calls[0]?.[6].displayText).toBe('/review args 〔✦test-plan@~/.codex/skills/test-plan〕');
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+      await unmount(root);
+    }
+  });
 });
 
 describe('ACP programmatic repair admission', () => {

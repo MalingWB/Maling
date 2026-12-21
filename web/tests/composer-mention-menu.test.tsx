@@ -10,6 +10,7 @@ import {
   mentionFilesRequest,
   parentMentionView,
   roleSlashItems,
+  buildSlashCatalog,
   type SlashCatalogGroup,
 } from '@/lib/slash-command';
 import type { WorkspaceDirectoryEntryVm } from '@/types';
@@ -156,6 +157,28 @@ async function mount(roles: SlashCatalogGroup[] = roleGroup, initial = '') {
   }));
   return { textarea, type, press, groups };
 }
+
+describe('inline Skill picker', () => {
+  const groups = buildSlashCatalog('Agent', [], [{ name: 'review', description: 'command' }], [
+    { name: 'review', description: 'skill', skillSource: './.codebuddy/skills/review' },
+  ]);
+  it('keeps the chosen Skill distinct from the identically named command', async () => {
+    const h = await mount(groups);
+    await h.type('/rev');
+    expect(h.groups().map(group => group.items)).toEqual(['review', 'review']);
+    await h.press('ArrowDown');
+    await h.press('Enter');
+    expect(h.textarea.value).toBe('〔✦review@./.codebuddy/skills/review〕');
+  });
+
+  it('offers only skills inside prose and preserves both sides of the caret', async () => {
+    const h = await mount(groups);
+    await h.type('先 /rev 后', 6);
+    expect(h.groups().map(group => group.items)).toEqual(['review']);
+    await h.press('Enter');
+    expect(h.textarea.value).toBe('先 〔✦review@./.codebuddy/skills/review〕 后');
+  });
+});
 
 describe('@ mention navigation', () => {
   it('prepends a toolbar choice without dropping the existing body or requiring a typed query', async () => {

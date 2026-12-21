@@ -582,6 +582,7 @@ fn consume(
     runtime.session_update_phase = SessionUpdatePhase::Live;
     runtime.usage = entry.usage.clone();
     runtime.native_subagents = entry.native_subagents.clone();
+    runtime.available_commands = entry.available_commands.clone();
     runtime.models = entry.models.clone();
     runtime.modes = entry.modes.clone();
     runtime.config_options = entry.config_options.clone();
@@ -651,6 +652,7 @@ fn consume(
         {
             retained.usage = runtime.usage.clone();
             retained.native_subagents = runtime.native_subagents.clone();
+            retained.available_commands = runtime.available_commands.clone();
             retained.models = runtime.models.clone();
             retained.modes = runtime.modes.clone();
             retained.config_options = runtime.config_options.clone();

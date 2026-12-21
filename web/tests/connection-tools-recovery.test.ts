@@ -29,7 +29,7 @@ describe('deriveConnectionToolsRecovery', () => {
       agent(`无法继续，需要应用重新注册工具。\n\n${CONNECTION_TOOLS_MISSING_MARKER}`),
     ]);
     expect(recovery.markerDetected).toBe(true);
-    expect(recovery.retryText).toBe('连接webank通过wessh aidx-core来查看日志');
+    expect(recovery.submission?.displayText).toBe('连接webank通过wessh aidx-core来查看日志');
   });
 
   it('ignores non-message items after the marker message', () => {
@@ -49,7 +49,7 @@ describe('deriveConnectionToolsRecovery', () => {
       user('重发：继续看日志'),
     ]);
     expect(recovery.markerDetected).toBe(false);
-    expect(recovery.retryText).toBe('');
+    expect(recovery.submission).toBeNull();
   });
 
   it('does not trigger for ordinary agent replies or a stale marker deep in history', () => {
@@ -64,11 +64,34 @@ describe('deriveConnectionToolsRecovery', () => {
     expect(recovery.markerDetected).toBe(false);
   });
 
-  it('yields empty retry text when no user message exists', () => {
+  it('offers no retry when no user message exists', () => {
     const recovery = deriveConnectionToolsRecovery([
       agent(`恢复提示 ${CONNECTION_TOOLS_MISSING_MARKER}`),
     ]);
     expect(recovery.markerDetected).toBe(true);
-    expect(recovery.retryText).toBe('');
+    expect(recovery.submission).toBeNull();
+  });
+
+  it.each([
+    { truncated: true },
+    { attachments: [{ name: 'a.png', path: 'user-input/a.png' }] },
+    { originalUserText: false },
+    { originalUserTextBytes: 1 },
+    { originalUserTextBytes: -1 },
+    { originalUserTextBytes: 999 },
+  ])('does not resend synthetic or invalid text or fall back to an earlier round (%o)', raw => {
+    const recovery = deriveConnectionToolsRecovery([
+      userAsk, { ...user('🔎'), raw }, agent(CONNECTION_TOOLS_MISSING_MARKER),
+    ]);
+    expect(recovery).toEqual({ markerDetected: true, submission: null });
+  });
+
+  it('recovers the original workspace file reference even when there is no typed text', () => {
+    const source = { kind: 'workspace', projectId: 'p', relativePath: 'README.md' };
+    const raw = { originalUserText: true, originalUserTextBytes: 0, workspaceFiles: [{ ...source, source }] };
+    const recovery = deriveConnectionToolsRecovery([
+      { ...user('AUDIT'), raw }, agent(CONNECTION_TOOLS_MISSING_MARKER),
+    ]);
+    expect(recovery.submission).toEqual({ displayText: '', workspaceFiles: [source], quotes: [] });
   });
 });

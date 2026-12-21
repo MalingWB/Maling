@@ -1,9 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
-import { Brain, ChevronRight, FileText, type LucideIcon } from 'lucide-react';
+import { Brain, ChevronRight, FileText, WandSparkles, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Command, CommandGroup, CommandItem, CommandList } from '@/components/ui/command';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
+import { skillSourcePath } from '@/lib/inline-skill';
 import {
   type MentionCategory,
   type SlashCatalogGroup,
@@ -44,6 +45,7 @@ const MENTION_CATEGORY_ICONS: Record<MentionCategory, LucideIcon> = {
 };
 
 function itemIcon(item: SlashCatalogItem): LucideIcon | undefined {
+  if (item.kind === 'skill') return WandSparkles;
   return item.kind === 'mention-category' ? MENTION_CATEGORY_ICONS[item.id as MentionCategory] : undefined;
 }
 
@@ -191,7 +193,7 @@ export function SlashCommandMenu({
                     </span>
                     <span className="min-w-0 truncate text-xs text-muted-foreground/90">
                       {item.skillSource && <span className="mr-2 text-foreground">
-                        {t(item.skillSource.startsWith('~/') ? 'forge.itemsPrefill.scope.global' : 'forge.itemsPrefill.scope.project')} · {item.skillSource}
+                        {t(item.skillSource.startsWith('~/') ? 'forge.itemsPrefill.scope.global' : 'forge.itemsPrefill.scope.project')} · {skillSourcePath(item.skillSource)}
                       </span>}
                       {item.description}
                     </span>

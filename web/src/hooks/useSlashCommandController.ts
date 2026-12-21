@@ -20,6 +20,7 @@ import {
   flattenSlashCatalog,
   groupsForComposerMenuTrigger,
   matchComposerMenuQueryAt,
+  matchInlineSkillQueryAt,
   replaceComposerMenuQuery,
   rememberSlashCommandDismissal,
   restoreSlashCommandDismissal,
@@ -56,6 +57,13 @@ function catalogGroups(
   return items.length > 0 ? [{ id: 'agent', heading: 'Agent', items }] : [];
 }
 
+/** The editor hides only its committed command. A recalled history entry
+ * or an uncommitted React update must not supply offsets for another draft. */
+function editorOffset(text: string, textarea: HTMLTextAreaElement) {
+  const prefix = textarea.dataset.valuePrefix ?? '';
+  return text === prefix + textarea.value ? prefix.length : null;
+}
+
 export function useSlashCommandController({
   input,
   groups,
@@ -72,18 +80,19 @@ export function useSlashCommandController({
   const readCaret = useCallback((): number | null => {
     const textarea = textareaRef?.current;
     if (!textarea) return input.length;
-    // A committed tag hides its prefix, so the textarea shows only part of the input.
-    if (textarea.value !== projection.text) return null;
-    return textarea.selectionStart === textarea.selectionEnd ? projection.rawOffset(textarea.selectionStart) : null;
+    const offset = editorOffset(projection.text, textarea);
+    return offset !== null && textarea.selectionStart === textarea.selectionEnd
+      ? projection.rawOffset(offset + textarea.selectionStart) : null;
   }, [input, projection, textareaRef]);
   const [caret, setCaret] = useState<number | null>(input.length);
   const pendingCaretRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const textarea = textareaRef?.current;
     const pending = pendingCaretRef.current;
-    if (textarea && pending !== null && projection.text.endsWith(textarea.value)) {
+    const offset = textarea && pending !== null ? editorOffset(projection.text, textarea) : null;
+    if (textarea && pending !== null && offset !== null) {
       pendingCaretRef.current = null;
-      const position = Math.max(0, projection.displayOffset(pending) - (projection.text.length - textarea.value.length));
+      const position = Math.max(0, projection.displayOffset(pending) - offset);
       textarea.setSelectionRange(position, position);
     }
     setCaret(readCaret());
@@ -104,7 +113,10 @@ export function useSlashCommandController({
       textarea.removeEventListener('pointerup', sync);
     };
   }, [readCaret, textareaRef]);
-  const menuQuery = useMemo(() => matchComposerMenuQueryAt(input, caret), [caret, input]);
+  const menuQuery = useMemo(() => {
+    const leading = matchComposerMenuQueryAt(input, caret);
+    return leading ? { ...leading, start: 0 } : matchInlineSkillQueryAt(input, caret);
+  }, [caret, input]);
 
   /** Commits the next input and puts the caret (and focus) at `nextCaret`. */
   const applyInput = useCallback((next: string, nextCaret: number, editor = { value: input, onChange: onInputChange }) => {
@@ -154,7 +166,9 @@ export function useSlashCommandController({
   const filesAvailable = Boolean(mention?.root);
   const filteredGroups = useMemo(() => {
     if (!menuQuery) return [];
-    const triggerGroups = groupsForComposerMenuTrigger(catalog, menuQuery.trigger);
+    const triggerGroups = menuQuery.start > 0
+      ? catalog.filter(group => group.id === 'skills')
+      : groupsForComposerMenuTrigger(catalog, menuQuery.trigger);
     if (menuQuery.trigger === '@' && mentionLabels) {
       return buildMentionGroups({
         view: mentionView,
@@ -186,11 +200,12 @@ export function useSlashCommandController({
       textareaRef?.current?.focus();
       return;
     }
-    if (item.skill) {
+    if (item.kind === 'skill') {
       const textarea = textareaRef?.current;
       const { value } = editor;
       const view = value === input ? projection : skillEditorValue(value);
-      const offset = textarea && view.text.endsWith(textarea.value) ? view.text.length - textarea.value.length : 0;
+      const offset = textarea ? editorOffset(view.text, textarea) : 0;
+      if (offset === null) return;
       const from = textarea ? view.rawOffset(textarea.selectionStart + offset) : value.length;
       const to = textarea ? view.rawOffset(textarea.selectionEnd + offset) : value.length;
       const next = insertSkill(value, from, to, item.name, item.skillSource);
@@ -230,16 +245,17 @@ export function useSlashCommandController({
     if (item.kind === 'role' && onRole) {
       onRole(item);
       replaceQuery('');
-    } else if (item.skill) {
-      const body = input.slice(caret ?? input.length);
-      const next = insertSkill(body, 0, 0, item.name, item.skillSource);
+    } else if (item.kind === 'skill') {
+      const start = menuQuery?.start ?? 0;
+      const body = input.slice(0, start) + input.slice(caret ?? input.length);
+      const next = insertSkill(body, start, start, item.name, item.skillSource);
       applyInput(next.input, next.caret);
     } else {
       replaceQuery(composerTokenText(item));
     }
     setDismissed(true);
     return true;
-  }, [applyInput, caret, filteredItems, input, mention, navigateMention, onRole, replaceQuery]);
+  }, [applyInput, caret, filteredItems, input, mention, menuQuery, navigateMention, onRole, replaceQuery]);
 
   const dismiss = useCallback(() => {
     rememberSlashCommandDismissal(contextKey, input);

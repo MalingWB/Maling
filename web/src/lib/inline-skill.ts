@@ -20,9 +20,14 @@ export function compactSkillText(text: string) {
   return text.replace(references, '〔✦$1〕');
 }
 
+export function skillSourcePath(source: string) {
+  // The project scope belongs to the reference, never the displayed path.
+  return source.replace(/^project:[^/]+\//, './')
+    .replaceAll('%E3%80%94', '〔').replaceAll('%E3%80%95', '〕').replaceAll('%25', '%');
+}
+
 export function skillDocumentPath(source: string) {
-  // Decode only escapes used by the catalog. Literal '%' is unescaped last.
-  return source.replaceAll('%E3%80%94', '〔').replaceAll('%E3%80%95', '〕').replaceAll('%25', '%') + '/SKILL.md';
+  return skillSourcePath(source) + '/SKILL.md';
 }
 
 /** The textarea and its mirror share compact offsets. Only the draft owns source paths. */
@@ -75,6 +80,56 @@ export function skillEditorValue(input: string) {
     return { input: before + change + after, caret: position };
   }
   return { text, ranges, rawOffset, displayOffset, edit };
+}
+
+type SkillIdentity = { name: string; source?: string };
+const SKILL_HISTORY_LIMIT = 64;
+
+// Native history owns the text, selection and typing groups. Only store ordered
+// chip identities when they change, so an undo can expand identical labels.
+export function createSkillEditHistory() {
+  const undo: SkillIdentity[][] = [];
+  const redo: SkillIdentity[][] = [];
+  const reset = () => { undo.length = redo.length = 0; };
+  function edit(editor: ReturnType<typeof skillEditorValue>, value: string, caret: number, inputType: string) {
+    const current = editor.ranges;
+    const history = inputType === 'historyUndo' || inputType === 'historyRedo';
+    if (history) {
+      const from = inputType === 'historyUndo' ? undo : redo;
+      const to = from === undo ? redo : undo;
+      const target = skillRanges(value);
+      const matches = (items: SkillIdentity[]) => items.length === target.length && items.every((item, i) =>
+        item.name === target[i].name && (!target[i].source || target[i].source === item.source));
+      let restored: SkillIdentity[] = current;
+      if (!matches(current)) {
+        const previous = from.at(-1);
+        if (!previous || !matches(previous)) {
+          reset();
+          return editor.edit(value, caret);
+        }
+        to.push(current.map(({ name, source }) => ({ name, source })));
+        restored = from.pop()!;
+      }
+      let index = 0;
+      const input = value.replace(references, () => {
+        const { name, source } = restored[index++];
+        return inlineSkill(name, source);
+      });
+      return { input, caret };
+    }
+
+    const next = editor.edit(value, caret);
+    redo.length = 0;
+    if (!current.length && !next.input.includes('〔✦')) return next;
+    const after = skillRanges(next.input);
+    if (current.length !== after.length || current.some((item, i) =>
+      item.name !== after[i].name || item.source !== after[i].source)) {
+      undo.push(current.map(({ name, source }) => ({ name, source })));
+      if (undo.length > SKILL_HISTORY_LIMIT) undo.shift();
+    }
+    return next;
+  }
+  return { edit, reset };
 }
 
 export function insertSkill(text: string, from: number, to: number, name: string, source?: string) {

@@ -105,6 +105,7 @@ pub const PROFILE_OVERLAY_REQUIREMENT_IDENTITY: LocalizedText =
 pub const PROFILE_OVERLAY_DEV_TEST_AUTO_COMMIT: LocalizedText =
     localized_prompt!("profile/overlays/dev-test-auto-commit.md");
 pub const RUNTIME_SYSTEM: LocalizedText = localized_prompt!("runtime/system.md");
+pub const RUNTIME_SELECTED_SKILLS: LocalizedText = localized_prompt!("runtime/selected_skills.md");
 pub const RUNTIME_HIDDEN_CONTEXT: LocalizedText = localized_prompt!("runtime/hidden_context.md");
 pub const RUNTIME_USER: LocalizedText = localized_prompt!("runtime/user.md");
 pub const RUNTIME_INVALID_OUTPUT_REPAIR: LocalizedText =
@@ -285,6 +286,7 @@ pub const BUNDLED_PROMPTS: &[(&str, LocalizedText)] = &[
         PROFILE_OVERLAY_DEV_TEST_AUTO_COMMIT,
     ),
     ("runtime/system.md", RUNTIME_SYSTEM),
+    ("runtime/selected_skills.md", RUNTIME_SELECTED_SKILLS),
     ("runtime/hidden_context.md", RUNTIME_HIDDEN_CONTEXT),
     ("runtime/user.md", RUNTIME_USER),
     (

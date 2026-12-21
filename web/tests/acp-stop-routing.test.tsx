@@ -172,7 +172,7 @@ describe('routesAcpStopToBackgroundControl', () => {
     lifecycle: idleDirectLifecycleWithBackground(backgroundControl),
     promptQueueEnabled: true,
     workflowValid: true,
-    prompt: '',
+    hasPayload: false,
     waitingForUserInteraction: false,
     sending: false,
     awaitingResponse: false,

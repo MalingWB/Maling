@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useMentionWorkspaceFiles } from '@/hooks/useMentionWorkspaceFiles';
+import { skillSourcePath } from '@/lib/inline-skill';
 import type { SlashCatalogGroup, SlashCatalogItem } from '@/lib/slash-command';
 import type { WorkspaceDirectoryEntryVm, WorkspaceRootRef } from '@/types';
 
@@ -60,7 +61,7 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
   const trigger = useRef<HTMLButtonElement>(null);
   const [view, setView] = useState<MenuView>({ kind: 'closed' });
   const roles = groups.find(group => group.id === 'roles')?.items;
-  const skills = groups.find(group => group.id === 'agent')?.skills;
+  const skills = groups.find(group => group.id === 'skills')?.items;
   useImperativeHandle(rolePickerRef, () => ({ open: () => {
     if (roles?.length) setView({ kind: 'roles' });
   } }), [roles]);
@@ -86,12 +87,13 @@ export function ComposerAddMenu({ groups, root, disabled, docked, textareaRef, r
     </DropdownMenuItem>,
     children: (query: string) => {
       const needle = query.toLocaleLowerCase();
-      const matches = items?.filter(item => matchesComposerQuery(needle, item.name, item.profileName, item.description, item.skillSource));
+      const matches = items?.filter(item => matchesComposerQuery(needle, item.name, item.profileName, item.description,
+        item.skillSource && skillSourcePath(item.skillSource)));
       return matches?.length ? matches.map(item => <DropdownMenuItem key={item.id} onSelect={() => pickItem(item)}>
         <span className="min-w-0">
           <span className="block truncate">{item.profileName ?? item.name}</span>
           {item.skillSource && <span className="block break-all text-xs text-muted-foreground">
-            {t(item.skillSource.startsWith('~/') ? 'forge.itemsPrefill.scope.global' : 'forge.itemsPrefill.scope.project')} · {item.skillSource}
+            {t(item.skillSource.startsWith('~/') ? 'forge.itemsPrefill.scope.global' : 'forge.itemsPrefill.scope.project')} · {skillSourcePath(item.skillSource)}
           </span>}
           {item.description && <span className="block truncate text-xs text-muted-foreground">{item.description}</span>}
         </span>

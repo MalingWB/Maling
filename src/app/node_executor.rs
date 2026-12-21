@@ -979,15 +979,17 @@ pub(crate) fn build_worker_invocation(
         Vec::new()
     };
 
-    extra_hidden_sections.extend(crate::acp::commands::turn_skill_sections(
+    let turn_skills = crate::acp::commands::resolve_turn_skills(
         user_prompt_render_mode,
         &task_prompt_input,
         prompt_display.as_ref(),
         configured_provider.as_deref(),
         &workspace_dir,
+        &app.paths.project_id,
         &app.config.agents,
-    )?);
+    )?;
     Ok(WorkerInvocation {
+        turn_skills,
         invocation_kind,
         turn_control_mode: if prompt_envelope == crate::dsl::PromptEnvelopeMode::RawAgent {
             TurnControlMode::NonRuntimeControlled

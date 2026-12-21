@@ -17,6 +17,19 @@ interface SlashCommandInputTagProps {
   surface?: 'composer' | 'meta';
 }
 
+export function RoleTooltipContent({ content }: { content: string }) {
+  return (
+    <TooltipContent side="top" sideOffset={6} className="pointer-events-auto max-w-80 p-0 text-pretty leading-5">
+      <div
+        data-slash-role-tooltip="true"
+        className="gold-themed-scrollbar max-h-64 overflow-y-auto overscroll-contain whitespace-pre-wrap break-words px-3 py-2 [overflow-wrap:anywhere]"
+      >
+        {content}
+      </div>
+    </TooltipContent>
+  );
+}
+
 export function SlashCommandInputTag({
   prefix,
   description,
@@ -53,23 +66,11 @@ export function SlashCommandInputTag({
     <TooltipProvider delayDuration={0}>
       <Tooltip>
         <TooltipTrigger asChild>{tag}</TooltipTrigger>
-        <TooltipContent
-          side="top"
-          sideOffset={6}
-          className={cn(
-            'p-0 text-pretty leading-5',
-            kind === 'role' ? 'pointer-events-auto max-w-80' : 'max-w-80 px-3 py-1.5',
-          )}
-        >
-          {kind === 'role' ? (
-            <div
-              data-slash-role-tooltip="true"
-              className="gold-themed-scrollbar max-h-64 overflow-y-auto overscroll-contain whitespace-pre-wrap break-words px-3 py-2 [overflow-wrap:anywhere]"
-            >
-              {tooltipText}
-            </div>
-          ) : tooltipText}
-        </TooltipContent>
+        {kind === 'role' ? <RoleTooltipContent content={tooltipText} /> : (
+          <TooltipContent side="top" sideOffset={6} className="max-w-80 px-3 py-1.5 text-pretty leading-5">
+            {tooltipText}
+          </TooltipContent>
+        )}
       </Tooltip>
     </TooltipProvider>
   );

@@ -21,7 +21,7 @@ const textareaRef: { current: HTMLTextAreaElement | null } = { current: null };
 const server = { id: 'connection-a', name: 'Remote', host: 'server', port: 22, username: 'ops', env: 'prod',
   keyPath: 'private-key-path', authMethod: 'publicKey', jumpRef: null } as ServerConnectionVm;
 const role: SlashCatalogItem = { id: 'reviewer', name: 'review', kind: 'role', description: '质量审查' };
-const skill: SlashCatalogItem = { id: 'build', name: 'build', kind: 'command', description: 'Build artifacts', skill: true };
+const skill: SlashCatalogItem = { id: 'build', name: 'build', kind: 'skill', description: 'Build artifacts' };
 const onChoose = vi.fn();
 const onFile = vi.fn();
 const onManage = vi.fn();
@@ -35,7 +35,7 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.useRealTimers(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 async function render(binding: ComposerConnectionBinding = { kind: 'draft', selected: null, onSelect: vi.fn() }, docked = false) {
   await act(async () => root.render(<TooltipProvider><ComposerAddMenu docked={docked} textareaRef={textareaRef} disabled={false} root={{ projectId: 'project', workspacePath: null }}
-    groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'agent', heading: '', items: [skill], skills: [skill] }]}
+    groups={[{ id: 'roles', heading: '', items: [role] }, { id: 'skills', heading: '', items: [skill] }]}
     onChoose={onChoose} onFile={onFile} onManage={onManage} connection={binding} /></TooltipProvider>));
 }
 function find(text: string) { return [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find(el => el.textContent?.includes(text))!; }
@@ -100,7 +100,7 @@ it('returns keyboard focus to the trigger after Escape', async () => {
 });
 it.each([false, true])('hides unavailable categories even with management links (docked=%s)', async docked => {
   const renderMenu = async (items: SlashCatalogItem[]) => act(async () => root.render(
-    <TooltipProvider><ComposerAddMenu groups={[{ id: 'agent', heading: '', items, skills: items.filter(item => item.skill) }]}
+    <TooltipProvider><ComposerAddMenu groups={[{ id: 'skills', heading: '', items: items.filter(item => item.kind === 'skill') }]}
       docked={docked} disabled={false} root={{ projectId: 'p', workspacePath: null }}
       textareaRef={textareaRef} onChoose={onChoose} onManage={onManage} onFile={onFile} /></TooltipProvider>,
   ));
@@ -109,7 +109,7 @@ it.each([false, true])('hides unavailable categories even with management links 
   expect(find('acp.addWorkspaceFile')).toBeDefined();
   expect(find('acp.mentionRoles')).toBeUndefined();
   expect(find('acp.addSkill')).toBeUndefined();
-  const native = { ...skill, id: 'compact', name: 'compact', skill: false };
+  const native = { ...skill, id: 'compact', name: 'compact', kind: 'command' as const };
   await renderMenu([native]);
   expect(find('acp.addSkill')).toBeUndefined();
   await renderMenu([native, skill]);
@@ -128,6 +128,15 @@ it('shows the wand on the skill entry but keeps search results text-only', async
   await search('build');
   expect(find(skill.name).querySelector('svg, img')).toBeNull();
   expect(find(skill.name).textContent).toContain(skill.description);
+});
+it('shows the entire role snapshot in the scrollable composer tooltip', async () => {
+  const content = '完整角色正文\n'.repeat(100);
+  await act(async () => root.render(<TooltipProvider>
+    <ComposerRoleChip role={{ profileId: 'test', name: 'Test', content }} onReplace={vi.fn()} onRemove={vi.fn()} />
+  </TooltipProvider>));
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-composer-role] button:not([aria-label])')!.focus());
+  expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(content);
+  expect(document.querySelector('[data-slash-role-tooltip]')?.classList.contains('overflow-y-auto')).toBe(true);
 });
 it('uses the leading role icon for removal and keeps replacement on the name', async () => {
   const onReplace = vi.fn();
@@ -166,7 +175,7 @@ it('opens the role search directly from the existing role chip', async () => {
 });
 it.each([false, true])('inserts one skill immediately per menu opening at the caret (docked=%s)', async docked => {
   const plan = { ...skill, name: 'test-plan', id: 'test-plan' };
-  const groups = [{ id: 'agent' as const, heading: '', items: [skill, plan], skills: [skill, plan] }];
+  const groups = [{ id: 'skills' as const, heading: '', items: [skill, plan] }];
   function Draft() {
     const [input, setInput] = useState('beforeafter');
     const slash = useSlashCommandController({ input, groups, textareaRef, onInputChange: setInput });

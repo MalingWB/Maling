@@ -769,7 +769,8 @@ describe('ACP composer render isolation', () => {
       const menu = document.querySelector('[data-slot="slash-command-menu"]');
       expect(menu).not.toBeNull();
       expect(menu?.textContent).toContain('/native-status');
-      expect(menu?.textContent).toContain('/worktree-skill');
+      expect(menu?.querySelector('[data-slash-item-kind="skill"]')?.textContent).toContain('worktree-skill');
+      expect(menu?.querySelector('[data-slash-item-kind="skill"] .lucide-wand-sparkles')).not.toBeNull();
       expect(menu?.textContent).not.toContain('/stale-native');
       expect(menu?.classList.contains('bg-popover')).toBe(true);
       expect(menu?.className).not.toMatch(/bg-popover\/[0-9]/);

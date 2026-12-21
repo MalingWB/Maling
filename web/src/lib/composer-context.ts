@@ -184,6 +184,32 @@ export function hasUserPromptPayload(
     || userPromptRoleFromRaw({ role }) != null;
 }
 
+/** Only reconstruct authoring fields. The timeline can append an audit block
+ * after the user's UTF-8 bytes, including text that looks like user markup. */
+export function promptSubmissionFromUserEvent(content: string, raw: unknown): ConversationPromptInput | null {
+  const metadata = raw && typeof raw === 'object' ? raw as Record<string, unknown> : null;
+  // Attachment paths in message history are storage-relative. They are not
+  // the local files expected by the composer and cannot be silently omitted.
+  if (metadata?.originalUserText === false || metadata?.truncated === true
+    || (Array.isArray(metadata?.attachments) && metadata.attachments.length > 0)) return null;
+  const length = metadata?.originalUserTextBytes;
+  let displayText = content;
+  if (length !== undefined) {
+    if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) return null;
+    const bytes = utf8.encode(content);
+    if (length > bytes.length) return null;
+    try {
+      displayText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
+    } catch {
+      return null;
+    }
+  }
+  const role = userPromptRoleFromRaw(raw);
+  const workspaceFiles = workspaceFilesFromRaw(raw).map(file => file.source);
+  if (!hasUserPromptPayload(displayText, 0, role, workspaceFiles.length)) return null;
+  return { displayText, quotes: userPromptQuotesFromRaw(raw), workspaceFiles, ...(role ? { role } : {}) };
+}
+
 export function workspaceFilesFromRaw(raw: unknown): WorkspaceFileTimelineRef[] {
   if (!raw || typeof raw !== 'object') return [];
   const files = (raw as { workspaceFiles?: unknown }).workspaceFiles;

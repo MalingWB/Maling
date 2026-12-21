@@ -2,7 +2,7 @@ use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,24 @@ use crate::config::{
     SKILL_FILE_NAME, SkillSource,
 };
 use crate::skill::{inventory_skill_root, read_inventory_meta};
-use crate::storage::GoldBandPaths;
+use crate::storage::project_id_for_workspace;
+
+#[cfg(windows)]
+mod skill_changes;
 
 pub const MAX_COMMANDS_PER_CATALOG: usize = 512;
+
+/// Evidence from the Agent, separate from the identity of a local document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportedSkill {
+    Dollar,
+    Namespaced,
+    Slash,
+    Project,
+    User,
+    Disabled,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +43,8 @@ pub struct AcpCommandItem {
     /// Scope-relative identity of a discovered document. Never accepted as an OS path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_skill: Option<ReportedSkill>,
 }
 
 impl AcpCommandItem {
@@ -58,6 +75,7 @@ pub struct AcpCommandCatalog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeSkillRoot {
     base: PathBuf,
+    source_prefix: String,
     modified: Option<std::time::SystemTime>,
     path: PathBuf,
     source: SkillSource,
@@ -74,55 +92,145 @@ struct NativeSkillCommandCandidate {
     link_priority: usize,
     root_priority: usize,
     path_key: PathBuf,
+    ambiguous: bool,
 }
 
-// Keep only discovery paths, never file contents or link grants. Rebuild the actual
-// roots on each send. A changed root (including its directory timestamp) is a miss.
+// Root timestamps alone miss edits inside existing folders. Validate the
+// bounded metadata snapshot outside the cache lock, never cache file bodies.
+#[derive(PartialEq, Eq)]
+struct SkillStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    is_file: bool,
+}
+
+impl SkillStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = path.symlink_metadata().ok()?;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            is_file: meta.is_file(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct SkillValidation {
+    stamps: Vec<(PathBuf, SkillStamp)>,
+    incomplete: bool,
+    #[cfg(windows)]
+    watches: Option<Vec<skill_changes::DirectoryChange>>,
+}
+
+impl SkillValidation {
+    fn observe(&mut self, path: PathBuf) {
+        if self.stamps.len() < MAX_COMMANDS_PER_CATALOG
+            && let Some(stamp) = SkillStamp::read(&path)
+        {
+            self.stamps.push((path, stamp));
+        } else {
+            self.incomplete = true;
+        }
+    }
+}
+
 struct SkillLocations {
     roots: Vec<NativeSkillRoot>,
-    paths: BTreeMap<String, (usize, PathBuf)>,
+    paths: BTreeMap<String, (usize, PathBuf, bool)>,
+    validation: SkillValidation,
 }
 const MAX_SKILL_CATALOGS: usize = 8;
 #[cfg(test)]
 thread_local! {
     static SKILL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-static SKILL_LOCATIONS: Mutex<VecDeque<SkillLocations>> = Mutex::new(VecDeque::new());
+static SKILL_LOCATIONS: Mutex<VecDeque<Arc<SkillLocations>>> = Mutex::new(VecDeque::new());
 
 fn selected_locations(
     roots: &[NativeSkillRoot],
     names: &[String],
-) -> Option<Vec<(usize, PathBuf)>> {
-    let catalogs = SKILL_LOCATIONS.lock().ok()?;
-    let catalog = catalogs.iter().find(|entry| entry.roots == roots)?;
-    names
+) -> Option<Vec<(usize, PathBuf, bool)>> {
+    let catalog = SKILL_LOCATIONS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|entry| entry.roots == roots)?
+        .clone();
+    let locations = names
         .iter()
         .map(|name| catalog.paths.get(name).cloned())
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    // The Windows filesystem reports changes synchronously. Check once per
+    // watched root instead of opening hundreds of unchanged sibling paths.
+    #[cfg(windows)]
+    if catalog.validation.watches.as_ref().is_some_and(|watches| {
+        watches
+            .iter()
+            .all(skill_changes::DirectoryChange::unchanged)
+    }) {
+        return Some(locations);
+    }
+    // Selected files are reopened and their full references checked below.
+    let selected: BTreeSet<_> = locations
+        .iter()
+        .map(|(_, path, _)| path.join(SKILL_FILE_NAME))
+        .collect();
+    for (path, stamp) in &catalog.validation.stamps {
+        if !selected.contains(path) && SkillStamp::read(path).as_ref() != Some(stamp) {
+            return None;
+        }
+    }
+    Some(locations)
 }
 
-fn remember_locations(roots: &[NativeSkillRoot], candidates: &[NativeSkillCommandCandidate]) {
+fn remember_locations(
+    roots: &[NativeSkillRoot],
+    candidates: &[NativeSkillCommandCandidate],
+    validation: SkillValidation,
+) {
     let mut paths = BTreeMap::new();
     for candidate in candidates {
         paths
             .entry(candidate.command.reference())
-            .or_insert_with(|| (candidate.root_priority, candidate.path_key.clone()));
+            .or_insert_with(|| {
+                (
+                    candidate.root_priority,
+                    candidate.path_key.clone(),
+                    candidate.ambiguous,
+                )
+            });
         if paths.len() == MAX_COMMANDS_PER_CATALOG {
             break;
         }
     }
+    let catalog = Arc::new(SkillLocations {
+        roots: roots.to_vec(),
+        paths,
+        validation,
+    });
     if let Ok(mut catalogs) = SKILL_LOCATIONS.lock() {
-        catalogs.retain(|entry| entry.roots != roots);
-        catalogs.push_front(SkillLocations {
-            roots: roots.to_vec(),
-            paths,
-        });
-        catalogs.truncate(MAX_SKILL_CATALOGS);
+        let replaced = catalogs
+            .iter()
+            .position(|entry| entry.roots == roots)
+            .and_then(|index| catalogs.remove(index));
+        catalogs.push_front(catalog);
+        let evicted = (catalogs.len() > MAX_SKILL_CATALOGS).then(|| catalogs.pop_back());
+        drop(catalogs);
+        // Directory notification handles are closed outside the registry lock.
+        drop((replaced, evicted));
     }
 }
 
 pub fn project_id(workspace: &Utf8Path) -> String {
-    GoldBandPaths::new(workspace.to_path_buf()).project_id
+    project_id_for_workspace(workspace)
+}
+
+fn project_skill_prefix(project_id: &str) -> String {
+    // The ID includes a readable path slug. Only carry its opaque fingerprint
+    // in copied text, history and prompts that may leave this machine.
+    let digest = blake3::hash(project_id.as_bytes()).to_hex();
+    format!("project:{}", &digest[..32])
 }
 
 pub fn catalog_key(agent_type: &str, project_id: &str) -> String {
@@ -138,7 +246,7 @@ pub fn parse_available_commands(update: &Value) -> Option<Vec<AcpCommandItem>> {
     let parsed = commands
         .iter()
         .filter_map(parse_command)
-        .filter(|command| names.insert(command.name.to_ascii_lowercase()))
+        .filter(|command| names.insert((command.name.to_ascii_lowercase(), command.reported_skill)))
         .take(MAX_COMMANDS_PER_CATALOG)
         .collect();
     Some(parsed)
@@ -166,8 +274,8 @@ pub fn merge_command_sources(
         }
         let name = command.name.to_ascii_lowercase();
         let include = match &command.skill_source {
-            Some(source) => !native_names.contains(&name) && sources.insert(source.clone()),
-            None => native_names.insert(name),
+            Some(source) => sources.insert(source.clone()),
+            None => native_names.insert((name, command.reported_skill)),
         };
         if include {
             merged.push(command);
@@ -183,7 +291,8 @@ fn merge_native_skill_commands_at_home(
     commands: Vec<AcpCommandItem>,
     configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
 ) -> Vec<AcpCommandItem> {
-    let candidates = native_skill_candidates(policy, workspace, home, configured_agents, None);
+    let candidates =
+        native_skill_candidates(policy, workspace, home, configured_agents, None, None);
     merge_command_sources(
         commands,
         candidates.into_iter().map(|item| item.command).collect(),
@@ -196,10 +305,11 @@ fn native_skill_candidates(
     home: &Path,
     configured_agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
     selected: Option<&[String]>,
+    authoring_project: Option<&str>,
 ) -> Vec<NativeSkillCommandCandidate> {
     // Enumerate only the receiver's roots. An explicit sync can target an inventory leaf
     // owned by *another* configured agent, but does not expose that agent's other Skills.
-    let roots = native_skill_roots(policy, workspace.as_std_path(), home);
+    let roots = native_skill_roots(policy, workspace, home, authoring_project);
     let allowed = |source, base: &Path| -> BTreeSet<PathBuf> {
         let mut names = BTreeSet::from([GOLD_BAND_DIR_NAME.to_string()]);
         for cfg in configured_agents.values() {
@@ -234,7 +344,7 @@ fn native_skill_candidates(
         let resolved: Option<Vec<_>> = locations
             .iter()
             .zip(names)
-            .map(|((priority, path), name)| {
+            .map(|((priority, path, ambiguous), name)| {
                 let root = roots.iter().find(|r| r.root_priority == *priority)?;
                 let parent = path.parent()?;
                 if parent != root.path
@@ -244,7 +354,9 @@ fn native_skill_candidates(
                 {
                     return None;
                 }
-                let entry = native_skill_leaf(root, path, &|p| allows_link(root, p))?;
+                let mut entry =
+                    native_skill_leaf(root, path, is_link_path(path), &|p| allows_link(root, p))?;
+                entry.ambiguous = *ambiguous;
                 (entry.command.reference() == *name).then_some(entry)
             })
             .collect();
@@ -255,6 +367,15 @@ fn native_skill_candidates(
     // Discovery, cold queue replay or changed locations. A synced link and its
     // original document represent one choice, independent of discovery order.
     let mut skill_commands = Vec::new();
+    let mut validation = SkillValidation {
+        // Arm before discovery so an edit during enumeration cannot be missed.
+        #[cfg(windows)]
+        watches: roots
+            .iter()
+            .map(|root| skill_changes::DirectoryChange::new(&root.path))
+            .collect(),
+        ..Default::default()
+    };
     for root in &roots {
         scan_native_skill_root(
             root,
@@ -262,16 +383,44 @@ fn native_skill_candidates(
             &|p| allows_link(root, p),
             true,
             &mut skill_commands,
+            &mut validation,
         );
     }
     skill_commands.sort_by(native_skill_candidate_order);
     let mut files = BTreeSet::new();
     skill_commands.retain(|entry| files.insert(entry.file.clone()));
-    remember_locations(&roots, &skill_commands);
+    // Preserve same-name conflicts even on a warm lookup that only reopens selected files.
+    for group in
+        skill_commands.chunk_by_mut(|a, b| a.command.name.eq_ignore_ascii_case(&b.command.name))
+    {
+        if group.len() > 1 {
+            for entry in group {
+                entry.ambiguous = true;
+            }
+        }
+    }
+    // If uniqueness cannot be revalidated within the catalog budget, retain
+    // exact locations only. The ACP projection will send the selected document.
+    if validation.incomplete || roots.iter().any(|r| r.modified.is_none()) {
+        for entry in &mut skill_commands {
+            entry.ambiguous = true;
+        }
+        validation = SkillValidation::default();
+    }
+    remember_locations(&roots, &skill_commands, validation);
     skill_commands
 }
 
-pub(crate) const INLINE_SKILL_TITLE: &str = "Skill: ";
+/// Validated snapshot for one turn. Only the ACP projection decides whether a
+/// document needs to be sent. Keep filesystem paths out of the request and history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnSkill {
+    pub(crate) reference: String,
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) ambiguous: bool,
+    pub(crate) content: String,
+}
 const MAX_INLINE_SKILLS: usize = 32;
 
 #[derive(Debug)]
@@ -307,21 +456,34 @@ impl std::fmt::Display for InlineSkillError {
 
 impl std::error::Error for InlineSkillError {}
 
-pub(crate) fn turn_skill_sections(
+pub(crate) fn resolve_turn_skills(
     mode: crate::provider::UserPromptRenderMode,
     task: &crate::provider::TaskPromptInput,
     input: Option<&crate::provider::ConversationPromptInput>,
     provider: Option<&str>,
     workspace: &Utf8Path,
+    task_project_id: &str,
     agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
-) -> anyhow::Result<Vec<crate::provider::PromptHiddenSection>> {
-    if mode == crate::provider::UserPromptRenderMode::RequirementTask {
-        return inline_skill_sections(&task.inline_skills, provider, workspace, agents);
+) -> anyhow::Result<Vec<TurnSkill>> {
+    if mode.is_artifact_control() {
+        return Ok(Vec::new());
     }
+    if mode == crate::provider::UserPromptRenderMode::RequirementTask {
+        // The home composer selected against the owning project, before the
+        // run's worktree existed. Only read files in the execution directory.
+        return resolve_inline_skills(
+            &task.inline_skills,
+            provider,
+            workspace,
+            agents,
+            Some(task_project_id),
+        );
+    }
+    // Session follow-ups use the catalog of the actual provider cwd.
     let references = input
         .map(|i| inline_skill_references(&i.display_text))
         .unwrap_or_default();
-    inline_skill_sections(&references, provider, workspace, agents)
+    resolve_inline_skills(&references, provider, workspace, agents, None)
 }
 
 fn skill_reference_name(reference: &str) -> Option<&str> {
@@ -374,12 +536,13 @@ pub(crate) fn inline_skill_label_text(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Resolve explicit inline references through the receiving agent's own catalog, never a client path.
-pub(crate) fn inline_skill_sections(
+pub(crate) fn resolve_inline_skills(
     names: &[String],
     provider: Option<&str>,
     workspace: &Utf8Path,
     agents: &BTreeMap<ManagedAgentId, ManagedAgentConfig>,
-) -> anyhow::Result<Vec<crate::provider::PromptHiddenSection>> {
+    authoring_project: Option<&str>,
+) -> anyhow::Result<Vec<TurnSkill>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -399,7 +562,7 @@ pub(crate) fn inline_skill_sections(
         .ok_or_else(unavailable)?;
     let config = agents.get(&id).ok_or_else(unavailable)?;
     let home = dirs::home_dir().ok_or_else(unavailable)?;
-    resolve_inline_skill_sections(
+    resolve_skill_documents(
         names,
         native_skill_candidates(
             &config.skill_directory_policy(),
@@ -407,25 +570,26 @@ pub(crate) fn inline_skill_sections(
             &home,
             agents,
             Some(names),
+            authoring_project,
         ),
     )
 }
 
-fn resolve_inline_skill_sections(
+fn resolve_skill_documents(
     names: &[String],
     candidates: Vec<NativeSkillCommandCandidate>,
-) -> anyhow::Result<Vec<crate::provider::PromptHiddenSection>> {
+) -> anyhow::Result<Vec<TurnSkill>> {
     use std::io::Read;
     const MAX_SKILL_CONTEXT_BYTES: u64 = 128 * 1024;
     let mut budget = MAX_SKILL_CONTEXT_BYTES;
     let mut by_reference = BTreeMap::new();
     let mut by_name = BTreeMap::new();
     for candidate in &candidates {
-        by_reference.insert(candidate.command.reference(), &candidate.file);
+        by_reference.insert(candidate.command.reference(), candidate);
         by_name
             .entry(candidate.command.name.as_str())
             .and_modify(|file| *file = None)
-            .or_insert(Some(&candidate.file));
+            .or_insert(Some(candidate));
     }
     let mut seen = BTreeSet::new();
     let mut sections = Vec::new();
@@ -433,12 +597,13 @@ fn resolve_inline_skill_sections(
         let name = skill_reference_name(reference).unwrap_or(reference);
         let unavailable = || InlineSkillError::Unavailable(name.to_owned());
         // A bare name is only resolvable when unique in a fresh discovery.
-        let file = if name == reference {
+        let selected = if name == reference {
             by_name.get(name).copied().flatten()
         } else {
             by_reference.get(reference).copied()
         }
         .ok_or_else(unavailable)?;
+        let file = &selected.file;
         if !seen.insert(file) {
             continue;
         }
@@ -452,9 +617,16 @@ fn resolve_inline_skill_sections(
             .checked_sub(bytes.len() as u64)
             .ok_or(InlineSkillError::LimitExceeded)?;
         let content = String::from_utf8(bytes).map_err(|_| unavailable())?;
-        sections.push(crate::provider::PromptHiddenSection {
-            title: format!("{INLINE_SKILL_TITLE}{reference}"),
-            content: format!("〔✦{reference}〕\n{content}"),
+        sections.push(TurnSkill {
+            reference: reference.clone(),
+            name: name.to_owned(),
+            source: selected
+                .command
+                .skill_source
+                .clone()
+                .ok_or_else(unavailable)?,
+            ambiguous: selected.ambiguous,
+            content,
         });
     }
     Ok(sections)
@@ -462,9 +634,15 @@ fn resolve_inline_skill_sections(
 
 fn native_skill_roots(
     policy: &AgentSkillDirectoryPolicy,
-    workspace: &Path,
+    workspace: &Utf8Path,
     home: &Path,
+    authoring_project: Option<&str>,
 ) -> Vec<NativeSkillRoot> {
+    let project_prefix = LazyCell::new(|| match authoring_project {
+        Some(owner) => project_skill_prefix(owner),
+        None => project_skill_prefix(&project_id(workspace)),
+    });
+    let workspace = workspace.as_std_path();
     let mut roots = Vec::new();
     let mut seen = BTreeSet::new();
     let global_base = LazyCell::new(|| home.canonicalize().ok());
@@ -497,6 +675,11 @@ fn native_skill_roots(
                 let Some(base) = base else { continue };
                 roots.push(NativeSkillRoot {
                     base: base.clone(),
+                    source_prefix: if source == SkillSource::Global {
+                        "~".into()
+                    } else {
+                        (*project_prefix).clone()
+                    },
                     modified: root.metadata().and_then(|m| m.modified()).ok(),
                     path: root,
                     source,
@@ -516,22 +699,48 @@ fn scan_native_skill_root(
     allows_link: &impl Fn(&Path) -> bool,
     allow_namespace: bool,
     commands: &mut Vec<NativeSkillCommandCandidate>,
+    validation: &mut SkillValidation,
 ) {
     #[cfg(test)]
     SKILL_SCANS.with(|count| count.set(count.get() + 1));
     let Ok(entries) = fs::read_dir(parent) else {
+        validation.incomplete = true;
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            validation.incomplete = true;
+            continue;
+        };
         let path = entry.path();
-        if let Some(candidate) = native_skill_leaf(root, &path, allows_link) {
+        let is_link = is_link_path(&path);
+        if !is_link {
+            if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                continue;
+            }
+            if is_namespace(&path) {
+                // An empty folder may become a leaf or gain a nested Skill.
+                validation.observe(path.clone());
+                if allow_namespace {
+                    scan_native_skill_root(root, &path, allows_link, false, commands, validation);
+                }
+                continue;
+            }
+            validation.observe(path.join(SKILL_FILE_NAME));
+        }
+        if let Some(candidate) = native_skill_leaf(root, &path, is_link, allows_link) {
+            if is_link {
+                // A synchronized target may live outside the watched tree.
+                #[cfg(windows)]
+                {
+                    validation.watches = None;
+                }
+                validation.observe(candidate.file.clone());
+            }
             commands.push(candidate);
-        } else if allow_namespace
-            && entry.file_type().is_ok_and(|ty| ty.is_dir())
-            && !is_link_path(&path)
-            && is_namespace(&path)
-        {
-            scan_native_skill_root(root, &path, allows_link, false, commands);
+        } else if is_link {
+            // A currently unavailable link can later become a competing source.
+            validation.incomplete = true;
         }
     }
 }
@@ -545,9 +754,9 @@ fn is_namespace(dir: &Path) -> bool {
 fn native_skill_leaf(
     root: &NativeSkillRoot,
     path: &Path,
+    is_link: bool,
     allows_link: &impl Fn(&Path) -> bool,
 ) -> Option<NativeSkillCommandCandidate> {
-    let is_link = is_link_path(path);
     let file = if is_link {
         let target = path.canonicalize().ok()?;
         if !allows_link(target.parent()?) {
@@ -573,13 +782,8 @@ fn native_skill_leaf(
     }
     let source = match directory.strip_prefix(&root.base) {
         Ok(relative) => {
-            let scope = if root.source == SkillSource::Global {
-                "~"
-            } else {
-                "."
-            };
             let path = relative.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
-            format!("{scope}/{path}")
+            format!("{}/{path}", root.source_prefix)
         }
         // An absolute global root can be outside the home directory. Never put
         // the host's absolute path into message history or a provider request.
@@ -602,11 +806,13 @@ fn native_skill_leaf(
             description: meta.description,
             input_hint: None,
             skill_source: Some(source),
+            reported_skill: None,
         },
         directory_priority: root.directory_priority,
         link_priority: usize::from(is_link),
         root_priority: root.root_priority,
         path_key: path.to_owned(),
+        ambiguous: false,
     })
 }
 
@@ -639,6 +845,24 @@ fn parse_command(value: &Value) -> Option<AcpCommandItem> {
         .trim()
         .trim_start_matches('/')
         .trim();
+    let meta = &value["_meta"];
+    let (name, mut reported_skill) = if let Some(name) = name.strip_prefix('$') {
+        (name, Some(ReportedSkill::Dollar))
+    } else if let Some(name) = name.strip_prefix("skill:") {
+        (name, Some(ReportedSkill::Namespaced))
+    } else if meta["type"] == "skill" || meta["isSkill"] == true || meta["commandType"] == "Skill" {
+        let kind = match meta["source"].as_str() {
+            Some("user") => ReportedSkill::User,
+            Some("project") => ReportedSkill::Project,
+            _ => ReportedSkill::Slash,
+        };
+        (name, Some(kind))
+    } else {
+        (name, None)
+    };
+    if reported_skill.is_some() && (meta["disabled"] == true || meta["enabled"] == false) {
+        reported_skill = Some(ReportedSkill::Disabled);
+    }
     if name.is_empty() || !name.chars().all(is_command_char) {
         return None;
     }
@@ -661,6 +885,7 @@ fn parse_command(value: &Value) -> Option<AcpCommandItem> {
         description,
         input_hint,
         skill_source: None,
+        reported_skill,
     })
 }
 
@@ -668,23 +893,42 @@ fn is_command_char(character: char) -> bool {
     character.is_alphanumeric() || matches!(character, '.' | '_' | ':' | '-')
 }
 
-/// A restored session may send its first prompt before available_commands_update.
-/// Match a complete command token, never paths, inline Skill markers or prose.
-pub(crate) fn is_native_command(text: &str, available: Option<&[AcpCommandItem]>) -> bool {
-    let Some(rest) = text.strip_prefix('/') else {
-        return false;
-    };
+/// A syntactically valid token can trigger discovery, but only the live session
+/// can confirm it is executable. A path like "/tmp" alone is not evidence.
+pub(super) fn prompt_slash_command(prompt: &crate::provider::PromptBundle) -> Option<&str> {
+    prompt.display_text.as_deref().filter(|text| {
+        prompt.turn_control_mode == crate::domain::TurnControlMode::NonRuntimeControlled
+            && prompt.visibility != crate::provider::PromptVisibility::Hidden
+            && slash_token(text).is_some()
+    })
+}
+
+fn slash_token(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('/')?;
     let name = rest
         .split_once(char::is_whitespace)
-        .map_or(rest, |(token, _)| token);
-    !name.is_empty()
-        && name.chars().all(is_command_char)
-        && !text.contains("〔✦")
-        && available.is_none_or(|items| {
-            items
-                .iter()
-                .any(|item| item.skill_source.is_none() && item.name.eq_ignore_ascii_case(name))
-        })
+        .map_or(rest, |(name, _)| name);
+    (!name.is_empty() && name.chars().all(is_command_char)).then_some(name)
+}
+
+pub(crate) fn is_native_command(text: &str, available: Option<&[AcpCommandItem]>) -> bool {
+    let Some(token) = slash_token(text) else {
+        return false;
+    };
+    available.unwrap_or_default().iter().any(|item| {
+        if item.skill_source.is_some() {
+            return false;
+        }
+        match item.reported_skill {
+            Some(ReportedSkill::Dollar | ReportedSkill::Disabled) => false,
+            Some(ReportedSkill::Namespaced) => {
+                token.split_once(':').is_some_and(|(prefix, name)| {
+                    prefix.eq_ignore_ascii_case("skill") && name.eq_ignore_ascii_case(&item.name)
+                })
+            }
+            _ => token.eq_ignore_ascii_case(&item.name),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -723,8 +967,13 @@ mod tests {
             "availableCommands": [{"name":"compact","description":"Compact"}]
         }))
         .unwrap();
-        for text in ["/compact", "/compact focus", "/COMPACT"] {
-            assert!(is_native_command(text, None));
+        for text in [
+            "/compact",
+            "/compact focus",
+            "/COMPACT",
+            "/compact 〔✦review〕",
+        ] {
+            assert!(!is_native_command(text, None));
             assert!(is_native_command(text, Some(&commands)));
         }
         for text in [
@@ -732,9 +981,11 @@ mod tests {
             "/",
             "see /compact",
             "/compact/foo",
-            "/compact 〔✦review〕",
+            "/tmp is the directory",
+            "/not-a-command plain text",
         ] {
             assert!(!is_native_command(text, None));
+            assert!(!is_native_command(text, Some(&commands)));
         }
         assert!(!is_native_command("/compactly", Some(&commands)));
         assert!(!is_native_command("/compact", Some(&[])));
@@ -783,6 +1034,81 @@ mod tests {
     }
 
     #[test]
+    fn composer_context_project_skill_cannot_rebind_to_another_projects_same_path() {
+        let (tmp, agents) = composer_skill_fixture();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let policy = agents.values().next().unwrap().skill_directory_policy();
+        let a = root.join("a");
+        let b = root.join("b");
+        for (workspace, body) in [(&a, "A"), (&b, "B")] {
+            let directory = workspace.join(".claude/skills/review");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(
+                directory.join("SKILL.md"),
+                format!("---\nname: review\n---\n{body}"),
+            )
+            .unwrap();
+        }
+        let names = [super::scan_native_skill_commands(&policy, &a, &agents)[0].reference()];
+        let resolve = |workspace: &Utf8Path| {
+            super::resolve_inline_skills(&names, Some("claude-acp"), workspace, &agents, None)
+        };
+        assert!(resolve(&a).unwrap()[0].content.ends_with("A"));
+        assert!(
+            resolve(&b).is_err(),
+            "a project selection must not silently read B"
+        );
+        assert_ne!(
+            names[0],
+            super::scan_native_skill_commands(&policy, &b, &agents)[0].reference()
+        );
+        assert!(resolve(&b).is_err());
+    }
+
+    #[test]
+    fn composer_context_task_scope_survives_worktree_without_rebinding_followups() {
+        let (tmp, agents) = composer_skill_fixture();
+        let owner = Utf8Path::from_path(tmp.path()).unwrap();
+        let checkout = owner.join("worktree");
+        for (root, body) in [(owner, "owner"), (checkout.as_path(), "checkout")] {
+            let directory = root.join(".claude/skills/review");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(
+                directory.join("SKILL.md"),
+                format!("---\nname: review\n---\n{body}"),
+            )
+            .unwrap();
+        }
+        let policy = agents.values().next().unwrap().skill_directory_policy();
+        let reference = super::scan_native_skill_commands(&policy, owner, &agents)[0].reference();
+        let task = crate::provider::TaskPromptInput {
+            inline_skills: vec![reference.clone()],
+            ..Default::default()
+        };
+        let follow_up = format!("〔✦{reference}〕").into();
+        let resolve = |mode, project: &str| {
+            super::resolve_turn_skills(
+                mode,
+                &task,
+                Some(&follow_up),
+                Some("claude-acp"),
+                &checkout,
+                project,
+                &agents,
+            )
+        };
+        use crate::provider::UserPromptRenderMode::{RequirementTask, UserMessage};
+        let project = super::project_id(owner);
+        assert!(
+            resolve(RequirementTask, &project).unwrap()[0]
+                .content
+                .ends_with("checkout")
+        );
+        assert!(resolve(RequirementTask, "foreign-project").is_err());
+        assert!(resolve(UserMessage, &project).is_err());
+    }
+
+    #[test]
     fn composer_context_same_name_skills_keep_the_selected_source_across_rescans() {
         let (tmp, agents) = composer_skill_fixture();
         let workspace = Utf8Path::from_path(tmp.path()).unwrap();
@@ -802,12 +1128,13 @@ mod tests {
                 inline_skills: super::inline_skill_references(text),
                 ..Default::default()
             };
-            super::turn_skill_sections(
+            super::resolve_turn_skills(
                 crate::provider::UserPromptRenderMode::RequirementTask,
                 &input,
                 None,
                 Some("claude-acp"),
                 workspace,
+                &crate::acp::commands::project_id(workspace),
                 &agents,
             )
         };
@@ -830,11 +1157,12 @@ mod tests {
         let both = format!("{} {} {}", refs[1], refs[0], refs[1]);
         let selected = resolve(&both).unwrap();
         assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|s| s.ambiguous));
         assert!(selected[0].content.ends_with("B"));
         assert!(selected[1].content.ends_with("A"));
         write("zzz", "review", "updated B");
         assert!(resolve(&refs[1]).unwrap()[0].content.ends_with("updated B"));
-        let roots = super::native_skill_roots(&policy, workspace.as_std_path(), tmp.path());
+        let roots = super::native_skill_roots(&policy, workspace, tmp.path(), None);
         super::SKILL_LOCATIONS
             .lock()
             .unwrap()
@@ -843,6 +1171,112 @@ mod tests {
         fs::remove_file(workspace.join(".claude/skills/zzz/SKILL.md")).unwrap();
         assert!(resolve(&refs[1]).is_err());
         assert!(resolve("〔✦review@../../outside〕").is_err());
+    }
+
+    #[test]
+    fn composer_context_warm_send_detects_new_name_collisions_and_removals() {
+        let (tmp, agents) = composer_skill_fixture();
+        let workspace = Utf8Path::from_path(tmp.path()).unwrap();
+        let policy = agents.values().next().unwrap().skill_directory_policy();
+        let root = workspace.join(".claude/skills");
+        let write = |folder: &str, name: &str| {
+            let path = root.join(folder);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\n---\n{folder}"),
+            )
+            .unwrap();
+        };
+        write("a", "review");
+        write("b", "old-name");
+        fs::create_dir_all(root.join("namespace")).unwrap();
+        let catalog = super::scan_native_skill_commands(&policy, workspace, &agents);
+        let names = [catalog
+            .iter()
+            .find(|r| r.name == "review")
+            .unwrap()
+            .reference()];
+        let resolve = || {
+            super::resolve_inline_skills(&names, Some("claude-acp"), workspace, &agents, None)
+                .unwrap()
+                .remove(0)
+        };
+        assert!(!resolve().ambiguous);
+        write("b", "review");
+        assert!(resolve().ambiguous);
+        assert!(resolve().content.ends_with("\na"));
+        write("b", "different-name");
+        assert!(!resolve().ambiguous);
+        write("namespace/c", "Review");
+        assert!(resolve().ambiguous);
+        fs::remove_file(root.join("namespace/c/SKILL.md")).unwrap();
+        assert!(!resolve().ambiguous);
+    }
+
+    #[test]
+    fn composer_context_changed_sibling_cannot_reuse_cached_uniqueness_without_notifications() {
+        let (tmp, agents) = composer_skill_fixture();
+        let workspace = Utf8Path::from_path(tmp.path()).unwrap();
+        let policy = agents.values().next().unwrap().skill_directory_policy();
+        let root = workspace.join(".claude/skills");
+        for name in ["one", "two"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("SKILL.md"), name).unwrap();
+        }
+        let names = [super::scan_native_skill_commands(&policy, workspace, &agents)[0].reference()];
+        #[cfg(windows)]
+        {
+            let canonical = root.canonicalize().unwrap();
+            let mut catalogs = super::SKILL_LOCATIONS.lock().unwrap();
+            let catalog = catalogs
+                .iter_mut()
+                .find(|c| c.roots.iter().any(|r| r.path == canonical))
+                .unwrap();
+            std::sync::Arc::get_mut(catalog).unwrap().validation.watches = None;
+        }
+        fs::write(
+            root.join("two/SKILL.md"),
+            "---
+name: one
+---
+new",
+        )
+        .unwrap();
+        let selected =
+            super::resolve_inline_skills(&names, Some("claude-acp"), workspace, &agents, None)
+                .unwrap();
+        assert!(selected[0].ambiguous);
+        assert_eq!(selected[0].content, "one");
+    }
+
+    #[test]
+    fn composer_context_control_prompts_do_not_resolve_references_from_user_input() {
+        use crate::provider::{ConversationPromptInput, UserPromptRenderMode::*};
+        let (tmp, agents) = composer_skill_fixture();
+        let workspace = Utf8Path::from_path(tmp.path()).unwrap();
+        let input = ConversationPromptInput {
+            display_text: "〔✦missing@./missing〕".into(),
+            quotes: vec![],
+            role: None,
+            workspace_files: vec![],
+            context_connections: vec![],
+        };
+        let resolve = |mode| {
+            super::resolve_turn_skills(
+                mode,
+                &Default::default(),
+                Some(&input),
+                Some("claude-acp"),
+                workspace,
+                &crate::acp::commands::project_id(workspace),
+                &agents,
+            )
+        };
+        for mode in [RuntimeFinalize, RuntimeRepair] {
+            assert!(resolve(mode).unwrap().is_empty());
+        }
+        assert!(resolve(RuntimeResume).is_err());
     }
 
     #[test]
@@ -858,7 +1292,7 @@ mod tests {
         let catalog = super::scan_native_skill_commands(&policy, workspace, &agents);
         let names = [catalog[0].reference()];
         let resolve =
-            || super::inline_skill_sections(&names, Some("claude-acp"), workspace, &agents);
+            || super::resolve_inline_skills(&names, Some("claude-acp"), workspace, &agents, None);
         let scans = super::SKILL_SCANS.with(|count| count.get());
         fs::write(&file, "---\nname: review\n---\nupdated").unwrap();
         assert!(resolve().unwrap()[0].content.ends_with("updated"));
@@ -894,7 +1328,7 @@ mod tests {
             .skill_directory_policy();
         let names = [super::scan_native_skill_commands(&policy, workspace, &agents)[0].reference()];
         let resolve = |workspace: &Utf8Path, agents: &_| {
-            super::inline_skill_sections(&names, Some("claude-acp"), workspace, agents)
+            super::resolve_inline_skills(&names, Some("claude-acp"), workspace, agents, None)
         };
         assert!(
             resolve(workspace, &agents).unwrap()[0]
@@ -947,21 +1381,47 @@ mod tests {
             let mut times = Vec::new();
             for _ in 0..5 {
                 let start = std::time::Instant::now();
-                let sections = super::turn_skill_sections(
+                let sections = super::resolve_turn_skills(
                     crate::provider::UserPromptRenderMode::RequirementTask,
                     &task,
                     None,
                     Some("claude-acp"),
                     workspace,
+                    &crate::acp::commands::project_id(workspace),
                     &agents,
                 )
                 .unwrap();
                 times.push(start.elapsed());
                 assert!(sections[0].content.contains("EXAMPLE"));
+                assert_eq!(
+                    sections[0].ambiguous,
+                    count > super::MAX_COMMANDS_PER_CATALOG
+                );
             }
             times.sort();
             eprintln!("skills={count}, median={:?}, samples={times:?}", times[2]);
         }
+    }
+
+    #[test]
+    fn advertised_skills_match_only_their_executable_command_spelling() {
+        let items = parse_available_commands(&json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                {"name":"review","_meta":{"type":"skill","source":"project"}},
+                {"name":"$build"}, {"name":"compact"}, {"name":"review"},
+                {"name":"skill:inspect"}, {"name":"disabled", "_meta":{"isSkill":true,"disabled":true}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(items.len(), 6);
+        assert!(super::is_native_command("/review now", Some(&items[..1])));
+        assert!(super::is_native_command("/SKILL:inspect now", Some(&items)));
+        for text in ["/build", "/inspect", "/skill:review", "/disabled"] {
+            assert!(!super::is_native_command(text, Some(&items)));
+        }
+        assert!(super::is_native_command("/review now", Some(&items)));
+        assert!(super::is_native_command("/compact", Some(&items)));
     }
 
     #[test]
@@ -1057,11 +1517,13 @@ mod tests {
                 description: "ACP review".to_string(),
                 input_hint: Some("instructions".to_string()),
                 skill_source: None,
+                reported_skill: None,
             }],
             &Default::default(),
         );
 
-        assert_eq!(commands.len(), 3);
+        assert_eq!(commands.len(), 4);
+        assert_eq!(commands.iter().filter(|c| c.name == "review").count(), 2);
         assert_eq!(commands[0].name, "review");
         assert_eq!(commands[0].description, "ACP review");
         assert!(
@@ -1185,11 +1647,13 @@ mod tests {
                     description: path.to_string(),
                     input_hint: None,
                     skill_source: None,
+                    reported_skill: None,
                 },
                 directory_priority,
                 link_priority,
                 root_priority: directory_priority * 2,
                 path_key: path.into(),
+                ambiguous: false,
             };
         let primary_entity = candidate(0, 0, "primary-entity");
         let primary_link = candidate(0, 1, "primary-link");
@@ -1265,9 +1729,10 @@ mod tests {
 
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].name, "linked-skill");
+        let prefix = super::project_skill_prefix(&super::project_id(&workspace));
         assert_eq!(
-            commands[0].skill_source.as_deref(),
-            Some("./.gold-band/skills/linked-skill")
+            commands[0].skill_source,
+            Some(format!("{prefix}/.gold-band/skills/linked-skill"))
         );
     }
 

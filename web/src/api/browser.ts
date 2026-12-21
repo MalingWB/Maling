@@ -2102,6 +2102,8 @@ export const browserApi: RuntimeApi = {
     return Promise.resolve(() => {});
   },
   getAgentCommandCatalog(agentType: string, workspacePath: string) {
+    const projectId = previewWorkspaces.find(workspace => workspace.workspacePath === workspacePath)?.projectId
+      ?? encodeURIComponent(workspacePath);
     const commands = agentType === 'codex-acp'
       ? [
         { name: 'review', description: 'Review my current changes and find issues' },
@@ -2126,10 +2128,10 @@ export const browserApi: RuntimeApi = {
     const skillCommands = (agentType === 'codex-acp'
       ? [{ name: 'code-review', description: 'Review code changes' }, { name: 'test-plan', description: 'Plan regression tests' }]
       : commands.filter(command => ['pretext', 'deep-research', 'code-review', 'design-sync'].includes(command.name)))
-      .map(item => ({ ...item, skillSource: `./.${agentType === 'codex-acp' ? 'codex' : 'claude'}/skills/${item.name}` }));
+      .map(item => ({ ...item, skillSource: `project:${projectId}/.${agentType === 'codex-acp' ? 'codex' : 'claude'}/skills/${item.name}` }));
     return Promise.resolve({
       agentType,
-      projectId: workspacePath === '/default' ? 'default' : 'browser-preview',
+      projectId,
       updatedAt: localTimestamp(),
       acpCommands: commands.filter(command => !skillCommands.some(skill => skill.name === command.name)),
       skillCommands,

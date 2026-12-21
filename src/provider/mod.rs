@@ -391,6 +391,12 @@ pub enum RuntimeControlIntent {
     Resume,
 }
 
+impl UserPromptRenderMode {
+    pub(crate) fn is_artifact_control(self) -> bool {
+        matches!(self, Self::RuntimeFinalize | Self::RuntimeRepair)
+    }
+}
+
 impl Default for UserPromptRenderMode {
     fn default() -> Self {
         Self::RequirementTask
@@ -425,6 +431,8 @@ pub struct WorkerInvocation {
     pub extra_system_sections: Vec<String>,
     #[serde(default)]
     pub extra_hidden_sections: Vec<PromptHiddenSection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_skills: Vec<crate::acp::commands::TurnSkill>,
     pub task_instruction: Option<String>,
     #[serde(default)]
     pub user_tips_instruction: Option<String>,
@@ -522,13 +530,6 @@ pub struct PromptRuntimeContext {
 pub struct PromptHiddenSection {
     pub title: String,
     pub content: String,
-}
-
-impl PromptHiddenSection {
-    fn is_inline_skill(&self) -> bool {
-        self.title
-            .starts_with(crate::acp::commands::INLINE_SKILL_TITLE)
-    }
 }
 
 /// Builds the hidden-context section carrying the non-secret connection specs
@@ -753,10 +754,7 @@ fn next_artifact_finalize_generation(attempt_dir: &Utf8Path) -> Result<String> {
 }
 
 fn prepare_post_turn_projection(req: &WorkerInvocation) -> Result<PostTurnProjectionEntry> {
-    if matches!(
-        req.user_prompt_render_mode,
-        UserPromptRenderMode::RuntimeFinalize | UserPromptRenderMode::RuntimeRepair
-    ) {
+    if req.user_prompt_render_mode.is_artifact_control() {
         return Ok(PostTurnProjectionEntry::ResumeFinalization);
     }
 
@@ -846,6 +844,7 @@ struct OutputArtifactEvaluation {
 
 #[derive(Debug, Clone)]
 pub struct PromptBundle {
+    pub turn_skills: Vec<crate::acp::commands::TurnSkill>,
     pub system_prompt: String,
     pub user_prompt: String,
     pub display_text: Option<String>,
@@ -1948,10 +1947,7 @@ impl AcpProvider {
             .output_contract
             .clone()
             .expect("post-turn projection requires output contract");
-        let mut resumed_control_turn = matches!(
-            req.user_prompt_render_mode,
-            UserPromptRenderMode::RuntimeFinalize | UserPromptRenderMode::RuntimeRepair
-        );
+        let mut resumed_control_turn = req.user_prompt_render_mode.is_artifact_control();
         let entry = prepare_post_turn_projection(&req)?;
         let collecting = post_turn_projection_checkpoint_is_finalizing(&req.attempt_dir)?;
         let mut reminders = 0;
@@ -1972,6 +1968,9 @@ impl AcpProvider {
             }
         }
 
+        // The business turn owns the selected documents. Release them before
+        // cloning any follow-up control requests, including replayed repairs.
+        req.turn_skills.clear();
         loop {
             if is_reminder {
                 if reminders == MAX_ARTIFACT_FINALIZE_REMINDERS {
@@ -2078,10 +2077,9 @@ fn active_output_contract_for_turn(req: &WorkerInvocation) -> Option<&PromptOutp
         .as_ref()
         .filter(|contract| match contract.emission_mode {
             OutputEmissionMode::InlineControl => true,
-            OutputEmissionMode::PostTurnProjection => matches!(
-                req.user_prompt_render_mode,
-                UserPromptRenderMode::RuntimeFinalize | UserPromptRenderMode::RuntimeRepair
-            ),
+            OutputEmissionMode::PostTurnProjection => {
+                req.user_prompt_render_mode.is_artifact_control()
+            }
         })
 }
 
@@ -2501,19 +2499,11 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
             },
         ),
     };
-    if matches!(
-        req.user_prompt_render_mode,
-        UserPromptRenderMode::UserMessage | UserPromptRenderMode::RuntimeResume
-    ) && !req.extra_hidden_sections.is_empty()
+    if req.turn_control_mode == TurnControlMode::NonRuntimeControlled
+        && req.user_prompt_render_mode == UserPromptRenderMode::UserMessage
+        && !req.extra_hidden_sections.is_empty()
     {
-        let manual = req.turn_control_mode == TurnControlMode::NonRuntimeControlled
-            && req.user_prompt_render_mode == UserPromptRenderMode::UserMessage;
-        user_prompt = append_extra_hidden_sections(
-            &user_prompt,
-            req.extra_hidden_sections
-                .iter()
-                .filter(|s| manual || s.is_inline_skill()),
-        );
+        user_prompt = append_extra_hidden_sections(&user_prompt, req.extra_hidden_sections.iter());
     }
     // RawAgent 信封（直接对话等）的首条 prompt：隐式隐藏区段（远程任务上下文等）以独立标题
     // `<hidden>` 块追加在可见正文之后（改动四十八）。RequirementTask 即首条 prompt（追问为
@@ -2583,25 +2573,23 @@ pub fn render_prompt_bundle(req: &WorkerInvocation) -> Result<PromptBundle> {
     let composer_first = direct_first
         && (req.extra_hidden_sections.is_empty()
             || turn_context.role.is_some()
-            || req
-                .extra_hidden_sections
-                .iter()
-                .any(PromptHiddenSection::is_inline_skill));
+            || !req.turn_skills.is_empty());
     let display_text = req
         .prompt_display
         .as_ref()
         .map(|input| input.display_text.clone())
         .or_else(|| composer_first.then(|| requirement_text.clone()));
     let display_audit = if composer_first {
-        titled_hidden_blocks(
-            req.extra_hidden_sections
-                .iter()
-                .filter(|s| !s.is_inline_skill()),
-        )
+        titled_hidden_blocks(req.extra_hidden_sections.iter())
     } else {
         String::new()
     };
     Ok(PromptBundle {
+        turn_skills: if req.user_prompt_render_mode.is_artifact_control() {
+            Vec::new()
+        } else {
+            req.turn_skills.clone()
+        },
         system_prompt,
         user_prompt,
         display_text,
@@ -3664,20 +3652,27 @@ mod tests {
         let names = crate::acp::commands::inline_skill_references(text);
         assert_eq!(names, ["trial-review", "trial-plan"]);
         req.task_prompt_input.inline_skills = names;
-        req.extra_hidden_sections = crate::acp::commands::turn_skill_sections(
+        req.turn_skills = crate::acp::commands::resolve_turn_skills(
             req.user_prompt_render_mode,
             &req.task_prompt_input,
             None,
             Some("claude-acp"),
             &root,
+            &crate::acp::commands::project_id(&root),
             &agents,
         )
         .unwrap();
         let bundle = render_prompt_bundle(&req).unwrap();
         assert!(bundle.user_prompt.contains("ROLE_MARKER"));
         assert!(bundle.user_prompt.contains(text));
-        assert_eq!(bundle.user_prompt.matches("FIRST_SKILL_MARKER").count(), 1);
-        assert_eq!(bundle.user_prompt.matches("SECOND_SKILL_MARKER").count(), 1);
+        assert!(!bundle.user_prompt.contains("SKILL_MARKER"));
+        let wire = |prompt: &PromptBundle| {
+            crate::acp::turn_skill::project("claude-acp", prompt, None, prompt.user_prompt.clone())
+                .unwrap()
+                .text
+        };
+        assert_eq!(wire(&bundle).matches("FIRST_SKILL_MARKER").count(), 1);
+        assert_eq!(wire(&bundle).matches("SECOND_SKILL_MARKER").count(), 1);
         assert_eq!(bundle.display_text.as_deref(), Some(text));
         req.extra_hidden_sections.push(PromptHiddenSection {
             title: "Connections".into(),
@@ -3693,39 +3688,42 @@ mod tests {
         req.session_mode = SessionMode::Continue;
         req.user_prompt_render_mode = UserPromptRenderMode::UserMessage;
         req.resume_prompt = Some(text.into());
-        req.extra_hidden_sections = crate::acp::commands::turn_skill_sections(
+        req.turn_skills = crate::acp::commands::resolve_turn_skills(
             req.user_prompt_render_mode,
             &req.task_prompt_input,
             Some(&follow_up),
             Some("claude-acp"),
             &root,
+            &crate::acp::commands::project_id(&root),
             &agents,
         )
         .unwrap();
         let next = render_prompt_bundle(&req).unwrap();
-        assert_eq!(next.user_prompt.matches("SECOND_SKILL_MARKER").count(), 1);
+        let sent = wire(&next);
+        assert_eq!(sent.matches("SECOND_SKILL_MARKER").count(), 1);
         assert!(
-            next.user_prompt.find("FIRST_SKILL_MARKER").unwrap()
-                < next.user_prompt.find("SECOND_SKILL_MARKER").unwrap()
+            sent.find("FIRST_SKILL_MARKER").unwrap() < sent.find("SECOND_SKILL_MARKER").unwrap()
         );
         assert!(
-            crate::acp::commands::turn_skill_sections(
+            crate::acp::commands::resolve_turn_skills(
                 req.user_prompt_render_mode,
                 &req.task_prompt_input,
                 Some(&"plain follow up".to_owned().into()),
                 None,
                 &root,
+                &crate::acp::commands::project_id(&root),
                 &agents
             )
             .unwrap()
             .is_empty()
         );
         assert!(
-            crate::acp::commands::inline_skill_sections(
+            crate::acp::commands::resolve_inline_skills(
                 &["nonexistent-trial-skill".into()],
                 Some("claude-acp"),
                 &root,
-                &agents
+                &agents,
+                None,
             )
             .is_err()
         );
@@ -3771,6 +3769,7 @@ mod tests {
             predecessors: Vec::new(),
             new_round_trigger: None,
             extra_system_sections: Vec::new(),
+            turn_skills: Vec::new(),
             extra_hidden_sections: Vec::new(),
             task_instruction: Some("Create a structured result".to_string()),
             user_tips_instruction: None,
@@ -5518,6 +5517,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn composer_context_only_business_turn_delivers_skills_during_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut req =
+            projection_test_request(Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap());
+        req.requirement_text = Some("please use 〔✦review@./skills/a〕".into());
+        req.turn_skills = vec![crate::acp::commands::TurnSkill {
+            reference: "review@./skills/a".into(),
+            source: "./skills/a".into(),
+            name: "review".into(),
+            ambiguous: false,
+            content: "REVIEW_DOCUMENT".into(),
+        }];
+        let mut calls = vec![];
+        AcpProvider::drive_post_turn_projection(
+            req.clone(),
+            |call| {
+                let bundle = render_prompt_bundle(&call)?;
+                let wire = crate::acp::turn_skill::project(
+                    "claude-acp",
+                    &bundle,
+                    None,
+                    bundle.user_prompt.clone(),
+                )?;
+                calls.push((
+                    call.turn_skills.len(),
+                    wire.text.contains("REVIEW_DOCUMENT"),
+                ));
+                Ok(empty_success_result())
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 7);
+        assert_eq!(calls[0], (1, true));
+        assert!(calls[1..].iter().all(|c| *c == (0, false)));
+        for mode in [
+            UserPromptRenderMode::RuntimeRepair,
+            UserPromptRenderMode::RuntimeFinalize,
+        ] {
+            req.user_prompt_render_mode = mode;
+            req.resume_prompt = Some("control".into());
+            assert!(render_prompt_bundle(&req).unwrap().turn_skills.is_empty());
+        }
+    }
+
     fn projection_test_request(attempt_dir: Utf8PathBuf) -> WorkerInvocation {
         write_json(
             &attempt_dir.join("worker-ref.json"),
@@ -5950,6 +5995,7 @@ mod tests {
             predecessors: Vec::new(),
             new_round_trigger: None,
             extra_system_sections: Vec::new(),
+            turn_skills: Vec::new(),
             extra_hidden_sections: Vec::new(),
             task_instruction: Some("Create a structured result".to_string()),
             user_tips_instruction: None,

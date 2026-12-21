@@ -821,6 +821,7 @@ export function ConversationComposer({
       isDirect ? profiles : [],
       agentCommands.commands,
       agentCommands.skills,
+      t('acp.addSkill'),
     ),
     [agentCommands.commands, agentCommands.skills, isDirect, profiles, t],
   );
@@ -1224,8 +1225,8 @@ export function ConversationComposer({
               scrolling is owned by the inputScrollContainerClassName wrapper below, so the
               chip / slash tag scroll away with the first content line instead of floating. */}
           <PromptInput
-          value={visibleContent}
-          onValueChange={(value) => setContent(`${committedSlashCommand?.prefix ?? ''}${value}`)}
+          value={content}
+          onValueChange={setContent}
           maxHeight={null}
           onSubmit={() => { void handleSubmit(); }}
           disabled={readOnly || busy || submittingAttachments || branchMutationPending}
@@ -1288,6 +1289,8 @@ export function ConversationComposer({
               />
               <PromptInputTextarea
                 ref={composerTextareaRef}
+                skillHistoryScope={JSON.stringify([projectId, agentCommands.catalogKey])}
+                valuePrefix={committedSlashCommand?.prefix}
                 style={committedInputLayout.textareaStyle}
                 className={CONVERSATION_HOME_COMPOSER_LAYOUT.textareaClassName}
                 placeholder={readOnly ? t('demo.inputDisabled') : t(composerShortcutKey(slashCatalog), { lead: t('conversation.home.inputPlaceholder') })}
