@@ -42,6 +42,28 @@ function sidebarWithRecent(recentTasks: ReturnType<typeof recentRow>[]) {
 }
 
 describe('conversation sidebar recent tasks', () => {
+  it.each([false, true])('distinguishes overlapping pages from a live pause and resume (live=%s)', live => {
+    const run = { runId: 'r', status: 'running', startedAt: '80Z', updatedAt: '100Z', resumable: false };
+    const row = recentRow({ latestRun: run, runs: [run], activity: { phase: 'runtime-active', stopping: false } });
+    const baseline = { ...sidebarWithRecent([row]), tasksByWorkspace: { a: [row] }, pinnedTasks: [row],
+      pinRefs: [{ projectId: 'a', taskId: row.taskId }] };
+    const paused = { ...row, latestRun: { ...run, updatedAt: '110Z', status: 'paused' }, activity: null };
+    const event = { projectId: 'a', taskId: row.taskId, taskUuid: row.taskUuid, runId: 'r',
+      roundId: 'round', nodeId: 'node', attemptId: 'attempt' };
+    const current = live ? applyConversationSidebarRunStateUpdate(
+      applyConversationSidebarRunStateUpdate(baseline, { ...event, status: 'paused', eventKind: 'run-paused' }),
+      { ...event, status: 'running', eventKind: 'node-started' })
+      : applyConversationTaskPage(baseline, { projectId: 'a', tasks: [paused], errors: [] }, false, baseline);
+    const fresh = { ...row, latestRun: { ...run, updatedAt: '120Z' } };
+    const next = applyConversationRecentTaskPage(current, { tasks: [live ? paused : fresh], errors: [] }, false, baseline);
+    for (const projection of [next.tasksByWorkspace.a[0], next.recentTasks[0], next.pinnedTasks[0]]) {
+      expect(projection.latestRun).toMatchObject({ status: 'running', updatedAt: live ? '110Z' : '120Z' });
+      expect(projection.runs[0].status).toBe('running');
+      expect(projection.activity).toEqual(live ? null : row.activity);
+    }
+    const refresh = applyConversationRecentTaskPage(next, { tasks: [paused], errors: [] }, false, next);
+    if (live) expect(refresh.recentTasks[0].latestRun?.status).toBe('paused');
+  });
   it.each(['workspace', 'recent', 'pinned'] as const)('keeps the live pause when a delayed %s page has a later metadata timestamp', source => {
     const run = { runId: 'r', status: 'running', startedAt: '80Z', updatedAt: '100Z', resumable: false };
     const row = recentRow({ latestRun: run, activity: { phase: 'runtime-active', stopping: false } });

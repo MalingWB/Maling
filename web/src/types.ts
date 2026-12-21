@@ -3038,6 +3038,8 @@ export interface ConversationSidebarBootstrapVm {
 export interface ConversationTaskRowVm {
   /** Client-only, scoped to the loaded task instance. Equal phases can span an entire turn. */
   activityRevision?: number;
+  /** Only live changes to the latest run advance this fence, never a page response. */
+  liveRunRevision?: number;
   projectId: string;
   taskId: string;
   taskUuid?: string | null;

@@ -40,7 +40,9 @@ export function withActivityRevision(current: ConversationTaskRowVm, incoming: C
   const revision = dequal(current.activity ?? null, incoming.activity ?? null)
     ? current.activityRevision
     : (current.activityRevision ?? 0) + 1;
-  return revision === incoming.activityRevision ? incoming : { ...incoming, activityRevision: revision };
+  const liveRunRevision = current.latestRun?.runId === incoming.latestRun?.runId ? current.liveRunRevision : undefined;
+  return revision === incoming.activityRevision && liveRunRevision === incoming.liveRunRevision
+    ? incoming : { ...incoming, activityRevision: revision, liveRunRevision };
 }
 
 // Parallel pages can discover the same task before any list has a baseline.
@@ -75,12 +77,12 @@ export function reconcileSidebarPageRuntime(
         const before = findConversationTask(atRequest, row.projectId, row.taskId, row.taskUuid);
         const activityChanged = now.activityRevision !== before?.activityRevision
           || (before && !dequal(now.activity ?? null, before.activity ?? null));
-        const runChanged = !before || !dequal(now.latestRun ?? null, before.latestRun ?? null);
+        const liveRunChanged = now.liveRunRevision !== before?.liveRunRevision;
+        const runChanged = liveRunChanged || !before || !dequal(now.latestRun ?? null, before.latestRun ?? null);
         if ((runChanged || activityChanged) && !advancesRun(now, row)) {
           facts = now;
-        } else if (before?.latestRun && now.latestRun && row.latestRun
-          && before.latestRun.runId === now.latestRun.runId && row.latestRun.runId === now.latestRun.runId
-          && before.latestRun.status !== now.latestRun.status
+        } else if (liveRunChanged && now.latestRun && row.latestRun
+          && row.latestRun.runId === now.latestRun.runId
           && !isTerminalConversationRunStatus(row.latestRun.status)) {
           // Live lifecycle events have no updatedAt. A page can advance node
           // metadata without proving it observed a pause/resume after the request.
@@ -111,10 +113,11 @@ export function reconcileSidebarPageRuntime(
       if (!facts || facts === row || facts.taskId !== row.taskId) return row;
       const sameRun = dequal(row.latestRun ?? null, facts.latestRun ?? null);
       const advanceTime = facts.lastActivityAt !== row.lastActivityAt && activityTime(facts) > activityTime(row);
-      if (!advanceTime && sameRun && row.activityRevision === facts.activityRevision && dequal(row.activity ?? null, facts.activity ?? null)) return row;
+      if (!advanceTime && sameRun && row.liveRunRevision === facts.liveRunRevision
+        && row.activityRevision === facts.activityRevision && dequal(row.activity ?? null, facts.activity ?? null)) return row;
       reordered ||= advanceTime;
       const latest = facts.latestRun;
-      return { ...row, latestRun: latest, activity: facts.activity, activityRevision: facts.activityRevision,
+      return { ...row, latestRun: latest, activity: facts.activity, activityRevision: facts.activityRevision, liveRunRevision: facts.liveRunRevision,
         ...(advanceTime ? { lastActivityAt: facts.lastActivityAt } : {}),
         runs: sameRun || !latest ? row.runs : mapChanged(row.runs, run => run.runId === latest.runId ? latest : run) };
     });
