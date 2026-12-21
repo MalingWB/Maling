@@ -2777,16 +2777,16 @@ export function ACPChatDialog(
   const slashCommands = useSlashCommandController({
     input: prompt,
     groups: slashCatalog,
-    contextKey: agentCommands.catalogKey,
+    contextKey: JSON.stringify([eventWindowKey, agentCommands.catalogKey]),
     onInputChange: setPrompt,
     onRole: item => composerDraft.setRole(catalogRoleSnapshot(item)),
     textareaRef: composerTextareaRef,
     mention: {
       root: mentionRoot,
       labels: mentionLabels,
-      onSelectWorkspaceFile: (entry) => {
-        if (projectId) addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false);
-      },
+      onSelectWorkspaceFile: entry => projectId
+        ? addWorkspaceFile(composerWorkspaceFileRefFromEntry(projectId, entry), false)
+        : { kind: 'unavailable' },
     },
   });
   const committedSlashCommand = useMemo(

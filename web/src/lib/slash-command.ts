@@ -1,11 +1,14 @@
 import type { AcpCommandItemVm, WorkspaceDirectoryEntryVm } from '@/types';
+import { BoundedLruCache } from './bounded-lru-cache';
 
 const SLASH_QUERY_RE = /^\/([\p{L}\p{N}._:-]*)$/u;
-const MENTION_QUERY_RE = /^@([\p{L}\p{N}._:-]*)$/u;
+const MENTION_QUERY_RE = /@([\p{L}\p{N}._:-]*)$/u;
 const LEADING_COMPOSER_TOKEN_RE = /^([/@])([\p{L}\p{N}._:-]+)/u;
 const SLASH_COMMAND_SEPARATOR_RE = /^[\s\p{P}]/u;
 const MAX_VISIBLE_SLASH_COMMANDS = 512;
-const dismissedSlashQueries = new Map<string, string>();
+// Escape survives remounts, but must not retain drafts for every session ever opened.
+const MAX_DISMISSED_QUERIES = 16;
+const dismissedSlashQueries = new BoundedLruCache<string, { input: string; start: number }>(MAX_DISMISSED_QUERIES);
 
 export interface CommittedSlashCommand {
   command: AcpCommandItemVm;
@@ -22,6 +25,7 @@ export type SlashCatalogItemKind =
 
 export interface SlashCatalogItem {
   kind: SlashCatalogItemKind;
+  disabled?: boolean;
   skill?: boolean;
   skillSource?: string;
   id: string;
@@ -103,10 +107,11 @@ function workspaceEntryItem(entry: WorkspaceDirectoryEntryVm): SlashCatalogItem 
 
 function workspaceFilesGroup(heading: string, files: MentionFilesState): SlashCatalogGroup {
   const items = files.entries.flatMap((entry) => workspaceEntryItem(entry) ?? []);
-  // A refining search keeps showing the previous results until the new ones arrive.
-  const status = files.status === 'error'
-    ? 'error'
-    : items.length > 0 ? undefined : files.status === 'loading' ? 'loading' : 'empty';
+  // Retained rows are a preview only, never candidates for the new query.
+  if (files.status === 'loading') {
+    for (const item of items) item.disabled = true;
+  }
+  const status = files.status !== 'ready' ? files.status : items.length ? undefined : 'empty';
   return { id: 'workspace-files', heading, items, ...(status ? { status } : {}) };
 }
 
@@ -347,38 +352,41 @@ export function composerTextFromPromptRole(
 
 export type ComposerMenuTrigger = '/' | '@';
 
-export function matchComposerMenuQuery(input: string): { trigger: ComposerMenuTrigger; query: string } | null {
+interface ComposerMenuQuery {
+  trigger: ComposerMenuTrigger;
+  query: string;
+  start: number;
+  end: number;
+}
+
+export function matchComposerMenuQuery(input: string): ComposerMenuQuery | null {
   return matchComposerMenuQueryAt(input, input.length);
 }
 
-/**
- * The menu query is the `/` or `@` token typed at the start of the input, up to
- * the caret. Text after the caret is existing content that the chosen item is
- * inserted in front of.
- */
+/** Only commands are anchored to the start. Both triggers stop at the caret. */
 export function matchComposerMenuQueryAt(
   input: string,
   caret: number | null,
-): { trigger: ComposerMenuTrigger; query: string } | null {
+): ComposerMenuQuery | null {
   if (caret === null) return null;
   const head = input.slice(0, caret);
-  const mention = head.match(MENTION_QUERY_RE);
-  if (mention) return { trigger: '@', query: mention[1] };
-  const slash = head.match(SLASH_QUERY_RE);
-  if (slash) return { trigger: '/', query: slash[1] };
+  const mention = MENTION_QUERY_RE.exec(head);
+  if (mention) return { trigger: '@', query: mention[1], start: mention.index, end: head.length };
+  const slash = SLASH_QUERY_RE.exec(head);
+  if (slash) return { trigger: '/', query: slash[1], start: 0, end: head.length };
   return null;
 }
 
-/** Replaces the menu query before `caret` and returns the new input with its caret. */
+/** Replace exactly the matched range, or insert at an empty range. */
 export function replaceComposerMenuQuery(
   input: string,
-  caret: number,
+  { start, end }: Pick<ComposerMenuQuery, 'start' | 'end'>,
   replacement: string,
 ): { input: string; caret: number } {
-  const rest = input.slice(caret);
+  const rest = input.slice(end);
   // A completed token needs one separator before the text that follows it.
   const text = replacement.endsWith(' ') && /^\s/u.test(rest) ? replacement.trimEnd() : replacement;
-  return { input: `${text}${rest}`, caret: text.length };
+  return { input: input.slice(0, start) + text + rest, caret: start + text.length };
 }
 
 export function matchSlashCommandQuery(input: string): string | null {
@@ -503,18 +511,19 @@ export function parseCommittedSlashCommand(
 export function rememberSlashCommandDismissal(
   contextKey: string | null | undefined,
   input: string,
+  start: number,
 ): void {
-  if (contextKey) dismissedSlashQueries.set(contextKey, input);
+  if (contextKey) dismissedSlashQueries.set(contextKey, { input, start });
 }
 
 export function restoreSlashCommandDismissal(
   contextKey: string | null | undefined,
   input: string,
-  hasQuery: boolean,
+  start: number | undefined,
 ): boolean {
   if (!contextKey) return false;
-  const dismissedInput = dismissedSlashQueries.get(contextKey);
-  if (!hasQuery || dismissedInput !== input) {
+  const dismissed = dismissedSlashQueries.get(contextKey);
+  if (dismissed?.input !== input || dismissed.start !== start) {
     dismissedSlashQueries.delete(contextKey);
     return false;
   }
