@@ -6,13 +6,24 @@ use crate::config::{DesktopLanguage, RemoteTranscriptOrigin};
 use crate::multica_delivery::{BlockCategory, FieldValue};
 use source::DirectFixture;
 
+mod disk;
+
 const PASS: &[u8] = br#"{"conclusion":"pass"}"#;
 const REPORT_SCHEMA: &[u8] = br#"[{"key":"report","type":"file","required":true}]"#;
 
 pub(super) fn setup() -> (tempfile::TempDir, GoldBandPaths, DeliveryTask) {
     let temp = tempfile::tempdir().unwrap();
-    let mut paths = GoldBandPaths::new(temp.path().to_str().unwrap());
-    paths.user_gold_band_root = temp.path().join("home").try_into().unwrap();
+    let (paths, task) = setup_in(temp.path());
+    (temp, paths, task)
+}
+
+fn setup_in(root: &Path) -> (GoldBandPaths, DeliveryTask) {
+    let mut paths = GoldBandPaths::new(root.to_str().unwrap());
+    paths.user_gold_band_root = root.join("home").try_into().unwrap();
+    paths.runtime_root = paths
+        .user_gold_band_root
+        .join("projects")
+        .join(&paths.project_id);
     let task = DeliveryTask {
         owner: RemoteRetryOwner {
             origin: RemoteTranscriptOrigin {
@@ -32,7 +43,7 @@ pub(super) fn setup() -> (tempfile::TempDir, GoldBandPaths, DeliveryTask) {
         flow_node_id: "dev".into(),
         flow_round: 1,
     };
-    (temp, paths, task)
+    (paths, task)
 }
 
 fn write_result(turn: &DeliveryTurn, result: &[u8]) {
@@ -167,7 +178,7 @@ fn materials_expose_only_public_summaries_and_commit_selected_bytes_as_normal_at
         );
         assert!(section.content.contains("material_id"));
         for excluded in [
-            set.files.id(),
+            set.files.id().unwrap(),
             "producer bytes",
             "materials.json",
             &task.remote_task_id,
@@ -229,7 +240,7 @@ fn same_named_materials_resolve_to_each_offered_snapshot_and_not_the_author_file
     let section = turn.system_section(DesktopLanguage::En).unwrap();
     assert!(section.content.lines().any(|line| line == summaries));
     for set in [&left, &right] {
-        assert!(!section.content.contains(set.files.id()));
+        assert!(!section.content.contains(set.files.id().unwrap()));
     }
     fs::write(turn.path().join("files/report.html"), b"author").unwrap();
     let result = serde_json::json!({"conclusion":"pass", "fields":{
@@ -632,6 +643,7 @@ fn direct_can_freeze_before_run_completion_but_only_publish_after_success() {
                 early.pending_interaction,
             )
             .unwrap();
+        assert!(frozen.files.id().is_none());
         assert!(record(&store, &task).draft.is_none());
         if retry == 0 {
             assert!(matches!(

@@ -144,8 +144,8 @@ impl Binding {
         drop((previous, previous_call));
         let turn = match self.store.begin_materials(&self.task) {
             Ok(turn) => turn,
-            // Only output-directory I/O after claim and root validation is optional.
-            Err(error @ StoreError::File(FileError::Io(_))) => {
+            // Only output-directory I/O and capacity are optional, not registration errors.
+            Err(error @ StoreError::File(FileError::Io(_) | FileError::DirectoryCapacity)) => {
                 report_delivery_error("prepare_materials", &error.into());
                 return Ok(None);
             }

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ mod files;
 pub use files::FileError;
 mod prompt;
 pub use prompt::DeliveryPromptError;
+mod resources;
 mod source;
 pub use source::*;
 mod store;
@@ -133,12 +134,14 @@ impl DeliveryTurn {
         mut self,
         materials: Arc<FrozenMaterials>,
     ) -> Result<Self, StoreError> {
+        let snapshot = materials.files.id().ok_or(StoreError::InvalidSource)?;
         if self.task != materials.task
             || self.root != materials.root
+            || materials.files.attachments.is_empty()
             || self
                 .materials
                 .iter()
-                .any(|set| set.files.id() == materials.files.id())
+                .any(|set| set.files.id() == Some(snapshot))
         {
             return Err(StoreError::InvalidSource);
         }
@@ -160,10 +163,11 @@ impl DeliveryTurn {
     // The prompt and the resolver traverse exactly the same authorized snapshots.
     fn material_entries(&self) -> impl Iterator<Item = (&str, &files::Attachment)> + Clone {
         self.materials.iter().flat_map(|set| {
+            let snapshot = set.files.id().expect("snapshot checked by with_materials");
             set.files
                 .attachments
                 .iter()
-                .map(move |attachment| (set.files.id(), attachment))
+                .map(move |attachment| (snapshot, attachment))
         })
     }
 
@@ -211,7 +215,7 @@ pub struct DeliveryRecord {
 
 pub struct DeliveryStore {
     root: PathBuf,
-    db: Mutex<Connection>,
+    registry: Arc<resources::Registry>,
     material_budget: Arc<files::MaterialBudget>,
     #[cfg(test)]
     fail_materials_dir: std::sync::atomic::AtomicBool,
@@ -220,10 +224,10 @@ pub struct DeliveryStore {
 impl DeliveryStore {
     pub fn open(paths: &GoldBandPaths) -> Result<Self, StoreError> {
         let root = store::private_root(paths.user_gold_band_dir().as_std_path())?;
-        let db = Mutex::new(store::open(&root)?);
+        let registry = resources::Registry::open(&root)?;
         Ok(Self {
             root,
-            db,
+            registry,
             material_budget: Default::default(),
             #[cfg(test)]
             fail_materials_dir: Default::default(),
@@ -237,7 +241,7 @@ impl DeliveryStore {
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
-        self.db.lock().map_err(|_| StoreError::Unavailable)
+        self.registry.connection()
     }
 
     pub(crate) fn begin_materials(&self, task: &DeliveryTask) -> Result<MaterialTurn, StoreError> {
@@ -253,7 +257,7 @@ impl DeliveryStore {
         Ok(MaterialTurn {
             root: self.root.clone(),
             task: task.clone(),
-            output: files::OutputDir::create(&self.root)?,
+            output: files::OutputDir::create(&self.registry, None)?,
         })
     }
 
@@ -309,7 +313,8 @@ impl DeliveryStore {
         }
         let schema = serde_json::from_slice(schema_json).map_err(|_| StoreError::InvalidSchema)?;
         store::check_root(&self.root)?;
-        let output = files::OutputDir::create(&self.root).map_err(StoreError::from)?;
+        let key = store::key(&task.owner, &task.remote_task_id)?;
+        let output = files::OutputDir::create(&self.registry, Some(key))?;
         let store::ReplacedTurn { revision, retired } = {
             let mut conn = self.connection()?;
             let pending = store::PendingTurn::stage(
@@ -321,11 +326,9 @@ impl DeliveryStore {
             )?;
             admit(pending)?
         };
-        if let Some(id) = retired
-            && files::remove_snapshot(&self.root, &id).is_err()
-        {
+        if let Some(retired) = retired {
             // The new revision is already durable. Never tell the caller to replay it.
-            tracing::warn!(code = "delivery.snapshot_cleanup_failed");
+            self.registry.reclaim_retired(&retired);
         }
         Ok(DeliveryTurn {
             root: self.root.clone(),

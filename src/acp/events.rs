@@ -3503,6 +3503,8 @@ type SnapshotHook = Box<dyn FnOnce(&Utf8Path)>;
 thread_local! {
     pub(crate) static BEFORE_PROMPT_SNAPSHOT: std::cell::Cell<Option<SnapshotHook>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_PROMPT_SNAPSHOT_UNLOCK: std::cell::Cell<Option<SnapshotHook>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static AFTER_FAILED_RETRY_SNAPSHOT: std::cell::Cell<Option<SnapshotHook>> =
         const { std::cell::Cell::new(None) };
 }
@@ -3536,7 +3538,12 @@ pub(crate) fn with_prompt_snapshot<T>(
     // admission check and must fail closed instead.
     header.live_turn_activity = serde_json::from_value(value["liveTurnActivity"].take())?;
     let retry = serde_json::from_value(value["promptRetry"].take())?;
-    operation(retry, header)
+    let result = operation(retry, header);
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PROMPT_SNAPSHOT_UNLOCK.take() {
+        hook(path);
+    }
+    result
 }
 
 /// Check whether a previously accepted stop still owns the live cancellation

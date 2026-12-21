@@ -8,9 +8,12 @@ use std::time::SystemTime;
 
 use cap_primitives::fs as cap;
 use serde::{Deserialize, Serialize};
-use tempfile::{Builder, TempDir};
 use uuid::{Uuid, Variant};
 
+use super::{
+    StoreError,
+    resources::{Directory, Registry},
+};
 use crate::multica_delivery::{
     DeliveryError, FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, OutputSchema,
     SchemaError, parse_delivery_v1, safe_file_name,
@@ -41,6 +44,10 @@ pub enum FileError {
     InvalidMaterials,
     #[error("delivery_material_capacity")]
     MaterialCapacity,
+    #[error("delivery_directory_capacity")]
+    DirectoryCapacity,
+    #[error("delivery_snapshot_capacity")]
+    SnapshotCapacity,
     #[error("delivery_material_unregistered")]
     UnregisteredMaterial { field: String },
     #[error("delivery_invalid_snapshot")]
@@ -121,21 +128,36 @@ impl Drop for MaterialReservation {
 pub(super) struct Frozen {
     pub(super) result: Vec<u8>,
     pub(super) attachments: Vec<Attachment>,
-    id: String,
-    dir: TempDir,
-    // Drop the temporary directory before returning its capacity.
+    dir: Option<Directory>,
+    // Binding-local capacity follows live references. The shared disk quota
+    // remains charged even when filesystem cleanup fails after the last drop.
     _reservation: Option<MaterialReservation>,
 }
 
 impl Frozen {
-    pub(super) fn id(&self) -> &str {
-        &self.id
+    pub(super) fn id(&self) -> Option<&str> {
+        self.dir.as_ref().map(Directory::id)
+    }
+
+    pub(super) fn transfer(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        key: &[u8],
+        bytes: u64,
+    ) -> Result<(), StoreError> {
+        match (&self.dir, self.attachments.is_empty()) {
+            (Some(dir), false) => dir.transfer(tx, key, bytes),
+            (None, true) => Ok(()),
+            _ => Err(FileError::InvalidSnapshot.into()),
+        }
     }
 
     /// Called only after the reference has committed. No rename or other
     /// fallible publication step may remain at this point.
     pub(super) fn persist(self) {
-        let _ = self.dir.keep();
+        if let Some(dir) = self.dir {
+            dir.detach();
+        }
     }
 }
 
@@ -154,22 +176,30 @@ struct Input {
 
 #[derive(Debug)]
 pub(super) struct OutputDir {
-    // Close the pinned handles before TempDir tries to remove them on Windows.
+    // Close the pinned handles before reclaiming the directory on Windows.
     turn: File,
     files: File,
-    dir: TempDir,
+    dir: Directory,
+    candidate_key: Option<Vec<u8>>,
 }
 
 impl OutputDir {
-    pub(super) fn create(root: &Path) -> Result<Self, FileError> {
-        let dir = Builder::new()
-            .prefix("turn-")
-            .rand_bytes(24)
-            .tempdir_in(root)?;
-        let turn = cap::open_ambient_dir(dir.path(), cap_std::ambient_authority())?;
-        fs::create_dir(dir.path().join(FILES))?;
+    pub(super) fn create(
+        registry: &Arc<Registry>,
+        candidate_key: Option<Vec<u8>>,
+    ) -> Result<Self, StoreError> {
+        let dir = registry.turn()?;
+        // Only actual output directory I/O is optional in the material producer.
+        let turn = cap::open_ambient_dir(dir.path(), cap_std::ambient_authority())
+            .map_err(FileError::from)?;
+        fs::create_dir(dir.path().join(FILES)).map_err(FileError::from)?;
         let files = directory(&turn, FILES.as_ref())?;
-        Ok(Self { turn, files, dir })
+        Ok(Self {
+            turn,
+            files,
+            dir,
+            candidate_key,
+        })
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -195,7 +225,7 @@ impl OutputDir {
         &self,
         root: &Path,
         budget: &Arc<MaterialBudget>,
-    ) -> Result<Frozen, FileError> {
+    ) -> Result<Frozen, StoreError> {
         self.freeze_files(
             root,
             MATERIALS,
@@ -239,7 +269,7 @@ impl OutputDir {
         root: &Path,
         schema: &OutputSchema,
         materials: impl IntoIterator<Item = (&'a str, &'a Attachment)> + Clone,
-    ) -> Result<Frozen, FileError> {
+    ) -> Result<Frozen, StoreError> {
         self.freeze_files(
             root,
             RESULT,
@@ -286,11 +316,11 @@ impl OutputDir {
         too_large: FileError,
         budget: Option<&Arc<MaterialBudget>>,
         resolve: impl FnOnce(&[u8]) -> Result<Vec<Input>, FileError>,
-    ) -> Result<Frozen, FileError> {
+    ) -> Result<Frozen, StoreError> {
         self.check_anchors(root)?;
         let mut candidate = Source::open(&self.turn, manifest)?;
         if candidate.stamp.bytes > limit as u64 {
-            return Err(too_large);
+            return Err(too_large.into());
         }
         let mut result = Vec::with_capacity(candidate.stamp.bytes as usize);
         let mut buffer = vec![0; BUFFER_BYTES];
@@ -307,40 +337,43 @@ impl OutputDir {
                 })?;
         }
 
+        let bytes = MAX_ATTACHMENT_BYTES - remaining;
         let reservation = budget
-            .map(|budget| budget.reserve(sources.len(), MAX_ATTACHMENT_BYTES - remaining))
+            .map(|budget| budget.reserve(sources.len(), bytes))
             .transpose()?;
-        let id = Uuid::new_v4().to_string();
-        let dir = Builder::new()
-            .prefix(&snapshot_name(&id)?)
-            .rand_bytes(0)
-            .tempdir_in(root)?;
         let mut attachments = Vec::with_capacity(sources.len());
-        for input in &mut sources {
-            let mut dest = File::create_new(dir.path().join(blob_name(&input.field)))?;
-            let digest = input.source.stream(&mut dest, &mut buffer)?;
-            if input
-                .material_digest
-                .is_some_and(|expected| expected != digest)
+        // A zero-byte file still needs a blob and a registered directory.
+        let dir = if sources.is_empty() {
+            None
+        } else {
+            let dir = self.dir.snapshot(bytes, self.candidate_key.clone())?;
+            for input in &mut sources {
+                let mut dest = File::create_new(dir.path().join(blob_name(&input.field)))?;
+                let digest = input.source.stream(&mut dest, &mut buffer)?;
+                if input
+                    .material_digest
+                    .is_some_and(|expected| expected != digest)
+                {
+                    return Err(FileError::InvalidSnapshot.into());
+                }
+                dest.sync_all()?;
+                if dest.metadata()?.len() != input.source.stamp.bytes {
+                    return Err(FileError::Changed.into());
+                }
+                attachments.push(Attachment {
+                    field: input.field.clone(),
+                    name: input.name.clone(),
+                    bytes: input.source.stamp.bytes,
+                    digest,
+                });
+            }
+            #[cfg(unix)]
             {
-                return Err(FileError::InvalidSnapshot);
+                File::open(dir.path())?.sync_all()?;
+                File::open(root)?.sync_all()?;
             }
-            dest.sync_all()?;
-            if dest.metadata()?.len() != input.source.stamp.bytes {
-                return Err(FileError::Changed);
-            }
-            attachments.push(Attachment {
-                field: input.field.clone(),
-                name: input.name.clone(),
-                bytes: input.source.stamp.bytes,
-                digest,
-            });
-        }
-        #[cfg(unix)]
-        {
-            File::open(dir.path())?.sync_all()?;
-            File::open(root)?.sync_all()?;
-        }
+            Some(dir)
+        };
         // Recheck mutable inputs against their handles and directory entries. The
         // bytes copied from private materials already matched their frozen digest.
         for (input, attachment) in sources.iter_mut().zip(&attachments) {
@@ -355,14 +388,13 @@ impl OutputDir {
         Ok(Frozen {
             result,
             attachments,
-            id,
             dir,
             _reservation: reservation,
         })
     }
 }
 
-fn snapshot_name(id: &str) -> Result<String, FileError> {
+pub(super) fn managed_name(id: &str, turn: bool) -> Result<String, FileError> {
     let uuid = Uuid::try_parse(id).map_err(|_| FileError::InvalidSnapshot)?;
     if uuid.get_version_num() != 4
         || uuid.get_variant() != Variant::RFC4122
@@ -370,25 +402,113 @@ fn snapshot_name(id: &str) -> Result<String, FileError> {
     {
         return Err(FileError::InvalidSnapshot);
     }
-    Ok(format!("{SNAPSHOT_PREFIX}{id}"))
+    let prefix = if turn { "turn-" } else { SNAPSHOT_PREFIX };
+    Ok(format!("{prefix}{id}"))
 }
 
-pub(super) fn remove_snapshot(root: &Path, id: &str) -> Result<(), FileError> {
-    let path = root.join(snapshot_name(id)?);
-    // Only the Runtime can change entries under root. Never remove a turn,
-    // a redirected directory or a path supplied by a recovered manifest.
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_dir() && !is_link(&meta) => fs::remove_dir_all(path)?,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Cleanup {
+    Done,
+    More,
+}
+
+/// The caller has already locked and verified the exact durable registration.
+/// The fast path only handles a small directory and the known `files/` level.
+/// Never use path-based recursive deletion on provider-controlled descendants.
+pub(super) fn remove_registered(
+    root: &Path,
+    id: &str,
+    turn: bool,
+    background: bool,
+) -> Result<Cleanup, FileError> {
+    let name = managed_name(id, turn)?;
+    match fs::symlink_metadata(root.join(&name)) {
+        Ok(meta) if meta.is_dir() && !is_link(&meta) => (),
         Ok(_) => return Err(FileError::InvalidSnapshot),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Cleanup::Done),
         Err(error) => return Err(error.into()),
     }
-    Ok(())
+    let parent = cap::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let dir = directory(&parent, name.as_ref())?;
+    // Each background batch can advance past the entire allowed nesting depth.
+    // Only a spent batch requests another pass, never an arbitrary I/O failure.
+    let (mut remaining, depth) = if background {
+        (512, 16)
+    } else {
+        (MAX_LOCAL_ATTACHMENTS + 4, 0)
+    };
+    if clear_directory(&dir, &mut remaining, depth, turn)? == Cleanup::More {
+        return Ok(Cleanup::More);
+    }
+    drop(dir);
+    cap::remove_dir(&parent, name.as_ref())?;
+    #[cfg(unix)]
+    File::open(root)?.sync_all()?;
+    Ok(Cleanup::Done)
+}
+
+fn clear_directory(
+    dir: &File,
+    remaining: &mut usize,
+    depth: usize,
+    turn: bool,
+) -> Result<Cleanup, FileError> {
+    for entry in cap::read_base_dir(dir)? {
+        let entry = entry?;
+        if *remaining == 0 {
+            return Ok(Cleanup::More);
+        }
+        *remaining -= 1;
+        let meta = entry.metadata()?;
+        #[cfg(windows)]
+        if cap::MetadataExt::file_attributes(&meta)
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(FileError::UnsafeFile);
+        }
+        if meta.is_symlink() {
+            return Err(FileError::UnsafeFile);
+        } else if meta.is_file() {
+            #[cfg(unix)]
+            if cap::MetadataExt::nlink(&meta) != 1 {
+                return Err(FileError::UnsafeFile);
+            }
+            #[cfg(windows)]
+            {
+                // Windows directory enumeration omits the link count. Inspect
+                // the file handle without reading its contents or following links.
+                use cap::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                let mut options = cap::OpenOptions::new();
+                options
+                    .access_mode(0)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                Stamp::get(&cap::open(dir, entry.file_name().as_ref(), &options)?)?;
+            }
+            entry.remove_file()?;
+        } else if meta.is_dir() {
+            let name = entry.file_name();
+            if depth != 0 || (turn && name == FILES) {
+                let child = directory(dir, name.as_ref())?;
+                if clear_directory(&child, remaining, depth.saturating_sub(1), false)?
+                    == Cleanup::More
+                {
+                    return Ok(Cleanup::More);
+                }
+            }
+            // Empty unexpected subdirectories need no traversal at all.
+            entry.remove_dir()?;
+        } else {
+            return Err(FileError::UnsafeFile);
+        }
+    }
+    Ok(Cleanup::Done)
 }
 
 fn snapshot_source(root: &Path, id: &str, attachment: &Attachment) -> Result<Source, FileError> {
     let parent = cap::open_ambient_dir(root, cap_std::ambient_authority())?;
-    let dir = directory(&parent, snapshot_name(id)?.as_ref())?;
+    let dir = directory(&parent, managed_name(id, false)?.as_ref())?;
     let source = Source::open(&dir, &blob_name(&attachment.field))?;
     if attachment.bytes > MAX_ATTACHMENT_BYTES || source.stamp.bytes != attachment.bytes {
         return Err(FileError::InvalidSnapshot);
@@ -419,6 +539,54 @@ pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         meta.is_symlink()
+    }
+}
+
+/// Lock files live directly under the private root, never inside untrusted
+/// output. Different contenders open independent handles; files are never unlinked.
+/// A turn or snapshot registration already has a lock file. Never recreate
+/// a missing lock during recovery: a live holder might still own the old inode.
+pub(super) fn try_slot_lock(
+    root: &Path,
+    slot: usize,
+    create: bool,
+) -> Result<Option<File>, StoreError> {
+    let path = root.join(format!(".delivery-{slot}.lock"));
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && !is_link(&meta) => (),
+        Ok(_) => return Err(StoreError::UntrustedRoot),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .create(create)
+        .truncate(false)
+        .read(true)
+        .write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() || Stamp::get(&file).is_err() {
+        return Err(StoreError::UntrustedRoot);
+    }
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 

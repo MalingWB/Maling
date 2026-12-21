@@ -1002,16 +1002,20 @@ impl DeliveryHandle {
         let (source, materials) = binding.source(&run, locator, prompt, &self.access)?;
         let slot = match &self.access {
             DeliveryAccess::Materials { slot, branch } => {
-                let prepared =
-                    binding.prepare_materials(slot, source, language, branch.as_deref())?;
-                // A directory failure can omit the offer, not authorize a stale send.
-                return self.with_admitted_send(attempt_dir, prompt, &run, || {
-                    let Some((call, section)) = prepared else {
-                        return Ok(None);
-                    };
-                    *slot.lock().map_err(|_| StoreError::Unavailable)? = Some(call);
-                    Ok(Some(section))
-                });
+                let (mut call, section) = binding
+                    .prepare_materials(slot, source, language, branch.as_deref())?
+                    .unzip();
+                // Even an omitted offer needs admission. Keep the rejected or displaced
+                // call outside the closure so directory cleanup runs under neither lock.
+                self.with_admitted_send(attempt_dir, prompt, &run, || {
+                    if call.is_some() {
+                        let mut slot = slot.lock().map_err(|_| StoreError::Unavailable)?;
+                        std::mem::swap(&mut *slot, &mut call);
+                    }
+                    Ok(())
+                })?;
+                drop(call);
+                return Ok(section);
             }
             DeliveryAccess::Control { .. } | DeliveryAccess::MaterialControl(_) => {
                 return Err(StoreError::InvalidSource.into());

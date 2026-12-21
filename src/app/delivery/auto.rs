@@ -276,19 +276,147 @@ mod tests {
         })).unwrap();
     }
 
+    fn graph_path(handle: &DeliveryHandle) -> Utf8PathBuf {
+        let l = &handle.locator;
+        handle.binding.paths.dynamic_graph_file(
+            &l.task_id,
+            &l.run_id,
+            &l.round_id,
+            l.outer_node_id.as_ref().unwrap(),
+            l.outer_attempt_id.as_ref().unwrap(),
+        )
+    }
+
+    #[test]
+    fn auto_branch_full_directory_budget_omits_only_the_offer() {
+        let (_temp, f, graph, handle) = fixture();
+        write_json(&graph_path(&handle), &graph).unwrap();
+        write_prompt(&handle, &f, false);
+        let binding = &handle.binding;
+        let other = DeliveryStore::open(&binding.paths).unwrap();
+        let mut turns: Vec<_> = (0..128)
+            .map(|_| other.begin_materials(&binding.task).unwrap())
+            .collect();
+        let DeliveryAccess::Materials { slot, .. } = &handle.access else {
+            unreachable!()
+        };
+        let dir = binding.attempt_dir(&handle.locator);
+        let prepare = || handle.prepare(&dir, f.auto_invocation().prompt, DesktopLanguage::En);
+        assert!(prepare().unwrap().is_none());
+        assert!(slot.lock().unwrap().is_none());
+
+        // Omitting the offer must not bypass send admission for a closed turn.
+        write_prompt(&handle, &f, true);
+        assert!(matches!(
+            prepare().unwrap_err().downcast_ref::<StoreError>(),
+            Some(StoreError::InvalidSource)
+        ));
+
+        write_prompt(&handle, &f, false);
+        drop(turns.pop().unwrap());
+        assert!(prepare().unwrap().is_some());
+        assert!(slot.lock().unwrap().is_some());
+    }
+
+    fn delivery_db(handle: &DeliveryHandle) -> (Utf8PathBuf, rusqlite::Connection) {
+        let root = handle
+            .binding
+            .paths
+            .user_gold_band_dir()
+            .join("multica-delivery");
+        let conn = rusqlite::Connection::open_with_flags(
+            root.join("delivery.db").as_std_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        (root, conn)
+    }
+
+    #[test]
+    fn auto_branch_rejected_send_releases_materials_after_session_unlock() {
+        use crate::acp::events::{BEFORE_PROMPT_SNAPSHOT, BEFORE_PROMPT_SNAPSHOT_UNLOCK};
+
+        let (_temp, f, graph, handle) = fixture();
+        write_json(&graph_path(&handle), &graph).unwrap();
+        write_prompt(&handle, &f, false);
+        let (root, conn) = delivery_db(&handle);
+        let prompt = f.auto_invocation().prompt;
+        let next_retry = prompt.retry_attempt + 1;
+        let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let at_unlock = observed.clone();
+        BEFORE_PROMPT_SNAPSHOT.set(Some(Box::new(move |path| {
+            let id: String = conn
+                .query_row(
+                    "SELECT id FROM delivery_resources WHERE kind = 'turn'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let turn = root.join(format!("turn-{id}"));
+            assert!(turn.is_dir());
+            let mut snapshot: serde_json::Value = read_json(path).unwrap();
+            snapshot["promptRetry"]["retryAttempt"] = json!(next_retry);
+            write_json(path, &snapshot).unwrap();
+
+            // Record under the real session guard; assert outside it to avoid poisoning the stripe.
+            BEFORE_PROMPT_SNAPSHOT_UNLOCK.set(Some(Box::new(move |_| {
+                at_unlock.set(Some((turn.is_dir(), turn)));
+            })));
+        })));
+
+        let dir = handle.binding.attempt_dir(&handle.locator);
+        let error = handle
+            .prepare(&dir, prompt, DesktopLanguage::En)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::InvalidSource)
+        ));
+        let (still_present, turn) = observed.take().expect("send admission was not observed");
+        assert!(
+            still_present,
+            "materials removed under the ACP session lock"
+        );
+        assert!(
+            !turn.try_exists().unwrap(),
+            "rejected turn was not released"
+        );
+    }
+
+    #[test]
+    fn auto_branch_registration_failure_rejects_send() {
+        let (_temp, f, graph, handle) = fixture();
+        write_json(&graph_path(&handle), &graph).unwrap();
+        write_prompt(&handle, &f, false);
+        let (_, conn) = delivery_db(&handle);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_turn BEFORE INSERT ON delivery_resources
+             WHEN NEW.kind = 'turn'
+             BEGIN SELECT RAISE(ABORT, 'registration failed'); END;",
+        )
+        .unwrap();
+
+        let dir = handle.binding.attempt_dir(&handle.locator);
+        let error = handle
+            .prepare(&dir, f.auto_invocation().prompt, DesktopLanguage::En)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::Sqlite(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+        ));
+        let DeliveryAccess::Materials { slot, .. } = &handle.access else {
+            unreachable!()
+        };
+        assert!(slot.lock().unwrap().is_none());
+    }
+
     #[test]
     fn auto_branch_late_freeze_does_not_reserve_materials_budget() {
         for state in ["current", "paused", "replaced"] {
             let (_temp, f, mut graph, mut handle) = fixture();
             let binding = Arc::clone(&handle.binding);
             let l = &handle.locator;
-            let path = binding.paths.dynamic_graph_file(
-                &l.task_id,
-                &l.run_id,
-                &l.round_id,
-                l.outer_node_id.as_ref().unwrap(),
-                l.outer_attempt_id.as_ref().unwrap(),
-            );
+            let path = graph_path(&handle);
             write_json(&path, &graph).unwrap();
             write_prompt(&handle, &f, false);
             handle

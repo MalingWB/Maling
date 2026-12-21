@@ -9,9 +9,11 @@ use super::{
     AcpLifecycleHeader, AcpPromptInteractionIdentity, DeliveryCompletion, DeliveryControl,
     DeliveryFinish, DeliveryInvocation, DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn,
     FrozenDelivery, MAX_COMMITTED_BYTES, RemoteRetryOwner, StoreError, VerifiedRunEnd, files,
+    resources,
 };
 
 const DB_NAME: &str = "delivery.db";
+pub(super) const DB_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) fn private_root(user_dir: &Path) -> Result<PathBuf, StoreError> {
     if !user_dir.is_absolute() {
@@ -74,15 +76,19 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
         root.join(DB_NAME),
         OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    conn.busy_timeout(Duration::from_secs(3))?;
+    conn.busy_timeout(DB_TIMEOUT)?;
     // This dedicated database bounds metadata separately from file payloads. SQLite's
     // default 4 KiB pages give 128 MiB. No eviction of outstanding deliveries.
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768;",
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-        0 => tx.execute_batch(
+    let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    if !(0..=2).contains(&version) {
+        return Err(StoreError::Unavailable);
+    }
+    if version == 0 {
+        tx.execute_batch(
             "CREATE TABLE deliveries (
                 task_key BLOB PRIMARY KEY NOT NULL,
                 task BLOB NOT NULL, output_schema BLOB,
@@ -91,11 +97,12 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
                 attachment_bytes INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE quota (used INTEGER NOT NULL CHECK(used >= 0));
-             INSERT INTO quota VALUES (0);
-             PRAGMA user_version=1;",
-        )?,
-        1 => (),
-        _ => return Err(StoreError::Unavailable),
+             INSERT INTO quota VALUES (0);",
+        )?;
+    }
+    if version < 2 {
+        resources::create_table(&tx)?;
+        tx.pragma_update(None, "user_version", 2)?;
     }
     tx.commit()?;
     Ok(conn)
@@ -130,7 +137,7 @@ pub(crate) struct PendingTurn<'a> {
 
 pub(crate) struct ReplacedTurn {
     pub(super) revision: u64,
-    pub(super) retired: Option<String>,
+    pub(super) retired: Option<resources::Resource>,
 }
 
 impl<'a> PendingTurn<'a> {
@@ -152,7 +159,7 @@ impl<'a> PendingTurn<'a> {
             params![key, binding, schema],
             |row| Ok((
                 row.get::<_, u64>(0)?, row.get::<_, bool>(1)?, row.get::<_, Vec<u8>>(2)?,
-                row.get(3)?, row.get::<_, u64>(4)?,
+                row.get::<_, Option<String>>(3)?, row.get::<_, u64>(4)?,
             )),
         ).optional()?;
         let retired = match current {
@@ -176,10 +183,10 @@ impl<'a> PendingTurn<'a> {
                             attachments=NULL, attachment_bytes=0 WHERE task_key=?1",
                     params![key, revision, source],
                 )?;
-                if bytes != 0 {
-                    tx.execute("UPDATE quota SET used=used-?1", [bytes])?;
-                }
-                id
+                // Until the old files are gone their bytes still belong to quota.
+                // If there is no retirement slot, roll the entire replacement back.
+                id.map(|id| resources::Resource::retire(&tx, id, bytes, key))
+                    .transpose()?
             }
             _ => return Err(StoreError::Conflict),
         };
@@ -298,7 +305,7 @@ impl PendingPublication<'_> {
         } = self;
         let candidate = slot.as_ref().ok_or(StoreError::InvalidSource)?;
         let frozen = &candidate.files;
-        let snapshot = (!frozen.attachments.is_empty()).then(|| frozen.id());
+        let snapshot = frozen.id();
         let bytes: u64 = frozen.attachments.iter().map(|a| a.bytes).sum();
         if tx.execute(
             "UPDATE deliveries SET revision=revision+1, result=?4, snapshot_id=?5, attachments=?6, attachment_bytes=?7
@@ -315,13 +322,11 @@ impl PendingPublication<'_> {
         {
             return Err(StoreError::Capacity);
         }
+        frozen.transfer(&tx, &candidate.key, bytes)?;
         let revision = candidate.revision + 1;
         tx.commit()?;
-        // Detach the TempDir immediately on successful commit. Unreferenced
-        // directories remain in the outer scope for cleanup after the locks.
-        if snapshot.is_some() {
-            slot.take().expect("committed candidate").files.persist();
-        }
+        // Detach only after the registration and reference have committed together.
+        slot.take().expect("committed candidate").files.persist();
         Ok(revision)
     }
 }
