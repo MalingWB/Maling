@@ -50,18 +50,14 @@ function task(overrides: Partial<RemoteTaskVm> = {}): RemoteTaskVm {
   return {
     id: 'rt-1',
     issueRef: null,
-    status: 'queued',
+    status: 'running',
     workspaceId: 'ws-1',
     title: FULL_TITLE,
-    requirement: null,
     lastActivityAt: null,
     localTaskId: null,
     runId: null,
     projectId: null,
     kind: null,
-    readiness: null,
-    attachments: [],
-    dpmsLinkPending: false,
     ...overrides,
   };
 }
@@ -80,7 +76,6 @@ function issueCard(overrides: Partial<RemoteIssueCardVm> = {}): RemoteIssueCardV
     updatedAt: '2026-12-08T00:00:00Z',
     kind: null,
     tasks: [task()],
-    dpmsLinkPending: false,
     ...overrides,
   };
 }
@@ -126,8 +121,6 @@ async function renderBoard(
         issueStale={false}
         executionStale={false}
         historyStale={false}
-        onPrepare={vi.fn()}
-        onRerun={vi.fn()}
         onRemoveDirectTask={vi.fn()}
         onSelectRun={onSelectRun}
       />
@@ -182,19 +175,14 @@ describe('remote issue card title tooltip', () => {
     expect(tooltip()).toBeNull();
   });
 
-  it('anchors the trigger on the whole card body (title + badges), not the inner title text or action buttons', async () => {
+  it('anchors the trigger on the whole card body (title + badges), not the inner title text', async () => {
     const { trigger } = await renderBoard('issue', issueCard({
       kind: 'bug',
-      tasks: [task({ status: 'failed' }), task({ id: 'q', status: 'queued' })],
+      tasks: [task({ status: 'failed' }), task({ id: 'q', status: 'running' })],
     }));
     expect(trigger.querySelector('[data-remote-issue-title="true"]')).toBeTruthy();
     expect(trigger.textContent).toContain('remote.taskManagement.issueKind.bug');
-    // 操作按钮保持独立控制，不并入标题 Tooltip 的命中区。
-    const executeButton = host.querySelector(
-      'button[aria-label="conversation.sidebar.remoteTasks.executeTask"]',
-    );
-    expect(executeButton).toBeTruthy();
-    expect(trigger.contains(executeButton)).toBe(false);
+    expect(host.querySelector('button')).toBeNull();
   });
 
   it('keeps the full clickable terminal control as the trigger and preserves click-to-open-run', async () => {

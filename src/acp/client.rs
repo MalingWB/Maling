@@ -6908,17 +6908,21 @@ impl<'a> AcpRuntime<'a> {
             self.runtime_policy.supports_system_prompt,
             &agent_capabilities,
         );
-        // Only the actual send owns the canonical event and retry. Preparation errors
-        // must propagate through run_prompt_inner's normal prompt failure settlement.
-        let mut public_text_len = None;
-        if prompt.visibility == PromptVisibility::Visible
+        // Only the actual send owns the canonical event and retry. The binding
+        // decides whether an optional section is available; errors still propagate.
+        let section = if prompt.visibility == PromptVisibility::Visible
             && let Some(delivery) = &prompt.delivery
         {
             let retry = self
                 .prompt_retry
                 .as_ref()
                 .context("acp.prompt-retry-required")?;
-            let section = delivery.prepare(&self.paths.attempt_dir, retry, prompt.language)?;
+            delivery.prepare(&self.paths.attempt_dir, retry, prompt.language)?
+        } else {
+            None
+        };
+        let mut public_text_len = None;
+        if let Some(section) = section {
             let hidden = gold_band_hidden_block(&section.title, &section.content);
             let blocks = params["prompt"]
                 .as_array_mut()
@@ -12066,33 +12070,41 @@ mod tests {
             node.clone_into(last_node);
         } else {
             // A continued control prompt need not repeat the session's context.
+            // Fanout turns must identify themselves, not use the last session
+            // on a transport that may also be serving a sibling branch.
             assert!(
-                !business && !last_node.is_empty(),
+                !has("fanout") && !business && !last_node.is_empty(),
                 "missing {surface} node on wire"
             );
         }
-        let directory = text.split_once(DELIVERY).map(|(_, section)| {
-            section
-                .trim_start()
-                .lines()
-                .next()
-                .and_then(|line| line.split('`').nth(1))
-                .expect("malformed delivery section on wire")
-        });
-        let mut journal = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("wire-prompts.jsonl")
-            .unwrap();
-        writeln!(
-            journal,
-            "{}",
-            json!({
-                "node": last_node, "delivery": directory.is_some(),
-                "sessionId": frame["params"]["sessionId"]
+        let output_path = |marker: &str| {
+            text.split_once(marker).map(|(_, section)| {
+                section
+                    .trim_start()
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split('`').nth(1))
+                    .expect("malformed delivery section on wire")
             })
-        )
-        .unwrap();
+        };
+        let directory = output_path(DELIVERY);
+        let materials = output_path("title=\"Gold Band remote task materials\">");
+        let fanout = has("fanout");
+        let mut row = json!({
+            "node": last_node, "delivery": directory.is_some(),
+            "sessionId": frame["params"]["sessionId"]
+        });
+        if fanout {
+            // Check for a leaked path even if the hidden section title is absent.
+            assert_eq!(
+                text.contains("fixture-home/multica-delivery")
+                    || text.contains(r"fixture-home\multica-delivery"),
+                directory.is_some()
+            );
+            row["business"] = json!(business);
+            row["directory"] = json!(directory);
+            row["wroteDraft"] = json!(false);
+        }
         // Restored sessions suppress chunks whose message ID is already in history.
         let chunk = |content: &str| {
             let update = json!({"jsonrpc":"2.0","method":"session/update","params":{
@@ -12113,8 +12125,30 @@ mod tests {
             };
             std::fs::write(file, prompt.to_string()).unwrap();
         }
+        if has("materials") {
+            row["materials"] = json!(materials);
+            if let Some(path) = materials {
+                assert!(business && directory.is_none());
+                let path = std::fs::canonicalize(path).unwrap();
+                assert_eq!(
+                    path.parent().unwrap(),
+                    std::fs::canonicalize("fixture-home/multica-delivery").unwrap()
+                );
+                std::fs::write(
+                    path.join("files/report.html"),
+                    if first { "stale" } else { "verified" },
+                )
+                .unwrap();
+                if !has("undeclared") {
+                    std::fs::write(path.join("materials.json"), r#"{"files":["report.html"]}"#)
+                        .unwrap();
+                }
+            }
+        }
+        // In the fanout missing case bootstrap must still leave a valid draft.
+        let omit_draft = has("missing") && (!fanout || last_node == "group-core-accept");
         if business
-            && !has("missing")
+            && !omit_draft
             && let Some(directory) = directory
         {
             let directory = std::fs::canonicalize(directory).unwrap();
@@ -12131,11 +12165,37 @@ mod tests {
             } else {
                 last_node.as_str()
             };
-            std::fs::write(
-                directory.join("result.json"),
-                json!({"conclusion":"pass", "note": note}).to_string(),
-            )
-            .unwrap();
+            let mut result = json!({"conclusion":"pass", "note": note});
+            if has("materials") {
+                let entries = text.lines().find_map(|line| {
+                    let list = serde_json::from_str::<Vec<Value>>(line.trim()).ok()?;
+                    list.into_iter().find(|item| item["name"] == "report.html")
+                });
+                let id = entries.as_ref().and_then(|item| item["id"].as_str());
+                row["offered"] = json!(entries);
+                result["fields"] = if has("direrror") {
+                    std::fs::write(directory.join("files/final.html"), "final report").unwrap();
+                    json!({"report":{"file":"final.html"}})
+                } else {
+                    json!({"report":{"material_id":id.unwrap_or("unregistered")}})
+                };
+            }
+            std::fs::write(directory.join("result.json"), result.to_string()).unwrap();
+            if fanout {
+                row["wroteDraft"] = json!(true);
+            }
+        }
+        {
+            let mut journal = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open("wire-prompts.jsonl")
+                .unwrap();
+            // Parallel branches can use separate adapter processes. Protect the
+            // entire JSONL record, including its newline, not the agent turn.
+            journal.lock().unwrap();
+            writeln!(journal, "{row}").unwrap();
         }
         // A separate flag keeps both business turns and proposal repair out of
         // the failure script. Only the successor's actual finalize can fail.
@@ -12194,7 +12254,11 @@ mod tests {
             return end_turn;
         }
         if business && last_node != "bootstrap" {
-            // Ordinary AUTO successors submit their artifact in hidden finalize.
+            // Merge has no completion contract. Workers and acceptance submit
+            // their own proposals only in the hidden finalize turn.
+            if fanout && last_node == "group-core-merge" {
+                chunk("Merged both branch reports without conflicts.");
+            }
             return end_turn;
         }
 
@@ -12218,7 +12282,24 @@ mod tests {
             .unwrap();
             if business && has("repair") {
                 next = json!({"type":"restart"}); // intentionally invalid proposal
-            } else if business && has("single") {
+            } else if business && fanout {
+                let task = |id: &str, body: &str| {
+                    let path = format!("handoff/{id}.md");
+                    std::fs::write(attachments.join(&path), body).unwrap();
+                    path
+                };
+                let branches = ["branch-a", "branch-b"].map(|id| {
+                    json!({
+                        "id":id, "kind":"worker", "title":id, "dependsOn":[last_node],
+                        "taskPath":task(id, &format!("Finish {id}."))
+                    })
+                });
+                next = json!({
+                    "type":"fanout", "groupId":"group-core", "nodes":branches,
+                    "merge":{"title":"Merge", "taskPath":task("merge", "Merge both reports.")},
+                    "acceptance":{"title":"Accept", "taskPath":task("acceptance", "Verify both reports.")}
+                });
+            } else if has("single") && (business || (fanout && last_node == "group-core-accept")) {
                 std::fs::write(
                     attachments.join(TASK),
                     "Check the delivered work and finish.\n",
@@ -12346,14 +12427,25 @@ mod tests {
             }
             let response = if matches!(
                 stall_method.as_str(),
-                "role-command" | "direct-delivery" | "direct-delivery-retry"
+                "role-command"
+                    | "direct-delivery"
+                    | "direct-delivery-retry"
+                    | "direct-delivery-follow-up"
             ) && frame["method"] == "session/prompt"
             {
                 let prompt = &frame["params"]["prompt"];
                 std::fs::write("wire-prompt.json", prompt.to_string()).unwrap();
                 let retry = stall_method == "direct-delivery-retry";
-                let first = retry && !std::path::Path::new("wire-first-prompt.json").exists();
-                if stall_method == "direct-delivery" || retry {
+                let follow_up = stall_method == "direct-delivery-follow-up";
+                let first = (retry || (follow_up && std::path::Path::new("wire-503").exists()))
+                    && !std::path::Path::new("wire-first-prompt.json").exists();
+                if stall_method == "direct-delivery"
+                    || retry
+                    || (follow_up
+                        && prompt
+                            .to_string()
+                            .contains("Gold Band remote task delivery"))
+                {
                     // Consume the issued path from the wire, not a test-supplied turn ID.
                     let directory = prompt
                         .as_array()
@@ -12375,7 +12467,12 @@ mod tests {
                     if retry {
                         result["note"] = json!(if first { "stale" } else { "current" });
                     }
-                    std::fs::write(directory.join("result.json"), result.to_string()).unwrap();
+                    if follow_up {
+                        result["note"] = json!(directory.file_name().unwrap().to_str().unwrap());
+                    }
+                    if !follow_up || !std::path::Path::new("wire-skip-result").exists() {
+                        std::fs::write(directory.join("result.json"), result.to_string()).unwrap();
+                    }
                 }
                 if first {
                     std::fs::write("wire-first-prompt.json", prompt.to_string()).unwrap();
@@ -12393,6 +12490,14 @@ mod tests {
                 } else {
                     json!({"result":{"stopReason":"end_turn"}})
                 }
+            } else if stall_method == "direct-delivery-follow-up" && frame["method"] == "initialize"
+            {
+                json!({"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})
+            } else if stall_method == "direct-delivery-follow-up"
+                && frame["method"] == "session/load"
+            {
+                assert_eq!(frame["params"]["sessionId"], "doctor-fixture-session");
+                json!({"result":{}})
             } else if delivery_continue && frame["method"] == "initialize" {
                 json!({"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})
             } else if delivery_continue && frame["method"] == "session/load" {

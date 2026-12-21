@@ -983,7 +983,7 @@ pub(crate) fn register_lifecycle_subscribers(app: &App, app_handle: &AppHandle) 
         .subscribe_boundaries(&app.lifecycle_bus);
     app.lifecycle_bus.subscribe_named_scoped(
         "desktop.multica",
-        gold_band::app::observability::SubscriberMode::Async,
+        gold_band::app::observability::SubscriberMode::Inline,
         crate::multica::bridge::create_multica_subscriber(app_handle.clone()),
     );
     app.lifecycle_bus.subscribe_named(
@@ -1685,6 +1685,7 @@ pub(crate) fn configure_conversation_runtime_callbacks(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn remote_usage_lifecycle_callback<R: tauri::Runtime>(
     handle: AppHandle<R>,
     paths: gold_band::storage::GoldBandPaths,
@@ -1695,10 +1696,13 @@ pub(crate) fn remote_usage_lifecycle_callback<R: tauri::Runtime>(
         + Sync,
 > {
     Arc::new(move |context, event| {
-        if delivery == gold_band::app::observability::TranscriptDelivery::LocalOnly {
-            return Ok(());
-        }
-        observe_native_acceptance(&handle, &paths, &AttemptLocator::from(context), &event);
+        observe_native_acceptance(
+            &handle,
+            &paths,
+            delivery,
+            &AttemptLocator::from(context),
+            &event,
+        );
         Ok(())
     })
 }
@@ -1706,9 +1710,13 @@ pub(crate) fn remote_usage_lifecycle_callback<R: tauri::Runtime>(
 fn observe_native_acceptance<R: tauri::Runtime>(
     handle: &AppHandle<R>,
     paths: &gold_band::storage::GoldBandPaths,
+    delivery: gold_band::app::observability::TranscriptDelivery,
     locator: &AttemptLocator,
     event: &AcpPromptLifecycleEvent,
 ) {
+    if delivery == gold_band::app::observability::TranscriptDelivery::LocalOnly {
+        return;
+    }
     if let AcpPromptLifecycleEvent::Accepted {
         native_operation_seq: Some(seq),
         ..
@@ -1764,7 +1772,13 @@ fn prompt_turn_lifecycle_callback(
             context.outer_node_id.clone(),
             context.outer_attempt_id.clone(),
         );
-        observe_native_acceptance(&app_handle, &app.paths, &locator, &event);
+        observe_native_acceptance(
+            &app_handle,
+            &app.paths,
+            app.lifecycle_bus.transcript_delivery(),
+            &locator,
+            &event,
+        );
         // 排队消息的续发不在生命周期处理内部直接调度，而是先记下来：铸造会话要先提取
         // 本轮的 Spec 增量，排队的下一条消息才能带上更新后的基线。
         let mut deferred_drain = None;
@@ -4416,7 +4430,16 @@ pub async fn start_run(
         project_id.as_deref(),
     )
     .await?;
+    execute_desktop_start_run(app, task_id).await
+}
+
+async fn execute_desktop_start_run(
+    app: ConfiguredConversationApp,
+    task_id: String,
+) -> CommandResult<RunSummaryVm> {
     spawn_blocking_command(move || {
+        crate::view_models_conversation::admit_local_task_start(&app, &task_id)
+            .map_err(command_error)?;
         app.run_start_background(&task_id, None)
             .map(run_summary_vm)
             .map_err(command_error)
@@ -10056,66 +10079,75 @@ async fn execute_admitted_acp_prompt_with_configured_app(
         ));
         let model = current_acp_session_model_override(&attempt_dir);
         let config_options = current_acp_session_config_option_overrides(&attempt_dir);
-        let prompt_run = client::run_prompt(
-            provider,
-            &executable_adapter,
-            adapter_workspace_dir,
-            session_workspace_dir,
-            attempt_dir,
-            &prompt_bundle,
-            session_mode,
-            permission_mode,
-            auto_accept,
-            model,
-            config_options,
-            continue_ref,
-            app.config.use_local_claude,
-            app.config.require_local_claude_executable,
-            app.config.acp_session_title_refresh_enabled,
-            app.config.acp_raw_max_size_bytes,
-            app.config.acp_raw_target_size_bytes,
-            client::AcpRuntimePolicy::from(&app.config)
-                .with_external_session_sync_enabled(agent_config.external_session_sync_enabled)
-                .with_system_prompt_support(agent_config.supports_system_prompt()),
-            claimed_owner.clone(),
-            Some(&|event, timeline_position| {
-                live_update(
-                    acp_live_event_context(
-                        &task_id_for_live,
-                        task_uuid_for_execution.clone(),
-                        &run_id_for_live,
-                        &round_id_for_live,
-                        &node_id_for_live,
-                        &attempt_id_for_live,
-                        None,
-                        None,
-                    ),
-                    event.clone(),
-                    timeline_position,
-                )
-            }),
-            &mcp_servers,
-            session_update.as_ref().map(|callback| callback as _),
-            prompt_accepted.as_ref().map(|callback| callback as _),
-            Some(client::RuntimeStopProbe {
-                run_file: app.paths.run_file(&task_id, &run_id),
-                round_id: round_id.clone(),
-                node_id: node_id.clone(),
-                attempt_id: attempt_id.clone(),
-                attempt_state_file: Some(app.paths.node_file(
-                    &task_id,
-                    &run_id,
-                    &round_id,
-                    &node_id,
-                    &attempt_id,
-                )),
-                runtime_generation_owned: prompt_bundle.turn_control_mode
-                    == TurnControlMode::RuntimeControlled,
-                lifecycle_file: Some(lifecycle_path_for_stop),
-                turn_id: Some(turn_id_for_stop),
-            }),
-        )
-        .map_err(command_error)?;
+        let prompt_run = app
+            .run_admitted_acp_prompt(
+                prompt_bundle,
+                claimed_owner,
+                |prompt_bundle, claimed_owner| {
+                    client::run_prompt(
+                        provider,
+                        &executable_adapter,
+                        adapter_workspace_dir,
+                        session_workspace_dir,
+                        attempt_dir,
+                        prompt_bundle,
+                        session_mode,
+                        permission_mode,
+                        auto_accept,
+                        model,
+                        config_options,
+                        continue_ref,
+                        app.config.use_local_claude,
+                        app.config.require_local_claude_executable,
+                        app.config.acp_session_title_refresh_enabled,
+                        app.config.acp_raw_max_size_bytes,
+                        app.config.acp_raw_target_size_bytes,
+                        client::AcpRuntimePolicy::from(&app.config)
+                            .with_external_session_sync_enabled(
+                                agent_config.external_session_sync_enabled,
+                            )
+                            .with_system_prompt_support(agent_config.supports_system_prompt()),
+                        claimed_owner,
+                        Some(&|event, timeline_position| {
+                            live_update(
+                                acp_live_event_context(
+                                    &task_id_for_live,
+                                    task_uuid_for_execution.clone(),
+                                    &run_id_for_live,
+                                    &round_id_for_live,
+                                    &node_id_for_live,
+                                    &attempt_id_for_live,
+                                    None,
+                                    None,
+                                ),
+                                event.clone(),
+                                timeline_position,
+                            )
+                        }),
+                        &mcp_servers,
+                        session_update.as_ref().map(|callback| callback as _),
+                        prompt_accepted.as_ref().map(|callback| callback as _),
+                        Some(client::RuntimeStopProbe {
+                            run_file: app.paths.run_file(&task_id, &run_id),
+                            round_id: round_id.clone(),
+                            node_id: node_id.clone(),
+                            attempt_id: attempt_id.clone(),
+                            attempt_state_file: Some(app.paths.node_file(
+                                &task_id,
+                                &run_id,
+                                &round_id,
+                                &node_id,
+                                &attempt_id,
+                            )),
+                            runtime_generation_owned: prompt_bundle.turn_control_mode
+                                == TurnControlMode::RuntimeControlled,
+                            lifecycle_file: Some(lifecycle_path_for_stop),
+                            turn_id: Some(turn_id_for_stop),
+                        }),
+                    )
+                },
+            )
+            .map_err(command_error)?;
         let outcome = prompt_run.turn_outcome;
         Ok(outcome)
     })
@@ -11606,6 +11638,9 @@ fn providers_for_node(node: &NodeDsl) -> Vec<String> {
 }
 
 pub fn command_error(error: anyhow::Error) -> CommandErrorVm {
+    if let Some(error) = error.downcast_ref::<InterventionError>() {
+        return intervention_command_error(error.clone());
+    }
     if let Some(error) = error.downcast_ref::<gold_band::acp::commands::InlineSkillError>() {
         return CommandErrorVm::new(error.code(), error.params());
     }
@@ -14164,6 +14199,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desktop_start_run_rejects_remote_managed_legacy_checkpoint_before_preflight() {
+        let Some((app, locator)) = interrupted_desktop_resume_fixture() else {
+            return;
+        };
+        let path = app.paths.run_file(&locator.task_id, &locator.run_id);
+        let mut run: RunState = read_json(&path).unwrap();
+        run.execution.remote_managed = None;
+        write_json(&path, &run).unwrap();
+        write_json(
+            &app.paths.user_state_file(),
+            &serde_json::json!({"remoteTaskConversations": {"remote": {
+                "localTaskId": locator.task_id, "localRunId": locator.run_id,
+                "workDir": app.paths.repo_root
+            }}}),
+        )
+        .unwrap();
+        assert!(app.is_remote_managed_run(&run).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        let runs_dir = app.paths.runs_dir(&locator.task_id);
+        // Executable preflight would migrate this legacy authoring DSL in place.
+        let authoring = app.paths.workflow_file(&locator.task_id);
+        let workflow = std::fs::read(
+            app.paths
+                .workflow_snapshot_file(&locator.task_id, &locator.run_id),
+        )
+        .unwrap();
+        std::fs::write(&authoring, &workflow).unwrap();
+
+        let error = execute_desktop_start_run(ConfiguredConversationApp(app), locator.task_id)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "multica.node-delivery-unavailable", "{error:?}");
+        assert_eq!(std::fs::read(&authoring).unwrap(), workflow);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(runs_dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
     async fn desktop_runtime_resume_returns_committed_launch_failure() {
         let Some((app, locator)) = interrupted_desktop_resume_fixture() else {
             return;
@@ -16460,6 +16534,27 @@ mod tests {
     }
 
     #[test]
+    fn rerun_intervention_errors_keep_their_structured_command_code_and_params() {
+        use gold_band::app::intervention::{InterventionError, InterventionErrorCode};
+        let code = InterventionErrorCode::InterventionRuntimeStateMismatch;
+        let error = command_error(
+            InterventionError {
+                code,
+                retryable: false,
+                details: [("reason".into(), "remote-execution-required".into())].into(),
+            }
+            .into(),
+        );
+        assert_eq!(error.code, code.as_str());
+        assert_eq!(
+            error.params,
+            serde_json::json!({
+                "retryable": false, "details": {"reason": "remote-execution-required"}
+            })
+        );
+    }
+
+    #[test]
     fn runtime_errors_keep_their_structured_command_code_and_params() {
         let error = command_error(gold_band::runtime_error::runtime_error(
             gold_band::runtime_error::blocked_runtime_error_info(
@@ -17028,9 +17123,7 @@ mod tests {
                 assert_eq!(agent_label, "Claude");
                 assert_eq!(*outcome, AcpTurnOutcome::Failed);
                 assert_eq!(*batch_progress, AcpTurnBatchProgress::terminal(1));
-                // 追问 turn 的 timeline 就写在该 attempt 下：事件必须携带 attempt_dir，
-                // 让 multica 迟到补发（relay_late_completion_output）免于跨 repo root 反推路径
-                // （对齐 RunCompleted::attempt_dir 的先例与理由）。
+                // 事件携带实际回合目录，订阅者无需跨工作区反推路径。
                 assert_eq!(
                     attempt_dir.as_deref(),
                     Some(

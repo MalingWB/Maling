@@ -38,13 +38,19 @@ describe('app error i18n', () => {
     expect(message).toBe('找不到该工作空间。');
   });
 
-  // multica.* 错误码文案表（M5-br 恢复）：后端命名空间分层保留 multica. 协议域前缀
-  // （error.rs），前端不得因词汇中立化删掉这些码的译文——否则领取冲突等场景只剩通用兜底。
-  it('renders multica claim conflicts with the specific localized reason', () => {
+  it('describes shared Multica conflicts without assuming a task was claimed', () => {
     const error = { code: 'multica.claim-conflict', params: {} };
-    expect(displayAppError(i18n.getFixedT('zh-CN'), error)).toBe('该任务已被其他 Daemon 领取。');
+    expect(displayAppError(i18n.getFixedT('zh-CN'), error)).toBe('操作与 Multica 当前状态冲突，请刷新后重试。');
     expect(displayAppError(i18n.getFixedT('en'), error)).toBe(
-      'This task has already been claimed by another daemon.',
+      'This action conflicts with the current state in Multica. Refresh and try again.',
+    );
+  });
+
+  it('explains where to view a remote session that cannot be resumed locally', () => {
+    const error = { code: 'multica.node-delivery-unavailable', params: {} };
+    expect(displayAppError(i18n.getFixedT('zh-CN'), error)).toBe('此会话无法在本机继续，请前往 Multica 查看对应工作项。');
+    expect(displayAppError(i18n.getFixedT('en'), error)).toBe(
+      'This session can’t continue on this device. View the related work item in Multica.',
     );
   });
 

@@ -16,7 +16,6 @@ import type {
   ConnectionRefVm,
   ConversationAutoConfigVm,
   ConversationCreateResultVm,
-  RemoteConversationStartVm,
   ConversationCreateInput,
   InstalledPluginVm,
   ForgeCompileOutcomeVm,
@@ -100,15 +99,10 @@ import type {
   RemoteSkillDetailVm,
   RemoteSkillPullEventVm,
   RemoteSkillPullReportVm,
-  MulticaWorkspaceRefVm,
-  MulticaUpstreamPullEventVm,
-  MulticaUpstreamPullPendingVm,
   RuntimeAssetInstalledEventVm,
   RuntimeAssetUninstalledEventVm,
-  UpstreamPullDecisionKind,
   RemoteIssueBoardVm,
   RemoteExecutionSummaryVm,
-  RemoteTaskVm,
   WorkflowDsl,
   WorkflowModelBindings,
   ConversationAttemptLifecycleVm,
@@ -677,17 +671,9 @@ export interface RuntimeApi {
   getRemoteIssueBoard(workspaceId: string | null, signal?: AbortSignal): Promise<RemoteIssueBoardVm>;
   getRemoteExecutionSummary(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
   getRemoteExecutionHistory(workspaceId: string): Promise<RemoteExecutionSummaryVm>;
-  /// claim-at-send 的只读取：点击 queued 任务时拉取需求正文（pending 列表只有 thread_name，正文仅任务详情里有）。
-  /// **不改动服务端任务状态**（任务仍 queued）；本地仅据此预填 composer + 绑定 chip。
-  getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null, expectedRuntimeId?: string): Promise<RemoteTaskVm>;
-  /// 远程任务「发送」时复用本地 composer 链：claim（pending→dispatched）+ start（dispatched→running）+ 建会话
-  /// + 叠加远程簿记（register_active_run）。claim 成功但 start 失败时后端自动 release（dispatched→queued）回滚。
-  startRemoteConversationRun(input: ConversationCreateInput, remoteTaskId: string, workspaceId: string, excludedAttachmentIds: string[], bindingGeneration: number, expectedIssueId: string | null, expectedRuntimeId?: string): Promise<RemoteConversationStartVm>;
   /// 移出终态行的「最近完成」本地历史条目（真删除，刷新不复活）；不存在时幂等成功。
-  /// 仅终态行（completed/failed）有意义——pending/running 行不来自本地历史。
+  /// 仅终态行（completed/failed）有意义——running 行不来自本地历史。
   removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string): Promise<boolean>;
-  /** Accepted remote task ID, not a claim or start receipt. */
-  rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin: string | undefined, expectedRuntimeId: string): Promise<string>;
   pickLocalDirectory(): Promise<string | null>;
   setActiveMulticaWorkspace(workspaceId: string): Promise<MulticaSettingsVm>;
   /// 「从远程同步」勾选列表：远端 workspace skill + 本地同名匹配（1 次 GET + 本地匹配）。
@@ -786,21 +772,12 @@ export interface RuntimeApi {
   subscribeWorkspaceFileChanges?(listener: (event: WorkspaceFileChangedEventVm) => void): Promise<() => void>;
   subscribeRemoteTaskUpdates?(listener: (origin?: string | null, historyWorkspaceId?: string) => void): Promise<() => void>;
   subscribeRemoteSourceSettingsUpdates?(listener: () => void): Promise<() => void>;
-  /// multica 上游拉取决策点（M5-ch）：pending（outcome=null，弹决策）与 settled（收口，关弹窗）
-  /// 合流为同一事件流；仅桌面端实现。
-  subscribeUpstreamPullEvents?(listener: (event: MulticaUpstreamPullEventVm) => void): Promise<() => void>;
   /// multica 被动安装落地（M5-cr）：runtime-assets push-install 成功落库后触发，按 assetType
   /// 重拉对应列表；仅桌面端实现（浏览器桩永不触发）。
   subscribeRuntimeAssetInstalled?(listener: (event: RuntimeAssetInstalledEventVm) => void): Promise<() => void>;
   /// multica 被动卸载落地（M5-cw，与安装对称）：runtime-assets uninstall 成功移除后触发，
   /// 按 assetType 重拉对应列表；仅桌面端实现（浏览器桩永不触发）。
   subscribeRuntimeAssetUninstalled?(listener: (event: RuntimeAssetUninstalledEventVm) => void): Promise<() => void>;
-  /// 提交拉取决策（三选一）；manual 必须带非空 manualText。决策迟到（拉取已收口）→ 结构化错误。
-  decideUpstreamPull(taskId: string, nodeId: string, decision: UpstreamPullDecisionKind, manualText?: string | null): Promise<void>;
-
-  /// 待决上游拉取槽列表（M5-cj 卡片水合）：重进会话后恢复决策卡片/等待态；无在飞 run → 空列表。
-  /// 可选（对齐 subscribeUpstreamPullEvents）：测试 mock runtime api 不实现时 wrapper 兜底空列表。
-  listUpstreamPullPendings?(taskId: string): Promise<MulticaUpstreamPullPendingVm[]>;
   workspaceFilePreviewUrl(token: string, staticFrame?: boolean): string;
   openExternalUrl(url: string): Promise<void>;
   browserCreatePage(input: BrowserCreatePageInput): Promise<BrowserPageNativeVm>;

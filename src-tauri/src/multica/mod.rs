@@ -1,23 +1,8 @@
 //! multica 远程任务接入（码灵作为 multica daemon 角色）。
 //!
-//! 模块组织见《Multica开发设计》2.1：
-//! - [`client`]: reqwest HTTP client + 指数退避重试 + 全部 multica API 调用
-//! - [`config`]: 配置 VM + pat/daemon_id getter + `multica_settings` 聚合 + base_url 容错
-//! - [`error`]:  `MulticaError` → `CommandErrorVm` 映射（code 前缀 `multica.*`）
-//! - [`markdown_source`]: 需求正文 markdown 转义解码（tiptap 序列化源码 → 纯文本，M5-bx）
-//!
-//! 后续里程碑追加：
-//! - `loop_`（M2）：启动全量 register / 常驻 3s 心跳（连接后即持续）/ recover-orphans / 取消检测
-//! - `runtime_assets`（M5-cq）：角色共享通道 B 工单（list 盘点 / export 提取 / push-install 安装）
-//! - `state`（M2+）：运行期内存状态（runtime_id 映射、在飞任务映射）
-//! - `vm`（M3）：远程任务展示 VM（RemoteTaskVm / RemoteIssueBoardVm——看板 issue 化）
-//! - `board`（M5-db）：看板 issue 投影纯函数（task 行 → issue 卡聚合 / 省略过滤 / 闭集校验）
-//! - `commands`（M3）：远程任务命令（get_remote_issue_board / get_remote_task_requirement /
-//!   start_remote_conversation_run）
-//! - `bridge`（M4）：lifecycle 事件转译 multica 终态（NodeCompleted 采 session pin /
-//!   RunCompleted 4 分支 complete/fail；订阅 `RuntimeLifecycleBus`）
-//! - `handoff`（issue 完成输出）：从最终 assistant 回复提取 `completion-output` 围栏块，
-//!   随 complete 同事务上送（fail-open）
+//! 登录、Runtime 注册、心跳、技能和工作空间绑定独立于任务交付。
+//! 看板只投影 Issue 和本地执行记录；生命周期事件用于会话绑定、消息、用量及技术失败，
+//! 不从本地成功或聊天内容推导远端业务结论。
 
 pub mod board;
 pub mod bridge;
@@ -25,15 +10,13 @@ pub mod client;
 pub mod commands;
 pub mod config;
 pub mod error;
-pub mod handoff;
 pub mod local_skills;
 pub mod loop_;
-pub mod markdown_source;
+mod markdown_source;
 pub mod runtime_assets;
 pub mod skill_pull;
 pub mod state;
 pub mod transcript;
-pub mod upstream;
 pub mod vm;
 
 pub use client::MulticaClient;

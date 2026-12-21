@@ -667,6 +667,7 @@ pub struct ConversationRunVm {
     pub task_uuid: Option<String>,
     pub run_id: String,
     pub run_mode: String,
+    pub remote_managed: bool,
     /// 任务来源（TaskOrigin::as_str；空串 = 普通会话）。Forge 会话用于
     /// 隐藏铸造入口（G3）与徽标呈现。
     #[serde(default)]
@@ -713,14 +714,6 @@ fn rerun_successor_run_id(run: &RunState) -> Option<String> {
 pub struct ConversationCreateResultVm {
     pub task: ConversationTaskRowVm,
     pub run: ConversationRunVm,
-}
-
-/// The local record exists independently of the remote start acknowledgement.
-#[derive(Debug, Serialize)]
-#[serde(tag = "status", content = "locator", rename_all = "camelCase")]
-pub enum RemoteConversationStartVm {
-    Confirmed(ConversationRunLocatorVm),
-    Unknown(Option<ConversationRunLocatorVm>),
 }
 
 #[derive(Debug, serde::Deserialize, Serialize)]
@@ -1575,7 +1568,7 @@ fn canonical_entity_ids(
     prefix: &str,
     state_file_name: &str,
 ) -> anyhow::Result<Vec<(u32, String)>> {
-    if !dir.exists() {
+    if !dir.try_exists()? {
         return Ok(Vec::new());
     }
     let mut entities = Vec::new();
@@ -1590,7 +1583,7 @@ fn canonical_entity_ids(
         let Some(sequence) = entity_sequence(&id, prefix) else {
             continue;
         };
-        if dir.join(&id).join(state_file_name).exists() {
+        if dir.join(&id).join(state_file_name).try_exists()? {
             entities.push((sequence, id));
         }
     }
@@ -1702,17 +1695,35 @@ pub(crate) fn latest_conversation_run_summary(
     paths: &GoldBandPaths,
     task_id: &str,
 ) -> Option<ConversationRunSummaryVm> {
-    let mut ids = canonical_entity_ids(&paths.runs_dir(task_id), "run-", "run.json").ok()?;
+    latest_conversation_root_run(paths, task_id)
+        .ok()?
+        .as_ref()
+        .map(conversation_run_summary_vm)
+}
+
+fn latest_conversation_root_run(
+    paths: &GoldBandPaths,
+    task_id: &str,
+) -> anyhow::Result<Option<RunState>> {
+    let mut ids = canonical_entity_ids(&paths.runs_dir(task_id), "run-", "run.json")?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
     ids.sort_unstable();
     // A late child can belong to an older root. Inspect only the newest run
-    // headers through the first root, without loading the task's run history.
+    // headers through the first root, without loading or migrating history.
     for (_, run_id) in ids.into_iter().rev() {
-        let run: RunState = read_json(&paths.run_file(task_id, &run_id)).ok()?;
+        let run: RunState = read_json(&paths.run_file(task_id, &run_id))?;
+        anyhow::ensure!(
+            run.task_id == task_id && run.id == run_id,
+            gold_band::app::ConversationTaskNotFound
+        );
         if is_conversation_root_run(&run) {
-            return Some(conversation_run_summary_vm(&run));
+            return Ok(Some(run));
         }
     }
-    None
+    // Orphaned children do not prove that this is a fresh local task.
+    anyhow::bail!(gold_band::app::ConversationTaskNotFound)
 }
 
 pub(crate) fn conversation_task_summary_vm_from_task(
@@ -4762,6 +4773,7 @@ pub fn conversation_run_vm(
         task_uuid,
         run_id: run_id.to_string(),
         run_mode,
+        remote_managed: app.is_remote_managed_run(&run)?,
         workflow_template_id: None,
         direct_config: conversation_metadata
             .as_ref()
@@ -5243,13 +5255,14 @@ pub fn create_conversation_run_vm(
 
     // Return an early run snapshot together with the canonical task projection.
     let run =
-        conversation_run_vm(app, &input.project_id, &task_id, &run.id, None).unwrap_or_else(|_| {
-            ConversationRunVm {
+        conversation_run_vm(app, &input.project_id, &task_id, &run.id, None).or_else(|_| {
+            Ok::<_, anyhow::Error>(ConversationRunVm {
                 project_id: input.project_id.clone(),
                 task_id: task_id.clone(),
                 task_uuid: task_uuid.clone(),
                 run_id: run.id.clone(),
                 run_mode: input.run_mode.clone(),
+                remote_managed: app.is_remote_managed_run(&run)?,
                 // 任一铸造入口（源会话 / 素材清单 / 修改存量模板）创建的会话都是
                 // origin=forge：早期快照就要带上，页面据此自动打开铸造预览。
                 origin: conversation_create_origin_label(input).to_string(),
@@ -5286,10 +5299,28 @@ pub fn create_conversation_run_vm(
                     .as_ref()
                     .and_then(|metadata| metadata.origin.clone()),
                 connections: run.connection_specs.clone(),
-            }
-        });
+            })
+        })?;
     let task = conversation_task_row_vm(app, &input.project_id, &task_id, false, None)?;
     Ok(ConversationCreateResultVm { task, run })
+}
+
+/// Desktop starts and reruns must check the same root before pausing or preparing a successor.
+pub(crate) fn admit_local_task_start(app: &App, task_id: &str) -> anyhow::Result<Option<RunState>> {
+    let (_, task) = app.checked_task_locator(task_id)?;
+    let Some(mut run) = latest_conversation_root_run(&app.paths, task_id)? else {
+        return Ok(None);
+    };
+    if app.is_remote_managed_run(&run)? {
+        anyhow::bail!(crate::multica::MulticaError::NodeDeliveryUnavailable);
+    }
+    anyhow::ensure!(
+        run.task_uuid.is_none() || run.task_uuid == task.uuid,
+        gold_band::app::ConversationTaskNotFound
+    );
+    run.reconcile_legacy_execution();
+    gold_band::runtime::validate_run_state(&run)?;
+    Ok(Some(run))
 }
 
 pub fn rerun_conversation_task_vm(
@@ -5297,26 +5328,22 @@ pub fn rerun_conversation_task_vm(
     project_id: &str,
     task_id: &str,
 ) -> anyhow::Result<ConversationRunVm> {
-    let run_mode = conversation_run_mode(app, task_id);
-    // Pause running run if any
-    if let Ok(summaries) = app.task_summaries() {
-        if let Some(ts) = summaries.iter().find(|s| s.task.id == task_id) {
-            if let Some(ref latest) = ts.latest_run {
-                if latest.status == RunStatus::Running {
-                    let _ = app.run_pause(
-                        task_id,
-                        &latest.id,
-                        gold_band::domain::PauseReason::ProcessInterrupted,
-                    );
-                }
-            }
-        }
+    let latest = admit_local_task_start(app, task_id)?;
+    let metadata: ConversationMetadata = read_json(
+        &app.paths
+            .task_dir(task_id)
+            .join("authoring/conversation.json"),
+    )?;
+    let run_mode = conversation_run_mode_from_label(&metadata.run_mode)
+        .ok_or_else(|| anyhow::anyhow!("conversation.run-mode-unavailable"))?;
+    let work_location = metadata.work_location;
+    let auto_config = (run_mode == ConversationRunMode::Auto)
+        .then(|| app.conversation_auto_config_for_task(task_id))
+        .transpose()?;
+    if let Some(run) = latest.filter(|run| run.status == RunStatus::Running) {
+        app.run_pause(task_id, &run.id, PauseReason::ProcessInterrupted)?;
     }
-    let work_location = read_conversation_metadata(app, task_id)
-        .map(|metadata| metadata.work_location)
-        .unwrap_or_default();
-    let prepared_run = if run_mode == Some(ConversationRunMode::Auto) {
-        let auto_config = app.conversation_auto_config_for_task(task_id)?;
+    let prepared_run = if let Some(auto_config) = auto_config {
         if work_location == ConversationWorkLocationVm::Worktree {
             app.prepare_auto_run_in_worktree(task_id, auto_config)?
         } else {
@@ -5328,9 +5355,7 @@ pub fn rerun_conversation_task_vm(
         app.prepare_run(task_id, None)?
     };
     let run = app.launch_prepared_run_background(task_id, prepared_run.accept())?;
-    if let Some(run_mode) = run_mode {
-        emit_conversation_run_started(app, project_id, task_id, &run.id, run_mode);
-    }
+    emit_conversation_run_started(app, project_id, task_id, &run.id, run_mode);
     conversation_run_vm(app, project_id, task_id, &run.id, None).or_else(|_| {
         Ok(ConversationRunVm {
             project_id: project_id.to_string(),
@@ -5341,7 +5366,8 @@ pub fn rerun_conversation_task_vm(
                 .and_then(|task| task.uuid)
                 .or_else(|| Some(task_id.to_string())),
             run_id: run.id.clone(),
-            run_mode: "workflow".to_string(),
+            run_mode: metadata.run_mode,
+            remote_managed: app.is_remote_managed_run(&run)?,
             origin: app
                 .task_show(task_id)
                 .ok()
@@ -5349,15 +5375,9 @@ pub fn rerun_conversation_task_vm(
                 .map(|origin| origin.as_str().to_string())
                 .unwrap_or_default(),
             workflow_template_id: None,
-            direct_config: read_conversation_metadata(app, task_id)
-                .and_then(|metadata| metadata.direct_config),
-            agent_identity: read_conversation_metadata(app, task_id)
-                .and_then(|metadata| metadata.agent_identity),
-            last_activity_at: read_conversation_metadata(app, task_id).and_then(|metadata| {
-                metadata
-                    .last_activity_at
-                    .or_else(|| Some(metadata.created_at))
-            }),
+            direct_config: metadata.direct_config,
+            agent_identity: metadata.agent_identity,
+            last_activity_at: metadata.last_activity_at.or(Some(metadata.created_at)),
             run_status: enum_label(&run.status),
             run_outcome: None,
             session_tree: ConversationSessionTreeVm {
@@ -7843,6 +7863,62 @@ mod tests {
     }
 
     #[test]
+    fn conversation_rerun_rejects_remote_managed_workflow_and_auto_before_pause() {
+        for mode in ["workflow", "auto"] {
+            let temp = tempfile::tempdir().unwrap();
+            let app = App::new(Utf8Path::from_path(temp.path()).unwrap().to_owned());
+            write_trace_order_fixture(&app);
+            let task = "task-trace";
+            let path = app.paths.run_file(task, "run-001");
+            let mut run: gold_band::runtime::RunState =
+                gold_band::storage::read_json(&path).unwrap();
+            run.status = gold_band::domain::RunStatus::Running;
+            run.outcome = None;
+            run.reconcile_legacy_execution();
+            run.execution.remote_managed = Some(true);
+            gold_band::storage::write_json(&path, &run).unwrap();
+            write_sidebar_conversation_metadata_fixture(&app, task, mode, &run.updated_at);
+            let before = fs::read(&path).unwrap();
+
+            let result = rerun_conversation_task_vm(&app, &app.paths.project_id, task);
+
+            let after: gold_band::runtime::RunState = gold_band::storage::read_json(&path).unwrap();
+            assert_eq!(
+                after.status, run.status,
+                "{mode}: must not pause a remote run"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(fs::read_dir(app.paths.runs_dir(task)).unwrap().count(), 1);
+            assert_eq!(
+                crate::commands::command_error(result.unwrap_err()).code,
+                "multica.node-delivery-unavailable"
+            );
+            let vm = conversation_run_vm(&app, &app.paths.project_id, task, &run.id, None).unwrap();
+            assert_eq!(vm.run_mode, mode);
+            assert_eq!(serde_json::to_value(vm).unwrap()["remoteManaged"], true);
+        }
+    }
+
+    #[test]
+    fn conversation_rerun_rejects_unreadable_latest_run_without_migrating_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = App::new(Utf8Path::from_path(temp.path()).unwrap().to_owned());
+        write_trace_order_fixture(&app);
+        let task = "task-trace";
+        let first = app.paths.run_file(task, "run-001");
+        let before = fs::read(&first).unwrap();
+        let latest = app.paths.run_file(task, "run-002");
+        fs::create_dir_all(latest.parent().unwrap()).unwrap();
+        fs::write(&latest, "not JSON").unwrap();
+
+        let error = rerun_conversation_task_vm(&app, &app.paths.project_id, task).unwrap_err();
+
+        assert!(error.is::<serde_json::Error>(), "{error:#}");
+        assert_eq!(fs::read(&first).unwrap(), before);
+        assert_eq!(fs::read_dir(app.paths.runs_dir(task)).unwrap().count(), 2);
+    }
+
+    #[test]
     fn conversation_new_run_and_rerun_publish_canonical_started_facts() {
         let app = App::new(temp_repo_root()).with_provider_diagnostics_source(Arc::new(|| {
             Ok(std::collections::BTreeMap::from([(
@@ -7909,6 +7985,14 @@ mod tests {
             rerun_conversation_task_vm(&app, &input.project_id, &created.task.task_id).unwrap();
 
         assert_ne!(created.run.run_id, rerun.run_id);
+        assert_eq!(
+            serde_json::to_value(&created.run).unwrap()["remoteManaged"],
+            false
+        );
+        assert_eq!(
+            serde_json::to_value(&rerun).unwrap()["remoteManaged"],
+            false
+        );
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].0, input.project_id);

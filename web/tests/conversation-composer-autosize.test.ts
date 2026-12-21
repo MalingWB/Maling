@@ -41,7 +41,7 @@ describe('conversation composer autosize contract', () => {
 
   it('delegates composer scrolling to the wrapper so the chip scrolls with the first line', () => {
     // 会话主页 composer：textarea 不再自带 320px 上限，滚动统一由包装层接管，
-    // multica chip / 斜杠标签（绝对定位在包装层内）随正文首行滚出视野，不再悬浮遮挡。
+    // 铸造 chip / 斜杠标签（绝对定位在包装层内）随正文首行滚出视野，不再悬浮遮挡。
     expect(composerSource).toContain('maxHeight={null}');
     expect(composerSource).not.toContain('textareaMaxHeightPx');
     // The adornment must be inside the scroller. Its ref and resize style may
@@ -52,7 +52,7 @@ describe('conversation composer autosize contract', () => {
     expect(adornmentSource).toContain(
       '${COMPOSER_LEADING_ADORNMENT_SLOT_CLASS_NAME} left-0 top-2 max-w-full',
     );
-    // 窄宽度契约：并排槽（slash 标签 + multica chip）受滚动容器宽度约束，溢出由 chip truncate 消化。
+    // 窄宽度契约：并排槽（slash 标签 + 铸造 chip）受滚动容器宽度约束，溢出由 chip truncate 消化。
     expect(adornmentSource).toContain('max-w-full');
     expect(adornmentSource).toContain('min-w-0');
   });

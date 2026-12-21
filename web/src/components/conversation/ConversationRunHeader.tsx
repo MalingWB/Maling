@@ -149,7 +149,7 @@ export function ConversationRunHeader({
             </Tooltip>
           ) : null}
 
-          {!isDirect ? <Tooltip>
+          {!isDirect && !run.remoteManaged ? <Tooltip>
             <TooltipTrigger asChild>
               <Button variant="ghost" size="icon" className="size-5.5" disabled={readOnly} aria-label={isRunning ? t('conversation.runtime.rerunConfirmAction') : t('conversation.runtime.rerun')} onClick={onRerun}>
                 <RotateCcw className="size-3.5" />

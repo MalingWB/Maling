@@ -1,4 +1,4 @@
-import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, ManagedAgentInput, MulticaSettingsVm, MulticaUpstreamPullEventVm, MulticaUpstreamPullPendingVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteConversationStartVm, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, RemoteTaskVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
+import type { AcpSessionVm, AppBootstrapVm, AppExitRequestVm, AppearancePreference, AutoTemplate, ConnectionRefVm, ConversationAutoConfigVm, ConversationCreateResultVm, ConversationPinnedTaskPageVm, ConversationRecentTaskPageVm, ConversationRunModeVm, ConversationRunSummaryPageVm, ConversationRunVm, ConversationSearchResultVm, ConversationSidebarBootstrapVm, ConversationTaskPageVm, ConversationTaskRowVm, ConversationTerminalResultVm, ConversationValidationResultVm, ConversationWorkspaceVm, CreateTaskInput, DeleteImChannelResultVm, DesktopLanguage, ForgeCompileOutcomeVm, ForgeSessionCreatedVm, ForgeSourceDigestVm, ForgeSourceSummaryVm, ForgeSpecVm, GitOperationVm, GitStateChangedEventVm, ImChannelSnapshotVm, ImSettingsVm, ImportProfilesResult, InstalledPluginVm, ManagedAgentInput, MulticaSettingsVm, PersonalAnalyticsSnapshotVm, PersonalizationPreference, PreferencesVm, ProfileInput, RemoteExecutionSummaryVm, RemoteImageTrustVm, RemoteIssueBoardVm, RemoteSkillDetailVm, RemoteSkillListItemVm, RemoteSkillPullEventVm, RemoteSkillPullReportVm, ResolveAppExitInput, RoundSelection, RunScheduledTaskResultVm, RuntimeAssetInstalledEventVm, RuntimeAssetUninstalledEventVm, ScheduledNativeNotificationInputVm, ScheduledNotificationEventVm, ScheduledTaskDiagnosticsVm, WorkflowDsl, WorkflowModelBindings, WorkspaceFileChangedEventVm } from '../types';
 import type { AcpSessionUpdatedEventVm, ConversationRunStateUpdatedEventVm, ConversationTerminalResultUpdatedEventVm, ForgeTurnSettledEventVm, RuntimeApi, ScheduledOccurrenceUpdatedEventVm, ScheduledTaskUpdatedEventVm } from './client';
 import type { RetryCurrentNodeRequest } from '../types';
 import { BROWSER_ADDRESS_SUGGESTION_ACTION_EVENT } from './client';
@@ -13,8 +13,6 @@ import {
   GIT_STATE_CHANGED_EVENT,
   GITHUB_OPERATION_UPDATED_EVENT,
   INTERVENTION_NAVIGATE_EVENT,
-  MULTICA_UPSTREAM_PULL_PENDING_EVENT,
-  MULTICA_UPSTREAM_PULL_SETTLED_EVENT,
   PERSONAL_ANALYTICS_UPDATED_EVENT,
   REMOTE_SOURCE_SETTINGS_UPDATED_EVENT,
   REMOTE_TASKS_UPDATED_EVENT,
@@ -282,21 +280,6 @@ export const desktopApi: RuntimeApi = {
       else listener(payload);
     });
     return () => unlisten();
-  },
-  async subscribeUpstreamPullEvents(listener) {
-    if (!isTauriRuntime()) return noopUnlisten;
-    const unlistenPending: UnlistenFn = await listen<MulticaUpstreamPullEventVm>(MULTICA_UPSTREAM_PULL_PENDING_EVENT, (event) => listener(event.payload));
-    const unlistenSettled: UnlistenFn = await listen<MulticaUpstreamPullEventVm>(MULTICA_UPSTREAM_PULL_SETTLED_EVENT, (event) => listener(event.payload));
-    return () => {
-      unlistenPending();
-      unlistenSettled();
-    };
-  },
-  decideUpstreamPull(taskId, nodeId, decision, manualText) {
-    return invokeCommand<void>('decide_upstream_pull', { taskId, nodeId, decision, manualText: manualText ?? null });
-  },
-  listUpstreamPullPendings(taskId: string) {
-    return invokeCommand<MulticaUpstreamPullPendingVm[]>('list_upstream_pull_pendings', { taskId });
   },
   async subscribeRemoteSourceSettingsUpdates(listener) {
     if (!isTauriRuntime()) return noopUnlisten;
@@ -825,17 +808,8 @@ export const desktopApi: RuntimeApi = {
   getRemoteExecutionHistory(workspaceId) {
     return invokeCommand<RemoteExecutionSummaryVm>('get_remote_execution_history', { workspaceId });
   },
-  getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId) {
-    return invokeCommand<RemoteTaskVm>('get_remote_task_requirement', { taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId });
-  },
-  startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId) {
-    return invokeCommand<RemoteConversationStartVm>('start_remote_conversation_run', { input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId });
-  },
   removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin) {
     return invokeCommand<boolean>('remove_remote_completed_task', { remoteTaskId, workspaceId, bindingGeneration, locator, origin });
-  },
-  rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId) {
-    return invokeCommand<string>('rerun_remote_issue', { workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId });
   },
   async pickLocalDirectory() {
     const { open } = await import('@tauri-apps/plugin-dialog');

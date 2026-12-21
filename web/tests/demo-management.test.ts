@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createDemoApi } from '../../marketing/demo/api';
 import { demoPageFromHash } from '../../marketing/demo/routes';
+import { demoSidebar } from '../../marketing/demo/fixtures';
 
 describe('demo management read contracts', () => {
   it('routes management pages and schedule creation without a server rewrite', () => {
@@ -22,7 +23,7 @@ describe('demo management read contracts', () => {
     expect((await api.listScheduledTasks(null))[0].title).not.toBe('changed');
     await expect(api.getScheduledTask('other', tasks[0].id)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
   });
-  it('exposes four requirement states and reads only the selected requirement', async () => {
+  it('keeps mirrored requirements separate from running tasks and local history', async () => {
     const api = createDemoApi();
     await expect(api.requestMulticaWorkspaceSync()).resolves.toBeUndefined();
     const board = await api.getRemoteIssueBoard(null);
@@ -30,15 +31,22 @@ describe('demo management read contracts', () => {
     const workspaceId = board.workspaces[0].id;
     const { tasks } = await api.getRemoteExecutionSummary(workspaceId);
     const history = await api.getRemoteExecutionHistory(workspaceId);
-    expect(tasks.map(task => task.status)).toEqual(['queued', 'running']);
-    expect(history.tasks.map(task => task.status)).toEqual(['completed', 'failed']);
+    expect(tasks.map(task => task.status)).toEqual(['running']);
+    expect(history.tasks.some(task => task.status === 'completed')).toBe(true);
+    const sidebar = demoSidebar((await api.getAppBootstrap()).preferences.language);
+    for (const row of history.tasks) {
+      const issue = cards.find(card => card.issueId === row.issueRef)!;
+      expect(row.title).toBe(issue.title);
+      if (!row.runId) continue;
+      const local = sidebar.tasksByWorkspace[row.projectId!].find(task => task.taskId === row.localTaskId)!;
+      const run = await api.getConversationRun(row.projectId!, row.localTaskId!, row.runId);
+      expect.soft(row.title).toBe(local.title);
+      expect.soft(row.status).toBe(run.runOutcome === 'failure' ? 'failed' : run.runStatus);
+    }
     const review = cards.find(card => card.statusCategory === 'in_review');
     expect(review?.assigneeType).toBe('member');
     expect(tasks.some(task => task.issueRef === review?.issueId)).toBe(false);
-    expect(tasks.every((item) => item.requirement === null)).toBe(true);
-    expect((await api.getRemoteTaskRequirement(tasks[0].id, tasks[0].workspaceId, board.bindingGeneration, tasks[0].issueRef)).requirement).toBe(tasks[0].title);
-    await expect(api.getRemoteTaskRequirement(tasks[0].id, workspaceId, board.bindingGeneration + 1, tasks[0].issueRef)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
-    await expect(api.getRemoteTaskRequirement(tasks[0].id, 'other', board.bindingGeneration, tasks[0].issueRef)).rejects.toMatchObject({ code: 'demo.resource-not-found' });
+    expect(cards.some(card => card.statusCategory === 'todo')).toBe(true);
   });
   it('reads fake source control and run files while rejecting arbitrary paths and writes', async () => {
     const api = createDemoApi();
@@ -54,12 +62,8 @@ describe('demo management read contracts', () => {
     try {
       const board = await api.getRemoteIssueBoard(null);
       const workspaceId = board.workspaces[0].id;
-      const { tasks } = await api.getRemoteExecutionSummary(workspaceId);
-      const queued = tasks.find(task => task.status === 'queued')!;
       const completed = (await api.getRemoteExecutionHistory(workspaceId)).tasks.find(task => task.status === 'completed')!;
       const forbidden = { code: 'demo.operation-unavailable' };
-      await expect(api.startRemoteConversationRun({ projectId: 'default', content: queued.title, runMode: 'auto' }, queued.id, workspaceId, [], board.bindingGeneration, queued.issueRef)).rejects.toMatchObject(forbidden);
-      await expect(api.rerunRemoteIssue(workspaceId, completed.issueRef!, board.bindingGeneration)).rejects.toMatchObject(forbidden);
       await expect(api.removeRemoteCompletedTask(completed.id, workspaceId, board.bindingGeneration, { projectId: completed.projectId!, taskId: completed.localTaskId!, runId: completed.runId! }, 'demo')).rejects.toMatchObject(forbidden);
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {

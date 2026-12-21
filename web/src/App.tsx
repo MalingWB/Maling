@@ -1,4 +1,3 @@
-import type { ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
 import { listen } from '@tauri-apps/api/event';
 import { applyAgentDiagnosticUpdate, applyAgentModelConfigUpdate, AGENT_MODEL_CONFIG_UPDATED_EVENT, type AgentModelConfigUpdate } from '@/lib/agent-diagnostic-update';
 import { setChannelAppName } from '@/lib/channel-app-name';
@@ -72,7 +71,6 @@ import {
   deleteRecentDesktopWallpaper,
   selectThemeDesktopWallpaper,
   saveDesktopWallpaperFit,
-  startRemoteConversationRun,
   startRun,
   unpinConversation,
   updateTaskMetadata,
@@ -180,7 +178,6 @@ import {
 } from './components/conversation/ConversationSidebar';
 import { ProjectRunModeManagement } from './pages/ProjectRunModeManagement';
 import { RunModeManagementPage } from './pages/RunModeManagementPage';
-import { RemoteTaskPreparationPage, type RemotePreparation } from './pages/RemoteTaskPreparationPage';
 import { RemoteTaskManagementPage } from './pages/RemoteTaskManagementPage';
 import { ScheduledTaskManagementPage } from './pages/ScheduledTaskManagementPage';
 import { ConnectionsTerminalPage } from './pages/ConnectionsTerminalPage';
@@ -311,7 +308,6 @@ import type {
   ConversationTaskRowVm,
   ConversationPage,
   ConversationCreateInput,
-  ConversationRunLocatorVm,
   ConversationRunModeVm,
   ConversationWorkLocation,
   ConversationRunVm,
@@ -548,7 +544,7 @@ export function App() {
   } | null>(null);
   const [primaryModule, setPrimaryModule] = useState<PrimaryModule>(initialRoute.module);
   const [taskPage, setTaskPage] = useState<TaskPage>(initialRoute.taskPage);
-  const [conversationPage, setConversationPage] = useState<ConversationPage & { preparation?: RemotePreparation }>(initialRoute.conversationPage);
+  const [conversationPage, setConversationPage] = useState<ConversationPage>(initialRoute.conversationPage);
   const [runLoadFailure, setRunLoadFailure] = useState<{ page: ConversationPage; message: string } | null>(null);
   const scheduledTaskCreatedNotice = useScheduledTaskCreatedNotice();
   const [workflowRepairTarget, setWorkflowRepairTarget] = useState<WorkflowRepairTarget | null>(null);
@@ -714,7 +710,7 @@ export function App() {
     const currentPage = conversationPageRef.current;
     const currentRun = conversationRunRef.current;
     if (currentPage.kind !== 'conversation-run' || !currentRun || !conversationPageMatchesRun(currentPage, currentRun)) return;
-    if (!node.retryable || !node.roundId || !node.nodeId || !node.attemptId) return;
+    if (currentRun.remoteManaged || !node.retryable || !node.roundId || !node.nodeId || !node.attemptId) return;
     const request = {
       projectId: currentRun.projectId,
       taskId: currentRun.taskId,
@@ -1216,7 +1212,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         return true;
       }
       const error = await submitConversationInput({ projectId: anchorProjectId, runMode: 'direct', directConfig: mode.directConfig,
-        content, forgeSourceItems: items, workLocation: 'main' }, null, [], true);
+        content, forgeSourceItems: items, workLocation: 'main' }, [], true);
       if (error !== null) { setError(error); return false; }
       return true;
     } catch (err) { if (stillAtSource()) setError(displayAppError(t, err)); return false; }
@@ -1582,7 +1578,6 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       setUiMode(nextRoute.uiMode);
       setPrimaryModule(nextRoute.module);
       setTaskPage(nextRoute.taskPage);
-      if (nextRoute.conversationPage.kind === 'conversation-home') composerDraftRef.current?.detachSendingRemote();
       conversationPageRef.current = nextRoute.conversationPage;
       setConversationPage(nextRoute.conversationPage);
       setWorkspacePickerOpen(false);
@@ -2248,7 +2243,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     };
   }, []);
 
-  // 远程任务生命周期（claim/start/terminal）→ 同步本地侧栏：远程任务执行会在本地工作空间
+  // 远程任务状态变更→ 同步本地侧栏：远程任务执行会在本地工作空间
   // 创建会话任务、完成时更新状态。订阅 remote-tasks-updated 让本地侧栏即时反映这些变化
   // （对齐正常 createConversationRun 路径的手动 sidebar refresh，避免远程路径漏刷新）。
   // 复用 useEventDrivenRefresh：事件风暴去重 + 异步 unlisten 防泄漏。刷新直接走 main 的
@@ -2872,7 +2867,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     return () => window.removeEventListener(OPEN_BROWSER_PAGE_EVENT, openBrowser);
   }, [primaryModule, taskPage]);
 
-  function onSelectConversation(page: ConversationPage & { preparation?: RemotePreparation }, restoreWindow = false) {
+  function onSelectConversation(page: ConversationPage, restoreWindow = false) {
     if (page.kind === 'browser' && !restoreWindow) {
       const browser = browserResource(t('workspace.browser.title'));
       if (workspaceWindowOwner(browser)) {
@@ -2958,7 +2953,6 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
         };
       }
     }
-    if (page.kind === 'conversation-home' && !page.preparation) composerDraftRef.current?.detachSendingRemote();
     conversationPageRef.current = page;
     setConversationPage(page);
     if (page.kind === 'agents') {
@@ -3357,7 +3351,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
     </WorkflowGraphDirectionProvider>
   );
 
-  async function submitConversationInput(input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
+  async function submitConversationInput(input: ConversationCreateInput, sentAttachments?: readonly { id: string; name: string }[], assetEntry = false) {
     const nextMode: ConversationRunModeVm = input.runMode === 'direct'
       ? { mode: 'direct' }
       : input.runMode === 'auto'
@@ -3367,41 +3361,22 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           workflowTemplateId: input.workflowTemplateId ?? conversationRunMode.workflowTemplateId,
           optionalEntryPreferences: conversationRunMode.optionalEntryPreferences,
         };
-    const origin = conversationPage;
-    const ownsView = () => !remote || (conversationPageRef.current === origin && composerDraftRef.current?.remote === remote);
-    // The composer shows progress for its own remote send. A different draft can be edited or sent independently.
-    if (!remote) setBusy(true);
-    if (!assetEntry && ownsView()) void updateConversationRunMode(nextMode, input.projectId);
+    setBusy(true);
+    if (!assetEntry) void updateConversationRunMode(nextMode, input.projectId);
     try {
       const validation = await validateConversationCreate(input);
       if (!validation.valid) {
-        if (ownsView()) setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems));
+        setWorkflowRepairTarget(workflowRepairTargetFromMissingItems(validation.missingItems));
         return validation.missingItems.map((m) => t(`conversation.validation.${m.code}`, { defaultValue: m.label || m.code })).join('\n');
       }
-      if (ownsView()) setWorkflowRepairTarget(null);
-      let locator: ConversationRunLocatorVm;
-      if (remote) {
-        const receipt = await startRemoteConversationRun(input, remote.remoteTaskId, remote.workspaceId, remote.excludedAttachmentIds, remote.bindingGeneration, remote.expectedIssueId, remote.expectedRuntimeId);
-        // The caller settles the submitted binding. A receipt for another view must not promote its tabs or navigate.
-        if (!ownsView()) return null;
-        if (receipt.status === 'unknown') {
-          setError({ title: t('status.warning'), message: t('conversation.composer.startUnconfirmed', { page: t('conversation.sidebar.remoteTaskManagement') }) });
-        }
-        if (!receipt.locator) {
-          setHomeConnection(null);
-          return null;
-        }
-        locator = receipt.locator;
-      } else {
-        const { task, run } = await createConversationRun(!assetEntry && homeConnection
-          ? { ...input, connectionId: homeConnection.id }
-          : input);
-        applyConversationTask(task);
-        updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
-        applyConversationRunSnapshot(run, 'create');
-        locator = run;
-      }
-      const { projectId, taskId, taskUuid, runId } = locator;
+      setWorkflowRepairTarget(null);
+      const { task, run } = await createConversationRun(!assetEntry && homeConnection
+        ? { ...input, connectionId: homeConnection.id }
+        : input);
+      applyConversationTask(task);
+      updateConversationSessionFollow('auto', run.sessionTree.selectedSessionKey ?? null, run);
+      applyConversationRunSnapshot(run, 'create');
+      const { projectId, taskId, taskUuid, runId } = run;
       const conversationScope = createConversationWorkspaceScope({ projectId, taskId, taskUuid, runId });
       if (!assetEntry) conversationWorkspaceStore.promoteDraft(
         createDraftConversationWorkspaceScope(input.projectId),
@@ -3426,7 +3401,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       }
       rememberConversationWorkspace(projectId);
       if (!assetEntry) {
-        if (!remote) resetConversationComposerDraft(composerDraftRef.current);
+        resetConversationComposerDraft(composerDraftRef.current);
         setHomeConnection(null);
       }
       const page = { kind: 'conversation-run', projectId, taskId, taskUuid, runId } as const;
@@ -3434,7 +3409,6 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       pushRoute('task-orchestration', taskListPage, page);
       return null;
     } catch (err) {
-      if (!ownsView()) return displayAppError(t, err);
       const gitRequirementDetailsValue = gitRequirementDetails(err);
       if (gitRequirementDetailsValue) {
         setGitRequirement({
@@ -3448,7 +3422,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       }
       return displayAppError(t, err);
     } finally {
-      if (!remote) setBusy(false);
+      setBusy(false);
     }
   }
 
@@ -3524,16 +3498,6 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
           />
         </TooltipProvider>
       );
-    }
-    if (conversationPage.kind === 'conversation-home' && conversationPage.preparation) {
-      return <RemoteTaskPreparationPage request={conversationPage.preparation}
-        onReady={(text, binding) => {
-          if (conversationPageRef.current !== conversationPage || !composerDraftRef.current) return;
-          selectDraftConversationWorkspace(activeWorkspaceIdRef.current ?? conversationSidebar.lastActiveWorkspaceId ?? null);
-          composerDraftRef.current.prefill(text, binding);
-          setConversationPage({ kind: 'conversation-home' });
-        }}
-        onBack={() => onSelectConversation({ kind: 'remote-tasks' })} />;
     }
     if (conversationPage.kind === 'conversation-home' || conversationPage.kind === 'scheduled-task-create') {
       return (
@@ -3654,13 +3618,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
       return (
         <RemoteTaskManagementPage
           onSelectRun={(projectId, taskId, runId) => {
-            setConversationPage({ kind: 'conversation-run', projectId, taskId, runId });
-          }}
-          onPrepareRemoteTask={(preparation) => {
-            // Direct rows have already prefilled. Issue rows commit the workspace only with onReady.
-            if (!preparation) selectDraftConversationWorkspace(activeWorkspaceIdRef.current ?? conversationSidebar.lastActiveWorkspaceId ?? null);
-            const home = { kind: 'conversation-home' as const, preparation };
-            onSelectConversation(home);
+            onSelectConversation({ kind: 'conversation-run', projectId, taskId, runId });
           }}
         />
       );
@@ -3700,7 +3658,7 @@ ${forgeItemsPrefillMarkdown(t, summary)}`;
             conversationRunCache.updateViewState(conversationRun, { sessionTreeExpansion });
           }}
           onRerun={() => {
-            if (!conversationRun) return;
+            if (!conversationRun || conversationRun.remoteManaged) return;
             rerunConversationTask(conversationRun.projectId, conversationRun.taskId)
               .then((run) => {
                 rememberConversationWorkspace(run.projectId);

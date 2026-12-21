@@ -11,7 +11,8 @@ use tempfile::{Builder, TempDir};
 use uuid::{Uuid, Variant};
 
 use crate::multica_delivery::{
-    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, OutputSchema, SchemaError, parse_delivery_v1,
+    DeliveryError, FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, OutputSchema,
+    SchemaError, parse_delivery_v1, safe_file_name,
 };
 
 #[cfg(test)]
@@ -19,6 +20,8 @@ mod tests;
 
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const BUFFER_BYTES: usize = 64 * 1024;
+pub(super) const MAX_MATERIALS_BYTES: usize = 64 * 1024;
+const MATERIALS: &str = "materials.json";
 const RESULT: &str = "result.json";
 const FILES: &str = "files";
 const SNAPSHOT_PREFIX: &str = "snapshot-";
@@ -33,6 +36,8 @@ pub enum FileError {
     Changed,
     #[error("delivery_attachment_limit")]
     AttachmentLimit { field: String },
+    #[error("delivery_invalid_materials")]
+    InvalidMaterials,
     #[error("delivery_material_unregistered")]
     UnregisteredMaterial { field: String },
     #[error("delivery_invalid_snapshot")]
@@ -83,6 +88,19 @@ impl Frozen {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialsManifest {
+    files: Vec<String>,
+}
+
+struct Input {
+    field: String,
+    name: String,
+    source: Source,
+    material_digest: Option<[u8; 32]>,
+}
+
 #[derive(Debug)]
 pub(super) struct OutputDir {
     // Close the pinned handles before TempDir tries to remove them on Windows.
@@ -122,40 +140,115 @@ impl OutputDir {
         Ok(())
     }
 
-    pub(super) fn freeze(&self, root: &Path, schema: &OutputSchema) -> Result<Frozen, FileError> {
+    pub(super) fn freeze_materials(&self, root: &Path) -> Result<Frozen, FileError> {
+        self.freeze_files(
+            root,
+            MATERIALS,
+            MAX_MATERIALS_BYTES,
+            FileError::InvalidMaterials,
+            |bytes| {
+                // Serde accepts positional arrays for structs; this wire format is object-only.
+                if bytes.trim_ascii_start().first() != Some(&b'{') {
+                    return Err(FileError::InvalidMaterials);
+                }
+                let manifest: MaterialsManifest =
+                    serde_json::from_slice(bytes).map_err(|_| FileError::InvalidMaterials)?;
+                if !(1..=MAX_LOCAL_ATTACHMENTS).contains(&manifest.files.len())
+                    || !manifest.files.iter().all(|name| safe_file_name(name))
+                {
+                    return Err(FileError::InvalidMaterials);
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut inputs = Vec::with_capacity(manifest.files.len());
+                for name in manifest.files {
+                    let source = Source::open(&self.files, &name)?;
+                    // Also reject filesystem aliases, not just repeated JSON strings.
+                    if !seen.insert(source.stamp.identity) {
+                        return Err(FileError::InvalidMaterials);
+                    }
+                    inputs.push(Input {
+                        field: Uuid::new_v4().to_string(),
+                        name,
+                        source,
+                        material_digest: None,
+                    });
+                }
+                Ok(inputs)
+            },
+        )
+    }
+
+    pub(super) fn freeze(
+        &self,
+        root: &Path,
+        schema: &OutputSchema,
+        materials: Option<&Frozen>,
+    ) -> Result<Frozen, FileError> {
+        self.freeze_files(
+            root,
+            RESULT,
+            MAX_DELIVERY_BYTES,
+            FileError::Delivery(DeliveryError::TooLarge),
+            |bytes| {
+                let delivery = parse_delivery_v1(bytes).map_err(FileError::Delivery)?;
+                schema.validate(&delivery)?;
+                let mut inputs = Vec::new();
+                for (field, value) in delivery.fields().into_iter().flatten() {
+                    let (name, source, material_digest) = match value {
+                        FieldValue::Material(id) => {
+                            let missing = || FileError::UnregisteredMaterial {
+                                field: field.clone(),
+                            };
+                            let set = materials.ok_or_else(missing)?;
+                            let material = set
+                                .attachments
+                                .iter()
+                                .find(|a| &a.field == id)
+                                .ok_or_else(missing)?;
+                            let source = snapshot_source(root, set.id(), material)?;
+                            (&material.name, source, Some(material.digest))
+                        }
+                        FieldValue::File(name) => (name, Source::open(&self.files, name)?, None),
+                        FieldValue::Number(_) | FieldValue::Text(_) => continue,
+                    };
+                    inputs.push(Input {
+                        field: field.clone(),
+                        name: name.clone(),
+                        source,
+                        material_digest,
+                    });
+                }
+                Ok(inputs)
+            },
+        )
+    }
+
+    fn freeze_files(
+        &self,
+        root: &Path,
+        manifest: &str,
+        limit: usize,
+        too_large: FileError,
+        resolve: impl FnOnce(&[u8]) -> Result<Vec<Input>, FileError>,
+    ) -> Result<Frozen, FileError> {
         self.check_anchors(root)?;
-        let mut candidate = Source::open(&self.turn, RESULT)?;
-        if candidate.stamp.bytes > MAX_DELIVERY_BYTES as u64 {
-            return Err(FileError::Delivery(DeliveryError::TooLarge));
+        let mut candidate = Source::open(&self.turn, manifest)?;
+        if candidate.stamp.bytes > limit as u64 {
+            return Err(too_large);
         }
         let mut result = Vec::with_capacity(candidate.stamp.bytes as usize);
         let mut buffer = vec![0; BUFFER_BYTES];
         let result_digest = candidate.stream(&mut result, &mut buffer)?;
-        let delivery = parse_delivery_v1(&result).map_err(FileError::Delivery)?;
-        schema.validate(&delivery)?;
-
-        // M0 bounds this list to ten. Pin all inputs and reject aggregate
+        // Both parsers bound the list to ten. Pin all inputs and reject aggregate
         // overflow before creating the snapshot or copying any payload.
-        let mut sources = Vec::new();
+        let mut sources = resolve(&result)?;
         let mut remaining = MAX_ATTACHMENT_BYTES;
-        for (field, value) in delivery.fields().into_iter().flatten() {
-            match value {
-                FieldValue::Material(_) => {
-                    return Err(FileError::UnregisteredMaterial {
-                        field: field.clone(),
-                    });
-                }
-                FieldValue::File(name) => {
-                    let source = Source::open(&self.files, name)?;
-                    remaining = remaining.checked_sub(source.stamp.bytes).ok_or_else(|| {
-                        FileError::AttachmentLimit {
-                            field: field.clone(),
-                        }
-                    })?;
-                    sources.push((field, name, source));
-                }
-                FieldValue::Number(_) | FieldValue::Text(_) => {}
-            }
+        for input in &sources {
+            remaining = remaining
+                .checked_sub(input.source.stamp.bytes)
+                .ok_or_else(|| FileError::AttachmentLimit {
+                    field: input.field.clone(),
+                })?;
         }
 
         let id = Uuid::new_v4().to_string();
@@ -164,17 +257,23 @@ impl OutputDir {
             .rand_bytes(0)
             .tempdir_in(root)?;
         let mut attachments = Vec::with_capacity(sources.len());
-        for (field, name, source) in &mut sources {
-            let mut dest = File::create_new(dir.path().join(blob_name(field)))?;
-            let digest = source.stream(&mut dest, &mut buffer)?;
+        for input in &mut sources {
+            let mut dest = File::create_new(dir.path().join(blob_name(&input.field)))?;
+            let digest = input.source.stream(&mut dest, &mut buffer)?;
+            if input
+                .material_digest
+                .is_some_and(|expected| expected != digest)
+            {
+                return Err(FileError::InvalidSnapshot);
+            }
             dest.sync_all()?;
-            if dest.metadata()?.len() != source.stamp.bytes {
+            if dest.metadata()?.len() != input.source.stamp.bytes {
                 return Err(FileError::Changed);
             }
             attachments.push(Attachment {
-                field: field.to_string(),
-                name: name.to_string(),
-                bytes: source.stamp.bytes,
+                field: input.field.clone(),
+                name: input.name.clone(),
+                bytes: input.source.stamp.bytes,
                 digest,
             });
         }
@@ -183,12 +282,16 @@ impl OutputDir {
             File::open(dir.path())?.sync_all()?;
             File::open(root)?.sync_all()?;
         }
-        // Re-read the same handles, not a path selected after the copy. Also
-        // check their directory entries to catch replacement by a new inode.
-        for ((_, name, source), attachment) in sources.iter_mut().zip(&attachments) {
-            source.verify(&self.files, name, attachment.digest, &mut buffer)?;
+        // Recheck mutable inputs against their handles and directory entries. The
+        // bytes copied from private materials already matched their frozen digest.
+        for (input, attachment) in sources.iter_mut().zip(&attachments) {
+            if input.material_digest.is_none() {
+                input
+                    .source
+                    .verify(&self.files, &input.name, attachment.digest, &mut buffer)?;
+            }
         }
-        candidate.verify(&self.turn, RESULT, result_digest, &mut buffer)?;
+        candidate.verify(&self.turn, manifest, result_digest, &mut buffer)?;
         self.check_anchors(root)?;
         Ok(Frozen {
             result,
@@ -223,17 +326,22 @@ pub(super) fn remove_snapshot(root: &Path, id: &str) -> Result<(), FileError> {
     Ok(())
 }
 
+fn snapshot_source(root: &Path, id: &str, attachment: &Attachment) -> Result<Source, FileError> {
+    let parent = cap::open_ambient_dir(root, cap_std::ambient_authority())?;
+    let dir = directory(&parent, snapshot_name(id)?.as_ref())?;
+    let source = Source::open(&dir, &blob_name(&attachment.field))?;
+    if attachment.bytes > MAX_ATTACHMENT_BYTES || source.stamp.bytes != attachment.bytes {
+        return Err(FileError::InvalidSnapshot);
+    }
+    Ok(source)
+}
+
 pub(super) fn open_verified(
     root: &Path,
     id: &str,
     attachment: &Attachment,
 ) -> Result<File, FileError> {
-    let parent = cap::open_ambient_dir(root, cap_std::ambient_authority())?;
-    let dir = directory(&parent, snapshot_name(id)?.as_ref())?;
-    let mut source = Source::open(&dir, &blob_name(&attachment.field))?;
-    if attachment.bytes > MAX_ATTACHMENT_BYTES || source.stamp.bytes != attachment.bytes {
-        return Err(FileError::InvalidSnapshot);
-    }
+    let mut source = snapshot_source(root, id, attachment)?;
     if source.stream(io::sink(), &mut vec![0; BUFFER_BYTES])? != attachment.digest {
         return Err(FileError::InvalidSnapshot);
     }

@@ -820,28 +820,8 @@ export function getRemoteExecutionHistory(workspaceId: string) {
   return getRuntimeApi().getRemoteExecutionHistory(workspaceId);
 }
 
-export function getRemoteTaskRequirement(taskId: string, workspaceId: string, bindingGeneration: number, expectedIssueId: string | null, expectedRuntimeId?: string) {
-  return getRuntimeApi().getRemoteTaskRequirement(taskId, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId);
-}
-
-export function startRemoteConversationRun(
-  input: Parameters<ReturnType<typeof getRuntimeApi>['startRemoteConversationRun']>[0],
-  remoteTaskId: string,
-  workspaceId: string,
-  excludedAttachmentIds: string[],
-  bindingGeneration: number,
-  expectedIssueId: string | null,
-  expectedRuntimeId?: string,
-) {
-  return getRuntimeApi().startRemoteConversationRun(input, remoteTaskId, workspaceId, excludedAttachmentIds, bindingGeneration, expectedIssueId, expectedRuntimeId);
-}
-
 export function removeRemoteCompletedTask(remoteTaskId: string, workspaceId: string, bindingGeneration: number, locator: ConversationRunLocatorVm, origin: string) {
   return getRuntimeApi().removeRemoteCompletedTask(remoteTaskId, workspaceId, bindingGeneration, locator, origin);
-}
-
-export function rerunRemoteIssue(workspaceId: string, issueId: string, bindingGeneration: number, origin: string | undefined, expectedRuntimeId: string): Promise<string> {
-  return getRuntimeApi().rerunRemoteIssue(workspaceId, issueId, bindingGeneration, origin, expectedRuntimeId);
 }
 
 export function pickLocalDirectory() {
@@ -1244,19 +1224,6 @@ export function subscribeRuntimeAssetInstalled(listener: (event: RuntimeAssetIns
 /// multica 被动卸载落地（M5-cw，与安装对称）：按 event.assetType 重拉对应列表（App.tsx 消费）。
 export function subscribeRuntimeAssetUninstalled(listener: (event: RuntimeAssetUninstalledEventVm) => void) {
   return getRuntimeApi().subscribeRuntimeAssetUninstalled?.(listener) ?? Promise.resolve(() => {});
-}
-
-export function subscribeUpstreamPullEvents(listener: Parameters<NonNullable<RuntimeApi['subscribeUpstreamPullEvents']>>[0]) {
-  return getRuntimeApi().subscribeUpstreamPullEvents?.(listener) ?? Promise.resolve(() => {});
-}
-
-export function decideUpstreamPull(taskId: string, nodeId: string, decision: Parameters<RuntimeApi['decideUpstreamPull']>[2], manualText?: string | null) {
-  return getRuntimeApi().decideUpstreamPull(taskId, nodeId, decision, manualText);
-}
-
-export function listUpstreamPullPendings(taskId: string) {
-  // 可选方法兜底空列表（mock runtime api 未实现 = 无 multica 链路，与 browser stub 语义一致）。
-  return getRuntimeApi().listUpstreamPullPendings?.(taskId) ?? Promise.resolve([]);
 }
 
 export function workspaceFilePreviewUrl(token: string, staticFrame = false) {

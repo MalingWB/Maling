@@ -4,6 +4,10 @@
 //! completion fact of the Run.
 use std::sync::{Arc, Mutex};
 
+mod materials;
+use crate::multica_delivery::local::FrozenMaterials;
+use materials::{MaterialCall, Staged};
+
 use anyhow::{Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -15,7 +19,11 @@ use crate::{
     acp::{
         branches::ROOT_BRANCH_ID,
         elicitation::is_pending_elicitation_file_name,
-        events::{AcpAttemptPaths, AcpLifecycleOwner, AcpPromptRetryState, with_prompt_snapshot},
+        events::{
+            AcpAttemptPaths, AcpLatestTurnStatus, AcpLifecycleHeader, AcpLifecycleOwner,
+            AcpLiveTurnActivity, AcpPromptRetryState, read_lifecycle_header_snapshot,
+            with_prompt_snapshot,
+        },
         permission::is_pending_permission_file_name,
         prompt_queue::with_prompt_queue_snapshot,
     },
@@ -29,7 +37,7 @@ use crate::{
         local::{
             DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
             DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
-            FrozenDelivery, StoreError, direct_event_matches, final_worker, outer_candidate,
+            FrozenDelivery, StoreError, direct_event_matches, outer_candidate,
         },
         safe_file_name,
     },
@@ -43,18 +51,20 @@ use crate::{
     storage::{GoldBandPaths, read_json},
 };
 
-/// Background clones retain the binding to suppress legacy output, but only the
-/// local Run verified against the claim's UUIDs may author or publish a delivery.
+/// Only the local Run verified against the claim's UUIDs may author or publish a delivery.
 pub(super) struct Binding {
     paths: GoldBandPaths,
-    task_id: String,
-    run_id: String,
+    initial_locator: PromptFileAttemptLocator,
+    // Only an explicit manual continuation is scoped to one claimed operation.
+    follow_up: Option<AcpLifecycleOwner>,
     mode: ConversationRunMode,
     task: DeliveryTask,
     output_schema: Option<Vec<u8>>,
     current_claim: Box<dyn Fn(&RunState) -> Option<DeliveryTask> + Send + Sync>,
     store: DeliveryStore,
     candidate: Mutex<Candidate>,
+    // The one immediately preceding Staged call is not a draft revision.
+    staged: Mutex<Option<Arc<Staged>>>,
 }
 
 struct Candidate {
@@ -86,9 +96,15 @@ pub struct DeliveryHandle {
 
 #[derive(Clone)]
 enum DeliveryAccess {
-    Author(Arc<Mutex<Option<DeliveryTurn>>>),
+    Author {
+        slot: Arc<Mutex<Option<DeliveryTurn>>>,
+        materials: Option<Arc<FrozenMaterials>>,
+    },
+    Materials(Arc<Mutex<Option<MaterialCall>>>),
     // A retry may replace a candidate without changing the attempt locator.
-    Control { revision: u64 },
+    Control {
+        revision: u64,
+    },
 }
 
 impl std::fmt::Debug for DeliveryHandle {
@@ -119,6 +135,8 @@ pub(crate) enum DeliveryNode<'a> {
     /// decision that this is the first business turn of a Direct conversation.
     Static {
         workflow: &'a ValidatedWorkflow,
+        round: &'a crate::runtime::RoundState,
+        profile_content: Option<&'a str>,
         direct_first_turn: bool,
     },
     /// A leaf of the Run's top-level dynamic graph.
@@ -130,6 +148,29 @@ pub(crate) enum DeliveryNode<'a> {
 
 fn snapshot(attempt_dir: &Utf8Path) -> Utf8PathBuf {
     AcpAttemptPaths::from_attempt_dir(attempt_dir.to_owned()).snapshot
+}
+
+// ACP keeps the claim revision stable while running; settlement closes it once.
+fn check_follow_up(
+    owner: &AcpLifecycleOwner,
+    header: &AcpLifecycleHeader,
+    activity: AcpLiveTurnActivity,
+) -> Result<()> {
+    let terminal = activity == AcpLiveTurnActivity::Idle;
+    ensure!(
+        header.turn_id.as_ref() == Some(&owner.turn_id)
+            && header.operation_id.as_ref() == Some(&owner.operation_id)
+            && owner.revision.checked_add(u64::from(terminal)) == Some(header.revision)
+            && header.live_turn_activity == activity
+            && header.latest_turn_status
+                == if terminal {
+                    AcpLatestTurnStatus::Completed
+                } else {
+                    AcpLatestTurnStatus::None
+                },
+        StoreError::InvalidSource
+    );
+    Ok(())
 }
 
 fn report_delivery_error(stage: &'static str, error: &anyhow::Error) {
@@ -144,12 +185,52 @@ impl App {
     /// from the live owner, never from the proposed task. The callback must be a
     /// short read-only local lookup (no network, delivery DB or ACP admission calls).
     pub fn with_delivery(
+        self,
+        run: &RunState,
+        task: DeliveryTask,
+        output_schema: Option<Vec<u8>>,
+        expected_revision: u64,
+        current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        self.bind_delivery(
+            run,
+            task,
+            output_schema,
+            expected_revision,
+            current_claim,
+            None,
+        )
+    }
+
+    /// Backend-only intent. Bind *after* ACP execution admission, on an ordinary
+    /// turn clone. This does not resume the Run or grant authority to later turns.
+    pub fn with_direct_follow_up_delivery(
+        self,
+        run: &RunState,
+        owner: AcpLifecycleOwner,
+        task: DeliveryTask,
+        output_schema: Option<Vec<u8>>,
+        expected_revision: u64,
+        current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        self.bind_delivery(
+            run,
+            task,
+            output_schema,
+            expected_revision,
+            current_claim,
+            Some(owner),
+        )
+    }
+
+    fn bind_delivery(
         mut self,
         run: &RunState,
         task: DeliveryTask,
         output_schema: Option<Vec<u8>>,
         expected_revision: u64,
         current_claim: impl Fn(&RunState) -> Option<DeliveryTask> + Send + Sync + 'static,
+        follow_up: Option<AcpLifecycleOwner>,
     ) -> Result<Self> {
         let remote = self
             .remote_execution
@@ -165,12 +246,7 @@ impl App {
             .current_execution_locator()
             .ok_or(StoreError::InvalidSource)?;
         ensure!(
-            run.status == RunStatus::Running
-                && matches!(
-                    run.execution.phase,
-                    RuntimeExecutionPhase::PreparingWorkspace | RuntimeExecutionPhase::StartingNode
-                )
-                && run.execution.locator.as_ref() == Some(&cursor)
+            run.execution.locator.as_ref() == Some(&cursor)
                 && run.execution.remote_managed == Some(true)
                 && !run.is_sealed()
                 && run.task_uuid.as_ref() == Some(&task.owner.task_uuid)
@@ -200,7 +276,10 @@ impl App {
         };
         let current = current_run(&self.paths, &locator, &task)?;
         ensure!(
-            current.execution == run.execution && current.status == run.status,
+            current.execution == run.execution
+                && current.status == run.status
+                && current.outcome == run.outcome
+                && matches_locator(&current, &locator),
             StoreError::InvalidSource
         );
         let metadata: ConversationMetadata = read_json(
@@ -223,6 +302,37 @@ impl App {
                 && (mode != ConversationRunMode::Direct || metadata.direct_config.is_some()),
             StoreError::InvalidSource
         );
+        if let Some(owner) = &follow_up {
+            ensure!(
+                mode == ConversationRunMode::Direct
+                    && current.status == RunStatus::Completed
+                    && current.outcome == Some(RunOutcome::Success)
+                    && current.execution.phase == RuntimeExecutionPhase::Terminal
+                    && !owner.turn_id.trim().is_empty()
+                    && owner.turn_id != INITIAL_DIRECT_TURN_ID
+                    && !owner.operation_id.trim().is_empty(),
+                StoreError::InvalidSource
+            );
+            let path = self.paths.acp_snapshot_file(
+                &locator.task_id,
+                &locator.run_id,
+                &locator.round_id,
+                &locator.node_id,
+                &locator.attempt_id,
+            );
+            let header = read_lifecycle_header_snapshot(&path)?.ok_or(StoreError::InvalidSource)?;
+            check_follow_up(owner, &header, AcpLiveTurnActivity::Accepted)?;
+        } else {
+            ensure!(
+                current.status == RunStatus::Running
+                    && matches!(
+                        current.execution.phase,
+                        RuntimeExecutionPhase::PreparingWorkspace
+                            | RuntimeExecutionPhase::StartingNode
+                    ),
+                StoreError::InvalidSource
+            );
+        }
         let live_claim = move |run: &RunState| {
             if remote(run) {
                 current_claim(run)
@@ -236,13 +346,14 @@ impl App {
         );
         self.delivery = Some(Arc::new(Binding {
             paths: self.paths.clone(),
-            task_id: locator.task_id,
-            run_id: locator.run_id,
+            initial_locator: locator,
+            follow_up,
             mode,
             task,
             output_schema,
             current_claim: Box::new(live_claim),
             store: DeliveryStore::open(&self.paths)?,
+            staged: Mutex::new(None),
             candidate: Mutex::new(Candidate {
                 revision: expected_revision,
                 frozen: None,
@@ -260,6 +371,65 @@ impl App {
             .is_some_and(|binding| binding.mode == ConversationRunMode::Direct)
     }
 
+    /// Manual UserMessage preparation never grants authority on its own. Only an
+    /// explicit follow-up binding may produce a handle, for exactly this attempt.
+    pub(super) fn direct_follow_up_handle(
+        &self,
+        context: &PromptRuntimeContext,
+        prompt_id: Option<&str>,
+    ) -> Result<Option<DeliveryHandle>> {
+        let Some(binding) = self.delivery.as_ref().filter(|b| b.follow_up.is_some()) else {
+            return Ok(None);
+        };
+        let locator = attempt_locator(context, &binding.task.owner.task_uuid);
+        ensure!(
+            locator == binding.initial_locator
+                && prompt_id
+                    == binding
+                        .follow_up
+                        .as_ref()
+                        .map(|owner| owner.turn_id.as_str()),
+            StoreError::InvalidSource
+        );
+        let handle = binding
+            .handle(&locator, context)?
+            .ok_or(StoreError::InvalidSource)?;
+        Ok(Some(handle))
+    }
+
+    /// Send the claimed manual turn and freeze its files before queue processing.
+    /// The caller still emits the queue-aware AcpTurnFinished on this App's clone.
+    pub fn run_admitted_acp_prompt(
+        &self,
+        mut prompt: crate::provider::PromptBundle,
+        owner: AcpLifecycleOwner,
+        send: impl FnOnce(
+            &crate::provider::PromptBundle,
+            AcpLifecycleOwner,
+        ) -> Result<crate::acp::client::AcpPromptRun>,
+    ) -> Result<crate::acp::client::AcpPromptRun> {
+        match (&prompt.delivery, &self.delivery) {
+            (Some(handle), Some(binding)) => ensure!(
+                Arc::ptr_eq(&handle.binding, binding)
+                    && binding.follow_up.as_ref() == Some(&owner)
+                    && prompt.prompt_id.as_ref() == Some(&owner.turn_id)
+                    && prompt.visibility == PromptVisibility::Visible
+                    && prompt.runtime_control_intent
+                        == crate::provider::RuntimeControlIntent::ManualFollowUp,
+                StoreError::InvalidSource
+            ),
+            (None, binding) if binding.as_ref().is_none_or(|b| b.follow_up.is_none()) => {}
+            _ => return Err(StoreError::InvalidSource.into()),
+        }
+        let result = send(&prompt, owner);
+        if let Some(handle) = &mut prompt.delivery {
+            handle.provider_finished(result.as_ref().is_ok_and(|run| {
+                run.turn_outcome == AcpTurnOutcome::Completed && run.terminal_failure.is_none()
+            }));
+        }
+        result
+    }
+
     /// Direct publishes at the queue-aware finish of its own business turn.
     pub(crate) fn settle_direct_delivery(&self, event: &RuntimeLifecycleEvent) {
         let Some(binding) = &self.delivery else {
@@ -275,7 +445,8 @@ impl App {
                 .frozen
                 .as_ref()
                 .is_some_and(|frozen| {
-                    direct_event_matches(&frozen.source().locator, INITIAL_DIRECT_TURN_ID, event)
+                    let source = frozen.source();
+                    direct_event_matches(&source.locator, &source.prompt_id, event)
                 })
                 .then(|| candidate.frozen.take())
                 .flatten()
@@ -286,11 +457,6 @@ impl App {
         if let Err(error) = binding.settle(frozen, event) {
             report_delivery_error("publish", &error);
         }
-    }
-
-    /// A bound run never carries the legacy completion-output protocol.
-    pub(crate) fn has_delivery(&self) -> bool {
-        self.delivery.is_some()
     }
 
     /// Only a visible business turn may author a delivery. A separately scheduled
@@ -308,8 +474,9 @@ impl App {
         };
         // A child Run may share the Task, but must not inherit its parent's UUIDs.
         if context.project_id != binding.paths.project_id
-            || context.task_id != binding.task_id
-            || context.run_id != binding.run_id
+            || context.task_id != binding.initial_locator.task_id
+            || context.run_id != binding.initial_locator.run_id
+            || binding.follow_up.is_some()
         {
             return Ok(None);
         }
@@ -331,8 +498,16 @@ impl App {
                 access: DeliveryAccess::Control { revision },
             }));
         }
-        // One node owns the deliverable: the Direct first turn, the final Worker
-        // of a static workflow, or a leaf that may end the outer node directly.
+        // A Workflow/AUTO successor can start its own business turn in a reused session.
+        if mode != UserPromptRenderMode::RequirementTask
+            && !(mode == UserPromptRenderMode::WorkflowResume
+                && matches!(
+                    binding.mode,
+                    ConversationRunMode::Workflow | ConversationRunMode::Auto
+                ))
+        {
+            return Ok(None);
+        }
         let owns_deliverable = match (&node, binding.mode) {
             (
                 DeliveryNode::Static {
@@ -340,22 +515,29 @@ impl App {
                 },
                 ConversationRunMode::Direct,
             ) => *direct_first_turn,
-            (DeliveryNode::Static { workflow, .. }, ConversationRunMode::Workflow) => {
-                final_worker(workflow, &locator.node_id)
+            (
+                DeliveryNode::Static {
+                    workflow,
+                    round,
+                    profile_content,
+                    ..
+                },
+                ConversationRunMode::Workflow,
+            ) => {
+                return binding.workflow_handle(
+                    &locator,
+                    context,
+                    workflow,
+                    round,
+                    *profile_content,
+                );
             }
             (DeliveryNode::Dynamic { graph, node }, ConversationRunMode::Auto) => {
                 outer_candidate(&locator, graph, node)
             }
             _ => false,
         };
-        // A Workflow/AUTO successor can start its own business turn in a reused session.
-        let business_turn = mode == UserPromptRenderMode::RequirementTask
-            || (mode == UserPromptRenderMode::WorkflowResume
-                && matches!(
-                    binding.mode,
-                    ConversationRunMode::Workflow | ConversationRunMode::Auto
-                ));
-        if !business_turn || !owns_deliverable {
+        if !owns_deliverable {
             return Ok(None);
         }
         binding.handle(&locator, context)
@@ -433,6 +615,11 @@ fn matches_locator(run: &RunState, l: &PromptFileAttemptLocator) -> bool {
 }
 
 impl Binding {
+    #[cfg(test)]
+    pub(super) fn fail_next_materials_dir(&self) {
+        self.store.fail_next_materials_dir();
+    }
+
     /// Offer the deliverable to one provider call. The caller has already decided
     /// that this node can carry the deliverable; the handle exists only while the
     /// durable Run cursor is exactly this attempt.
@@ -444,12 +631,19 @@ impl Binding {
         let run = current_run(&self.paths, locator, &self.task)?;
         Ok((context.attempt_dir == self.attempt_dir(locator)
             && matches_locator(&run, locator)
-            && run.status == RunStatus::Running)
-            .then(|| DeliveryHandle {
-                binding: Arc::clone(self),
-                locator: locator.clone(),
-                access: DeliveryAccess::Author(Arc::new(Mutex::new(None))),
-            }))
+            && if self.follow_up.is_some() {
+                run.status == RunStatus::Completed && run.outcome == Some(RunOutcome::Success)
+            } else {
+                run.status == RunStatus::Running
+            })
+        .then(|| DeliveryHandle {
+            binding: Arc::clone(self),
+            locator: locator.clone(),
+            access: DeliveryAccess::Author {
+                slot: Arc::new(Mutex::new(None)),
+                materials: None,
+            },
+        }))
     }
 
     fn attempt_dir(&self, l: &PromptFileAttemptLocator) -> Utf8PathBuf {
@@ -532,9 +726,14 @@ impl Binding {
     ) -> Result<DeliverySource> {
         let call = self.call(run, l, prompt);
         let source = match self.mode {
-            ConversationRunMode::Direct => {
-                DeliverySource::direct(&call, DirectDeliveryTurn::Initial)
-            }
+            ConversationRunMode::Direct => DeliverySource::direct(
+                &call,
+                if self.follow_up.is_some() {
+                    DirectDeliveryTurn::ContinueRemoteWork
+                } else {
+                    DirectDeliveryTurn::Initial
+                },
+            ),
             ConversationRunMode::Workflow => DeliverySource::dispatched_workflow(&call),
             ConversationRunMode::Auto => DeliverySource::auto(&call, &self.graph(l)?),
         };
@@ -572,6 +771,9 @@ impl Binding {
                 with_prompt_snapshot(&snapshot(&attempt_dir), |prompt, header| {
                     ensure_no_pending(&attempt_dir)?;
                     let run = self.owned_run(&locator)?;
+                    if let Some(owner) = &self.follow_up {
+                        check_follow_up(owner, &header, AcpLiveTurnActivity::Idle)?;
+                    }
                     let finish = DeliveryFinish {
                         current: self.call(&run, &locator, &prompt),
                         lifecycle: &header,
@@ -646,7 +848,10 @@ impl DeliveryHandle {
         owner: &AcpLifecycleOwner,
     ) -> Option<Self> {
         match (&self.access, visibility) {
-            (DeliveryAccess::Author(_), PromptVisibility::Visible) => Some(self.clone()),
+            (
+                DeliveryAccess::Author { .. } | DeliveryAccess::Materials(_),
+                PromptVisibility::Visible,
+            ) => Some(self.clone()),
             (DeliveryAccess::Control { revision }, PromptVisibility::Hidden)
                 if self.binding.accepts_control(req.user_prompt_render_mode)
                     && req.attempt_dir == self.binding.attempt_dir(&self.locator)
@@ -669,6 +874,38 @@ impl DeliveryHandle {
         }
     }
 
+    /// Recheck the actual ACP operation and Run ownership after any writer or
+    /// directory wait. Hold session admission only for the final commit.
+    fn with_admitted_send<T>(
+        &self,
+        attempt_dir: &Utf8Path,
+        prompt: &AcpPromptRetryState,
+        run: &RunState,
+        commit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        with_prompt_snapshot(&snapshot(attempt_dir), |current, header| {
+            ensure!(
+                current == *prompt
+                    && header.turn_id.as_ref() == Some(&prompt.prompt_id)
+                    && header.prompt_event_id == prompt.prompt_event_id
+                    && header.live_turn_activity == AcpLiveTurnActivity::Running,
+                StoreError::InvalidSource
+            );
+            if let Some(owner) = &self.binding.follow_up {
+                check_follow_up(owner, &header, AcpLiveTurnActivity::Running)?;
+            }
+            let live = self.binding.owned_run(&self.locator)?;
+            ensure!(
+                matches_locator(&live, &self.locator)
+                    && live.status == run.status
+                    && live.outcome == run.outcome
+                    && live.execution.phase == run.execution.phase,
+                StoreError::InvalidSource
+            );
+            commit()
+        })
+    }
+
     /// Called by the actual send of the visible business prompt. Allocates this
     /// attempt's output directory and retires any earlier candidate of the task.
     pub(crate) fn prepare(
@@ -676,10 +913,7 @@ impl DeliveryHandle {
         attempt_dir: &Utf8Path,
         prompt: &AcpPromptRetryState,
         language: DesktopLanguage,
-    ) -> Result<PromptHiddenSection> {
-        let DeliveryAccess::Author(slot) = &self.access else {
-            return Err(StoreError::InvalidSource.into());
-        };
+    ) -> Result<Option<PromptHiddenSection>> {
         let binding = &self.binding;
         let locator = &self.locator;
         ensure!(
@@ -687,13 +921,29 @@ impl DeliveryHandle {
             StoreError::InvalidSource
         );
         if binding.mode == ConversationRunMode::Direct {
-            ensure!(
-                prompt.prompt_id == INITIAL_DIRECT_TURN_ID,
-                StoreError::InvalidSource
-            );
+            let turn = binding
+                .follow_up
+                .as_ref()
+                .map_or(INITIAL_DIRECT_TURN_ID, |owner| owner.turn_id.as_str());
+            ensure!(prompt.prompt_id == turn, StoreError::InvalidSource);
         }
         let run = binding.owned_run(locator)?;
         let source = binding.source(&run, locator, prompt)?;
+        let (slot, materials) = match &self.access {
+            DeliveryAccess::Materials(slot) => {
+                let prepared = binding.prepare_materials(slot, source, language)?;
+                // A directory failure can omit the offer, not authorize a stale send.
+                return self.with_admitted_send(attempt_dir, prompt, &run, || {
+                    let Some((call, section)) = prepared else {
+                        return Ok(None);
+                    };
+                    *slot.lock().map_err(|_| StoreError::Unavailable)? = Some(call);
+                    Ok(Some(section))
+                });
+            }
+            DeliveryAccess::Control { .. } => return Err(StoreError::InvalidSource.into()),
+            DeliveryAccess::Author { slot, materials } => (slot, materials),
+        };
         // Parallel dynamic candidates share one row. Serialize begin with the
         // candidate it replaces, so each turn observes the latest revision.
         let (turn, retired) = {
@@ -701,31 +951,50 @@ impl DeliveryHandle {
                 .candidate
                 .lock()
                 .map_err(|_| StoreError::Unavailable)?;
-            let turn = binding.store.begin(
+            let turn = binding.store.begin_checked(
                 &binding.task,
                 binding.output_schema.as_deref(),
                 source,
                 candidate.revision,
+                |pending| {
+                    // Writer → session, without reloading the dynamic graph.
+                    self.with_admitted_send(attempt_dir, prompt, &run, || Ok(pending.commit()?))
+                },
             )?;
             candidate.revision = turn.revision();
             candidate.control = None;
             (turn, candidate.frozen.take())
         };
         drop(retired);
+        let turn = match materials {
+            Some(set) => turn.with_materials(Arc::clone(set))?,
+            None => turn,
+        };
         let section = turn.system_section(language)?;
         let previous = slot
             .lock()
             .map_err(|_| StoreError::Unavailable)?
             .replace(turn);
         drop(previous);
-        Ok(section)
+        Ok(Some(section))
     }
 
     /// Take the actual business turn before projection can run a hidden prompt.
     /// Release the call-local mutex before discarding files or freezing attachments.
     pub(crate) fn provider_finished(&mut self, success: bool) {
-        let DeliveryAccess::Author(slot) = &self.access else {
-            return;
+        let slot = match &self.access {
+            DeliveryAccess::Author { slot, .. } => slot,
+            DeliveryAccess::Control { .. } => return,
+            DeliveryAccess::Materials(slot) => {
+                let call = slot.lock().ok().and_then(|mut slot| slot.take());
+                if success
+                    && let Some(call) = call
+                    && let Err(error) = self.binding.freeze_materials(call)
+                {
+                    report_delivery_error("materials", &error);
+                }
+                return;
+            }
         };
         let Some(turn) = slot.lock().ok().and_then(|mut slot| slot.take()) else {
             return;
@@ -745,6 +1014,9 @@ impl DeliveryHandle {
         let (prompt, header) = with_prompt_snapshot(&snapshot(&attempt_dir), |prompt, header| {
             Ok((prompt, header))
         })?;
+        if let Some(owner) = &binding.follow_up {
+            check_follow_up(owner, &header, AcpLiveTurnActivity::Idle)?;
+        }
         ensure_no_pending(&attempt_dir)?;
         let run = binding.owned_run(&self.locator)?;
         // No admission, queue or candidate lock across attachment validation/copy.

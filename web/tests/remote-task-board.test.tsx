@@ -19,8 +19,6 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('lucide-react', () => ({
   Loader2: () => null,
-  Play: () => null,
-  RotateCcw: () => null,
   Trash2: () => null,
 }));
 
@@ -66,12 +64,8 @@ import {
   RemoteTaskBoard,
   bucketIssuesByCategory,
   visibleIssueKind,
-  isTaskReady,
-  pickQueuedTask,
   pickLatestTerminalTask,
   pickLocalRunTarget,
-  canRerunIssueCard,
-  RERUN_ELIGIBLE_ISSUE_CATEGORIES,
   ISSUE_CATEGORY_TONE,
   BOARD_COLUMNS,
   VISIBLE_BOARD_COLUMNS,
@@ -85,18 +79,14 @@ function task(overrides: Partial<RemoteTaskVm> = {}): RemoteTaskVm {
   return {
     id: 'rt-1',
     issueRef: null,
-    status: 'queued',
+    status: 'running',
     workspaceId: 'ws-1',
     title: 'Task',
-    requirement: null,
     lastActivityAt: null,
     localTaskId: null,
     runId: null,
     projectId: null,
     kind: null,
-    readiness: null,
-    attachments: [],
-    dpmsLinkPending: false,
     ...overrides,
   };
 }
@@ -115,7 +105,6 @@ function issueCard(overrides: Partial<RemoteIssueCardVm> = {}): RemoteIssueCardV
     updatedAt: '2026-12-08T00:00:00Z',
     kind: null,
     tasks: [],
-    dpmsLinkPending: false,
     ...overrides,
   };
 }
@@ -174,20 +163,16 @@ describe('issue category tone config', () => {
   });
 });
 
-// task 执行状态徽标：4 canonical status 各有色调（task 降为卡内执行徽标）。
 describe('remote status tone config', () => {
   it('maps every canonical status to its board-vocabulary color', () => {
-    expect(REMOTE_STATUS_TONE.queued).toMatch(/muted/);
     expect(REMOTE_STATUS_TONE.running).toMatch(/amber/);
     expect(REMOTE_STATUS_TONE.completed).toMatch(/emerald/);
     expect(REMOTE_STATUS_TONE.failed).toMatch(/destructive/);
-    expect(Object.keys(REMOTE_STATUS_TONE).sort()).toEqual(['completed', 'dispatched', 'failed', 'queued', 'running']);
+    expect(Object.keys(REMOTE_STATUS_TONE).sort()).toEqual(['completed', 'failed', 'running']);
   });
-
 });
 
-// issue 类型徽标 + 已就绪谓词（story dev/test 拆分；正向确认）。
-describe('remote issue kind badge and ready predicate', () => {
+describe('remote issue kind badge', () => {
   it('renders badges only for dev/test/bug and hides general/missing kinds', () => {
     expect(visibleIssueKind('dev')).toBe('dev');
     expect(visibleIssueKind('test')).toBe('test');
@@ -204,36 +189,9 @@ describe('remote issue kind badge and ready predicate', () => {
     expect(REMOTE_ISSUE_KIND_TONE.test).toMatch(/violet/);
     expect(REMOTE_ISSUE_KIND_TONE.bug).toMatch(/destructive/);
   });
-
-  it('flags only ready test tasks (正向谓词：test 且 readiness === true 才标「已就绪」)', () => {
-    expect(isTaskReady({ kind: 'dev', readiness: true })).toBe(false);
-    expect(isTaskReady({ kind: 'bug', readiness: true })).toBe(false);
-    expect(isTaskReady({ kind: null, readiness: true })).toBe(false);
-    expect(isTaskReady({ kind: 'test', readiness: true })).toBe(true);
-    expect(isTaskReady({ kind: 'test', readiness: false })).toBe(false);
-    expect(isTaskReady({ kind: 'test', readiness: null })).toBe(false);
-  });
 });
 
-// 卡内 task 选取规则：主 task / 可执行 / 最新带本地链接的终态。
 describe('card task pickers', () => {
-  it('pickQueuedTask returns the first queued task on a todo card and gates on running siblings', () => {
-    expect(pickQueuedTask({ tasks: [] })).toBeNull();
-    const running = task({ id: 'r', status: 'running' });
-    const queued = task({ id: 'q', status: 'queued' });
-    const queued2 = task({ id: 'q2', status: 'queued' });
-    const done = task({ id: 'd', status: 'completed' });
-    expect(pickQueuedTask({ tasks: [queued, queued2] })).toBe(queued);
-    expect(pickQueuedTask({ tasks: [{ ...queued, nodeDeliveryUnavailable: true }, queued2] })).toBe(queued2);
-    expect(pickQueuedTask({ tasks: [done, queued2] })).toBe(queued2);
-    // 含 running 的卡不出执行入口：multica 按 issue+agent 串行派发，第二任务发送时只会
-    // 撞服务端串行守卫——入口层直接不给（与注释契约一致）。
-    expect(pickQueuedTask({ tasks: [running, queued] })).toBeNull();
-    expect(pickQueuedTask({ tasks: [task({ status: 'pending-unknown' }), queued] })).toBeNull();
-    expect(pickQueuedTask({ tasks: [task({ status: 'cancelled' }), queued] })).toBe(queued);
-    expect(pickQueuedTask({ tasks: [running] })).toBeNull();
-  });
-
   it('pickLatestTerminalTask returns the first terminal task with a full local run link', () => {
     expect(pickLatestTerminalTask({ tasks: [] })).toBeNull();
     // 本地无链接的终态行（远程他端完成）不可回看。
@@ -260,32 +218,6 @@ describe('card task pickers', () => {
   });
 });
 
-// 重新执行判定（issue 卡维度）：category 闭集 × 卡内 active task 真值表。
-describe('canRerunIssueCard (rerun eligibility)', () => {
-  it('allows rerun for backlog/todo/done/blocked/cancelled cards with no active task', () => {
-    expect(RERUN_ELIGIBLE_ISSUE_CATEGORIES).toEqual(['backlog', 'todo', 'done', 'blocked', 'cancelled']);
-    for (const category of RERUN_ELIGIBLE_ISSUE_CATEGORIES) {
-      expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: category, tasks: [task({ status: 'completed' })] })).toBe(true);
-      expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: category, tasks: [task({ status: 'failed' })] })).toBe(true);
-      expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: category, tasks: [] })).toBe(true);
-    }
-  });
-
-  it('rejects in_progress (issue 正被他端执行，multica 按 issue+agent 串行派发)', () => {
-    expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'in_progress', tasks: [task({ status: 'completed' })] })).toBe(false);
-  });
-
-  it('rejects queued nodes even on done cards and respects active tasks', () => {
-    expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'done', tasks: [task({ nodeDeliveryUnavailable: true })] })).toBe(false);
-    expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'todo', tasks: [task({ status: 'queued' })] })).toBe(false);
-    expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'done', tasks: [task({ status: 'completed' }), task({ status: 'running' })] })).toBe(false);
-  });
-
-  it('rejects unknown categories', () => {
-    expect(canRerunIssueCard({ assigneeType: 'agent', statusCategory: 'unknown', tasks: [task({ status: 'completed' })] })).toBe(false);
-  });
-});
-
 async function renderBoard(props: {
   issues?: RemoteIssueCardVm[] | null;
   directTasks?: RemoteTaskVm[];
@@ -293,16 +225,12 @@ async function renderBoard(props: {
   issueStale?: boolean;
   executionStale?: boolean;
   historyStale?: boolean;
-  onPrepare?: (t: RemoteTaskVm) => void;
-  onRerun?: (issueId: string) => void;
   onRemoveDirectTask?: (t: RemoteTaskVm) => void;
   onSelectRun?: (p: string, t: string, r: string) => void;
 }) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
-  const onPrepare = props.onPrepare ?? vi.fn();
-  const onRerun = props.onRerun ?? vi.fn();
   const onRemoveDirectTask = props.onRemoveDirectTask ?? vi.fn();
   const onSelectRun = props.onSelectRun ?? vi.fn();
   const elementOf = (next: typeof props) => (
@@ -313,8 +241,6 @@ async function renderBoard(props: {
       issueStale={next.issueStale ?? false}
       executionStale={next.executionStale ?? false}
       historyStale={next.historyStale ?? false}
-      onPrepare={onPrepare}
-      onRerun={onRerun}
       onRemoveDirectTask={onRemoveDirectTask}
       onSelectRun={onSelectRun}
     />
@@ -328,116 +254,21 @@ async function renderBoard(props: {
       root.render(elementOf(next));
     });
   };
-  return { container, rerender, onPrepare, onRerun, onRemoveDirectTask, onSelectRun };
+  return { container, rerender, onRemoveDirectTask, onSelectRun };
 }
 
 describe('RemoteTaskBoard render', () => {
-  it('reruns a blocked Agent issue by issue ID without any local task', async () => {
-    const { container, onRerun } = await renderBoard({ issues: [issueCard({ issueId: 'never-seen', statusCategory: 'blocked', assigneeType: 'agent' })] });
-    const rerun = container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]');
-    expect(rerun).not.toBeNull();
-    await act(async () => rerun!.click());
-    expect(onRerun).toHaveBeenCalledWith('never-seen');
-  });
-
-  it('prepares a queued test on a blocked card, without rerun or readiness gating', async () => {
-    const queued = task({ status: 'queued', kind: 'test', readiness: false });
-    const { container, onPrepare } = await renderBoard({ issues: [issueCard({ statusCategory: 'blocked', assigneeType: 'agent', tasks: [queued] })] });
-    const execute = container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]');
-    expect(execute).not.toBeNull();
-    await act(async () => execute!.click());
-    expect(onPrepare).toHaveBeenCalledWith(queued);
-    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
-  });
-
-  it('prepares the first ordinary queued sibling even when a cloud node comes first', async () => {
-    const node = task({ id: 'node', issueRef: 'issue-1', nodeDeliveryUnavailable: true, kind: 'test', readiness: true });
-    const ordinary = task({ id: 'ordinary', issueRef: 'issue-1' });
-    const card = issueCard({ tasks: [node, ordinary] });
-    const { container, onPrepare, rerender } = await renderBoard({ issues: [card] });
-    const execute = () => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]');
-    await act(async () => execute()!.click());
-    expect(onPrepare).toHaveBeenCalledExactlyOnceWith(ordinary);
-    expect(container.textContent).not.toContain('errors.multica.node-delivery-unavailable');
+  it('keeps agent issues read-only across visible columns, including queued test work', async () => {
+    const issues = VISIBLE_BOARD_COLUMNS.map(statusCategory => issueCard({
+      issueId: statusCategory, statusCategory, title: `Agent ${statusCategory}`,
+      tasks: statusCategory === 'todo' ? [task({ status: 'queued', kind: 'test' })] : [],
+    }));
+    const { container } = await renderBoard({ issues });
+    for (const issue of issues) expect(container.textContent).toContain(issue.title);
+    expect(container.querySelectorAll('button')).toHaveLength(0);
     expect(container.textContent).not.toContain('remote.taskManagement.readiness.ready');
-    await rerender({ issues: [{ ...card, tasks: [node, ordinary, task({ status: 'running' })] }] });
-    expect(execute()).toBeNull();
   });
 
-  it('blocks done reruns with a queued node but preserves terminal navigation and ordinary reruns', async () => {
-    const node = task({ id: 'node', issueRef: 'issue-1', nodeDeliveryUnavailable: true });
-    const history = task({ id: 'old', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' });
-    const ordinary = task({ issueRef: 'issue-1', kind: 'test', readiness: true });
-    const card = issueCard({ statusCategory: 'done', tasks: [history, ordinary, node] });
-    const { container, onSelectRun, rerender } = await renderBoard({ issues: [card] });
-    const rerun = () => container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]');
-    expect(rerun()).toBeNull();
-    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
-    expect(container.textContent).toContain('errors.multica.node-delivery-unavailable');
-    expect(container.textContent).not.toContain('remote.taskManagement.readiness.ready');
-    await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
-    expect(onSelectRun).toHaveBeenCalledWith('p', 't', 'r');
-    await rerender({ issues: [{ ...card, tasks: [history, ordinary, { ...node, status: 'completed' }] }] });
-    expect(rerun()).not.toBeNull();
-    expect(container.textContent).not.toContain('errors.multica.node-delivery-unavailable');
-    expect(container.textContent).toContain('remote.taskManagement.readiness.ready');
-  });
-
-  it('explains unavailable queued nodes on issue and direct cards without hiding removal', async () => {
-    const node = task({ nodeDeliveryUnavailable: true, kind: 'test', readiness: true });
-    const { container, onRemoveDirectTask } = await renderBoard({
-      issues: [issueCard({ tasks: [{ ...node, id: 'linked', issueRef: 'issue-1' }] })], directTasks: [node],
-    });
-    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
-    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
-    expect(container.textContent?.match(/errors\.multica\.node-delivery-unavailable/g)).toHaveLength(2);
-    expect(container.textContent).not.toContain('remote.taskManagement.readiness.ready');
-    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.removeTask"]')!.click());
-    expect(onRemoveDirectTask).toHaveBeenCalledWith(node);
-  });
-
-  it('uses issue rerun, never old queued prepare, for done cards only', async () => {
-    const card = issueCard({ statusCategory: 'done', tasks: [task({ id: 'old', kind: 'test', readiness: true }), task({ id: 'older' })] });
-    const { container, rerender, onPrepare, onRerun } = await renderBoard({ issues: [card] });
-    const action = (name: string) => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.' + name + '"]');
-    expect(action('executeTask')).toBeNull();
-    expect(container.textContent).toContain('remote.taskManagement.readiness.ready');
-    await act(async () => action('rerunTask')!.click());
-    expect(onRerun).toHaveBeenCalledExactlyOnceWith(card.issueId);
-    for (const guard of [{ busyKey: 'older' }, { issueStale: true }, { executionStale: true }, {}]) {
-      stableMocks.readOnly = !Object.keys(guard).length;
-      await rerender({ issues: [card], ...guard });
-      expect(action('rerunTask')?.disabled).toBe(true);
-    }
-    stableMocks.readOnly = false;
-    for (const blocker of [{ assigneeType: 'squad' }, ...['dispatched', 'running', 'pending-unknown'].map(status => ({ tasks: [...card.tasks, task({ status })] }))]) {
-      await rerender({ issues: [{ ...card, ...blocker }] });
-      expect(action('executeTask')).toBeNull();
-      expect(action('rerunTask')).toBeNull();
-    }
-    expect(onPrepare).not.toHaveBeenCalled();
-  });
-
-  it('restores prepare only after a dispatched sibling ceases to block the issue', async () => {
-    const queued = task({ id: 'q' });
-    const card = issueCard({ statusCategory: 'blocked', tasks: [queued, task({ id: 'd', status: 'dispatched' })] });
-    const { container, rerender } = await renderBoard({ issues: [card] });
-    const action = 'button[aria-label="conversation.sidebar.remoteTasks.executeTask"]';
-    expect(container.querySelector(action)).toBeNull();
-    await rerender({ issues: [{ ...card, tasks: [queued] }] });
-    expect(container.querySelector(action)).not.toBeNull();
-  });
-
-  it('reviews never rerun even if agent-assigned and fresh', async () => {
-    const { container } = await renderBoard({ issues: [issueCard({ statusCategory: 'in_review', assigneeType: 'agent' })] });
-    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
-  });
-
-  it('offers neither operation for dispatched, even with a linked old run', async () => {
-    const { container } = await renderBoard({ issues: [issueCard({ statusCategory: 'blocked', assigneeType: 'agent', tasks: [task({ status: 'dispatched' }), task({ id: 'old', status: 'failed', projectId: 'p', localTaskId: 't', runId: 'r' })] })] });
-    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toBeNull();
-    expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
-  });
   it('renders five columns, without backlog or in_review cards', async () => {
     // 数据闭集 7 类（BOARD_COLUMNS 断言见 bucketIssuesByCategory 套件）；呈现层 5 列。
     const { container } = await renderBoard({
@@ -471,8 +302,8 @@ describe('RemoteTaskBoard render', () => {
   // 遮罩自滚动区 0px 满覆盖；配套契约见 page 套件「滚动容器无顶部 padding」。
   it('sticks every column header and the direct-zone header to the scroll top', async () => {
     const { container } = await renderBoard({
-      issues: [issueCard({ statusCategory: 'todo', tasks: [task({ status: 'queued' })] })],
-      directTasks: [task({ id: 'd', status: 'queued' })],
+      issues: [issueCard({ statusCategory: 'todo' })],
+      directTasks: [task({ id: 'd', status: 'running' })],
     });
     const headers = Array.from(container.querySelectorAll('section > header'));
     // 5 个可见列 + 直接任务区，全部吸顶。
@@ -497,12 +328,12 @@ describe('RemoteTaskBoard render', () => {
     expect(healthy.container.querySelector('[data-testid="remote-board-sync-degraded"]')).toBeNull();
   });
 
-  it('gates dispatch on board freshness; targeted queued preparation requires fresh execution facts', async () => {
+  it('gates direct removal on execution freshness and keeps local history navigable', async () => {
     const issues = [issueCard({ tasks: [task()] }), issueCard({ issueId: 'done', title: 'Linked stale session', statusCategory: 'done', tasks: [task({ status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' })] })];
     const directTasks = [task({ id: 'direct' })];
     const { container, rerender, onSelectRun } = await renderBoard({ issueStale: true, issues, directTasks });
     const actions = () => Array.from(container.querySelectorAll<HTMLButtonElement>('button[aria-label]'));
-    expect(actions().map(b => b.disabled)).toEqual([false, true, false, false]);
+    expect(actions().map(b => b.disabled)).toEqual([false]);
     await rerender({ executionStale: true, issues, directTasks });
     expect(actions().every(b => b.disabled)).toBe(true);
     const link = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Linked stale session'))!;
@@ -513,7 +344,7 @@ describe('RemoteTaskBoard render', () => {
     expect(container.textContent).toContain('remote.taskManagement.directTasks');
   });
 
-  it('gates removing a terminal row on history, not on pending availability', async () => {
+  it('gates removing a terminal row on history, not on execution availability', async () => {
     const directTasks = [task({ id: 'local', status: 'completed', projectId: 'p', localTaskId: 't', runId: 'r' })];
     const { container, rerender } = await renderBoard({ executionStale: true, directTasks });
     const button = () => container.querySelector<HTMLButtonElement>('button[aria-label="conversation.sidebar.remoteTasks.removeTask"]')!;
@@ -522,18 +353,13 @@ describe('RemoteTaskBoard render', () => {
     expect(button().disabled).toBe(true);
   });
 
-  it('keeps read-only prepare navigation but disables rerun and removal', async () => {
+  it('disables local removal in read-only mode without exposing any issue actions', async () => {
     stableMocks.readOnly = true;
-    const { container, onPrepare, onRerun, onRemoveDirectTask } = await renderBoard({ issues: [issueCard(), issueCard({ issueId: 'queued', tasks: [task({ id: 'q' })] })], directTasks: [task({ id: 'd' })] });
-    const actions = Array.from(container.querySelectorAll<HTMLButtonElement>('button[aria-label]'));
-    expect(actions).toHaveLength(4);
-    expect(actions.map(action => action.disabled)).toEqual([true, false, false, true]);
-    for (const action of actions) {
-      await act(async () => action.click());
-    }
-    expect(onPrepare).toHaveBeenNthCalledWith(1, expect.objectContaining({ id: 'q' }));
-    expect(onPrepare).toHaveBeenNthCalledWith(2, expect.objectContaining({ id: 'd' }));
-    expect(onRerun).not.toHaveBeenCalled();
+    const { container, onRemoveDirectTask } = await renderBoard({ issues: [issueCard()], directTasks: [task()] });
+    const actions = container.querySelectorAll<HTMLButtonElement>('button');
+    expect(actions).toHaveLength(1);
+    expect(actions[0].disabled).toBe(true);
+    await act(async () => actions[0].click());
     expect(onRemoveDirectTask).not.toHaveBeenCalled();
   });
 
@@ -542,27 +368,6 @@ describe('RemoteTaskBoard render', () => {
       issues: [issueCard({ statusCategory: 'in_progress', tasks: [task({ id: 'r', status: 'running' })] })],
     });
     expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.cancelTask"]')).toBeNull();
-  });
-
-  it('renders a prepare button only for queued cards without a running sibling and forwards onPrepare', async () => {
-    const onPrepare = vi.fn();
-    const { container } = await renderBoard({
-      onPrepare,
-      issues: [
-        issueCard({ issueId: 'i-q', statusCategory: 'todo', tasks: [task({ id: 'q', status: 'queued' })] }),
-        issueCard({ issueId: 'i-r', statusCategory: 'in_progress', tasks: [task({ id: 'r', status: 'running' })] }),
-        // running + queued 混合卡：同 issue 执行串行（multica 按 issue+agent 派发），不出执行入口。
-        issueCard({
-          issueId: 'i-mix', statusCategory: 'in_progress',
-          tasks: [task({ id: 'mr', status: 'running' }), task({ id: 'mq', status: 'queued' })],
-        }),
-      ],
-    });
-    const prepareButtons = container.querySelectorAll('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]');
-    expect(prepareButtons.length).toBe(1);
-    await act(async () => { (prepareButtons[0] as HTMLButtonElement).click(); });
-    expect(onPrepare).toHaveBeenCalledTimes(1);
-    expect((onPrepare.mock.calls[0] as [RemoteTaskVm])[0].id).toBe('q');
   });
 
   // 跳转会话（内网初测反馈）：进行中的本地 run 可点击直达（看现场）；他端 running（无本地
@@ -634,10 +439,10 @@ describe('RemoteTaskBoard render', () => {
   it('renders the issue-kind badge for dev/test/bug but not for general', async () => {
     const { container } = await renderBoard({
       issues: [
-        issueCard({ issueId: 'i-d', statusCategory: 'todo', kind: 'dev', tasks: [task({ status: 'queued' })] }),
-        issueCard({ issueId: 'i-t', statusCategory: 'todo', kind: 'test', tasks: [task({ status: 'queued', readiness: true })] }),
-        issueCard({ issueId: 'i-b', statusCategory: 'todo', kind: 'bug', tasks: [task({ status: 'queued' })] }),
-        issueCard({ issueId: 'i-g', statusCategory: 'todo', kind: 'general', tasks: [task({ status: 'queued' })] }),
+        issueCard({ issueId: 'i-d', statusCategory: 'todo', kind: 'dev' }),
+        issueCard({ issueId: 'i-t', statusCategory: 'todo', kind: 'test' }),
+        issueCard({ issueId: 'i-b', statusCategory: 'todo', kind: 'bug' }),
+        issueCard({ issueId: 'i-g', statusCategory: 'todo', kind: 'general' }),
       ],
     });
     expect(container.textContent).toContain('remote.taskManagement.issueKind.dev');
@@ -646,56 +451,16 @@ describe('RemoteTaskBoard render', () => {
     expect(container.textContent).not.toContain('remote.taskManagement.issueKind.general');
   });
 
-  it('marks a queued ready test task with the green ready badge and still allows execution', async () => {
-    const onPrepare = vi.fn();
-    const { container } = await renderBoard({
-      issues: [
-        issueCard({
-          issueId: 'i-t', statusCategory: 'todo', tasks: [task({ id: 't', status: 'queued', kind: 'test', readiness: true })],
-        }),
-      ],
-      onPrepare,
-    });
-    expect(container.textContent).toContain('remote.taskManagement.readiness.ready');
-    expect(container.textContent).toContain('remote.taskManagement.readiness.readyHint');
-    const claimBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]') as HTMLButtonElement;
-    expect(claimBtn).toBeTruthy();
-    expect(claimBtn.disabled).toBe(false);
-    await act(async () => { claimBtn.click(); });
-    expect(onPrepare).toHaveBeenCalledTimes(1);
-  });
-
-  it('shows no readiness badge for a not-ready test task (未就绪不再负向标记，执行入口照常)', async () => {
-    const { container } = await renderBoard({
-      issues: [
-        issueCard({ issueId: 'i-t', statusCategory: 'todo', tasks: [task({ status: 'queued', kind: 'test', readiness: false })] }),
-      ],
-    });
-    expect(container.textContent).not.toContain('remote.taskManagement.readiness');
-  });
-
   it('only overlays a running badge for a real local run, never a task count', async () => {
     const { container } = await renderBoard({ issues: [issueCard({ tasks: [task({ status: 'running', projectId: 'p', localTaskId: 't', runId: 'r' }), task({ status: 'completed' })] })] });
     expect(container.textContent).toContain('conversation.sidebar.remoteTasks.status.running');
     expect(container.textContent).not.toContain('+1');
   });
 
-  // DPMS 待回传徽标：issue 卡 dpmsLinkPending 时渲染红徽标 + 语义提示。
-  it('renders the red DPMS badge with its hint on dpmsLinkPending cards', async () => {
-    const { container } = await renderBoard({
-      issues: [
-        issueCard({ issueId: 'i-dpms', statusCategory: 'todo', dpmsLinkPending: true, tasks: [task({ status: 'queued' })] }),
-        issueCard({ issueId: 'i-plain', statusCategory: 'todo', dpmsLinkPending: false, tasks: [task({ status: 'queued' })] }),
-      ],
-    });
-    expect(container.textContent?.match(/remote\.taskManagement\.dpms\.badge/g)?.length).toBe(1);
-    expect(container.textContent).toContain('remote.taskManagement.dpms.hint');
-  });
-
   it('renders issue updatedAt in the local timezone, not raw UTC', async () => {
     const ts = '2026-08-06T02:30:00Z';
     const { container } = await renderBoard({
-      issues: [issueCard({ issueId: 'i-ts', statusCategory: 'todo', updatedAt: ts, tasks: [task({ status: 'queued' })] })],
+      issues: [issueCard({ issueId: 'i-ts', statusCategory: 'todo', updatedAt: ts })],
     });
     expect(container.textContent).toContain(formatLocalDateTime(ts));
     expect(container.textContent).not.toContain('2026-08-06T02:30:00Z');
@@ -706,7 +471,7 @@ describe('RemoteTaskBoard render', () => {
   it('renders card time as date + clock segments with a container-query clock', async () => {
     const ts = '2026-08-06T02:30:00Z';
     const { container } = await renderBoard({
-      issues: [issueCard({ issueId: 'i-ts', statusCategory: 'todo', updatedAt: ts, tasks: [task({ status: 'queued' })] })],
+      issues: [issueCard({ issueId: 'i-ts', statusCategory: 'todo', updatedAt: ts })],
     });
     const time = container.querySelector('[data-testid="issue-card-time"]') as HTMLElement | null;
     const clock = container.querySelector('[data-testid="issue-card-time-clock"]') as HTMLElement | null;
@@ -792,7 +557,7 @@ describe('RemoteTaskBoard render', () => {
     expect(column.textContent).toContain('Needs triage');
   });
 
-  it('shows assignees and custom status without a task, but only eligible Agent cards offer execution', async () => {
+  it('shows assignees and custom status without offering execution for any assignee', async () => {
     const assignees = ['member', 'squad', null, 'unknown', 'agent'];
     const { container } = await renderBoard({ issues: assignees.map((type, i) => issueCard({ issueId: String(i), assigneeType: type, assigneeName: type && 'Name-' + i, status: 'custom-status', statusName: 'Custom status' })) });
     for (const label of ['member', 'squad', 'unassigned', 'other']) expect(container.textContent).toContain('remote.taskManagement.assignee.' + label);
@@ -800,24 +565,9 @@ describe('RemoteTaskBoard render', () => {
     expect(container.textContent).not.toContain('Name-4');
     expect(container.textContent).toContain('Name-1');
     expect(container.textContent).toContain('Custom status');
-    expect(container.querySelectorAll('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]')).toHaveLength(1);
+    expect(container.querySelectorAll('button')).toHaveLength(0);
   });
 
-  it('disables action buttons while the card is busy (busyKey = issue id or task id)', async () => {
-    const { container } = await renderBoard({
-      issues: [
-        issueCard({
-          issueId: 'i-busy', statusCategory: 'todo',
-          tasks: [task({ id: 'busy-task', status: 'queued' })],
-        }),
-      ],
-      busyKey: 'busy-task',
-    });
-    const prepareBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]') as HTMLButtonElement;
-    expect(prepareBtn.disabled).toBe(true);
-  });
-
-  // 直接任务区：仅非空时展示；沿用 task 卡动作（执行/移出/回看），无 rerun。
   describe('direct tasks zone', () => {
     it('renders nothing when there are no direct tasks', async () => {
       const { container } = await renderBoard({ issues: [], directTasks: [] });
@@ -840,36 +590,26 @@ describe('RemoteTaskBoard render', () => {
       expect(onRemoveDirectTask).not.toHaveBeenCalled();
     });
 
-    it('renders the zone with prepare/remove actions and run navigation, but no rerun', async () => {
-      const onPrepare = vi.fn();
+    it('only offers run navigation and local removal in the direct zone', async () => {
       const onRemoveDirectTask = vi.fn();
       const onSelectRun = vi.fn();
       const { container } = await renderBoard({
         directTasks: [
-          task({ id: 'd-run', status: 'queued', title: 'DirectRun', projectId: 'p', localTaskId: 't', runId: 'r' }),
+          task({ id: 'd-run', status: 'running', title: 'DirectRun', projectId: 'p', localTaskId: 't', runId: 'r' }),
           task({ id: 'd-term', status: 'completed', title: 'DirectDone', projectId: 'p', localTaskId: 't', runId: 'done' }),
         ],
-        onPrepare,
         onRemoveDirectTask,
         onSelectRun,
       });
       expect(container.textContent).toContain('remote.taskManagement.directTasks');
       expect(container.textContent).toContain('DirectRun');
       expect(container.textContent).toContain('DirectDone');
-      // 直接任务无 rerun 入口（rerun 只属于 issue 卡）。
-      expect(container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.rerunTask"]')).toBeNull();
-
-      const prepareBtn = container.querySelector('button[aria-label="conversation.sidebar.remoteTasks.executeTask"]') as HTMLButtonElement;
-      expect(prepareBtn).toBeTruthy();
-      await act(async () => { prepareBtn.click(); });
-      expect(onPrepare).toHaveBeenCalledWith(expect.objectContaining({ id: 'd-run' }));
-
+    expect(container.querySelectorAll('button')).toHaveLength(4);
       const removeButtons = container.querySelectorAll('button[aria-label="conversation.sidebar.remoteTasks.removeTask"]');
       expect(removeButtons.length).toBe(2);
       await act(async () => { (removeButtons[1] as HTMLButtonElement).click(); });
       expect(onRemoveDirectTask).toHaveBeenCalledWith(expect.objectContaining({ id: 'd-term' }));
 
-      // 回看：queued 带本地链接 → 主体可点击进 run。
       const btn = Array.from(container.querySelectorAll('button')).find(
         (b) => (b.textContent ?? '').includes('DirectRun'),
       ) as HTMLButtonElement;

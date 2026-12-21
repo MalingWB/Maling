@@ -3,31 +3,25 @@
 //! 职责：
 //! - **启动全量 register**：`verify_pat` 有效后，遍历 `desktop_multica_workspaces` 逐个 register，
 //!   取回 runtime_id 缓存到 `MulticaRuntimeState`。
-//! - **recover-orphans**：启动 register 后，对每个 runtime_id 清残留的在飞任务。
-//! - **启动 reconcile**：recover-orphans 后，崩溃残留的 task_conversations 条目 remote cancelled/404
-//!   -> 作废本地 Paused run（不在 failed 上作废，保断点续跑，开发设计 4.4）。
 //! - **成员资格自动镜像**（强镜像）：diff server 成员列表与本地绑定列表，自动补齐新加入 +
 //!   清理已退出；connect 后即时执行，常驻心跳每 30 分钟周期执行（失败 5 分钟退避重试）。
 //!   绑定列表 ≡ multica 成员资格列表，本地无手动添加/移除入口。
-//! - **常驻 3s 心跳 + 自愈注册 + 取消检测**：与 multica 建立连接后始终保持心跳（不再仅在任务执行时）；
+//! - **常驻 3s 心跳 + 自愈注册**：与 multica 建立连接后始终保持心跳（不再仅在任务执行时）；
 //!   成员 diff 和已绑定 workspace 的缺失 runtime 补注册共用后台单飞，不阻塞每 tick 对
 //!   已有 `(workspace_id, runtime_id)` 发心跳（runtime 行失效 404 ->
-//!   清缓存触发下 tick 自愈重注册），再对在飞 active_run 做取消检测--remote failed/cancelled/404
-//!   -> 作废本地 run（接入方案 C5）。
+//!   清缓存触发下 tick 自愈重注册）。心跳只消费 Skill 和 runtime asset 工单。
 //!
 //! 复用 `metrics::start_heartbeat_polling` 骨架：`tauri::async_runtime::spawn` + 三层 guard
 //! （try_state -> context -> multica_settings）+ 每 tick 重读配置（用户改配置即时生效）。
 
 use std::time::{Duration, Instant};
 
-use camino::Utf8PathBuf;
 use gold_band::config::{DEFAULT_MULTICA_PROVIDER, RemoteWorkspaceRef};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::channel::current_channel_config;
-use crate::conversation_workspace::workspace_entry_for_project;
 use crate::metrics::get_system_username;
-use crate::multica::bridge::{emit_remote_tasks_updated, teardown_active_run};
+use crate::multica::bridge::emit_remote_tasks_updated;
 use crate::multica::client::{
     HeartbeatAck, MulticaClient, PendingRuntimeAssetsRef, RegisterRequest, RuntimeSpec,
 };
@@ -42,8 +36,7 @@ use crate::state::DesktopState;
 ///
 /// M5-cx 改动 1：15s → 3s（multica 侧心跳优化对齐）。拉取式通道下码灵无 WS/企微中继，
 /// 网页端操作的感知等待从 avg ~7.5s / max 15s 降到 avg ~1.5s / max 3s；每 daemon 每 3s
-/// 一次心跳的负载 multica 侧已评估可忽略。tick 内其余维护（自愈注册/rerun 排空/取消检测）
-/// 随同一节奏加速：正常态零 server 调用，有任务在飞时为每 run 一次轻量 GET（可接受）。
+/// 一次心跳的负载 multica 侧已评估可忽略。
 pub const MULTICA_HEARTBEAT_INTERVAL_SECS: u64 = 3;
 
 /// PAT 续期轮询周期（M5-dg）。**必须 < server 续期阈值 7d**（剩余 ≤7d 才实际顺延，server
@@ -153,12 +146,11 @@ impl WorkspaceSyncSchedule {
 /// （启动 warn / 自愈 warn-and-retry / 镜像 best-effort）。
 ///
 /// runtime `type` = 绑定的 `provider`（服务端 runtime 行键 `(workspace_id, daemon_id, provider)`
-/// 的一部分，**一经绑定不可变**——换值 = 服务端新建 runtime 行，旧行上的 queued 任务/agent
-/// 绑定全部滞留旂数，M5-dk 教训）。执行 provider 与此解耦（发送时由 composer 选定）。
+/// 的一部分，绑定后不可变；换值会新建 runtime 行，使现有 Agent 绑定滞留在旧行）。
 ///
 /// `retried` 区分一次性 vs 循环驱动：启动 / connect 传 `true`（无上层循环兜底，走 client 内
 /// `with_network_retry` 3 次）；常驻心跳自愈传 `false`（循环即重试，走单次 `register_once` + liveness
-/// 短超时——避免弱网下单 tick 嵌套 3×30s 退避阻塞后续取消检测）。
+/// 短超时——避免弱网下单 tick 嵌套 3×30s 退避阻塞其余 workspace 注册）。
 async fn register_workspace(
     client: &MulticaClient,
     workspace: &RemoteWorkspaceRef,
@@ -203,7 +195,7 @@ async fn register_workspace(
 
 /// 连接建立后即时镜像成员资格 + 注册所有已绑定 workspace（`connect_multica` 触发）。
 ///
-/// 用户刚连上就想看到 runtime 在线、任务可领取--不等 3s 心跳 tick 自愈（根因修复 Bug 1：旧实现
+/// 用户刚连上就想看到 runtime 在线--不等 3s 心跳 tick 自愈（根因修复 Bug 1：旧实现
 /// `connect_multica` 不注册，首连后要等启动 loop 或重启才注册，期间心跳空转）。镜像先行：
 /// 绑定列表先对齐 server 成员列表（新加入的 workspace 随即注册，断开期间在 multica 网页加入的
 /// 工作区连上即用），再按对齐后的绑定全量 register。best-effort：逐条尝试，失败仅 warn
@@ -275,7 +267,7 @@ pub fn start_multica_loop<R: Runtime>(app: AppHandle<R>) -> tauri::async_runtime
     })
 }
 
-/// 启动一次性注册：verify_pat -> 全量 register -> recover-orphans（开发设计 4.1 / 4.2）。
+/// 启动一次性注册：verify_pat -> 全量 register。
 ///
 /// 成员资格对齐不在此做：常驻心跳首 tick 的 workspace_sync 调度立即到期（初始无冷却），启动后 ~3s 内即镜像成员列表，新增绑定由同 tick 自愈注册兜底——单一镜像实现，
 /// 不在启动路径重复一份。
@@ -331,38 +323,16 @@ async fn run_startup_registration<R: Runtime>(app: &AppHandle<R>) {
             ),
         }
     }
-
-    // recover-orphans：对每个已注册 runtime 清残留任务（失败不阻断启动）。
-    let runtime_ids = shared
-        .lock()
-        .map(|guard| guard.runtime_ids())
-        .unwrap_or_default();
-    for runtime_id in runtime_ids {
-        if let Err(error) = client.recover_orphans(&runtime_id).await {
-            tracing::warn!(
-                runtime_id = %runtime_id,
-                %error,
-                "multica recover-orphans failed (non-fatal)"
-            );
-        }
-    }
-
-    // 启动 reconcile（开发设计 4.4）：崩溃残留的 task_conversations 条目，remote cancelled/404 ->
-    // 作废本地 Paused run。**不在 failed 上作废**--retryable 失败会被 server 重派，由 re-claim 续跑
-    // （断点续跑）；作废 failed 会丢失续跑索引。terminal-failed（agent_error）的本地 Paused run 由
-    // strict_continue fallback 兜底（用户续跑死 session -> 自动降级 fresh）。
-    reconcile_startup_orphans(app, &client, session).await;
 }
 
-/// 常驻心跳循环（3s）：PAT 续期 + 成员镜像 + 自愈注册 + 心跳 + 取消检测。
+/// 常驻心跳循环（3s）：PAT 续期 + 成员镜像 + 自愈注册 + 心跳。
 ///
 /// 与 multica 建立连接后即持续维持在线（不再仅任务执行期间）。每 tick 顺序：
 /// 0. PAT 续期（M5-dg）：到点调 `POST /api/tokens/current/renew`；401 → 置 `auth_invalidated`
 ///    并**跳过本 tick 全部 server 调用**（失效态下心跳/自愈只会刷 401，等重连清除）；
 /// 1. 后台维护：成员镜像（30 分钟周期 / 失败 5 分钟退避）后串行注册缺失的 workspace；
 ///    与 connect 共用单飞；即便整个批次跨越多个 tick，也不阻塞已注册 runtime。
-/// 2. 心跳：遍历 `(workspace_id, runtime_id)`，runtime 行失效 404 -> 清缓存触发自愈重注册；
-/// 3. 取消检测：在飞 active_run 的 remote 若已 terminal（failed/cancelled/404）-> 作废本地 run（C5）。
+/// 2. 心跳：遍历 `(workspace_id, runtime_id)`，runtime 行失效 404 -> 清缓存触发自愈重注册。
 async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
     let sync = app.state::<WorkspaceSync>();
     // At most one owned task, no queued ticks. Dropping the parent aborts its child.
@@ -406,11 +376,6 @@ async fn run_heartbeat_loop<R: Runtime>(app: AppHandle<R>) {
                     heartbeat_once(&app, &client, workspace_id, runtime_id, session).await;
                 }
                 trace_stage("heartbeat", stage);
-
-                // ③ 取消检测：active run 的 remote terminal -> 作废本地（接入方案 C5）。
-                let stage = Instant::now();
-                detect_cancelled_active_runs(&app, &client, session).await;
-                trace_stage("cancel_detect", stage);
             }
         }
         // tick 总耗时：正常 <1s；超 30s 视为 overrun（warn），便于弱网回归观测 S2 改善（单 tick 不再阻塞数分钟）。
@@ -628,7 +593,6 @@ fn apply_workspace_memberships<R: Runtime>(
 
 /// 对单个 runtime 发一次心跳并消费 ack 全字段（M5-cx 改动 2 抽取：定时 tick 与工单后补发共用真源）。
 ///
-/// ack 消费：就绪变化 diff → 发既有事件刷新 pending（R8 方案 1，只当刷新信号不本地 patch）；
 /// runtime-assets 工单 / skill 待办各自 spawn 独立任务（不阻塞心跳节奏）。runtime-assets 工单
 /// 处理完成上报后会再调本函数补发认领（排空链，见 `runtime_assets` 尾部），任何 ack 信号都不会
 /// 因补发路径丢失。心跳失败（非 404）仅 warn，由 3s 定时 tick 兜底重试；404 清缓存触发自愈重注册。
@@ -649,18 +613,6 @@ pub(crate) async fn heartbeat_once<R: Runtime>(
     let asset_lease = runtime_assets::RuntimeAssetLease::from_heartbeat();
     match client.heartbeat(runtime_id).await {
         Ok(ack) => {
-            // story dev/test 拆分（R8 方案 1）：ack 回传就绪变化 diff，非空即表示某 test
-            // 任务的可执行性已翻转——典型来自「父 dev 由**其它 agent** 完成」，本机没有任何
-            // 信号源，必须靠此通道感知。
-            //
-            // 只当**刷新信号**：不本地增量 patch（pending 列表是唯一事实源，本地 map 会与之漂移
-            // ——state 规约「投影不得反向成为事实源」）。发既有事件 → 页面经
-            // useEventDrivenRefresh 重取 pending（自带最新 is_ready）。
-            //
-            // 与 skill 待办解耦：不并入 dispatch_pending_skill_work 的早返回（两件事各自独立）。
-            if ack_signals_readiness_change(&ack) {
-                emit_remote_tasks_updated(app);
-            }
             // 角色共享工单（通道 B）与 skill 待办同模型派发；不需要 provider（上报 body
             // 不含 provider 字段），先于 ack 的 move 取引用分发。workspace_id 随工单透传，
             // 供处理完成后按 (workspace_id, runtime_id) 补发心跳（M5-cx 改动 2）。
@@ -763,13 +715,7 @@ pub(crate) fn observe_token_invalid<R: Runtime>(app: &AppHandle<R>, session: u64
     };
     let newly = shared
         .lock()
-        .map(|mut g| {
-            let newly = g.mark_auth_invalidated();
-            if newly {
-                g.board_access.invalidate_runtime(None);
-            }
-            newly
-        })
+        .map(|mut g| g.mark_auth_invalidated())
         .unwrap_or(false);
     if newly {
         tracing::warn!(
@@ -834,7 +780,7 @@ fn build_client<R: Runtime>(app: &AppHandle<R>) -> Option<MulticaClient> {
 ///
 /// 根因修复 Bug 1：旧实现注册是 one-shot（启动 + 绑定），`connect_multica` 不注册，心跳循环不重注册。
 /// runtime_ids 缺失/失效的任意场景（启动时 server 不可达 / PAT 暂态校验失败 / runtime 行被 server
-/// 清理后心跳 404 已清缓存）-> 心跳永久空转 -> runtime 离线 -> 任务被 server 回收回 pending。
+/// 清理后心跳 404 已清缓存）-> 心跳永久空转 -> runtime 离线。
 /// 每 tick 对缺失 workspace 试注册一次，失败下 tick 重试（开发设计 4.1 自愈）。
 async fn self_heal_registration<R: Runtime>(
     app: &AppHandle<R>,
@@ -918,7 +864,7 @@ fn collect_runtime_id_pairs<R: Runtime>(app: &AppHandle<R>) -> Vec<(String, Stri
 /// 心跳 ack 待办分发（skill 发现/导入）：无待办零开销返回，有待办 spawn 独立任务处理。
 ///
 /// **绝不阻塞心跳 tick**——发现（扫描全局库）与导入（读目录打包 + 上报，client 内 3 次网络重试）
-/// 的耗时与失败都不得影响 runtime 在线维持与取消检测；上报彻底失败由服务端 60s running 超时
+/// 的耗时与失败都不得影响 runtime 在线维持；上报彻底失败由服务端 60s running 超时
 /// 终态化兜底（multica 对迟到/重复上报幂等）。provider 从绑定配置取（发现/导入上报 body 需要，
 /// 与 register 的 runtime `type` 同源），绑定被并发移除的竞态窗口下记日志跳过（下 tick 若
 /// server 重发待办自然重试）。
@@ -978,15 +924,6 @@ fn provider_for_workspace<R: Runtime>(app: &AppHandle<R>, workspace_id: &str) ->
         .map(|ws| ws.provider.clone())
 }
 
-/// 心跳 ack 是否携带就绪变化（story dev/test 拆分，R8 方案 1）。
-///
-/// 提取为纯谓词：空 diff / 缺失（旧 server）→ false，不发事件（避免无变化时的空刷新）。
-fn ack_signals_readiness_change(ack: &HeartbeatAck) -> bool {
-    ack.pending_readiness_changes
-        .as_ref()
-        .is_some_and(|changes| !changes.is_empty())
-}
-
 /// 心跳 ack 待办分发（runtime-assets 角色共享工单，通道 B）：无待办零开销，有待办 spawn 独立任务。
 ///
 /// 与 skill 待办同模型：**绝不阻塞心跳 tick**——详情 GET（权威 action 判定）在 spawn 任务内
@@ -1017,74 +954,7 @@ fn dispatch_pending_runtime_assets<R: Runtime>(
     }
 }
 
-// ── 取消检测 / 启动 reconcile（开发设计 4.4 / 接入方案 C5）──────────────────────
-
-/// 在飞 active_run 的 remote 是否为终态（作废本地）：failed/cancelled。
-fn is_active_terminal(status: &str) -> bool {
-    matches!(status, "failed" | "cancelled")
-}
-
-/// 崩溃残留 orphan 的 remote 是否为终态（作废本地）：仅 cancelled。
-///
-/// 不含 failed--retryable failed 会被 server 重派由 re-claim 续跑（断点续跑），作废会丢索引。
-fn is_orphan_terminal(status: &str) -> bool {
-    matches!(status, "cancelled")
-}
-
-/// 取消检测（接入方案 C5）：遍历在飞 active_run，remote failed/cancelled/404 -> 作废本地 run。
-///
-/// active run 场景：本地正在执行，remote 已 terminal -> 停本地（省算力、同步状态）。无 resume
-/// 冲突--resume 是崩溃后 Paused run 的 re-claim 路径，与在飞 active run 互斥。
-async fn detect_cancelled_active_runs<R: Runtime>(
-    app: &AppHandle<R>,
-    client: &MulticaClient,
-    session: u64,
-) {
-    if is_auth_invalidated(app) {
-        return;
-    }
-    for remote in active_run_remote_ids(app) {
-        let Some(run) = active_run_for(app, &remote) else {
-            continue;
-        };
-        let invalidate = match client.get_task_status(&remote).await {
-            Ok(status) => is_active_terminal(&status),
-            Err(MulticaError::TokenInvalid(_)) => {
-                observe_token_invalid(app, session); // 401：PAT 失效，同因不再逐 run 重试
-                return;
-            }
-            Err(MulticaError::TaskNotFound) => true, // 404：task 已删
-            Err(_) => false,                         // 暂态网络/解码 -> 下 tick 重试
-        };
-        if invalidate {
-            spawn_invalidate(app, &remote, session, InvalidationOwner::Active(run)).await;
-            // 本地 run 已作废（remote terminal / 404）-> 通知前端刷新 sidebar。
-            emit_remote_tasks_updated(app);
-        }
-    }
-}
-
-/// 启动 reconcile：崩溃残留的 task_conversations 条目，remote cancelled/404 -> 作废本地 Paused run。
-async fn reconcile_startup_orphans<R: Runtime>(
-    app: &AppHandle<R>,
-    client: &MulticaClient,
-    session: u64,
-) {
-    for (remote, checkpoint) in orphan_checkpoints(app) {
-        let invalidate = match client.get_task_status(&remote).await {
-            Ok(status) => is_orphan_terminal(&status),
-            Err(MulticaError::TaskNotFound) => true,
-            Err(_) => false,
-        };
-        if invalidate {
-            spawn_invalidate(app, &remote, session, InvalidationOwner::Orphan(checkpoint)).await;
-            // 本地 run 已作废（remote terminal / 404）-> 通知前端刷新 sidebar。
-            emit_remote_tasks_updated(app);
-        }
-    }
-}
-
-/// 在飞 active_run 的 remote_task_id 集合（取消检测遍历用）。
+/// 在飞任务 ID 仅供 transcript 核对本机归属，不查询任务状态。
 pub(super) fn active_run_remote_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
     app.try_state::<SharedMulticaState>()
         .and_then(|shared| {
@@ -1096,219 +966,9 @@ pub(super) fn active_run_remote_ids<R: Runtime>(app: &AppHandle<R>) -> Vec<Strin
         .unwrap_or_default()
 }
 
-/// 崩溃残留 task_conversations 的 remote_task_id 集合（启动 reconcile 遍历用）。
-fn orphan_checkpoints<R: Runtime>(
-    app: &AppHandle<R>,
-) -> std::collections::HashMap<String, gold_band::config::RemoteTaskConversation> {
-    app.try_state::<DesktopState>()
-        .and_then(|desktop| desktop.context().ok())
-        .and_then(|context| context.app().load_state().ok())
-        .and_then(|state| state.remote_task_conversations)
-        .unwrap_or_default()
-}
-
-enum InvalidationOwner {
-    Active(super::state::ActiveRemoteRun),
-    Orphan(gold_band::config::RemoteTaskConversation),
-}
-
-// The GET owns only the captured transcript locator. No active row is needed after local finish;
-// a newer execution at that very locator, however, cannot be distinguished by the registry.
-fn polled_transcript_key<'a>(
-    expected: &'a super::state::ActiveRemoteRun,
-    live: Option<&super::state::ActiveRemoteRun>,
-) -> Option<(&'a str, &'a str, &'a str)> {
-    let key = (
-        expected.local_project_id.as_str(),
-        expected.local_task_id.as_str(),
-        expected.local_run_id.as_str(),
-    );
-    if live.is_some_and(|r| {
-        r.matches_local_locator(key.0, key.1, key.2)
-            && !(r.same_execution(expected) && r.started_at == expected.started_at)
-    }) {
-        return None;
-    }
-    Some(key)
-}
-
-/// 异步包装：sync 作废本地 run 经 spawn_blocking 执行（不阻塞 async runtime）。
-async fn spawn_invalidate<R: Runtime>(
-    app: &AppHandle<R>,
-    remote: &str,
-    session: u64,
-    owner: InvalidationOwner,
-) {
-    if let InvalidationOwner::Active(expected) = &owner {
-        let Some(sync) = app.try_state::<WorkspaceSync>() else {
-            return;
-        };
-        let Ok(_binding) = sync.current_binding(session) else {
-            return;
-        };
-        let Some(shared) = app.try_state::<SharedMulticaState>() else {
-            return;
-        };
-        let Ok(state) = shared.lock() else { return };
-        let live = state.active_runs.get(remote);
-        let Some(key) = polled_transcript_key(expected, live) else {
-            return;
-        };
-        if let Some(registry) = app.try_state::<crate::multica::transcript::TranscriptRegistry>() {
-            let error = (live.is_some_and(|r| r.same_execution(expected))
-                && expected.transcript_delivery
-                    == gold_band::app::observability::TranscriptDelivery::Routed)
-                .then_some("remote task cancelled or not found; local run invalidated");
-            registry.remote_invalidated(session, remote, key, error);
-        }
-    }
-    let teardown = app.clone();
-    let remote = remote.to_owned();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        invalidate_remote_task(&teardown, &remote, session, owner)
-    })
-    .await;
-}
-
-/// 取在飞 run 的本地映射（取消检测的终态上报用）。
-fn active_run_for<R: Runtime>(
-    app: &AppHandle<R>,
-    remote: &str,
-) -> Option<crate::multica::state::ActiveRemoteRun> {
-    app.try_state::<SharedMulticaState>().and_then(|shared| {
-        shared
-            .lock()
-            .ok()
-            .and_then(|guard| guard.active_run(remote))
-    })
-}
-
-/// 作废 remote task 对应本地 run（取消检测 / 启动 reconcile 共用）。
-///
-/// 解析 `(workspace_path, local_task_id, local_run_id)`：active_run 优先（在飞场景，按任务级
-/// `local_project_id` 经 `workspace_entry_for_project` 解析路径——绑定模型已下沉到任务级）；
-/// 回退 `task_conversations[remote]`（崩溃 orphan 场景，active_runs 已丢，用持久化 work_dir + local ids）。
-/// 再交 `bridge::teardown_active_run` 收尾。
-fn invalidate_remote_task<R: Runtime>(
-    app: &AppHandle<R>,
-    remote: &str,
-    session: u64,
-    owner: InvalidationOwner,
-) {
-    let Some(sync) = app.try_state::<WorkspaceSync>() else {
-        return;
-    };
-    let Ok(binding) = sync.current_binding(session) else {
-        return;
-    };
-    let Some(desktop) = app.try_state::<DesktopState>() else {
-        return;
-    };
-    let Ok(context) = desktop.context() else {
-        return;
-    };
-    let Some(shared) = app.try_state::<SharedMulticaState>() else {
-        return;
-    };
-    let home_app = context.app();
-
-    // active_run 优先（在飞）-> 回退 task_conversations（崩溃 orphan）。
-    let registry = app.try_state::<crate::multica::transcript::TranscriptRegistry>();
-    let mut locator = None;
-    if let Err(error) = home_app.with_state(|state| {
-        let Ok(mut runtime) = shared.lock() else {
-            return (false, ());
-        };
-        let live = runtime.active_runs.get(remote);
-        // A completed row is not authority to stop anything locally. Its matching saved
-        // transcript can still be retired, even if completion already consumed the live row.
-        let mut saved = false;
-        if let InvalidationOwner::Active(expected) = &owner {
-            let Some(key) = polled_transcript_key(expected, live) else {
-                return (false, ());
-            };
-            saved = registry.as_ref().is_some_and(|r| {
-                r.discard_invalidated(state, &context.config, session, remote, key)
-            });
-            if !live
-                .is_some_and(|r| r.same_execution(expected) && r.started_at == expected.started_at)
-            {
-                return (saved, ());
-            }
-        }
-        let checkpoint = state
-            .remote_task_conversations
-            .as_ref()
-            .and_then(|map| map.get(remote));
-        let (wp, project, task, run) = match &owner {
-            InvalidationOwner::Active(expected) => {
-                let Some((wp, project)) =
-                    workspace_entry_for_project(state, &expected.local_project_id)
-                else {
-                    return (saved, ());
-                };
-                (wp, project, &expected.local_task_id, &expected.local_run_id)
-            }
-            InvalidationOwner::Orphan(expected)
-                if live.is_none() && checkpoint == Some(expected) =>
-            {
-                let Some(wp) = expected.work_dir.as_ref().filter(|p| !p.is_empty()) else {
-                    return (false, ());
-                };
-                (
-                    wp.clone(),
-                    gold_band::storage::project_id_for_workspace(camino::Utf8Path::new(wp)),
-                    &expected.local_task_id,
-                    &expected.local_run_id,
-                )
-            }
-            _ => return (false, ()),
-        };
-        let Ok(local) = super::commands::LocalStartReservation::acquire(&project, task, run) else {
-            return (saved, ());
-        };
-        if matches!(owner, InvalidationOwner::Orphan(_)) {
-            let key = (project.as_str(), task.as_str(), run.as_str());
-            saved = registry.as_ref().is_some_and(|r| {
-                r.remote_invalidated(session, remote, key, None);
-                r.discard_invalidated(state, &context.config, session, remote, key)
-            });
-        }
-        let mut removed = false;
-        if let Some(map) = state.remote_task_conversations.as_mut()
-            && map.get(remote).is_some_and(|c| {
-                c.work_dir.as_deref() == Some(&wp)
-                    && &c.local_task_id == task
-                    && &c.local_run_id == run
-            })
-        {
-            map.remove(remote);
-            removed = true;
-        }
-        runtime.drop_active_run(remote);
-        locator = Some((wp, task.clone(), run.clone(), local));
-        (saved || removed, ())
-    }) {
-        tracing::warn!(task = %remote, %error, "multica invalidation: transcript state cleanup failed");
-    }
-    drop(binding);
-    let Some((workspace_path, local_task_id, local_run_id, _local_owner)) = locator else {
-        return;
-    };
-
-    tracing::info!(task = %remote, "multica cancel-detection: invalidating local run");
-    let workspace_app =
-        home_app.with_repo_root(Utf8PathBuf::from(workspace_path), context.config.clone());
-    teardown_active_run(&workspace_app, &local_task_id, &local_run_id);
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        MULTICA_HEARTBEAT_INTERVAL_SECS, PAT_RENEW_INTERVAL_SECS, ack_signals_readiness_change,
-        is_active_terminal, is_orphan_terminal,
-    };
-    use crate::multica::client::HeartbeatAck;
+    use super::{MULTICA_HEARTBEAT_INTERVAL_SECS, PAT_RENEW_INTERVAL_SECS};
 
     #[test]
     fn multica_workspace_sync_coalesces_and_preserves_demand_during_flight() {
@@ -1421,8 +1081,6 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum TranscriptBoundary {
-        Cancel,
-        Replaced,
         Rollback,
         SettledRollback,
         Complete,
@@ -1439,11 +1097,6 @@ mod tests {
             title: None,
             started_at: String::new(),
             issue_kind: None,
-            run_mode: "direct".into(),
-            dpms_required: false,
-            claim_system_story_id: None,
-            confirmed_dpms_report: None,
-            rejected_dpms_report: None,
         }
     }
 
@@ -1460,16 +1113,6 @@ mod tests {
             .lock()
             .unwrap()
             .register_active_run("remote", transcript_active_run());
-        let replacement = matches!(boundary, TranscriptBoundary::Replaced).then(|| shared.clone());
-        if let Some(state) = &replacement {
-            state
-                .lock()
-                .unwrap()
-                .active_runs
-                .get_mut("remote")
-                .unwrap()
-                .local_run_id = "before".into();
-        }
         app.manage(shared);
         let root = tempfile::tempdir().unwrap();
         let root = camino::Utf8Path::from_path(root.path()).unwrap();
@@ -1482,34 +1125,16 @@ mod tests {
                 seen.lock()
                     .unwrap()
                     .push((line.clone(), String::from_utf8(body).unwrap()));
-                let response = if line.starts_with("GET ") {
-                    if let Some(state) = &replacement {
-                        state
-                            .lock()
-                            .unwrap()
-                            .active_runs
-                            .get_mut("remote")
-                            .unwrap()
-                            .local_run_id = "r".into();
-                    }
-                    r#"{"status":"cancelled"}"#
-                } else {
-                    "{}"
-                };
-                send_response(socket, "200 OK", response).await;
+                send_response(socket, "200 OK", "{}").await;
             }
         });
         let admission = app
             .state::<TranscriptRegistry>()
-            .admit_loopback_fixture(client.clone(), root.to_owned());
+            .admit_loopback_fixture(client, root.to_owned());
         let (_, pending) = transcript::launch_pending_start(Some(admission), || Ok(())).unwrap();
         let pending = pending.unwrap();
         let finish = || transcript::finish_run(Routed, handle, "p", "t", "r", DRAIN_TIMEOUT);
         match boundary {
-            TranscriptBoundary::Cancel | TranscriptBoundary::Replaced => {
-                pending.commit();
-                super::detect_cancelled_active_runs(handle, &client, 0).await;
-            }
             TranscriptBoundary::Rollback => pending.reject_start(),
             TranscriptBoundary::SettledRollback => {
                 finish().await;
@@ -1571,168 +1196,6 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn start_authority_status_after_local_finish_controls_live_and_restart_followup() {
-        use crate::multica::transcript::{
-            self, DRAIN_TIMEOUT, StartupTranscripts, TranscriptRegistry,
-        };
-        use crate::state::{DesktopContext, DesktopState};
-        use tauri::Manager;
-        const CHILD: &str = "GB_TEST_STATUS_AFTER_FINISH_HOME";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let output = gold_band::process::background_command(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env(CHILD, "1")
-                .env("GOLD_BAND_HOME", home.path().join("gold"))
-                .env("MALING_HOME", home.path().join("maling"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        for (status, can_follow_up) in [("completed", true), ("cancelled", false)] {
-            let root = tempfile::tempdir().unwrap();
-            let (listener, client) = loopback_client().await;
-            let app = tauri::test::mock_app();
-            let handle = app.handle();
-            let registry = TranscriptRegistry::default();
-            let shared = crate::multica::shared_state();
-            let run = transcript_active_run();
-            app.manage(registry.clone());
-            app.manage(super::WorkspaceSync::default());
-            app.manage(shared.clone());
-            let context = DesktopContext {
-                repo_root: camino::Utf8Path::from_path(root.path()).unwrap().to_owned(),
-                config: gold_band::config::RuntimeConfig {
-                    desktop_multica_base_url: Some(format!(
-                        "http://{}",
-                        listener.local_addr().unwrap()
-                    )),
-                    desktop_multica_pat: Some("test".into()),
-                    desktop_multica_account: Some(gold_band::config::MulticaAccountRef {
-                        name: None,
-                        email: Some("test@example.invalid".into()),
-                    }),
-                    ..Default::default()
-                },
-                recent_workspaces: vec![],
-                needs_workspace: false,
-                connection_mcp_endpoint: None,
-            };
-            let store = context.app();
-            let config = context.config.clone();
-            app.manage(DesktopState::new(context));
-            shared
-                .lock()
-                .unwrap()
-                .register_active_run(status, run.clone());
-            transcript::admit_run(
-                handle,
-                0,
-                "p",
-                status,
-                "t",
-                "r",
-                None,
-                transcript::UsageClaim::Fresh,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap()
-            .commit();
-            let answer = async {
-                let (line, _, socket) = read_request(&listener).await;
-                assert!(line.starts_with("GET ") && line.contains(status));
-                transcript::finish_run(
-                    run.transcript_delivery,
-                    handle,
-                    "p",
-                    "t",
-                    "r",
-                    DRAIN_TIMEOUT,
-                )
-                .await;
-                store
-                    .with_state(|s| {
-                        assert!(crate::multica::bridge::finalize_terminal_state(
-                            s,
-                            &shared,
-                            status,
-                            &run,
-                            "completed",
-                            Some(&registry)
-                        ));
-                        assert!(
-                            s.remote_transcript_continuity
-                                .as_ref()
-                                .unwrap()
-                                .contains_key(status)
-                        );
-                        s.remote_task_conversations
-                            .get_or_insert_with(Default::default)
-                            .insert(
-                                status.into(),
-                                gold_band::config::RemoteTaskConversation {
-                                    local_task_id: "next-task".into(),
-                                    local_run_id: "next-run".into(),
-                                    session_id: None,
-                                    work_dir: None,
-                                    owner: None,
-                                },
-                            );
-                        (true, ())
-                    })
-                    .unwrap();
-                send_response(socket, "200 OK", &format!(r#"{{"status":"{status}"}}"#)).await;
-            };
-            tokio::join!(
-                super::detect_cancelled_active_runs(handle, &client, 0),
-                answer
-            );
-            let same_process = registry.begin_login(1).1.contains_key(status);
-            registry.reset(2);
-            let disk = store.load_state().unwrap();
-            assert!(
-                disk.remote_completed_tasks
-                    .iter()
-                    .any(|c| c.remote_task_id == status)
-            );
-            assert_eq!(
-                disk.remote_task_conversations.as_ref().unwrap()[status].local_run_id,
-                "next-run"
-            );
-            StartupTranscripts::new(&config, &disk).install(handle, 2);
-            let restarted = registry.begin_login(3).1.contains_key(status);
-            assert_eq!(
-                (same_process, restarted),
-                (can_follow_up, can_follow_up),
-                "late {status}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn start_authority_late_status_cannot_revoke_replacement_owner() {
-        assert_eq!(
-            transcript_after_terminal(TranscriptBoundary::Replaced).await,
-            (true, true)
-        );
-    }
-
-    #[tokio::test]
-    async fn terminal_route_cancellation_excludes_late_messages_and_usage() {
-        assert_eq!(
-            transcript_after_terminal(TranscriptBoundary::Cancel).await,
-            (false, false)
-        );
-    }
     #[tokio::test]
     async fn terminal_route_start_rollback_excludes_late_messages_and_usage() {
         assert_eq!(
@@ -2242,7 +1705,7 @@ mod tests {
             }))
             .invoke_handler(tauri::generate_handler![
                 crate::multica::commands::get_remote_issue_board,
-                crate::multica::commands::get_remote_task_requirement
+                crate::multica::commands::get_remote_execution_summary
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -2285,178 +1748,19 @@ mod tests {
             result.unwrap().deserialize::<serde_json::Value>().unwrap()["connected"],
             false
         );
-        let mut args =
-            serde_json::json!({"workspaceId":"ws", "taskId":"t", "bindingGeneration":99});
-        let missing = invoke("get_remote_task_requirement", args.clone())
-            .err()
-            .unwrap();
-        assert!(
-            missing
-                .as_str()
-                .is_some_and(|s| s.contains("expectedIssueId")),
-            "{missing}"
-        );
-        args["expectedIssueId"] = serde_json::Value::Null;
-        let direct = invoke("get_remote_task_requirement", args).err().unwrap();
+        let summary = invoke(
+            "get_remote_execution_summary",
+            serde_json::json!({ "workspaceId": "ws" }),
+        )
+        .unwrap()
+        .deserialize::<serde_json::Value>()
+        .unwrap();
         assert_eq!(
-            direct["code"],
-            crate::multica::error::MulticaError::ConnectCancelled.code()
-        );
-    }
-
-    #[tokio::test]
-    async fn rerun_receipt_requires_its_original_scope_even_without_another_board_read() {
-        use crate::state::{DesktopContext, DesktopState};
-        use tauri::Manager;
-        const BOARD: &str = r#"{"issues":[{"issue_id":"i","title":"done","assignee_type":"agent","status_category":"done","status":"done","position":1,"updated_at":"now"}],"total":1,"next_cursor":null}"#;
-        for change in [
-            "permission-restored",
-            "runtime-restored",
-            "workspace-restored",
-            "auth-restored",
-            "runtime",
-            "revoke",
-            "binding",
-        ] {
-            let app = tauri::test::mock_app();
-            app.manage(super::WorkspaceSync::default());
-            let shared = crate::multica::shared_state();
-            app.manage(shared.clone());
-            let root = tempfile::tempdir().unwrap();
-            let (listener, _) = loopback_client().await;
-            let mut config = gold_band::config::RuntimeConfig::default();
-            config.desktop_multica_base_url =
-                Some(format!("http://{}", listener.local_addr().unwrap()));
-            config.desktop_multica_pat = Some("test".into());
-            config.desktop_multica_workspaces = vec![super::RemoteWorkspaceRef {
-                id: "ws".into(),
-                name: "ws".into(),
-                slug: "ws".into(),
-                provider: "test".into(),
-            }];
-            app.manage(DesktopState::new(DesktopContext {
-                repo_root: camino::Utf8PathBuf::from_path_buf(root.path().to_owned()).unwrap(),
-                config,
-                recent_workspaces: vec![],
-                needs_workspace: false,
-                connection_mcp_endpoint: None,
-            }));
-            shared.lock().unwrap().set_runtime_id("ws", "R1");
-            let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-                .build()
-                .unwrap();
-            let read_board = || {
-                crate::multica::commands::get_remote_issue_board(
-                    view.as_ref().clone(),
-                    app.state(),
-                    app.state(),
-                    None,
-                    None,
-                )
-            };
-            let (board, _) = tokio::join!(
-                read_board(),
-                capture_request(&listener, "200 OK", BOARD, || {})
-            );
-            let generation = board.unwrap().binding_generation;
-            let (live, _) = tokio::join!(
-                crate::multica::commands::get_remote_execution_summary(
-                    app.handle().clone(),
-                    app.state(),
-                    app.state(),
-                    "ws".into()
-                ),
-                capture_request(
-                    &listener,
-                    "200 OK",
-                    r#"[{"id":"T1","issue_id":"i","status":"queued"}]"#,
-                    || {}
-                )
-            );
-            assert!(live.unwrap().sync_complete);
-            let rerun = || {
-                crate::multica::commands::rerun_remote_issue(
-                    app.state(),
-                    app.handle().clone(),
-                    app.state(),
-                    "ws".into(),
-                    "i".into(),
-                    generation,
-                    None,
-                    "R1".into(),
-                )
-            };
-            let server = async {
-                let (post, _, stream) = read_request(&listener).await;
-                assert!(post.starts_with("POST /api/daemon/issues/i/rerun "));
-                match change {
-                    "permission-restored" => {
-                        for (status, body, denied) in
-                            [("403 Forbidden", "{}", true), ("200 OK", BOARD, false)]
-                        {
-                            let (snapshot, (request, _)) = tokio::join!(
-                                read_board(),
-                                capture_request(&listener, status, body, || {})
-                            );
-                            assert!(request.starts_with("GET /api/daemon/workspaces/ws/board?"));
-                            let snapshot = snapshot.unwrap();
-                            assert_eq!(snapshot.inaccessible_workspace_id.is_some(), denied);
-                            assert_eq!(snapshot.boards_by_workspace.contains_key("ws"), !denied);
-                        }
-                    }
-                    "workspace-restored" => {
-                        let mut state = shared.lock().unwrap();
-                        state.board_access.active_workspace_selected(
-                            generation,
-                            Some("ws"),
-                            "other",
-                        );
-                        state.board_access.active_workspace_selected(
-                            generation,
-                            Some("other"),
-                            "ws",
-                        );
-                    }
-                    "auth-restored" => {
-                        super::observe_token_invalid(app.handle(), generation);
-                        shared.lock().unwrap().reset_auth_state();
-                    }
-                    "runtime-restored" => {
-                        let mut state = shared.lock().unwrap();
-                        state.set_runtime_id("ws", "R2");
-                        state.set_runtime_id("ws", "R1");
-                    }
-                    "runtime" => shared.lock().unwrap().set_runtime_id("ws", "R2"),
-                    "revoke" => shared
-                        .lock()
-                        .unwrap()
-                        .board_access
-                        .revoke_workspace(generation, "ws"),
-                    _ => *app.state::<super::WorkspaceSync>().binding().unwrap() += 1,
-                }
-                tokio::select! {
-                    duplicate = rerun() => assert!(duplicate.is_err()),
-                    _ = listener.accept() => panic!("an in-flight rerun must not send another POST"),
-                }
-                send_response(stream, "202 Accepted", r#"{"id":"T2","issue_id":"i"}"#).await;
-            };
-            let (receipt, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(rerun(), server)
+            summary,
+            serde_json::json!({
+                "bindingGeneration": 0, "workspaceId": "ws", "tasks": [], "syncComplete": false
             })
-            .await
-            .expect("the admitted issue must send a single POST");
-            assert_eq!(
-                receipt.unwrap_err().code,
-                "remote.rerun-accepted-unlinked",
-                "{change}"
-            );
-            let state = shared.lock().unwrap();
-            assert!(state.board_access.blocks_claim(generation, "ws", "i", "T1"));
-            assert!(
-                !state.board_access.blocks_claim(generation, "ws", "i", "T2"),
-                "the original reservation must settle"
-            );
-        }
+        );
     }
 
     #[tokio::test]
@@ -2519,7 +1823,6 @@ mod tests {
                 None,
             )
         };
-        // A directly assigned done issue may have an obsolete queued row, but no in-flight work.
         let remote_only = || async {
             let response = r#"{"issues":[{"issue_id":"i1","issue_key":"P-1","title":"Remote only","assignee_type":"agent","status_category":"done","status":"custom_done","position":1,"updated_at":"2026-12-08T00:00:00Z"}],"total":1,"next_cursor":null}"#;
             let (request, _) = capture_request(&listener, "200 OK", response, || {}).await;
@@ -2558,186 +1861,12 @@ mod tests {
         std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
         std::fs::write(state_file, "{bad history").unwrap();
         assert!(history().await.is_err());
-        // Broken history must not affect the live read or the rerun POST tested below.
-        {
-            let shared = app.state::<super::SharedMulticaState>();
-            let mut guard = shared.lock().unwrap();
-            guard.set_runtime_id("ws-a", "runtime-a");
-            guard.set_runtime_id("ws-b", "runtime-b");
-        }
-        let rerun = || {
-            crate::multica::commands::rerun_remote_issue(
-                app.state(),
-                app.handle().clone(),
-                app.state(),
-                "ws-a".into(),
-                "i1".into(),
-                board.binding_generation,
-                None,
-                "runtime-a2".into(),
-            )
+        // Broken history must not affect the in-memory read, even without a runtime.
+        let live = tokio::select! {
+            result = crate::multica::commands::get_remote_execution_summary(app.handle().clone(), app.state(), app.state(), "ws-a".into()) => result.unwrap(),
+            _ = listener.accept() => panic!("read-only summary contacted the server"),
         };
-        let summary = || {
-            crate::multica::commands::get_remote_execution_summary(
-                app.handle().clone(),
-                app.state(),
-                app.state(),
-                "ws-a".into(),
-            )
-        };
-        let (first, request) =
-            tokio::join!(summary(), capture_request(&listener, "200 OK", "[]", || {}));
-        assert!(
-            request
-                .0
-                .starts_with("GET /api/daemon/runtimes/runtime-a/tasks/pending ")
-        );
-        let first = first.unwrap();
-        assert!(first.sync_complete);
-        assert_eq!(first.runtime_id.as_deref(), Some("runtime-a"));
-        app.state::<super::SharedMulticaState>()
-            .lock()
-            .unwrap()
-            .set_runtime_id("ws-a", "runtime-a2");
-        let refused = tokio::time::timeout(std::time::Duration::from_secs(1), rerun())
-            .await
-            .expect("R1 evidence must not authorize a POST on R2");
-        assert!(refused.is_err());
-        let reject_rerun = || async {
-            tokio::select! {
-                result = rerun() => assert_eq!(result.unwrap_err().code, crate::multica::error::MulticaError::ClaimConflict.code()),
-                _ = listener.accept() => panic!("an in-flight issue must not POST rerun"),
-            }
-        };
-        for occupied in ["dispatched", "running", "unrecognized"] {
-            let rows = serde_json::json!([
-                {"id":"busy", "issue_id":"i1", "status":occupied},
-                {"id":"queued", "issue_id":"i1", "status":"queued"}
-            ])
-            .to_string();
-            let (result, _) = tokio::join!(
-                summary(),
-                capture_request(&listener, "200 OK", &rows, || {})
-            );
-            assert!(result.unwrap().sync_complete);
-            reject_rerun().await;
-        }
-        let (second, request) = tokio::join!(
-            summary(),
-            capture_request(
-                &listener,
-                "200 OK",
-                r#"[{"id":"T1","issue_id":"i1","status":"queued"}]"#,
-                || {}
-            )
-        );
-        assert!(
-            request
-                .0
-                .starts_with("GET /api/daemon/runtimes/runtime-a2/tasks/pending ")
-        );
-        assert!(second.unwrap().sync_complete);
-        let stale = tokio::select! {
-            result = crate::multica::commands::rerun_remote_issue(app.state(), app.handle().clone(), app.state(), "ws-a".into(), "i1".into(), board.binding_generation, None, "runtime-a".into()) => result,
-            _ = listener.accept() => panic!("fresh R2 evidence must not authorize an R1 click"),
-        };
-        assert_eq!(
-            stale.unwrap_err().code,
-            crate::multica::error::MulticaError::RuntimeOffline.code()
-        );
-        let shared = app.state::<super::SharedMulticaState>();
-        let launch = (board.binding_generation, "ws-a".into(), "local".into());
-        shared
-            .lock()
-            .unwrap()
-            .launching_tasks
-            .insert(launch.clone(), Some("i1".into()));
-        reject_rerun().await;
-        shared.lock().unwrap().launching_tasks.remove(&launch);
-        shared.lock().unwrap().register_active_run(
-            "local",
-            crate::multica::state::ActiveRemoteRun {
-                transcript_delivery: Default::default(),
-                workspace_id: "ws-a".into(),
-                issue_id: Some("i1".into()),
-                local_project_id: "p".into(),
-                local_task_id: "t".into(),
-                local_run_id: "r".into(),
-                title: None,
-                started_at: String::new(),
-                issue_kind: None,
-                run_mode: "direct".into(),
-                dpms_required: false,
-                claim_system_story_id: None,
-                confirmed_dpms_report: None,
-                rejected_dpms_report: None,
-            },
-        );
-        reject_rerun().await;
-        shared.lock().unwrap().drop_active_run("local");
-        // A 202 echoing the obsolete task (or lacking a receipt) may have enqueued a
-        // replacement. Do not expose a task ID, reopen the draft, or replay the POST.
-        for (obsolete, body) in [("T1", r#"{"id":"T1","issue_id":"i1"}"#), ("T3", "{}")] {
-            let (result, request) = tokio::join!(
-                rerun(),
-                capture_request(&listener, "202 Accepted", body, || {})
-            );
-            assert_eq!(
-                result.unwrap_err().code,
-                crate::multica::error::MulticaError::RerunAcceptedUnlinked.code()
-            );
-            assert!(request.0.starts_with("POST /api/daemon/issues/i1/rerun "));
-            assert!(shared.lock().unwrap().board_access.blocks_claim(
-                board.binding_generation,
-                "ws-a",
-                "i1",
-                obsolete
-            ));
-            reject_rerun().await;
-            let (fresh_board, _) = tokio::join!(read(None), remote_only());
-            assert!(fresh_board.unwrap().boards_by_workspace["ws-a"].sync_complete);
-            let (fresh_execution, _) = tokio::join!(
-                summary(),
-                capture_request(
-                    &listener,
-                    "200 OK",
-                    r#"[{"id":"T3","issue_id":"i1","status":"queued"}]"#,
-                    || {}
-                )
-            );
-            assert!(fresh_execution.unwrap().sync_complete);
-        }
-        // The issue has no local execution history. A repeat IPC without a fresh
-        // post-send observation may not enqueue a second task, even after 202.
-        let (accepted, request) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(
-                rerun(),
-                capture_request(
-                    &listener,
-                    "202 Accepted",
-                    r#"{"id":"T2","issue_id":"i1","status":"queued"}"#,
-                    || {}
-                )
-            )
-        })
-        .await
-        .expect("queued-only rerun must send exactly one POST");
-        assert_eq!(accepted.unwrap(), "T2");
-        {
-            let state = shared.lock().unwrap();
-            assert!(
-                state
-                    .board_access
-                    .blocks_claim(board.binding_generation, "ws-a", "i1", "T3")
-            );
-            assert!(
-                !state
-                    .board_access
-                    .blocks_claim(board.binding_generation, "ws-a", "i1", "T2")
-            );
-        }
-        assert!(request.0.starts_with("POST /api/daemon/issues/i1/rerun "));
-        reject_rerun().await;
+        assert!(live.sync_complete && live.tasks.is_empty());
         let unknown =
             tokio::time::timeout(std::time::Duration::from_secs(1), read(Some("unbound")))
                 .await
@@ -3086,45 +2215,5 @@ mod tests {
         );
         // 同时不应过于激进：分钟级轮询纯属浪费（每周期一次 no-op HTTP 已是最小负载）。
         assert!(PAT_RENEW_INTERVAL_SECS >= 24 * 3600);
-    }
-
-    #[test]
-    fn active_terminal_flags_failed_and_cancelled() {
-        // 在飞 active run：remote failed/cancelled -> 作废本地（接入方案 C5）。
-        assert!(is_active_terminal("failed"));
-        assert!(is_active_terminal("cancelled"));
-        // 非终态/已成功 -> 不作废。
-        assert!(!is_active_terminal("running"));
-        assert!(!is_active_terminal("queued"));
-        assert!(!is_active_terminal("dispatched"));
-        assert!(!is_active_terminal("completed"));
-    }
-
-    #[test]
-    fn orphan_terminal_flags_only_cancelled_not_failed() {
-        // 崩溃残留 orphan：仅 cancelled 作废。failed 不作废--retryable 由 re-claim 续跑（断点续跑）。
-        assert!(is_orphan_terminal("cancelled"));
-        assert!(!is_orphan_terminal("failed"));
-        assert!(!is_orphan_terminal("running"));
-        assert!(!is_orphan_terminal("queued"));
-    }
-
-    #[test]
-    fn readiness_diff_signal_fires_only_on_non_empty_changes() {
-        // 非空 diff → 发刷新信号（页面重取 pending，拿到最新 is_ready）。
-        let fired: HeartbeatAck = serde_json::from_str(
-            r#"{"status":"ok","pending_readiness_changes":[{"task_id":"t-1","is_ready":true}]}"#,
-        )
-        .unwrap();
-        assert!(ack_signals_readiness_change(&fired));
-
-        // 空 diff（显式 []）→ 不发事件（无变化时空刷新没有意义）。
-        let empty: HeartbeatAck =
-            serde_json::from_str(r#"{"status":"ok","pending_readiness_changes":[]}"#).unwrap();
-        assert!(!ack_signals_readiness_change(&empty));
-
-        // 字段缺失（旧 server / 无就绪字段的任务）→ 不发事件（版本解耦：行为与现状一致）。
-        let legacy: HeartbeatAck = serde_json::from_str(r#"{"status":"ok"}"#).unwrap();
-        assert!(!ack_signals_readiness_change(&legacy));
     }
 }

@@ -44,8 +44,9 @@ vi.mock('@/components/BrandLoadingState', () => ({
 }));
 
 vi.mock('@/components/conversation/ConversationRunHeader', () => ({
-  ConversationRunHeader: ({ onConfigureAuto }: { onConfigureAuto?: () => void }) => (
-    <button type="button" onClick={onConfigureAuto}>configure-auto</button>
+  ConversationRunHeader: ({ onConfigureAuto, onRerun }: { onConfigureAuto?: () => void; onRerun: () => void }) => (
+    <><button type="button" onClick={onConfigureAuto}>configure-auto</button>
+      <button type="button" data-testid="rerun" onClick={onRerun}>rerun</button></>
   ),
 }));
 
@@ -89,7 +90,7 @@ vi.mock('@/components/workspace/ConversationRunWorkspaceResourcePanel', () => ({
     }) => Promise<void>;
   }) => (
     <div data-testid="workflow-panel">
-      <button
+      {onNodeRetry && <button
         type="button"
         data-testid="node-retry-trigger"
         onClick={() => {
@@ -103,7 +104,7 @@ vi.mock('@/components/workspace/ConversationRunWorkspaceResourcePanel', () => ({
         }}
       >
         retry node
-      </button>
+      </button>}
     </div>
   ),
   confirmCloseConversationRunWorkspaceResource: () => true,
@@ -283,6 +284,37 @@ describe('ConversationRunPage workspace renderer lifecycle', () => {
     const previews = workspace.openResource.mock.calls.map(([item]) => item).filter(item => item.kind === 'forge-preview');
     expect(previews.map(item => item.taskUuid)).toEqual(['original', 'replacement']);
     expect(previews[0].key).not.toBe(previews[1].key);
+  });
+
+  it('closes a local rerun confirmation before displaying a remote-managed run', async () => {
+    const render = async (remoteManaged: boolean) => {
+      const run = { ...(runSnapshot(1) as ConversationRunVm), runId: remoteManaged ? 'remote' : 'local', runMode: 'workflow' as const, remoteManaged };
+      await act(async () => root.render(<ConversationRunPage run={run} taskTitle="Task" appConfig={{} as never}
+        agentRegistry={null} onRerun={vi.fn()} onEditWorkflow={vi.fn()} onSelectSession={vi.fn()}
+        followMode="manual" initialSessionTreeExpansion={{}} onSessionTreeExpansionChange={vi.fn()} />));
+    };
+    await render(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="rerun"]')!.click());
+    expect(container.textContent).toContain('conversation.runtime.rerunConfirmTitle');
+    await render(true);
+    expect(container.textContent).not.toContain('conversation.runtime.rerunConfirmTitle');
+    await render(false);
+    expect(container.textContent).not.toContain('conversation.runtime.rerunConfirmTitle');
+  });
+
+  it.each(['workflow', 'auto'] as const)('does not expose graph retry or failed-node rerun for remote-managed %s runs', async runMode => {
+    const run = { ...(runSnapshot(1) as ConversationRunVm), runMode, remoteManaged: true };
+    await act(async () => root.render(<ConversationRunPage run={run} taskTitle="Task" appConfig={{} as never}
+      agentRegistry={null} onRerun={vi.fn()} onNodeRetry={vi.fn()} onEditWorkflow={vi.fn()} onSelectSession={vi.fn()}
+      followMode="manual" initialSessionTreeExpansion={{}} onSessionTreeExpansionChange={vi.fn()} />));
+    const render = workspace.registerResourceRenderer.mock.calls.find(([kind]) => kind === 'workflow-view')![1] as (resource: unknown) => ReactNode;
+    const panel = document.body.appendChild(document.createElement('div'));
+    const panelRoot = createRoot(panel);
+    try {
+      await act(async () => panelRoot.render(render({ kind: 'workflow-view', key: 'verify' })));
+      expect(panel.querySelector('[data-testid="workflow-panel"]')).not.toBeNull();
+      expect(panel.querySelector('[data-testid="node-retry-trigger"]')).toBeNull();
+    } finally { await act(async () => panelRoot.unmount()); panel.remove(); }
   });
 
   it('keeps the registered workflow renderer identity across live run updates', async () => {

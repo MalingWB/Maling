@@ -11,7 +11,7 @@ use crate::{
         interaction::AcpPromptInteractionIdentity,
         prompt_queue::PromptQueue,
     },
-    app::{self, AcpTurnOutcome, INITIAL_DIRECT_TURN_ID, RuntimeLifecycleEvent, upstream},
+    app::{self, AcpTurnOutcome, INITIAL_DIRECT_TURN_ID, RuntimeLifecycleEvent},
     config::{ConversationRunMode, RemoteRetryOwner},
     domain::{NodeOutcome, NodeType, RunOutcome, RunStatus},
     dsl::{NodeDsl, ValidatedWorkflow},
@@ -239,7 +239,7 @@ impl DeliverySource {
     }
 
     /// A completed business turn may be frozen before the graph selects its End.
-    pub(super) fn can_freeze(
+    pub(crate) fn can_freeze(
         &self,
         call: &DeliveryInvocation<'_>,
         lifecycle: &AcpLifecycleHeader,
@@ -405,13 +405,54 @@ fn successful(run: &RunState) -> bool {
         && run.execution.phase == RuntimeExecutionPhase::Terminal
 }
 
+/// A marked intermediate worker offers files to its direct successor; the
+/// marker never grants permission to author the task's delivery draft.
+pub(crate) const MATERIALS_MARKER: &str = "<!-- gold-band:upstream-upload -->";
+
+fn declares_materials(goal: Option<&str>, profile_content: Option<&str>) -> bool {
+    [goal, profile_content]
+        .into_iter()
+        .flatten()
+        .any(|text| text.contains(MATERIALS_MARKER))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkflowDesignation {
+    Final,
+    Materials,
+    Prohibited,
+}
+
+/// A successful sink always authors the draft, even when marked. Failure
+/// edges are rework paths and do not disqualify a successful sink.
+pub(crate) fn workflow_node_designation(
+    workflow: &crate::dsl::ValidatedWorkflow,
+    node_id: &str,
+    goal: Option<&str>,
+    profile_content: Option<&str>,
+) -> WorkflowDesignation {
+    let is_sink = workflow
+        .raw
+        .edges
+        .iter()
+        .filter(|edge| edge.from == node_id && edge.on == crate::dsl::EdgeOutcome::Success)
+        .all(|edge| edge.to == crate::dsl::END_NODE);
+    if is_sink {
+        WorkflowDesignation::Final
+    } else if declares_materials(goal, profile_content) {
+        WorkflowDesignation::Materials
+    } else {
+        WorkflowDesignation::Prohibited
+    }
+}
+
 /// The one static node whose successful completion carries the Run's deliverable.
 /// Call sites offer the turn with this same predicate the source will be checked by.
 pub(crate) fn final_worker(workflow: &ValidatedWorkflow, id: &str) -> bool {
-    // Profile markers can only distinguish Staged from Prohibited, never Final.
+    // Profile markers can only distinguish Materials from Prohibited, never Final.
     matches!(workflow.get_node(id), Some(NodeDsl::Worker(worker))
-        if upstream::workflow_node_designation(workflow, id, worker.goal.as_deref(), None)
-            == upstream::CompletionProtocolDesignation::Final)
+        if workflow_node_designation(workflow, id, worker.goal.as_deref(), None)
+            == WorkflowDesignation::Final)
 }
 
 /// A dynamic leaf that may end the outer node directly: a worker or acceptance

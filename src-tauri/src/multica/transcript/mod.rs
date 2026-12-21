@@ -18,7 +18,7 @@
 //! - 失败即丢、不重试；seq 作用域 = 服务端 task_id，claim 的新 task 从 1 开始。
 //! - 追问复用同一 run/attempt；启动时先从已读 state 装入归属可证的续报水位，
 //!   首条匹配的事件挂载 reporter。不为普通本地事件扫描文件或缓存未确定的归属。
-//! - 终态（完成/失败/取消）先上报 error 行，再排空，最后才写 multica 终态。
+//! - 终态排空消息与用量；技术失败可上报错误，本地成功不提交业务结论。
 //! - 初始输入在 reporter 构造期占住 outbox 最前部（→ seq=1）；中途插话走同一观测点、
 //!   同一批队列，与 agent 事件混批、同频率 flush——没有独立的用户输入通道。
 
@@ -29,9 +29,10 @@ mod reporter;
 mod tool_input;
 
 pub(crate) use model::{DRAIN_TIMEOUT, TranscriptMessage, UsageRow};
-pub(crate) use registry::ClaimAdmission;
 pub use registry::TranscriptRegistry;
+#[cfg(test)]
+pub(crate) use reporter::launch_pending_start;
 pub(crate) use reporter::{
-    StartupTranscripts, UsageClaim, accumulate_usage, admit_run, finish_run, launch_pending_start,
-    native_prompt_started, observe, origin, report_error, resume_usage_boundary, safe_component,
+    StartupTranscripts, accumulate_usage, finish_run, native_prompt_started, observe, origin,
+    report_error, safe_component,
 };

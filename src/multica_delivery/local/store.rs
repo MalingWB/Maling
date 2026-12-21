@@ -121,19 +121,30 @@ pub(super) fn key(owner: &RemoteRetryOwner, task: &str) -> Result<Vec<u8>, Store
     ))
 }
 
-impl DeliveryStore {
-    pub(super) fn replace_turn(
-        &self,
+/// The CAS is staged, not visible. Only a commit under the live admission
+/// boundary can return the revision and authorize snapshot retirement.
+pub(crate) struct PendingTurn<'a> {
+    tx: rusqlite::Transaction<'a>,
+    replaced: ReplacedTurn,
+}
+
+pub(crate) struct ReplacedTurn {
+    pub(super) revision: u64,
+    pub(super) retired: Option<String>,
+}
+
+impl<'a> PendingTurn<'a> {
+    pub(super) fn stage(
+        conn: &'a mut Connection,
         task: &DeliveryTask,
         schema: Option<&[u8]>,
         next: &DeliverySource,
         expected: u64,
-    ) -> Result<(u64, Option<String>), StoreError> {
+    ) -> Result<Self, StoreError> {
         let key = key(&task.owner, &task.remote_task_id)?;
         let binding = encode(task)?;
         let source = encode(next)?;
         let revision = expected.checked_add(1).ok_or(StoreError::Conflict)?;
-        let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = tx.query_row(
             "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id, attachment_bytes
@@ -172,10 +183,19 @@ impl DeliveryStore {
             }
             _ => return Err(StoreError::Conflict),
         };
-        tx.commit()?;
-        Ok((revision, retired))
+        Ok(Self {
+            tx,
+            replaced: ReplacedTurn { revision, retired },
+        })
     }
 
+    pub(crate) fn commit(self) -> Result<ReplacedTurn, StoreError> {
+        self.tx.commit()?;
+        Ok(self.replaced)
+    }
+}
+
+impl DeliveryStore {
     pub(super) fn freeze_candidate(
         &self,
         turn: DeliveryTurn,
@@ -194,7 +214,11 @@ impl DeliveryStore {
             return Err(StoreError::Conflict);
         }
         check_root(&self.root)?;
-        let files = turn.output.freeze(&self.root, &turn.schema)?;
+        let files = turn.output.freeze(
+            &self.root,
+            &turn.schema,
+            turn.materials.as_ref().map(|set| &set.files),
+        )?;
         Ok(FrozenDelivery {
             root: turn.root,
             key,

@@ -1,5 +1,5 @@
 /**
- * 远程任务绑定 chip 的键盘删除策略（纯函数，便于把交互契约固化为可回归测试）。
+ * 工作流铸造绑定 chip 的键盘删除策略（纯函数，便于把交互契约固化为可回归测试）。
  *
  * 配合 ConversationComposer 内 chip 作为正文最前的 leading adornment（首行内嵌、text-indent 让位；
  * 与已提交 slash/role 标签同槽并排，见 ComposerLeadingAdornment），模拟「chip 是正文首个 token」
@@ -11,13 +11,13 @@
  * - 存在选区时（即便起点为 0，selectionEnd !== 0）让位给正常选区删除，不误删 chip；
  * - 已提交 slash 命令时让位 slash 控制器——正文真正的首个 token 是 `@role `/`/cmd `，
  *   起点 Backspace 先拆角色标签（unwrap），拆完后的下一次才轮到删 chip；
- * - 无远程任务绑定时不触发。
+ * - 无工作流铸造绑定时不触发。
  */
-export interface RemoteBindingBackspaceInput {
+export interface ForgeBindingBackspaceInput {
   /// 触发的按键名（来自 KeyboardEvent.key）。
   key: string;
-  /// 当前是否存在远程任务绑定（draft.remote !== null）。
-  remoteActive: boolean;
+  /// 当前是否存在工作流铸造绑定（draft.forge !== null）。
+  forgeActive: boolean;
   /// 正文是否已提交为 slash 命令（committedSlashCommand !== null）。
   hasCommittedSlashCommand: boolean;
   /// textarea 选区起点（无选区时等于光标位置）。
@@ -26,10 +26,10 @@ export interface RemoteBindingBackspaceInput {
   selectionEnd: number;
 }
 
-export function shouldBackspaceClearRemoteBinding(input: RemoteBindingBackspaceInput): boolean {
+export function shouldBackspaceClearForgeBinding(input: ForgeBindingBackspaceInput): boolean {
   return (
     input.key === 'Backspace'
-    && input.remoteActive
+    && input.forgeActive
     && !input.hasCommittedSlashCommand
     && input.selectionStart === 0
     && input.selectionEnd === 0

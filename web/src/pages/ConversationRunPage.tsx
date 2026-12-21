@@ -188,13 +188,14 @@ export function ConversationRunPage({
   const nodeRerunDecisionRef = useRef<((confirmed: boolean) => void) | null>(null);
   const nodeRerunScopeRef = useRef<string | null>(null);
   useEffect(() => {
+    setRerunConfirmOpen(false);
     setNodeRerunTarget(null);
     nodeRerunScopeRef.current = null;
     return () => {
       nodeRerunDecisionRef.current?.(false);
       nodeRerunDecisionRef.current = null;
     };
-  }, [runScopeKey]);
+  }, [runScopeKey, run.remoteManaged]);
   const isAtBottomRef = useRef(true);
   const manualAutoFollowDisabledRef = useRef(followMode === 'manual');
   const pendingAutoFollowRestoreSessionKeyRef = useRef<string | null>(null);
@@ -329,6 +330,7 @@ export function ConversationRunPage({
   const handleWorkflowNodeOpenSessionRef = useRef(handleWorkflowNodeOpenSession);
   const onNodeRetryRef = useRef(onNodeRetry);
   const previousWorkflowGraphRef = useRef(run.workflowGraph);
+  const previousRemoteManagedRef = useRef(run.remoteManaged);
   runRef.current = run;
   agentRegistryRef.current = agentRegistry;
   onExecutionPlanSavedRef.current = onExecutionPlanSaved;
@@ -341,10 +343,12 @@ export function ConversationRunPage({
   useEffect(() => {
     const previousGraph = previousWorkflowGraphRef.current;
     previousWorkflowGraphRef.current = run.workflowGraph;
-    if (previousGraph === run.workflowGraph) return;
+    const previousRemoteManaged = previousRemoteManagedRef.current;
+    previousRemoteManagedRef.current = run.remoteManaged;
+    if (previousGraph === run.workflowGraph && previousRemoteManaged === run.remoteManaged) return;
     const activeResource = workspace.tabs?.find((tab) => tab.key === workspace.activeTabKey);
     if (activeResource?.kind === 'workflow-view') workspace.refreshResourceRenderers?.();
-  }, [run.workflowGraph, workspace.activeTabKey, workspace.refreshResourceRenderers, workspace.tabs]);
+  }, [run.workflowGraph, run.remoteManaged, workspace.activeTabKey, workspace.refreshResourceRenderers, workspace.tabs]);
   const onExecutionPlanSavedStable = useCallback((saved: ExecutionPlanSaveResultVm) => {
     return onExecutionPlanSavedRef.current?.(saved);
   }, []);
@@ -352,7 +356,8 @@ export function ConversationRunPage({
     handleWorkflowNodeOpenSessionRef.current(node);
   }, []);
   const onNodeRetryStable = useCallback(async (node: GraphNodeVm) => {
-    const runKey = runRef.current ? conversationRunScopeKey(runRef.current) : null;
+    if (runRef.current.remoteManaged) return;
+    const runKey = conversationRunScopeKey(runRef.current);
     if (node.status === 'completed') {
       nodeRerunDecisionRef.current?.(false);
       nodeRerunScopeRef.current = runKey;
@@ -416,7 +421,7 @@ export function ConversationRunPage({
         forgeConversationActive={forgeConversationActive}
         onExecutionPlanSaved={onExecutionPlanSavedStable}
         onNodeOpenSession={onNodeOpenSessionStable}
-        onNodeRetry={onNodeRetryStable}
+        onNodeRetry={runRef.current.remoteManaged ? undefined : onNodeRetryStable}
       />
     );
   }, [forgeConversationActive, onExecutionPlanSavedStable, onNodeOpenSessionStable, onNodeRetryStable, onForgeTrialSessionStartedStable, onWorkflowTemplatesChangeStable, onViewForgeWorkflowStable, prefillForgePrompt, submitForgePrompt]);
@@ -632,6 +637,7 @@ export function ConversationRunPage({
   }, [isAutoFollowRestorableLeaf, onAutoFollowChange, onSelectSession]);
 
   const handleRerun = () => {
+    if (run.remoteManaged) return;
     if (isRunning) {
       setRerunConfirmOpen(true);
     } else {
@@ -852,7 +858,7 @@ export function ConversationRunPage({
       )}
 
       {/* Rerun confirmation dialog */}
-      <AlertDialog open={rerunConfirmOpen} onOpenChange={setRerunConfirmOpen}>
+      <AlertDialog open={!run.remoteManaged && rerunConfirmOpen} onOpenChange={setRerunConfirmOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('conversation.runtime.rerunConfirmTitle')}</AlertDialogTitle>
@@ -867,7 +873,7 @@ export function ConversationRunPage({
         </AlertDialogContent>
       </AlertDialog>
 
-      <AlertDialog open={nodeRerunTarget !== null && nodeRerunScopeRef.current === runScopeKey} onOpenChange={(open) => {
+      <AlertDialog open={!run.remoteManaged && nodeRerunTarget !== null && nodeRerunScopeRef.current === runScopeKey} onOpenChange={(open) => {
         if (open) return;
         nodeRerunDecisionRef.current?.(false);
         nodeRerunDecisionRef.current = null;

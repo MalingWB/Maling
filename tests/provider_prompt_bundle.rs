@@ -627,30 +627,24 @@ fn render_non_runtime_message_keeps_contract_but_adds_suspension_context() {
 
 #[test]
 fn render_raw_agent_first_prompt_appends_titled_hidden_sections() {
-    // RawAgent 信封首条 prompt（multica 远程任务等）：隐式隐藏区段以独立标题 <hidden> 块
-    // 追加在可见正文之后，正文本身不变（改动四十八）。
+    // RawAgent 首条 prompt 在正文后追加带标题的隐式区段，不改写正文。
     let mut req = invocation();
     req.prompt_envelope = gold_band::dsl::PromptEnvelopeMode::RawAgent;
     req.turn_control_mode = TurnControlMode::NonRuntimeControlled;
     req.extra_hidden_sections = vec![PromptHiddenSection {
-        title: "Gold Band remote task context".to_string(),
-        content: "本任务来自 DPMS 关联的工作项\n上游（父工作项）交付说明：https://t.example.com"
-            .to_string(),
+        title: "Task context".to_string(),
+        content: "源会话材料\n测试环境：https://t.example.com".to_string(),
     }];
 
     let prompt = render_prompt_bundle(&req).unwrap();
 
     assert!(prompt.system_prompt.is_empty());
     assert!(prompt.user_prompt.starts_with("Need an implementation"));
-    assert!(
-        prompt
-            .user_prompt
-            .contains("title=\"Gold Band remote task context\"")
-    );
-    assert!(prompt.user_prompt.contains("本任务来自 DPMS 关联的工作项"));
+    assert!(prompt.user_prompt.contains("title=\"Task context\""));
+    assert!(prompt.user_prompt.contains("源会话材料"));
     // 区段在正文之后（正文不被改写为前缀注入）。
     let body_end = prompt.user_prompt.find("Need an implementation").unwrap();
-    let section_start = prompt.user_prompt.find("本任务来自 DPMS").unwrap();
+    let section_start = prompt.user_prompt.find("源会话材料").unwrap();
     assert!(body_end < section_start);
 }
 
@@ -662,8 +656,8 @@ fn render_raw_agent_first_prompt_with_hidden_sections_suppresses_verbatim_displa
     req.prompt_envelope = gold_band::dsl::PromptEnvelopeMode::RawAgent;
     req.turn_control_mode = TurnControlMode::NonRuntimeControlled;
     req.extra_hidden_sections = vec![PromptHiddenSection {
-        title: "Gold Band remote task context".to_string(),
-        content: "本任务来自 DPMS 关联的工作项".to_string(),
+        title: "Task context".to_string(),
+        content: "源会话材料".to_string(),
     }];
 
     let prompt = render_prompt_bundle(&req).unwrap();

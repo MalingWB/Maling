@@ -2,8 +2,10 @@
 //! longer allocate seq; during that interval the next turn projects without allocating seq.
 use super::model::DRAIN_TIMEOUT;
 use super::projector::Projector;
+#[cfg(test)]
+use super::reporter::UsageClaim;
 use super::reporter::{
-    ClientProvider, FinishedContinuation, Reporter, UsageClaim, capture_continuation, run_worker,
+    ClientProvider, FinishedContinuation, Reporter, capture_continuation, run_worker,
 };
 use gold_band::acp::events::AcpUiEvent;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -73,6 +75,7 @@ struct Entries {
     pending: HashMap<RunKey, Pending>,
 }
 impl Entries {
+    #[cfg(test)]
     fn owns_reporter(&self, key: &RunKey, worker: &Arc<Reporter>) -> bool {
         !self.login_pending
             && !self.connection.is_cancelled()
@@ -94,6 +97,7 @@ impl Entries {
 }
 #[derive(Default, Clone)]
 pub struct TranscriptRegistry(Arc<Mutex<Entries>>);
+#[cfg(test)]
 /// Admit synchronous producer events immediately, but do not allocate a sequence or send
 /// until the launcher actually accepts the run. Dropping the guard rolls back only its owner.
 #[must_use]
@@ -104,6 +108,7 @@ pub(crate) struct ClaimAdmission {
     start: Option<tokio::sync::oneshot::Sender<()>>,
     parent: Option<String>,
 }
+#[cfg(test)]
 impl ClaimAdmission {
     pub(crate) fn reject_start(&self) {
         self.registry.revoke(
@@ -123,11 +128,6 @@ impl ClaimAdmission {
 
     pub(crate) fn commit(self) {
         self.try_commit();
-    }
-
-    pub(crate) fn is_current(&self) -> bool {
-        self.registry.lock().owns_reporter(&self.key, &self.worker)
-            && !self.worker.closing.is_cancelled()
     }
 
     /// A synchronous terminal event may already have requested a normal drain. Only
@@ -205,6 +205,7 @@ impl ClaimAdmission {
         self.worker.cancel.cancel();
     }
 }
+#[cfg(test)]
 impl Drop for ClaimAdmission {
     fn drop(&mut self) {
         if self.start.is_some() {
@@ -213,6 +214,7 @@ impl Drop for ClaimAdmission {
     }
 }
 // Called in the existing state transaction, after in-memory admission has been sealed.
+#[cfg(test)]
 fn discard_saved(
     state: &mut gold_band::config::StateConfig,
     config: &gold_band::config::RuntimeConfig,
@@ -239,6 +241,7 @@ fn discard_saved(
 }
 
 impl TranscriptRegistry {
+    #[cfg(test)]
     pub(crate) fn discard_invalidated(
         &self,
         state: &mut gold_band::config::StateConfig,
@@ -263,43 +266,6 @@ impl TranscriptRegistry {
     pub(crate) fn connection(&self, generation: u64) -> Option<CancellationToken> {
         let s = self.lock();
         (s.generation == generation).then(|| s.connection.clone())
-    }
-    /// A paused run may keep its original claim. A completed follow-up route or a
-    /// draining reporter at the same locator is not authority to restart a worker.
-    pub(crate) fn active_claim(
-        &self,
-        generation: u64,
-        project: &str,
-        task: &str,
-        run: &str,
-        remote: &str,
-    ) -> Option<impl Fn() -> bool + use<>> {
-        let s = self.lock();
-        let key = RunKey::new(project, task, run);
-        let worker = s.active.get(&key)?;
-        if s.generation != generation
-            || worker.remote_task_id != remote
-            || worker.followup
-            || worker.closing.is_cancelled()
-            || !s.owns_reporter(&key, worker)
-        {
-            return None;
-        }
-        let registry = self.clone();
-        let worker = worker.clone();
-        Some(move || {
-            let s = registry.lock();
-            // A live worker can finish draining before the terminal POST returns. Reset
-            // and revoke cancel continuation, while an ordinary close leaves it intact.
-            s.owns_reporter(&key, &worker)
-                || (!s.active.contains_key(&key)
-                    && worker.closing.is_cancelled()
-                    && !worker.continuation.is_cancelled()
-                    && {
-                        let state = worker.lock();
-                        state.settled && !state.stopped
-                    })
-        })
     }
     pub(crate) fn reset(&self, generation: u64) {
         self.replace_connection(generation, false);
@@ -411,6 +377,7 @@ impl TranscriptRegistry {
             .map(|claim| claim.expect("new claim has no prior baseline requirement"))
     }
 
+    #[cfg(test)]
     pub(super) fn try_admit_claim(
         &self,
         generation: u64,
@@ -1014,6 +981,7 @@ impl TranscriptRegistry {
         );
     }
     /// Unlike normal completion, invalidation seals only the verified connection and execution.
+    #[cfg(test)]
     pub(crate) fn remote_invalidated(
         &self,
         generation: u64,
@@ -1030,6 +998,7 @@ impl TranscriptRegistry {
         );
     }
 
+    #[cfg(test)]
     fn revoke(
         &self,
         remote: &str,

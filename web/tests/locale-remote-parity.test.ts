@@ -30,7 +30,6 @@ const DOMAIN_PREFIXES = [
   'errors.multica.',
   'errors.remote.',
   'conversation.sidebar.remoteTask',
-  'conversation.composer.remote',
   'contextManagement.skills.remoteSync',
   'acp.hiddenRemoteTaskContext',
 ] as const;
@@ -46,7 +45,7 @@ const MULTICA_ERROR_CODES = [
   'network-failed',
   'register-failed',
   'runtime-offline',
-  'session-resume-failed',
+  'node-delivery-unavailable',
   'task-not-found',
   'workspace-already-bound',
   'workspace-not-found',
@@ -118,10 +117,6 @@ describe('remote-domain locale parity', () => {
       expect(lookupLeaf(resource, 'errors.remote.source-not-configured')).toBeDefined();
     }
     // 抽查译文仍是迁移前的既有措辞（防止恢复成英文占位）。
-    expect(lookupLeaf(zhCN, 'errors.multica.claim-conflict')).toBe('该任务已被其他 Daemon 领取。');
-    expect(lookupLeaf(en, 'errors.multica.claim-conflict')).toBe(
-      'This task has already been claimed by another daemon.',
-    );
     expect(lookupLeaf(jaJP, 'contextManagement.skills.remoteSync.selectAll')).toBe('すべて選択');
   });
 });

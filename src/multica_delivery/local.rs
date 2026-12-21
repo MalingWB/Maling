@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,22 @@ impl DeliveryTask {
     }
 }
 
+/// The caller binds this single-use directory to the designated producer invocation.
+/// Producing materials never reserves a delivery revision or replaces a draft.
+pub(crate) struct MaterialTurn {
+    root: PathBuf,
+    task: DeliveryTask,
+    output: files::OutputDir,
+}
+
+/// Temporary, private to the producer's lifetime and the turns explicitly given it.
+/// Its random IDs are local to this set, not lookup keys into a persistent registry.
+pub(crate) struct FrozenMaterials {
+    root: PathBuf,
+    task: DeliveryTask,
+    files: files::Frozen,
+}
+
 /// Non-serializable, single-use authority to freeze this particular invocation.
 /// Dropping it abandons the output; it never restores the previous draft.
 pub struct DeliveryTurn {
@@ -108,9 +124,21 @@ pub struct DeliveryTurn {
     output: files::OutputDir,
     schema: OutputSchema,
     schema_json: Vec<u8>,
+    materials: Option<Arc<FrozenMaterials>>,
 }
 
 impl DeliveryTurn {
+    pub(crate) fn with_materials(
+        mut self,
+        materials: Arc<FrozenMaterials>,
+    ) -> Result<Self, StoreError> {
+        if self.materials.is_some() || self.task != materials.task || self.root != materials.root {
+            return Err(StoreError::InvalidSource);
+        }
+        self.materials = Some(materials);
+        Ok(self)
+    }
+
     pub fn path(&self) -> &Path {
         self.output.path()
     }
@@ -156,17 +184,62 @@ pub struct DeliveryRecord {
 pub struct DeliveryStore {
     root: PathBuf,
     db: Mutex<Connection>,
+    #[cfg(test)]
+    fail_materials_dir: std::sync::atomic::AtomicBool,
 }
 
 impl DeliveryStore {
     pub fn open(paths: &GoldBandPaths) -> Result<Self, StoreError> {
         let root = store::private_root(paths.user_gold_band_dir().as_std_path())?;
         let db = Mutex::new(store::open(&root)?);
-        Ok(Self { root, db })
+        Ok(Self {
+            root,
+            db,
+            #[cfg(test)]
+            fail_materials_dir: Default::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_materials_dir(&self) {
+        self.fail_materials_dir
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
         self.db.lock().map_err(|_| StoreError::Unavailable)
+    }
+
+    pub(crate) fn begin_materials(&self, task: &DeliveryTask) -> Result<MaterialTurn, StoreError> {
+        task.validate()?;
+        store::check_root(&self.root)?;
+        #[cfg(test)]
+        if self
+            .fail_materials_dir
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(FileError::Io(std::io::ErrorKind::PermissionDenied).into());
+        }
+        Ok(MaterialTurn {
+            root: self.root.clone(),
+            task: task.clone(),
+            output: files::OutputDir::create(&self.root)?,
+        })
+    }
+
+    pub(crate) fn freeze_materials(
+        &self,
+        turn: MaterialTurn,
+    ) -> Result<FrozenMaterials, StoreError> {
+        if self.root != turn.root {
+            return Err(StoreError::InvalidSource);
+        }
+        store::check_root(&self.root)?;
+        Ok(FrozenMaterials {
+            root: turn.root,
+            task: turn.task,
+            files: turn.output.freeze_materials(&self.root)?,
+        })
     }
 
     /// First use expects 0. Every successful begin or promotion advances the revision.
@@ -179,19 +252,43 @@ impl DeliveryStore {
         source: DeliverySource,
         expected_revision: u64,
     ) -> Result<DeliveryTurn, StoreError> {
+        self.begin_checked(task, output_schema, source, expected_revision, |pending| {
+            pending.commit()
+        })
+    }
+
+    /// Reserve the writer before entering the caller's admission boundary. Only
+    /// the live check and commit run there; directory I/O stays outside both locks.
+    pub(crate) fn begin_checked<E: From<StoreError>>(
+        &self,
+        task: &DeliveryTask,
+        output_schema: Option<&[u8]>,
+        source: DeliverySource,
+        expected_revision: u64,
+        admit: impl FnOnce(store::PendingTurn<'_>) -> Result<store::ReplacedTurn, E>,
+    ) -> Result<DeliveryTurn, E> {
         task.validate()?;
         if !source.validate(&task.owner) {
-            return Err(StoreError::InvalidSource);
+            return Err(StoreError::InvalidSource.into());
         }
         let schema_json = output_schema.unwrap_or(b"[]");
         if schema_json.len() > MAX_SCHEMA_BYTES {
-            return Err(StoreError::InvalidSchema);
+            return Err(StoreError::InvalidSchema.into());
         }
         let schema = serde_json::from_slice(schema_json).map_err(|_| StoreError::InvalidSchema)?;
         store::check_root(&self.root)?;
-        let output = files::OutputDir::create(&self.root)?;
-        let (revision, retired) =
-            self.replace_turn(task, output_schema, &source, expected_revision)?;
+        let output = files::OutputDir::create(&self.root).map_err(StoreError::from)?;
+        let store::ReplacedTurn { revision, retired } = {
+            let mut conn = self.connection()?;
+            let pending = store::PendingTurn::stage(
+                &mut conn,
+                task,
+                output_schema,
+                &source,
+                expected_revision,
+            )?;
+            admit(pending)?
+        };
         if let Some(id) = retired
             && files::remove_snapshot(&self.root, &id).is_err()
         {
@@ -206,6 +303,7 @@ impl DeliveryStore {
             output,
             schema,
             schema_json: schema_json.to_vec(),
+            materials: None,
         })
     }
 

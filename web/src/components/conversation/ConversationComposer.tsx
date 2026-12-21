@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { displayAppError } from '@/i18n';
 import { useComposerResize } from '@/hooks/use-composer-resize';
@@ -19,9 +19,9 @@ import { ComposerRoleChip } from './ComposerRoleChip';
 import { unavailableSkill } from '@/lib/inline-skill';
 import { useComposerConnectionContext } from './ComposerConnectionContext';
 import type { ComposerConnectionBinding } from './ComposerConnectionMenu';
-import { useConversationComposerDraft, type ConversationComposerRemoteBinding } from '@/lib/conversation-composer-draft';
+import { useConversationComposerDraft } from '@/lib/conversation-composer-draft';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
-import { shouldBackspaceClearRemoteBinding } from '@/lib/conversation-composer-remote-chip';
+import { shouldBackspaceClearForgeBinding } from '@/lib/conversation-composer-forge-chip';
 import { AgentIcon, AgentIdentityLabel } from '@/components/AgentIdentityLabel';
 import { ComposerAddMenu, type OpenComposerManagement } from './ComposerAddMenu';
 import { useAgentCommands } from '@/hooks/useAgentCommands';
@@ -92,7 +92,7 @@ interface ConversationComposerProps {
   workLocation: ConversationWorkLocation;
   onRunModeChange: (mode: ConversationRunModeVm, projectId: string) => void;
   onLoadProfiles: () => Promise<ProfileVm[]>;
-  onSubmit: (input: ConversationCreateInput, remote?: ConversationComposerRemoteBinding | null, sentAttachments?: readonly { id: string; name: string }[]) => Promise<string | null | undefined> | string | null | undefined;
+  onSubmit: (input: ConversationCreateInput, sentAttachments?: readonly { id: string; name: string }[]) => Promise<string | null | undefined> | string | null | undefined;
   onCreateScheduledTask?: (input: ConversationCreateInput & { schedule: ScheduledScheduleInput; overlapPolicy: 'skip_when_running' | 'retry_when_busy'; sessionPolicy?: 'new' | 'continuous' }) => Promise<void>;
   onScheduledTaskCreated?: () => void;
   onOpenAgentManagement: () => void;
@@ -114,9 +114,6 @@ interface ConversationWorkspaceControlProps {
   workspaces: ConversationWorkspaceVm[];
   onWorkspaceChange: (projectId: string) => void;
   variant?: 'toolbar' | 'info';
-  // remote decision d: while a remote task binding is active, render the selector even with a
-  // single local workspace so the local landing workspace stays an explicit choice.
-  forceSelector?: boolean;
 }
 
 const CONTEXT_CONTROL_INTERACTION_CLASS_NAME = 'bg-transparent text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground data-[state=open]:bg-accent data-[state=open]:text-accent-foreground dark:bg-transparent dark:hover:bg-accent/50 dark:focus-visible:bg-accent/50 dark:data-[state=open]:bg-accent/50';
@@ -148,7 +145,6 @@ export function ConversationWorkspaceControl({
   workspaces,
   onWorkspaceChange,
   variant = 'toolbar',
-  forceSelector = false,
 }: ConversationWorkspaceControlProps) {
   const { t } = useTranslation();
   const selectedWorkspaceName = workspaces.find((workspace) => workspace.projectId === projectId)?.name ?? workspaceName;
@@ -196,7 +192,7 @@ export function ConversationWorkspaceControl({
   return (
     <TooltipProvider>
       <Tooltip open={tooltipOpen && !selectOpen} onOpenChange={handleTooltipOpenChange}>
-        {workspaces.length > 1 || forceSelector ? (
+        {workspaces.length > 1 ? (
           <Select
             value={projectId}
             onValueChange={onWorkspaceChange}
@@ -269,10 +265,6 @@ interface ConversationWorkspaceInfoBarProps extends ConversationWorkspaceControl
   busy: boolean;
   onWorkLocationChange: (location: ConversationWorkLocation, projectId: string) => Promise<void> | void;
   showWorkLocation?: boolean;
-  // remote decision e: when a remote task binding is active but no local workspace exists,
-  // replace the workspace control with this hint guiding the user to add one first (send is
-  // already disabled by canSubmit).
-  emptyWorkspaceHint?: string;
   showBranch?: boolean;
   onBranchChange?: (branch: string | null) => void;
   onBranchMutationPendingChange?: (pending: boolean) => void;
@@ -287,8 +279,6 @@ export function ConversationWorkspaceInfoBar({
   onWorkspaceChange,
   onWorkLocationChange,
   showWorkLocation = true,
-  forceSelector = false,
-  emptyWorkspaceHint,
   showBranch,
   onBranchChange,
   onBranchMutationPendingChange,
@@ -351,20 +341,13 @@ export function ConversationWorkspaceInfoBar({
           <path d={CONVERSATION_WORKSPACE_INFO_CURVE_PATH} fill="currentColor" transform="translate(48 0) scale(-1 1)" />
         </svg>
         <div data-conversation-workspace-info-controls="true" className="relative z-10 flex min-w-0 items-center gap-0">
-          {workspaces.length === 0 && emptyWorkspaceHint ? (
-            <span className="flex h-7 items-center rounded-md border border-dashed border-border/60 px-1.5 text-sm text-muted-foreground">
-              {emptyWorkspaceHint}
-            </span>
-          ) : (
-            <ConversationWorkspaceControl
-              projectId={projectId}
-              workspaceName={workspaceName}
-              workspaces={workspaces}
-              onWorkspaceChange={onWorkspaceChange}
-              variant="info"
-              forceSelector={forceSelector}
-            />
-          )}
+          <ConversationWorkspaceControl
+            projectId={projectId}
+            workspaceName={workspaceName}
+            workspaces={workspaces}
+            onWorkspaceChange={onWorkspaceChange}
+            variant="info"
+          />
           {showWorkLocation ? (
             <Tooltip
               open={locationTooltipOpen && !locationMenuOpen}
@@ -492,11 +475,6 @@ export function ConversationComposer({
   const measuredComposerRef = useWebviewMeasuredContainer<HTMLDivElement>('conversation-composer');
   const { t } = useTranslation();
   const composerDraft = useConversationComposerDraft();
-  const liveRemote = useRef(composerDraft.draft.remote);
-  useLayoutEffect(() => {
-    liveRemote.current = composerDraft.draft.remote;
-    return () => { liveRemote.current = null; };
-  }, [composerDraft.draft.remote]);
   // Generation is a Direct draft, not a change to the workspace's preferred run mode.
   const forgeDraft = composerDraft.draft.forge !== null;
   const runMode = useMemo(() => forgeDraft && workspaceRunMode.mode !== 'direct'
@@ -519,7 +497,6 @@ export function ConversationComposer({
   const [runModeError, setRunModeError] = useState<string | null>(null);
   const [contextError, setContextError] = useState<string | null>(null);
   const [pendingSubmit, setPendingSubmit] = useState(false);
-  const submittingAttachments = pendingSubmit || (composerDraft.draft.remote !== null && composerDraft.sendingRemote === composerDraft.draft.remote);
   const [branchSelection, setBranchSelection] = useState<{ projectId: string; branch: string } | null>(null);
   const [branchMutationPending, setBranchMutationPending] = useState(false);
   const previousInitialScheduledModeRef = useRef(initialScheduledMode);
@@ -591,11 +568,6 @@ export function ConversationComposer({
   const openRunModeSettings = () => onOpenRunModeSettings(isAuto ? 'auto' : 'workflow');
   const autoStrategy = runMode.autoConfig?.agentStrategy ?? 'fixed';
   const isDynamicAuto = autoStrategy === 'dynamic';
-  // After a remote task is prefilled via "click to run", the draft carries a remote binding.
-  // While bound, the workspace dropdown is force-shown (decision d) so the local landing
-  // workspace becomes an explicit choice; with zero local workspaces, send is disabled and the
-  // user is guided to add one first (decision e).
-  const remoteBinding = composerDraft.draft.remote;
   const workspaceFiles = composerDraft.draft.workspaceFiles;
   const setComposerWorkspaceFiles = composerDraft.setWorkspaceFiles;
   const attachmentsRef = useRef(composerDraft.draft.attachments);
@@ -680,19 +652,16 @@ export function ConversationComposer({
       .then(() => setContextError(null))
       .catch(error => setContextError(displayAppError(t, error)));
   }, [rightWorkspace, t]);
-  const remoteActive = remoteBinding !== null;
-  const connection = !readOnly && !remoteActive && !scheduledMode ? connectionAttach : undefined;
-  const connectionContext = useComposerConnectionContext(projectId, connection, busy || submittingAttachments);
-  const hasLocalWorkspaces = workspaces.length > 0;
+  const connection = !readOnly && !scheduledMode ? connectionAttach : undefined;
+  const connectionContext = useComposerConnectionContext(projectId, connection, busy || pendingSubmit);
   const scheduledSummary = scheduledConfig
     ? formatScheduledScheduleInput(t, scheduledConfig.schedule)
     : t('scheduled.composer.unconfigured');
   const canSubmitBase = !readOnly
     && !busy
     && !runModeRead
-    && !submittingAttachments
-    && !branchMutationPending
-    && !(remoteActive && !hasLocalWorkspaces);
+    && !pendingSubmit
+    && !branchMutationPending;
   const scheduledConfigResourceKey = rightWorkspace?.scopeKey
     ? scheduledTaskConfigWorkspaceResourceKey(rightWorkspace.scopeKey)
     : null;
@@ -863,13 +832,9 @@ export function ConversationComposer({
     ? selectedDirectAgentObj?.iconKey
     : selectedAgentObj?.iconKey;
   const visibleContent = committedSlashCommand?.suffix ?? content;
-  // The remote binding chip and the committed slash-command label are both leading adornments at
-  // the very front of the body and may coexist (a remote-task draft plus a committed `@role` is a
-  // legal combination — see ComposerLeadingAdornment). The shared slot measures its total width
-  // for the first-line text indent; wrapped lines return to the left edge (standard CSS
-  // text-indent behavior, which only affects the first line).
+  // Indent only the first line by the combined width of the slash command and forge chip.
   const committedInputLayout = useLeadingAdornmentTextIndent(
-    Boolean(committedSlashCommand) || remoteBinding !== null || composerDraft.draft.forge !== null,
+    Boolean(committedSlashCommand) || forgeDraft,
   );
 
   const inputScrollRef = useRef<HTMLDivElement | null>(null);
@@ -1026,9 +991,7 @@ export function ConversationComposer({
           }
         : {}),
     };
-    if (remoteBinding) {
-      if (!composerDraft.beginRemoteSend(remoteBinding)) return;
-    } else setPendingSubmit(true);
+    setPendingSubmit(true);
     try {
       const localIssues = [
         ...(forgeProjectMismatch ? [t('conversation.composer.forgeProjectMismatch')] : []),
@@ -1049,7 +1012,6 @@ export function ConversationComposer({
             )),
       ];
       if (localIssues.length > 0) {
-        if (remoteBinding && liveRemote.current !== remoteBinding) return;
         if (!isDirect && !isAuto) {
           onWorkflowRepairTargetChange?.(workflowRepairTargetForTemplate(
             inputBase.workflowTemplateId,
@@ -1063,29 +1025,24 @@ export function ConversationComposer({
         return;
       }
       const paths = await resolveAttachmentPaths();
-      if (!remoteBinding || liveRemote.current === remoteBinding) setRunModeError(null);
-      // Forward the draft's remote binding to onSubmit: the caller routes remote task vs. local
-      // new conversation accordingly. The composer itself makes no decision here — it only forwards.
+      setRunModeError(null);
       const submitError = await onSubmit(
         {
           ...inputBase,
           attachmentPaths: paths.length > 0 ? paths : undefined,
         },
-        remoteBinding,
         attachments.map(({ id, name }) => ({ id, name })),
       );
       if (submitError) {
-        if (!remoteBinding || liveRemote.current === remoteBinding) setRunModeError(submitError);
+        setRunModeError(submitError);
         return;
       }
-      // The shared draft boundary survives this composer. Consume the sent binding, never its replacement.
-      composerDraft.reset(remoteBinding ?? undefined);
-      if (!remoteBinding || liveRemote.current === remoteBinding) setContextError(null);
+      composerDraft.reset();
+      setContextError(null);
     } catch {
       // Attachment hook owns the user-facing file error.
     } finally {
-      if (remoteBinding) composerDraft.finishRemoteSend(remoteBinding);
-      else setPendingSubmit(false);
+      setPendingSubmit(false);
     }
   };
 
@@ -1140,17 +1097,6 @@ export function ConversationComposer({
     }
   };
 
-  // Drop the remote binding (claim-at-send): the click only read the requirement without claiming
-  // the task, so removing the chip is a purely local unbind — the server is untouched (the task
-  // stays queued). Body text and attachments are kept: the draft degrades to a normal local
-  // conversation (send goes through create_conversation_run).
-  const handleUnbindRemoteTask = useCallback(() => {
-    if (!composerDraft.draft.remote) return;
-    composerDraft.clearRemote();
-  }, [composerDraft]);
-
-  // Drop the forge binding (claim-at-send, same as the remote binding): body text is kept and the
-  // draft degrades to a normal local conversation.
   const handleUnbindForge = useCallback(() => {
     if (!composerDraft.draft.forge) return;
     composerDraft.clearForge();
@@ -1159,21 +1105,15 @@ export function ConversationComposer({
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashCommands.onKeyDown(e as React.KeyboardEvent<HTMLTextAreaElement>)) return;
-    // The remote binding chip is a leading adornment at the very front of the body; the Backspace
-    // removal rule lives in shouldBackspaceClearRemoteBinding: the chip is deleted only when the
-    // cursor sits at the very start with no selection (mimicking deleting the first token); all
-    // other cases delete a character normally. When a slash command is committed, the slash
-    // controller takes over. Forge chip follows the same rule.
-    if (shouldBackspaceClearRemoteBinding({
+    if (shouldBackspaceClearForgeBinding({
       key: e.key,
-      remoteActive: remoteActive || composerDraft.draft.forge !== null,
+      forgeActive: forgeDraft,
       hasCommittedSlashCommand: Boolean(committedSlashCommand),
       selectionStart: composerTextareaRef.current?.selectionStart ?? -1,
       selectionEnd: composerTextareaRef.current?.selectionEnd ?? -1,
     })) {
       e.preventDefault();
-      if (remoteActive) handleUnbindRemoteTask();
-      else handleUnbindForge();
+      handleUnbindForge();
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1210,12 +1150,10 @@ export function ConversationComposer({
             workspaceName={workspaceName}
             workspaces={workspaces}
             workLocation={workLocation}
-            busy={busy || submittingAttachments}
+            busy={busy || pendingSubmit}
             onWorkspaceChange={handleWorkspaceChange}
             onWorkLocationChange={onWorkLocationChange}
             showWorkLocation={!scheduledMode}
-            forceSelector={remoteActive}
-            emptyWorkspaceHint={remoteActive ? t('conversation.composer.remoteNeedLocalWorkspace') : undefined}
             showBranch={!scheduledMode && !readOnly}
             onBranchChange={handleBranchChange}
             onBranchMutationPendingChange={setBranchMutationPending}
@@ -1228,7 +1166,7 @@ export function ConversationComposer({
           onValueChange={(value) => setContent(`${committedSlashCommand?.prefix ?? ''}${value}`)}
           maxHeight={null}
           onSubmit={() => { void handleSubmit(); }}
-          disabled={readOnly || busy || submittingAttachments || branchMutationPending}
+          disabled={readOnly || busy || pendingSubmit || branchMutationPending}
           className={cn(
             'group/composer',
             CONVERSATION_HOME_COMPOSER_LAYOUT.promptInputClassName,
@@ -1239,12 +1177,6 @@ export function ConversationComposer({
           <ComposerContextArea
             connectionContext={connectionContext.content}
             attachments={attachments}
-            remoteAttachments={remoteBinding ? {
-              items: remoteBinding.attachments,
-              excludedIds: remoteBinding.excludedAttachmentIds,
-              disabled: readOnly || busy || submittingAttachments,
-              onSetExcluded: (id, excluded) => composerDraft.setRemoteAttachmentExcluded(remoteBinding, id, excluded),
-            } : undefined}
             quotes={quotes}
             workspaceFiles={workspaceFiles}
             error={missingSkill ? t(agentCommands.status === 'loading' ? 'acp.mentionLoading' : 'errors.conversation.skill-unavailable', { name: missingSkill }) : contextError}
@@ -1278,12 +1210,9 @@ export function ConversationComposer({
             >
               <ComposerLeadingAdornment
                 committedSlashCommand={committedSlashCommand}
-                remoteBinding={remoteBinding}
-                disableRemoteUnbind={readOnly || busy || submittingAttachments}
                 forgeBinding={composerDraft.draft.forge}
                 slashAgentIconKey={slashAgentIconKey}
                 adornmentRef={committedInputLayout.adornmentRef}
-                onUnbindRemoteTask={handleUnbindRemoteTask}
                 onUnbindForge={handleUnbindForge}
               />
               <PromptInputTextarea
@@ -1296,7 +1225,7 @@ export function ConversationComposer({
                 onDragEnter={dropZoneHandlers.onDragEnter}
                 onDragOver={dropZoneHandlers.onDragOver}
                 onDrop={(e) => { if (readOnly) e.preventDefault(); else dropZoneHandlers.onDrop(e); }}
-                disabled={readOnly || busy || submittingAttachments}
+                disabled={readOnly || busy || pendingSubmit}
               />
             </div>
           </SlashCommandMenu>
@@ -1317,7 +1246,7 @@ export function ConversationComposer({
                 disabled={readOnly}
                 onChange={readOnly ? undefined : handleFilesFromInput}
               />
-              <ComposerAddMenu key={projectId} groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement} disabled={readOnly || busy || submittingAttachments}
+              <ComposerAddMenu key={projectId} groups={slashCatalog} root={mentionRoot} onManage={onOpenComposerManagement} disabled={readOnly || busy || pendingSubmit}
                 rolePickerRef={rolePicker} skillScope={agentCommands.catalogKey}
                 textareaRef={composerTextareaRef} connection={connection} onConnectionSaved={connectionContext.onSaved}
                 onChoose={item => slashCommands.selectCatalogItem(item, visibleContent)}
@@ -1327,12 +1256,12 @@ export function ConversationComposer({
                 size="icon"
                 className="size-7 rounded-full"
                 onClick={() => { void pickFiles(); }}
-                disabled={readOnly || busy || submittingAttachments}
+                disabled={readOnly || busy || pendingSubmit}
                 aria-label={t('acp.attachHint')}
               >
                 <Paperclip className="size-3.5" />
               </Button>
-              {selectedRole && <ComposerRoleChip role={selectedRole} disabled={readOnly || busy || submittingAttachments}
+              {selectedRole && <ComposerRoleChip role={selectedRole} disabled={readOnly || busy || pendingSubmit}
                 onReplace={() => rolePicker.current?.open()} onRemove={() => {
                   composerDraft.setRole(null);
                   composerTextareaRef.current?.focus();
@@ -1408,7 +1337,7 @@ export function ConversationComposer({
                   <div className="flex min-w-0 overflow-hidden rounded-full bg-primary text-primary-foreground">
                     <Button size="sm" className="h-8 min-w-0 rounded-none px-3 shadow-none" disabled={!canCreateScheduledTask} onClick={() => void createScheduledTask()}><AlarmClock className="size-3.5" />{t('scheduled.composer.create')}</Button>
                     <DropdownMenu>
-                      <DropdownMenuTrigger asChild><Button size="sm" className="h-8 w-6 rounded-none px-0 shadow-none" disabled={busy || submittingAttachments || !onCreateScheduledTask} aria-label={t('scheduled.composer.moreSendOptions')}><ChevronDown className="size-2.5" /></Button></DropdownMenuTrigger>
+                      <DropdownMenuTrigger asChild><Button size="sm" className="h-8 w-6 rounded-none px-0 shadow-none" disabled={busy || pendingSubmit || !onCreateScheduledTask} aria-label={t('scheduled.composer.moreSendOptions')}><ChevronDown className="size-2.5" /></Button></DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
                         <DropdownMenuItem onSelect={exitScheduledMode}>
                           <span className="text-xs leading-5 text-muted-foreground">{t('scheduled.composer.switchTo')}</span>
@@ -1429,7 +1358,7 @@ export function ConversationComposer({
                 <div className={`${CONVERSATION_HOME_COMPOSER_LAYOUT.submitActionsClassName} overflow-hidden rounded-full bg-primary text-primary-foreground`}>
                   <Button size="sm" className={`${CONVERSATION_HOME_COMPOSER_LAYOUT.sendButtonClassName} min-w-0 flex-1 rounded-none shadow-none`} disabled={!canSubmit} onClick={() => { void handleSubmit(); }}><Send className="size-3.5" />{t('acp.send')}</Button>
                   <DropdownMenu>
-                    <DropdownMenuTrigger asChild><Button size="sm" className="h-8 w-6 rounded-none px-0 shadow-none" disabled={busy || submittingAttachments || !onCreateScheduledTask} aria-label={t('scheduled.composer.moreSendOptions')}><ChevronDown className="size-2.5" /></Button></DropdownMenuTrigger>
+                    <DropdownMenuTrigger asChild><Button size="sm" className="h-8 w-6 rounded-none px-0 shadow-none" disabled={busy || pendingSubmit || !onCreateScheduledTask} aria-label={t('scheduled.composer.moreSendOptions')}><ChevronDown className="size-2.5" /></Button></DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
                       <DropdownMenuItem onSelect={openScheduledConfig}>
                         <span className="text-xs leading-5 text-muted-foreground">{t('scheduled.composer.switchTo')}</span>

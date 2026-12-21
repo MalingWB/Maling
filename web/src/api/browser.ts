@@ -3523,39 +3523,13 @@ export const browserApi: RuntimeApi = {
     });
   },
   getRemoteExecutionSummary(workspaceId) {
-    return Promise.resolve({ bindingGeneration: 0, workspaceId, runtimeId: null, tasks: [], syncComplete: false });
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
   },
   getRemoteExecutionHistory(workspaceId) {
-    return Promise.resolve({ bindingGeneration: 0, workspaceId, runtimeId: null, tasks: [], syncComplete: false });
-  },
-  getRemoteTaskRequirement(taskId, workspaceId, _bindingGeneration, expectedIssueId) {
-    return Promise.resolve({
-      id: taskId,
-      issueRef: expectedIssueId,
-      status: 'queued',
-      workspaceId,
-      title: 'Mock remote task',
-      requirement: null,
-      lastActivityAt: null,
-      localTaskId: null,
-      runId: null,
-      projectId: null,
-      kind: null,
-      readiness: null,
-      attachments: [],
-      dpmsLinkPending: false,
-    });
-  },
-  async startRemoteConversationRun(input, _remoteTaskId, _workspaceId, _excludedAttachmentIds, _bindingGeneration, _expectedIssueId) {
-    const { run: { projectId, taskId, taskUuid, runId } } = await this.createConversationRun(input);
-    return { status: 'confirmed', locator: { projectId, taskId, taskUuid, runId } };
+    return Promise.resolve({ bindingGeneration: 0, workspaceId, tasks: [], syncComplete: false });
   },
   removeRemoteCompletedTask() {
     return Promise.resolve(false);
-  },
-  rerunRemoteIssue(_workspaceId, _issueId, _bindingGeneration): Promise<string> {
-    // 浏览器桩：浏览器端无 multica 连接（远程任务仅桌面端真实执行）。
-    return Promise.reject({ code: 'remote.source-not-configured', params: {} });
   },
   pickLocalDirectory() {
     return Promise.resolve(null);
@@ -4478,17 +4452,6 @@ export const browserApi: RuntimeApi = {
   subscribeRuntimeAssetUninstalled() {
     // 浏览器桩：无 multica daemon，被动卸载事件永不产生。
     return Promise.resolve(() => {});
-  },
-  subscribeUpstreamPullEvents() {
-    // 浏览器桩：无 multica 拉取链路，永不产生决策事件。
-    return Promise.resolve(() => {});
-  },
-  decideUpstreamPull(_taskId: string, _nodeId: string, _decision: string, _manualText?: string | null) {
-    return Promise.resolve();
-  },
-  listUpstreamPullPendings(_taskId: string) {
-    // 浏览器桩：无 multica 拉取链路，无待决槽。
-    return Promise.resolve([]);
   },
   workspaceFilePreviewUrl(token, _staticFrame = false) {
     const path = token.replace(/^browser-preview:/u, '');

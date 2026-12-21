@@ -1,14 +1,5 @@
-//! multica 需求正文的 markdown 源码 → 纯文本解码（开发设计 M5-bx 方案 A + M5-bz HTML 层）。
-//!
-//! 根因：multica web issue 编辑器（ContentEditor，tiptap）保存走
-//! `@tiptap/markdown` 序列化，正文中 `_` `*` `[` `]` `~` 等会被转义成 `\_` `\*` 存库，
-//! 文本节点还会做 HTML 实体编码（`&` `&nbsp;` 等），空段落序列化为 `&nbsp;`；DPMS 同步的
-//! HTML 正文则以 `<p>` 块等 HTML 岛屿形式混入。web 端展示时再解析 markdown / 渲染 HTML
-//! 视觉正常，而码灵拿到的是**原始源码**，且码灵把需求正文当**纯文本**消费（composer 预填 +
-//! agent 首轮 prompt），不经过渲染——转义层与 HTML 层从未被解掉。本模块在
-//! [`RemoteTask::requirement_text`] 边界补上这两层解码：按 CommonMark 语义反转 tiptap 的
-//! 序列化产物，其余 markdown 语法（`**`、`#`、链接等）原样保留，只消除转义与 HTML 标记、
-//! 不做 markdown → 文本的结构转换。
+//! 只读执行记录标题的 Markdown 转义与 HTML 实体解码。
+//! 保留原始代码片段和其余 Markdown 语法；不识别交付内容，也不生成执行输入。
 //!
 //! 规则（CommonMark / HTML 渲染器口径对齐，逐字符单遍扫描，按源位置定先后）：
 //! - 围栏代码块（``` / ~~~，≤3 空格缩进、≥3 字符开栏；闭栏同字符且长度 ≥ 开栏）内容逐字保留；
@@ -30,8 +21,6 @@
 
 /// markdown 源码 → 纯文本：消除 CommonMark 反斜杠转义与 HTML 标记/实体
 /// （代码块 / 行内代码内逐字保留）。
-///
-/// 见模块文档。纯函数、无配置；调用方为 [`super::client::RemoteTask::requirement_text`]。
 pub(crate) fn markdown_source_to_plain_text(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     // 开栏围栏（围栏字符 + 开栏长度）；围栏内逐字直通直到闭栏。

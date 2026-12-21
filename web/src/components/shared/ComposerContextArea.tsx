@@ -1,4 +1,4 @@
-import { FileDiff, FileText, Image as ImageIcon, LoaderCircle, MessageSquareQuote, Paperclip, TextQuote, Undo2, X } from 'lucide-react';
+import { FileDiff, FileText, Image as ImageIcon, LoaderCircle, MessageSquareQuote, TextQuote, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ReactNode } from 'react';
 
@@ -11,7 +11,6 @@ import type { AttachmentItem } from '@/lib/attachment-service';
 import { isWholeFileDiffQuote, type ComposerQuote, type ComposerWorkspaceFileRef } from '@/lib/composer-context';
 import { quoteLabel, quoteSourceDetail } from '@/lib/composer-quote-i18n';
 import { formatSize } from '@/lib/attachment-service';
-import type { RemoteTaskAttachmentVm } from '@/types';
 import { cn } from '@/lib/utils';
 
 export interface ComposerContextAreaProps {
@@ -19,12 +18,6 @@ export interface ComposerContextAreaProps {
   quotes?: readonly ComposerQuote[];
   workspaceFiles?: readonly ComposerWorkspaceFileRef[];
   attachments: readonly AttachmentItem[];
-  remoteAttachments?: {
-    items: readonly RemoteTaskAttachmentVm[];
-    excludedIds: readonly string[];
-    disabled?: boolean;
-    onSetExcluded: (id: string, excluded: boolean) => void;
-  };
   error?: string | null;
   onRemoveQuote?: (id: string) => void;
   onRemoveWorkspaceFile?: (id: string) => void;
@@ -38,7 +31,6 @@ export function ComposerContextArea({
   quotes = [],
   workspaceFiles = [],
   attachments,
-  remoteAttachments,
   error,
   onRemoveQuote,
   onRemoveWorkspaceFile,
@@ -47,9 +39,8 @@ export function ComposerContextArea({
   onPreviewAttachment,
 }: ComposerContextAreaProps) {
   const { t } = useTranslation();
-  if (!connectionContext && quotes.length === 0 && workspaceFiles.length === 0 && attachments.length === 0 && !remoteAttachments?.items.length && !error) return null;
+  if (!connectionContext && quotes.length === 0 && workspaceFiles.length === 0 && attachments.length === 0 && !error) return null;
 
-  const excludedIds = new Set(remoteAttachments?.excludedIds);
   return (
     <div className="mb-1.5 px-1" data-composer-context-area="true">
       <div className="flex max-h-[4.5rem] min-w-0 flex-wrap items-center gap-1.5 overflow-y-auto py-0.5">
@@ -102,36 +93,6 @@ export function ComposerContextArea({
             onRemove={() => onRemoveAttachment(attachment.id)}
           />
         ))}
-        {remoteAttachments?.items.map((attachment) => {
-          const excluded = excludedIds.has(attachment.id);
-          const action = t(excluded ? 'conversation.composer.restoreRemoteAttachment' : 'conversation.composer.excludeRemoteAttachment', { name: attachment.filename });
-          return (
-            <Tooltip key={attachment.id}>
-              <TooltipTrigger asChild>
-                <span
-                  className="flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-lg bg-muted/55 px-2 text-xs text-foreground/85"
-                  data-composer-remote-attachment-chip={excluded ? undefined : 'true'}
-                  data-composer-remote-attachment-excluded={excluded ? 'true' : undefined}
-                >
-                  <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className={cn('truncate', excluded && 'text-muted-foreground line-through')}>{attachment.filename}</span>
-                  <Button
-                    type="button" variant="ghost" size="icon" disabled={remoteAttachments.disabled}
-                    className="-mr-1 size-5 shrink-0 rounded-full opacity-60 hover:bg-background/70 hover:opacity-100 focus-visible:opacity-100"
-                    aria-label={action}
-                    onClick={() => remoteAttachments.onSetExcluded(attachment.id, !excluded)}
-                    data-prompt-input-interactive="true"
-                  >
-                    {excluded ? <Undo2 className="size-3" /> : <X className="size-3" />}
-                  </Button>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="top" sideOffset={8} className="max-w-[min(36rem,calc(100vw-2rem))] break-all">
-                {action}
-              </TooltipContent>
-            </Tooltip>
-          );
-        })}
         {workspaceFiles.map((file) => (
           <Tooltip key={file.id}>
             <TooltipTrigger asChild>

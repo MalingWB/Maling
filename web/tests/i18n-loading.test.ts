@@ -38,18 +38,15 @@ function leafKeys(value: unknown, prefix = ''): string[] {
 describe('UI locale loading contract', () => {
   afterEach(restoreTestCatalogs);
 
-  it('renders a definite requeue rejection separately from an uncertain outcome in every locale', async () => {
-    for (const locale of Object.keys(localeCatalogs)) {
+  it('distinguishes a busy local history from unavailable remote settings in every locale', async () => {
+    for (const [locale, catalog] of Object.entries(localeCatalogs)) {
       await loadI18nLanguage(locale);
       const t = i18n.getFixedT(locale);
-      const label = displayAppError(t, { code: 'remote.rerun-rejected', params: {} });
-      expect(label, locale).not.toBe(t('errors.app.unexpected', { message: '' }));
-      expect(label, locale).not.toBe(t('remote.taskManagement.rerunUnconfirmed'));
-      expect(label, locale).toBe(t('errors.remote.rerun-rejected'));
-      const accepted = displayAppError(t, { code: 'remote.rerun-accepted-unlinked', params: {} });
-      const pending = t('remote.taskManagement.receiptPending');
-      expect(accepted, locale).toBe(localeCatalogs[locale as keyof typeof localeCatalogs].errors.remote['rerun-accepted-unlinked']);
-      expect(new Set([label, accepted, pending, t('remote.taskManagement.rerunUnconfirmed')]).size, locale).toBe(4);
+      const busy = displayAppError(t, { code: 'remote.history-busy', params: {} });
+      const disconnected = displayAppError(t, { code: 'remote.source-not-configured', params: {} });
+      expect(busy, locale).toBe(catalog.errors.remote['history-busy']);
+      expect(disconnected, locale).toBe(catalog.errors.remote['source-not-configured']);
+      expect(busy, locale).not.toBe(disconnected);
     }
   });
 

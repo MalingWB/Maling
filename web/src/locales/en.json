@@ -1195,26 +1195,20 @@
     },
     "remote": {
       "source-not-configured": "Task source is not configured. Connect first.",
-      "history-busy": "Task history is busy. Try removing the task again.",
-      "rerun-accepted-unlinked": "The server accepted the request but did not confirm which task to prepare. Return to the board to check its status.",
-      "rerun-rejected": "The server rejected the requeue request."
+      "history-busy": "Task history is busy. Try removing the task again."
     },
     "multica": {
       "skill-pull-busy": "Another SKILL sync is in progress. Try again when it finishes.",
-      "attachment-stage-failed": "Failed to download task attachments: {{message}}",
       "auth-failed": "Multica authentication failed: {{message}}",
-      "claim-conflict": "This task has already been claimed by another daemon.",
+      "claim-conflict": "This action conflicts with the current state in Multica. Refresh and try again.",
       "connect-cancelled": "Connection cancelled.",
       "invalid-address": "Invalid connection address: must be a valid http(s) URL.",
       "network-failed": "Multica network request failed: {{message}}",
-      "node-delivery-unavailable": "This version can’t run tasks for cloud workflow nodes yet. Handle this task in Multica.",
+      "node-delivery-unavailable": "This session can’t continue on this device. View the related work item in Multica.",
       "register-failed": "Daemon registration failed: {{message}}",
       "runtime-offline": "Runtime is not ready. Please try again shortly.",
-      "session-resume-failed": "Session resume failed. It will rerun as a new task.",
       "task-not-found": "This multica task could not be found.",
       "token-invalid": "Multica sign-in has expired. Please reconnect.",
-      "upstream-pull-invalid-decision": "Invalid decision. Please check and try again.",
-      "upstream-pull-not-pending": "This pull has already finished; no choice is needed.",
       "workspace-already-bound": "This workspace is already bound.",
       "workspace-not-found": "This workspace binding could not be found."
     },
@@ -3278,21 +3272,17 @@
       "remoteTasks": {
         "sectionTitle": "Requirements",
         "emptyTitle": "Not connected to {{source}}",
-        "emptyDescription": "Connect to view and claim {{source}} requirements.",
+        "emptyDescription": "Connect to view {{source}} requirements.",
         "connectButton": "Connect {{source}}",
         "connectionSettings": "Connection address settings",
-        "executeTask": "Run",
         "removeTask": "Remove from list",
         "removeTaskHint": "Removed on this side only; refresh restores it",
         "removeTaskTerminalHint": "Removes the local completion record; it will not reappear on refresh",
-        "rerunTask": "Re-run",
         "noWorkspacesBound": "Workspaces you join on {{source}} appear here automatically. You haven't joined any yet — join one on the platform first.",
         "status": {
-          "queued": "Todo",
           "running": "Running",
           "completed": "Completed",
-          "failed": "Failed",
-          "dispatched": "Claimed"
+          "failed": "Failed"
         }
       },
       "keepResident": "Keep session running",
@@ -3305,12 +3295,6 @@
     },
     "composer": {
       "resizeHandle": "Drag to resize the input box",
-      "remoteNeedLocalWorkspace": "Add a local workspace before running a requirement",
-      "remoteBindingTag": "{{source}} · {{title}}",
-      "removeRemoteBinding": "Unbind task",
-      "startUnconfirmed": "We couldn’t confirm whether the remote task started. Don’t send it again. Check its status in {{page}}.",
-      "excludeRemoteAttachment": "Skip “{{name}}” for this run",
-      "restoreRemoteAttachment": "Undo: include “{{name}}” in this run",
       "forgeBindingTag": "Generate · {{title}}",
       "removeForgeBinding": "Remove workflow source",
       "forgeProjectMismatch": "The workflow source belongs to another project — switch back to it, or remove the source tag in the composer before sending",
@@ -3536,14 +3520,6 @@
         "test": "Test"
       },
       "searchPlaceholder": "Search task name…",
-      "readiness": {
-        "ready": "Ready",
-        "readyHint": "The matching dev task is done; this test task can start now"
-      },
-      "dpms": {
-        "badge": "DPMS",
-        "hint": "This task must create a DPMS story and report its link; the badge clears once reported"
-      },
       "issueStatus": {
         "backlog": "Backlog",
         "todo": "To do",
@@ -3576,27 +3552,10 @@
         "unassigned": "Unassigned",
         "other": "Other assignee"
       },
-      "executionUnavailable": "Local task availability could not be verified. Refresh to try again.",
+      "executionUnavailable": "Unable to load local execution status. Refresh to try again.",
       "historyLoading": "Loading local execution history…",
       "historyUnavailable": "Local execution history is unavailable. Refresh to try again.",
-      "workspaceInaccessible": "This workspace board is unavailable. Check your access or select another workspace.",
-      "preparingTask": "Preparing the remote task…",
-      "receiptPending": "Still waiting for the server to confirm the task. You can stay here or return to the board.",
-      "prepareTimeout": "The task is not ready yet. Refresh to check the same task again.",
-      "prepareExpired": "This task is no longer available. Return to the board to choose another task.",
-      "rerunUnconfirmed": "Could not confirm whether the issue was queued. Refresh the board before deciding whether to retry."
-    },
-    "upstreamPull": {
-      "title": "Upstream deliverable not pulled yet",
-      "description": "Node {{node}} of \"{{task}}\" has not pulled the deliverable handoff from upstream work item {{issue}}.",
-      "fallbackNote": "If no choice is made within 60 seconds, polling resumes automatically.",
-      "retry": "Keep waiting",
-      "manual": "Provide manually",
-      "skip": "Skip pull",
-      "manualLabel": "Deliverable handoff",
-      "manualPlaceholder": "Key facts such as built artifacts and deployed environments…",
-      "manualSubmit": "Continue with this",
-      "waitingNote": "Still waiting for the upstream completion note to update. You can provide it manually or skip at any time."
+      "workspaceInaccessible": "This workspace board is unavailable. Check your access or select another workspace."
     },
     "connection": {
       "title": "Connection address settings",

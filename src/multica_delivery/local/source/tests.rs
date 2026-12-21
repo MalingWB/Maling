@@ -426,11 +426,31 @@ fn assert_recovered_pass(
 }
 
 #[test]
+fn materials_declaration_requires_marker_in_goal_or_profile() {
+    let marker = MATERIALS_MARKER;
+    assert!(declares_materials(Some(&format!("goal {marker}")), None));
+    assert!(declares_materials(
+        None,
+        Some(&format!("角色正文\n{marker}\n收尾"))
+    ));
+    assert!(!declares_materials(
+        Some("goal 无标记"),
+        Some("角色正文也没有")
+    ));
+    assert!(!declares_materials(None, None));
+    // 标记文本需完整：前缀片段不算声明。
+    assert!(!declares_materials(
+        Some("<!-- gold-band:upstream-uploa"),
+        None
+    ));
+}
+
+#[test]
 fn workflow_requires_a_real_successful_final_worker_at_the_current_cursor() {
     let workflow = validate_workflow(serde_json::from_value(json!({
         "version": VERSION, "id": "delivery", "entry": "stage",
         "nodes": [
-            {"type":"worker", "id":"stage", "provider":"claude-acp", "goal":upstream::UPSTREAM_UPLOAD_MARKER},
+            {"type":"worker", "id":"stage", "provider":"claude-acp", "goal":MATERIALS_MARKER},
             {"type":"worker", "id":"final", "provider":"claude-acp"}
         ],
         "edges": [{"from":"stage", "to":"final", "on":"success"}, {"from":"final", "to":"$end", "on":"success"}]

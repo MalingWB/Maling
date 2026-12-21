@@ -25,7 +25,6 @@ mod terminal_history;
 mod terminal_sessions;
 mod transition_context;
 mod turn_completion;
-pub mod upstream;
 mod workflow_install;
 mod workflow_share;
 
@@ -1332,11 +1331,7 @@ pub enum RuntimeLifecycleEvent {
         task_title: Option<String>,
         /// Direct 首轮以 Agent 回复语义展示；普通 Workflow/AUTO 为 None。
         completion_agent_label: Option<String>,
-        /// Path to the completing node's attempt directory (ACP session timeline
-        /// lives there — `acp.timeline.jsonl`). Mirrors `NodeCompleted::attempt_dir`;
-        /// `None` for completion paths without a persisted attempt. Lets terminal
-        /// subscribers (multica completion-output extraction) read the final agent
-        /// reply without re-deriving paths from a different repo root.
+        /// Completing attempt directory, if persisted, scoped to the Run's workspace.
         attempt_dir: Option<String>,
     },
     /// 非 Runtime 控制的 ACP prompt turn 已结束。
@@ -1364,11 +1359,7 @@ pub enum RuntimeLifecycleEvent {
         /// terminal event carries the total count used by the desktop notification.
         batch_progress: AcpTurnBatchProgress,
         task_title: Option<String>,
-        /// Path to the turn's attempt directory (ACP session timeline lives
-        /// there — `acp.timeline.jsonl`). Mirrors `RunCompleted::attempt_dir`;
-        /// lets terminal subscribers (multica completion-output relay) read the
-        /// final agent reply without re-deriving paths from a different repo
-        /// root. Direct 后续追问不产生新的 RunCompleted，补发只能挂本事件。
+        /// The turn's attempt directory, when the turn has a persisted timeline.
         attempt_dir: Option<String>,
     },
 }
@@ -1431,9 +1422,6 @@ pub struct App {
     credential_store: Arc<dyn CredentialStore>,
     task_search_indexer: Arc<dyn Fn(&Utf8Path, &str) + Send + Sync>,
     provider_override: Option<Arc<dyn ProviderAdapter>>,
-    upstream_output_resolver: Option<Arc<dyn upstream::UpstreamOutputResolver>>,
-    completion_protocol_section_resolver:
-        Option<Arc<dyn upstream::CompletionProtocolSectionResolver>>,
     provider_diagnostics:
         Option<Arc<dyn Fn() -> Result<BTreeMap<String, ProviderDiagnosticSnapshot>> + Send + Sync>>,
     acp_live_update: Option<
@@ -1808,8 +1796,6 @@ impl App {
             credential_store: self.credential_store.clone(),
             task_search_indexer: self.task_search_indexer.clone(),
             provider_override: self.provider_override.clone(),
-            upstream_output_resolver: self.upstream_output_resolver.clone(),
-            completion_protocol_section_resolver: self.completion_protocol_section_resolver.clone(),
             provider_diagnostics: self.provider_diagnostics.clone(),
             acp_live_update: self.acp_live_update.clone(),
             acp_session_update: self.acp_session_update.clone(),
@@ -1929,8 +1915,6 @@ impl App {
             credential_store: self.credential_store.clone(),
             task_search_indexer: self.task_search_indexer.clone(),
             provider_override: self.provider_override.clone(),
-            upstream_output_resolver: self.upstream_output_resolver.clone(),
-            completion_protocol_section_resolver: self.completion_protocol_section_resolver.clone(),
             provider_diagnostics: self.provider_diagnostics.clone(),
             acp_live_update: self.acp_live_update.clone(),
             acp_session_update: self.acp_session_update.clone(),
@@ -2023,57 +2007,6 @@ impl App {
     ) -> Self {
         self.prompt_turn_lifecycle = Some(callback);
         self
-    }
-
-    /// 注册上游交付引用解析器（M5-cf，`$upstream.completion-output` 令牌的消费端）。
-    ///
-    /// 桌面壳 multica 域在启动时装入；引擎侧仅当节点 prompt 携带令牌时调用（两个装配面：
-    /// workflow `node_executor::build_worker_invocation` 与 auto
-    /// `orchestrator::build_dynamic_worker_invocation`）。同步阻塞调用——在 run 专用线程上
-    /// 执行，实现侧以轮询预算约束等待上限。
-    pub fn with_upstream_output_resolver(
-        mut self,
-        resolver: Arc<dyn upstream::UpstreamOutputResolver>,
-    ) -> Self {
-        self.upstream_output_resolver = Some(resolver);
-        self
-    }
-
-    /// 解析节点的上游交付引用（未注册解析器 → [`upstream::UpstreamResolveError::NoResolver`]）。
-    pub(crate) fn resolve_upstream_output(
-        &self,
-        task_id: &str,
-        node_id: &str,
-    ) -> Result<String, upstream::UpstreamResolveError> {
-        self.upstream_output_resolver
-            .as_ref()
-            .ok_or(upstream::UpstreamResolveError::NoResolver)?
-            .resolve_upstream_output(task_id, node_id)
-    }
-
-    /// 注册完成输出协议区段解析器（M5-cg 产出侧门禁，按节点身份的协议变体渲染端）。
-    ///
-    /// 桌面壳 multica 域在启动时装入；引擎侧在节点装配（`SessionMode::New`）时按判定出的
-    /// [`upstream::CompletionProtocolDesignation`] 调用。同步调用——纯模板渲染 + 内存映射
-    /// 反查，无阻塞等待。
-    pub fn with_completion_protocol_section_resolver(
-        mut self,
-        resolver: Arc<dyn upstream::CompletionProtocolSectionResolver>,
-    ) -> Self {
-        self.completion_protocol_section_resolver = Some(resolver);
-        self
-    }
-
-    /// 取节点的完成输出协议区段（解析器缺席 / 非 multica issue 任务 → `None`，不注入）。
-    pub(crate) fn completion_protocol_section(
-        &self,
-        task_id: &str,
-        node_id: &str,
-        designation: upstream::CompletionProtocolDesignation,
-    ) -> Option<crate::provider::PromptHiddenSection> {
-        self.completion_protocol_section_resolver
-            .as_ref()?
-            .completion_protocol_section(task_id, node_id, designation)
     }
 
     pub fn with_lifecycle_bus(mut self, lifecycle_bus: observability::RuntimeLifecycleBus) -> Self {
@@ -4916,8 +4849,6 @@ impl App {
             credential_store: self::credentials::default_credential_store(),
             task_search_indexer: default_task_search_indexer(),
             provider_override: None,
-            upstream_output_resolver: None,
-            completion_protocol_section_resolver: None,
             provider_diagnostics: None,
             acp_live_update: None,
             acp_session_update: None,
@@ -6601,7 +6532,9 @@ impl App {
                 &run.connection_specs,
                 self.config.desktop_language,
             ));
-        let prompt = prepare_prompt_bundle(&mut invocation)?;
+        let mut prompt = prepare_prompt_bundle(&mut invocation)?;
+        prompt.delivery =
+            self.direct_follow_up_handle(&invocation.runtime_context, prompt.prompt_id.as_deref())?;
         Ok(PreparedAcpPrompt {
             prompt,
             adapter_workspace_dir: invocation.adapter_workspace_dir,
@@ -7441,36 +7374,6 @@ mod tests {
         assert_eq!(cicd.profile.as_deref(), Some("pf-builtin-cicd"));
     }
 
-    #[test]
-    fn default_lightweight_workflow_accept_is_designated_final() {
-        // 内网回归固化（M5-cg sink 判定把 failure→$new-round 返工边算进出边否决 sink，默认
-        // 轻量工作流 accept 被判 Prohibited → completion-output 链路整体失效）：内置轻量模板
-        // 的 accept（success→$end + failure→$new-round 返工）必须指定为 Final。后续改边表 /
-        // 改判定时该测试守住「内置工作流末节点可交付」不变量。
-        use super::*;
-        let temp = tempfile::tempdir().unwrap();
-        let root = camino::Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let profiles =
-            ensure_default_user_profiles(&crate::storage::GoldBandPaths::new(root)).unwrap();
-        let template = default_lightweight_workflow_template(&profiles, DesktopLanguage::En);
-        // 模板 DSL 的 provider 留空（运行时按工作区默认填充），验证前补齐——判定只读边表。
-        let mut dsl = template.workflow.clone();
-        for node in &mut dsl.nodes {
-            if let NodeDsl::Worker(worker) = node {
-                worker.provider = Some("claude-acp".to_string());
-            }
-        }
-        let validated = validate_workflow(dsl).unwrap();
-        assert_eq!(
-            super::upstream::workflow_node_designation(&validated, "accept", None, None),
-            super::upstream::CompletionProtocolDesignation::Final
-        );
-        // 中段节点不受判定收窄影响：dev-test 的 success 出边仍指向后续节点 → Prohibited。
-        assert_eq!(
-            super::upstream::workflow_node_designation(&validated, "dev-test", None, None),
-            super::upstream::CompletionProtocolDesignation::Prohibited
-        );
-    }
     use super::observability;
     use super::{
         AcpLiveEventContext, AcpPromptLifecycleEvent, AcpTurnOutcome, App,
@@ -7834,6 +7737,55 @@ mod tests {
     }
 
     #[test]
+    fn remote_managed_unresolved_checkpoint_cannot_authorize_local_execution() {
+        let _guard = env_guard();
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let app = test_app(root.clone());
+        let state_path = app.paths.user_state_file();
+        assert!(state_path.starts_with(&root));
+        write_fixed_attempt_fixture(
+            &app,
+            RunStatus::Paused,
+            Some(PauseReason::ProcessInterrupted),
+            None,
+        );
+        bind_resume_test_identity(&app);
+        let run: RunState = read_json(&app.paths.run_file("task-001", "run-001")).unwrap();
+        assert_eq!(run.execution.remote_managed, None);
+        let managed = |checkpoint: serde_json::Value| {
+            write_json(
+                &state_path,
+                &serde_json::json!({"remoteTaskConversations": {"remote": checkpoint}}),
+            )
+            .unwrap();
+            app.is_remote_managed_run(&run).unwrap()
+        };
+        let mut ambiguous = serde_json::json!({
+            "localTaskId": run.task_id, "localRunId": run.id,
+        });
+        let missing_dir = managed(ambiguous.clone());
+        ambiguous["workDir"] = serde_json::json!("  ");
+        let empty_dir = managed(ambiguous.clone());
+        ambiguous["workDir"] = serde_json::json!(root.join("other"));
+        assert!(!managed(ambiguous));
+
+        // Instance identity outranks display IDs, but is scoped by project.
+        let mut renamed = serde_json::json!({
+            "localTaskId": "old-task", "localRunId": "old-run",
+            "owner": {
+                "projectId": app.paths.project_id, "taskUuid": run.task_uuid, "runUuid": run.uuid,
+                "origin": {"server":"https://cloud.test", "account":"me"},
+                "workspaceId":"ws", "runtimeId":"runtime", "agentId":"agent"
+            }
+        });
+        let same_instance = managed(renamed.clone());
+        renamed["owner"]["projectId"] = serde_json::json!("other-project");
+        assert!(!managed(renamed));
+        assert_eq!([missing_dir, empty_dir, same_instance], [true; 3]);
+    }
+
+    #[test]
     fn remote_managed_legacy_resume_uses_only_the_current_workspace_checkpoint() {
         let _guard = env_guard();
         let temp = tempdir().unwrap();
@@ -7871,6 +7823,10 @@ mod tests {
                 }),
             )
             .unwrap();
+            assert_eq!(
+                app.is_remote_managed_run(&run).unwrap(),
+                expected == "remote-execution-required"
+            );
             assert_eq!(reason(&app), expected);
         }
         assert_eq!(
@@ -7880,7 +7836,15 @@ mod tests {
         run.execution.remote_managed = Some(false);
         write_json(&path, &run).unwrap();
         std::fs::write(&state_path, "invalid state").unwrap();
+        assert!(!app.is_remote_managed_run(&run).unwrap());
         assert_eq!(reason(&app), "preflight-failed");
+        run.execution.remote_managed = Some(true);
+        assert!(app.is_remote_managed_run(&run).unwrap());
+        run.execution.remote_managed = None;
+        assert_eq!(
+            app.is_remote_managed_run(&run).unwrap_err().details["reason"],
+            "remote-checkpoint-unavailable"
+        );
     }
 
     #[test]
@@ -12673,8 +12637,6 @@ body")})
             status: "completed".into(),
             title: format!("title-{remote}"),
             completed_at: "2026-08-13T00:00:00Z".into(),
-            dpms_required: false,
-            dpms_story_id: None,
         }
     }
 

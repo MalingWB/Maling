@@ -1,10 +1,13 @@
 use std::path::Path;
 
-use super::{DeliveryTurn, files::MAX_ATTACHMENT_BYTES};
+use super::{
+    DeliveryTurn, MaterialTurn,
+    files::{Attachment, MAX_ATTACHMENT_BYTES, MAX_MATERIALS_BYTES},
+};
 use crate::config::DesktopLanguage;
 use crate::multica_delivery::{MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, MAX_NEW_DEFECTS};
-use crate::prompts::{self, RUNTIME_REMOTE_TASK_DELIVERY};
-use crate::provider::PromptHiddenSection;
+use crate::prompts::{self, RUNTIME_REMOTE_TASK_DELIVERY, RUNTIME_REMOTE_TASK_MATERIALS};
+use crate::provider::{PromptHiddenSection, file_mime_type};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryPromptError {
@@ -16,6 +19,33 @@ pub enum DeliveryPromptError {
     Render,
 }
 
+impl MaterialTurn {
+    pub(crate) fn system_section(
+        &self,
+        language: DesktopLanguage,
+    ) -> Result<PromptHiddenSection, DeliveryPromptError> {
+        let directory = self
+            .output
+            .path()
+            .to_str()
+            .ok_or(DeliveryPromptError::InvalidDirectory)?;
+        let content = prompts::render(
+            RUNTIME_REMOTE_TASK_MATERIALS.resolve(language),
+            serde_json::json!({
+                "materials_dir": directory,
+                "manifest_kib": MAX_MATERIALS_BYTES / 1024,
+                "max_attachments": MAX_LOCAL_ATTACHMENTS,
+                "attachment_mib": MAX_ATTACHMENT_BYTES / (1024 * 1024),
+            }),
+        )
+        .map_err(|_| DeliveryPromptError::Render)?;
+        Ok(PromptHiddenSection {
+            title: "Gold Band remote task materials".into(),
+            content,
+        })
+    }
+}
+
 impl DeliveryTurn {
     pub fn system_section(
         &self,
@@ -25,6 +55,10 @@ impl DeliveryTurn {
             RUNTIME_REMOTE_TASK_DELIVERY.resolve(language),
             self.path(),
             self.schema_json(),
+            self.materials
+                .as_ref()
+                .map(|set| set.files.attachments.as_slice())
+                .unwrap_or_default(),
         )
     }
 }
@@ -33,7 +67,21 @@ fn render_section(
     template: &str,
     directory: &Path,
     schema_json: &[u8],
+    materials: &[Attachment],
 ) -> Result<PromptHiddenSection, DeliveryPromptError> {
+    // Never serialize the private manifest, snapshot location or file digests.
+    let summaries: Vec<_> = materials
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.field,
+                "name": a.name,
+                "type": file_mime_type(Path::new(&a.name)),
+            })
+        })
+        .collect();
+    let materials_json =
+        (!summaries.is_empty()).then(|| serde_json::Value::Array(summaries).to_string());
     let delivery_dir = directory
         .to_str()
         .ok_or(DeliveryPromptError::InvalidDirectory)?;
@@ -45,6 +93,7 @@ fn render_section(
         serde_json::json!({
             "delivery_dir": delivery_dir,
             "schema_json": schema_json,
+            "materials_json": materials_json,
             "result_kib": MAX_DELIVERY_BYTES / 1024,
             "max_defects": MAX_NEW_DEFECTS,
             "max_attachments": MAX_LOCAL_ATTACHMENTS,
@@ -71,7 +120,7 @@ mod tests {
             RUNTIME_REMOTE_TASK_DELIVERY.zh_cn,
             RUNTIME_REMOTE_TASK_DELIVERY.en,
         ] {
-            let section = render_section(template, Path::new(dir), schema.as_bytes()).unwrap();
+            let section = render_section(template, Path::new(dir), schema.as_bytes(), &[]).unwrap();
             assert_eq!(section.content.matches(dir).count(), 1);
             assert_eq!(section.content.matches(schema).count(), 1);
             for marker in [
@@ -119,11 +168,11 @@ mod tests {
     fn delivery_prompt_rejects_missing_variables_and_invalid_encoding() {
         let dir = Path::new("turn");
         assert_eq!(
-            render_section("{{ unknown }}", dir, b"[]").unwrap_err(),
+            render_section("{{ unknown }}", dir, b"[]", &[]).unwrap_err(),
             DeliveryPromptError::Render
         );
         assert_eq!(
-            render_section(RUNTIME_REMOTE_TASK_DELIVERY.en, dir, &[0xff]).unwrap_err(),
+            render_section(RUNTIME_REMOTE_TASK_DELIVERY.en, dir, &[0xff], &[]).unwrap_err(),
             DeliveryPromptError::InvalidSchemaEncoding
         );
     }

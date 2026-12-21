@@ -5,7 +5,7 @@
 //! - `create_token`: `POST /api/tokens`（Bearer JWT，body `{name, expires_in_days}`，resp `{token}`）
 //! - `verify_pat`:   `GET /api/me`（Bearer PAT，resp `{name, email}`）
 //! - `list_workspaces`: `GET /api/workspaces`（Bearer PAT，resp `[{id,name}]` 或 `{workspaces:[...]}`）
-//! - 终态上报 complete/fail 指数退避：`TERMINAL_RETRY_SCHEDULE_SECS = [4,8,16,32,64]`（multica `postJSONWithRetry`）
+//! - 技术失败上报指数退避：`TERMINAL_RETRY_SCHEDULE_SECS = [4,8,16,32,64]`（multica `postJSONWithRetry`）
 //!
 //! 后端只返回 `MulticaError`（→ `CommandErrorVm { code, params }`），不含任何对客文案。
 
@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::multica::error::MulticaError;
-use crate::multica::markdown_source::markdown_source_to_plain_text;
 use crate::multica::transcript::{TranscriptMessage, UsageRow};
 
 /// PAT 创建请求（`POST /api/tokens` body）。serde 默认序列化为 snake_case 键。
@@ -67,10 +66,10 @@ enum WorkspacesResponse {
     Bare(Vec<WorkspaceInfo>),
 }
 
-/// 终态上报（complete/fail）指数退避重试间隔（秒），照搬 multica `postJSONWithRetry`。
+/// 技术失败上报指数退避重试间隔（秒），照搬 multica `postJSONWithRetry`。
 const TERMINAL_RETRY_SCHEDULE_SECS: &[u64] = &[4, 8, 16, 32, 64];
 
-/// 一般请求（register/list/claim）网络错误重试次数（开发设计 2.3 / 2.6）。
+/// 一般请求（注册、资源同步等）网络错误重试次数（开发设计 2.3 / 2.6）。
 ///
 /// 4xx 不重试（经 `map_status` 直接映射确定错误码），仅对 reqwest 传输/超时错误退避重试。
 const NETWORK_RETRY_ATTEMPTS: u32 = 3;
@@ -79,10 +78,7 @@ const NETWORK_RETRY_BASE_SECS: u64 = 1;
 
 /// 单次 liveness/轻量请求超时（秒），覆盖 client 级 30s 默认值。
 ///
-/// 心跳 tick 内的高频调用（heartbeat / 取消检测 / 自愈 register）正常 <1s；server 慢响应或网络抖动时，
-/// 若沿用 30s 全局超时，单 tick 串行阻塞会累积，威胁 runtime 在线维持（离线超 150s 被 sweeper 回收）
-/// 与取消检测的及时性。给这些调用更短的 per-request 上界，使退化网络下单 tick 也能快速失败、
-/// 下一 tick（3s）重试——而非一个 tick 阻塞数分钟。
+/// 心跳和自愈注册使用短超时，避免慢响应阻塞后续 tick；失败后由下一 tick 重试。
 const LIVENESS_TIMEOUT_SECS: u64 = 10;
 
 /// 执行记录（messages/usage）单次上报超时（秒）。
@@ -91,13 +87,6 @@ const LIVENESS_TIMEOUT_SECS: u64 = 10;
 /// client 级 30s 把一批消息吊太久（worker 串行、会推迟后续批次与终态排空）。10s 足以覆盖一次
 /// 正常批量写入。
 const TRANSCRIPT_REQUEST_TIMEOUT_SECS: u64 = 10;
-
-/// 单个 issue 附件下载超时（秒），覆盖 client 级 30s 默认值（M5-bu）。
-///
-/// 附件经 server 从 DPMS 实时代理流转发，体积可达数十 MB，30s 对大文件偏紧；120s 在「大文件正常
-/// 下载」与「故障时不长时间阻塞发送」之间取衡。超时按逐文件软失败处理（局部失败隔离，不阻断其他
-/// 附件与任务启动）。
-const ATTACHMENT_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
 
 // ===== M2 daemon 注册/心跳 wire 类型（开发设计 2.2.7）=====
 // 字段权威源：multica `server/internal/daemon/types.go` 的 json tag。
@@ -136,371 +125,10 @@ pub struct RegisterResponse {
     pub runtimes: Vec<RuntimeRow>,
 }
 
-/// 注册返回的单个 runtime 行。`id` = server 分配的 runtime_id（心跳/领取/终态上报均用它）。
+/// 注册返回的单个 runtime 行。`id` = server 分配的 runtime_id（心跳、资源同步使用）。
 #[derive(Debug, Deserialize)]
 pub struct RuntimeRow {
     pub id: String,
-}
-
-// ===== M3 任务列表/领取/启动 wire 类型（开发设计 2.2.7 / 接入方案 B/C）=====
-// 字段权威源：multica `server/internal/daemon/types.go` 的 json tag；
-// 除 `id` 外均 `#[serde(default)]`，缺字段不阻断解析（不同 server 版本字段集可能不同）。
-
-/// multica 远程任务（pending 列表 / claim 响应通用）。
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(remote = "Self")]
-pub struct RemoteTask {
-    pub id: String,
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    #[serde(default)]
-    pub force_fresh_session: Option<bool>,
-    #[serde(default)]
-    pub failure_reason: Option<String>,
-    #[serde(default)]
-    pub issue_id: Option<String>,
-    #[serde(default)]
-    pub status: String,
-    /// server 在 claim 时签发的 task-scoped 短期凭证（mat_，webank `GenerateAgentTaskToken`）。
-    ///
-    /// **码灵 Option B 中介设计下的唯一消费点：issue 附件下载通道**（M5-bu）——ACP agent 从不直接调
-    /// multica API（开发设计 选项 B：码灵作为中介，而非 agent 直调），claim 响应携带的 mat_ 令牌由
-    /// 码灵持有并用于 `GET /api/attachments/{id}/download`（server 侧任务作用域附件既定通道，DPMS 附件
-    /// 实时流转发；mat_ 为通用 actor 凭证，user-scoped 下载路由天然接受）；其余 multica 调用仍由码灵
-    /// 用自身 PAT 完成。令牌不落盘、不进 prompt。
-    #[serde(default)]
-    pub auth_token: Option<String>,
-    /// 续跑指针（**只输出**）：server claim 响应回填的父任务 ACP session_id。
-    ///
-    /// 角色为「从响应消费」——server claim 处理器**不读请求体**，续跑指针全由响应回填
-    /// （webank `daemon.go:2025-2054` 经 `GetLastTaskSession` 解析父任务 session）。客户端用它做
-    /// 续跑兜底/校验；主路径是 [`Self::parent_task_id`] 反查本地索引（更稳，不依赖 server session 解析）。
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub prior_session_id: Option<String>,
-    /// 续跑血缘：server claim 响应/任务列表携带的父任务 id（auto-retry 子任务 T' 指向父任务 T）。
-    ///
-    /// webank `AgentTaskResponse.ParentTaskID`（JSON `parent_task_id`，`agent.go:296,635`）。客户端
-    /// 续跑判定按它反查父任务的本地索引（断点续跑方案 §3.3），使「崩溃/关闭重启后领取重试子任务」
-    /// 能续上父任务被中断的本地 run + ACP session。
-    #[serde(default)]
-    pub parent_task_id: Option<String>,
-    /// 任务标题（pending 列表展示；缺失前端用 id 兜底）。
-    ///
-    /// wire 字段权威源：webank `AgentTaskResponse.ThreadName`（JSON `thread_name`），
-    /// claim 响应与 pending 列表均带此键。Rust 字段名沿用语义化的 `title`，
-    /// 仅 serde key 对齐 server（下游 `task.title` 消费点 / VM 输出 camelCase 不受影响）。
-    #[serde(default, rename = "thread_name")]
-    pub title: Option<String>,
-    /// 首轮需求正文来源（任务详情 / claim 响应）。预填时由 [`RemoteTask::requirement_text`]
-    /// 按优先级选取，标题和指派说明由 VM 独立呈现。
-    #[serde(default)]
-    pub quick_create_prompt: Option<String>,
-    #[serde(default)]
-    pub chat_message: Option<String>,
-    #[serde(default)]
-    pub trigger_comment_content: Option<String>,
-    #[serde(default)]
-    pub autopilot_description: Option<String>,
-    /// 指派说明限定本次执行范围，与任务正文并存，不参与正文来源选择。
-    #[serde(default)]
-    pub handoff_note: Option<String>,
-    /// issue 正文（`AgentTaskResponse.IssueDescription`），无其他正文来源时使用。
-    #[serde(default)]
-    pub issue_description: Option<String>,
-    #[serde(default)]
-    pub last_activity_at: Option<String>,
-    /// issue 类型（`dev`|`test`|`bug`|`general`，story dev/test 拆分改造）。
-    ///
-    /// wire 键名 `issue_kind`（**不复用 `kind`**——该键是任务来源判别符
-    /// `comment|autopilot|chat|quick_create|direct`，与 issue 类型是两个概念）。旧 server 不发 → None，
-    /// 看板不渲染类型徽标、无门控——行为与拆分前一致（版本解耦：码灵可先于服务端发版）。
-    #[serde(default)]
-    pub issue_kind: Option<String>,
-    /// test 任务就绪标记（服务端派生：父 dev issue `Effective(status)==done` 才 true）。
-    ///
-    /// 仅作看板提醒展示（未就绪徽标 + 原因 Tooltip），**不做执行门控**——经实测评审，
-    /// 未就绪 test 任务提醒但放行（§12.42）。旧 server 不发 → None，不渲染提醒。
-    #[serde(default)]
-    pub is_ready: Option<bool>,
-    /// DPMS 发布计划 ID（issue 行镜像字段，2026-09-17 daemon 任务接口新增）。
-    ///
-    /// 仅 issue 来源任务、且 DPMS 列非 NULL 时 server 才发（`omitempty`：缺 key 而非发 0/null）。
-    /// 纯展示/溯源语义，**无门控语义**（门控仍只看 `is_ready` + `issue_kind`）。旧 server /
-    /// 非 issue 任务（chat / autopilot / quick-create）→ None。
-    #[serde(default)]
-    pub release_plan_id: Option<i64>,
-    /// DPMS 开发负责人（逗号分隔账号串，如 `"alice,bob"`，码灵侧原样使用不 split）。
-    /// 可缺省语义同 [`Self::release_plan_id`]。
-    #[serde(default)]
-    pub dev_user: Option<String>,
-    /// DPMS 测试负责人（逗号分隔账号串）。可缺省语义同 [`Self::release_plan_id`]。
-    #[serde(default)]
-    pub test_user: Option<String>,
-    /// DPMS 业务需求 ID。可缺省语义同 [`Self::release_plan_id`]。
-    #[serde(default)]
-    pub business_story_id: Option<i64>,
-    /// DPMS 需求链接（故事页 URL）。可缺省语义同 [`Self::release_plan_id`]。
-    #[serde(default)]
-    pub origin_url: Option<String>,
-    /// DPMS 创建分支门（M5-cl，multica 2026-10 回传对接新增）：`true` = 本任务需要创建 DPMS 系统
-    /// 需求并在终态回写。服务端非 omitempty bool；**缺键 = false 是双方认可的灰度契约**——旧 server
-    /// / 非 issue 任务 → None，码灵全程跳过 DPMS 语义（不注入创建门块、终态不回写）。
-    ///
-    /// 消费点：hidden section 的 DPMS 创建门块（vm.rs）与终态回写触发条件（bridge.rs，经
-    /// [`crate::multica::state::ActiveRemoteRun`] 的 claim 快照）。
-    #[serde(default)]
-    pub dpms_required: Option<bool>,
-    /// claim 时已链接的 DPMS story id（M5-cl，`omitempty *int64`）：非空 = 该 issue 已有 DPMS 需求
-    /// （rerun 场景）。码灵消费点：claim 后种进任务记忆 `storyId`（核实复用，不重复创建）+ 终态
-    /// 回写条件排除（已链接不再回写）。缺键 → None。
-    #[serde(default)]
-    pub system_story_id: Option<i64>,
-    /// 溯源 story 行的产品 ID（M5-cl，`omitempty *int64`）：DPMS 创建「产品」必答字段的任务指定
-    /// 推荐值（非 story_sync 转换的 issue 不带）。渲染进预填溯源块，只预填不分支。缺键 → None。
-    #[serde(default)]
-    pub dpms_product_id: Option<i64>,
-    /// 直接父 issue 的完成输出（multica `AgentTaskResponse.ParentOutput`，JSON `parent_output`，
-    /// issue 完成输出传递特性）。
-    ///
-    /// 服务端 claim 时派生读取父行、不物化到子任务（父 done 后补写/改写，子任务下次 claim 拿新值）。
-    /// 仅 issue 来源任务、且直接父 issue 有 `completion_output` 时 server 才发（`omitempty`：缺 key
-    /// 而非发 null）。码灵消费点：`detail_prefill` 渲染为「上游交付说明」块、随 DPMS 溯源与需求正文
-    /// 一起预填 composer（用户可见可编辑，三次调整）。
-    /// 纯上下文语义，**无门控语义**（门控仍只看 `is_ready` + `issue_kind`；父曾 done 又 reopen 时
-    /// 本字段仍可能存在，任务是否执行继续按 is_ready 判定）。旧 server / 非 issue 任务 → None。
-    #[serde(default)]
-    pub parent_output: Option<String>,
-    /// issue 直属附件元数据（multica dev `1be391b6`，M5-bu）：pending 列表 / 任务详情 / claim 响应
-    /// 三条路径的 task 对象内均携带。
-    ///
-    /// 语义：该任务所属 issue 的直属附件（**不含评论附件**；DPMS 需求同步转成的需求文件代理卡在其中）。
-    /// 元素结构与 chat_message_attachments 同构（id / filename / content_type，content_type 可空）。
-    /// 兼容性契约：server 侧 `omitempty`——issue 无附件、非 issue 任务、旧版本服务端都不带这个键；
-    /// 解析端容忍字段缺失，缺省视为空数组（`#[serde(default)]`）。码灵消费点：发送时（claim-at-send）
-    /// 用 claim 响应的 mat_ 令牌逐个中介下载（`MulticaClient::download_issue_attachment`），成功文件
-    /// 并入 `attachment_paths` 走任务输入附件既有管线；pending / 详情路径仅解析不消费。
-    #[serde(default)]
-    pub issue_attachments: Vec<IssueAttachment>,
-    /// Optional lineage from the task payload; not a source of workspace board membership.
-    #[serde(default)]
-    pub attribution: Option<TaskAttribution>,
-    #[serde(skip)]
-    pub(crate) node_evidence: bool,
-}
-
-// Consume only the node markers, including repeated ones. The derived decoder still
-// checks every ordinary field for duplicates. Unlike flatten, this doesn't collect
-// unknown fields or flow payloads into an intermediate map.
-struct TaskFields<M> {
-    fields: M,
-    node_evidence: bool,
-}
-
-impl<'de, M: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for TaskFields<M> {
-    type Error = M::Error;
-
-    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, M::Error> {
-        use serde::de::{IgnoredAny, IntoDeserializer};
-        #[derive(Deserialize)]
-        struct Key<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
-
-        while let Some(Key(key)) = self.fields.next_key()? {
-            match key.as_ref() {
-                "flow" | "flow_node_key" | "flow_node_name" | "flow_round" => {
-                    self.fields.next_value::<IgnoredAny>()?;
-                    self.node_evidence = true;
-                }
-                // A nullable database projection: null alone is not a node marker.
-                "flow_node_run_id" => {
-                    self.node_evidence |= self.fields.next_value::<Option<IgnoredAny>>()?.is_some();
-                }
-                other => return seed.deserialize(other.into_deserializer()).map(Some),
-            }
-        }
-        Ok(None)
-    }
-
-    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: V,
-    ) -> Result<V::Value, M::Error> {
-        self.fields.next_value_seed(seed)
-    }
-}
-
-impl<'de> Deserialize<'de> for RemoteTask {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct TaskObject;
-        impl<'de> serde::de::Visitor<'de> for TaskObject {
-            type Value = RemoteTask;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a task object")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                fields: M,
-            ) -> Result<RemoteTask, M::Error> {
-                let mut task = TaskFields {
-                    fields,
-                    node_evidence: false,
-                };
-                let mut row = RemoteTask::deserialize(
-                    serde::de::value::MapAccessDeserializer::new(&mut task),
-                )?;
-                row.node_evidence = task.node_evidence;
-                Ok(row)
-            }
-        }
-        d.deserialize_map(TaskObject)
-    }
-}
-
-/// 任务归因对象（wire 镜像 multica `AgentTaskResponse.Attribution`）。
-#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
-pub struct TaskAttribution {
-    #[serde(default)]
-    pub rerun_of_task_id: Option<String>,
-}
-
-/// issue 直属附件元数据（wire 镜像 multica daemon `types.go` `IssueAttachments` 元素）。
-///
-/// `id` = server 附件 id（下载通道 `GET /api/attachments/{id}/download` 的路径参数）；`filename` 为上传名
-/// （**不可信输入**，落盘前须清洗，见 commands.rs `sanitize_attachment_filename`）；`content_type`
-/// 可为空/缺失，码灵侧不消费（mime 由落盘文件扩展名经 provider `file_mime_type` 判定，与本地附件
-/// 同一事实源）。
-#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
-pub struct IssueAttachment {
-    pub id: String,
-    #[serde(default)]
-    pub filename: String,
-    #[serde(default)]
-    pub content_type: Option<String>,
-}
-
-impl IssueAttachment {
-    /// 展示名：server 文件名优先，空/纯空白回退附件 id（下载软失败清单与输入框元数据 chips 共用）。
-    pub fn display_name(&self) -> String {
-        let trimmed = self.filename.trim();
-        if trimmed.is_empty() {
-            self.id.clone()
-        } else {
-            trimmed.to_string()
-        }
-    }
-}
-
-impl RemoteTask {
-    pub(super) fn has_node_evidence(&self) -> bool {
-        self.node_evidence
-    }
-
-    /// 即使存在 parent_task_id，显式重跑或语义停滞也不得复用父任务会话。
-    pub fn requires_fresh_session(&self) -> bool {
-        self.force_fresh_session == Some(true)
-            || self.failure_reason.as_deref() == Some("codex_semantic_inactivity")
-            || self
-                .attribution
-                .as_ref()
-                .and_then(|a| a.rerun_of_task_id.as_deref())
-                .is_some_and(|id| !id.trim().is_empty())
-    }
-
-    /// 预填用需求正文：quick-create → chat → comment → autopilot → issue_description。
-    /// 皆空即无正文，不回退标题或指派说明，避免与 VM 的独立预填块重复。
-    /// 空白值视为缺失跳过——按来源**逐个**过滤后再短路，保证纯空白的上游来源不会吞掉下游
-    /// （如空白 quick_create 仍会落到 chat）。
-    ///
-    /// 返回值是**纯文本**：全部来源统一过 [`markdown_source_to_plain_text`]——multica web
-    /// 富文本编辑器保存的是 markdown 源码（`\_` 等转义由 tiptap 序列化产生），码灵把需求
-    /// 正文当纯文本消费（composer 预填 + agent 首轮 prompt），在此边界解掉转义层（M5-bx）。
-    pub fn requirement_text(&self) -> Option<String> {
-        [
-            self.quick_create_prompt.as_deref(),
-            self.chat_message.as_deref(),
-            self.trigger_comment_content.as_deref(),
-            self.autopilot_description.as_deref(),
-            self.issue_description.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|s| !s.trim().is_empty())
-        .map(markdown_source_to_plain_text)
-    }
-}
-
-/// selective claim 请求（接入方案 B2：body 恒 `{}`）。
-///
-/// 服务端 claim 处理器**不解码请求体**（webank `daemon.go:2508,2671`）——续跑指针
-/// （`prior_session_id` / `parent_task_id`）全由**响应**回填，非请求传入。故 body 恒为空对象。
-#[derive(Debug, Serialize)]
-pub struct ClaimRequest {}
-
-/// claim 响应：`{ "task": <RemoteTask> }`（接入方案 B2 / line 578）。
-#[derive(Debug, Deserialize)]
-pub struct ClaimResponse {
-    pub task: RemoteTask,
-}
-
-/// pending 列表响应容错：包装 `{tasks:[...]}` 或裸数组 `[...]`。
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum TasksListResponse {
-    Wrapped { tasks: Vec<RemoteTask> },
-    Bare(Vec<RemoteTask>),
-}
-
-/// start 请求（接入方案 C2：body `{force_fresh_session}`，rerun 整任务重跑时 true）。
-#[derive(Debug, Serialize)]
-pub struct StartRequest {
-    pub force_fresh_session: bool,
-}
-
-/// `GET /tasks/{tid}/status` 响应（接入方案 C5：`{ "status": "running" }`）。
-#[derive(Debug, Deserialize)]
-pub struct TaskStatusResponse {
-    pub status: String,
-}
-
-/// Only the four daemon facts that authorize a specific issue-bound draft. Derived
-/// struct decoding rejects repeated fields, including contradictory status categories.
-#[derive(Deserialize)]
-struct DraftTaskFacts {
-    task_id: String,
-    task_status: String,
-    issue_id: String,
-    issue_status_category: String,
-}
-
-#[derive(Deserialize)]
-struct RerunTaskIdentity {
-    id: String,
-    issue_id: String,
-}
-
-// Serde structs also accept positional arrays. Require an object without first collecting
-// into a JSON map (which would silently overwrite duplicate keys).
-struct WireObject<T>(T);
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Object<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
-            type Value = WireObject<T>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a task object")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                fields: M,
-            ) -> Result<Self::Value, M::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(fields)).map(WireObject)
-            }
-        }
-        d.deserialize_map(Object(std::marker::PhantomData))
-    }
 }
 
 const ISSUE_BOARD_PAGE_LIMIT: usize = 200;
@@ -532,26 +160,6 @@ struct IssueBoardPage {
     next_cursor: Option<String>,
 }
 
-// ===== M4 终态上报/会话固定/重跑 wire 类型（开发设计 2.2.7 / 接入方案 C6-C8/D1）=====
-
-/// complete 请求（接入方案 C6 + multica C6 改造：body output + session_id? + work_dir? + completion_output?）。
-///
-/// `output` = 会话产物摘要；`session_id`/`work_dir` 来自 worker_ref 采集（可能缺失）。
-/// `completion_output` = issue 交付说明（multica 改造清单 §1：随 complete 同事务写入
-/// `issue.completion_output`，后写胜；≤16_000 rune，超长 400 且任务不置 completed）：None 时键
-/// 整体缺席（不动 issue 现值）；仅 issue-bound 任务生效（其余 server 静默忽略）；旧 server
-/// 未知键忽略——新客户端对旧 server 安全灰度。
-#[derive(Debug, Serialize)]
-pub struct CompleteRequest {
-    pub output: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub work_dir: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completion_output: Option<String>,
-}
-
 /// fail 请求（接入方案 C7：body error + failure_reason）。
 ///
 /// `failure_reason` 如实传值（runtime_offline/agent_error/runtime_recovery），供 server 决定 auto-retry。
@@ -567,53 +175,6 @@ pub struct PinTaskSessionRequest {
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<String>,
-}
-
-/// issue 详情的最小消费投影（`GET /api/issues/{id}`，M5-cf 拉取链路）。
-///
-/// 只解码码灵实际消费的字段：拉取侧解析自身 issue 的 `parent_issue_id`（父寻址）与轮询父
-/// issue 的 `completion_output`（阶段性快照判定）。`completion_output` 为内网 C6+ 服务端
-/// detail 响应才有的键（`*string` + `omitempty`——NULL 时键整个不下发）；旧服务端缺失 →
-/// None（版本解耦，与 `parent_output` 的 serde-optional 惯例一致）。
-#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
-pub struct IssueDetail {
-    pub status: String,
-    #[serde(default)]
-    pub parent_issue_id: Option<String>,
-    #[serde(default)]
-    pub completion_output: Option<String>,
-}
-
-/// issue 迟到输出补发请求（issue 完成输出传递特性，多 run 场景）。
-///
-/// `PUT /api/issues/{id}` 端点的单键形态：**只写 `completion_output`、不带 `status` 键**
-/// （码灵对 issue 状态零写入，状态流转唯一归 Multica 服务端聚合）——服务端字段级
-/// merge「未触摸字段保留现值」，
-/// 用于任务终态后的追问 run 补交交付说明的场景：issue 状态（可能已被服务端 reopen 或
-/// 人工流转）不被码灵的迟到写入强行拉回 done。结构体上不存在 status 字段即契约本身。
-#[derive(Debug, Serialize)]
-struct UpdateIssueCompletionOutputRequest {
-    completion_output: String,
-}
-
-/// DPMS 需求回写请求（M5-cl 建立；M5-cm 一度扩展为 7 字段载荷，M5-cn 收缩回单字段；
-/// M5-cu 补回产品 ID 作为 join key）。
-///
-/// 码灵作为中介持 PAT 回写（角色只写任务记忆，不发 HTTP）。契约：body 带 `dpms_story_id`
-/// （本任务创建出的 story 是哪一个）与可选的 `dpms_product_id`（在哪个产品下创建）——
-/// DPMS 查询按产品隔离，二者共同构成 multica 从 DPMS 拉取字段所需的 join key；其余字段
-/// 镜像（链接/负责人/发布计划等）仍由 multica 从 DPMS 拉取，码灵不搬运值（搬运时刻 ≠
-/// 查看时刻，值在 DPMS 后续会变，推送注定陈旧）。`dpms_product_id` 缺省时 body 与 M5-cn
-/// 单字段契约逐字节等价（旧角色未写记忆键时的灰度兼容）。幂等：同 id 重放 200；
-/// 异 id 409（issue 已链接不同 story，不落任何字段）。
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ReportDpmsStoryRequest {
-    /// 必填：创建的 DPMS 系统需求 id（任务记忆 `storyId`）。
-    pub dpms_story_id: i64,
-    /// 选填：本次创建所用产品的 id（任务记忆 `dpms.productId`）。DPMS 侧按产品隔离查询，
-    /// 服务端需要它把 story id 解析到具体产品；缺失（旧角色/记忆未写）时只回传 story id。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dpms_product_id: Option<i64>,
 }
 
 // ===== skill 同步 wire 类型（设计 `.claude/design/multica_skill/` §3-§5）=====
@@ -640,36 +201,12 @@ pub struct HeartbeatAck {
     /// 字段，缺失 = 无待办）。每次心跳最多一个工单，多个排队靠后续心跳逐个消化（server 侧限速）。
     /// 处理 spawn 独立任务（`runtime_assets::handle_runtime_assets_request`），不阻塞心跳 tick。
     pub pending_runtime_assets: Option<PendingRuntimeAssetsRef>,
-    /// 就绪变化 diff（story dev/test 拆分，R8 方案 1；wire 最终形态由 multica 定稿，
-    /// 码灵按此提案实现，不一致时仅调整本结构反序列化）。
-    ///
-    /// 码灵**只把它当刷新信号**：非空 → 发 `remote-tasks-updated` 事件 → 页面重取 pending
-    /// （pending 列表是唯一事实源，不做本地 is_ready 增量 patch）。旧 server 不发 → None。
-    #[serde(default)]
-    pub pending_readiness_changes: Option<Vec<ReadinessChange>>,
 }
 
 /// 心跳 ack：本地 skill 发现待办引用（仅 requestId，详情由发现处理自行扫描）。
 #[derive(Debug, Deserialize)]
 pub struct PendingLocalSkillsRef {
     pub id: String,
-}
-
-/// 心跳 ack：就绪变化 diff 的单条记录（`{task_id, is_ready}`）。
-///
-/// 与 ack 现有 `pending_local_skill_imports` 等复数 pending 字段同构。仅作刷新信号消费，
-/// `is_ready` 的权威事实源是 pending/claim/detail 载荷（见 [`HeartbeatAck`] 注释）。
-///
-/// 两字段带 `#[serde(default)]`：wire 形态尚未定稿（本字段是码灵提案），字段命名/取值一旦与提案
-/// 不一致，解析必须退化为「有变化但内容不可用」而不是 `Err`——ack 是**整条**反序列化的，失败会连带
-/// 跳过同一 tick 的 skill 待办派发，并只留一句通用心跳失败日志（故障不可归因）。
-/// 码灵只消费「diff 是否非空」，条目内容不参与任何判定，故缺省值不影响语义。
-#[derive(Debug, Default, Deserialize)]
-pub struct ReadinessChange {
-    #[serde(default)]
-    pub task_id: String,
-    #[serde(default)]
-    pub is_ready: bool,
 }
 
 /// 心跳 ack：本地 skill 导入待办引用（requestId + 目标 skill_key）。
@@ -957,7 +494,7 @@ fn shared_http() -> &'static Client {
     })
 }
 
-/// Exact-endpoint transport for issue reads and non-replayable rerun/claim POSTs.
+/// Exact-endpoint transport for workspace board reads.
 /// Neither redirects nor protocol NACK retries may issue a second request.
 fn single_request_http() -> &'static Client {
     static HTTP: OnceLock<Client> = OnceLock::new();
@@ -1005,10 +542,7 @@ impl MulticaClient {
 
     /// 发送已认证请求并按状态码映射错误（map_status）。
     ///
-    /// `per_request_timeout` 覆盖 client 级 30s 默认——liveness/轻量调用（取消检测）传短超时，
-    /// 使单次调用在 server 慢响应时快速失败，避免拖垮整个心跳 tick（3s 周期，单 tick 阻塞会延误
-    /// runtime 在线维持与取消检测）。`workspace_id` 注入 `X-Workspace-ID` 头（skill 拉取 REST 是
-    /// workspace 维度接口，与 [`json_send`] 对称）。
+    /// `per_request_timeout` 可覆盖 client 级 30s 默认值；`workspace_id` 注入 `X-Workspace-ID` 头。
     async fn send(
         &self,
         method: Method,
@@ -1035,11 +569,6 @@ impl MulticaClient {
     }
 
     /// 发送带 JSON body 的已认证请求（统一 auth + 可选 `X-Workspace-ID` 头 + status 映射）。
-    ///
-    /// `post_json` / issue PUT 的共用底座——杜绝重复请求构造
-    /// （否则 issue PUT 会带来另一份几乎相同的 auth+send+map_status 模板）。用 `self.token`（PAT）做
-    /// Bearer；create_token（登录期用临时 JWT）token 来源不同，仍走自有请求。返回 `Response` 供调用方
-    /// 按需解码（complete/fail/issue PUT 丢弃 body，故不解码）。
     async fn json_send<T: Serialize + ?Sized>(
         &self,
         method: Method,
@@ -1123,41 +652,6 @@ impl MulticaClient {
         }
         Err(last.unwrap_or_else(|| {
             MulticaError::NetworkFailed(format!("{operation} failed after retries"))
-        }))
-    }
-
-    /// 终态上报（complete/fail）严格重试（开发设计第 5 章：4/8/16/32/64s 共 6 次，服务端幂等）。
-    ///
-    /// 与 `with_network_retry` 区别：退避更长更密（确保终态送达，服务端 complete/fail 幂等），
-    /// 共 6 次（初始 + `TERMINAL_RETRY_SCHEDULE_SECS.len()` 次退避重试）。仍仅对 `NetworkFailed`
-    /// （传输/5xx/解码）重试；AuthFailed/TaskNotFound 等确定错误码立即返回（重试无意义）。
-    async fn with_terminal_retry<T, F, Fut>(
-        &self,
-        operation: &str,
-        mut attempt: F,
-    ) -> Result<T, MulticaError>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, MulticaError>>,
-    {
-        let mut last: Option<MulticaError> = None;
-        // 初始尝试 + 每个退避间隔一次重试 = schedule.len()+1 次（开发设计：6 次）。
-        let total = TERMINAL_RETRY_SCHEDULE_SECS.len() + 1;
-        for n in 0..total {
-            match attempt().await {
-                Ok(value) => return Ok(value),
-                Err(err @ MulticaError::NetworkFailed(_)) => {
-                    last = Some(err);
-                    if n < TERMINAL_RETRY_SCHEDULE_SECS.len() {
-                        tokio::time::sleep(Duration::from_secs(TERMINAL_RETRY_SCHEDULE_SECS[n]))
-                            .await;
-                    }
-                }
-                Err(other) => return Err(other),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            MulticaError::NetworkFailed(format!("{operation} failed after terminal retries"))
         }))
     }
 
@@ -1250,7 +744,7 @@ impl MulticaClient {
     ///
     /// 与 [`register`](MulticaClient::register) 的区别：后者带 `with_network_retry`（3 次，单次最长 30s），
     /// 适合一次性调用。而自愈注册由 3s 心跳 tick 驱动——**循环即重试**；若再嵌套 client 内 3×30s 退避，
-    /// 弱网下单 tick 可超 90s，阻塞后续心跳/取消检测（runtime 离线超 150s 会被 sweeper 回收）。
+    /// 弱网下单 tick 可超 90s，阻塞后续心跳（runtime 离线超 150s 会被 sweeper 回收）。
     /// 故自愈路径用单次 register + per-request 短超时：失败下 tick 自然重试，单 tick 耗时有界。
     pub async fn register_once(
         &self,
@@ -1294,15 +788,6 @@ impl MulticaClient {
         resp.json::<HeartbeatAck>().await.map_err(|e| {
             MulticaError::NetworkFailed(format!("decode /api/daemon/heartbeat ack failed: {e}"))
         })
-    }
-
-    /// `POST /api/daemon/runtimes/{rid}/recover-orphans` —— 启动时清理残留的在飞任务（无条件置失败态）。
-    ///
-    /// 失败不阻断启动（仅记日志）；server 对 `runtime_recovery` 等 retryable reason 自动重试（本期接受）。
-    pub async fn recover_orphans(&self, runtime_id: &str) -> Result<(), MulticaError> {
-        let path = format!("/api/daemon/runtimes/{runtime_id}/recover-orphans");
-        let _: serde_json::Value = self.post_json(&path, &serde_json::json!({})).await?;
-        Ok(())
     }
 
     // ===== skill 同步：发现/导入上报 + 拉取 REST（设计 §3-§5）=====
@@ -1519,247 +1004,15 @@ impl MulticaClient {
         .await
     }
 
-    // ===== M3 任务列表/领取/启动/状态（开发设计 2.3 / 接入方案 B/C）=====
-
-    /// `GET /api/daemon/runtimes/{rid}/tasks/pending` —— 只读 queued/dispatched 列表（接入方案 B1）。
-    ///
-    /// 调用方按 `status == "queued"` 过滤真正可领取的（dispatched 已被自己领过）。一般请求：网络错误重试 3 次。
-    pub async fn list_pending_tasks(
-        &self,
-        runtime_id: &str,
-    ) -> Result<Vec<RemoteTask>, MulticaError> {
-        self.with_network_retry("list_pending", || async {
-            let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/pending");
-            let resp = self.send(Method::GET, &path, None, None).await?;
-            let parsed = complete_board_source::<TasksListResponse>(&path, resp).await?;
-            Ok(match parsed {
-                TasksListResponse::Wrapped { tasks } => tasks,
-                TasksListResponse::Bare(v) => v,
-            })
-        })
-        .await
-    }
-
-    /// Reuse the daemon's batch-status contract for just the task named by this draft.
-    /// A confirmed category is needed even when the board is closed or its snapshot is stale.
-    pub async fn check_queued_issue_task(
-        &self,
-        task: &str,
-        issue: &str,
-    ) -> Result<(), MulticaError> {
-        const PATH: &str = "/api/daemon/tasks/batch-status";
-        let resp = single_request_http()
-            .post(self.url(PATH))
-            .headers(daemon_headers())
-            .bearer_auth(self.issue_pat()?)
-            .json(&serde_json::json!({ "task_ids": [task] }))
-            .send()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("POST {PATH} failed: {e}")))?;
-        map_status(PATH, resp.status())?;
-        let rows: Vec<WireObject<DraftTaskFacts>> = complete_board_source(PATH, resp).await?;
-        let [WireObject(row)] = rows.as_slice() else {
-            return Err(MulticaError::ClaimConflict);
-        };
-        if row.task_id == task
-            && row.task_status == "queued"
-            && row.issue_id.trim() == issue
-            && matches!(
-                row.issue_status_category.as_str(),
-                "backlog" | "todo" | "in_progress" | "in_review" | "blocked" | "cancelled"
-            )
-        {
-            Ok(())
-        } else {
-            Err(MulticaError::ClaimConflict)
-        }
-    }
-
-    /// `GET /api/daemon/runtimes/{rid}/tasks/{tid}` —— 只读取单个任务详情（接入方案 B3，claim-at-send）。
-    ///
-    /// claim-at-send：点击「认领执行」只读拉需求正文 + 续跑血缘预填 composer、绑定 chip，**不**改 server
-    /// 任务状态（任务仍 queued）；真正 claim（pending→dispatched）推迟到用户点「发送」时由
-    /// [`claim_specific_task`] 执行。响应即裸 `AgentTaskResponse`（与 pending 列表项同构 +
-    /// `resolveTaskRequirementBody` 回填的需求来源字段），Rust 直接反序列化成 [`RemoteTask`]。一般请求：
-    /// 网络错误重试 3 次，404 直接映射 [`TaskNotFound`](MulticaError::TaskNotFound)。
-    ///
-    /// 注意：该端点**不**回填 claim-only 富字段（skills / mcp overlay / `prior_session_id` /
-    /// connected_apps / repos / 用户上下文等）——这些在发送时由 [`claim_specific_task`] 取回。
-    pub async fn get_task_requirement(
-        &self,
-        runtime_id: &str,
-        task_id: &str,
-    ) -> Result<RemoteTask, MulticaError> {
-        self.with_network_retry("get_task_requirement", || async {
-            let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}");
-            let resp = self.send(Method::GET, &path, None, None).await?;
-            resp.json::<RemoteTask>()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))
-        })
-        .await
-    }
-
-    /// `POST /api/daemon/runtimes/{rid}/tasks/{tid}/claim` —— selective claim（点哪领哪，接入方案 B2）。
-    ///
-    /// body 恒 `{}`（服务端不读请求体）；续跑指针（`parent_task_id` / `prior_session_id`）由**响应**回填，
-    /// 调用方从返回的 `RemoteTask` 消费。返回值含 `auth_token`（执行凭证）+ 续跑血缘。
-    /// 单次发送：响应丢失不能证明 claim 未生效，也不得在重新绑定后重放旧请求。
-    pub async fn claim_specific_task(
-        &self,
-        runtime_id: &str,
-        task_id: &str,
-    ) -> Result<RemoteTask, MulticaError> {
-        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/claim");
-        let resp = self.post_claim_action(&path).await?;
-        let claim: ClaimResponse = resp
-            .json()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
-        Ok(claim.task)
-    }
-
-    // Neither claim nor its compensation may be replayed, including on a redirect.
-    async fn post_claim_action(&self, path: &str) -> Result<Response, MulticaError> {
-        let mut request = single_request_http()
-            .post(self.url(path))
-            .headers(daemon_headers())
-            .timeout(DAEMON_REQUEST_TIMEOUT)
-            .json(&ClaimRequest {});
-        if let Some(token) = self.token.as_deref().filter(|s| !s.is_empty()) {
-            request = request.bearer_auth(token);
-        }
-        let resp = request
-            .send()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
-        map_status(path, resp.status())?;
-        Ok(resp)
-    }
-
-    /// `GET /api/attachments/{id}/download` —— issue 附件下载（M5-bu，任务作用域通道；文件本体路由，
-    /// 基路径 `/api/attachments/{id}` 是元数据 JSON 路由，§12.63）。
-    ///
-    /// 鉴权用 claim 响应的 mat_ 任务令牌（[`RemoteTask::auth_token`]），不用 PAT——server 侧任务
-    /// 附件是任务作用域资源（multica 既定设计：mat_ 按需下载）。DPMS 附件由服务端代理实时流转发，
-    /// 响应体即文件流。chunk 循环流式写入 `destination`（tokio 异步文件写，不在内存聚合整个文件）；
-    /// 调用方负责 destination 的目录创建与文件名清洗。
-    ///
-    /// **单次尝试、不重试**：失败由调用方按逐文件软失败处理（局部失败隔离）。状态码不走 `map_status`
-    /// （其 404→TaskNotFound 语义对附件不成立），统一按附件维度映射 `NetworkFailed`。
-    pub async fn download_issue_attachment(
-        &self,
-        attachment_id: &str,
-        task_token: &str,
-        destination: &std::path::Path,
-    ) -> Result<(), MulticaError> {
-        // 路由语义（webank file.go）：`/api/attachments/{id}` 是元数据 JSON 路由（GetAttachmentByID），
-        // 文件本体在 `/download` 子路径（DownloadAttachment；CloudFront 302 / presign 302 / proxy 直出
-        // 三模式——共享 client 默认跟随重定向，跨主机自动剥 Authorization，对签名 URL 正确）。
-        let path = format!("/api/attachments/{attachment_id}/download");
-        let mut resp = self
-            .http
-            .request(Method::GET, self.url(&path))
-            .bearer_auth(task_token)
-            .timeout(Duration::from_secs(ATTACHMENT_DOWNLOAD_TIMEOUT_SECS))
-            .send()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("GET {path} failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(MulticaError::NetworkFailed(format!(
-                "GET {path}: HTTP {}",
-                resp.status()
-            )));
-        }
-        let mut file = tokio::fs::File::create(destination).await.map_err(|e| {
-            MulticaError::NetworkFailed(format!("create attachment file failed: {e}"))
-        })?;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("GET {path} body failed: {e}")))?
-        {
-            file.write_all(&chunk).await.map_err(|e| {
-                MulticaError::NetworkFailed(format!("write attachment file failed: {e}"))
-            })?;
-        }
-        // staging 随即读取文件长度；等待 Tokio 的最后一笔后台写入完成再交付路径。
-        file.flush()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("flush attachment file failed: {e}")))
-    }
-
-    /// `POST /api/daemon/runtimes/{rid}/tasks/{tid}/release` —— claim 回滚（接入方案 B4，claim-at-send 失败恢复）。
-    ///
-    /// claim-at-send 下「发送」先 claim（pending→dispatched）再起本地 run；若 claim 成功但本地起 run 失败
-    /// （workspace 校验 / ACP run-start 失败），任务会卡在 dispatched（无本地 run、无心跳）。此方法暴露
-    /// server 的 `RequeueTaskAfterClaimFailure`（CAS `dispatched→queued`）做事务性回滚，把任务还回可领取态。
-    ///
-    /// 主动 release 是 claim-at-send 失败的**首选恢复**（立即回可领取态供重试）；server 仍保留 prepare-lease
-    /// （claim 时写 `prepare_lease_expires_at = now+45s`）与 dispatched 兜底 sweeper（`FailStaleTasks`：
-    /// `dispatched_at + 300s` 未 start 即 fail）作为**被动兜底**。码灵不在 45s 内续 lease，故 lease 兜底实际
-    /// 不可靠——显式 release 才是正确契约，仅在 release 不可达时由 5min dispatched sweeper 兜底。
-    ///
-    /// **best-effort、不重试**：仅在失败路径调用，失败只记日志。server 侧该端点对「已非 dispatched」幂等
-    /// 返回 200（no-op），故即便任务已被 sweeper 回收也不会报错；真正的 404（任务不存在）映射
-    /// [`TaskNotFound`](MulticaError::TaskNotFound)，调用方忽略即可。body 丢弃——只关心 HTTP 状态。
-    pub async fn release_task(&self, runtime_id: &str, task_id: &str) -> Result<(), MulticaError> {
-        let path = format!("/api/daemon/runtimes/{runtime_id}/tasks/{task_id}/release");
-        self.post_claim_action(&path).await.map(drop)
-    }
-
-    /// `POST /api/daemon/tasks/{tid}/start` —— dispatched→running（接入方案 C2）。
-    ///
-    /// `force_fresh_session=true` 仅 rerun 整任务重跑时（开发设计 4.4）；正常执行 false。
-    /// claim 后 5 分钟内不 start 会被 server 超时 fail。
-    pub async fn start_task(
-        &self,
-        task_id: &str,
-        force_fresh_session: bool,
-    ) -> Result<(), MulticaError> {
-        let path = format!("/api/daemon/tasks/{task_id}/start");
-        let body = StartRequest {
-            force_fresh_session,
-        };
-        let _: serde_json::Value = self.post_json(&path, &body).await?;
-        Ok(())
-    }
-
-    /// `GET /api/daemon/tasks/{tid}/status` —— 取消检测（接入方案 C5）。
-    ///
-    /// 执行期周期查询，`cancelled`/`failed`/404 → 调用方中断本地 run。读请求不重试（下一 tick 自然重试）。
-    pub async fn get_task_status(&self, task_id: &str) -> Result<String, MulticaError> {
-        let path = format!("/api/daemon/tasks/{task_id}/status");
-        // liveness：取消检测读请求，per-request 短超时（覆盖 client 级 30s），防拖垮心跳 tick。
-        let resp = self
-            .send(
-                Method::GET,
-                &path,
-                None,
-                Some(Duration::from_secs(LIVENESS_TIMEOUT_SECS)),
-            )
-            .await?;
-        let parsed = resp
-            .json::<TaskStatusResponse>()
-            .await
-            .map_err(|e| MulticaError::NetworkFailed(format!("decode {path} failed: {e}")))?;
-        Ok(parsed.status)
-    }
-
-    fn issue_route(
-        &self,
-        collection: &str,
-        id: &str,
-        action: &str,
-    ) -> Result<url::Url, MulticaError> {
+    fn board_url(&self, id: &str) -> Result<url::Url, MulticaError> {
         if id.trim().is_empty() || matches!(id, "." | "..") {
             return Err(MulticaError::InvalidAddress);
         }
-        let mut url =
-            url::Url::parse(&self.url(collection)).map_err(|_| MulticaError::InvalidAddress)?;
+        let mut url = url::Url::parse(&self.url("/api/daemon/workspaces"))
+            .map_err(|_| MulticaError::InvalidAddress)?;
         url.path_segments_mut()
             .map_err(|_| MulticaError::InvalidAddress)?
-            .extend([id, action]);
+            .extend([id, "board"]);
         Ok(url)
     }
 
@@ -1776,7 +1029,7 @@ impl MulticaClient {
         workspace_id: &str,
         check: impl Fn() -> Result<(), MulticaError>,
     ) -> Result<Vec<BoardIssue>, MulticaError> {
-        let mut url = self.issue_route("/api/daemon/workspaces", workspace_id, "board")?;
+        let mut url = self.board_url(workspace_id)?;
         url.query_pairs_mut()
             .append_pair("scope", "maling")
             .append_pair("limit", &ISSUE_BOARD_PAGE_LIMIT.to_string());
@@ -1794,7 +1047,7 @@ impl MulticaClient {
                 .await
                 .map_err(|e| MulticaError::NetworkFailed(e.to_string()))?;
             map_status(url.path(), resp.status())?;
-            let page: IssueBoardPage = complete_board_source(url.path(), resp).await?;
+            let page = decode_board_page(url.path(), resp).await?;
             if page.issues.len() > ISSUE_BOARD_PAGE_LIMIT {
                 return Err(MulticaError::NetworkFailed(
                     "board page exceeds limit".into(),
@@ -1827,166 +1080,36 @@ impl MulticaClient {
         }
     }
 
-    /// Return only the identity from the daemon's accepted task. This does not prove it is claimable.
-    pub async fn rerun_issue(&self, issue_id: &str) -> Result<String, MulticaError> {
-        let url = self.issue_route("/api/daemon/issues", issue_id, "rerun")?;
-        let resp = single_request_http()
-            .post(url.clone())
-            .bearer_auth(self.issue_pat()?)
-            .send()
-            .await
-            .map_err(|_| MulticaError::RerunUnconfirmed)?;
-        match resp.status() {
-            StatusCode::ACCEPTED => {
-                let WireObject(task) = resp
-                    .json::<WireObject<RerunTaskIdentity>>()
-                    .await
-                    .map_err(|_| MulticaError::RerunAcceptedUnlinked)?;
-                if task.id.is_empty() || task.id.trim() != task.id || task.issue_id != issue_id {
-                    return Err(MulticaError::RerunAcceptedUnlinked);
-                }
-                Ok(task.id)
-            }
-            status if status.is_client_error() => {
-                Err(match http_status_error(url.path(), status) {
-                    MulticaError::NetworkFailed(_) => MulticaError::RerunRejected,
-                    specific => specific,
-                })
-            }
-            // Unexpected success, redirects and upstream failures cannot establish whether the
-            // enqueue happened. Reconcile with fresh reads; never retry the command implicitly.
-            _ => Err(MulticaError::RerunUnconfirmed),
-        }
-    }
-
-    // ===== M4 终态上报/会话固定/重跑（开发设计 2.5 / 接入方案 C6-C8/D1）=====
-
-    /// `POST /api/daemon/tasks/{tid}/complete` —— 成功终态（接入方案 C6 + multica C6 改造）。
-    ///
-    /// 终态回调严格重试（4/8/16/32/64s 共 6 次，服务端幂等）。`output` = 会话产物摘要，
-    /// `session_id`/`work_dir` 来自 worker_ref 采集（可能缺失 → 不序列化该键）。
-    ///
-    /// `completion_output`（multica 改造清单 §1/§2.2）：issue 交付说明随 complete 同事务写入。
-    /// 携带该键收到 400（超长等业务拒绝）时**立即**降级——去字段重发一次（无退避，先于终态
-    /// 重试：`map_status` 把 400 并入 `NetworkFailed`，若走 `post_json` 会对业务拒绝盲退避
-    /// 6 次、任务反而送不出去），保证任务能完成；降级后仍 400 才按可重试错误走终态重试上抛。
-    pub async fn complete_task(
-        &self,
-        task_id: &str,
-        output: &str,
-        session_id: Option<&str>,
-        work_dir: Option<&str>,
-        completion_output: Option<&str>,
-    ) -> Result<(), MulticaError> {
-        let path = format!("/api/daemon/tasks/{task_id}/complete");
-        // 降级态：携带 completion_output 的尝试收到 400 后置 false，后续重试（含降级重发后的
-        // 网络重试）均不带该键——完成优先于交付说明送达（multica 改造清单 §2.2）。闭包内可变
-        // 状态需跨 `FnMut` 逃逸（async future 不能借用闭包捕获），用共享原子标志承载。
-        let carrying = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            completion_output.is_some(),
-        ));
-        let degraded_flag = std::sync::Arc::clone(&carrying);
-        self.with_terminal_retry("complete", move || {
-            let degraded_flag = std::sync::Arc::clone(&degraded_flag);
-            let path = path.clone();
-            async move {
-                let carrying = degraded_flag.load(std::sync::atomic::Ordering::Relaxed);
-                let body = CompleteRequest {
-                    output: output.to_string(),
-                    session_id: session_id.map(String::from),
-                    work_dir: work_dir.map(String::from),
-                    completion_output: if carrying {
-                        completion_output.map(String::from)
-                    } else {
-                        None
-                    },
-                };
-                let outcome = self.complete_post_once(&path, &body).await;
-                match outcome {
-                    CompletePostOutcome::Delivered => Ok(()),
-                    CompletePostOutcome::Rejected(reason) if carrying => {
-                        degraded_flag.store(false, std::sync::atomic::Ordering::Relaxed);
-                        tracing::warn!(
-                            task = task_id,
-                            %reason,
-                            "multica complete: 400 rejected with completion_output — degraded resend without the field (completion first)"
-                        );
-                        let degraded = CompleteRequest {
-                            output: output.to_string(),
-                            session_id: session_id.map(String::from),
-                            work_dir: work_dir.map(String::from),
-                            completion_output: None,
-                        };
-                        self.complete_post_once(&path, &degraded)
-                            .await
-                            .into_result()
-                    }
-                    other => other.into_result(),
-                }
-            }
-        })
-        .await
-    }
-
-    /// `POST /api/daemon/tasks/{tid}/complete` 单次请求的分类结果（complete 专用）。
-    ///
-    /// 不进 `map_status`：400 必须单独分类——`map_status` 把 400 并入 `NetworkFailed` 会让
-    /// [`with_terminal_retry`] 对业务拒绝盲退避 6 次、降级无从谈起。401/403/404/409 与
-    /// 传输/5xx/解码沿用 `map_status` 的码表与重试语义。
-    async fn complete_post_once(&self, path: &str, body: &CompleteRequest) -> CompletePostOutcome {
-        // 自建请求先例（download_issue_attachment）：json_send 会把非 2xx 吞进
-        // map_status 的裸错误码（body 丢弃），而 400 需要识别状态 + 透传 server message 供降级。
-        let mut req = self.http.request(Method::POST, self.url(path));
-        if let Some(t) = self.token.as_deref().filter(|t| !t.is_empty()) {
-            req = req.bearer_auth(t);
-        }
-        let resp = match req.json(body).send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                return CompletePostOutcome::Retryable(MulticaError::NetworkFailed(format!(
-                    "POST {path} failed: {e}"
-                )));
-            }
-        };
-        let status = resp.status();
-        if status.is_success() {
-            return CompletePostOutcome::Delivered;
-        }
-        if status == StatusCode::BAD_REQUEST {
-            let message = extract_error_message(resp).await;
-            return CompletePostOutcome::Rejected(format!(
-                "{path}: HTTP 400 Bad Request: {message}"
-            ));
-        }
-        match map_status(path, status) {
-            Ok(()) => CompletePostOutcome::Delivered,
-            // map_status 的 `_` 分支（5xx 等）= NetworkFailed → 可重试；401/403/404/409 → 立即上抛。
-            Err(err @ MulticaError::NetworkFailed(_)) => CompletePostOutcome::Retryable(err),
-            Err(err) => CompletePostOutcome::Fatal(err),
-        }
-    }
-
     /// `POST /api/daemon/tasks/{tid}/fail` —— 失败终态（接入方案 C7）。
-    ///
-    /// `failure_reason` 如实传值（`runtime_offline`/`agent_error`/`runtime_recovery`），
-    /// 供 server 决定 auto-retry（resume-safe reason 服务端自动重试并带 prior_session_id 续跑）。
-    /// 终态回调严格重试。
+    /// 仅网络错误退避重试；每次发送和等待前确认仍有上报权。失去归属返回 None，不是确认成功。
     pub async fn fail_task(
         &self,
         task_id: &str,
         error: &str,
         failure_reason: &str,
-    ) -> Result<(), MulticaError> {
+        is_current: impl Fn() -> bool,
+    ) -> Option<Result<(), MulticaError>> {
         let path = format!("/api/daemon/tasks/{task_id}/fail");
         let body = FailRequest {
             error: error.to_string(),
             failure_reason: failure_reason.to_string(),
         };
-        self.with_terminal_retry("fail", || async {
-            let _: serde_json::Value = self.post_json(&path, &body).await?;
-            Ok(())
-        })
-        .await
+        let mut delays = TERMINAL_RETRY_SCHEDULE_SECS.iter();
+        while is_current() {
+            match self.post_json::<_, serde_json::Value>(&path, &body).await {
+                Err(err @ MulticaError::NetworkFailed(_)) => {
+                    let Some(&delay) = delays.next() else {
+                        return Some(Err(err));
+                    };
+                    if !is_current() {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                }
+                result => return Some(result.map(|_| ())),
+            }
+        }
+        None
     }
 
     // ===== 执行记录（transcript）实时上报 =====
@@ -2039,123 +1162,28 @@ impl MulticaClient {
     /// `POST /api/daemon/tasks/{tid}/session` —— PinTaskSession（接入方案 C8）。
     ///
     /// 写 task 行的 session_id/work_dir（断点续跑依据；执行期 ACP 建立会话后调用）。
-    /// 非终态，走一般网络重试（3 次）。
+    /// 非终态，走一般网络重试（3 次）。每次发送前验证代次，失去归属返回 None。
     pub async fn pin_task_session(
         &self,
         task_id: &str,
         session_id: &str,
         work_dir: Option<&str>,
-    ) -> Result<(), MulticaError> {
+        is_current: impl Fn() -> bool,
+    ) -> Option<Result<(), MulticaError>> {
         let path = format!("/api/daemon/tasks/{task_id}/session");
         let body = PinTaskSessionRequest {
             session_id: session_id.to_string(),
             work_dir: work_dir.map(String::from),
         };
         self.with_network_retry("pin_session", || async {
+            if !is_current() {
+                return Ok(None);
+            }
             let _: serde_json::Value = self.post_json(&path, &body).await?;
-            Ok(())
+            Ok(Some(()))
         })
         .await
-    }
-
-    /// `PUT /api/issues/{id}` —— 只补写 `completion_output`（**不带 status 键**，多 run 场景）。
-    ///
-    /// 任务终态后的追问 run 补交了交付说明时（首 run fail-open 标 done 时未提取到块），
-    /// 由 bridge 按 local_task_id 反查 completed 历史找回 issue 关联后调用（见
-    /// `multica/bridge.rs` 的 `relay_late_completion_output`）。服务端字段级 merge：
-    /// 未触摸的 `status` 保留现值——迟到写入不把已 reopen/人工流转的 issue 拉回 done；
-    /// 单值覆盖语义（每次 run 整体覆盖前值）与首 run 同一 PUT 内写入一致。
-    ///
-    /// 该步骤失败仅记日志、不重试——迟到的自愈写入，下次补交会整体覆盖。走一般网络重试（3 次）。
-    pub async fn update_issue_completion_output(
-        &self,
-        workspace_id: &str,
-        issue_id: &str,
-        completion_output: &str,
-    ) -> Result<(), MulticaError> {
-        let path = format!("/api/issues/{issue_id}");
-        let body = UpdateIssueCompletionOutputRequest {
-            completion_output: completion_output.to_string(),
-        };
-        self.with_network_retry("update_issue_completion_output", || async {
-            // body 丢弃：只关心 HTTP 状态（map_status 已校验），无需解码响应。
-            let _resp = self
-                .json_send(Method::PUT, &path, Some(workspace_id), &body, None)
-                .await?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// `POST /api/daemon/issues/{issue_id}/dpms-story` —— DPMS 需求回写（M5-cl 建立；M5-cn 契约
-    /// 定版为关联回传；M5-cu 补产品 ID 作为 join key）。
-    ///
-    /// 调用方（bridge `report_dpms_story_if_changed`：早回写节点/turn 边界 + 终态兜底）在 claim 快照
-    /// 命中回写条件（`dpms_required=true` 且 `system_story_id` 空）且任务记忆 `storyId` 可解析为
-    /// 正整数时，把 story id（及可选的 `dpms.productId`）回传 issue——二者是 multica 从 DPMS
-    /// 拉取字段所需的 join key（DPMS 查询按产品隔离）；其余字段镜像由 multica 拉取，码灵不回传。
-    /// 鉴权与其余 `/api/daemon/*` 相同（PAT bearer + `X-Workspace-ID`，服务端按
-    /// issue 所属 ws 做 `requireDaemonWorkspaceAccess` 范围校验）。响应体不消费（只关心 HTTP 状态）。
-    ///
-    /// 状态语义：200 = 落库（同 id 重放幂等，带字段时刷新）；**409 = 已链接不同 story**——本端点
-    /// 专属语义，映射为 [`MulticaError::IssueLinkConflict`]（不重试：服务端不落任何字段，调用方记
-    /// 录被拒 body 用于去重）。返回 true 表示本次 2xx 确认；false 表示发送前资格失效或已去重。
-    pub async fn report_issue_dpms_story(
-        &self,
-        workspace_id: &str,
-        issue_id: &str,
-        body: &ReportDpmsStoryRequest,
-        may_send: impl Fn() -> bool,
-    ) -> Result<bool, MulticaError> {
-        let path = format!("/api/daemon/issues/{issue_id}/dpms-story");
-        self.with_network_retry("report_issue_dpms_story", || async {
-            let mut request = single_request_http()
-                .post(self.url(&path))
-                .headers(daemon_headers())
-                .header("X-Workspace-ID", workspace_id)
-                .timeout(DAEMON_REQUEST_TIMEOUT)
-                .json(body);
-            if let Some(token) = self.token.as_deref().filter(|token| !token.is_empty()) {
-                request = request.bearer_auth(token);
-            }
-            // No implicit redirect/replay; each retry checks the current run again.
-            if !may_send() {
-                return Ok(false);
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|e| MulticaError::NetworkFailed(format!("POST {path} failed: {e}")))?;
-            if response.status() == StatusCode::CONFLICT {
-                return Err(MulticaError::IssueLinkConflict);
-            }
-            map_status(&path, response.status())?;
-            Ok(true)
-        })
-        .await
-    }
-
-    /// `GET /api/issues/{id}` —— issue 详情（[`IssueDetail`] 最小投影，M5-cf 拉取链路）。
-    ///
-    /// 用途：① 解析自身 issue 的 `parent_issue_id`（父寻址，绑定时未随 claim 响应下发）；
-    /// ② 拉取角色轮询父 issue 的 `completion_output`（内网确认 2026-10-24：detail 带
-    /// `completion_output`，`*string` + `omitempty`）。PAT 认证 + `X-Workspace-ID` 路由，
-    /// 只读接口走一般网络重试；服务端无状态门槛（读侧天然无）。
-    pub async fn get_issue(
-        &self,
-        workspace_id: &str,
-        issue_id: &str,
-    ) -> Result<IssueDetail, MulticaError> {
-        let path = format!("/api/issues/{issue_id}");
-        self.with_network_retry("get_issue", || async {
-            let resp = self
-                .send(Method::GET, &path, Some(workspace_id), None)
-                .await?;
-            resp.json::<IssueDetail>().await.map_err(|e| {
-                MulticaError::NetworkFailed(format!("decode /api/issues detail failed: {e}"))
-            })
-        })
-        .await
+        .transpose()
     }
 
     /// 浏览器登录（复刻 `cmd_auth.go:240-358`）：
@@ -2241,11 +1269,8 @@ impl MulticaClient {
     }
 }
 
-/// Both pending lists and board pages require complete JSON on 200, never a parseable 206 slice.
-async fn complete_board_source<T: DeserializeOwned>(
-    path: &str,
-    resp: Response,
-) -> Result<T, MulticaError> {
+/// A board page requires complete JSON on 200, never a parseable 206 slice.
+async fn decode_board_page(path: &str, resp: Response) -> Result<IssueBoardPage, MulticaError> {
     if resp.status() != StatusCode::OK {
         return Err(MulticaError::NetworkFailed(format!(
             "{path}: HTTP {}",
@@ -2275,61 +1300,6 @@ fn http_status_error(path: &str, status: StatusCode) -> MulticaError {
         404 => MulticaError::TaskNotFound,
         409 => MulticaError::ClaimConflict,
         _ => MulticaError::NetworkFailed(format!("{path}: HTTP {status}")),
-    }
-}
-
-/// [`MulticaClient::complete_post_once`] 的分类结果：`/complete` 专用，把 400 从可重试错误里
-/// 拆出来（携带 `completion_output` 收到 400 → 先降级重发再谈重试，multica 改造清单 §2.2）。
-#[derive(Debug)]
-enum CompletePostOutcome {
-    /// 2xx：终态已送达。
-    Delivered,
-    /// 传输/5xx/解码失败（`NetworkFailed`）——按终态语义退避重试。
-    Retryable(MulticaError),
-    /// 401/403/404/409：确定错误码，重试无意义，立即上抛。
-    Fatal(MulticaError),
-    /// HTTP 400 业务拒绝（含 server message 透传）——携带 completion_output 时先降级重发。
-    Rejected(String),
-}
-
-impl CompletePostOutcome {
-    /// 折叠为终态重试可消费的 `Result`：Rejected 归入 `NetworkFailed`（维持既有「400 可重试」
-    /// 语义，仅降级路径提前；完成回调的失败只进日志不进 UI）。
-    fn into_result(self) -> Result<(), MulticaError> {
-        match self {
-            Self::Delivered => Ok(()),
-            Self::Retryable(err) | Self::Fatal(err) => Err(err),
-            Self::Rejected(reason) => Err(MulticaError::NetworkFailed(reason)),
-        }
-    }
-}
-
-/// 从上报失败响应中提取有限长度的服务端诊断。
-///
-/// server 错误体形态不保证：优先按 JSON 取 `error`/`message` 字段，取不到回退 body 原文；
-/// 截断至 200 字符防超长 body 进错误码 params（前端 toast 展示）。读失败（连接断等）回退空串
-/// ——错误路径的锦上添花，不再产生二级错误。
-async fn extract_error_message(resp: Response) -> String {
-    pick_error_message(&resp.text().await.unwrap_or_default())
-}
-
-/// [`extract_error_message`] 的纯函数核（body 文本 → message），单独抽出可直测。
-fn pick_error_message(body: &str) -> String {
-    const MAX_MESSAGE_CHARS: usize = 200;
-    let raw = if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-        ["error", "message"]
-            .iter()
-            .find_map(|key| value.get(key).and_then(|v| v.as_str()))
-            .map(str::to_string)
-            .unwrap_or_else(|| body.to_string())
-    } else {
-        body.to_string()
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        trimmed.chars().take(MAX_MESSAGE_CHARS).collect()
     }
 }
 
@@ -2568,7 +1538,7 @@ pub(crate) mod tests {
 
     #[test]
     fn register_response_extracts_runtime_id_from_runtimes() {
-        // 注册响应取回 runtime_id（心跳/领取/终态上报的关键键）。
+        // 心跳和资源同步使用服务端返回的 runtime_id。
         let resp: RegisterResponse =
             serde_json::from_str(r#"{"runtimes":[{"id":"rt-xyz"}]}"#).unwrap();
         assert_eq!(resp.runtimes.len(), 1);
@@ -2584,57 +1554,6 @@ pub(crate) mod tests {
         });
         assert_eq!(body["runtime_id"], "rt-xyz");
         assert_eq!(body["supports_batch_import"], true);
-    }
-
-    #[test]
-    fn remote_task_parses_with_optional_fields_missing() {
-        // 除 id 外字段均可缺失（不同 server 版本字段集不同），缺字段不阻断解析。
-        let task: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
-        assert_eq!(task.id, "t-1");
-        assert_eq!(task.status, "queued");
-        assert!(task.issue_id.is_none());
-        assert!(task.auth_token.is_none());
-        assert!(task.prior_session_id.is_none());
-
-        // claim 响应字段全集。
-        let full: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-2","issue_id":"iss-1","status":"dispatched","auth_token":"tok","prior_session_id":"sess-9"}"#,
-        ).unwrap();
-        assert_eq!(full.issue_id.as_deref(), Some("iss-1"));
-        assert_eq!(full.auth_token.as_deref(), Some("tok"));
-        assert_eq!(full.prior_session_id.as_deref(), Some("sess-9"));
-    }
-
-    #[test]
-    fn remote_task_parses_attribution_rerun_lineage() {
-        // rerun 新任务携带 attribution.rerun_of_task_id 指回源任务（看板「重新执行」徽标数据源）。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-new","status":"queued","issue_id":"iss-1","attribution":{"rerun_of_task_id":"t-old"}}"#,
-        )
-        .unwrap();
-        assert_eq!(task.id, "t-new");
-        assert_eq!(
-            task.attribution
-                .as_ref()
-                .and_then(|a| a.rerun_of_task_id.as_deref()),
-            Some("t-old")
-        );
-
-        // 普通任务 / 旧 server 无 attribution 键 → None（徽标不渲染，行为与引入前一致）。
-        let plain: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
-        assert!(plain.attribution.is_none());
-        assert!(!plain.requires_fresh_session());
-        assert!(task.requires_fresh_session());
-        for wire in [
-            r#"{"id":"t","force_fresh_session":true}"#,
-            r#"{"id":"t","force_fresh_session":false,"failure_reason":"codex_semantic_inactivity"}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<RemoteTask>(wire)
-                    .unwrap()
-                    .requires_fresh_session()
-            );
-        }
     }
 
     fn issue_row(id: &str) -> serde_json::Value {
@@ -2801,617 +1720,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn rerun_issue_requires_an_unambiguous_new_task_receipt() {
-        for body in [
-            "",
-            "not JSON",
-            "null",
-            "{}",
-            r#"["T2","i1"]"#,
-            r#"{"task":{"id":"T2","issue_id":"i1"}}"#,
-            r#"{"task_id":"T2","issue_id":"i1"}"#,
-            r#"{"id":"T2"}"#,
-            r#"{"id":null,"issue_id":"i1"}"#,
-            r#"{"id":42,"issue_id":"i1"}"#,
-            r#"{"id":"  ","issue_id":"i1"}"#,
-            r#"{"id":" T2 ","issue_id":"i1"}"#,
-            r#"{"id":"T2","issue_id":"i2"}"#,
-            r#"{"id":"T2","issue_id":null}"#,
-            r#"{"id":"T1","id":"T2","issue_id":"i1"}"#,
-            r#"{"id":"T2","issue_id":"i2","issue_id":"i1"}"#,
-        ] {
-            let (base, server) = mock_http_responses(vec![(202, body)]);
-            let receipt = test_client(base).rerun_issue("i1").await;
-            assert_eq!(server.join().unwrap().len(), 1);
-            assert_eq!(
-                receipt.unwrap_err().code(),
-                "remote.rerun-accepted-unlinked",
-                "{body:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn rerun_issue_only_accepts_202_and_never_replays_a_post() {
-        for (status, expected) in [
-            (200, MulticaError::RerunUnconfirmed),
-            (204, MulticaError::RerunUnconfirmed),
-            (302, MulticaError::RerunUnconfirmed),
-            (307, MulticaError::RerunUnconfirmed),
-            (308, MulticaError::RerunUnconfirmed),
-            (400, MulticaError::RerunRejected),
-            (401, MulticaError::TokenInvalid(String::new())),
-            (403, MulticaError::AuthFailed(String::new())),
-            (404, MulticaError::TaskNotFound),
-            (409, MulticaError::ClaimConflict),
-            (422, MulticaError::RerunRejected),
-            (503, MulticaError::RerunUnconfirmed),
-            (0, MulticaError::RerunUnconfirmed),
-        ] {
-            // A replay (including after an ambiguous disconnect) would consume the second response.
-            let (base, server) = mock_http_responses(vec![
-                (status, ""),
-                (
-                    202,
-                    r#"{"id":"task-2","issue_id":"two/x","status":"queued","attribution":{"rerun_of_task_id":"old"}}"#,
-                ),
-            ]);
-            let client = MulticaClient::new(base, Some("pat-test".into())).unwrap();
-            assert_eq!(
-                client.rerun_issue("one").await.unwrap_err().code(),
-                expected.code(),
-                "{status}"
-            );
-            assert_eq!(client.rerun_issue("two/x").await.unwrap(), "task-2");
-            let requests = server.join().unwrap();
-            for (request, id) in requests.iter().zip(["one", "two%2Fx"]) {
-                assert_eq!(
-                    request.lines().next().unwrap(),
-                    format!("POST /api/daemon/issues/{id}/rerun HTTP/1.1")
-                );
-                let headers = request.to_ascii_lowercase();
-                assert!(headers.contains("authorization: bearer pat-test\r\n"));
-                assert!(!headers.contains("x-workspace-id"));
-                assert!(request.ends_with("\r\n\r\n"));
-            }
-        }
-    }
-
-    #[test]
-    fn pick_error_message_prefers_json_fields_and_truncates() {
-        // JSON error 字段优先（multica 400 业务错误形态）。
-        assert_eq!(
-            pick_error_message(r#"{"error":"task is not bound to an issue"}"#),
-            "task is not bound to an issue"
-        );
-        // message 字段次之；非 JSON 回退原文；空白体回退空串（不猜文案）。
-        assert_eq!(pick_error_message(r#"{"message":"nope"}"#), "nope");
-        assert_eq!(
-            pick_error_message("plain text failure"),
-            "plain text failure"
-        );
-        assert_eq!(pick_error_message("   "), "");
-        // 超长 body 截断至 200 字符（防 params 膨胀，前端 toast 有界）。
-        let long = "x".repeat(500);
-        assert_eq!(pick_error_message(&long).chars().count(), 200);
-    }
-
-    #[test]
-    fn remote_task_reads_thread_name_wire_key() {
-        // webank 权威源：AgentTaskResponse.ThreadName → JSON `thread_name`，
-        // claim 响应与 pending 列表均带此键。锁定 wire 契约 thread_name → task.title。
-        let task: RemoteTask =
-            serde_json::from_str(r#"{"id":"t-1","thread_name":"Fix login bug","status":"queued"}"#)
-                .unwrap();
-        assert_eq!(task.title.as_deref(), Some("Fix login bug"));
-    }
-
-    #[test]
-    fn remote_task_reads_parent_task_id_lineage() {
-        // webank AgentTaskResponse.ParentTaskID → JSON `parent_task_id`（auto-retry 子任务 T' 指向父 T）。
-        // 断点续跑方案 §3.3：客户端按它反查父任务本地索引续跑。锁定 wire 契约。
-        let child: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-child","status":"queued","parent_task_id":"t-parent"}"#,
-        )
-        .unwrap();
-        assert_eq!(child.parent_task_id.as_deref(), Some("t-parent"));
-        // 非重试任务（首发）无血缘 → None，缺字段不阻断解析。
-        let first: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
-        assert!(first.parent_task_id.is_none());
-    }
-
-    // ===== story dev/test 拆分：issue_kind / is_ready 契约（仅提醒展示，不门控——§12.42）=====
-
-    #[test]
-    fn remote_task_parses_issue_kind_and_is_ready() {
-        // 键名 `issue_kind`（multica 已确认；`kind` 已被任务来源判别符占用，不可复用）。
-        // pending / claim / detail 三接口共用 AgentTaskResponse，三处载荷均带此两键。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-1","status":"queued","issue_kind":"test","is_ready":false}"#,
-        )
-        .unwrap();
-        assert_eq!(task.issue_kind.as_deref(), Some("test"));
-        assert_eq!(task.is_ready, Some(false));
-
-        let ready: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-2","status":"queued","issue_kind":"test","is_ready":true}"#,
-        )
-        .unwrap();
-        assert_eq!(ready.issue_kind.as_deref(), Some("test"));
-        assert_eq!(ready.is_ready, Some(true));
-    }
-
-    #[test]
-    fn remote_task_missing_issue_fields_parse_as_none() {
-        // 旧 server 契约（版本解耦）：两字段皆无 → None/None，不渲染类型徽标与未就绪提醒。
-        let legacy: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
-        assert!(legacy.issue_kind.is_none());
-        assert!(legacy.is_ready.is_none());
-    }
-
-    // ===== DPMS 溯源字段（2026-09-17 daemon 任务接口新增，仅 issue 任务携带）=====
-
-    #[test]
-    fn remote_task_parses_dpms_provenance_fields() {
-        // wire 契约：release_plan_id / dev_user / test_user / business_story_id / origin_url
-        // 五键，列非 NULL 才上 wire（缺 key 而非 0/null），pending / detail / claim 三接口
-        // 共用 AgentTaskResponse。纯溯源语义，无门控——不参与 is_ready/issue_kind 判定。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-1","status":"queued","issue_kind":"dev","is_ready":true,"release_plan_id":538181,"dev_user":"alice,bob","test_user":"carol","business_story_id":674290,"origin_url":"https://dpms.example.com/story/674290"}"#,
-        )
-        .unwrap();
-        assert_eq!(task.release_plan_id, Some(538181));
-        assert_eq!(task.dev_user.as_deref(), Some("alice,bob"));
-        assert_eq!(task.test_user.as_deref(), Some("carol"));
-        assert_eq!(task.business_story_id, Some(674290));
-        assert_eq!(
-            task.origin_url.as_deref(),
-            Some("https://dpms.example.com/story/674290")
-        );
-    }
-
-    #[test]
-    fn remote_task_missing_dpms_fields_parse_as_none() {
-        // 旧 server / 非 issue 任务（chat / autopilot / quick-create）：五键全缺省 → 全 None，
-        // 不报错、不回退默认值（会话起始输入不拼溯源块）。M5-cl 三键（dpms_required /
-        // system_story_id / dpms_product_id）同契约：缺键 = None（dpms_required 灰度语义
-        //「缺键 = false」，门条件统一按 == Some(true) 判定）。
-        let legacy: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
-        assert!(legacy.release_plan_id.is_none());
-        assert!(legacy.dev_user.is_none());
-        assert!(legacy.test_user.is_none());
-        assert!(legacy.business_story_id.is_none());
-        assert!(legacy.origin_url.is_none());
-        assert!(legacy.dpms_required.is_none());
-        assert!(legacy.system_story_id.is_none());
-        assert!(legacy.dpms_product_id.is_none());
-    }
-
-    // ===== M5-cl：DPMS 分支门 / 回写 wire 契约 =====
-
-    #[test]
-    fn remote_task_parses_dpms_gate_fields() {
-        // wire 契约：dpms_required（非 omitempty bool，true/false 都上线）/ system_story_id /
-        // dpms_product_id（均 omitempty）。显式 false 也要可解析（回写成功后的 rerun 载荷）。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-1","status":"queued","dpms_required":true,"system_story_id":889001,"dpms_product_id":100943}"#,
-        )
-        .unwrap();
-        assert_eq!(task.dpms_required, Some(true));
-        assert_eq!(task.system_story_id, Some(889001));
-        assert_eq!(task.dpms_product_id, Some(100943));
-        let rerun: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-2","status":"queued","dpms_required":false,"system_story_id":889001}"#,
-        )
-        .unwrap();
-        assert_eq!(rerun.dpms_required, Some(false));
-        assert_eq!(rerun.system_story_id, Some(889001));
-    }
-
-    #[test]
-    fn report_dpms_story_request_serializes_story_id_only() {
-        // M5-cn 单字段契约；M5-cu 保持缺省形态逐字节等价（旧角色/记忆未写产品 ID）。
-        let body = serde_json::to_value(ReportDpmsStoryRequest {
-            dpms_story_id: 889001,
-            dpms_product_id: None,
-        })
-        .unwrap();
-        assert_eq!(body, serde_json::json!({"dpms_story_id": 889001}));
-    }
-
-    #[test]
-    fn report_dpms_story_request_serializes_product_id_when_present() {
-        // M5-cu：带产品 ID 时两字段同体上送（(产品, 需求) 是 multica 拉取 DPMS 的 join key）。
-        let body = serde_json::to_value(ReportDpmsStoryRequest {
-            dpms_story_id: 889001,
-            dpms_product_id: Some(889121),
-        })
-        .unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({"dpms_story_id": 889001, "dpms_product_id": 889121})
-        );
-    }
-
-    #[tokio::test]
-    async fn report_issue_dpms_story_posts_to_daemon_issue_endpoint() {
-        // 验收：POST /api/daemon/issues/{id}/dpms-story，PAT bearer + X-Workspace-ID 路由，
-        // body 单字段上送；200 即成功（响应体不消费）。
-        let (base, handle) = mock_http_responses(vec![(
-            200,
-            r#"{"issue_id":"iss-1","dpms_story_id":889001,"story_id":889001}"#,
-        )]);
-        let client = test_client(base);
-        client
-            .report_issue_dpms_story(
-                "ws-1",
-                "iss-1",
-                &ReportDpmsStoryRequest {
-                    dpms_story_id: 889001,
-                    dpms_product_id: Some(889121),
-                },
-                || true,
-            )
-            .await
-            .unwrap();
-        let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 1);
-        let request = &requests[0];
-        assert!(request.starts_with("POST /api/daemon/issues/iss-1/dpms-story HTTP/1.1"));
-        assert!(request.contains("authorization: Bearer pat-test"));
-        assert!(request.contains("x-workspace-id: ws-1"));
-        assert_eq!(
-            request.split("\r\n\r\n").nth(1).map(str::trim),
-            Some(r#"{"dpms_story_id":889001,"dpms_product_id":889121}"#)
-        );
-    }
-
-    #[tokio::test]
-    async fn report_issue_dpms_story_maps_409_without_retry() {
-        // 验收：409（已链接异 id）→ IssueLinkConflict（非 ClaimConflict），确定错误码不重试
-        // ——mock 只准备一个响应，若重试会 panic（收不到第二个请求）。
-        let (base, handle) = mock_http_responses(vec![(
-            409,
-            r#"{"error":"issue already linked to a different DPMS story"}"#,
-        )]);
-        let client = test_client(base);
-        let error = client
-            .report_issue_dpms_story(
-                "ws-1",
-                "iss-1",
-                &ReportDpmsStoryRequest {
-                    dpms_story_id: 777001,
-                    dpms_product_id: None,
-                },
-                || true,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, MulticaError::IssueLinkConflict));
-        assert_eq!(handle.join().unwrap().len(), 1);
-    }
-
-    // ===== 父任务完成输出 parent_output（issue 完成输出传递特性，仅 issue 任务 + 父有输出时携带）=====
-
-    #[test]
-    fn remote_task_parses_parent_output() {
-        // wire 契约：`parent_output` = 直接父 issue 的 completion_output，服务端 claim 时
-        // 派生读取父行。omitempty——父无输出/无父/非 issue 任务时键整体缺席。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-1","status":"queued","issue_kind":"test","is_ready":true,"parent_output":"部署地址: https://t.example.com\n测试要点: 回归登录链路"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            task.parent_output.as_deref(),
-            Some("部署地址: https://t.example.com\n测试要点: 回归登录链路")
-        );
-    }
-
-    #[test]
-    fn remote_task_missing_parent_output_parses_as_none() {
-        // 旧 server / 父无输出 / 无父 / 非 issue 任务：键缺席 → None（会话起始输入不拼
-        // 「上游交付说明」块），与拆分前行为一致（版本解耦）。
-        let legacy: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
-        assert!(legacy.parent_output.is_none());
-    }
-
-    // ===== issue 直属附件 issue_attachments（multica dev 1be391b6，M5-bu）=====
-
-    #[test]
-    fn remote_task_parses_issue_attachments() {
-        // wire 契约：issue_attachments = 所属 issue 直属附件（不含评论附件；DPMS 需求文件代理卡
-        // 在其中），元素与 chat_message_attachments 同构（id / filename / content_type，后者可空）。
-        // pending / detail / claim 三接口共用 AgentTaskResponse。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-1","status":"queued","issue_attachments":[{"id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","filename":"多值测试样本.zip","content_type":"application/octet-stream"},{"id":"1a2b3c4d-5e6f-7a8b-9c0d-e1f2a3b4c5d6","filename":"界面截图.png","content_type":""}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            task.issue_attachments,
-            vec![
-                IssueAttachment {
-                    id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".to_string(),
-                    filename: "多值测试样本.zip".to_string(),
-                    content_type: Some("application/octet-stream".to_string()),
-                },
-                IssueAttachment {
-                    id: "1a2b3c4d-5e6f-7a8b-9c0d-e1f2a3b4c5d6".to_string(),
-                    filename: "界面截图.png".to_string(),
-                    content_type: Some(String::new()),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn remote_task_missing_or_empty_issue_attachments_parse_as_empty() {
-        // 兼容性契约：server 侧 omitempty——issue 无附件 / 非 issue 任务 / 旧 server 都不带键 →
-        // 空数组（缺省不阻断解析，发送路径零下载、零行为变化）。显式空数组同样归一为空。
-        let legacy: RemoteTask = serde_json::from_str(r#"{"id":"t-1","status":"queued"}"#).unwrap();
-        assert!(legacy.issue_attachments.is_empty());
-        let explicit: RemoteTask =
-            serde_json::from_str(r#"{"id":"t-1","status":"queued","issue_attachments":[]}"#)
-                .unwrap();
-        assert!(explicit.issue_attachments.is_empty());
-        // content_type 键缺席（旧 server 元素形态）→ None，不阻断同元素其余字段解析。
-        let no_mime: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-1","issue_attachments":[{"id":"a1","filename":"spec.pdf"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            no_mime.issue_attachments,
-            vec![IssueAttachment {
-                id: "a1".to_string(),
-                filename: "spec.pdf".to_string(),
-                content_type: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn pending_list_response_carries_readiness_fields() {
-        // pending 列表是看板的数据源：包装形态与裸数组形态都必须带出两字段
-        // （类型徽标 / 未就绪提醒依赖它们）。
-        let wrapped: TasksListResponse = serde_json::from_str(
-            r#"{"tasks":[{"id":"t-1","status":"queued","issue_kind":"test","is_ready":false},{"id":"t-2","status":"queued","issue_kind":"dev"}]}"#,
-        )
-        .unwrap();
-        let TasksListResponse::Wrapped { tasks } = wrapped else {
-            panic!("包装形态应解为 Wrapped");
-        };
-        assert_eq!(tasks[0].issue_kind.as_deref(), Some("test"));
-        assert_eq!(tasks[0].is_ready, Some(false));
-        assert_eq!(tasks[1].issue_kind.as_deref(), Some("dev"));
-        assert_eq!(tasks[1].is_ready, None);
-
-        // 裸数组形态（旧 server 兼容路径）同样解析且缺字段不阻断。
-        let bare: TasksListResponse =
-            serde_json::from_str(r#"[{"id":"t-1","status":"queued"}]"#).unwrap();
-        assert!(matches!(bare, TasksListResponse::Bare(v) if v.len() == 1));
-    }
-
-    #[test]
-    fn node_delivery_duplicates_only_merge_node_evidence() {
-        for (fields, is_node) in [
-            (r#""flow":null,"flow":{}"#, true),
-            (r#""flow_node_run_id":"r","flow_node_run_id":null"#, true),
-            (r#""flow_node_run_id":null,"flow_node_run_id":false"#, true),
-            (r#""flow_node_run_id":null,"flow_node_run_id":null"#, false),
-            (r#""flow_node_key":null,"flow_node_key":[]"#, true),
-            (r#""flow":null,"node_evidence":false"#, true),
-            (
-                r#""other":{"flow":{}},"other":true,"node_evidence":true"#,
-                false,
-            ),
-        ] {
-            let row = format!(r#"{{"id":"n","status":"queued",{fields}}}"#);
-            let wire = format!(r#"[{row},{{"id":"t","status":"queued"}}]"#);
-            let TasksListResponse::Bare(tasks) = serde_json::from_str(&wire).unwrap() else {
-                panic!("expected bare pending list");
-            };
-            assert_eq!(tasks.len(), 2);
-            assert_eq!(tasks[0].has_node_evidence(), is_node);
-            assert!(!tasks[1].has_node_evidence());
-            let task: RemoteTask = serde_json::from_str(&row).unwrap();
-            assert_eq!(task.has_node_evidence(), is_node);
-        }
-        for field in ["id", "issue_id", "agent_id", "parent_task_id", "status"] {
-            let wire = format!(r#"{{"id":"t","{field}":"a","{field}":"b","flow":null}}"#);
-            assert!(serde_json::from_str::<RemoteTask>(&wire).is_err());
-        }
-    }
-
-    #[test]
-    fn remote_task_requirement_text_picks_source_by_priority() {
-        // 正文来源：quick-create > chat > comment > autopilot > issue_description。
-        // 标题与指派说明由 VM 单独预填。
-        let qc: RemoteTask = serde_json::from_str(
-            r#"{"id":"t","thread_name":"T","quick_create_prompt":"qc-prompt"}"#,
-        )
-        .unwrap();
-        assert_eq!(qc.requirement_text().as_deref(), Some("qc-prompt"));
-
-        let chat: RemoteTask =
-            serde_json::from_str(r#"{"id":"t","thread_name":"T","chat_message":"chat-msg"}"#)
-                .unwrap();
-        assert_eq!(chat.requirement_text().as_deref(), Some("chat-msg"));
-
-        let comment: RemoteTask = serde_json::from_str(
-            r#"{"id":"t","thread_name":"T","trigger_comment_content":"plz fix"}"#,
-        )
-        .unwrap();
-        assert_eq!(comment.requirement_text().as_deref(), Some("plz fix"));
-
-        // issue 带 body（webank claim 响应回填 issue_description）→ 取正文，不回退标题。
-        let issue_body: RemoteTask = serde_json::from_str(
-            r#"{"id":"t","thread_name":"Login bug","issue_description":"Steps: ...\nExpected: ..."}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            issue_body.requirement_text().as_deref(),
-            Some("Steps: ...\nExpected: ...")
-        );
-
-        // issue 无 body → 无正文（M5-ca 起 title 不再混进正文槽——任务名称由 vm 预填的
-        // 专属名称块承载，此处回退只会让无正文任务把标题重复一遍）。
-        let issue: RemoteTask =
-            serde_json::from_str(r#"{"id":"t","thread_name":"Login bug"}"#).unwrap();
-        assert_eq!(issue.requirement_text(), None);
-
-        // 指派说明既不覆盖正文，也不在正文为空时充当正文。
-        let mut multi: RemoteTask = serde_json::from_value(serde_json::json!({
-            "id": "t", "handoff_note": "scope", "quick_create_prompt": "qc",
-            "chat_message": "chat", "trigger_comment_content": "comment",
-            "autopilot_description": "auto", "issue_description": "body"
-        }))
-        .unwrap();
-        assert_eq!(multi.requirement_text().as_deref(), Some("qc"));
-        multi.quick_create_prompt = Some("  ".into());
-        assert_eq!(multi.requirement_text().as_deref(), Some("chat"));
-        multi.chat_message = None;
-        assert_eq!(multi.requirement_text().as_deref(), Some("comment"));
-        multi.trigger_comment_content = None;
-        assert_eq!(multi.requirement_text().as_deref(), Some("auto"));
-        multi.autopilot_description = None;
-        assert_eq!(multi.requirement_text().as_deref(), Some("body"));
-        multi.issue_description = None;
-        assert_eq!(multi.requirement_text(), None);
-
-        // 空白来源视为缺失，逐个跳过；全部来源缺席 → None（名称块承载标题，见上）。
-        let blank: RemoteTask =
-            serde_json::from_str(r#"{"id":"t","thread_name":"Title","quick_create_prompt":"  "}"#)
-                .unwrap();
-        assert_eq!(blank.requirement_text(), None);
-    }
-
-    #[test]
-    fn remote_task_requirement_text_decodes_markdown_escapes() {
-        // multica web 富文本编辑器（tiptap）保存走 @tiptap/markdown 序列化，正文的 `_`/`*`/`[`
-        // 等会被转义成 `\_`/`\*` 存库；web 端渲染时解析回去视觉正常，码灵拿到的是 markdown
-        // 源码。码灵把需求正文当**纯文本**消费（composer 预填 + agent 首轮 prompt），必须在
-        // requirement_text 边界做一次 CommonMark 转义解码（代码块/代码 span 内的转义是用户
-        // 字面输入，保留；`C:\Users` 等非标点前反斜杠不动）。JSON 里 `\\_` 解析后即被测输入 `\_`。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t","thread_name":"T","issue_description":"包名 my\\_app\\_1 部署 dev\\_cluster"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            task.requirement_text().as_deref(),
-            Some("包名 my_app_1 部署 dev_cluster"),
-        );
-    }
-
-    #[test]
-    fn remote_task_requirement_text_strips_html_and_decodes_entities() {
-        // 同一序列化链路还会产 HTML 岛屿与实体：块级 `<p>` 包裹正文、行内标签、空段落标记
-        // `&nbsp;`、`&amp;` 等实体（DPMS 同步的 HTML 正文同构）。web 端 markdown 渲染器正常
-        // 显示，码灵纯文本消费需在 requirement_text 边界剥掉 HTML 层、解码实体；`&lt;p&gt;`
-        // 这类实体解出的是用户字面文本，不得再当标签二次剥离。
-        let task: RemoteTask = serde_json::from_str(
-            r#"{"id":"t","thread_name":"T","issue_description":"<p>包名 my\\_app</p><p>&nbsp;</p><p>环境 dev\\_cluster &amp; 预发</p>"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            task.requirement_text().as_deref(),
-            Some("包名 my_app\n\u{00A0}\n环境 dev_cluster & 预发\n"),
-        );
-    }
-
-    #[test]
-    fn claim_request_is_empty_object() {
-        // 接入方案 B2：body 恒 `{}`（服务端不读请求体，续跑指针由响应回填，断点续跑方案 §3.3）。
-        let body = serde_json::to_value(ClaimRequest {}).unwrap();
-        assert_eq!(body, serde_json::json!({}));
-    }
-
-    #[test]
-    fn claim_response_unwraps_task_field() {
-        // claim 响应 `{ "task": <RemoteTask> }`（接入方案 B2 / line 578）。
-        let resp: ClaimResponse =
-            serde_json::from_str(r#"{"task":{"id":"t-1","status":"dispatched"}}"#).unwrap();
-        assert_eq!(resp.task.id, "t-1");
-    }
-
-    #[test]
-    fn get_task_requirement_response_is_bare_remote_task() {
-        // 接入方案 B3（claim-at-send 只读取）：GET /runtimes/{rid}/tasks/{tid} 返回**裸** AgentTaskResponse，
-        // 直接反序列化成 RemoteTask——与 claim 响应的 `{task:...}` 包裹形状**刻意不同**（claim 是动作、有信封；
-        // GET 是只读资源、RESTful 裸对象）。锁定此契约：若 server 误加 `{task:...}` 信封，id 缺失会解析失败。
-        let bare: RemoteTask = serde_json::from_str(
-            r#"{"id":"t-1","status":"queued","thread_name":"Fix login","issue_description":"Steps..."}"#,
-        )
-        .unwrap();
-        assert_eq!(bare.id, "t-1");
-        assert_eq!(bare.status, "queued");
-        // claim-at-send 只读取：GET 响应不带执行凭证 / 续跑 session（claim-only 富字段）。
-        assert!(bare.auth_token.is_none());
-        assert!(bare.prior_session_id.is_none());
-        // 需求正文已由 resolveTaskRequirementBody 回填 → requirement_text 取正文（预填 composer）。
-        assert_eq!(bare.requirement_text().as_deref(), Some("Steps..."));
-
-        // 反向锁定：包裹信封 `{task:{...}}` 不能直接解成 RemoteTask（id 在信封层、对象层缺失）。
-        let wrapped = serde_json::from_str::<RemoteTask>(r#"{"task":{"id":"t-1"}}"#);
-        assert!(
-            wrapped.is_err(),
-            "GET 任务详情必须是裸对象，不得包裹 task 信封"
-        );
-    }
-
-    #[test]
-    fn tasks_list_response_accepts_wrapped_and_bare() {
-        let wrapped: TasksListResponse =
-            serde_json::from_str(r#"{"tasks":[{"id":"t-1","status":"queued"}]}"#).unwrap();
-        assert!(matches!(wrapped, TasksListResponse::Wrapped { ref tasks } if tasks.len() == 1));
-
-        let bare: TasksListResponse =
-            serde_json::from_str(r#"[{"id":"t-2","status":"queued"}]"#).unwrap();
-        assert!(matches!(bare, TasksListResponse::Bare(ref v) if v.len() == 1));
-    }
-
-    #[test]
-    fn start_request_serializes_force_fresh_session() {
-        let normal = serde_json::to_value(StartRequest {
-            force_fresh_session: false,
-        })
-        .unwrap();
-        assert_eq!(normal["force_fresh_session"], false);
-
-        let rerun = serde_json::to_value(StartRequest {
-            force_fresh_session: true,
-        })
-        .unwrap();
-        assert_eq!(rerun["force_fresh_session"], true);
-    }
-
-    #[test]
-    fn complete_request_serializes_output_and_optional_fields() {
-        // 接入方案 C6 + multica C6 改造：complete body {output, session_id?, work_dir?, completion_output?}
-        // （缺失字段不序列化——completion_output 键缺席 = 不动 issue 现值，旧 server 未知键忽略）。
-        let minimal = serde_json::to_value(CompleteRequest {
-            output: "done".into(),
-            session_id: None,
-            work_dir: None,
-            completion_output: None,
-        })
-        .unwrap();
-        assert_eq!(minimal["output"], "done");
-        assert!(minimal.get("session_id").is_none());
-        assert!(minimal.get("work_dir").is_none());
-        assert!(minimal.get("completion_output").is_none());
-
-        let full = serde_json::to_value(CompleteRequest {
-            output: "done".into(),
-            session_id: Some("sess-9".into()),
-            work_dir: Some("/repo".into()),
-            completion_output: Some("交付说明".into()),
-        })
-        .unwrap();
-        assert_eq!(full["session_id"], "sess-9");
-        assert_eq!(full["work_dir"], "/repo");
-        assert_eq!(full["completion_output"], "交付说明");
-    }
-
     #[test]
     fn fail_request_serializes_error_and_failure_reason() {
         // 接入方案 C7：fail body {error, failure_reason}，如实传 reason 供 server auto-retry 决策。
@@ -3447,59 +1755,6 @@ pub(crate) mod tests {
         // 锁定终态重试次数 = schedule.len() + 1（初始尝试 + 每个退避一次重试 = 6，开发设计第 5 章）。
         assert_eq!(TERMINAL_RETRY_SCHEDULE_SECS.len() + 1, 6);
     }
-
-    #[test]
-    fn update_issue_completion_output_request_omits_status_key() {
-        // 多 run 迟到补发（终态后追问 run 补交交付说明）：同一 PUT 端点**只写
-        // completion_output、不带 status 键**——服务端字段级 merge「未触摸字段保留现值」，
-        // 迟到写入不得把 issue（可能已被 reopen/人工流转）强行拉回 done。锁定 body 恰为单键。
-        let body = serde_json::to_value(UpdateIssueCompletionOutputRequest {
-            completion_output: "部署地址: https://t.example.com".into(),
-        })
-        .unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({"completion_output": "部署地址: https://t.example.com"})
-        );
-    }
-
-    #[test]
-    fn issue_detail_decodes_optional_keys_and_tolerates_absence() {
-        // M5-cf 拉取链路 wire 契约：completion_output / parent_issue_id 均可缺失
-        // （内网 *string+omitempty：NULL 键整个不下发；顶层无父时 parent_issue_id 为 null）。
-        let full = serde_json::from_str::<IssueDetail>(
-            r#"{
-                "id": "5f0d1b2c",
-                "status": "in_progress",
-                "parent_issue_id": "7c9e4a1f",
-                "completion_output": "部署地址: https://t.example.com"
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            full,
-            IssueDetail {
-                status: "in_progress".into(),
-                parent_issue_id: Some("7c9e4a1f".into()),
-                completion_output: Some("部署地址: https://t.example.com".into()),
-            }
-        );
-
-        let bare = serde_json::from_str::<IssueDetail>(
-            r#"{"id": "5f0d1b2c", "status": "todo", "parent_issue_id": null}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            bare,
-            IssueDetail {
-                status: "todo".into(),
-                parent_issue_id: None,
-                completion_output: None,
-            }
-        );
-    }
-
-    // ===== /complete 携带 completion_output（multica C6 改造）：降级回路真 socket 集成测试 =====
 
     /// 裸 TCP mock（`metrics/heartbeat.rs` 同款先例）：按序逐连接返回固定 (status, body)，
     /// `Connection: close` 强制每请求新连接；记录收到的请求原文（headers + body）供断言。
@@ -3594,6 +1849,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn session_and_technical_failure_use_only_the_named_task() {
+        let (base, server) = mock_http_responses(vec![(200, "{}"), (409, "{}")]);
+        let client = test_client(base);
+        assert!(
+            client
+                .pin_task_session("t-old", "s-old", None, || false)
+                .await
+                .is_none()
+        );
+        assert!(matches!(
+            client.pin_task_session("t-1", "s-1", None, || true).await,
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            client
+                .fail_task("t-1", "exit 1", "agent_error", || true)
+                .await,
+            Some(Err(MulticaError::ClaimConflict))
+        ));
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /api/daemon/tasks/t-1/session "));
+        assert!(requests[1].starts_with("POST /api/daemon/tasks/t-1/fail "));
+        let body = |request: &str| {
+            serde_json::from_str::<serde_json::Value>(request.split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        assert_eq!(body(&requests[0]), json!({"session_id":"s-1"}));
+        assert_eq!(
+            body(&requests[1]),
+            json!({"error":"exit 1", "failure_reason":"agent_error"})
+        );
+    }
+
+    #[tokio::test]
     async fn post_task_messages_sends_daemon_batch_without_workspace_header() {
         // 契约：daemon task 维度接口、PAT、无 X-Workspace-ID；body 为 {"messages":[...]}，
         // 消息字段按 multica 五种类型序列化（type 改名、None 字段省略）。
@@ -3682,218 +1971,6 @@ pub(crate) mod tests {
         let _ = handle.join();
     }
 
-    #[tokio::test]
-    async fn remote_draft_status_requires_a_complete_unique_fact() {
-        let fact = r#"{"task_id":"t","task_status":"queued","issue_id":"i","issue_status_category":"todo","extra":true}"#;
-        for (status, body, allowed) in [
-            (200, format!("[{fact}]"), true),
-            (206, format!("[{fact}]"), false),
-            (200, fact.to_owned(), false),
-            (200, format!("[{fact},{fact}]"), false),
-            (200, "[{}]".into(), false),
-            (200, format!("[{}]", fact.replace("todo", "")), false),
-            (200, format!("[{}]", fact.replace("todo", "custom")), false),
-        ] {
-            let (base, server) = mock_http_responses(vec![(status, body.clone())]);
-            let client = MulticaClient::new(base, Some("pat".into())).unwrap();
-            assert_eq!(
-                client.check_queued_issue_task("t", "i").await.is_ok(),
-                allowed,
-                "{status} {body}"
-            );
-            let requests = server.join().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert!(requests[0].starts_with("POST /api/daemon/tasks/batch-status HTTP/1.1"));
-        }
-    }
-
-    #[tokio::test]
-    async fn remote_draft_single_status_does_not_follow_redirect() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let client = MulticaClient::new(base.clone(), Some("test".into())).unwrap();
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0; 4096];
-            assert!(socket.read(&mut buf).await.unwrap() > 0);
-            socket.write_all(format!("HTTP/1.1 307 Redirect\r\nLocation: {base}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-            drop(socket);
-            listener.accept().await.unwrap()
-        };
-        tokio::select! {
-            r = client.check_queued_issue_task("t", "i") => assert!(r.is_err()),
-            _ = serve => panic!("single-task status read hit redirect target"),
-        }
-    }
-
-    #[tokio::test]
-    async fn remote_draft_claim_never_replays_on_redirect() {
-        assert_claim_action_not_replayed("claim").await;
-    }
-
-    #[tokio::test]
-    async fn node_delivery_release_never_replays_on_redirect() {
-        assert_claim_action_not_replayed("release").await;
-    }
-
-    async fn assert_claim_action_not_replayed(action: &str) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-        for status in [307, 308] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let client =
-                MulticaClient::new(format!("http://{address}"), Some("test-pat".into())).unwrap();
-            let serve = async {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut stream = BufReader::new(socket);
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                assert!(
-                    line.starts_with(&format!("POST /api/daemon/runtimes/r/tasks/t/{action} "))
-                );
-                let mut headers = String::new();
-                loop {
-                    line.clear();
-                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    headers.push_str(&line.to_ascii_lowercase());
-                }
-                assert!(headers.contains("authorization: bearer test-pat\r\n"));
-                assert!(headers.contains(
-                    "x-client-capabilities: runtime-assets-skill-v1, runtime-assets-workflow-roles-v1\r\n"
-                ));
-                let mut body = [0; 2];
-                stream.read_exact(&mut body).await.unwrap();
-                assert_eq!(&body, b"{}");
-                let response = format!(
-                    "HTTP/1.1 {status} Redirect\r\nLocation: http://{address}/second-post\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                stream
-                    .get_mut()
-                    .write_all(response.as_bytes())
-                    .await
-                    .unwrap();
-                drop(stream);
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut replay = String::new();
-                BufReader::new(socket).read_line(&mut replay).await.unwrap();
-                panic!("{status} replayed {action}: {replay}");
-            };
-            tokio::select! {
-                result = async {
-                    match action {
-                        "claim" => client.claim_specific_task("r", "t").await.map(drop),
-                        "release" => client.release_task("r", "t").await,
-                        _ => unreachable!(),
-                    }
-                } => assert!(matches!(result, Err(MulticaError::NetworkFailed(_)))),
-                _ = serve => unreachable!(),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn complete_task_carries_completion_output_and_succeeds() {
-        // 验收 1/5 形态：单请求成功（旧 server 未知键忽略 → 同样 200 路径），body 携带交付说明。
-        let (base, handle) = mock_http_responses(vec![(200, "{}")]);
-        let client = test_client(base);
-        client
-            .complete_task(
-                "t-1",
-                "CRIS-收尾归档",
-                Some("sess-9"),
-                Some("/repo"),
-                Some("交付说明"),
-            )
-            .await
-            .expect("complete must succeed");
-        let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].contains("\"completion_output\":\"交付说明\""));
-    }
-
-    #[tokio::test]
-    async fn complete_task_degrades_to_fieldless_resend_on_400() {
-        // 验收 4 后半（multica 改造清单 §2.2）：携带字段收到 400 → **立即**降级去字段重发（无退避，
-        // 不吃满 6 次终态重试），任务必须完成；降级只去 completion_output，既有字段不丢。
-        let (base, handle) = mock_http_responses(vec![
-            (
-                400,
-                r#"{"error":"completion_output exceeds 16000 characters"}"#,
-            ),
-            (200, "{}"),
-        ]);
-        let client = test_client(base);
-        client
-            .complete_task("t-1", "out", None, None, Some("超长交付说明"))
-            .await
-            .expect("degraded resend must complete the task");
-        let requests = handle.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].contains("\"completion_output\""));
-        assert!(!requests[1].contains("\"completion_output\""));
-        assert!(requests[1].contains("\"output\":\"out\""));
-    }
-
-    #[tokio::test]
-    async fn complete_post_once_classifies_400_with_server_message() {
-        // 400 → Rejected 且透传 server message（供降级告警与最终错误上下文）。
-        let (base, handle) = mock_http_responses(vec![(
-            400,
-            r#"{"error":"completion_output exceeds 16000 characters"}"#,
-        )]);
-        let client = test_client(base);
-        let body = CompleteRequest {
-            output: "out".into(),
-            session_id: None,
-            work_dir: None,
-            completion_output: Some("超长".into()),
-        };
-        match client
-            .complete_post_once("/api/daemon/tasks/t-1/complete", &body)
-            .await
-        {
-            CompletePostOutcome::Rejected(reason) => {
-                assert!(reason.contains("completion_output exceeds 16000 characters"));
-            }
-            other => panic!("expected Rejected, got {other:?}"),
-        }
-        assert_eq!(handle.join().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn complete_post_once_maps_404_fatal_and_500_retryable() {
-        let body = CompleteRequest {
-            output: "out".into(),
-            session_id: None,
-            work_dir: None,
-            completion_output: None,
-        };
-        // 404 → Fatal(TaskNotFound)：确定错误码，重试无意义。
-        let (base, handle) = mock_http_responses(vec![(404, "{}")]);
-        let client = test_client(base);
-        assert!(matches!(
-            client
-                .complete_post_once("/api/daemon/tasks/t-1/complete", &body)
-                .await,
-            CompletePostOutcome::Fatal(MulticaError::TaskNotFound)
-        ));
-        assert_eq!(handle.join().unwrap().len(), 1);
-
-        // 500 → Retryable(NetworkFailed)：终态重试语义继续（服务端幂等，退避后重试）。
-        let (base, handle) = mock_http_responses(vec![(500, "{}")]);
-        let client = test_client(base);
-        assert!(matches!(
-            client.complete_post_once("/p", &body).await,
-            CompletePostOutcome::Retryable(MulticaError::NetworkFailed(_))
-        ));
-        assert_eq!(handle.join().unwrap().len(), 1);
-    }
-
     // ===== M5-dg：PAT 续期（POST /api/tokens/current/renew）真 socket 集成测试 =====
 
     #[tokio::test]
@@ -3970,7 +2047,7 @@ pub(crate) mod tests {
 
     #[test]
     fn liveness_timeout_is_bounded_under_global_default() {
-        // S2：liveness 调用（heartbeat/get_task_status/register_once）用更短的 per-request 超时
+        // S2：liveness 调用（heartbeat/register_once）用更短的 per-request 超时
         // 覆盖 client 级 30s，使单 tick 在退化网络下快速失败。锁定上界 < 30s 且 > 0。
         assert!(LIVENESS_TIMEOUT_SECS > 0 && LIVENESS_TIMEOUT_SECS < 30);
         assert_eq!(LIVENESS_TIMEOUT_SECS, 10);
@@ -3997,54 +2074,6 @@ pub(crate) mod tests {
         // v1 不消费，仅反序列化占位（解析不失败即契约成立）。
         assert!(ack.pending_update.is_some());
         assert!(ack.pending_model_list.is_some());
-    }
-
-    // ===== story dev/test 拆分：心跳 ack 就绪变化 diff 契约（R8 方案 1）=====
-
-    #[test]
-    fn heartbeat_ack_parses_pending_readiness_changes() {
-        // diff 列表形态 [{task_id, is_ready}]，与 ack 现有复数 pending_* 字段同构。
-        // 码灵只作刷新信号消费：非空 → remote-tasks-updated 事件 → 重取 pending。
-        let ack: HeartbeatAck = serde_json::from_str(
-            r#"{"status":"ok","pending_readiness_changes":[{"task_id":"t-1","is_ready":true},{"task_id":"t-2","is_ready":false}]}"#,
-        )
-        .unwrap();
-        let changes = ack.pending_readiness_changes.expect("diff 应解析");
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].task_id, "t-1");
-        assert!(changes[0].is_ready);
-        assert_eq!(changes[1].task_id, "t-2");
-        assert!(!changes[1].is_ready);
-    }
-
-    #[test]
-    fn heartbeat_ack_without_readiness_changes() {
-        // 旧 server / 无变化 → 字段缺失（None），不触发刷新信号。
-        let ack: HeartbeatAck = serde_json::from_str(r#"{"status":"ok"}"#).unwrap();
-        assert!(ack.pending_readiness_changes.is_none());
-    }
-
-    #[test]
-    fn heartbeat_ack_tolerates_diverged_readiness_change_shape() {
-        // wire 形态尚未定稿（S4 目前是码灵提案）：条目字段与提案不一致时必须退化为「无信号」，
-        // 绝不能因这个可选字段让**整条 ack** 解码失败——ack 同时承载 skill 待办派发
-        // （loop_.rs `dispatch_pending_skill_work`），解码失败会连带跳过本 tick 的 skill 工作，
-        // 且日志只留一句通用的 `multica heartbeat failed (will retry next tick)`，故障无法归因。
-        let missing_flag: HeartbeatAck = serde_json::from_str(
-            r#"{"status":"ok","pending_readiness_changes":[{"task_id":"t-1"}]}"#,
-        )
-        .expect("条目缺 is_ready 不应让整条 ack 解码失败");
-        let changes = missing_flag
-            .pending_readiness_changes
-            .expect("diverged 形态仍应解出 diff");
-        assert_eq!(changes.len(), 1, "非空即刷新信号，条目内容不参与判定");
-
-        // 键名风格不一致（camelCase）同样退化为「有变化但内容不可用」——只取「非空」这一事实。
-        let camel: HeartbeatAck = serde_json::from_str(
-            r#"{"status":"ok","pending_readiness_changes":[{"taskId":"t-1","isReady":true}]}"#,
-        )
-        .expect("键名不一致不应让整条 ack 解码失败");
-        assert_eq!(camel.pending_readiness_changes.map(|c| c.len()), Some(1));
     }
 
     #[test]

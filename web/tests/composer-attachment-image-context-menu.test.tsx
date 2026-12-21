@@ -107,6 +107,33 @@ describe('composer image attachment context menu', () => {
     }
   });
 
+  it('disables preview and open actions for unavailable restored references', async () => {
+    const onPreviewAttachment = vi.fn();
+    const onOpenWorkspaceFile = vi.fn();
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<TooltipProvider><ComposerContextArea
+        attachments={[{ id: 'missing', name: 'missing.png', size: 0, mime: 'image/png', source: 'dialog', unavailable: true }]}
+        workspaceFiles={[{
+          id: 'missing-file', source: { kind: 'workspace', projectId: 'p', relativePath: 'src/missing.ts' },
+          projectId: 'p', relativePath: 'src/missing.ts', name: 'missing.ts', byteLength: null,
+          mimeType: 'text/plain', unavailable: true,
+        }]}
+        onOpenWorkspaceFile={onOpenWorkspaceFile} onRemoveAttachment={vi.fn()}
+        onRemoveWorkspaceFile={vi.fn()} onPreviewAttachment={onPreviewAttachment}
+      /></TooltipProvider>));
+      const attachment = container.querySelector<HTMLButtonElement>('[data-composer-attachment-unavailable="true"]');
+      const workspaceFile = container.querySelector<HTMLButtonElement>('[data-composer-workspace-file-unavailable="true"]');
+      expect(attachment?.disabled).toBe(true);
+      expect(workspaceFile?.disabled).toBe(true);
+      attachment?.click();
+      workspaceFile?.click();
+      expect(onPreviewAttachment).not.toHaveBeenCalled();
+      expect(onOpenWorkspaceFile).not.toHaveBeenCalled();
+    } finally { await act(async () => root.unmount()); }
+  });
+
   it('does not attach image actions to non-image attachments', async () => {
     const container = document.createElement('div');
     document.body.append(container);

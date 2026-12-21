@@ -1195,26 +1195,20 @@
     },
     "remote": {
       "source-not-configured": "尚未配置任务来源，请先完成连接。",
-      "history-busy": "任务历史正忙，请稍后再移除。",
-      "rerun-accepted-unlinked": "服务器已受理请求，但未能确认应准备哪个任务。请返回看板查看状态。",
-      "rerun-rejected": "服务端已拒绝此次重新入队请求。"
+      "history-busy": "任务历史正忙，请稍后再移除。"
     },
     "multica": {
       "skill-pull-busy": "另一项 SKILL 同步正在进行，结束后可重试。",
-      "attachment-stage-failed": "下载任务附件失败：{{message}}",
       "auth-failed": "Multica 鉴权失败：{{message}}",
-      "claim-conflict": "该任务已被其他 Daemon 领取。",
+      "claim-conflict": "操作与 Multica 当前状态冲突，请刷新后重试。",
       "connect-cancelled": "已取消连接。",
       "invalid-address": "连接地址无效：必须是合法的 http(s) 地址。",
       "network-failed": "Multica 网络请求失败：{{message}}",
-      "node-delivery-unavailable": "当前版本暂不支持执行云端工作流节点任务，请前往 Multica 处理。",
+      "node-delivery-unavailable": "此会话无法在本机继续，请前往 Multica 查看对应工作项。",
       "register-failed": "Daemon 注册失败：{{message}}",
       "runtime-offline": "运行时未就绪，请稍后重试。",
-      "session-resume-failed": "会话恢复失败，将以全新任务重跑。",
       "task-not-found": "找不到该 Multica 任务。",
       "token-invalid": "Multica 登录已失效，请重新连接。",
-      "upstream-pull-invalid-decision": "决策无效，请检查后重试。",
-      "upstream-pull-not-pending": "该拉取已结束，无需再选择。",
       "workspace-already-bound": "该工作空间已绑定。",
       "workspace-not-found": "找不到该工作空间绑定。"
     },
@@ -3278,21 +3272,17 @@
       "remoteTasks": {
         "sectionTitle": "需求",
         "emptyTitle": "尚未连接{{source}}",
-        "emptyDescription": "连接后可在此查看并领取{{source}}需求。",
+        "emptyDescription": "连接后可在此查看{{source}}需求。",
         "connectButton": "连接{{source}}",
         "connectionSettings": "连接地址设置",
-        "executeTask": "执行",
         "removeTask": "移出列表",
         "removeTaskHint": "仅从码灵侧列表移除，刷新后恢复",
         "removeTaskTerminalHint": "移出并删除本地完成记录，刷新不再显示",
-        "rerunTask": "重新执行",
         "noWorkspacesBound": "这里会自动展示你在{{source}}加入的工作区；尚未加入任何工作区，可先到平台加入。",
         "status": {
-          "queued": "待办",
           "running": "进行中",
           "completed": "已完成",
-          "failed": "失败",
-          "dispatched": "已领取"
+          "failed": "失败"
         }
       },
       "keepResident": "常驻会话",
@@ -3305,12 +3295,6 @@
     },
     "composer": {
       "resizeHandle": "拖动调整输入框高度",
-      "remoteNeedLocalWorkspace": "请先添加本地工作空间，再执行需求",
-      "remoteBindingTag": "{{source}} · {{title}}",
-      "removeRemoteBinding": "解除任务绑定",
-      "startUnconfirmed": "无法确认远程任务是否已启动。请勿重复发送，可在「{{page}}」中查看任务状态。",
-      "excludeRemoteAttachment": "本次不附带「{{name}}」",
-      "restoreRemoteAttachment": "撤销不附带，重新附带「{{name}}」",
       "forgeBindingTag": "生成 · {{title}}",
       "removeForgeBinding": "解除生成绑定",
       "forgeProjectMismatch": "生成来源属于其他项目，请切换回该项目，或移除输入框中的生成标记后再发送",
@@ -3536,14 +3520,6 @@
         "test": "测试"
       },
       "searchPlaceholder": "搜索任务名…",
-      "readiness": {
-        "ready": "已就绪",
-        "readyHint": "对应开发任务已完成，可以开始执行"
-      },
-      "dpms": {
-        "badge": "DPMS",
-        "hint": "该任务需创建 DPMS 系统需求并回传关联，回传完成后此标签自动消失"
-      },
       "issueStatus": {
         "backlog": "待办池",
         "todo": "待办",
@@ -3576,27 +3552,10 @@
         "unassigned": "未指派",
         "other": "其他指派"
       },
-      "executionUnavailable": "暂时无法确认本机可执行的任务，请刷新后再试。",
+      "executionUnavailable": "暂时无法读取本机执行状态，请刷新后再试。",
       "historyLoading": "正在读取本机执行历史…",
       "historyUnavailable": "暂时无法读取本机执行历史，请刷新后再试。",
-      "workspaceInaccessible": "无法访问此工作区的看板。请确认访问权限，或选择其他工作区。",
-      "preparingTask": "正在准备远程任务…",
-      "receiptPending": "仍在等待服务器确认任务。可以留在此页等待，也可以返回看板。",
-      "prepareTimeout": "任务尚未就绪。可刷新以重新核对此任务。",
-      "prepareExpired": "此任务已不可执行，请返回看板重新选择。",
-      "rerunUnconfirmed": "未能确认是否已入队。请刷新看板后再决定是否重试。"
-    },
-    "upstreamPull": {
-      "title": "上游交付说明待拉取",
-      "description": "「{{task}}」的 {{node}} 节点尚未拉取到上游工作项 {{issue}} 的交付说明。",
-      "fallbackNote": "60 秒内未选择将自动继续轮询拉取。",
-      "retry": "继续等待拉取",
-      "manual": "手动提供信息",
-      "skip": "跳过拉取",
-      "manualLabel": "交付说明",
-      "manualPlaceholder": "构建产物、部署环境等关键信息……",
-      "manualSubmit": "使用此信息继续",
-      "waitingNote": "已继续等待上游交付说明更新，期间可随时手动提供或跳过。"
+      "workspaceInaccessible": "无法访问此工作区的看板。请确认访问权限，或选择其他工作区。"
     },
     "connection": {
       "title": "连接地址设置",

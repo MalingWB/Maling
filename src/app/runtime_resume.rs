@@ -176,35 +176,44 @@ impl App {
             // A legacy claim acquires durable provenance only when the caller
             // commits the normal resume transition, never on inspection.
             run.execution.remote_managed.get_or_insert(true);
-        } else {
-            let managed = match run.execution.remote_managed {
-                Some(value) => value,
-                None => self.has_legacy_remote_checkpoint(&run)?,
-            };
-            if managed {
-                return Err(unavailable("remote-execution-required").into());
-            }
+        } else if self.is_remote_managed_run(&run)? {
+            return Err(unavailable("remote-execution-required").into());
         }
         run.reconcile_legacy_execution();
         crate::runtime::validate_run_state(&run)?;
         Ok(run)
     }
 
-    fn has_legacy_remote_checkpoint(&self, run: &RunState) -> Result<bool, InterventionError> {
+    /// The Run owns its provenance. Only runs written before that flag existed
+    /// need a workspace-scoped checkpoint lookup; inspection never migrates them.
+    pub fn is_remote_managed_run(&self, run: &RunState) -> Result<bool, InterventionError> {
+        if let Some(managed) = run.execution.remote_managed {
+            return Ok(managed);
+        }
         let state = self
             .load_state()
             .map_err(|error| read_failure("remote-checkpoint-unavailable", error))?;
         Ok(state.remote_task_conversations.is_some_and(|checkpoints| {
             checkpoints.values().any(|checkpoint| {
-                if checkpoint.local_task_id != run.task_id || checkpoint.local_run_id != run.id {
+                let same_ids =
+                    checkpoint.local_task_id == run.task_id && checkpoint.local_run_id == run.id;
+                let same_instance = checkpoint.owner.as_ref().is_some_and(|owner| {
+                    run.task_uuid.as_ref() == Some(&owner.task_uuid)
+                        && run.uuid.as_ref() == Some(&owner.run_uuid)
+                });
+                if !same_ids && !same_instance {
                     return false;
                 }
-                if let Some(owner) = &checkpoint.owner {
+                // Only a positively different workspace can disambiguate a
+                // matching legacy checkpoint. Missing scope is not local authority.
+                if let Some(owner) = &checkpoint.owner
+                    && !owner.project_id.trim().is_empty()
+                {
                     return owner.project_id == self.paths.project_id;
                 }
-                checkpoint.work_dir.as_deref().is_some_and(|dir| {
-                    !dir.trim().is_empty()
-                        && crate::storage::normalize_workspace_path(camino::Utf8Path::new(dir))
+                checkpoint.work_dir.as_deref().is_none_or(|dir| {
+                    dir.trim().is_empty()
+                        || crate::storage::normalize_workspace_path(camino::Utf8Path::new(dir))
                             == self.paths.normalized_repo_root
                 })
             })

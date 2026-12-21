@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useReadOnlyExperience } from '@/components/ReadOnlyExperience';
-import { Loader2, Play, RotateCcw, Trash2 } from 'lucide-react';
+import { Loader2, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -64,8 +64,6 @@ export const ISSUE_CATEGORY_TONE: Record<BoardColumnCategory, string> = {
 };
 
 export const REMOTE_STATUS_TONE: Record<string, string> = {
-  dispatched: 'border-transparent bg-muted text-muted-foreground',
-  queued: 'border-transparent bg-muted text-muted-foreground',
   running: 'border-transparent bg-amber-500/15 text-amber-600 dark:text-amber-300',
   completed: 'border-transparent bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
   failed: 'border-transparent bg-destructive/15 text-destructive',
@@ -92,34 +90,6 @@ export function visibleIssueKind(kind: string | null): RemoteIssueKind | null {
   return REMOTE_ISSUE_KINDS.find((value) => value === kind) ?? null;
 }
 
-/// 就绪展示谓词（正向确认——取代 §12.42「未就绪」负向提醒的产品决策：开发任务已完成的
-/// 测试任务才值得被显著标出，更符合用户直觉）：test 且 `readiness === true` 渲染绿色
-/// 「已就绪」徽标。未就绪 / 非 test / 缺失（旧 server 两字段皆 null）→ 无徽标（无信号不标）。
-/// 仍不阻断执行（入口照常可用）。导出供单测固化「哪些任务渲染已就绪徽标」这一接口层契约。
-export function isTaskReady(task: Pick<RemoteTaskVm, 'kind' | 'readiness'>): boolean {
-  return task.kind === 'test' && task.readiness === true;
-}
-
-// Fail closed on new upstream states; only known terminal rows cannot occupy an issue.
-export function hasBlockingTask(card: Pick<RemoteIssueCardVm, 'tasks'>, allowQueued: boolean) {
-  return card.tasks.some(({ status }) => !(status === 'completed' || status === 'failed' || status === 'cancelled' || (allowQueued && status === 'queued')));
-}
-
-export const NODE_DELIVERY_UNAVAILABLE_KEY = 'errors.multica.node-delivery-unavailable';
-
-export function canPrepareRemoteTask(task: RemoteTaskVm) {
-  return task.status === 'queued' && !task.nodeDeliveryUnavailable;
-}
-
-function isUnavailableQueuedNode(task: RemoteTaskVm) {
-  return task.status === 'queued' && task.nodeDeliveryUnavailable === true;
-}
-
-export function pickQueuedTask(card: Pick<RemoteIssueCardVm, 'tasks'>): RemoteTaskVm | null {
-  if (hasBlockingTask(card, true)) return null;
-  return card.tasks.find(canPrepareRemoteTask) ?? null;
-}
-
 /// 纯函数：卡内最新带本地链接的终态 task（只用于回看）。终态行按 completed_at
 /// 倒序传入（后端保证），带本地 run 链接者优先——本地无会话的终态行（远程他端完成）
 /// 不可回看。导出供单测固化选取规则。
@@ -133,26 +103,13 @@ export function pickLatestTerminalTask(card: Pick<RemoteIssueCardVm, 'tasks'>): 
   );
 }
 
-/// 纯函数：卡片主体点击的跳转目标（内网初测反馈：进行中也要能跳会话）。优先级：卡内带
-/// 本地链接的 running run（本地启动的执行中任务——看现场；running 行在 board VM 构造时即
-/// 携带链接，见 vm.rs `from_active_run`；同 issue 执行串行故至多一行 running）＞ 最新带本地
-/// 链接的终态 run（回看，pickLatestTerminalTask）。queued 行恒无链接；他端执行的 running 行
-/// （无本地链接）不构成目标，落回终态回看。导出供单测固化优先级规则。
+/// 优先查看本机正在运行的会话，其次回看最新带本地链接的终态会话。
 export function pickLocalRunTarget(card: Pick<RemoteIssueCardVm, 'tasks'>): RemoteTaskVm | null {
   return (
     card.tasks.find(
       (task) => task.status === 'running' && task.projectId && task.localTaskId && task.runId,
     ) ?? pickLatestTerminalTask(card)
   );
-}
-
-export const RERUN_ELIGIBLE_ISSUE_CATEGORIES = ['backlog', 'todo', 'done', 'blocked', 'cancelled'] as const;
-
-export function canRerunIssueCard(card: Pick<RemoteIssueCardVm, 'tasks' | 'statusCategory' | 'assigneeType'>): boolean {
-  return card.assigneeType === 'agent'
-    && (RERUN_ELIGIBLE_ISSUE_CATEGORIES as readonly string[]).includes(card.statusCategory ?? '')
-    // Done may bypass ordinary queued rows, but never dispatch around a queued cloud node.
-    && !hasBlockingTask(card, card.statusCategory === 'done' && !card.tasks.some(isUnavailableQueuedNode));
 }
 
 export function bucketIssuesByCategory(issues: RemoteIssueCardVm[]): Record<BoardColumnCategory, RemoteIssueCardVm[]> {
@@ -182,8 +139,6 @@ interface RemoteTaskBoardProps {
   issueStale: boolean;
   executionStale: boolean;
   historyStale: boolean;
-  onPrepare: (task: RemoteTaskVm) => void;
-  onRerun: (issueId: string) => void;
   /// 移出直接任务（原语义：终态真删除 / active 视图隐藏）。
   onRemoveDirectTask: (task: RemoteTaskVm) => void;
   /// 卡片主体（或带本地链接的终态 task 行）点击 → 直达本地 conversation-run。
@@ -197,8 +152,6 @@ export function RemoteTaskBoard({
   issueStale,
   executionStale,
   historyStale,
-  onPrepare,
-  onRerun,
   onRemoveDirectTask,
   onSelectRun,
 }: RemoteTaskBoardProps) {
@@ -251,11 +204,6 @@ export function RemoteTaskBoard({
                       <RemoteIssueCard
                         key={card.issueId}
                         card={card}
-                        issueStale={issueStale}
-                        executionStale={executionStale}
-                        busy={busyKey === card.issueId || card.tasks.some((task) => task.id === busyKey)}
-                        onPrepare={onPrepare}
-                        onRerun={onRerun}
                         onSelectRun={onSelectRun}
                         t={t}
                       />
@@ -289,8 +237,7 @@ export function RemoteTaskBoard({
         })}
       </div>}
       {directTasks.length > 0 && (
-        /* 直接任务区（设计 §7.2）：5 列下方独立分区，仅非空时展示——沿用 task 卡片动作
-           （执行 / 移出 / 回看），无 issue 关联故无 rerun。 */
+        /* 无 issue 关联的本地会话：仅回看和移出。 */
         <section className="flex shrink-0 flex-col gap-2">
           {/* 与列头同款吸顶（含自带 pt，见列头注释）：滚到直接任务区时接棒固定（grid 区结束后才轮到本区，不与列头同屏碰撞）。 */}
           <header className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-background px-1 pt-6 pb-1 xl:pt-7">
@@ -308,7 +255,6 @@ export function RemoteTaskBoard({
                 task={task}
                 stale={task.status === 'completed' || task.status === 'failed' ? historyStale : executionStale}
                 busy={busyKey === task.id}
-                onPrepare={onPrepare}
                 onRemove={onRemoveDirectTask}
                 onSelectRun={onSelectRun}
                 t={t}
@@ -337,51 +283,27 @@ function titleTooltipTriggerEvents(hooks: ReturnType<typeof useTitleOverflowTool
   };
 }
 
-function NodeDeliveryHint({ t }: { t: TranslationFn }) {
-  return <p className="mt-1 break-words text-[11px] text-muted-foreground">{t(NODE_DELIVERY_UNAVAILABLE_KEY)}</p>;
-}
-
 function RemoteIssueCard({
   card,
-  busy,
-  issueStale,
-  executionStale,
-  onPrepare,
-  onRerun,
   onSelectRun,
   t,
 }: {
   card: RemoteIssueCardVm;
-  busy: boolean;
-  issueStale: boolean;
-  executionStale: boolean;
-  onPrepare: (task: RemoteTaskVm) => void;
-  onRerun: (issueId: string) => void;
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
   t: TranslationFn;
 }) {
-  const readOnly = useReadOnlyExperience();
-  const queued = pickQueuedTask(card);
-  const executable = card.statusCategory === 'done' ? null : queued;
   // 点击跳转目标（内网初测反馈）：优先 running 带链接（看现场），否则最新终态带链接（回看）。
   const localRunTarget = pickLocalRunTarget(card);
-  const canRerun = canRerunIssueCard(card);
-  const dispatchTodo = card.statusCategory === 'todo';
-  const dispatchLabel = t(dispatchTodo ? 'conversation.sidebar.remoteTasks.executeTask' : 'conversation.sidebar.remoteTasks.rerunTask');
   const issueKind = visibleIssueKind(card.kind);
-  const showNodeDeliveryHint = !executable && !canRerun && card.tasks.some(isUnavailableQueuedNode);
-  const ready = !showNodeDeliveryHint && queued !== null && isTaskReady(queued);
   const assignee = card.assigneeType;
   const assigneeKey = assignee === 'agent' || assignee === 'member' || assignee === 'squad' ? assignee : assignee ? 'other' : 'unassigned';
   const builtin = BOARD_COLUMNS.find(category => category === card.status);
   // The localized column header already names a matching built-in status.
   const statusLabel = builtin === card.statusCategory ? null
     : builtin ? t(`remote.taskManagement.issueStatus.${builtin}`) : card.statusName;
-  const readyHint = t('remote.taskManagement.readiness.readyHint');
-  const dpmsHint = t('remote.taskManagement.dpms.hint');
 
   // 卡片主体点击 → 跳转本地 run：优先 running（看现场），否则最新终态（回看）；无本地链接
-  // （纯 queued / 他端执行且无终态链接）不绑点击。
+  // （他端执行且无终态链接）不绑点击。
   const clickable = localRunTarget !== null;
 
   const titleTooltip = useTitleOverflowTooltip();
@@ -427,116 +349,41 @@ function RemoteIssueCard({
             {t('conversation.sidebar.remoteTasks.status.running')}
           </Badge>
         )}
-        {card.dpmsLinkPending && (
-          /* 待回传 DPMS（红色提醒）：该 issue 需要创建 DPMS 系统需求且 story 关联尚未回传——
-             回传成功后徽标自动消失（语义经 Tooltip 说明）。 */
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge
-                variant="outline"
-                className={cn(
-                  'h-4 shrink-0 px-1 text-[10px] leading-none',
-                  'border-transparent bg-destructive/15 text-destructive',
-                )}
-              >
-                {t('remote.taskManagement.dpms.badge')}
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">{dpmsHint}</TooltipContent>
-          </Tooltip>
-        )}
-        {ready && (
-          /* 已就绪（正向确认）：可执行的 test 任务且对应开发任务已完成——绿色让可执行的
-             任务更显著；语义经 Tooltip 说明，不阻断任何入口。 */
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge
-                variant="outline"
-                className={cn(
-                  'h-4 shrink-0 px-1 text-[10px] leading-none',
-                  'border-transparent bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
-                )}
-              >
-                {t('remote.taskManagement.readiness.ready')}
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">{readyHint}</TooltipContent>
-          </Tooltip>
-        )}
         {card.updatedAt && <CardTimeText value={card.updatedAt} testId="issue-card-time" />}
       </div>
     </div>
   );
 
   return (
-    <Card className={cn('gap-2 py-2.5 shadow-none', busy && 'pointer-events-none opacity-60')}>
+    <Card className="gap-2 py-2.5 shadow-none">
       <CardContent className="@container px-3">
-        <div className="flex items-center gap-1.5">
-          <div className="min-w-0 flex-1">
-            <Tooltip open={titleTooltip.tooltipOpen} onOpenChange={titleTooltip.handleTooltipOpenChange}>
-              <TooltipTrigger asChild>
-                {clickable && localRunTarget ? (
-                  <button
-                    type="button"
-                    className="block w-full cursor-pointer text-left"
-                    onClick={() =>
-                      onSelectRun(localRunTarget.projectId!, localRunTarget.localTaskId!, localRunTarget.runId!)
-                    }
-                    {...triggerEvents}
-                  >
-                    {content}
-                  </button>
-                ) : (
-                  <div className="block w-full text-left" {...triggerEvents}>
-                    {content}
-                  </div>
-                )}
-              </TooltipTrigger>
-              <TooltipContent
-                side="top"
-                sideOffset={6}
-                className="max-w-[360px] whitespace-pre-wrap break-words text-xs"
+        <Tooltip open={titleTooltip.tooltipOpen} onOpenChange={titleTooltip.handleTooltipOpenChange}>
+          <TooltipTrigger asChild>
+            {clickable && localRunTarget ? (
+              <button
+                type="button"
+                className="block w-full cursor-pointer text-left"
+                onClick={() =>
+                  onSelectRun(localRunTarget.projectId!, localRunTarget.localTaskId!, localRunTarget.runId!)
+                }
+                {...triggerEvents}
               >
-                {card.title}
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <div className="flex shrink-0 items-center gap-0.5">
-            {executable && (
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-7"
-                disabled={executionStale || busy}
-                onClick={() => onPrepare(executable)}
-                aria-label={t('conversation.sidebar.remoteTasks.executeTask')}
-              >
-                {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
-              </Button>
+                {content}
+              </button>
+            ) : (
+              <div className="block w-full text-left" {...triggerEvents}>
+                {content}
+              </div>
             )}
-            {canRerun && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="size-7"
-                    disabled={issueStale || executionStale || readOnly || busy}
-                    onClick={() => onRerun(card.issueId)}
-                    aria-label={dispatchLabel}
-                  >
-                    {busy ? <Loader2 className="size-3.5 animate-spin" /> : dispatchTodo ? <Play className="size-3.5" /> : <RotateCcw className="size-3.5" />}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="top" className="text-xs">{dispatchLabel}</TooltipContent>
-              </Tooltip>
-            )}
-            {!executable && !canRerun && busy && (
-              <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-            )}
-          </div>
-        </div>
-        {showNodeDeliveryHint && <NodeDeliveryHint t={t} />}
+          </TooltipTrigger>
+          <TooltipContent
+            side="top"
+            sideOffset={6}
+            className="max-w-[360px] whitespace-pre-wrap break-words text-xs"
+          >
+            {card.title}
+          </TooltipContent>
+        </Tooltip>
       </CardContent>
     </Card>
   );
@@ -546,7 +393,6 @@ function DirectTaskCard({
   task,
   busy,
   stale,
-  onPrepare,
   onRemove,
   onSelectRun,
   t,
@@ -554,19 +400,14 @@ function DirectTaskCard({
   task: RemoteTaskVm;
   busy: boolean;
   stale: boolean;
-  onPrepare: (task: RemoteTaskVm) => void;
   onRemove: (task: RemoteTaskVm) => void;
   onSelectRun: (projectId: string, taskId: string, runId: string) => void;
   t: TranslationFn;
 }) {
   const readOnly = useReadOnlyExperience();
-  const executable = canPrepareRemoteTask(task);
-  const ready = executable && isTaskReady(task);
   const issueKind = visibleIssueKind(task.kind);
   const terminal = task.status === 'completed' || task.status === 'failed';
-  const readyHint = t('remote.taskManagement.readiness.readyHint');
-  const dpmsHint = t('remote.taskManagement.dpms.hint');
-  const statusTone = REMOTE_STATUS_TONE[task.status] ?? REMOTE_STATUS_TONE.queued;
+  const statusTone = REMOTE_STATUS_TONE[task.status];
 
   const { projectId, localTaskId, runId } = task;
   const clickable = !!(projectId?.trim() && localTaskId?.trim() && runId?.trim());
@@ -595,38 +436,6 @@ function DirectTaskCard({
         <Badge variant="outline" className={cn('h-4 shrink-0 px-1 text-[10px] leading-none', statusTone)}>
           {t(`conversation.sidebar.remoteTasks.status.${task.status}`, task.status)}
         </Badge>
-        {task.dpmsLinkPending && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge
-                variant="outline"
-                className={cn(
-                  'h-4 shrink-0 px-1 text-[10px] leading-none',
-                  'border-transparent bg-destructive/15 text-destructive',
-                )}
-              >
-                {t('remote.taskManagement.dpms.badge')}
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">{dpmsHint}</TooltipContent>
-          </Tooltip>
-        )}
-        {ready && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge
-                variant="outline"
-                className={cn(
-                  'h-4 shrink-0 px-1 text-[10px] leading-none',
-                  'border-transparent bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
-                )}
-              >
-                {t('remote.taskManagement.readiness.ready')}
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="text-xs">{readyHint}</TooltipContent>
-          </Tooltip>
-        )}
         {task.lastActivityAt && <CardTimeText value={task.lastActivityAt} testId="direct-task-time" />}
       </div>
     </div>
@@ -664,18 +473,6 @@ function DirectTaskCard({
             </Tooltip>
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
-            {executable && (
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-7"
-                disabled={stale || busy}
-                onClick={() => onPrepare(task)}
-                aria-label={t('conversation.sidebar.remoteTasks.executeTask')}
-              >
-                {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
-              </Button>
-            )}
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -691,12 +488,8 @@ function DirectTaskCard({
               </TooltipTrigger>
               <TooltipContent side="top" className="text-xs">{t(terminal ? 'conversation.sidebar.remoteTasks.removeTaskTerminalHint' : 'conversation.sidebar.remoteTasks.removeTaskHint')}</TooltipContent>
             </Tooltip>
-            {task.status !== 'queued' && busy && (
-              <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-            )}
           </div>
         </div>
-        {isUnavailableQueuedNode(task) && <NodeDeliveryHint t={t} />}
       </CardContent>
     </Card>
   );

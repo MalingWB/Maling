@@ -4429,8 +4429,6 @@ mod tests {
                 status: "completed".to_string(),
                 title: "Fix bug".to_string(),
                 completed_at: "2026-08-06T01:00:00Z".to_string(),
-                dpms_required: false,
-                dpms_story_id: None,
             }],
             ..StateConfig::default()
         };
@@ -4711,14 +4709,6 @@ pub struct RemoteCompletedTask {
     pub status: String,
     pub title: String,
     pub completed_at: String,
-    /// DPMS 需求创建要求快照（finalize 时从 `ActiveRemoteRun.dpms_required` 快照，claim 定版）。
-    /// 与 `dpms_story_id` 组成终态行「待回传 DPMS」徽标判定：`dpms_required && dpms_story_id.is_none()`。
-    /// 旧历史条目无此字段 → serde 缺省 false，不渲染徽标。
-    #[serde(default)]
-    pub dpms_required: bool,
-    /// claim 或成功回写确认的 DPMS story id。409 不提供实际 ID；未知时保持 None。
-    #[serde(default)]
-    pub dpms_story_id: Option<i64>,
 }
 
 /// 终态后追问的执行记录续报水位（`StateConfig.remote_transcript_continuity` 条目）。

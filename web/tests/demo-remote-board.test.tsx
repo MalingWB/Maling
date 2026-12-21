@@ -6,11 +6,15 @@ import * as api from '@/api';
 import * as client from '@/api/client';
 import { AppProviders } from '@/components/AppProviders';
 import { ReadOnlyExperience } from '@/components/ReadOnlyExperience';
-import i18n from '@/i18n';
 import { DemoApp } from '../../marketing/demo/DemoApp';
 import { browserApi as demo } from '../../marketing/demo/runtime';
 
-it('previews the original queued fixture from the actual DemoApp board without dispatch or start', async () => {
+// Stop at the loaded run boundary; the ACP renderer requires real browser layout.
+vi.mock('@/pages/ConversationRunPage', () => ({
+  ConversationRunPage: ({ run }: { run: { runId: string } }) => <div data-opened-run={run.runId} />,
+}));
+
+it('keeps unlinked demo issues read-only and opens linked history in the existing session', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
@@ -18,21 +22,25 @@ it('previews the original queued fixture from the actual DemoApp board without d
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('history dataset not part of this test')));
   vi.spyOn(client, 'getRuntimeApi').mockReturnValue(demo);
   vi.spyOn(api, 'subscribeTerminalEvents').mockResolvedValue(() => {});
-  const dispatch = vi.spyOn(api, 'rerunRemoteIssue'), start = vi.spyOn(api, 'startRemoteConversationRun');
   const bootstrap = await demo.getAppBootstrap();
-  const summary = await demo.getRemoteExecutionSummary('demo-team');
-  const original = summary.tasks.find(task => task.status === 'queued')!;
+  const board = await demo.getRemoteIssueBoard(null);
+  const workspaceId = board.workspaces[0].id;
+  const issues = board.boardsByWorkspace[workspaceId].issues;
+  const todo = issues.find(issue => issue.statusCategory === 'todo')!;
+  const [completed] = (await demo.getRemoteExecutionHistory(workspaceId)).tasks;
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   window.history.replaceState(null, '', '/demo/#remote-tasks');
   try {
     await act(async () => root.render(<AppProviders><ReadOnlyExperience.Provider value><DemoApp bootstrap={bootstrap} layoutPreferences={{}} /></ReadOnlyExperience.Provider></AppProviders>));
-    const execute = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t('conversation.sidebar.remoteTasks.executeTask')}"]`);
-    await vi.waitFor(async () => { await act(async () => { await vi.dynamicImportSettled(); }); expect(execute()).not.toBeNull(); });
-    await act(async () => execute()!.click());
-    await act(async () => { await vi.dynamicImportSettled(); });
-    expect(host.querySelector('textarea')?.value).toBe(original.title);
-    const send = [...host.querySelectorAll('button')].find(b => b.textContent === i18n.t('acp.send'));
-    expect(send?.disabled).toBe(true);
-    expect(dispatch).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled();
+    const title = (text: string) => [...host.querySelectorAll('[data-remote-issue-title]')].find(el => el.textContent === text);
+    await vi.waitFor(async () => {
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(title(todo.title)).toBeDefined();
+    });
+    expect(title(todo.title)!.closest('[data-slot="card"]')!.querySelector('button')).toBeNull();
+    const link = title(completed.title)!.closest('button')!;
+    await act(async () => link.click());
+    expect(location.hash).toBe(`#${completed.localTaskId}?project=${completed.projectId}&run=${completed.runId}`);
+    expect(host.querySelector('[data-opened-run]')?.getAttribute('data-opened-run')).toBe(completed.runId);
   } finally { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 }, 20_000);

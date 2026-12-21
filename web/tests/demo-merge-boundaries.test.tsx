@@ -38,6 +38,26 @@ it('resolves bundled icons and loading logo within the production base', async (
   } finally { await act(async () => root.unmount()); }
 });
 
+it.each(['workflow', 'auto'] as const)('hides remote-managed %s reruns but keeps local reruns', async runMode => {
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const onRerun = vi.fn();
+  const render = (remoteManaged: boolean, runStatus: string) => {
+    const run = { runMode, runStatus, remoteManaged, sessionTree: { rounds: [], selectedSessionKey: null } } as unknown as ConversationRunVm;
+    return <TooltipProvider><ConversationRunHeader run={run} taskTitle="History" onRerun={onRerun} onEditWorkflow={() => {}} onViewWorkflow={() => {}} onSessionSwitcherOpenChange={() => {}} sessionSwitcherOpen={false} sessionSwitcher={null} /></TooltipProvider>;
+  };
+  const action = () => container.querySelector<HTMLButtonElement>('[aria-label^="conversation.runtime.rerun"]');
+  try {
+    for (const status of ['completed', 'running']) {
+      await act(async () => root.render(render(true, status)));
+      expect(action()).toBeNull();
+      await act(async () => root.render(render(false, status)));
+      await act(async () => action()!.click());
+    }
+    expect(onRerun).toHaveBeenCalledTimes(2);
+  } finally { await act(async () => root.unmount()); }
+});
+
 it('disables rerun in readonly headers and preserves desktop rerun', async () => {
   const container = document.createElement('div');
   const root = createRoot(container);

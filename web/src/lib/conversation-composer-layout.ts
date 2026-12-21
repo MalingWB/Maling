@@ -27,7 +27,7 @@ export const CONVERSATION_HOME_COMPOSER_LAYOUT = {
   textareaClassName: `${COMPOSER_TEXTAREA_BASE_CLASS_NAME} w-full overflow-y-hidden px-0`,
   // 输入区滚动收口（max-h-80 = 320px，即原 textareaMaxHeightPx: 320 的上限迁移至此）：
   // textarea 自适应不设上限、自身不滚动，由本包装层统一滚动，
-  // 使 multica chip / 斜杠标签随正文首行一起滚出视野，不再悬浮遮挡后续内容。
+  // 使 铸造 chip / 斜杠标签随正文首行一起滚出视野，不再悬浮遮挡后续内容。
   inputScrollContainerClassName: 'relative min-w-0 max-h-80 overflow-y-auto',
   containerClassName: '@container/conversation-composer flex flex-col gap-1.5',
   attachedInfoRailClassName: 'min-w-0',

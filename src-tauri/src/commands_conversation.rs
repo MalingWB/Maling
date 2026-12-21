@@ -1417,14 +1417,17 @@ pub async fn rerun_conversation_task(
         app_handle.clone(),
         Some(resolved_project_id.clone()),
     );
-    let run = crate::view_models_conversation::rerun_conversation_task_vm(
-        &app,
-        &resolved_project_id,
-        &task_id,
-    )
-    .map_err(command_error)?;
-    persist_last_conversation_workspace(&global_app, &resolved_project_id)?;
-    Ok(run)
+    spawn_blocking_command(move || {
+        let run = crate::view_models_conversation::rerun_conversation_task_vm(
+            &app,
+            &resolved_project_id,
+            &task_id,
+        )
+        .map_err(command_error)?;
+        persist_last_conversation_workspace(&global_app, &resolved_project_id)?;
+        Ok(run)
+    })
+    .await
 }
 
 #[tauri::command]

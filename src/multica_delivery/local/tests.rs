@@ -46,6 +46,195 @@ fn record(store: &DeliveryStore, task: &DeliveryTask) -> DeliveryRecord {
         .unwrap()
 }
 
+fn offer(store: &DeliveryStore, task: &DeliveryTask) -> Arc<FrozenMaterials> {
+    let turn = store.begin_materials(task).unwrap();
+    let path = turn.output.path().to_owned();
+    fs::write(
+        path.join("materials.json"),
+        br#"{"files":["report.html","unused.txt"]}"#,
+    )
+    .unwrap();
+    fs::write(path.join("files/report.html"), b"producer bytes").unwrap();
+    fs::write(path.join("files/unused.txt"), b"ignored").unwrap();
+    let set = store.freeze_materials(turn).unwrap();
+    assert!(!path.exists());
+    Arc::new(set)
+}
+
+#[test]
+fn materials_use_per_call_directories_and_never_reserve_or_revoke_a_draft() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let turn = store.begin_materials(&task).unwrap();
+    let retry = store.begin_materials(&task).unwrap();
+    assert_ne!(turn.output.path(), retry.output.path());
+    let en = turn.system_section(DesktopLanguage::En).unwrap();
+    let zh = turn.system_section(DesktopLanguage::ZhCn).unwrap();
+    assert_eq!(
+        en.content,
+        turn.system_section(DesktopLanguage::JaJp).unwrap().content
+    );
+    assert_ne!(en.content, zh.content);
+    for section in [en, zh] {
+        assert_eq!(section.title, "Gold Band remote task materials");
+        for marker in [
+            turn.output.path().to_str().unwrap(),
+            "materials.json",
+            "files/",
+            r#"{"files":["report.html"]}"#,
+            "64 KiB",
+            " 10 ",
+            "100 MiB",
+        ] {
+            assert!(section.content.contains(marker), "missing {marker}");
+        }
+        for excluded in ["result.json", "material_id", &task.remote_task_id] {
+            assert!(!section.content.contains(excluded));
+        }
+    }
+    assert!(store.freeze_materials(turn).is_err());
+    drop(retry);
+    let set = offer(&store, &task);
+    assert!(
+        store
+            .load(&task.owner, &task.remote_task_id)
+            .unwrap()
+            .is_none()
+    );
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let author = store.begin(&task, None, f.source.clone(), 0).unwrap();
+    assert!(
+        !author
+            .system_section(DesktopLanguage::En)
+            .unwrap()
+            .content
+            .contains("material_id")
+    );
+    write_result(&author, PASS);
+    let revision = store.promote(author, &f.finish()).unwrap();
+    let next = offer(&store, &task);
+    assert_ne!(
+        set.files.attachments[0].field,
+        next.files.attachments[0].field
+    );
+    let saved = record(&store, &task);
+    assert_eq!(saved.revision, revision);
+    assert!(saved.draft.is_some());
+    drop((set, next));
+    assert!(
+        fs::read_dir(&store.root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_type()
+            .unwrap()
+            .is_dir())
+    );
+}
+
+#[test]
+fn materials_expose_only_public_summaries_and_commit_selected_bytes_as_normal_attachments() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let set = offer(&store, &task);
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let schema =
+        br#"[{"key":"report","type":"file","required":true},{"key":"other","type":"file"}]"#;
+    let turn = store
+        .begin(&task, Some(schema), f.source.clone(), 0)
+        .unwrap()
+        .with_materials(set.clone())
+        .unwrap();
+    let id = &set.files.attachments[0].field;
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    let summaries = serde_json::json!([
+        {"id":id, "name":"report.html", "type":"text/html"},
+        {"id":set.files.attachments[1].field, "name":"unused.txt", "type":"text/plain"}
+    ]);
+    for lang in [DesktopLanguage::ZhCn, DesktopLanguage::En] {
+        let section = turn.system_section(lang).unwrap();
+        assert!(
+            section
+                .content
+                .lines()
+                .any(|line| line == summaries.to_string())
+        );
+        assert!(section.content.contains("material_id"));
+        for excluded in [
+            set.files.id(),
+            "producer bytes",
+            "materials.json",
+            &task.remote_task_id,
+        ] {
+            assert!(!section.content.contains(excluded));
+        }
+    }
+    let result = serde_json::json!({"conclusion":"pass", "fields":{
+        "report":{"material_id":id}, "other":{"file":"report.html"}
+    }});
+    write_result(&turn, result.to_string().as_bytes());
+    fs::write(turn.path().join("files/report.html"), b"author").unwrap();
+    drop(set);
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    drop(store);
+    let store = DeliveryStore::open(&paths).unwrap();
+    let open = |field| store.open_attachment(&task.owner, &task.remote_task_id, revision, field);
+    for (field, expected) in [("report", "producer bytes"), ("other", "author")] {
+        let mut bytes = String::new();
+        open(field).unwrap().read_to_string(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+    }
+    assert!(open("unused.txt").is_err());
+    let used: u64 = store
+        .connection()
+        .unwrap()
+        .query_row("SELECT used FROM quota", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(used, (b"producer bytes".len() + b"author".len()) as u64);
+}
+
+#[test]
+fn materials_bind_the_full_claim_root_and_exact_offered_set() {
+    let (_tmp, paths, task) = setup();
+    let (_other, other_paths, _) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let peer = DeliveryStore::open(&other_paths).unwrap();
+    assert!(matches!(
+        peer.freeze_materials(store.begin_materials(&task).unwrap()),
+        Err(StoreError::InvalidSource)
+    ));
+    let mut different = task.clone();
+    different.flow_round += 1;
+    let set = offer(&store, &task);
+    let mut revision = 0;
+    for (retry, foreign) in [offer(&store, &different), offer(&peer, &task)]
+        .into_iter()
+        .enumerate()
+    {
+        let f = DirectFixture::new(&task.owner, &format!("prompt-{retry}"), 0);
+        let author = store
+            .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), revision)
+            .unwrap();
+        revision = author.revision();
+        assert!(matches!(
+            author.with_materials(foreign),
+            Err(StoreError::InvalidSource)
+        ));
+    }
+    let stale = offer(&store, &task);
+    let f = DirectFixture::new(&task.owner, "prompt-current", 0);
+    let author = store
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), revision)
+        .unwrap()
+        .with_materials(set)
+        .unwrap();
+    let result = serde_json::json!({"conclusion":"pass", "fields":{"report":{"material_id":stale.files.attachments[0].field}}});
+    write_result(&author, result.to_string().as_bytes());
+    assert!(matches!(
+        store.promote(author, &f.finish()),
+        Err(StoreError::File(FileError::UnregisteredMaterial { .. }))
+    ));
+    assert!(record(&store, &task).draft.is_none());
+}
+
 #[test]
 fn development_pass_keeps_the_claim_bytes_and_actual_source() {
     let (_tmp, paths, task) = setup();

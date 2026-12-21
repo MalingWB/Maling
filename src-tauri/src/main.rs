@@ -120,11 +120,9 @@ use gold_band::observability::{init_tracing, touch_log_file_best_effort};
 use gold_band::storage::sqlite::init_search_index;
 use gold_band::storage::{GoldBandPaths, configure_storage_paths};
 use multica::commands::{
-    cancel_remote_skill_pull, decide_upstream_pull, get_remote_execution_history,
-    get_remote_execution_summary, get_remote_issue_board, get_remote_skill_detail,
-    get_remote_task_requirement, list_remote_skills, list_upstream_pull_pendings,
-    pull_remote_skills, recover_remote_work_dir_sessions, remove_remote_completed_task,
-    rerun_remote_issue, set_active_multica_workspace, start_remote_conversation_run,
+    cancel_remote_skill_pull, get_remote_execution_history, get_remote_execution_summary,
+    get_remote_issue_board, get_remote_skill_detail, list_remote_skills, pull_remote_skills,
+    recover_remote_work_dir_sessions, remove_remote_completed_task, set_active_multica_workspace,
 };
 // Heartbeat signals are projected by the RuntimeLifecycleBus metrics subscriber.
 use image_actions::{copy_image_to_clipboard, save_image_as};
@@ -148,9 +146,6 @@ pub(crate) fn start_business_runtime(handle: tauri::AppHandle) {
     {
         return;
     }
-    // Lifecycle subscribers enqueue completion-output work, so install the
-    // single ordered queue before they can receive any events.
-    multica::bridge::init_completion_output_queue(handle.clone());
     if let Ok(runtime_app) = state.app() {
         let im_handle = handle.clone();
         tauri::async_runtime::spawn(async move {
@@ -168,9 +163,7 @@ pub(crate) fn start_business_runtime(handle: tauri::AppHandle) {
         let blocking_handle = recovery_handle.clone();
         let recovery = tauri::async_runtime::spawn_blocking(move || {
             let state = blocking_handle.state::<DesktopState>();
-            // 远程来源 work_dir 定点自愈先于 complete_startup_recovery：resume 判定等待的
-            // 启动门（wait_for_startup_accepting）打开即意味着本步已收敛（断点续跑根因修复：
-            // home 自愈够不到 task 自身 work_dir，残留 Running 会使 classify_resume 误落 Fresh）。
+            // 在启动门打开前收敛远程工作目录中的中断状态；不恢复远端领取。
             if let Ok(runtime_app) = state.app() {
                 recover_remote_work_dir_sessions(&runtime_app);
             }
@@ -466,15 +459,6 @@ fn run() -> anyhow::Result<()> {
             }
             state.install_scheduled_service(std::sync::Arc::new(
                 scheduled_service::ScheduledTaskService::desktop(app.handle().clone()),
-            ))?;
-            // M5-cf：上游交付解析器（`$upstream.completion-output`）——AppHandle 就绪即可装入，
-            // 须在下方 `state.app()` 组装之前，否则首个 App 不带解析器。
-            state.install_upstream_output_resolver(std::sync::Arc::new(
-                multica::upstream::MulticaUpstreamResolver::new(app.handle().clone()),
-            ))?;
-            // M5-cg：完成输出协议区段解析器（按节点身份渲染协议变体）——同上，先装后组装。
-            state.install_completion_protocol_section_resolver(std::sync::Arc::new(
-                multica::upstream::MulticaCompletionProtocolResolver::new(app.handle().clone()),
             ))?;
             start_business_runtime(app.handle().clone());
             // 连接→对话 阶段4：起连接 MCP 工具 server（复用刚 manage 的
@@ -780,14 +764,9 @@ fn run() -> anyhow::Result<()> {
             cancel_multica_connect,
             save_multica_connection_address,
             get_remote_issue_board,
-            get_remote_task_requirement,
-            start_remote_conversation_run,
-            decide_upstream_pull,
-            list_upstream_pull_pendings,
             remove_remote_completed_task,
             get_remote_execution_summary,
             get_remote_execution_history,
-            rerun_remote_issue,
             list_remote_skills,
             get_remote_skill_detail,
             pull_remote_skills,

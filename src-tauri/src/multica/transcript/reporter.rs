@@ -53,6 +53,7 @@ use gold_band::config::{RemoteTranscriptOrigin, RemoteUsageScope};
 
 pub(super) type UsageCeiling = Arc<HashMap<String, AcpUsageJournalCursor>>;
 
+#[cfg(test)]
 pub(crate) enum UsageClaim {
     Fresh,
     Reused(Option<HashMap<String, AcpUsageJournalCursor>>),
@@ -196,6 +197,7 @@ impl Reporter {
         Some((key, AcpUsageJournalCursor::at_native_start(&dir, seq)))
     }
 
+    #[cfg(test)]
     pub(super) fn outstanding_usage_dirs(&self) -> BTreeSet<String> {
         let s = self.lock();
         s.usage_pending.union(&s.usage_inflight).cloned().collect()
@@ -203,6 +205,7 @@ impl Reporter {
 
     // Reuse the child's boundary for shared attempts. Only parent-pending attempts
     // omitted from that boundary need an extra EOF/anchor read, outside routing locks.
+    #[cfg(test)]
     pub(super) fn handoff_ceiling(
         &self,
         dirs: BTreeSet<String>,
@@ -379,7 +382,9 @@ fn resume_with_usage_boundary<T>(
     let cursors = resume_usage_boundary(root, attempts);
     Ok((launch()?, cursors))
 }
-pub(crate) fn resume_usage_boundary(
+
+#[cfg(test)]
+fn resume_usage_boundary(
     root: &Utf8Path,
     attempts: anyhow::Result<Vec<camino::Utf8PathBuf>>,
 ) -> Option<HashMap<String, AcpUsageJournalCursor>> {
@@ -394,6 +399,7 @@ pub(crate) fn resume_usage_boundary(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn launch_pending_start<T>(
     admission: Option<super::registry::ClaimAdmission>,
     launch: impl FnOnce() -> anyhow::Result<T>,
@@ -415,6 +421,7 @@ pub(crate) fn launch_with_admission<T>(
     Ok(result)
 }
 
+#[cfg(test)]
 pub(crate) fn admit_run<R: Runtime>(
     app: &AppHandle<R>,
     session: u64,
@@ -1665,9 +1672,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mismatched_resume_cannot_borrow_active_or_ready_producer() {
+    async fn local_only_producer_cannot_borrow_active_or_ready_reporter() {
         use crate::multica::client::tests::mock_http_responses;
-        use crate::multica::commands::{claim_producer, resume_transcript_source};
         use std::sync::atomic::{AtomicUsize, Ordering};
         for active in [false, true] {
             let temp = tempfile::tempdir().unwrap();
@@ -1691,15 +1697,9 @@ mod tests {
             } else {
                 reg.restore(0, vec![(key(), cont("remote-B", 7, vec![]))], Some(link));
             }
-            let proof = resume_transcript_source(
-                Some("project-A"),
-                &key().0,
-                &local.paths,
-                &key().1,
-                &key().2,
-            );
-            assert!(proof.is_none());
-            let denied = claim_producer(&local, proof.is_some());
+            let denied = local
+                .clone_for_background()
+                .with_lifecycle_bus(local.lifecycle_bus.local_only_producer());
             assert_eq!(denied.paths.project_id, local.paths.project_id);
             let event = gold_band::app::AcpLiveEventContext {
                 task_id: key().1,
@@ -1933,8 +1933,6 @@ mod tests {
             status: "completed".to_string(),
             title: "t".to_string(),
             completed_at: "2026-11-18T00:00:00Z".to_string(),
-            dpms_required: false,
-            dpms_story_id: None,
         }
     }
 

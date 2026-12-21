@@ -2,7 +2,12 @@ use super::delivery_support::{
     AGENT, SECTION, close_fixture, delivery_claim, fixture_app as start_fixture,
 };
 use super::*;
-use crate::acp::events::{AcpAttemptPaths, AcpRawFrame, read_lifecycle_header_snapshot};
+use crate::acp::client;
+use crate::acp::events::{
+    AcpAttemptPaths, AcpPromptSubmission, AcpRawFrame, AcpTurnExecutionClaim,
+    admit_session_turn_for_execution, claim_session_auto_retry, failed_auto_retry_owner,
+    read_lifecycle_header_snapshot, with_prompt_snapshot,
+};
 use crate::acp::interaction::AcpInteractionSettlement;
 use crate::acp::permission::{permission_request_settlement, write_pending_permission};
 use crate::acp::prompt_queue::{QueuedPromptState, enqueue_prompt, load_prompt_queue};
@@ -12,7 +17,10 @@ use crate::app::{
     CreateConversationTaskCommand, INITIAL_DIRECT_TURN_ID,
 };
 use crate::config::{ConversationDirectConfig, ConversationRunMode};
-use crate::multica_delivery::{Delivery, local::DeliveryStore};
+use crate::multica_delivery::{
+    Delivery,
+    local::{DeliveryStore, DeliveryTask, StoreError},
+};
 
 const REQUEST: &str = "direct fixture request";
 
@@ -28,6 +36,8 @@ enum Case {
     LostClaim,
     WrongFinishFirst,
     AutoRetry,
+    FollowUp,
+    FollowUpClaimLostBeforeBegin,
 }
 
 fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
@@ -35,6 +45,9 @@ fn fixture_app(temp: &tempfile::TempDir, case: Case) -> App {
         Case::Local => start_fixture(temp, "role-command", false),
         Case::UnboundRemote | Case::MissingResult => start_fixture(temp, "role-command", true),
         Case::AutoRetry => start_fixture(temp, "direct-delivery-retry", true),
+        Case::FollowUp | Case::FollowUpClaimLostBeforeBegin => {
+            start_fixture(temp, "direct-delivery-follow-up", true)
+        }
         _ => start_fixture(temp, "direct-delivery", true),
     }
 }
@@ -156,6 +169,361 @@ fn direct_first_turn_stdio_publishes_only_an_owned_final_delivery() {
     ] {
         run_direct_first_turn(case);
     }
+}
+
+#[test]
+fn direct_stdio_only_the_explicitly_claimed_follow_up_replaces_the_draft() {
+    run_direct_first_turn(Case::FollowUp);
+}
+
+#[test]
+fn direct_follow_up_losing_claim_before_writer_admission_preserves_the_draft() {
+    run_direct_first_turn(Case::FollowUpClaimLostBeforeBegin);
+}
+
+fn run_direct_follow_ups(
+    app: &App,
+    run: &RunState,
+    claim: &DeliveryTask,
+    case: Case,
+) -> Result<()> {
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.outcome, Some(RunOutcome::Success));
+    let paths = &app.paths;
+    let store = DeliveryStore::open(paths)?;
+    let load = || {
+        store
+            .load(&claim.owner, &claim.remote_task_id)
+            .unwrap()
+            .unwrap()
+    };
+    let first = load();
+    assert_eq!(first.revision, 2);
+    assert_eq!(first.source.prompt_id, INITIAL_DIRECT_TURN_ID);
+    assert!(first.draft.is_some());
+    let l = &first.source.locator;
+    let (task, id, round, node, attempt) = (
+        &l.task_id,
+        &l.run_id,
+        &l.round_id,
+        &l.node_id,
+        &l.attempt_id,
+    );
+    let dir = paths.attempt_dir(task, id, round, node, attempt);
+    let snapshot = paths.acp_snapshot_file(task, id, round, node, attempt);
+    let context = AcpLiveEventContext {
+        task_id: task.clone(),
+        task_uuid: l.task_uuid.clone(),
+        run_id: id.clone(),
+        round_id: round.clone(),
+        node_id: node.clone(),
+        attempt_id: attempt.clone(),
+        outer_node_id: None,
+        outer_attempt_id: None,
+    };
+    let (agent_id, config) = app.managed_agent(AGENT)?;
+    let adapter = config.executable_adapter(&agent_id)?;
+    let wire_file = paths.repo_root.join("wire-prompt.json");
+    let first_wire: serde_json::Value = read_json(&wire_file)?;
+    let (_, first_dir) = wire_delivery(first_wire[0]["text"].as_str().unwrap());
+    let mut previous_event = first.source.prompt_event_id.clone();
+    // Same request, session, Attempt and successful Run. The manual path has no
+    // automatic scheduler: explicitly exercise its real retry-claim boundary.
+    let mut failed = None;
+    let operations: &[(&str, u64)] = if case == Case::FollowUpClaimLostBeforeBegin {
+        &[("lost-before-begin", 2)]
+    } else {
+        &[
+            ("chat", 2),
+            ("work", 2),
+            ("stale", 2),
+            ("revoked", 4),
+            ("missing", 5),
+            ("transient", 6),
+            ("retry", 7),
+        ]
+    };
+    for &(operation, revision) in operations {
+        let turn = if operation == "retry" {
+            "transient"
+        } else {
+            operation
+        };
+        let submission = AcpPromptSubmission {
+            turn_id: turn.into(),
+            operation_id: format!("op-{operation}"),
+            adapter_id: AGENT.into(),
+            adapter_display_name: AGENT.into(),
+            cwd: dir.to_string(),
+            input: REQUEST.to_owned().into(),
+            attachment_paths: vec![],
+            admitted_at: now_rfc3339_like(),
+        };
+        let admission = if operation == "retry" {
+            let prior = failed
+                .take()
+                .expect("retry requires the actual failed generation");
+            let claim = claim_session_auto_retry(&snapshot, &submission, &prior)?;
+            assert!(matches!(
+                claim_session_auto_retry(&snapshot, &submission, &prior)?,
+                AcpTurnExecutionClaim::Stale
+            ));
+            claim
+        } else {
+            admit_session_turn_for_execution(&snapshot, &submission)?
+        };
+        let AcpTurnExecutionClaim::Claimed(owner) = admission else {
+            panic!("manual execution not admitted: {operation}");
+        };
+        let live = Arc::new(Mutex::new(Some(claim.clone())));
+        let writer = Arc::new(Mutex::new(None::<rusqlite::Connection>));
+        let bind = |owner, task| {
+            let live = live.clone();
+            let writer = writer.clone();
+            app.clone_for_background()
+                .as_turn()
+                .with_direct_follow_up_delivery(run, owner, task, None, revision, move |_| {
+                    let mut live = live.lock().unwrap();
+                    let observed = live.clone();
+                    let mut writer = writer.lock().unwrap();
+                    if let Some(conn) = writer.as_ref() {
+                        if observed.is_some() {
+                            // The initial read succeeds, but ownership expires before writer admission.
+                            *live = None;
+                            conn.execute_batch("ROLLBACK").unwrap();
+                        } else {
+                            // The recheck must already be inside the delivery write transaction.
+                            let err = conn
+                                .execute_batch("BEGIN IMMEDIATE")
+                                .expect_err("claim rechecked before writer admission");
+                            assert_eq!(
+                                err.sqlite_error_code(),
+                                Some(rusqlite::ErrorCode::DatabaseBusy)
+                            );
+                            *writer = None;
+                        }
+                    }
+                    observed
+                })
+        };
+        let mut wrong = owner.clone();
+        wrong.operation_id.push_str("-other");
+        if turn == "work" {
+            assert!(bind(wrong.clone(), claim.clone()).is_err());
+            let mut other = claim.clone();
+            other.flow_node_id.push_str("-other");
+            assert!(bind(owner.clone(), other).is_err());
+        }
+        let current = if turn == "chat" {
+            app.clone_for_background().as_turn()
+        } else {
+            bind(owner.clone(), claim.clone())?
+        };
+        let worker: WorkerRefState =
+            read_json(&paths.worker_ref_file(task, id, round, node, attempt))?;
+        let prepared = current.prepare_acp_prompt_for_attempt(
+            task,
+            id,
+            round,
+            node,
+            attempt,
+            submission.input,
+            Some(turn.into()),
+            worker.continue_ref.clone(),
+        )?;
+        if turn == "work" {
+            let err = current
+                .run_admitted_acp_prompt(prepared.prompt.clone(), wrong, |_, _| {
+                    panic!("stale operation sent")
+                })
+                .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<StoreError>(),
+                Some(StoreError::InvalidSource)
+            ));
+            assert_eq!(load().revision, revision);
+        }
+        if operation == "lost-before-begin" {
+            std::fs::remove_file(&wire_file)?;
+            let db = paths
+                .user_gold_band_dir()
+                .join("multica-delivery/delivery.db");
+            let conn = rusqlite::Connection::open(db.as_std_path())?;
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            *writer.lock().unwrap() = Some(conn);
+        } else if operation == "missing" {
+            std::fs::write(paths.repo_root.join("wire-skip-result"), "")?;
+        } else if operation == "transient" {
+            std::fs::remove_file(paths.repo_root.join("wire-skip-result"))?;
+            std::fs::write(paths.repo_root.join("wire-503"), "")?;
+        }
+        current.register_acp_direct_session(&context, None);
+        let sent =
+            current.run_admitted_acp_prompt(prepared.prompt, owner.clone(), |prompt, owner| {
+                client::run_prompt(
+                    AGENT,
+                    &adapter,
+                    prepared.adapter_workspace_dir,
+                    prepared.session_workspace_dir,
+                    dir.clone(),
+                    prompt,
+                    SessionMode::Continue,
+                    None,
+                    false,
+                    None,
+                    BTreeMap::new(),
+                    worker.continue_ref,
+                    app.config.use_local_claude,
+                    app.config.require_local_claude_executable,
+                    app.config.acp_session_title_refresh_enabled,
+                    app.config.acp_raw_max_size_bytes,
+                    app.config.acp_raw_target_size_bytes,
+                    client::AcpRuntimePolicy::from(&app.config)
+                        .with_external_session_sync_enabled(config.external_session_sync_enabled)
+                        .with_system_prompt_support(config.supports_system_prompt()),
+                    owner,
+                    None,
+                    &prepared.mcp_servers,
+                    None,
+                    None,
+                    Some(client::RuntimeStopProbe {
+                        run_file: paths.run_file(task, id),
+                        round_id: round.clone(),
+                        node_id: node.clone(),
+                        attempt_id: attempt.clone(),
+                        attempt_state_file: Some(paths.node_file(task, id, round, node, attempt)),
+                        runtime_generation_owned: false,
+                        lifecycle_file: Some(snapshot.clone()),
+                        turn_id: Some(turn.into()),
+                    }),
+                )
+            });
+        let finish = |turn_id: &str, outcome| {
+            current.clone_for_background().emit_acp_turn_finished(
+                context.clone(),
+                turn_id,
+                AGENT,
+                outcome,
+                AcpTurnBatchProgress::terminal(1),
+                None,
+            )
+        };
+        if operation == "lost-before-begin" {
+            anyhow::ensure!(live.lock().unwrap().is_none(), "revocation did not fire");
+            anyhow::ensure!(writer.lock().unwrap().is_none(), "writer probe did not run");
+            let record = load();
+            let wired = wire_file.try_exists()?;
+            anyhow::ensure!(
+                !wired && record.revision == first.revision,
+                "revoked before writer admission: wire={wired}, revision={}, draft={}",
+                record.revision,
+                record.draft.is_some()
+            );
+            assert_eq!(record.source, first.source);
+            assert_eq!(record.draft, first.draft);
+            let error = sent.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<StoreError>(),
+                    Some(StoreError::InvalidClaim)
+                ),
+                "{error:#}"
+            );
+            finish(turn, AcpTurnOutcome::Failed);
+            continue;
+        }
+        if turn == "stale" {
+            let error = sent.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<StoreError>(),
+                    Some(StoreError::Conflict)
+                ),
+                "{error:#}"
+            );
+            finish(turn, AcpTurnOutcome::Failed);
+            let record = load();
+            assert_eq!(record.revision, 4);
+            assert_eq!(record.source.prompt_id, "work");
+            assert!(record.draft.is_some());
+            continue;
+        }
+        let result = sent?;
+        if operation == "transient" {
+            assert_eq!(result.turn_outcome, AcpTurnOutcome::Failed);
+            let header = read_lifecycle_header_snapshot(&snapshot)?.unwrap();
+            failed =
+                failed_auto_retry_owner(&snapshot, &owner, header.turn_error.as_ref().unwrap())?;
+            let record = load();
+            assert_eq!(record.revision, revision + 1);
+            assert!(record.draft.is_none());
+            assert_eq!(record.source.prompt_id, turn);
+            assert_eq!(record.source.retry_attempt, 0);
+            assert_eq!(
+                Some(&record.source.prompt_event_id),
+                header.prompt_event_id.as_ref()
+            );
+            previous_event = record.source.prompt_event_id;
+            continue;
+        }
+        assert_eq!(result.turn_outcome, AcpTurnOutcome::Completed, "{turn}");
+        let wire: serde_json::Value = read_json(&wire_file)?;
+        let text = wire[0]["text"].as_str().unwrap();
+        assert!(text.contains(REQUEST));
+        let (retry, header) = with_prompt_snapshot(&snapshot, |p, h| Ok((p, h)))?;
+        assert_eq!(header.operation_id, Some(submission.operation_id));
+        assert_eq!(header.turn_id.as_deref(), Some(turn));
+        assert_eq!(retry.prompt_id, turn);
+        assert_eq!(retry.retry_attempt, u32::from(operation == "retry"));
+        assert_eq!(retry.prompt_event_id, header.prompt_event_id);
+        let event = retry.prompt_event_id.unwrap();
+        assert_eq!(event == previous_event, operation == "retry");
+        previous_event = event.clone();
+        if turn == "chat" {
+            assert!(!text.contains(SECTION));
+            finish(turn, result.turn_outcome);
+            let record = load();
+            assert_eq!(record.revision, first.revision);
+            assert_eq!(record.source, first.source);
+            assert_eq!(record.draft, first.draft);
+            continue;
+        }
+        let (_, directory) = wire_delivery(text);
+        assert_ne!(directory, first_dir);
+        finish(INITIAL_DIRECT_TURN_ID, AcpTurnOutcome::Completed);
+        let pending = load();
+        assert_eq!(pending.revision, revision + 1);
+        assert_eq!(pending.source.locator, *l);
+        assert_eq!(pending.source.run_uuid, first.source.run_uuid);
+        assert_eq!(pending.source.prompt_id, turn);
+        assert_eq!(pending.source.prompt_event_id, event);
+        assert_eq!(pending.source.retry_attempt, retry.retry_attempt);
+        if operation == "retry" {
+            let stale: serde_json::Value =
+                read_json(&paths.repo_root.join("wire-first-prompt.json"))?;
+            assert_ne!(
+                wire_delivery(stale[0]["text"].as_str().unwrap()).1,
+                directory
+            );
+        }
+        assert!(pending.draft.is_none());
+        if turn == "revoked" {
+            *live.lock().unwrap() = None;
+        }
+        finish(turn, result.turn_outcome);
+        let record = load();
+        if matches!(operation, "work" | "retry") {
+            assert_eq!(record.revision, revision + 2);
+            assert!(
+                matches!(record.draft, Some(Delivery::Pass { note: Some(note), .. }) if note == directory)
+            );
+        } else {
+            assert_eq!(record.revision, revision + 1);
+            assert!(record.draft.is_none());
+        }
+    }
+    Ok(())
 }
 
 fn run_direct_first_turn(case: Case) {
@@ -289,6 +657,14 @@ fn run_direct_first_turn(case: Case) {
                 eprintln!("retry run event: {line}");
             }
         }
+    }
+    if matches!(case, Case::FollowUp | Case::FollowUpClaimLostBeforeBegin) {
+        let run = result.unwrap();
+        let follow_ups = run_direct_follow_ups(&app, &run, &claim, case);
+        let cleanup = close_fixture(&paths, &task_id);
+        follow_ups.unwrap();
+        cleanup.unwrap();
+        return;
     }
     let cleanup = close_fixture(&paths, &task_id);
     drop(app);

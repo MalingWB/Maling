@@ -134,7 +134,7 @@ pub struct CreateConversationTaskCommand {
     pub role: Option<UserPromptRole>,
     pub workspace_files: Vec<PromptWorkspaceFileRef>,
     pub quotes: Vec<UserPromptQuote>,
-    /// 首条 prompt 的隐式隐藏区段（远程任务上下文等）：仅首次执行（SessionMode::New）
+    /// 首条 prompt 的隐式隐藏区段（如 Forge 源材料）：仅首次执行（SessionMode::New）
     /// 加载并随首条 prompt 下发；续跑/追问不重放。
     pub first_prompt_hidden_sections: Option<Vec<crate::provider::PromptHiddenSection>>,
     /// Pre-attached server connection ids (home composer 阶段4). Resolved onto
@@ -435,7 +435,7 @@ impl App {
                 &task_prompt_input,
             )?;
         }
-        // 首条 prompt 的隐式隐藏区段落盘（multica 远程任务上下文等）：与 conversation.json 同级，
+        // 首条 prompt 的隐式隐藏区段落盘（如 Forge 源材料）：与 conversation.json 同级，
         // 由首次执行的 worker invocation 读取；追问/续跑不重放（改动四十八）。
         if let Some(sections) = command
             .first_prompt_hidden_sections

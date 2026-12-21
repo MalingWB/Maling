@@ -18,23 +18,6 @@ const REQUEST: &str = "workflow fixture request";
 /// The simplified output shape: field name → type name.
 const STATUS_SCHEMA: &str = r#"{ "status": "string" }"#;
 
-// The legacy resolver registers eligibility even if it returns no section.
-// Checking just the wire would miss that side effect on a background clone.
-#[derive(Default)]
-struct LegacyProbe(std::sync::OnceLock<()>);
-
-impl crate::app::upstream::CompletionProtocolSectionResolver for LegacyProbe {
-    fn completion_protocol_section(
-        &self,
-        _: &str,
-        _: &str,
-        _: crate::app::upstream::CompletionProtocolDesignation,
-    ) -> Option<crate::provider::PromptHiddenSection> {
-        let _ = self.0.set(());
-        None
-    }
-}
-
 struct Finished {
     paths: GoldBandPaths,
     task_id: String,
@@ -297,13 +280,8 @@ fn run_with_child(
 ) -> Finished {
     let (invocations, calls) = mpsc::channel();
     let (settled, child) = mpsc::channel();
-    let legacy = Arc::new(LegacyProbe::default());
     let finished = run_fixture_with(temp, fixture, command, |app, parent, claim| {
-        let app = bind(
-            app.with_completion_protocol_section_resolver(legacy.clone()),
-            parent,
-            claim,
-        );
+        let app = bind(app, parent, claim);
         // Keep the child out of this subscriber's bus. The recording provider
         // gets one pre-released call and cannot wait for the parent to return.
         let mut branch = app
@@ -377,10 +355,6 @@ fn run_with_child(
         "child inherited the parent's delivery capability"
     );
     success(&finished);
-    assert!(
-        legacy.0.get().is_none(),
-        "bound execution used the legacy resolver"
-    );
     finished
 }
 
@@ -660,6 +634,251 @@ fn workflow_only_the_final_worker_owns_the_delivery() {
     assert_published_pass(&finished, "review", None, 2);
 }
 
+enum StagedPath {
+    Direct,
+    Intermediate,
+    FailedPredecessor,
+}
+
+fn staged_fixture(temp: &tempfile::TempDir, script: &str, path: StagedPath) -> Finished {
+    staged_fixture_with_claim(temp, script, path, || true)
+}
+
+fn staged_fixture_with_claim(
+    temp: &tempfile::TempDir,
+    script: &str,
+    path: StagedPath,
+    current: impl Fn() -> bool + Send + Sync + 'static,
+) -> Finished {
+    let mut dev = worker(
+        "dev",
+        Some(serde_json::json!({"kind":"json","artifact":"implementation-result"})),
+    );
+    dev["goal"] = serde_json::json!(format!(
+        "Prepare report. {}",
+        crate::multica_delivery::local::MATERIALS_MARKER
+    ));
+    let mut edges = vec![];
+    if matches!(path, StagedPath::FailedPredecessor) {
+        // ACP succeeds with {"status":"done"} and a valid manifest, but the
+        // workflow rejects this result. Both edges lead to the same reviewer.
+        dev["output"]["schema"] = serde_json::json!({"status":"string"});
+        dev["success_condition"] = serde_json::json!({"expression": r#"$.status == "approved""#});
+        edges.push(serde_json::json!({"from":"dev", "to":"review", "on":"failure"}));
+    }
+    let intermediate = matches!(path, StagedPath::Intermediate);
+    let mut nodes = vec![dev];
+    if intermediate {
+        nodes.push(worker("check", None));
+        edges.push(serde_json::json!({"from":"dev", "to":"check", "on":"success"}));
+    }
+    nodes.push(worker("review", None));
+    edges.extend([
+        serde_json::json!({"from": if intermediate { "check" } else { "dev" }, "to":"review", "on":"success"}),
+        serde_json::json!({"from":"review", "to":"$end", "on":"success"}),
+    ]);
+    let command = workflow_command(serde_json::json!(nodes), serde_json::json!(edges));
+    run_fixture_with(temp, script, &command, |app, run, claim| {
+        let schema = br#"[{"key":"report","name":"Report","type":"file","required":true}]"#;
+        let app = app
+            .with_delivery(run, claim.clone(), Some(schema.to_vec()), 0, move |live| {
+                (live.uuid.as_ref() == Some(&claim.owner.run_uuid) && current())
+                    .then(|| claim.clone())
+            })
+            .unwrap();
+        if script == "delivery-workflow-materials-direrror" {
+            app.delivery.as_ref().unwrap().fail_next_materials_dir();
+        }
+        app
+    })
+}
+
+fn assert_revoked_materials_never_sent(script: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempdir().unwrap();
+    let checks = std::sync::Arc::new(AtomicUsize::new(0));
+    let observed = checks.clone();
+    let finished = staged_fixture_with_claim(&temp, script, StagedPath::Direct, move || {
+        // Admit binding and the first prepare-time check, then revoke the claim.
+        observed.fetch_add(1, Ordering::SeqCst) < 2
+    });
+    assert_no_stale_dev_prompt(finished);
+    assert!(
+        checks.load(Ordering::SeqCst) >= 3,
+        "claim was not rechecked"
+    );
+}
+
+fn assert_no_stale_dev_prompt(finished: Finished) {
+    let wire = finished.paths.repo_root.join("wire-prompts.jsonl");
+    assert!(
+        !wire.try_exists().unwrap() || wire_prompts(&finished).is_empty(),
+        "stale dev prompt reached the wire: {:?}",
+        prompts(&finished)
+    );
+    finished.cleanup.unwrap();
+}
+
+#[test]
+fn workflow_materials_recheck_actual_retry_even_with_live_claim() {
+    use crate::acp::events::BEFORE_PROMPT_SNAPSHOT;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let temp = tempdir().unwrap();
+    let checks = AtomicUsize::new(0);
+    let (changed, observed) = std::sync::mpsc::channel();
+    let finished = staged_fixture_with_claim(
+        &temp,
+        "delivery-workflow-materials",
+        StagedPath::Direct,
+        move || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                // Supersede only the retry, not its logical prompt/event or claim.
+                let changed = changed.clone();
+                BEFORE_PROMPT_SNAPSHOT.set(Some(Box::new(move |path| {
+                    let mut snapshot: serde_json::Value = read_json(path).unwrap();
+                    assert_eq!(snapshot["promptRetry"]["retryAttempt"], 0);
+                    snapshot["promptRetry"]["retryAttempt"] = serde_json::json!(1);
+                    write_json(path, &snapshot).unwrap();
+                    changed.send(()).unwrap();
+                })));
+            }
+            true
+        },
+    );
+    observed.try_recv().expect("retry changed before admission");
+    assert_no_stale_dev_prompt(finished);
+}
+
+#[test]
+fn workflow_materials_recheck_claim_after_directory_preparation() {
+    assert_revoked_materials_never_sent("delivery-workflow-materials");
+}
+
+#[test]
+fn workflow_materials_recheck_claim_on_optional_directory_failure() {
+    assert_revoked_materials_never_sent("delivery-workflow-materials-direrror");
+}
+
+#[test]
+fn workflow_materials_directory_failure_still_sends_dev_and_publishes_final_file() {
+    use std::io::Read;
+    let temp = tempdir().unwrap();
+    let finished = staged_fixture(
+        &temp,
+        "delivery-workflow-materials-direrror",
+        StagedPath::Direct,
+    );
+    success(&finished);
+    let wire = wire_prompts(&finished);
+    assert_eq!(wire.len(), 3, "{wire:?}");
+    for (row, node, delivery) in [
+        (&wire[0], "dev", false),
+        (&wire[1], "dev", false),
+        (&wire[2], "review", true),
+    ] {
+        assert_eq!(row["node"], node);
+        assert_eq!(row["delivery"], delivery);
+        assert!(row["materials"].is_null());
+    }
+    assert!(wire[2]["offered"].is_null());
+    assert_published_pass(&finished, "review", None, 2);
+    let mut content = String::new();
+    DeliveryStore::open(&finished.paths)
+        .unwrap()
+        .open_attachment(
+            &finished.claim.owner,
+            &finished.claim.remote_task_id,
+            2,
+            "report",
+        )
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(content, "final report");
+}
+
+#[test]
+fn workflow_materials_successful_retry_offers_only_the_new_snapshot() {
+    use std::io::Read;
+    let temp = tempdir().unwrap();
+    let finished = staged_fixture(
+        &temp,
+        "delivery-workflow-materials-retry",
+        StagedPath::Direct,
+    );
+    success(&finished);
+    let wire = wire_prompts(&finished);
+    assert_eq!(wire.len(), 4, "{wire:?}");
+    assert_eq!(wire[0]["node"], "dev");
+    assert_eq!(wire[1]["node"], "dev");
+    assert_ne!(wire[0]["materials"], wire[1]["materials"]);
+    for row in &wire[..2] {
+        assert!(!std::path::Path::new(row["materials"].as_str().unwrap()).exists());
+    }
+    assert!(wire[..3].iter().all(|row| row["delivery"] == false));
+    assert!(wire[2..].iter().all(|row| row["materials"].is_null()));
+    assert_eq!(wire[3]["node"], "review");
+    assert_eq!(wire[3]["delivery"], true);
+    let offered = &wire[3]["offered"];
+    assert_eq!(offered.as_object().unwrap().len(), 3);
+    assert_eq!(offered["type"], "text/html");
+    let record = record(&finished);
+    assert_eq!(
+        record.revision, 2,
+        "only the final worker begins and publishes"
+    );
+    assert_eq!(record.source.locator.node_id, "review");
+    assert!(matches!(&record.draft.unwrap().fields().unwrap()["report"],
+        crate::multica_delivery::FieldValue::Material(id) if id == &offered["id"]));
+    let mut content = String::new();
+    DeliveryStore::open(&finished.paths)
+        .unwrap()
+        .open_attachment(
+            &finished.claim.owner,
+            &finished.claim.remote_task_id,
+            record.revision,
+            "report",
+        )
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(content, "verified");
+}
+
+#[test]
+fn workflow_materials_require_a_manifest_and_a_direct_success_edge() {
+    for (script, path) in [
+        ("delivery-workflow-materials-undeclared", StagedPath::Direct),
+        ("delivery-workflow-materials", StagedPath::Intermediate),
+        ("delivery-workflow-materials", StagedPath::FailedPredecessor),
+    ] {
+        let temp = tempdir().unwrap();
+        let rejected = matches!(path, StagedPath::FailedPredecessor);
+        let finished = staged_fixture(&temp, script, path);
+        let run = success(&finished);
+        if rejected {
+            let round: crate::runtime::RoundState = read_json(&finished.paths.round_file(
+                &run.task_id,
+                &run.id,
+                run.current_round.as_deref().unwrap(),
+            ))
+            .unwrap();
+            let edge = round.trace.last().unwrap();
+            assert_eq!(edge.node_id, "review");
+            assert_eq!(edge.from_node_id.as_deref(), Some("dev"));
+            assert_eq!(edge.edge_outcome.as_deref(), Some("failure"));
+        }
+        let wire = wire_prompts(&finished);
+        assert!(wire[0]["materials"].is_string());
+        let author = wire.last().unwrap();
+        assert_eq!(author["delivery"], true);
+        assert!(author["offered"].is_null());
+        let record = record(&finished);
+        assert_eq!(record.revision, 1);
+        assert!(record.draft.is_none());
+    }
+}
+
 #[test]
 fn workflow_current_plan_edit_after_dispatch_publishes_only_the_new_successor() {
     use crate::execution_plan::{
@@ -785,6 +1004,164 @@ fn auto_single_successor_ends_with_its_own_delivery() {
         ]
     );
     assert_published_pass(&finished, "worker-1", Some("ai-dynamic"), 3);
+}
+
+const ACCEPTANCE: &str = "group-core-accept";
+
+fn assert_auto_fanout(finished: &Finished, author: &str, acceptance_wrote: bool) {
+    let run = success(finished);
+    let round = run.current_round.as_deref().unwrap();
+    let outer = run.current_node.as_deref().unwrap();
+    let attempt = run.current_attempt.as_deref().unwrap();
+    let graph: DynamicGraphState = read_json(&finished.paths.dynamic_graph_file(
+        &finished.task_id,
+        &run.id,
+        round,
+        outer,
+        attempt,
+    ))
+    .unwrap();
+    let continued = author == "worker-1";
+    assert_eq!(graph.run.status, DynamicRunStatus::Completed);
+    assert_eq!(graph.run.outcome, Some(RunOutcome::Success));
+    assert_eq!(graph.nodes.len(), if continued { 6 } else { 5 });
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .all(|node| node.status == DynamicNodeStatus::Completed
+                && node.outcome == Some(NodeOutcome::Success))
+    );
+    let [group] = graph.groups.as_slice() else {
+        panic!("expected one fanout group")
+    };
+    assert_eq!(group.status, DynamicGroupStatus::Closed);
+    assert!(group.parent_group_id.is_none());
+    assert_eq!(group.created_by_node_id, "bootstrap");
+    assert_eq!(group.merge_node_id.as_deref(), Some("group-core-merge"));
+    assert_eq!(group.acceptance_node_id.as_deref(), Some(ACCEPTANCE));
+    let node = |id: &str| graph.nodes.iter().find(|node| node.id == id).unwrap();
+    let merge = node("group-core-merge");
+    assert_eq!(merge.kind, DynamicNodeKind::Merge);
+    assert_eq!(merge.depends_on, group.terminal_node_ids);
+    assert_eq!(merge.depends_on.len(), 2);
+    assert_eq!(node(ACCEPTANCE).kind, DynamicNodeKind::Acceptance);
+    assert_eq!(node(ACCEPTANCE).depends_on, [merge.id.as_str()]);
+    assert_eq!(node(ACCEPTANCE).group_id.as_ref(), Some(&group.id));
+    let proposals = accepted_dynamic_completions(&graph).unwrap();
+    assert_eq!(graph.proposals.len(), graph.nodes.len() - 1); // no merge proposal
+    assert_eq!(proposals.len(), graph.proposals.len());
+    assert!(
+        matches!(&proposals["bootstrap"].next, DynamicNext::Fanout { group_id, .. } if group_id == &group.id)
+    );
+    for id in ["branch-a", "branch-b"] {
+        assert!(merge.depends_on.iter().any(|dep| dep == id));
+        assert_eq!(node(id).group_id.as_ref(), Some(&group.id));
+        assert!(matches!(proposals[id].next, DynamicNext::End));
+    }
+    if continued {
+        assert!(
+            matches!(&proposals[ACCEPTANCE].next, DynamicNext::Single { node } if node.id == author)
+        );
+        assert_eq!(node(author).depends_on, [ACCEPTANCE]);
+        assert!(node(author).group_id.is_none());
+    }
+    assert!(matches!(proposals[author].next, DynamicNext::End));
+    let result: AiDynamicResult = read_json(&finished.paths.artifact_file(
+        &finished.task_id,
+        &run.id,
+        round,
+        outer,
+        attempt,
+        AI_DYNAMIC_RESULT_ARTIFACT,
+    ))
+    .unwrap();
+    assert_eq!(result.source_node_id, author);
+    let record = record(finished);
+    let source = &record.source;
+    assert_eq!(source.locator.node_id, author);
+    assert_eq!(source.locator.attempt_id, dynamic_attempt_id(node(author)));
+    let attempt = dynamic_attempt(finished, &record);
+    let business = crate::acp::timeline::read_indexed_timeline_item(
+        &attempt.timeline,
+        &source.prompt_event_id,
+    )
+    .unwrap()
+    .unwrap()
+    .event
+    .raw
+    .unwrap();
+    assert_eq!(business["promptId"], source.prompt_id);
+    assert_ne!(business["hiddenFromChat"], true);
+    let finalize =
+        crate::acp::events::with_prompt_snapshot(&attempt.snapshot, |prompt, _| Ok(prompt))
+            .unwrap();
+    assert!(finalize.hidden_from_chat && finalize.prompt_id.starts_with("artifact-finalize-"));
+    assert_ne!(finalize.prompt_id, source.prompt_id);
+
+    // Only sibling turns can interleave. Preserve the order within each session
+    // and across the merge barrier, without assuming which branch finished first.
+    let mut wire = wire_prompts(finished);
+    assert_eq!(wire.len(), if continued { 10 } else { 8 }, "{wire:?}");
+    wire[1..5].sort_by(|a, b| a["node"].as_str().cmp(&b["node"].as_str()));
+    let mut turns = vec![
+        ("bootstrap", true, true),
+        ("branch-a", true, false),
+        ("branch-a", false, false),
+        ("branch-b", true, false),
+        ("branch-b", false, false),
+        ("group-core-merge", true, false),
+        (ACCEPTANCE, true, true),
+        (ACCEPTANCE, false, false),
+    ];
+    if continued {
+        turns.extend([(author, true, true), (author, false, false)]);
+    }
+    let mut directories = std::collections::HashSet::new();
+    for (i, (id, business, delivery)) in turns.into_iter().enumerate() {
+        let row = &wire[i];
+        assert_eq!(row["node"], id, "{wire:?}");
+        assert_eq!(row["business"], business);
+        assert_eq!(row["delivery"], delivery);
+        assert_eq!(
+            row["wroteDraft"],
+            delivery && (id != ACCEPTANCE || acceptance_wrote)
+        );
+        if delivery {
+            assert!(directories.insert(row["directory"].as_str().unwrap()));
+        } else {
+            assert!(row["directory"].is_null());
+        }
+        if !business {
+            assert_eq!(row["sessionId"], wire[i - 1]["sessionId"]);
+        }
+    }
+}
+
+#[test]
+fn auto_fanout_only_top_level_acceptance_publishes() {
+    let temp = tempdir().unwrap();
+    let finished = run_fixture(&temp, "delivery-auto-fanout", &auto_command());
+    assert_auto_fanout(&finished, ACCEPTANCE, true);
+    assert_published_pass(&finished, ACCEPTANCE, Some("ai-dynamic"), 3);
+}
+
+#[test]
+fn auto_fanout_acceptance_dispatches_single_and_only_successor_publishes() {
+    let temp = tempdir().unwrap();
+    let finished = run_fixture(&temp, "delivery-auto-fanout-single", &auto_command());
+    assert_auto_fanout(&finished, "worker-1", true);
+    assert_published_pass(&finished, "worker-1", Some("ai-dynamic"), 4);
+}
+
+#[test]
+fn auto_fanout_missing_acceptance_draft_never_falls_back_to_bootstrap() {
+    let temp = tempdir().unwrap();
+    let finished = run_fixture(&temp, "delivery-auto-fanout-missing", &auto_command());
+    assert_auto_fanout(&finished, ACCEPTANCE, false);
+    let record = record(&finished);
+    assert_eq!(record.revision, 2, "two begins, no publish");
+    assert!(record.draft.is_none());
 }
 
 #[test]
@@ -1097,21 +1474,14 @@ fn auto_control_turn_auto_retry_keeps_the_business_delivery() {
 }
 
 #[test]
-fn unbound_remote_runs_carry_no_delivery_section() {
+fn unbound_runs_carry_no_delivery_section() {
     for (fixture, command) in [
         ("delivery-workflow", single_worker_command(None)),
         ("delivery-auto", auto_command()),
     ] {
         let temp = tempdir().unwrap();
-        let legacy = Arc::new(LegacyProbe::default());
-        let finished = run_fixture_with(&temp, fixture, &command, |app, _, _| {
-            app.with_completion_protocol_section_resolver(legacy.clone())
-        });
+        let finished = run_fixture_with(&temp, fixture, &command, |app, _, _| app);
         success(&finished);
-        assert!(
-            legacy.0.get().is_some(),
-            "unbound {fixture} skipped the legacy resolver"
-        );
         assert!(
             prompts(&finished).iter().all(|(_, delivery)| !delivery),
             "{fixture}"

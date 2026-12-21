@@ -85,6 +85,7 @@ fn public_rerun_error(task_id: &str, run_id: &str, error: anyhow::Error) -> anyh
     let structured = error
         .downcast_ref::<crate::runtime_error::RuntimeError>()
         .is_some()
+        || error.is::<super::intervention::InterventionError>()
         || error
             .downcast_ref::<execution_plan::ExecutionPlanError>()
             .is_some()
@@ -707,7 +708,12 @@ fn quiesce(
     }
 }
 
-fn materialize(app: &App, task_id: &str, operation: &RerunOperation) -> Result<PreparedRunData> {
+fn materialize(
+    app: &App,
+    task_id: &str,
+    operation: &RerunOperation,
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<PreparedRunData> {
     validate_run_state(&operation.initial_run)?;
     let origin = origin(operation)?;
     validate_locator(
@@ -859,6 +865,7 @@ fn materialize(app: &App, task_id: &str, operation: &RerunOperation) -> Result<P
     run.updated_at = now_rfc3339_like();
     validate_run_state(&run)?;
     // Readers cannot see a partially inherited Run: this is the publish point.
+    before_publish()?;
     write_json(&app.paths.run_file(task_id, &run.id), &run)?;
     Ok(PreparedRunData {
         validated,
@@ -1127,6 +1134,13 @@ fn commit_operation(
         operation.initial_run.task_id == task_id && source_origin.source_run_id == run_id,
         failure("workflow.retry.stale-locator", task_id, run_id)
     );
+    // Both new and sealed replays must still own the source after dispatch wait,
+    // including an idempotent replay of an already published successor.
+    let observed = app.run_for_continue(task_id, run_id)?;
+    ensure!(
+        observed.uuid == source_origin.source_run_uuid,
+        failure("workflow.retry.stale-locator", task_id, run_id)
+    );
     if app
         .paths
         .run_file(task_id, &operation.initial_run.id)
@@ -1140,7 +1154,6 @@ fn commit_operation(
 
     let mut staged = operation.clone();
     let operation_id = source_origin.operation_id.clone();
-    let observed = app.run_status(task_id, run_id)?;
     ensure_current_successor_owner(app, task_id, &observed)?;
     ensure!(
         !(observed.is_sealed()
@@ -1205,7 +1218,11 @@ fn commit_operation(
         let _state = lock
             .lock()
             .map_err(|_| anyhow!("attempt runtime state lock poisoned"))?;
-        let mut stopped = app.run_status(task_id, run_id)?;
+        let mut stopped = app.run_for_continue(task_id, run_id)?;
+        ensure!(
+            stopped.uuid == source_origin.source_run_uuid,
+            failure("workflow.retry.stale-locator", task_id, run_id)
+        );
         ensure!(
             stopped.status != RunStatus::Running
                 && stopped.pause_reason != Some(PauseReason::ErrorBlocked),
@@ -1247,7 +1264,16 @@ fn launch_committed_operation(
         {
             return accepted(app, &operation);
         }
-        let data = materialize(app, task_id, &operation)?;
+        let data = materialize(app, task_id, &operation, || {
+            // Draining writers and copying the prefix can outlive the claim.
+            // Re-read admission without reacquiring dispatch under the file lock.
+            let source = app.run_for_continue(task_id, &origin.source_run_id)?;
+            ensure!(
+                source.uuid == origin.source_run_uuid,
+                failure("workflow.retry.stale-locator", task_id, &source.id)
+            );
+            ensure_source_sealed_for_operation(&source, &operation, task_id)
+        })?;
         if let Some(candidate) = committed.candidate {
             candidate.commit();
         }
@@ -1378,7 +1404,8 @@ impl App {
         );
         crate::storage::with_file_lock(&operation_path, || {
             if !self.paths.run_file(task_id, run_id).exists() {
-                materialize(self, task_id, &operation)?;
+                // Recovery only restores the committed handoff as paused, never starts it.
+                materialize(self, task_id, &operation, || Ok(()))?;
                 self.run_pause(task_id, run_id, PauseReason::ProcessInterrupted)?;
             }
             Ok(true)
@@ -1410,7 +1437,7 @@ impl App {
             run_id,
             &[task_id, run_id, round_id, node_id, attempt_id],
         )?;
-        let source = self.run_status(task_id, run_id)?;
+        let source = self.run_for_continue(task_id, run_id)?;
         ensure_current_successor_owner(self, task_id, &source)?;
         ensure!(
             source.pause_reason != Some(PauseReason::ErrorBlocked),
@@ -1492,19 +1519,16 @@ impl App {
             ))?;
             if operation_path.exists() {
                 operation = read_json::<RerunOperation>(&operation_path)?;
-                if self
-                    .paths
-                    .run_file(task_id, &operation.initial_run.id)
-                    .exists()
-                {
-                    return accepted(self, &operation);
-                }
             } else {
                 ensure!(
                     execution_plan::read_authoring_revision(&self.paths, task_id) == revision,
                     failure("workflow.retry.plan-changed", task_id, run_id)
                 );
-                let current = self.run_status(task_id, run_id)?;
+                let current = self.run_for_continue(task_id, run_id)?;
+                ensure!(
+                    current.uuid == source.uuid,
+                    failure("workflow.retry.stale-locator", task_id, run_id)
+                );
                 let rounds =
                     admitted_prefix(self, task_id, &current, round_id, node_id, attempt_id)?;
                 let round = rounds.last().expect("admitted target round");

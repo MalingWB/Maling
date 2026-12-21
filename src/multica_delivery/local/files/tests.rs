@@ -23,17 +23,17 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
     let root = root.path();
     let retry = OutputDir::create(root).unwrap();
     assert_ne!(output.path(), retry.path());
-    assert!(retry.freeze(root, &schema()).is_err());
+    assert!(retry.freeze(root, &schema(), None).is_err());
     let source = output.path().join(FILES).join("a");
     fs::write(&source, b"one").unwrap();
     fs::create_dir(output.path().join(FILES).join("ignored")).unwrap();
-    let rollback = output.freeze(root, &schema()).unwrap();
+    let rollback = output.freeze(root, &schema(), None).unwrap();
     let path = rollback.dir.path().to_owned();
     assert!(path.exists());
     drop(rollback);
     assert!(!path.exists());
 
-    let frozen = output.freeze(root, &schema()).unwrap();
+    let frozen = output.freeze(root, &schema(), None).unwrap();
     assert_eq!(frozen.result, REPORT.as_bytes());
     assert_eq!(frozen.attachments.len(), 1);
     let attachment = frozen.attachments[0].clone();
@@ -82,7 +82,7 @@ fn turns_are_isolated_and_only_committed_snapshots_survive() {
 fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
     let (root, output) = turn();
     let path = output.path().join(RESULT);
-    let freeze = || output.freeze(root.path(), &schema());
+    let freeze = || output.freeze(root.path(), &schema(), None);
     fs::write(&path, br#"{"conclusion":"pass","conclusion":"pass"}"#).unwrap();
     assert!(matches!(
         freeze(),
@@ -119,13 +119,135 @@ fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
 }
 
 #[test]
+fn materials_require_a_bounded_strict_manifest_and_distinct_safe_files() {
+    let (root, output) = turn();
+    let manifest = output.path().join(MATERIALS);
+    let freeze = || output.freeze_materials(root.path());
+    fs::write(output.path().join("files/a"), b"one").unwrap();
+    assert!(freeze().is_err()); // result.json never serves as a materials manifest.
+    for invalid in [
+        r#"{}"#,
+        r#"[["a"]]"#,
+        r#"{"files":[]}"#,
+        r#"{"files":["a","a"]}"#,
+        r#"{"files":["a"],"id":"agent-issued"}"#,
+        r#"{"files":["a"],"files":["a"]}"#,
+        r#"{"files":[{"file":"a"}]}"#,
+        r#"{"files":["../a"]}"#,
+        r#"{"files":["NUL.txt"]}"#,
+        r#"{"files":["a:stream"]}"#,
+        r#"{"files":["a"]} {}"#,
+    ] {
+        fs::write(&manifest, invalid).unwrap();
+        assert!(
+            matches!(freeze(), Err(FileError::InvalidMaterials)),
+            "{invalid}"
+        );
+    }
+    let names: Vec<_> = (0..MAX_LOCAL_ATTACHMENTS)
+        .map(|i| format!("a{i}"))
+        .collect();
+    for name in &names {
+        fs::write(output.path().join(FILES).join(name), b"x").unwrap();
+    }
+    let mut exact = serde_json::json!({"files":names}).to_string().into_bytes();
+    exact.resize(MAX_MATERIALS_BYTES, b' ');
+    fs::write(&manifest, &exact).unwrap();
+    assert_eq!(freeze().unwrap().attachments.len(), MAX_LOCAL_ATTACHMENTS);
+    exact.push(b' ');
+    fs::write(&manifest, exact).unwrap();
+    assert!(matches!(freeze(), Err(FileError::InvalidMaterials)));
+    let mut over = names;
+    over.push("a".to_string());
+    fs::write(&manifest, serde_json::json!({"files":over}).to_string()).unwrap();
+    assert!(matches!(freeze(), Err(FileError::InvalidMaterials)));
+}
+
+#[test]
+fn materials_pin_the_manifest_and_files_and_bound_their_combined_bytes() {
+    let (root, output) = turn();
+    let manifest = output.path().join(MATERIALS);
+    let first = output.path().join("files/a");
+    let second = output.path().join("files/b");
+    fs::write(&manifest, br#"{"files":["a","b"]}"#).unwrap();
+    fs::write(&first, b"one").unwrap();
+    let freeze = || output.freeze_materials(root.path());
+    assert!(freeze().is_err());
+    fs::hard_link(&manifest, &second).unwrap();
+    assert!(matches!(freeze(), Err(FileError::UnsafeFile)));
+    fs::remove_file(&second).unwrap();
+    fs::hard_link(output.path().join(RESULT), &second).unwrap();
+    assert!(matches!(freeze(), Err(FileError::UnsafeFile)));
+    fs::remove_file(&second).unwrap();
+    File::create(second)
+        .unwrap()
+        .set_len(MAX_ATTACHMENT_BYTES)
+        .unwrap();
+    assert!(matches!(freeze(), Err(FileError::AttachmentLimit { .. })));
+}
+
+#[test]
+fn final_freeze_preflights_mixed_inputs_before_reading_selected_materials() {
+    let (root, producer) = turn();
+    fs::write(producer.path().join(MATERIALS), br#"{"files":["a"]}"#).unwrap();
+    fs::write(producer.path().join("files/a"), b"one").unwrap();
+    let set = producer.freeze_materials(root.path()).unwrap();
+    let id = &set.attachments[0].field;
+    // Same length but wrong bytes. An early material read would fail before the combined limit.
+    let blob = set.dir.path().join(blob_name(id));
+    fs::write(&blob, b"two").unwrap();
+    let output = OutputDir::create(root.path()).unwrap();
+    let other = output.path().join("files/b");
+    File::create(&other)
+        .unwrap()
+        .set_len(MAX_ATTACHMENT_BYTES)
+        .unwrap();
+    let result = output.path().join(RESULT);
+    let freeze = || output.freeze(root.path(), &schema(), Some(&set));
+    fs::write(
+        &result,
+        serde_json::json!({"conclusion":"pass", "fields":{
+            "other":{"material_id":id}, "report":{"file":"b"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(matches!(freeze(), Err(FileError::AttachmentLimit { .. })));
+    fs::write(&other, b"small").unwrap();
+    assert!(matches!(freeze(), Err(FileError::InvalidSnapshot)));
+    fs::write(&blob, b"different length").unwrap();
+    assert!(matches!(freeze(), Err(FileError::InvalidSnapshot)));
+    // Unselected materials cannot block the final draft, even if later removed.
+    fs::remove_file(blob).unwrap();
+    fs::write(
+        &result,
+        br#"{"conclusion":"pass","fields":{"report":{"file":"b"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(freeze().unwrap().attachments.len(), 1);
+    let mut fields = serde_json::json!({"report":{"file":"b"}});
+    for i in 0..MAX_LOCAL_ATTACHMENTS {
+        fields[format!("field{i}")] = serde_json::json!({"material_id":id});
+    }
+    fs::write(
+        &result,
+        serde_json::json!({"conclusion":"pass", "fields":fields}).to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        freeze(),
+        Err(FileError::Delivery(DeliveryError::TooManyLocalAttachments))
+    ));
+}
+
+#[test]
 fn rejects_non_regular_files_links_and_directory_substitution() {
     let (root, output) = turn();
     let files = output.path().join(FILES);
     let path = files.join("a");
     let outside = root.path().join("other");
     fs::write(&outside, b"external").unwrap();
-    let freeze = || output.freeze(root.path(), &schema());
+    let freeze = || output.freeze(root.path(), &schema(), None);
     let result_link = root.path().join("result-link");
     fs::hard_link(output.path().join(RESULT), &result_link).unwrap();
     assert!(matches!(freeze(), Err(FileError::UnsafeFile)));
@@ -212,7 +334,7 @@ fn hundred_mib_boundary_is_streamed_and_overflows_fail_before_copy() {
         .unwrap()
         .set_len(MAX_ATTACHMENT_BYTES + 1)
         .unwrap();
-    let freeze = || output.freeze(root.path(), &schema());
+    let freeze = || output.freeze(root.path(), &schema(), None);
     assert!(matches!(freeze(), Err(FileError::AttachmentLimit { .. })));
     File::create(&path)
         .unwrap()

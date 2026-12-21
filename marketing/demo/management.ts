@@ -1,9 +1,10 @@
 import type { RuntimeApi } from '@/api/client';
 import type { DesktopLanguage, RemoteSkillListItemVm, RemoteSkillPullItemResultVm, RemoteTaskVm, ScheduledOccurrenceVm, ScheduledTaskVm } from '@/types';
-import { DEMO_PROJECT_ID, DEMO_RUN_ID } from './fixtures';
+import { DEMO_PROJECT_ID, DEMO_RUN_ID, demoTitle } from './fixtures';
+
+const reviewTaskId = 'demo-review';
 
 const workspace = { id: 'demo-team', name: 'MALING', slug: 'maling', provider: 'claude-acp' };
-const demoRuntimeId = 'demo-runtime';
 const timestamp = '2026-09-09T01:00:00Z';
 const missing = () => { throw { code: 'demo.resource-not-found', params: {} }; };
 
@@ -24,20 +25,21 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     const item = task(projectId, id);
     return [0, 1].map((index) => ({ id: `${id}-${index}`, scheduledTaskId: id, scheduledAt: index ? '2026-09-08T01:00:00Z' : timestamp,
       triggerKind: index ? 'manual' : 'scheduled', status: 'succeeded', attempt: 1,
-      taskId: item.mode === 'direct' ? 'mock-task' : 'demo-review', runId: item.mode === 'workflow' && index ? 'run-051' : DEMO_RUN_ID,
+      taskId: item.mode === 'direct' ? 'mock-task' : reviewTaskId, runId: item.mode === 'workflow' && index ? 'run-051' : DEMO_RUN_ID,
       startedAt: index ? '2026-09-08T01:00:00Z' : timestamp, finishedAt: index ? '2026-09-08T01:03:00Z' : '2026-09-09T01:03:00Z' }));
   }
   function issueTitles() {
+    const review = demoTitle(reviewTaskId, language());
     return language() === 'en'
-      ? ['Add export options', 'Review configuration defaults', 'Document project structure', 'Investigate acceptance failure', 'Review design']
-      : ['补充导出选项', '检查配置默认值', '整理项目结构说明', '排查验收失败原因', '审阅设计'];
+      ? ['Add export options', 'Review configuration defaults', review, 'Investigate acceptance failure', 'Review design']
+      : ['补充导出选项', '检查配置默认值', review, '排查验收失败原因', '审阅设计'];
   }
-  function requirements(): RemoteTaskVm[] {
-    const titles = issueTitles();
-    return ['queued', 'running', 'completed', 'failed'].map((status, index) => ({ id: `demo-requirement-${index}`, issueRef: `demo-issue-${index}`, status,
-      workspaceId: workspace.id, title: titles[index], requirement: null, lastActivityAt: timestamp,
-      localTaskId: index > 1 ? 'demo-review' : null, runId: index > 1 ? index === 2 ? DEMO_RUN_ID : 'run-051' : null, projectId: index > 1 ? DEMO_PROJECT_ID : null,
-      kind: null, readiness: null, attachments: [], dpmsLinkPending: false }));
+  function execution(index: number, status: string, runId: string | null): RemoteTaskVm {
+    return {
+      id: `demo-requirement-${index}`, issueRef: `demo-issue-${index}`, status,
+      workspaceId: workspace.id, title: issueTitles()[index], lastActivityAt: timestamp, kind: null,
+      localTaskId: runId ? reviewTaskId : null, runId, projectId: runId ? DEMO_PROJECT_ID : null,
+    };
   }
   // 远程 skill 同步演示：三个远端 skill（一个本地已存在、一个无更新时间），详情返回已剥离 frontmatter 的正文。
   function remoteSkills(): RemoteSkillListItemVm[] {
@@ -147,15 +149,12 @@ export function demoManagementApi(language: () => DesktopLanguage): Partial<Runt
     async requestMulticaWorkspaceSync() { /* Demo membership is fixed. */ },
     async getRemoteIssueBoard(workspaceId) { return issueBoard(workspaceId); },
     async getRemoteExecutionSummary(workspaceId) {
-      return { bindingGeneration: 0, workspaceId, runtimeId: workspaceId === workspace.id ? demoRuntimeId : null, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && task.status !== 'completed' && task.status !== 'failed') };
+      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id,
+        tasks: workspaceId === workspace.id ? [execution(1, 'running', null)] : [] };
     },
     async getRemoteExecutionHistory(workspaceId) {
-      return { bindingGeneration: 0, workspaceId, runtimeId: workspaceId === workspace.id ? demoRuntimeId : null, syncComplete: workspaceId === workspace.id, tasks: requirements().filter(task => task.workspaceId === workspaceId && (task.status === 'completed' || task.status === 'failed')) };
-    },
-    async getRemoteTaskRequirement(id, workspaceId, bindingGeneration, expectedIssueId, expectedRuntimeId) {
-      if (bindingGeneration !== 0 || (expectedRuntimeId !== undefined && expectedRuntimeId !== demoRuntimeId)) return missing();
-      const item = requirements().find((item) => item.id === id && item.workspaceId === workspaceId && item.issueRef === expectedIssueId) ?? missing();
-      return { ...item, requirement: item.title };
+      return { bindingGeneration: 0, workspaceId, syncComplete: workspaceId === workspace.id,
+        tasks: workspaceId === workspace.id ? [execution(2, 'completed', DEMO_RUN_ID)] : [] };
     },
     async listRemoteSkills(_workspaceId) { return remoteSkills(); },
     async getRemoteSkillDetail(_workspaceId, skillId) {

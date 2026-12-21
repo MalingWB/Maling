@@ -364,14 +364,6 @@ pub struct DesktopState {
     pub(crate) business_runtime_started: AtomicBool,
     context: Mutex<DesktopContext>,
     scheduled_service: Mutex<Option<Arc<crate::scheduled_service::ScheduledTaskService>>>,
-    /// 上游交付引用解析器（M5-cf，`$upstream.completion-output` 令牌消费端）。setup 后装入，
-    /// `app()` 组装时挂载——引擎回调式介入的既有模式（同 lifecycle_bus 共享件）。
-    upstream_output_resolver:
-        Mutex<Option<Arc<dyn gold_band::app::upstream::UpstreamOutputResolver>>>,
-    /// 完成输出协议区段解析器（M5-cg 产出侧门禁，按节点身份的协议变体渲染端）。同上游
-    /// 解析器的装入 / 挂载模式。
-    completion_protocol_section_resolver:
-        Mutex<Option<Arc<dyn gold_band::app::upstream::CompletionProtocolSectionResolver>>>,
     scheduler_coordinator: Mutex<Option<crate::scheduled_runtime::SchedulerCoordinatorHandle>>,
     scheduled_power: Mutex<
         crate::scheduled_runtime::power::ScheduledPowerManager<
@@ -420,8 +412,6 @@ impl DesktopState {
             business_runtime_started: AtomicBool::new(false),
             context: Mutex::new(context),
             scheduled_service: Mutex::new(None),
-            upstream_output_resolver: Mutex::new(None),
-            completion_protocol_section_resolver: Mutex::new(None),
             scheduler_coordinator: Mutex::new(None),
             scheduled_power: Mutex::new(
                 crate::scheduled_runtime::power::ScheduledPowerManager::new(
@@ -610,26 +600,6 @@ impl DesktopState {
             .with_active_metric_turns(self.active_metric_turns.clone())
             .with_runtime_recovery(self.runtime_recovery.clone())
             .with_metrics_collection_enabled(metrics_enabled);
-        // M5-cf：上游交付解析器非必装（装入前/未装时组装 App 不应失败），装了才挂。
-        let resolver = self
-            .upstream_output_resolver
-            .lock()
-            .map_err(|_| anyhow::anyhow!("upstream resolver lock poisoned"))?
-            .clone();
-        let app = match resolver {
-            Some(resolver) => app.with_upstream_output_resolver(resolver),
-            None => app,
-        };
-        // M5-cg：完成输出协议区段解析器同模式挂载。
-        let protocol_resolver = self
-            .completion_protocol_section_resolver
-            .lock()
-            .map_err(|_| anyhow::anyhow!("completion protocol resolver lock poisoned"))?
-            .clone();
-        let app = match protocol_resolver {
-            Some(resolver) => app.with_completion_protocol_section_resolver(resolver),
-            None => app,
-        };
         Ok(app.with_provider_diagnostics_source(Arc::new(move || {
             Ok(project_agent_diagnostics(&diagnostics, &model_catalogs)?
                 .into_iter()
@@ -853,32 +823,6 @@ impl DesktopState {
             .scheduled_service
             .lock()
             .map_err(|_| anyhow::anyhow!("scheduled service lock poisoned"))? = Some(service);
-        Ok(())
-    }
-
-    /// 装入上游交付引用解析器（M5-cf）：main.rs setup 在 AppHandle 可用后调用一次，
-    /// [`Self::app`] 组装引擎 App 时挂载。重复装入覆盖前值（幂等，实际只装一次）。
-    pub fn install_upstream_output_resolver(
-        &self,
-        resolver: Arc<dyn gold_band::app::upstream::UpstreamOutputResolver>,
-    ) -> Result<()> {
-        *self
-            .upstream_output_resolver
-            .lock()
-            .map_err(|_| anyhow::anyhow!("upstream resolver lock poisoned"))? = Some(resolver);
-        Ok(())
-    }
-
-    /// 装入完成输出协议区段解析器（M5-cg 产出侧门禁）：同上游解析器的装入模式。
-    pub fn install_completion_protocol_section_resolver(
-        &self,
-        resolver: Arc<dyn gold_band::app::upstream::CompletionProtocolSectionResolver>,
-    ) -> Result<()> {
-        *self
-            .completion_protocol_section_resolver
-            .lock()
-            .map_err(|_| anyhow::anyhow!("completion protocol resolver lock poisoned"))? =
-            Some(resolver);
         Ok(())
     }
 
