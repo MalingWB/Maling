@@ -30,7 +30,12 @@ impl DeliveryStore {
     ) -> Result<Submission, StoreError> {
         let published = Published::load(self, command.task, command.expected_revision, &mut live)?;
         let record = &published.record;
-        let (local, required) = references::checked_draft(record, record.submission.is_some())?;
+        let purpose = if record.submission.is_some() {
+            references::DraftUse::Observe
+        } else {
+            references::DraftUse::Submit
+        };
+        let (local, required) = references::checked_draft(record, purpose)?;
         let prepared = if local {
             uploads::prepare(self, record, &published.key)
         } else {
@@ -89,7 +94,7 @@ impl DeliveryStore {
                     && op.step.field() == Some(command.expected_field)
             })
             .ok_or(StoreError::Conflict)?;
-        let (local, required) = references::checked_draft(record, false)?;
+        let (local, required) = references::checked_draft(record, references::DraftUse::Submit)?;
         if !local {
             return Err(StoreError::Corrupt);
         }
@@ -257,10 +262,11 @@ impl<'a> Published<'a> {
 
     fn authorized(&self, authority: Option<SubmissionAuthority>) -> bool {
         authority.is_some_and(|a| {
-            a.start_confirmed
-                && a.task == self.record.task
-                && a.source == self.record.source
-                && a.output_schema == self.record.output_schema
+            a.matches(
+                &self.record.task,
+                &self.record.source,
+                self.record.output_schema.as_deref(),
+            )
         })
     }
 

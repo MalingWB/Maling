@@ -63,6 +63,9 @@ const RESTORE_V4: &str = "
     DROP TABLE prior;
     PRAGMA user_version=4;";
 
+// v5 (08d67fcb5) already had the current operations, proofs and upload ledger.
+const RESTORE_V5: &str = "PRAGMA user_version=5;";
+
 fn updated_at(store: &DeliveryStore, task: &DeliveryTask) -> i64 {
     store
         .connection()
@@ -141,7 +144,7 @@ fn check_conclusion_upgrade(restore: &str) {
         history.push((live, op, category, updated_at(&peer, &other)));
     }
     drop(peer);
-    store.connection().unwrap().execute_batch(restore).unwrap();
+    restore_pre_v6(&store, restore);
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -154,7 +157,7 @@ fn check_conclusion_upgrade(restore: &str) {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(stats, (5, contents.len()));
+    assert_eq!(stats, (MIGRATED_VERSION, contents.len()));
     assert_eq!(receipts(&reopened), 0);
     let detail = record(&reopened, &task);
     assert_eq!(detail.revision, version);
@@ -199,17 +202,17 @@ fn check_conclusion_upgrade(restore: &str) {
     assert_report_uploaded(&reopened, &report, version, contents);
 }
 
-#[test]
-fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_authority() {
-    let (tmp, paths, task) = setup();
-    let store = DeliveryStore::open(&paths).unwrap();
-    let contents = b"confirmed in v4";
-    let (live, revision) = publish_report(&store, &task, 0, 0, contents);
+fn pause_report(
+    store: &DeliveryStore,
+    task: &DeliveryTask,
+    contents: &[u8],
+) -> (SubmissionAuthority, Submission, Uuid) {
+    let (live, revision) = publish_report(store, task, 0, 0, contents);
     let id = Uuid::new_v4();
     let valid = Cell::new(true);
     let ready = store
         .submit(
-            command(&task, revision, Automatic),
+            command(task, revision, Automatic),
             || valid.get().then(|| live.clone()),
             never_verify,
             |request| {
@@ -221,7 +224,38 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
         )
         .unwrap();
     assert_eq!(ready.state, SubmissionState::Ready);
+    assert_eq!(ready.revision, revision);
     assert_eq!(ready.step, upload_step("report"));
+    (live, ready, id)
+}
+
+fn report_facts(
+    store: &DeliveryStore,
+    contents: &[u8],
+) -> (u32, Option<[u8; blake3::OUT_LEN]>, String) {
+    assert_eq!(receipts(store), 1);
+    store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT user_version, o.ready_proof, u.attachment_id
+             FROM delivery_operations o JOIN delivery_uploads u
+               ON u.task_key=o.task_key AND u.field=o.step_field AND u.revision=o.revision
+             CROSS JOIN pragma_user_version
+             WHERE u.name='report.html' AND u.bytes=?1 AND u.digest=?2",
+            rusqlite::params![contents.len(), blake3::hash(contents).as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_authority() {
+    let (tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let contents = b"confirmed in v4";
+    let (live, ready, id) = pause_report(&store, &task, contents);
+    let revision = ready.revision;
     let timestamp = updated_at(&store, &task);
     let scope = || {
         Some(PendingScope {
@@ -245,32 +279,17 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
         .unwrap();
     let saved = tmp.path().join("saved-lock");
     fs::rename(&lock, &saved).unwrap();
-    store
-        .connection()
-        .unwrap()
-        .execute_batch(RESTORE_V4)
-        .unwrap();
+    restore_pre_v6(&store, RESTORE_V4);
     assert_listed(&store, Continue);
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
     let assert_preserved = || {
         assert_eq!(record(&reopened, &task).submission.as_ref(), Some(&ready));
-        assert_eq!(receipts(&reopened), 1);
-        let facts: (u32, bool, String) = reopened
-            .connection()
-            .unwrap()
-            .query_row(
-                "SELECT user_version, o.ready_proof IS NULL, u.attachment_id
-             FROM delivery_operations o JOIN delivery_uploads u
-               ON u.task_key=o.task_key AND u.field=o.step_field AND u.revision=o.revision
-             CROSS JOIN pragma_user_version
-             WHERE u.name='report.html' AND u.bytes=?1 AND u.digest=?2",
-                rusqlite::params![contents.len(), blake3::hash(contents).as_bytes()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(facts, (5, true, id.to_string()));
+        assert_eq!(
+            report_facts(&reopened, contents),
+            (MIGRATED_VERSION, None, id.to_string())
+        );
         assert_listed(&reopened, Verify);
         for category in [Continue, Revise] {
             let page = reopened.pending_submissions(scope, category, None).unwrap();
@@ -300,4 +319,91 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
     // Even with a usable lock, a missing proof cannot be inferred from today's receipts.
     fs::rename(saved, lock).unwrap();
     assert_denied();
+}
+
+#[test]
+fn v5_upgrade_never_infers_confirmation_from_a_published_proposal() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let proposal = br#"{"conclusion":"fail","reason":"mismatch","defects":[
+        {"title":"wrong total","severity":"major","found_stage":"test"}
+    ]}"#;
+    let (live, revision) = publish(&store, &task, None, proposal);
+    restore_pre_v6(&store, RESTORE_V5);
+    drop(store);
+
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    let review = reopened
+        .review_defects(&task, revision, || Some(live.clone()))
+        .unwrap();
+    assert_eq!(
+        review.record.draft,
+        Some(parse_delivery_v1(proposal).unwrap())
+    );
+    assert_eq!(review.record.source, live.source);
+    assert_eq!(review.ticket.revision(), revision);
+    assert_eq!(review.ticket.generation(), 0);
+    assert!(!review.ticket.is_confirmed());
+    assert_unsupported(&reopened, &live, revision);
+}
+
+#[test]
+fn v5_ready_preserves_the_original_proof_and_can_finish_without_another_upload() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let contents = b"confirmed in v5";
+    let (live, ready, id) = pause_report(&store, &task, contents);
+    let revision = ready.revision;
+    restore_pre_v6(&store, RESTORE_V5);
+    let (version, proof, attachment) = report_facts(&store, contents);
+    assert_eq!(version, 5);
+    assert!(proof.is_some());
+    assert_eq!(attachment, id.to_string());
+    drop(store);
+
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    assert_eq!(
+        report_facts(&reopened, contents),
+        (MIGRATED_VERSION, proof, attachment)
+    );
+    assert_eq!(observe(&reopened, &live, revision), ready);
+    let verified = Cell::new(false);
+    let mut sent = None;
+    let completed = reopened
+        .resume_ready(
+            ResumeReadyCommand {
+                task: &task,
+                expected_revision: revision,
+                operation_id: ready.operation_id,
+                expected_field: "report",
+            },
+            || Some(live.clone()),
+            |request| {
+                let refs = [ResourceRef::Attachment(id)];
+                assert_eq!(request.references, &std::collections::BTreeSet::from(refs));
+                verified.set(true);
+                Ok(evidence(&task, revision, &refs))
+            },
+            never_upload,
+            |request| {
+                assert!(verified.get());
+                sent = Some(request.operation_id);
+                assert_eq!(
+                    request.delivery.fields().unwrap()["report"],
+                    FieldValue::Text(id.to_string())
+                );
+                SubmissionReply::Accepted
+            },
+        )
+        .unwrap();
+    assert_eq!(sent, Some(ready.operation_id));
+    assert_eq!(
+        completed,
+        Submission {
+            state: Accepted,
+            step: SubmissionStep::Conclusion,
+            ..ready
+        }
+    );
+    assert_eq!(receipts(&reopened), 1);
 }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
 
-use rusqlite::{Connection, Rows, Statement, ToSql, Transaction, params, params_from_iter};
+use rusqlite::{Connection, Row, Rows, Statement, ToSql, Transaction, params, params_from_iter};
 use uuid::Uuid;
 
 use super::super::{
@@ -100,70 +100,113 @@ pub(super) struct Batch {
     execution: Option<files::ExecutionLock>,
 }
 
-fn manifest(
-    store: &DeliveryStore,
-    record: &DeliveryRecord,
-    key: &[u8],
-) -> Result<(Snapshot, Vec<files::Attachment>), StoreError> {
-    let binding = store::encode(&record.task)?;
-    let (snapshot, raw, total) = {
-        let db = store.connection()?;
-        let mut stmt = db.prepare(
-            "SELECT snapshot_id, attachments, attachment_bytes FROM deliveries
-             WHERE task_key=?1 AND revision=?2 AND task=?3 AND result IS NOT NULL",
-        )?;
-        let mut rows = stmt.query(params![key, record.revision, binding])?;
-        let row = rows.next()?.ok_or(StoreError::Conflict)?;
-        let snapshot = row.get_ref(0)?.as_str().map_err(|_| StoreError::Corrupt)?;
-        let raw = row.get_ref(1)?.as_blob().map_err(|_| StoreError::Corrupt)?;
-        let total = row.get::<_, u64>(2).map_err(|_| StoreError::Corrupt)?;
+/// Only the bounded metadata is copied under the DB guard. No blob or directory
+/// is opened when validating a review, including a material's frozen display name.
+pub(super) struct Manifest {
+    snapshot: String,
+    raw: Vec<u8>,
+    total: u64,
+}
+
+impl Manifest {
+    pub(super) fn read(row: &Row<'_>) -> Result<Option<Self>, StoreError> {
+        let snapshot = row
+            .get_ref("snapshot_id")?
+            .as_str_or_null()
+            .map_err(|_| StoreError::Corrupt)?;
+        let raw = row
+            .get_ref("attachments")?
+            .as_blob()
+            .map_err(|_| StoreError::Corrupt)?;
+        let total = row
+            .get::<_, u64>("attachment_bytes")
+            .map_err(|_| StoreError::Corrupt)?;
+        let Some(snapshot) = snapshot else {
+            return if raw == b"[]" && total == 0 {
+                Ok(None)
+            } else {
+                Err(StoreError::Corrupt)
+            };
+        };
         if snapshot.len() != 36
             || raw.len() > MAX_MANIFEST_BYTES
             || total > files::MAX_ATTACHMENT_BYTES
         {
             return Err(StoreError::Corrupt);
         }
-        (snapshot.to_owned(), raw.to_vec(), total)
-    };
-    let mut entries: Vec<files::Attachment> = store::decode(&raw)?;
-    if !(1..=MAX_LOCAL_ATTACHMENTS).contains(&entries.len()) || store::encode(&entries)? != raw {
-        return Err(StoreError::Corrupt);
+        Ok(Some(Self {
+            snapshot: snapshot.to_owned(),
+            raw: raw.to_vec(),
+            total,
+        }))
     }
-    // The final freeze resolves a material into a new, field-keyed blob. Its
-    // display name is in this manifest, never a path derived from material_id.
-    let fields = record
-        .draft
-        .as_ref()
-        .and_then(|d| d.fields())
-        .ok_or(StoreError::Corrupt)?;
-    let mut expected = fields
-        .iter()
-        .filter(|(_, value)| matches!(value, FieldValue::File(_) | FieldValue::Material(_)));
-    entries.sort_unstable_by(|a, b| a.field.cmp(&b.field));
-    let mut remaining = total;
-    for entry in &entries {
-        let (field, value) = expected.next().ok_or(StoreError::Corrupt)?;
-        if field != &entry.field
-            || !safe_file_name(&entry.name)
-            || matches!(value, FieldValue::File(name) if name != &entry.name)
+
+    pub(super) fn entries(
+        &self,
+        record: &DeliveryRecord,
+    ) -> Result<Vec<files::Attachment>, StoreError> {
+        files::managed_name(&self.snapshot, false).map_err(|_| StoreError::Corrupt)?;
+        let mut entries: Vec<files::Attachment> = store::decode(&self.raw)?;
+        if !(1..=MAX_LOCAL_ATTACHMENTS).contains(&entries.len())
+            || store::encode(&entries)? != self.raw
         {
             return Err(StoreError::Corrupt);
         }
-        remaining = remaining
-            .checked_sub(entry.bytes)
+        // The final freeze resolves a material into a new, field-keyed blob. Its
+        // display name is in this manifest, never a path derived from material_id.
+        let fields = record
+            .draft
+            .as_ref()
+            .and_then(|d| d.fields())
             .ok_or(StoreError::Corrupt)?;
+        let mut expected = fields
+            .iter()
+            .filter(|(_, value)| matches!(value, FieldValue::File(_) | FieldValue::Material(_)));
+        entries.sort_unstable_by(|a, b| a.field.cmp(&b.field));
+        let mut remaining = self.total;
+        for entry in &entries {
+            let (field, value) = expected.next().ok_or(StoreError::Corrupt)?;
+            if field != &entry.field
+                || !safe_file_name(&entry.name)
+                || matches!(value, FieldValue::File(name) if name != &entry.name)
+            {
+                return Err(StoreError::Corrupt);
+            }
+            remaining = remaining
+                .checked_sub(entry.bytes)
+                .ok_or(StoreError::Corrupt)?;
+        }
+        if remaining != 0 || expected.next().is_some() {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(entries)
     }
-    if remaining != 0 || expected.next().is_some() {
-        return Err(StoreError::Corrupt);
-    }
+}
+
+fn manifest(
+    store: &DeliveryStore,
+    record: &DeliveryRecord,
+    key: &[u8],
+) -> Result<(Snapshot, Vec<files::Attachment>), StoreError> {
+    let binding = store::encode(&record.task)?;
+    let manifest = {
+        let db = store.connection()?;
+        let mut stmt = db.prepare(
+            "SELECT snapshot_id, attachments, attachment_bytes FROM deliveries
+             WHERE task_key=?1 AND revision=?2 AND task=?3 AND result IS NOT NULL",
+        )?;
+        let mut rows = stmt.query(params![key, record.revision, binding])?;
+        Manifest::read(rows.next()?.ok_or(StoreError::Conflict)?)?.ok_or(StoreError::Corrupt)?
+    };
+    let entries = manifest.entries(record)?;
     let binding = blake3::Hasher::new()
         .update(&binding)
-        .update(snapshot.as_bytes())
-        .update(&raw)
+        .update(manifest.snapshot.as_bytes())
+        .update(&manifest.raw)
         .finalize();
     Ok((
         Snapshot {
-            id: snapshot,
+            id: manifest.snapshot,
             binding,
         },
         entries,

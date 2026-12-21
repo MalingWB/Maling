@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use super::{Delivery, DeliverySource, DeliveryTask, RemoteRetryOwner, StoreError, valid_key};
 
+mod confirmation;
+pub use confirmation::*;
 mod pending;
 pub use pending::*;
 mod references;
@@ -101,6 +103,15 @@ pub struct SubmissionAuthority {
     pub source: DeliverySource,
     pub output_schema: Option<Vec<u8>>,
     pub start_confirmed: bool,
+}
+
+impl SubmissionAuthority {
+    fn matches(&self, task: &DeliveryTask, source: &DeliverySource, schema: Option<&[u8]>) -> bool {
+        self.start_confirmed
+            && self.task == *task
+            && self.source == *source
+            && self.output_schema.as_deref() == schema
+    }
 }
 
 pub struct SubmissionRequest<'a> {

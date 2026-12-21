@@ -6,7 +6,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
 use super::{Delivery, OutputSchema, parse_delivery_v1, valid_key};
@@ -248,14 +248,25 @@ pub struct DeliveryRecord {
 
 // Anchor both lookups to the requested key. An orphan, a wrong projection or a
 // mismatched revision must remain visible as corruption, not look like absence.
-const DELIVERY_DETAIL_SQL: &str =
-    "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
-            task, output_schema, deliveries.revision AS delivery_revision, source, result,
-            delivery_operations.task_key IS NOT NULL AS has_operation,
-            scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field
-     FROM (VALUES(?1)) AS requested
-     LEFT JOIN deliveries ON deliveries.task_key=requested.column1
-     LEFT JOIN delivery_operations ON delivery_operations.task_key=requested.column1";
+macro_rules! delivery_detail_sql {
+    ($extra:literal) => {
+        concat!(
+            "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
+                    task, output_schema, deliveries.revision AS delivery_revision, source, result,
+                    delivery_operations.task_key IS NOT NULL AS has_operation,
+                    scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field",
+            $extra,
+            " FROM (VALUES(?1)) AS requested
+              LEFT JOIN deliveries ON deliveries.task_key=requested.column1
+              LEFT JOIN delivery_operations ON delivery_operations.task_key=requested.column1"
+        )
+    };
+}
+
+const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!("");
+const DEFECT_REVIEW_SQL: &str = delivery_detail_sql!(
+    ", confirmation_generation, defects_confirmed, snapshot_id, attachments, attachment_bytes"
+);
 
 pub struct DeliveryStore {
     root: PathBuf,
@@ -434,39 +445,61 @@ impl DeliveryStore {
         owner: &RemoteRetryOwner,
         remote_task_id: &str,
     ) -> Result<Option<DeliveryRecord>, StoreError> {
+        Ok(self
+            .load_detail(owner, remote_task_id, DELIVERY_DETAIL_SQL, |_, _| Ok(()))?
+            .map(|(record, ())| record))
+    }
+
+    // A review extends the same point-in-time row, never the ordinary detail projection.
+    fn load_detail<T>(
+        &self,
+        owner: &RemoteRetryOwner,
+        remote_task_id: &str,
+        sql: &str,
+        read_extra: impl FnOnce(&rusqlite::Row<'_>, bool) -> Result<T, StoreError>,
+    ) -> Result<Option<(DeliveryRecord, T)>, StoreError> {
         let key = store::key(owner, remote_task_id)?;
-        let row = self
-            .connection()?
-            .query_row_and_then(DELIVERY_DETAIL_SQL, [&key], |row| {
-                let has_operation = row.get::<_, bool>("has_operation")?;
-                if !row.get::<_, bool>("has_delivery")? {
-                    return if has_operation {
-                        Err(StoreError::Corrupt)
-                    } else {
-                        Ok(None)
-                    };
+        let row = self.connection()?.query_row_and_then(sql, [&key], |row| {
+            let has_operation = row.get::<_, bool>("has_operation")?;
+            if !row.get::<_, bool>("has_delivery")? {
+                return if has_operation {
+                    Err(StoreError::Corrupt)
+                } else {
+                    Ok(None)
+                };
+            }
+            let revision = row.get::<_, u64>("delivery_revision")?;
+            let result = row.get_ref("result")?;
+            let published = result != ValueRef::Null;
+            let extra = read_extra(row, published)?;
+            // Bound copies under the guard, but keep field and operation errors
+            // private until the complete owner has been checked outside it.
+            let read_blob = |value: ValueRef<'_>, limit: usize| {
+                let bytes = value.as_blob_or_null().map_err(|_| StoreError::Corrupt)?;
+                if bytes.is_some_and(|v| v.len() > limit) {
+                    return Err(StoreError::Corrupt);
                 }
-                let revision = row.get::<_, u64>("delivery_revision")?;
-                let result = row.get::<_, Option<Vec<u8>>>("result")?;
-                // Keep operation errors private until the full owner has been checked.
-                let operation = has_operation.then(|| {
-                    submission::read_bound_submission(
-                        row,
-                        &submission::operation_scope(owner)?,
-                        remote_task_id,
-                        result.is_some().then_some(revision),
-                    )
-                });
-                Ok(Some((
-                    row.get::<_, Vec<u8>>("task")?,
-                    row.get("output_schema")?,
-                    revision,
-                    row.get::<_, Vec<u8>>("source")?,
-                    result,
-                    operation,
-                )))
-            })?;
-        let Some((task, output_schema, revision, source, result, operation)) = row else {
+                Ok(bytes.map(<[u8]>::to_vec))
+            };
+            let operation = has_operation.then(|| {
+                submission::read_bound_submission(
+                    row,
+                    &submission::operation_scope(owner)?,
+                    remote_task_id,
+                    published.then_some(revision),
+                )
+            });
+            Ok(Some((
+                row.get::<_, Vec<u8>>("task")?,
+                read_blob(row.get_ref("output_schema")?, MAX_SCHEMA_BYTES),
+                revision,
+                row.get::<_, Vec<u8>>("source")?,
+                read_blob(result, super::MAX_DELIVERY_BYTES),
+                operation,
+                extra,
+            )))
+        })?;
+        let Some((task, output_schema, revision, source, result, operation, extra)) = row else {
             return Ok(None);
         };
         let task: DeliveryTask = store::decode(&task)?;
@@ -474,19 +507,23 @@ impl DeliveryStore {
             return Ok(None);
         }
         let submission = operation.transpose()?;
-        let draft = result
+        let output_schema = output_schema?;
+        let draft = result?
             .as_deref()
             .map(parse_delivery_v1)
             .transpose()
             .map_err(|_| StoreError::Corrupt)?;
-        Ok(Some(DeliveryRecord {
-            task,
-            output_schema,
-            revision,
-            source: store::decode(&source)?,
-            draft,
-            submission,
-        }))
+        Ok(Some((
+            DeliveryRecord {
+                task,
+                output_schema,
+                revision,
+                source: store::decode(&source)?,
+                draft,
+                submission,
+            },
+            extra,
+        )))
     }
 
     /// No client-provided path or snapshot ID. Resolve just the current manifest, not

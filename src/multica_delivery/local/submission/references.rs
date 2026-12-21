@@ -63,11 +63,19 @@ impl VerificationEvidence {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum DraftUse {
+    Observe,
+    Submit,
+    ReviewDefects,
+}
+
 pub(super) fn checked_draft(
     record: &DeliveryRecord,
-    observe_only: bool,
+    purpose: DraftUse,
 ) -> Result<(bool, BTreeSet<ResourceRef>), StoreError> {
     let draft = record.draft.as_ref().ok_or(StoreError::NotFound)?;
+    let observe_only = purpose == DraftUse::Observe;
     let (schema, _) = checked_schema(record.output_schema.as_deref())?;
     let mut required = BTreeSet::new();
     let mut local = false;
@@ -81,8 +89,9 @@ pub(super) fn checked_draft(
             }
         })
         .map_err(FileError::Schema)?;
-    // New defects require whole-draft confirmation before even the first upload.
-    if matches!(draft, Delivery::Fail { defects, .. } if !defects.is_empty()) {
+    // Local review is not a transport capability, even after confirmation.
+    let proposals = matches!(draft, Delivery::Fail { defects, .. } if !defects.is_empty());
+    if proposals != (purpose == DraftUse::ReviewDefects) {
         return Err(StoreError::UnsupportedSubmission);
     }
     if observe_only {

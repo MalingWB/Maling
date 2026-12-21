@@ -327,19 +327,22 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
     let unknown = store.root.join(format!("turn-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&unknown).unwrap();
     // Restore the v1 schema with a live draft, attachment and quota, but no later objects.
-    store
-        .connection()
-        .unwrap()
-        .execute_batch(
-            "DROP TABLE delivery_uploads;
-             DROP TABLE delivery_operations;
-             DROP INDEX deliveries_snapshot_id;
-             DROP TABLE delivery_resources;
-             PRAGMA user_version=1;",
-        )
-        .unwrap();
+    super::submission::restore_pre_v6(
+        &store,
+        "DROP TABLE delivery_uploads;
+         DROP TABLE delivery_operations;
+         DROP INDEX deliveries_snapshot_id;
+         DROP TABLE delivery_resources;
+         PRAGMA user_version=1;",
+    );
     drop(store);
     let reopened = DeliveryStore::open(&paths).unwrap();
+    let version = reopened
+        .connection()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        .unwrap();
+    assert_eq!(version, super::submission::MIGRATED_VERSION);
     assert_eq!(record(&reopened, &task).revision, revision);
     assert_eq!(committed_bytes(&reopened), 7);
     let report = reopened

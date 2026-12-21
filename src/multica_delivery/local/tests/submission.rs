@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod confirmation;
 mod references;
 mod uploads;
 
@@ -112,6 +113,19 @@ fn observe(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> 
         .unwrap()
 }
 
+pub(super) const MIGRATED_VERSION: u32 = 6;
+
+// v1–v5 shared the same deliveries columns. Restore them before the version-specific DDL.
+pub(super) fn restore_pre_v6(store: &DeliveryStore, restore: &str) {
+    let db = store.connection().unwrap();
+    db.execute_batch(
+        "ALTER TABLE deliveries DROP COLUMN defects_confirmed;
+         ALTER TABLE deliveries DROP COLUMN confirmation_generation;",
+    )
+    .unwrap();
+    db.execute_batch(restore).unwrap();
+}
+
 #[test]
 fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent() {
     let (_tmp, paths, task) = setup();
@@ -128,13 +142,10 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
     );
     let revision = store.promote(turn, &f.finish()).unwrap();
     let before = record(&store, &task);
-    store
-        .connection()
-        .unwrap()
-        .execute_batch(
-            "DROP TABLE delivery_uploads; DROP TABLE delivery_operations; PRAGMA user_version=2;",
-        )
-        .unwrap();
+    restore_pre_v6(
+        &store,
+        "DROP TABLE delivery_uploads; DROP TABLE delivery_operations; PRAGMA user_version=2;",
+    );
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -147,7 +158,7 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((version, used), (5, contents.len()));
+    assert_eq!((version, used), (MIGRATED_VERSION, contents.len()));
     assert!(!has_operation(&reopened));
     let after = record(&reopened, &task);
     assert_eq!(after.task, task);
@@ -508,6 +519,11 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
             ),
             "{damage}"
         );
+        let review = store.review_defects(&task, revision, || Some(live.clone()));
+        assert!(
+            matches!(review, Err(StoreError::Corrupt)),
+            "{damage}: review_defects returned {review:?}"
+        );
         assert!(
             matches!(
                 store.submit(
@@ -523,6 +539,51 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
         );
         assert!(has_operation(&store));
     }
+}
+
+#[track_caller]
+fn assert_oversized_hidden(damage: &str, limit: usize) {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    publish(&store, &task, Some(b"[]"), PASS);
+    let mut other = task.owner.clone();
+    other.issue_id = Some("issue-2".into());
+
+    // Inject an oversized blob after publication. Never print the loaded payload.
+    let changed = store
+        .connection()
+        .unwrap()
+        .execute(damage, [limit + 1])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let load = |owner| {
+        store
+            .load(owner, &task.remote_task_id)
+            .map(|row| row.map(|_| ()))
+    };
+    let own = load(&task.owner);
+    assert!(
+        matches!(own, Err(StoreError::Corrupt)),
+        "{damage}: owner={own:?}"
+    );
+    let hidden = load(&other);
+    assert!(matches!(hidden, Ok(None)), "{damage}: other={hidden:?}");
+}
+
+#[test]
+fn oversized_result_is_hidden_from_other_owner() {
+    assert_oversized_hidden(
+        "UPDATE deliveries SET result=zeroblob(?1)",
+        crate::multica_delivery::MAX_DELIVERY_BYTES,
+    );
+}
+
+#[test]
+fn oversized_schema_is_hidden_from_other_owner() {
+    assert_oversized_hidden(
+        "UPDATE deliveries SET output_schema=zeroblob(?1)",
+        MAX_SCHEMA_BYTES,
+    );
 }
 
 #[test]

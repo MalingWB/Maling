@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=5).contains(&version) {
+    if !(0..=6).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -123,7 +123,14 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
                  DROP TABLE delivery_operations_old;",
             ))?;
         }
-        tx.pragma_update(None, "user_version", 5)?;
+    }
+    if version < 6 {
+        // A prior submission or upload is not evidence that proposals were reviewed.
+        tx.execute_batch(
+            "ALTER TABLE deliveries ADD COLUMN confirmation_generation INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE deliveries ADD COLUMN defects_confirmed INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        tx.pragma_update(None, "user_version", 6)?;
     }
     tx.commit()?;
     Ok(conn)
@@ -235,7 +242,9 @@ impl<'a> PendingTurn<'a> {
                 }
                 if tx.execute(
                     "UPDATE deliveries SET revision=?2, source=?3, result=NULL, snapshot_id=NULL,
-                            attachments=NULL, attachment_bytes=0 WHERE task_key=?1 AND revision=?4",
+                            attachments=NULL, attachment_bytes=0,
+                            confirmation_generation=0, defects_confirmed=0
+                     WHERE task_key=?1 AND revision=?4",
                     params![key, revision, source, expected],
                 )? != 1
                 {
