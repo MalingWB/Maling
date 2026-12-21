@@ -605,9 +605,8 @@
     "openWorkspace": "Expand right workspace",
     "closeWorkspace": "Collapse right workspace",
     "openNewTab": "Open new tab",
-    "closeTab": "Close tab",
     "panelFailed": "This tab couldn't be displayed",
-    "allTabs": "All tabs",
+    "emptyDock": "Click an icon on the right rail to open a panel",
     "attention": "Needs attention",
     "files": "Workspace",
     "browseWorkspaceFiles": "Browse and edit files in this workspace",
@@ -856,6 +855,7 @@
       "version-unsupported": "Git {{installedVersion}} is too old. Git {{minimumVersion}} or later is required.",
       "version-unavailable": "The installed Git version could not be identified. Repair or reinstall Git and try again.",
       "workspace-outside-project": "The selected worktree does not belong to this project.",
+      "discard-changed": "The file or index changed. Nothing was discarded. Review and confirm again.",
       "ref-changed": "The change list was updated. Try again.",
       "sync-ref-changed": "The branch changed. Try again.",
       "push-upstream-invalid": "The branch's upstream could not be resolved. Check its tracking configuration and try again.",
@@ -2143,6 +2143,7 @@
   },
   "sourceControl": {
     "discardChange": "Discard changes",
+    "discardUnavailable": "Cannot verify the file. Reopen this dialog to retry.",
     "discardDescription": "Restore this file to HEAD, discarding staged and unstaged changes. New files will be deleted. This cannot be undone.",
     "discarding": "Discarding changes…",
     "reviewStatisticsLoading": "Counting lines…",
@@ -3870,7 +3871,13 @@
       "io": "Terminal IO error, please retry",
       "localStartFailed": "Failed to start the local terminal. Please retry.",
       "invalidCwd": "Invalid working directory"
-    }
+    },
+    "moreSessions": "More sessions",
+    "stopProcess": "Closing this terminal will stop its processes. Continue?",
+    "unknownWorkspace": "Workspace unavailable",
+    "closeOtherLocal": "Close local terminals in other workspaces",
+    "quickCreateConnection": "New connection…",
+    "activeSession": "Active session"
   },
   "forge": {
     "entry": {

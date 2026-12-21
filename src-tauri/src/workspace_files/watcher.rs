@@ -123,12 +123,13 @@ impl WorkspaceFileWatchRuntime {
             None => (None, 0, false),
         };
         let remove = found && refs == 0;
-        if remove {
-            inner.workspace.remove(&key);
-        }
+        let retired = remove.then(|| inner.workspace.remove(&key));
+        let active_watches = inner.workspace.len();
+        drop(inner);
+        drop(retired);
         tracing::debug!(target: "gold_band::git::load", event = "workspace_watch_stop",
             watch_id = ?watch_id, %project_id, scope_hash, found, removed = remove,
-            refs, active_watches = inner.workspace.len());
+            refs, active_watches);
         Ok(())
     }
 

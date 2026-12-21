@@ -16,6 +16,8 @@ import {
 } from '@/components/acp/ACPChatDialog';
 import { BrandLoadingState } from '@/components/BrandLoadingState';
 import { ConversationRunHeader } from '@/components/conversation/ConversationRunHeader';
+import { ComposerRunConnections } from '@/components/conversation/ComposerAddMenu';
+import type { ComposerConnectionBinding } from '@/components/conversation/ComposerConnectionMenu';
 import { ConversationSessionSwitcher } from '@/components/conversation/ConversationSessionSwitcher';
 import { useThemeWallpaperSurface } from '@/components/theme/ThemeAssetsContext';
 import { confirmCloseConversationRunWorkspaceResource, ConversationRunWorkspaceResourcePanel } from '@/components/workspace/ConversationRunWorkspaceResourcePanel';
@@ -444,6 +446,12 @@ export function ConversationRunPage({
   const isDirect = run.runMode === 'direct';
   const selectedLeaf = findSelectedLeaf(run);
   const sessionReadOnly = readOnly || run.sealed === true || selectedLeaf?.inherited === true;
+  const runConnectionBinding = {
+    kind: 'run',
+    connections: run.connections ?? [],
+    onAttach: sessionReadOnly ? undefined : onAttachConnection,
+    onRemove: sessionReadOnly ? undefined : onRemoveConnection,
+  } satisfies ComposerConnectionBinding;
   const selectedSessionKey = run.sessionTree.selectedSessionKey ?? (selectedLeaf ? leafKey(selectedLeaf) : null);
   useEffect(() => () => {
     manualCheckNavigationVersionRef.current += 1;
@@ -819,9 +827,7 @@ export function ConversationRunPage({
             showSystemPromptAction={!isDirect}
             roleSelectionEnabled={isDirect}
             onOpenComposerManagement={onOpenComposerManagement}
-            connectionBinding={!sessionReadOnly && (onAttachConnection || onRemoveConnection) ? {
-              kind: 'run', connections: run.connections ?? [], onAttach: onAttachConnection, onRemove: onRemoveConnection,
-            } : undefined}
+            connectionBinding={runConnectionBinding}
             directSessionHeader={isDirect ? {
               title: taskTitle,
               onTitleChange,
@@ -840,6 +846,10 @@ export function ConversationRunPage({
           />
         )}
       </div>
+
+      {(!selectedLeaf || selectedLeaf.inherited) && (
+        <ComposerRunConnections scope={run.runId} binding={runConnectionBinding} />
+      )}
 
       {/* Rerun confirmation dialog */}
       <AlertDialog open={rerunConfirmOpen} onOpenChange={setRerunConfirmOpen}>

@@ -13,6 +13,7 @@ const pushRuntime = vi.hoisted(() => ({ prepare: vi.fn() }));
 
 vi.mock('@/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api')>(),
+  getGitDiscardRevision: vi.fn().mockResolvedValue('confirmed'),
   prepareGitPush: pushRuntime.prepare,
 }));
 
@@ -130,6 +131,35 @@ afterEach(() => {
 });
 
 describe('source control history cache presentation', () => {
+  it.each([256, 53267, 100000])('bounds mounted file rows for %i changes', async count => {
+    const session = sourceControlSession();
+    const untracked = Array.from({ length: count - 2 }, (_, i) => ({ path: `deps/${i}.js`, kind: 'untracked', binary: false, submodule: false }));
+    sessionRuntime.session = { ...session, snapshot: { ...session.snapshot, status: { ...session.snapshot.status, untracked } } };
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<RightWorkspaceProvider><SourceControlWorkspacePanel resource={{
+        kind: 'source-control', key: 'source-control:project-1:main', scopeKey: 'draft:default', title: 'Source control', attention: false, projectId: 'project-1', root: { kind: 'available', workspacePath: 'D:/repo' }, browseMain: false,
+      }} /></RightWorkspaceProvider>));
+      const rows = container.querySelectorAll('[data-source-control-diff-file-row]');
+      expect(rows.length).toBeLessThan(80);
+      expect(container.textContent).toContain('deps/0.js');
+      expect(container.textContent).toContain(String(count - 2));
+      expect(container.textContent).not.toContain(`deps/${count - 3}.js`);
+      if (count === 53267) {
+        const { diffReviewStore } = await import('@/components/workspace/source-control/diff-review-store');
+        const save = vi.spyOn(diffReviewStore, 'save');
+        try {
+          await act(async () => rows[0].querySelector('button')!.click());
+          await act(async () => rows[1].querySelector('button')!.click());
+          expect(save).toHaveBeenCalledTimes(1);
+          expect(save.mock.calls[0][0].items.at(-1)?.path).toBe(`deps/${count - 3}.js`);
+        } finally { save.mockRestore(); }
+      }
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="sourceControl.stage: deps/0.js"]')!.click());
+      expect(sourceControlStore.mutate).toHaveBeenCalledWith('project-1', 'D:/repo', { kind: 'stage-paths', paths: ['deps/0.js'] });
+    } finally { await act(async () => root.unmount()); }
+  });
   it('shows a reclaimed session worktree as unavailable without loading the project root', async () => {
     const container = document.createElement('div');
     document.body.append(container);
@@ -144,6 +174,94 @@ describe('source control history cache presentation', () => {
       expect(state?.textContent).toContain('D:/repo/.wt/a');
       expect(state?.querySelector('button')?.textContent).toBe('workspace.rootUnavailable.browseMain');
       expect(sourceControlStore.ensureLoaded).not.toHaveBeenCalled();
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it.each([
+    ['linked worktree', 'project-1', 'D:/linked', 'D:/linked'],
+    ['another project', 'project-2', null, 'D:/repo'],
+    ['a remapped main root', 'project-1', null, 'D:/other'],
+  ] as const)('cancels discard on switch to %s with the same cached file', async (_, nextProject, nextPath, nextRoot) => {
+    const { getGitDiscardRevision } = await import('@/api');
+    const read = vi.mocked(getGitDiscardRevision).mockClear();
+    let release!: (value: string) => void;
+    read.mockReturnValueOnce(new Promise<string>(resolve => { release = resolve; }));
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const show = async (projectId: string, workspacePath: string | null, resolved: string) => {
+      const session = sourceControlSession();
+      Object.assign(session.snapshot.repository, { projectId, workspacePath: resolved });
+      sessionRuntime.session = { ...session, projectId, requestedWorkspacePath: workspacePath };
+      await act(async () => root.render(<RightWorkspaceProvider><SourceControlWorkspacePanel resource={{
+        kind: 'source-control', key: `source-control:${projectId}`, scopeKey: 'draft:default', title: 'Git', attention: false,
+        projectId, root: { kind: 'available', workspacePath }, browseMain: false,
+      }} /></RightWorkspaceProvider>));
+    };
+    const open = async () => {
+      await act(async () => { container.querySelector('[data-source-control-diff-file-row]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+      await act(async () => document.querySelector<HTMLElement>('[role="menuitem"]')!.click());
+    };
+    try {
+      await show('project-1', null, 'D:/repo');
+      await open();
+      expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('src/app.ts');
+      expect(document.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-action"]')!.disabled).toBe(true);
+      await show(nextProject, nextPath, nextRoot);
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(read).toHaveBeenCalledExactlyOnceWith('project-1', 'D:/repo', 'src/app.ts', null);
+      expect(sourceControlStore.mutate).not.toHaveBeenCalled();
+      await open();
+      const action = () => document.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-action"]')!;
+      expect(action().disabled).toBe(false);
+      await act(async () => release('obsolete'));
+      expect(read).toHaveBeenLastCalledWith(nextProject, nextRoot, 'src/app.ts', null);
+      expect(sourceControlStore.mutate).not.toHaveBeenCalled();
+      await act(async () => action().click());
+      expect(sourceControlStore.mutate).toHaveBeenCalledExactlyOnceWith(nextProject, nextPath, {
+        kind: 'discard-path', path: 'src/app.ts', contentRevision: 'confirmed',
+      });
+      await open();
+      const ready = action();
+      expect(ready.disabled).toBe(false);
+      await show('project-1', null, 'D:/repo');
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      await act(async () => ready.click());
+      await show(nextProject, nextPath, nextRoot);
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(sourceControlStore.mutate).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally { await act(async () => root.unmount()); }
+  });
+
+  it('keeps discard confirmation across 48 to 49 rows and expires a removed target', async () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const session = sourceControlSession();
+    const update = (count: number, remove = false) => {
+      const status = session.snapshot.status;
+      const unstaged = status.unstaged.slice(remove ? 1 : 0);
+      const untracked = Array.from({ length: count - 4 }, (_, i) => ({ path: `deps/${i}`, kind: 'untracked', binary: false, submodule: false }));
+      sessionRuntime.session = { ...session, snapshot: { ...session.snapshot, status: { ...status, unstaged, untracked } } };
+      for (const listener of sessionRuntime.listeners) listener();
+    };
+    try {
+      update(48);
+      await act(async () => root.render(<RightWorkspaceProvider><SourceControlWorkspacePanel resource={{
+        kind: 'source-control', key: 'source-control:project-1:main', scopeKey: 'draft:default', title: 'Source control', attention: false, projectId: 'project-1', root: { kind: 'available', workspacePath: 'D:/repo' }, browseMain: false,
+      }} /></RightWorkspaceProvider>));
+      const first = container.querySelector('[data-source-control-diff-file-row]')!;
+      await act(async () => { first.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 })); });
+      await act(async () => document.querySelector<HTMLElement>('[role="menuitem"]')!.click());
+      const dialog = document.querySelector('[role="alertdialog"]');
+      expect(dialog?.textContent).toContain('src/app.ts');
+      await act(async () => update(49));
+      expect(document.querySelector('[role="alertdialog"]') === dialog).toBe(true);
+      expect(first.isConnected).toBe(true);
+      await act(async () => update(48));
+      expect(first.isConnected).toBe(true);
+      await act(async () => update(48, true));
+      expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(sourceControlStore.mutate).not.toHaveBeenCalled();
     } finally { await act(async () => root.unmount()); }
   });
 
@@ -169,7 +287,7 @@ describe('source control history cache presentation', () => {
       await openMenu();
       await act(async () => item().click());
       await act(async () => document.querySelector<HTMLElement>('[data-slot="alert-dialog-action"]')!.click());
-      expect(sourceControlStore.mutate).toHaveBeenCalledExactlyOnceWith('project-1', 'D:/repo', { kind: 'discard-path', path: 'src/app.ts' });
+      expect(sourceControlStore.mutate).toHaveBeenCalledExactlyOnceWith('project-1', 'D:/repo', { kind: 'discard-path', path: 'src/app.ts', contentRevision: 'confirmed' });
       await act(async () => {
         sessionRuntime.session = { ...sessionRuntime.session, pendingAction: { kind: 'discard-path', path: 'src/app.ts' } };
         for (const listener of sessionRuntime.listeners) listener();

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { ArrowDownToLine, Terminal as TerminalIcon, X } from 'lucide-react';
+import { ArrowDownToLine, SquareTerminal as TerminalIcon, X } from 'lucide-react';
 import { closeDetachedWindow, closeTerminalSession, listTerminalSessions } from '@/api';
 import { isTauriRuntime } from '@/api/shared';
 import { TerminalView } from '@/components/terminal/TerminalView';

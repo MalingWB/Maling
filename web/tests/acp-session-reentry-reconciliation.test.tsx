@@ -7518,6 +7518,8 @@ it('releases damaged history pagination on same-generation repair and ignores it
     });
     const scrollUp = () => act(async () => {
       scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, bubbles: true }));
+      // ACP schedules short-viewport pagination on the next animation frame.
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
     });
     await scrollUp();
     expect(olderCursors()).toEqual([11]);

@@ -90,6 +90,9 @@ export const desktopApi: RuntimeApi = {
   getSourceControlOverview(projectId, workspacePath, loadId) {
     return invokeCommand('get_source_control_overview', { projectId, workspacePath, loadId });
   },
+  getGitDiscardRevision(projectId, workspacePath, path, oldPath) {
+    return invokeCommand('get_git_discard_revision', { projectId, workspacePath, path, oldPath });
+  },
   getSourceControlStatistics(projectId, workspacePath, loadId) {
     return invokeCommand('get_source_control_statistics', { projectId, workspacePath, loadId });
   },
@@ -488,8 +491,8 @@ export const desktopApi: RuntimeApi = {
     const { open } = await import('@tauri-apps/plugin-dialog');
     return await open({ directory: true }) ?? null;
   },
-  openLocalTerminal(cwd?: string | null) {
-    return invokeCommand('open_local_terminal', { cwd: cwd ?? null });
+  openLocalTerminal(cwd?: string | null, scopeKey?: string | null) {
+    return invokeCommand('open_local_terminal', { cwd: cwd ?? null, scopeKey: scopeKey ?? null });
   },
   openRemoteTerminal(connectionId: string) {
     return invokeCommand('open_remote_terminal', { connectionId });
