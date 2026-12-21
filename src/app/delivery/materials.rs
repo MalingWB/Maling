@@ -1,5 +1,5 @@
-//! One transient offer, attached only to the direct successful successor in a
-//! static Workflow. Neither the staging call nor its control turns open a draft.
+//! Transient offers for a Workflow successor or AUTO Acceptance. Neither the
+//! staging call nor its control turns open a draft.
 use super::*;
 use crate::{
     domain::{NodeOutcome, NodeType},
@@ -12,13 +12,20 @@ use crate::{
 use std::sync::OnceLock;
 
 pub(super) struct Staged {
-    source: DeliverySource,
-    frozen: OnceLock<Arc<FrozenMaterials>>,
+    pub(super) source: DeliverySource,
+    pub(super) frozen: OnceLock<Arc<FrozenMaterials>>,
 }
 
 pub(super) struct MaterialCall {
     staged: Arc<Staged>,
     turn: MaterialTurn,
+}
+
+#[cfg(test)]
+impl MaterialCall {
+    pub(super) fn fill_test_budget(&self) {
+        self.turn.fill_test_budget();
+    }
 }
 
 impl Binding {
@@ -46,7 +53,10 @@ impl Binding {
             return Ok(None);
         };
         if designation == WorkflowDesignation::Materials {
-            handle.access = DeliveryAccess::Materials(Arc::new(Mutex::new(None)));
+            handle.access = DeliveryAccess::Materials {
+                slot: Arc::new(Mutex::new(None)),
+                branch: None,
+            };
         } else if let DeliveryAccess::Author { materials, .. } = &mut handle.access {
             let staged = self
                 .staged
@@ -57,7 +67,7 @@ impl Binding {
                 && let Some(frozen) = staged.frozen.get()
                 && self.is_direct_predecessor(&staged.source, round, locator)
             {
-                *materials = Some(Arc::clone(frozen));
+                materials.push(Arc::clone(frozen));
             }
         }
         Ok(Some(handle))
@@ -117,6 +127,7 @@ impl Binding {
         slot: &Mutex<Option<MaterialCall>>,
         source: DeliverySource,
         language: DesktopLanguage,
+        branch: Option<&BranchOffer>,
     ) -> Result<Option<(MaterialCall, PromptHiddenSection)>> {
         // Revoke both the prior offer and the pending call before any fallible
         // preparation. A retry sent without a directory must not freeze its predecessor.
@@ -124,8 +135,8 @@ impl Binding {
             source,
             frozen: OnceLock::new(),
         });
-        let previous = self
-            .staged
+        let previous = branch
+            .map_or(&self.staged, |offer| &offer.staged)
             .lock()
             .map_err(|_| StoreError::Unavailable)?
             .replace(Arc::clone(&staged));
@@ -144,7 +155,11 @@ impl Binding {
         Ok(Some((MaterialCall { staged, turn }, section)))
     }
 
-    pub(super) fn freeze_materials(&self, call: MaterialCall) -> Result<()> {
+    pub(super) fn freeze_materials(
+        &self,
+        call: MaterialCall,
+        branch: Option<&BranchOffer>,
+    ) -> Result<()> {
         let source = &call.staged.source;
         let l = &source.locator;
         let attempt = self.attempt_dir(l);
@@ -156,6 +171,15 @@ impl Binding {
             source.can_freeze(&self.call(&run, l, &prompt), &header, None),
             StoreError::InvalidSource
         );
+        if let Some(branch) = branch {
+            branch.check_owner(&prompt, &header, AcpLiveTurnActivity::Idle)?;
+            // A sibling can keep the outer Run running after this execution
+            // lost its lease. Recheck before reserving any shared file budget.
+            ensure!(
+                branch.branch.running(l, &self.graph(l)?),
+                StoreError::InvalidSource
+            );
+        }
         let frozen = self.store.freeze_materials(call.turn)?;
         call.staged
             .frozen

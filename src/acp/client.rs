@@ -12099,8 +12099,9 @@ mod tests {
             assert_eq!(
                 text.contains("fixture-home/multica-delivery")
                     || text.contains(r"fixture-home\multica-delivery"),
-                directory.is_some()
+                directory.is_some() || materials.is_some()
             );
+            assert!(materials.is_none() || has("materials"));
             row["business"] = json!(business);
             row["directory"] = json!(directory);
             row["wroteDraft"] = json!(false);
@@ -12115,7 +12116,9 @@ mod tests {
             }});
             println!("{update}");
         };
-        let business_retry = business && has("retry") && !has("repair");
+        // Only branch-a can consume the fanout failure, regardless of sibling order.
+        let business_retry =
+            business && has("retry") && !has("repair") && (!fanout || last_node == "branch-a");
         let first = business_retry && !std::path::Path::new("wire-first-prompt.json").exists();
         if business_retry {
             let file = if first {
@@ -12127,6 +12130,25 @@ mod tests {
         }
         if has("materials") {
             row["materials"] = json!(materials);
+            if fanout {
+                // Capture the complete offer, even on turns that must receive none.
+                let offered: Vec<_> = text
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Vec<Value>>(line.trim()).ok())
+                    .filter(|list| list.iter().any(|item| item.get("id").is_some()))
+                    .flatten()
+                    .collect();
+                row["offered"] = json!(offered);
+                if matches!(last_node.as_str(), "branch-a" | "branch-b") {
+                    // A hidden finalize must already be too late to change the producer's files.
+                    let marker = format!("wire-{last_node}-directory");
+                    if let Some(path) = materials {
+                        std::fs::write(marker, path).unwrap();
+                    } else if !business && let Ok(path) = std::fs::read_to_string(marker) {
+                        assert!(!std::path::Path::new(&path).try_exists().unwrap());
+                    }
+                }
+            }
             if let Some(path) = materials {
                 assert!(business && directory.is_none());
                 let path = std::fs::canonicalize(path).unwrap();
@@ -12134,14 +12156,21 @@ mod tests {
                     path.parent().unwrap(),
                     std::fs::canonicalize("fixture-home/multica-delivery").unwrap()
                 );
-                std::fs::write(
-                    path.join("files/report.html"),
-                    if first { "stale" } else { "verified" },
-                )
-                .unwrap();
+                let content = if first {
+                    "stale"
+                } else if fanout {
+                    last_node.as_str()
+                } else {
+                    "verified"
+                };
+                std::fs::write(path.join("files/report.html"), content).unwrap();
                 if !has("undeclared") {
-                    std::fs::write(path.join("materials.json"), r#"{"files":["report.html"]}"#)
-                        .unwrap();
+                    let manifest = if has("invalid") && last_node == "branch-a" {
+                        r#"{"files":["report.html","report.html"]}"#
+                    } else {
+                        r#"{"files":["report.html"]}"#
+                    };
+                    std::fs::write(path.join("materials.json"), manifest).unwrap();
                 }
             }
         }
@@ -12166,7 +12195,33 @@ mod tests {
                 last_node.as_str()
             };
             let mut result = json!({"conclusion":"pass", "note": note});
-            if has("materials") {
+            if fanout && has("materials") {
+                let replay = "wire-acceptance-fields.json";
+                result["fields"] = match last_node.as_str() {
+                    "bootstrap" => {
+                        // A valid but superseded draft makes accidental fallback observable.
+                        std::fs::write(directory.join("files/initial.html"), "bootstrap").unwrap();
+                        json!({"report":{"file":"initial.html"}})
+                    }
+                    "group-core-accept" => {
+                        let mut fields = json!({});
+                        for (key, item) in ["report", "other"]
+                            .into_iter()
+                            .zip(row["offered"].as_array().unwrap())
+                        {
+                            fields[key] = json!({"material_id":item["id"]});
+                        }
+                        if has("single") {
+                            std::fs::write(replay, fields.to_string()).unwrap();
+                        }
+                        fields
+                    }
+                    // Deliberately reuse the real IDs even though the new wire must omit them.
+                    "worker-1" => serde_json::from_slice(&std::fs::read(replay).unwrap()).unwrap(),
+                    other => panic!("unexpected fanout author: {other}"),
+                };
+                row["fields"] = result["fields"].clone();
+            } else if has("materials") {
                 let entries = text.lines().find_map(|line| {
                     let list = serde_json::from_str::<Vec<Value>>(line.trim()).ok()?;
                     list.into_iter().find(|item| item["name"] == "report.html")
@@ -12285,14 +12340,28 @@ mod tests {
             } else if business && fanout {
                 let task = |id: &str, body: &str| {
                     let path = format!("handoff/{id}.md");
+                    // Mark Merge too: a declaration alone cannot turn it into a Worker.
+                    let mut body = body.to_owned();
+                    if has("materials")
+                        && id != "acceptance"
+                        && !(id == "branch-b" && has("profile"))
+                    {
+                        body.push('\n');
+                        body.push_str(crate::multica_delivery::local::MATERIALS_MARKER);
+                    }
                     std::fs::write(attachments.join(&path), body).unwrap();
                     path
                 };
                 let branches = ["branch-a", "branch-b"].map(|id| {
-                    json!({
+                    let mut node = json!({
                         "id":id, "kind":"worker", "title":id, "dependsOn":[last_node],
                         "taskPath":task(id, &format!("Finish {id}."))
-                    })
+                    });
+                    if id == "branch-b" && has("profile") {
+                        node["profile"] =
+                            json!(std::fs::read_to_string("wire-profile-id").unwrap());
+                    }
+                    node
                 });
                 next = json!({
                     "type":"fanout", "groupId":"group-core", "nodes":branches,

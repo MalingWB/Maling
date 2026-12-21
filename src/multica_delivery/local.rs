@@ -1,6 +1,7 @@
 //! Backend-only delivery candidates. Call from a blocking worker. No claim credentials,
 //! remote writes or inference of execution success from the presence of a file.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -124,7 +125,7 @@ pub struct DeliveryTurn {
     output: files::OutputDir,
     schema: OutputSchema,
     schema_json: Vec<u8>,
-    materials: Option<Arc<FrozenMaterials>>,
+    materials: Vec<Arc<FrozenMaterials>>,
 }
 
 impl DeliveryTurn {
@@ -132,11 +133,38 @@ impl DeliveryTurn {
         mut self,
         materials: Arc<FrozenMaterials>,
     ) -> Result<Self, StoreError> {
-        if self.materials.is_some() || self.task != materials.task || self.root != materials.root {
+        if self.task != materials.task
+            || self.root != materials.root
+            || self
+                .materials
+                .iter()
+                .any(|set| set.files.id() == materials.files.id())
+        {
             return Err(StoreError::InvalidSource);
         }
-        self.materials = Some(materials);
+        // IDs must be unambiguous across the whole offer, not merely within one producer.
+        let mut ids: HashSet<_> = self.material_entries().map(|(_, a)| &a.field).collect();
+        if ids.len() + materials.files.attachments.len() > super::MAX_LOCAL_ATTACHMENTS
+            || materials
+                .files
+                .attachments
+                .iter()
+                .any(|a| !ids.insert(&a.field))
+        {
+            return Err(StoreError::InvalidSource);
+        }
+        self.materials.push(materials);
         Ok(self)
+    }
+
+    // The prompt and the resolver traverse exactly the same authorized snapshots.
+    fn material_entries(&self) -> impl Iterator<Item = (&str, &files::Attachment)> + Clone {
+        self.materials.iter().flat_map(|set| {
+            set.files
+                .attachments
+                .iter()
+                .map(move |attachment| (set.files.id(), attachment))
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -184,6 +212,7 @@ pub struct DeliveryRecord {
 pub struct DeliveryStore {
     root: PathBuf,
     db: Mutex<Connection>,
+    material_budget: Arc<files::MaterialBudget>,
     #[cfg(test)]
     fail_materials_dir: std::sync::atomic::AtomicBool,
 }
@@ -195,6 +224,7 @@ impl DeliveryStore {
         Ok(Self {
             root,
             db,
+            material_budget: Default::default(),
             #[cfg(test)]
             fail_materials_dir: Default::default(),
         })
@@ -238,7 +268,9 @@ impl DeliveryStore {
         Ok(FrozenMaterials {
             root: turn.root,
             task: turn.task,
-            files: turn.output.freeze_materials(&self.root)?,
+            files: turn
+                .output
+                .freeze_materials(&self.root, &self.material_budget)?,
         })
     }
 
@@ -303,7 +335,7 @@ impl DeliveryStore {
             output,
             schema,
             schema_json: schema_json.to_vec(),
-            materials: None,
+            materials: Vec::new(),
         })
     }
 

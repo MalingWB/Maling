@@ -122,7 +122,7 @@ fn bounded_result_uses_strict_m0_and_does_not_guess_material_locations() {
 fn materials_require_a_bounded_strict_manifest_and_distinct_safe_files() {
     let (root, output) = turn();
     let manifest = output.path().join(MATERIALS);
-    let freeze = || output.freeze_materials(root.path());
+    let freeze = || output.freeze_materials(root.path(), &Default::default());
     fs::write(output.path().join("files/a"), b"one").unwrap();
     assert!(freeze().is_err()); // result.json never serves as a materials manifest.
     for invalid in [
@@ -171,7 +171,7 @@ fn materials_pin_the_manifest_and_files_and_bound_their_combined_bytes() {
     let second = output.path().join("files/b");
     fs::write(&manifest, br#"{"files":["a","b"]}"#).unwrap();
     fs::write(&first, b"one").unwrap();
-    let freeze = || output.freeze_materials(root.path());
+    let freeze = || output.freeze_materials(root.path(), &Default::default());
     assert!(freeze().is_err());
     fs::hard_link(&manifest, &second).unwrap();
     assert!(matches!(freeze(), Err(FileError::UnsafeFile)));
@@ -187,11 +187,50 @@ fn materials_pin_the_manifest_and_files_and_bound_their_combined_bytes() {
 }
 
 #[test]
+fn failed_copy_returns_both_material_limits_without_releasing_other_reservations() {
+    let (root, output) = turn();
+    let budget = Arc::new(MaterialBudget::default());
+    let held = budget
+        .reserve(MAX_LOCAL_ATTACHMENTS - 1, MAX_ATTACHMENT_BYTES - 3)
+        .unwrap();
+    fs::write(output.path().join(MATERIALS), br#"{"files":["a"]}"#).unwrap();
+    fs::write(output.path().join("files/a"), b"abc").unwrap();
+    // Force the post-copy digest check to fail after the remaining space was reserved.
+    let failed = output.freeze_files(
+        root.path(),
+        MATERIALS,
+        MAX_MATERIALS_BYTES,
+        FileError::InvalidMaterials,
+        Some(&budget),
+        |_| {
+            Ok(vec![Input {
+                field: "a".into(),
+                name: "a".into(),
+                source: Source::open(&output.files, "a")?,
+                material_digest: Some([0; 32]),
+            }])
+        },
+    );
+    assert!(matches!(failed, Err(FileError::InvalidSnapshot)));
+    let set = output.freeze_materials(root.path(), &budget).unwrap();
+    assert!(matches!(
+        budget.reserve(1, 0),
+        Err(FileError::MaterialCapacity)
+    ));
+    drop((held, set));
+    budget
+        .reserve(MAX_LOCAL_ATTACHMENTS, MAX_ATTACHMENT_BYTES)
+        .unwrap();
+}
+
+#[test]
 fn final_freeze_preflights_mixed_inputs_before_reading_selected_materials() {
     let (root, producer) = turn();
     fs::write(producer.path().join(MATERIALS), br#"{"files":["a"]}"#).unwrap();
     fs::write(producer.path().join("files/a"), b"one").unwrap();
-    let set = producer.freeze_materials(root.path()).unwrap();
+    let set = producer
+        .freeze_materials(root.path(), &Default::default())
+        .unwrap();
     let id = &set.attachments[0].field;
     // Same length but wrong bytes. An early material read would fail before the combined limit.
     let blob = set.dir.path().join(blob_name(id));
@@ -203,7 +242,13 @@ fn final_freeze_preflights_mixed_inputs_before_reading_selected_materials() {
         .set_len(MAX_ATTACHMENT_BYTES)
         .unwrap();
     let result = output.path().join(RESULT);
-    let freeze = || output.freeze(root.path(), &schema(), Some(&set));
+    let freeze = || {
+        output.freeze(
+            root.path(),
+            &schema(),
+            Some((set.id(), &set.attachments[0])),
+        )
+    };
     fs::write(
         &result,
         serde_json::json!({"conclusion":"pass", "fields":{

@@ -4,8 +4,11 @@
 //! completion fact of the Run.
 use std::sync::{Arc, Mutex};
 
+mod auto;
 mod materials;
 use crate::multica_delivery::local::FrozenMaterials;
+use auto::{AutoAuthor, BranchOffer};
+pub(super) use auto::{AutoJob, AutoMaterials};
 use materials::{MaterialCall, Staged};
 
 use anyhow::{Result, ensure};
@@ -35,7 +38,7 @@ use crate::{
     execution_plan::load_workflow_projection,
     multica_delivery::{
         local::{
-            DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
+            AutoBranch, DeliveryCompletion, DeliveryControl, DeliveryFinish, DeliveryInvocation,
             DeliverySource, DeliveryStore, DeliveryTask, DeliveryTurn, DirectDeliveryTurn,
             FrozenDelivery, StoreError, direct_event_matches, outer_candidate,
         },
@@ -98,9 +101,14 @@ pub struct DeliveryHandle {
 enum DeliveryAccess {
     Author {
         slot: Arc<Mutex<Option<DeliveryTurn>>>,
-        materials: Option<Arc<FrozenMaterials>>,
+        materials: Vec<Arc<FrozenMaterials>>,
+        auto: Option<AutoAuthor>,
     },
-    Materials(Arc<Mutex<Option<MaterialCall>>>),
+    Materials {
+        slot: Arc<Mutex<Option<MaterialCall>>>,
+        branch: Option<Arc<BranchOffer>>,
+    },
+    MaterialControl(Arc<BranchOffer>),
     // A retry may replace a candidate without changing the attempt locator.
     Control {
         revision: u64,
@@ -143,6 +151,8 @@ pub(crate) enum DeliveryNode<'a> {
     Dynamic {
         graph: &'a DynamicGraphState,
         node: &'a DynamicNodeState,
+        profile_content: Option<&'a str>,
+        job: &'a mut AutoJob,
     },
 }
 
@@ -151,7 +161,7 @@ fn snapshot(attempt_dir: &Utf8Path) -> Utf8PathBuf {
 }
 
 // ACP keeps the claim revision stable while running; settlement closes it once.
-fn check_follow_up(
+fn check_acp_owner(
     owner: &AcpLifecycleOwner,
     header: &AcpLifecycleHeader,
     activity: AcpLiveTurnActivity,
@@ -321,7 +331,7 @@ impl App {
                 &locator.attempt_id,
             );
             let header = read_lifecycle_header_snapshot(&path)?.ok_or(StoreError::InvalidSource)?;
-            check_follow_up(owner, &header, AcpLiveTurnActivity::Accepted)?;
+            check_acp_owner(owner, &header, AcpLiveTurnActivity::Accepted)?;
         } else {
             ensure!(
                 current.status == RunStatus::Running
@@ -487,6 +497,15 @@ impl App {
             {
                 return Ok(None);
             }
+            if let DeliveryNode::Dynamic { job, .. } = &node
+                && let Some(branch) = job.control(&locator)
+            {
+                return Ok(Some(DeliveryHandle {
+                    binding: Arc::clone(binding),
+                    locator,
+                    access: DeliveryAccess::MaterialControl(branch),
+                }));
+            }
             let revision = binding
                 .candidate
                 .lock()
@@ -508,13 +527,13 @@ impl App {
         {
             return Ok(None);
         }
-        let owns_deliverable = match (&node, binding.mode) {
+        let owns_deliverable = match (node, binding.mode) {
             (
                 DeliveryNode::Static {
                     direct_first_turn, ..
                 },
                 ConversationRunMode::Direct,
-            ) => *direct_first_turn,
+            ) => direct_first_turn,
             (
                 DeliveryNode::Static {
                     workflow,
@@ -529,11 +548,19 @@ impl App {
                     context,
                     workflow,
                     round,
-                    *profile_content,
+                    profile_content,
                 );
             }
-            (DeliveryNode::Dynamic { graph, node }, ConversationRunMode::Auto) => {
-                outer_candidate(&locator, graph, node)
+            (
+                DeliveryNode::Dynamic {
+                    graph,
+                    node,
+                    profile_content,
+                    job,
+                },
+                ConversationRunMode::Auto,
+            ) => {
+                return job.handle(binding, &locator, context, graph, node, profile_content);
             }
             _ => false,
         };
@@ -641,7 +668,8 @@ impl Binding {
             locator: locator.clone(),
             access: DeliveryAccess::Author {
                 slot: Arc::new(Mutex::new(None)),
-                materials: None,
+                materials: Vec::new(),
+                auto: None,
             },
         }))
     }
@@ -723,7 +751,8 @@ impl Binding {
         run: &RunState,
         l: &PromptFileAttemptLocator,
         prompt: &AcpPromptRetryState,
-    ) -> Result<DeliverySource> {
+        access: &DeliveryAccess,
+    ) -> Result<(DeliverySource, Vec<Arc<FrozenMaterials>>)> {
         let call = self.call(run, l, prompt);
         let source = match self.mode {
             ConversationRunMode::Direct => DeliverySource::direct(
@@ -735,9 +764,27 @@ impl Binding {
                 },
             ),
             ConversationRunMode::Workflow => DeliverySource::dispatched_workflow(&call),
-            ConversationRunMode::Auto => DeliverySource::auto(&call, &self.graph(l)?),
+            ConversationRunMode::Auto => {
+                let graph = self.graph(l)?;
+                match access {
+                    DeliveryAccess::Materials {
+                        branch: Some(offer),
+                        ..
+                    } => DeliverySource::auto_materials(&call, &graph, &offer.branch),
+                    DeliveryAccess::Author {
+                        auto: Some(author), ..
+                    } => {
+                        return author.source(self, &call, &graph);
+                    }
+                    _ => None,
+                }
+            }
         };
-        source.ok_or_else(|| anyhow::Error::from(StoreError::InvalidSource))
+        let materials = match access {
+            DeliveryAccess::Author { materials, .. } => materials.clone(),
+            _ => Vec::new(),
+        };
+        Ok((source.ok_or(StoreError::InvalidSource)?, materials))
     }
 
     fn accepts_control(&self, mode: UserPromptRenderMode) -> bool {
@@ -772,7 +819,7 @@ impl Binding {
                     ensure_no_pending(&attempt_dir)?;
                     let run = self.owned_run(&locator)?;
                     if let Some(owner) = &self.follow_up {
-                        check_follow_up(owner, &header, AcpLiveTurnActivity::Idle)?;
+                        check_acp_owner(owner, &header, AcpLiveTurnActivity::Idle)?;
                     }
                     let finish = DeliveryFinish {
                         current: self.call(&run, &locator, &prompt),
@@ -847,20 +894,34 @@ impl DeliveryHandle {
         visibility: PromptVisibility,
         owner: &AcpLifecycleOwner,
     ) -> Option<Self> {
+        if req.attempt_dir != self.binding.attempt_dir(&self.locator)
+            || self.locator
+                != attempt_locator(&req.runtime_context, &self.binding.task.owner.task_uuid)
+            || (visibility == PromptVisibility::Hidden
+                && !self.binding.accepts_control(req.user_prompt_render_mode))
+        {
+            return None;
+        }
         match (&self.access, visibility) {
             (
-                DeliveryAccess::Author { .. } | DeliveryAccess::Materials(_),
+                DeliveryAccess::Materials {
+                    branch: Some(branch),
+                    ..
+                },
+                PromptVisibility::Visible,
+            ) => {
+                branch.record(owner, false)?;
+                Some(self.clone())
+            }
+            (
+                DeliveryAccess::Author { .. } | DeliveryAccess::Materials { .. },
                 PromptVisibility::Visible,
             ) => Some(self.clone()),
-            (DeliveryAccess::Control { revision }, PromptVisibility::Hidden)
-                if self.binding.accepts_control(req.user_prompt_render_mode)
-                    && req.attempt_dir == self.binding.attempt_dir(&self.locator)
-                    && self.locator
-                        == attempt_locator(
-                            &req.runtime_context,
-                            &self.binding.task.owner.task_uuid,
-                        ) =>
-            {
+            (DeliveryAccess::MaterialControl(branch), PromptVisibility::Hidden) => {
+                branch.record(owner, true)?;
+                None
+            }
+            (DeliveryAccess::Control { revision }, PromptVisibility::Hidden) => {
                 let mut candidate = self.binding.candidate.lock().ok()?;
                 if candidate.frozen_revision(&self.locator) == Some(*revision) {
                     candidate.control = Some(ControlTurn {
@@ -892,14 +953,24 @@ impl DeliveryHandle {
                 StoreError::InvalidSource
             );
             if let Some(owner) = &self.binding.follow_up {
-                check_follow_up(owner, &header, AcpLiveTurnActivity::Running)?;
+                check_acp_owner(owner, &header, AcpLiveTurnActivity::Running)?;
             }
             let live = self.binding.owned_run(&self.locator)?;
+            let phase_valid = if let DeliveryAccess::Materials {
+                branch: Some(offer),
+                ..
+            } = &self.access
+            {
+                offer.check_owner(&current, &header, AcpLiveTurnActivity::Running)?;
+                AutoBranch::outer_running(run) && AutoBranch::outer_running(&live)
+            } else {
+                live.execution.phase == run.execution.phase
+            };
             ensure!(
                 matches_locator(&live, &self.locator)
                     && live.status == run.status
                     && live.outcome == run.outcome
-                    && live.execution.phase == run.execution.phase,
+                    && phase_valid,
                 StoreError::InvalidSource
             );
             commit()
@@ -928,10 +999,11 @@ impl DeliveryHandle {
             ensure!(prompt.prompt_id == turn, StoreError::InvalidSource);
         }
         let run = binding.owned_run(locator)?;
-        let source = binding.source(&run, locator, prompt)?;
-        let (slot, materials) = match &self.access {
-            DeliveryAccess::Materials(slot) => {
-                let prepared = binding.prepare_materials(slot, source, language)?;
+        let (source, materials) = binding.source(&run, locator, prompt, &self.access)?;
+        let slot = match &self.access {
+            DeliveryAccess::Materials { slot, branch } => {
+                let prepared =
+                    binding.prepare_materials(slot, source, language, branch.as_deref())?;
                 // A directory failure can omit the offer, not authorize a stale send.
                 return self.with_admitted_send(attempt_dir, prompt, &run, || {
                     let Some((call, section)) = prepared else {
@@ -941,8 +1013,10 @@ impl DeliveryHandle {
                     Ok(Some(section))
                 });
             }
-            DeliveryAccess::Control { .. } => return Err(StoreError::InvalidSource.into()),
-            DeliveryAccess::Author { slot, materials } => (slot, materials),
+            DeliveryAccess::Control { .. } | DeliveryAccess::MaterialControl(_) => {
+                return Err(StoreError::InvalidSource.into());
+            }
+            DeliveryAccess::Author { slot, .. } => slot,
         };
         // Parallel dynamic candidates share one row. Serialize begin with the
         // candidate it replaces, so each turn observes the latest revision.
@@ -966,10 +1040,10 @@ impl DeliveryHandle {
             (turn, candidate.frozen.take())
         };
         drop(retired);
-        let turn = match materials {
-            Some(set) => turn.with_materials(Arc::clone(set))?,
-            None => turn,
-        };
+        let mut turn = turn;
+        for set in materials {
+            turn = turn.with_materials(set)?;
+        }
         let section = turn.system_section(language)?;
         let previous = slot
             .lock()
@@ -984,14 +1058,15 @@ impl DeliveryHandle {
     pub(crate) fn provider_finished(&mut self, success: bool) {
         let slot = match &self.access {
             DeliveryAccess::Author { slot, .. } => slot,
-            DeliveryAccess::Control { .. } => return,
-            DeliveryAccess::Materials(slot) => {
+            DeliveryAccess::Control { .. } | DeliveryAccess::MaterialControl(_) => return,
+            DeliveryAccess::Materials { slot, branch } => {
                 let call = slot.lock().ok().and_then(|mut slot| slot.take());
-                if success
-                    && let Some(call) = call
-                    && let Err(error) = self.binding.freeze_materials(call)
-                {
-                    report_delivery_error("materials", &error);
+                if success && let Some(call) = call {
+                    if let Err(error) = self.binding.freeze_materials(call, branch.as_deref()) {
+                        report_delivery_error("materials", &error);
+                    } else if let Some(branch) = branch {
+                        self.access = DeliveryAccess::MaterialControl(Arc::clone(branch));
+                    }
                 }
                 return;
             }
@@ -1015,7 +1090,7 @@ impl DeliveryHandle {
             Ok((prompt, header))
         })?;
         if let Some(owner) = &binding.follow_up {
-            check_follow_up(owner, &header, AcpLiveTurnActivity::Idle)?;
+            check_acp_owner(owner, &header, AcpLiveTurnActivity::Idle)?;
         }
         ensure_no_pending(&attempt_dir)?;
         let run = binding.owned_run(&self.locator)?;

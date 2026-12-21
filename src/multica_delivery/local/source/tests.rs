@@ -556,6 +556,227 @@ fn complete_auto_end(g: &mut DynamicGraphState) {
     })).unwrap());
 }
 
+fn branch_graph(f: &DirectFixture) -> DynamicGraphState {
+    let mut g = graph(f);
+    g.nodes[0].group_id = Some("group".into());
+    g.nodes[0].begin_runtime_execution("job", "1");
+    g.groups.push(
+        serde_json::from_value(json!({
+            "version":VERSION,"id":"group","dynamicRunId":"dynamic","status":"open","depth":1,
+            "rootNodeIds":["leaf", "peer"],"terminalNodeIds":[],"targetWorkspaceId":"main",
+            "childWorkspaceIds":["left", "right"],"createdByNodeId":"root",
+            "merge":{"title":"merge","task":"merge"},"acceptance":{"title":"check","task":"check"},
+            "createdAt":"1","updatedAt":"1"
+        }))
+        .unwrap(),
+    );
+    g
+}
+
+impl DirectFixture {
+    pub(crate) fn auto_branch_setup() -> (
+        tempfile::TempDir,
+        GoldBandPaths,
+        DeliveryTask,
+        Self,
+        DynamicGraphState,
+    ) {
+        let (temp, paths, task) = setup();
+        let mut f = auto_worker(&task.owner);
+        f.run = f.running();
+        let mut g = branch_graph(&f);
+        g.version = crate::dynamic_store::CURRENT_DYNAMIC_GRAPH_VERSION.into();
+        g.nodes[0].workspace_id = "left".into();
+        g.nodes[0].task.push_str(MATERIALS_MARKER);
+        let mut peer = g.nodes[0].clone();
+        peer.id = "peer".into();
+        peer.workspace_id = "right".into();
+        peer.begin_runtime_execution("peer-job", "1");
+        g.run.current_node_ids.push(peer.id.clone());
+        g.nodes.push(peer);
+        for id in ["main", "left", "right"] {
+            let main = id == "main";
+            g.workspaces.push(serde_json::from_value(json!({
+                "version":VERSION,"id":id,"dynamicRunId":"dynamic","repoRoot":paths.repo_root,
+                "path":paths.repo_root.join(id),"forkCommit":"base","status":"active",
+                "kind":if main {"main"} else {"worktree"},"ownership":if main {"user"} else {"runtime"},
+                "branch":(!main).then_some(id),"parentWorkspaceId":(!main).then_some("main"),
+                "createdByGroupId":(!main).then_some("group"),"createdAt":"1","updatedAt":"1"
+            })).unwrap());
+        }
+        crate::dynamic_store::validate_dynamic_graph(&g).unwrap();
+        let branch = AutoBranch::declared(&f.locator, &g, &g.nodes[0], None).unwrap();
+        f.source =
+            DeliverySource::auto_materials(&f.invocation(ConversationRunMode::Auto), &g, &branch)
+                .unwrap();
+        (temp, paths, task, f, g)
+    }
+
+    pub(crate) fn auto_invocation(&self) -> DeliveryInvocation<'_> {
+        self.invocation(ConversationRunMode::Auto)
+    }
+}
+
+impl super::super::MaterialTurn {
+    pub(crate) fn fill_test_budget(&self) {
+        let path = self.output.path();
+        let names: Vec<_> = (0..crate::multica_delivery::MAX_LOCAL_ATTACHMENTS)
+            .map(|i| format!("{i}.txt"))
+            .collect();
+        for name in &names {
+            std::fs::write(path.join("files").join(name), b"report").unwrap();
+        }
+        std::fs::write(
+            path.join("materials.json"),
+            json!({"files":names}).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn auto_branch_marker_is_not_authority_to_write_or_resume_a_stale_execution() {
+    let mut f = auto_worker(&owner());
+    let mut g = branch_graph(&f);
+    let declared = |g: &DynamicGraphState| AutoBranch::declared(&f.locator, g, &g.nodes[0], None);
+    assert!(declared(&g).is_none());
+    assert!(AutoBranch::declared(&f.locator, &g, &g.nodes[0], Some(MATERIALS_MARKER)).is_some());
+    g.nodes[0].task.push_str(MATERIALS_MARKER);
+    let branch = declared(&g).unwrap();
+    assert!(allocate_auto(&f, &g).is_none());
+    let allocate = |f: &DirectFixture, g: &DynamicGraphState| {
+        DeliverySource::auto_materials(
+            &DeliveryInvocation {
+                run: &f.running(),
+                ..f.invocation(ConversationRunMode::Auto)
+            },
+            g,
+            &branch,
+        )
+    };
+    let source = allocate(&f, &g).unwrap();
+    assert!(!source.validate(&owner()), "cannot begin a draft");
+    assert!(source.matches_material_turn(&f.prompt, &f.lifecycle));
+    f.prompt.retry_attempt += 1;
+    assert!(!source.matches_material_turn(&f.prompt, &f.lifecycle));
+    f.hidden_control("repair");
+    assert!(allocate(&f, &g).is_none());
+    f.prompt.hidden_from_chat = false;
+    for change in [
+        (|g: &mut DynamicGraphState| g.nodes[0].kind = DynamicNodeKind::Merge)
+            as fn(&mut DynamicGraphState),
+        |g| g.nodes[0].kind = DynamicNodeKind::WorkflowInvocation,
+        |g| g.nodes[0].child_run_id = Some("child".into()),
+        |g| g.groups[0].parent_group_id = Some("parent".into()),
+        |g| g.groups[0].status = DynamicGroupStatus::Closed,
+        |g| g.run.parent_attempt_id = "old".into(),
+        |g| g.nodes[0].begin_runtime_execution("new-job", "2"),
+        |g| g.nodes[0].group_id = Some("other".into()),
+    ] {
+        let mut other = g.clone();
+        change(&mut other);
+        assert!(allocate(&f, &other).is_none());
+    }
+}
+
+#[test]
+fn auto_branch_materials_survive_a_sibling_workspace_checkpoint() {
+    let f = auto_worker(&owner());
+    let mut g = branch_graph(&f);
+    let branch = AutoBranch::declared(&f.locator, &g, &g.nodes[0], Some(MATERIALS_MARKER)).unwrap();
+    let mut run = f.running();
+    let source = DeliverySource::auto_materials(
+        &DeliveryInvocation {
+            run: &run,
+            ..f.invocation(ConversationRunMode::Auto)
+        },
+        &g,
+        &branch,
+    )
+    .unwrap();
+    // A sibling's End checkpoints its own worktree while this leaf is still running.
+    g.run.phase = crate::dynamic::DynamicRunPhase::PreparingWorkspace;
+    run.execution.phase = RuntimeExecutionPhase::PreparingWorkspace;
+    let call = DeliveryInvocation {
+        run: &run,
+        ..f.invocation(ConversationRunMode::Auto)
+    };
+    assert!(source.can_freeze(&call, &f.lifecycle, None));
+    assert!(DeliverySource::auto_materials(&call, &g, &branch).is_some());
+    g.nodes[0].runtime_execution_phase = Some(RuntimeExecutionPhase::PreparingWorkspace);
+    assert!(DeliverySource::auto_materials(&call, &g, &branch).is_none());
+}
+
+#[test]
+fn auto_materials_require_an_unambiguous_end_and_the_actual_merge_acceptance_path() {
+    let f = auto_worker(&owner());
+    let mut g = branch_graph(&f);
+    let branch = AutoBranch::declared(&f.locator, &g, &g.nodes[0], Some(MATERIALS_MARKER)).unwrap();
+    let source = DeliverySource::auto_materials(
+        &DeliveryInvocation {
+            run: &f.running(),
+            ..f.invocation(ConversationRunMode::Auto)
+        },
+        &g,
+        &branch,
+    )
+    .unwrap();
+    let mut acceptance = g.nodes[0].clone();
+    acceptance.id = "accept".into();
+    acceptance.kind = DynamicNodeKind::Acceptance;
+    acceptance.depends_on = vec!["merge".into()];
+    acceptance.begin_runtime_execution("accept-job", "2");
+    complete_auto_end(&mut g);
+    g.nodes[0].complete_runtime_execution("2");
+    g.run.status = DynamicRunStatus::Running;
+    g.run.outcome = None;
+    g.run.current_node_ids = vec![acceptance.id.clone()];
+    let mut merge = g.nodes[0].clone();
+    merge.id = "merge".into();
+    merge.kind = DynamicNodeKind::Merge;
+    merge.depends_on = vec!["leaf".into()];
+    g.groups[0].status = DynamicGroupStatus::Accepting;
+    g.groups[0].merge_node_id = Some(merge.id.clone());
+    g.groups[0].acceptance_node_id = Some(acceptance.id.clone());
+    g.groups[0].terminal_node_ids = merge.depends_on.clone();
+    let target = PromptFileAttemptLocator {
+        node_id: acceptance.id.clone(),
+        ..f.locator.clone()
+    };
+    g.nodes.extend([merge, acceptance]);
+    let feeds = |g: &DynamicGraphState| branch.feeds(&source, "proposal", &target, g);
+    assert!(feeds(&g));
+    assert!(!branch.feeds(
+        &source,
+        "proposal",
+        &PromptFileAttemptLocator {
+            outer_attempt_id: Some("older".into()),
+            ..target.clone()
+        },
+        &g
+    ));
+    for change in [
+        (|g: &mut DynamicGraphState| g.nodes[0].outcome = Some(NodeOutcome::Failure))
+            as fn(&mut DynamicGraphState),
+        |g| g.groups[0].terminal_node_ids.clear(),
+        |g| g.nodes[0].group_id = Some("other".into()),
+        |g| g.nodes[1].outcome = Some(NodeOutcome::Failure),
+        |g| g.nodes[1].depends_on.clear(),
+        |g| g.nodes[2].depends_on.clear(),
+        |g| g.groups[0].acceptance_node_id = Some("replacement".into()),
+        |g| g.groups[0].parent_group_id = Some("nested".into()),
+        |g| g.proposals[0].validation_status = DynamicProposalValidationStatus::Rejected,
+        |g| g.proposals.push(g.proposals[0].clone()),
+        |g| g.proposals[0].id = "replaced".into(),
+        |g| g.proposals[0].dynamic_run_id = "other".into(),
+        |g| g.proposals[0].parsed["next"] = json!({"type":"single", "node":{"id":"next", "kind":"worker", "title":"redo", "task":"redo"}}),
+    ] {
+        let mut other = g.clone();
+        change(&mut other);
+        assert!(!feeds(&other));
+    }
+}
+
 #[test]
 fn auto_publishes_the_visible_business_result_after_hidden_runtime_finalize() {
     let (_tmp, paths, task) = setup();

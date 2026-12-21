@@ -55,23 +55,20 @@ impl DeliveryTurn {
             RUNTIME_REMOTE_TASK_DELIVERY.resolve(language),
             self.path(),
             self.schema_json(),
-            self.materials
-                .as_ref()
-                .map(|set| set.files.attachments.as_slice())
-                .unwrap_or_default(),
+            self.material_entries().map(|(_, attachment)| attachment),
         )
     }
 }
 
-fn render_section(
+fn render_section<'a>(
     template: &str,
     directory: &Path,
     schema_json: &[u8],
-    materials: &[Attachment],
+    materials: impl IntoIterator<Item = &'a Attachment>,
 ) -> Result<PromptHiddenSection, DeliveryPromptError> {
     // Never serialize the private manifest, snapshot location or file digests.
     let summaries: Vec<_> = materials
-        .iter()
+        .into_iter()
         .map(|a| {
             serde_json::json!({
                 "id": a.field,

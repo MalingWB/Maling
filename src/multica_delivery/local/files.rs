@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use cap_primitives::fs as cap;
@@ -38,6 +39,8 @@ pub enum FileError {
     AttachmentLimit { field: String },
     #[error("delivery_invalid_materials")]
     InvalidMaterials,
+    #[error("delivery_material_capacity")]
+    MaterialCapacity,
     #[error("delivery_material_unregistered")]
     UnregisteredMaterial { field: String },
     #[error("delivery_invalid_snapshot")]
@@ -68,12 +71,60 @@ fn blob_name(field: &str) -> String {
     blake3::hash(field.as_bytes()).to_hex().to_string()
 }
 
+/// One binding's in-flight copies and live material snapshots. The final draft
+/// has its own preflight and persistent quota; neither uses this lock.
+#[derive(Debug, Default)]
+pub(super) struct MaterialBudget {
+    used: parking_lot::Mutex<MaterialUsage>,
+}
+
+#[derive(Debug, Default)]
+struct MaterialUsage {
+    count: usize,
+    bytes: u64,
+}
+
+#[derive(Debug)]
+struct MaterialReservation {
+    budget: Arc<MaterialBudget>,
+    usage: MaterialUsage,
+}
+
+impl MaterialBudget {
+    fn reserve(
+        self: &Arc<Self>,
+        count: usize,
+        bytes: u64,
+    ) -> Result<MaterialReservation, FileError> {
+        let mut used = self.used.lock();
+        if count > MAX_LOCAL_ATTACHMENTS - used.count || bytes > MAX_ATTACHMENT_BYTES - used.bytes {
+            return Err(FileError::MaterialCapacity);
+        }
+        used.count += count;
+        used.bytes += bytes;
+        Ok(MaterialReservation {
+            budget: Arc::clone(self),
+            usage: MaterialUsage { count, bytes },
+        })
+    }
+}
+
+impl Drop for MaterialReservation {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock();
+        used.count -= self.usage.count;
+        used.bytes -= self.usage.bytes;
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Frozen {
     pub(super) result: Vec<u8>,
     pub(super) attachments: Vec<Attachment>,
     id: String,
     dir: TempDir,
+    // Drop the temporary directory before returning its capacity.
+    _reservation: Option<MaterialReservation>,
 }
 
 impl Frozen {
@@ -140,12 +191,17 @@ impl OutputDir {
         Ok(())
     }
 
-    pub(super) fn freeze_materials(&self, root: &Path) -> Result<Frozen, FileError> {
+    pub(super) fn freeze_materials(
+        &self,
+        root: &Path,
+        budget: &Arc<MaterialBudget>,
+    ) -> Result<Frozen, FileError> {
         self.freeze_files(
             root,
             MATERIALS,
             MAX_MATERIALS_BYTES,
             FileError::InvalidMaterials,
+            Some(budget),
             |bytes| {
                 // Serde accepts positional arrays for structs; this wire format is object-only.
                 if bytes.trim_ascii_start().first() != Some(&b'{') {
@@ -178,17 +234,18 @@ impl OutputDir {
         )
     }
 
-    pub(super) fn freeze(
+    pub(super) fn freeze<'a>(
         &self,
         root: &Path,
         schema: &OutputSchema,
-        materials: Option<&Frozen>,
+        materials: impl IntoIterator<Item = (&'a str, &'a Attachment)> + Clone,
     ) -> Result<Frozen, FileError> {
         self.freeze_files(
             root,
             RESULT,
             MAX_DELIVERY_BYTES,
             FileError::Delivery(DeliveryError::TooLarge),
+            None,
             |bytes| {
                 let delivery = parse_delivery_v1(bytes).map_err(FileError::Delivery)?;
                 schema.validate(&delivery)?;
@@ -196,16 +253,14 @@ impl OutputDir {
                 for (field, value) in delivery.fields().into_iter().flatten() {
                     let (name, source, material_digest) = match value {
                         FieldValue::Material(id) => {
-                            let missing = || FileError::UnregisteredMaterial {
-                                field: field.clone(),
-                            };
-                            let set = materials.ok_or_else(missing)?;
-                            let material = set
-                                .attachments
-                                .iter()
-                                .find(|a| &a.field == id)
-                                .ok_or_else(missing)?;
-                            let source = snapshot_source(root, set.id(), material)?;
+                            let (snapshot, material) = materials
+                                .clone()
+                                .into_iter()
+                                .find(|(_, a)| &a.field == id)
+                                .ok_or_else(|| FileError::UnregisteredMaterial {
+                                    field: field.clone(),
+                                })?;
+                            let source = snapshot_source(root, snapshot, material)?;
                             (&material.name, source, Some(material.digest))
                         }
                         FieldValue::File(name) => (name, Source::open(&self.files, name)?, None),
@@ -229,6 +284,7 @@ impl OutputDir {
         manifest: &str,
         limit: usize,
         too_large: FileError,
+        budget: Option<&Arc<MaterialBudget>>,
         resolve: impl FnOnce(&[u8]) -> Result<Vec<Input>, FileError>,
     ) -> Result<Frozen, FileError> {
         self.check_anchors(root)?;
@@ -251,6 +307,9 @@ impl OutputDir {
                 })?;
         }
 
+        let reservation = budget
+            .map(|budget| budget.reserve(sources.len(), MAX_ATTACHMENT_BYTES - remaining))
+            .transpose()?;
         let id = Uuid::new_v4().to_string();
         let dir = Builder::new()
             .prefix(&snapshot_name(&id)?)
@@ -298,6 +357,7 @@ impl OutputDir {
             attachments,
             id,
             dir,
+            _reservation: reservation,
         })
     }
 }

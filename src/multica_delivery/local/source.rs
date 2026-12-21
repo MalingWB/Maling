@@ -16,9 +16,10 @@ use crate::{
     domain::{NodeOutcome, NodeType, RunOutcome, RunStatus},
     dsl::{NodeDsl, ValidatedWorkflow},
     dynamic::{
-        DynamicGraphState, DynamicNodeKind, DynamicNodeState, DynamicNodeStatus,
+        DynamicGraphState, DynamicGroupState, DynamicGroupStatus, DynamicNext,
+        DynamicNodeCompletion, DynamicNodeKind, DynamicNodeState, DynamicNodeStatus,
         DynamicProposalValidationStatus, DynamicRunStatus, dynamic_graph_has_active_leaf,
-        validate_dynamic_node_state, validate_dynamic_run_state,
+        validate_dynamic_group_state, validate_dynamic_node_state, validate_dynamic_run_state,
     },
     multica_delivery::{safe_file_name, valid_key},
     provider::{UserPromptRenderMode, workspace_files::PromptFileAttemptLocator},
@@ -42,6 +43,10 @@ enum Producer {
     Direct(DirectDeliveryTurn),
     Workflow,
     Auto,
+    // Only the invocation identity is shared with authors. This capability
+    // cannot begin a draft or cross the persistence boundary.
+    #[serde(skip)]
+    AutoMaterials,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,6 +160,32 @@ impl DeliverySource {
         Self::from_call(call, Producer::Auto)
     }
 
+    pub(crate) fn auto_materials(
+        call: &DeliveryInvocation<'_>,
+        graph: &DynamicGraphState,
+        branch: &AutoBranch,
+    ) -> Option<Self> {
+        if !AutoBranch::outer_running(call.run) || !branch.running(call.locator, graph) {
+            return None;
+        }
+        Self::from_call(call, Producer::AutoMaterials)
+    }
+
+    pub(crate) fn matches_material_turn(
+        &self,
+        prompt: &AcpPromptRetryState,
+        lifecycle: &AcpLifecycleHeader,
+    ) -> bool {
+        self.producer == Producer::AutoMaterials
+            && completed_prompt(prompt, lifecycle, None)
+            && if prompt.hidden_from_chat {
+                // The caller separately checks the exact admitted control owner.
+                prompt.prompt_event_id.as_ref() != Some(&self.prompt_event_id)
+            } else {
+                self.matches_business(prompt)
+            }
+    }
+
     fn from_call(call: &DeliveryInvocation<'_>, producer: Producer) -> Option<Self> {
         let source = Self {
             locator: call.locator.clone(),
@@ -169,7 +200,8 @@ impl DeliverySource {
     }
 
     pub(super) fn validate(&self, owner: &RemoteRetryOwner) -> bool {
-        self.valid_identity()
+        self.producer != Producer::AutoMaterials
+            && self.valid_identity()
             && self.locator.project_id == owner.project_id
             && self.locator.task_uuid.as_ref() == Some(&owner.task_uuid)
             && self.run_uuid == owner.run_uuid
@@ -182,7 +214,7 @@ impl DeliverySource {
             Producer::Direct(_) | Producer::Workflow => {
                 l.outer_node_id.is_none() && l.outer_attempt_id.is_none()
             }
-            Producer::Auto => {
+            Producer::Auto | Producer::AutoMaterials => {
                 l.outer_node_id.as_deref().is_some_and(safe_file_name)
                     && l.outer_attempt_id.as_deref().is_some_and(safe_file_name)
             }
@@ -218,7 +250,7 @@ impl DeliverySource {
         let mode = match self.producer {
             Producer::Direct(_) => ConversationRunMode::Direct,
             Producer::Workflow => ConversationRunMode::Workflow,
-            Producer::Auto => ConversationRunMode::Auto,
+            Producer::Auto | Producer::AutoMaterials => ConversationRunMode::Auto,
         };
         let run = call.run;
         let l = &self.locator;
@@ -245,7 +277,11 @@ impl DeliverySource {
         lifecycle: &AcpLifecycleHeader,
         pending: Option<&AcpPromptInteractionIdentity>,
     ) -> bool {
-        (running(call.run) || successful(call.run))
+        let eligible = match self.producer {
+            Producer::AutoMaterials => AutoBranch::outer_running(call.run),
+            _ => running(call.run) || successful(call.run),
+        };
+        eligible
             && self.matches_business(call.prompt)
             && self.matches_execution(call)
             && completed_prompt(call.prompt, lifecycle, pending)
@@ -455,9 +491,7 @@ pub(crate) fn final_worker(workflow: &ValidatedWorkflow, id: &str) -> bool {
             == WorkflowDesignation::Final)
 }
 
-/// A dynamic leaf that may end the outer node directly: a worker or acceptance
-/// node of the top-level graph, not a nested group member or a child Run.
-pub(crate) fn outer_candidate(
+fn dynamic_leaf(
     l: &PromptFileAttemptLocator,
     graph: &DynamicGraphState,
     node: &DynamicNodeState,
@@ -473,11 +507,182 @@ pub(crate) fn outer_candidate(
         && node.id == l.node_id
         && app::dynamic_attempt_id(node) == l.attempt_id
         && node.child_run_id.is_none()
+}
+
+/// A dynamic leaf that may end the outer node directly, not a branch or child Run.
+pub(crate) fn outer_candidate(
+    l: &PromptFileAttemptLocator,
+    graph: &DynamicGraphState,
+    node: &DynamicNodeState,
+) -> bool {
+    dynamic_leaf(l, graph, node)
         && matches!(
             node.kind,
             DynamicNodeKind::Worker | DynamicNodeKind::Acceptance
         )
         && app::dynamic_end_summary_is_outer_handoff(graph, node)
+}
+
+fn unique_node<'a>(graph: &'a DynamicGraphState, id: &str) -> Option<&'a DynamicNodeState> {
+    let mut nodes = graph.nodes.iter().filter(|node| node.id == id);
+    let node = nodes.next()?;
+    nodes.next().is_none().then_some(node)
+}
+
+fn top_group<'a>(
+    graph: &'a DynamicGraphState,
+    node: &DynamicNodeState,
+) -> Option<&'a DynamicGroupState> {
+    let id = node.group_id.as_ref()?;
+    let mut groups = graph.groups.iter().filter(|group| &group.id == id);
+    let group = groups.next()?;
+    (groups.next().is_none()
+        && group.parent_group_id.is_none()
+        && group.dynamic_run_id == graph.run.id)
+        .then_some(group)
+}
+
+/// A dynamic attempt is fixed. The scheduler's execution ID, not that attempt,
+/// distinguishes a new invocation of the same branch after pause/continue.
+pub(crate) struct AutoBranch {
+    dynamic_run_id: String,
+    group_id: String,
+    pub(crate) execution_id: String,
+}
+
+impl AutoBranch {
+    pub(crate) fn declared(
+        locator: &PromptFileAttemptLocator,
+        graph: &DynamicGraphState,
+        node: &DynamicNodeState,
+        profile: Option<&str>,
+    ) -> Option<Self> {
+        if !declares_materials(Some(&node.task), profile) {
+            return None;
+        }
+        let branch = Self {
+            dynamic_run_id: graph.run.id.clone(),
+            group_id: node.group_id.clone()?,
+            execution_id: node.runtime_execution_id.clone()?,
+        };
+        branch.running_node(locator, graph, node).then_some(branch)
+    }
+
+    // A sibling's End checkpoints its worktree while our leaf remains active.
+    // The aggregate phase is not the leaf's execution lease.
+    pub(crate) fn outer_running(run: &RunState) -> bool {
+        running(run)
+            || (run.status == RunStatus::Running
+                && run.execution.phase == RuntimeExecutionPhase::PreparingWorkspace)
+    }
+
+    pub(crate) fn running(&self, l: &PromptFileAttemptLocator, graph: &DynamicGraphState) -> bool {
+        unique_node(graph, &l.node_id).is_some_and(|node| self.running_node(l, graph, node))
+    }
+
+    fn running_node(
+        &self,
+        l: &PromptFileAttemptLocator,
+        graph: &DynamicGraphState,
+        node: &DynamicNodeState,
+    ) -> bool {
+        graph.run.status == DynamicRunStatus::Running
+            && graph.run.id == self.dynamic_run_id
+            && node.kind == DynamicNodeKind::Worker
+            && node.status == DynamicNodeStatus::Running
+            && node.runtime_execution_id.as_ref() == Some(&self.execution_id)
+            && valid_key(&self.execution_id)
+            && dynamic_leaf(l, graph, node)
+            && top_group(graph, node).is_some_and(|group| {
+                group.id == self.group_id
+                    && group.status == DynamicGroupStatus::Open
+                    && validate_dynamic_group_state(group).is_ok()
+            })
+    }
+
+    /// Called after the scheduler has applied the matching execution, and again
+    /// at Acceptance. A rejected proposal followed by a valid repair is allowed.
+    pub(crate) fn accepted_end<'a>(
+        &self,
+        source: &DeliverySource,
+        graph: &'a DynamicGraphState,
+    ) -> Option<&'a str> {
+        let l = &source.locator;
+        let node = unique_node(graph, &l.node_id)?;
+        let group = top_group(graph, node)?;
+        if source.producer != Producer::AutoMaterials
+            || graph.run.id != self.dynamic_run_id
+            || group.id != self.group_id
+            || node.kind != DynamicNodeKind::Worker
+            || !dynamic_leaf(l, graph, node)
+            || !completed_successfully(node)
+            || !group.terminal_node_ids.contains(&node.id)
+        {
+            return None;
+        }
+        let mut accepted = graph.proposals.iter().filter(|p| {
+            p.source_node_id == node.id
+                && p.validation_status == DynamicProposalValidationStatus::Accepted
+        });
+        let end = accepted.next()?;
+        if accepted.next().is_some()
+            || end.dynamic_run_id != self.dynamic_run_id
+            || !valid_key(&end.id)
+        {
+            return None;
+        }
+        let completion: DynamicNodeCompletion = serde_json::from_value(end.parsed.clone()).ok()?;
+        matches!(completion.next, DynamicNext::End).then_some(end.id.as_str())
+    }
+
+    pub(crate) fn feeds(
+        &self,
+        source: &DeliverySource,
+        proposal_id: &str,
+        target: &PromptFileAttemptLocator,
+        graph: &DynamicGraphState,
+    ) -> bool {
+        let Some(acceptance) = unique_node(graph, &target.node_id) else {
+            return false;
+        };
+        let Some(group) = top_group(graph, acceptance) else {
+            return false;
+        };
+        let Some(merge) = group
+            .merge_node_id
+            .as_deref()
+            .and_then(|id| unique_node(graph, id))
+        else {
+            return false;
+        };
+        let l = &source.locator;
+        l.project_id == target.project_id
+            && l.task_id == target.task_id
+            && l.task_uuid == target.task_uuid
+            && l.branch_id == target.branch_id
+            && graph.run.status == DynamicRunStatus::Running
+            && group.id == self.group_id
+            && group.status == DynamicGroupStatus::Accepting
+            && group.acceptance_node_id.as_ref() == Some(&acceptance.id)
+            && acceptance.kind == DynamicNodeKind::Acceptance
+            && acceptance.status == DynamicNodeStatus::Running
+            && outer_candidate(target, graph, acceptance)
+            && acceptance.depends_on.as_slice() == std::slice::from_ref(&merge.id)
+            && merge.kind == DynamicNodeKind::Merge
+            && merge.group_id == acceptance.group_id
+            && merge.dynamic_run_id == self.dynamic_run_id
+            && merge.child_run_id.is_none()
+            && completed_successfully(merge)
+            && merge.depends_on.contains(&l.node_id)
+            && self.accepted_end(source, graph) == Some(proposal_id)
+    }
+}
+
+fn completed_successfully(node: &DynamicNodeState) -> bool {
+    node.status == DynamicNodeStatus::Completed
+        && node.outcome == Some(NodeOutcome::Success)
+        && node.runtime_execution_id.is_none()
+        && node.runtime_execution_phase == Some(RuntimeExecutionPhase::Terminal)
 }
 
 fn accepted_end(l: &PromptFileAttemptLocator, graph: &DynamicGraphState) -> bool {

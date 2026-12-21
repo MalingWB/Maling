@@ -46,16 +46,24 @@ fn record(store: &DeliveryStore, task: &DeliveryTask) -> DeliveryRecord {
         .unwrap()
 }
 
-fn offer(store: &DeliveryStore, task: &DeliveryTask) -> Arc<FrozenMaterials> {
+fn material_turn(store: &DeliveryStore, task: &DeliveryTask, names: &[&str]) -> MaterialTurn {
     let turn = store.begin_materials(task).unwrap();
-    let path = turn.output.path().to_owned();
+    let path = turn.output.path();
     fs::write(
         path.join("materials.json"),
-        br#"{"files":["report.html","unused.txt"]}"#,
+        serde_json::json!({"files": names}).to_string(),
     )
     .unwrap();
+    for name in names {
+        fs::write(path.join("files").join(name), b"ignored").unwrap();
+    }
+    turn
+}
+
+fn offer(store: &DeliveryStore, task: &DeliveryTask) -> Arc<FrozenMaterials> {
+    let turn = material_turn(store, task, &["report.html", "unused.txt"]);
+    let path = turn.output.path().to_owned();
     fs::write(path.join("files/report.html"), b"producer bytes").unwrap();
-    fs::write(path.join("files/unused.txt"), b"ignored").unwrap();
     let set = store.freeze_materials(turn).unwrap();
     assert!(!path.exists());
     Arc::new(set)
@@ -192,6 +200,128 @@ fn materials_expose_only_public_summaries_and_commit_selected_bytes_as_normal_at
 }
 
 #[test]
+fn same_named_materials_resolve_to_each_offered_snapshot_and_not_the_author_file() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let branch = |contents: &str| {
+        let producer = material_turn(&store, &task, &["report.html"]);
+        fs::write(producer.output.path().join("files/report.html"), contents).unwrap();
+        Arc::new(store.freeze_materials(producer).unwrap())
+    };
+    let left = branch("left");
+    let right = branch("right");
+    let left_id = &left.files.attachments[0].field;
+    let right_id = &right.files.attachments[0].field;
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let schema = br#"[{"key":"first","type":"file"},{"key":"second","type":"file"},{"key":"own","type":"file"}]"#;
+    let turn = store
+        .begin(&task, Some(schema), f.source.clone(), 0)
+        .unwrap()
+        .with_materials(left.clone())
+        .unwrap()
+        .with_materials(right.clone())
+        .unwrap();
+    let summaries = serde_json::json!([
+        {"id":left_id, "name":"report.html", "type":"text/html"},
+        {"id":right_id, "name":"report.html", "type":"text/html"}
+    ])
+    .to_string();
+    let section = turn.system_section(DesktopLanguage::En).unwrap();
+    assert!(section.content.lines().any(|line| line == summaries));
+    for set in [&left, &right] {
+        assert!(!section.content.contains(set.files.id()));
+    }
+    fs::write(turn.path().join("files/report.html"), b"author").unwrap();
+    let result = serde_json::json!({"conclusion":"pass", "fields":{
+        "first":{"material_id":right_id}, "second":{"material_id":left_id}, "own":{"file":"report.html"}
+    }});
+    write_result(&turn, result.to_string().as_bytes());
+    drop((left, right));
+    let revision = store.promote(turn, &f.finish()).unwrap();
+    for (field, expected) in [("first", "right"), ("second", "left"), ("own", "author")] {
+        let file = store
+            .open_attachment(&task.owner, &task.remote_task_id, revision, field)
+            .unwrap();
+        assert_eq!(std::io::read_to_string(file).unwrap(), expected);
+    }
+}
+
+#[test]
+fn parallel_materials_reserve_whole_manifests_until_the_last_snapshot_reference_drops() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let retained = offer(&store, &task);
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let turns = std::array::from_fn::<_, 2, _>(|_| material_turn(&store, &task, &names));
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let freeze = |turn| {
+            barrier.wait();
+            store.freeze_materials(turn)
+        };
+        turns
+            .map(|turn| scope.spawn(move || freeze(turn)))
+            .map(|join| join.join().unwrap())
+    });
+    let winner = match results {
+        [
+            Ok(winner),
+            Err(StoreError::File(FileError::MaterialCapacity)),
+        ]
+        | [
+            Err(StoreError::File(FileError::MaterialCapacity)),
+            Ok(winner),
+        ] => Arc::new(winner),
+        _ => panic!("exactly one whole manifest must fit"),
+    };
+    let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+    let author = store
+        .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), 0)
+        .unwrap()
+        .with_materials(retained.clone())
+        .unwrap()
+        .with_materials(winner.clone())
+        .unwrap();
+    drop(winner);
+    assert!(matches!(
+        store.freeze_materials(material_turn(&store, &task, &["extra"])),
+        Err(StoreError::File(FileError::MaterialCapacity))
+    ));
+    let result = serde_json::json!({"conclusion":"pass", "fields":{
+        "report":{"material_id":retained.files.attachments[0].field}
+    }});
+    write_result(&author, result.to_string().as_bytes());
+    let revision = store.promote(author, &f.finish()).unwrap();
+    let file = store
+        .open_attachment(&task.owner, &task.remote_task_id, revision, "report")
+        .unwrap();
+    assert_eq!(std::io::read_to_string(file).unwrap(), "producer bytes");
+    store
+        .freeze_materials(material_turn(&store, &task, &names))
+        .unwrap();
+}
+
+#[test]
+fn combined_material_bytes_are_checked_against_live_snapshots_before_copy() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let retained = offer(&store, &task);
+    let turn = material_turn(&store, &task, &["big"]);
+    File::create(turn.output.path().join("files/big"))
+        .unwrap()
+        .set_len(files::MAX_ATTACHMENT_BYTES)
+        .unwrap();
+    assert!(matches!(
+        store.freeze_materials(turn),
+        Err(StoreError::File(FileError::MaterialCapacity))
+    ));
+    drop(retained);
+    store
+        .freeze_materials(material_turn(&store, &task, &["small"]))
+        .unwrap();
+}
+
+#[test]
 fn materials_bind_the_full_claim_root_and_exact_offered_set() {
     let (_tmp, paths, task) = setup();
     let (_other, other_paths, _) = setup();
@@ -204,10 +334,18 @@ fn materials_bind_the_full_claim_root_and_exact_offered_set() {
     let mut different = task.clone();
     different.flow_round += 1;
     let set = offer(&store, &task);
+    let mut collision = offer(&store, &task);
+    Arc::get_mut(&mut collision).unwrap().files.attachments[1].field =
+        set.files.attachments[0].field.clone();
     let mut revision = 0;
-    for (retry, foreign) in [offer(&store, &different), offer(&peer, &task)]
-        .into_iter()
-        .enumerate()
+    for (retry, foreign) in [
+        offer(&store, &different),
+        offer(&peer, &task),
+        set.clone(),
+        collision,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let f = DirectFixture::new(&task.owner, &format!("prompt-{retry}"), 0);
         let author = store
@@ -215,7 +353,10 @@ fn materials_bind_the_full_claim_root_and_exact_offered_set() {
             .unwrap();
         revision = author.revision();
         assert!(matches!(
-            author.with_materials(foreign),
+            author
+                .with_materials(set.clone())
+                .unwrap()
+                .with_materials(foreign),
             Err(StoreError::InvalidSource)
         ));
     }
@@ -225,6 +366,8 @@ fn materials_bind_the_full_claim_root_and_exact_offered_set() {
         .begin(&task, Some(REPORT_SCHEMA), f.source.clone(), revision)
         .unwrap()
         .with_materials(set)
+        .unwrap()
+        .with_materials(offer(&store, &task))
         .unwrap();
     let result = serde_json::json!({"conclusion":"pass", "fields":{"report":{"material_id":stale.files.attachments[0].field}}});
     write_result(&author, result.to_string().as_bytes());

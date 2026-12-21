@@ -16,6 +16,7 @@ use jsonschema::error::{ValidationError, ValidationErrorKind};
 use parking_lot::ReentrantMutex;
 use walkdir::WalkDir;
 
+use super::delivery::{AutoJob, AutoMaterials, DeliveryNode};
 use crate::acp::elicitation::cancel_pending_elicitation_requests;
 use crate::acp::events::annotate_runtime_control_output;
 use crate::acp::permission::cancel_pending_permission_requests;
@@ -9032,7 +9033,8 @@ fn drive_dynamic_graph(
     ctx: &DynamicExecutionContext<'_>,
     graph: &mut DynamicGraphState,
 ) -> Result<()> {
-    let (tx, rx) = mpsc::channel::<DynamicExecutionMessage>();
+    let (tx, rx) = mpsc::channel::<(DynamicExecutionMessage, AutoJob)>();
+    let mut materials = AutoMaterials::default();
     let (resume_tx, resume_rx) = mpsc::channel::<DynamicResumeOverride>();
     let (_resume_registration, pending_startup_resumes) =
         register_dynamic_resume_channel(ctx, resume_tx)?;
@@ -9100,8 +9102,13 @@ fn drive_dynamic_graph(
                 }),
             );
         }
-        let launched_node_ids =
-            launch_ready_dynamic_nodes(ctx, graph, &tx, &mut launch_resume_overrides)?;
+        let launched_node_ids = launch_ready_dynamic_nodes(
+            ctx,
+            graph,
+            &tx,
+            &mut launch_resume_overrides,
+            &mut materials,
+        )?;
         if !launched_node_ids.is_empty() {
             dynamic_event_best_effort(
                 ctx,
@@ -9175,7 +9182,7 @@ fn drive_dynamic_graph(
                 last_waiting_workers_event_at = Some(Instant::now());
             }
             drop(state_guard);
-            let message = match rx.recv_timeout(Duration::from_millis(200)) {
+            let (message, job) = match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(message) => message,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -9195,7 +9202,7 @@ fn drive_dynamic_graph(
                 ),
                 &ctx.app.paths.repo_root,
             )?;
-            apply_dynamic_execution_message(ctx, graph, message)?;
+            apply_dynamic_job(ctx, graph, message, &job, &mut materials)?;
             if graph.run.status == DynamicRunStatus::Paused {
                 return Ok(());
             }
@@ -9205,7 +9212,7 @@ fn drive_dynamic_graph(
         if dynamic_graph_has_paused_leaf(graph) {
             if dynamic_graph_has_active_leaf(graph) {
                 drop(state_guard);
-                let message = match rx.recv_timeout(Duration::from_millis(200)) {
+                let (message, job) = match rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(message) => message,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -9225,7 +9232,7 @@ fn drive_dynamic_graph(
                     ),
                     &ctx.app.paths.repo_root,
                 )?;
-                apply_dynamic_execution_message(ctx, graph, message)?;
+                apply_dynamic_job(ctx, graph, message, &job, &mut materials)?;
                 if graph.run.status == DynamicRunStatus::Paused {
                     return Ok(());
                 }
@@ -9615,8 +9622,9 @@ fn discard_revoked_dynamic_resume_before_launch(
 fn launch_ready_dynamic_nodes(
     ctx: &DynamicExecutionContext<'_>,
     graph: &mut DynamicGraphState,
-    tx: &mpsc::Sender<DynamicExecutionMessage>,
+    tx: &mpsc::Sender<(DynamicExecutionMessage, AutoJob)>,
     launch_resume_overrides: &mut Vec<DynamicResumeOverride>,
+    materials: &mut AutoMaterials,
 ) -> Result<Vec<String>> {
     // Parent/leaf resume can re-arm several paused branches together. Enforce
     // the bound at admission too, not just during Pending -> Ready promotion.
@@ -9687,6 +9695,7 @@ fn launch_ready_dynamic_nodes(
         let parent_continue_prompt_id = ctx.parent_continue_prompt_id.clone();
         let spawned_node_id = node_id_for_job.clone();
         let spawned_execution_id = node_clone.runtime_execution_id.clone();
+        let mut job = materials.launch(graph, &node_clone);
         thread::spawn(move || {
             let app = background_app;
             let node_id = node_id_for_job;
@@ -9709,6 +9718,7 @@ fn launch_ready_dynamic_nodes(
                     parent_continue_input,
                     parent_continue_prompt_id,
                     resume_override,
+                    &mut job,
                 )
             }))
             .unwrap_or_else(|payload| {
@@ -9726,7 +9736,7 @@ fn launch_ready_dynamic_nodes(
                 execution_id: spawned_execution_id,
                 result,
             };
-            let _ = tx.send(message);
+            let _ = tx.send((message, job));
         });
         dynamic_event_best_effort(
             ctx,
@@ -9858,6 +9868,29 @@ fn publish_dynamic_resume_requests(
     }
     ctx.app
         .publish_dynamic_runtime_resume_requests(&run, graph, node_ids);
+}
+
+fn apply_dynamic_job(
+    ctx: &DynamicExecutionContext<'_>,
+    graph: &mut DynamicGraphState,
+    message: DynamicExecutionMessage,
+    // Borrow the job so rejected snapshots drop after the caller's graph guard.
+    job: &AutoJob,
+    materials: &mut AutoMaterials,
+) -> Result<()> {
+    if !job.has_offer() {
+        return apply_dynamic_execution_message(ctx, graph, message);
+    }
+    // Successful completion clears the leaf execution ID. Capture the current
+    // lease before applying the result; an ignored stale message is also Ok(()).
+    let execution_id = graph
+        .nodes
+        .iter()
+        .find(|node| node.id == message.node_id)
+        .and_then(|node| node.runtime_execution_id.clone());
+    apply_dynamic_execution_message(ctx, graph, message)?;
+    materials.accept(graph, job, execution_id.as_deref());
+    Ok(())
 }
 
 fn apply_dynamic_execution_message(
@@ -10274,6 +10307,7 @@ fn execute_dynamic_node_job(
     parent_continue_input: Option<ConversationPromptInput>,
     parent_continue_prompt_id: Option<String>,
     resume_override: Option<DynamicResumeOverride>,
+    job: &mut AutoJob,
 ) -> Result<DynamicExecutionResult> {
     app.emit_lifecycle_event(RuntimeLifecycleEvent::NodeStarted {
         project_id: app.paths.project_id.clone(),
@@ -10385,7 +10419,7 @@ fn execute_dynamic_node_job(
 
     let result = match node.kind {
         DynamicNodeKind::Worker | DynamicNodeKind::Acceptance => {
-            execute_dynamic_worker(&ctx, &graph, node)
+            execute_dynamic_worker(&ctx, &graph, node, job)
         }
         DynamicNodeKind::WorkflowInvocation => {
             execute_dynamic_workflow_invocation(&ctx, &graph, node)
@@ -10433,6 +10467,7 @@ fn execute_dynamic_worker(
     ctx: &DynamicExecutionContext<'_>,
     graph: &DynamicGraphState,
     mut node: DynamicNodeState,
+    job: &mut AutoJob,
 ) -> Result<DynamicExecutionResult> {
     let workspace_started_at = Instant::now();
     let workspace_path = ensure_dynamic_workspace(graph, &node)?;
@@ -10694,6 +10729,17 @@ fn execute_dynamic_worker(
                 node.id
             )
         })?;
+        invocation.delivery = ctx.app.delivery_handle(
+            &invocation.runtime_context,
+            DeliveryNode::Dynamic {
+                graph,
+                node: &node,
+                profile_content: invocation.profile_content.as_deref(),
+                job,
+            },
+            resume_prompt_visibility,
+            user_prompt_render_mode,
+        )?;
         invocation.runtime_control_intent = runtime_control_intent;
         invocation.acp_execution = Some(Arc::clone(acp_execution.get_or_insert_default()));
         let attempt_dir = invocation.attempt_dir.clone();
@@ -14709,12 +14755,6 @@ fn build_dynamic_worker_invocation(
         &workspace_dir,
         &ctx.app.config.agents,
     )?);
-    let delivery = ctx.app.delivery_handle(
-        &runtime_context,
-        super::delivery::DeliveryNode::Dynamic { graph, node },
-        resume_prompt_visibility,
-        user_prompt_render_mode,
-    )?;
     let invocation = WorkerInvocation {
         invocation_kind: InvocationKind::WorkerGeneric,
         turn_control_mode: TurnControlMode::RuntimeControlled,
@@ -14736,7 +14776,8 @@ fn build_dynamic_worker_invocation(
             .cloned(),
         extra_system_sections,
         extra_hidden_sections,
-        delivery,
+        // Only a scheduled Worker/Acceptance job may supply delivery access.
+        delivery: None,
         acp_execution: None,
         task_instruction: Some(task_instruction.clone()),
         user_tips_instruction: dynamic_user_tips_instruction(ctx),
@@ -24326,7 +24367,7 @@ mod tests {
         let mut graph = test_dynamic_graph_at(repo_root, vec![node.clone()]);
         persist_dynamic_graph(&ctx, &mut graph).unwrap();
 
-        let result = execute_dynamic_worker(&ctx, &graph, node).unwrap();
+        let result = execute_dynamic_worker(&ctx, &graph, node, &mut AutoJob::default()).unwrap();
 
         assert_eq!(result.node.status, DynamicNodeStatus::Completed);
         assert_eq!(result.node.outcome, Some(NodeOutcome::Success));
@@ -24371,7 +24412,8 @@ mod tests {
         let mut graph = test_dynamic_graph_at(repo_root, vec![node.clone()]);
         persist_dynamic_graph(&ctx, &mut graph).unwrap();
 
-        let error = execute_dynamic_worker(&ctx, &graph, node).unwrap_err();
+        let error =
+            execute_dynamic_worker(&ctx, &graph, node, &mut AutoJob::default()).unwrap_err();
 
         assert_eq!(
             invocations.lock().unwrap().len(),
@@ -24429,7 +24471,7 @@ mod tests {
         let mut graph = test_dynamic_graph_at(repo_root, vec![node.clone()]);
         persist_dynamic_graph(&ctx, &mut graph).unwrap();
 
-        let result = execute_dynamic_worker(&ctx, &graph, node).unwrap();
+        let result = execute_dynamic_worker(&ctx, &graph, node, &mut AutoJob::default()).unwrap();
 
         assert_eq!(result.node.status, DynamicNodeStatus::Completed);
         assert_eq!(result.node.outcome, Some(NodeOutcome::Success));
@@ -25028,7 +25070,14 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut overrides = Vec::new();
 
-        let launched = launch_ready_dynamic_nodes(&ctx, &mut graph, &tx, &mut overrides).unwrap();
+        let launched = launch_ready_dynamic_nodes(
+            &ctx,
+            &mut graph,
+            &tx,
+            &mut overrides,
+            &mut AutoMaterials::default(),
+        )
+        .unwrap();
 
         assert!(launched.is_empty());
         assert!(

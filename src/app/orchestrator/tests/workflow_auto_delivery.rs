@@ -1009,6 +1009,11 @@ fn auto_single_successor_ends_with_its_own_delivery() {
 const ACCEPTANCE: &str = "group-core-accept";
 
 fn assert_auto_fanout(finished: &Finished, author: &str, acceptance_wrote: bool) {
+    assert_auto_fanout_graph(finished, author);
+    assert_auto_fanout_turns(wire_prompts(finished), author, acceptance_wrote);
+}
+
+fn assert_auto_fanout_graph(finished: &Finished, author: &str) -> DynamicGraphState {
     let run = success(finished);
     let round = run.current_round.as_deref().unwrap();
     let outer = run.current_node.as_deref().unwrap();
@@ -1098,10 +1103,17 @@ fn assert_auto_fanout(finished: &Finished, author: &str, acceptance_wrote: bool)
             .unwrap();
     assert!(finalize.hidden_from_chat && finalize.prompt_id.starts_with("artifact-finalize-"));
     assert_ne!(finalize.prompt_id, source.prompt_id);
+    graph
+}
 
+fn assert_auto_fanout_turns(
+    mut wire: Vec<serde_json::Value>,
+    author: &str,
+    acceptance_wrote: bool,
+) {
     // Only sibling turns can interleave. Preserve the order within each session
     // and across the merge barrier, without assuming which branch finished first.
-    let mut wire = wire_prompts(finished);
+    let continued = author == "worker-1";
     assert_eq!(wire.len(), if continued { 10 } else { 8 }, "{wire:?}");
     wire[1..5].sort_by(|a, b| a["node"].as_str().cmp(&b["node"].as_str()));
     let mut turns = vec![
@@ -1161,6 +1173,221 @@ fn auto_fanout_missing_acceptance_draft_never_falls_back_to_bootstrap() {
     assert_auto_fanout(&finished, ACCEPTANCE, false);
     let record = record(&finished);
     assert_eq!(record.revision, 2, "two begins, no publish");
+    assert!(record.draft.is_none());
+}
+
+fn fanout_materials(temp: &tempfile::TempDir, script: &str) -> Finished {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let revoke = script.ends_with("-revoke");
+    let revoked = Arc::new(AtomicBool::new(false));
+    let finished = run_fixture_with(temp, script, &auto_command(), |app, run, claim| {
+        if script.ends_with("-profile") {
+            let profile = app
+                .create_profile(crate::app::ProfileInput {
+                    name: "Report writer".into(),
+                    summary: "Write a report".into(),
+                    content: format!(
+                        "Prepare the report.\n{}",
+                        crate::multica_delivery::local::MATERIALS_MARKER
+                    ),
+                    dynamic_template: false,
+                })
+                .unwrap();
+            std::fs::write(app.paths.repo_root.join("wire-profile-id"), profile.id).unwrap();
+        }
+        let schema = br#"[{"key":"report","name":"Report","type":"file","required":true},
+                          {"key":"other","name":"Other","type":"file"}]"#;
+        let current = revoked.clone();
+        let app = app
+            .with_delivery(run, claim.clone(), Some(schema.to_vec()), 0, move |live| {
+                (live.uuid.as_ref() == Some(&claim.owner.run_uuid)
+                    && !current.load(Ordering::SeqCst))
+                .then(|| claim.clone())
+            })
+            .unwrap();
+        if !revoke {
+            return app;
+        }
+        // The candidate has been frozen and the Run durably completed, but publication
+        // must still consult the live claim. No scheduler timing is involved.
+        let target = run.id.clone();
+        let revoked = revoked.clone();
+        app.with_inline_lifecycle_subscriber(Arc::new(move |event| {
+            if let RuntimeLifecycleEvent::RunCompleted {
+                run_id,
+                outcome: RunOutcome::Success,
+                ..
+            } = event
+                && run_id == target
+            {
+                revoked.store(true, Ordering::SeqCst);
+            }
+        }))
+    });
+    assert_eq!(revoked.load(Ordering::SeqCst), revoke);
+    finished
+}
+
+fn assert_fanout_materials(finished: &Finished, author: &str, expected: usize, retry: bool) {
+    let graph = assert_auto_fanout_graph(finished, author);
+    let group = &graph.groups[0];
+    assert_eq!(group.child_workspace_ids.len(), 2);
+    for id in &group.child_workspace_ids {
+        let workspace = dynamic_workspace(&graph, id).unwrap();
+        assert_eq!(workspace.kind, WorkspaceKind::Worktree);
+        assert_eq!(workspace.status, WorkspaceStatus::Released);
+        // The runtime may recreate an empty cwd for session history after Git cleanup.
+        assert!(!workspace.path.join(".git").try_exists().unwrap());
+    }
+
+    let mut wire = wire_prompts(finished);
+    let mut directories = std::collections::HashSet::new();
+    for row in &wire {
+        let node = row["node"].as_str().unwrap();
+        let business = row["business"] == true;
+        let producer = business && matches!(node, "branch-a" | "branch-b");
+        assert_eq!(row["materials"].is_string(), producer, "{row:?}");
+        if let Some(path) = row["materials"]
+            .as_str()
+            .or_else(|| row["directory"].as_str())
+        {
+            assert!(directories.insert(path), "reused directory: {row:?}");
+            assert!(!std::path::Path::new(path).try_exists().unwrap(), "{row:?}");
+        }
+        let offered = row["offered"].as_array().unwrap();
+        if node != ACCEPTANCE || !business {
+            assert!(offered.is_empty(), "{row:?}");
+            continue;
+        }
+        assert_eq!(offered.len(), expected, "{row:?}");
+        let mut ids = std::collections::HashSet::new();
+        for (field, item) in ["report", "other"].into_iter().zip(offered) {
+            let id = item["id"].as_str().unwrap();
+            assert!(!id.is_empty() && ids.insert(id));
+            assert_eq!(
+                *item,
+                serde_json::json!({"id":id, "name":"report.html", "type":"text/html"})
+            );
+            assert_eq!(row["fields"][field]["material_id"], id);
+        }
+    }
+    if retry {
+        // Remove only the failed branch-a send; the original fanout assertions still
+        // check the successful business/control pairs and the merge barrier.
+        let failed = wire
+            .iter()
+            .position(|row| row["node"] == "branch-a")
+            .unwrap();
+        assert!(failed > 0 && wire[failed]["business"] == true);
+        wire.remove(failed);
+    }
+    assert_auto_fanout_turns(wire, author, true);
+}
+
+fn assert_fanout_snapshots(finished: &Finished, mut expected: Vec<&str>) {
+    use std::io::Read;
+    assert_published_pass(finished, ACCEPTANCE, Some("ai-dynamic"), 3);
+    let record = record(finished);
+    let draft = record.draft.as_ref().unwrap().fields().unwrap();
+    let wire = wire_prompts(finished);
+    let acceptance = wire
+        .iter()
+        .find(|row| row["node"] == ACCEPTANCE && row["business"] == true)
+        .unwrap();
+    assert_eq!(draft.len(), expected.len());
+    let store = DeliveryStore::open(&finished.paths).unwrap();
+    let mut actual = Vec::new();
+    for (field, value) in draft {
+        let crate::multica_delivery::FieldValue::Material(id) = value else {
+            panic!("{field} was not a selected material")
+        };
+        assert_eq!(acceptance["fields"][field]["material_id"], id.as_str());
+        let mut bytes = String::new();
+        store
+            .open_attachment(
+                &finished.claim.owner,
+                &finished.claim.remote_task_id,
+                record.revision,
+                field,
+            )
+            .unwrap()
+            .read_to_string(&mut bytes)
+            .unwrap();
+        actual.push(bytes);
+    }
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn auto_fanout_materials_same_name_survive_both_worktree_releases() {
+    let temp = tempdir().unwrap();
+    // branch-a declares in taskPath; branch-b declares only in the selected role body.
+    let finished = fanout_materials(&temp, "delivery-auto-fanout-materials-profile");
+    assert_fanout_materials(&finished, ACCEPTANCE, 2, false);
+    assert_fanout_snapshots(&finished, vec!["branch-a", "branch-b"]);
+}
+
+#[test]
+fn auto_fanout_materials_branch_503_replaces_only_its_own_offer() {
+    let temp = tempdir().unwrap();
+    let finished = fanout_materials(&temp, "delivery-auto-fanout-materials-retry");
+    assert_fanout_materials(&finished, ACCEPTANCE, 2, true);
+    let locator = record(&finished).source.locator;
+    let events = std::fs::read_to_string(finished.paths.dynamic_events_file(
+        &finished.task_id,
+        &locator.run_id,
+        &locator.round_id,
+        locator.outer_node_id.as_deref().unwrap(),
+        locator.outer_attempt_id.as_deref().unwrap(),
+    ))
+    .unwrap();
+    let retries: Vec<_> = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["type"] == "dynamic_runtime_auto_retry")
+        .collect();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["data"]["nodeId"], "branch-a");
+    assert_eq!(retries[0]["data"]["retryAttempt"], 1);
+    assert_fanout_snapshots(&finished, vec!["branch-a", "branch-b"]);
+}
+
+#[test]
+fn auto_fanout_materials_invalid_manifest_does_not_discard_sibling() {
+    let temp = tempdir().unwrap();
+    let finished = fanout_materials(&temp, "delivery-auto-fanout-materials-invalid");
+    assert_fanout_materials(&finished, ACCEPTANCE, 1, false);
+    assert_fanout_snapshots(&finished, vec!["branch-b"]);
+}
+
+#[test]
+fn auto_fanout_materials_acceptance_successor_cannot_replay_old_ids() {
+    let temp = tempdir().unwrap();
+    let finished = fanout_materials(&temp, "delivery-auto-fanout-materials-single");
+    assert_fanout_materials(&finished, "worker-1", 2, false);
+    let wire = wire_prompts(&finished);
+    let fields = |id: &str| {
+        &wire
+            .iter()
+            .find(|row| row["node"] == id && row["business"] == true)
+            .unwrap()["fields"]
+    };
+    assert_eq!(fields("worker-1"), fields(ACCEPTANCE));
+    let record = record(&finished);
+    assert_eq!(record.revision, 3, "three begins, no publication");
+    assert!(record.draft.is_none());
+}
+
+#[test]
+fn auto_fanout_materials_revoked_claim_blocks_publication() {
+    let temp = tempdir().unwrap();
+    let finished = fanout_materials(&temp, "delivery-auto-fanout-materials-revoke");
+    assert_fanout_materials(&finished, ACCEPTANCE, 2, false);
+    let record = record(&finished);
+    assert_eq!(record.revision, 2, "two begins, no publication");
     assert!(record.draft.is_none());
 }
 
