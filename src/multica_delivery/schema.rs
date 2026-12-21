@@ -125,6 +125,13 @@ pub(super) enum AttachmentRef {
 }
 
 impl OutputSchema {
+    // A file may be represented by an ordinary string (a URL or remote UUID).
+    pub(super) fn allows_scalar_edit(&self, key: &str) -> bool {
+        self.0
+            .get(key)
+            .is_some_and(|rule| !matches!(rule.kind, Kind::File))
+    }
+
     /// Checks shape only. The Runtime must still resolve material locators and
     /// verify ownership of existing attachments, defects and blocking issues.
     pub fn validate(&self, delivery: &Delivery) -> Result<(), SchemaError> {

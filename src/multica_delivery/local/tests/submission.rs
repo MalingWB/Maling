@@ -9,8 +9,9 @@ use std::time::Duration;
 mod confirmation;
 mod creation;
 mod legacy;
-pub(super) use legacy::{MIGRATED_VERSION, restore as restore_legacy};
+pub(super) use legacy::{MIGRATED_VERSION, reopen_upgraded, restore as restore_legacy};
 mod references;
+mod revision;
 mod uploads;
 
 const WATCHDOG: Duration = Duration::from_secs(5);
@@ -142,19 +143,10 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
     restore_legacy(&store, 2);
     drop(store);
 
-    let reopened = DeliveryStore::open(&paths).unwrap();
-    let (version, used): (u32, usize) = reopened
-        .connection()
-        .unwrap()
-        .query_row(
-            "SELECT user_version, used FROM pragma_user_version, quota",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((version, used), (MIGRATED_VERSION, contents.len()));
+    let reopened = reopen_upgraded(&paths, contents.len());
     assert!(!has_operation(&reopened));
     let after = record(&reopened, &task);
+    assert!(!after.manual_only);
     assert_eq!(after.task, task);
     assert_eq!(after.revision, revision);
     assert_eq!(after.source, before.source);

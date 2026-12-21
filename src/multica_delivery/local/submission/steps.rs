@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::Utc;
-use rusqlite::{Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::super::{
@@ -16,6 +16,7 @@ use super::{
     SubmissionReply, SubmissionRequest, SubmissionState, SubmissionStep, UploadReply,
     UploadRequest, VerificationError, VerificationEvidence, VerificationRequest, confirmation,
     current, defects, operation_scope, record_result, references,
+    revision::{Anchor, RevisionBasis},
 };
 use crate::multica_delivery::{Delivery, FieldValue};
 
@@ -32,9 +33,13 @@ impl DeliveryStore {
         create: impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
-        let published = Published::load(self, command.task, command.expected_revision, &mut live)?;
+        let mut published =
+            Published::load(self, command.task, command.expected_revision, &mut live)?;
         let record = &published.record;
         let observing = record.submission.is_some();
+        if !observing && record.manual_only && command.mode != SubmissionMode::Explicit {
+            return Err(StoreError::ManualSubmissionRequired);
+        }
         let proposals = !defects::proposals(record).is_empty();
         // A same-version retry without a ticket may only observe an occupied
         // operation. An unrelated ticket cannot authorize any kind of submission.
@@ -62,13 +67,16 @@ impl DeliveryStore {
             Ok(Batch::default())
         }
         .and_then(|batch| {
-            references::verify_batch(
-                record,
-                required,
-                batch.confirmed.values().map(|r| r.id),
-                || published.before_verification(&mut live),
-                verify,
-            )?;
+            if !observing {
+                published.basis = published.revision_basis(&batch)?;
+                references::verify_batch(
+                    &published.record,
+                    required,
+                    batch.confirmed.values().map(|r| r.id),
+                    || published.before_verification(&batch.created, &mut live),
+                    verify,
+                )?;
+            }
             Ok(batch)
         });
 
@@ -80,7 +88,11 @@ impl DeliveryStore {
             }
             // Failed preflight gates a new intent, not observation of a concurrent winner.
             let batch = prepared?;
-            let first = next_step(record, batch.first_pending(), batch.created.len());
+            let first = next_step(
+                &published.record,
+                batch.first_pending(),
+                batch.created.len(),
+            );
             let operation = published.start(&tx, command.mode, first)?;
             tx.commit()?;
             (operation, batch)
@@ -106,7 +118,8 @@ impl DeliveryStore {
         create: impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
-        let published = Published::load(self, command.task, command.expected_revision, &mut live)?;
+        let mut published =
+            Published::load(self, command.task, command.expected_revision, &mut live)?;
         let record = &published.record;
         let ready = record
             .submission
@@ -130,12 +143,13 @@ impl DeliveryStore {
             published.generation,
             ready,
         )?;
+        published.basis = published.revision_basis(&batch)?;
         required.extend(batch.created.iter().copied().map(ResourceRef::Defect));
         references::verify_batch(
             record,
             required,
             batch.confirmed.values().map(|r| r.id),
-            || published.before_verification(&mut live),
+            || published.before_verification(&batch.created, &mut live),
             verify,
         )?;
         batch.check_lock(self)?;
@@ -143,7 +157,7 @@ impl DeliveryStore {
             ready,
             proof,
             next_step(record, batch.first_pending(), batch.created.len()),
-            Some(&batch),
+            &batch,
             &mut live,
         )?;
         published.drive(operation, batch, live, upload, create, send)
@@ -201,7 +215,7 @@ impl Published<'_> {
                     pending.as_slice().first(),
                     batch.created.len(),
                 ),
-                None,
+                &batch,
                 &mut live,
             ) {
                 // Losing the claim before acquiring a successor leaves the already
@@ -281,6 +295,8 @@ struct Published<'a> {
     source: Vec<u8>,
     generation: u64,
     confirmed: bool,
+    manual: Option<Anchor>,
+    basis: Option<RevisionBasis>,
 }
 
 impl<'a> Published<'a> {
@@ -298,7 +314,16 @@ impl<'a> Published<'a> {
                 owner,
                 &task.remote_task_id,
                 SUBMISSION_DETAIL_SQL,
-                |row, _| Ok(confirmation::read_state(row)),
+                |row, _| {
+                    Ok(
+                        confirmation::read_state(row).and_then(|(generation, confirmed)| {
+                            let manual = super::super::revision_proof(row)?
+                                .map(|proof| Anchor::read(row, Some(proof)))
+                                .transpose()?;
+                            Ok((generation, confirmed, manual))
+                        }),
+                    )
+                },
             )?
             .ok_or(StoreError::NotFound)?;
         if record.task != *task {
@@ -310,20 +335,14 @@ impl<'a> Published<'a> {
         if !record.source.validate(owner) {
             return Err(StoreError::InvalidSource);
         }
-        let (generation, confirmed) = state?;
-        let count = defects::proposals(&record).len();
-        if (count == 0 && generation != 0)
-            || record.submission.as_ref().is_some_and(|op| {
-                (count > 0 && (!confirmed || op.mode != SubmissionMode::Explicit))
-                    || op.step.ordinal().is_some_and(|ordinal| ordinal >= count)
-            })
-        {
-            return Err(StoreError::Corrupt);
-        }
+        let (generation, confirmed, manual) = state?;
+        confirmation::validate_submission(&record, generation, confirmed)?;
         let published = Self {
             store,
             generation,
             confirmed,
+            manual,
+            basis: None,
             key: store::key(owner, &task.remote_task_id)?,
             scope: operation_scope(owner)?,
             binding: store::encode(task)?,
@@ -346,17 +365,37 @@ impl<'a> Published<'a> {
         })
     }
 
+    fn revision_basis(&self, batch: &Batch) -> Result<Option<RevisionBasis>, StoreError> {
+        self.manual
+            .as_ref()
+            .map(|anchor| {
+                RevisionBasis::for_batch(
+                    self.store,
+                    &self.key,
+                    &self.record,
+                    self.generation,
+                    anchor,
+                    batch,
+                )
+            })
+            .transpose()
+    }
+
     /// Preflight may have outlived the claim, confirmation or original step.
     /// Check one read snapshot and release it before the external lookup. Only
     /// the admission writer can return an operation won by another submitter.
     fn before_verification(
         &self,
+        created: &[Uuid],
         live: impl FnOnce() -> Option<SubmissionAuthority>,
     ) -> Result<(), StoreError> {
         let mut db = self.store.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
         if self.check(&tx, live)? != self.record.submission {
             return Err(StoreError::Conflict);
+        }
+        if let Some(basis) = &self.basis {
+            basis.recheck(&tx, &self.key, self.record.revision, created)?;
         }
         tx.commit()?;
         Ok(())
@@ -370,10 +409,10 @@ impl<'a> Published<'a> {
         live: impl FnOnce() -> Option<SubmissionAuthority>,
     ) -> Result<Option<Submission>, StoreError> {
         let record = &self.record;
-        let published: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2
+        let proof = tx.query_row(
+            "SELECT manual_only, revision_proof FROM deliveries WHERE task_key=?1 AND revision=?2
              AND task=?3 AND source=?4 AND output_schema IS ?5 AND result IS NOT NULL
-             AND confirmation_generation=?6 AND defects_confirmed=?7)",
+             AND confirmation_generation=?6 AND defects_confirmed=?7",
             params![
                 self.key,
                 record.revision,
@@ -383,10 +422,10 @@ impl<'a> Published<'a> {
                 self.generation,
                 self.confirmed,
             ],
-            |row| row.get(0),
-        )?;
-        if !published {
-            return Err(StoreError::Conflict);
+            |row| Ok(super::super::revision_proof(row)),
+        ).optional()?.ok_or(StoreError::Conflict)??;
+        if proof != self.manual.as_ref().and_then(|anchor| anchor.proof) {
+            return Err(StoreError::Corrupt);
         }
         if !self.authorized(live()) {
             return Err(StoreError::InvalidClaim);
@@ -416,8 +455,19 @@ impl<'a> Published<'a> {
         mode: SubmissionMode,
         step: SubmissionStep,
     ) -> Result<Submission, StoreError> {
-        // Missing operation metadata cannot grant another creation over known receipts.
-        if self.confirmed && defects::has_created(tx, &self.key)? {
+        // No current creation is legal before the first intent. Only a verified
+        // manual revision can carry older creations forward as locked references.
+        if self.record.manual_only {
+            if mode != SubmissionMode::Explicit {
+                return Err(StoreError::ManualSubmissionRequired);
+            }
+            self.basis.as_ref().ok_or(StoreError::Corrupt)?.recheck(
+                tx,
+                &self.key,
+                self.record.revision,
+                &[],
+            )?;
+        } else if defects::has_created(tx, &self.key)? {
             return Err(StoreError::Corrupt);
         }
         let operation_id = Uuid::new_v4();
@@ -447,7 +497,7 @@ impl<'a> Published<'a> {
         ready: &Submission,
         proof: ReadyProof,
         next: SubmissionStep,
-        resuming: Option<&Batch>,
+        batch: &Batch,
         live: impl FnOnce() -> Option<SubmissionAuthority>,
     ) -> Result<Submission, StoreError> {
         let mut db = self.store.connection()?;
@@ -455,7 +505,15 @@ impl<'a> Published<'a> {
         if self.check(&tx, live)?.as_ref() != Some(ready) {
             return Err(StoreError::Conflict);
         }
-        if let Some(batch) = resuming {
+        if self.record.manual_only {
+            self.basis.as_ref().ok_or(StoreError::Corrupt)?.recheck(
+                &tx,
+                &self.key,
+                ready.revision,
+                &batch.created,
+            )?;
+        } else if self.record.submission.as_ref() == Some(ready) {
+            // The original resumed boundary still owns the full prepared file set.
             batch.recheck(&tx, &self.key, ready.revision)?;
         }
         if tx.execute(

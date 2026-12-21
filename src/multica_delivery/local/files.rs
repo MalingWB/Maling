@@ -172,6 +172,7 @@ struct Input {
     field: String,
     name: String,
     source: Source,
+    // Required for all already-frozen inputs, including a previous published draft.
     material_digest: Option<[u8; 32]>,
 }
 
@@ -326,11 +327,92 @@ impl OutputDir {
         let mut result = Vec::with_capacity(candidate.stamp.bytes as usize);
         let mut buffer = vec![0; BUFFER_BYTES];
         let result_digest = candidate.stream(&mut result, &mut buffer)?;
-        // Both parsers bound the list to ten. Pin all inputs and reject aggregate
-        // overflow before creating the snapshot or copying any payload.
         let mut sources = resolve(&result)?;
+        let frozen = Frozen::from_inputs(
+            self.dir.registry(),
+            self.candidate_key.as_deref(),
+            result,
+            &mut sources,
+            budget,
+            &mut buffer,
+        )?;
+        // Mutable inputs must still match their handles and directory entries.
+        // Private material bytes were checked against their frozen digest.
+        for (input, attachment) in sources.iter_mut().zip(&frozen.attachments) {
+            if input.material_digest.is_none() {
+                input
+                    .source
+                    .verify(&self.files, &input.name, attachment.digest, &mut buffer)?;
+            }
+        }
+        candidate.verify(&self.turn, manifest, result_digest, &mut buffer)?;
+        self.check_anchors(root)?;
+        Ok(frozen)
+    }
+}
+
+/// Only copy the validated field blobs from the published snapshot. Neither the
+/// original turn/materials nor the previous operation's execution lock is input.
+pub(super) fn freeze_revision(
+    registry: &Arc<Registry>,
+    root: &Path,
+    key: &[u8],
+    result: Vec<u8>,
+    snapshot: Option<&str>,
+    entries: Vec<Attachment>,
+) -> Result<Frozen, StoreError> {
+    if registry.root() != root {
+        return Err(StoreError::UntrustedRoot);
+    }
+    let id = match snapshot {
+        None if entries.is_empty() => {
+            return Ok(Frozen {
+                result,
+                attachments: entries,
+                dir: None,
+                _reservation: None,
+            });
+        }
+        Some(id) if (1..=MAX_LOCAL_ATTACHMENTS).contains(&entries.len()) => id,
+        _ => return Err(StoreError::Corrupt),
+    };
+    super::store::check_root(root)?;
+    let mut sources = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !safe_file_name(&entry.name) {
+            return Err(StoreError::Corrupt);
+        }
+        let source = snapshot_source(root, id, &entry)?;
+        sources.push(Input {
+            field: entry.field,
+            name: entry.name,
+            source,
+            material_digest: Some(entry.digest),
+        });
+    }
+    Frozen::from_inputs(
+        registry,
+        Some(key),
+        result,
+        &mut sources,
+        None,
+        &mut vec![0; BUFFER_BYTES],
+    )
+}
+
+impl Frozen {
+    // All inputs are pinned before reserving space. The short registration
+    // transaction commits before any payload is streamed into the candidate.
+    fn from_inputs(
+        registry: &Arc<Registry>,
+        key: Option<&[u8]>,
+        result: Vec<u8>,
+        sources: &mut [Input],
+        budget: Option<&Arc<MaterialBudget>>,
+        buffer: &mut [u8],
+    ) -> Result<Self, StoreError> {
         let mut remaining = MAX_ATTACHMENT_BYTES;
-        for input in &sources {
+        for input in sources.iter() {
             remaining = remaining
                 .checked_sub(input.source.stamp.bytes)
                 .ok_or_else(|| FileError::AttachmentLimit {
@@ -347,10 +429,10 @@ impl OutputDir {
         let dir = if sources.is_empty() {
             None
         } else {
-            let dir = self.dir.snapshot(bytes, self.candidate_key.clone())?;
-            for input in &mut sources {
+            let dir = registry.snapshot(bytes, key)?;
+            for input in sources {
                 let mut dest = File::create_new(dir.path().join(blob_name(&input.field)))?;
-                let digest = input.source.stream(&mut dest, &mut buffer)?;
+                let digest = input.source.stream(&mut dest, buffer)?;
                 if input
                     .material_digest
                     .is_some_and(|expected| expected != digest)
@@ -371,21 +453,10 @@ impl OutputDir {
             #[cfg(unix)]
             {
                 File::open(dir.path())?.sync_all()?;
-                File::open(root)?.sync_all()?;
+                File::open(registry.root())?.sync_all()?;
             }
             Some(dir)
         };
-        // Recheck mutable inputs against their handles and directory entries. The
-        // bytes copied from private materials already matched their frozen digest.
-        for (input, attachment) in sources.iter_mut().zip(&attachments) {
-            if input.material_digest.is_none() {
-                input
-                    .source
-                    .verify(&self.files, &input.name, attachment.digest, &mut buffer)?;
-            }
-        }
-        candidate.verify(&self.turn, manifest, result_digest, &mut buffer)?;
-        self.check_anchors(root)?;
         Ok(Frozen {
             result,
             attachments,

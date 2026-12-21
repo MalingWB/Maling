@@ -50,7 +50,7 @@ pub(super) fn proposals(record: &DeliveryRecord) -> &[NewDefect] {
     }
 }
 
-fn existing(record: &DeliveryRecord) -> &[Uuid] {
+pub(super) fn existing(record: &DeliveryRecord) -> &[Uuid] {
     match &record.draft {
         Some(Delivery::Fail { bug_ids, .. }) => bug_ids,
         _ => &[],
@@ -159,19 +159,59 @@ pub(super) fn receipts(
     let mut rows = stmt.query(params![key, revision])?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next()? {
-        let ordinal = row.get::<_, usize>(0).map_err(|_| StoreError::Corrupt)?;
-        let raw = row.get_ref(1)?.as_str().map_err(|_| StoreError::Corrupt)?;
-        let id = Uuid::try_parse(raw).map_err(|_| StoreError::Corrupt)?;
-        if ordinal != ids.len()
-            || ordinal >= MAX_NEW_DEFECTS
-            || id.is_nil()
-            || id.to_string() != raw
-        {
-            return Err(StoreError::Corrupt);
-        }
-        ids.push(id);
+        ids.push(read_receipt(row, ids.len())?);
     }
     Ok(ids)
+}
+
+fn read_receipt(row: &rusqlite::Row<'_>, expected: usize) -> Result<Uuid, StoreError> {
+    let ordinal = row.get::<_, usize>(0).map_err(|_| StoreError::Corrupt)?;
+    let raw = row.get_ref(1)?.as_str().map_err(|_| StoreError::Corrupt)?;
+    let id = Uuid::try_parse(raw).map_err(|_| StoreError::Corrupt)?;
+    if ordinal != expected || ordinal >= MAX_NEW_DEFECTS || id.is_nil() || id.to_string() != raw {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(id)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Ledger {
+    pub(super) history: Vec<(u64, usize, [u8; 16])>,
+    pub(super) current: Vec<Uuid>,
+}
+
+/// Revisions can only shorten the original proposal list. Read the whole task's
+/// prefix in primary-key order, including one extra row to detect excess evidence.
+pub(super) fn ledger(db: &Connection, key: &[u8], revision: u64) -> Result<Ledger, StoreError> {
+    // A fixed LIMIT avoids SQLite STAT4 repreparing this query at the first step.
+    let limit = MAX_NEW_DEFECTS + 1;
+    let mut stmt = db.prepare(&format!(
+        "SELECT ordinal, defect_id, origin_revision FROM delivery_defects
+         WHERE task_key=?1 ORDER BY origin_revision, ordinal LIMIT {limit}"
+    ))?;
+    let mut rows = stmt.query([key])?;
+    let mut history = Vec::new();
+    let mut current = Vec::new();
+    let mut previous = 0;
+    let mut ordinal = 0;
+    while let Some(row) = rows.next()? {
+        let origin = row.get::<_, u64>(2).map_err(|_| StoreError::Corrupt)?;
+        if !(1..=revision).contains(&origin) || history.len() + current.len() >= MAX_NEW_DEFECTS {
+            return Err(StoreError::Corrupt);
+        }
+        if previous != origin {
+            previous = origin;
+            ordinal = 0;
+        }
+        let id = read_receipt(row, ordinal)?;
+        if origin == revision {
+            current.push(id);
+        } else {
+            history.push((origin, ordinal, *id.as_bytes()));
+        }
+        ordinal += 1;
+    }
+    Ok(Ledger { history, current })
 }
 
 pub(super) fn resolve(draft: &mut Delivery, created: &[Uuid]) -> Result<(), StoreError> {

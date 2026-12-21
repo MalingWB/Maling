@@ -86,10 +86,10 @@ struct Snapshot {
     binding: blake3::Hash,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Receipt {
     pub(super) id: Uuid,
-    revision: u64,
+    pub(super) revision: u64,
 }
 
 enum Execution {
@@ -116,6 +116,10 @@ pub(super) struct Manifest {
 }
 
 impl Manifest {
+    pub(super) fn snapshot_id(&self) -> &str {
+        &self.snapshot
+    }
+
     pub(super) fn read(row: &Row<'_>) -> Result<Option<Self>, StoreError> {
         let snapshot = row
             .get_ref("snapshot_id")?
@@ -342,19 +346,35 @@ fn preflight(
             stamp,
         });
     }
-    batch.confirmed = receipts(&*store.connection()?, key, revision, &batch.files)?;
+    batch.confirmed = receipts(&*store.connection()?, key, revision, batch.attachments())?;
     Ok(batch)
 }
 
-fn receipts(
+/// Review uses the validated manifest only, never the snapshot payloads.
+pub(super) fn matched_receipts(
+    db: &Connection,
+    key: &[u8],
+    revision: u64,
+    entries: &[files::Attachment],
+) -> Result<BTreeMap<String, Receipt>, StoreError> {
+    if entries.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    receipts(db, key, revision, entries.iter())
+}
+
+fn receipts<'a>(
     db: &Connection,
     key: &[u8],
     published: u64,
-    uploads: &[PreparedUpload],
+    entries: impl ExactSizeIterator<Item = &'a files::Attachment>,
 ) -> Result<BTreeMap<String, Receipt>, StoreError> {
+    if !(1..=MAX_LOCAL_ATTACHMENTS).contains(&entries.len()) {
+        return Err(StoreError::Corrupt);
+    }
     let mut matched = BTreeMap::new();
-    let mut stmt = db.prepare(&match_sql(uploads.len()))?;
-    let mut rows = match_rows(&mut stmt, key, uploads)?;
+    let mut stmt = db.prepare(&match_sql(entries.len()))?;
+    let mut rows = match_rows(&mut stmt, key, entries)?;
     while let Some(row) = rows.next()? {
         let raw = row.get_ref(1)?.as_str().map_err(|_| StoreError::Corrupt)?;
         let id = Uuid::try_parse(raw).map_err(|_| StoreError::Corrupt)?;
@@ -368,6 +388,11 @@ fn receipts(
 }
 
 impl Batch {
+    /// All manifest entries, including reused confirmations, until `take_pending`.
+    pub(super) fn attachments(&self) -> impl ExactSizeIterator<Item = &files::Attachment> {
+        self.files.iter().map(|file| &file.attachment)
+    }
+
     pub(super) fn first_pending(&self) -> Option<&PreparedUpload> {
         self.files
             .iter()
@@ -419,7 +444,8 @@ impl Batch {
         key: &[u8],
         revision: u64,
     ) -> Result<(), StoreError> {
-        if (self.snapshot.is_some() && receipts(tx, key, revision, &self.files)? != self.confirmed)
+        if (self.snapshot.is_some()
+            && receipts(tx, key, revision, self.attachments())? != self.confirmed)
             || (self.proposal_binding.is_some()
                 && defects::receipts(tx, key, revision)? != self.created)
         {
@@ -521,15 +547,12 @@ fn match_sql(count: usize) -> String {
     )
 }
 
-fn match_rows<'stmt>(
+fn match_rows<'stmt, 'a>(
     stmt: &'stmt mut Statement<'_>,
     key: &[u8],
-    uploads: &[PreparedUpload],
+    entries: impl Iterator<Item = &'a files::Attachment>,
 ) -> rusqlite::Result<Rows<'stmt>> {
-    let values = uploads.iter().flat_map(|upload| {
-        let a = &upload.attachment;
-        [&a.field as &dyn ToSql, &a.name, &a.bytes, &a.digest]
-    });
+    let values = entries.flat_map(|a| [&a.field as &dyn ToSql, &a.name, &a.bytes, &a.digest]);
     stmt.query(params_from_iter(
         values.chain(std::iter::once(&key as &dyn ToSql)),
     ))

@@ -22,9 +22,10 @@ fn sample(root: &Path, field: String, data: &[u8]) -> PreparedUpload {
 }
 
 fn check_lookup(db: &Connection, key: &[u8], uploads: &[PreparedUpload]) -> i32 {
+    let entries = || uploads.iter().map(|upload| &upload.attachment);
     let sql = match_sql(uploads.len());
     let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-    let plan = match_rows(&mut explain, key, uploads)
+    let plan = match_rows(&mut explain, key, entries())
         .unwrap()
         .mapped(|row| row.get::<_, String>(3))
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -39,7 +40,7 @@ fn check_lookup(db: &Connection, key: &[u8], uploads: &[PreparedUpload]) -> i32 
     );
     let mut stmt = db.prepare(&sql).unwrap();
     assert!(stmt.readonly());
-    let mut rows = match_rows(&mut stmt, key, uploads).unwrap();
+    let mut rows = match_rows(&mut stmt, key, entries()).unwrap();
     let mut found = 0;
     while let Some(row) = rows.next().unwrap() {
         assert_eq!(row.get::<_, u64>(2).unwrap(), 1);
@@ -82,6 +83,67 @@ fn single_and_full_batches_use_complete_primary_keys_independent_of_history() {
     }
     assert_eq!(check_lookup(&tx, key, &uploads[..1]), single);
     assert_eq!(check_lookup(&tx, key, &uploads), full);
+}
+
+#[test]
+fn manifest_lookups_need_no_payload_and_preserve_the_original_receipt() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let tx = db.transaction().unwrap();
+    let key = b"task".as_slice();
+    // Even without the table, an empty review needs no query.
+    assert!(matched_receipts(&tx, key, 3, &[]).unwrap().is_empty());
+    create_table(&tx).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut batch = Batch {
+        files: vec![
+            sample(root.path(), "a".into(), b""),
+            sample(root.path(), "b".into(), b""),
+        ],
+        snapshot: Some(Snapshot {
+            id: Uuid::new_v4().to_string(),
+            binding: blake3::hash(b"manifest"),
+        }),
+        ..Batch::default()
+    };
+    let id = Uuid::new_v4();
+    batch.files[0].confirm(&tx, key, 2, id).unwrap();
+    batch.files[1]
+        .confirm(&tx, b"other", 1, Uuid::new_v4())
+        .unwrap();
+    batch.confirmed = receipts(&tx, key, 3, batch.attachments()).unwrap();
+    let entries: Vec<_> = batch.attachments().cloned().collect();
+    assert_eq!(entries.len(), 2);
+    batch.recheck(&tx, key, 3).unwrap();
+    assert_eq!(batch.first_pending().unwrap().field(), "b");
+    assert_eq!(batch.take_pending().len(), 1);
+    root.close().unwrap();
+
+    let matched = matched_receipts(&tx, key, 3, &entries).unwrap();
+    assert!(matched == batch.confirmed);
+    assert_eq!(matched.len(), 1);
+    assert_eq!((matched["a"].id, matched["a"].revision), (id, 2));
+    assert!(matches!(
+        matched_receipts(&tx, key, 1, &entries),
+        Err(StoreError::Corrupt)
+    ));
+    assert!(matches!(
+        matched_receipts(
+            &tx,
+            key,
+            3,
+            &vec![entries[0].clone(); MAX_LOCAL_ATTACHMENTS + 1]
+        ),
+        Err(StoreError::Corrupt)
+    ));
+    tx.execute(
+        "UPDATE delivery_uploads SET attachment_id=?1 WHERE task_key=?2",
+        params![Uuid::nil().to_string(), key],
+    )
+    .unwrap();
+    assert!(matches!(
+        matched_receipts(&tx, key, 3, &entries),
+        Err(StoreError::Corrupt)
+    ));
 }
 
 #[test]

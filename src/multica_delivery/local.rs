@@ -42,6 +42,10 @@ pub enum StoreError {
     UnsupportedSubmission,
     #[error("delivery.confirmation_required")]
     ConfirmationRequired,
+    #[error("delivery.manual_submission_required")]
+    ManualSubmissionRequired,
+    #[error("delivery.invalid_revision")]
+    InvalidRevision,
     #[error(transparent)]
     Verification(#[from] VerificationError),
     #[error("delivery.conflict")]
@@ -242,6 +246,8 @@ pub struct DeliveryRecord {
     pub output_schema: Option<Vec<u8>>,
     pub revision: u64,
     pub source: DeliverySource,
+    /// A saved human revision can only start an explicit submission.
+    pub manual_only: bool,
     /// None until the current invocation publishes a draft.
     pub draft: Option<Delivery>,
     /// None until a submission intent exists for this draft. Never authorizes a send.
@@ -255,6 +261,7 @@ macro_rules! delivery_detail_sql {
         concat!(
             "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
                     task, output_schema, deliveries.revision AS delivery_revision, source, result,
+                    manual_only, revision_proof,
                     delivery_operations.task_key IS NOT NULL AS has_operation,
                     scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field, step_ordinal",
             $extra,
@@ -267,7 +274,17 @@ macro_rules! delivery_detail_sql {
 
 const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!("");
 const SUBMISSION_DETAIL_SQL: &str =
-    delivery_detail_sql!(", confirmation_generation, defects_confirmed");
+    delivery_detail_sql!(", confirmation_generation, defects_confirmed, snapshot_id");
+
+fn revision_proof(row: &rusqlite::Row<'_>) -> Result<Option<[u8; blake3::OUT_LEN]>, StoreError> {
+    match (row.get_ref("manual_only")?, row.get_ref("revision_proof")?) {
+        (ValueRef::Integer(0), ValueRef::Null) => Ok(None),
+        (ValueRef::Integer(1), ValueRef::Blob(proof)) => {
+            Ok(Some(proof.try_into().map_err(|_| StoreError::Corrupt)?))
+        }
+        _ => Err(StoreError::Corrupt),
+    }
+}
 const DEFECT_REVIEW_SQL: &str = delivery_detail_sql!(
     ", confirmation_generation, defects_confirmed, snapshot_id, attachments, attachment_bytes"
 );
@@ -367,8 +384,11 @@ impl DeliveryStore {
             return Err(StoreError::InvalidSource.into());
         }
         let (schema, schema_json) = checked_schema(output_schema)?;
+        let revision = store::next_revision(expected_revision)?;
         store::check_root(&self.root)?;
         let key = store::key(&task.owner, &task.remote_task_id)?;
+        let replacement =
+            submission::Replacement::prepare(self, task, &key, output_schema, expected_revision)?;
         let output = files::OutputDir::create(&self.registry, Some(key))?;
         let store::ReplacedTurn { revision, retired } = {
             let mut conn = self.connection()?;
@@ -377,7 +397,8 @@ impl DeliveryStore {
                 task,
                 output_schema,
                 &source,
-                expected_revision,
+                revision,
+                replacement.as_ref(),
             )?;
             admit(pending)?
         };
@@ -499,11 +520,13 @@ impl DeliveryStore {
                 revision,
                 row.get::<_, Vec<u8>>("source")?,
                 read_blob(result, super::MAX_DELIVERY_BYTES),
+                revision_proof(row),
                 operation,
                 extra,
             )))
         })?;
-        let Some((task, output_schema, revision, source, result, operation, extra)) = row else {
+        let Some((task, output_schema, revision, source, result, proof, operation, extra)) = row
+        else {
             return Ok(None);
         };
         let task: DeliveryTask = store::decode(&task)?;
@@ -511,17 +534,22 @@ impl DeliveryStore {
             return Ok(None);
         }
         let submission = operation.transpose()?;
+        let manual_only = proof?.is_some();
         let output_schema = output_schema?;
         let draft = result?
             .as_deref()
             .map(parse_delivery_v1)
             .transpose()
             .map_err(|_| StoreError::Corrupt)?;
+        if manual_only && !matches!(draft, Some(Delivery::Fail { .. })) {
+            return Err(StoreError::Corrupt);
+        }
         Ok(Some((
             DeliveryRecord {
                 task,
                 output_schema,
                 revision,
+                manual_only,
                 source: store::decode(&source)?,
                 draft,
                 submission,

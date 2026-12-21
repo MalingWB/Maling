@@ -11,22 +11,23 @@ use std::time::Instant;
 use uuid::Uuid;
 
 mod failures;
-mod ready;
+pub(super) mod ready;
 
-const PAIR: &[u8] = br#"{"conclusion":"fail","reason":"mismatch","note":"compare","defects":[
+pub(super) const PAIR: &[u8] =
+    br#"{"conclusion":"fail","reason":"mismatch","note":"compare","defects":[
     {"title":"total","severity":"minor","found_stage":"regression"},
     {"title":"total","severity":"blocker","found_stage":"dev"}]}"#;
-const MIXED_SCHEMA: &[u8] = br#"[{"key":"report","type":"file","required":true},
+pub(super) const MIXED_SCHEMA: &[u8] = br#"[{"key":"report","type":"file","required":true},
     {"key":"previous","type":"file"}]"#;
-const REPORT: &[u8] = b"frozen\0report";
+pub(super) const REPORT: &[u8] = b"frozen\0report";
 
 // Deliberately not UUID order. The existing attachment and the last bug share a UUID.
-fn existing() -> [Uuid; 2] {
+pub(super) fn existing() -> [Uuid; 2] {
     let id = Uuid::parse_str(ID).unwrap();
     [Uuid::from_u128(id.as_u128() + 1), id]
 }
 
-fn publish_mixed(
+pub(super) fn publish_mixed(
     store: &DeliveryStore,
     task: &DeliveryTask,
     previous: u64,
@@ -45,7 +46,7 @@ fn publish_mixed(
     (authority(task, &f, Some(MIXED_SCHEMA)), revision)
 }
 
-fn mixed_refs(uploaded: Option<Uuid>, created: &[Uuid]) -> Vec<ResourceRef> {
+pub(super) fn mixed_refs(uploaded: Option<Uuid>, created: &[Uuid]) -> Vec<ResourceRef> {
     let [first, last] = existing();
     let mut refs = vec![Attachment(last), Defect(first), Defect(last)];
     refs.extend(uploaded.map(Attachment));
@@ -53,7 +54,11 @@ fn mixed_refs(uploaded: Option<Uuid>, created: &[Uuid]) -> Vec<ResourceRef> {
     refs
 }
 
-fn approve(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> DefectReviewTicket {
+pub(super) fn approve(
+    store: &DeliveryStore,
+    live: &SubmissionAuthority,
+    revision: u64,
+) -> DefectReviewTicket {
     let review = store
         .review_defects(&live.task, revision, || Some(live.clone()))
         .unwrap();
@@ -62,14 +67,17 @@ fn approve(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> 
         .unwrap()
 }
 
-fn approved<'a>(task: &'a DeliveryTask, ticket: &'a DefectReviewTicket) -> SubmissionCommand<'a> {
+pub(super) fn approved<'a>(
+    task: &'a DeliveryTask,
+    ticket: &'a DefectReviewTicket,
+) -> SubmissionCommand<'a> {
     SubmissionCommand {
         confirmation: Some(ticket),
         ..command(task, ticket.revision(), Explicit)
     }
 }
 
-fn resume<'a>(task: &'a DeliveryTask, op: &'a Submission) -> ResumeReadyCommand<'a> {
+pub(super) fn resume<'a>(task: &'a DeliveryTask, op: &'a Submission) -> ResumeReadyCommand<'a> {
     ResumeReadyCommand {
         task,
         expected_revision: op.revision,
@@ -78,7 +86,7 @@ fn resume<'a>(task: &'a DeliveryTask, op: &'a Submission) -> ResumeReadyCommand<
     }
 }
 
-fn upload_report(request: UploadRequest<'_>, attachment_id: Uuid) -> UploadReply {
+pub(super) fn upload_report(request: UploadRequest<'_>, attachment_id: Uuid) -> UploadReply {
     assert_eq!((request.field, request.name), ("report", "report.bin"));
     assert_eq!(request.bytes, REPORT.len() as u64);
     let mut bytes = Vec::new();
@@ -103,12 +111,12 @@ fn receipt(request: &CreateDefectRequest<'_>, defect_id: Uuid) -> DefectConfirma
     }
 }
 
-fn created(request: CreateDefectRequest<'_>, id: Uuid) -> CreateDefectReply {
+pub(super) fn created(request: CreateDefectRequest<'_>, id: Uuid) -> CreateDefectReply {
     CreateDefectReply::Confirmed(receipt(&request, id))
 }
 
 #[track_caller]
-fn assert_receipts(
+pub(super) fn assert_receipts(
     store: &DeliveryStore,
     task: &DeliveryTask,
     revision: u64,
@@ -139,7 +147,7 @@ fn assert_receipts(
     rows.len()
 }
 
-fn mixed_conclusion(uploaded: Uuid, created: &[Uuid]) -> Delivery {
+pub(super) fn mixed_conclusion(uploaded: Uuid, created: &[Uuid]) -> Delivery {
     Delivery::Fail {
         fields: [
             ("report".into(), FieldValue::Text(uploaded.to_string())),

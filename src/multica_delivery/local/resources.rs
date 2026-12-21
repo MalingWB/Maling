@@ -179,8 +179,20 @@ impl Registry {
         self.db.lock().map_err(|_| StoreError::Unavailable)
     }
 
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn turn(self: &Arc<Self>) -> Result<Directory, StoreError> {
         self.create(TURN, 0, None)
+    }
+
+    pub(super) fn snapshot(
+        self: &Arc<Self>,
+        bytes: u64,
+        key: Option<&[u8]>,
+    ) -> Result<Directory, StoreError> {
+        self.create(SNAPSHOT, bytes, key.map(<[u8]>::to_vec))
     }
 
     fn create(
@@ -481,12 +493,8 @@ impl Directory {
         &self.resource.id
     }
 
-    pub(super) fn snapshot(
-        &self,
-        bytes: u64,
-        key: Option<Vec<u8>>,
-    ) -> Result<Directory, StoreError> {
-        self.registry.create(SNAPSHOT, bytes, key)
+    pub(super) fn registry(&self) -> &Arc<Registry> {
+        &self.registry
     }
 
     pub(super) fn transfer(
@@ -537,6 +545,146 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap()
+    }
+
+    fn revision_source(registry: &Arc<Registry>, bytes: &[u8]) -> files::Frozen {
+        let output = files::OutputDir::create(registry, Some(b"task".to_vec())).unwrap();
+        fs::write(output.path().join("files/report"), bytes).unwrap();
+        fs::write(
+            output.path().join("result.json"),
+            br#"{"conclusion":"fail","reason":"old","fields":{"a":{"file":"report"},"b":{"file":"report"}}}"#,
+        ).unwrap();
+        let schema =
+            serde_json::from_str(r#"[{"key":"a","type":"file"},{"key":"b","type":"file"}]"#)
+                .unwrap();
+        output.freeze(registry.root(), &schema, None).unwrap()
+    }
+
+    #[test]
+    fn revisions_distinguish_an_absent_snapshot_from_two_empty_files_and_never_copy_locks() {
+        let (_tmp, registry) = registry();
+        let root = registry.root();
+        let key = b"task";
+        let empty = files::freeze_revision(
+            &registry,
+            root,
+            key,
+            br#"{"conclusion":"fail","reason":"none"}"#.to_vec(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert!(empty.id().is_none() && empty.attachments.is_empty());
+        assert_eq!(usage(&registry.connection().unwrap()), (0, 0));
+        let original = revision_source(&registry, b"");
+        let id = original.id().unwrap();
+        let lock = files::ExecutionLock::acquire(root, id, true).unwrap();
+        let result = br#"{"conclusion":"fail","reason":"new","fields":{"a":{"file":"report"},"b":{"file":"report"}}}"#;
+        let revise = |id: Option<&str>, entries| {
+            files::freeze_revision(&registry, root, key, result.to_vec(), id, entries)
+        };
+        assert!(matches!(revise(Some(id), vec![]), Err(StoreError::Corrupt)));
+        assert!(matches!(
+            revise(None, original.attachments.clone()),
+            Err(StoreError::Corrupt)
+        ));
+        let candidate = revise(Some(id), original.attachments.clone()).unwrap();
+        let fresh = candidate.id().unwrap();
+        assert_ne!(id, fresh);
+        assert_eq!(candidate.result, result);
+        assert_eq!(candidate.attachments, original.attachments);
+        assert_eq!(candidate.attachments.len(), 2);
+        assert_eq!(usage(&registry.connection().unwrap()), (2, 0));
+        let path = root.join(files::managed_name(fresh, false).unwrap());
+        assert!(!path.join(files::EXECUTION_LOCK).exists());
+        for entry in &candidate.attachments {
+            files::open_verified(root, fresh, entry).unwrap();
+        }
+        {
+            let mut db = registry.connection().unwrap();
+            let tx = db.transaction().unwrap();
+            assert!(matches!(
+                candidate.transfer(&tx, b"other", 0),
+                Err(StoreError::Conflict)
+            ));
+            candidate.transfer(&tx, key, 0).unwrap();
+            tx.rollback().unwrap();
+        }
+        drop(candidate);
+        assert!(!path.exists());
+        assert_eq!(usage(&registry.connection().unwrap()), (1, 0));
+        lock.check(root, id).unwrap();
+        for entry in &original.attachments {
+            files::open_verified(root, id, entry).unwrap();
+        }
+    }
+
+    #[test]
+    fn revision_preflight_partial_copy_and_capacity_failures_leave_only_the_source() {
+        let (_tmp, registry) = registry();
+        let root = registry.root();
+        let original = revision_source(&registry, b"x");
+        let id = original.id().unwrap();
+        let freeze = |entries| {
+            files::freeze_revision(
+                &registry,
+                root,
+                b"task",
+                original.result.clone(),
+                Some(id),
+                entries,
+            )
+        };
+        let mut wrong_length = original.attachments.clone();
+        wrong_length[1].bytes += 1;
+        assert!(matches!(
+            freeze(wrong_length),
+            Err(StoreError::File(FileError::InvalidSnapshot))
+        ));
+        let mut wrong_digest = original.attachments.clone();
+        wrong_digest[1].digest = [0; blake3::OUT_LEN];
+        assert!(matches!(
+            freeze(wrong_digest),
+            Err(StoreError::File(FileError::InvalidSnapshot))
+        ));
+        assert_eq!(usage(&registry.connection().unwrap()), (1, 2));
+        assert_eq!(
+            fs::read_dir(root)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().path().is_dir())
+                .count(),
+            1
+        );
+
+        let path = root.join(files::managed_name(id, false).unwrap());
+        let blob = fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
+        let link = root.join("alias");
+        fs::hard_link(blob, &link).unwrap();
+        assert!(matches!(
+            freeze(original.attachments.clone()),
+            Err(StoreError::File(FileError::UnsafeFile))
+        ));
+        fs::remove_file(link).unwrap();
+
+        // The held source occupies two temporary bytes; reserve the rest without
+        // writing payloads. A second snapshot must pay the full price again.
+        let max = files::MAX_ATTACHMENT_BYTES;
+        let full: Vec<_> = (1..MAX_SNAPSHOT_BYTES / max)
+            .map(|_| registry.register(SNAPSHOT, max, None).unwrap())
+            .collect();
+        let last = registry.register(SNAPSHOT, max - 2, None).unwrap();
+        assert!(matches!(
+            freeze(original.attachments.clone()),
+            Err(StoreError::File(FileError::SnapshotCapacity))
+        ));
+        drop((full, last));
+        let candidate = freeze(original.attachments.clone()).unwrap();
+        assert_eq!(usage(&registry.connection().unwrap()), (2, 4));
+        drop(candidate);
+        assert_eq!(usage(&registry.connection().unwrap()), (1, 2));
+        for entry in &original.attachments {
+            files::open_verified(root, id, entry).unwrap();
+        }
     }
 
     #[test]

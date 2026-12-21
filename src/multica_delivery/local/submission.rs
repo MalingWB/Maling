@@ -18,6 +18,12 @@ mod pending;
 pub use pending::*;
 mod references;
 pub use references::*;
+mod revision;
+pub(super) use revision::RevisionBasis;
+pub use revision::{
+    RevisionChanges, RevisionCommand, RevisionNote, RevisionProposal, RevisionReview,
+    RevisionTicket,
+};
 mod steps;
 mod uploads;
 pub use uploads::*;
@@ -285,6 +291,13 @@ fn current(
     .transpose()
 }
 
+/// The old source and exact operation (including absence) reviewed with this evidence.
+pub(super) struct Replacement {
+    pub(super) source: DeliverySource,
+    pub(super) operation: Option<Submission>,
+    pub(super) basis: RevisionBasis,
+}
+
 /// The deletion and replacement share PendingTurn's transaction. A failed CAS,
 /// capacity check or admission restores both the old draft and its operation.
 /// Confirmed remote attachments outlive even a replaceable operation.
@@ -294,15 +307,15 @@ pub(super) fn release_for_replacement(
     scope: &[u8],
     remote_task_id: &str,
     published_revision: Option<u64>,
-) -> Result<(), StoreError> {
+) -> Result<Option<Submission>, StoreError> {
     let operation = current(tx, key, scope, remote_task_id, published_revision)?;
-    // No safe edit path for already created objects yet. Even a lost operation
-    // must not leave a reusable proposal when a receipt still exists.
+    // Only a verified revision can carry creations forward as locked references.
+    // A lost operation must not leave a reusable proposal when a receipt exists.
     if defects::has_created(tx, key)? {
         return Err(StoreError::Conflict);
     }
     let Some(operation) = operation else {
-        return Ok(());
+        return Ok(None);
     };
     if !matches!(
         operation.state,
@@ -320,9 +333,24 @@ pub(super) fn release_for_replacement(
     {
         return Err(StoreError::Corrupt);
     }
+    release_operation(tx, key, &operation)?;
+    Ok(Some(operation))
+}
+
+// Both replacement paths must wait for the original execution slot to be released.
+fn release_operation(
+    tx: &Transaction<'_>,
+    key: &[u8],
+    operation: &Submission,
+) -> Result<(), StoreError> {
+    let state = match operation.state {
+        SubmissionState::NotSent => "not_sent",
+        SubmissionState::Rejected => "rejected",
+        _ => return Err(StoreError::Conflict),
+    };
     if tx.execute(
         "DELETE FROM delivery_operations WHERE task_key=?1 AND revision=?2 AND operation_id=?3
-         AND step_field IS ?4 AND step_ordinal IS ?5 AND state IN ('not_sent','rejected')
+         AND step_field IS ?4 AND step_ordinal IS ?5 AND state=?7 AND mode=?8
          AND NOT EXISTS(SELECT 1 FROM delivery_resources WHERE kind=?6 AND id=?3)",
         params![
             key,
@@ -330,7 +358,9 @@ pub(super) fn release_for_replacement(
             operation.operation_id.to_string(),
             operation.step.field(),
             operation.step.ordinal(),
-            super::resources::EXECUTION
+            super::resources::EXECUTION,
+            state,
+            operation.mode.as_str(),
         ],
     )? != 1
     {

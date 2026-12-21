@@ -329,15 +329,10 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
     // Restore the v1 schema with a live draft, attachment and quota, but no later objects.
     super::submission::restore_legacy(&store, 1);
     drop(store);
-    let reopened = DeliveryStore::open(&paths).unwrap();
-    let version = reopened
-        .connection()
-        .unwrap()
-        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-        .unwrap();
-    assert_eq!(version, super::submission::MIGRATED_VERSION);
-    assert_eq!(record(&reopened, &task).revision, revision);
-    assert_eq!(committed_bytes(&reopened), 7);
+    let reopened = super::submission::reopen_upgraded(&paths, 7);
+    let detail = record(&reopened, &task);
+    assert!(!detail.manual_only);
+    assert_eq!(detail.revision, revision);
     let report = reopened
         .open_attachment(&task.owner, &task.remote_task_id, revision, "report")
         .unwrap();
@@ -348,8 +343,8 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
 }
 
 #[test]
-fn v2_through_v6_keep_the_live_snapshot_slot_until_publication() {
-    for version in 2..=6 {
+fn v2_through_v7_keep_the_live_snapshot_slot_until_publication() {
+    for version in 2..=7 {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
         let frozen = candidate(&store, &task, 7);
@@ -372,9 +367,8 @@ fn v2_through_v6_keep_the_live_snapshot_slot_until_publication() {
         drop(store);
 
         // The candidate retains its own slot lock across the second Store's migration.
-        let reopened = DeliveryStore::open(&paths).unwrap();
+        let reopened = super::submission::reopen_upgraded(&paths, 0);
         assert_eq!(slot(&reopened), original, "v{version}");
-        assert_eq!(committed_bytes(&reopened), 0);
         let f = DirectFixture::new(&task.owner, "prompt-1", 0);
         let revision = reopened.publish(frozen, &f.finish(), None).unwrap();
         assert_eq!(committed_bytes(&reopened), 7);

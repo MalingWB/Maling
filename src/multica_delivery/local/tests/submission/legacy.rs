@@ -1,13 +1,46 @@
 //! Historical schemas only. All drafts, operations, receipts and approvals come
 //! from the public lifecycle before the fixture removes newer schema objects.
-use super::DeliveryStore;
+use super::{DeliveryStore, GoldBandPaths};
 
-pub const MIGRATED_VERSION: u32 = 7;
+pub const MIGRATED_VERSION: u32 = 8;
+
+#[track_caller]
+pub fn reopen_upgraded(paths: &GoldBandPaths, expected_bytes: usize) -> DeliveryStore {
+    let store = DeliveryStore::open(paths).unwrap();
+    // Neither earlier confirmations nor an occupied operation imply a human revision.
+    let facts: (u32, usize, bool) = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT user_version, used, EXISTS(SELECT 1 FROM deliveries
+                 WHERE manual_only IS NOT 0 OR revision_proof IS NOT NULL)
+             FROM pragma_user_version, quota",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(facts, (MIGRATED_VERSION, expected_bytes, false));
+    store
+}
 
 pub fn restore(store: &DeliveryStore, version: u32) {
-    assert!((1..=6).contains(&version));
+    assert!((1..=7).contains(&version));
     let mut db = store.connection().unwrap();
     let tx = db.transaction().unwrap();
+    // b660cde0c: v7 already had the current step, receipt and execution tables.
+    tx.execute_batch(
+        "ALTER TABLE deliveries DROP COLUMN revision_proof;
+         ALTER TABLE deliveries DROP COLUMN manual_only;",
+    )
+    .unwrap();
+    if version < 7 {
+        restore_pre_v7(&tx, version);
+    }
+    tx.pragma_update(None, "user_version", version).unwrap();
+    tx.commit().unwrap();
+}
+
+fn restore_pre_v7(tx: &rusqlite::Transaction<'_>, version: u32) {
     tx.execute_batch("DROP TABLE delivery_defects;").unwrap();
     if version < 6 {
         tx.execute_batch(
@@ -47,8 +80,6 @@ pub fn restore(store: &DeliveryStore, version: u32) {
         )
         .unwrap();
     }
-    tx.pragma_update(None, "user_version", version).unwrap();
-    tx.commit().unwrap();
 }
 
 // 8d69f0d5e through 197a52cbd. The partial snapshot index belongs to deliveries.

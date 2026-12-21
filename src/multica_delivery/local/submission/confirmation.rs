@@ -10,7 +10,10 @@ use super::super::{
     DEFECT_REVIEW_SQL, DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, StoreError,
     store,
 };
-use super::{ResourceRef, SubmissionAuthority, references, uploads::Manifest};
+use super::{
+    ResourceRef, SubmissionAuthority, SubmissionMode, SubmissionStep, defects, references,
+    uploads::Manifest,
+};
 
 #[derive(Debug)]
 pub struct DefectReview {
@@ -105,15 +108,35 @@ pub(super) fn read_state(row: &Row<'_>) -> Result<(u64, bool), StoreError> {
     Ok((generation, confirmed == 1))
 }
 
+pub(super) fn validate_submission(
+    record: &DeliveryRecord,
+    generation: u64,
+    confirmed: bool,
+) -> Result<(), StoreError> {
+    let count = defects::proposals(record).len();
+    if (count == 0 && generation != 0)
+        || record.submission.as_ref().is_some_and(|op| {
+            (count > 0 && !confirmed)
+                || ((count > 0 || record.manual_only) && op.mode != SubmissionMode::Explicit)
+                || (record.manual_only && matches!(op.step, SubmissionStep::Upload { .. }))
+                || op.step.ordinal().is_some_and(|ordinal| ordinal >= count)
+        })
+    {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(())
+}
+
 impl DeliveryStore {
-    /// One read snapshot. Inspect the frozen manifest, never the files or the
-    /// mutable producer output. Both live checks run outside the connection.
-    pub fn review_defects(
+    // Both kinds of review bind the same raw task, source, schema and revision
+    // before accessing the extra metadata specific to their tickets.
+    pub(super) fn load_review<T>(
         &self,
         task: &DeliveryTask,
         expected_revision: u64,
-        mut live: impl FnMut() -> Option<SubmissionAuthority>,
-    ) -> Result<DefectReview, StoreError> {
+        live: impl FnOnce() -> Option<SubmissionAuthority>,
+        extra: impl FnOnce(&Row<'_>, bool) -> Result<T, StoreError>,
+    ) -> Result<(SubmissionAuthority, DeliveryRecord, T), StoreError> {
         task.validate()?;
         store::check_root(&self.root)?;
         let claim = live()
@@ -121,7 +144,7 @@ impl DeliveryStore {
             .ok_or(StoreError::InvalidClaim)?;
         let binding = store::encode(task)?;
         let source = store::encode(&claim.source)?;
-        let (record, (generation, confirmed, manifest)) = self
+        let (record, metadata) = self
             .load_detail(
                 &task.owner,
                 &task.remote_task_id,
@@ -143,19 +166,34 @@ impl DeliveryStore {
                     {
                         return Err(StoreError::InvalidClaim);
                     }
-                    let (generation, confirmed) = read_state(row)?;
                     if expected_revision == 0 {
                         return Err(StoreError::Corrupt);
                     }
-                    let manifest = if published {
-                        Manifest::read(row)?
-                    } else {
-                        None
-                    };
-                    Ok((generation, confirmed, manifest))
+                    extra(row, published)
                 },
             )?
             .ok_or(StoreError::NotFound)?;
+        Ok((claim, record, metadata))
+    }
+
+    /// One read snapshot. Inspect the frozen manifest, never the files or the
+    /// mutable producer output. Both live checks run outside the connection.
+    pub fn review_defects(
+        &self,
+        task: &DeliveryTask,
+        expected_revision: u64,
+        mut live: impl FnMut() -> Option<SubmissionAuthority>,
+    ) -> Result<DefectReview, StoreError> {
+        let (claim, record, (generation, confirmed, manifest)) =
+            self.load_review(task, expected_revision, &mut live, |row, published| {
+                let (generation, confirmed) = read_state(row)?;
+                let manifest = if published {
+                    Manifest::read(row)?
+                } else {
+                    None
+                };
+                Ok((generation, confirmed, manifest))
+            })?;
         let (local, references) =
             references::checked_draft(&record, references::DraftUse::ReviewDefects)?;
         let attachments = match (local, manifest) {

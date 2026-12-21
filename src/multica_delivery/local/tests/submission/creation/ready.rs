@@ -2,7 +2,7 @@ use super::*;
 
 // Lose the live claim in the selected transport, never by counting live() invocations.
 // done == 0 is the upload checkpoint immediately before the first creation.
-fn pause(
+pub(in super::super) fn pause(
     store: &DeliveryStore,
     task: &DeliveryTask,
     report: Option<Uuid>,

@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=7).contains(&version) {
+    if !(0..=8).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -134,8 +134,12 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
              ALTER TABLE deliveries ADD COLUMN defects_confirmed INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
-    if version < 7 {
-        tx.pragma_update(None, "user_version", 7)?;
+    if version < 8 {
+        tx.execute_batch(
+            "ALTER TABLE deliveries ADD COLUMN manual_only INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE deliveries ADD COLUMN revision_proof BLOB;",
+        )?;
+        tx.pragma_update(None, "user_version", 8)?;
     }
     tx.commit()?;
     Ok(conn)
@@ -170,6 +174,13 @@ pub(super) fn scoped_task_key(
     ))
 }
 
+pub(super) fn next_revision(current: u64) -> Result<u64, StoreError> {
+    current
+        .checked_add(1)
+        .filter(|revision| i64::try_from(*revision).is_ok())
+        .ok_or(StoreError::Conflict)
+}
+
 /// The CAS is staged, not visible. Only a commit under the live admission
 /// boundary can return the revision and authorize snapshot retirement.
 pub(crate) struct PendingTurn<'a> {
@@ -188,18 +199,19 @@ impl<'a> PendingTurn<'a> {
         task: &DeliveryTask,
         schema: Option<&[u8]>,
         next: &DeliverySource,
-        expected: u64,
+        revision: u64,
+        replacement: Option<&submission::Replacement>,
     ) -> Result<Self, StoreError> {
         let key = key(&task.owner, &task.remote_task_id)?;
         let binding = encode(task)?;
         let scope = submission::operation_scope(&task.owner)?;
         let source = encode(next)?;
-        let revision = expected.checked_add(1).ok_or(StoreError::Conflict)?;
+        let expected = revision - 1;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = tx
             .query_row(
                 "SELECT revision, task=?2 AND output_schema IS ?3, source, snapshot_id,
-                    attachment_bytes, result IS NOT NULL
+                    attachment_bytes, result IS NOT NULL, manual_only, revision_proof
              FROM deliveries WHERE task_key=?1",
                 params![key, binding, schema],
                 |row| {
@@ -210,6 +222,7 @@ impl<'a> PendingTurn<'a> {
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, u64>(4)?,
                         row.get::<_, bool>(5)?,
+                        super::revision_proof(row),
                     ))
                 },
             )
@@ -217,27 +230,40 @@ impl<'a> PendingTurn<'a> {
         // Check the full binding before inspecting or releasing any operation.
         let published_revision = match &current {
             None => None,
-            Some((actual, true, _, _, _, published)) if *actual == expected => {
+            Some((actual, true, _, _, _, published, _)) if *actual == expected => {
                 published.then_some(*actual)
             }
             _ => return Err(StoreError::Conflict),
         };
-        submission::release_for_replacement(
+        let released = submission::release_for_replacement(
             &tx,
             &key,
             &scope,
             &task.remote_task_id,
             published_revision,
         )?;
+        // Never commit the release of a different operation, even if it too
+        // became replaceable while we were registering the new turn.
+        if released.as_ref() != replacement.and_then(|r| r.operation.as_ref()) {
+            return Err(StoreError::Conflict);
+        }
         let retired = match current {
             None if expected == 0 => {
                 tx.execute("INSERT INTO deliveries (task_key, task, output_schema, revision, source) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![key, binding, schema, revision, source])?;
                 None
             }
-            Some((_, _, prior, id, bytes, _)) => {
-                // A fresh revision does not make a replayed ACP invocation newer.
+            Some((_, _, prior, id, bytes, _, proof)) => {
                 let prior: DeliverySource = decode(&prior)?;
+                if let Some(checked) = replacement {
+                    if checked.source != prior {
+                        return Err(StoreError::Conflict);
+                    }
+                    checked.basis.recheck(&tx, &key, expected, &[])?;
+                } else if proof?.is_some() {
+                    return Err(StoreError::Corrupt);
+                }
+                // A fresh revision does not make a replayed ACP invocation newer.
                 if prior.locator == next.locator
                     && prior.run_uuid == next.run_uuid
                     && prior.prompt_id == next.prompt_id
@@ -248,7 +274,8 @@ impl<'a> PendingTurn<'a> {
                 if tx.execute(
                     "UPDATE deliveries SET revision=?2, source=?3, result=NULL, snapshot_id=NULL,
                             attachments=NULL, attachment_bytes=0,
-                            confirmation_generation=0, defects_confirmed=0
+                            confirmation_generation=0, defects_confirmed=0,
+                            manual_only=0, revision_proof=NULL
                      WHERE task_key=?1 AND revision=?4",
                     params![key, revision, source, expected],
                 )? != 1
@@ -333,6 +360,24 @@ impl DeliveryStore {
     }
 }
 
+/// Keep the old snapshot charged until retirement has actually removed its files.
+pub(super) fn transfer_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+    frozen: &files::Frozen,
+    bytes: u64,
+) -> Result<(), StoreError> {
+    if bytes != 0
+        && tx.execute(
+            "UPDATE quota SET used=used+?1 WHERE used+?1<=?2",
+            params![bytes, MAX_COMMITTED_BYTES],
+        )? != 1
+    {
+        return Err(StoreError::Capacity);
+    }
+    frozen.transfer(tx, key, bytes)
+}
+
 /// A borrowed, one-shot publication capability. No file handles or transaction
 /// can escape the scope that acquired the writer.
 pub(crate) struct PendingPublication<'a> {
@@ -386,15 +431,7 @@ impl PendingPublication<'_> {
         )? != 1 {
             return Err(StoreError::Conflict);
         }
-        if bytes != 0
-            && tx.execute(
-                "UPDATE quota SET used=used+?1 WHERE used+?1<=?2",
-                params![bytes, MAX_COMMITTED_BYTES],
-            )? != 1
-        {
-            return Err(StoreError::Capacity);
-        }
-        frozen.transfer(&tx, &candidate.key, bytes)?;
+        transfer_snapshot(&tx, &candidate.key, frozen, bytes)?;
         let revision = candidate.revision + 1;
         tx.commit()?;
         // Detach only after the registration and reference have committed together.
