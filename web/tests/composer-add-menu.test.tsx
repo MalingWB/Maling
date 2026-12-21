@@ -361,16 +361,26 @@ it('replaces the visible save receipt with a removable named chip only after sel
   const area = () => document.querySelector('[data-composer-context-area]');
   expect(area()?.querySelector('[role=status]')?.textContent).toContain(server.name);
   expect(area()?.querySelector('[data-composer-connection-chip]')).toBeNull();
-  await key(document.querySelector('button')!, 'ArrowDown');
-  expect(find('connections.reference.attach').querySelector('.lucide-plug')).not.toBeNull();
-  await key(find('connections.reference.attach'), 'ArrowRight');
+  const addMenuTrigger = document.querySelector<HTMLButtonElement>('button[aria-label="acp.addMenu"]')!;
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(addMenuTrigger.getAttribute('aria-expanded')).toBe('false');
+      expect(document.activeElement).toBe(addMenuTrigger);
+    });
+  });
+  await key(addMenuTrigger, 'ArrowDown');
+  const connectionEntry = find('connections.reference.attach');
+  expect(connectionEntry).toBeDefined();
+  expect(connectionEntry.querySelector('.lucide-plug')).not.toBeNull();
+  await key(connectionEntry, 'ArrowRight');
   await act(async () => find(server.name).click());
   expect(area()?.querySelector('[role=status]')).toBeNull();
   const chip = area()?.querySelector('[data-composer-connection-chip]')!;
   expect(chip.querySelector('.lucide-plug')).not.toBeNull();
   expect(chip.textContent).toBe(server.name);
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-  expect(document.activeElement).toBe(textareaRef.current);
+  await act(async () => {
+    await vi.waitFor(() => expect(document.activeElement).toBe(textareaRef.current));
+  });
   await act(async () => chip.querySelector('button')!.click());
   expect(area()).toBeNull();
 });
