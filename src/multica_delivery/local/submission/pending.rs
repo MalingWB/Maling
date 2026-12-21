@@ -32,7 +32,7 @@ pub(super) fn scope_key(
 pub enum PendingCategory {
     Verify,
     Revise,
-    /// Last upload confirmed; listing does not authorize the next step.
+    /// Last upload or creation confirmed; listing does not authorize the next step.
     Continue,
 }
 
@@ -166,7 +166,8 @@ fn page_sql(after: Option<&PendingCursor>) -> String {
     // The fetch bound is fixed. A bound LIMIT makes SQLite STAT4 reprepare on step.
     let limit = PAGE_SIZE + 1;
     format!(
-        "SELECT task_key, remote_task_id, operation_id, revision, mode, state, step_field, updated_at
+        "SELECT task_key, remote_task_id, operation_id, revision, mode, state,
+                step_field, step_ordinal, updated_at
          FROM delivery_operations WHERE scope = ?1 AND category = ?2 {seek}
          ORDER BY updated_at DESC, task_key DESC LIMIT {limit}"
     )

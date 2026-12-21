@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::config::RemoteRetryOwner;
+use crate::multica_delivery::MAX_NEW_DEFECTS;
 use crate::multica_delivery::local::{
     SubmissionAuthority, SubmissionCommand, SubmissionMode, SubmissionReply, SubmissionState,
     SubmissionStep, source::DirectFixture, tests::setup,
@@ -50,10 +51,12 @@ fn unknown_submission_reopens_as_the_same_operation_for_verification() {
                 task: &task,
                 expected_revision: revision,
                 mode: SubmissionMode::Automatic,
+                confirmation: None,
             },
             || Some(live.clone()),
             |_| panic!("a link is not a resource reference"),
             |_| panic!("a link has no local attachment"),
+            |_| panic!("a pass has no proposed defect"),
             |_| SubmissionReply::Unknown,
         )
         .unwrap();
@@ -85,8 +88,8 @@ fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
     let mut insert = tx
         .prepare(
             "INSERT INTO delivery_operations
-         (task_key, scope, remote_task_id, operation_id, revision, mode, state, updated_at, step_field, ready_proof)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'explicit', ?6, ?7, ?8, ?9)",
+         (task_key, scope, remote_task_id, operation_id, revision, mode, state, updated_at, step_field, step_ordinal, ready_proof)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'explicit', ?6, ?7, ?8, ?9, ?10)",
         )
         .unwrap();
     for n in 0..count {
@@ -101,7 +104,10 @@ fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
                 None,
             ),
         };
-        let step_field = (n % 10 >= 5).then(|| format!("report-{n}"));
+        let step_field = (n % 20 >= 15).then(|| format!("report-{n}"));
+        let ordinal = (5..=9)
+            .contains(&(n % 20))
+            .then_some(n / 20 % MAX_NEW_DEFECTS);
         insert
             .execute(params![
                 store::key(owner, &id).unwrap(),
@@ -112,6 +118,7 @@ fn seed(db: &DeliveryStore, owner: &RemoteRetryOwner, count: usize) {
                 state,
                 1_700_000_000_000_i64 + (n % 3) as i64,
                 step_field,
+                ordinal,
                 proof,
             ])
             .unwrap();
@@ -252,7 +259,7 @@ fn allow_summary_only(db: &DeliveryStore) -> Arc<AtomicUsize> {
                 table_name: "delivery_operations",
                 column_name:
                     "scope" | "category" | "task_key" | "remote_task_id" | "operation_id" | "revision"
-                    | "mode" | "state" | "step_field" | "updated_at",
+                    | "mode" | "state" | "step_field" | "step_ordinal" | "updated_at",
             } => Authorization::Allow,
             _ => Authorization::Deny,
         }));
@@ -352,12 +359,14 @@ fn five_thousand_mixed_operations_page_by_index_without_details_or_timestamp_gap
                 assert_eq!(submission.revision, (*n + 1) as u64);
                 assert_eq!(submission.mode, SubmissionMode::Explicit);
                 assert_eq!(submission.state, *state);
-                let step = if n % 10 < 5 {
-                    SubmissionStep::Conclusion
-                } else {
-                    SubmissionStep::Upload {
+                let step = match n % 20 {
+                    5..=9 => SubmissionStep::CreateDefect {
+                        ordinal: n / 20 % MAX_NEW_DEFECTS,
+                    },
+                    15..=19 => SubmissionStep::Upload {
                         field: format!("report-{n}"),
-                    }
+                    },
+                    _ => SubmissionStep::Conclusion,
                 };
                 assert_eq!(submission.step, step);
             }
@@ -397,6 +406,31 @@ fn assert_verify_pages_with_one_corrupt_id(
         } else {
             assert_eq!(item.submission.as_ref().unwrap().revision, n + 1, "{id}");
         }
+    }
+}
+
+#[test]
+fn corrupt_creation_step_keeps_its_locator_and_does_not_break_paging() {
+    let (_tmp, paths, task) = setup();
+    let db = DeliveryStore::open(&paths).unwrap();
+    seed(&db, &task.owner, 126);
+    for (field, ordinal) in [
+        (None, -1_i64),
+        (None, MAX_NEW_DEFECTS as i64),
+        (Some("report"), 0),
+    ] {
+        {
+            let conn = db.connection().unwrap();
+            conn.pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+            assert_eq!(conn.execute(
+                "UPDATE delivery_operations SET step_field=?1, step_ordinal=?2 WHERE remote_task_id='task-0005'",
+                params![field, ordinal],
+            ).unwrap(), 1);
+            conn.pragma_update(None, "ignore_check_constraints", false)
+                .unwrap();
+        }
+        assert_verify_pages_with_one_corrupt_id(&db, &task.owner, "task-0005");
     }
 }
 

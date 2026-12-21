@@ -1,5 +1,5 @@
-//! One durable row per unpublished or retired directory. A slot lock protects
-//! live ownership, not accounting: the row continues to count after a crash.
+//! One durable row per unpublished or retired directory or snapshot-free execution.
+//! A slot lock protects live ownership; the row continues to count after a crash.
 //! There is no scan of the root, the delivery history, or unregistered paths.
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -16,11 +16,15 @@ use super::{
     store,
 };
 
-const MAX_DIRECTORIES: usize = 128;
+mod execution;
+pub(super) use execution::ExecutionSlot;
+
+const MAX_SLOTS: usize = 128;
 const MAX_SNAPSHOT_BYTES: u64 = 6 * files::MAX_ATTACHMENT_BYTES;
 const TURN: &str = "turn";
 const SNAPSHOT: &str = "snapshot";
 const RETIRED: &str = "retired";
+pub(super) const EXECUTION: &str = "execution";
 
 // A registration's task key identifies its observed row, not the owner of
 // the files. Any published reference vetoes deletion, even for a damaged row.
@@ -28,19 +32,43 @@ const DELETABLE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM delivery_resources
     WHERE slot=?1 AND id=?2 AND kind=?3 AND bytes=?4 AND task_key IS ?5
       AND NOT EXISTS(SELECT 1 FROM deliveries WHERE snapshot_id=?2))";
 
+// Don't compete with a resume for a dormant Ready lock. This bounded pass is
+// only a candidate list: liveness and operation identity are checked again.
+const SWEEP_SQL: &str = "SELECT slot,id,kind,bytes,task_key FROM delivery_resources r
+    WHERE kind != ?1 OR EXISTS(SELECT 1 FROM delivery_operations o
+        WHERE o.task_key=r.task_key AND o.operation_id=r.id AND o.state!='ready')";
+
 pub(super) fn create_table(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    create_registry(tx)?;
+    tx.execute_batch(
+        "CREATE INDEX deliveries_snapshot_id ON deliveries(snapshot_id)
+            WHERE snapshot_id IS NOT NULL;",
+    )
+}
+
+// Only the registry CHECK changes. The existing index belongs to deliveries.
+pub(super) fn upgrade_execution(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch("ALTER TABLE delivery_resources RENAME TO delivery_resources_old;")?;
+    create_registry(tx)?;
+    tx.execute_batch(
+        "INSERT INTO delivery_resources (slot,id,kind,bytes,task_key)
+         SELECT slot,id,kind,bytes,task_key FROM delivery_resources_old;
+         DROP TABLE delivery_resources_old;",
+    )
+}
+
+fn create_registry(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(&format!(
         "CREATE TABLE delivery_resources (
-            slot INTEGER PRIMARY KEY CHECK(slot >= 0 AND slot < {MAX_DIRECTORIES}),
+            slot INTEGER PRIMARY KEY CHECK(slot >= 0 AND slot < {MAX_SLOTS}),
             id TEXT NOT NULL UNIQUE,
-            kind TEXT NOT NULL CHECK(kind IN ('{TURN}', '{SNAPSHOT}', '{RETIRED}')),
+            kind TEXT NOT NULL CHECK(kind IN ('{TURN}', '{SNAPSHOT}', '{RETIRED}', '{EXECUTION}')),
             bytes INTEGER NOT NULL CHECK(bytes BETWEEN 0 AND {}),
             task_key BLOB,
             CHECK(kind != '{TURN}' OR (bytes = 0 AND task_key IS NULL)),
-            CHECK(kind != '{RETIRED}' OR task_key IS NOT NULL)
-        ) STRICT;
-        CREATE INDEX deliveries_snapshot_id ON deliveries(snapshot_id)
-            WHERE snapshot_id IS NOT NULL;",
+            CHECK(kind != '{RETIRED}' OR task_key IS NOT NULL),
+            CHECK(kind != '{EXECUTION}' OR (bytes = 0 AND task_key IS NOT NULL AND length(task_key) > 0))
+        ) STRICT;",
         files::MAX_ATTACHMENT_BYTES,
     ))
 }
@@ -61,7 +89,7 @@ pub(super) struct Resource {
 }
 
 fn free_slots(db: &Connection) -> Result<impl Iterator<Item = usize> + use<>, StoreError> {
-    let mut free = [true; MAX_DIRECTORIES];
+    let mut free = [true; MAX_SLOTS];
     let mut stmt = db.prepare("SELECT slot FROM delivery_resources")?;
     for slot in stmt.query_map([], |row| row.get::<_, usize>(0))? {
         *free.get_mut(slot?).ok_or(StoreError::Corrupt)? = false;
@@ -193,6 +221,22 @@ impl Registry {
             Err(e) => return Err(e.into()),
             Ok(_) => return Err(StoreError::UntrustedRoot),
         }
+        let (resource, lock) = self.reserve(id, kind, bytes, key)?;
+        Ok(Directory {
+            registry: Arc::clone(self),
+            resource,
+            path,
+            lock: Some(lock),
+        })
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        id: String,
+        kind: &str,
+        bytes: u64,
+        key: Option<Vec<u8>>,
+    ) -> Result<(Resource, File), StoreError> {
         let slots = {
             let db = self.connection()?;
             free_slots(&db)?
@@ -203,6 +247,15 @@ impl Registry {
             let Some(lock) = files::try_slot_lock(&self.root, slot, true)? else {
                 continue;
             };
+            // A Ready proof can outlive this process and needs the same file.
+            if kind == EXECUTION {
+                if lock.metadata()?.len() != 0 {
+                    return Err(StoreError::Corrupt);
+                }
+                lock.sync_all()?;
+                #[cfg(unix)]
+                File::open(&self.root)?.sync_all()?;
+            }
             let mut db = self.connection()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if tx.query_row(
@@ -235,14 +288,12 @@ impl Registry {
                 bytes,
                 task_key: key,
             };
+            if kind == EXECUTION {
+                resource.require_first_intent(&tx)?;
+            }
             resource.insert(&tx)?;
             tx.commit()?;
-            return Ok(Directory {
-                registry: Arc::clone(self),
-                resource,
-                path,
-                lock: Some(lock),
-            });
+            return Ok((resource, lock));
         }
         Err(FileError::DirectoryCapacity.into())
     }
@@ -278,6 +329,9 @@ impl Registry {
     }
 
     fn cleanup_locked(&self, resource: &Resource, background: bool) -> Result<Cleanup, StoreError> {
+        if !matches!(resource.kind.as_str(), TURN | SNAPSHOT | RETIRED) {
+            return Err(StoreError::Corrupt);
+        }
         // The slot might have been reused, or this very directory promoted,
         // between observation and lock acquisition. No stale read authorizes I/O.
         if !self.cleanup_db(background, |db| Ok(resource.deletable(db)?))? {
@@ -295,16 +349,18 @@ impl Registry {
     }
 
     fn reclaim(&self, resource: &Resource, background: bool) -> Result<Cleanup, StoreError> {
-        if resource.slot >= MAX_DIRECTORIES
-            || !matches!(resource.kind.as_str(), TURN | SNAPSHOT | RETIRED)
-        {
+        if resource.slot >= MAX_SLOTS {
             return Err(StoreError::Corrupt);
         }
         store::check_root(&self.root)?;
-        if let Some(_lock) =
+        if let Some(lock) =
             files::try_slot_lock(&self.root, resource.slot, resource.kind == RETIRED)?
         {
-            self.cleanup_locked(resource, background)
+            if resource.kind == EXECUTION {
+                self.cleanup_execution(resource, &lock, background)
+            } else {
+                self.cleanup_locked(resource, background)
+            }
         } else if background {
             // A live owner is responsible for the eventual handoff.
             Ok(Cleanup::Done)
@@ -340,9 +396,8 @@ impl Registry {
     fn sweep(self: &Arc<Self>) -> Result<(), StoreError> {
         let rows = {
             let db = self.connection()?;
-            let mut stmt =
-                db.prepare("SELECT slot,id,kind,bytes,task_key FROM delivery_resources")?;
-            stmt.query_map([], |row| {
+            let mut stmt = db.prepare(SWEEP_SQL)?;
+            stmt.query_map([EXECUTION], |row| {
                 Ok(Resource {
                     slot: row.get(0)?,
                     id: row.get(1)?,
@@ -379,7 +434,7 @@ impl Registry {
             parking_lot::Mutex::new(None);
         let mut state = QUEUE.lock();
         if let Some(queue) = state.as_mut() {
-            if !queue.iter().any(|next| next.root == self.root) && queue.len() < MAX_DIRECTORIES {
+            if !queue.iter().any(|next| next.root == self.root) && queue.len() < MAX_SLOTS {
                 queue.push_back(Arc::clone(self));
             }
             return;

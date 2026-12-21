@@ -96,6 +96,7 @@ fn a_later_reused_field_cannot_become_pending_if_its_old_receipt_disappears() {
                 "z" => consume(request, b"last\0file", z),
                 _ => unreachable!(),
             },
+            never_create,
             |_| SubmissionReply::Rejected,
         )
         .unwrap();
@@ -134,6 +135,7 @@ fn a_later_reused_field_cannot_become_pending_if_its_old_receipt_disappears() {
                 valid.set(false);
                 reply
             },
+            never_create,
             never_send,
         )
         .unwrap();
@@ -153,6 +155,7 @@ fn a_later_reused_field_cannot_become_pending_if_its_old_receipt_disappears() {
             Ok(evidence(&task, latest, &refs))
         },
         never_upload,
+        never_create,
         never_send,
     );
     assert!(verified);

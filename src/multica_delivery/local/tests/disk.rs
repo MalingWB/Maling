@@ -327,14 +327,7 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
     let unknown = store.root.join(format!("turn-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&unknown).unwrap();
     // Restore the v1 schema with a live draft, attachment and quota, but no later objects.
-    super::submission::restore_pre_v6(
-        &store,
-        "DROP TABLE delivery_uploads;
-         DROP TABLE delivery_operations;
-         DROP INDEX deliveries_snapshot_id;
-         DROP TABLE delivery_resources;
-         PRAGMA user_version=1;",
-    );
+    super::submission::restore_legacy(&store, 1);
     drop(store);
     let reopened = DeliveryStore::open(&paths).unwrap();
     let version = reopened
@@ -352,6 +345,44 @@ fn upgrading_v1_keeps_the_published_revision_bytes_and_unknown_directories() {
     // The new registry is usable and the old directory is not retroactively claimed.
     let turn = reopened.begin_materials(&task).unwrap();
     assert!(turn.output.path().is_dir() && unknown.is_dir() && snapshot.is_dir());
+}
+
+#[test]
+fn v2_through_v6_keep_the_live_snapshot_slot_until_publication() {
+    for version in 2..=6 {
+        let (_tmp, paths, task) = setup();
+        let store = DeliveryStore::open(&paths).unwrap();
+        let frozen = candidate(&store, &task, 7);
+        let id = frozen.files.id().unwrap();
+        let key = store::key(&task.owner, &task.remote_task_id).unwrap();
+        let slot = |db: &DeliveryStore| {
+            db.connection()
+                .unwrap()
+                .query_row(
+                    "SELECT slot FROM delivery_resources
+                     WHERE id=?1 AND kind='snapshot' AND bytes=7 AND task_key=?2",
+                    params![id, key],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+        };
+        let original = slot(&store);
+        super::submission::restore_legacy(&store, version);
+        assert_eq!(slot(&store), original);
+        drop(store);
+
+        // The candidate retains its own slot lock across the second Store's migration.
+        let reopened = DeliveryStore::open(&paths).unwrap();
+        assert_eq!(slot(&reopened), original, "v{version}");
+        assert_eq!(committed_bytes(&reopened), 0);
+        let f = DirectFixture::new(&task.owner, "prompt-1", 0);
+        let revision = reopened.publish(frozen, &f.finish(), None).unwrap();
+        assert_eq!(committed_bytes(&reopened), 7);
+        let report = reopened
+            .open_attachment(&task.owner, &task.remote_task_id, revision, "report")
+            .unwrap();
+        assert_eq!(std::io::read_to_string(report).unwrap().as_bytes(), &[0; 7]);
+    }
 }
 
 #[test]

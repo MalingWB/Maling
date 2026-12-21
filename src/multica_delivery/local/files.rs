@@ -545,13 +545,23 @@ pub(super) fn is_link(meta: &fs::Metadata) -> bool {
 
 /// Lock files live directly under the private root, never inside untrusted
 /// output. Different contenders open independent handles; files are never unlinked.
-/// A turn or snapshot registration already has a lock file. Never recreate
-/// a missing lock during recovery: a live holder might still own the old inode.
+/// Only a new reservation or a retirement may create a missing lock. A live
+/// holder of an existing registration might still own the old inode.
 pub(super) fn try_slot_lock(
     root: &Path,
     slot: usize,
     create: bool,
 ) -> Result<Option<File>, StoreError> {
+    try_exclusive(open_slot(root, slot, create)?.0)
+}
+
+/// Reopen without locking to compare the current path with a pinned file.
+pub(super) fn slot_stamp(root: &Path, slot: usize) -> Result<Stamp, StoreError> {
+    super::store::check_root(root)?;
+    Ok(open_slot(root, slot, false)?.1)
+}
+
+fn open_slot(root: &Path, slot: usize, create: bool) -> Result<(File, Stamp), StoreError> {
     let path = root.join(format!(".delivery-{slot}.lock"));
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() && !is_link(&meta) => (),
@@ -581,10 +591,11 @@ pub(super) fn try_slot_lock(
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() || Stamp::get(&file).is_err() {
+    if !file.metadata()?.is_file() {
         return Err(StoreError::UntrustedRoot);
     }
-    try_exclusive(file)
+    let stamp = Stamp::get(&file).map_err(|_| StoreError::UntrustedRoot)?;
+    Ok((file, stamp))
 }
 
 fn try_exclusive(file: File) -> Result<Option<File>, StoreError> {

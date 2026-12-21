@@ -33,14 +33,14 @@ pub enum FieldValue {
     Material(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NewDefect {
     pub title: String,
     pub severity: DefectSeverity,
     pub found_stage: FoundStage,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DefectSeverity {
     Blocker,
@@ -50,7 +50,7 @@ pub enum DefectSeverity {
     Trivial,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FoundStage {
     Dev,

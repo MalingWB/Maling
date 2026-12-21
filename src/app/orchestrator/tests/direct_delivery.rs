@@ -781,6 +781,7 @@ fn run_direct_first_turn(case: Case) {
             task: &claim,
             expected_revision: record.revision,
             mode,
+            confirmation: None,
         };
         let mut sent = None;
         let accepted = store
@@ -789,6 +790,7 @@ fn run_direct_first_turn(case: Case) {
                 live,
                 |_| panic!("the retry draft has no references to verify"),
                 |_| panic!("the retry draft has no attachments to upload"),
+                |_| panic!("the retry draft has no defects to create"),
                 |request| {
                     assert_eq!(request.task, &claim);
                     assert_eq!(request.revision, record.revision);
@@ -825,6 +827,7 @@ fn run_direct_first_turn(case: Case) {
                 live,
                 |_| panic!("the accepted retry was verified again"),
                 |_| panic!("the accepted retry triggered an upload"),
+                |_| panic!("the accepted retry triggered defect creation"),
                 |_| panic!("the accepted retry was sent twice"),
             )
             .unwrap();

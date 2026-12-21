@@ -46,6 +46,7 @@ fn assert_verification_error(
             reply
         },
         never_upload,
+        never_create,
         never_send,
     );
     assert!(called);
@@ -127,6 +128,7 @@ fn every_conclusion_requires_exact_issue_evidence_before_sending_the_original_dr
                     Ok(evidence(&task, revision, &expected))
                 },
                 never_upload,
+                never_create,
                 |request| {
                     assert!(verified.get());
                     assert_eq!(request.task, &task);
@@ -237,7 +239,7 @@ fn invalid_claim_or_schema_fails_before_verifying_even_a_valid_bug_id() {
 }
 
 #[test]
-fn new_defects_stop_mixed_drafts_before_any_resource_lookup_or_upload() {
+fn unconfirmed_new_defects_stop_mixed_drafts_before_any_resource_lookup_or_upload() {
     for kind in ["file", "material_id", "existing"] {
         let (_tmp, paths, task) = setup();
         let store = DeliveryStore::open(&paths).unwrap();
@@ -264,7 +266,7 @@ fn new_defects_stop_mixed_drafts_before_any_resource_lookup_or_upload() {
         write_result(&turn, result.to_string().as_bytes());
         let revision = store.promote(turn, &f.finish()).unwrap();
         let before = record(&store, &task);
-        assert_unsupported(&store, &authority(&task, &f, Some(REPORT_SCHEMA)), revision);
+        assert_confirmation_required(&store, &authority(&task, &f, Some(REPORT_SCHEMA)), revision);
         assert_eq!(record(&store, &task).draft, before.draft);
     }
 }
@@ -300,6 +302,7 @@ fn a_near_limit_bug_list_is_verified_in_one_batch_and_sent_in_original_order() {
                 Ok(reply)
             },
             never_upload,
+            never_create,
             |request| {
                 assert!(
                     matches!(request.delivery, Delivery::Fail { bug_ids, .. } if bug_ids == &ids)
@@ -367,6 +370,7 @@ fn verification_releases_the_connection_and_writer_and_cannot_submit_a_supersede
                 Ok(attachment_evidence(task, revision))
             },
             never_upload,
+            never_create,
             never_send,
         )
     });
@@ -391,6 +395,7 @@ fn verification_cannot_outlive_revocation_or_be_reused_after_reopening() {
             Ok(attachment_evidence(&task, revision))
         },
         never_upload,
+        never_create,
         never_send,
     );
     assert!(!valid.get());
@@ -423,6 +428,7 @@ fn two_read_only_preflights_share_the_winners_operation_and_never_replay() {
                         || Some(live.clone()),
                         |_| Ok(attachment_evidence(&task, revision)),
                         never_upload,
+                        never_create,
                         |request| {
                             sent = Some(request.operation_id);
                             SubmissionReply::Unknown
@@ -433,6 +439,7 @@ fn two_read_only_preflights_share_the_winners_operation_and_never_replay() {
                 Ok(attachment_evidence(&task, revision))
             },
             never_upload,
+            never_create,
             never_send,
         )
         .unwrap();
@@ -454,6 +461,7 @@ fn losing_an_observed_operation_under_the_writer_never_bypasses_verification() {
             || (!has_operation(&peer)).then(|| live.clone()),
             |_| Ok(attachment_evidence(&task, revision)),
             never_upload,
+            never_create,
             never_send,
         )
         .unwrap();
@@ -470,6 +478,7 @@ fn losing_an_observed_operation_under_the_writer_never_bypasses_verification() {
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 never_send,
             )
         },
@@ -528,6 +537,7 @@ fn assert_late_verification(
                     || Some(claim.clone()),
                     |_| Ok(attachment_evidence(&task, version)),
                     never_upload,
+                    never_create,
                     |request| {
                         sent = Some(request.operation_id);
                         reply
@@ -550,6 +560,7 @@ fn assert_late_verification(
             }
         },
         never_upload,
+        never_create,
         |request| {
             outer_send = Some(request.operation_id);
             SubmissionReply::Accepted
@@ -625,6 +636,7 @@ fn assert_self_block_denied(issue: &str, blocker: &str) {
         || Some(live.clone()),
         |_| Ok(evidence(&task, revision, &[BlockingIssue(id)])),
         never_upload,
+        never_create,
         |request| {
             sent = Some(request.operation_id);
             SubmissionReply::Accepted

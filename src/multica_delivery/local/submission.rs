@@ -8,9 +8,12 @@ use rusqlite::{
 use uuid::Uuid;
 
 use super::{Delivery, DeliverySource, DeliveryTask, RemoteRetryOwner, StoreError, valid_key};
+use crate::multica_delivery::MAX_NEW_DEFECTS;
 
 mod confirmation;
 pub use confirmation::*;
+mod defects;
+pub use defects::*;
 mod pending;
 pub use pending::*;
 mod references;
@@ -23,14 +26,15 @@ pub struct SubmissionCommand<'a> {
     pub task: &'a DeliveryTask,
     pub expected_revision: u64,
     pub mode: SubmissionMode,
+    pub confirmation: Option<&'a DefectReviewTicket>,
 }
 
-/// Explicitly continue this confirmed upload, not whichever step is current later.
+/// Explicitly continue this confirmed step, not whichever step is current later.
 pub struct ResumeReadyCommand<'a> {
     pub task: &'a DeliveryTask,
     pub expected_revision: u64,
     pub operation_id: Uuid,
-    pub expected_field: &'a str,
+    pub expected_step: &'a SubmissionStep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,7 @@ impl SubmissionMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmissionStep {
     Upload { field: String },
+    CreateDefect { ordinal: usize },
     Conclusion,
 }
 
@@ -58,7 +63,14 @@ impl SubmissionStep {
     fn field(&self) -> Option<&str> {
         match self {
             Self::Upload { field } => Some(field),
-            Self::Conclusion => None,
+            _ => None,
+        }
+    }
+
+    fn ordinal(&self) -> Option<usize> {
+        match self {
+            Self::CreateDefect { ordinal } => Some(*ordinal),
+            _ => None,
         }
     }
 }
@@ -67,7 +79,7 @@ impl SubmissionStep {
 pub enum SubmissionState {
     /// May already have reached the transport. Never replay after interruption.
     Intent,
-    /// This upload is confirmed. No intent exists for the next step yet.
+    /// This step is confirmed. No intent exists for the next step yet.
     Ready,
     NotSent,
     /// This report was accepted. A blocked report does not end the task.
@@ -136,13 +148,15 @@ pub(super) fn create_table(tx: &Transaction<'_>, version: i64) -> rusqlite::Resu
             state TEXT NOT NULL CHECK(state IN ('intent','ready','not_sent','accepted','rejected','unknown')),
             updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
             ready_proof BLOB,
+            step_ordinal INTEGER CHECK(step_ordinal IS NULL OR
+                (step_field IS NULL AND step_ordinal >= 0 AND step_ordinal < {MAX_NEW_DEFECTS})),
             category TEXT GENERATED ALWAYS AS (CASE
                 WHEN state = 'ready' AND length(ready_proof)={} THEN 'continue'
                 WHEN state IN ('intent','unknown','ready') THEN 'verify'
                 WHEN state IN ('not_sent','rejected') THEN 'revise'
             END) VIRTUAL,
-            CHECK(state != 'ready' OR step_field IS NOT NULL),
-            CHECK(state != 'accepted' OR step_field IS NULL)
+            CHECK(state != 'ready' OR step_field IS NOT NULL OR step_ordinal IS NOT NULL),
+            CHECK(state != 'accepted' OR (step_field IS NULL AND step_ordinal IS NULL))
         ) STRICT;
         CREATE INDEX delivery_operations_pending ON delivery_operations
             (scope, category, updated_at DESC, task_key DESC);",
@@ -151,7 +165,7 @@ pub(super) fn create_table(tx: &Transaction<'_>, version: i64) -> rusqlite::Resu
     if version < 4 {
         uploads::create_table(tx)?;
     }
-    Ok(())
+    defects::create_table(tx)
 }
 
 fn read_submission(row: &Row<'_>) -> rusqlite::Result<Submission> {
@@ -190,9 +204,19 @@ fn read_submission(row: &Row<'_>) -> rusqlite::Result<Submission> {
         "unknown" => SubmissionState::Unknown,
         _ => return invalid(row, "state"),
     };
-    let step = match row.get_ref("step_field")? {
-        ValueRef::Null if state != SubmissionState::Ready => SubmissionStep::Conclusion,
-        raw @ ValueRef::Text(_) if state != SubmissionState::Accepted => {
+    let step = match (
+        row.get_ref("step_field")?,
+        row.get::<_, Option<usize>>("step_ordinal")?,
+    ) {
+        (ValueRef::Null, None) if state != SubmissionState::Ready => SubmissionStep::Conclusion,
+        (ValueRef::Null, Some(ordinal))
+            if mode == SubmissionMode::Explicit
+                && state != SubmissionState::Accepted
+                && ordinal < MAX_NEW_DEFECTS =>
+        {
+            SubmissionStep::CreateDefect { ordinal }
+        }
+        (raw @ ValueRef::Text(_), None) if state != SubmissionState::Accepted => {
             let field = raw.as_str()?;
             // A real key fits in its schema. Bound even a corrupt summary before copying.
             if field.len() > super::MAX_SCHEMA_BYTES || !valid_key(field) {
@@ -245,7 +269,7 @@ fn current(
     published_revision: Option<u64>,
 ) -> Result<Option<Submission>, StoreError> {
     db.query_row(
-        "SELECT scope,remote_task_id,operation_id,revision,mode,state,step_field
+        "SELECT scope,remote_task_id,operation_id,revision,mode,state,step_field,step_ordinal
          FROM delivery_operations WHERE task_key=?1",
         [key],
         |row| {
@@ -271,38 +295,82 @@ pub(super) fn release_for_replacement(
     remote_task_id: &str,
     published_revision: Option<u64>,
 ) -> Result<(), StoreError> {
-    if let Some(operation) = current(tx, key, scope, remote_task_id, published_revision)?
-        && tx.execute(
-            "DELETE FROM delivery_operations WHERE task_key=?1 AND revision=?2 AND operation_id=?3
-             AND step_field IS ?4 AND state IN ('not_sent','rejected')",
-            params![
-                key,
-                operation.revision,
-                operation.operation_id.to_string(),
-                operation.step.field()
-            ],
-        )? != 1
+    let operation = current(tx, key, scope, remote_task_id, published_revision)?;
+    // No safe edit path for already created objects yet. Even a lost operation
+    // must not leave a reusable proposal when a receipt still exists.
+    if defects::has_created(tx, key)? {
+        return Err(StoreError::Conflict);
+    }
+    let Some(operation) = operation else {
+        return Ok(());
+    };
+    if !matches!(
+        operation.state,
+        SubmissionState::NotSent | SubmissionState::Rejected
+    ) {
+        return Err(StoreError::Conflict);
+    }
+    // A later creation or the conclusion of an approved proposal chain implies
+    // a non-empty confirmed prefix. Missing evidence is not permission to retry.
+    if operation.step.ordinal().is_some_and(|i| i > 0)
+        || (operation.step == SubmissionStep::Conclusion && tx.query_row(
+            "SELECT defects_confirmed != 0 OR confirmation_generation != 0 FROM deliveries WHERE task_key=?1",
+            [key], |row| row.get::<_, bool>(0),
+        )?)
+    {
+        return Err(StoreError::Corrupt);
+    }
+    if tx.execute(
+        "DELETE FROM delivery_operations WHERE task_key=?1 AND revision=?2 AND operation_id=?3
+         AND step_field IS ?4 AND step_ordinal IS ?5 AND state IN ('not_sent','rejected')
+         AND NOT EXISTS(SELECT 1 FROM delivery_resources WHERE kind=?6 AND id=?3)",
+        params![
+            key,
+            operation.revision,
+            operation.operation_id.to_string(),
+            operation.step.field(),
+            operation.step.ordinal(),
+            super::resources::EXECUTION
+        ],
+    )? != 1
     {
         return Err(StoreError::Conflict);
     }
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum StepReceipt<'a> {
+    Upload(&'a uploads::PreparedUpload, Uuid),
+    Defect { ordinal: usize, id: Uuid },
+}
+
 /// No new claim is consulted for a reply. Settle only the exact original intent;
-/// if saving its attachment fails the transition to Ready must roll back too.
+/// if saving its receipt fails the transition to Ready must roll back too.
 fn record_result(
     db: &mut Connection,
     key: &[u8],
     scope: &[u8],
     remote_task_id: &str,
     result: &Submission,
-    confirmation: Option<(&uploads::PreparedUpload, Uuid, ReadyProof)>,
+    confirmation: Option<(StepReceipt<'_>, ReadyProof)>,
 ) -> Result<(), StoreError> {
     let field = result.step.field();
     let state = match (result.state, confirmation) {
-        (SubmissionState::Ready, Some((file, _, _))) if field == Some(file.field()) => "ready",
+        (SubmissionState::Ready, Some((StepReceipt::Upload(file, _), _)))
+            if field == Some(file.field()) =>
+        {
+            "ready"
+        }
+        (SubmissionState::Ready, Some((StepReceipt::Defect { ordinal, .. }, _)))
+            if result.step.ordinal() == Some(ordinal) =>
+        {
+            "ready"
+        }
         (SubmissionState::NotSent, None) => "not_sent",
-        (SubmissionState::Accepted, None) if field.is_none() => "accepted",
+        (SubmissionState::Accepted, None) if result.step == SubmissionStep::Conclusion => {
+            "accepted"
+        }
         (SubmissionState::Rejected, None) => "rejected",
         (SubmissionState::Unknown, None) => "unknown",
         _ => return Err(StoreError::Conflict),
@@ -311,7 +379,8 @@ fn record_result(
     if tx.execute(
         "UPDATE delivery_operations SET state=?4, updated_at=?5, ready_proof=?10
          WHERE task_key=?1 AND revision=?2 AND operation_id=?3 AND state='intent'
-         AND step_field IS ?6 AND scope=?7 AND remote_task_id=?8 AND mode=?9 AND ready_proof IS NULL",
+         AND step_field IS ?6 AND scope=?7 AND remote_task_id=?8 AND mode=?9 AND ready_proof IS NULL
+         AND step_ordinal IS ?11",
         params![
             key,
             result.revision,
@@ -322,14 +391,20 @@ fn record_result(
             scope,
             remote_task_id,
             result.mode.as_str(),
-            confirmation.map(|(_, _, proof)| proof),
+            confirmation.map(|(_, proof)| proof),
+            result.step.ordinal(),
         ],
     )? != 1
     {
         return Err(StoreError::Conflict);
     }
-    if let Some((file, id, _)) = confirmation {
-        file.confirm(&tx, key, result.revision, id)?;
+    if let Some((receipt, _)) = confirmation {
+        match receipt {
+            StepReceipt::Upload(file, id) => file.confirm(&tx, key, result.revision, id)?,
+            StepReceipt::Defect { ordinal, id } => {
+                defects::confirm(&tx, key, result.revision, ordinal, id)?
+            }
+        }
     }
     tx.commit()?;
     Ok(())
@@ -341,10 +416,11 @@ mod tests {
 
     #[test]
     fn only_the_original_intent_can_settle_once_even_for_an_unknown_reply() {
-        // A late report upload cannot settle another upload or the final conclusion.
+        // Late replies cannot settle another upload, creation or conclusion.
         assert_exclusive_receipt(SubmissionStep::Upload {
             field: "summary".into(),
         });
+        assert_exclusive_receipt(SubmissionStep::CreateDefect { ordinal: 1 });
         assert_exclusive_receipt(SubmissionStep::Conclusion);
     }
 
@@ -356,9 +432,9 @@ mod tests {
         let operation_id = Uuid::new_v4();
         tx.execute(
             "INSERT INTO delivery_operations
-                (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field)
-             VALUES (?1,X'01','task',?2,4,'automatic','intent',0,?3)",
-            params![key, operation_id.to_string(), step.field()],
+                (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field,step_ordinal)
+             VALUES (?1,X'01','task',?2,4,'explicit','intent',0,?3,?4)",
+            params![key, operation_id.to_string(), step.field(), step.ordinal()],
         )
         .unwrap();
         tx.commit().unwrap();
@@ -367,11 +443,15 @@ mod tests {
         let result = Submission {
             operation_id,
             revision: 4,
-            mode: SubmissionMode::Automatic,
+            mode: SubmissionMode::Explicit,
             step,
             state: SubmissionState::Unknown,
         };
         for stale in [
+            Submission {
+                step: SubmissionStep::CreateDefect { ordinal: 0 },
+                ..result.clone()
+            },
             Submission {
                 revision: 2,
                 ..result.clone()

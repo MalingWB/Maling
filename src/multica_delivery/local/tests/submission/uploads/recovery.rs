@@ -64,6 +64,7 @@ fn an_unproven_upload_never_becomes_a_receipt_or_a_replaceable_rejection() {
                     }
                     UploadReply::Confirmed(receipt)
                 },
+                never_create,
                 never_send,
             )
             .unwrap();
@@ -101,6 +102,7 @@ fn losing_the_upload_confirmation_transaction_preserves_only_the_original_intent
             assert_eq!(request.field, "a");
             consume(request, b"producer bytes", Uuid::new_v4())
         },
+        never_create,
         never_send,
     );
     assert!(
@@ -138,6 +140,7 @@ fn revocation_after_a_confirmed_upload_stops_at_ready_without_transferring_owner
                 valid.set(false);
                 reply
             },
+            never_create,
             never_send,
         )
         .unwrap();
@@ -167,6 +170,7 @@ fn revocation_after_a_confirmed_upload_stops_at_ready_without_transferring_owner
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 never_send
             )
             .unwrap(),
@@ -179,6 +183,7 @@ fn revocation_after_a_confirmed_upload_stops_at_ready_without_transferring_owner
         || Some(other.clone()),
         never_verify,
         never_upload,
+        never_create,
         never_send,
     );
     assert!(matches!(invalid, Err(StoreError::InvalidClaim)));
@@ -213,6 +218,7 @@ fn revocation_after_each_durable_intent_marks_only_that_unsent_step() {
                     sent += 1;
                     consume(request, bytes, Uuid::new_v4())
                 },
+                never_create,
                 never_send,
             )
             .unwrap();
@@ -260,6 +266,7 @@ fn two_preflighted_stores_cannot_repeat_a_lost_second_upload_or_its_confirmed_pr
                             _ => unreachable!(),
                         }
                     },
+                    never_create,
                     never_send,
                 )
                 .unwrap()
@@ -271,6 +278,7 @@ fn two_preflighted_stores_cannot_repeat_a_lost_second_upload_or_its_confirmed_pr
                     || Some(live.clone()),
                     never_verify,
                     never_upload,
+                    never_create,
                     never_send,
                 )
                 .unwrap()
@@ -303,6 +311,7 @@ fn a_rejected_upload_is_not_retried_until_replacement_and_has_no_reusable_receip
             || Some(live.clone()),
             never_verify,
             |_| UploadReply::Rejected,
+            never_create,
             never_send,
         )
         .unwrap();
@@ -330,6 +339,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
             || Some(live.clone()),
             never_verify,
             |request| consume(request, b"same", id),
+            never_create,
             |request| {
                 assert_eq!(
                     request.delivery.fields().unwrap()["report"],
@@ -368,6 +378,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
             Ok(evidence(&task, latest, &[bug]))
         },
         never_upload,
+        never_create,
         never_send,
     );
     assert!(matches!(
@@ -390,6 +401,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
                 Ok(evidence(&task, latest, &required))
             },
             never_upload,
+            never_create,
             |request| {
                 assert_eq!(
                     request.delivery.fields().unwrap()["report"],
@@ -425,6 +437,7 @@ fn replacement_reverifies_identical_content_but_never_reuses_by_name_or_across_t
                     assert_eq!(sent.replace(request.operation_id), None);
                     consume(request, bytes, fresh)
                 },
+                never_create,
                 |request| {
                     assert_eq!(
                         request.delivery.fields().unwrap()["report"],

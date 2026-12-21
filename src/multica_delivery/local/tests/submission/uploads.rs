@@ -130,6 +130,7 @@ pub(super) fn assert_report_uploaded(
                 assert_eq!(uploaded.replace(Some(request.operation_id)), None);
                 consume(request, expected, id)
             },
+            never_create,
             |request| {
                 assert_eq!(uploaded.get(), Some(request.operation_id));
                 assert_eq!((request.task, request.revision), (task, revision));
@@ -167,6 +168,7 @@ fn mixed_fail_verifies_once_then_uploads_in_field_order_before_one_conclusion() 
         || Some(live.clone()),
         |_| Ok(evidence(&task, revision, &required[..1])),
         never_upload,
+        never_create,
         never_send,
     );
     assert!(matches!(
@@ -228,6 +230,7 @@ fn mixed_fail_verifies_once_then_uploads_in_field_order_before_one_conclusion() 
                 uploaded += 1;
                 consume(request, bytes, id)
             },
+            never_create,
             |request| {
                 assert_eq!(chain.get(), Some(request.operation_id));
                 assert_eq!(receipts(&peer), 2);
@@ -344,6 +347,7 @@ fn pre_send_stamp_change_is_not_sent_without_entering_transport() {
             uploaded = Some(request.operation_id);
             UploadReply::Unknown
         },
+        never_create,
         |request| {
             sent = Some(request.operation_id);
             SubmissionReply::Accepted
@@ -475,6 +479,7 @@ fn ten_streams_at_the_aggregate_limit_allow_an_unrelated_writer_during_transfer(
                 count += 1;
                 UploadReply::Confirmed(confirmation(&request, id))
             },
+            never_create,
             |request| {
                 let values = request.delivery.fields().unwrap();
                 assert_eq!(values.len(), fields.len());

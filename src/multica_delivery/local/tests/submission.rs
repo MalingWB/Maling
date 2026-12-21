@@ -7,6 +7,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 mod confirmation;
+mod creation;
+mod legacy;
+pub(super) use legacy::{MIGRATED_VERSION, restore as restore_legacy};
 mod references;
 mod uploads;
 
@@ -44,11 +47,16 @@ fn command(
         task,
         expected_revision,
         mode,
+        confirmation: None,
     }
 }
 
 fn never_upload(_: UploadRequest<'_>) -> UploadReply {
     panic!("unexpected attachment upload")
+}
+
+fn never_create(_: CreateDefectRequest<'_>) -> CreateDefectReply {
+    panic!("unexpected defect creation")
 }
 
 fn never_verify(_: VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError> {
@@ -84,6 +92,7 @@ fn assert_denied(
         || live.cloned(),
         never_verify,
         never_upload,
+        never_create,
         never_send,
     );
     let error = result.expect_err("unexpected admission");
@@ -92,10 +101,10 @@ fn assert_denied(
 }
 
 #[track_caller]
-fn assert_unsupported(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) {
+fn assert_confirmation_required(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) {
     let error = assert_denied(store, &live.task, revision, Some(live));
     assert!(
-        matches!(error, StoreError::UnsupportedSubmission),
+        matches!(error, StoreError::ConfirmationRequired),
         "{error:?}"
     );
 }
@@ -108,22 +117,10 @@ fn observe(store: &DeliveryStore, live: &SubmissionAuthority, revision: u64) -> 
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             never_send,
         )
         .unwrap()
-}
-
-pub(super) const MIGRATED_VERSION: u32 = 6;
-
-// v1–v5 shared the same deliveries columns. Restore them before the version-specific DDL.
-pub(super) fn restore_pre_v6(store: &DeliveryStore, restore: &str) {
-    let db = store.connection().unwrap();
-    db.execute_batch(
-        "ALTER TABLE deliveries DROP COLUMN defects_confirmed;
-         ALTER TABLE deliveries DROP COLUMN confirmation_generation;",
-    )
-    .unwrap();
-    db.execute_batch(restore).unwrap();
 }
 
 #[test]
@@ -142,10 +139,7 @@ fn v2_upgrade_preserves_the_published_file_and_quota_without_creating_an_intent(
     );
     let revision = store.promote(turn, &f.finish()).unwrap();
     let before = record(&store, &task);
-    restore_pre_v6(
-        &store,
-        "DROP TABLE delivery_uploads; DROP TABLE delivery_operations; PRAGMA user_version=2;",
-    );
+    restore_legacy(&store, 2);
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -203,6 +197,7 @@ fn admission_requires_confirmed_start_exact_schema_and_current_finished_source()
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             |_| SubmissionReply::Accepted,
         )
         .unwrap();
@@ -311,6 +306,7 @@ fn file_links_and_an_ordinary_text_uuid_are_sent_verbatim_as_values() {
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             |request| {
                 sent = Some(request.operation_id);
                 assert_eq!(request.task, &task);
@@ -384,6 +380,7 @@ fn fail_and_blocked_reports_keep_their_exact_conclusion_and_payload_after_accept
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 |request| {
                     assert_eq!(request.task, &task);
                     assert_eq!(request.revision, revision);
@@ -411,7 +408,7 @@ fn proposed_defects_are_not_stripped_or_sent() {
     ]});
     let (live, revision) = publish(&store, &task, None, result.to_string().as_bytes());
     let before = record(&store, &task);
-    assert_unsupported(&store, &live, revision);
+    assert_confirmation_required(&store, &live, revision);
     let after = record(&store, &task);
     assert_eq!(after.revision, revision);
     assert_eq!(after.draft, before.draft);
@@ -499,6 +496,7 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 |_| SubmissionReply::Unknown,
             )
             .unwrap();
@@ -531,6 +529,7 @@ fn a_damaged_operation_is_not_absent_and_only_its_owner_sees_the_error() {
                     || Some(live.clone()),
                     never_verify,
                     never_upload,
+                    never_create,
                     never_send
                 ),
                 Err(StoreError::Corrupt)
@@ -601,6 +600,7 @@ fn detail_load_uses_one_read_only_statement_with_two_primary_key_lookups() {
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             |_| SubmissionReply::Accepted,
         )
         .unwrap();
@@ -741,6 +741,7 @@ fn automatic_and_explicit_racing_after_preflight_share_one_operation() {
                     || Some(live.clone()),
                     never_verify,
                     never_upload,
+                    never_create,
                     |request| {
                         sent = Some(request.operation_id);
                         SubmissionReply::Accepted
@@ -779,6 +780,7 @@ fn replacement_winning_the_writer_fences_a_previously_read_pass() {
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 never_send,
             )
         },
@@ -816,6 +818,7 @@ fn losing_authority_while_waiting_for_the_writer_leaves_no_intent() {
                 },
                 never_verify,
                 never_upload,
+                never_create,
                 never_send,
             )
         },
@@ -844,6 +847,7 @@ fn transport_releases_the_connection_and_writer_but_the_intent_fences_replacemen
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             |request| {
                 sent = Some(request.operation_id);
                 let (tx, rx) = mpsc::channel();
@@ -927,6 +931,7 @@ fn assert_replaceable(store: &DeliveryStore, live: &SubmissionAuthority, previou
             || Some(authority(task, &retry, None)),
             never_verify,
             never_upload,
+            never_create,
             |request| {
                 assert_eq!(request.revision, latest);
                 assert_eq!(Some(request.delivery), replacement.draft.as_ref());
@@ -955,6 +960,7 @@ fn authority_lost_after_durable_intent_is_not_sent_and_only_a_new_revision_can_s
             || (!has_operation(&peer)).then(|| live.clone()),
             never_verify,
             never_upload,
+            never_create,
             never_send,
         )
         .unwrap();
@@ -975,6 +981,7 @@ fn confirmed_rejection_survives_reopen_and_allows_only_atomic_replacement() {
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             |request| {
                 sent = Some(request.operation_id);
                 SubmissionReply::Rejected
@@ -1004,6 +1011,7 @@ fn accepted_and_unknown_remain_bound_after_loss_of_authority_in_transport() {
                 || sent.get().is_none().then(|| live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 |request| {
                     sent.set(Some(request.operation_id));
                     reply
@@ -1047,6 +1055,7 @@ fn failed_intent_commit_never_reaches_transport() {
         || Some(live.clone()),
         never_verify,
         never_upload,
+        never_create,
         never_send,
     );
     assert!(!veto.load(Ordering::SeqCst));
@@ -1094,6 +1103,7 @@ fn failed_receipt_commit_cannot_report_acceptance_or_replay_on_reopen() {
         || Some(live.clone()),
         never_verify,
         never_upload,
+        never_create,
         |request| {
             sent = Some(request.operation_id);
             veto.store(true, Ordering::SeqCst);
@@ -1117,6 +1127,7 @@ fn interruption_inside_transport_leaves_only_the_original_intent_on_restart() {
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             |request| std::panic::panic_any(request.operation_id),
         )
     }))
@@ -1141,6 +1152,7 @@ fn publish_with_reply(
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             |_| reply,
         )
         .unwrap();
@@ -1157,6 +1169,7 @@ fn assert_corrupt_binding(store: &DeliveryStore, live: &SubmissionAuthority, rev
         || Some(live.clone()),
         never_verify,
         never_upload,
+        never_create,
         never_send,
     );
     assert!(
@@ -1252,6 +1265,7 @@ fn inconsistent_projection_after_preflight_is_rechecked_by_the_writer() {
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 never_send,
             )
         },
@@ -1299,6 +1313,7 @@ fn inconsistent_unsent_operation_cannot_be_erased_by_replacement() {
             || (!has_operation(&peer)).then(|| live.clone()),
             never_verify,
             never_upload,
+            never_create,
             never_send,
         )
         .unwrap();

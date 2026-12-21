@@ -1,4 +1,4 @@
-//! Published snapshot preflight and confirmed resources, not a second operation log.
+//! Preflight and checkpoint evidence for one ordered batch of uploads and creations.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -8,9 +8,9 @@ use rusqlite::{Connection, Row, Rows, Statement, ToSql, Transaction, params, par
 use uuid::Uuid;
 
 use super::super::{
-    DeliveryRecord, DeliveryStore, DeliveryTask, FileError, StoreError, files, store,
+    DeliveryRecord, DeliveryStore, DeliveryTask, FileError, StoreError, files, resources, store,
 };
-use super::{ReadyProof, Submission, SubmissionState};
+use super::{ReadyProof, StepReceipt, Submission, SubmissionState, SubmissionStep, defects};
 use crate::multica_delivery::{
     FieldValue, MAX_DELIVERY_BYTES, MAX_LOCAL_ATTACHMENTS, safe_file_name,
 };
@@ -92,12 +92,19 @@ pub(super) struct Receipt {
     revision: u64,
 }
 
+enum Execution {
+    Snapshot(files::ExecutionLock),
+    Slot(resources::ExecutionSlot),
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     files: Vec<PreparedUpload>,
     pub(super) confirmed: BTreeMap<String, Receipt>,
+    pub(super) created: Vec<Uuid>,
+    proposal_binding: Option<blake3::Hash>,
     snapshot: Option<Snapshot>,
-    execution: Option<files::ExecutionLock>,
+    execution: Option<Execution>,
 }
 
 /// Only the bounded metadata is copied under the DB guard. No blob or directory
@@ -183,11 +190,13 @@ impl Manifest {
     }
 }
 
-fn manifest(
+fn plan(
     store: &DeliveryStore,
     record: &DeliveryRecord,
     key: &[u8],
-) -> Result<(Snapshot, Vec<files::Attachment>), StoreError> {
+    local: bool,
+    generation: u64,
+) -> Result<(Batch, Vec<files::Attachment>), StoreError> {
     let binding = store::encode(&record.task)?;
     let manifest = {
         let db = store.connection()?;
@@ -196,7 +205,17 @@ fn manifest(
              WHERE task_key=?1 AND revision=?2 AND task=?3 AND result IS NOT NULL",
         )?;
         let mut rows = stmt.query(params![key, record.revision, binding])?;
-        Manifest::read(rows.next()?.ok_or(StoreError::Conflict)?)?.ok_or(StoreError::Corrupt)?
+        Manifest::read(rows.next()?.ok_or(StoreError::Conflict)?)?
+    };
+    if local != manifest.is_some() {
+        return Err(StoreError::Corrupt);
+    }
+    let mut batch = Batch {
+        proposal_binding: defects::binding(record, generation)?,
+        ..Batch::default()
+    };
+    let Some(manifest) = manifest else {
+        return Ok((batch, Vec::new()));
     };
     let entries = manifest.entries(record)?;
     let binding = blake3::Hasher::new()
@@ -204,45 +223,66 @@ fn manifest(
         .update(manifest.snapshot.as_bytes())
         .update(&manifest.raw)
         .finalize();
-    Ok((
-        Snapshot {
-            id: manifest.snapshot,
-            binding,
-        },
-        entries,
-    ))
+    batch.snapshot = Some(Snapshot {
+        id: manifest.snapshot,
+        binding,
+    });
+    Ok((batch, entries))
 }
 
 pub(super) fn prepare(
     store: &DeliveryStore,
     record: &DeliveryRecord,
     key: &[u8],
+    local: bool,
+    generation: u64,
 ) -> Result<Batch, StoreError> {
-    let (snapshot, entries) = manifest(store, record, key)?;
-    preflight(store, record.revision, key, snapshot, entries)
+    let (batch, entries) = plan(store, record, key, local, generation)?;
+    preflight(store, record.revision, key, batch, entries)
 }
 
 pub(super) fn resume(
     store: &DeliveryStore,
     record: &DeliveryRecord,
     key: &[u8],
+    local: bool,
+    generation: u64,
     ready: &Submission,
 ) -> Result<(Batch, ReadyProof), StoreError> {
-    let (snapshot, entries) = manifest(store, record, key)?;
-    // Contention must not wait behind a writer, hash payloads or request evidence.
-    let lock = files::ExecutionLock::acquire(&store.root, &snapshot.id, false)?;
-    let field = ready.step.field().ok_or(StoreError::Corrupt)?;
+    let (mut batch, entries) = plan(store, record, key, local, generation)?;
+    // A peer can finish the conclusion without changing any receipt. Re-read
+    // the exact Ready step under its original lock before any payload I/O.
+    if let Err(error) = batch.acquire(store, key, ready.operation_id, false) {
+        // A peer may have finished and released the slot since plan(). A missing
+        // slot is damage only while the original step is still Ready.
+        if !local && !matches!(error, StoreError::Conflict) {
+            let task = &record.task;
+            let scope = super::operation_scope(&task.owner)?;
+            let current = super::current(
+                &*store.connection()?,
+                key,
+                &scope,
+                &task.remote_task_id,
+                Some(ready.revision),
+            )?;
+            if current.as_ref() != Some(ready) {
+                return Err(StoreError::Conflict);
+            }
+        }
+        return Err(error);
+    }
     let expected = store
         .connection()?
         .query_row_and_then(
             "SELECT ready_proof FROM delivery_operations WHERE task_key=?1 AND revision=?2
-         AND operation_id=?3 AND mode=?4 AND state='ready' AND step_field=?5",
+         AND operation_id=?3 AND mode=?4 AND state='ready' AND step_field IS ?5 AND step_ordinal IS ?6",
             params![
                 key,
                 ready.revision,
                 ready.operation_id.to_string(),
                 ready.mode.as_str(),
-                field
+                ready.step.field(),
+                ready.step.ordinal()
             ],
             |row| row.get::<_, ReadyProof>(0).map_err(|_| StoreError::Corrupt),
         )
@@ -250,17 +290,29 @@ pub(super) fn resume(
             StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => StoreError::Conflict,
             other => other,
         })?;
-    let mut batch = preflight(store, record.revision, key, snapshot, entries)?;
-    batch.execution = Some(lock);
-    if batch
-        .confirmed
-        .get(field)
-        .is_none_or(|r| r.revision != ready.revision)
-        || batch
-            .first_pending()
-            .is_some_and(|file| file.field() <= field)
-        || batch.proof(ready)? != expected
-    {
+    let mut batch = preflight(store, ready.revision, key, batch, entries)?;
+    if batch.proposal_binding.is_some() {
+        batch.created = defects::receipts(&*store.connection()?, key, ready.revision)?;
+    }
+    let complete = match &ready.step {
+        SubmissionStep::Upload { field } => {
+            batch.created.is_empty()
+                && batch
+                    .confirmed
+                    .get(field)
+                    .is_some_and(|r| r.revision == ready.revision)
+                && batch
+                    .first_pending()
+                    .is_none_or(|file| file.field() > field.as_str())
+        }
+        SubmissionStep::CreateDefect { ordinal } => {
+            *ordinal < defects::proposals(record).len()
+                && batch.created.len() == *ordinal + 1
+                && batch.first_pending().is_none()
+        }
+        SubmissionStep::Conclusion => false,
+    };
+    if !complete || batch.proof(ready)? != expected {
         return Err(StoreError::Corrupt);
     }
     Ok((batch, expected))
@@ -270,31 +322,28 @@ fn preflight(
     store: &DeliveryStore,
     revision: u64,
     key: &[u8],
-    snapshot: Snapshot,
+    mut batch: Batch,
     entries: Vec<files::Attachment>,
 ) -> Result<Batch, StoreError> {
+    let Some(snapshot) = &batch.snapshot else {
+        return Ok(batch);
+    };
     store::check_root(&store.root)?;
-    let mut uploads = Vec::with_capacity(entries.len());
+    batch.files.reserve(entries.len());
     for attachment in entries {
         let file = files::open_verified(&store.root, &snapshot.id, &attachment)?;
         let stamp = files::Stamp::get(&file)?;
         if stamp.bytes != attachment.bytes {
             return Err(FileError::Changed.into());
         }
-        uploads.push(PreparedUpload {
+        batch.files.push(PreparedUpload {
             attachment,
             file,
             stamp,
         });
     }
-
-    let confirmed = receipts(&*store.connection()?, key, revision, &uploads)?;
-    Ok(Batch {
-        files: uploads,
-        confirmed,
-        snapshot: Some(snapshot),
-        execution: None,
-    })
+    batch.confirmed = receipts(&*store.connection()?, key, revision, &batch.files)?;
+    Ok(batch)
 }
 
 fn receipts(
@@ -331,22 +380,36 @@ impl Batch {
         files
     }
 
-    pub(super) fn start(&mut self, store: &DeliveryStore) -> Result<(), StoreError> {
-        let snapshot = self.snapshot.as_ref().ok_or(StoreError::Corrupt)?;
-        self.execution = Some(files::ExecutionLock::acquire(
-            &store.root,
-            &snapshot.id,
-            true,
-        )?);
+    pub(super) fn acquire(
+        &mut self,
+        store: &DeliveryStore,
+        key: &[u8],
+        operation_id: Uuid,
+        create: bool,
+    ) -> Result<(), StoreError> {
+        self.execution = Some(match &self.snapshot {
+            Some(snapshot) => Execution::Snapshot(files::ExecutionLock::acquire(
+                &store.root,
+                &snapshot.id,
+                create,
+            )?),
+            None if self.proposal_binding.is_some() => {
+                Execution::Slot(store.registry.execution(key, operation_id, create)?)
+            }
+            None => return Err(StoreError::Corrupt),
+        });
         Ok(())
     }
 
+    // ExecutionSlot::check also reads its registration. Never call inside a DB guard.
     pub(super) fn check_lock(&self, store: &DeliveryStore) -> Result<(), StoreError> {
-        let snapshot = self.snapshot.as_ref().ok_or(StoreError::Corrupt)?;
-        self.execution
-            .as_ref()
-            .ok_or(StoreError::Corrupt)?
-            .check(&store.root, &snapshot.id)
+        match (&self.execution, &self.snapshot) {
+            (Some(Execution::Snapshot(lock)), Some(snapshot)) => {
+                lock.check(&store.root, &snapshot.id)
+            }
+            (Some(Execution::Slot(slot)), None) => slot.check(),
+            _ => Err(StoreError::Corrupt),
+        }
     }
 
     /// Recheck the evidence set after external verification, inside the admission writer.
@@ -356,7 +419,10 @@ impl Batch {
         key: &[u8],
         revision: u64,
     ) -> Result<(), StoreError> {
-        if receipts(tx, key, revision, &self.files)? != self.confirmed {
+        if (self.snapshot.is_some() && receipts(tx, key, revision, &self.files)? != self.confirmed)
+            || (self.proposal_binding.is_some()
+                && defects::receipts(tx, key, revision)? != self.created)
+        {
             return Err(StoreError::Corrupt);
         }
         Ok(())
@@ -367,36 +433,77 @@ impl Batch {
     pub(super) fn confirm(
         &mut self,
         operation: &Submission,
-        id: Uuid,
+        receipt: StepReceipt<'_>,
     ) -> Result<ReadyProof, StoreError> {
-        let field = operation.step.field().ok_or(StoreError::Corrupt)?;
-        let receipt = Receipt {
-            id,
-            revision: operation.revision,
-        };
-        if self.confirmed.insert(field.to_owned(), receipt).is_some() {
-            return Err(StoreError::Corrupt);
+        match receipt {
+            StepReceipt::Upload(file, id) => {
+                let receipt = Receipt {
+                    id,
+                    revision: operation.revision,
+                };
+                if self
+                    .confirmed
+                    .insert(file.field().to_owned(), receipt)
+                    .is_some()
+                {
+                    return Err(StoreError::Corrupt);
+                }
+            }
+            StepReceipt::Defect { ordinal, id }
+                if ordinal == self.created.len() && self.proposal_binding.is_some() =>
+            {
+                self.created.push(id);
+            }
+            _ => return Err(StoreError::Corrupt),
         }
         self.proof(operation)
     }
 
     fn proof(&self, operation: &Submission) -> Result<ReadyProof, StoreError> {
-        let snapshot = self.snapshot.as_ref().ok_or(StoreError::Corrupt)?;
         let lock = self.execution.as_ref().ok_or(StoreError::Corrupt)?;
         let receipts: Vec<_> = self
             .confirmed
             .iter()
             .map(|(field, receipt)| (field, receipt.revision, receipt.id.as_bytes()))
             .collect();
-        let bytes = store::encode(&(
-            snapshot.binding.as_bytes(),
-            lock.identity.as_bytes(),
-            operation.revision,
-            operation.operation_id.as_bytes(),
-            operation.mode.as_str(),
-            operation.step.field(),
-            receipts,
-        ))?;
+        let bytes = if let Some(binding) = self.proposal_binding {
+            let identity = match lock {
+                Execution::Snapshot(lock) => lock.identity,
+                Execution::Slot(slot) => slot.identity(),
+            };
+            let created: Vec<_> = self.created.iter().map(Uuid::as_bytes).collect();
+            store::encode(&(
+                "delivery.defects.v7",
+                binding.as_bytes(),
+                self.snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.binding.as_bytes()),
+                identity.as_bytes(),
+                operation.revision,
+                operation.operation_id.as_bytes(),
+                operation.mode.as_str(),
+                operation.step.field(),
+                operation.step.ordinal(),
+                receipts,
+                created,
+            ))?
+        } else {
+            // Preserve the v5/v6 upload-only encoding exactly. Never try it after
+            // a failed proposal proof (even for a mixed batch still uploading).
+            let snapshot = self.snapshot.as_ref().ok_or(StoreError::Corrupt)?;
+            let Execution::Snapshot(lock) = lock else {
+                return Err(StoreError::Corrupt);
+            };
+            store::encode(&(
+                snapshot.binding.as_bytes(),
+                lock.identity.as_bytes(),
+                operation.revision,
+                operation.operation_id.as_bytes(),
+                operation.mode.as_str(),
+                operation.step.field(),
+                receipts,
+            ))?
+        };
         Ok(*blake3::hash(&bytes).as_bytes())
     }
 }

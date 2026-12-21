@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::{fmt, path::PathBuf};
 
-use rusqlite::{TransactionBehavior, params, types::ValueRef};
+use rusqlite::{Row, TransactionBehavior, params, types::ValueRef};
 
 use super::super::{
     DEFECT_REVIEW_SQL, DeliveryRecord, DeliverySource, DeliveryStore, DeliveryTask, StoreError,
@@ -65,6 +65,21 @@ impl DefectReviewTicket {
         self.confirmed
     }
 
+    pub(super) fn approves(
+        &self,
+        store: &DeliveryStore,
+        record: &DeliveryRecord,
+        generation: u64,
+    ) -> bool {
+        self.confirmed
+            && self.root == store.root
+            && self.task == record.task
+            && self.source == record.source
+            && self.output_schema == record.output_schema
+            && self.revision == record.revision
+            && self.generation == generation
+    }
+
     fn authorize(&self, live: Option<SubmissionAuthority>) -> Result<(), StoreError> {
         if live.is_some_and(|a| a.matches(&self.task, &self.source, self.output_schema.as_deref()))
         {
@@ -73,6 +88,21 @@ impl DefectReviewTicket {
             Err(StoreError::InvalidClaim)
         }
     }
+}
+
+// Confirmation starts revoked and alternates on each successful CAS. Both the
+// review and submission admission must reject impossible or untyped pairs.
+pub(super) fn read_state(row: &Row<'_>) -> Result<(u64, bool), StoreError> {
+    let generation = row
+        .get::<_, u64>("confirmation_generation")
+        .map_err(|_| StoreError::Corrupt)?;
+    let confirmed = row
+        .get::<_, u64>("defects_confirmed")
+        .map_err(|_| StoreError::Corrupt)?;
+    if generation % 2 != confirmed {
+        return Err(StoreError::Corrupt);
+    }
+    Ok((generation, confirmed == 1))
 }
 
 impl DeliveryStore {
@@ -113,14 +143,8 @@ impl DeliveryStore {
                     {
                         return Err(StoreError::InvalidClaim);
                     }
-                    let generation = row
-                        .get::<_, u64>("confirmation_generation")
-                        .map_err(|_| StoreError::Corrupt)?;
-                    let confirmed = row
-                        .get::<_, u64>("defects_confirmed")
-                        .map_err(|_| StoreError::Corrupt)?;
-                    // Only alternating confirm/revoke transitions can produce a ticket.
-                    if expected_revision == 0 || generation % 2 != confirmed {
+                    let (generation, confirmed) = read_state(row)?;
+                    if expected_revision == 0 {
                         return Err(StoreError::Corrupt);
                     }
                     let manifest = if published {
@@ -128,7 +152,7 @@ impl DeliveryStore {
                     } else {
                         None
                     };
-                    Ok((generation, confirmed == 1, manifest))
+                    Ok((generation, confirmed, manifest))
                 },
             )?
             .ok_or(StoreError::NotFound)?;

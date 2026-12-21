@@ -6,13 +6,16 @@ use chrono::Utc;
 use rusqlite::{Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::super::{DeliveryRecord, DeliveryStore, DeliveryTask, StoreError, store};
+use super::super::{
+    DeliveryRecord, DeliveryStore, DeliveryTask, SUBMISSION_DETAIL_SQL, StoreError, store,
+};
 use super::uploads::{self, Batch, PreparedUpload, Receipt, UploadOutcome};
 use super::{
-    ReadyProof, ResumeReadyCommand, Submission, SubmissionAuthority, SubmissionCommand,
-    SubmissionMode, SubmissionReply, SubmissionRequest, SubmissionState, SubmissionStep,
-    UploadReply, UploadRequest, VerificationError, VerificationEvidence, VerificationRequest,
-    current, operation_scope, record_result, references,
+    CreateDefectReply, CreateDefectRequest, ReadyProof, ResourceRef, ResumeReadyCommand,
+    StepReceipt, Submission, SubmissionAuthority, SubmissionCommand, SubmissionMode,
+    SubmissionReply, SubmissionRequest, SubmissionState, SubmissionStep, UploadReply,
+    UploadRequest, VerificationError, VerificationEvidence, VerificationRequest, confirmation,
+    current, defects, operation_scope, record_result, references,
 };
 use crate::multica_delivery::{Delivery, FieldValue};
 
@@ -26,18 +29,35 @@ impl DeliveryStore {
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
         verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
         upload: impl FnMut(UploadRequest<'_>) -> UploadReply,
+        create: impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
         let published = Published::load(self, command.task, command.expected_revision, &mut live)?;
         let record = &published.record;
-        let purpose = if record.submission.is_some() {
+        let observing = record.submission.is_some();
+        let proposals = !defects::proposals(record).is_empty();
+        // A same-version retry without a ticket may only observe an occupied
+        // operation. An unrelated ticket cannot authorize any kind of submission.
+        if proposals && (!observing || command.confirmation.is_some()) {
+            if command.mode != SubmissionMode::Explicit
+                || !published.confirmed
+                || !command
+                    .confirmation
+                    .is_some_and(|ticket| ticket.approves(self, record, published.generation))
+            {
+                return Err(StoreError::ConfirmationRequired);
+            }
+        } else if command.confirmation.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        let purpose = if observing {
             references::DraftUse::Observe
         } else {
             references::DraftUse::Submit
         };
         let (local, required) = references::checked_draft(record, purpose)?;
-        let prepared = if local {
-            uploads::prepare(self, record, &published.key)
+        let prepared = if !observing && (local || proposals) {
+            uploads::prepare(self, record, &published.key, local, published.generation)
         } else {
             Ok(Batch::default())
         }
@@ -46,6 +66,7 @@ impl DeliveryStore {
                 record,
                 required,
                 batch.confirmed.values().map(|r| r.id),
+                || published.before_verification(&mut live),
                 verify,
             )?;
             Ok(batch)
@@ -59,19 +80,20 @@ impl DeliveryStore {
             }
             // Failed preflight gates a new intent, not observation of a concurrent winner.
             let batch = prepared?;
-            let operation = published.start(&tx, command.mode, next_step(batch.first_pending()))?;
+            let first = next_step(record, batch.first_pending(), batch.created.len());
+            let operation = published.start(&tx, command.mode, first)?;
             tx.commit()?;
             (operation, batch)
         };
         // Only the first intent's owner may create the execution object. A local
         // failure here proves that transport was never entered.
-        if matches!(operation.step, SubmissionStep::Upload { .. })
-            && let Err(error) = batch.start(self)
+        if operation.step != SubmissionStep::Conclusion
+            && let Err(error) = batch.acquire(self, &published.key, operation.operation_id, true)
         {
             published.settle(operation, SubmissionState::NotSent, None)?;
             return Err(error);
         }
-        published.drive(operation, batch, live, upload, send)
+        published.drive(operation, batch, live, upload, create, send)
     }
 
     /// Explicit continuation only. Observing a Ready summary confers no authority.
@@ -81,6 +103,7 @@ impl DeliveryStore {
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
         verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
         upload: impl FnMut(UploadRequest<'_>) -> UploadReply,
+        create: impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
         let published = Published::load(self, command.task, command.expected_revision, &mut live)?;
@@ -91,29 +114,39 @@ impl DeliveryStore {
             .filter(|op| {
                 op.state == SubmissionState::Ready
                     && op.operation_id == command.operation_id
-                    && op.step.field() == Some(command.expected_field)
+                    && &op.step == command.expected_step
             })
             .ok_or(StoreError::Conflict)?;
-        let (local, required) = references::checked_draft(record, references::DraftUse::Submit)?;
-        if !local {
+        let (local, mut required) =
+            references::checked_draft(record, references::DraftUse::Submit)?;
+        if !local && defects::proposals(record).is_empty() {
             return Err(StoreError::Corrupt);
         }
-        let (batch, proof) = uploads::resume(self, record, &published.key, ready)?;
+        let (batch, proof) = uploads::resume(
+            self,
+            record,
+            &published.key,
+            local,
+            published.generation,
+            ready,
+        )?;
+        required.extend(batch.created.iter().copied().map(ResourceRef::Defect));
         references::verify_batch(
             record,
             required,
             batch.confirmed.values().map(|r| r.id),
+            || published.before_verification(&mut live),
             verify,
         )?;
         batch.check_lock(self)?;
         let operation = published.advance(
             ready,
             proof,
-            next_step(batch.first_pending()),
+            next_step(record, batch.first_pending(), batch.created.len()),
             Some(&batch),
             &mut live,
         )?;
-        published.drive(operation, batch, live, upload, send)
+        published.drive(operation, batch, live, upload, create, send)
     }
 }
 
@@ -126,37 +159,53 @@ impl Published<'_> {
         mut batch: Batch,
         mut live: impl FnMut() -> Option<SubmissionAuthority>,
         mut upload: impl FnMut(UploadRequest<'_>) -> UploadReply,
+        mut create: impl FnMut(CreateDefectRequest<'_>) -> CreateDefectReply,
         send: impl FnOnce(SubmissionRequest<'_>) -> SubmissionReply,
     ) -> Result<Submission, StoreError> {
         let mut pending = batch.take_pending().into_iter();
-        while let Some(mut file) = pending.next() {
+        while operation.step != SubmissionStep::Conclusion {
             if !self.authorized(live()) {
                 return self.settle(operation, SubmissionState::NotSent, None);
             }
-            let id = match file.send(&self.record.task, &operation, &mut upload) {
-                UploadOutcome::Confirmed(id) => id,
-                UploadOutcome::NotSent => {
-                    return self.settle(operation, SubmissionState::NotSent, None);
+            let mut file = pending.next();
+            let receipt = if let Some(file) = file.as_mut() {
+                match file.send(&self.record.task, &operation, &mut upload) {
+                    UploadOutcome::Confirmed(id) => StepReceipt::Upload(file, id),
+                    UploadOutcome::NotSent => {
+                        return self.settle(operation, SubmissionState::NotSent, None);
+                    }
+                    UploadOutcome::Rejected => {
+                        return self.settle(operation, SubmissionState::Rejected, None);
+                    }
+                    UploadOutcome::Unknown => {
+                        return self.settle(operation, SubmissionState::Unknown, None);
+                    }
                 }
-                UploadOutcome::Rejected => {
-                    return self.settle(operation, SubmissionState::Rejected, None);
-                }
-                UploadOutcome::Unknown => {
-                    return self.settle(operation, SubmissionState::Unknown, None);
+            } else {
+                match defects::create(&self.record, &operation, &batch.created, &mut create) {
+                    Ok(id) => StepReceipt::Defect {
+                        ordinal: batch.created.len(),
+                        id,
+                    },
+                    Err(state) => return self.settle(operation, state, None),
                 }
             };
-            let proof = batch.confirm(&operation, id)?;
-            let ready = self.settle(operation, SubmissionState::Ready, Some((&file, id, proof)))?;
+            let proof = batch.confirm(&operation, receipt)?;
+            let ready = self.settle(operation, SubmissionState::Ready, Some((receipt, proof)))?;
             batch.check_lock(self.store)?;
             operation = match self.advance(
                 &ready,
                 proof,
-                next_step(pending.as_slice().first()),
+                next_step(
+                    &self.record,
+                    pending.as_slice().first(),
+                    batch.created.len(),
+                ),
                 None,
                 &mut live,
             ) {
-                // This call already confirmed the upload. Losing the claim before
-                // acquiring a successor leaves that success at its Ready boundary.
+                // Losing the claim before acquiring a successor leaves the already
+                // confirmed upload or creation at its Ready boundary.
                 Err(StoreError::InvalidClaim) => return Ok(ready),
                 result => result?,
             };
@@ -167,6 +216,7 @@ impl Published<'_> {
         if !batch.confirmed.is_empty() {
             resolve_fields(&mut delivery, batch.confirmed)?;
         }
+        defects::resolve(&mut delivery, &batch.created)?;
         let state = if self.authorized(live()) {
             match send(SubmissionRequest {
                 task: &self.record.task,
@@ -185,11 +235,18 @@ impl Published<'_> {
     }
 }
 
-fn next_step(pending: Option<&PreparedUpload>) -> SubmissionStep {
+fn next_step(
+    record: &DeliveryRecord,
+    pending: Option<&PreparedUpload>,
+    created: usize,
+) -> SubmissionStep {
     match pending {
         Some(file) => SubmissionStep::Upload {
             field: file.field().to_owned(),
         },
+        None if created < defects::proposals(record).len() => {
+            SubmissionStep::CreateDefect { ordinal: created }
+        }
         None => SubmissionStep::Conclusion,
     }
 }
@@ -222,6 +279,8 @@ struct Published<'a> {
     scope: Vec<u8>,
     binding: Vec<u8>,
     source: Vec<u8>,
+    generation: u64,
+    confirmed: bool,
 }
 
 impl<'a> Published<'a> {
@@ -234,8 +293,13 @@ impl<'a> Published<'a> {
         task.validate()?;
         store::check_root(&store.root)?;
         let owner = &task.owner;
-        let record = store
-            .load(owner, &task.remote_task_id)?
+        let (record, state) = store
+            .load_detail(
+                owner,
+                &task.remote_task_id,
+                SUBMISSION_DETAIL_SQL,
+                |row, _| Ok(confirmation::read_state(row)),
+            )?
             .ok_or(StoreError::NotFound)?;
         if record.task != *task {
             return Err(StoreError::InvalidClaim);
@@ -246,8 +310,20 @@ impl<'a> Published<'a> {
         if !record.source.validate(owner) {
             return Err(StoreError::InvalidSource);
         }
+        let (generation, confirmed) = state?;
+        let count = defects::proposals(&record).len();
+        if (count == 0 && generation != 0)
+            || record.submission.as_ref().is_some_and(|op| {
+                (count > 0 && (!confirmed || op.mode != SubmissionMode::Explicit))
+                    || op.step.ordinal().is_some_and(|ordinal| ordinal >= count)
+            })
+        {
+            return Err(StoreError::Corrupt);
+        }
         let published = Self {
             store,
+            generation,
+            confirmed,
             key: store::key(owner, &task.remote_task_id)?,
             scope: operation_scope(owner)?,
             binding: store::encode(task)?,
@@ -270,8 +346,24 @@ impl<'a> Published<'a> {
         })
     }
 
-    /// A published revision is immutable. Recheck its binding and publication marker
-    /// under the writer, without re-reading the body or any files.
+    /// Preflight may have outlived the claim, confirmation or original step.
+    /// Check one read snapshot and release it before the external lookup. Only
+    /// the admission writer can return an operation won by another submitter.
+    fn before_verification(
+        &self,
+        live: impl FnOnce() -> Option<SubmissionAuthority>,
+    ) -> Result<(), StoreError> {
+        let mut db = self.store.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        if self.check(&tx, live)? != self.record.submission {
+            return Err(StoreError::Conflict);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A published revision is immutable. Recheck its binding and publication
+    /// marker without re-reading the body or any files.
     fn check(
         &self,
         tx: &Transaction<'_>,
@@ -280,13 +372,16 @@ impl<'a> Published<'a> {
         let record = &self.record;
         let published: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM deliveries WHERE task_key=?1 AND revision=?2
-             AND task=?3 AND source=?4 AND output_schema IS ?5 AND result IS NOT NULL)",
+             AND task=?3 AND source=?4 AND output_schema IS ?5 AND result IS NOT NULL
+             AND confirmation_generation=?6 AND defects_confirmed=?7)",
             params![
                 self.key,
                 record.revision,
                 self.binding,
                 self.source,
-                record.output_schema
+                record.output_schema,
+                self.generation,
+                self.confirmed,
             ],
             |row| row.get(0),
         )?;
@@ -321,15 +416,19 @@ impl<'a> Published<'a> {
         mode: SubmissionMode,
         step: SubmissionStep,
     ) -> Result<Submission, StoreError> {
+        // Missing operation metadata cannot grant another creation over known receipts.
+        if self.confirmed && defects::has_created(tx, &self.key)? {
+            return Err(StoreError::Corrupt);
+        }
         let operation_id = Uuid::new_v4();
         let revision = self.record.revision;
         if tx.execute(
             "INSERT INTO delivery_operations
-                (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field)
-             VALUES (?1,?2,?3,?4,?5,?6,'intent',?7,?8)",
+                (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field,step_ordinal)
+             VALUES (?1,?2,?3,?4,?5,?6,'intent',?7,?8,?9)",
             params![
                 self.key, self.scope, self.record.task.remote_task_id, operation_id.to_string(),
-                revision, mode.as_str(), Utc::now().timestamp_millis(), step.field(),
+                revision, mode.as_str(), Utc::now().timestamp_millis(), step.field(), step.ordinal(),
             ],
         )? != 1 {
             return Err(StoreError::Conflict);
@@ -360,12 +459,12 @@ impl<'a> Published<'a> {
             batch.recheck(&tx, &self.key, ready.revision)?;
         }
         if tx.execute(
-            "UPDATE delivery_operations SET state='intent', step_field=?5, updated_at=?6, ready_proof=NULL
-             WHERE task_key=?1 AND revision=?2 AND operation_id=?3 AND step_field=?4
-               AND state='ready' AND ready_proof=?7",
+            "UPDATE delivery_operations SET state='intent', step_field=?5, step_ordinal=?8, updated_at=?6, ready_proof=NULL
+             WHERE task_key=?1 AND revision=?2 AND operation_id=?3 AND step_field IS ?4
+               AND state='ready' AND ready_proof=?7 AND step_ordinal IS ?9",
             params![
                 self.key, ready.revision, ready.operation_id.to_string(), ready.step.field(),
-                next.field(), Utc::now().timestamp_millis(), proof,
+                next.field(), Utc::now().timestamp_millis(), proof, next.ordinal(), ready.step.ordinal(),
             ],
         )? != 1 {
             return Err(StoreError::Corrupt);
@@ -382,7 +481,7 @@ impl<'a> Published<'a> {
         &self,
         mut operation: Submission,
         state: SubmissionState,
-        confirmation: Option<(&PreparedUpload, Uuid, ReadyProof)>,
+        confirmation: Option<(StepReceipt<'_>, ReadyProof)>,
     ) -> Result<Submission, StoreError> {
         operation.state = state;
         let mut db = self.store.connection()?;

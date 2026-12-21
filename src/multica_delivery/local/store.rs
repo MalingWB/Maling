@@ -84,7 +84,7 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-    if !(0..=6).contains(&version) {
+    if !(0..=7).contains(&version) {
         return Err(StoreError::Unavailable);
     }
     if version == 0 {
@@ -102,10 +102,12 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
     }
     if version < 2 {
         resources::create_table(&tx)?;
+    } else if version < 7 {
+        resources::upgrade_execution(&tx)?;
     }
-    if version < 5 {
-        // Rebuild the generated category, never the v4 upload ledger. Old Ready
-        // rows lack a trustworthy baseline: retain them for verification only.
+    if version < 7 {
+        // Rebuild the step constraints, never the v4 upload ledger. Preserve v5+
+        // proofs verbatim; older Ready rows have no baseline and stay unproven.
         if version >= 3 {
             tx.execute_batch(
                 "DROP INDEX delivery_operations_pending;
@@ -115,10 +117,11 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
         submission::create_table(&tx, version)?;
         if version >= 3 {
             let field = if version == 3 { "NULL" } else { "step_field" };
+            let proof = if version < 5 { "NULL" } else { "ready_proof" };
             tx.execute_batch(&format!(
                 "INSERT INTO delivery_operations
-                    (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field)
-                 SELECT task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,{field}
+                    (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,step_field,ready_proof)
+                 SELECT task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at,{field},{proof}
                  FROM delivery_operations_old;
                  DROP TABLE delivery_operations_old;",
             ))?;
@@ -130,7 +133,9 @@ pub(super) fn open(root: &Path) -> Result<Connection, StoreError> {
             "ALTER TABLE deliveries ADD COLUMN confirmation_generation INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE deliveries ADD COLUMN defects_confirmed INTEGER NOT NULL DEFAULT 0;",
         )?;
-        tx.pragma_update(None, "user_version", 6)?;
+    }
+    if version < 7 {
+        tx.pragma_update(None, "user_version", 7)?;
     }
     tx.commit()?;
     Ok(conn)

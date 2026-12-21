@@ -89,9 +89,8 @@ pub(super) fn checked_draft(
             }
         })
         .map_err(FileError::Schema)?;
-    // Local review is not a transport capability, even after confirmation.
-    let proposals = matches!(draft, Delivery::Fail { defects, .. } if !defects.is_empty());
-    if proposals != (purpose == DraftUse::ReviewDefects) {
+    // Submission separately requires a confirmed ticket before preparing any resources.
+    if purpose == DraftUse::ReviewDefects && super::defects::proposals(record).is_empty() {
         return Err(StoreError::UnsupportedSubmission);
     }
     if observe_only {
@@ -123,17 +122,20 @@ pub(super) fn verify_batch(
     record: &DeliveryRecord,
     mut required: BTreeSet<ResourceRef>,
     reused: impl Iterator<Item = Uuid>,
+    authorize: impl FnOnce() -> Result<(), StoreError>,
     verify: impl FnOnce(VerificationRequest<'_>) -> Result<VerificationEvidence, VerificationError>,
-) -> Result<(), VerificationError> {
+) -> Result<(), StoreError> {
     // Content identity proves reuse is possible, not that the Issue still owns it.
     required.extend(reused.map(ResourceRef::Attachment));
     if required.is_empty() {
         return Ok(());
     }
+    authorize()?;
     let evidence = verify(VerificationRequest {
         task: &record.task,
         revision: record.revision,
         references: &required,
     })?;
-    evidence.check(&record.task, record.revision, required)
+    evidence.check(&record.task, record.revision, required)?;
+    Ok(())
 }

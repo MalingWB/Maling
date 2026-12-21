@@ -6,14 +6,12 @@ mod contention;
 mod integrity;
 
 fn resume<'a>(task: &'a DeliveryTask, op: &'a Submission) -> ResumeReadyCommand<'a> {
-    let SubmissionStep::Upload { field } = &op.step else {
-        panic!("expected an upload checkpoint")
-    };
+    assert!(matches!(op.step, SubmissionStep::Upload { .. }));
     ResumeReadyCommand {
         task,
         expected_revision: op.revision,
         operation_id: op.operation_id,
-        expected_field: field,
+        expected_step: &op.step,
     }
 }
 
@@ -64,6 +62,7 @@ fn pause_pair(
                 valid.set(field != after);
                 reply
             },
+            never_create,
             never_send,
         )
         .unwrap();
@@ -86,6 +85,7 @@ fn denied(
             || live.cloned(),
             never_verify,
             never_upload,
+            never_create,
             never_send,
         )
         .expect_err("unexpected continuation")
@@ -109,6 +109,7 @@ fn reopening_after_first_or_last_confirmation_only_sends_the_missing_steps() {
                 || Some(live.clone()),
                 never_verify,
                 never_upload,
+                never_create,
                 never_send,
             )
             .unwrap();
@@ -149,6 +150,7 @@ fn reopening_after_first_or_last_confirmation_only_sends_the_missing_steps() {
                     uploaded += 1;
                     consume(request, b"last\0file", ids[1])
                 },
+                never_create,
                 |request| {
                     assert!(verified.get());
                     assert_eq!((request.task, request.revision), (&task, ready.revision));
@@ -175,6 +177,7 @@ fn continuation_requires_the_exact_checkpoint_and_a_current_claim() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let (live, ready, ids) = pause_pair(&store, &task, Automatic, "a");
+    let wrong_field = upload_step("z");
     for cmd in [
         ResumeReadyCommand {
             expected_revision: ready.revision - 1,
@@ -185,7 +188,7 @@ fn continuation_requires_the_exact_checkpoint_and_a_current_claim() {
             ..resume(&task, &ready)
         },
         ResumeReadyCommand {
-            expected_field: "z",
+            expected_step: &wrong_field,
             ..resume(&task, &ready)
         },
     ] {
@@ -246,6 +249,7 @@ fn continuation_requires_the_exact_checkpoint_and_a_current_claim() {
                 Ok(proof)
             },
             never_upload,
+            never_create,
             never_send,
         );
         let error = result.unwrap_err();
@@ -308,6 +312,7 @@ fn only_a_new_ready_checkpoint_can_continue_after_an_interrupted_successor() {
                     _ => unreachable!(),
                 }
             },
+            never_create,
             never_send,
         );
         let next = Submission {
@@ -337,6 +342,7 @@ fn only_a_new_ready_checkpoint_can_continue_after_an_interrupted_successor() {
                     || Some(live.clone()),
                     |_| Ok(evidence(&task, first.revision, &required(&ids))),
                     never_upload,
+                    never_create,
                     |_| SubmissionReply::Accepted,
                 )
                 .unwrap();

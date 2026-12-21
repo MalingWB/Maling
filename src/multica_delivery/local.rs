@@ -40,6 +40,8 @@ pub enum StoreError {
     InvalidSource,
     #[error("delivery.unsupported_submission")]
     UnsupportedSubmission,
+    #[error("delivery.confirmation_required")]
+    ConfirmationRequired,
     #[error(transparent)]
     Verification(#[from] VerificationError),
     #[error("delivery.conflict")]
@@ -254,7 +256,7 @@ macro_rules! delivery_detail_sql {
             "SELECT deliveries.task_key IS NOT NULL AS has_delivery,
                     task, output_schema, deliveries.revision AS delivery_revision, source, result,
                     delivery_operations.task_key IS NOT NULL AS has_operation,
-                    scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field",
+                    scope, remote_task_id, operation_id, delivery_operations.revision AS revision, mode, state, step_field, step_ordinal",
             $extra,
             " FROM (VALUES(?1)) AS requested
               LEFT JOIN deliveries ON deliveries.task_key=requested.column1
@@ -264,6 +266,8 @@ macro_rules! delivery_detail_sql {
 }
 
 const DELIVERY_DETAIL_SQL: &str = delivery_detail_sql!("");
+const SUBMISSION_DETAIL_SQL: &str =
+    delivery_detail_sql!(", confirmation_generation, defects_confirmed");
 const DEFECT_REVIEW_SQL: &str = delivery_detail_sql!(
     ", confirmation_generation, defects_confirmed, snapshot_id, attachments, attachment_bytes"
 );

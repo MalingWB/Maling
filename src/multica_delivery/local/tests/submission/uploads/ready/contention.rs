@@ -29,6 +29,7 @@ fn only_one_store_can_continue_while_an_independent_task_still_progresses() {
                             || Some(second.clone()),
                             |_| Ok(evidence(&other, last.revision, &required(&other_ids))),
                             never_upload,
+                            never_create,
                             |request| {
                                 assert_eq!(
                                     (request.task, request.operation_id),
@@ -51,6 +52,7 @@ fn only_one_store_can_continue_while_an_independent_task_still_progresses() {
                 assert_eq!(uploaded.replace(request.operation_id), None);
                 consume(request, b"last\0file", ids[1])
             },
+            never_create,
             |request| {
                 sent = Some(request.operation_id);
                 SubmissionReply::Accepted
@@ -97,6 +99,7 @@ fn original_submit_excludes_continuation_until_its_process_dies_at_ready() {
             },
             never_verify,
             |request| consume(request, b"published", id),
+            never_create,
             never_send,
         );
         panic!("child left submit before the interruption: {result:?}");
@@ -156,6 +159,7 @@ fn original_submit_excludes_continuation_until_its_process_dies_at_ready() {
             || Some(live.clone()),
             |_| Ok(evidence(&task, revision, &[ResourceRef::Attachment(id)])),
             never_upload,
+            never_create,
             |request| {
                 assert_eq!(
                     request.delivery.fields().unwrap()["report"],

@@ -2,69 +2,19 @@ use super::*;
 use PendingCategory::{Continue, Revise, Verify};
 use SubmissionState::{Accepted, Intent, NotSent, Rejected, Unknown};
 
-// Restore the v3 DDL from ab405d636, carrying over only real conclusion operations.
-const RESTORE_V3: &str = "
-    CREATE TEMP TABLE prior AS
-        SELECT task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at
-        FROM delivery_operations;
-    DROP TABLE delivery_uploads;
-    DROP TABLE delivery_operations;
-    CREATE TABLE delivery_operations (
-        task_key BLOB PRIMARY KEY NOT NULL,
-        scope BLOB NOT NULL,
-        remote_task_id TEXT NOT NULL,
-        operation_id TEXT NOT NULL,
-        revision INTEGER NOT NULL CHECK(revision > 0),
-        mode TEXT NOT NULL CHECK(mode IN ('automatic','explicit')),
-        state TEXT NOT NULL CHECK(state IN ('intent','not_sent','accepted','rejected','unknown')),
-        updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
-        category TEXT GENERATED ALWAYS AS (CASE
-            WHEN state IN ('intent','unknown') THEN 'verify'
-            WHEN state IN ('not_sent','rejected') THEN 'revise'
-        END) VIRTUAL
-    ) STRICT;
-    CREATE INDEX delivery_operations_pending ON delivery_operations
-        (scope, category, updated_at DESC, task_key DESC);
-    INSERT INTO delivery_operations
-        (task_key,scope,remote_task_id,operation_id,revision,mode,state,updated_at)
-        SELECT * FROM prior;
-    DROP TABLE prior;
-    PRAGMA user_version=3;";
-
-// v4 (28836cfa8) had an upload ledger but no proof column. Keep the ledger in place.
-const RESTORE_V4: &str = "
-    CREATE TEMP TABLE prior AS
-        SELECT task_key,scope,remote_task_id,operation_id,revision,mode,step_field,state,updated_at
-        FROM delivery_operations;
-    DROP TABLE delivery_operations;
-    CREATE TABLE delivery_operations (
-        task_key BLOB PRIMARY KEY NOT NULL,
-        scope BLOB NOT NULL,
-        remote_task_id TEXT NOT NULL,
-        operation_id TEXT NOT NULL,
-        revision INTEGER NOT NULL CHECK(revision > 0),
-        mode TEXT NOT NULL CHECK(mode IN ('automatic','explicit')),
-        step_field TEXT CHECK(step_field IS NULL OR length(step_field) > 0),
-        state TEXT NOT NULL CHECK(state IN ('intent','ready','not_sent','accepted','rejected','unknown')),
-        updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
-        category TEXT GENERATED ALWAYS AS (CASE
-            WHEN state IN ('intent','unknown') THEN 'verify'
-            WHEN state IN ('not_sent','rejected') THEN 'revise'
-            WHEN state = 'ready' THEN 'continue'
-        END) VIRTUAL,
-        CHECK(state != 'ready' OR step_field IS NOT NULL),
-        CHECK(state != 'accepted' OR step_field IS NULL)
-    ) STRICT;
-    CREATE INDEX delivery_operations_pending ON delivery_operations
-        (scope, category, updated_at DESC, task_key DESC);
-    INSERT INTO delivery_operations
-        (task_key,scope,remote_task_id,operation_id,revision,mode,step_field,state,updated_at)
-        SELECT * FROM prior;
-    DROP TABLE prior;
-    PRAGMA user_version=4;";
-
-// v5 (08d67fcb5) already had the current operations, proofs and upload ledger.
-const RESTORE_V5: &str = "PRAGMA user_version=5;";
+fn assert_no_creation(store: &DeliveryStore) {
+    let untouched: bool = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM delivery_operations WHERE step_ordinal IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM delivery_defects)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(untouched, "legacy submissions cannot imply defect creation");
+}
 
 fn updated_at(store: &DeliveryStore, task: &DeliveryTask) -> i64 {
     store
@@ -80,15 +30,25 @@ fn updated_at(store: &DeliveryStore, task: &DeliveryTask) -> i64 {
 
 #[test]
 fn v3_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
-    check_conclusion_upgrade(RESTORE_V3);
+    check_conclusion_upgrade(3);
 }
 
 #[test]
 fn v4_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
-    check_conclusion_upgrade(RESTORE_V4);
+    check_conclusion_upgrade(4);
 }
 
-fn check_conclusion_upgrade(restore: &str) {
+#[test]
+fn v5_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
+    check_conclusion_upgrade(5);
+}
+
+#[test]
+fn v6_upgrade_keeps_all_conclusion_states_pending_evidence_and_the_published_snapshot() {
+    check_conclusion_upgrade(6);
+}
+
+fn check_conclusion_upgrade(from: u32) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
     let peer = DeliveryStore::open(&paths).unwrap();
@@ -116,6 +76,7 @@ fn check_conclusion_upgrade(restore: &str) {
             },
             never_verify,
             never_upload,
+            never_create,
             |request| {
                 sent = Some(request.operation_id);
                 match state {
@@ -144,7 +105,7 @@ fn check_conclusion_upgrade(restore: &str) {
         history.push((live, op, category, updated_at(&peer, &other)));
     }
     drop(peer);
-    restore_pre_v6(&store, restore);
+    restore_legacy(&store, from);
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -158,6 +119,7 @@ fn check_conclusion_upgrade(restore: &str) {
         )
         .unwrap();
     assert_eq!(stats, (MIGRATED_VERSION, contents.len()));
+    assert_no_creation(&reopened);
     assert_eq!(receipts(&reopened), 0);
     let detail = record(&reopened, &task);
     assert_eq!(detail.revision, version);
@@ -220,6 +182,7 @@ fn pause_report(
                 valid.set(false);
                 reply
             },
+            never_create,
             never_send,
         )
         .unwrap();
@@ -249,6 +212,36 @@ fn report_facts(
         .unwrap()
 }
 
+fn assert_ready_pending(
+    store: &DeliveryStore,
+    task: &DeliveryTask,
+    ready: &Submission,
+    timestamp: i64,
+    expected: PendingCategory,
+) {
+    assert_no_creation(store);
+    let scope = || {
+        Some(PendingScope {
+            origin: task.owner.origin.clone(),
+            workspace_id: task.owner.workspace_id.clone(),
+            runtime_id: task.owner.runtime_id.clone(),
+        })
+    };
+    for category in [Continue, Verify, Revise] {
+        let page = store.pending_submissions(scope, category, None).unwrap();
+        assert!(page.next_cursor.is_none());
+        if category != expected {
+            assert!(page.items.is_empty());
+            continue;
+        }
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.remote_task_id, task.remote_task_id);
+        assert_eq!(item.submission.as_ref().unwrap(), ready);
+        assert_eq!(item.updated_at, timestamp);
+    }
+}
+
 #[test]
 fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_authority() {
     let (tmp, paths, task) = setup();
@@ -257,30 +250,24 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
     let (live, ready, id) = pause_report(&store, &task, contents);
     let revision = ready.revision;
     let timestamp = updated_at(&store, &task);
-    let scope = || {
-        Some(PendingScope {
-            origin: task.owner.origin.clone(),
-            workspace_id: task.owner.workspace_id.clone(),
-            runtime_id: task.owner.runtime_id.clone(),
-        })
-    };
-    let assert_listed = |db: &DeliveryStore, category| {
-        let page = db.pending_submissions(scope, category, None).unwrap();
-        assert!(page.next_cursor.is_none());
-        assert_eq!(page.items.len(), 1);
-        let item = &page.items[0];
-        assert_eq!(item.remote_task_id, task.remote_task_id);
-        assert_eq!(item.submission.as_ref().unwrap(), &ready);
-        assert_eq!(item.updated_at, timestamp);
-    };
     let lock = blobs(&store)
         .into_iter()
         .find(|p| p.ends_with(files::EXECUTION_LOCK))
         .unwrap();
     let saved = tmp.path().join("saved-lock");
     fs::rename(&lock, &saved).unwrap();
-    restore_pre_v6(&store, RESTORE_V4);
-    assert_listed(&store, Continue);
+    restore_legacy(&store, 4);
+    // The v7 list projection cannot run against a real v4 table (no step_ordinal).
+    let category: String = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT category FROM delivery_operations WHERE operation_id=?1 AND updated_at=?2",
+            params![ready.operation_id.to_string(), timestamp],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(category, "continue");
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -290,11 +277,7 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
             report_facts(&reopened, contents),
             (MIGRATED_VERSION, None, id.to_string())
         );
-        assert_listed(&reopened, Verify);
-        for category in [Continue, Revise] {
-            let page = reopened.pending_submissions(scope, category, None).unwrap();
-            assert!(page.items.is_empty() && page.next_cursor.is_none());
-        }
+        assert_ready_pending(&reopened, &task, &ready, timestamp, Verify);
     };
     assert_preserved();
     assert_eq!(observe(&reopened, &live, revision), ready);
@@ -304,11 +287,12 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
                 task: &task,
                 expected_revision: revision,
                 operation_id: ready.operation_id,
-                expected_field: "report",
+                expected_step: &ready.step,
             },
             || Some(live.clone()),
             never_verify,
             never_upload,
+            never_create,
             never_send,
         );
         assert!(matches!(result, Err(StoreError::Corrupt)), "{result:?}");
@@ -321,15 +305,16 @@ fn v4_ready_preserves_the_receipt_for_verification_without_reconstructing_author
     assert_denied();
 }
 
+const PROPOSAL: &[u8] = br#"{"conclusion":"fail","reason":"mismatch","defects":[
+    {"title":"wrong total","severity":"major","found_stage":"test"}
+]}"#;
+
 #[test]
 fn v5_upgrade_never_infers_confirmation_from_a_published_proposal() {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
-    let proposal = br#"{"conclusion":"fail","reason":"mismatch","defects":[
-        {"title":"wrong total","severity":"major","found_stage":"test"}
-    ]}"#;
-    let (live, revision) = publish(&store, &task, None, proposal);
-    restore_pre_v6(&store, RESTORE_V5);
+    let (live, revision) = publish(&store, &task, None, PROPOSAL);
+    restore_legacy(&store, 5);
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -338,27 +323,87 @@ fn v5_upgrade_never_infers_confirmation_from_a_published_proposal() {
         .unwrap();
     assert_eq!(
         review.record.draft,
-        Some(parse_delivery_v1(proposal).unwrap())
+        Some(parse_delivery_v1(PROPOSAL).unwrap())
     );
     assert_eq!(review.record.source, live.source);
     assert_eq!(review.ticket.revision(), revision);
     assert_eq!(review.ticket.generation(), 0);
     assert!(!review.ticket.is_confirmed());
-    assert_unsupported(&reopened, &live, revision);
+    assert_confirmation_required(&reopened, &live, revision);
+}
+
+#[test]
+fn v6_upgrade_preserves_revoked_and_reconfirmed_generations_without_creating_defects() {
+    let (_tmp, paths, task) = setup();
+    let store = DeliveryStore::open(&paths).unwrap();
+    let mut history = Vec::new();
+    for reconfirm in [false, true] {
+        let mut other = task.clone();
+        other.remote_task_id = format!("legacy-reconfirmed-{reconfirm}");
+        let (live, revision) = publish(&store, &other, None, PROPOSAL);
+        let claim = || Some(live.clone());
+        let review = store.review_defects(&other, revision, claim).unwrap();
+        let first = store.confirm_defects(&review.ticket, claim).unwrap();
+        let revoked = store.revoke_defect_confirmation(&first, claim).unwrap();
+        let current = if reconfirm {
+            store.confirm_defects(&revoked, claim).unwrap()
+        } else {
+            revoked
+        };
+        assert_eq!(current.generation(), if reconfirm { 3 } else { 2 });
+        assert_eq!(current.is_confirmed(), reconfirm);
+        history.push((live, first, current));
+    }
+    restore_legacy(&store, 6);
+    drop(store);
+
+    let reopened = DeliveryStore::open(&paths).unwrap();
+    for (live, first, expected) in history {
+        let claim = || Some(live.clone());
+        let revision = expected.revision();
+        let review = reopened
+            .review_defects(&live.task, revision, claim)
+            .unwrap();
+        assert_eq!(review.ticket, expected);
+        assert_eq!(
+            review.record.draft,
+            Some(parse_delivery_v1(PROPOSAL).unwrap())
+        );
+        assert_eq!(review.record.submission, None);
+        assert!(matches!(
+            reopened.revoke_defect_confirmation(&first, claim),
+            Err(StoreError::Conflict)
+        ));
+        assert_confirmation_required(&reopened, &live, revision);
+    }
+    assert_no_creation(&reopened);
 }
 
 #[test]
 fn v5_ready_preserves_the_original_proof_and_can_finish_without_another_upload() {
+    check_proven_ready_upgrade(5);
+}
+
+#[test]
+fn v6_ready_preserves_the_original_proof_and_can_finish_without_another_upload() {
+    check_proven_ready_upgrade(6);
+}
+
+fn check_proven_ready_upgrade(from: u32) {
     let (_tmp, paths, task) = setup();
     let store = DeliveryStore::open(&paths).unwrap();
-    let contents = b"confirmed in v5";
+    let contents = b"confirmed before upgrade";
     let (live, ready, id) = pause_report(&store, &task, contents);
     let revision = ready.revision;
-    restore_pre_v6(&store, RESTORE_V5);
-    let (version, proof, attachment) = report_facts(&store, contents);
-    assert_eq!(version, 5);
+    let timestamp = updated_at(&store, &task);
+    let (_, proof, attachment) = report_facts(&store, contents);
     assert!(proof.is_some());
     assert_eq!(attachment, id.to_string());
+    restore_legacy(&store, from);
+    assert_eq!(
+        report_facts(&store, contents),
+        (from, proof, attachment.clone())
+    );
     drop(store);
 
     let reopened = DeliveryStore::open(&paths).unwrap();
@@ -366,6 +411,7 @@ fn v5_ready_preserves_the_original_proof_and_can_finish_without_another_upload()
         report_facts(&reopened, contents),
         (MIGRATED_VERSION, proof, attachment)
     );
+    assert_ready_pending(&reopened, &task, &ready, timestamp, Continue);
     assert_eq!(observe(&reopened, &live, revision), ready);
     let verified = Cell::new(false);
     let mut sent = None;
@@ -375,7 +421,7 @@ fn v5_ready_preserves_the_original_proof_and_can_finish_without_another_upload()
                 task: &task,
                 expected_revision: revision,
                 operation_id: ready.operation_id,
-                expected_field: "report",
+                expected_step: &ready.step,
             },
             || Some(live.clone()),
             |request| {
@@ -385,6 +431,7 @@ fn v5_ready_preserves_the_original_proof_and_can_finish_without_another_upload()
                 Ok(evidence(&task, revision, &refs))
             },
             never_upload,
+            never_create,
             |request| {
                 assert!(verified.get());
                 sent = Some(request.operation_id);

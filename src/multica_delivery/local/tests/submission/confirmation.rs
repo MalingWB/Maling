@@ -175,16 +175,17 @@ fn review_preserves_the_complete_batch_and_only_needs_frozen_metadata() {
         .confirm_defects(&preview.ticket, || Some(live.clone()))
         .unwrap();
     assert_ticket(&confirmed, revision, 1, true);
-    assert_unsupported(&store, &live, revision);
+    assert_confirmation_required(&store, &live, revision);
     let explicit = store.submit(
         command(&task, revision, Explicit),
         || Some(live.clone()),
         never_verify,
         never_upload,
+        never_create,
         never_send,
     );
     assert!(
-        matches!(explicit, Err(UnsupportedSubmission)),
+        matches!(explicit, Err(StoreError::ConfirmationRequired)),
         "{explicit:?}"
     );
     assert!(!has_operation(&store));
@@ -567,8 +568,8 @@ fn a_same_revision_operation_acquired_while_waiting_excludes_both_writes() {
         let (_, op) = publish_with_reply(&store, &other, SubmissionReply::Unknown);
         assert_eq!(op.revision, revision);
         let key = store::key(&task.owner, &task.remote_task_id).unwrap();
-        // Proposal submission is disabled. Inject occupancy only: move a real operation
-        // of the same scope and revision onto this key while the writer is queued.
+        // Isolate the occupancy check even for the unconfirmed case: inject a real
+        // operation of the same scope and revision while the writer is queued.
         let (_, result) = race_for_writer(
             &store,
             &peer,
